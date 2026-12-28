@@ -71,6 +71,10 @@ env:
 
   NIGHTLY_RELEASE_PREFIX: nightly
 
+# Least-privilege default for every job; jobs that need more grant it explicitly.
+permissions:
+  contents: read
+
 jobs:
   allocate-runners:
     name: Allocate runners

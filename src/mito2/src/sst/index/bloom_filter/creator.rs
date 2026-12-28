@@ -40,6 +40,7 @@ use crate::error::{
     OperateAbortedIndexSnafu, PuffinAddBlobSnafu, PushBloomFilterValueSnafu, Result,
 };
 use crate::read::Batch;
+use crate::sst::index::TYPE_BLOOM_FILTER_INDEX;
 use crate::sst::index::bloom_filter::INDEX_BLOB_TYPE;
 use crate::sst::index::column::{column_index_rows, extract_json_type_hint_values};
 use crate::sst::index::intermediate::{
@@ -48,7 +49,6 @@ use crate::sst::index::intermediate::{
 use crate::sst::index::primary_key::PrimaryKeyRuns;
 use crate::sst::index::puffin_manager::SstPuffinWriter;
 use crate::sst::index::statistics::{ByteCount, RowCount, Statistics};
-use crate::sst::index::{IndexBuildType, TYPE_BLOOM_FILTER_INDEX};
 
 /// The buffer size for the pipe used to send index data to the puffin blob.
 const PIPE_BUFFER_SIZE_FOR_SENDING_BLOB: usize = 8192;
@@ -83,18 +83,16 @@ pub struct BloomFilterIndexer {
 
 impl BloomFilterIndexer {
     /// Creates a new bloom filter indexer.
-    /// JSON paths are included only for flush and compaction builds.
     #[cfg(any(test, feature = "testing"))]
     pub fn new(
         sst_file_id: FileId,
         metadata: &RegionMetadataRef,
         intermediate_manager: IntermediateManager,
         memory_usage_threshold: Option<usize>,
-        build_type: IndexBuildType,
     ) -> Result<Option<Self>> {
         let mut targets = Vec::new();
         for column in &metadata.column_metadatas {
-            targets.extend(Self::targets(column, &build_type)?);
+            targets.extend(Self::targets(column)?);
         }
         Self::new_with_targets(
             sst_file_id,
@@ -157,7 +155,6 @@ impl BloomFilterIndexer {
     /// Resolves all targets of one column without creating index state.
     pub(crate) fn targets(
         column: &store_api::metadata::ColumnMetadata,
-        build_type: &IndexBuildType,
     ) -> Result<Vec<(IndexTarget, datatypes::schema::SkippingIndexOptions)>> {
         let options = column
             .column_schema
@@ -170,11 +167,7 @@ impl BloomFilterIndexer {
         if let Some(options) = options {
             targets.push((IndexTarget::ColumnId(column.column_id), options));
         }
-        // Only flush and compaction builds collect JSON targets; manual and schema-change
-        // rebuilds skip them because existing SSTs may not materialize the current hints.
-        // FIXME: Rebuilds replace the whole Puffin file and can drop existing JSON path indexes.
-        if matches!(build_type, IndexBuildType::Flush | IndexBuildType::Compact)
-            && column.column_schema.data_type.is_json2()
+        if column.column_schema.data_type.is_json2()
             && let Ok(Some(extension)) = column.column_schema.extension_type::<Json2ExtensionType>()
         {
             for hint in extension.metadata().json_settings().type_hints() {
@@ -670,15 +663,10 @@ pub(crate) mod tests {
         let memory_usage_threshold = Some(1024);
 
         let file_id = FileId::random();
-        let mut indexer = BloomFilterIndexer::new(
-            file_id,
-            &region_metadata,
-            intm_mgr,
-            memory_usage_threshold,
-            IndexBuildType::Flush,
-        )
-        .unwrap()
-        .unwrap();
+        let mut indexer =
+            BloomFilterIndexer::new(file_id, &region_metadata, intm_mgr, memory_usage_threshold)
+                .unwrap()
+                .unwrap();
 
         // push 20 rows
         let mut batch = new_batch("tag1", 0..10);

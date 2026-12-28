@@ -36,6 +36,7 @@ use partition::manager::PartitionRuleManagerRef;
 use session::context::QueryContextRef;
 use snafu::prelude::*;
 use store_api::metric_engine_consts;
+use store_api::region_request::RegionCompactRequest;
 use store_api::storage::RegionId;
 use table::metadata::{TableId, TableInfoRef};
 use table::requests::{BuildIndexTableRequest, CompactTableRequest, FlushTableRequest};
@@ -226,13 +227,18 @@ impl Requester {
     pub async fn handle_region_compaction(
         &self,
         region_id: RegionId,
+        request: RegionCompactRequest,
         ctx: QueryContextRef,
     ) -> Result<AffectedRows> {
+        let time_range = request
+            .time_range
+            .map(to_pb_compaction_time_range)
+            .transpose()?;
         let request = RegionRequestBody::Compact(CompactRequest {
             region_id: region_id.into(),
-            parallelism: 1,
-            options: None, // todo(hl): maybe also support parameters in region compaction.
-            time_range: None,
+            parallelism: request.parallelism.unwrap_or(1),
+            options: Some(request.options),
+            time_range,
         });
 
         info!("Handle region manual compaction request: {region_id}");

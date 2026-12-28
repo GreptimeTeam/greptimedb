@@ -131,6 +131,104 @@ pub async fn compact_table(e: &Pool<MySql>, table_name: &Ident) -> Result<()> {
     Ok(())
 }
 
+/// Compacts `table_name` with the strict-window mode, which rewrites even a lone file.
+///
+/// A merge is refused while a participant still holds an SST another region created, and a split
+/// hands the parent's files to its children unchanged; this is what materialises them again.
+pub async fn compact_table_strict_window(e: &Pool<MySql>, table_name: &Ident) -> Result<()> {
+    let sql = format!(
+        "admin compact_table(\"{}\", \"strict_window\", \"window=3600\")",
+        table_name
+    );
+    let result = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+        .execute(e)
+        .await
+        .context(error::ExecuteQuerySnafu { sql })?;
+    info!(
+        "Strict-window compact table: {}\n\nResult: {result:?}\n\n",
+        table_name
+    );
+
+    Ok(())
+}
+
+/// Compacts one region with the strict-window mode, which rewrites even a lone file.
+///
+/// The narrow counterpart of [`compact_table_strict_window`]: it settles the regions a merge
+/// refusal names without rewriting every partition of the table.
+pub async fn compact_region_strict_window(e: &Pool<MySql>, region_id: u64) -> Result<()> {
+    let sql = format!("admin compact_region({region_id}, \"strict_window\", \"window=3600\")");
+    let result = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+        .execute(e)
+        .await
+        .context(error::ExecuteQuerySnafu { sql })?;
+    info!("Strict-window compact region: {region_id}\n\nResult: {result:?}\n\n");
+
+    Ok(())
+}
+
+/// The regions a merge refusal named, and how many it elided.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct RefusedRegions {
+    /// Distinct regions the message named, in message order.
+    pub regions: Vec<u64>,
+    /// Offenders the message elided behind `; and N more`.
+    pub more: usize,
+}
+
+impl RefusedRegions {
+    /// Whether the message elided offenders, leaving `regions` incomplete.
+    pub fn is_truncated(&self) -> bool {
+        self.more > 0
+    }
+}
+
+/// Parses the `region <id> holds file <id>` entries out of a merge refusal message.
+pub fn parse_refused_regions(message: &str) -> RefusedRegions {
+    let mut regions: Vec<u64> = Vec::new();
+    for entry in message.split("region ").skip(1) {
+        let Some(region_id) = refused_region_id(entry) else {
+            continue;
+        };
+        if !regions.contains(&region_id) {
+            regions.push(region_id);
+        }
+    }
+
+    RefusedRegions {
+        regions,
+        more: elided_offenders(message),
+    }
+}
+
+/// Reads the region id of one `region <id> holds file` entry, or `None` if it is not one.
+fn refused_region_id(entry: &str) -> Option<u64> {
+    let digits_len = entry.bytes().take_while(u8::is_ascii_digit).count();
+    let region_id = entry[..digits_len].parse::<u64>().ok()?;
+    // A `RegionId` renders as `4398046511104(1024, 1)`; the numeric id precedes the suffix.
+    let tail = &entry[digits_len..];
+    let tail = match tail.strip_prefix('(') {
+        Some(suffix) => &suffix[suffix.find(')')? + 1..],
+        None => tail,
+    };
+
+    tail.starts_with(" holds file").then_some(region_id)
+}
+
+/// Reads `N` out of the `; and N more` a refusal appends when it elides offenders.
+fn elided_offenders(message: &str) -> usize {
+    let Some(start) = message.rfind("and ") else {
+        return 0;
+    };
+    let tail = &message[start + "and ".len()..];
+    let digits_len = tail.bytes().take_while(u8::is_ascii_digit).count();
+    if digits_len == 0 || !tail[digits_len..].starts_with(" more") {
+        return 0;
+    }
+
+    tail[..digits_len].parse().unwrap_or(0)
+}
+
 pub const GT_FUZZ_INPUT_MAX_ROWS: &str = "GT_FUZZ_INPUT_MAX_ROWS";
 pub const GT_FUZZ_INPUT_MAX_TABLES: &str = "GT_FUZZ_INPUT_MAX_TABLES";
 pub const GT_FUZZ_INPUT_MAX_COLUMNS: &str = "GT_FUZZ_INPUT_MAX_COLUMNS";
@@ -210,5 +308,53 @@ fn get_from_env_or_default_value(key: &str, default_value: usize) -> usize {
         value.parse().unwrap()
     } else {
         default_value
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_refused_regions() {
+        let message = "Cannot remap regions that hold files they did not create: region \
+                       4398046511104(1024, 1) holds file 018f3b1e-0000-7000-8000-0000000000aa that \
+                       another region created; region 4398046511105(1024, 2) holds file \
+                       018f3b1e-0000-7000-8000-0000000000bb that another region created; region \
+                       4398046511104(1024, 1) holds file \
+                       018f3b1e-0000-7000-8000-0000000000cc that another region created";
+
+        assert_eq!(
+            RefusedRegions {
+                regions: vec![4398046511104, 4398046511105],
+                more: 0,
+            },
+            parse_refused_regions(message)
+        );
+        assert!(!parse_refused_regions(message).is_truncated());
+    }
+
+    #[test]
+    fn test_parse_refused_regions_truncated() {
+        let message = "Cannot remap regions that hold files they did not create: region \
+                       4398046511104 holds file 018f3b1e-0000-7000-8000-0000000000aa that another \
+                       region created; and 3 more";
+
+        let refused = parse_refused_regions(message);
+        assert_eq!(vec![4398046511104], refused.regions);
+        assert_eq!(3, refused.more);
+        assert!(refused.is_truncated());
+    }
+
+    #[test]
+    fn test_parse_refused_regions_ignores_other_errors() {
+        assert_eq!(
+            RefusedRegions::default(),
+            parse_refused_regions("region 4398046511104 is not ready")
+        );
+        assert_eq!(
+            RefusedRegions::default(),
+            parse_refused_regions("no such region")
+        );
     }
 }

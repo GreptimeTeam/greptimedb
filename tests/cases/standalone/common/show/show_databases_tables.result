@@ -36,6 +36,7 @@ SHOW TABLES;
 | column_privileges                     |
 | column_statistics                     |
 | columns                               |
+| compaction_progress                   |
 | compaction_tasks                      |
 | engines                               |
 | events                                |
@@ -60,6 +61,7 @@ SHOW TABLES;
 | schema_privileges                     |
 | schemata                              |
 | session_status                        |
+| session_variables                     |
 | ssts_index_meta                       |
 | ssts_manifest                         |
 | ssts_storage                          |
@@ -94,6 +96,7 @@ SHOW FULL TABLES;
 | column_privileges                     | LOCAL TEMPORARY |
 | column_statistics                     | LOCAL TEMPORARY |
 | columns                               | LOCAL TEMPORARY |
+| compaction_progress                   | LOCAL TEMPORARY |
 | compaction_tasks                      | LOCAL TEMPORARY |
 | engines                               | LOCAL TEMPORARY |
 | events                                | LOCAL TEMPORARY |
@@ -118,6 +121,7 @@ SHOW FULL TABLES;
 | schema_privileges                     | LOCAL TEMPORARY |
 | schemata                              | LOCAL TEMPORARY |
 | session_status                        | LOCAL TEMPORARY |
+| session_variables                     | LOCAL TEMPORARY |
 | ssts_index_meta                       | LOCAL TEMPORARY |
 | ssts_manifest                         | LOCAL TEMPORARY |
 | ssts_storage                          | LOCAL TEMPORARY |
@@ -146,6 +150,7 @@ SHOW TABLE STATUS;
 |column_privileges||11|Fixed|0|0|0|0|0|0|0|DATETIME|DATETIME||utf8_bin|0|greptime.semantic.table_scope=global||
 |column_statistics||11|Fixed|0|0|0|0|0|0|0|DATETIME|DATETIME||utf8_bin|0|greptime.semantic.table_scope=global||
 |columns||11|Fixed|0|0|0|0|0|0|0|DATETIME|DATETIME||utf8_bin|0|greptime.semantic.table_scope=catalog||
+|compaction_progress||11|Fixed|0|0|0|0|0|0|0|DATETIME|DATETIME||utf8_bin|0|greptime.semantic.table_scope=global||
 |compaction_tasks||11|Fixed|0|0|0|0|0|0|0|DATETIME|DATETIME||utf8_bin|0|greptime.semantic.table_scope=global||
 |engines||11|Fixed|0|0|0|0|0|0|0|DATETIME|DATETIME||utf8_bin|0|greptime.semantic.table_scope=public_global||
 |events||11|Fixed|0|0|0|0|0|0|0|DATETIME|DATETIME||utf8_bin|0|greptime.semantic.table_scope=global||
@@ -164,12 +169,13 @@ SHOW TABLE STATUS;
 |profiling||11|Fixed|0|0|0|0|0|0|0|DATETIME|DATETIME||utf8_bin|0|greptime.semantic.table_scope=global||
 |referential_constraints||11|Fixed|0|0|0|0|0|0|0|DATETIME|DATETIME||utf8_bin|0|greptime.semantic.table_scope=global||
 |region_info||11|Fixed|0|0|0|0|0|0|0|DATETIME|DATETIME||utf8_bin|0|greptime.semantic.table_scope=global||
-|region_peers||11|Fixed|0|0|0|0|0|0|0|DATETIME|DATETIME||utf8_bin|0|greptime.semantic.table_scope=catalog||
+|region_peers||11|Fixed|0|0|0|0|0|0|0|DATETIME|DATETIME||utf8_bin|0|greptime.semantic.table_scope=global||
 |region_statistics||11|Fixed|0|0|0|0|0|0|0|DATETIME|DATETIME||utf8_bin|0|greptime.semantic.table_scope=global||
 |routines||11|Fixed|0|0|0|0|0|0|0|DATETIME|DATETIME||utf8_bin|0|greptime.semantic.table_scope=global||
 |schema_privileges||11|Fixed|0|0|0|0|0|0|0|DATETIME|DATETIME||utf8_bin|0|greptime.semantic.table_scope=global||
 |schemata||11|Fixed|0|0|0|0|0|0|0|DATETIME|DATETIME||utf8_bin|0|greptime.semantic.table_scope=catalog||
 |session_status||11|Fixed|0|0|0|0|0|0|0|DATETIME|DATETIME||utf8_bin|0|greptime.semantic.table_scope=global||
+|session_variables||11|Fixed|0|0|0|0|0|0|0|DATETIME|DATETIME||utf8_bin|0|greptime.semantic.table_scope=public_global||
 |ssts_index_meta||11|Fixed|0|0|0|0|0|0|0|DATETIME|DATETIME||utf8_bin|0|greptime.semantic.table_scope=global||
 |ssts_manifest||11|Fixed|0|0|0|0|0|0|0|DATETIME|DATETIME||utf8_bin|0|greptime.semantic.table_scope=global||
 |ssts_storage||11|Fixed|0|0|0|0|0|0|0|DATETIME|DATETIME||utf8_bin|0|greptime.semantic.table_scope=global||

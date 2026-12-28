@@ -3,7 +3,7 @@ CREATE TABLE alter_repartition_table(
   area STRING,
   ty STRING,
   ts TIMESTAMP TIME INDEX,
-  PRIMARY KEY(device_id)
+  PRIMARY KEY(device_id, area)
 ) PARTITION ON COLUMNS (device_id, area) (
   device_id < 100,
   device_id >= 100 AND device_id < 200,
@@ -54,7 +54,7 @@ CREATE TABLE alter_repartition_table_with_options(
   area STRING,
   ty STRING,
   ts TIMESTAMP TIME INDEX,
-  PRIMARY KEY(device_id)
+  PRIMARY KEY(device_id, area)
 ) PARTITION ON COLUMNS (device_id, area) (
   device_id < 100,
   device_id >= 100 AND device_id < 200,

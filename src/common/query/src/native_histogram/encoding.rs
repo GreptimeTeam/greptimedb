@@ -18,8 +18,10 @@ use api::helper::ColumnDataTypeWrapper;
 use api::prom_store::remote;
 use api::v1::value::ValueData;
 use api::v1::{ColumnSchema, ListValue, SemanticType, Value};
-use datafusion::arrow::array::{Array, StructArray};
-use datafusion::arrow::datatypes::{Float64Type, Int32Type, Int64Type, TimestampMillisecondType};
+use datafusion_common::arrow::array::{Array, StructArray};
+use datafusion_common::arrow::datatypes::{
+    Float64Type, Int32Type, Int64Type, TimestampMillisecondType,
+};
 use snafu::{Snafu, ensure};
 
 use crate::native_histogram::{

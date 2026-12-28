@@ -52,8 +52,11 @@ use prost::Message;
 use serde::{Deserialize, Serialize};
 use serde_with::{DefaultOnNull, serde_as};
 use snafu::{OptionExt, ResultExt};
+use store_api::mito_engine_options;
 use table::metadata::{TableId, TableInfo};
-use table::requests::{validate_database_option, validate_database_option_value};
+use table::requests::{
+    normalize_database_option_list, validate_database_option, validate_database_option_value,
+};
 use table::table_name::TableName;
 use table::table_reference::TableReference;
 
@@ -1204,7 +1207,9 @@ impl TryFrom<PbAlterDatabaseKind> for AlterDatabaseKind {
 
     fn try_from(pb: PbAlterDatabaseKind) -> Result<Self> {
         match pb {
-            PbAlterDatabaseKind::SetDatabaseOptions(options) => {
+            PbAlterDatabaseKind::SetDatabaseOptions(mut options) => {
+                normalize_database_option_list(&mut options.set_database_options)
+                    .context(error::TableSnafu)?;
                 Ok(AlterDatabaseKind::SetDatabaseOptions(SetDatabaseOptions(
                     options
                         .set_database_options
@@ -1231,8 +1236,9 @@ const TTL_KEY: &str = "ttl";
 impl TryFrom<PbOption> for SetDatabaseOption {
     type Error = error::Error;
 
-    fn try_from(PbOption { key, value }: PbOption) -> Result<Self> {
+    fn try_from(PbOption { key, mut value }: PbOption) -> Result<Self> {
         let key_lower = key.to_ascii_lowercase();
+        mito_engine_options::normalize_option_value(&key_lower, &mut value);
         match key_lower.as_str() {
             TTL_KEY => {
                 let ttl = DatabaseTimeToLive::from_humantime_or_str(&value)
@@ -1332,6 +1338,14 @@ pub struct CreateFlowTask {
     /// defaults are resolved.
     #[serde(default)]
     pub eval_schedule: Option<crate::key::flow::flow_info::FlowScheduleConfig>,
+    /// Whether the flow creator was authorized to auto-create the sink table
+    /// (and incremental flow state table/result view) when missing.
+    #[serde(default = "default_allow_sink_create")]
+    pub allow_sink_create: bool,
+}
+
+fn default_allow_sink_create() -> bool {
+    true
 }
 
 impl TryFrom<PbCreateFlowTask> for CreateFlowTask {
@@ -1370,6 +1384,19 @@ impl TryFrom<PbCreateFlowTask> for CreateFlowTask {
                 None => None,
             };
 
+        let allow_sink_create =
+            match flow_options.remove(crate::ddl::create_flow::INTERNAL_ALLOW_SINK_CREATE_KEY) {
+                Some(value) => value.parse::<bool>().map_err(|_| {
+                    error::UnexpectedSnafu {
+                        err_msg: format!(
+                            "Invalid internal allow sink create payload '{value}': expected boolean"
+                        ),
+                    }
+                    .build()
+                })?,
+                None => true,
+            };
+
         Ok(CreateFlowTask {
             catalog_name,
             flow_name,
@@ -1388,6 +1415,7 @@ impl TryFrom<PbCreateFlowTask> for CreateFlowTask {
             sql,
             flow_options,
             eval_schedule: None,
+            allow_sink_create,
         })
     }
 }
@@ -1407,6 +1435,7 @@ impl From<CreateFlowTask> for PbCreateFlowTask {
             comment,
             sql,
             mut flow_options,
+            allow_sink_create,
             ..
         }: CreateFlowTask,
     ) -> Self {
@@ -1416,6 +1445,12 @@ impl From<CreateFlowTask> for PbCreateFlowTask {
             flow_options.insert(
                 crate::ddl::create_flow::INTERNAL_EVAL_OFFSET_KEY.to_string(),
                 offset_secs.to_string(),
+            );
+        }
+        if !allow_sink_create {
+            flow_options.insert(
+                crate::ddl::create_flow::INTERNAL_ALLOW_SINK_CREATE_KEY.to_string(),
+                "false".to_string(),
             );
         }
         PbCreateFlowTask {
@@ -2001,6 +2036,28 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_alter_database_rejects_case_colliding_options() {
+        use common_error::ext::ErrorExt;
+        use common_error::status_code::StatusCode;
+
+        let kind = PbAlterDatabaseKind::SetDatabaseOptions(api::v1::SetDatabaseOptions {
+            set_database_options: vec![
+                PbOption {
+                    key: "ttl".to_string(),
+                    value: "30d".to_string(),
+                },
+                PbOption {
+                    key: "TTL".to_string(),
+                    value: "1d".to_string(),
+                },
+            ],
+        });
+        let err = AlterDatabaseKind::try_from(kind).unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+        assert!(matches!(err, error::Error::Table { .. }));
     }
 
     #[test]

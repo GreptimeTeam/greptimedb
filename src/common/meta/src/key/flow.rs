@@ -36,7 +36,6 @@ use crate::ensure_values;
 use crate::error::{self, Result};
 use crate::key::flow::flow_info::FlowInfoManager;
 use crate::key::flow::flow_name::FlowNameManager;
-use crate::key::flow::flow_state::FlowStateManager;
 use crate::key::flow::flownode_flow::FlownodeFlowManager;
 pub use crate::key::flow::table_flow::{TableFlowManager, TableFlowManagerRef};
 use crate::key::txn_helper::TxnOpGetResponseSet;
@@ -171,8 +170,6 @@ pub struct FlowMetadataManager {
     flownode_flow_manager: FlownodeFlowManager,
     table_flow_manager: TableFlowManager,
     flow_name_manager: FlowNameManager,
-    /// only metasrv have access to itself's memory backend, so for other case it should be None
-    flow_state_manager: Option<FlowStateManager>,
     kv_backend: KvBackendRef,
 }
 
@@ -185,7 +182,6 @@ impl FlowMetadataManager {
             flow_name_manager: FlowNameManager::new(kv_backend.clone()),
             flownode_flow_manager: FlownodeFlowManager::new(kv_backend.clone()),
             table_flow_manager: TableFlowManager::new(kv_backend.clone()),
-            flow_state_manager: None,
             kv_backend,
         }
     }
@@ -193,10 +189,6 @@ impl FlowMetadataManager {
     /// Returns the [`FlowNameManager`].
     pub fn flow_name_manager(&self) -> &FlowNameManager {
         &self.flow_name_manager
-    }
-
-    pub fn flow_state_manager(&self) -> Option<&FlowStateManager> {
-        self.flow_state_manager.as_ref()
     }
 
     /// Returns the [`FlowInfoManager`].
@@ -316,7 +308,8 @@ impl FlowMetadataManager {
                     ),
                 })?;
             let op_name = "creating flow";
-            ensure_values!(*remote_flow, flow_info, op_name);
+            let expected = with_timestamps_of(flow_info, &remote_flow);
+            ensure_values!(*remote_flow, expected, op_name);
         }
 
         Ok(())
@@ -417,7 +410,10 @@ impl FlowMetadataManager {
                     ),
                 })?;
             let op_name = "updating flow";
-            ensure_values!(*remote_flow, new_flow_info.clone(), op_name);
+            // `CREATE OR REPLACE FLOW` keeps the previous `created_time`.
+            let mut expected = new_flow_info.clone();
+            expected.updated_time = remote_flow.updated_time;
+            ensure_values!(*remote_flow, expected, op_name);
         }
 
         Ok(())
@@ -470,6 +466,14 @@ impl std::fmt::Debug for FlowMetadataManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FlowMetadataManager").finish()
     }
+}
+
+/// The procedure stamps a flow info when it builds it, so replaying a committed
+/// metadata step produces new timestamps; they do not tell two writes apart.
+fn with_timestamps_of(mut expected: FlowInfoValue, remote: &FlowInfoValue) -> FlowInfoValue {
+    expected.created_time = remote.created_time;
+    expected.updated_time = remote.updated_time;
+    expected
 }
 
 #[cfg(test)]
@@ -564,6 +568,7 @@ mod tests {
             created_time: chrono::Utc::now(),
             updated_time: chrono::Utc::now(),
             eval_schedule: None,
+            allow_sink_create: true,
         }
     }
 
@@ -898,6 +903,7 @@ mod tests {
             created_time: chrono::Utc::now(),
             updated_time: chrono::Utc::now(),
             eval_schedule: None,
+            allow_sink_create: true,
         };
         let err = flow_metadata_manager
             .create_flow_metadata(flow_id, flow_value, flow_routes.clone())
@@ -934,6 +940,77 @@ mod tests {
             .unwrap();
         // Ensures all keys are deleted
         assert!(mem_kv.is_empty())
+    }
+
+    #[tokio::test]
+    async fn test_flow_metadata_replay_with_new_timestamps() {
+        let mem_kv = Arc::new(MemoryKvBackend::default());
+        let flow_metadata_manager = FlowMetadataManager::new(mem_kv);
+        let flow_id = 10;
+        let flow_value = test_flow_info_value("flow", [(0, 1u64)].into(), vec![1024]);
+        let flow_routes = vec![(
+            0u32,
+            FlowRouteValue {
+                peer: Peer::empty(1),
+            },
+        )];
+        let replayed = |value: &FlowInfoValue| {
+            let mut value = value.clone();
+            value.created_time += chrono::Duration::seconds(1);
+            value.updated_time += chrono::Duration::seconds(1);
+            value
+        };
+        let replayed_update = |value: &FlowInfoValue| {
+            let mut value = value.clone();
+            value.updated_time += chrono::Duration::seconds(1);
+            value
+        };
+
+        flow_metadata_manager
+            .create_flow_metadata(flow_id, flow_value.clone(), flow_routes.clone())
+            .await
+            .unwrap();
+        flow_metadata_manager
+            .create_flow_metadata(flow_id, replayed(&flow_value), flow_routes.clone())
+            .await
+            .unwrap();
+
+        let current = DeserializedValueWithBytes::from_inner(flow_value.clone());
+        let mut new_flow_value = flow_value.clone();
+        new_flow_value.raw_sql = "new".to_string();
+        flow_metadata_manager
+            .update_flow_metadata(flow_id, &current, &new_flow_value, flow_routes.clone())
+            .await
+            .unwrap();
+        flow_metadata_manager
+            .update_flow_metadata(
+                flow_id,
+                &current,
+                &replayed_update(&new_flow_value),
+                flow_routes.clone(),
+            )
+            .await
+            .unwrap();
+
+        // A replay must not accept a value that differs in anything else.
+        let mut other_sql = replayed_update(&new_flow_value);
+        other_sql.raw_sql = "other".to_string();
+        let other_created_time = replayed(&new_flow_value);
+        for other in [other_sql, other_created_time] {
+            let err = flow_metadata_manager
+                .update_flow_metadata(flow_id, &current, &other, flow_routes.clone())
+                .await
+                .unwrap_err();
+            assert_matches!(err, error::Error::Unexpected { .. });
+        }
+
+        let got = flow_metadata_manager
+            .flow_info_manager()
+            .get(flow_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, new_flow_value);
     }
 
     #[tokio::test]
@@ -1279,6 +1356,7 @@ mod tests {
             created_time: chrono::Utc::now(),
             updated_time: chrono::Utc::now(),
             eval_schedule: None,
+            allow_sink_create: true,
         };
         let err = flow_metadata_manager
             .update_flow_metadata(

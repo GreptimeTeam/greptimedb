@@ -18,12 +18,16 @@ use std::sync::Arc;
 
 use api::v1::SemanticType;
 use common_recordbatch::error::{ArrowComputeSnafu, NewDfRecordBatchSnafu};
+use common_recordbatch::recordbatch::ensure_column_type;
 use common_recordbatch::{DfRecordBatch, RecordBatch};
 use datatypes::arrow::array::{Array, AsArray};
 use datatypes::arrow::datatypes::{DataType as ArrowDataType, Field};
 use datatypes::extension::json::is_json2_extension_type;
 use datatypes::prelude::{ConcreteDataType, DataType};
-use datatypes::schema::{Schema, SchemaRef};
+use datatypes::schema::{
+    STRING_DICTIONARY_TYPE, Schema, SchemaRef, replace_single_json_leaf, set_arrow_field_type,
+};
+use datatypes::types::json_type::JsonNativeType;
 use datatypes::value::Value;
 use datatypes::vectors::json::json2_physical_data_type;
 use snafu::{OptionExt, ResultExt};
@@ -145,7 +149,6 @@ impl FlatProjectionMapper {
             metadata.column_metadatas.len() + 3,
             read_cols.clone(),
         );
-
         let batch_schema =
             flat_projected_columns(metadata, &format_projection, read_cols.json_target_types());
 
@@ -237,6 +240,38 @@ impl FlatProjectionMapper {
         self
     }
 
+    pub(crate) fn try_apply_physical_type(&mut self, name: &str, ty: &ArrowDataType) -> Option<()> {
+        let column = self.metadata.column_by_name(name)?;
+        if column.semantic_type != SemanticType::Field {
+            return None;
+        }
+        let id = column.column_id;
+        let field = self
+            .output_schema
+            .arrow_schema()
+            .field_with_name(name)
+            .ok()?;
+        let expected = match self.read_cols.json_target_type(id) {
+            Some(JsonNativeType::Object(_)) => replace_single_json_leaf(
+                field.data_type(),
+                &ArrowDataType::Utf8View,
+                &STRING_DICTIONARY_TYPE,
+            )?,
+            None if field.data_type() == &ArrowDataType::Utf8 => STRING_DICTIONARY_TYPE.clone(),
+            _ => return None,
+        };
+        if ty != &expected {
+            return None;
+        }
+        let mut input = self.input_arrow_schema.clone();
+        set_arrow_field_type(Arc::make_mut(&mut input), name, ty)?;
+        Arc::make_mut(&mut self.output_schema).set_arrow_field_type(name, ty)?;
+        Arc::make_mut(&mut self.read_cols.physical_field_overrides)
+            .insert(id, input.fields().find(name)?.1.clone());
+        self.input_arrow_schema = input;
+        Some(())
+    }
+
     /// Returns the metadata that created the mapper.
     pub(crate) fn metadata(&self) -> &RegionMetadataRef {
         &self.metadata
@@ -318,13 +353,13 @@ impl FlatProjectionMapper {
         }
         // Construct output record batch directly from Arrow arrays to avoid
         // Arrow -> Vector -> Arrow roundtrips in the hot path.
+        let output_schema = self.output_schema.arrow_schema();
         let mut arrays = Vec::with_capacity(self.output_schema.num_columns());
         for (output_idx, index) in self.batch_indices.iter().enumerate() {
+            let field = &output_schema.fields()[output_idx];
             let mut array = batch.column(*index).clone();
-            if matches!(
-                self.output_schema.arrow_schema().fields()[output_idx].data_type(),
-                ArrowDataType::Dictionary(_, _)
-            ) && let Some(dictionary) = array.as_any_dictionary_opt()
+            if matches!(field.data_type(), ArrowDataType::Dictionary(_, _))
+                && let Some(dictionary) = array.as_any_dictionary_opt()
                 && dictionary.values().len() > dictionary.len()
             {
                 // Small scan slices must not retain an entire SST's tag dictionary in merges.
@@ -333,10 +368,7 @@ impl FlatProjectionMapper {
             }
             // Cast dictionary values to the target type.
             if let ArrowDataType::Dictionary(_key_type, value_type) = array.data_type()
-                && !matches!(
-                    self.output_schema.arrow_schema().fields()[output_idx].data_type(),
-                    ArrowDataType::Dictionary(_, _)
-                )
+                && !matches!(field.data_type(), ArrowDataType::Dictionary(_, _))
             {
                 // When a string dictionary column contains only a single value, reuse a cached
                 // repeated vector to avoid repeatedly expanding the dictionary.
@@ -366,12 +398,12 @@ impl FlatProjectionMapper {
                 }
             }
 
+            ensure_column_type(field, array.data_type())?;
             arrays.push(array);
         }
 
         let df_record_batch =
-            DfRecordBatch::try_new(self.output_schema.arrow_schema().clone(), arrays)
-                .context(NewDfRecordBatchSnafu)?;
+            DfRecordBatch::try_new(output_schema.clone(), arrays).context(NewDfRecordBatchSnafu)?;
         Ok(RecordBatch::from_df_record_batch(
             self.output_schema.clone(),
             df_record_batch,
@@ -484,13 +516,15 @@ pub(crate) fn compute_input_arrow_schema(
 
 #[cfg(test)]
 mod tests {
+    use common_error::ext::ErrorExt;
+    use common_error::status_code::StatusCode;
+    use datatypes::arrow::array::{StringArray, TimestampMillisecondArray};
     use datatypes::schema::ColumnSchema;
     use datatypes::vectors::Helper;
     use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder};
     use store_api::storage::RegionId;
 
     use super::*;
-    use datatypes::types::json_type::JsonNativeType;
 
     #[test]
     fn test_json2_root_hint_uses_output_type_before_merge()
@@ -557,6 +591,104 @@ mod tests {
                 column_id: 1,
             });
         Arc::new(builder.build().unwrap())
+    }
+
+    #[test]
+    fn test_physical_hint_for_string_field() -> std::result::Result<(), Box<dyn std::error::Error>>
+    {
+        let mut builder = RegionMetadataBuilder::new(RegionId::new(1024, 0));
+        for (id, name, role) in [
+            (0, "tag", SemanticType::Tag),
+            (1, "host", SemanticType::Field),
+        ] {
+            builder.push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(name, ConcreteDataType::string_datatype(), true),
+                semantic_type: role,
+                column_id: id,
+            });
+        }
+        builder
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                ),
+                semantic_type: SemanticType::Timestamp,
+                column_id: 2,
+            })
+            .primary_key(vec![0]);
+
+        let mut mapper = FlatProjectionMapper::new(&Arc::new(builder.build()?), [0, 1, 2])?;
+        assert!(
+            mapper
+                .try_apply_physical_type("tag", &STRING_DICTIONARY_TYPE)
+                .is_none()
+        );
+        assert!(
+            mapper
+                .try_apply_physical_type("ts", &STRING_DICTIONARY_TYPE)
+                .is_none()
+        );
+        assert!(
+            mapper
+                .try_apply_physical_type("host", &ArrowDataType::Int32)
+                .is_none()
+        );
+        assert!(mapper.read_columns().physical_field_overrides.is_empty());
+        assert!(
+            mapper
+                .try_apply_physical_type("host", &STRING_DICTIONARY_TYPE)
+                .is_some()
+        );
+        assert_eq!(
+            mapper.output_schema().arrow_schema().field(1).data_type(),
+            &*STRING_DICTIONARY_TYPE
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_projection_reports_schema_type_mismatch() {
+        let mut builder = RegionMetadataBuilder::new(RegionId::new(1024, 0));
+        builder
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "value",
+                    ConcreteDataType::int32_datatype(),
+                    false,
+                ),
+                semantic_type: SemanticType::Field,
+                column_id: 0,
+            })
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                ),
+                semantic_type: SemanticType::Timestamp,
+                column_id: 1,
+            });
+        let metadata = Arc::new(builder.build().unwrap());
+        let mapper = FlatProjectionMapper::new(&metadata, [0, 1]).unwrap();
+        let batch = DfRecordBatch::try_from_iter([
+            (
+                "value",
+                Arc::new(StringArray::from(vec!["wrong type"])) as Arc<dyn Array>,
+            ),
+            ("ts", Arc::new(TimestampMillisecondArray::from(vec![1]))),
+        ])
+        .unwrap();
+
+        let error = mapper
+            .convert(&batch, &CacheStrategy::Disabled)
+            .unwrap_err();
+        assert_eq!(error.status_code(), StatusCode::SchemaTypeMismatch);
+        assert_eq!(
+            error.output_msg(),
+            "Column 'value' type mismatch: expected Int32, got Utf8",
+        );
     }
 
     #[test]

@@ -15,7 +15,7 @@
 use std::any::Any;
 use std::sync::Arc;
 
-use common_error::ext::{ErrorExt, RetryHint, retry_hint_from_io_error};
+use common_error::ext::{BoxedError, ErrorExt, RetryHint, retry_hint_from_io_error};
 use common_error::status_code::StatusCode;
 use common_macro::stack_trace_debug;
 use common_runtime::error::Error as RuntimeError;
@@ -24,6 +24,44 @@ use object_store::error::retry_hint_from_opendal_error;
 use serde_json::error::Error as JsonError;
 use snafu::{Location, Snafu};
 use store_api::storage::RegionId;
+
+/// Errors opening a metadata backend from a RaftEngine URL.
+#[derive(Snafu)]
+#[snafu(visibility(pub(crate)))]
+#[stack_trace_debug]
+pub enum OpenMetadataError {
+    #[snafu(display("Failed to open metadata kvbackend"))]
+    OpenMetadataKvBackend {
+        #[snafu(implicit)]
+        location: Location,
+        source: BoxedError,
+    },
+
+    #[snafu(display("Failed to parse url: {}", url))]
+    ParseUrl {
+        url: String,
+        #[snafu(implicit)]
+        location: Location,
+        #[snafu(source)]
+        error: url::ParseError,
+    },
+
+    #[snafu(display("Invalid url scheme: {}", scheme))]
+    InvalidUrlScheme { scheme: String },
+}
+
+impl ErrorExt for OpenMetadataError {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn status_code(&self) -> StatusCode {
+        match self {
+            Self::OpenMetadataKvBackend { source, .. } => source.status_code(),
+            Self::ParseUrl { .. } | Self::InvalidUrlScheme { .. } => StatusCode::InvalidArguments,
+        }
+    }
+}
 
 #[derive(Snafu)]
 #[snafu(visibility(pub))]
@@ -182,16 +220,6 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Failed to produce records to Kafka, topic: {}, size: {}", topic, size))]
-    ProduceRecord {
-        topic: String,
-        size: usize,
-        #[snafu(implicit)]
-        location: Location,
-        #[snafu(source)]
-        error: rskafka::client::producer::Error,
-    },
-
     #[snafu(display("Failed to produce batch records to Kafka"))]
     BatchProduce {
         #[snafu(implicit)]
@@ -216,12 +244,6 @@ pub enum Error {
         location: Location,
         #[snafu(source)]
         error: rskafka::client::error::Error,
-    },
-
-    #[snafu(display("Failed to do a cast"))]
-    Cast {
-        #[snafu(implicit)]
-        location: Location,
     },
 
     #[snafu(display("Failed to encode object into json"))]
@@ -552,7 +574,6 @@ impl ErrorExt for Error {
             | Join { .. }
             | IllegalState { .. }
             | NoMaxValue { .. }
-            | Cast { .. }
             | EncodeJson { .. }
             | DecodeJson { .. }
             | IllegalSequence { .. }
@@ -587,14 +608,6 @@ impl ErrorExt for Error {
                 StatusCode::StorageUnavailable
             }
             // Kafka producer related errors
-            ProduceRecord { error, .. } => match error {
-                rskafka::client::producer::Error::Client(error) => {
-                    rskafka_client_error_to_status_code(error)
-                }
-                rskafka::client::producer::Error::Aggregator(_)
-                | rskafka::client::producer::Error::FlushError(_)
-                | rskafka::client::producer::Error::TooLarge => StatusCode::Internal,
-            },
             BuildClient { error, .. }
             | BuildPartitionClient { error, .. }
             | BatchProduce { error, .. }
@@ -618,14 +631,6 @@ impl ErrorExt for Error {
             | UnconfirmedWalEpochStart { .. }
             | ObjectStoreWalFailing { .. } => RetryHint::Retryable,
             ObjectStoreWalLeaseExpired { .. } => RetryHint::RetryAfterRouteRefresh,
-            ProduceRecord { error, .. } => match error {
-                rskafka::client::producer::Error::Client(error) => {
-                    rskafka_client_error_to_retry_hint(error)
-                }
-                rskafka::client::producer::Error::Aggregator(_)
-                | rskafka::client::producer::Error::FlushError(_)
-                | rskafka::client::producer::Error::TooLarge => RetryHint::NonRetryable,
-            },
             BuildClient { error, .. }
             | BuildPartitionClient { error, .. }
             | BatchProduce { error, .. }

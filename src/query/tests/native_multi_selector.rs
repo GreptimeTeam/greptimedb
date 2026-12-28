@@ -32,8 +32,11 @@ use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
-use datatypes::arrow::array::Float64Array;
+use datatypes::arrow::array::{Float64Array, UInt32Array};
 use datatypes::arrow::buffer::{Buffer, ScalarBuffer};
+use datatypes::series::histogram::{
+    BucketSideView, CounterResetHint, HistogramBatchBuilder, HistogramView,
+};
 use datatypes::series::raw::{RawSeriesChunk, RawTimestamps};
 use datatypes::series::samples::{FieldSpec, SampleRef, Samples, SeriesFields, SeriesSchema};
 use datatypes::series::{Label, SeriesLabels, SeriesOrdering};
@@ -41,8 +44,9 @@ use promql::evaluated::EvaluatedChunk;
 use promql::extension_plan::FieldKind;
 use promql::native::execute::{NativeExecutionState, NativeExecutor};
 use promql::native::plan::NativeExpr;
-use query::promql::native_compile::SelectorRequirement;
-use query::promql::native_compile::{CompiledTree, compile_selectors};
+use query::promql::native_compile::{
+    CompiledInput, CompiledInputOrigin, CompiledTree, SelectorRequirement, compile_selectors,
+};
 
 /// The layout every selector of these queries is fed in: one float field of raw samples.
 fn raw_schema() -> Arc<SeriesSchema> {
@@ -91,6 +95,15 @@ fn compile(query: &str) -> CompiledTree {
         Some(FieldKind::Float),
     )
     .unwrap_or_else(|error| panic!("`{query}` was refused: {error}"))
+}
+
+fn selector_requirement(input: &CompiledInput) -> &SelectorRequirement {
+    match &input.origin {
+        CompiledInputOrigin::Selector { requirement, .. } => requirement,
+        CompiledInputOrigin::TypedEmpty { .. } => {
+            panic!("the compiled input is bound to a selector")
+        }
+    }
 }
 
 /// The metric `name` with `labels`, as a source series of the samples a scan would read.
@@ -177,7 +190,7 @@ fn scan_push(
     rows: &[(i64, f64)],
 ) -> Option<(usize, RawSeriesChunk)> {
     let input_spec = &compiled.inputs[input];
-    let rows = scan_rows(&input_spec.requirement, metric_name, labels, rows);
+    let rows = scan_rows(selector_requirement(input_spec), metric_name, labels, rows);
     (!rows.is_empty()).then(|| {
         (
             input,
@@ -204,6 +217,14 @@ fn scan_push(
 /// before [`NativeExecutor::finish`] has to answer with nothing; a pull that answered earlier would
 /// mean a node computed over half a vector.
 fn run(compiled: &CompiledTree, pushes: Vec<(usize, RawSeriesChunk)>) -> Vec<EvaluatedChunk> {
+    try_run(compiled, pushes).expect("every series closed")
+}
+
+/// [`run`], returning the error the execution ends with instead of panicking on it.
+fn try_run(
+    compiled: &CompiledTree,
+    pushes: Vec<(usize, RawSeriesChunk)>,
+) -> datafusion::error::Result<Vec<EvaluatedChunk>> {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
     let state = NativeExecutionState::try_new(&compiled.tree, Arc::clone(&pool), None)
         .expect("the runtime executes this tree");
@@ -228,10 +249,10 @@ fn run(compiled: &CompiledTree, pushes: Vec<(usize, RawSeriesChunk)>) -> Vec<Eva
             "binary output arrived before both inputs ended: {pulled:?}"
         );
     }
-    let chunks = executor.finish().expect("every series closed");
+    let chunks = executor.finish()?;
     assert_eq!(executor.state().reserved_bytes(), 0, "nothing held");
     assert_eq!(pool.reserved(), 0, "a finished execution reserves nothing");
-    chunks
+    Ok(chunks)
 }
 
 /// The label set a chunk's series is filed under, rendered with the metric name first.
@@ -288,24 +309,26 @@ fn two_selectors_are_summed_from_two_inputs() {
         2,
         "`a + b` did not bind one input per selector"
     );
+    let left = selector_requirement(&compiled.inputs[0]);
+    let right = selector_requirement(&compiled.inputs[1]);
     assert_eq!(
-        compiled.inputs[0].requirement.metric.as_deref(),
+        left.metric.as_deref(),
         Some("a"),
         "the first input is not the left selector's"
     );
     assert_eq!(
-        compiled.inputs[1].requirement.metric.as_deref(),
+        right.metric.as_deref(),
         Some("b"),
         "the second input is not the right selector's"
     );
     // The two selectors asked for different series, so each input records its own matcher set.
     assert_eq!(
-        compiled.inputs[0].requirement.matchers.matchers.len(),
+        left.matchers.matchers.len(),
         1,
         "the left input did not record the one matcher its selector wrote"
     );
     assert_eq!(
-        compiled.inputs[1].requirement.matchers.matchers.len(),
+        right.matchers.matchers.len(),
         2,
         "the right input did not record the two matchers its selector wrote"
     );
@@ -707,13 +730,12 @@ fn requirements_drive_scans_for_repeated_metric_nested_windows_and_fields() {
     )
     .unwrap();
     assert_eq!(compiled.inputs.len(), 2);
-    assert_eq!(
-        compiled.inputs[0].requirement.metric,
-        compiled.inputs[1].requirement.metric
-    );
+    let first = selector_requirement(&compiled.inputs[0]);
+    let second = selector_requirement(&compiled.inputs[1]);
+    assert_eq!(first.metric, second.metric);
     assert_ne!(
-        compiled.inputs[0].requirement.raw_scan_bounds().unwrap(),
-        compiled.inputs[1].requirement.raw_scan_bounds().unwrap()
+        first.raw_scan_bounds().unwrap(),
+        second.raw_scan_bounds().unwrap()
     );
     // Each selector binds only its requested field before its selected scan rows reach the executor.
     // The two fields rise at different rates, `2` and `10` per second, so a sample that reached the
@@ -823,7 +845,7 @@ fn compiled_comparisons_preserve_filter_and_bool_semantics() {
             matching.return_bool, expected_bool,
             "comparison mode for `{query}`"
         );
-        let requirement = &compiled.inputs[0].requirement;
+        let requirement = selector_requirement(&compiled.inputs[0]);
         assert_eq!(requirement.metric.as_deref(), Some("a"));
         let (start, end, inclusive) = requirement.raw_scan_bounds().unwrap();
         assert!(start <= 0 && end >= 4_000);
@@ -940,4 +962,107 @@ fn historical_range_sources_are_not_clipped_to_the_statement_start() {
         BTreeMap::from([("{}".to_string(), vec![(0, 110.0)])]),
         "historical range samples were clipped or a selector reused the other window"
     );
+}
+
+/// `sum without(instance)(c)` drops `__type__` and `__unit__` as Prometheus v0.317
+/// `generateGroupingLabels` does, so it matches a histogram function's result, which drops them
+/// too.
+#[test]
+fn a_without_aggregate_matches_a_histogram_function_result() {
+    let compiled = compile("sum without(instance) (c) / histogram_count(h)");
+    let counter = raw_chunk(
+        compiled.inputs[0].schema.as_ref(),
+        "c-i1",
+        metric(
+            "c",
+            &[
+                ("__type__", "counter"),
+                ("__unit__", "seconds"),
+                ("instance", "i1"),
+                ("job", "x"),
+            ],
+        ),
+        &[(0, 8.0)],
+    );
+    let mut builder = HistogramBatchBuilder::new();
+    let index = builder
+        .push(HistogramView {
+            schema: 0,
+            zero_threshold: 0.0,
+            zero_count: 0.0,
+            count: 4.0,
+            sum: 4.0,
+            reset_hint: CounterResetHint::Unknown,
+            start_timestamp: None,
+            custom_values: &[],
+            positive: BucketSideView {
+                span_offsets: &[0],
+                span_lengths: &[4],
+                buckets: &[1.0; 4],
+            },
+            negative: BucketSideView {
+                span_offsets: &[],
+                span_lengths: &[],
+                buckets: &[],
+            },
+        })
+        .unwrap();
+    let histogram = RawSeriesChunk::try_new(
+        compiled.inputs[1].schema.as_ref(),
+        Buffer::from_slice_ref(b"h"),
+        Some(metric("h", &[("__type__", "histogram"), ("job", "x")])),
+        RawTimestamps::try_new(ScalarBuffer::from(vec![0])).unwrap(),
+        SeriesFields::one(
+            Samples::try_from_histogram(
+                UInt32Array::from(vec![Some(index)]),
+                builder.finish().unwrap(),
+            )
+            .unwrap(),
+        ),
+        true,
+    )
+    .unwrap();
+
+    let output = results(&run(&compiled, vec![(0, counter), (1, histogram)]));
+    assert_eq!(
+        output,
+        BTreeMap::from([("{job=\"x\"}".to_string(), every_point(2.0))]),
+    );
+}
+
+/// Prometheus keys `sum without(instance)` as `generateGroupingKey` does, so series that differ in
+/// `__unit__` stay in separate groups even though both groups' results drop it. Seconds and bytes
+/// are never summed: the two results collide at every point, which fails the statement.
+#[test]
+fn a_without_aggregate_does_not_sum_series_of_different_units() {
+    for query in [
+        "sum without(instance) (c)",
+        "count_values without(instance) (\"value\", c)",
+    ] {
+        let compiled = compile(query);
+        let push = |instance: &str, unit: &str| {
+            let input = &compiled.inputs[0];
+            (
+                0,
+                raw_chunk(
+                    input.schema.as_ref(),
+                    instance,
+                    metric(
+                        "c",
+                        &[("__unit__", unit), ("instance", instance), ("job", "x")],
+                    ),
+                    &[(0, 2.0)],
+                ),
+            )
+        };
+        let error = try_run(&compiled, vec![push("a", "seconds"), push("b", "bytes")])
+            .err()
+            .unwrap_or_else(|| panic!("`{query}` answered two groups under one label set"));
+        assert!(
+            error
+                .to_string()
+                .contains("vector cannot contain metrics with the same labelset"),
+            "`{query}`: {error}"
+        );
+    }
 }

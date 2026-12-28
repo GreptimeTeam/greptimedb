@@ -2,7 +2,7 @@ CREATE TABLE narthex_physical (
     ts TIMESTAMP TIME INDEX,
     host STRING PRIMARY KEY,
     cpu DOUBLE
-) ENGINE=metric WITH (physical_metric_table='true', sst_format='narthex');
+) ENGINE=metric WITH (physical_metric_table='true', sst_format='Narthex');
 
 CREATE TABLE narthex_cpu (
     ts TIMESTAMP TIME INDEX,
@@ -13,6 +13,8 @@ CREATE TABLE narthex_cpu (
 INSERT INTO narthex_cpu (ts, host, cpu) VALUES (1000, 'a', 1.5), (2000, 'b', 2.5);
 
 SELECT host, cpu FROM narthex_cpu ORDER BY host;
+
+SELECT host, __tsid FROM narthex_physical ORDER BY host;
 
 ADMIN FLUSH_TABLE('narthex_physical');
 

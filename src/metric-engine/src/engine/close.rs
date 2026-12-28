@@ -14,15 +14,16 @@
 
 //! Close a metric region
 
-use common_telemetry::debug;
+use common_telemetry::{debug, info, warn};
 use snafu::ResultExt;
-use store_api::region_engine::RegionEngine;
-use store_api::region_request::{AffectedRows, RegionCloseRequest, RegionRequest};
+use store_api::region_engine::{RegionEngine, RegionRole};
+use store_api::region_request::{
+    AffectedRows, RegionCloseRequest, RegionFlushRequest, RegionRequest,
+};
 use store_api::storage::RegionId;
 
 use crate::engine::MetricEngineInner;
 use crate::error::{CloseMitoRegionSnafu, Result};
-use crate::metrics::PHYSICAL_REGION_COUNT;
 use crate::utils;
 
 impl MetricEngineInner {
@@ -68,22 +69,72 @@ impl MetricEngineInner {
         let data_region_id = utils::to_data_region_id(region_id);
         let metadata_region_id = utils::to_metadata_region_id(region_id);
 
+        // The engine reports a physical region by its data region, so once that is closed the
+        // metadata region keeps no lease. A retry that finds the data region closed and the
+        // metadata region a follower waives the requested flush of the metadata region. The role
+        // is read before that close, so the waiver also holds for a metadata region promoted in
+        // between. The close then releases the region's WAL only up to its flushed entry id, so
+        // unflushed rows that are in a WAL are kept; a region without a WAL loses them, as on any
+        // close of a region that cannot flush.
+        // Read before the close, which drops the region and its memtables. The block drops the
+        // handle of the region, so it doesn't outlive the close.
+        let (data_region_closed, rows_skip_wal) = {
+            let data_region = self.mito.find_region(data_region_id);
+            let rows_skip_wal = !flush_on_close
+                && (data_region.as_ref().is_some_and(|region| region.skip_wal())
+                    || self.mito.has_skip_wal_writes(data_region_id));
+            (data_region.is_none(), rows_skip_wal)
+        };
         self.mito
             .handle_request(
                 data_region_id,
                 RegionRequest::Close(RegionCloseRequest { flush_on_close }),
             )
             .await
-            .with_context(|_| CloseMitoRegionSnafu { region_id })?;
+            .context(CloseMitoRegionSnafu { region_id })?;
+        let skip_metadata_flush = flush_on_close
+            && data_region_closed
+            && self.mito.role(metadata_region_id) == Some(RegionRole::Follower);
+        if skip_metadata_flush {
+            info!(
+                "Waiving the requested flush of follower metadata region {}, its data region is closed",
+                metadata_region_id
+            );
+        }
+        // Flush the metadata of a data region that skips the WAL or holds rows written without it,
+        // so a node that opens the region without this node's local WAL finds the logical tables
+        // of the rows in its SSTs. The metadata is still in the WAL if that fails, so the close
+        // goes on. Metadata that has no WAL, or whose flush the caller requests, is left to the
+        // close below.
+        let flush_metadata = rows_skip_wal
+            && matches!(
+                self.mito.role(metadata_region_id),
+                Some(RegionRole::Leader | RegionRole::DowngradingLeader)
+            )
+            && self
+                .mito
+                .find_region(metadata_region_id)
+                .is_some_and(|region| !region.skip_wal());
+        if flush_metadata
+            && let Err(e) = self
+                .mito
+                .handle_request(
+                    metadata_region_id,
+                    RegionRequest::Flush(RegionFlushRequest::default()),
+                )
+                .await
+        {
+            warn!(e; "Failed to flush metadata region {} before closing it", metadata_region_id);
+        }
         self.mito
             .handle_request(
                 metadata_region_id,
-                RegionRequest::Close(RegionCloseRequest { flush_on_close }),
+                RegionRequest::Close(RegionCloseRequest {
+                    flush_on_close: flush_on_close && !skip_metadata_flush,
+                }),
             )
             .await
-            .with_context(|_| CloseMitoRegionSnafu { region_id })?;
-
-        PHYSICAL_REGION_COUNT.dec();
+            .context(CloseMitoRegionSnafu { region_id })?;
 
         Ok(0)
     }

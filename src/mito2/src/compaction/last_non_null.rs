@@ -24,7 +24,7 @@ use crate::compaction::overlap::FileOverlapIndex;
 use crate::compaction::picker::{Picker, PickerOutput};
 use crate::compaction::twcs::TwcsPicker;
 use crate::error::{JoinSnafu, Result};
-use crate::sst::file::{self, FileHandle, RegionFileId};
+use crate::sst::file::{FileHandle, RegionFileId};
 
 /// Picker for [`MergeMode::LastNonNull`](crate::region::options::MergeMode).
 ///
@@ -167,10 +167,7 @@ fn build_closed_outputs(
         };
         let output = expand_closure(output, &mut seeds, &seed_by_file, &mut remaining);
         // Defer the entire closure rather than truncate it around busy files.
-        if !output
-            .inputs
-            .iter()
-            .any(|file| file.compacting() || file.level() == file::LEVEL_SHARED)
+        if !output.inputs.iter().any(|file| file.compacting())
             && inputs_precede_memtables(&output.inputs, limits.memtable_min_sequence)
         {
             outputs.push(output);
@@ -194,6 +191,8 @@ fn expand_closure(
     seed_by_file: &HashMap<RegionFileId, usize>,
     remaining_files: &mut FileOverlapIndex<'_>,
 ) -> CompactionOutput {
+    // Ranges would cover only the seed's inputs, not the closure.
+    debug_assert!(output.unselected_ranges.is_none());
     let mut selected = HashSet::new();
     let inputs = std::mem::take(&mut output.inputs);
     extend_inputs(&mut output, inputs, &mut selected, remaining_files);
@@ -257,7 +256,9 @@ mod tests {
             output_level: 1,
             inputs,
             filter_deleted: false,
+            flushed_sequence: 0,
             output_time_range: None,
+            unselected_ranges: None,
         }
     }
 

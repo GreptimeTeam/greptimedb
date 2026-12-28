@@ -192,9 +192,7 @@ mod tests {
 
         // Create a json_get function
         let json_expr = Expr::ScalarFunction(ScalarFunction {
-            func: Arc::new(crate::scalars::udf::create_udf(Arc::new(
-                crate::scalars::json::JsonGetWithType::default(),
-            ))),
+            func: JsonGetWithType::udf(),
             args: vec![
                 Expr::Literal(ScalarValue::Utf8(Some("{\"a\":1}".to_string())), None),
                 Expr::Literal(ScalarValue::Utf8(Some("$.a".to_string())), None),
@@ -263,9 +261,7 @@ mod tests {
 
         // Create a json_get function
         let json_get_expr = Expr::ScalarFunction(ScalarFunction {
-            func: Arc::new(crate::scalars::udf::create_udf(Arc::new(
-                crate::scalars::json::JsonGetWithType::default(),
-            ))),
+            func: JsonGetWithType::udf(),
             args: vec![
                 parse_json_expr,
                 Expr::Literal(ScalarValue::Utf8(Some("a".to_string())), None),
@@ -364,9 +360,7 @@ mod tests {
             ))),
             args: vec![
                 Expr::ScalarFunction(ScalarFunction {
-                    func: Arc::new(crate::scalars::udf::create_udf(Arc::new(
-                        crate::scalars::json::JsonGetWithType::default(),
-                    ))),
+                    func: JsonGetWithType::udf(),
                     args: vec![
                         Expr::Literal(ScalarValue::Utf8(Some("{\"a\":1}".to_string())), None),
                         Expr::Literal(ScalarValue::Utf8(Some("$.a".to_string())), None),

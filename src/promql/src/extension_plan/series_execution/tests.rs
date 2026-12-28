@@ -15,11 +15,11 @@
 //! What the guard has to answer: the operators that can hand chunks over, and nothing else.
 //!
 //! The consumer's fast path is only as safe as this answer, so the cases that keep it structural
-//! are the ones that must say no: a region scan answering frames, a router over a content this
-//! crate does not produce, and a wrapper that forwards whatever its input produces. Every content a
-//! router does produce - raw, evaluated, aggregate state - is answered for, because every one of
-//! them is a value this crate holds.
+//! are the ones that must say no: a region scan answering frames, and a wrapper that forwards
+//! whatever its input produces. Every content a router produces - raw, evaluated, aggregate state -
+//! is answered for, because every one of them is a value this crate holds.
 
+use std::any::Any;
 use std::sync::Arc;
 
 use common_query::series_frame::frame_schema_with;
@@ -47,20 +47,16 @@ fn the_raw_source_hands_its_chunks_over() {
     );
 }
 
-/// The answer is the operator itself, and `as_any` is how a caller says which one.
-///
-/// A downcast to `dyn SeriesExecutionPlan` is not expressible - [`Any::downcast_ref`] wants a sized
-/// target - so the trait exposes its object as `dyn Any` and a caller that wants the operator back
-/// names it. That is what makes the guard useful beyond a yes or no: a consumer holding the answer
-/// can still ask whether it was handed a source or a router.
+/// The answer is the operator itself: a caller upcasts it to `dyn Any` and names the operator it
+/// wants back, so a consumer holding the answer can still ask whether it was handed a source or a
+/// router.
 #[test]
 fn the_answer_is_the_operator_that_was_asked() {
     let source = raw_source(per_series_scan(1));
     let answered =
         series_execution_plan(source.as_ref()).expect("the raw source hands chunks over");
     assert!(
-        answered
-            .as_any()
+        (answered as &dyn Any)
             .downcast_ref::<RawSeriesSourceExec>()
             .is_some(),
         "the guard answered with the raw source it was asked about"
@@ -73,38 +69,11 @@ fn the_answer_is_the_operator_that_was_asked() {
     let answered = series_execution_plan(router.as_ref()).expect("a raw router hands chunks over");
     assert_eq!(
         2,
-        answered
-            .as_any()
+        (answered as &dyn Any)
             .downcast_ref::<SeriesRepartitionExec>()
             .expect("the guard answered with the router it was asked about")
             .outputs(),
         "the operator the caller got back is the one it asked"
-    );
-}
-
-/// A router hands over the contents it publishes as chunks: the raw identity and the evaluated
-/// series an owner merged, and neither of the two as a batch.
-#[test]
-fn a_router_hands_over_the_contents_it_publishes_as_chunks() {
-    // A raw router merges each stored identity on the owner it routed it to, and what it publishes
-    // is that owner's chunk: a value this crate holds, and the same value its frame encodes.
-    let raw: Arc<dyn ExecutionPlan> = Arc::new(
-        SeriesRepartitionExec::try_new(raw_source(per_series_scan(2)), 2)
-            .expect("the raw source publishes a routeable frame"),
-    );
-    assert!(
-        series_execution_plan(raw.as_ref()).is_some(),
-        "a router over raw frames publishes merged raw chunks, which a native consumer reads"
-    );
-
-    // The same for evaluated content: an owner publishes each label set once, already merged.
-    let evaluated: Arc<dyn ExecutionPlan> = Arc::new(
-        SeriesRepartitionExec::try_new(evaluated_frames(), 2)
-            .expect("the child declares an evaluated frame"),
-    );
-    assert!(
-        series_execution_plan(evaluated.as_ref()).is_some(),
-        "an owner's evaluated publication is a chunk, not a batch"
     );
 }
 
@@ -129,8 +98,7 @@ fn every_content_a_router_publishes_is_handed_over() {
         let answered = series_execution_plan(router.as_ref())
             .unwrap_or_else(|| panic!("a router over {name} hands its publication over"));
         assert!(
-            answered
-                .as_any()
+            (answered as &dyn Any)
                 .downcast_ref::<SeriesRepartitionExec>()
                 .is_some(),
             "the answer over {name} is the router itself"

@@ -89,7 +89,28 @@ lazy_static! {
         &[LOGSTORE_LABEL, PARTITION_LABEL],
     )
     .unwrap();
+}
 
+/// Declares the object store WAL metrics together with
+/// `init_object_store_wal_metrics`, which registers every one of them.
+macro_rules! object_store_wal_metrics {
+    ($($(#[$attr:meta])* pub static ref $name:ident: $ty:ty = $init:expr;)*) => {
+        lazy_static! {
+            $($(#[$attr])* pub static ref $name: $ty = $init;)*
+        }
+
+        #[cfg(test)]
+        pub(crate) const OBJECT_STORE_WAL_METRIC_COUNT: usize = [$(stringify!($name)),*].len();
+
+        /// Registers the object store WAL metrics, so they are exported at 0
+        /// before their first change.
+        pub(crate) fn init_object_store_wal_metrics() {
+            $(lazy_static::initialize(&$name);)*
+        }
+    };
+}
+
+object_store_wal_metrics! {
     /// Counter of segments a read of the object store logstore skipped because
     /// they did not decode.
     pub static ref METRIC_OBJECT_STORE_WAL_SKIPPED_SEGMENTS_TOTAL: IntCounter = register_int_counter!(
@@ -145,13 +166,67 @@ lazy_static! {
     )
     .unwrap();
 
-    /// How long an append of the object store logstore waits for its
-    /// acknowledgement in the `durable` mode, which is the write latency a
-    /// caller sees.
+    /// How long one conditional create of the object store logstore takes at
+    /// the object store, from issuing it to its result, client retries and the
+    /// read that settles a refused create included, sampled for every create
+    /// of a WAL object that returns, so not for the capability probe of a new
+    /// store. Unlike the seal-to-durable time above, it leaves out the
+    /// wait for an upload slot and the delay before a repeated attempt.
+    pub static ref METRIC_OBJECT_STORE_WAL_CREATE_SECONDS: Histogram = register_histogram!(
+        "greptime_logstore_object_store_wal_create_seconds",
+        "object store logstore seconds of one conditional create at the object store, excluding upload slot waits and the delays before a repeated attempt",
+        exponential_buckets(0.001, 2.0, 14).unwrap(),
+    )
+    .unwrap();
+
+    /// Number of conditional creates of the object store logstore that hold
+    /// an upload slot, a create waiting to repeat a failed attempt included.
+    pub static ref METRIC_OBJECT_STORE_WAL_CREATES_IN_FLIGHT: IntGauge = register_int_gauge!(
+        "greptime_logstore_object_store_wal_creates_in_flight",
+        "object store logstore conditional creates holding an upload slot",
+    )
+    .unwrap();
+
+    /// Number of sealed batches of the object store logstore not indexed yet.
+    /// Appends of a store stall when it nears its limit of sealed batches.
+    pub static ref METRIC_OBJECT_STORE_WAL_SEALED_BATCHES: IntGauge = register_int_gauge!(
+        "greptime_logstore_object_store_wal_sealed_batches",
+        "object store logstore sealed batches not indexed yet",
+    )
+    .unwrap();
+
+    /// Estimated bytes charged for the pending `durable` appends of the object
+    /// store logstore, from when an append takes them until it is answered and
+    /// no create holds them. The pending entries of a store hold at most 128
+    /// MiB, or one append when that append alone is larger, which is charged,
+    /// and shown, as 128 MiB.
+    pub static ref METRIC_OBJECT_STORE_WAL_PENDING_APPEND_BYTES: IntGauge = register_int_gauge!(
+        "greptime_logstore_object_store_wal_pending_append_bytes",
+        "object store logstore estimated bytes charged for pending durable appends, at most 128 MiB per store, which is also the charge of one larger append",
+    )
+    .unwrap();
+
+    /// Bytes of the object store logstore in the `enqueued` mode that are not
+    /// durable and indexed yet, the open batch included. Appends of a store
+    /// stall once its backlog reaches `max_unpersisted_bytes`.
+    pub static ref METRIC_OBJECT_STORE_WAL_UNPERSISTED_BYTES: IntGauge = register_int_gauge!(
+        "greptime_logstore_object_store_wal_unpersisted_bytes",
+        "object store logstore bytes of the enqueued backlog not durable and indexed yet",
+    )
+    .unwrap();
+
+    /// How long the object store logstore takes to acknowledge an append in
+    /// the `durable` mode: from just before the append takes its bytes from
+    /// the budget, which it may wait for, until the store answers it, whenever
+    /// the caller polls its ticket. The store skips the sample if it finds the
+    /// ticket dropped just before it answers.
     ///
-    /// The wait is one seal plus every earlier object plus one create, so with
-    /// the default 100ms flush interval it sits in the tens of milliseconds;
-    /// the buckets straddle that and leave room for a stalled uploader.
+    /// Without admission pressure the wait is one seal plus every earlier
+    /// object plus one create, so with the default 100ms flush interval it sits
+    /// in the tens of milliseconds; the buckets straddle that and leave room
+    /// for a stalled uploader. An append that waits for the budget adds that
+    /// wait, which can take the seal and the create of the batches that hold
+    /// the bytes, before the wait for its own seal starts.
     pub static ref METRIC_OBJECT_STORE_WAL_APPEND_ACK_SECONDS: Histogram = register_histogram!(
         "greptime_logstore_object_store_wal_append_ack_seconds",
         "object store logstore seconds an append waits for its acknowledgement in the durable mode",
@@ -159,8 +234,9 @@ lazy_static! {
     )
     .unwrap();
 
-    /// How large the objects of the object store logstore are, which says
-    /// whether batches seal on size or on the flush interval.
+    /// How large the objects of the object store logstore are as stored, which
+    /// says whether batches seal on size or on the flush interval while segments
+    /// are not compressed. A compressed object is smaller than its batch.
     ///
     /// The buckets are powers of two from 1KiB, the size of a timer-sealed
     /// batch of one small entry, to 16MiB, twice the 8MiB default batch size,
@@ -235,14 +311,19 @@ lazy_static! {
     .unwrap();
 
     /// How long a read stream of the object store logstore took to serve the
-    /// replay of one region, recorded once the stream has been read to its
-    /// end; one that fails or is dropped part way records nothing.
+    /// replay of one region, or of a batch of regions as one sample, recorded
+    /// once the stream has been read to its end. `read` ends at its first error
+    /// and then records nothing, as does a stream dropped part way, while
+    /// `read_regions` goes on after the errors of regions. The time includes
+    /// what the reader does between two items, but not what it does with their
+    /// entries after the end of the stream.
     ///
-    /// A read fetches one segment per object of the region, so the buckets run
-    /// from 5ms, a region with nothing to replay, to minutes.
+    /// A read fetches one segment per object of the region, or the segments of
+    /// the batch in each object, so the buckets run from 5ms, nothing to
+    /// replay, to minutes.
     pub static ref METRIC_OBJECT_STORE_WAL_READ_SECONDS: Histogram = register_histogram!(
         "greptime_logstore_object_store_wal_read_seconds",
-        "object store logstore seconds spent serving a region read that ran to its end",
+        "object store logstore seconds spent serving a read of one region or of a batch of regions that ran to its end, the time its reader takes between two items included",
         exponential_buckets(0.005, 3.0, 10).unwrap(),
     )
     .unwrap();
@@ -274,27 +355,28 @@ lazy_static! {
     )
     .unwrap();
 
-    /// Counter of appends the object store logstore held back until an upload
-    /// completed: in either mode because the sealed batches waiting to become
-    /// durable left no room for another, and in the `enqueued` mode also
-    /// because the unpersisted backlog reached a threshold. Either says the
-    /// write rate is above what the uploads sustain.
+    /// Counter of appends the object store logstore held back: in either mode
+    /// because the sealed batches waiting to become durable left no room for
+    /// another, in the `durable` mode also because the pending appends left too
+    /// little of their 128 MiB, and in the `enqueued` mode also because the
+    /// unpersisted backlog reached a threshold. A `durable` append held back for
+    /// both reasons counts twice.
     pub static ref METRIC_OBJECT_STORE_WAL_STALLED_APPENDS_TOTAL: IntCounter = register_int_counter!(
         "greptime_logstore_object_store_wal_stalled_appends_total",
-        "object store logstore appends stalled by full sealed batches or the backlog thresholds total",
+        "object store logstore appends stalled by full sealed batches, the byte limit of pending durable appends or the backlog thresholds total",
     )
     .unwrap();
 
-    /// How long such an append stays held back, until it is admitted or until
-    /// it is refused, a stop, a terminal error or the teardown of the store
-    /// releasing it included, which is the latency the `enqueued` mode pays
-    /// once the backlog is at a threshold.
+    /// How long such an append stays held back, until it is admitted or has
+    /// its bytes, or until it is refused, a stop, a terminal error, a lost I/O
+    /// permission or the teardown of the store releasing it included, which is
+    /// the latency the `enqueued` mode pays once the backlog is at a threshold.
     ///
-    /// A stalled append waits for one upload to complete, so the buckets run
-    /// from 5ms to half a minute of a struggling object store.
+    /// A stalled append mostly waits for one upload to complete, so the buckets
+    /// run from 5ms to half a minute of a struggling object store.
     pub static ref METRIC_OBJECT_STORE_WAL_STALLED_APPEND_SECONDS: Histogram = register_histogram!(
         "greptime_logstore_object_store_wal_stalled_append_seconds",
-        "object store logstore seconds a stalled append is held back before it is admitted or refused",
+        "object store logstore seconds a stalled append is held back before it is admitted, gets its bytes or is refused",
         exponential_buckets(0.005, 3.0, 9).unwrap(),
     )
     .unwrap();
@@ -319,8 +401,30 @@ lazy_static! {
     )
     .unwrap();
 
+    /// Number of object store logstores that currently allow `durable` batches
+    /// to seal before the flush interval ends, during a test or not. A store in
+    /// the `enqueued` mode or with `durable_batch_wait` at `flush_interval`
+    /// never counts, whatever `durable_batch_wait_adaptive` says. Without
+    /// `durable_batch_wait_adaptive`, any other store always counts. A poisoned
+    /// store does not count.
+    pub static ref METRIC_OBJECT_STORE_WAL_EARLY_SEAL_ALLOWED: IntGauge = register_int_gauge!(
+        "greptime_logstore_object_store_wal_early_seal_allowed",
+        "object store logstores that currently allow batches to seal before the flush interval ends",
+    )
+    .unwrap();
+
+    /// Number of object store logstores that are testing whether early sealing
+    /// raises the throughput. Such a store also counts in
+    /// [`METRIC_OBJECT_STORE_WAL_EARLY_SEAL_ALLOWED`] during the parts of the
+    /// test that seal early.
+    pub static ref METRIC_OBJECT_STORE_WAL_EARLY_SEAL_TESTING: IntGauge = register_int_gauge!(
+        "greptime_logstore_object_store_wal_early_seal_testing",
+        "object store logstores that are testing whether sealing batches early raises the throughput",
+    )
+    .unwrap();
+
     /// Counter of appends the object store logstore rejected while its
-    /// backlog is refused, see the gauge above. They take no entry id and
+    /// backlog is refused, see [`METRIC_OBJECT_STORE_WAL_FAILING`]. They take no entry id and
     /// fail with a retryable error. Releases of dropped regions failed in
     /// that state count too; their records wait for the next object.
     pub static ref METRIC_OBJECT_STORE_WAL_REJECTED_APPENDS_TOTAL: IntCounter = register_int_counter!(

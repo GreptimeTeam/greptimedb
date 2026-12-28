@@ -21,7 +21,7 @@ use store_api::storage::RegionId;
 
 use crate::error::RegionNotFoundSnafu;
 use crate::manifest::action::{RegionTruncate, TruncateKind};
-use crate::region::RegionLeaderState;
+use crate::region::LeaderState;
 use crate::request::{DdlRequest, DiscardUnflushedResult, OptionOutputTx, TruncateResult};
 use crate::worker::RegionWorkerLoop;
 
@@ -91,7 +91,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     timestamp_ms: None,
                 };
 
-                self.handle_manifest_truncate_action(region, truncate, sender);
+                self.handle_manifest_truncate_action(region, truncate, Vec::new(), sender);
             }
             RegionTruncateRequest::Unflushed => {
                 let memtables = &version_data.version.memtables;
@@ -114,8 +114,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 }
 
                 let discarded_rows = memtables.num_rows();
-                let discarded_bytes =
-                    (memtables.mutable_usage() + memtables.immutables_usage()) as u64;
+                let discarded_bytes = memtables.decoded_bytes() as u64;
                 warn!(
                     "Discarding unflushed data from region {}, entry_id: {}, sequence: {}, estimated rows: {}, estimated bytes: {}",
                     region_id,
@@ -162,7 +161,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 );
 
                 // this could happen if all files are not fully contained in the time ranges
-                if files_to_truncate.is_empty() {
+                if files_to_truncate.is_empty()
+                    && version_data.version.options.sst_format
+                        != Some(crate::sst::FormatType::Narthex)
+                {
                     info!("No files to truncate in region {}", region_id);
                     // directly send success back as no files to truncate
                     // and no background notify is needed
@@ -176,7 +178,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     },
                     timestamp_ms: None,
                 };
-                self.handle_manifest_truncate_action(region, truncate, sender);
+                self.handle_manifest_truncate_action(region, truncate, time_ranges, sender);
             }
         };
     }
@@ -195,14 +197,18 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         };
 
         // We are already in the worker loop so we can set the state first.
-        region.switch_state_to_writable(RegionLeaderState::Truncating);
+        region.finish_operation(LeaderState::TRUNCATING);
 
         match truncate_result.result {
-            Ok(()) => {
+            Ok(indexes) => {
                 // Applies the truncate action to the region.
                 region
                     .version_control
-                    .truncate(truncate_result.kind.clone());
+                    .truncate(truncate_result.kind.clone(), indexes);
+                // A truncate removes the index files a cached window points at.
+                if let Some(cache) = &self.series_index_cache {
+                    cache.invalidate_owner(crate::series_index::cache::region_owner(region_id));
+                }
             }
             Err(e) => {
                 // Unable to truncate the region.
@@ -252,7 +258,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             return;
         };
 
-        region.switch_state_to_writable(RegionLeaderState::Truncating);
+        region.finish_operation(LeaderState::TRUNCATING);
 
         if let Err(e) = result.result {
             result.sender.send(Err(e));

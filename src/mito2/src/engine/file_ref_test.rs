@@ -61,7 +61,7 @@ async fn get_snapshot_preserves_related_region_old_index_readers() {
     use store_api::storage::{FileId, FileRef};
 
     use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList};
-    use crate::region::RegionLeaderState;
+    use crate::region::LeaderState;
     use crate::sst::file::{FileHandle, FileMeta, IndexType};
     use crate::test_util::CreateRequestBuilder;
 
@@ -104,10 +104,10 @@ async fn get_snapshot_preserves_related_region_old_index_readers() {
     );
     target
         .manifest_ctx
-        .update_manifest(
-            RegionLeaderState::Writable,
+        .update_committed(
+            LeaderState::NORMAL,
             RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
-                files_to_add: vec![meta.clone()],
+                files_to_add: vec![meta.clone().into()],
                 files_to_remove: vec![],
                 timestamp_ms: None,
                 compaction_time_window: None,
@@ -116,7 +116,6 @@ async fn get_snapshot_preserves_related_region_old_index_readers() {
                 committed_sequence: None,
                 ..Default::default()
             })),
-            false,
         )
         .await
         .unwrap();
@@ -159,7 +158,7 @@ async fn get_snapshot_preserves_old_index_readers_until_release(
     use store_api::storage::{FileId, FileRef};
 
     use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList};
-    use crate::region::RegionLeaderState;
+    use crate::region::LeaderState;
     use crate::sst::file::{FileMeta, IndexType};
     use crate::sst::version::SstVersion;
     use crate::test_util::CreateRequestBuilder;
@@ -210,10 +209,10 @@ async fn get_snapshot_preserves_old_index_readers_until_release(
     );
     region
         .manifest_ctx
-        .update_manifest(
-            RegionLeaderState::Writable,
+        .update_committed(
+            LeaderState::NORMAL,
             RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
-                files_to_add: vec![current_meta],
+                files_to_add: vec![current_meta.into()],
                 files_to_remove: vec![],
                 timestamp_ms: None,
                 compaction_time_window: None,
@@ -222,7 +221,6 @@ async fn get_snapshot_preserves_old_index_readers_until_release(
                 committed_sequence: None,
                 ..Default::default()
             })),
-            false,
         )
         .await
         .unwrap();

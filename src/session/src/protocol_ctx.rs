@@ -21,13 +21,37 @@ pub enum ProtocolCtx {
     #[default]
     None,
     OtlpMetric(OtlpMetricCtx),
+    PromStore(PromStoreCtx),
 }
 
 impl ProtocolCtx {
     pub fn get_otlp_metric_ctx(&self) -> Option<&OtlpMetricCtx> {
         match self {
-            ProtocolCtx::None => None,
             ProtocolCtx::OtlpMetric(opt) => Some(opt),
+            ProtocolCtx::None | ProtocolCtx::PromStore(_) => None,
+        }
+    }
+
+    /// Returns the [PromStoreCtx] when this context belongs to Prometheus remote write.
+    pub fn get_prom_store_ctx(&self) -> Option<&PromStoreCtx> {
+        match self {
+            ProtocolCtx::PromStore(opt) => Some(opt),
+            ProtocolCtx::None | ProtocolCtx::OtlpMetric(_) => None,
+        }
+    }
+}
+
+/// The context information for Prometheus remote write ingestion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PromStoreCtx {
+    /// Whether Prometheus remote write routes new tables through the metric engine.
+    pub with_metric_engine: bool,
+}
+
+impl Default for PromStoreCtx {
+    fn default() -> Self {
+        Self {
+            with_metric_engine: true,
         }
     }
 }
@@ -53,6 +77,9 @@ pub struct OtlpMetricCtx {
     /// Set from the server's `otlp.experimental_enable_resource_info`; off
     /// means the resource descriptor is not synthesized at all.
     pub resource_info: bool,
+    /// Set from the server's `otlp.store_exemplars`; off means exemplars are
+    /// dropped and counted during metric preparation.
+    pub store_exemplars: bool,
     pub metric_type: MetricType,
     pub metric_translation_strategy: OtlpMetricTranslationStrategy,
 }

@@ -15,13 +15,15 @@
 //! Handling create request.
 
 use common_telemetry::info;
+use snafu::ensure;
 use store_api::logstore::LogStore;
 use store_api::metadata::RegionMetadataBuilder;
 use store_api::region_request::{AffectedRows, RegionCreateRequest};
 use store_api::storage::RegionId;
 
-use crate::error::Result;
+use crate::error::{InvalidRegionOptionsSnafu, Result};
 use crate::region::opener::{RegionOpener, check_recovered_region};
+use crate::region::options::is_valid_compaction_time_window;
 use crate::sst::index::handler::IndexKindProviderRef;
 #[cfg(feature = "hdfs-object-store")]
 use crate::temp_file_sweeper;
@@ -33,6 +35,23 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         region_id: RegionId,
         request: RegionCreateRequest,
     ) -> Result<AffectedRows> {
+        // Direct SST writers receive RegionMetadata without the region options. Carry the
+        // table window on the time index so all writers use the same bucket grid.
+        #[cfg(feature = "enterprise")]
+        let request = {
+            use store_api::mito_engine_options::SketchWindow;
+            let mut request = request;
+            if let Some(value) = request.options.get(SketchWindow::KEY) {
+                let window = value
+                    .parse::<SketchWindow>()
+                    .map_err(|reason| crate::error::InvalidRegionOptionsSnafu { reason }.build())?;
+                store_api::metadata::ColumnMetadata::set_sketch_window(
+                    &mut request.column_metadatas,
+                    Some(window.to_string()),
+                );
+            }
+            request
+        };
         // Checks whether the table exists.
         if let Some(region) = self.regions.get_region(region_id) {
             // Region already exists.
@@ -44,6 +63,22 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             )?;
 
             return Ok(0);
+        }
+
+        // Rejected only on create, so regions created before the check still open.
+        let options = self
+            .memtable_builder_provider
+            .parse_options(region_id, &request.options)?;
+        if let Some(window) = options.compaction.time_window() {
+            ensure!(
+                is_valid_compaction_time_window(window),
+                InvalidRegionOptionsSnafu {
+                    reason: format!(
+                        "compaction time window must be at least 1s, got {}",
+                        humantime::format_duration(window)
+                    ),
+                }
+            );
         }
 
         // Convert the request into a RegionMetadata and validate it.
@@ -74,10 +109,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             self.partition_expr_fetcher.clone(),
         )
         .metadata_builder(builder)
-        .parse_options(request.options)?
+        .options(options)?
         .cache(Some(self.cache_manager.clone()))
-        .series_index_store(self.series_index_store.clone())
-        .series_index_purger(self.series_index_purger.clone())
         .hook(self.plugins.get())
         .with_index_registry(registry);
 
@@ -114,9 +147,6 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         self.node_lease.seed(&region.manifest_ctx.leader_deadline);
         // Insert the MitoRegion into the RegionMap.
         self.register_region(region);
-        if let Some(state) = &self.series_index_task_state {
-            state.wake();
-        }
 
         Ok(0)
     }

@@ -39,7 +39,7 @@ use crate::error::{
 use crate::metrics;
 use crate::raft_engine::backend::SYSTEM_NAMESPACE;
 use crate::raft_engine::close_engine;
-use crate::raft_engine::protos::logstore::{EntryImpl, NamespaceImpl};
+use crate::raft_engine::protos::{EntryImpl, NamespaceImpl};
 
 const NAMESPACE_PREFIX: &str = "$sys/";
 
@@ -304,7 +304,6 @@ impl RaftEngineLogStore {
                         id: entry_id,
                         namespace_id: region_id.as_u64(),
                         data: e.into_bytes(),
-                        ..Default::default()
                     }],
                 )
                 .context(AddEntryLogBatchSnafu)?;
@@ -492,10 +491,7 @@ impl LogStore for RaftEngineLogStore {
             .put_message::<NamespaceImpl>(
                 SYSTEM_NAMESPACE,
                 key,
-                &NamespaceImpl {
-                    id: namespace_id,
-                    ..Default::default()
-                },
+                &NamespaceImpl { id: namespace_id },
             )
             .context(RaftEngineSnafu)?;
         let _ = self
@@ -649,7 +645,7 @@ mod tests {
     use super::*;
     use crate::error::Error;
     use crate::raft_engine::log_store::RaftEngineLogStore;
-    use crate::raft_engine::protos::logstore::EntryImpl;
+    use crate::raft_engine::protos::EntryImpl;
     use crate::raft_engine::{PREALLOCATION_THRESHOLD, log_files_size};
 
     #[tokio::test]
@@ -830,6 +826,43 @@ mod tests {
             res.extend(r.unwrap());
         }
         res
+    }
+
+    /// The raft engine reads several regions as [LogStore] does by default.
+    #[tokio::test]
+    async fn test_read_regions_one_after_another() {
+        let dir = create_temp_dir("raft-engine-read-regions-test");
+        let logstore = new_test_log_store(&dir).await;
+        let regions = [1, 2, 3].map(|number| RegionId::new(1, number));
+        let mut starts = Vec::new();
+        for region_id in regions {
+            let provider = Provider::raft_engine_provider(region_id.as_u64());
+            for entry_id in 1..=3 {
+                let entry = EntryImpl::create(entry_id, region_id.as_u64(), vec![1]).into();
+                logstore.append(entry).await.unwrap();
+            }
+            starts.push((region_id, provider, 2));
+        }
+        starts[1].1 = Provider::kafka_provider("topic".to_string());
+        let stream = logstore.read_regions(starts).await.unwrap();
+        let mut read = Vec::new();
+        for (region_id, entries) in stream.collect::<Vec<_>>().await {
+            match entries {
+                Ok(entries) => read.extend(entries.iter().map(|e| (region_id, Some(e.entry_id())))),
+                Err(_) => read.push((region_id, None)),
+            }
+        }
+        let [first, failed, last] = regions;
+        assert_eq!(
+            vec![
+                (first, Some(2)),
+                (first, Some(3)),
+                (failed, None),
+                (last, Some(2)),
+                (last, Some(3)),
+            ],
+            read
+        );
     }
 
     #[tokio::test]

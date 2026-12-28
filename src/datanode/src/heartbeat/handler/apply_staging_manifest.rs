@@ -24,7 +24,6 @@ use crate::heartbeat::handler::{HandlerContext, InstructionHandler};
 
 pub struct ApplyStagingManifestsHandler;
 
-#[async_trait::async_trait]
 impl InstructionHandler for ApplyStagingManifestsHandler {
     type Instruction = Vec<ApplyStagingManifest>;
     async fn handle(
@@ -246,6 +245,8 @@ mod tests {
             .handle(
                 &handler_context,
                 RemapManifest {
+                    validate_only: false,
+                    use_remap_staging_blob: false,
                     region_id,
                     input_regions: vec![region_id, region_id2],
                     region_mapping: HashMap::from([

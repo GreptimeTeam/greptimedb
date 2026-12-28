@@ -18,7 +18,7 @@ use std::any::Any;
 use common_error::ext::{BoxedError, ErrorExt, RetryHint};
 use common_error::status_code::StatusCode;
 use common_macro::stack_trace_debug;
-use datafusion_common::ScalarValue;
+use datafusion_common::{DataFusionError, ScalarValue};
 use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::SchemaRef;
 use snafu::{Location, Snafu};
@@ -33,6 +33,15 @@ pub enum Error {
     NewDfRecordBatch {
         #[snafu(source)]
         error: datatypes::arrow::error::ArrowError,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Column '{column}' type mismatch: expected {expected}, got {actual}"))]
+    SchemaTypeMismatch {
+        column: String,
+        expected: String,
+        actual: String,
         #[snafu(implicit)]
         location: Location,
     },
@@ -68,7 +77,7 @@ pub enum Error {
     #[snafu(transparent)]
     PollStream {
         #[snafu(source)]
-        error: datafusion::error::DataFusionError,
+        error: DataFusionError,
         #[snafu(implicit)]
         location: Location,
     },
@@ -76,7 +85,7 @@ pub enum Error {
     #[snafu(display("Create physical expr error"))]
     PhysicalExpr {
         #[snafu(source)]
-        error: datafusion::error::DataFusionError,
+        error: DataFusionError,
         #[snafu(implicit)]
         location: Location,
     },
@@ -93,7 +102,7 @@ pub enum Error {
     ToArrowScalar {
         v: ScalarValue,
         #[snafu(source)]
-        error: datafusion_common::DataFusionError,
+        error: DataFusionError,
         #[snafu(implicit)]
         location: Location,
     },
@@ -197,6 +206,8 @@ impl ErrorExt for Error {
             | Error::EmptyStream { .. }
             | Error::SchemaNotMatch { .. } => StatusCode::InvalidArguments,
 
+            Error::SchemaTypeMismatch { .. } => StatusCode::SchemaTypeMismatch,
+
             Error::DataTypes { .. }
             | Error::CreateRecordBatches { .. }
             | Error::Format { .. }
@@ -209,15 +220,15 @@ impl ErrorExt for Error {
                 let mut error = error;
                 loop {
                     error = match error {
-                        datafusion::error::DataFusionError::Shared(inner) => inner,
-                        datafusion::error::DataFusionError::Context(_, inner)
-                        | datafusion::error::DataFusionError::Diagnostic(_, inner) => inner,
+                        DataFusionError::Shared(inner) => inner,
+                        DataFusionError::Context(_, inner)
+                        | DataFusionError::Diagnostic(_, inner) => inner,
                         _ => break,
                     };
                 }
 
                 match error {
-                    datafusion::error::DataFusionError::External(source) => source
+                    DataFusionError::External(source) => source
                         .downcast_ref::<BoxedError>()
                         .map_or(StatusCode::EngineExecuteQuery, |source| {
                             source.status_code()

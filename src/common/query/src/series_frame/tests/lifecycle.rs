@@ -303,7 +303,10 @@ async fn streaming_round_trip_preserves_sliced_multifield_payload_and_owners() {
     let mut histogram_seen = Vec::new();
     let mut mixed_seen = Vec::new();
     for chunk in &output {
-        assert_eq!(chunk.primary_key.as_slice(), [0xaa, 0x10, 0xbb]);
+        assert_eq!(
+            chunk.identity.primary_key().unwrap().as_slice(),
+            [0xaa, 0x10, 0xbb]
+        );
         assert_eq!(chunk.metric.as_ref().unwrap().name(), Some("cpu"));
         assert_eq!(chunk.metric.as_ref().unwrap().get("host"), Some("a"));
         // Only the row that ends the chunk in the source stream is final.
@@ -476,7 +479,10 @@ async fn single_row_sliced_payload_keeps_zero_copy_buffers_and_releases_owners()
     assert!(sliced_weak.upgrade().is_none());
 
     let chunk = &output[0];
-    assert_eq!(chunk.primary_key.as_slice(), [0xaa, 0x10, 0xbb]);
+    assert_eq!(
+        chunk.identity.primary_key().unwrap().as_slice(),
+        [0xaa, 0x10, 0xbb]
+    );
     assert_eq!(chunk.metric.as_ref().unwrap().name(), Some("cpu"));
     assert_eq!(chunk.metric.as_ref().unwrap().get("host"), Some("a"));
     assert_eq!(chunk.time.timestamp(0), Some(11));

@@ -43,9 +43,9 @@ use datatypes::json::JsonSettings;
 use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::{COMMENT_KEY, ColumnSchema};
 use datatypes::types::json_type::JsonNativeType;
-use datatypes::types::{JsonFormat, JsonType, TimestampType};
+use datatypes::types::{Decimal128Type, JsonFormat, JsonType, TimestampType};
 use datatypes::value::Value;
-use snafu::ResultExt;
+use snafu::{OptionExt, ResultExt};
 use sqlparser::ast::{ExactNumberInfo, Ident};
 
 use crate::ast::{
@@ -148,6 +148,25 @@ fn build_column_schema(
         column_schema = column_schema
             .with_skipping_options(options)
             .context(SetSkippingIndexOptionSnafu)?;
+    }
+
+    #[cfg(feature = "enterprise")]
+    if let Some(precision) = column.extensions.hll_precision {
+        column_schema
+            .set_hll_options(&datatypes::schema::HllOptions { precision })
+            .context(error::SetSketchOptionSnafu)?;
+    }
+    #[cfg(feature = "enterprise")]
+    if let Some(capacity) = column.extensions.mg_capacity {
+        column_schema
+            .set_mg_options(&datatypes::schema::MgOptions { capacity })
+            .context(error::SetSketchOptionSnafu)?;
+    }
+    #[cfg(feature = "enterprise")]
+    if let Some(capacity) = column.extensions.kll_capacity {
+        column_schema
+            .set_kll_options(&datatypes::schema::KllOptions { capacity })
+            .context(error::SetSketchOptionSnafu)?;
     }
 
     if let Some(options) = column.extensions.build_compression_options()? {
@@ -258,15 +277,20 @@ pub fn sql_data_type_to_concrete_data_type(data_type: &SqlDataType) -> Result<Co
             .map(|t| ConcreteDataType::timestamp_datatype(t.unit()))
             .unwrap_or(ConcreteDataType::timestamp_millisecond_datatype())),
         SqlDataType::Interval { .. } => Ok(ConcreteDataType::interval_month_day_nano_datatype()),
-        SqlDataType::Decimal(exact_info) => match exact_info {
-            ExactNumberInfo::None => Ok(ConcreteDataType::decimal128_default_datatype()),
-            // refer to https://dev.mysql.com/doc/refman/8.0/en/fixed-point-types.html
-            // In standard SQL, the syntax DECIMAL(M) is equivalent to DECIMAL(M,0).
-            ExactNumberInfo::Precision(p) => Ok(ConcreteDataType::decimal128_datatype(*p as u8, 0)),
-            ExactNumberInfo::PrecisionAndScale(p, s) => {
-                Ok(ConcreteDataType::decimal128_datatype(*p as u8, *s as i8))
-            }
-        },
+        SqlDataType::Decimal(exact_info) => {
+            let (precision, scale) = match exact_info {
+                ExactNumberInfo::None => return Ok(ConcreteDataType::decimal128_default_datatype()),
+                // refer to https://dev.mysql.com/doc/refman/8.0/en/fixed-point-types.html
+                // In standard SQL, the syntax DECIMAL(M) is equivalent to DECIMAL(M,0).
+                ExactNumberInfo::Precision(p) => (*p, 0),
+                ExactNumberInfo::PrecisionAndScale(p, s) => (*p, *s),
+            };
+            Decimal128Type::try_new(precision, scale)
+                .map(ConcreteDataType::Decimal128)
+                .with_context(|| error::SqlTypeNotSupportedSnafu {
+                    t: data_type.clone(),
+                })
+        }
         SqlDataType::JSON => Ok(ConcreteDataType::Json(JsonType::new(JsonFormat::Jsonb))),
         // Vector type and JSON2 type
         SqlDataType::Custom(name, args) if name.0.len() == 1 => {
@@ -448,6 +472,33 @@ mod tests {
             ),
             ConcreteDataType::vector_datatype(3),
         );
+        check_type(
+            SqlDataType::Decimal(ExactNumberInfo::Precision(10)),
+            ConcreteDataType::decimal128_datatype(10, 0),
+        );
+        check_type(
+            SqlDataType::Decimal(ExactNumberInfo::PrecisionAndScale(38, 38)),
+            ConcreteDataType::decimal128_datatype(38, 38),
+        );
+    }
+
+    #[test]
+    pub fn test_invalid_decimal_to_concrete_data_type() {
+        for info in [
+            ExactNumberInfo::Precision(0),
+            ExactNumberInfo::Precision(39),
+            ExactNumberInfo::Precision(266),
+            ExactNumberInfo::PrecisionAndScale(65, 30),
+            ExactNumberInfo::PrecisionAndScale(266, 2),
+            ExactNumberInfo::PrecisionAndScale(5, -1),
+            ExactNumberInfo::PrecisionAndScale(5, 6),
+        ] {
+            let sql_type = SqlDataType::Decimal(info);
+            assert!(
+                sql_data_type_to_concrete_data_type(&sql_type).is_err(),
+                "{sql_type} should be rejected"
+            );
+        }
     }
 
     #[test]

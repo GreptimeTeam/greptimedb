@@ -16,31 +16,37 @@ mod merge;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use merge::merge_raw_identity_charging;
+pub(crate) use merge::{merge_raw_identity_charging, merge_raw_label_set_charging};
 
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use common_error::ext::BoxedError;
+use common_query::prometheus::is_prometheus_stale_nan;
 use datatypes::error::InvalidSeriesSnafu;
 use datatypes::series::SeriesOrdering;
 use datatypes::series::frame::LabelDecodeSpec;
 use datatypes::series::raw::RawSeriesChunk;
-use datatypes::series::samples::SeriesSchema;
+use datatypes::series::samples::{SampleRef, SeriesSchema};
 use futures::Stream;
 use mito_codec::labels::PrimaryKeyLabelDecoder;
 use store_api::region_engine::{RawLabelSource, RawSeriesStream, SendableRawSeriesStream};
 
+/// Whether `sample` is a Prometheus stale marker; a histogram carries the marker in its sum.
+pub(crate) fn is_stale_sample(sample: &SampleRef<'_>) -> bool {
+    match sample {
+        SampleRef::Float(value) => is_prometheus_stale_nan(*value),
+        SampleRef::Histogram(histogram) => is_prometheus_stale_nan(histogram.sum),
+        SampleRef::Missing => false,
+    }
+}
+
 /// Materializes complete metric labels from a raw-series frame stream.
 ///
-/// The labels are decoded from the stream's own label decode description, so a consumer that holds
-/// only the frame needs no scan-bound binding; a stream that carries complete labels already, and
-/// so declares no description, needs no decoder and is forwarded as supplied. Adjacent-chunk
-/// pack/unpack validation remains the caller's responsibility, and nonadjacent key recurrence is
-/// governed by the producer contract. Explicit labels are retained as supplied; their completeness
-/// cannot be inferred from the schema. No authorization or cross-stream completion is performed
-/// here.
+/// Labels are decoded with the stream's own label decode description; a stream without one already
+/// carries complete labels and is forwarded as supplied. Explicit labels are kept as supplied.
+/// Adjacent-chunk pack/unpack validation stays with the caller.
 pub fn materialize_raw_labels(
     source: SendableRawSeriesStream,
 ) -> Result<SendableRawSeriesStream, BoxedError> {
@@ -71,6 +77,7 @@ pub fn materialize_raw_labels(
     };
 
     Ok(Box::pin(MaterializedRawSeriesStream {
+        identity: source.identity_encoding(),
         source: Some(source),
         schema,
         ordering,
@@ -80,6 +87,7 @@ pub fn materialize_raw_labels(
 }
 
 struct MaterializedRawSeriesStream {
+    identity: datatypes::series::frame::SeriesIdentityEncoding,
     source: Option<SendableRawSeriesStream>,
     schema: Arc<SeriesSchema>,
     ordering: SeriesOrdering,
@@ -120,6 +128,9 @@ impl Stream for MaterializedRawSeriesStream {
 }
 
 impl RawSeriesStream for MaterializedRawSeriesStream {
+    fn identity_encoding(&self) -> datatypes::series::frame::SeriesIdentityEncoding {
+        self.identity
+    }
     fn schema(&self) -> &Arc<SeriesSchema> {
         &self.schema
     }
@@ -144,7 +155,14 @@ impl MaterializedRawSeriesStream {
         let metric = match (&mut self.decoder, chunk.metric) {
             (Some(decoder), None) => Some(
                 decoder
-                    .decode(&chunk.primary_key)
+                    .decode(chunk.identity.primary_key().ok_or_else(|| {
+                        BoxedError::new(
+                            InvalidSeriesSnafu {
+                                reason: "metric identity requires explicit labels".to_string(),
+                            }
+                            .build(),
+                        )
+                    })?)
                     .map_err(BoxedError::new)?,
             ),
             (None, Some(metric)) => Some(metric),
@@ -167,7 +185,7 @@ impl MaterializedRawSeriesStream {
         };
         RawSeriesChunk::try_new(
             &self.schema,
-            chunk.primary_key,
+            chunk.identity,
             metric,
             chunk.time,
             chunk.fields,

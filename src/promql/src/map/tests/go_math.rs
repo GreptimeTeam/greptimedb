@@ -14,14 +14,11 @@
 
 use std::collections::BTreeMap;
 
-use crate::golden::close;
+use crate::golden::hex;
+use crate::grid_series::reference::close;
 use crate::map::{ArithmeticOp, MathOp};
 
 const CASES: &str = include_str!("../go_math_cases.txt");
-
-fn hex(s: &str) -> f64 {
-    f64::from_bits(u64::from_str_radix(s, 16).unwrap())
-}
 
 /// Each function as the kernels evaluate it.
 fn evaluate(name: &str, args: &[f64]) -> f64 {
@@ -64,7 +61,7 @@ fn kernels_match_go_math() {
             .map(|word| hex(word))
             .collect::<Vec<_>>();
         let actual = evaluate(words[0], &args);
-        if !close(actual, hex(words[words.len() - 1])) {
+        if !close(actual, hex(words[words.len() - 1]), 1e-10) {
             failed.push(format!(
                 "{line}: got {:016x} ({actual:e})",
                 actual.to_bits()

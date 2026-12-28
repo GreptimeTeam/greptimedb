@@ -23,12 +23,13 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReader;
 use snafu::ResultExt;
 use store_api::storage::SequenceRange;
 
-use crate::error::{self, ComputeArrowSnafu, DecodeArrowRowGroupSnafu};
+use crate::error::{self, ComputeArrowSnafu, DecodeArrowRowGroupSnafu, DecodeSnafu};
 use crate::memtable::bulk::context::{BulkIterContext, BulkIterContextRef};
 use crate::memtable::bulk::part::ParquetBulkPart;
 use crate::memtable::bulk::row_group_reader::MemtableRowGroupReaderBuilder;
 use crate::memtable::{MemScanMetrics, MemScanMetricsData};
 use crate::metrics::{READ_ROWS_TOTAL, READ_STAGE_ELAPSED};
+use crate::series_index::samples::reader::NarthexBlocks;
 use crate::sst::parquet::file_range::TagDecodeState;
 use crate::sst::parquet::flat_format::{primary_key_column_index, sequence_column_index};
 use crate::sst::parquet::prefilter::{CachedPrimaryKeyFilter, prefilter_flat_batch_by_primary_key};
@@ -214,12 +215,19 @@ impl Drop for ParquetBulkPartIter {
     }
 }
 
+/// Batches read by [BulkPartBatchIter].
+pub(crate) enum BatchSource {
+    /// Batches already in memory.
+    Batches(VecDeque<RecordBatch>),
+    /// Blocks of one series each, decoded only if their primary key passes the filter.
+    Narthex(NarthexBlocks),
+}
+
 /// Iterator for reading record batches from a bulk part.
 ///
 /// Iterates through one or more RecordBatches, applying filters and projections.
 pub struct BulkPartBatchIter {
-    /// Queue of RecordBatches to process.
-    batches: VecDeque<RecordBatch>,
+    source: BatchSource,
     /// Iterator context for filtering and projection.
     context: BulkIterContextRef,
     /// Sequence number filter.
@@ -241,10 +249,27 @@ impl BulkPartBatchIter {
         series_count: usize,
         mem_scan_metrics: Option<MemScanMetrics>,
     ) -> Self {
+        Self::with_source(
+            BatchSource::Batches(VecDeque::from(batches)),
+            context,
+            sequence,
+            series_count,
+            mem_scan_metrics,
+        )
+    }
+
+    /// Creates a new [BulkPartBatchIter] reading from `source`.
+    pub(crate) fn with_source(
+        source: BatchSource,
+        context: BulkIterContextRef,
+        sequence: Option<SequenceRange>,
+        series_count: usize,
+        mem_scan_metrics: Option<MemScanMetrics>,
+    ) -> Self {
         let pk_filter = context.build_pk_filter();
 
         Self {
-            batches: VecDeque::from(batches),
+            source,
             context,
             sequence,
             pk_filter,
@@ -295,6 +320,42 @@ impl BulkPartBatchIter {
             .context(ComputeArrowSnafu)
     }
 
+    /// Pulls the next batch from the source. Narthex batches already passed the primary
+    /// key filter, so `process_batch` must not prefilter them again.
+    fn next_source_batch(&mut self) -> Option<error::Result<RecordBatch>> {
+        match &mut self.source {
+            BatchSource::Batches(batches) => batches.pop_front().map(Ok),
+            BatchSource::Narthex(blocks) => {
+                let found = match self.pk_filter.as_mut() {
+                    None => blocks.seek(&mut |_, _| Ok(true)),
+                    Some(pk_filter) => {
+                        let start = Instant::now();
+                        let mut filtered = 0;
+                        let found = blocks.seek(&mut |key, rows| {
+                            let matched = pk_filter.matches(key).context(DecodeSnafu)?;
+                            if !matched {
+                                filtered += rows;
+                            }
+                            Ok(matched)
+                        });
+                        // `process_batch` never runs for the skipped blocks, so their cost
+                        // belongs to the scan as well as to the prefilter.
+                        let elapsed = start.elapsed();
+                        self.metrics.prefilter_cost += elapsed;
+                        self.metrics.scan_cost += elapsed;
+                        self.metrics.prefilter_rows_filtered += filtered;
+                        found
+                    }
+                };
+                match found {
+                    Ok(true) => Some(blocks.decode()),
+                    Ok(false) => None,
+                    Err(e) => Some(Err(e)),
+                }
+            }
+        }
+    }
+
     fn process_batch(&mut self, record_batch: RecordBatch) -> error::Result<Option<RecordBatch>> {
         let start = Instant::now();
 
@@ -303,15 +364,17 @@ impl BulkPartBatchIter {
 
         // Apply combined filtering (both predicate and sequence filters)
         let skip_fields = self.context.pre_filter_mode().skip_fields();
+        let pk_filter = match self.source {
+            BatchSource::Batches(_) => self.pk_filter.as_mut(),
+            BatchSource::Narthex(_) => None,
+        };
 
         let Some(filtered_batch) = apply_combined_filters(
             &self.context,
             &self.sequence,
             projected_batch,
             skip_fields,
-            self.pk_filter
-                .as_mut()
-                .map(|f| f as &mut dyn PrimaryKeyFilter),
+            pk_filter.map(|f| f as &mut dyn PrimaryKeyFilter),
             &mut self.metrics,
         )?
         else {
@@ -333,14 +396,13 @@ impl Iterator for BulkPartBatchIter {
 
     fn next(&mut self) -> Option<Self::Item> {
         // Process batches until we find a non-empty one or run out
-        while let Some(batch) = self.batches.pop_front() {
-            match self.process_batch(batch) {
+        while let Some(batch) = self.next_source_batch() {
+            match batch.and_then(|batch| self.process_batch(batch)) {
                 Ok(Some(result)) => return Some(Ok(result)),
                 Ok(None) => continue, // This batch was filtered out, try next
-                Err(e) => {
-                    self.report_mem_scan_metrics();
-                    return Some(Err(e));
-                }
+                // Metrics are reported on exhaustion or drop, so batches read after an
+                // error are still counted.
+                Err(e) => return Some(Err(e)),
             }
         }
 

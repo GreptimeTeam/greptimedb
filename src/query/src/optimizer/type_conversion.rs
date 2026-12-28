@@ -30,7 +30,6 @@ use session::context::QueryContextRef;
 use crate::QueryEngineContext;
 use crate::optimizer::ExtensionAnalyzerRule;
 use crate::optimizer::insert_assignment::rewrite_insert_assignments;
-use crate::plan::ExtractExpr;
 
 /// TypeConversionRule converts some literal values in logical plan to other types according
 /// to data type of corresponding columns.
@@ -84,7 +83,7 @@ impl ExtensionAnalyzerRule for TypeConversionRule {
                 let mut converter = TypeConverter::new(plan.schema().clone(), ctx.query_ctx());
                 let inputs = plan.inputs().into_iter().cloned().collect::<Vec<_>>();
                 let expr = plan
-                    .expressions_consider_join()
+                    .expressions()
                     .into_iter()
                     .map(|e| e.rewrite(&mut converter).map(|x| x.data))
                     .collect::<Result<Vec<_>>>()?;
@@ -102,7 +101,7 @@ impl ExtensionAnalyzerRule for TypeConversionRule {
                 let mut converter = TypeConverter::new(plan.schema().clone(), ctx.query_ctx());
                 let inputs = plan.inputs().into_iter().cloned().collect::<Vec<_>>();
                 let expr = plan
-                    .expressions_consider_join()
+                    .expressions()
                     .into_iter()
                     .map(|e| e.rewrite(&mut converter).map(|x| x.data))
                     .collect::<Result<Vec<_>>>()?;
@@ -118,7 +117,7 @@ impl ExtensionAnalyzerRule for TypeConversionRule {
                 let plan = LogicalPlan::Join(join);
                 let inputs = plan.inputs().into_iter().cloned().collect::<Vec<_>>();
                 let expr = plan
-                    .expressions_consider_join()
+                    .expressions()
                     .into_iter()
                     .map(|e| e.rewrite(&mut converter).map(|x| x.data))
                     .collect::<Result<Vec<_>>>()?;
@@ -325,34 +324,43 @@ fn timestamp_to_timestamp_ms_expr(val: i64, unit: TimeUnit) -> Expr {
     )
 }
 
+/// Parses `string` into a `target_type` timestamp the way a plain
+/// `INSERT ... VALUES` does: GreptimeDB's parser, then a unit conversion that
+/// rounds toward negative infinity (arrow's timestamp-to-timestamp cast
+/// truncates toward zero, which differs for pre-epoch values with a sub-unit
+/// fraction).
 pub(crate) fn cast_string_to_timestamp(
     string: &str,
     target_type: &DataType,
     timezone: Option<&Timezone>,
 ) -> Result<ScalarValue> {
-    let parsed = parse_string_to_timestamp(string, timezone)?;
-    cast_timestamp(parsed, target_type)
+    let DataType::Timestamp(unit, None) = target_type else {
+        return Err(DataFusionError::Internal(format!(
+            "cannot convert a string to {target_type}"
+        )));
+    };
+    let ts = Timestamp::from_str(string, timezone)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let ts = ts.convert_to((*unit).into()).ok_or_else(|| {
+        DataFusionError::Execution(format!("timestamp '{string}' overflows {target_type}"))
+    })?;
+    Ok(timestamp_to_scalar(ts))
 }
 
 fn parse_string_to_timestamp(string: &str, timezone: Option<&Timezone>) -> Result<ScalarValue> {
     let ts = Timestamp::from_str(string, timezone)
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    Ok(timestamp_to_scalar(ts))
+}
 
+fn timestamp_to_scalar(ts: Timestamp) -> ScalarValue {
     let value = Some(ts.value());
-    Ok(match ts.unit() {
+    match ts.unit() {
         TimeUnit::Second => ScalarValue::TimestampSecond(value, None),
         TimeUnit::Millisecond => ScalarValue::TimestampMillisecond(value, None),
         TimeUnit::Microsecond => ScalarValue::TimestampMicrosecond(value, None),
         TimeUnit::Nanosecond => ScalarValue::TimestampNanosecond(value, None),
-    })
-}
-
-fn cast_timestamp(parsed: ScalarValue, target_type: &DataType) -> Result<ScalarValue> {
-    let parsed = parsed.to_array()?;
-    let casted = compute::cast(&parsed, target_type)
-        .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
-
-    ScalarValue::try_from_array(&casted, 0)
+    }
 }
 
 #[cfg(test)]
@@ -410,6 +418,17 @@ mod tests {
             )
             .unwrap(),
             ScalarValue::TimestampNanosecond(Some(1_234_567_890_123_456_789), None)
+        );
+
+        // Pre-epoch fractions round toward negative infinity, like a plain insert.
+        assert_eq!(
+            cast_string_to_timestamp(
+                "1969-12-31 23:59:59.5Z",
+                &DataType::Timestamp(ArrowTimeUnit::Second, None),
+                None,
+            )
+            .unwrap(),
+            ScalarValue::TimestampSecond(Some(-1), None)
         );
     }
 

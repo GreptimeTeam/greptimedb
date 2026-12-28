@@ -48,6 +48,7 @@ impl AuthorityState {
 /// Protocol-specific storage. Writes are never transparently retried.
 pub struct HeadStore {
     pub(crate) operator: ObjectStore,
+    prefix: String,
     pub(crate) head_path: String,
     pub(crate) probe_prefix: String,
     scope: Arc<StoreScope>,
@@ -90,10 +91,15 @@ impl HeadStore {
         let operator = util::with_instrument_layers(operator, false);
         Self {
             operator,
+            prefix: prefix.to_string(),
             head_path: util::join_path(prefix, "authority/head.json"),
             probe_prefix: util::join_dir(prefix, "probes"),
             scope: Arc::new(StoreScope),
         }
+    }
+
+    pub(crate) fn prefix(&self) -> &str {
+        &self.prefix
     }
 
     #[cfg(test)]
@@ -139,7 +145,7 @@ impl HeadStore {
 
     fn identity<'a>(&self, metadata: &'a Metadata) -> Result<ConditionIdentity<'a>> {
         let capability = self.operator.info().capability();
-        if capability.write_with_if_version_match
+        if capability.write_with_if_version_match()
             && let Some(version) = metadata.version()
         {
             if version.is_empty() {
@@ -150,7 +156,7 @@ impl HeadStore {
             }
             return Ok(ConditionIdentity::Version(version));
         }
-        if capability.write_with_if_match
+        if capability.write_with_if_match()
             && let Some(etag) = metadata.etag()
             && !etag.is_empty()
         {

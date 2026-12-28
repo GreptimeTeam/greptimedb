@@ -123,6 +123,10 @@ env:
   # nightly release may run again; see the 'Check nightly release necessity' step.
   NIGHTLY_RELEASE_MAX_AGE_DAYS: 5
 
+# Least-privilege default for every job; jobs that need more grant it explicitly.
+permissions:
+  contents: read
+
 jobs:
   allocate-runners:
     name: Allocate runners
@@ -736,6 +740,8 @@ jobs:
       query-regression-release,
     ]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write # ncipollo/release-action creates the release with GITHUB_TOKEN.
     steps:
       - uses: actions/checkout@v4
         with:
@@ -751,6 +757,11 @@ jobs:
     name: Update compatibility versions
     needs: [allocate-runners, publish-github-release]
     if: ${{ needs.publish-github-release.result == 'success' }}
+    # Must cover what the called workflow's 'update' job requests; a caller's
+    # permissions are the ceiling for a reusable workflow.
+    permissions:
+      contents: write
+      pull-requests: write
     uses: ./.github/workflows/update-compat-versions.yml
     with:
       release_tag: ${{ needs.allocate-runners.outputs.version }}

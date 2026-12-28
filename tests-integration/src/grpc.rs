@@ -43,12 +43,14 @@ async fn query_and_expect(instance: &Instance, sql: &str, expected: &str) {
 #[cfg(test)]
 mod test {
     use std::collections::HashMap;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use api::v1::column::Values;
     use api::v1::column_data_type_extension::TypeExt;
     use api::v1::ddl_request::Expr as DdlExpr;
     use api::v1::greptime_request::Request;
+    use api::v1::helper::{field_column_schema, row, tag_column_schema, time_index_column_schema};
+    use api::v1::meta::{ProcedureDetailResponse, ReconcileRequest, ReconcileResponse};
     use api::v1::query_request::Query;
     use api::v1::region::QueryRequest as RegionQueryRequest;
     use api::v1::{
@@ -61,30 +63,42 @@ mod test {
         DefaultPermissionChecker, Identity, Password, PermissionCheckerRef, UserProvider,
         static_user_provider_from_option,
     };
+    use catalog::process_manager::ProcessManager;
     use client::OutputData;
     use common_base::Plugins;
     use common_catalog::consts::{
         DEFAULT_CATALOG_NAME, DEFAULT_PRIVATE_SCHEMA_NAME, MITO_ENGINE,
         SEMANTIC_RELATIONSHIPS_DECLARED_TABLE_NAME,
     };
+    use common_meta::cache::LayeredCacheRegistryBuilder;
+    use common_meta::procedure_executor::{
+        ExecutorContext, ProcedureExecutor, ProcedureExecutorRef,
+    };
+    use common_meta::rpc::ddl::{DdlTask, SubmitDdlTaskRequest, SubmitDdlTaskResponse};
+    use common_meta::rpc::procedure::{
+        MigrateRegionRequest, MigrateRegionResponse, ProcedureStateResponse,
+    };
     use common_meta::rpc::router::region_distribution;
     use common_query::Output;
     use common_query::logical_plan::breakup_insert_plan;
     use common_recordbatch::RecordBatches;
     use frontend::instance::Instance;
+    use frontend::instance::builder::FrontendBuilder;
     use query::parser::QueryLanguageParser;
     use query::query_engine::DefaultSerializer;
     use rstest::rstest;
     use rstest_reuse::apply;
+    use servers::http::prom_store::PHYSICAL_TABLE_PARAM;
     use servers::query_handler::grpc::GrpcQueryHandler;
-    use session::context::{QueryContext, QueryContextBuilder};
+    use session::context::{QueryContext, QueryContextBuilder, QueryContextRef};
     use store_api::mito_engine_options::TWCS_TIME_WINDOW;
     use store_api::storage::RegionId;
     use substrait::{DFLogicalSubstraitConvertor, SubstraitPlan};
+    use tokio::sync::oneshot;
 
     use super::*;
-    use crate::standalone::GreptimeDbStandaloneBuilder;
-    use crate::test_util::execute_sql_and_expect;
+    use crate::standalone::{GreptimeDbStandalone, GreptimeDbStandaloneBuilder};
+    use crate::test_util::{execute_sql, execute_sql_and_expect};
     use crate::tests;
     use crate::tests::MockDistributedInstance;
     use crate::tests::test_util::{MockInstance, both_instances_cases, distributed, standalone};
@@ -1511,5 +1525,825 @@ CREATE TABLE {table_name} (
             .unwrap_err();
         let msg = common_error::ext::ErrorExt::output_msg(&err);
         assert!(msg.contains("auto_create_table"), "unexpected error: {msg}");
+    }
+
+    /// With the `physical_table` hint, only protocol-generated sample columns are
+    /// renamed to an existing table's columns; an explicit unknown field is not
+    /// redirected to the table's single field.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_metric_row_inserts_reject_unknown_field_without_auto_create() {
+        use api::v1::value::ValueData;
+
+        common_telemetry::init_default_ut_logging();
+        let standalone =
+            GreptimeDbStandaloneBuilder::new("test_metric_unknown_field_no_auto_create")
+                .build()
+                .await;
+        let instance = standalone.fe_instance();
+        create_table(
+            instance,
+            r#"CREATE TABLE usage_physical (ts TIMESTAMP TIME INDEX, cpu_usage DOUBLE) ENGINE = metric WITH ("physical_metric_table" = "")"#.to_string(),
+        )
+        .await;
+        create_table(
+            instance,
+            r#"CREATE TABLE usage_metric (ts TIMESTAMP TIME INDEX, cpu_usage DOUBLE, host STRING PRIMARY KEY) ENGINE = metric WITH ("on_physical_table" = "usage_physical")"#.to_string(),
+        )
+        .await;
+
+        let mut ctx = QueryContext::with(DEFAULT_CATALOG_NAME, "public");
+        ctx.set_extension(PHYSICAL_TABLE_PARAM, "usage_physical");
+        ctx.set_extension(table::requests::AUTO_CREATE_TABLE_KEY, "false");
+        let request = row_inserts(vec![api::v1::RowInsertRequest {
+            table_name: "usage_metric".to_string(),
+            rows: Some(api::v1::Rows {
+                schema: vec![
+                    time_index_column_schema("ts", ColumnDataType::TimestampMillisecond),
+                    field_column_schema("memory_usage", ColumnDataType::Float64),
+                    tag_column_schema("host", ColumnDataType::String),
+                ],
+                rows: vec![row(vec![
+                    ValueData::TimestampMillisecondValue(1000),
+                    ValueData::F64Value(1.0),
+                    ValueData::StringValue("a".to_string()),
+                ])],
+            }),
+        }]);
+        let err = GrpcQueryHandler::do_query(instance.as_ref(), request, Arc::new(ctx))
+            .await
+            .unwrap_err();
+        let msg = common_error::ext::ErrorExt::output_msg(&err);
+        assert!(msg.contains("memory_usage"), "unexpected error: {msg}");
+
+        execute_sql_and_expect(
+            instance,
+            "SELECT count(*) AS n FROM usage_metric",
+            "\
++---+
+| n |
++---+
+| 0 |
++---+",
+        )
+        .await;
+    }
+
+    /// One row of `table` with a nanosecond timestamp, a value and string tags.
+    fn metric_row_insert(
+        table: &str,
+        ts: i64,
+        value: f64,
+        tags: &[(&str, &str)],
+    ) -> api::v1::RowInsertRequest {
+        use api::v1::value::ValueData;
+        use api::v1::{RowInsertRequest, Rows};
+
+        let mut schema = vec![
+            time_index_column_schema("greptime_timestamp", ColumnDataType::TimestampNanosecond),
+            field_column_schema("greptime_value", ColumnDataType::Float64),
+        ];
+        let mut values = vec![
+            ValueData::TimestampNanosecondValue(ts),
+            ValueData::F64Value(value),
+        ];
+        for (name, value) in tags {
+            schema.push(tag_column_schema(name, ColumnDataType::String));
+            values.push(ValueData::StringValue(value.to_string()));
+        }
+        RowInsertRequest {
+            table_name: table.to_string(),
+            rows: Some(Rows {
+                schema,
+                rows: vec![row(values)],
+            }),
+        }
+    }
+
+    fn row_inserts(inserts: Vec<api::v1::RowInsertRequest>) -> Request {
+        Request::RowInserts(api::v1::RowInsertRequests { inserts })
+    }
+
+    fn row_insert_ctx(physical_table: Option<&str>) -> QueryContextRef {
+        let mut ctx = QueryContext::with(DEFAULT_CATALOG_NAME, "public");
+        if let Some(physical_table) = physical_table {
+            ctx.set_extension(PHYSICAL_TABLE_PARAM, physical_table);
+        }
+        Arc::new(ctx)
+    }
+
+    async fn sorted_column_names(instance: &Instance, table: &str) -> Vec<String> {
+        let table = instance
+            .catalog_manager()
+            .table(DEFAULT_CATALOG_NAME, "public", table, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut names = table
+            .table_info()
+            .meta
+            .schema
+            .column_schemas()
+            .iter()
+            .map(|column| column.name.clone())
+            .collect::<Vec<_>>();
+        names.sort_unstable();
+        names
+    }
+
+    /// Holds the CREATE of `table` after the DDL executor's own existence check
+    /// until the test releases it.
+    struct CreateGate {
+        table: String,
+        started: oneshot::Sender<()>,
+        release: oneshot::Receiver<()>,
+    }
+
+    struct GatedProcedureExecutor {
+        inner: ProcedureExecutorRef,
+        gate: Mutex<Option<CreateGate>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ProcedureExecutor for GatedProcedureExecutor {
+        async fn submit_ddl_task(
+            &self,
+            ctx: ExecutorContext,
+            request: SubmitDdlTaskRequest,
+        ) -> common_meta::error::Result<SubmitDdlTaskResponse> {
+            let creates = match &request.task {
+                DdlTask::CreateTable(task) => std::slice::from_ref(task),
+                DdlTask::CreateLogicalTables(tasks) => tasks.as_slice(),
+                _ => &[],
+            };
+            let gate = {
+                let mut gate = self.gate.lock().unwrap();
+                let gated = gate.as_ref().is_some_and(|gate| {
+                    creates
+                        .iter()
+                        .any(|task| task.create_table.table_name == gate.table)
+                });
+                if gated { gate.take() } else { None }
+            };
+            if let Some(gate) = gate {
+                gate.started.send(()).unwrap();
+                gate.release.await.unwrap();
+            }
+            self.inner.submit_ddl_task(ctx, request).await
+        }
+
+        async fn migrate_region(
+            &self,
+            ctx: &ExecutorContext,
+            request: MigrateRegionRequest,
+        ) -> common_meta::error::Result<MigrateRegionResponse> {
+            self.inner.migrate_region(ctx, request).await
+        }
+
+        async fn reconcile(
+            &self,
+            ctx: &ExecutorContext,
+            request: ReconcileRequest,
+        ) -> common_meta::error::Result<ReconcileResponse> {
+            self.inner.reconcile(ctx, request).await
+        }
+
+        async fn query_procedure_state(
+            &self,
+            ctx: &ExecutorContext,
+            pid: &str,
+        ) -> common_meta::error::Result<ProcedureStateResponse> {
+            self.inner.query_procedure_state(ctx, pid).await
+        }
+
+        async fn list_procedures(
+            &self,
+            ctx: &ExecutorContext,
+        ) -> common_meta::error::Result<ProcedureDetailResponse> {
+            self.inner.list_procedures(ctx).await
+        }
+    }
+
+    /// Sends `losing` through a second frontend whose CREATE of `table` waits after
+    /// the existence check until `winning` has created the table, and returns the
+    /// result of the losing write.
+    async fn write_after_losing_create(
+        standalone: &GreptimeDbStandalone,
+        table: &str,
+        (losing, losing_ctx): (api::v1::RowInsertRequest, QueryContextRef),
+        (winning, winning_ctx): (api::v1::RowInsertRequest, QueryContextRef),
+    ) -> Output {
+        let source = standalone.fe_instance();
+        let (started, started_rx) = oneshot::channel();
+        let (release, release_rx) = oneshot::channel();
+        let procedure_executor = Arc::new(GatedProcedureExecutor {
+            inner: source.procedure_executor().clone(),
+            gate: Mutex::new(Some(CreateGate {
+                table: table.to_string(),
+                started,
+                release: release_rx,
+            })),
+        });
+        let cache_registry = Arc::new(
+            cache::with_default_composite_cache_registry(
+                LayeredCacheRegistryBuilder::default().add_cache_registry(
+                    cache::build_fundamental_cache_registry(standalone.kv_backend.clone()),
+                ),
+            )
+            .unwrap()
+            .build(),
+        );
+        let losing_frontend = FrontendBuilder::new(
+            standalone.opts.frontend_options(),
+            standalone.kv_backend.clone(),
+            cache_registry,
+            source.catalog_manager().clone(),
+            source.node_manager().clone(),
+            procedure_executor,
+            Arc::new(ProcessManager::new("losing_create".into(), None)),
+        )
+        .try_build()
+        .await
+        .unwrap();
+
+        let mut losing_write = tokio::spawn(async move {
+            GrpcQueryHandler::do_query(&losing_frontend, row_inserts(vec![losing]), losing_ctx)
+                .await
+        });
+        tokio::select! {
+            _ = started_rx => {}
+            result = &mut losing_write => panic!("the losing write finished before its CREATE: {result:?}"),
+        }
+        let output =
+            GrpcQueryHandler::do_query(source.as_ref(), row_inserts(vec![winning]), winning_ctx)
+                .await
+                .unwrap();
+        assert!(matches!(output.data, OutputData::AffectedRows(1)));
+        release.send(()).unwrap();
+        losing_write.await.unwrap().unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_row_inserts_after_losing_create() {
+        common_telemetry::init_default_ut_logging();
+        let standalone = GreptimeDbStandaloneBuilder::new("test_row_inserts_after_losing_create")
+            .build()
+            .await;
+        let output = write_after_losing_create(
+            &standalone,
+            "race_mito",
+            (
+                metric_row_insert("race_mito", 1_000_000_000, 1.0, &[("host", "a")]),
+                row_insert_ctx(None),
+            ),
+            (
+                metric_row_insert("race_mito", 2_000_000_000, 2.0, &[("region", "r")]),
+                row_insert_ctx(None),
+            ),
+        )
+        .await;
+        assert!(matches!(output.data, OutputData::AffectedRows(1)));
+
+        let expected = "\
++---------------------+----------------+------+--------+
+| greptime_timestamp  | greptime_value | host | region |
++---------------------+----------------+------+--------+
+| 1970-01-01T00:00:01 | 1.0            | a    |        |
+| 1970-01-01T00:00:02 | 2.0            |      | r      |
++---------------------+----------------+------+--------+";
+        execute_sql_and_expect(
+            standalone.fe_instance(),
+            "SELECT greptime_timestamp, greptime_value, host, region FROM race_mito ORDER BY greptime_timestamp",
+            expected,
+        )
+        .await;
+    }
+
+    /// The winner creates the logical table on a nanosecond physical table while
+    /// the losing write selected a millisecond one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_metric_row_inserts_after_losing_create() {
+        common_telemetry::init_default_ut_logging();
+        let standalone =
+            GreptimeDbStandaloneBuilder::new("test_metric_row_inserts_after_losing_create")
+                .build()
+                .await;
+        let instance = standalone.fe_instance();
+        for (table, precision) in [("race_physical_ms", 3), ("race_physical_ns", 9)] {
+            execute_sql(
+                instance,
+                &format!(
+                    "CREATE TABLE {table} (greptime_timestamp TIMESTAMP({precision}) NOT NULL, \
+                     greptime_value DOUBLE NULL, TIME INDEX (greptime_timestamp)) \
+                     ENGINE = metric WITH ('physical_metric_table' = 'true')"
+                ),
+            )
+            .await;
+        }
+        let output = write_after_losing_create(
+            &standalone,
+            "race_metric",
+            (
+                metric_row_insert("race_metric", 1_000_000_123, 1.0, &[("host", "a")]),
+                row_insert_ctx(Some("race_physical_ms")),
+            ),
+            (
+                metric_row_insert("race_metric", 2_000_000_000, 2.0, &[("region", "r")]),
+                row_insert_ctx(Some("race_physical_ns")),
+            ),
+        )
+        .await;
+        assert!(matches!(output.data, OutputData::AffectedRows(1)));
+
+        // The losing row is converted once, to the winner's unit, so it keeps its nanoseconds.
+        let expected = "\
++-------------------------------+----------------+------+--------+
+| greptime_timestamp            | greptime_value | host | region |
++-------------------------------+----------------+------+--------+
+| 1970-01-01T00:00:01.000000123 | 1.0            | a    |        |
+| 1970-01-01T00:00:02           | 2.0            |      | r      |
++-------------------------------+----------------+------+--------+";
+        execute_sql_and_expect(
+            instance,
+            "SELECT greptime_timestamp, greptime_value, host, region FROM race_metric ORDER BY greptime_timestamp",
+            expected,
+        )
+        .await;
+        assert_eq!(
+            sorted_column_names(instance, "race_metric").await,
+            ["greptime_timestamp", "greptime_value", "host", "region"]
+        );
+        assert_eq!(
+            sorted_column_names(instance, "race_physical_ns").await,
+            [
+                "__table_id",
+                "__tsid",
+                "greptime_timestamp",
+                "greptime_value",
+                "host",
+                "region"
+            ]
+        );
+    }
+
+    /// Three entries of one batch target the same new logical table, and the
+    /// later ones bring overlapping new tags.
+    #[apply(both_instances_cases)]
+    async fn test_metric_row_inserts_repeated_new_table(instance: Arc<dyn MockInstance>) {
+        let instance = instance.frontend();
+        let request = row_inserts(vec![
+            metric_row_insert("repeated_metric", 1_000_000_000, 1.0, &[("host", "a")]),
+            metric_row_insert(
+                "repeated_metric",
+                2_000_000_000,
+                2.0,
+                &[("host", "b"), ("region", "r")],
+            ),
+            metric_row_insert(
+                "repeated_metric",
+                3_000_000_000,
+                3.0,
+                &[("region", "s"), ("zone", "z")],
+            ),
+        ]);
+        let output = GrpcQueryHandler::do_query(
+            instance.as_ref(),
+            request,
+            row_insert_ctx(Some("repeated_physical")),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(output.data, OutputData::AffectedRows(3)));
+
+        let expected = "\
++---------------------+----------------+------+--------+------+
+| greptime_timestamp  | greptime_value | host | region | zone |
++---------------------+----------------+------+--------+------+
+| 1970-01-01T00:00:01 | 1.0            | a    |        |      |
+| 1970-01-01T00:00:02 | 2.0            | b    | r      |      |
+| 1970-01-01T00:00:03 | 3.0            |      | s      | z    |
++---------------------+----------------+------+--------+------+";
+        execute_sql_and_expect(
+            &instance,
+            "SELECT greptime_timestamp, greptime_value, host, region, zone FROM repeated_metric ORDER BY greptime_timestamp",
+            expected,
+        )
+        .await;
+        assert_eq!(
+            sorted_column_names(&instance, "repeated_metric").await,
+            [
+                "greptime_timestamp",
+                "greptime_value",
+                "host",
+                "region",
+                "zone"
+            ]
+        );
+        assert_eq!(
+            sorted_column_names(&instance, "repeated_physical").await,
+            [
+                "__table_id",
+                "__tsid",
+                "greptime_native_histogram",
+                "greptime_timestamp",
+                "greptime_value",
+                "host",
+                "region",
+                "zone"
+            ]
+        );
+    }
+
+    /// Two entries of one batch need different new tags on an existing logical
+    /// table. Both go into one ALTER, which may name each table once.
+    #[apply(both_instances_cases)]
+    async fn test_metric_row_inserts_existing_table_new_tags(instance: Arc<dyn MockInstance>) {
+        let instance = instance.frontend();
+        let ctx = row_insert_ctx(Some("existing_physical"));
+        let requests = [
+            vec![metric_row_insert(
+                "existing_metric",
+                1_000_000_000,
+                1.0,
+                &[("host", "a")],
+            )],
+            vec![
+                metric_row_insert(
+                    "existing_metric",
+                    2_000_000_000,
+                    2.0,
+                    &[("host", "b"), ("region", "r")],
+                ),
+                metric_row_insert("existing_metric", 3_000_000_000, 3.0, &[("zone", "z")]),
+            ],
+        ];
+        for request in requests {
+            GrpcQueryHandler::do_query(instance.as_ref(), row_inserts(request), ctx.clone())
+                .await
+                .unwrap();
+        }
+
+        let expected = "\
++---------------------+----------------+------+--------+------+
+| greptime_timestamp  | greptime_value | host | region | zone |
++---------------------+----------------+------+--------+------+
+| 1970-01-01T00:00:01 | 1.0            | a    |        |      |
+| 1970-01-01T00:00:02 | 2.0            | b    | r      |      |
+| 1970-01-01T00:00:03 | 3.0            |      |        | z    |
++---------------------+----------------+------+--------+------+";
+        execute_sql_and_expect(
+            &instance,
+            "SELECT greptime_timestamp, greptime_value, host, region, zone FROM existing_metric ORDER BY greptime_timestamp",
+            expected,
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_standalone_storage_option_upgrade_and_alter_collisions() {
+        let standalone = GreptimeDbStandaloneBuilder::new(
+            "test_standalone_storage_option_upgrade_and_alter_collisions",
+        )
+        .build()
+        .await;
+        let instance = standalone.fe_instance().clone();
+        verify_storage_option_upgrade_and_alter_collisions(
+            &instance,
+            instance.table_metadata_manager(),
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_distributed_storage_option_upgrade_and_alter_collisions() {
+        let cluster = tests::create_distributed_instance(
+            "test_distributed_storage_option_upgrade_and_alter_collisions",
+        )
+        .await;
+        let instance = cluster.frontend();
+        verify_storage_option_upgrade_and_alter_collisions(
+            &instance,
+            cluster.table_metadata_manager(),
+        )
+        .await;
+    }
+
+    async fn verify_storage_option_upgrade_and_alter_collisions(
+        instance: &Arc<Instance>,
+        table_metadata_manager: &common_meta::key::TableMetadataManagerRef,
+    ) {
+        use std::collections::BTreeMap;
+
+        use common_error::ext::ErrorExt;
+        use common_error::status_code::StatusCode;
+        use common_meta::key::schema_name::{SchemaNameKey, SchemaNameValue};
+        use common_time::TimeToLive;
+
+        use crate::test_util::try_execute_sql;
+
+        // Upgrade regression: simulate a database created on a previous version via gRPC
+        // with uppercase `"TTL": "instant"` stored as an inert extra_options entry.
+        let schema_name = "legacy_upper_ttl_db";
+        table_metadata_manager
+            .schema_manager()
+            .create(
+                SchemaNameKey::new(DEFAULT_CATALOG_NAME, schema_name),
+                Some(SchemaNameValue {
+                    ttl: None,
+                    extra_options: BTreeMap::from([("TTL".to_string(), "instant".to_string())]),
+                    create_procedure_id: None,
+                }),
+                false,
+            )
+            .await
+            .unwrap();
+
+        execute_sql(
+            instance,
+            &format!("CREATE TABLE {schema_name}.t (ts TIMESTAMP TIME INDEX, v INT)"),
+        )
+        .await;
+        execute_sql(
+            instance,
+            &format!("INSERT INTO {schema_name}.t VALUES (1000, 42)"),
+        )
+        .await;
+        let expected_row = "\
++---------------------+----+
+| ts                  | v  |
++---------------------+----+
+| 1970-01-01T00:00:01 | 42 |
++---------------------+----+";
+        execute_sql_and_expect(
+            instance,
+            &format!("SELECT ts, v FROM {schema_name}.t"),
+            expected_row,
+        )
+        .await;
+
+        execute_sql(
+            instance,
+            &format!(
+                "CREATE TABLE {schema_name}.t_with_ttl (ts TIMESTAMP TIME INDEX, v INT) WITH (ttl = '7d')"
+            ),
+        )
+        .await;
+        let t_with_ttl = instance
+            .catalog_manager()
+            .table(DEFAULT_CATALOG_NAME, schema_name, "t_with_ttl", None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            t_with_ttl.table_info().meta.options.ttl,
+            Some(TimeToLive::from_humantime_or_str("7d").unwrap())
+        );
+
+        // ALTER TABLE SET case-collision regression across SQL and gRPC.
+        execute_sql(
+            instance,
+            "CREATE TABLE alter_collision_t (k INT PRIMARY KEY, v INT, ts TIMESTAMP TIME INDEX) \
+             WITH ('append_mode' = 'false', 'merge_mode' = 'last_non_null', 'ttl' = '30d')",
+        )
+        .await;
+
+        for sql in [
+            "ALTER TABLE alter_collision_t SET 'ttl' = '30d', 'TTL' = '1d'",
+            "ALTER TABLE alter_collision_t SET 'APPEND_MODE' = 'true', 'append_mode' = 'false'",
+        ] {
+            let err = try_execute_sql(instance, sql).await.unwrap_err();
+            assert_eq!(
+                err.status_code(),
+                StatusCode::InvalidArguments,
+                "{sql}: {err}"
+            );
+            assert!(
+                err.output_msg().contains("Duplicate option key"),
+                "{sql}: {}",
+                err.output_msg()
+            );
+        }
+
+        let grpc_alter = Request::Ddl(DdlRequest {
+            expr: Some(DdlExpr::AlterTable(AlterTableExpr {
+                catalog_name: DEFAULT_CATALOG_NAME.to_string(),
+                schema_name: "public".to_string(),
+                table_name: "alter_collision_t".to_string(),
+                kind: Some(alter_table_expr::Kind::SetTableOptions(
+                    api::v1::SetTableOptions {
+                        table_options: vec![
+                            api::v1::Option {
+                                key: "APPEND_MODE".to_string(),
+                                value: "true".to_string(),
+                            },
+                            api::v1::Option {
+                                key: "append_mode".to_string(),
+                                value: "false".to_string(),
+                            },
+                        ],
+                    },
+                )),
+            })),
+        });
+        let err = GrpcQueryHandler::do_query(instance.as_ref(), grpc_alter, QueryContext::arc())
+            .await
+            .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+        assert!(
+            err.output_msg().contains("Duplicate option key"),
+            "unexpected gRPC alter error: {}",
+            err.output_msg()
+        );
+
+        let table = instance
+            .catalog_manager()
+            .table(DEFAULT_CATALOG_NAME, "public", "alter_collision_t", None)
+            .await
+            .unwrap()
+            .unwrap();
+        let options = &table.table_info().meta.options;
+        assert_eq!(
+            options.ttl,
+            Some(TimeToLive::from_humantime_or_str("30d").unwrap())
+        );
+        assert_eq!(
+            options.extra_options.get("append_mode").map(String::as_str),
+            Some("false")
+        );
+        assert_eq!(
+            options.extra_options.get("merge_mode").map(String::as_str),
+            Some("last_non_null")
+        );
+
+        // Verify last_non_null merge behavior is still active on the Mito region.
+        // Use current timestamps so flushed rows stay within the table's 30d TTL.
+        let now_ms = common_time::util::current_time_millis();
+        execute_sql(
+            instance,
+            &format!("INSERT INTO alter_collision_t VALUES (1, 10, {now_ms})"),
+        )
+        .await;
+        execute_sql(
+            instance,
+            &format!("INSERT INTO alter_collision_t VALUES (1, NULL, {now_ms})"),
+        )
+        .await;
+        let expected_merged = "\
++---+----+
+| k | v  |
++---+----+
+| 1 | 10 |
++---+----+";
+        execute_sql_and_expect(
+            instance,
+            "SELECT k, v FROM alter_collision_t",
+            expected_merged,
+        )
+        .await;
+
+        // Combined ALTER TABLE SET with write_buffer_size + append_mode + preserve_row_sequence
+        // must succeed end-to-end regardless of option order after BTreeMap canonicalization.
+        execute_sql(
+            instance,
+            "ALTER TABLE alter_collision_t SET \
+             'WRITE_BUFFER_SIZE' = '128MiB', \
+             'APPEND_MODE' = 'True', \
+             'PRESERVE_ROW_SEQUENCE' = 'TRUE'",
+        )
+        .await;
+        let updated = instance
+            .catalog_manager()
+            .table(DEFAULT_CATALOG_NAME, "public", "alter_collision_t", None)
+            .await
+            .unwrap()
+            .unwrap();
+        let updated_opts = &updated.table_info().meta.options;
+        assert_eq!(
+            updated_opts.write_buffer_size,
+            Some(common_base::readable_size::ReadableSize::mb(128))
+        );
+        assert_eq!(
+            updated_opts
+                .extra_options
+                .get("append_mode")
+                .map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            updated_opts
+                .extra_options
+                .get("preserve_row_sequence")
+                .map(String::as_str),
+            Some("true")
+        );
+        assert!(!updated_opts.extra_options.contains_key("merge_mode"));
+
+        let next_ms = now_ms + 1000;
+        execute_sql(
+            instance,
+            &format!("INSERT INTO alter_collision_t VALUES (2, 20, {next_ms})"),
+        )
+        .await;
+        let expected_after_alter = "\
++---+----+
+| k | v  |
++---+----+
+| 1 | 10 |
+| 2 | 20 |
++---+----+";
+        execute_sql_and_expect(
+            instance,
+            "SELECT k, v FROM alter_collision_t ORDER BY k",
+            expected_after_alter,
+        )
+        .await;
+
+        // Direct gRPC CREATE DATABASE must reject append_mode=true combined with merge_mode.
+        let invalid_db_req = Request::Ddl(DdlRequest {
+            expr: Some(DdlExpr::CreateDatabase(CreateDatabaseExpr {
+                catalog_name: DEFAULT_CATALOG_NAME.to_string(),
+                schema_name: "db_append_merge_conflict".to_string(),
+                create_if_not_exists: false,
+                options: HashMap::from([
+                    ("APPEND_MODE".to_string(), "TrUe".to_string()),
+                    ("MERGE_MODE".to_string(), "Last_Non_Null".to_string()),
+                ]),
+            })),
+        });
+        let err =
+            GrpcQueryHandler::do_query(instance.as_ref(), invalid_db_req, QueryContext::arc())
+                .await
+                .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+
+        // Direct gRPC CREATE DATABASE must not normalize table-only WRITE_BUFFER_SIZE
+        // into an active database default that breaks subsequent CREATE TABLE calls.
+        let table_only_db_req = Request::Ddl(DdlRequest {
+            expr: Some(DdlExpr::CreateDatabase(CreateDatabaseExpr {
+                catalog_name: DEFAULT_CATALOG_NAME.to_string(),
+                schema_name: "db_table_only_opt".to_string(),
+                create_if_not_exists: false,
+                options: HashMap::from([("WRITE_BUFFER_SIZE".to_string(), "invalid".to_string())]),
+            })),
+        });
+        query(instance, table_only_db_req).await;
+        execute_sql(
+            instance,
+            "CREATE TABLE db_table_only_opt.t (ts TIMESTAMP TIME INDEX, v INT)",
+        )
+        .await;
+
+        // Direct gRPC CREATE TABLE with matching TWCS trigger aliases must succeed on datanodes;
+        // conflicting values must be rejected.
+        let make_twcs_create = |table_name: &str, active_val: &str| {
+            Request::Ddl(DdlRequest {
+                expr: Some(DdlExpr::CreateTable(CreateTableExpr {
+                    catalog_name: DEFAULT_CATALOG_NAME.to_string(),
+                    schema_name: "public".to_string(),
+                    table_name: table_name.to_string(),
+                    column_defs: vec![
+                        ColumnDef {
+                            name: "v".to_string(),
+                            data_type: ColumnDataType::Int32 as _,
+                            is_nullable: true,
+                            default_constraint: vec![],
+                            semantic_type: SemanticType::Field as i32,
+                            ..Default::default()
+                        },
+                        ColumnDef {
+                            name: "ts".to_string(),
+                            data_type: ColumnDataType::TimestampMillisecond as _,
+                            is_nullable: false,
+                            default_constraint: vec![],
+                            semantic_type: SemanticType::Timestamp as i32,
+                            ..Default::default()
+                        },
+                    ],
+                    time_index: "ts".to_string(),
+                    engine: MITO_ENGINE.to_string(),
+                    table_options: HashMap::from([
+                        ("compaction.type".to_string(), "TWCS".to_string()),
+                        (
+                            store_api::mito_engine_options::TWCS_TRIGGER_FILE_NUM.to_string(),
+                            "4".to_string(),
+                        ),
+                        (
+                            store_api::mito_engine_options::TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM
+                                .to_ascii_uppercase(),
+                            active_val.to_string(),
+                        ),
+                    ]),
+                    ..Default::default()
+                })),
+            })
+        };
+        query(instance, make_twcs_create("twcs_alias_ok", "4")).await;
+        let err = GrpcQueryHandler::do_query(
+            instance.as_ref(),
+            make_twcs_create("twcs_alias_conflict", "8"),
+            QueryContext::arc(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::InvalidArguments);
     }
 }

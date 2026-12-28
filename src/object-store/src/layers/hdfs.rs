@@ -16,132 +16,27 @@ use std::fmt::{self, Debug};
 use std::sync::Arc;
 
 use common_telemetry::warn;
-use hdfs_native::{Client, ClientBuilder};
 use opendal::raw::oio::{Delete as _, Read as _, ReadStream as _, Write as _};
 use opendal::raw::{
     Layer, OpCompose, OpCopy, OpCreateDir, OpDelete, OpList, OpPresign, OpRead, OpRename, OpStat,
     OpWrite, RpCreateDir, RpPresign, RpRename, RpStat, Service, ServiceInfo, Servicer, oio,
 };
-use opendal::{Buffer, Capability, ErrorKind, Metadata, OperationContext, Result};
+use opendal::{Buffer, Capability, ErrorKind, Hints, Metadata, OperationContext, Result};
 
 use crate::temp_file::temporary_path;
 
 /// Adds atomic writes and streaming copies to the native HDFS backend.
 #[derive(Debug, Clone)]
-pub struct HdfsCompatibilityLayer {
-    renamer: AtomicRenamer,
-}
-
-impl HdfsCompatibilityLayer {
-    /// Creates a compatibility layer for the HDFS connection.
-    pub fn new(
-        name_node: &str,
-        root: &str,
-        options: &std::collections::HashMap<String, String>,
-    ) -> Result<Self> {
-        let mut config = std::collections::HashMap::new();
-        let namenodes = name_node
-            .split(',')
-            .filter_map(|value| {
-                let value = value
-                    .trim()
-                    .trim_start_matches("hdfs://")
-                    .trim_end_matches('/');
-                (!value.is_empty()).then_some(value)
-            })
-            .collect::<Vec<_>>();
-        for (index, namenode) in namenodes.iter().enumerate() {
-            config.insert(
-                format!("dfs.namenode.rpc-address.nameservice.nn{index}"),
-                (*namenode).to_string(),
-            );
-        }
-        config.insert(
-            "dfs.ha.namenodes.nameservice".to_string(),
-            (0..namenodes.len())
-                .map(|index| format!("nn{index}"))
-                .collect::<Vec<_>>()
-                .join(","),
-        );
-        config.extend(options.clone());
-        let client = ClientBuilder::new()
-            .with_url("hdfs://nameservice")
-            .with_config(config)
-            .build()
-            .map_err(hdfs_error)?;
-        Ok(Self {
-            renamer: AtomicRenamer::Native {
-                client,
-                root: opendal::raw::normalize_root(root),
-            },
-        })
-    }
-
-    /// Creates a compatibility layer backed by the inner service's rename.
-    #[cfg(any(test, feature = "testing"))]
-    pub fn new_for_test() -> Self {
-        Self {
-            renamer: AtomicRenamer::Raw,
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-enum AtomicRenamer {
-    Native {
-        client: Client,
-        root: String,
-    },
-    #[cfg(any(test, feature = "testing"))]
-    Raw,
-}
-
-impl AtomicRenamer {
-    async fn rename(
-        &self,
-        _inner: &Servicer,
-        _ctx: &OperationContext,
-        from: &str,
-        to: &str,
-    ) -> Result<()> {
-        match self {
-            Self::Native { client, root } => {
-                // OpenDAL's HDFS rename removes an existing destination before
-                // renaming. Use HDFS Rename2 with overwrite to keep replacement atomic.
-                client
-                    .rename(
-                        &opendal::raw::build_rooted_abs_path(root, from),
-                        &opendal::raw::build_rooted_abs_path(root, to),
-                        true,
-                    )
-                    .await
-                    .map_err(hdfs_error)
-            }
-            #[cfg(any(test, feature = "testing"))]
-            Self::Raw => _inner
-                .rename(_ctx, from, to, OpRename::new())
-                .await
-                .map(|_| ()),
-        }
-    }
-}
-
-fn hdfs_error(error: hdfs_native::HdfsError) -> opendal::Error {
-    opendal::Error::new(ErrorKind::Unexpected, "native HDFS operation failed").set_source(error)
-}
+pub struct HdfsCompatibilityLayer;
 
 impl Layer for HdfsCompatibilityLayer {
     fn apply_service(&self, inner: Servicer) -> Servicer {
-        Arc::new(HdfsCompatibilityService {
-            inner,
-            renamer: self.renamer.clone(),
-        })
+        Arc::new(HdfsCompatibilityService { inner })
     }
 }
 
 struct HdfsCompatibilityService {
     inner: Servicer,
-    renamer: AtomicRenamer,
 }
 
 impl Debug for HdfsCompatibilityService {
@@ -160,7 +55,6 @@ enum HdfsWriterInner {
     Atomic {
         inner: Servicer,
         context: OperationContext,
-        renamer: AtomicRenamer,
         writer: Option<oio::Writer>,
         temporary_path: String,
         target_path: String,
@@ -207,7 +101,6 @@ impl oio::Write for HdfsWriter {
             HdfsWriterInner::Atomic {
                 inner,
                 context,
-                renamer,
                 writer,
                 temporary_path,
                 target_path,
@@ -229,8 +122,8 @@ impl oio::Write for HdfsWriter {
                 };
                 drop(writer);
 
-                if let Err(error) = renamer
-                    .rename(inner, context, temporary_path, target_path)
+                if let Err(error) = inner
+                    .rename(context, temporary_path, target_path, OpRename::new())
                     .await
                 {
                     if let Err(delete_error) = delete_path(inner, context, temporary_path).await {
@@ -298,9 +191,17 @@ impl Service for HdfsCompatibilityService {
     }
 
     fn capability(&self) -> Capability {
-        let mut capability = self.inner.capability();
-        capability.copy = true;
-        capability
+        // Writes target a temporary file, so a create-only check there cannot
+        // protect the destination of the final overwrite rename.
+        self.inner
+            .capability()
+            .with_write_with_if_not_exists(false)
+            .without_copy()
+            .with_copy(true)
+    }
+
+    fn hints(&self) -> Hints {
+        self.inner.hints()
     }
 
     async fn create_dir(
@@ -333,7 +234,6 @@ impl Service for HdfsCompatibilityService {
         Ok(HdfsWriter(HdfsWriterInner::Atomic {
             inner: Arc::clone(&self.inner),
             context: ctx.clone(),
-            renamer: self.renamer.clone(),
             writer: Some(writer),
             temporary_path,
             target_path: path.to_string(),
@@ -348,20 +248,14 @@ impl Service for HdfsCompatibilityService {
         to: &str,
         args: OpCopy,
     ) -> Result<Self::Copier> {
-        if args.if_not_exists() || args.if_match().is_some() {
-            return Err(opendal::Error::new(
-                ErrorKind::Unsupported,
-                "conditional copy is not supported by the HDFS fallback",
-            ));
-        }
+        args.check(&self.capability())?;
 
         let inner = Arc::clone(&self.inner);
         let context = ctx.clone();
-        let renamer = self.renamer.clone();
         let from = from.to_string();
         let to = to.to_string();
         Ok(oio::OneShotCopier::new(async move {
-            copy_via_read_write(inner, &context, renamer, &from, &to).await
+            copy_via_read_write(inner, &context, &from, &to).await
         }))
     }
 
@@ -400,7 +294,6 @@ impl Service for HdfsCompatibilityService {
 async fn copy_via_read_write(
     inner: Servicer,
     context: &OperationContext,
-    renamer: AtomicRenamer,
     source_path: &str,
     target_path: &str,
 ) -> Result<Metadata> {
@@ -438,8 +331,8 @@ async fn copy_via_read_write(
     };
     drop(writer);
 
-    if let Err(error) = renamer
-        .rename(&inner, context, &temporary_path, target_path)
+    if let Err(error) = inner
+        .rename(context, &temporary_path, target_path, OpRename::new())
         .await
     {
         if let Err(delete_error) = delete_path(&inner, context, &temporary_path).await {
@@ -485,7 +378,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let store = Operator::new(Fs::default().root(directory.path().to_str().unwrap()))
             .unwrap()
-            .layer(HdfsCompatibilityLayer::new_for_test());
+            .layer(HdfsCompatibilityLayer);
         (directory, store)
     }
 
@@ -511,6 +404,19 @@ mod tests {
         assert!(!store.exists("data/source").await.unwrap());
         store.delete("data/target").await.unwrap();
         assert!(!store.exists("data/target").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_create_only_write_cannot_overwrite_destination() {
+        let (_directory, store) = test_store();
+        store.write("target", "old").await.unwrap();
+        let err = store
+            .write_with("target", "new")
+            .if_not_exists(true)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unsupported);
+        assert_eq!(store.read("target").await.unwrap().to_bytes(), "old");
     }
 
     #[tokio::test]
@@ -605,6 +511,23 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn test_conditional_copy_preserves_target() {
+        let (_directory, store) = test_store();
+        store.write("source", "new").await.unwrap();
+        store.write("target", "old").await.unwrap();
+        for result in [
+            store
+                .copy_with("source", "target")
+                .if_not_exists(true)
+                .await,
+            store.copy_with("source", "target").if_match("etag").await,
+        ] {
+            assert_eq!(result.unwrap_err().kind(), ErrorKind::Unsupported);
+        }
+        assert_eq!(store.read("target").await.unwrap().to_bytes(), "old");
+    }
+
     /// A writer that starts failing once more than `fail_after` bytes have been
     /// accepted, to simulate a failure in the middle of an atomic write.
     struct FailingWriter {
@@ -655,7 +578,7 @@ mod tests {
         let store = Operator::new(Fs::default().root(directory.path().to_str().unwrap()))
             .unwrap()
             .layer(mock_layer)
-            .layer(HdfsCompatibilityLayer::new_for_test());
+            .layer(HdfsCompatibilityLayer);
 
         store.write("data/target", "old").await.unwrap();
 

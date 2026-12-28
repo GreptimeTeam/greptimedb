@@ -23,11 +23,10 @@ use std::time::{Duration, Instant};
 
 use async_stream::try_stream;
 use common_telemetry::debug;
-use datatypes::arrow::array::{
-    Array, ArrayRef, AsArray, BinaryBuilder, Int64Array, UInt32Array, UInt64Array,
-};
+use datatypes::arrow::array::{Array, ArrayRef, BinaryBuilder, UInt32Array, UInt64Array};
+
 use datatypes::arrow::compute::interleave;
-use datatypes::arrow::datatypes::{ArrowNativeType, BinaryType, DataType, SchemaRef, Utf8Type};
+use datatypes::arrow::datatypes::{ArrowNativeType, SchemaRef};
 use datatypes::arrow::error::ArrowError;
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::arrow_array::BinaryArray;
@@ -42,66 +41,13 @@ use crate::error::{ComputeArrowSnafu, InvalidRecordBatchSnafu, Result};
 use crate::memtable::BoxedRecordBatchIterator;
 use crate::metrics::READ_STAGE_ELAPSED;
 use crate::read::BoxedRecordBatchStream;
+use crate::series_index::format::SampleTimestamps;
 use crate::sst::parquet::flat_format::{
     primary_key_column_index, sequence_column_index, time_index_column_index,
 };
 use crate::sst::parquet::format::{FIXED_POS_COLUMN_NUM, PrimaryKeyArray};
 
-/// Checks whether interleaving the selected rows from byte columns would overflow
-/// i32 offsets. Similar to arrow-rs `interleave_bytes()`, accumulates offsets and
-/// returns an error if the capacity exceeds `i32::MAX`.
-///
-/// TODO(yingwen): Remove this after upgrading to arrow >= 58.1.0, which handles
-/// offset overflow in `interleave_bytes()` natively.
-///
-/// See: <https://github.com/apache/arrow-rs/blob/65ad652f2410fc51ad77da1805e85c0a76d9a7ea/arrow-select/src/interleave.rs#L208-L225>
-fn check_interleave_bytes_overflow<T: datatypes::arrow::datatypes::ByteArrayType>(
-    batches: &[(usize, RecordBatch)],
-    col_idx: usize,
-    indices: &[(usize, usize)],
-) -> std::result::Result<(), ArrowError> {
-    // Quick check: if concatenating all value data won't overflow, interleaving
-    // a subset of rows definitely won't either.
-    let total: usize = batches
-        .iter()
-        .map(|(_, batch)| batch.column(col_idx).as_bytes::<T>().value_data().len())
-        .sum();
-    if T::Offset::from_usize(total).is_some() {
-        return Ok(());
-    }
-    // Total exceeds the offset limit, do the precise per-row check.
-    let mut capacity: usize = 0;
-    for &(a, b) in indices {
-        let array = batches[a].1.column(col_idx).as_bytes::<T>();
-        let o = array.value_offsets();
-        let element_len = o[b + 1].as_usize() - o[b].as_usize();
-        capacity += element_len;
-        T::Offset::from_usize(capacity).ok_or(ArrowError::OffsetOverflowError(capacity))?;
-    }
-    Ok(())
-}
-
-/// Checks whether `interleave()` would overflow i32 offsets for `Utf8` or `Binary` columns.
-fn check_interleave_overflow(
-    batches: &[(usize, RecordBatch)],
-    schema: &SchemaRef,
-    indices: &[(usize, usize)],
-) -> Result<()> {
-    for (col_idx, field) in schema.fields.iter().enumerate() {
-        match field.data_type() {
-            DataType::Utf8 => {
-                check_interleave_bytes_overflow::<Utf8Type>(batches, col_idx, indices)
-                    .context(ComputeArrowSnafu)?;
-            }
-            DataType::Binary => {
-                check_interleave_bytes_overflow::<BinaryType>(batches, col_idx, indices)
-                    .context(ComputeArrowSnafu)?;
-            }
-            _ => continue,
-        }
-    }
-    Ok(())
-}
+pub(crate) mod raw_output;
 
 /// Interleaves the non-null internal primary-key column from globally sorted rows.
 fn interleave_primary_key(
@@ -365,8 +311,6 @@ impl BatchBuilder {
             return Ok(None);
         }
 
-        check_interleave_overflow(&self.batches, &self.schema, &self.indices)?;
-
         let columns = (0..self.schema.fields.len())
             .map(|column_idx| {
                 let arrays: Vec<_> = self
@@ -563,13 +507,61 @@ impl<T: NodeCmp> MergeAlgo<T> {
     }
 }
 
-// TODO(yingwen): Further downcast and store arrays in this struct.
-/// Columns to compare for a [RecordBatch].
+enum SortKeys {
+    Dictionary {
+        indices: PrimaryKeyArray,
+        values: BinaryArray,
+    },
+    /// One order-preserving sparse prefix for the entire typed block.
+    Uniform([u8; 22]),
+}
+
+impl SortKeys {
+    fn data(&self) -> &[u8] {
+        match self {
+            Self::Dictionary { values, .. } => values.value_data(),
+            Self::Uniform(key) => key.as_slice(),
+        }
+    }
+
+    fn byte_range(&self, row: usize) -> Range<usize> {
+        match self {
+            Self::Dictionary { indices, values } => {
+                let key = indices.keys().value(row) as usize;
+                let offsets = values.value_offsets();
+                offsets[key].as_usize()..offsets[key + 1].as_usize()
+            }
+            Self::Uniform(key) => 0..key.len(),
+        }
+    }
+
+    fn run(&self, row: usize, end: usize) -> (&[u8], usize) {
+        match self {
+            Self::Dictionary { indices, values } => {
+                let key_index = indices.keys().value(row);
+                let end = row
+                    + indices.keys().values()[row..end]
+                        .iter()
+                        .take_while(|&&index| index == key_index)
+                        .count();
+                let range = self.byte_range(row);
+                (&values.value_data()[range], end)
+            }
+            Self::Uniform(key) => (key, end),
+        }
+    }
+}
+
+enum SortSequence {
+    Array(UInt64Array),
+    Constant(SequenceNumber),
+}
+
+/// Columns used for merge ordering.
 struct SortColumns {
-    primary_key: PrimaryKeyArray,
-    primary_key_values: BinaryArray,
-    timestamp: Int64Array,
-    sequence: UInt64Array,
+    keys: SortKeys,
+    timestamp: SampleTimestamps,
+    sequence: SortSequence,
     #[cfg(test)]
     primary_key_lookups: Cell<usize>,
 }
@@ -639,10 +631,12 @@ impl SortColumns {
             .clone();
 
         Ok(Self {
-            primary_key,
-            primary_key_values,
-            timestamp,
-            sequence,
+            keys: SortKeys::Dictionary {
+                indices: primary_key,
+                values: primary_key_values,
+            },
+            timestamp: SampleTimestamps::Explicit(timestamp.values().clone()),
+            sequence: SortSequence::Array(sequence),
             #[cfg(test)]
             primary_key_lookups: Cell::new(0),
         })
@@ -650,16 +644,14 @@ impl SortColumns {
 
     fn primary_key_at(&self, index: usize) -> &[u8] {
         let range = self.primary_key_range_at(index);
-        &self.primary_key_values.value_data()[range]
+        &self.keys.data()[range]
     }
 
     fn primary_key_range_at(&self, index: usize) -> Range<usize> {
         #[cfg(test)]
         self.primary_key_lookups
             .set(self.primary_key_lookups.get() + 1);
-        let key = self.primary_key.keys().value(index) as usize;
-        let offsets = self.primary_key_values.value_offsets();
-        offsets[key].as_usize()..offsets[key + 1].as_usize()
+        self.keys.byte_range(index)
     }
 
     #[cfg(test)]
@@ -668,11 +660,14 @@ impl SortColumns {
     }
 
     fn timestamp_at(&self, index: usize) -> i64 {
-        self.timestamp.value(index)
+        self.timestamp.view().timestamp(index)
     }
 
     fn sequence_at(&self, index: usize) -> SequenceNumber {
-        self.sequence.value(index)
+        match &self.sequence {
+            SortSequence::Array(values) => values.value(index),
+            SortSequence::Constant(value) => *value,
+        }
     }
 
     fn num_rows(&self) -> usize {
@@ -687,6 +682,7 @@ impl SortColumns {
 struct RowCursor {
     /// Current row offset.
     offset: usize,
+    next_run_probe: usize,
     /// Byte range of the current primary key in the dictionary values.
     primary_key_range: Range<usize>,
     /// Keys of the batch.
@@ -700,6 +696,7 @@ impl RowCursor {
 
         Self {
             offset: 0,
+            next_run_probe: 0,
             primary_key_range,
             columns,
         }
@@ -722,7 +719,7 @@ impl RowCursor {
     }
 
     fn first_primary_key(&self) -> &[u8] {
-        &self.columns.primary_key_values.value_data()[self.primary_key_range.clone()]
+        &self.columns.keys.data()[self.primary_key_range.clone()]
     }
 
     fn first_timestamp(&self) -> i64 {
@@ -1806,13 +1803,6 @@ mod tests {
         assert!(!cursor.is_last_row());
     }
 
-    /// Helper function to check if two record batches are equivalent.
-    fn assert_record_batches_eq(expected: &[RecordBatch], actual: &[RecordBatch]) {
-        for (exp, act) in expected.iter().zip(actual.iter()) {
-            assert_eq!(exp, act,);
-        }
-    }
-
     /// Helper function to collect all batches from a FlatMergeIterator.
     fn collect_merge_iterator_batches(iter: FlatMergeIterator) -> Vec<RecordBatch> {
         iter.map(|result| result.unwrap()).collect()
@@ -1857,7 +1847,7 @@ mod tests {
         let result = collect_merge_iterator_batches(merge_iter);
 
         assert_eq!(result.len(), 1);
-        assert_record_batches_eq(&[batch], &result);
+        assert_eq!(vec![batch], result);
     }
 
     #[test]
@@ -1893,7 +1883,7 @@ mod tests {
 
         // Results should be sorted by primary key, timestamp, sequence desc
         let expected = vec![batch1, batch2, batch3];
-        assert_record_batches_eq(&expected, &result);
+        assert_eq!(expected, result);
     }
 
     #[test]
@@ -1932,7 +1922,7 @@ mod tests {
             create_test_record_batch(&[b"k1"], &[2000], &[22], &[OpType::Put], &[12]),
             create_test_record_batch(&[b"k1"], &[2500], &[32], &[OpType::Put], &[25]),
         ];
-        assert_record_batches_eq(&expected, &result);
+        assert_eq!(expected, result);
     }
 
     #[test]
@@ -1971,7 +1961,7 @@ mod tests {
             ),
             create_test_record_batch(&[b"k1"], &[1000], &[10], &[OpType::Put], &[2]),
         ];
-        assert_record_batches_eq(&expected, &result);
+        assert_eq!(expected, result);
     }
 
     #[test]

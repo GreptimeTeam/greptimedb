@@ -25,7 +25,7 @@ use store_api::logstore::LogStore;
 
 use super::*;
 use crate::object_store_wal::ObjectStoreLogStore;
-use crate::object_store_wal::format::{ChainLink, Header, Record, encode_object};
+use crate::object_store_wal::format::{ChainLink, FormatVersion, Header, Record, encode_object};
 use crate::object_store_wal::io::ListedObject;
 
 const PREFIX: &str = "wal/datanodes/1/epochs/0";
@@ -52,6 +52,7 @@ async fn put(
 ) {
     let object = encode_object(
         Header {
+            version: FormatVersion::V1,
             object_seq: seq,
             epoch,
             prev: prev.map(|(object_seq, epoch)| ChainLink { object_seq, epoch }),
@@ -206,16 +207,24 @@ fn expected(records: &[Record]) -> Vec<Entry> {
 #[tokio::test]
 async fn test_reader_reads_existing_store_without_modifying_it() {
     let store = ObjectStore::new(Memory::default()).unwrap();
-    let writer =
-        ObjectStoreLogStore::try_new(store.clone(), &ObjectStoreWalConfig::default(), 1, 0)
-            .await
-            .unwrap();
+    // Early sealing is off, so the writer does not change the process-wide gauge
+    // that the store tests compare.
+    let default = ObjectStoreWalConfig::default();
+    let config = ObjectStoreWalConfig {
+        durable_batch_wait: default.flush_interval,
+        ..default
+    };
+    let writer = ObjectStoreLogStore::try_new(store.clone(), &config, 1, 0)
+        .await
+        .unwrap();
     let provider = Provider::object_store_provider(region(), PREFIX.to_string());
     let entry = writer
         .entry(b"durable".to_vec(), 0, region(), &provider)
         .unwrap();
     writer.append_batch(vec![entry]).await.unwrap();
     let last = writer.latest_entry_id(&provider).unwrap();
+    // A running writer deletes reclaimable objects in the background.
+    writer.stop().await.unwrap();
     let io = ObjectStoreIo::new(store.clone(), PREFIX).unwrap();
     let before = io.list().await.unwrap();
     let registry = ObjectStoreWalReaders::new(store);
@@ -243,7 +252,6 @@ async fn test_reader_reads_existing_store_without_modifying_it() {
         );
     }
     assert_eq!(before, io.list().await.unwrap());
-    writer.stop().await.unwrap();
 }
 
 #[tokio::test]
@@ -867,6 +875,7 @@ async fn test_changed_listing_metadata_refetches_index() {
     let before = observed.gets.lock().unwrap()[&1];
     let replacement = encode_object(
         Header {
+            version: FormatVersion::V1,
             object_seq: 1,
             epoch: 1,
             prev: None,

@@ -332,6 +332,12 @@ impl KvCacheInvalidator for CachedKvBackend {
         self.cache.invalidate(key).await;
         debug!("invalidated cache key: {}", String::from_utf8_lossy(key));
     }
+
+    fn invalidate_all(&self) {
+        self.create_new_version();
+        self.cache.invalidate_all();
+        debug!("invalidated all cache keys");
+    }
 }
 
 impl CachedKvBackend {
@@ -490,8 +496,11 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use async_trait::async_trait;
+    use common_meta::cache::{CacheRegistryBuilder, LayeredCacheRegistryBuilder};
+    use common_meta::cache_invalidator::{CacheInvalidator, KvCacheInvalidator};
     use common_meta::kv_backend::memory::MemoryKvBackend;
     use common_meta::kv_backend::read_only::ReadOnlyKvBackend;
+    use common_meta::kv_backend::test_util::MockKvBackendBuilder;
     use common_meta::kv_backend::txn::{Txn, TxnOp};
     use common_meta::kv_backend::{KvBackend, TxnService};
     use common_meta::rpc::KeyValue;
@@ -502,6 +511,7 @@ mod tests {
     };
     use dashmap::DashMap;
     use meta_client::client::MetaClientBuilder;
+    use tokio::sync::Barrier;
 
     use super::{CachedKvBackend, new_read_only_meta_kv_backend};
 
@@ -614,6 +624,63 @@ mod tests {
             assert_eq!(get_execute_times.load(Ordering::SeqCst), 3);
             assert_eq!(batch_get_execute_times.load(Ordering::SeqCst), 2);
         }
+    }
+
+    #[tokio::test]
+    async fn test_layered_registry_invalidates_all_cached_keys() {
+        let inner = Arc::new(MemoryKvBackend::new());
+        let cached = Arc::new(CachedKvBackend::wrap(inner.clone()));
+        let registry = LayeredCacheRegistryBuilder::default()
+            .add_cache_registry(
+                CacheRegistryBuilder::default()
+                    .add_cache(cached.clone())
+                    .build(),
+            )
+            .build();
+        add_some_vals(inner.as_ref()).await;
+        for key in [b"k1", b"k2"] {
+            assert!(cached.get(key).await.unwrap().is_some());
+            inner.delete(key, false).await.unwrap();
+            assert!(cached.get(key).await.unwrap().is_some());
+        }
+
+        registry.invalidate_all().unwrap();
+        for key in [b"k1", b"k2"] {
+            assert!(cached.get(key).await.unwrap().is_none());
+        }
+        assert!(inner.get(b"k3").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn test_invalidate_all_evicts_in_flight_get() {
+        let barrier = Arc::new(Barrier::new(2));
+        let reader = barrier.clone();
+        let inner = MockKvBackendBuilder::default()
+            .range_async_fn(Arc::new(move |req| {
+                let reader = reader.clone();
+                Box::pin(async move {
+                    reader.wait().await;
+                    reader.wait().await;
+                    Ok(RangeResponse {
+                        kvs: vec![KeyValue {
+                            key: req.key,
+                            value: b"old".to_vec(),
+                        }],
+                        more: false,
+                    })
+                })
+            }))
+            .build()
+            .unwrap();
+        let cached = CachedKvBackend::wrap(Arc::new(inner));
+        let (result, ()) = tokio::join!(cached.get(b"k1"), async {
+            // Invalidate after the fetch starts, before its result can enter Moka.
+            barrier.wait().await;
+            KvCacheInvalidator::invalidate_all(&cached);
+            barrier.wait().await;
+        });
+        assert_eq!(result.unwrap().unwrap().value, b"old");
+        assert!(cached.cache().get(b"k1".as_slice()).await.is_none());
     }
 
     #[tokio::test]

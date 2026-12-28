@@ -23,9 +23,9 @@ use datatypes::series::histogram::{
     BucketSideView, CounterResetHint, HistogramBatchBuilder, HistogramView,
 };
 use datatypes::series::samples::{
-    HistogramSamples, SampleRef, Samples, Series, SeriesFields, SeriesSchema,
+    FieldSpec, HistogramSamples, SampleRef, Samples, Series, SeriesFields, SeriesSchema,
 };
-use datatypes::series::time::{EvalGrid, GridRange, GridSpan, GridSpec, TimeAxis};
+use datatypes::series::time::{EvalGrid, GridRange, GridSpan, TimeAxis};
 use datatypes::series::{Label, SeriesLabels};
 use rand::Rng;
 
@@ -34,10 +34,20 @@ use crate::histogram_eval::float_histogram::FloatHistogram;
 /// Values by absolute grid index, then by field; `None` is missing.
 pub(crate) type Dense = Vec<Vec<Option<f64>>>;
 
+/// A schema of `fields` float fields named `f0`, `f1`, ... over `grid`.
+pub(crate) fn field_schema(fields: usize, grid: &Arc<EvalGrid>) -> Arc<SeriesSchema> {
+    Arc::new(SeriesSchema {
+        fields: (0..fields)
+            .map(|index| FieldSpec {
+                name: Arc::from(format!("f{index}")),
+            })
+            .collect::<Vec<_>>()
+            .into(),
+        eval_grid: Some(grid.clone()),
+    })
+}
+
 /// Expands a grid series to a dense matrix over its whole grid.
-///
-/// The axis names the absolute position of every row, so a series of several runs expands to the
-/// same matrix a dense one would.
 pub(crate) fn expand(series: &Series) -> Dense {
     let Some(grid) = series.time.grid() else {
         panic!("expected a grid series, got {:?}", series.time);
@@ -50,12 +60,11 @@ pub(crate) fn expand(series: &Series) -> Dense {
         .collect::<Vec<_>>();
     for (position, row) in series.time.positions() {
         for (field_index, field) in cursors.iter_mut().enumerate() {
-            dense[position][field_index] =
-                match field.at(row).expect("the axis and the fields are aligned") {
-                    SampleRef::Missing => None,
-                    SampleRef::Float(value) => Some(value),
-                    SampleRef::Histogram(_) => panic!("unexpected histogram sample"),
-                };
+            dense[position][field_index] = match field.at(row) {
+                SampleRef::Missing => None,
+                SampleRef::Float(value) => Some(value),
+                SampleRef::Histogram(_) => panic!("unexpected histogram sample"),
+            };
         }
     }
     dense
@@ -111,9 +120,6 @@ fn assert_series_matches(
     let Some(grid) = actual.time.grid() else {
         panic!("expected a grid series, got {:?}", actual.time);
     };
-    // Trimmed means: the carried rows start at the first valid position and end at the last, and
-    // there is one row per valid position. A series of several runs satisfies both only when it
-    // carries the same positions.
     assert_eq!(
         (actual.time.first_position(), actual.time.last_position()),
         (Some(first), Some(last)),
@@ -135,12 +141,8 @@ fn assert_series_matches(
     assert_eq!(bits(&expand(actual)), bits(expected), "{context}");
 }
 
-/// Stitches the pieces of one series back into a dense matrix over the whole grid.
-///
-/// A result only carries the positions holding a value, and a stream may hand it out as several
-/// pieces, so comparing against a dense expectation means putting them back together. Two pieces
-/// covering one position would be a protocol violation, so it fails here rather than silently
-/// overwriting.
+/// Stitches the pieces of one series back into a dense matrix over the whole grid; panics when two
+/// pieces cover one position.
 pub(crate) fn stitch(pieces: &[Series]) -> Dense {
     let mut dense: Option<Dense> = None;
     for piece in pieces {
@@ -156,7 +158,7 @@ pub(crate) fn stitch(pieces: &[Series]) -> Dense {
             .collect::<Vec<_>>();
         for (position, row) in piece.time.positions() {
             for (field, cursor) in cursors.iter_mut().enumerate() {
-                let sample = cursor.at(row).expect("the axis and the fields are aligned");
+                let sample = cursor.at(row);
                 let target = &mut dense[position][field];
                 assert!(
                     target.is_none() || matches!(sample, SampleRef::Missing),
@@ -174,9 +176,6 @@ pub(crate) fn stitch(pieces: &[Series]) -> Dense {
 }
 
 /// The `(start, len)` of every run of one series, in grid order.
-///
-/// A series names the rows it carries through its axis, so a result of several runs reports one
-/// entry per run and never the envelope: the positions between two runs hold no row.
 pub(crate) fn run_ranges(series: &Series) -> Vec<(usize, usize)> {
     if series.time.grid().is_none() {
         panic!("expected a grid series, got {:?}", series.time);
@@ -194,11 +193,8 @@ pub(crate) fn piece_ranges(pieces: &[Series]) -> Vec<(usize, usize)> {
     pieces.iter().flat_map(run_ranges).collect()
 }
 
-/// Asserts `actual` -- one series, or none -- reproduces `expected` over the grid.
-///
-/// A result carries only the positions that hold a value, so its rows may form several runs: the
-/// comparison expands it over the grid and checks it covers exactly the valued positions. `None`
-/// means no row survived, which is only right when `expected` holds no value either.
+/// Asserts `actual` covers exactly the valued positions of `expected` with the same values; `None`
+/// matches an `expected` without values.
 pub(crate) fn assert_result_eq(actual: Option<&Series>, expected: &Dense, metric: &SeriesLabels) {
     match actual {
         Some(actual) => assert_pieces_eq(std::slice::from_ref(actual), expected, metric),
@@ -219,7 +215,6 @@ pub(crate) fn assert_pieces_eq(pieces: &[Series], expected: &Dense, metric: &Ser
         .map(|(index, _)| index)
         .collect();
     if valued.is_empty() {
-        // Nothing holds a value anywhere, so there is no piece at all -- not one piece of nulls.
         assert!(
             pieces.is_empty(),
             "expected no pieces, got {}",
@@ -246,11 +241,7 @@ pub(crate) fn assert_pieces_eq(pieces: &[Series], expected: &Dense, metric: &Ser
     );
 }
 
-/// The points of each label set of `pieces`, folded back into one dense point map first.
-///
-/// An operator hands out one series per logical output, and a stream may hand one of them over as
-/// several chunks, while a fixture pins dense points, so the pieces of a label set are joined
-/// before comparing.
+/// The points of each label set of `pieces`, joining the chunks of one label set.
 pub(crate) fn points_by_labels(pieces: Vec<Series>) -> std::collections::BTreeMap<Labels, Points> {
     crate::golden::fold_pieces(pieces)
         .iter()
@@ -300,7 +291,7 @@ pub(crate) type Points = BTreeMap<usize, u64>;
 
 /// A case of a fixture written by a promql-compat `narthex-golden-*` command.
 pub(crate) struct GoldenCase {
-    /// The operation and its tab-separated arguments.
+    /// The operation and its arguments.
     pub(crate) spec: Vec<String>,
     pub(crate) grid: Arc<EvalGrid>,
     pub(crate) inputs: Vec<(Labels, Points)>,
@@ -312,71 +303,83 @@ pub(crate) struct GoldenCase {
     pub(crate) result_histograms: BTreeMap<Labels, BTreeMap<usize, String>>,
 }
 
-/// Parses a fixture whose label pairs are separated by `|`.
+/// Parses a fixture whose label pairs are separated by `|` and operation arguments by tabs.
 pub(crate) fn golden_cases(text: &str) -> Vec<GoldenCase> {
-    let labels = |text: &str| -> Labels {
-        text.split('|')
-            .filter(|pair| *pair != "-")
-            .map(|pair| {
-                let (name, value) = pair.split_once('=').unwrap();
-                (name.to_string(), value.to_string())
-            })
-            .collect()
-    };
-    let points = |text: &str| -> (Points, BTreeMap<usize, String>) {
-        let mut floats = Points::new();
-        let mut histograms = BTreeMap::new();
-        for point in text.split_whitespace() {
-            let (index, value) = point.split_once(':').unwrap();
-            let index = index.parse().unwrap();
-            if let Some(histogram) = value.strip_prefix('H') {
-                histograms.insert(index, histogram.to_string());
-            } else {
-                floats.insert(index, u64::from_str_radix(value, 16).unwrap());
-            }
-        }
-        (floats, histograms)
-    };
+    parse_cases(text, '|', |spec| {
+        spec.split('\t').map(str::to_string).collect()
+    })
+}
+
+/// Parses a `narthex-golden-vector` fixture, whose label pairs are separated by `,` and
+/// operation arguments by spaces.
+pub(crate) fn vector_golden_cases(text: &str) -> Vec<GoldenCase> {
+    let cases = parse_cases(text, ',', |spec| {
+        spec.split_whitespace().map(str::to_string).collect()
+    });
+    // The vector checks read float points only.
+    assert!(
+        cases.iter().all(|case| {
+            case.histograms.iter().all(BTreeMap::is_empty) && case.result_histograms.is_empty()
+        }),
+        "a vector fixture carries histogram points"
+    );
+    cases
+}
+
+fn parse_cases(
+    text: &str,
+    label_separator: char,
+    spec_of: fn(&str) -> Vec<String>,
+) -> Vec<GoldenCase> {
     let mut cases = Vec::new();
-    for case in text.split("end\n").filter(|case| case.contains("case ")) {
-        let lines: Vec<&str> = case.lines().filter(|line| !line.starts_with('#')).collect();
-        let spec = lines[0].strip_prefix("case ").unwrap();
-        let grid: Vec<i64> = lines[1]
-            .split_whitespace()
-            .skip(1)
-            .map(|value| value.parse().unwrap())
-            .collect();
-        let grid = GridSpec::try_new(grid[0], grid[1], grid[2] as u64).unwrap();
+    for block in crate::golden::blocks(text) {
         let mut inputs = Vec::new();
         let mut histograms = Vec::new();
+        let mut results = BTreeMap::new();
         let mut result_histograms = BTreeMap::new();
-        let mut outcome = Ok(BTreeMap::new());
-        for line in &lines[2..] {
-            if let Some(message) = line.strip_prefix("error ") {
-                outcome = Err(message.to_string());
-                continue;
+        for line in &block.lines {
+            let mut floats = Points::new();
+            let mut histogram_points = BTreeMap::new();
+            for &(index, value) in &line.points {
+                let index = crate::golden::grid_index(index);
+                match value.strip_prefix('H') {
+                    Some(histogram) => {
+                        histogram_points.insert(index, histogram.to_string());
+                    }
+                    None => {
+                        floats.insert(index, u64::from_str_radix(value, 16).unwrap());
+                    }
+                }
             }
-            let (kind, rest) = line.split_once(' ').unwrap();
-            let (series_labels, series_points) = rest.split_once(" ;").unwrap();
-            let (floats, histogram_points) = points(series_points);
-            let entry = (labels(series_labels), floats);
-            match kind {
+            let labels = line.labels(label_separator);
+            match line.kind {
                 "series" => {
-                    inputs.push(entry);
+                    inputs.push((labels, floats));
                     histograms.push(histogram_points);
                 }
                 "result" => {
                     if !histogram_points.is_empty() {
-                        result_histograms.insert(entry.0.clone(), histogram_points);
+                        result_histograms.insert(labels.clone(), histogram_points);
                     }
-                    outcome.as_mut().unwrap().insert(entry.0, entry.1);
+                    results.insert(labels, floats);
                 }
                 other => panic!("unexpected line {other}"),
             }
         }
+        let outcome = match block.error {
+            Some(message) => {
+                assert!(
+                    results.is_empty(),
+                    "{}: an error case has results",
+                    block.header
+                );
+                Err(message.to_string())
+            }
+            None => Ok(results),
+        };
         cases.push(GoldenCase {
-            spec: spec.split('\t').map(str::to_string).collect(),
-            grid: Arc::new(EvalGrid::try_new(grid).unwrap()),
+            spec: spec_of(block.header),
+            grid: Arc::new(EvalGrid::try_new(block.grid).unwrap()),
             inputs,
             histograms,
             outcome,
@@ -414,10 +417,8 @@ pub(crate) fn labels_of(metric: &SeriesLabels) -> Labels {
     labels
 }
 
-/// A single-field series of `schema` holding `points`; `None` without points.
-///
-/// Built directly rather than through the builder: this is an *input* to an operator, so a hole
-/// stays a null inside one series instead of cutting it into pieces.
+/// A single-field dense series of `schema` holding `points`, holes as nulls; `None` without
+/// points.
 pub(crate) fn series_of(
     schema: &Arc<SeriesSchema>,
     labels: &Labels,
@@ -440,13 +441,8 @@ pub(crate) fn series_of(
     )
 }
 
-/// A single-field series of `schema` holding `points` on an axis that skips the positions between
-/// them: one run per maximal stretch of consecutive keys.
-///
-/// This is a series of several grid runs, the shape an input can already have; it is built by hand
-/// here because the builder is the thing under test. The field holds one row per key, in key
-/// order, so a consumer that forgets to read the axis will read the wrong values rather than
-/// merely a shorter series.
+/// A single-field series of `schema` holding `points` on a sparse axis, one run per stretch of
+/// consecutive keys. Built by hand because the builder is under test.
 pub(crate) fn sparse_series(
     schema: &Arc<SeriesSchema>,
     labels: &Labels,
@@ -471,8 +467,6 @@ pub(crate) fn sparse_series(
         Series::try_new(
             schema,
             metric_of(labels),
-            // A one-run axis is the dense fast path, so a sparse fixture of one run is the same
-            // series either shape would build.
             time,
             SeriesFields::one(Samples::from_float(values)),
         )
@@ -490,11 +484,9 @@ pub(crate) fn points_of(series: &Series) -> Points {
     series
         .time
         .positions()
-        .filter_map(|(position, row)| {
-            match cursor.at(row).expect("the axis and the fields are aligned") {
-                SampleRef::Float(value) => Some((position, canonical_bits(value))),
-                _ => None,
-            }
+        .filter_map(|(position, row)| match cursor.at(row) {
+            SampleRef::Float(value) => Some((position, canonical_bits(value))),
+            _ => None,
         })
         .collect()
 }

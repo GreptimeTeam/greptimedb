@@ -19,9 +19,8 @@ use axum::body::Bytes;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use serde::{Deserialize, Serialize};
+use servers_api::error::{InvalidParameterSnafu, ParseJsonSnafu, Result};
 use snafu::{ResultExt, ensure};
-
-use crate::error::{InvalidParameterSnafu, ParseJsonSnafu, Result};
 
 #[axum_macros::debug_handler]
 pub(super) async fn set_enabled_handler(body: Bytes) -> Result<impl IntoResponse> {

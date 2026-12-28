@@ -12,52 +12,30 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
-use arrow::array::{ArrayRef, BinaryViewArray, new_null_array};
+use arrow::array::{ArrayRef, BinaryViewArray, BooleanArray, new_null_array};
+use arrow::buffer::NullBuffer;
 use arrow::compute;
 use arrow_schema::Field;
+pub use common_query::json_get::{json_object_path, parse_json_get_path};
 use datafusion_common::arrow::array::{
     Array, AsArray, BinaryViewBuilder, BooleanBuilder, Float64Builder, StringViewBuilder,
 };
 use datafusion_common::arrow::datatypes::DataType;
-use datafusion_common::{DataFusionError, Result, ScalarValue, exec_datafusion_err, exec_err};
-use datafusion_expr::{ColumnarValue, ScalarFunctionArgs, Signature, Volatility};
+use datafusion_common::{
+    DataFusionError, Result, ScalarValue, exec_datafusion_err, exec_err, plan_err,
+};
+use datafusion_expr::{
+    ColumnarValue, ExpressionPlacement, ScalarFunctionArgs, ScalarUDF, Signature, Volatility,
+};
 use datatypes::extension::json::is_json2_extension_type;
 use datatypes::vectors::json::array::JsonArray;
 use derive_more::Display;
-use jsonb::jsonpath::{JsonPath, Path, parse_json_path};
 
 use crate::function::{Function, extract_args};
 use crate::helper;
-
-/// Parses the JSONPath expression accepted by `json_get`.
-/// Keeps the legacy empty path as access to the root value.
-pub fn parse_json_get_path(path: &str) -> std::result::Result<JsonPath<'_>, jsonb::Error> {
-    if path.is_empty() {
-        return Ok(JsonPath {
-            paths: vec![Path::Root],
-        });
-    }
-    parse_json_path(path.as_bytes())
-}
-
-/// Returns object keys for an exact JSON path (e.g., `$.a.b` → `["a", "b"]`),
-/// or `None` for paths containing array access or other selectors.
-pub fn json_object_path(path: &str) -> Result<Option<Vec<String>>> {
-    Ok(parse_json_get_path(path)
-        .map_err(|e| exec_datafusion_err!("Invalid JSONPath {path:?}: {e}"))?
-        .paths
-        .into_iter()
-        .filter_map(|segment| match segment {
-            Path::Root => None,
-            Path::DotField(name) | Path::ColonField(name) | Path::ObjectField(name) => {
-                Some(Some(name.into_owned()))
-            }
-            _ => Some(None),
-        })
-        .collect())
-}
+use crate::scalars::udf::{create_udf, create_udf_with_placement};
 
 trait JsonGetResultBuilder {
     fn append_value(&mut self, value: &[u8]) -> Result<()>;
@@ -296,10 +274,12 @@ fn json_struct_get(array: &ArrayRef, path: &str, with_type: &DataType) -> Result
         return exec_err!("JSONPath {path:?} is not supported for Struct input");
     };
 
-    let mut curr = array.clone();
+    let mut curr = Arc::clone(array);
+    let mut parent_nulls = None;
 
     for (idx, segment) in segments.iter().enumerate() {
         if curr.data_type().is_binary() {
+            curr = apply_parent_nulls(curr, parent_nulls.take())?;
             let target = nested_projection_type(&segments[idx..], with_type);
             curr = JsonArray::from(&curr)
                 .project_to(&target)
@@ -309,12 +289,16 @@ fn json_struct_get(array: &ArrayRef, path: &str, with_type: &DataType) -> Result
         let Some(json) = curr.as_struct_opt() else {
             return exec_err!("unknown JSON array datatype: {}", curr.data_type());
         };
-        let Some(sub_json) = json.column_by_name(segment.as_ref()) else {
+        let Some(child) = json.column_by_name(segment) else {
             return Ok(new_null_array(with_type, array.len()));
         };
-        curr = sub_json.clone();
+        if json.null_count() != 0 {
+            parent_nulls = NullBuffer::union(parent_nulls.as_ref(), json.nulls());
+        }
+        curr = Arc::clone(child);
     }
 
+    let curr = apply_parent_nulls(curr, parent_nulls)?;
     if curr.data_type() == with_type {
         Ok(curr)
     } else {
@@ -322,6 +306,17 @@ fn json_struct_get(array: &ArrayRef, path: &str, with_type: &DataType) -> Result
             .project_to(with_type)
             .map_err(|e| exec_datafusion_err!("{e}"))
     }
+}
+
+/// Masks only the selected leaf, preserving the values shared by dictionary batches.
+fn apply_parent_nulls(array: ArrayRef, parent: Option<NullBuffer>) -> Result<ArrayRef> {
+    let Some(parent) = parent else {
+        return Ok(array);
+    };
+    Ok(compute::nullif(
+        array.as_ref(),
+        &BooleanArray::from(!parent.inner()),
+    )?)
 }
 
 /// Builds a nested struct type for projecting the remaining JSON path.
@@ -346,7 +341,24 @@ pub struct JsonGetWithType {
 }
 
 impl JsonGetWithType {
-    pub const NAME: &'static str = "json_get";
+    pub const NAME: &'static str = common_query::json_get::NAME;
+
+    pub fn udf() -> Arc<ScalarUDF> {
+        static UDF: LazyLock<Arc<ScalarUDF>> =
+            LazyLock::new(|| Arc::new(create_udf(Arc::new(JsonGetWithType::default()))));
+        Arc::clone(&UDF)
+    }
+
+    /// Used after the optimizer has checked that this extraction can move to its input.
+    pub fn pushdown_udf() -> Arc<ScalarUDF> {
+        static UDF: LazyLock<Arc<ScalarUDF>> = LazyLock::new(|| {
+            Arc::new(create_udf_with_placement(
+                Arc::new(JsonGetWithType::default()),
+                ExpressionPlacement::MoveTowardsLeafNodes,
+            ))
+        });
+        Arc::clone(&UDF)
+    }
 }
 
 impl Default for JsonGetWithType {
@@ -354,6 +366,23 @@ impl Default for JsonGetWithType {
         Self {
             signature: Signature::variadic_any(Volatility::Immutable),
         }
+    }
+}
+
+// A dictionary is a physical choice made after planning, never a JSON type hint.
+fn contains_dictionary(ty: &DataType) -> bool {
+    match ty {
+        DataType::Dictionary(_, _) => true,
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|field| contains_dictionary(field.data_type())),
+        DataType::List(field)
+        | DataType::ListView(field)
+        | DataType::LargeList(field)
+        | DataType::LargeListView(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::Map(field, _) => contains_dictionary(field.data_type()),
+        _ => false,
     }
 }
 
@@ -372,17 +401,14 @@ impl Function for JsonGetWithType {
         &self,
         args: datafusion_expr::ReturnFieldArgs<'_>,
     ) -> datafusion_common::Result<Arc<Field>> {
-        match args.scalar_arguments.get(2) {
-            Some(Some(v)) => {
-                let mut data_type = v.data_type();
-                if matches!(data_type, DataType::Utf8 | DataType::LargeUtf8) {
-                    data_type = DataType::Utf8View;
-                }
-
-                Ok(Arc::new(Field::new(self.name(), data_type, true)))
+        let ty = match args.arg_fields.get(2).map(|f| f.data_type()) {
+            Some(ty) if contains_dictionary(ty) => {
+                return plan_err!("json_get does not accept a dictionary return type hint");
             }
-            _ => Ok(Arc::new(Field::new(self.name(), DataType::Utf8View, true))),
-        }
+            None | Some(DataType::Utf8 | DataType::LargeUtf8) => DataType::Utf8View,
+            Some(ty) => ty.clone(),
+        };
+        Ok(Arc::new(Field::new(self.name(), ty, true)))
     }
 
     fn signature(&self) -> &Signature {
@@ -412,31 +438,26 @@ impl Function for JsonGetWithType {
             );
         };
 
-        let with_type = args
-            .args
-            .get(2)
-            .map(|x| x.data_type())
-            .unwrap_or(DataType::Utf8View);
-
+        let with_type = args.return_field.data_type();
         let result = match arg0.data_type() {
             DataType::Binary | DataType::LargeBinary | DataType::BinaryView => {
                 let arg0 = compute::cast(&arg0, &DataType::BinaryView)?;
                 let is_json2 = args.arg_fields.first().is_some_and(is_json2_extension_type);
 
                 // Share integer conversion with JSON2: truncate floats and reject decimal strings.
-                if is_json2 || with_type == DataType::Int64 {
+                if is_json2 || with_type == &DataType::Int64 {
                     let mut builder = BinaryViewBuilder::with_capacity(len);
                     jsonb_get(arg0.as_binary_view(), path, &mut builder)?;
                     JsonArray::from(&builder.build())
-                        .project_to(&with_type)
+                        .project_to(with_type)
                         .map_err(|e| exec_datafusion_err!("{e}"))?
                 } else {
-                    let mut builder = result_builder(len, &with_type)?;
+                    let mut builder = result_builder(len, with_type)?;
                     jsonb_get(arg0.as_binary_view(), path, builder.as_mut())?;
                     builder.build()
                 }
             }
-            DataType::Struct(_) => json_struct_get(&arg0, path, &with_type)?,
+            DataType::Struct(_) => json_struct_get(&arg0, path, with_type)?,
             _ => {
                 return exec_err!("JSON_GET not supported argument type {}", arg0.data_type());
             }
@@ -527,7 +548,8 @@ impl Function for JsonGetObject {
 mod tests {
     use std::sync::Arc;
 
-    use arrow::array::{BooleanArray, Int64Array, StructArray};
+    use arrow::array::{BooleanArray, DictionaryArray, Int64Array, StructArray, UInt16Array};
+    use arrow::datatypes::UInt16Type;
     use arrow_schema::{Field, Fields};
     use datafusion_common::ScalarValue;
     use datafusion_common::arrow::array::{BinaryArray, BinaryViewArray, StringArray};
@@ -537,6 +559,59 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+
+    #[test]
+    fn dictionary_hint_in_json_container() {
+        let dict = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+        let list = DataType::List(Arc::new(Field::new("item", dict, true)));
+        let object = DataType::Struct(vec![Field::new("events", list, true)].into());
+        assert!(contains_dictionary(&object));
+        assert!(!contains_dictionary(&DataType::Utf8View));
+    }
+
+    #[test]
+    fn nested_parent_nulls_preserve_dictionary_values() -> Result<()> {
+        let leaf: ArrayRef = Arc::new(DictionaryArray::try_new(
+            UInt16Array::from(vec![Some(0), Some(0), Some(0), None]),
+            Arc::new(StringArray::from(vec!["post"])),
+        )?);
+
+        let wrap = |name: &str, child: ArrayRef, validity: Vec<bool>| -> Result<ArrayRef> {
+            Ok(Arc::new(StructArray::try_new(
+                vec![Field::new(name, child.data_type().clone(), true)].into(),
+                vec![child],
+                Some(NullBuffer::from(validity)),
+            )?))
+        };
+        for child in [
+            Arc::clone(&leaf),
+            compute::cast(&leaf, &DataType::Utf8View)?,
+        ] {
+            let is_dictionary = child.data_type() == leaf.data_type();
+            let event = wrap("kind", child, vec![true, true, false, true])?;
+            let payload = wrap("event", event, vec![true, false, true, true])?;
+            let plain = json_struct_get(&payload, "$.event.kind", &DataType::Utf8View)?;
+            assert_eq!(
+                plain.as_string_view().iter().collect::<Vec<_>>(),
+                [Some("post"), None, None, None]
+            );
+            if is_dictionary {
+                let result = json_struct_get(&payload, "$.event.kind", leaf.data_type())?;
+                let dictionary = result.as_dictionary::<UInt16Type>();
+                assert_eq!(
+                    dictionary.keys().iter().collect::<Vec<_>>(),
+                    [Some(0), None, None, None]
+                );
+                let original = leaf.as_dictionary::<UInt16Type>();
+                assert!(dictionary.keys().values().ptr_eq(original.keys().values()));
+                let values = dictionary.values().as_string::<i32>();
+                let source = original.values().as_string::<i32>();
+                assert!(values.values().ptr_eq(source.values()));
+                assert!(values.offsets().inner().ptr_eq(source.offsets().inner()));
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_json_get_int_conversion() -> Result<()> {
@@ -585,93 +660,6 @@ mod tests {
             }
         }
         Ok(())
-    }
-
-    #[test]
-    fn test_parse_json_get_path_expression() -> std::result::Result<(), Box<dyn std::error::Error>>
-    {
-        for expression in [
-            "$.l[0]",
-            "$.l[*]",
-            "$.o.*",
-            "$.l[0 to 2]",
-            "$.l ? (@.a == 1)",
-        ] {
-            let parsed = parse_json_get_path(expression).map_err(|e| e.to_string())?;
-            assert_eq!(
-                parsed,
-                parse_json_path(expression.as_bytes()).map_err(|e| e.to_string())?
-            );
-            assert_eq!(json_object_path(expression)?, None);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn test_json_object_path() -> Result<()> {
-        for path in ["a.b", "$.a.b", r#"$ ."a"."b""#, r#"["a"]["b"]"#] {
-            assert_eq!(json_object_path(path)?, Some(vec!["a".into(), "b".into()]));
-        }
-        for (path, field) in [
-            (r#"$."a.b""#, "a.b"),
-            (r#"$."a\"b""#, "a\"b"),
-            (r#"$."a\\b""#, "a\\b"),
-            (r#"["a.b"]"#, "a.b"),
-            (r#"["a\"b"]"#, "a\"b"),
-            (r#"["a\\b"]"#, "a\\b"),
-            (r#"["a[0]"]"#, "a[0]"),
-        ] {
-            assert_eq!(json_object_path(path)?, Some(vec![field.into()]), "{path}");
-        }
-        for path in ["a[0]", "a[*]", "a.*", "$ ? (@.a == 1)"] {
-            assert_eq!(json_object_path(path)?, None, "{path}");
-        }
-        assert!(json_object_path("a[").is_err());
-        assert_eq!(json_object_path("$")?, Some(vec![]));
-        Ok(())
-    }
-
-    #[test]
-    fn test_parse_json_get_path_unterminated_quotes() {
-        for path in [
-            r#"$."a"#,
-            r#""a"#,
-            r#"$["a"#,
-            r#"$."a\""#,
-            r#"$."a\\"#,
-            r#"$."\u0061"#,
-            r#"$."中文"#,
-            r#"$.a ? (@ == "value"#,
-        ] {
-            assert!(
-                matches!(
-                    parse_json_get_path(path),
-                    Err(jsonb::Error::InvalidJsonPath)
-                ),
-                "{path}",
-            );
-        }
-    }
-
-    #[test]
-    fn test_parse_json_get_path_quoted_keys() {
-        for path in [
-            r#"$."a.b""#,
-            r#""a.b""#,
-            r#""a\"b""#,
-            r#""a\\b""#,
-            r#"$["a\"b"]"#,
-            r#"["a\\b"]"#,
-            r#"$.a."""#,
-            r#"$."""#,
-            r#"$[""]"#,
-        ] {
-            assert_eq!(
-                parse_json_get_path(path),
-                parse_json_path(path.as_bytes()),
-                "{path}",
-            );
-        }
     }
 
     #[test]

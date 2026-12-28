@@ -178,7 +178,7 @@ pub(crate) fn spawn_compact_stream(
 }
 
 /// Aborts a task when its consumer is dropped before the end.
-struct AbortOnDrop(AbortHandle);
+pub(crate) struct AbortOnDrop(pub(crate) AbortHandle);
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {

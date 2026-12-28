@@ -27,35 +27,27 @@
 //! We stores fields in the same order as [RegionMetadata::field_columns()](store_api::metadata::RegionMetadata::field_columns()).
 
 use std::borrow::Borrow;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use api::v1::SemanticType;
 use common_time::Timestamp;
 use datafusion_common::ScalarValue;
-use datatypes::arrow::array::{
-    ArrayRef, BinaryArray, BinaryDictionaryBuilder, DictionaryArray, UInt64Array,
-};
+use datatypes::arrow::array::{ArrayRef, BinaryDictionaryBuilder, DictionaryArray, UInt64Array};
 use datatypes::arrow::datatypes::{DataType as ArrowDataType, SchemaRef, UInt32Type};
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::prelude::DataType;
 use datatypes::types::json_type::JsonNativeType;
-use datatypes::vectors::Helper;
-use mito_codec::row_converter::{
-    CompositeValues, PrimaryKeyCodec, SortField, build_primary_key_codec_with_fields,
-};
+use mito_codec::row_converter::{SortField, build_primary_key_codec_with_fields};
 use parquet::file::metadata::{ParquetMetaData, RowGroupMetaData};
 use parquet::file::statistics::Statistics;
 use parquet::schema::types::SchemaDescriptor;
-use snafu::{OptionExt, ResultExt, ensure};
+use snafu::ResultExt;
 use store_api::metadata::{ColumnMetadata, RegionMetadataRef};
 use store_api::storage::{ColumnId, NestedPath, SequenceNumber};
 
-use crate::error::{
-    ConvertVectorSnafu, DecodeSnafu, InvalidRecordBatchSnafu, NewRecordBatchSnafu, Result,
-};
+use crate::error::{NewRecordBatchSnafu, Result};
 use crate::read::read_columns::ReadColumns;
-use crate::read::{Batch, BatchBuilder, BatchColumn};
 use crate::sst::file::{FileMeta, FileTimeRange};
 use crate::sst::parquet::read_columns::{ParquetReadColumn, ParquetReadColumns};
 use crate::sst::to_sst_arrow_schema;
@@ -153,13 +145,36 @@ pub(crate) fn column_values_by_type(
     column_index: usize,
     is_min: bool,
 ) -> Option<ArrayRef> {
-    let column_index =
-        scalar_leaf_index(row_groups.first()?.borrow().schema_descr(), column_index)?;
+    let leaf_index = scalar_leaf_index(row_groups.first()?.borrow().schema_descr(), column_index)?;
+    leaf_values(row_groups, data_type, leaf_index, is_min, false)
+}
+
+/// Returns min/max values of the parquet leaf at `leaf_index` as `data_type`.
+///
+/// A row group without usable bounds contributes a typed NULL, so statistics of mixed
+/// availability still produce one array of the expected Arrow type. JSON leaf strings use
+/// `Utf8View`.
+pub(crate) fn leaf_values_by_type(
+    row_groups: &[impl Borrow<RowGroupMetaData>],
+    data_type: &ArrowDataType,
+    leaf_index: usize,
+    is_min: bool,
+) -> Option<ArrayRef> {
+    leaf_values(row_groups, data_type, leaf_index, is_min, true)
+}
+
+fn leaf_values(
+    row_groups: &[impl Borrow<RowGroupMetaData>],
+    data_type: &ArrowDataType,
+    leaf_index: usize,
+    is_min: bool,
+    typed_strings: bool,
+) -> Option<ArrayRef> {
     let null_scalar: ScalarValue = data_type.try_into().ok()?;
     let scalar_values = row_groups
         .iter()
         .map(|meta| {
-            let stats = meta.borrow().column(column_index).statistics()?;
+            let stats = meta.borrow().column(leaf_index).statistics()?;
             match stats {
                 Statistics::Boolean(s) => Some(ScalarValue::Boolean(Some(if is_min {
                     *s.min_opt()?
@@ -200,7 +215,10 @@ pub(crate) fn column_values_by_type(
                         s.max_bytes_opt()?
                     };
                     let s = String::from_utf8(bytes.to_vec()).ok();
-                    Some(ScalarValue::Utf8(s))
+                    Some(match data_type {
+                        ArrowDataType::Utf8View if typed_strings => ScalarValue::Utf8View(s),
+                        _ => ScalarValue::Utf8(s),
+                    })
                 }
                 Statistics::FixedLenByteArray(_) => None,
             }
@@ -217,10 +235,17 @@ pub(crate) fn column_null_counts(
     row_groups: &[impl Borrow<RowGroupMetaData>],
     column_index: usize,
 ) -> Option<ArrayRef> {
-    let column_index =
-        scalar_leaf_index(row_groups.first()?.borrow().schema_descr(), column_index)?;
+    let leaf_index = scalar_leaf_index(row_groups.first()?.borrow().schema_descr(), column_index)?;
+    leaf_null_counts(row_groups, leaf_index)
+}
+
+/// Returns null counts of the parquet leaf at `leaf_index`.
+pub(crate) fn leaf_null_counts(
+    row_groups: &[impl Borrow<RowGroupMetaData>],
+    leaf_index: usize,
+) -> Option<ArrayRef> {
     let values = row_groups.iter().map(|meta| {
-        let col = meta.borrow().column(column_index);
+        let col = meta.borrow().column(leaf_index);
         let stat = col.statistics()?;
         stat.null_count_opt()
     });
@@ -230,7 +255,7 @@ pub(crate) fn column_null_counts(
 /// Maps a scalar root to its physical leaf. Nested roots have no root-level
 /// statistics, even with one leaf: child null counts do not describe parents.
 /// All row groups of a file share the same schema.
-fn scalar_leaf_index(schema: &SchemaDescriptor, root_index: usize) -> Option<usize> {
+pub(crate) fn scalar_leaf_index(schema: &SchemaDescriptor, root_index: usize) -> Option<usize> {
     if !schema
         .root_schema()
         .get_fields()
@@ -254,10 +279,8 @@ pub struct PrimaryKeyReadFormat {
     /// Indices of columns to read from the SST. It contains all internal columns.
     parquet_read_cols: ParquetReadColumns,
     /// Field column id to their index in the projected schema (
-    /// the schema of [Batch]).
+    /// the schema of the read batch).
     field_id_to_projected_index: HashMap<ColumnId, usize>,
-    /// Codec used to decode primary key values if eager decoding is enabled.
-    primary_key_codec: Option<Arc<dyn PrimaryKeyCodec>>,
 }
 
 impl PrimaryKeyReadFormat {
@@ -283,7 +306,6 @@ impl PrimaryKeyReadFormat {
             field_id_to_index,
             parquet_read_cols: format_projection.parquet_read_cols,
             field_id_to_projected_index: format_projection.column_id_to_projected_index,
-            primary_key_codec: None,
         }
     }
 
@@ -307,108 +329,6 @@ impl PrimaryKeyReadFormat {
     /// Gets the field id to projected index.
     pub(crate) fn field_id_to_projected_index(&self) -> &HashMap<ColumnId, usize> {
         &self.field_id_to_projected_index
-    }
-
-    /// Convert a arrow record batch into `batches`.
-    ///
-    /// The length of `override_sequence_array` must be larger than the length of the record batch.
-    /// Note that the `record_batch` may only contains a subset of columns if it is projected.
-    pub fn convert_record_batch(
-        &self,
-        record_batch: &RecordBatch,
-        override_sequence_array: Option<&ArrayRef>,
-        batches: &mut VecDeque<Batch>,
-    ) -> Result<()> {
-        debug_assert!(batches.is_empty());
-
-        // The record batch must has time index and internal columns.
-        ensure!(
-            record_batch.num_columns() >= FIXED_POS_COLUMN_NUM,
-            InvalidRecordBatchSnafu {
-                reason: format!(
-                    "record batch only has {} columns",
-                    record_batch.num_columns()
-                ),
-            }
-        );
-
-        let mut fixed_pos_columns = record_batch
-            .columns()
-            .iter()
-            .rev()
-            .take(FIXED_POS_COLUMN_NUM);
-        // Safety: We have checked the column number.
-        let op_type_array = fixed_pos_columns.next().unwrap();
-        let mut sequence_array = fixed_pos_columns.next().unwrap().clone();
-        let pk_array = fixed_pos_columns.next().unwrap();
-        let ts_array = fixed_pos_columns.next().unwrap();
-        let field_batch_columns = self.get_field_batch_columns(record_batch)?;
-
-        // Override sequence array if provided.
-        if let Some(override_array) = override_sequence_array {
-            assert!(override_array.len() >= sequence_array.len());
-            // It's fine to assign the override array directly, but we slice it to make
-            // sure it matches the length of the original sequence array.
-            sequence_array = if override_array.len() > sequence_array.len() {
-                override_array.slice(0, sequence_array.len())
-            } else {
-                override_array.clone()
-            };
-        }
-
-        // Compute primary key offsets.
-        let pk_dict_array = pk_array
-            .as_any()
-            .downcast_ref::<PrimaryKeyArray>()
-            .with_context(|| InvalidRecordBatchSnafu {
-                reason: format!("primary key array should not be {:?}", pk_array.data_type()),
-            })?;
-        let offsets = primary_key_offsets(pk_dict_array)?;
-        if offsets.is_empty() {
-            return Ok(());
-        }
-
-        // Split record batch according to pk offsets.
-        let keys = pk_dict_array.keys();
-        let pk_values = pk_dict_array
-            .values()
-            .as_any()
-            .downcast_ref::<BinaryArray>()
-            .with_context(|| InvalidRecordBatchSnafu {
-                reason: format!(
-                    "values of primary key array should not be {:?}",
-                    pk_dict_array.values().data_type()
-                ),
-            })?;
-        for (i, start) in offsets[..offsets.len() - 1].iter().enumerate() {
-            let end = offsets[i + 1];
-            let rows_in_batch = end - start;
-            let dict_key = keys.value(*start);
-            let primary_key = pk_values.value(dict_key as usize).to_vec();
-
-            let mut builder = BatchBuilder::new(primary_key);
-            builder
-                .timestamps_array(ts_array.slice(*start, rows_in_batch))?
-                .sequences_array(sequence_array.slice(*start, rows_in_batch))?
-                .op_types_array(op_type_array.slice(*start, rows_in_batch))?;
-            // Push all fields
-            for batch_column in &field_batch_columns {
-                builder.push_field(BatchColumn {
-                    column_id: batch_column.column_id,
-                    data: batch_column.data.slice(*start, rows_in_batch),
-                });
-            }
-
-            let mut batch = builder.build()?;
-            if let Some(codec) = &self.primary_key_codec {
-                let pk_values: CompositeValues =
-                    codec.decode(batch.primary_key()).context(DecodeSnafu)?;
-                batch.set_pk_values(pk_values);
-            }
-            batches.push_back(batch);
-        }
-
-        Ok(())
     }
 
     /// Returns min values of specific column in row groups.
@@ -487,30 +407,6 @@ impl PrimaryKeyReadFormat {
                 StatValues::from_stats_opt(stats)
             }
         }
-    }
-
-    /// Get fields from `record_batch`.
-    fn get_field_batch_columns(&self, record_batch: &RecordBatch) -> Result<Vec<BatchColumn>> {
-        record_batch
-            .columns()
-            .iter()
-            .zip(record_batch.schema().fields())
-            .take(record_batch.num_columns() - FIXED_POS_COLUMN_NUM) // Take all field columns.
-            .map(|(array, field)| {
-                let vector = Helper::try_into_vector(array.clone()).context(ConvertVectorSnafu)?;
-                let column = self
-                    .metadata
-                    .column_by_name(field.name())
-                    .with_context(|| InvalidRecordBatchSnafu {
-                        reason: format!("column {} not found in metadata", field.name()),
-                    })?;
-
-                Ok(BatchColumn {
-                    column_id: column.column_id,
-                    data: vector,
-                })
-            })
-            .collect()
     }
 
     /// Returns min/max values of specific tag.
@@ -609,11 +505,6 @@ impl PrimaryKeyReadFormat {
     fn time_index_position(&self) -> usize {
         self.arrow_schema.fields.len() - FIXED_POS_COLUMN_NUM
     }
-
-    /// Index of a field column by its column id.
-    pub fn field_index_by_id(&self, column_id: ColumnId) -> Option<usize> {
-        self.field_id_to_projected_index.get(&column_id).copied()
-    }
 }
 
 /// Helper to compute the projection for the SST.
@@ -628,6 +519,27 @@ pub(crate) struct FormatProjection {
 }
 
 impl FormatProjection {
+    /// Drops the time index and internal columns appended after the projected
+    /// columns, so batches hold only the projected columns. Returns false and keeps
+    /// them if the projection includes the time index.
+    pub(crate) fn drop_fixed_columns(&mut self) -> bool {
+        let num_read = self.parquet_read_cols.columns().len();
+        let Some(num_projected) = num_read.checked_sub(FIXED_POS_COLUMN_NUM) else {
+            return false;
+        };
+        if self
+            .column_id_to_projected_index
+            .values()
+            .any(|index| *index >= num_projected)
+        {
+            return false;
+        }
+        self.parquet_read_cols = ParquetReadColumns::from_deduped(
+            self.parquet_read_cols.columns()[..num_projected].to_vec(),
+        );
+        true
+    }
+
     /// Computes the projection.
     ///
     /// `id_to_index` is a mapping from column id to the index of the column in the SST.
@@ -855,8 +767,11 @@ pub(crate) fn parquet_row_group_time_range(
         }
     };
 
-    debug_assert!(min >= file_meta.time_range.0.value() && min <= file_meta.time_range.1.value());
-    debug_assert!(max >= file_meta.time_range.0.value() && max <= file_meta.time_range.1.value());
+    // The cached footer may have come from an offline replacement whose
+    // current statistics do not fit the old manifest bounds.
+    if min > max || min < file_meta.time_range.0.value() || max > file_meta.time_range.1.value() {
+        return None;
+    }
     let unit = file_meta.time_range.0.unit();
 
     Some((Timestamp::new(min, unit), Timestamp::new(max, unit)))
@@ -902,14 +817,14 @@ mod tests {
 
     use api::v1::OpType;
     use datatypes::arrow::array::{
-        Int64Array, StringArray, TimestampMillisecondArray, UInt8Array, UInt32Array, UInt64Array,
+        BinaryArray, Int64Array, StringArray, TimestampMillisecondArray, UInt8Array, UInt32Array,
+        UInt64Array,
     };
     use datatypes::arrow::datatypes::{DataType as ArrowDataType, Field, Schema, TimeUnit};
     use datatypes::prelude::ConcreteDataType;
     use datatypes::schema::ColumnSchema;
     use datatypes::types::json_type::{JsonNativeType, JsonObjectType};
     use datatypes::value::ValueRef;
-    use datatypes::vectors::{Int64Vector, TimestampMillisecondVector, UInt8Vector, UInt64Vector};
     use mito_codec::row_converter::{
         DensePrimaryKeyCodec, PrimaryKeyCodec, PrimaryKeyCodecExt, SparsePrimaryKeyCodec,
     };
@@ -1009,38 +924,6 @@ mod tests {
             ),
         ];
         Arc::new(Schema::new(fields))
-    }
-
-    fn new_batch(primary_key: &[u8], start_ts: i64, start_field: i64, num_rows: usize) -> Batch {
-        new_batch_with_sequence(primary_key, start_ts, start_field, num_rows, TEST_SEQUENCE)
-    }
-
-    fn new_batch_with_sequence(
-        primary_key: &[u8],
-        start_ts: i64,
-        start_field: i64,
-        num_rows: usize,
-        sequence: u64,
-    ) -> Batch {
-        let ts_values = (0..num_rows).map(|i| start_ts + i as i64);
-        let timestamps = Arc::new(TimestampMillisecondVector::from_values(ts_values));
-        let sequences = Arc::new(UInt64Vector::from_vec(vec![sequence; num_rows]));
-        let op_types = Arc::new(UInt8Vector::from_vec(vec![TEST_OP_TYPE; num_rows]));
-        let fields = vec![
-            BatchColumn {
-                column_id: 4,
-                data: Arc::new(Int64Vector::from_vec(vec![start_field; num_rows])),
-            }, // field1
-            BatchColumn {
-                column_id: 2,
-                data: Arc::new(Int64Vector::from_vec(vec![start_field + 1; num_rows])),
-            }, // field0
-        ];
-
-        BatchBuilder::with_required_columns(primary_key.to_vec(), timestamps, sequences, op_types)
-            .with_fields(fields)
-            .build()
-            .unwrap()
     }
 
     #[test]
@@ -1178,96 +1061,6 @@ mod tests {
 
         let array = build_test_pk_array(&[(b"one".to_vec(), 3), (b"two".to_vec(), 3)]);
         assert_eq!(vec![0, 3, 6], primary_key_offsets(&array).unwrap());
-    }
-
-    #[test]
-    fn test_convert_empty_record_batch() {
-        let metadata = build_test_region_metadata();
-        let arrow_schema = build_test_arrow_schema();
-        let column_ids: Vec<_> = metadata
-            .column_metadatas
-            .iter()
-            .map(|col| col.column_id)
-            .collect();
-        let read_format = PrimaryKeyReadFormat::new(metadata, ReadColumns::new(column_ids));
-        assert_eq!(arrow_schema, *read_format.arrow_schema());
-
-        let record_batch = RecordBatch::new_empty(arrow_schema);
-        let mut batches = VecDeque::new();
-        read_format
-            .convert_record_batch(&record_batch, None, &mut batches)
-            .unwrap();
-        assert!(batches.is_empty());
-    }
-
-    #[test]
-    fn test_convert_record_batch() {
-        let metadata = build_test_region_metadata();
-        let column_ids: Vec<_> = metadata
-            .column_metadatas
-            .iter()
-            .map(|col| col.column_id)
-            .collect();
-        let read_format = PrimaryKeyReadFormat::new(metadata, ReadColumns::new(column_ids));
-
-        let columns: Vec<ArrayRef> = vec![
-            Arc::new(Int64Array::from(vec![1, 1, 10, 10])), // field1
-            Arc::new(Int64Array::from(vec![2, 2, 11, 11])), // field0
-            Arc::new(TimestampMillisecondArray::from(vec![1, 2, 11, 12])), // ts
-            build_test_pk_array(&[(b"one".to_vec(), 2), (b"two".to_vec(), 2)]), // primary key
-            Arc::new(UInt64Array::from(vec![TEST_SEQUENCE; 4])), // sequence
-            Arc::new(UInt8Array::from(vec![TEST_OP_TYPE; 4])), // op type
-        ];
-        let arrow_schema = build_test_arrow_schema();
-        let record_batch = RecordBatch::try_new(arrow_schema, columns).unwrap();
-        let mut batches = VecDeque::new();
-        read_format
-            .convert_record_batch(&record_batch, None, &mut batches)
-            .unwrap();
-
-        assert_eq!(
-            vec![new_batch(b"one", 1, 1, 2), new_batch(b"two", 11, 10, 2)],
-            batches.into_iter().collect::<Vec<_>>(),
-        );
-    }
-
-    #[test]
-    fn test_convert_record_batch_with_override_sequence() {
-        let metadata = build_test_region_metadata();
-        let read_format = PrimaryKeyReadFormat::new(
-            metadata.clone(),
-            ReadColumns::new(metadata.column_metadatas.iter().map(|c| c.column_id)),
-        );
-
-        let columns: Vec<ArrayRef> = vec![
-            Arc::new(Int64Array::from(vec![1, 1, 10, 10])), // field1
-            Arc::new(Int64Array::from(vec![2, 2, 11, 11])), // field0
-            Arc::new(TimestampMillisecondArray::from(vec![1, 2, 11, 12])), // ts
-            build_test_pk_array(&[(b"one".to_vec(), 2), (b"two".to_vec(), 2)]), // primary key
-            Arc::new(UInt64Array::from(vec![TEST_SEQUENCE; 4])), // sequence
-            Arc::new(UInt8Array::from(vec![TEST_OP_TYPE; 4])), // op type
-        ];
-        let arrow_schema = build_test_arrow_schema();
-        let record_batch = RecordBatch::try_new(arrow_schema, columns).unwrap();
-
-        // Create override sequence array with custom values
-        let override_sequence: u64 = 12345;
-        let override_sequence_array: ArrayRef =
-            Arc::new(UInt64Array::from_value(override_sequence, 4));
-
-        let mut batches = VecDeque::new();
-        read_format
-            .convert_record_batch(&record_batch, Some(&override_sequence_array), &mut batches)
-            .unwrap();
-
-        // Create expected batches with override sequence
-        let expected_batch1 = new_batch_with_sequence(b"one", 1, 1, 2, override_sequence);
-        let expected_batch2 = new_batch_with_sequence(b"two", 11, 10, 2, override_sequence);
-
-        assert_eq!(
-            vec![expected_batch1, expected_batch2],
-            batches.into_iter().collect::<Vec<_>>(),
-        );
     }
 
     fn make_field(name: &str, dt: ArrowDataType, nullable: bool, field_id: Option<u32>) -> Field {
@@ -2022,5 +1815,62 @@ mod tests {
         let expected = RecordBatch::try_new(sst_schema, columns).unwrap();
 
         assert_eq!(expected, result);
+    }
+
+    #[test]
+    fn test_leaf_values_utf8_view_with_mixed_statistics() {
+        use datatypes::arrow::array::{Array, StringViewArray};
+        use parquet::data_type::ByteArray;
+        use parquet::file::metadata::ColumnChunkMetaData;
+        use parquet::schema::parser::parse_message_type;
+
+        let schema = Arc::new(SchemaDescriptor::new(Arc::new(
+            parse_message_type(
+                r#"
+                message schema {
+                  optional binary s (STRING);
+                }
+                "#,
+            )
+            .unwrap(),
+        )));
+        let row_group = |statistics: Option<Statistics>| {
+            let mut builder = ColumnChunkMetaData::builder(schema.column(0));
+            if let Some(statistics) = statistics {
+                builder = builder.set_statistics(statistics);
+            }
+            RowGroupMetaData::builder(schema.clone())
+                .set_num_rows(2)
+                .set_total_byte_size(0)
+                .set_column_metadata(vec![builder.build().unwrap()])
+                .build()
+                .unwrap()
+        };
+        let groups = [
+            row_group(Some(Statistics::byte_array(
+                Some(ByteArray::from("a")),
+                Some(ByteArray::from("b")),
+                None,
+                Some(0),
+                false,
+            ))),
+            row_group(None),
+        ];
+
+        let mins = leaf_values_by_type(&groups, &ArrowDataType::Utf8View, 0, true).unwrap();
+        assert_eq!(mins.data_type(), &ArrowDataType::Utf8View);
+        let mins = mins.as_any().downcast_ref::<StringViewArray>().unwrap();
+        assert_eq!(Some("a"), mins.iter().next().flatten());
+        assert!(mins.is_null(1));
+
+        // Ordinary column statistics keep the Utf8 encoding for a string column.
+        let ordinary =
+            column_values_by_type(&groups[..1], &ArrowDataType::Utf8View, 0, true).unwrap();
+        assert_eq!(ordinary.data_type(), &ArrowDataType::Utf8);
+
+        let nulls = leaf_null_counts(&groups, 0).unwrap();
+        let nulls = nulls.as_any().downcast_ref::<UInt64Array>().unwrap();
+        assert_eq!(0, nulls.value(0));
+        assert!(nulls.is_null(1));
     }
 }

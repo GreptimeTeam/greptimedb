@@ -95,6 +95,11 @@ impl UserProvider for WatchFileUserProvider {
         // default allow all
         Ok(())
     }
+
+    async fn authorize_catalog(&self, _: &str, _: &UserInfoRef) -> Result<()> {
+        // default allow all, consistent with `authorize`
+        Ok(())
+    }
 }
 
 #[cfg(test)]

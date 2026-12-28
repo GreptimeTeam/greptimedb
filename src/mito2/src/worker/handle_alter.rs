@@ -21,7 +21,7 @@ use common_base::readable_size::ReadableSize;
 use common_telemetry::tracing::warn;
 use common_telemetry::{error, info};
 use humantime_serde::re::humantime;
-use snafu::{ResultExt, ensure};
+use snafu::{OptionExt, ResultExt, ensure};
 use store_api::logstore::LogStore;
 use store_api::logstore::provider::Provider;
 use store_api::metadata::{
@@ -33,13 +33,13 @@ use store_api::mito_engine_options::MAX_ROW_GROUP_ROW_COUNT_LIMIT;
 use store_api::region_request::{AlterKind, RegionAlterRequest, SetRegionOption};
 use store_api::storage::RegionId;
 
-use crate::error::{InvalidMetadataSnafu, InvalidRegionRequestSnafu, Result};
+use crate::error::{InvalidMetadataSnafu, InvalidRegionRequestSnafu, RegionBusySnafu, Result};
 use crate::flush::FlushReason;
 use crate::manifest::action::RegionChange;
 use crate::memtable::ensure_json2_uses_flat_format;
 use crate::region::MitoRegionRef;
 use crate::region::options::CompactionOptions::Twcs;
-use crate::region::options::{RegionOptions, TwcsOptions};
+use crate::region::options::{RegionOptions, TwcsOptions, is_valid_compaction_time_window};
 use crate::region::version::VersionRef;
 use crate::request::{DdlRequest, OptionOutputTx, SenderDdlRequest};
 use crate::sst::FormatType;
@@ -76,6 +76,14 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // Followers only accept skip-WAL changes, which are in-memory option changes and must
         // never enter the leader path that may flush memtables.
         if let Some(skip_wal) = follower_skip_wal {
+            // Catchup and reload may replace the region using options copied at the start.
+            if self.is_catching_up_or_reloading(&region) {
+                warn!(
+                    "Region {region_id} is in a catchup or reload, refusing to change its options"
+                );
+                sender.send(Err(RegionBusySnafu { region_id }.build()));
+                return;
+            }
             if let Err(e) = validate_skip_wal_change(&region, skip_wal) {
                 sender.send(Err(e).context(InvalidMetadataSnafu));
                 return;
@@ -138,6 +146,24 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             sender.send(Err(e));
             return;
         }
+
+        // SyncColumns carries catalog columns. The sketch window belongs to the table options.
+        // Preserve its region-local copy before comparing or replacing the time index metadata.
+        #[cfg(feature = "enterprise")]
+        let request = {
+            let mut request = request;
+            if let AlterKind::SyncColumns { column_metadatas } = &mut request.kind {
+                let width = version
+                    .metadata
+                    .time_index_column()
+                    .column_schema
+                    .metadata()
+                    .get(store_api::mito_engine_options::SketchWindow::KEY)
+                    .cloned();
+                store_api::metadata::ColumnMetadata::set_sketch_window(column_metadatas, width);
+            }
+            request
+        };
 
         // Checks whether we need to alter the region.
         if !request.need_alter(&version.metadata) {
@@ -257,13 +283,6 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                         region.region_id, current_options.write_buffer_size, new_write_buffer_size
                     );
                     current_options.write_buffer_size = new_write_buffer_size;
-                    current_options.validate().map_err(|e| {
-                        store_api::metadata::InvalidRegionRequestSnafu {
-                            region_id: region.region_id,
-                            err: e.to_string(),
-                        }
-                        .build()
-                    })?;
                 }
                 SetRegionOption::Ttl(new_ttl) => {
                     info!(
@@ -318,8 +337,22 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                                 err: "Only allow changing append_mode from false to true",
                             }
                         );
+                        current_options.append_mode = new_append_mode;
                         // Clear merge_mode since it's incompatible with append_mode.
                         current_options.merge_mode = None;
+                        all_options_altered = false;
+                    }
+                }
+                SetRegionOption::SketchWindow(width) => {
+                    // Persist the time index metadata before direct SST writers see the new grid.
+                    if version
+                        .metadata
+                        .time_index_column()
+                        .column_schema
+                        .metadata()
+                        .get(store_api::mito_engine_options::SKETCH_TIME_WINDOW)
+                        != width.as_ref()
+                    {
                         all_options_altered = false;
                     }
                 }
@@ -468,6 +501,7 @@ fn new_region_options_on_empty_memtable(
     for option in &options {
         match option {
             SetRegionOption::WriteBufferSize(_)
+            | SetRegionOption::SketchWindow(_)
             | SetRegionOption::Ttl(_)
             | SetRegionOption::Twsc(_, _)
             | SetRegionOption::AutoFlushInterval(_)
@@ -587,6 +621,35 @@ fn set_twcs_options(
             );
             options.inactive_window_l1_merge_trigger = files;
         }
+        mito_engine_options::TWCS_EXPERIMENTAL_MAX_GROUPS_PER_WINDOW => {
+            let groups = parse_usize_with_default(
+                key,
+                value,
+                default_option.experimental_max_groups_per_window,
+            )?;
+            ensure!(
+                groups > 0,
+                InvalidSetRegionOptionRequestSnafu { key, value }
+            );
+            log_option_update(
+                region_id,
+                key,
+                options.experimental_max_groups_per_window,
+                groups,
+            );
+            options.experimental_max_groups_per_window = groups;
+        }
+        mito_engine_options::TWCS_REMOTE_COMPACTION => {
+            let enabled = if value.is_empty() {
+                default_option.remote_compaction
+            } else {
+                value
+                    .parse::<bool>()
+                    .map_err(|_| InvalidSetRegionOptionRequestSnafu { key, value }.build())?
+            };
+            log_option_update(region_id, key, options.remote_compaction, enabled);
+            options.remote_compaction = enabled;
+        }
         mito_engine_options::TWCS_MAX_OUTPUT_FILE_SIZE => {
             let size = if value.is_empty() {
                 default_option.max_output_file_size
@@ -603,10 +666,11 @@ fn set_twcs_options(
             let window = if value.is_empty() {
                 default_option.time_window
             } else {
-                Some(
-                    humantime::parse_duration(value)
-                        .map_err(|_| InvalidSetRegionOptionRequestSnafu { key, value }.build())?,
-                )
+                let window = humantime::parse_duration(value)
+                    .ok()
+                    .filter(|window| is_valid_compaction_time_window(*window))
+                    .context(InvalidSetRegionOptionRequestSnafu { key, value })?;
+                Some(window)
             };
             log_option_update(region_id, key, options.time_window, window);
             options.time_window = window;
@@ -705,6 +769,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_set_twcs_remote_compaction() {
+        let defaults = TwcsOptions::default();
+        let mut options = defaults.clone();
+        let region_id = RegionId::new(1, 1);
+        let key = mito_engine_options::TWCS_REMOTE_COMPACTION;
+        for (value, expected) in [("true", true), ("false", false), ("true", true)] {
+            set_twcs_options(&mut options, &defaults, key, value, region_id).unwrap();
+            assert_eq!(expected, options.remote_compaction);
+        }
+        assert!(set_twcs_options(&mut options, &defaults, key, "invalid", region_id).is_err());
+        assert!(options.remote_compaction);
+
+        set_twcs_options(&mut options, &defaults, key, "", region_id).unwrap();
+        assert!(!options.remote_compaction);
+    }
+
+    #[test]
     fn test_set_twcs_window_trigger_options() {
         let mut options = TwcsOptions::default();
         let defaults = options.clone();
@@ -780,6 +861,22 @@ mod tests {
         )
         .unwrap();
         assert_eq!(defaults, options);
+    }
+
+    #[test]
+    fn test_set_unset_twcs_max_groups_per_window() {
+        let defaults = TwcsOptions::default();
+        let mut options = defaults.clone();
+        let key = mito_engine_options::TWCS_EXPERIMENTAL_MAX_GROUPS_PER_WINDOW;
+        let region_id = RegionId::new(1, 1);
+        set_twcs_options(&mut options, &defaults, key, "4", region_id).unwrap();
+        assert_eq!(4, options.experimental_max_groups_per_window);
+        for invalid in ["0", "-1", "invalid"] {
+            assert!(set_twcs_options(&mut options, &defaults, key, invalid, region_id).is_err());
+            assert_eq!(4, options.experimental_max_groups_per_window);
+        }
+        set_twcs_options(&mut options, &defaults, key, "", region_id).unwrap();
+        assert_eq!(1, options.experimental_max_groups_per_window);
     }
 
     #[test]

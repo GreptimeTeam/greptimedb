@@ -17,12 +17,14 @@ use std::hash::{Hash, Hasher};
 
 use datafusion::arrow::datatypes::DataType;
 use datafusion::logical_expr::{ScalarFunctionArgs, ScalarUDFImpl};
-use datafusion_expr::ScalarUDF;
+use datafusion_expr::simplify::{ExprSimplifyResult, SimplifyContext};
+use datafusion_expr::{Expr, ExpressionPlacement, ScalarUDF};
 
 use crate::function::FunctionRef;
 
 struct ScalarUdf {
     function: FunctionRef,
+    placement: ExpressionPlacement,
 }
 
 impl Debug for ScalarUdf {
@@ -40,7 +42,8 @@ impl PartialEq for ScalarUdf {
         // expressions (and therefore `ScalarUDF`s) structurally, so matching on
         // the signature alone makes different functions interchangeable and
         // corrupts planning (see `rebase_expr`).
-        self.function.name() == other.function.name()
+        self.placement == other.placement
+            && self.function.name() == other.function.name()
             && self.function.signature() == other.function.signature()
     }
 }
@@ -59,8 +62,20 @@ impl ScalarUDFImpl for ScalarUdf {
         self.function.name()
     }
 
+    fn placement(&self, _args: &[ExpressionPlacement]) -> ExpressionPlacement {
+        self.placement
+    }
+
     fn aliases(&self) -> &[String] {
         self.function.aliases()
+    }
+
+    fn simplify(
+        &self,
+        args: Vec<Expr>,
+        _info: &SimplifyContext,
+    ) -> datafusion_common::Result<ExprSimplifyResult> {
+        self.function.simplify(args)
     }
 
     fn signature(&self) -> &datafusion_expr::Signature {
@@ -88,7 +103,17 @@ impl ScalarUDFImpl for ScalarUdf {
 
 /// Create a ScalarUdf from function, query context and state.
 pub fn create_udf(function: FunctionRef) -> ScalarUDF {
-    ScalarUDF::new_from_impl(ScalarUdf { function })
+    create_udf_with_placement(function, ExpressionPlacement::KeepInPlace)
+}
+
+pub(super) fn create_udf_with_placement(
+    function: FunctionRef,
+    placement: ExpressionPlacement,
+) -> ScalarUDF {
+    ScalarUDF::new_from_impl(ScalarUdf {
+        function,
+        placement,
+    })
 }
 
 #[cfg(test)]

@@ -104,23 +104,38 @@ impl PartitionMetadataUpdate {
         .fail()
     }
 
+    /// Returns the partition key indices rollback restores, or `None` if the table already has
+    /// them. When some group is kept, its routes keep their new expressions while the rolled
+    /// back ones get their old expressions back, so the table keeps the columns of both.
     pub fn rollback_partition_key_indices(
         &self,
         table_id: TableId,
         current_partition_key_indices: &[usize],
+        some_group_kept: bool,
     ) -> Result<Option<Vec<usize>>> {
         self.validate_target_partition_key_indices()?;
-        if current_partition_key_indices == self.original_partition_key_indices.as_slice() {
+        let restored = if some_group_kept {
+            let mut indices = self.target_partition_key_indices.clone();
+            for index in &self.original_partition_key_indices {
+                if !indices.contains(index) {
+                    indices.push(*index);
+                }
+            }
+            indices
+        } else {
+            self.original_partition_key_indices.clone()
+        };
+        if current_partition_key_indices == restored.as_slice() {
             return Ok(None);
         }
         if current_partition_key_indices == self.target_partition_key_indices.as_slice() {
-            return Ok(Some(self.original_partition_key_indices.clone()));
+            return Ok(Some(restored));
         }
 
         error::InvalidArgumentsSnafu {
             err_msg: format!(
                 "Repartition partition metadata rollback expects partition key indices {:?} or {:?}, but table {} has partition key indices: {:?}",
-                self.original_partition_key_indices,
+                restored,
                 self.target_partition_key_indices,
                 table_id,
                 current_partition_key_indices
@@ -383,7 +398,7 @@ mod tests {
         let update = PartitionMetadataUpdate::from_partitioned(vec![0], vec![2, 1]);
 
         let rollback_indices = update
-            .rollback_partition_key_indices(1024, &[2, 1])
+            .rollback_partition_key_indices(1024, &[2, 1], false)
             .unwrap();
 
         assert_eq!(rollback_indices, Some(vec![0]));
@@ -393,7 +408,9 @@ mod tests {
     fn test_partition_metadata_update_rollback_original_is_noop() {
         let update = PartitionMetadataUpdate::from_partitioned(vec![0], vec![2, 1]);
 
-        let rollback_indices = update.rollback_partition_key_indices(1024, &[0]).unwrap();
+        let rollback_indices = update
+            .rollback_partition_key_indices(1024, &[0], false)
+            .unwrap();
 
         assert_eq!(rollback_indices, None);
     }
@@ -403,7 +420,7 @@ mod tests {
         let update = PartitionMetadataUpdate::from_partitioned(vec![0], vec![2, 1]);
 
         let err = update
-            .rollback_partition_key_indices(1024, &[1])
+            .rollback_partition_key_indices(1024, &[1], false)
             .unwrap_err();
 
         assert!(

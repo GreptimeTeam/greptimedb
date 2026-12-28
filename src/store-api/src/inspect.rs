@@ -92,7 +92,7 @@ pub(crate) fn build_plan(
             projected
                 .fields()
                 .iter()
-                .map(|field| datafusion_expr::col(field.name())),
+                .map(|field| datafusion_expr::ident(field.name())),
         )?;
     }
 

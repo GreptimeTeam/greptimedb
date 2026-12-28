@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 
 use common_meta::DatanodeId;
-use common_meta::key::datanode_table::DatanodeTableManager;
+use common_meta::key::datanode_table::{DatanodeTableManager, RegionInfo};
 use common_meta::key::topic_name::{TopicNameKey, TopicNameManager, TopicNameValue};
 use common_meta::key::topic_region::{
     ReplayCheckpoint as MetadataReplayCheckpoint, TopicRegionKey, TopicRegionManager,
@@ -114,6 +114,27 @@ fn get_replay_checkpoint(
     })
 }
 
+/// Builds the request that opens `region_id` of a table with `region_info`, with the WAL
+/// options of the region if `region_info` has them. The request does not skip the WAL replay
+/// and has no replay checkpoint.
+pub(crate) fn build_region_open_request(
+    region_id: RegionId,
+    region_info: &RegionInfo,
+) -> Result<RegionOpenRequest> {
+    let mut options = region_info.region_options.clone();
+    serialize_wal_options(&mut options, region_id, &region_info.region_wal_options)
+        .context(SerializeWalOptionsSnafu { region_id })?;
+    Ok(RegionOpenRequest {
+        engine: region_info.engine.clone(),
+        table_dir: table_dir(&region_info.region_storage_path, region_id.table_id()),
+        path_type: PathType::Bare,
+        options,
+        skip_wal_replay: false,
+        checkpoint: None,
+        requirements: Default::default(),
+    })
+}
+
 /// Builds region-open requests from persisted metadata.
 pub async fn build_region_open_requests(
     node_id: DatanodeId,
@@ -136,50 +157,28 @@ pub async fn build_region_open_requests(
     for table_value in table_values {
         for region_number in table_value.regions {
             let region_id = RegionId::new(table_value.table_id, region_number);
-            // Augments region options with wal options if a wal options is provided.
-            let mut region_options = table_value.region_info.region_options.clone();
-            serialize_wal_options(
-                &mut region_options,
-                region_id,
-                &table_value.region_info.region_wal_options,
-            )
-            .context(SerializeWalOptionsSnafu { region_id })?;
             group_region_by_topic(
                 region_id,
                 &table_value.region_info.region_wal_options,
                 &mut topic_regions,
             );
-
             regions.push((
                 region_id,
-                table_value.region_info.engine.clone(),
-                table_value.region_info.region_storage_path.clone(),
-                region_options,
+                build_region_open_request(region_id, &table_value.region_info)?,
             ));
         }
 
         #[cfg(feature = "enterprise")]
         for region_number in table_value.follower_regions {
             let region_id = RegionId::new(table_value.table_id, region_number);
-            // Augments region options with wal options if a wal options is provided.
-            let mut region_options = table_value.region_info.region_options.clone();
-            serialize_wal_options(
-                &mut region_options,
-                RegionId::new(table_value.table_id, region_number),
-                &table_value.region_info.region_wal_options,
-            )
-            .context(SerializeWalOptionsSnafu { region_id })?;
             group_region_by_topic(
                 region_id,
                 &table_value.region_info.region_wal_options,
                 &mut topic_regions,
             );
-
             follower_regions.push((
-                RegionId::new(table_value.table_id, region_number),
-                table_value.region_info.engine.clone(),
-                table_value.region_info.region_storage_path.clone(),
-                region_options,
+                region_id,
+                build_region_open_request(region_id, &table_value.region_info)?,
             ));
         }
     }
@@ -220,57 +219,28 @@ pub async fn build_region_open_requests(
         .as_ref()
         .map(|values| region_pruned_entry_ids(&topic_regions, values));
 
-    let mut leader_region_requests = Vec::with_capacity(regions.len());
-    for (region_id, engine, store_path, options) in regions {
-        let table_dir = table_dir(&store_path, region_id.table_id());
+    for (region_id, request) in &mut regions {
         let pruned_entry_id = region_pruned_entry_ids
             .as_ref()
-            .and_then(|values| values.get(&region_id).copied());
+            .and_then(|values| values.get(region_id).copied());
         let checkpoint = get_replay_checkpoint(
-            region_id,
+            *region_id,
             &topic_region_values,
             pruned_entry_id,
-            engine == METRIC_ENGINE_NAME,
+            request.engine == METRIC_ENGINE_NAME,
         );
         info!("region_id: {}, checkpoint: {:?}", region_id, checkpoint);
-        leader_region_requests.push((
-            region_id,
-            RegionOpenRequest {
-                engine,
-                table_dir,
-                path_type: PathType::Bare,
-                options,
-                skip_wal_replay: false,
-                checkpoint,
-                requirements: Default::default(),
-            },
-        ));
+        request.checkpoint = checkpoint;
     }
 
     #[cfg(feature = "enterprise")]
-    let follower_region_requests = {
-        let mut follower_region_requests = Vec::with_capacity(follower_regions.len());
-        for (region_id, engine, store_path, options) in follower_regions {
-            let table_dir = table_dir(&store_path, region_id.table_id());
-            follower_region_requests.push((
-                region_id,
-                RegionOpenRequest {
-                    engine,
-                    table_dir,
-                    path_type: PathType::Bare,
-                    options,
-                    skip_wal_replay: true,
-                    checkpoint: None,
-                    requirements: Default::default(),
-                },
-            ));
-        }
-        follower_region_requests
-    };
+    for (_, request) in &mut follower_regions {
+        request.skip_wal_replay = true;
+    }
 
     Ok(RegionOpenRequests {
-        leader_regions: leader_region_requests,
+        leader_regions: regions,
         #[cfg(feature = "enterprise")]
-        follower_regions: follower_region_requests,
+        follower_regions,
     })
 }

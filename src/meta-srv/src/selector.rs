@@ -15,6 +15,7 @@
 pub mod common;
 pub mod lease_based;
 pub mod load_based;
+mod options;
 pub mod round_robin;
 #[cfg(test)]
 pub(crate) mod test_utils;
@@ -22,7 +23,6 @@ pub mod weight_compute;
 pub mod weighted_choose;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use api::v1::meta::heartbeat_request::NodeWorkloads;
 use common_meta::affinity::AffinityRequirements;
 use serde::{Deserialize, Serialize};
 use store_api::storage::RegionId;
@@ -30,6 +30,8 @@ use strum::AsRefStr;
 
 use crate::error;
 use crate::error::Result;
+
+pub use options::{SelectionAffinity, SelectorOptions, SelectorOptionsBuilder};
 
 #[async_trait::async_trait]
 pub trait Selector: Send + Sync {
@@ -61,32 +63,6 @@ pub trait RegionStatAwareSelector: Send + Sync {
         exclude_peer_ids_by_region: &HashMap<RegionId, BTreeSet<u64>>,
         affinity: Option<&AffinityRequirements>,
     ) -> Result<Self::Output>;
-}
-
-#[derive(Debug, Clone)]
-pub struct SelectorOptions<'a> {
-    /// Resolved requirements used to filter candidate nodes.
-    pub affinity: Option<&'a AffinityRequirements>,
-    /// Minimum number of selected results.
-    pub min_required_items: usize,
-    /// Whether duplicates are allowed in the selected result, default false.
-    pub allow_duplication: bool,
-    /// The peers to exclude from the selection.
-    pub exclude_peer_ids: HashSet<u64>,
-    /// The filter to select the peers based on their workloads.
-    pub workload_filter: Option<fn(&NodeWorkloads) -> bool>,
-}
-
-impl Default for SelectorOptions<'_> {
-    fn default() -> Self {
-        Self {
-            affinity: None,
-            min_required_items: 1,
-            allow_duplication: false,
-            exclude_peer_ids: HashSet::new(),
-            workload_filter: None,
-        }
-    }
 }
 
 /// [`SelectorType`] refers to the load balancer used when creating tables.

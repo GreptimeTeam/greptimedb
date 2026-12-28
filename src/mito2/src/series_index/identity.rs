@@ -12,16 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The exact series identity that SSTs already store.
+//! Sparse keys at the raw ingestion and legacy sample boundaries.
 //!
-//! `tsid` is a hash, so two distinct series can share one [`MetricSeriesId`]. The
-//! sparse primary key stored by the SST is exact, so every place that decides
-//! whether two rows belong to the same series decides it on [`ExactSeriesKey`].
+//! Prepared Narthex scans compare [`MetricSeriesId`] and resolve labels from
+//! series columns. Raw memtables still require byte-exact keys.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 
+use bytes::Bytes;
 use mito_codec::row_converter::SparseOffsetsCache;
 use mito_codec::row_converter::sparse::SparsePrimaryKeyView;
 use snafu::ResultExt;
@@ -30,44 +31,7 @@ use store_api::storage::ColumnId;
 use crate::error::{DecodeSnafu, Result};
 use crate::series_index::MetricSeriesId;
 
-/// The identity semantics *and storage layout* an artifact was written with.
-///
-/// This is the one mandatory discriminator every artifact manifest carries. Artifacts
-/// written under hash-only identity are structurally valid and perfectly ordered, so
-/// nothing else in them distinguishes them from exact ones: an already collapsed series
-/// index looks fine and its lost labels cannot be recovered. A manifest that does not
-/// name this encoding is therefore not reusable, whatever its coverage says.
-///
-/// The serialized value names the layout as well as the identity, because two artifacts can
-/// store the same exact key in incompatible places: the samples format kept one copy per block
-/// inside its pages, then moved to one copy per series in a dedicated key area with a stored
-/// checksum. An artifact of the older layout is structurally valid and ordered too, so without
-/// the layout in this value maintenance would mark it reusable and only a part read would fail.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) enum IdentityEncoding {
-    /// Identity is [`ExactSeriesKey`], stored inside the artifact's own pages: the
-    /// series-index layout, and the retired samples layout that repeated the key in every
-    /// block descriptor.
-    #[serde(rename = "exact-sparse-key")]
-    ExactSparseKey,
-    /// Identity is [`ExactSeriesKey`], stored once per series in a part-level key area after
-    /// the column payloads, each copy followed by its checksum.
-    #[serde(rename = "exact-sparse-key-area")]
-    ExactSparseKeyArea,
-}
-
-impl IdentityEncoding {
-    /// The encoding new samples artifacts are written with; their readers require exactly this.
-    ///
-    /// Distinct from the series-index encoding on purpose: it names the key-area layout, so an
-    /// artifact written before the key area cannot be taken for a current one.
-    pub(crate) const CURRENT_SAMPLES: Self = Self::ExactSparseKeyArea;
-
-    /// The encoding new series-index artifacts are written with; their readers require this.
-    pub(crate) const CURRENT_SERIES_INDEX: Self = Self::ExactSparseKey;
-}
-
-/// The exact identity of one series: its canonical sparse primary-key bytes.
+/// Sparse key used for memtable discovery and legacy sample decoding.
 ///
 /// The key is the SST's own encoding of
 /// `(table_id, tsid, label column-id/value pairs sorted by name, non-null only)`,
@@ -112,7 +76,7 @@ pub(crate) struct ExactSeriesKey {
     /// Order-preserving `(table_id, tsid)` prefix decoded from `key`.
     id: MetricSeriesId,
     /// Canonical sparse primary-key encoding of the whole series.
-    key: Box<[u8]>,
+    key: Bytes,
 }
 
 impl ExactSeriesKey {
@@ -134,14 +98,29 @@ impl ExactSeriesKey {
         Ok(Self::from_view(&view, key))
     }
 
-    /// The reserved `(table_id, tsid)` prefix. It is a coarse bucket, not identity.
+    /// Constructs an identity from bytes already encoded or validated at the source.
+    pub(crate) fn from_prevalidated_sparse_key(key: &[u8]) -> Option<Self> {
+        let (table_id, tsid) =
+            mito_codec::row_converter::sparse::read_prevalidated_series_ids(key)?;
+        Some(Self {
+            id: MetricSeriesId { table_id, tsid },
+            key: Bytes::copy_from_slice(key),
+        })
+    }
+
+    /// Borrows the backing bytes from a raw batch or legacy IPC key page.
+    pub(crate) fn from_encoded(id: MetricSeriesId, key: Bytes) -> Self {
+        Self { id, key }
+    }
+
+    /// The numeric ID used by Narthex scans.
     pub(crate) fn id(&self) -> MetricSeriesId {
         self.id
     }
 
     /// The canonical bytes; the only thing that decides identity.
     pub(crate) fn bytes(&self) -> &[u8] {
-        &self.key
+        self.key.as_ref()
     }
 
     /// Builds the key from a view already validated against `key`.
@@ -151,7 +130,7 @@ impl ExactSeriesKey {
                 table_id: view.table_id(),
                 tsid: view.tsid(),
             },
-            key: key.into(),
+            key: Bytes::copy_from_slice(key),
         }
     }
 }
@@ -161,7 +140,7 @@ impl ExactSeriesKey {
 
 impl PartialEq for ExactSeriesKey {
     fn eq(&self, other: &Self) -> bool {
-        self.key == other.key
+        self.bytes() == other.bytes()
     }
 }
 
@@ -175,7 +154,7 @@ impl PartialOrd for ExactSeriesKey {
 
 impl Ord for ExactSeriesKey {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.key.cmp(&other.key)
+        self.bytes().cmp(other.bytes())
     }
 }
 
@@ -183,7 +162,7 @@ impl fmt::Debug for ExactSeriesKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ExactSeriesKey")
             .field("id", &self.id)
-            .field("key", &Hex(&self.key))
+            .field("key", &Hex(self.bytes()))
             .finish()
     }
 }
@@ -193,13 +172,13 @@ impl fmt::Debug for ExactSeriesKey {
 /// comparisons, which is exactly `[u8]`'s order, so the borrow is consistent.
 impl std::borrow::Borrow<[u8]> for ExactSeriesKey {
     fn borrow(&self) -> &[u8] {
-        &self.key
+        self.bytes()
     }
 }
 
 impl Hash for ExactSeriesKey {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.key.hash(state);
+        self.bytes().hash(state);
     }
 }
 
@@ -220,45 +199,66 @@ impl fmt::Debug for Hex<'_> {
     }
 }
 
-/// Decodes one sparse primary key into its exact identity and `tag_columns` labels.
-///
-/// This is the only decoder artifact writers use, so the identity they aggregate and
-/// the labels they persist always come from the same key.
-pub(crate) fn decode_series_identity(
-    primary_key: &[u8],
-    tag_columns: &[(ColumnId, String)],
-    offsets: &mut SparseOffsetsCache,
-    buf: &mut Vec<u8>,
-) -> Result<(ExactSeriesKey, Vec<Option<String>>)> {
-    let mut view = SparsePrimaryKeyView::new(primary_key, offsets).context(DecodeSnafu)?;
-    // Validate every label once and cache its offset; the tag lookups below reuse it,
-    // and a truncated key never reaches a persisted row.
-    view.visit_label_ids(|_| Ok(())).context(DecodeSnafu)?;
-    let key = ExactSeriesKey::from_view(&view, primary_key);
-    let mut tags = Vec::with_capacity(tag_columns.len());
-    for (column_id, _) in tag_columns {
-        tags.push(
-            view.label(*column_id, buf)
-                .context(DecodeSnafu)?
-                .map(str::to_owned),
-        );
-    }
-    Ok((key, tags))
+/// Maps tag column IDs to their positions in schema order.
+pub(crate) enum TagOrdinals {
+    /// Direct lookup with at most two slots per tag.
+    Dense {
+        /// Lowest tag ID, used as the offset for slot zero.
+        first: ColumnId,
+        /// Schema ordinals indexed by ID minus `first`. Holes contain `u32::MAX`.
+        slots: Vec<u32>,
+    },
+    /// Store only present IDs when a dense lookup would be too large.
+    Sparse(HashMap<ColumnId, usize>),
 }
 
-/// Decodes only the reserved `(table_id, tsid)` prefix, without allocating the key.
-///
-/// Callers that already compared the raw bytes must not use this to decide identity;
-/// it only exists where the coarse bucket is the output.
-pub(crate) fn decode_series_id(
-    primary_key: &[u8],
-    offsets: &mut SparseOffsetsCache,
-) -> Result<MetricSeriesId> {
-    let view = SparsePrimaryKeyView::new(primary_key, offsets).context(DecodeSnafu)?;
-    Ok(MetricSeriesId {
-        table_id: view.table_id(),
-        tsid: view.tsid(),
+impl TagOrdinals {
+    pub(crate) fn new(ids: impl ExactSizeIterator<Item = ColumnId> + Clone) -> Self {
+        let first = ids.clone().min().unwrap_or(0);
+        let span = u64::from(ids.clone().max().unwrap_or(0) - first) + 1;
+        // The full u32 ID range would need 2^32 slots.
+        let span_fits = span <= u32::MAX as u64;
+        // The last zero-based ordinal must stay below the u32::MAX hole marker.
+        let ordinals_fit = ids.len() <= u32::MAX as usize;
+        // Fall back to the map if more than half the slots would be empty.
+        if !span_fits || !ordinals_fit || span > 2 * ids.len() as u64 {
+            return Self::Sparse(ids.enumerate().map(|(i, id)| (id, i)).collect());
+        }
+        let mut slots = vec![u32::MAX; span as usize];
+        for (i, id) in ids.enumerate() {
+            slots[(id - first) as usize] = i as u32;
+        }
+        Self::Dense { first, slots }
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, id: ColumnId) -> Option<usize> {
+        match self {
+            Self::Dense { first, slots } => {
+                let value = *slots.get(id.checked_sub(*first)? as usize)?;
+                (value != u32::MAX).then_some(value as usize)
+            }
+            Self::Sparse(map) => map.get(&id).copied(),
+        }
+    }
+}
+
+/// Visit projected labels without allocating a string per occurrence.
+pub(crate) fn visit_series_labels(
+    view: &mut SparsePrimaryKeyView<'_, '_>,
+    ordinals: &TagOrdinals,
+    buf: &mut Vec<u8>,
+    mut visit: impl FnMut(usize, &str),
+) -> Result<()> {
+    view.visit_labels(|id, label| {
+        if let Some(ordinal) = ordinals.get(id)
+            && let Some(value) = label.decode(buf)?
+        {
+            visit(ordinal, value);
+        }
+        Ok(())
     })
+    .context(DecodeSnafu)
 }
 
 #[cfg(test)]
@@ -359,11 +359,60 @@ mod tests {
         assert!(encoded.len() > 8 * 1024, "{}", encoded.len());
         let exact = ExactSeriesKey::from_sparse_key(&encoded, &mut offsets).unwrap();
         assert_eq!(encoded, exact.bytes());
-        let tag_columns = [(0, "tag_0".to_string()), (1, "tag_1".to_string())];
-        let (decoded, tags) =
-            decode_series_identity(&encoded, &tag_columns, &mut offsets, &mut Vec::new()).unwrap();
-        assert_eq!(exact, decoded);
+        let tag_columns = TagOrdinals::new([0, 1].into_iter());
+        let mut view = SparsePrimaryKeyView::new(&encoded, &mut offsets).unwrap();
+        let mut tags = [None, None];
+        visit_series_labels(
+            &mut view,
+            &tag_columns,
+            &mut Vec::new(),
+            |ordinal, value| {
+                tags[ordinal] = Some(value.to_owned());
+            },
+        )
+        .unwrap();
         assert_eq!(Some(label), tags[0]);
+    }
+
+    #[test]
+    fn dense_ordinals_preserve_schema_order_and_holes() {
+        let map = TagOrdinals::new([7, 4, 6].into_iter());
+        assert!(matches!(map, TagOrdinals::Dense { .. }));
+        assert_eq!(map.get(7), Some(0));
+        assert_eq!(map.get(4), Some(1));
+        assert_eq!(map.get(6), Some(2));
+        for id in [3, 5, 8] {
+            assert_eq!(map.get(id), None);
+        }
+
+        let high = TagOrdinals::new([u32::MAX, u32::MAX - 1].into_iter());
+        assert!(matches!(high, TagOrdinals::Dense { .. }));
+        assert_eq!(high.get(u32::MAX), Some(0));
+        assert_eq!(high.get(u32::MAX - 1), Some(1));
+    }
+
+    #[test]
+    fn tag_ordinals_allow_at_most_two_slots_per_tag() {
+        let dense = TagOrdinals::new([0, 3].into_iter());
+        assert!(matches!(dense, TagOrdinals::Dense { .. }));
+        assert_eq!(dense.get(3), Some(1));
+
+        let sparse = TagOrdinals::new([0, 4].into_iter());
+        assert!(matches!(sparse, TagOrdinals::Sparse(_)));
+        assert_eq!(sparse.get(0), Some(0));
+        assert_eq!(sparse.get(1), None);
+        assert_eq!(sparse.get(4), Some(1));
+    }
+
+    #[test]
+    fn sparse_and_empty_ordinals_do_not_allocate_by_max_id() {
+        let map = TagOrdinals::new([7, u32::MAX, 0].into_iter());
+        assert!(matches!(map, TagOrdinals::Sparse(_)));
+        assert_eq!(map.get(7), Some(0));
+        assert_eq!(map.get(u32::MAX), Some(1));
+        assert_eq!(map.get(0), Some(2));
+        assert_eq!(map.get(6), None);
+        assert_eq!(TagOrdinals::new([].into_iter()).get(0), None);
     }
 
     #[test]
@@ -374,7 +423,9 @@ mod tests {
         let good = key(&["a", "b"], 1, 1);
         assert!(ExactSeriesKey::from_sparse_key(&good[..good.len() - 1], &mut offsets).is_err());
         assert_eq!(
-            decode_series_id(&good, &mut offsets).unwrap(),
+            ExactSeriesKey::from_prevalidated_sparse_key(&good)
+                .unwrap()
+                .id(),
             MetricSeriesId {
                 table_id: 1,
                 tsid: 1

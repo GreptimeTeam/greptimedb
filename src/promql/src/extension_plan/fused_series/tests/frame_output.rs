@@ -29,6 +29,7 @@ fn instant_tree(schema: Arc<SeriesSchema>, grid: Arc<EvalGrid>) -> NativeTree {
                     source_index: 0,
                     output: NativeType::Samples(Arc::clone(&schema)),
                     ordering: SeriesOrdering::Contiguous,
+                    time_unit: Default::default(),
                 }),
                 output: NativeType::Samples(Arc::clone(&schema)),
             }),
@@ -43,23 +44,6 @@ fn instant_tree(schema: Arc<SeriesSchema>, grid: Arc<EvalGrid>) -> NativeTree {
         output,
     })
     .expect("instant selector tree is valid")
-}
-
-async fn frame_decode(
-    exec: Arc<dyn ExecutionPlan>,
-) -> Vec<(datatypes::series::samples::Series, bool)> {
-    let batches = collect(Arc::clone(&exec), SessionContext::default().task_ctx())
-        .await
-        .expect("frame output executes");
-    let stream = Box::pin(RecordBatchStreamAdapter::new(
-        exec.schema(),
-        futures::stream::iter(batches.into_iter().map(Ok)),
-    ));
-    unpack_evaluated_series(stream, None)
-        .expect("evaluated frame schema decodes")
-        .try_collect::<Vec<_>>()
-        .await
-        .expect("evaluated frame decodes")
 }
 
 fn compact_float_rows(
@@ -155,7 +139,7 @@ async fn sparse_instant_frame_preserves_positions_nulls_and_nan_across_formats()
         true,
     );
     let batches = vec![frame_of(&schema, &chunk)];
-    let binding = binding_of(&tree, Arc::clone(&schema), vec![HOST.into(), NAME.into()]);
+    let binding = binding_of(&tree, vec![HOST.into(), NAME.into()]);
     let make_node = |format| {
         FusedSeries::try_new_with_format(
             Arc::from("instant(x)"),
@@ -201,9 +185,9 @@ async fn sparse_instant_frame_preserves_positions_nulls_and_nan_across_formats()
 }
 
 #[tokio::test]
-async fn abs_rate_frame_matches_plain_rows_with_exact_values_and_labels() {
+async fn rate_frame_matches_plain_rows_with_exact_values_and_labels() {
     let rate = rate_tree();
-    let tree = NativeTree::try_new(NativeNode {
+    let abs_rate = NativeTree::try_new(NativeNode {
         expr: NativeExpr::Map {
             input: Box::new(rate.root().clone()),
             op: BoundMap {
@@ -213,11 +197,17 @@ async fn abs_rate_frame_matches_plain_rows_with_exact_values_and_labels() {
         output: rate.root().output.clone(),
     })
     .unwrap();
+    for (promql, tree) in [("rate(x[5m])", rate), ("abs(rate(x[5m]))", abs_rate)] {
+        assert_frame_matches_plain_rows(promql, tree).await;
+    }
+}
+
+async fn assert_frame_matches_plain_rows(promql: &'static str, tree: NativeTree) {
     let batches = two_series_frames();
     let binding = binding(&tree);
     let make_node = |format| {
         FusedSeries::try_new_with_format(
-            Arc::from("abs(rate(x[5m]))"),
+            Arc::from(promql),
             tree.clone(),
             binding.clone(),
             vec![input_plan(frame_schema())],
@@ -318,7 +308,7 @@ async fn rewritten_identical_labels_keep_disjoint_chains_in_one_encoder() {
         ),
     ];
     let batches = frames_of(&schema, &chunks);
-    let binding = binding_of(&tree, Arc::clone(&schema), vec![HOST.into(), NAME.into()]);
+    let binding = binding_of(&tree, vec![HOST.into(), NAME.into()]);
     let make_node = |format| {
         FusedSeries::try_new_with_format(
             Arc::from("rewritten instant"),

@@ -15,6 +15,7 @@
 // Retain coverage of the legacy constructors, including TLS configuration.
 #![allow(deprecated)]
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -35,7 +36,7 @@ use auth::user_provider_from_option;
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use catalog::process_manager::{ProcessManager, ProcessManagerRef};
 use client::{Client, DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, Database, OutputData};
-use common_catalog::consts::{DEFAULT_PRIVATE_SCHEMA_NAME, METRICS_EXEMPLARS_TABLE, MITO_ENGINE};
+use common_catalog::consts::{DEFAULT_PRIVATE_SCHEMA_NAME, MITO_ENGINE};
 use common_event_recorder::DEFAULT_EVENTS_TABLE_NAME;
 use common_frontend::slow_query_event::SLOW_QUERY_TABLE_NAME;
 use common_grpc::channel_manager::ClientTlsOption;
@@ -45,6 +46,7 @@ use common_meta::datanode::REGION_STATS_HISTORY_TABLE_NAME;
 use common_meta::peer::Peer;
 use common_meta::rpc::store::PutRequest;
 use common_query::Output;
+use common_query::series_frame::EvaluatedSequenceValidator;
 use common_recordbatch::RecordBatches;
 use common_runtime::runtime::{BuilderBuild, RuntimeTrait};
 use common_runtime::{Builder as RuntimeBuilder, Runtime};
@@ -52,13 +54,18 @@ use common_test_util::find_workspace_path;
 use common_time::util;
 use datatypes::arrow::array::{
     Array, ArrayRef, Float64Array, Float64Builder, Int32Array, ListBuilder, StringArray,
-    StructArray, TimestampNanosecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
-    UInt64Builder,
+    StructArray, TimestampMillisecondArray, TimestampNanosecondArray, UInt8Array, UInt16Array,
+    UInt32Array, UInt64Array, UInt64Builder,
 };
 use datatypes::arrow::datatypes::{DataType, Field};
 use datatypes::arrow::ipc::writer::StreamWriter;
 use datatypes::arrow::record_batch::RecordBatch as ArrowRecordBatch;
+use datatypes::series::frame::{
+    FrameContent, FrameLabelMode, SeriesFrameDeclaration, SeriesFrameDecoder,
+};
+use datatypes::series::samples::SampleRef;
 use frontend::frontend::FrontendOptions;
+use frontend::service_config::PromqlRollupCacheOptions;
 use meta_client::client::{MetaClient, MetaClientBuilder};
 use meta_srv::mocks::{self, MockInfo};
 use otel_arrow_rust::otlp::metrics::MetricType as ArrowMetricType;
@@ -68,6 +75,8 @@ use otel_arrow_rust::proto::opentelemetry::arrow::v1::{
 };
 use otel_arrow_rust::proto::opentelemetry::metrics::v1::AggregationTemporality;
 use otel_arrow_rust::schema::consts as arrow_consts;
+use query::options::QueryOptions;
+use query::parser::PromQuery;
 use rstest_reuse::apply;
 use servers::grpc::builder::GrpcServerBuilder;
 use servers::grpc::frontend_grpc_handler::FrontendGrpcHandler;
@@ -76,10 +85,14 @@ use servers::http::prometheus::{
     PromData, PromQueryResult, PromSampleValue, PromSeriesMatrix, PromSeriesVector,
     PrometheusJsonResponse, PrometheusResponse,
 };
+use servers::prometheus_handler::{self, ParsedPromQuery};
 use servers::request_memory_limiter::ServerMemoryLimiter;
 use servers::server::Server;
 use servers::tls::{TlsMode, TlsOption};
-use session::hints::{HINTS_KEY, INSERT_SKIP_WAL_HINT};
+use session::context::QueryContext;
+use session::hints::{HINTS_KEY, INSERT_SKIP_WAL_HINT, PROMQL_SERIES_FRAME};
+use tests_integration::cluster::GreptimeDbClusterBuilder;
+use tests_integration::standalone::GreptimeDbStandaloneBuilder;
 use tests_integration::test_util::{
     MockInstanceImpl, StorageType, assert_wal_delta, setup_grpc_server,
     setup_grpc_server_for_frontend_instance, setup_grpc_server_with,
@@ -134,7 +147,6 @@ macro_rules! grpc_tests {
                 test_otel_arrow_auth,
                 test_otel_arrow_delta_histogram,
                 test_otel_arrow_exponential_histogram,
-                test_otel_arrow_exemplars_without_metric_engine,
                 test_insert_and_select,
                 test_dbname,
                 test_grpc_message_size_ok,
@@ -971,39 +983,12 @@ fn serialize_arrow_record_batch(record_batch: &ArrowRecordBatch) -> Vec<u8> {
 }
 
 fn exponential_histogram_arrow_batch(batch_id: i64, scales: &[i32]) -> BatchArrowRecords {
-    let resource = StructArray::from(vec![(
-        Arc::new(Field::new(arrow_consts::ID, DataType::UInt16, true)),
-        Arc::new(UInt16Array::from(vec![0_u16])) as ArrayRef,
-    )]);
-    let scope = StructArray::from(vec![(
-        Arc::new(Field::new(arrow_consts::ID, DataType::UInt16, true)),
-        Arc::new(UInt16Array::from(vec![0_u16])) as ArrayRef,
-    )]);
-    let metrics = ArrowRecordBatch::try_from_iter(vec![
-        (
-            arrow_consts::ID,
-            Arc::new(UInt16Array::from(vec![0_u16])) as ArrayRef,
-        ),
-        (arrow_consts::RESOURCE, Arc::new(resource) as ArrayRef),
-        (arrow_consts::SCOPE, Arc::new(scope) as ArrayRef),
-        (
-            arrow_consts::METRIC_TYPE,
-            Arc::new(UInt8Array::from(vec![
-                ArrowMetricType::ExponentialHistogram as u8,
-            ])) as ArrayRef,
-        ),
-        (
-            arrow_consts::NAME,
-            Arc::new(StringArray::from(vec!["otel.arrow.exponential.latency"])) as ArrayRef,
-        ),
-        (
-            arrow_consts::AGGREGATION_TEMPORALITY,
-            Arc::new(Int32Array::from(vec![
-                AggregationTemporality::Cumulative as i32,
-            ])) as ArrayRef,
-        ),
-    ])
-    .unwrap();
+    let metrics = arrow_metrics_payload(
+        batch_id,
+        ArrowMetricType::ExponentialHistogram,
+        "otel.arrow.exponential.latency",
+        Some(AggregationTemporality::Cumulative),
+    );
 
     let point_count = scales.len();
     let mut positive_counts = ListBuilder::new(UInt64Builder::new());
@@ -1109,11 +1094,7 @@ fn exponential_histogram_arrow_batch(batch_id: i64, scales: &[i32]) -> BatchArro
     BatchArrowRecords {
         batch_id,
         arrow_payloads: vec![
-            ArrowPayload {
-                schema_id: format!("metrics-{batch_id}"),
-                r#type: ArrowPayloadType::UnivariateMetrics as i32,
-                record: serialize_arrow_record_batch(&metrics),
-            },
+            metrics,
             ArrowPayload {
                 schema_id: format!("exp-histogram-{batch_id}"),
                 r#type: ArrowPayloadType::ExpHistogramDataPoints as i32,
@@ -1128,35 +1109,12 @@ fn delta_histogram_arrow_batch(
     batch_id: i64,
     points: &[(u64, &[u64], &[f64])],
 ) -> BatchArrowRecords {
-    let resource = StructArray::from(vec![(
-        Arc::new(Field::new(arrow_consts::ID, DataType::UInt16, true)),
-        Arc::new(UInt16Array::from(vec![0_u16])) as ArrayRef,
-    )]);
-    let scope = StructArray::from(vec![(
-        Arc::new(Field::new(arrow_consts::ID, DataType::UInt16, true)),
-        Arc::new(UInt16Array::from(vec![0_u16])) as ArrayRef,
-    )]);
-    let metrics = ArrowRecordBatch::try_from_iter(vec![
-        (
-            arrow_consts::ID,
-            Arc::new(UInt16Array::from(vec![0_u16])) as ArrayRef,
-        ),
-        (arrow_consts::RESOURCE, Arc::new(resource) as ArrayRef),
-        (arrow_consts::SCOPE, Arc::new(scope) as ArrayRef),
-        (
-            arrow_consts::METRIC_TYPE,
-            Arc::new(UInt8Array::from(vec![ArrowMetricType::Histogram as u8])) as ArrayRef,
-        ),
-        (
-            arrow_consts::NAME,
-            Arc::new(StringArray::from(vec!["otel.arrow.delta.histogram"])) as ArrayRef,
-        ),
-        (
-            arrow_consts::AGGREGATION_TEMPORALITY,
-            Arc::new(Int32Array::from(vec![AggregationTemporality::Delta as i32])) as ArrayRef,
-        ),
-    ])
-    .unwrap();
+    let metrics = arrow_metrics_payload(
+        batch_id,
+        ArrowMetricType::Histogram,
+        "otel.arrow.delta.histogram",
+        Some(AggregationTemporality::Delta),
+    );
 
     let mut bucket_counts = ListBuilder::new(UInt64Builder::new());
     let mut explicit_bounds = ListBuilder::new(Float64Builder::new());
@@ -1222,11 +1180,7 @@ fn delta_histogram_arrow_batch(
     BatchArrowRecords {
         batch_id,
         arrow_payloads: vec![
-            ArrowPayload {
-                schema_id: format!("metrics-{batch_id}"),
-                r#type: ArrowPayloadType::UnivariateMetrics as i32,
-                record: serialize_arrow_record_batch(&metrics),
-            },
+            metrics,
             ArrowPayload {
                 schema_id: format!("histogram-{batch_id}"),
                 r#type: ArrowPayloadType::HistogramDataPoints as i32,
@@ -1238,31 +1192,7 @@ fn delta_histogram_arrow_batch(
 }
 
 fn gauge_arrow_batch(batch_id: i64, reserved_attr: bool) -> BatchArrowRecords {
-    let resource = StructArray::from(vec![(
-        Arc::new(Field::new(arrow_consts::ID, DataType::UInt16, true)),
-        Arc::new(UInt16Array::from(vec![0_u16])) as ArrayRef,
-    )]);
-    let scope = StructArray::from(vec![(
-        Arc::new(Field::new(arrow_consts::ID, DataType::UInt16, true)),
-        Arc::new(UInt16Array::from(vec![0_u16])) as ArrayRef,
-    )]);
-    let metrics = ArrowRecordBatch::try_from_iter(vec![
-        (
-            arrow_consts::ID,
-            Arc::new(UInt16Array::from(vec![0_u16])) as ArrayRef,
-        ),
-        (arrow_consts::RESOURCE, Arc::new(resource) as ArrayRef),
-        (arrow_consts::SCOPE, Arc::new(scope) as ArrayRef),
-        (
-            arrow_consts::METRIC_TYPE,
-            Arc::new(UInt8Array::from(vec![ArrowMetricType::Gauge as u8])) as ArrayRef,
-        ),
-        (
-            arrow_consts::NAME,
-            Arc::new(StringArray::from(vec!["otel.arrow.gauge"])) as ArrayRef,
-        ),
-    ])
-    .unwrap();
+    let metrics = arrow_metrics_payload(batch_id, ArrowMetricType::Gauge, "otel.arrow.gauge", None);
     let data_points = ArrowRecordBatch::try_from_iter(vec![
         (
             arrow_consts::ID,
@@ -1291,11 +1221,7 @@ fn gauge_arrow_batch(batch_id: i64, reserved_attr: bool) -> BatchArrowRecords {
     ])
     .unwrap();
     let mut arrow_payloads = vec![
-        ArrowPayload {
-            schema_id: format!("metrics-{batch_id}"),
-            r#type: ArrowPayloadType::UnivariateMetrics as i32,
-            record: serialize_arrow_record_batch(&metrics),
-        },
+        metrics,
         ArrowPayload {
             schema_id: format!("number-{batch_id}"),
             r#type: ArrowPayloadType::NumberDataPoints as i32,
@@ -1332,6 +1258,47 @@ fn gauge_arrow_batch(batch_id: i64, reserved_attr: bool) -> BatchArrowRecords {
         batch_id,
         arrow_payloads,
         headers: vec![],
+    }
+}
+
+fn arrow_metrics_payload(
+    batch_id: i64,
+    metric_type: ArrowMetricType,
+    name: &str,
+    temporality: Option<AggregationTemporality>,
+) -> ArrowPayload {
+    let id_struct = || {
+        Arc::new(StructArray::from(vec![(
+            Arc::new(Field::new(arrow_consts::ID, DataType::UInt16, true)),
+            Arc::new(UInt16Array::from(vec![0_u16])) as ArrayRef,
+        )])) as ArrayRef
+    };
+    let mut columns = vec![
+        (
+            arrow_consts::ID,
+            Arc::new(UInt16Array::from(vec![0_u16])) as ArrayRef,
+        ),
+        (arrow_consts::RESOURCE, id_struct()),
+        (arrow_consts::SCOPE, id_struct()),
+        (
+            arrow_consts::METRIC_TYPE,
+            Arc::new(UInt8Array::from(vec![metric_type as u8])) as ArrayRef,
+        ),
+        (
+            arrow_consts::NAME,
+            Arc::new(StringArray::from(vec![name])) as ArrayRef,
+        ),
+    ];
+    if let Some(temporality) = temporality {
+        columns.push((
+            arrow_consts::AGGREGATION_TEMPORALITY,
+            Arc::new(Int32Array::from(vec![temporality as i32])) as ArrayRef,
+        ));
+    }
+    ArrowPayload {
+        schema_id: format!("metrics-{batch_id}"),
+        r#type: ArrowPayloadType::UnivariateMetrics as i32,
+        record: serialize_arrow_record_batch(&ArrowRecordBatch::try_from_iter(columns).unwrap()),
     }
 }
 
@@ -1422,103 +1389,6 @@ pub async fn test_otel_arrow_delta_histogram(store_type: StorageType) {
     assert_eq!(ArrowStatusCode::Ok as i32, after_collision.status_code);
     assert!(after_collision.status_message.is_empty());
     let _ = server.shutdown().await;
-}
-
-pub async fn test_otel_arrow_exemplars_without_metric_engine(store_type: StorageType) {
-    use datatypes::arrow::array::BinaryArray;
-    use otel_arrow_rust::Consumer;
-    use otel_arrow_rust::proto::opentelemetry::metrics::v1::metric;
-
-    let (_instance, server) = setup_grpc_server(
-        store_type,
-        "test_otel_arrow_exemplars_without_metric_engine",
-    )
-    .await;
-    let addr = server.bind_addr().unwrap().to_string();
-    let db = Database::new_with_dbname(
-        format!("{DEFAULT_CATALOG_NAME}-{DEFAULT_SCHEMA_NAME}"),
-        Client::with_urls(vec![addr.clone()]),
-    );
-    let mut client = ArrowMetricsServiceClient::connect(format!("http://{addr}"))
-        .await
-        .unwrap();
-    let mut batch = gauge_arrow_batch(20, false);
-    let exemplars = ArrowRecordBatch::try_from_iter(vec![
-        (
-            arrow_consts::PARENT_ID,
-            Arc::new(UInt32Array::from(vec![0_u32])) as ArrayRef,
-        ),
-        (
-            arrow_consts::TIME_UNIX_NANO,
-            Arc::new(TimestampNanosecondArray::from(vec![2_000_000_000])) as ArrayRef,
-        ),
-        (
-            arrow_consts::DOUBLE_VALUE,
-            Arc::new(Float64Array::from(vec![0.5])) as ArrayRef,
-        ),
-        (
-            arrow_consts::SPAN_ID,
-            Arc::new(BinaryArray::from_vec(vec![&[1_u8; 8]])) as ArrayRef,
-        ),
-        (
-            arrow_consts::TRACE_ID,
-            Arc::new(BinaryArray::from_vec(vec![&[2_u8; 16]])) as ArrayRef,
-        ),
-    ])
-    .unwrap();
-    batch.arrow_payloads.push(ArrowPayload {
-        schema_id: "exemplars-20".into(),
-        r#type: ArrowPayloadType::NumberDpExemplars as i32,
-        record: serialize_arrow_record_batch(&exemplars),
-    });
-    let decoded = Consumer::default()
-        .consume_metrics_batches(&mut batch.clone())
-        .unwrap();
-    let Some(metric::Data::Gauge(gauge)) =
-        &decoded.resource_metrics[0].scope_metrics[0].metrics[0].data
-    else {
-        panic!("expected a gauge")
-    };
-    assert_eq!(gauge.data_points[0].exemplars.len(), 1);
-
-    let request = Request::new(futures::stream::iter([
-        batch,
-        delta_histogram_arrow_batch(21, &[(3, &[1, 2], &[1.0])]),
-    ]));
-    let mut response = client.arrow_metrics(request).await.unwrap().into_inner();
-    for batch_id in [20, 21] {
-        let status = response.message().await.unwrap().unwrap();
-        assert_eq!(status.batch_id, batch_id);
-        assert_eq!(status.status_code, ArrowStatusCode::Ok as i32);
-        assert!(status.status_message.is_empty());
-    }
-    assert!(response.message().await.unwrap().is_none());
-    for (sql, count) in [
-        ("SELECT COUNT(*) AS c FROM otel_arrow_gauge", 1),
-        (
-            "SELECT COUNT(*) AS c FROM otel_arrow_delta_histogram_bucket",
-            2,
-        ),
-        (
-            &format!(
-                "SELECT COUNT(*) AS c FROM information_schema.tables WHERE table_name='{METRICS_EXEMPLARS_TABLE}'"
-            ),
-            0,
-        ),
-    ] {
-        let OutputData::Stream(stream) = db.sql(sql).await.unwrap().data else {
-            panic!("expected a stream")
-        };
-        assert_eq!(
-            RecordBatches::try_collect(stream)
-                .await
-                .unwrap()
-                .pretty_print()
-                .unwrap(),
-            format!("+---+\n| c |\n+---+\n| {count} |\n+---+"),
-        );
-    }
-    server.shutdown().await.unwrap();
 }
 
 pub async fn test_otel_arrow_exponential_histogram(store_type: StorageType) {
@@ -2098,6 +1968,87 @@ async fn test_grpc_json2_row_inserts(distributed: bool) {
     env.shutdown().await;
 }
 
+#[cfg(not(feature = "enterprise"))]
+#[tokio::test]
+async fn test_grpc_sketch_options_in_default_build() {
+    use api::v1::{ColumnOptions, SetTableOptions, UnsetTableOptions};
+    use datatypes::schema::{HLL_KEY, KLL_KEY, MG_KEY};
+
+    let (instance, server) = setup_grpc_server(StorageType::File, "grpc_sketch_options").await;
+    let client = Client::with_urls(vec![server.bind_addr().unwrap().to_string()]);
+    let db = Database::new(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, client);
+    let mut create = testing_create_expr();
+    let host = create
+        .column_defs
+        .iter_mut()
+        .find(|col| col.name == "host")
+        .unwrap();
+    let options = ColumnOptions {
+        options: [
+            ("hll".into(), r#"{"precision":12}"#.into()),
+            ("kll".into(), r#"{"capacity":128}"#.into()),
+            ("mg".into(), r#"{"capacity":32}"#.into()),
+        ]
+        .into(),
+    };
+    host.options = Some(options.clone());
+    db.create(create).await.unwrap();
+
+    let alter = |kind| AlterTableExpr {
+        catalog_name: DEFAULT_CATALOG_NAME.into(),
+        schema_name: DEFAULT_SCHEMA_NAME.into(),
+        table_name: "demo".into(),
+        kind: Some(kind),
+    };
+    db.alter(alter(Kind::AddColumns(AddColumns {
+        add_columns: vec![AddColumn {
+            column_def: Some(ColumnDef {
+                name: "other_tag".into(),
+                data_type: ColumnDataType::String as i32,
+                is_nullable: true,
+                semantic_type: SemanticType::Tag as i32,
+                options: Some(options),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }],
+    })))
+    .await
+    .unwrap();
+
+    let table = instance
+        .fe_instance()
+        .catalog_manager()
+        .table(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, "demo", None)
+        .await
+        .unwrap()
+        .unwrap();
+    let schema = table.schema();
+    for name in ["host", "other_tag"] {
+        let column = schema.column_schema_by_name(name).unwrap();
+        for key in [HLL_KEY, KLL_KEY, MG_KEY] {
+            assert!(!column.metadata().contains_key(key), "{name}: {key}");
+        }
+    }
+
+    let window = "index.sketch.time_window";
+    for kind in [
+        Kind::SetTableOptions(SetTableOptions {
+            table_options: vec![api::v1::Option {
+                key: window.into(),
+                value: "10m".into(),
+            }],
+        }),
+        Kind::UnsetTableOptions(UnsetTableOptions {
+            keys: vec![window.into()],
+        }),
+    ] {
+        let err = db.alter(alter(kind)).await.unwrap_err().to_string();
+        assert!(err.contains(window), "{err}");
+    }
+    server.shutdown().await.unwrap();
+}
+
 pub async fn test_insert_and_select(store_type: StorageType) {
     common_telemetry::init_default_ut_logging();
     let (_db, fe_grpc_server) = setup_grpc_server(store_type, "test_insert_and_select").await;
@@ -2353,6 +2304,286 @@ pub async fn test_health_check(store_type: StorageType) {
     assert!(db.sql("SHOW TABLES").await.is_ok());
 
     let _ = fe_grpc_server.shutdown().await;
+}
+
+type FrameResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+const FRAME_HINT: &[(&str, &str)] = &[(PROMQL_SERIES_FRAME, "v1")];
+
+async fn prom_range(
+    db: &Database,
+    expr: &str,
+    end: &str,
+    hints: &[(&str, &str)],
+) -> FrameResult<RecordBatches> {
+    let request = QueryRequest {
+        query: Some(Query::PromRangeQuery(PromRangeQuery {
+            query: expr.into(),
+            start: "300".into(),
+            end: end.into(),
+            step: "1s".into(),
+            lookback: "5m".into(),
+        })),
+    };
+    let response = db
+        .flight_request()
+        .with_hints(hints)
+        .query_with_terminal_metrics(request)
+        .await?;
+    match response.into_output().data {
+        OutputData::Stream(stream) => Ok(RecordBatches::try_collect(stream).await?),
+        OutputData::RecordBatches(batches) => Ok(batches),
+        OutputData::AffectedRows(_) => Err("expected a PromQL response".into()),
+    }
+}
+
+fn check_frames(
+    batches: &RecordBatches,
+    mut check: impl FnMut(&str, i64, f64),
+) -> FrameResult<usize> {
+    let frame = SeriesFrameDeclaration::parse(batches.schema().arrow_schema())?;
+    assert_eq!(frame.content(), FrameContent::Evaluated);
+    assert_eq!(frame.labels(), FrameLabelMode::Explicit);
+    let decoder = SeriesFrameDecoder::try_new(frame.series(), frame.labels(), None)?;
+    let mut chain = EvaluatedSequenceValidator::new();
+    let mut chunks = 0;
+    for batch in batches.iter() {
+        for (series, last) in decoder.decode_evaluated(batch.df_record_batch())? {
+            chain.validate(&series, last)?;
+            assert_eq!(series.metric.get("unused"), None);
+            chunks += 1;
+            let host = series.metric.get("host").ok_or("missing host")?;
+            for (i, sample) in series
+                .fields
+                .get(0)
+                .ok_or("missing field")?
+                .iter()
+                .enumerate()
+            {
+                let SampleRef::Float(value) = sample else {
+                    return Err("expected float".into());
+                };
+                check(host, series.time.timestamp(i).ok_or("missing time")?, value);
+            }
+        }
+    }
+    chain.finish()?;
+    Ok(chunks)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prom_range_frames_across_regions() -> FrameResult {
+    common_runtime::init_standalone_runtimes(&Default::default());
+    let cluster = GreptimeDbClusterBuilder::new("prom_range_frames")
+        .await
+        .with_datanodes(2)
+        .with_query_options(QueryOptions {
+            experimental_native_promql: true,
+            ..Default::default()
+        })
+        .with_real_datanode_grpc_addr(true)
+        .with_frontend_real_datanode_grpc(true)
+        .build(false)
+        .await;
+    let server = setup_grpc_server_for_frontend_instance(cluster.fe_instance().clone(), None).await;
+    let addr = server
+        .bind_addr()
+        .ok_or("missing server address")?
+        .to_string();
+    let db = Database::new_with_dbname("greptime-public", Client::with_urls(vec![addr]));
+    db.sql(
+        "CREATE TABLE shards(ts TIMESTAMP(3) TIME INDEX, host STRING, shard STRING, val DOUBLE,
+            PRIMARY KEY(host,shard)) PARTITION ON COLUMNS(shard) (shard < 'm', shard >= 'm')",
+    )
+    .await?;
+    db.sql("INSERT INTO shards VALUES (300000,'a','b',2),(300000,'a','z',7)")
+        .await?;
+    let frames = prom_range(&db, "sum by(host)(shards)", "300", FRAME_HINT).await?;
+    let mut points = Vec::new();
+    check_frames(&frames, |host, ts, value| {
+        points.push((host.to_owned(), ts, value))
+    })?;
+    assert_eq!(points, [("a".to_owned(), 300000, 9.)]);
+
+    // Each 301s gap leaves one missing step after lookback, forcing multiple frame chunks.
+    for host in ["b", "z"] {
+        db.sql(format!("INSERT INTO shards SELECT (number * 301 + 300) * 1000, '{host}' AS host, '{host}' AS shard, number FROM numbers LIMIT 500")).await?;
+    }
+    let frames = prom_range(&db, r#"shards{host!="a"}"#, "150799", FRAME_HINT).await?;
+    let mut counts = BTreeMap::new();
+    let chunks = check_frames(&frames, |host, ts, value| {
+        let index = counts.entry(host.to_owned()).or_insert(0_i64);
+        assert_eq!(ts, (300 + *index + *index / 300) * 1000);
+        assert_eq!(value, (*index / 300) as f64);
+        *index += 1;
+    })?;
+    assert!(chunks > 2);
+    assert!(frames.iter().count() > 1);
+    assert_eq!(
+        counts,
+        [("b".to_owned(), 150000), ("z".to_owned(), 150000)].into()
+    );
+    server.shutdown().await?;
+    Ok(())
+}
+
+// The two-second rate window has fewer than two samples at steps 303 through 305.
+async fn check_sparse_rate(db: &Database) -> FrameResult {
+    let expr = "rate(probe_total[2s])";
+    let rows = prom_range(db, expr, "306", &[]).await?;
+    let mut expected = Vec::new();
+    for batch in rows.iter() {
+        let times = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<TimestampMillisecondArray>()
+            .ok_or("missing time")?;
+        let values = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .ok_or("missing values")?;
+        let hosts = batch
+            .column_by_name("host")
+            .and_then(|a| a.as_any().downcast_ref::<StringArray>())
+            .ok_or("missing host")?;
+        assert_eq!(
+            batch
+                .column_by_name("unused")
+                .ok_or("missing label column")?
+                .null_count(),
+            batch.num_rows()
+        );
+        for i in 0..batch.num_rows() {
+            expected.push((hosts.value(i).to_owned(), times.value(i), values.value(i)));
+        }
+    }
+    let frames = prom_range(db, expr, "306", FRAME_HINT).await?;
+    let mut actual = Vec::new();
+    check_frames(&frames, |host, ts, value| {
+        actual.push((host.to_owned(), ts, value))
+    })?;
+    assert_eq!(actual, expected);
+    assert_eq!(
+        actual.iter().map(|(_, ts, _)| *ts).collect::<Vec<_>>(),
+        [300000, 301000, 302000, 306000]
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prom_range_frames_are_opt_in() -> FrameResult {
+    common_runtime::init_standalone_runtimes(&Default::default());
+    let instance = GreptimeDbStandaloneBuilder::new("prom_range_frames_opt_in")
+        .with_promql_rollup_cache(PromqlRollupCacheOptions {
+            enable: true,
+            ..Default::default()
+        })
+        .with_query_options(QueryOptions {
+            experimental_native_promql: true,
+            ..Default::default()
+        })
+        .build()
+        .await;
+    let server =
+        setup_grpc_server_for_frontend_instance(instance.fe_instance().clone(), None).await;
+    let addr = server
+        .bind_addr()
+        .ok_or("missing server address")?
+        .to_string();
+    let db = Database::new_with_dbname("greptime-public", Client::with_urls(vec![addr]));
+    db.sql("CREATE TABLE probe_total(ts TIMESTAMP(3) TIME INDEX, host STRING, unused STRING, val DOUBLE, PRIMARY KEY(host, unused))").await?;
+    db.sql(
+        "INSERT INTO probe_total(ts,host,val) VALUES (299000,'a',11),(300000,'a',13),
+         (301000,'a',15),(302000,'a',17),(305000,'a',21),(306000,'a',25)",
+    )
+    .await?;
+    let expr = "sum by(host)(probe_total)";
+    let rows = prom_range(&db, expr, "302", &[]).await?;
+    assert!(
+        rows.schema()
+            .arrow_schema()
+            .column_with_name("host")
+            .is_some()
+    );
+    // Flight preserves output order. Warm the row cache through the unordered API.
+    let ctx = QueryContext::arc();
+    let unordered = ParsedPromQuery::parse(
+        PromQuery {
+            query: expr.into(),
+            start: "300".into(),
+            end: "302".into(),
+            step: "1s".into(),
+            lookback: "5m".into(),
+            alias: None,
+        },
+        &ctx,
+    )?
+    .with_unordered_output();
+    let frontend = instance.fe_instance();
+    prometheus_handler::PrometheusHandler::do_query_parsed(
+        frontend.as_ref(),
+        unordered.clone(),
+        ctx.clone(),
+    )
+    .await?;
+    let cache = frontend.promql_rollup_cache().ok_or("missing cache")?;
+    assert_eq!(cache.entry_count(), 1);
+    let mut points = Vec::new();
+    let frames = prom_range(&db, expr, "302", FRAME_HINT).await?;
+    check_frames(&frames, |host, ts, value| {
+        assert_eq!(host, "a");
+        points.push((ts, value));
+    })?;
+    assert_eq!(points, [(300000, 13.), (301000, 15.), (302000, 17.)]);
+    assert_eq!(cache.hit_count(), 0);
+    assert_eq!(cache.entry_count(), 1);
+    prometheus_handler::PrometheusHandler::do_query_parsed(frontend.as_ref(), unordered, ctx)
+        .await?;
+    assert_eq!(cache.hit_count(), 1);
+    check_sparse_rate(&db).await?;
+    let tql = db
+        .sql_with_hint("TQL EVAL (300,302,'1s') probe_total", FRAME_HINT)
+        .await?;
+    let OutputData::Stream(stream) = tql.data else {
+        return Err("expected TQL rows".into());
+    };
+    assert!(
+        stream
+            .schema()
+            .arrow_schema()
+            .column_with_name("host")
+            .is_some()
+    );
+    drop(stream);
+
+    let empty = prom_range(&db, r#"probe_total{host="missing"}"#, "302", FRAME_HINT).await?;
+    assert_eq!(
+        check_frames(&empty, |_, _, _| panic!("unexpected sample"))?,
+        0
+    );
+    for (query, hints) in [
+        ("1", FRAME_HINT),
+        (
+            "probe_total",
+            &[
+                (PROMQL_SERIES_FRAME, "v1"),
+                ("query.experimental_native_promql", "false"),
+            ][..],
+        ),
+    ] {
+        let error = prom_range(&db, query, "302", hints)
+            .await
+            .err()
+            .ok_or("expected a native vector error")?;
+        assert!(
+            error
+                .to_string()
+                .contains("series_frame_requires_native_vector"),
+            "{error}"
+        );
+    }
+    server.shutdown().await?;
+    Ok(())
 }
 
 pub async fn test_prom_gateway_query(store_type: StorageType) {
@@ -2913,10 +3144,12 @@ pub async fn test_grpc_memory_limit(store_type: StorageType) {
 #[apply(both_deployment_cases)]
 async fn test_exemplar_otel_arrow_skips_non_metric_source(distributed: bool) {
     use datatypes::arrow::array::BinaryArray;
+    use otel_arrow_rust::Consumer;
+    use otel_arrow_rust::proto::opentelemetry::metrics::v1::metric;
     use servers::query_handler::sql::SqlQueryHandler;
-    use session::context::QueryContext;
 
-    let env = MockInstanceImpl::new("exemplar_otel_arrow", distributed).await;
+    let env =
+        MockInstanceImpl::new_with_otlp_exemplars("exemplar_otel_arrow", distributed, true).await;
     let frontend = env.frontend();
     let server = setup_grpc_server_for_frontend_instance(frontend.clone(), None).await;
     let mut client =
@@ -2952,30 +3185,56 @@ async fn test_exemplar_otel_arrow_skips_non_metric_source(distributed: bool) {
         r#type: ArrowPayloadType::NumberDpExemplars as i32,
         record: serialize_arrow_record_batch(&exemplars),
     });
-    let mut response = client
-        .arrow_metrics(Request::new(futures::stream::iter([batch])))
-        .await
-        .unwrap()
-        .into_inner();
-    let status = response.message().await.unwrap().unwrap();
-    assert_eq!(status.status_code, ArrowStatusCode::Ok as i32);
-    assert!(status.status_message.is_empty());
+    // Guards against the exemplars being dropped by the decoder rather than by ingestion.
+    let decoded = Consumer::default()
+        .consume_metrics_batches(&mut batch.clone())
+        .unwrap();
+    let Some(metric::Data::Gauge(gauge)) =
+        &decoded.resource_metrics[0].scope_metrics[0].metrics[0].data
+    else {
+        panic!("expected a gauge")
+    };
+    assert_eq!(gauge.data_points[0].exemplars.len(), 1);
+
+    let request = Request::new(futures::stream::iter([
+        batch,
+        delta_histogram_arrow_batch(2, &[(3, &[1, 2], &[1.0])]),
+    ]));
+    let mut response = client.arrow_metrics(request).await.unwrap().into_inner();
+    for batch_id in [1, 2] {
+        let status = response.message().await.unwrap().unwrap();
+        assert_eq!(status.batch_id, batch_id);
+        assert_eq!(status.status_code, ArrowStatusCode::Ok as i32);
+        assert!(status.status_message.is_empty());
+    }
     assert!(response.message().await.unwrap().is_none());
     // Arrow currently selects ordinary-engine ingestion; only exemplars are skipped.
-    let output = frontend
-        .do_query("SELECT COUNT(*) FROM otel_arrow_gauge", QueryContext::arc())
-        .await
-        .remove(0)
-        .unwrap();
-    common_test_util::recordbatch::check_output_stream(
-        output.data,
-        "+----------+\n| count(*) |\n+----------+\n| 1        |\n+----------+",
-    )
-    .await;
+    for (sql, expected) in [
+        (
+            "SELECT COUNT(*) FROM otel_arrow_gauge",
+            "+----------+\n| count(*) |\n+----------+\n| 1        |\n+----------+",
+        ),
+        (
+            "SELECT COUNT(*) FROM otel_arrow_delta_histogram_bucket",
+            "+----------+\n| count(*) |\n+----------+\n| 2        |\n+----------+",
+        ),
+    ] {
+        let output = frontend
+            .do_query(sql, QueryContext::arc())
+            .await
+            .remove(0)
+            .unwrap();
+        common_test_util::recordbatch::check_output_stream(output.data, expected).await;
+    }
     assert!(
         frontend
             .catalog_manager()
-            .table("greptime", "public", METRICS_EXEMPLARS_TABLE, None)
+            .table(
+                "greptime",
+                "public",
+                "greptime_physical_table_metrics_exemplar",
+                None
+            )
             .await
             .unwrap()
             .is_none()

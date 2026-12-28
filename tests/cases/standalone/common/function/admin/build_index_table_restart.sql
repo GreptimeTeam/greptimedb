@@ -28,7 +28,7 @@ WHERE table_id = (
 );
 
 -- No physical fulltext index metadata yet.
--- ssts_index_meta.index_type uses physical backend names (fulltext_bloom/fulltext_tantivy),
+-- ssts_index_meta.index_type uses physical backend names (fulltext_bloom/fulltext_inverted),
 -- unlike SHOW INDEX's greptime-fulltext-index-* display value.
 -- One flushed SST with one fulltext column should produce exactly one fulltext metadata entry.
 SELECT COUNT(*) AS fulltext_index_meta_count
@@ -62,8 +62,8 @@ WHERE table_id = (
 )
 AND index_type LIKE 'fulltext%';
 
--- Distributed region statistics come from datanode heartbeats.
--- SQLNESS SLEEP 1s
+-- Allow the datanode to refresh storage statistics and send them on its next heartbeat.
+-- SQLNESS SLEEP 3s
 -- Fulltext index size is reported after the build
 SELECT index_size FROM INFORMATION_SCHEMA.REGION_STATISTICS
 WHERE table_id = (

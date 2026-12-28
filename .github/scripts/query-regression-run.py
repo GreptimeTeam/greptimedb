@@ -44,19 +44,37 @@ DEFAULT_CASES = [
     "tests/perf/query_cases/promql_range_boundary/case.toml",
     "tests/perf/query_cases/promql_instant_last_row_9034/case.toml",
     "tests/perf/query_cases/mito_prefilter_all_match/case.toml",
+    "tests/perf/query_cases/sql_in_list_filter/case.toml",
+]
+
+# The automated Query Regression Nightly compares two builds that both carry the
+# native PromQL route. Release validation still runs `all` against the previous
+# release, which may predate it, so this case stays out of `all`.
+NIGHTLY_CASES = [
+    *DEFAULT_CASES,
+    "tests/perf/query_cases/promql_discovery_shared_narthex/case.toml",
 ]
 
 HEAVY_CASES = [
     "tests/perf/query_cases/prom_remote_write_7913/case.toml",
+    # The rollup cache case compares a candidate-only frontend feature against
+    # an uncached base, so it is a feature measurement rather than a routine
+    # scan-path gate: run it on demand, not on every PR.
+    "tests/perf/query_cases/prom_rollup_cache_warm_range/case.toml",
     # High-cardinality direct-SST cases exceed the default query-regression
     # runner's resources (the self-hosted runner is repeatedly lost during the
     # run). Keep them in the heavy set so they only run on demand.
     "tests/perf/query_cases/promql_constant_tag_concat_ms_10k/case.toml",
     "tests/perf/query_cases/promql_constant_tag_concat_ms_100k/case.toml",
+    # 100,000 short series x 8 samples across 8 SSTs: the per-series setup
+    # dominates, and the fixture is as large as the high-cardinality cases
+    # above, so it stays on demand.
+    "tests/perf/query_cases/many_short_series/case.toml",
 ]
 
 CASE_GROUPS = {
     "all": DEFAULT_CASES,
+    "nightly": NIGHTLY_CASES,
     "heavy": HEAVY_CASES,
 }
 
@@ -133,6 +151,7 @@ class RunTarget:
     datanode_http_port: int
     datanode_data_dir: Path
     frontend_config: Path | None = None
+    metasrv_config: Path | None = None
     containerized: bool = False
 
 
@@ -156,6 +175,7 @@ def make_target(
     ports: list[int],
     frontend_config: Path | None = None,
     containerized: bool = False,
+    metasrv_config: Path | None = None,
 ) -> RunTarget:
     work_dir = root / name
     return RunTarget(
@@ -172,6 +192,7 @@ def make_target(
         datanode_http_port=ports[3],
         datanode_data_dir=work_dir / "datanode-0" / "data",
         frontend_config=frontend_config,
+        metasrv_config=metasrv_config,
         containerized=containerized,
     )
 
@@ -197,14 +218,17 @@ def component_log_dir(target: RunTarget, name: str) -> Path:
 def component_command(target: RunTarget, name: str) -> list[str]:
     log_dir = component_log_dir(target, name)
     if name == "metasrv":
-        return [
-            str(target.binary), "metasrv", "start",
+        command = [str(target.binary), "metasrv", "start"]
+        if target.metasrv_config is not None:
+            command.extend(["--config-file", str(target.metasrv_config)])
+        command.extend([
             "--grpc-bind-addr", f"127.0.0.1:{target.metasrv_rpc_port}",
             "--grpc-server-addr", f"127.0.0.1:{target.metasrv_rpc_port}",
             "--http-addr", f"127.0.0.1:{target.metasrv_http_port}",
             "--backend", "memory-store", "--enable-region-failover", "false",
             "--log-dir", str(log_dir),
-        ]
+        ])
+        return command
     if name == "datanode":
         return [
             str(target.binary), "datanode", "start",
@@ -330,9 +354,25 @@ def run_direct_case(
     runner: Path,
 ) -> int:
     ports = allocate_ports(16)
+    # Disable the event recorder so it does not create the internal `events`
+    # table asynchronously — a race between the base and candidate targets
+    # would shift the table ids of the case tables and fail the metadata
+    # comparison in `prepare-direct`. A direct case creates its tables through
+    # `CreateTableProcedure`, whose events the metasrv recorder emits, so the
+    # recorder is configured on the metasrv of each target.
+    for config_name in ("base", "candidate"):
+        config_dir = work_dir / f"{config_name}-config"
+        config_dir.mkdir(parents=True, exist_ok=True)
+        (config_dir / "metasrv.toml").write_text(
+            '[event_recorder]\nevent_types = []\n', encoding="utf-8"
+        )
     targets = [
-        make_target("base", base_bin, work_dir, ports[:8], containerized=bool(getattr(args, "base_image", ""))),
-        make_target("candidate", candidate_bin, work_dir, ports[8:], containerized=bool(getattr(args, "candidate_image", ""))),
+        make_target("base", base_bin, work_dir, ports[:8],
+                    metasrv_config=work_dir / "base-config" / "metasrv.toml",
+                    containerized=bool(getattr(args, "base_image", ""))),
+        make_target("candidate", candidate_bin, work_dir, ports[8:],
+                    metasrv_config=work_dir / "candidate-config" / "metasrv.toml",
+                    containerized=bool(getattr(args, "candidate_image", ""))),
     ]
     for target in targets:
         if target.work_dir.exists() and any(target.work_dir.iterdir()):
@@ -445,6 +485,7 @@ def run_remote_case(
         render = [
             str(runner), "render-remote-config", "--case", str(case_path),
             "--fixture-generator", str(fixture_generator),
+            "--target", target.name,
             "--output", str(target.frontend_config),
         ]
         render_status = subprocess.run(render, check=False).returncode
@@ -756,7 +797,11 @@ def prepare_targets(args: argparse.Namespace) -> dict[str, Any]:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--cases", action="append", help="'all', 'heavy', or comma/space separated case paths")
+    parser.add_argument(
+        "--cases",
+        action="append",
+        help="'all', 'nightly', 'heavy', or comma/space separated case paths",
+    )
     parser.add_argument("--base-src", type=Path, default=Path("base-src"))
     parser.add_argument("--candidate-src", type=Path, default=Path("candidate-src"))
     parser.add_argument("--base-bin", type=Path, default=configured_path(os.environ.get("BASE_BIN")))

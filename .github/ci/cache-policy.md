@@ -5,17 +5,25 @@ build job. Disable the implicit cache in `setup-rust-toolchain` when adding an
 explicit cache: otherwise its independent save policy can write PR-scoped
 caches even when the explicit cache only saves on main.
 
-Integration CI's existing weekday schedule runs the fuzz builds and suites,
+Integration CI's nightly schedule runs the fuzz builds and suites,
 including the profile-CI binary and Kafka helper, to populate main caches.
 To warm these caches manually after deployment, run Integration CI on main with
 `fuzz_profile: all`; no internal `ci_command` marker is required.
+The six-hourly batch runs on main also save the caches of the jobs they run when
+`Cargo.lock` or a manifest changed since the last save.
 
-Rust CI's existing weekday schedule warms the Windows and RISC-V compilation
+Rust CI's nightly schedule warms the Windows and RISC-V compilation
 caches. Nightly CI's existing schedule warms its Windows runtime test caches.
 A manual Rust CI run on main can warm the compilation caches sooner. These jobs
 keep their separate keys and existing runner types; no extra warmup job is added.
 Coverage caches are not warmed by these schedules.
 PR, merge-group, and non-main manual runs restore caches without saving them.
+The same applies to Rust build caches in every other workflow and composite
+action. Release builds save the macOS and Windows caches only from main (the
+scheduled nightly release or a manual run on main); tag builds restore them.
+GitHub lets a run restore only caches saved by its own ref or the default
+branch, so a Rust cache saved by a tag or PR cannot be reused elsewhere and only
+evicts main's caches.
 Fuzz binaries still flow to downstream jobs through workflow artifacts on every
 run; only the persistent binary cache is main-written. Re-running a PR cannot
 reuse a newly saved PR-specific binary cache under this policy.

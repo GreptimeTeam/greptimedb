@@ -17,61 +17,24 @@ use std::sync::Arc;
 
 use arrow::array::ArrayRef;
 use arrow_schema::{ArrowError, DataType};
-use chrono::{DateTime, Utc};
-use datafusion::common::alias::AliasGenerator;
-use datafusion::config::ConfigOptions;
 use datafusion::error::Result as DfResult;
 use datafusion_common::Column;
 use datafusion_common::tree_node::{Transformed, TreeNode as _, TreeNodeRewriter};
 use datafusion_expr::expr::Alias;
 use datafusion_expr::{Expr, Extension, LogicalPlan};
 use datafusion_optimizer::simplify_expressions::SimplifyExpressions;
-use datafusion_optimizer::{OptimizerConfig, OptimizerRule as _};
+use datafusion_optimizer::{OptimizerContext, OptimizerRule as _};
 
 use crate::dist_plan::merge_sort::MergeSortLogicalPlan;
-use crate::plan::ExtractExpr as _;
-
-/// The `ConstEvaluator` in `SimplifyExpressions` might evaluate some UDFs early in the
-/// planning stage, by executing them directly. For example, the `database()` function.
-/// So the `ConfigOptions` here (which is set from the session context) should be present
-/// in the UDF's `ScalarFunctionArgs`. However, the default implementation in DataFusion
-/// seems to lost track on it: the `ConfigOptions` is recreated with its default values again.
-/// So we create a custom `OptimizerConfig` with the desired `ConfigOptions`
-/// to walk around the issue.
-/// TODO(LFC): Maybe use DataFusion's `OptimizerContext` again
-///   once https://github.com/apache/datafusion/pull/17742 is merged.
-pub(crate) struct PatchOptimizerContext {
-    pub(crate) inner: datafusion_optimizer::OptimizerContext,
-    pub(crate) config: Arc<ConfigOptions>,
-    /// Override for `query_execution_start_time()` — used during scheduled Flow
-    /// evaluation so that `SimplifyExpressions` does not constant-fold `now()`
-    /// into wall-clock literals.  When `None`, falls back to the inner context.
-    pub(crate) scheduled_time: Option<DateTime<Utc>>,
-}
-
-impl OptimizerConfig for PatchOptimizerContext {
-    fn query_execution_start_time(&self) -> Option<DateTime<Utc>> {
-        self.scheduled_time
-            .or_else(|| self.inner.query_execution_start_time())
-    }
-
-    fn alias_generator(&self) -> &Arc<AliasGenerator> {
-        self.inner.alias_generator()
-    }
-
-    fn options(&self) -> Arc<ConfigOptions> {
-        self.config.clone()
-    }
-}
 
 /// Simplify all expressions recursively in the plan tree
 /// which keeping the output schema unchanged
 pub(crate) struct PlanTreeExpressionSimplifier {
-    optimizer_context: PatchOptimizerContext,
+    optimizer_context: OptimizerContext,
 }
 
 impl PlanTreeExpressionSimplifier {
-    pub fn new(optimizer_context: PatchOptimizerContext) -> Self {
+    pub fn new(optimizer_context: OptimizerContext) -> Self {
         Self { optimizer_context }
     }
 }
@@ -89,31 +52,26 @@ impl TreeNodeRewriter for PlanTreeExpressionSimplifier {
 /// A patch for substrait simply throw timezone away, so when decoding, if columns have different timezone then expected schema, use expected schema's timezone
 pub fn patch_batch_timezone(
     expected_schema: arrow_schema::SchemaRef,
-    columns: Vec<ArrayRef>,
+    mut columns: Vec<ArrayRef>,
+    num_rows: usize,
 ) -> Result<arrow::record_batch::RecordBatch, ArrowError> {
-    let patched_columns: Vec<ArrayRef> = expected_schema
-        .fields()
-        .iter()
-        .zip(columns)
-        .map(|(expected_field, column)| {
-            let expected_type = expected_field.data_type();
-            let actual_type = column.data_type();
-
-            // Check if both are timestamp types with different timezones
-            match (expected_type, actual_type) {
-                (
-                    DataType::Timestamp(expected_unit, expected_tz),
-                    DataType::Timestamp(actual_unit, actual_tz),
-                ) if expected_unit == actual_unit && expected_tz != actual_tz => {
-                    // Cast the column to the expected timezone
-                    arrow::compute::cast(&column, expected_type)
-                }
-                _ => Ok(column),
-            }
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-
-    arrow::record_batch::RecordBatch::try_new(expected_schema.clone(), patched_columns)
+    for (expected_field, column) in expected_schema.fields().iter().zip(&mut columns) {
+        let expected_type = expected_field.data_type();
+        if let (
+            DataType::Timestamp(expected_unit, expected_tz),
+            DataType::Timestamp(actual_unit, actual_tz),
+        ) = (expected_type, column.data_type())
+            && expected_unit == actual_unit
+            && expected_tz != actual_tz
+        {
+            *column = arrow::compute::cast(column, expected_type)?;
+        }
+    }
+    arrow::record_batch::RecordBatch::try_new_with_options(
+        expected_schema,
+        columns,
+        &arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(num_rows)),
+    )
 }
 
 fn rewrite_column(
@@ -158,7 +116,7 @@ pub fn rewrite_merge_sort_exprs(
             "PlanRewriter: expand: merge sort stage has no input: {merge_sort}"
         ))
     })?;
-    let sort_exprs = merge_sort.expressions_consider_join();
+    let sort_exprs = merge_sort.expressions();
     let column_refs = sort_exprs
         .iter()
         .flat_map(|e| e.column_refs().into_iter().cloned())
@@ -180,72 +138,6 @@ pub fn rewrite_merge_sort_exprs(
         merge_sort.inputs().into_iter().cloned().collect(),
     )?;
     Ok(new_merge_sort)
-}
-
-/// Return all the original columns(at original node) for the given aliased columns at the aliased node
-///
-/// if `original_node` is None, it means original columns are from leaf node
-///
-/// Return value use `BTreeMap` to have deterministic order for choose first alias when multiple alias exist
-#[allow(unused)]
-pub fn original_column_for(
-    aliased_columns: &BTreeSet<Column>,
-    aliased_node: LogicalPlan,
-    original_node: Option<Arc<LogicalPlan>>,
-) -> DfResult<BTreeMap<Column, Column>> {
-    let schema_cols: BTreeSet<Column> = aliased_node.schema().columns().iter().cloned().collect();
-    let cur_aliases: BTreeMap<Column, Column> = aliased_columns
-        .iter()
-        .filter(|c| schema_cols.contains(c))
-        .map(|c| (c.clone(), c.clone()))
-        .collect();
-
-    if cur_aliases.is_empty() {
-        return Ok(BTreeMap::new());
-    }
-
-    original_column_for_inner(cur_aliases, &aliased_node, &original_node)
-}
-
-fn original_column_for_inner(
-    mut cur_aliases: BTreeMap<Column, Column>,
-    node: &LogicalPlan,
-    original_node: &Option<Arc<LogicalPlan>>,
-) -> DfResult<BTreeMap<Column, Column>> {
-    let mut current_node = node;
-
-    loop {
-        // Base case: check if we've reached the target node
-        if let Some(original_node) = original_node
-            && *current_node == **original_node
-        {
-            return Ok(cur_aliases);
-        } else if current_node.inputs().is_empty() {
-            // leaf node reached
-            return Ok(cur_aliases);
-        }
-
-        // Validate node has exactly one child
-        if current_node.inputs().len() != 1 {
-            return Err(datafusion::error::DataFusionError::Internal(format!(
-                "only accept plan with at most one child, found: {}",
-                current_node
-            )));
-        }
-
-        // Get alias layer and update aliases
-        let layer = get_alias_layer_from_node(current_node)?;
-        let mut new_aliases = BTreeMap::new();
-        for (start_alias, cur_alias) in cur_aliases {
-            if let Some(old_column) = layer.get_old_from_new(cur_alias.clone()) {
-                new_aliases.insert(start_alias, old_column);
-            }
-        }
-
-        // Move to child node and continue iteration
-        cur_aliases = new_aliases;
-        current_node = current_node.inputs()[0];
-    }
 }
 
 /// Return all the aliased columns(at aliased node) for the given original columns(at original node)
@@ -354,82 +246,59 @@ fn get_alias_layer_from_node(node: &LogicalPlan) -> DfResult<AliasLayer> {
             }
             Ok(layer)
         }
-        LogicalPlan::TableScan(scan) => {
-            let columns = scan.projected_schema.columns();
-            let mut layer = AliasLayer::default();
-            for col in columns {
-                layer.insert_alias(col.clone(), [col.clone()].into());
-            }
-            Ok(layer)
-        }
         _ => {
-            let input_schema = node
-                .inputs()
-                .first()
-                .ok_or_else(|| {
-                    datafusion::error::DataFusionError::Internal(format!(
-                        "only accept plan with at most one child, found: {}",
-                        node
-                    ))
-                })?
-                .schema();
+            // The caller only passes the single-input nodes on the path to the aliased node.
+            let [input] = node.inputs()[..] else {
+                return Err(datafusion::error::DataFusionError::Internal(format!(
+                    "alias tracking expects a plan with one child, found: {node}"
+                )));
+            };
+            let input_schema = input.schema();
             let output_schema = node.schema();
-            // only accept at most one child plan, and if not one of the above nodes,
-            // also shouldn't modify the schema or else alias scope tracker can't support them
-            if node.inputs().len() > 1 {
-                Err(datafusion::error::DataFusionError::Internal(format!(
-                    "only accept plan with at most one child, found: {}",
-                    node
-                )))
-            } else if node.inputs().len() == 1 {
-                if input_schema != output_schema {
-                    let input_columns = input_schema.columns();
-                    let all_input_is_in_output = input_columns
-                        .iter()
-                        .all(|c| output_schema.is_column_from_schema(c));
-                    if all_input_is_in_output {
-                        // all input is in output, so it's just adding some columns, we can do identity mapping for input columns
-                        let mut layer = AliasLayer::default();
-                        for col in input_columns {
-                            layer.insert_alias(col.clone(), [col.clone()].into());
-                        }
-                        Ok(layer)
-                    } else {
-                        // otherwise use the intersection of input and output
-                        // TODO(discord9): maybe just make this case unsupported for now?
-                        common_telemetry::debug!(
-                            "Might be unsupported plan for alias tracking, track alias anyway: {}",
-                            node
-                        );
-                        let input_columns = input_schema.columns();
-                        let output_columns =
-                            output_schema.columns().into_iter().collect::<HashSet<_>>();
-                        let common_columns: HashSet<Column> = input_columns
-                            .iter()
-                            .filter(|c| output_columns.contains(c))
-                            .cloned()
-                            .collect();
-
-                        let mut layer = AliasLayer::default();
-                        for col in &common_columns {
-                            layer.insert_alias(col.clone(), [col.clone()].into());
-                        }
-                        Ok(layer)
-                    }
-                } else {
-                    // identity mapping
+            // If not one of the above nodes, the node shouldn't modify the schema or else alias
+            // scope tracker can't support it.
+            if input_schema != output_schema {
+                let input_columns = input_schema.columns();
+                let all_input_is_in_output = input_columns
+                    .iter()
+                    .all(|c| output_schema.is_column_from_schema(c));
+                if all_input_is_in_output {
+                    // all input is in output, so it's just adding some columns, we can do identity
+                    // mapping for input columns
                     let mut layer = AliasLayer::default();
-                    for col in output_schema.columns() {
+                    for col in input_columns {
+                        layer.insert_alias(col.clone(), [col.clone()].into());
+                    }
+                    Ok(layer)
+                } else {
+                    // otherwise use the intersection of input and output
+                    // TODO(discord9): maybe just make this case unsupported for now?
+                    common_telemetry::debug!(
+                        "Might be unsupported plan for alias tracking, track alias anyway: {}",
+                        node
+                    );
+                    let input_columns = input_schema.columns();
+                    let output_columns =
+                        output_schema.columns().into_iter().collect::<HashSet<_>>();
+                    let common_columns: HashSet<Column> = input_columns
+                        .iter()
+                        .filter(|c| output_columns.contains(c))
+                        .cloned()
+                        .collect();
+
+                    let mut layer = AliasLayer::default();
+                    for col in &common_columns {
                         layer.insert_alias(col.clone(), [col.clone()].into());
                     }
                     Ok(layer)
                 }
             } else {
-                // unknown plan with no input, error msg
-                Err(datafusion::error::DataFusionError::Internal(format!(
-                    "Unsupported plan with no input: {}",
-                    node
-                )))
+                // identity mapping
+                let mut layer = AliasLayer::default();
+                for col in output_schema.columns() {
+                    layer.insert_alias(col.clone(), [col.clone()].into());
+                }
+                Ok(layer)
             }
         }
     }
@@ -492,23 +361,6 @@ impl AliasLayer {
             }
         }
         res_cols
-    }
-
-    pub fn get_old_from_new(&self, new_column: Column) -> Option<Column> {
-        for (old, new_set) in &self.old_to_new {
-            if new_set.iter().any(|n| {
-                if n.name() != new_column.name() {
-                    return false;
-                }
-                match (&n.relation, &new_column.relation) {
-                    (Some(r1), Some(r2)) => r1.resolved_eq(r2),
-                    _ => true,
-                }
-            }) {
-                return Some(old.clone());
-            }
-        }
-        None
     }
 }
 
@@ -593,32 +445,13 @@ mod tests {
         );
 
         assert_eq!(
-            original_column_for(&[qcol("pk5"), qcol("pk4")].into(), plan.clone(), None).unwrap(),
-            [(qcol("pk5"), qcol("t.pk3")), (qcol("pk4"), qcol("t.pk3"))].into()
-        );
-
-        assert_eq!(
             aliased_columns_for(&[qcol("pk3")].into(), &plan, None).unwrap(),
             [(qcol("pk3"), [qcol("pk5"), qcol("pk4")].into())].into()
-        );
-        assert_eq!(
-            original_column_for(&[qcol("pk1"), qcol("pk2")].into(), child.clone(), None).unwrap(),
-            [(qcol("pk1"), qcol("t.pk3")), (qcol("pk2"), qcol("t.pk3"))].into()
         );
 
         assert_eq!(
             aliased_columns_for(&[qcol("pk3")].into(), &child, None).unwrap(),
             [(qcol("pk3"), [qcol("pk1"), qcol("pk2")].into())].into()
-        );
-
-        assert_eq!(
-            original_column_for(
-                &[qcol("pk4"), qcol("pk5")].into(),
-                plan.clone(),
-                Some(Arc::new(child.clone()))
-            )
-            .unwrap(),
-            [(qcol("pk4"), qcol("pk2")), (qcol("pk5"), qcol("pk1"))].into()
         );
     }
 
@@ -658,28 +491,6 @@ mod tests {
             aliased_columns_for(&[qcol("t.number")].into(), &plan, None).unwrap(),
             [(qcol("t.number"), [qcol("a.number")].into())].into()
         );
-
-        // Test original_column_for from final plan to scan
-        assert_eq!(
-            original_column_for(
-                &[qcol("a.number")].into(),
-                plan.clone(),
-                Some(Arc::new(scan_plan.clone()))
-            )
-            .unwrap(),
-            [(qcol("a.number"), qcol("t.number"))].into()
-        );
-
-        // Test original_column_for from final plan to sort
-        assert_eq!(
-            original_column_for(
-                &[qcol("a.number")].into(),
-                plan.clone(),
-                Some(Arc::new(sort_plan.clone()))
-            )
-            .unwrap(),
-            [(qcol("a.number"), qcol("t.number"))].into()
-        );
     }
 
     #[test]
@@ -709,39 +520,6 @@ mod tests {
 
         let first_proj = plan.inputs()[0].clone();
         let scan_plan = first_proj.inputs()[0].clone();
-
-        // Test original_column_for from final plan to scan
-        assert_eq!(
-            original_column_for(
-                &[qcol("pk1")].into(),
-                plan.clone(),
-                Some(Arc::new(scan_plan.clone()))
-            )
-            .unwrap(),
-            [(qcol("pk1"), qcol("t.pk2"))].into()
-        );
-
-        // Test original_column_for from final plan to first projection
-        assert_eq!(
-            original_column_for(
-                &[qcol("pk1")].into(),
-                plan.clone(),
-                Some(Arc::new(first_proj.clone()))
-            )
-            .unwrap(),
-            [(qcol("pk1"), qcol("pk3"))].into()
-        );
-
-        // Test original_column_for from final plan to leaf
-        assert_eq!(
-            original_column_for(
-                &[qcol("pk1")].into(),
-                plan.clone(),
-                Some(Arc::new(plan.clone()))
-            )
-            .unwrap(),
-            [(qcol("pk1"), qcol("pk1"))].into()
-        );
 
         // Test aliased_columns_for from scan to first projection
         assert_eq!(
@@ -918,21 +696,6 @@ mod tests {
 
         let proj_plan = plan.clone();
         let second_aggr = proj_plan.inputs()[0].clone();
-
-        // Test original_column_for from projection to second aggregate for aggr gen column
-        assert_eq!(
-            original_column_for(
-                &[Column::from_name("min_max_number")].into(),
-                plan.clone(),
-                Some(Arc::new(second_aggr.clone()))
-            )
-            .unwrap(),
-            [(
-                Column::from_name("min_max_number"),
-                Column::from_name("min(max(t.number))")
-            )]
-            .into()
-        );
 
         // Test aliased_columns_for from second aggregate to projection
         assert_eq!(

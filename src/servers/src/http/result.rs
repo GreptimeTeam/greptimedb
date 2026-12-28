@@ -32,6 +32,7 @@ use crate::error::{
     UnexpectedResultSnafu,
 };
 
+pub mod admin_response;
 pub(crate) mod arrow_result;
 pub(crate) mod csv_result;
 pub mod error_result;

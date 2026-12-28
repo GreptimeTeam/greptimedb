@@ -20,6 +20,7 @@ use std::sync::Arc;
 use ::auth::UserProviderRef;
 use async_trait::async_trait;
 use catalog::process_manager::ProcessManagerRef;
+use common_base::readable_size::ReadableSize;
 use common_runtime::Runtime;
 use common_runtime::runtime::RuntimeTrait;
 use common_telemetry::{debug, warn};
@@ -29,7 +30,9 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::batcher::logical_table::LogicalTablePendingRowsBatcher;
 use crate::error::Result;
-use crate::postgres::{MakePostgresServerHandler, MakePostgresServerHandlerBuilder};
+use crate::postgres::{
+    COPY_IN_MAX_PAYLOAD_BYTES, GreptimeDBStartupParameters, MakePostgresServerHandler,
+};
 use crate::prom_remote_write::validation::PromValidationMode;
 use crate::query_handler::CopyInHandlerRef;
 use crate::query_handler::InfluxdbLineProtocolHandlerRef;
@@ -43,15 +46,10 @@ use crate::tls::ReloadableTlsServerConfig;
 
 pub struct PostgresServer {
     base_server: BaseTcpServer,
-    make_handler: Arc<MakePostgresServerHandler>,
+    make_handler: MakePostgresServerHandler,
     tls_server_config: Arc<ReloadableTlsServerConfig>,
     keep_alive_secs: u64,
     batching_enabled: bool,
-    influxdb_handler: Option<InfluxdbLineProtocolHandlerRef>,
-    otlp_handler: Option<OpenTelemetryProtocolHandlerRef>,
-    otlp_with_metric_engine: bool,
-    memory_limiter: ServerMemoryLimiter,
-    prom_write_state: Option<crate::http::prom_store::PromStoreState>,
     bind_addr: Option<SocketAddr>,
     process_manager: Option<ProcessManagerRef>,
 }
@@ -74,26 +72,25 @@ impl PostgresServer {
         user_provider: Option<UserProviderRef>,
         process_manager: Option<ProcessManagerRef>,
     ) -> PostgresServer {
-        let make_handler = Arc::new(
-            MakePostgresServerHandlerBuilder::default()
-                .query_handler(query_handler.clone())
-                .copy_in_handler(copy_in_handler)
-                .user_provider(user_provider.clone())
-                .force_tls(force_tls)
-                .build()
-                .unwrap(),
-        );
+        let make_handler = MakePostgresServerHandler {
+            query_handler,
+            copy_in_handler,
+            influxdb_handler: None,
+            otlp_handler: None,
+            otlp_with_metric_engine: false,
+            memory_limiter: ServerMemoryLimiter::default(),
+            max_copy_in_payload: COPY_IN_MAX_PAYLOAD_BYTES,
+            prom_write_state: None,
+            user_provider,
+            param_provider: Arc::new(GreptimeDBStartupParameters::new()),
+            force_tls,
+        };
         PostgresServer {
             base_server: BaseTcpServer::create_server("Postgres", io_runtime),
             make_handler,
             tls_server_config,
             keep_alive_secs,
             batching_enabled: false,
-            influxdb_handler: None,
-            otlp_handler: None,
-            otlp_with_metric_engine: false,
-            memory_limiter: ServerMemoryLimiter::default(),
-            prom_write_state: None,
             bind_addr: None,
             process_manager,
         }
@@ -107,7 +104,16 @@ impl PostgresServer {
 
     /// Sets the shared memory limiter used for OTLP exemplar expansion.
     pub fn with_memory_limiter(mut self, limiter: ServerMemoryLimiter) -> Self {
-        self.memory_limiter = limiter;
+        self.make_handler.memory_limiter = limiter;
+        self
+    }
+
+    /// Sets the upper bound of a table-less `COPY ... FROM STDIN` payload
+    /// (`postgres.max_copy_in_payload`); `0` leaves the payload unbounded.
+    /// The bound is checked before a chunk is charged against the shared
+    /// memory limiter.
+    pub fn with_max_copy_in_payload(mut self, limit: ReadableSize) -> Self {
+        self.make_handler.max_copy_in_payload = limit.as_bytes();
         self
     }
 
@@ -116,7 +122,7 @@ impl PostgresServer {
     /// handler the HTTP influxdb write endpoints use, so a flushed batch
     /// runs through the identical pipeline.
     pub fn with_influxdb_handler(mut self, handler: InfluxdbLineProtocolHandlerRef) -> Self {
-        self.influxdb_handler = Some(handler);
+        self.make_handler.influxdb_handler = Some(handler);
         self
     }
 
@@ -130,32 +136,32 @@ impl PostgresServer {
         handler: OpenTelemetryProtocolHandlerRef,
         with_metric_engine: bool,
     ) -> Self {
-        self.otlp_handler = Some(handler);
-        self.otlp_with_metric_engine = with_metric_engine;
+        self.make_handler.otlp_handler = Some(handler);
+        self.make_handler.otlp_with_metric_engine = with_metric_engine;
         self
     }
 
     /// Wires the Prometheus Remote Write ingestion used by table-less
     /// `COPY FROM STDIN WITH (FORMAT promwrite)` — the same handler,
-    /// metric-engine flag, validation mode and optional shared logical-table
-    /// batcher the HTTP endpoint's state carries.
+    /// metric-engine flag, exemplar-storage flag, validation mode and optional
+    /// shared logical-table batcher the HTTP endpoint's state carries.
     pub fn with_prom_remote_write(
         mut self,
         handler: PromStoreProtocolHandlerRef,
         pipeline_handler: Option<PipelineHandlerRef>,
         with_metric_engine: bool,
+        store_exemplars: bool,
         validation_mode: PromValidationMode,
         pending_rows_batcher: Option<Arc<LogicalTablePendingRowsBatcher>>,
     ) -> Self {
-        self.prom_write_state = Some(crate::http::prom_store::PromStoreState {
+        self.make_handler.prom_write_state = Some(crate::http::prom_store::PromStoreState {
             prom_store_handler: handler,
             pipeline_handler,
             prom_store_with_metric_engine: with_metric_engine,
+            store_exemplars,
             prom_validation_mode: validation_mode,
             pending_rows_batcher,
-            // Placeholder; `accept` injects the server's shared limiter
-            // (see below) so the receive-stage charging and the
-            // ingestion core enforce ONE budget.
+            // Placeholder; `accept` injects the server's shared limiter.
             memory_limiter: ServerMemoryLimiter::default(),
         });
         self
@@ -166,32 +172,15 @@ impl PostgresServer {
         io_runtime: Runtime,
         accepting_stream: AbortableStream,
     ) -> impl Future<Output = ()> + use<> {
-        // Assemble the per-connection handler directly, including any
-        // `with_*` wiring applied after construction (the influxdb
-        // line-protocol handler). Constructing the struct — instead of
-        // going through the builder — keeps this infallible: no
-        // `.build().unwrap()` on the hot accept path.
-        let make_handler = &self.make_handler;
+        let mut handler_maker = self.make_handler.clone();
         // The ingestion state enforces the same shared request-memory
         // budget (`max_in_flight_write_bytes`) as the HTTP endpoints:
         // receive-stage COPY buffering and decode/conversion memory are
         // charged against one limiter.
-        let prom_write_state = self.prom_write_state.clone().map(|mut state| {
-            state.memory_limiter = self.memory_limiter.clone();
-            state
-        });
-        let handler_maker = Arc::new(MakePostgresServerHandler {
-            query_handler: make_handler.query_handler.clone(),
-            copy_in_handler: make_handler.copy_in_handler.clone(),
-            influxdb_handler: self.influxdb_handler.clone(),
-            otlp_handler: self.otlp_handler.clone(),
-            otlp_with_metric_engine: self.otlp_with_metric_engine,
-            memory_limiter: self.memory_limiter.clone(),
-            prom_write_state,
-            user_provider: make_handler.user_provider.clone(),
-            param_provider: make_handler.param_provider.clone(),
-            force_tls: make_handler.force_tls,
-        });
+        if let Some(state) = &mut handler_maker.prom_write_state {
+            state.memory_limiter = handler_maker.memory_limiter.clone();
+        }
+        let handler_maker = Arc::new(handler_maker);
         let batching_enabled = self.batching_enabled;
         let tls_server_config = self.tls_server_config.clone();
         let process_manager = self.process_manager.clone();

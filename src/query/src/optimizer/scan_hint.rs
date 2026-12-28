@@ -12,27 +12,42 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use api::v1::SemanticType;
 use arrow_schema::SortOptions;
-use common_function::aggrs::aggr_wrapper::aggr_state_func_name;
+use common_function::aggrs::aggr_wrapper::{
+    aggr_state_func_name, classify_builtin_stat_aggr, get_aggr_func,
+};
 use common_recordbatch::OrderOption;
 use common_recordbatch::filter::SimpleFilterEvaluator;
-use datafusion::datasource::DefaultTableSource;
-use datafusion_common::tree_node::{Transformed, TreeNodeRewriter};
-use datafusion_common::{Column, Result};
+use common_time::range::TimestampRange;
+use common_time::timestamp::TimeUnit as CommonTimeUnit;
+use datafusion::datasource::{DefaultTableSource, provider_as_source};
+use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRewriter};
+use datafusion_common::{Column, ExprSchema, Result};
 use datafusion_expr::expr::{NullTreatment, Sort};
-use datafusion_expr::{Expr, LogicalPlan, utils};
+use datafusion_expr::{Aggregate, Expr, Filter, LogicalPlan, Operator, TableScan, utils};
 use datafusion_optimizer::{OptimizerConfig, OptimizerRule};
 use datatypes::arrow::datatypes::{DataType, TimeUnit as ArrowTimeUnit};
+use datatypes::schema::{FulltextBackend, STRING_DICTIONARY_TYPE};
 use promql::extension_plan::{
     FusedSeries, InstantManipulate, RawSeriesSource, SeriesDivide, SeriesNormalize,
 };
+use promql::native::plan::{AggregateStage, InstantValue, NativeExpr};
+use promql::raw_time::RawTimeUnit;
+use store_api::metadata::RegionMetadata;
 use store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME;
-use store_api::storage::{TimeSeriesDistribution, TimeSeriesRowSelector};
+use store_api::storage::{
+    ColumnStatFlags, MetadataAggrHint, StatAggrKind, TimeSeriesDistribution, TimeSeriesRowSelector,
+    TimeTopK,
+};
+use table::predicate::{build_time_range_predicate, implied_time_range_from_exprs};
 
 use crate::dummy_catalog::DummyTableProvider;
+use crate::optimizer::apply_scan_type_hint;
+use crate::optimizer::json_type_concretize::json_dictionary_hint;
 
 /// This rule will traverse the plan to collect necessary hints for leaf
 /// table scan node and set them in [`ScanRequest`]. Hints include:
@@ -61,6 +76,121 @@ impl OptimizerRule for ScanHintRule {
     }
 }
 
+/// A filter over a scan, `[empty projection] -> filter -> [projection] ->
+/// scan`, whose conjuncts include `matches_term` calls, negated calls, and
+/// disjunctions of calls, with at least one of them not negated. The
+/// projection under the filter may only hold columns and `lower(column)`,
+/// which common subexpression elimination extracts from several calls on one
+/// column. The engine and the physical rule check the exact shape of each
+/// call.
+struct TermFilter<'a> {
+    filter: &'a Filter,
+    scan: &'a TableScan,
+    /// Columns the calls read, with the aliases they read through.
+    term_columns: HashSet<String>,
+    /// Whether the filter has other conjuncts. They neither call
+    /// `matches_term` nor read a term column.
+    has_others: bool,
+}
+
+fn term_filter(input: &LogicalPlan) -> Option<TermFilter<'_>> {
+    let input = match input {
+        LogicalPlan::Projection(projection) if projection.expr.is_empty() => {
+            projection.input.as_ref()
+        }
+        input => input,
+    };
+    let LogicalPlan::Filter(filter) = input else {
+        return None;
+    };
+    let mut aliases = HashMap::new();
+    let input = match filter.input.as_ref() {
+        LogicalPlan::Projection(projection)
+            if projection.expr.iter().all(|expr| match expr {
+                Expr::Column(_) => true,
+                Expr::Alias(alias) => matches!(
+                    alias.expr.as_ref(),
+                    Expr::ScalarFunction(f)
+                        if f.name() == "lower" && matches!(f.args.as_slice(), [Expr::Column(_)])
+                ),
+                _ => false,
+            }) =>
+        {
+            for expr in &projection.expr {
+                if let Expr::Alias(alias) = expr {
+                    aliases.insert(alias.name.as_str(), alias.expr.as_ref());
+                }
+            }
+            projection.input.as_ref()
+        }
+        input => input,
+    };
+    let LogicalPlan::TableScan(scan) = input else {
+        return None;
+    };
+    let is_term =
+        |expr: &Expr| matches!(expr, Expr::ScalarFunction(f) if f.name() == "matches_term");
+    let column_names = |expr: &Expr| -> Result<HashSet<String>> {
+        let mut columns = HashSet::default();
+        utils::expr_to_columns(expr, &mut columns)?;
+        let mut names = HashSet::default();
+        for column in columns {
+            if let Some(aliased) = aliases.get(column.name.as_str()) {
+                let mut inner = HashSet::default();
+                utils::expr_to_columns(aliased, &mut inner)?;
+                names.extend(inner.into_iter().map(|column: Column| column.name));
+            }
+            names.insert(column.name);
+        }
+        Ok(names)
+    };
+    let mut positive = false;
+    let mut term_columns = HashSet::default();
+    let mut others = Vec::new();
+    for expr in utils::split_conjunction(&filter.predicate) {
+        let (negated, inner) = match expr {
+            Expr::Not(inner) => (true, inner.as_ref()),
+            expr => (false, expr),
+        };
+        if utils::split_binary(inner, Operator::Or)
+            .into_iter()
+            .all(is_term)
+        {
+            positive |= !negated;
+            term_columns.extend(column_names(inner).ok()?);
+        } else {
+            others.push(expr);
+        }
+    }
+    if !positive {
+        return None;
+    }
+    for expr in &others {
+        if expr.exists(|expr| Ok(is_term(expr))).ok()?
+            || !column_names(expr).ok()?.is_disjoint(&term_columns)
+        {
+            return None;
+        }
+    }
+    Some(TermFilter {
+        filter,
+        scan,
+        term_columns,
+        has_others: !others.is_empty(),
+    })
+}
+
+/// Replaces the table scan at the bottom of a single-input chain.
+fn replace_scan(plan: &LogicalPlan, scan: LogicalPlan) -> Result<LogicalPlan> {
+    if matches!(plan, LogicalPlan::TableScan(_)) {
+        return Ok(scan);
+    }
+    let [input] = plan.inputs()[..] else {
+        return datafusion_common::internal_err!("expected a single-input chain above the scan");
+    };
+    plan.with_new_exprs(plan.expressions(), vec![replace_scan(input, scan)?])
+}
+
 impl ScanHintRule {
     fn optimize(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
         let mut rewriter = ScanHintRewriter::default();
@@ -70,10 +200,352 @@ impl ScanHintRule {
         plan.rewrite_with_subqueries(&mut rewriter)
     }
 
+    fn group_hint<'a>(
+        agg: &'a Aggregate,
+        scan: &TableScan,
+    ) -> Result<Option<(&'a Column, DataType)>> {
+        let [group] = agg.group_expr.as_slice() else {
+            return Ok(None);
+        };
+        let group = match group {
+            Expr::Alias(alias) => alias.expr.as_ref(),
+            expr => expr,
+        };
+        let Expr::ScalarFunction(marker) = group else {
+            return Ok(None);
+        };
+        if marker.name() != "to_low_cardinality" || !scan.filters.is_empty() || scan.fetch.is_some()
+        {
+            return Ok(None);
+        }
+        let [key] = marker.args.as_slice() else {
+            return Ok(None);
+        };
+        let (root, ty) = match key {
+            Expr::Column(root)
+                if scan
+                    .projected_schema
+                    .field_from_column(root)?
+                    .data_type()
+                    .is_string() =>
+            {
+                (root, STRING_DICTIONARY_TYPE.clone())
+            }
+            Expr::ScalarFunction(_) => {
+                let Some(hint) = json_dictionary_hint(key)? else {
+                    return Ok(None);
+                };
+                hint
+            }
+            _ => return Ok(None),
+        };
+        if agg
+            .aggr_expr
+            .iter()
+            .any(|expr| expr.column_refs().contains(root))
+        {
+            return Ok(None);
+        }
+        Ok(Some((root, ty)))
+    }
+
+    /// Request dictionary keys for grouping directly over a scan. Ungrouped
+    /// counts can also request metadata for a filter of only `matches_term` conditions.
+    fn set_aggregate_hint(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+        let LogicalPlan::Aggregate(mut aggregate) = plan else {
+            return Ok(Transformed::no(plan));
+        };
+        let (scan, term_filtered) = match aggregate.input.as_ref() {
+            LogicalPlan::TableScan(scan) => (scan, false),
+            input if aggregate.group_expr.is_empty() => {
+                match term_filter(input).filter(|term| !term.has_others) {
+                    Some(term) => (term.scan, true),
+                    None => return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate))),
+                }
+            }
+            _ => return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate))),
+        };
+        if !aggregate.group_expr.is_empty() {
+            let Some((root, ty)) = Self::group_hint(&aggregate, scan)? else {
+                return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
+            };
+            let mut scan = scan.clone();
+            let changed = apply_scan_type_hint(&mut scan, |p| {
+                p.with_physical_type_hint(root.name.clone(), ty)
+            })?;
+            if changed {
+                aggregate.input = Arc::new(LogicalPlan::TableScan(scan));
+            }
+            return Ok(Transformed::new_transformed(
+                LogicalPlan::Aggregate(aggregate),
+                changed,
+            ));
+        }
+        if aggregate.aggr_expr.is_empty() || scan.fetch.is_some() {
+            return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
+        }
+        let Some(source) = scan.source.downcast_ref::<DefaultTableSource>() else {
+            return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
+        };
+        let Some(provider) = source.table_provider.downcast_ref::<DummyTableProvider>() else {
+            return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
+        };
+        if !provider.needs_metadata_aggr_hint() {
+            return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
+        }
+        let metadata = provider.region_metadata();
+        let time_index = metadata.time_index_column();
+        let time_index_name = &time_index.column_schema.name;
+        let mut hint = MetadataAggrHint::default();
+        for expr in &aggregate.aggr_expr {
+            let Some(function) = get_aggr_func(expr) else {
+                return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
+            };
+            if function.params.distinct
+                || function.params.filter.is_some()
+                || !function.params.order_by.is_empty()
+            {
+                return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
+            }
+            match classify_builtin_stat_aggr(&function.func) {
+                Some(StatAggrKind::Count) => {
+                    let count_all_rows = match function.params.args.as_slice() {
+                        [] => true,
+                        // Only a literal argument survives the filter unchanged
+                        // for the physical rule to prove.
+                        [Expr::Column(column)] => !term_filtered && &column.name == time_index_name,
+                        [Expr::Literal(value, _)] => !value.is_null(),
+                        _ => false,
+                    };
+                    if !count_all_rows {
+                        return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
+                    }
+                    hint = hint.with_exact_rows(true);
+                }
+                Some(StatAggrKind::Min) if !term_filtered => {
+                    let is_time_index = matches!(
+                        function.params.args.as_slice(),
+                        [Expr::Column(column)] if &column.name == time_index_name
+                    );
+                    if !is_time_index {
+                        return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
+                    }
+                    hint = hint.with_column(time_index.column_id, ColumnStatFlags::min());
+                }
+                Some(StatAggrKind::Max) if !term_filtered => {
+                    let is_time_index = matches!(
+                        function.params.args.as_slice(),
+                        [Expr::Column(column)] if &column.name == time_index_name
+                    );
+                    if !is_time_index {
+                        return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
+                    }
+                    hint = hint.with_column(time_index.column_id, ColumnStatFlags::max());
+                }
+                _ => return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate))),
+            }
+        }
+        if hint.is_empty() {
+            return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
+        }
+        let provider = provider.clone_for_scan()?;
+        provider.with_metadata_aggr_hint(hint);
+        let mut scan = scan.clone();
+        scan.source = provider_as_source(Arc::new(provider));
+        let scan = LogicalPlan::TableScan(scan);
+        let input = if term_filtered {
+            replace_scan(&aggregate.input, scan)?
+        } else {
+            scan
+        };
+        aggregate.input = Arc::new(input);
+        Ok(Transformed::yes(LogicalPlan::Aggregate(aggregate)))
+    }
+
+    /// Asks the engine to read the rows of a `matches_term` filter from
+    /// postings when `plan` reads no column the calls read (see
+    /// [`TermFilter`]). An aggregate or a projection of other columns needs
+    /// no text values.
+    fn set_select_term_rows_hint(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+        let input = match &plan {
+            LogicalPlan::Aggregate(aggregate) => Some(aggregate.input.as_ref()),
+            plan => Self::plain_projection_input(plan),
+        };
+        let Some(input) = input else {
+            return Ok(Transformed::no(plan));
+        };
+        let Some(term) = term_filter(input).filter(|term| term.scan.fetch.is_none()) else {
+            return Ok(Transformed::no(plan));
+        };
+        let Some(provider) =
+            Self::dummy_provider(term.scan).filter(|provider| provider.needs_select_term_rows())
+        else {
+            return Ok(Transformed::no(plan));
+        };
+        if !Self::has_native_postings(&provider.region_metadata(), &term.term_columns)
+            || Self::output_reads_any(&plan, &term.term_columns)?
+        {
+            return Ok(Transformed::no(plan));
+        }
+        Self::with_select_term_rows(&plan, input, term.scan, provider)
+    }
+
+    /// The physical rule maps only plain column projections onto the proven
+    /// scan.
+    fn plain_projection_input(plan: &LogicalPlan) -> Option<&LogicalPlan> {
+        match plan {
+            LogicalPlan::Projection(projection)
+                if projection
+                    .expr
+                    .iter()
+                    .all(|expr| matches!(expr, Expr::Column(_))) =>
+            {
+                Some(&projection.input)
+            }
+            _ => None,
+        }
+    }
+
+    fn dummy_provider(scan: &TableScan) -> Option<&DummyTableProvider> {
+        scan.source
+            .downcast_ref::<DefaultTableSource>()?
+            .table_provider
+            .downcast_ref::<DummyTableProvider>()
+    }
+
+    /// Whether one of `columns` has native postings of lowered terms, the only
+    /// postings that select rows.
+    fn has_native_postings(metadata: &RegionMetadata, columns: &HashSet<String>) -> bool {
+        columns.iter().any(|name| {
+            metadata
+                .column_by_name(name)
+                .and_then(|column| column.column_schema.fulltext_options().ok().flatten())
+                .is_some_and(|options| {
+                    options.enable
+                        && options.backend != FulltextBackend::Bloom
+                        && !options.case_sensitive
+                })
+        })
+    }
+
+    /// Whether `plan` reads one of `columns`.
+    fn output_reads_any(plan: &LogicalPlan, columns: &HashSet<String>) -> Result<bool> {
+        let mut referenced = HashSet::default();
+        for expr in plan.expressions() {
+            utils::expr_to_columns(&expr, &mut referenced)?;
+        }
+        Ok(referenced
+            .iter()
+            .any(|column: &Column| columns.contains(&column.name)))
+    }
+
+    fn with_select_term_rows(
+        plan: &LogicalPlan,
+        input: &LogicalPlan,
+        scan: &TableScan,
+        provider: &DummyTableProvider,
+    ) -> Result<Transformed<LogicalPlan>> {
+        let provider = provider.clone_for_scan()?;
+        provider.with_select_term_rows();
+        let mut scan = scan.clone();
+        scan.source = provider_as_source(Arc::new(provider));
+        let input = replace_scan(input, LogicalPlan::TableScan(scan))?;
+        Ok(Transformed::yes(
+            plan.with_new_exprs(plan.expressions(), vec![input])?,
+        ))
+    }
+
+    /// Tells the engine the first `fetch` rows by time index a sort keeps of
+    /// a filter of only `matches_term` conditions over the scan (see
+    /// [`TermFilter`]),
+    /// so it can skip reading the other columns of rows that can't be among
+    /// them. The engine takes the scan's filters as the whole predicate, so
+    /// every conjunct of the filter must be one the scan received.
+    fn set_time_topk_hint(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+        let LogicalPlan::Sort(sort) = &plan else {
+            return Ok(Transformed::no(plan));
+        };
+        // Limit pushdown already folds an offset into the fetch.
+        let (Some(fetch), Some(first)) = (sort.fetch.filter(|fetch| *fetch > 0), sort.expr.first())
+        else {
+            return Ok(Transformed::no(plan));
+        };
+        let Expr::Column(key) = &first.expr else {
+            return Ok(Transformed::no(plan));
+        };
+        // Plain columns keep their names, so the key names a scan column.
+        let input = Self::plain_projection_input(&sort.input).unwrap_or(sort.input.as_ref());
+        let Some(TermFilter { filter, scan, .. }) =
+            term_filter(input).filter(|term| !term.has_others && term.scan.fetch.is_none())
+        else {
+            return Ok(Transformed::no(plan));
+        };
+        let Some(provider) = Self::dummy_provider(scan).filter(|p| p.needs_time_topk()) else {
+            return Ok(Transformed::no(plan));
+        };
+        if key.name
+            != provider
+                .region_metadata()
+                .time_index_column()
+                .column_schema
+                .name
+        {
+            return Ok(Transformed::no(plan));
+        }
+        // Common subexpression elimination may alias `lower(column)` below
+        // the filter.
+        let aliases: HashMap<String, Expr> = match filter.input.as_ref() {
+            LogicalPlan::Projection(projection) => projection
+                .expr
+                .iter()
+                .filter_map(|expr| match expr {
+                    Expr::Alias(alias) => Some((alias.name.clone(), alias.expr.as_ref().clone())),
+                    _ => None,
+                })
+                .collect(),
+            _ => HashMap::new(),
+        };
+        // The key must be the time index the scan reads, not an alias of it.
+        if aliases.contains_key(&key.name) {
+            return Ok(Transformed::no(plan));
+        }
+        let pushed: Vec<&Expr> = scan
+            .filters
+            .iter()
+            .flat_map(|expr| utils::split_conjunction(expr))
+            .collect();
+        for leaf in utils::split_conjunction(&filter.predicate) {
+            let leaf = leaf
+                .clone()
+                .transform(|expr| match &expr {
+                    Expr::Column(column) => match aliases.get(&column.name) {
+                        Some(aliased) => Ok(Transformed::yes(aliased.clone())),
+                        None => Ok(Transformed::no(expr)),
+                    },
+                    _ => Ok(Transformed::no(expr)),
+                })?
+                .data;
+            if !pushed.contains(&&leaf) {
+                return Ok(Transformed::no(plan));
+            }
+        }
+        let provider = provider.clone_for_scan()?;
+        provider.with_time_topk(TimeTopK {
+            fetch,
+            descending: !first.asc,
+        });
+        let mut scan = scan.clone();
+        scan.source = provider_as_source(Arc::new(provider));
+        Ok(Transformed::yes(replace_scan(
+            &plan,
+            LogicalPlan::TableScan(scan),
+        )?))
+    }
+
     fn set_hints(
         plan: LogicalPlan,
         rewriter: &mut ScanHintRewriter,
-        fused_series_input: bool,
+        fused_series_input: FusedSeriesInputHint,
     ) -> Result<Transformed<LogicalPlan>> {
         let LogicalPlan::TableScan(mut table_scan) = plan else {
             return Ok(Transformed::no(plan));
@@ -86,19 +558,32 @@ impl ScanHintRule {
             return Ok(Transformed::no(LogicalPlan::TableScan(table_scan)));
         };
 
+        // File scans follow file order and leave time-series row selection to the query.
+        if original.is_file_engine() {
+            return Ok(Transformed::no(LogicalPlan::TableScan(table_scan)));
+        }
+
+        // Relational (external table) scans return rows in the remote MySQL
+        // order, not time-ordered, so no time-series row selector or ordering
+        // hint can be applied: `ORDER BY ... LIMIT` / `last_value` would select
+        // the wrong rows.
+        if original.is_relational_engine() {
+            return Ok(Transformed::no(LogicalPlan::TableScan(table_scan)));
+        }
+
         // Attached scan filters are checked below; residual Filter nodes are
         // rejected by the single-evaluation path allowlist.
-        let filters_preserve_last_row = if rewriter.inside_single_evaluation {
-            Self::filters_preserve_last_row(&table_scan, original)
-        } else {
-            true
-        };
-        let use_last_row = rewriter.inside_single_evaluation && filters_preserve_last_row;
+        let legacy_last_row = rewriter.inside_single_evaluation
+            && Self::filters_preserve_last_row(&table_scan, original);
+        let native_last_row = fused_series_input.instant.is_some_and(|instant| {
+            Self::native_instant_filters_preserve_last_row(&table_scan, original, instant)
+        });
+        let use_last_row = legacy_last_row || native_last_row;
 
         let has_hint = rewriter.order_expr.is_some()
             || rewriter.ts_row_selector.is_some()
             || use_last_row
-            || fused_series_input;
+            || fused_series_input.per_series;
         if !has_hint {
             return Ok(Transformed::no(LogicalPlan::TableScan(table_scan)));
         }
@@ -107,9 +592,9 @@ impl ScanHintRule {
         // for every hinted use-site before applying hints, rather than mutating
         // the shared catalog provider. This keeps order and aggregate hints
         // local as well as the new LastRow hint.
-        let adapter = original.clone_for_scan();
+        let adapter = original.clone_for_scan()?;
         Self::apply_hints(&adapter, rewriter);
-        if fused_series_input {
+        if fused_series_input.per_series {
             // The scan below a `FusedSeries` node reads packs of raw series, which a region only
             // produces for a per-series request; the existing PromQL pipeline asks for the same
             // distribution through a sort on `(series key, time)`, which the native node does not
@@ -125,8 +610,7 @@ impl ScanHintRule {
                 after_merge: true,
             });
         }
-        table_scan.source =
-            std::sync::Arc::new(DefaultTableSource::new(std::sync::Arc::new(adapter)));
+        table_scan.source = provider_as_source(Arc::new(adapter));
         Ok(Transformed::yes(LogicalPlan::TableScan(table_scan)))
     }
 
@@ -160,6 +644,50 @@ impl ScanHintRule {
             }
         }
         true
+    }
+
+    /// Checks attached predicates for a native single-point instant selection.
+    ///
+    /// The raw-series reader replays residual predicates after its merge, so all
+    /// relevant timestamp predicates must already be implied by the scan window,
+    /// and the window must prove no row after the instant can be returned. Tag
+    /// predicates select whole series; without a time predicate there is no such
+    /// upper bound.
+    fn native_instant_filters_preserve_last_row(
+        table_scan: &datafusion_expr::logical_plan::TableScan,
+        provider: &DummyTableProvider,
+        instant: NativeInstantSelection,
+    ) -> bool {
+        if !Self::filters_preserve_last_row(table_scan, provider) {
+            return false;
+        }
+        let metadata = provider.region_metadata();
+        let time_index = metadata.time_index_column();
+        let time_name = &time_index.column_schema.name;
+        let time_unit = metadata.time_index_type().unit();
+        if instant.time_unit != RawTimeUnit::from(time_unit.as_arrow_time_unit()) {
+            return false;
+        }
+        let time_exprs: Vec<&Expr> = table_scan
+            .filters
+            .iter()
+            .flat_map(utils::split_conjunction)
+            .filter(|filter| {
+                let columns = filter.column_refs();
+                !columns.is_empty()
+                    && columns
+                        .iter()
+                        .all(|column| column.name.as_str() == time_name.as_str())
+            })
+            .collect();
+        let Some(implied) = implied_time_range_from_exprs(time_name, time_unit, &time_exprs) else {
+            return false;
+        };
+        let scan_range = build_time_range_predicate(time_name, time_unit, &table_scan.filters);
+        if scan_range.and(&implied) != scan_range {
+            return false;
+        }
+        instant_upper_bound_covers_range(instant.instant_ms, time_unit, &implied)
     }
 
     fn apply_hints(adapter: &DummyTableProvider, rewriter: &mut ScanHintRewriter) {
@@ -291,12 +819,26 @@ struct ScanHintRewriter {
     ts_stack: Vec<Option<(HashSet<Column>, Column)>>,
     inside_single_evaluation: bool,
     single_evaluation_stack: Vec<bool>,
-    /// Whether the node being visited is the input of a [`FusedSeries`] or [`RawSeriesSource`] node.
+    /// What the node being visited inherits from a [`FusedSeries`] or [`RawSeriesSource`] edge.
     ///
-    /// The flag only describes that one edge: it is set while a `FusedSeries` node is visited, so
+    /// The state only describes that one edge: it is set while a `FusedSeries` node is visited, so
     /// the node visited next — that node's own input — sees it, and a node further down does not.
-    fused_series_input: bool,
-    fused_series_input_stack: Vec<bool>,
+    fused_series_input: FusedSeriesInputHint,
+    fused_series_input_stack: Vec<FusedSeriesInputHint>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct FusedSeriesInputHint {
+    /// The input is read by a fused-series node and asks for per-series scan distribution.
+    per_series: bool,
+    /// The direct single-point instant selection this edge starts, when eligible.
+    instant: Option<NativeInstantSelection>,
+}
+
+#[derive(Clone, Copy)]
+struct NativeInstantSelection {
+    instant_ms: i64,
+    time_unit: RawTimeUnit,
 }
 
 impl TreeNodeRewriter for ScanHintRewriter {
@@ -309,14 +851,35 @@ impl TreeNodeRewriter for ScanHintRewriter {
             .push(self.inside_single_evaluation);
         self.fused_series_input_stack.push(self.fused_series_input);
         // Read the edge this node sits on before recording what this node is, so a `FusedSeries`
-        // node hands the flag to its own input and to nothing below it.
+        // node hands the hint to its own input and to nothing below it.
+        let parent_fused_input = self.fused_series_input;
         let fused_series_input = std::mem::replace(
             &mut self.fused_series_input,
-            matches!(&node, LogicalPlan::Extension(extension)
-                if extension.node.as_any().is::<FusedSeries>()
-                    || extension.node.as_any().is::<RawSeriesSource>()),
+            match &node {
+                LogicalPlan::Extension(extension)
+                    if extension.node.as_any().is::<FusedSeries>() =>
+                {
+                    let instant = extension
+                        .node
+                        .as_any()
+                        .downcast_ref::<FusedSeries>()
+                        .and_then(native_instant_selection);
+                    FusedSeriesInputHint {
+                        per_series: true,
+                        instant,
+                    }
+                }
+                LogicalPlan::Extension(extension)
+                    if extension.node.as_any().is::<RawSeriesSource>() =>
+                {
+                    FusedSeriesInputHint {
+                        per_series: true,
+                        instant: parent_fused_input.instant,
+                    }
+                }
+                _ => FusedSeriesInputHint::default(),
+            },
         );
-
         if let LogicalPlan::Sort(sort) = &node {
             self.order_expr = Some(sort.expr.clone());
         }
@@ -352,7 +915,15 @@ impl TreeNodeRewriter for ScanHintRewriter {
             }
         }
 
-        ScanHintRule::set_hints(node, self, fused_series_input)
+        let topk = ScanHintRule::set_time_topk_hint(node)?;
+        let counted = ScanHintRule::set_aggregate_hint(topk.data)?;
+        let selected = ScanHintRule::set_select_term_rows_hint(counted.data)?;
+        let hinted = ScanHintRule::set_hints(selected.data, self, fused_series_input)?;
+        Ok(Transformed::new(
+            hinted.data,
+            topk.transformed || counted.transformed || selected.transformed || hinted.transformed,
+            hinted.tnr,
+        ))
     }
 
     fn f_up(&mut self, node: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
@@ -370,6 +941,66 @@ impl TreeNodeRewriter for ScanHintRewriter {
         }
         Ok(Transformed::no(node))
     }
+}
+
+/// Returns the instant selection timestamp and raw time unit when `fused` is a direct
+/// single-point native instant selection over raw input, optionally under a regional partial
+/// aggregate.
+///
+/// A range evaluation, zero lookback, or an anchored/offset selector can read older or future rows
+/// for another selection window, so only a single-point, unshifted, positive-lookback selection
+/// with a provable upper scan bound is eligible.
+fn native_instant_selection(fused: &FusedSeries) -> Option<NativeInstantSelection> {
+    if fused.children().len() != 1 {
+        return None;
+    }
+    let root = fused.tree().root();
+    let (input, op) = match &root.expr {
+        NativeExpr::Instant { input, op } => (input, op),
+        NativeExpr::Aggregate { input, op } if op.stage == AggregateStage::Partial => {
+            let NativeExpr::Instant { input, op } = &input.expr else {
+                return None;
+            };
+            (input, op)
+        }
+        _ => return None,
+    };
+    if !matches!(
+        op.value,
+        InstantValue::Sample | InstantValue::Row | InstantValue::Timestamp
+    ) || op.offset_ms != 0
+        || op.at_ms.is_some()
+        || op.lookback_ms <= 0
+    {
+        return None;
+    }
+    let grid = op.output_grid.spec();
+    if grid.len != 1 {
+        return None;
+    }
+    let NativeExpr::Input(bound) = &input.expr else {
+        return None;
+    };
+    Some(NativeInstantSelection {
+        instant_ms: grid.start_ms,
+        time_unit: bound.time_unit,
+    })
+}
+
+/// Whether every stored tick in `range` has window time at or before `instant_ms`.
+fn instant_upper_bound_covers_range(
+    instant_ms: i64,
+    time_unit: CommonTimeUnit,
+    range: &TimestampRange,
+) -> bool {
+    let Some(end) = range.end().as_ref() else {
+        return false;
+    };
+    if end.unit() != time_unit {
+        return false;
+    }
+    let max_tick = (i128::from(instant_ms) * 1_000_000).div_euclid(i128::from(time_unit.factor()));
+    i128::from(end.value()) <= max_tick + 1
 }
 
 /// Returns whether a plan node can occur on the scan path of a controlled
@@ -482,8 +1113,9 @@ impl ScanHintRewriter {
 mod test {
     use std::collections::HashMap;
     use std::sync::Arc;
-    use std::time::{Duration, UNIX_EPOCH};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+    use common_catalog::consts::MITO_ENGINE;
     use datafusion::functions_aggregate::first_last::last_value_udaf;
     use datafusion::functions_aggregate::min_max::max_udaf;
     use datafusion::functions_window::row_number::RowNumber;
@@ -504,6 +1136,7 @@ mod test {
     use datatypes::series::SeriesOrdering;
     use datatypes::series::samples::{FieldSpec, SeriesSchema};
     use promql::extension_plan::{FusedSeries, FusedSeriesBinding, RangeManipulate};
+    use promql::native::plan::NativeTree;
     use promql_parser::parser;
     use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder};
     use store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME;
@@ -732,6 +1365,244 @@ mod test {
     use crate::optimizer::test_util::{
         MetaRegionEngine, mock_table_provider, mock_table_provider_with_tsid,
     };
+
+    #[test]
+    fn time_topk_hint_requires_the_time_index_key() {
+        use datafusion::functions::string::expr_fn::lower;
+        use datafusion_expr::{ColumnarValue, Volatility, create_udf};
+
+        let region_id = RegionId::new(1, 1);
+        let metadata = mock_table_provider(region_id).region_metadata();
+        let provider = Arc::new(DummyTableProvider::new(
+            region_id,
+            Arc::new(
+                MetaRegionEngine::with_metadata(metadata.clone()).with_engine_name(MITO_ENGINE),
+            ),
+            metadata,
+        ));
+        let matches_term = create_udf(
+            "matches_term",
+            vec![DataType::Utf8, DataType::Utf8],
+            DataType::Boolean,
+            Volatility::Immutable,
+            Arc::new(|_: &[ColumnarValue]| -> Result<ColumnarValue> {
+                unreachable!("a logical hint does not evaluate the function")
+            }),
+        );
+        let term = |expr: Expr| matches_term.call(vec![expr, lit("error")]);
+        // CSE extracts `lower(k0)` below the filter; an alias named after the
+        // time index must not pass for it.
+        for (alias, expected) in [
+            (
+                "__common_expr_1",
+                Some(TimeTopK {
+                    fetch: 1,
+                    descending: true,
+                }),
+            ),
+            ("ts", None),
+        ] {
+            let mut exprs = vec![lower(col("k0")).alias(alias)];
+            if alias != "ts" {
+                exprs.push(col("ts"));
+            }
+            let plan = LogicalPlanBuilder::scan_with_filters(
+                "t",
+                Arc::new(DefaultTableSource::new(provider.clone())),
+                None,
+                vec![term(lower(col("t.k0")))],
+            )
+            .unwrap()
+            .project(exprs)
+            .unwrap()
+            .filter(term(col(alias)))
+            .unwrap()
+            .sort_with_limit(vec![col("ts").sort(false, true)], Some(1))
+            .unwrap()
+            .build()
+            .unwrap();
+            let rewritten = ScanHintRule::optimize(plan).unwrap().data;
+            assert_eq!(scan_requests(&rewritten)[0].time_topk, expected, "{alias}");
+        }
+    }
+
+    #[test]
+    fn metadata_aggr_hint_is_scoped_and_restricted() {
+        use common_function::aggrs::aggr_wrapper::StateWrapper;
+        use datafusion::functions_aggregate::count::count_udaf;
+        use datafusion::functions_aggregate::expr_fn::{count, count_distinct};
+        use datafusion_expr::{AggregateUDF, Volatility, create_udaf};
+
+        let region_id = RegionId::new(1, 1);
+        let metadata = mock_table_provider(region_id).region_metadata();
+        let provider = Arc::new(DummyTableProvider::new(
+            region_id,
+            Arc::new(MetaRegionEngine::with_metadata(metadata.clone()).with_engine_name("mito")),
+            metadata,
+        ));
+        let user_count = create_udaf(
+            "count",
+            vec![DataType::Int64],
+            Arc::new(DataType::Int64),
+            Volatility::Immutable,
+            Arc::new(|_| unreachable!("a logical hint does not instantiate the function")),
+            Arc::new(vec![DataType::Int64]),
+        );
+        let builtin_state =
+            AggregateUDF::from(StateWrapper::new(count_udaf().as_ref().clone()).unwrap());
+        let user_state = AggregateUDF::from(StateWrapper::new(user_count.clone()).unwrap());
+        for (groups, function, expected) in [
+            (vec![], count(col("ts")), true),
+            (vec![], count(lit(1i64)), true),
+            (vec![], count(col("v0")), false),
+            (vec![], count_distinct(col("ts")), false),
+            (vec![col("k0")], count(col("ts")), false),
+            (vec![], builtin_state.call(vec![lit(1i64)]), true),
+            (vec![], user_count.call(vec![lit(2i64)]), false),
+            (vec![], user_state.call(vec![lit(2i64)]), false),
+        ] {
+            let plan = LogicalPlanBuilder::from(scan_plan(provider.clone(), "t"))
+                .aggregate(groups, vec![function])
+                .unwrap()
+                .build()
+                .unwrap();
+            let rewritten = ScanHintRule::optimize(plan).unwrap().data;
+            assert_eq!(
+                scan_requests(&rewritten)[0].metadata_aggr_hint.is_some(),
+                expected
+            );
+            assert!(provider.scan_request().metadata_aggr_hint.is_none());
+            assert!(!ScanHintRule::optimize(rewritten).unwrap().transformed);
+        }
+        let plan = LogicalPlanBuilder::from(scan_plan(provider.clone(), "t"))
+            .limit(0, Some(1))
+            .unwrap()
+            .aggregate(Vec::<Expr>::new(), vec![count(col("ts"))])
+            .unwrap()
+            .build()
+            .unwrap();
+        let rewritten = ScanHintRule::optimize(plan).unwrap().data;
+        assert!(scan_requests(&rewritten)[0].metadata_aggr_hint.is_none());
+        let plan = LogicalPlanBuilder::from(scan_plan(provider, "t"))
+            .filter(col("v0").gt(lit(1.0)))
+            .unwrap()
+            .aggregate(Vec::<Expr>::new(), vec![count(col("ts"))])
+            .unwrap()
+            .build()
+            .unwrap();
+        let rewritten = ScanHintRule::optimize(plan).unwrap().data;
+        assert!(scan_requests(&rewritten)[0].metadata_aggr_hint.is_none());
+    }
+
+    #[test]
+    fn metadata_aggr_hint_supports_min_max_ts_and_multi_aggregates() {
+        use common_function::aggrs::aggr_wrapper::StateWrapper;
+        use datafusion::functions_aggregate::expr_fn::{count, max, min};
+        use datafusion::functions_aggregate::min_max::min_udaf;
+        use datafusion_expr::{AggregateUDF, Volatility, create_udaf};
+
+        let region_id = RegionId::new(1, 1);
+        let metadata = mock_table_provider(region_id).region_metadata();
+        let ts_id = metadata.time_index_column().column_id;
+        let provider = Arc::new(DummyTableProvider::new(
+            region_id,
+            Arc::new(MetaRegionEngine::with_metadata(metadata.clone()).with_engine_name("mito")),
+            metadata,
+        ));
+
+        let ts_type = DataType::Timestamp(TimeUnit::Millisecond, None);
+        let user_min = create_udaf(
+            "min",
+            vec![ts_type.clone()],
+            Arc::new(ts_type.clone()),
+            Volatility::Immutable,
+            Arc::new(|_| unreachable!("a logical hint does not instantiate the function")),
+            Arc::new(vec![ts_type]),
+        );
+        let builtin_min_state =
+            AggregateUDF::from(StateWrapper::new(min_udaf().as_ref().clone()).unwrap());
+        let builtin_max_state =
+            AggregateUDF::from(StateWrapper::new(max_udaf().as_ref().clone()).unwrap());
+        let user_min_state = AggregateUDF::from(StateWrapper::new(user_min.clone()).unwrap());
+
+        let min_max_flags = ColumnStatFlags::min().union(ColumnStatFlags::max());
+        for (exprs, expected) in [
+            (
+                vec![min(col("ts")).alias("min_ts")],
+                Some(MetadataAggrHint::default().with_column(ts_id, ColumnStatFlags::min())),
+            ),
+            (
+                vec![max(col("ts"))],
+                Some(MetadataAggrHint::default().with_column(ts_id, ColumnStatFlags::max())),
+            ),
+            (
+                vec![
+                    count(lit(1i64)),
+                    min(col("ts")).alias("a"),
+                    max(col("ts")).alias("b"),
+                    min(col("ts")).alias("dup"),
+                ],
+                Some(MetadataAggrHint::row_count().with_column(ts_id, min_max_flags)),
+            ),
+            (
+                vec![
+                    builtin_min_state.call(vec![col("ts")]),
+                    builtin_max_state.call(vec![col("ts")]),
+                ],
+                Some(MetadataAggrHint::default().with_column(ts_id, min_max_flags)),
+            ),
+            // Non-time columns and mixed unsupported aggregates must fail closed.
+            (vec![min(col("v0"))], None),
+            (vec![max(col("k0"))], None),
+            (vec![min(col("ts")), max(col("v0"))], None),
+            (vec![user_min.call(vec![col("ts")])], None),
+            (vec![user_min_state.call(vec![col("ts")])], None),
+        ] {
+            let plan = LogicalPlanBuilder::from(scan_plan(provider.clone(), "t"))
+                .aggregate(Vec::<Expr>::new(), exprs)
+                .unwrap()
+                .build()
+                .unwrap();
+            let rewritten = ScanHintRule::optimize(plan).unwrap().data;
+            assert_eq!(scan_requests(&rewritten)[0].metadata_aggr_hint, expected);
+            assert!(provider.scan_request().metadata_aggr_hint.is_none());
+        }
+
+        // Distinct, FILTER, and ORDER BY on MIN/MAX must also be rejected.
+        let distinct_min = Expr::AggregateFunction(AggregateFunction::new_udf(
+            min_udaf(),
+            vec![col("ts")],
+            true,
+            None,
+            vec![],
+            None,
+        ));
+        let filtered_min = Expr::AggregateFunction(AggregateFunction::new_udf(
+            min_udaf(),
+            vec![col("ts")],
+            false,
+            Some(Box::new(col("k0").eq(lit("a")))),
+            vec![],
+            None,
+        ));
+        let ordered_max = Expr::AggregateFunction(AggregateFunction::new_udf(
+            max_udaf(),
+            vec![col("ts")],
+            false,
+            None,
+            vec![Sort::new(col("ts"), true, true)],
+            None,
+        ));
+        for aggr in [distinct_min, filtered_min, ordered_max] {
+            let plan = LogicalPlanBuilder::from(scan_plan(provider.clone(), "t"))
+                .aggregate(Vec::<Expr>::new(), vec![aggr])
+                .unwrap()
+                .build()
+                .unwrap();
+            let rewritten = ScanHintRule::optimize(plan).unwrap().data;
+            assert!(scan_requests(&rewritten)[0].metadata_aggr_hint.is_none());
+        }
+    }
 
     #[test]
     fn single_evaluation_sets_last_row_on_the_rewritten_scan() {
@@ -1723,5 +2594,566 @@ mod test {
             .data;
 
         assert_eq!(scan_requests(&rewritten)[0].distribution, None);
+    }
+
+    fn timestamp_expr(unit: ArrowTimeUnit, value: i64) -> Expr {
+        let scalar = match unit {
+            ArrowTimeUnit::Second => {
+                datafusion_common::ScalarValue::TimestampSecond(Some(value), None)
+            }
+            ArrowTimeUnit::Millisecond => {
+                datafusion_common::ScalarValue::TimestampMillisecond(Some(value), None)
+            }
+            ArrowTimeUnit::Microsecond => {
+                datafusion_common::ScalarValue::TimestampMicrosecond(Some(value), None)
+            }
+            ArrowTimeUnit::Nanosecond => {
+                datafusion_common::ScalarValue::TimestampNanosecond(Some(value), None)
+            }
+        };
+        lit(scalar)
+    }
+
+    fn epoch_millis(millis: i64) -> SystemTime {
+        if millis >= 0 {
+            UNIX_EPOCH
+                .checked_add(Duration::from_millis(millis as u64))
+                .unwrap()
+        } else {
+            UNIX_EPOCH
+                .checked_sub(Duration::from_millis(millis.unsigned_abs()))
+                .unwrap()
+        }
+    }
+
+    fn planner_scan_bounds(unit: ArrowTimeUnit, instant_ms: i64, lookback_ms: i64) -> Expr {
+        let nanos_per_tick: i128 = match unit {
+            ArrowTimeUnit::Second => 1_000_000_000,
+            ArrowTimeUnit::Millisecond => 1_000_000,
+            ArrowTimeUnit::Microsecond => 1_000,
+            ArrowTimeUnit::Nanosecond => 1,
+        };
+        let tick = |millis: i64| -> i64 {
+            i64::try_from((i128::from(millis) * 1_000_000).div_euclid(nanos_per_tick)).unwrap()
+        };
+        col("ts")
+            .gt(timestamp_expr(unit, tick(instant_ms - lookback_ms)))
+            .and(col("ts").lt_eq(timestamp_expr(unit, tick(instant_ms))))
+    }
+
+    fn ms_bounds(lower_ms: i64, upper_ms: i64) -> Expr {
+        col("ts")
+            .gt(timestamp_expr(ArrowTimeUnit::Millisecond, lower_ms))
+            .and(col("ts").lt_eq(timestamp_expr(ArrowTimeUnit::Millisecond, upper_ms)))
+    }
+
+    fn native_plan_for_stmt(
+        provider: Arc<DummyTableProvider>,
+        query: &str,
+        stmt: promql_parser::parser::EvalStmt,
+        filters: Vec<Expr>,
+        input_time_unit: Option<RawTimeUnit>,
+    ) -> LogicalPlan {
+        let series_schema = Arc::new(SeriesSchema {
+            fields: Arc::from([FieldSpec { name: "v0".into() }]),
+            eval_grid: None,
+        });
+        let mut tree = compile(
+            &stmt,
+            Arc::clone(&series_schema),
+            SeriesOrdering::KeyThenTime,
+        )
+        .unwrap();
+        let input_time_unit = input_time_unit.unwrap_or_else(|| {
+            RawTimeUnit::from(
+                provider
+                    .region_metadata()
+                    .time_index_type()
+                    .unit()
+                    .as_arrow_time_unit(),
+            )
+        });
+        tree = NativeTree::try_new(tree.root().with_input_time_units(&[input_time_unit])).unwrap();
+        let mut scan = scan_plan(provider, "t");
+        if let LogicalPlan::TableScan(table_scan) = &mut scan {
+            table_scan.filters = filters;
+        }
+        let binding = FusedSeriesBinding {
+            grid: statement_grid(&stmt).unwrap(),
+            metric_name: Some("some_metric".into()),
+            time_index: "ts".to_string(),
+            tags: Vec::new(),
+        };
+        let output_schema: DFSchemaRef = Arc::new(
+            DFSchema::new_with_metadata(
+                vec![
+                    (None, Arc::new(Field::new("v0", DataType::Float64, true))),
+                    (
+                        None,
+                        Arc::new(Field::new(
+                            "ts",
+                            DataType::Timestamp(TimeUnit::Millisecond, None),
+                            false,
+                        )),
+                    ),
+                ],
+                Default::default(),
+            )
+            .unwrap(),
+        );
+        LogicalPlan::Extension(Extension {
+            node: Arc::new(
+                FusedSeries::try_new(Arc::from(query), tree, binding, vec![scan], output_schema)
+                    .unwrap(),
+            ),
+        })
+    }
+
+    fn native_instant_plan(
+        provider: Arc<DummyTableProvider>,
+        query: &str,
+        instant_ms: i64,
+        lookback_ms: u64,
+        filters: Vec<Expr>,
+    ) -> LogicalPlan {
+        native_instant_plan_with_unit(provider, query, instant_ms, lookback_ms, filters, None)
+    }
+
+    fn native_instant_plan_with_unit(
+        provider: Arc<DummyTableProvider>,
+        query: &str,
+        instant_ms: i64,
+        lookback_ms: u64,
+        filters: Vec<Expr>,
+        input_time_unit: Option<RawTimeUnit>,
+    ) -> LogicalPlan {
+        let instant = epoch_millis(instant_ms);
+        let stmt = promql_parser::parser::EvalStmt {
+            expr: parser::parse(query).unwrap(),
+            start: instant,
+            end: instant,
+            interval: Duration::from_secs(5),
+            lookback_delta: Duration::from_millis(lookback_ms),
+        };
+        native_plan_for_stmt(provider, query, stmt, filters, input_time_unit)
+    }
+
+    fn native_partial_plan(
+        provider: Arc<DummyTableProvider>,
+        query: &str,
+        instant_ms: i64,
+        lookback_ms: u64,
+        filters: Vec<Expr>,
+    ) -> LogicalPlan {
+        let plan = native_instant_plan(provider, query, instant_ms, lookback_ms, filters);
+        let LogicalPlan::Extension(Extension { node }) = plan else {
+            unreachable!();
+        };
+        let fused = node.as_any().downcast_ref::<FusedSeries>().unwrap();
+        let (partial, _) = FusedSeries::split_aggregate(fused.tree(), "ts")
+            .unwrap()
+            .expect("aggregate splits");
+        let binding = fused.binding().clone();
+        let child = fused.children()[0].clone();
+        LogicalPlan::Extension(Extension {
+            node: Arc::new(
+                FusedSeries::try_new_state_export(
+                    Arc::from(fused.promql()),
+                    partial,
+                    binding,
+                    vec![child],
+                )
+                .unwrap(),
+            ),
+        })
+    }
+
+    fn native_range_plan(
+        provider: Arc<DummyTableProvider>,
+        query: &str,
+        end_secs: u64,
+        filters: Vec<Expr>,
+    ) -> LogicalPlan {
+        let stmt = promql_parser::parser::EvalStmt {
+            expr: parser::parse(query).unwrap(),
+            start: UNIX_EPOCH,
+            end: UNIX_EPOCH
+                .checked_add(Duration::from_secs(end_secs))
+                .unwrap(),
+            interval: Duration::from_secs(5),
+            lookback_delta: Duration::from_secs(1),
+        };
+        native_plan_for_stmt(provider, query, stmt, filters, None)
+    }
+
+    #[test]
+    fn native_instant_tag_and_repeated_bounds_set_last_row() {
+        let bounds = planner_scan_bounds(ArrowTimeUnit::Millisecond, 0, 1000);
+        let safe_upper = col("ts").lt_eq(timestamp_expr(ArrowTimeUnit::Millisecond, 0));
+        for filters in [
+            vec![bounds.clone(), col("k0").eq(lit("tag"))],
+            vec![bounds.clone(), bounds.clone()],
+            vec![safe_upper.clone(), ms_bounds(-1000, 0), ms_bounds(-1000, 5)],
+            vec![bounds, safe_upper],
+        ] {
+            let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
+            let plan = native_instant_plan(provider, "some_metric", 0, 1000, filters);
+            let rewritten = ScanHintRule
+                .rewrite(plan, &OptimizerContext::default())
+                .unwrap()
+                .data;
+
+            assert_eq!(
+                scan_requests(&rewritten)[0].series_row_selector,
+                Some(TimeSeriesRowSelector::LastRow { after_merge: true })
+            );
+        }
+    }
+
+    #[test]
+    fn native_instant_negative_instant_and_exclusive_bound_set_last_row() {
+        let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
+        let plan = native_instant_plan(
+            provider.clone(),
+            "some_metric",
+            -1,
+            1000,
+            vec![planner_scan_bounds(ArrowTimeUnit::Millisecond, -1, 1000)],
+        );
+        let rewritten = ScanHintRule
+            .rewrite(plan, &OptimizerContext::default())
+            .unwrap()
+            .data;
+        assert_eq!(
+            scan_requests(&rewritten)[0].series_row_selector,
+            Some(TimeSeriesRowSelector::LastRow { after_merge: true })
+        );
+        assert_eq!(provider.scan_request().series_row_selector, None);
+
+        for (upper_ms, expected) in [(1, true), (2, false)] {
+            let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
+            let plan = native_instant_plan(
+                provider,
+                "some_metric",
+                0,
+                1000,
+                vec![col("ts").lt(timestamp_expr(ArrowTimeUnit::Millisecond, upper_ms))],
+            );
+            let rewritten = ScanHintRule
+                .rewrite(plan, &OptimizerContext::default())
+                .unwrap()
+                .data;
+            assert_eq!(
+                scan_requests(&rewritten)[0].series_row_selector,
+                expected.then_some(TimeSeriesRowSelector::LastRow { after_merge: true }),
+                "upper < {upper_ms}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_instant_units_require_stored_unit_upper_bound() {
+        for (unit, timestamp_type, future_tick) in [
+            (
+                ArrowTimeUnit::Second,
+                ConcreteDataType::timestamp_second_datatype(),
+                2,
+            ),
+            (
+                ArrowTimeUnit::Microsecond,
+                ConcreteDataType::timestamp_microsecond_datatype(),
+                1_000_001,
+            ),
+            (
+                ArrowTimeUnit::Nanosecond,
+                ConcreteDataType::timestamp_nanosecond_datatype(),
+                1_000_000_001,
+            ),
+        ] {
+            let provider =
+                mock_table_provider_with_timestamp(RegionId::new(1, 1), timestamp_type.clone());
+            let plan = native_instant_plan(
+                Arc::new(provider),
+                "some_metric",
+                1000,
+                1000,
+                vec![planner_scan_bounds(unit, 1000, 1000)],
+            );
+            let rewritten = ScanHintRule
+                .rewrite(plan, &OptimizerContext::default())
+                .unwrap()
+                .data;
+            assert_eq!(
+                scan_requests(&rewritten)[0].series_row_selector,
+                Some(TimeSeriesRowSelector::LastRow { after_merge: true }),
+                "{unit:?}"
+            );
+
+            let provider = mock_table_provider_with_timestamp(RegionId::new(1, 1), timestamp_type);
+            let future = col("ts")
+                .gt(timestamp_expr(unit, 0))
+                .and(col("ts").lt_eq(timestamp_expr(unit, future_tick)));
+            let plan =
+                native_instant_plan(Arc::new(provider), "some_metric", 1000, 1000, vec![future]);
+            let rewritten = ScanHintRule
+                .rewrite(plan, &OptimizerContext::default())
+                .unwrap()
+                .data;
+            assert_eq!(
+                scan_requests(&rewritten)[0].series_row_selector,
+                None,
+                "{unit:?}"
+            );
+        }
+
+        let provider = mock_table_provider_with_timestamp(
+            RegionId::new(1, 1),
+            ConcreteDataType::timestamp_microsecond_datatype(),
+        );
+        let plan = native_instant_plan_with_unit(
+            Arc::new(provider),
+            "some_metric",
+            1000,
+            1000,
+            vec![planner_scan_bounds(ArrowTimeUnit::Microsecond, 1000, 1000)],
+            Some(RawTimeUnit::Millisecond),
+        );
+        let rewritten = ScanHintRule
+            .rewrite(plan, &OptimizerContext::default())
+            .unwrap()
+            .data;
+        assert_eq!(scan_requests(&rewritten)[0].series_row_selector, None);
+    }
+
+    #[test]
+    fn native_instant_unsafe_filters_do_not_set_last_row() {
+        let bounds = planner_scan_bounds(ArrowTimeUnit::Millisecond, 0, 1000);
+        let ts = |value| timestamp_expr(ArrowTimeUnit::Millisecond, value);
+        let cast = Expr::Cast(Cast::new(
+            Box::new(col("ts")),
+            DataType::Timestamp(ArrowTimeUnit::Millisecond, None),
+        ))
+        .gt_eq(ts(0));
+        for unsafe_filter in [
+            col("ts").not_eq(ts(0)),
+            col("ts").gt_eq(ts(0)).or(col("ts").lt_eq(ts(5))),
+            col("v0").gt(lit(1.0_f64)),
+            col("ts").gt(col("k0")),
+            cast,
+            col("unknown").eq(lit(1_i64)),
+        ] {
+            let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
+            let plan = native_instant_plan(
+                provider.clone(),
+                "some_metric",
+                0,
+                1000,
+                vec![bounds.clone(), unsafe_filter],
+            );
+            let rewritten = ScanHintRule
+                .rewrite(plan, &OptimizerContext::default())
+                .unwrap()
+                .data;
+
+            assert_eq!(scan_requests(&rewritten)[0].series_row_selector, None);
+            assert_eq!(provider.scan_request().series_row_selector, None);
+        }
+    }
+
+    #[test]
+    fn native_instant_unbounded_and_future_bounds_do_not_set_last_row() {
+        for filters in [
+            vec![],
+            vec![col("ts").gt(timestamp_expr(ArrowTimeUnit::Millisecond, -1000))],
+            vec![col("k0").eq(lit("tag"))],
+            vec![ms_bounds(-1000, 1)],
+            vec![ms_bounds(-1000, 5)],
+            vec![ms_bounds(-1000, 1), ms_bounds(-1000, 1)],
+        ] {
+            let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
+            let plan = native_instant_plan(provider, "some_metric", 0, 1000, filters);
+            let rewritten = ScanHintRule
+                .rewrite(plan, &OptimizerContext::default())
+                .unwrap()
+                .data;
+
+            assert_eq!(scan_requests(&rewritten)[0].series_row_selector, None);
+        }
+    }
+
+    #[test]
+    fn native_instant_overflow_and_zero_lookback_do_not_set_last_row() {
+        let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
+        let overflow = col("ts").lt_eq(timestamp_expr(ArrowTimeUnit::Millisecond, i64::MAX));
+        let plan = native_instant_plan(provider.clone(), "some_metric", 0, 1000, vec![overflow]);
+        let rewritten = ScanHintRule
+            .rewrite(plan, &OptimizerContext::default())
+            .unwrap()
+            .data;
+        assert_eq!(scan_requests(&rewritten)[0].series_row_selector, None);
+
+        let zero_bound = col("ts")
+            .gt_eq(timestamp_expr(ArrowTimeUnit::Millisecond, 0))
+            .and(col("ts").lt_eq(timestamp_expr(ArrowTimeUnit::Millisecond, 0)));
+        let plan = native_instant_plan(provider, "some_metric", 0, 0, vec![zero_bound]);
+        let rewritten = ScanHintRule
+            .rewrite(plan, &OptimizerContext::default())
+            .unwrap()
+            .data;
+        assert_eq!(scan_requests(&rewritten)[0].series_row_selector, None);
+    }
+
+    #[test]
+    fn native_instant_non_single_point_or_non_direct_shapes_do_not_set_last_row() {
+        let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
+        let plan = native_range_plan(
+            provider.clone(),
+            "some_metric",
+            100,
+            vec![ms_bounds(-1000, 100_000)],
+        );
+        let rewritten = ScanHintRule
+            .rewrite(plan, &OptimizerContext::default())
+            .unwrap()
+            .data;
+        assert_eq!(scan_requests(&rewritten)[0].series_row_selector, None);
+
+        for (query, filters) in [
+            ("some_metric offset 1m", vec![ms_bounds(-61_000, -60_000)]),
+            ("some_metric @ 300", vec![ms_bounds(299_000, 300_000)]),
+            (
+                "timestamp(some_metric offset 1m)",
+                vec![ms_bounds(-61_000, -60_000)],
+            ),
+            ("rate(some_metric[5m])", vec![ms_bounds(-300_000, 0)]),
+        ] {
+            let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
+            let plan = native_instant_plan(provider, query, 0, 1000, filters);
+            let rewritten = ScanHintRule
+                .rewrite(plan, &OptimizerContext::default())
+                .unwrap()
+                .data;
+            assert_eq!(
+                scan_requests(&rewritten)[0].series_row_selector,
+                None,
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_instant_under_partial_aggregate_sets_last_row() {
+        for query in [
+            "count(some_metric)",
+            "sum by (k0) (some_metric)",
+            "avg without (k0) (some_metric)",
+        ] {
+            let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
+            let plan = native_partial_plan(
+                provider.clone(),
+                query,
+                0,
+                1000,
+                vec![planner_scan_bounds(ArrowTimeUnit::Millisecond, 0, 1000)],
+            );
+            let rewritten = ScanHintRule
+                .rewrite(plan, &OptimizerContext::default())
+                .unwrap()
+                .data;
+
+            assert_eq!(
+                scan_requests(&rewritten)[0].series_row_selector,
+                Some(TimeSeriesRowSelector::LastRow { after_merge: true }),
+                "{query}"
+            );
+            assert_eq!(provider.scan_request().series_row_selector, None, "{query}");
+        }
+    }
+
+    #[test]
+    fn native_instant_partial_aggregate_keeps_safety_and_placement_checks() {
+        let bounds = || vec![planner_scan_bounds(ArrowTimeUnit::Millisecond, 0, 1000)];
+        let provider = || Arc::new(mock_table_provider(RegionId::new(1, 1)));
+        let plans = [
+            (
+                "complete aggregate",
+                native_instant_plan(provider(), "count(some_metric)", 0, 1000, bounds()),
+            ),
+            (
+                "unsafe upper bound",
+                native_partial_plan(
+                    provider(),
+                    "sum by (k0) (some_metric)",
+                    0,
+                    1000,
+                    vec![ms_bounds(-1000, 1)],
+                ),
+            ),
+            (
+                "unsafe field filter",
+                native_partial_plan(
+                    provider(),
+                    "sum by (k0) (some_metric)",
+                    0,
+                    1000,
+                    vec![
+                        planner_scan_bounds(ArrowTimeUnit::Millisecond, 0, 1000),
+                        col("v0").gt(lit(1.0_f64)),
+                    ],
+                ),
+            ),
+            (
+                "offset selector",
+                native_partial_plan(
+                    provider(),
+                    "sum by (k0) (some_metric offset 1m)",
+                    0,
+                    1000,
+                    vec![ms_bounds(-61_000, -60_000)],
+                ),
+            ),
+            (
+                "range prefix",
+                native_partial_plan(
+                    provider(),
+                    "sum by (k0) (rate(some_metric[5m]))",
+                    0,
+                    1000,
+                    vec![ms_bounds(-300_000, 0)],
+                ),
+            ),
+        ];
+        for (label, plan) in plans {
+            let rewritten = ScanHintRule
+                .rewrite(plan, &OptimizerContext::default())
+                .unwrap()
+                .data;
+            assert_eq!(
+                scan_requests(&rewritten)[0].series_row_selector,
+                None,
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_instant_timestamp_value_sets_last_row() {
+        let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
+        let plan = native_instant_plan(
+            provider,
+            "timestamp(some_metric)",
+            0,
+            1000,
+            vec![planner_scan_bounds(ArrowTimeUnit::Millisecond, 0, 1000)],
+        );
+        let rewritten = ScanHintRule
+            .rewrite(plan, &OptimizerContext::default())
+            .unwrap()
+            .data;
+
+        assert_eq!(
+            scan_requests(&rewritten)[0].series_row_selector,
+            Some(TimeSeriesRowSelector::LastRow { after_merge: true })
+        );
     }
 }

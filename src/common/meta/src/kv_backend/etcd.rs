@@ -13,7 +13,9 @@
 // limitations under the License.
 
 use std::any::Any;
+use std::collections::VecDeque;
 use std::fs;
+use std::future::Future;
 use std::sync::Arc;
 
 use common_telemetry::{debug, info};
@@ -110,6 +112,32 @@ impl EtcdStore {
             .await
             .context(error::EtcdFailedSnafu)
     }
+
+    /// Reads `keys` in one txn; callers pass at most `max_txn_ops` keys.
+    async fn txn_get(
+        &self,
+        keys: &[Vec<u8>],
+        options: &Option<GetOptions>,
+    ) -> Result<Vec<KeyValue>> {
+        let get_ops = keys
+            .iter()
+            .map(|key| TxnOp::get(key.clone(), options.clone()))
+            .collect::<Vec<_>>();
+        let txn_responses = self.do_multi_txn(get_ops).await?;
+
+        let mut kvs = Vec::with_capacity(keys.len());
+        for txn_res in txn_responses {
+            for op_res in txn_res.op_responses() {
+                let mut get_res = match op_res {
+                    TxnOpResponse::Get(get_res) => get_res,
+                    _ => unreachable!(),
+                };
+                kvs.extend(get_res.take_kvs().into_iter().map(KeyValue::from));
+            }
+        }
+
+        Ok(kvs)
+    }
 }
 
 #[async_trait::async_trait]
@@ -123,11 +151,28 @@ impl KvBackend for EtcdStore {
     }
 
     async fn range(&self, req: RangeRequest) -> Result<RangeResponse> {
-        let Get { key, options } = req.try_into()?;
+        let RangeRequest {
+            key,
+            range_end,
+            limit,
+            keys_only,
+        } = req;
+        ensure!(!key.is_empty(), error::EmptyKeySnafu);
+
+        let mut options = GetOptions::default();
+        if !range_end.is_empty() {
+            options = options.with_range(range_end);
+            if limit > 0 {
+                options = options.with_limit(limit);
+            }
+        }
+        if keys_only {
+            options = options.with_keys_only();
+        }
 
         let mut res = self
             .kv_client()
-            .get(key, options)
+            .get(key, Some(options))
             .await
             .context(error::EtcdFailedSnafu)?;
 
@@ -144,15 +189,15 @@ impl KvBackend for EtcdStore {
     }
 
     async fn put(&self, req: PutRequest) -> Result<PutResponse> {
-        let Put {
+        let PutRequest {
             key,
             value,
-            options,
-        } = req.try_into()?;
+            prev_kv,
+        } = req;
 
         let mut res = self
             .kv_client()
-            .put(key, value, options)
+            .put(key, value, Some(put_options(prev_kv)))
             .await
             .context(error::EtcdFailedSnafu)?;
 
@@ -161,7 +206,8 @@ impl KvBackend for EtcdStore {
     }
 
     async fn batch_put(&self, req: BatchPutRequest) -> Result<BatchPutResponse> {
-        let BatchPut { kvs, options } = req.try_into()?;
+        let BatchPutRequest { kvs, prev_kv } = req;
+        let options = Some(put_options(prev_kv));
 
         let put_ops = kvs
             .into_iter()
@@ -188,35 +234,40 @@ impl KvBackend for EtcdStore {
     }
 
     async fn batch_get(&self, req: BatchGetRequest) -> Result<BatchGetResponse> {
-        let BatchGet { keys, options } = req.try_into()?;
+        let BatchGetRequest { keys } = req;
+        let options = Some(GetOptions::default());
 
-        let get_ops: Vec<_> = keys
+        let groups = keys
+            .chunks(self.max_txn_ops)
+            .map(|chunk| get_with_split(chunk, |keys| self.txn_get(keys, &options)));
+        let kvs = futures::future::try_join_all(groups)
+            .await?
             .into_iter()
-            .map(|key| TxnOp::get(key, options.clone()))
+            .flatten()
             .collect();
-
-        let txn_responses = self.do_multi_txn(get_ops).await?;
-
-        let mut kvs = vec![];
-        for txn_res in txn_responses {
-            for op_res in txn_res.op_responses() {
-                let mut get_res = match op_res {
-                    TxnOpResponse::Get(get_res) => get_res,
-                    _ => unreachable!(),
-                };
-                kvs.extend(get_res.take_kvs().into_iter().map(KeyValue::from));
-            }
-        }
 
         Ok(BatchGetResponse { kvs })
     }
 
     async fn delete_range(&self, req: DeleteRangeRequest) -> Result<DeleteRangeResponse> {
-        let Delete { key, options } = req.try_into()?;
+        let DeleteRangeRequest {
+            key,
+            range_end,
+            prev_kv,
+        } = req;
+        ensure!(!key.is_empty(), error::EmptyKeySnafu);
+
+        let mut options = DeleteOptions::default();
+        if !range_end.is_empty() {
+            options = options.with_range(range_end);
+        }
+        if prev_kv {
+            options = options.with_prev_key();
+        }
 
         let mut res = self
             .kv_client()
-            .delete(key, options)
+            .delete(key, Some(options))
             .await
             .context(error::EtcdFailedSnafu)?;
 
@@ -233,7 +284,12 @@ impl KvBackend for EtcdStore {
     }
 
     async fn batch_delete(&self, req: BatchDeleteRequest) -> Result<BatchDeleteResponse> {
-        let BatchDelete { keys, options } = req.try_into()?;
+        let BatchDeleteRequest { keys, prev_kv } = req;
+        let mut options = DeleteOptions::default();
+        if prev_kv {
+            options = options.with_prev_key();
+        }
+        let options = Some(options);
 
         let mut prev_kvs = Vec::with_capacity(keys.len());
 
@@ -292,166 +348,12 @@ impl TxnService for EtcdStore {
     }
 }
 
-struct Get {
-    key: Vec<u8>,
-    options: Option<GetOptions>,
-}
-
-impl TryFrom<RangeRequest> for Get {
-    type Error = Error;
-
-    fn try_from(req: RangeRequest) -> Result<Self> {
-        let RangeRequest {
-            key,
-            range_end,
-            limit,
-            keys_only,
-        } = req;
-
-        ensure!(!key.is_empty(), error::EmptyKeySnafu);
-
-        let mut options = GetOptions::default();
-        if !range_end.is_empty() {
-            options = options.with_range(range_end);
-            if limit > 0 {
-                options = options.with_limit(limit);
-            }
-        }
-        if keys_only {
-            options = options.with_keys_only();
-        }
-
-        Ok(Get {
-            key,
-            options: Some(options),
-        })
-    }
-}
-
-struct Put {
-    key: Vec<u8>,
-    value: Vec<u8>,
-    options: Option<PutOptions>,
-}
-
-impl TryFrom<PutRequest> for Put {
-    type Error = Error;
-
-    fn try_from(req: PutRequest) -> Result<Self> {
-        let PutRequest {
-            key,
-            value,
-            prev_kv,
-        } = req;
-
-        let mut options = PutOptions::default();
-        if prev_kv {
-            options = options.with_prev_key();
-        }
-
-        Ok(Put {
-            key,
-            value,
-            options: Some(options),
-        })
-    }
-}
-
-struct BatchGet {
-    keys: Vec<Vec<u8>>,
-    options: Option<GetOptions>,
-}
-
-impl TryFrom<BatchGetRequest> for BatchGet {
-    type Error = Error;
-
-    fn try_from(req: BatchGetRequest) -> Result<Self> {
-        let BatchGetRequest { keys } = req;
-
-        let options = GetOptions::default();
-
-        Ok(BatchGet {
-            keys,
-            options: Some(options),
-        })
-    }
-}
-
-struct BatchPut {
-    kvs: Vec<KeyValue>,
-    options: Option<PutOptions>,
-}
-
-impl TryFrom<BatchPutRequest> for BatchPut {
-    type Error = Error;
-
-    fn try_from(req: BatchPutRequest) -> Result<Self> {
-        let BatchPutRequest { kvs, prev_kv } = req;
-
-        let mut options = PutOptions::default();
-        if prev_kv {
-            options = options.with_prev_key();
-        }
-
-        Ok(BatchPut {
-            kvs,
-            options: Some(options),
-        })
-    }
-}
-
-struct BatchDelete {
-    keys: Vec<Vec<u8>>,
-    options: Option<DeleteOptions>,
-}
-
-impl TryFrom<BatchDeleteRequest> for BatchDelete {
-    type Error = Error;
-
-    fn try_from(req: BatchDeleteRequest) -> Result<Self> {
-        let BatchDeleteRequest { keys, prev_kv } = req;
-
-        let mut options = DeleteOptions::default();
-        if prev_kv {
-            options = options.with_prev_key();
-        }
-
-        Ok(BatchDelete {
-            keys,
-            options: Some(options),
-        })
-    }
-}
-
-struct Delete {
-    key: Vec<u8>,
-    options: Option<DeleteOptions>,
-}
-
-impl TryFrom<DeleteRangeRequest> for Delete {
-    type Error = Error;
-
-    fn try_from(req: DeleteRangeRequest) -> Result<Self> {
-        let DeleteRangeRequest {
-            key,
-            range_end,
-            prev_kv,
-        } = req;
-
-        ensure!(!key.is_empty(), error::EmptyKeySnafu);
-
-        let mut options = DeleteOptions::default();
-        if !range_end.is_empty() {
-            options = options.with_range(range_end);
-        }
-        if prev_kv {
-            options = options.with_prev_key();
-        }
-
-        Ok(Delete {
-            key,
-            options: Some(options),
-        })
+fn put_options(prev_kv: bool) -> PutOptions {
+    let options = PutOptions::default();
+    if prev_kv {
+        options.with_prev_key()
+    } else {
+        options
     }
 }
 
@@ -521,102 +423,147 @@ pub fn create_etcd_tls_options(tls_config: &TlsOption) -> Result<Option<TlsOptio
     Ok(Some(etcd_tls_opts))
 }
 
+/// Reads `keys` with `fetch`, halving any group whose response exceeds the size limit.
+///
+/// The halves of a split group are separate txns and may see different revisions.
+async fn get_with_split<'a, F, Fut>(keys: &'a [Vec<u8>], fetch: F) -> Result<Vec<KeyValue>>
+where
+    F: Fn(&'a [Vec<u8>]) -> Fut,
+    Fut: Future<Output = Result<Vec<KeyValue>>>,
+{
+    let mut kvs = Vec::with_capacity(keys.len());
+    // Groups still to read, in key order. The front one is read next.
+    let mut pending = VecDeque::from([keys]);
+    while let Some(group) = pending.pop_front() {
+        match fetch(group).await {
+            Ok(group_kvs) => kvs.extend(group_kvs),
+            Err(err) if group.len() > 1 && err.is_exceeded_size_limit() => {
+                let (left, right) = group.split_at(group.len() / 2);
+                debug!(
+                    "Batch get of {} keys exceeded the response size limit, retrying as {} and {} keys",
+                    group.len(),
+                    left.len(),
+                    right.len()
+                );
+                pending.push_front(right);
+                pending.push_front(left);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    Ok(kvs)
+}
+
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
     use etcd_client::ConnectOptions;
 
     use super::*;
 
-    #[test]
-    fn test_parse_get() {
-        let req = RangeRequest {
-            key: b"test_key".to_vec(),
-            range_end: b"test_range_end".to_vec(),
-            limit: 64,
-            keys_only: true,
-        };
-
-        let get: Get = req.try_into().unwrap();
-
-        assert_eq!(b"test_key".to_vec(), get.key);
-        let _ = get.options.unwrap();
+    fn size_limit_error() -> Error {
+        let status = tonic::Status::out_of_range(
+            "Error, decoded message length too large: found 30 bytes, the limit is: 20 bytes",
+        );
+        Err::<(), _>(etcd_client::Error::GRpcStatus(status))
+            .context(error::EtcdFailedSnafu)
+            .unwrap_err()
     }
 
-    #[test]
-    fn test_parse_put() {
-        let req = PutRequest {
-            key: b"test_key".to_vec(),
-            value: b"test_value".to_vec(),
-            prev_kv: true,
-        };
-
-        let put: Put = req.try_into().unwrap();
-
-        assert_eq!(b"test_key".to_vec(), put.key);
-        assert_eq!(b"test_value".to_vec(), put.value);
-        let _ = put.options.unwrap();
+    /// Fails with a size error when a group's values exceed `limit`; records each group size.
+    fn fake_fetch<'a>(
+        store: &'a HashMap<Vec<u8>, Vec<u8>>,
+        limit: usize,
+        calls: &'a Mutex<Vec<usize>>,
+    ) -> impl Fn(&[Vec<u8>]) -> futures::future::Ready<Result<Vec<KeyValue>>> + 'a {
+        move |keys| {
+            calls.lock().unwrap().push(keys.len());
+            let kvs = keys
+                .iter()
+                .filter_map(|key| {
+                    store.get(key).map(|value| KeyValue {
+                        key: key.clone(),
+                        value: value.clone(),
+                    })
+                })
+                .collect::<Vec<_>>();
+            let size = kvs.iter().map(|kv| kv.value.len()).sum::<usize>();
+            if size > limit {
+                futures::future::ready(Err(size_limit_error()))
+            } else {
+                futures::future::ready(Ok(kvs))
+            }
+        }
     }
 
-    #[test]
-    fn test_parse_batch_get() {
-        let req = BatchGetRequest {
-            keys: vec![b"k1".to_vec(), b"k2".to_vec(), b"k3".to_vec()],
-        };
+    #[tokio::test]
+    async fn test_get_with_split_returns_values_that_fit_alone() {
+        let keys = (0..8)
+            .map(|i| format!("key{i}").into_bytes())
+            .collect::<Vec<_>>();
+        // `key3` is missing, every other value is 10 bytes.
+        let store = keys
+            .iter()
+            .filter(|key| key.as_slice() != b"key3")
+            .map(|key| (key.clone(), vec![b'v'; 10]))
+            .collect::<HashMap<_, _>>();
+        let calls = Mutex::new(vec![]);
 
-        let batch_get: BatchGet = req.try_into().unwrap();
-        let keys = batch_get.keys;
+        // At most two values fit in one response.
+        let kvs = get_with_split(&keys, fake_fetch(&store, 20, &calls))
+            .await
+            .unwrap();
 
-        assert_eq!(b"k1".to_vec(), keys.first().unwrap().clone());
-        assert_eq!(b"k2".to_vec(), keys.get(1).unwrap().clone());
-        assert_eq!(b"k3".to_vec(), keys.get(2).unwrap().clone());
+        let got = kvs.into_iter().map(|kv| kv.key).collect::<Vec<_>>();
+        let expected = keys
+            .iter()
+            .filter(|key| key.as_slice() != b"key3")
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(expected, got);
+        // 8 -> 4 + 4 -> (2 + 2) + (2 + 2)
+        assert_eq!(vec![8, 4, 2, 2, 4, 2, 2], *calls.lock().unwrap());
     }
 
-    #[test]
-    fn test_parse_batch_put() {
-        let req = BatchPutRequest {
-            kvs: vec![KeyValue {
-                key: b"test_key".to_vec(),
-                value: b"test_value".to_vec(),
-            }],
-            prev_kv: true,
-        };
+    #[tokio::test]
+    async fn test_get_with_split_single_oversized_value() {
+        let keys = vec![b"small".to_vec(), b"big".to_vec()];
+        let store = HashMap::from([
+            (b"small".to_vec(), vec![b'v'; 10]),
+            (b"big".to_vec(), vec![b'v'; 30]),
+        ]);
+        let calls = Mutex::new(vec![]);
 
-        let batch_put: BatchPut = req.try_into().unwrap();
+        let err = get_with_split(&keys, fake_fetch(&store, 20, &calls))
+            .await
+            .unwrap_err();
 
-        let kv = batch_put.kvs.first().unwrap();
-        assert_eq!(b"test_key", kv.key());
-        assert_eq!(b"test_value", kv.value());
-        let _ = batch_put.options.unwrap();
+        assert!(err.is_exceeded_size_limit(), "{err:?}");
+        assert_eq!(vec![2, 1, 1], *calls.lock().unwrap());
     }
 
-    #[test]
-    fn test_parse_batch_delete() {
-        let req = BatchDeleteRequest {
-            keys: vec![b"k1".to_vec(), b"k2".to_vec(), b"k3".to_vec()],
-            prev_kv: true,
-        };
+    #[tokio::test]
+    async fn test_get_with_split_propagates_other_errors() {
+        let keys = vec![b"k1".to_vec(), b"k2".to_vec()];
+        let calls = Mutex::new(0);
 
-        let batch_delete: BatchDelete = req.try_into().unwrap();
+        let err = get_with_split(&keys, |_| {
+            *calls.lock().unwrap() += 1;
+            futures::future::ready(
+                Err::<Vec<KeyValue>, _>(etcd_client::Error::GRpcStatus(
+                    tonic::Status::unavailable("etcd is down"),
+                ))
+                .context(error::EtcdFailedSnafu),
+            )
+        })
+        .await
+        .unwrap_err();
 
-        assert_eq!(batch_delete.keys.len(), 3);
-        assert_eq!(b"k1".to_vec(), batch_delete.keys.first().unwrap().clone());
-        assert_eq!(b"k2".to_vec(), batch_delete.keys.get(1).unwrap().clone());
-        assert_eq!(b"k3".to_vec(), batch_delete.keys.get(2).unwrap().clone());
-        let _ = batch_delete.options.unwrap();
-    }
-
-    #[test]
-    fn test_parse_delete() {
-        let req = DeleteRangeRequest {
-            key: b"test_key".to_vec(),
-            range_end: b"test_range_end".to_vec(),
-            prev_kv: true,
-        };
-
-        let delete: Delete = req.try_into().unwrap();
-
-        assert_eq!(b"test_key".to_vec(), delete.key);
-        let _ = delete.options.unwrap();
+        assert!(!err.is_exceeded_size_limit(), "{err:?}");
+        assert_eq!(1, *calls.lock().unwrap());
     }
 
     use crate::kv_backend::test::{
@@ -687,6 +634,61 @@ mod tests {
             test_kv_batch_get_with_prefix(&kv_backend, prefix.to_vec()).await;
             unprepare_kv(&kv_backend, prefix).await;
         }
+    }
+
+    #[tokio::test]
+    async fn test_batch_get_exceeds_response_size_limit() {
+        let Some(mut kv_backend) = build_kv_backend().await else {
+            return;
+        };
+        // Small limit so each value fits alone but the batch doesn't.
+        kv_backend.set_max_decoding_size(1024 * 1024);
+        let prefix = b"batchGetSizeLimit/";
+        let key = |name: &str| [prefix.as_slice(), name.as_bytes()].concat();
+
+        let mut keys = vec![];
+        for i in 0..8 {
+            let key = key(&format!("key{i}"));
+            // One put per key, a single request with every value would hit etcd's
+            // `--max-request-bytes`.
+            kv_backend
+                .put(PutRequest {
+                    key: key.clone(),
+                    value: vec![b'v'; 300 * 1024],
+                    prev_kv: false,
+                })
+                .await
+                .unwrap();
+            keys.push(key);
+        }
+        let mut request_keys = keys.clone();
+        request_keys.insert(4, key("missing"));
+
+        let resp = kv_backend
+            .batch_get(BatchGetRequest { keys: request_keys })
+            .await
+            .unwrap();
+        let got = resp.kvs.into_iter().map(|kv| kv.key).collect::<Vec<_>>();
+        assert_eq!(keys, got);
+
+        let big = key("big");
+        kv_backend
+            .put(PutRequest {
+                key: big.clone(),
+                value: vec![b'v'; 1200 * 1024],
+                prev_kv: false,
+            })
+            .await
+            .unwrap();
+        let err = kv_backend
+            .batch_get(BatchGetRequest {
+                keys: vec![keys[0].clone(), big],
+            })
+            .await
+            .unwrap_err();
+        assert!(err.is_exceeded_size_limit(), "{err:?}");
+
+        unprepare_kv(&kv_backend, prefix).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

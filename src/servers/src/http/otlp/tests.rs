@@ -34,3 +34,23 @@ async fn metric_failure_is_a_protobuf_invalid_argument() {
     assert_eq!(tonic::Code::InvalidArgument as i32, status.code);
     assert_eq!("reserved temporality label", status.message);
 }
+
+#[tokio::test]
+async fn trace_failure_is_a_protobuf_invalid_argument() {
+    let response = OtlpTraceResponse::Failure(TraceIngestOutcome {
+        rejected_spans: 2,
+        error_message: Some("Accepted 0 spans, rejected 2 spans".to_string()),
+        ..Default::default()
+    })
+    .into_response();
+
+    assert_eq!(StatusCode::BAD_REQUEST, response.status());
+    assert_eq!(
+        &CONTENT_TYPE_PROTOBUF,
+        response.headers().get(header::CONTENT_TYPE).unwrap()
+    );
+    let body = to_bytes(response.into_body(), 1024).await.unwrap();
+    let status = GoogleRpcStatus::decode(body).unwrap();
+    assert_eq!(tonic::Code::InvalidArgument as i32, status.code);
+    assert_eq!("Accepted 0 spans, rejected 2 spans", status.message);
+}

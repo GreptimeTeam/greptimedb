@@ -1,0 +1,1 @@
+../../../../cases/standalone/common/flow/flow_tql_avg.sql

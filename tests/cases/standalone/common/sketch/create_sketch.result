@@ -1,0 +1,32 @@
+CREATE TABLE sketch_create_hll (ts TIMESTAMP TIME INDEX, host STRING HLL INDEX);
+
+Error: 2000(InvalidSyntax), Invalid SQL syntax: sql parser error: Expected ',' or ')' after column definition, found: HLL
+
+CREATE TABLE sketch_create_kll (ts TIMESTAMP TIME INDEX, host STRING KLL INDEX);
+
+Error: 2000(InvalidSyntax), Invalid SQL syntax: sql parser error: Expected ',' or ')' after column definition, found: KLL
+
+CREATE TABLE sketch_create_mg (ts TIMESTAMP TIME INDEX, host STRING MG INDEX);
+
+Error: 2000(InvalidSyntax), Invalid SQL syntax: sql parser error: Expected ',' or ')' after column definition, found: MG
+
+CREATE TABLE sketch_create_window (ts TIMESTAMP TIME INDEX) WITH ('index.sketch.time_window' = '10m');
+
+Error: 1004(InvalidArguments), Unrecognized table option key: index.sketch.time_window
+
+DROP TABLE IF EXISTS sketch_create_hll;
+
+Affected Rows: 0
+
+DROP TABLE IF EXISTS sketch_create_kll;
+
+Affected Rows: 0
+
+DROP TABLE IF EXISTS sketch_create_mg;
+
+Affected Rows: 0
+
+DROP TABLE IF EXISTS sketch_create_window;
+
+Affected Rows: 0
+

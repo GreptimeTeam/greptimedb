@@ -133,3 +133,7 @@ ALTER DATABASE alter_database UNSET 'sst_format';
 SHOW CREATE DATABASE alter_database;
 
 DROP DATABASE alter_database;
+
+USE public;
+
+ALTER DATABASE information_schema SET 'ttl'='1h';

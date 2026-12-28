@@ -46,6 +46,22 @@ SELECT
 FROM (SELECT h3_latlng_to_cell(37.76938, -122.3889, 8::UInt64) AS cell);
 
 SELECT
+    h3_grid_disk(cell, NULL::BIGINT) AS grids,
+    h3_grid_disk_distances(cell, NULL::BIGINT) AS all_grids,
+    h3_child_pos_to_cell(NULL::BIGINT, cell, 10) AS child,
+FROM (SELECT h3_latlng_to_cell(37.76938, -122.3889, 8::UInt64) AS cell);
+
+CREATE TABLE h3_distances (ts TIMESTAMP TIME INDEX, k BIGINT NULL);
+
+INSERT INTO h3_distances VALUES (1, 1), (2, NULL);
+
+SELECT ts, array_length(h3_grid_disk(h3_latlng_to_cell(37.76938, -122.3889, 8), k), 1) AS num_cells FROM h3_distances ORDER BY ts;
+
+DROP TABLE h3_distances;
+
+SELECT h3_grid_disk(h3_latlng_to_cell(37.76938, -122.3889, 8), 4294967297);
+
+SELECT
     h3_grid_distance(cell1, cell2) AS distance,
     h3_grid_path_cells(cell1, cell2) AS path_cells,
     round(h3_distance_sphere_km(cell1, cell2), 5) AS sphere_distance,

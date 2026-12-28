@@ -12,16 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::time::{Duration, Instant};
+
 use common_meta::election::ElectionRef;
 use common_meta::election::rds::mysql::{ElectionMysqlClient, MySqlElection};
 use common_meta::kv_backend::ClosableKvBackendRef;
 use common_meta::kv_backend::rds::MySqlStore;
 use common_telemetry::info;
 use servers::tls::{TlsMode, TlsOption};
-use snafu::{OptionExt, ResultExt};
+use snafu::{OptionExt, ResultExt, ensure};
 use sqlx::mysql::{MySqlConnectOptions, MySqlPool, MySqlSslMode};
 
 use crate::error::{self, Result};
+use crate::metasrv::{MAX_POOL_CONNECTIONS, MysqlPoolOptions};
 
 async fn setup_mysql_options(
     store_addrs: &[String],
@@ -75,13 +78,66 @@ async fn setup_mysql_options(
     Ok(opts)
 }
 
+impl From<&MysqlPoolOptions> for sqlx::mysql::MySqlPoolOptions {
+    fn from(opts: &MysqlPoolOptions) -> Self {
+        // sqlx treats `None` as no limit, which is how a zero duration is configured.
+        let no_limit = |duration: Duration| (duration != Duration::ZERO).then_some(duration);
+        sqlx::mysql::MySqlPoolOptions::new()
+            .max_connections(opts.max_connections)
+            .min_connections(opts.min_connections)
+            .acquire_timeout(opts.acquire_timeout)
+            .idle_timeout(no_limit(opts.idle_timeout))
+            .max_lifetime(no_limit(opts.max_lifetime))
+            .test_before_acquire(opts.test_before_acquire)
+    }
+}
+
 /// Creates a MySQL pool.
+///
+/// * `store_addrs` - MySQL connection URLs; only the first address is used.
+/// * `tls_config` - optional TLS settings for the MySQL connection.
+/// * `pool_options` - connection pool settings.
 pub async fn create_mysql_pool(
     store_addrs: &[String],
     tls_config: Option<&TlsOption>,
+    pool_options: &MysqlPoolOptions,
 ) -> Result<MySqlPool> {
     let opts = setup_mysql_options(store_addrs, tls_config).await?;
-    let pool = MySqlPool::connect_with(opts)
+    ensure!(
+        pool_options.max_connections > 0,
+        error::InvalidArgumentsSnafu {
+            err_msg: "mysql_pool.max_connections must be greater than 0",
+        }
+    );
+    ensure!(
+        pool_options.max_connections <= MAX_POOL_CONNECTIONS,
+        error::InvalidArgumentsSnafu {
+            err_msg: format!("mysql_pool.max_connections must not exceed {MAX_POOL_CONNECTIONS}"),
+        }
+    );
+    ensure!(
+        pool_options.min_connections <= pool_options.max_connections,
+        error::InvalidArgumentsSnafu {
+            err_msg: "mysql_pool.min_connections must not exceed mysql_pool.max_connections",
+        }
+    );
+    ensure!(
+        !pool_options.acquire_timeout.is_zero(),
+        error::InvalidArgumentsSnafu {
+            err_msg: "mysql_pool.acquire_timeout must be greater than 0",
+        }
+    );
+    // sqlx adds the timeout to `Instant::now()` and panics when the result is not representable.
+    ensure!(
+        Instant::now()
+            .checked_add(pool_options.acquire_timeout)
+            .is_some(),
+        error::InvalidArgumentsSnafu {
+            err_msg: "mysql_pool.acquire_timeout is too large for the clock",
+        }
+    );
+    let pool = sqlx::mysql::MySqlPoolOptions::from(pool_options)
+        .connect_with(opts)
         .await
         .context(error::CreateMySqlPoolSnafu)?;
 
@@ -92,15 +148,17 @@ pub async fn create_mysql_pool(
 ///
 /// * `store_addrs` - MySQL connection URLs; only the first address is used.
 /// * `tls_config` - optional TLS settings for the MySQL connection.
+/// * `pool_options` - connection pool settings.
 /// * `table_name` - metadata KV table name.
 /// * `max_txn_ops` - maximum operations allowed in one metadata transaction.
 pub async fn build_mysql_kv_backend(
     store_addrs: &[String],
     tls_config: Option<&TlsOption>,
+    pool_options: &MysqlPoolOptions,
     table_name: &str,
     max_txn_ops: usize,
 ) -> Result<ClosableKvBackendRef> {
-    let pool = create_mysql_pool(store_addrs, tls_config).await?;
+    let pool = create_mysql_pool(store_addrs, tls_config, pool_options).await?;
     MySqlStore::with_mysql_pool(pool, table_name, max_txn_ops)
         .await
         .context(error::KvBackendSnafu)
@@ -110,6 +168,7 @@ pub async fn build_mysql_kv_backend(
 ///
 /// * `store_addrs` - MySQL connection URLs; only the first address is used.
 /// * `tls_config` - optional TLS settings for the MySQL connection.
+/// * `pool_options` - connection pool settings.
 /// * `leader_value` - advertised address of this election candidate.
 /// * `store_key_prefix` - prefix for election and candidate keys.
 /// * `candidate_lease_ttl` - TTL for registered candidate metadata.
@@ -120,14 +179,15 @@ pub async fn build_mysql_kv_backend(
 pub async fn build_mysql_election(
     store_addrs: &[String],
     tls_config: Option<&TlsOption>,
+    pool_options: &MysqlPoolOptions,
     leader_value: String,
     store_key_prefix: String,
-    candidate_lease_ttl: std::time::Duration,
-    meta_lease_ttl: std::time::Duration,
+    candidate_lease_ttl: Duration,
+    meta_lease_ttl: Duration,
     election_table_name: &str,
-    innodb_lock_wait_timeout: std::time::Duration,
+    innodb_lock_wait_timeout: Duration,
 ) -> Result<ElectionRef> {
-    let pool = create_mysql_pool(store_addrs, tls_config).await?;
+    let pool = create_mysql_pool(store_addrs, tls_config, pool_options).await?;
     let election_client = ElectionMysqlClient::new(
         pool,
         meta_lease_ttl,
@@ -146,4 +206,129 @@ pub async fn build_mysql_election(
     )
     .await
     .context(error::KvBackendSnafu)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pool_options() -> MysqlPoolOptions {
+        MysqlPoolOptions {
+            max_connections: 20,
+            min_connections: 2,
+            acquire_timeout: Duration::from_secs(5),
+            idle_timeout: Duration::from_secs(60),
+            max_lifetime: Duration::from_secs(120),
+            test_before_acquire: false,
+        }
+    }
+
+    #[test]
+    fn test_pool_options_are_applied_to_sqlx() {
+        let opts = sqlx::mysql::MySqlPoolOptions::from(&pool_options());
+        assert_eq!(opts.get_max_connections(), 20);
+        assert_eq!(opts.get_min_connections(), 2);
+        assert_eq!(opts.get_acquire_timeout(), Duration::from_secs(5));
+        assert_eq!(opts.get_idle_timeout(), Some(Duration::from_secs(60)));
+        assert_eq!(opts.get_max_lifetime(), Some(Duration::from_secs(120)));
+        assert!(!opts.get_test_before_acquire());
+    }
+
+    #[test]
+    fn test_zero_durations_remove_limits() {
+        let cfg = MysqlPoolOptions {
+            idle_timeout: Duration::ZERO,
+            max_lifetime: Duration::ZERO,
+            ..pool_options()
+        };
+        let opts = sqlx::mysql::MySqlPoolOptions::from(&cfg);
+        assert_eq!(opts.get_idle_timeout(), None);
+        assert_eq!(opts.get_max_lifetime(), None);
+    }
+
+    #[test]
+    fn test_default_pool_options_follow_sqlx_defaults() {
+        let opts = sqlx::mysql::MySqlPoolOptions::from(&MysqlPoolOptions::default());
+        let defaults = sqlx::mysql::MySqlPoolOptions::new();
+        assert_eq!(opts.get_max_connections(), defaults.get_max_connections());
+        assert_eq!(opts.get_min_connections(), defaults.get_min_connections());
+        assert_eq!(opts.get_acquire_timeout(), defaults.get_acquire_timeout());
+        assert_eq!(opts.get_idle_timeout(), defaults.get_idle_timeout());
+        assert_eq!(opts.get_max_lifetime(), defaults.get_max_lifetime());
+        assert_eq!(
+            opts.get_test_before_acquire(),
+            defaults.get_test_before_acquire()
+        );
+    }
+
+    /// Builds the pool from invalid options and returns the error message.
+    async fn rejection_message(cfg: &MysqlPoolOptions) -> String {
+        let addrs = ["mysql://127.0.0.1:1/unused".to_string()];
+        let err = create_mysql_pool(&addrs, None, cfg)
+            .await
+            .expect_err("invalid pool options must be rejected");
+        assert!(matches!(err, error::Error::InvalidArguments { .. }));
+        err.to_string()
+    }
+
+    #[tokio::test]
+    async fn test_invalid_pool_options_are_rejected_before_connecting() {
+        let cfg = MysqlPoolOptions {
+            max_connections: 0,
+            ..Default::default()
+        };
+        assert!(rejection_message(&cfg).await.contains("greater than 0"));
+
+        // sqlx allocates the idle queue for `max_connections` when the pool is created.
+        let cfg = MysqlPoolOptions {
+            max_connections: MAX_POOL_CONNECTIONS + 1,
+            ..Default::default()
+        };
+        assert!(rejection_message(&cfg).await.contains("must not exceed"));
+
+        let cfg = MysqlPoolOptions {
+            max_connections: 20,
+            min_connections: 21,
+            ..pool_options()
+        };
+        assert!(rejection_message(&cfg).await.contains("min_connections"));
+
+        // sqlx has no unlimited acquire: a zero budget fails the first connection.
+        let cfg = MysqlPoolOptions {
+            acquire_timeout: Duration::ZERO,
+            ..Default::default()
+        };
+        assert!(
+            rejection_message(&cfg)
+                .await
+                .contains("acquire_timeout must be greater")
+        );
+
+        // sqlx adds the timeout to `Instant::now()` without checking for overflow.
+        let cfg = MysqlPoolOptions {
+            acquire_timeout: Duration::from_secs(u64::MAX),
+            ..Default::default()
+        };
+        assert!(rejection_message(&cfg).await.contains("too large"));
+    }
+
+    #[tokio::test]
+    async fn test_pool_options_apply_to_a_live_pool() {
+        common_meta::maybe_skip_mysql_integration_test!();
+        let addrs = [std::env::var("GT_MYSQL_ENDPOINTS").unwrap()];
+        // Holding the only connection makes the next acquire wait for `acquire_timeout`.
+        let cfg = MysqlPoolOptions {
+            max_connections: 1,
+            acquire_timeout: Duration::from_millis(200),
+            ..Default::default()
+        };
+        let pool = create_mysql_pool(&addrs, None, &cfg).await.unwrap();
+        let held = pool.acquire().await.unwrap();
+        assert!(matches!(
+            pool.acquire().await,
+            Err(sqlx::Error::PoolTimedOut)
+        ));
+        drop(held);
+        pool.close().await;
+    }
 }

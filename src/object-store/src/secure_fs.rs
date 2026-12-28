@@ -24,7 +24,7 @@ use cap_std::fs::{Dir, DirEntry, OpenOptions, ReadDir};
 use opendal::layers::SimulateLayer;
 use opendal::raw::*;
 use opendal::{
-    Buffer, BytesRange, Capability, EntryMode, Error, ErrorKind, Metadata, MetadataBuilder,
+    Buffer, BytesRange, Capability, EntryMode, Error, ErrorKind, Hints, Metadata, MetadataBuilder,
     OperationContext, Operator, Result,
 };
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
@@ -183,32 +183,12 @@ fn metadata_from_fs(metadata: cap_std::fs::Metadata) -> Result<Metadata> {
 struct SecureFsBackend {
     root: SecureFsRoot,
     info: ServiceInfo,
-    capability: Capability,
 }
 
 impl SecureFsBackend {
     fn new(root: SecureFsRoot) -> Self {
         let info = ServiceInfo::new("fs", root.path().to_string_lossy(), "");
-        let capability = Capability {
-            stat: true,
-            read: true,
-            write: true,
-            write_can_empty: true,
-            write_can_append: true,
-            write_can_multi: true,
-            write_with_if_not_exists: true,
-            create_dir: true,
-            delete: true,
-            delete_with_recursive: true,
-            list: true,
-            shared: true,
-            ..Default::default()
-        };
-        Self {
-            root,
-            info,
-            capability,
-        }
+        Self { root, info }
     }
 }
 
@@ -225,7 +205,22 @@ impl Service for SecureFsBackend {
     }
 
     fn capability(&self) -> Capability {
-        self.capability
+        Capability::new()
+            .with_stat(true)
+            .with_read(true)
+            .with_write(true)
+            .with_write_can_empty(true)
+            .with_write_can_append(true)
+            .with_write_can_multi(true)
+            .with_write_with_if_not_exists(true)
+            .with_create_dir(true)
+            .with_delete(true)
+            .with_delete_with_recursive(true)
+            .with_list(true)
+    }
+
+    fn hints(&self) -> Hints {
+        Hints::new().with_shared(true).with_dir_stat(true)
     }
 
     async fn create_dir(
@@ -354,6 +349,7 @@ impl oio::StreamRead for SecureFsReader {
             Box::new(SecureFsReadStream {
                 file,
                 remaining: range.size().unwrap_or(u64::MAX),
+                require_first_byte: range.size().is_some_and(|size| size > 0),
             }),
         ))
     }
@@ -362,6 +358,7 @@ impl oio::StreamRead for SecureFsReader {
 struct SecureFsReadStream {
     file: tokio::fs::File,
     remaining: u64,
+    require_first_byte: bool,
 }
 
 impl oio::ReadStream for SecureFsReadStream {
@@ -377,6 +374,17 @@ impl oio::ReadStream for SecureFsReadStream {
             .read(&mut buffer)
             .await
             .map_err(new_std_io_error)?;
+        if read == 0 {
+            if self.require_first_byte {
+                return Err(Error::new(
+                    ErrorKind::RangeNotSatisfied,
+                    "range starts at or beyond the end of the file",
+                ));
+            }
+            self.remaining = 0;
+            return Ok(Buffer::new());
+        }
+        self.require_first_byte = false;
         self.remaining = self.remaining.saturating_sub(read as u64);
         buffer.truncate(read);
         Ok(Buffer::from(buffer))
@@ -735,6 +743,30 @@ mod tests {
                 .unwrap()
                 .to_bytes()
         );
+    }
+
+    #[tokio::test]
+    async fn test_limited_read_at_eof() {
+        let temp_dir = create_temp_dir("secure_fs_limited_read");
+        std::fs::write(temp_dir.path().join("file"), b"abc").unwrap();
+        let operator = SecureFsRoot::open(temp_dir.path())
+            .unwrap()
+            .build_operator();
+
+        let tail = operator
+            .read_with("file")
+            .range(2..)
+            .limit(4)
+            .await
+            .unwrap();
+        assert_eq!(tail.to_bytes(), Bytes::from_static(b"c"));
+        let err = operator
+            .read_with("file")
+            .range(3..)
+            .limit(4)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::RangeNotSatisfied);
     }
 
     #[tokio::test]

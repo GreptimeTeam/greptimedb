@@ -14,6 +14,7 @@
 
 use std::sync::Arc;
 
+use bytes::Buf;
 use common_datasource::compression::CompressionType;
 use common_telemetry::{debug, warn};
 use futures::TryStreamExt;
@@ -31,7 +32,8 @@ use crate::error::{
 };
 use crate::manifest::storage::size_tracker::Tracker;
 use crate::manifest::storage::utils::{
-    get_from_cache_decoded, sort_manifests, write_and_put_cache,
+    get_from_cache_decoded, read_manifest_object, sort_manifests, use_multipart_write,
+    write_and_put_cache, write_manifest_object,
 };
 use crate::manifest::storage::{
     FETCH_MANIFEST_PARALLELISM, delta_file, file_compress_type, file_version, gen_path,
@@ -122,9 +124,7 @@ impl<T: Tracker> DeltaStorage<T> {
     ) -> Result<Vec<(ManifestVersion, Entry)>> {
         ensure!(start <= end, InvalidScanIndexSnafu { start, end });
 
-        // Push the version lower bound into the list request via
-        // `list_start_after`; skip the hint when `start == 0` (nothing to skip).
-        let start_after = (start > 0).then(|| list_start_after(&self.path, start));
+        let start_after = list_start_after(&self.object_store, &self.path, start);
         let mut total_paths = 0;
         let mut entries: Vec<(ManifestVersion, Entry)> = self
             .get_paths(start_after.as_deref(), |entry| {
@@ -184,7 +184,7 @@ impl<T: Tracker> DeltaStorage<T> {
     /// Common implementation for fetching manifests from entries in parallel.
     pub(crate) async fn fetch_manifests_from_entries(
         &self,
-        entries: Vec<(ManifestVersion, Entry)>,
+        entries: &[(ManifestVersion, Entry)],
     ) -> Result<Vec<(ManifestVersion, Vec<u8>)>> {
         if entries.is_empty() {
             return Ok(vec![]);
@@ -214,7 +214,12 @@ impl<T: Tracker> DeltaStorage<T> {
             }
 
             // Fetch from remote object store
-            let bytes = match self.object_store.read(entry.path()).await {
+            let read = read_manifest_object(
+                &self.object_store,
+                entry.path(),
+                entry.metadata().content_length(),
+            ).await;
+            let bytes = match read {
                 Ok(bytes) => bytes,
                 Err(error) if error.kind() == ErrorKind::NotFound => {
                     return Err(error).context(ManifestDeltaNotFoundSnafu {
@@ -235,7 +240,7 @@ impl<T: Tracker> DeltaStorage<T> {
 
             // Add to cache
             if let Some(cache) = &self.manifest_cache {
-                cache.put_file(cache_key.to_string(), bytes.to_vec()).await;
+                cache.put_file(cache_key.to_string(), bytes).await;
             }
 
             Ok((*v, data))
@@ -254,21 +259,26 @@ impl<T: Tracker> DeltaStorage<T> {
         end_version: ManifestVersion,
     ) -> Result<Vec<(ManifestVersion, Vec<u8>)>> {
         let manifests = self.scan(start_version, end_version).await?;
-        self.fetch_manifests_from_entries(manifests).await
+        self.fetch_manifests_from_entries(&manifests).await
     }
 
     /// Save the delta manifest file.
-    pub async fn save(&mut self, version: ManifestVersion, bytes: &[u8]) -> Result<()> {
+    pub async fn save(&mut self, version: ManifestVersion, mut bytes: impl Buf) -> Result<()> {
         let path = self.delta_file_path(version);
         debug!("Save log to manifest storage, version: {}", version);
-        let data = self
-            .compress_type
-            .encode(bytes)
-            .await
-            .context(CompressObjectSnafu {
-                compress_type: self.compress_type,
-                path: &path,
-            })?;
+        let data = if self.compress_type.is_compressed() {
+            self.compress_type
+                .encode(bytes)
+                .await
+                .context(CompressObjectSnafu {
+                    compress_type: self.compress_type,
+                    path: &path,
+                })?
+                .into()
+        } else {
+            // `Bytes` transfers the allocation; only a borrowed slice needs a copy.
+            bytes.copy_to_bytes(bytes.remaining())
+        };
         let delta_size = data.len();
 
         write_and_put_cache(
@@ -307,40 +317,48 @@ impl<T: Tracker> DeltaStorage<T> {
         })?;
         let data = Buffer::from(data);
 
-        let stored_size = match self
-            .object_store
-            .write_with(&path, data.clone())
-            .if_not_exists(true)
-            .await
-        {
-            Ok(_) => data.len(),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    ErrorKind::AlreadyExists | ErrorKind::ConditionNotMatch
-                ) =>
-            {
-                self.ensure_same_delta(version, &path, bytes).await?
+        let mut retried = false;
+        let stored_size = loop {
+            let Err(error) =
+                write_manifest_object(&self.object_store, &path, data.clone(), true).await
+            else {
+                break data.len();
+            };
+            match error.kind() {
+                ErrorKind::AlreadyExists | ErrorKind::ConditionNotMatch => {}
+                ErrorKind::Conflict if use_multipart_write(&self.object_store, data.len()) => {}
+                _ => return Err(error).context(OpenDalSnafu),
             }
-            Err(error) => return Err(error).context(OpenDalSnafu),
+
+            // S3 can return 409 at multipart completion without a winning object.
+            // In that case retry once with a fresh upload ID, not just completion.
+            match self
+                .ensure_same_delta(version, &path, bytes, error.kind())
+                .await?
+            {
+                Some(size) => break size,
+                None if retried => return Err(error).context(OpenDalSnafu),
+                None => retried = true,
+            }
         };
 
         self.delta_tracker.record(version, stored_size as u64);
         if let Some(cache) = &self.manifest_cache {
-            cache.put_file(path, data.to_vec()).await;
+            cache.put_file(path, data).await;
         }
 
         Ok(())
     }
 
     /// Checks that the object at `path` decodes to `bytes`, reading it directly from storage.
-    /// Returns the size of the stored object.
+    /// Returns the stored size, or `None` only if a multipart conflict left no object.
     async fn ensure_same_delta(
         &self,
         version: ManifestVersion,
         path: &str,
         bytes: &[u8],
-    ) -> Result<usize> {
+        write_error: ErrorKind,
+    ) -> Result<Option<usize>> {
         let conflict = |reason: String| {
             ManifestVersionConflictSnafu {
                 version,
@@ -349,11 +367,13 @@ impl<T: Tracker> DeltaStorage<T> {
             }
             .build()
         };
-        let existing = self
-            .object_store
-            .read(path)
-            .await
-            .map_err(|e| conflict(format!("cannot read the existing delta: {e}")))?;
+        let existing = match read_manifest_object(&self.object_store, path, 0).await {
+            Ok(existing) => existing,
+            Err(e) if write_error == ErrorKind::Conflict && e.kind() == ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(e) => return Err(conflict(format!("cannot read the existing delta: {e}"))),
+        };
         let stored_size = existing.len();
         let existing = CompressionType::Gzip
             .decode(existing)
@@ -364,7 +384,7 @@ impl<T: Tracker> DeltaStorage<T> {
                 "the existing delta has different content".to_string(),
             ));
         }
-        Ok(stored_size)
+        Ok(Some(stored_size))
     }
 }
 

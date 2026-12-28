@@ -21,13 +21,15 @@ use clap::{Parser, ValueEnum};
 use common_catalog::consts::DEFAULT_SCHEMA_NAME;
 use common_error::ext::BoxedError;
 use common_telemetry::{info, warn};
-use snafu::{OptionExt, ResultExt, ensure};
+use snafu::{ResultExt, ensure};
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
-use crate::data::{COPY_PATH_PLACEHOLDER, collect_schema_job_results, default_database};
+use crate::data::{
+    COPY_PATH_PLACEHOLDER, collect_schema_job_results, default_database, select_schema,
+};
 use crate::database::{DatabaseClient, parse_proxy_opts};
-use crate::error::{Error, FileIoSnafu, InvalidArgumentsSnafu, Result, SchemaNotFoundSnafu};
+use crate::error::{Error, FileIoSnafu, InvalidArgumentsSnafu, Result};
 use crate::{Tool, database};
 
 #[derive(Debug, Default, Clone, ValueEnum)]
@@ -196,14 +198,8 @@ impl Import {
         };
 
         // Check if the schema exists
-        db_names
-            .into_iter()
-            .find(|db_name| db_name.to_lowercase() == schema.to_lowercase())
-            .map(|name| vec![name])
-            .context(SchemaNotFoundSnafu {
-                catalog: &self.catalog,
-                schema,
-            })
+        let name = select_schema(&self.catalog, schema, &db_names)?;
+        Ok(vec![name.clone()])
     }
 
     // Get all database names in the input directory.

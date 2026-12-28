@@ -311,7 +311,7 @@ async fn checkpoint_with_different_compression_types() {
             ..Default::default()
         };
         let action = RegionMetaActionList::new(vec![RegionMetaAction::Edit(RegionEdit {
-            files_to_add: vec![file_meta],
+            files_to_add: vec![file_meta.into()],
             files_to_remove: vec![],
             timestamp_ms: None,
             compaction_time_window: None,
@@ -378,7 +378,7 @@ fn generate_action_lists(num: usize) -> (Vec<FileId>, Vec<RegionMetaActionList>)
             ..Default::default()
         };
         let action = RegionMetaActionList::new(vec![RegionMetaAction::Edit(RegionEdit {
-            files_to_add: vec![file_meta],
+            files_to_add: vec![file_meta.into()],
             files_to_remove: vec![],
             timestamp_ms: None,
             compaction_time_window: None,
@@ -434,6 +434,7 @@ async fn manifest_install_manifest_to() {
 async fn manifest_install_manifest_to_with_checkpoint() {
     common_telemetry::init_default_ut_logging();
     let (env, mut manager) = build_manager(3, CompressionType::Uncompressed).await;
+    let mut lagging = reopen_manager(&env, 0, CompressionType::Uncompressed).await;
     let (files, actions) = generate_action_lists(10);
     for action in actions {
         manager.update(action, false).await.unwrap();
@@ -478,8 +479,15 @@ async fn manifest_install_manifest_to_with_checkpoint() {
     let mut another_manager =
         build_manager_with_initial_metadata(&env, 0, CompressionType::Uncompressed).await;
 
-    // Install 9 manifests
+    // A lagging follower must install checkpoint 9 and replay delta 10 in one sync.
     let target_version = manager.manifest().manifest_version;
+    assert_eq!(
+        lagging.install_manifest_to(target_version).await.unwrap(),
+        target_version
+    );
+    assert_eq!(lagging.manifest().files, manager.manifest().files);
+
+    // Install 9 manifests
     let installed_version = another_manager
         .install_manifest_to(target_version - 1)
         .await
@@ -490,7 +498,6 @@ async fn manifest_install_manifest_to_with_checkpoint() {
     }
 
     // Install all manifests
-    let target_version = manager.manifest().manifest_version;
     let installed_version = another_manager
         .install_manifest_to(target_version)
         .await
@@ -710,7 +717,7 @@ async fn install_preserves_listed_delta_not_found_retry_hint() {
         .unwrap();
     let mut store = manager.store();
     store
-        .save(1, &nop_action().encode().unwrap())
+        .save(1, nop_action().encode().unwrap().as_slice())
         .await
         .unwrap();
 
@@ -763,6 +770,37 @@ async fn cancelled_waiter_keeps_pending_checkpoint_handle() {
         .unwrap()
         .expect("checkpoint must be published");
     assert_eq!(1, version);
+}
+
+#[tokio::test]
+async fn cancelled_checkpoint_retries_from_last_published_version() {
+    let (env, mut manager) = build_manager(1, CompressionType::Gzip).await;
+    manager.update(nop_action(), false).await.unwrap();
+    manager.wait_for_pending_checkpoint().await;
+    let before_publish = manager.checkpointer().before_publish();
+    before_publish.arm();
+    manager.update(nop_action(), false).await.unwrap();
+    before_publish.wait_entered().await;
+
+    // A retry must still see the same task fenced off from publication.
+    manager.cancel_pending_checkpoint().await;
+    manager.cancel_pending_checkpoint().await;
+    assert!(manager.checkpointer().is_doing_checkpoint());
+    before_publish.release();
+    manager.wait_for_pending_checkpoint().await;
+    assert_eq!(1, manager.checkpointer().last_checkpoint_version());
+    let reopened = reopen_manager(&env, 1, CompressionType::Gzip).await;
+    assert_eq!(1, reopened.checkpointer().last_checkpoint_version());
+    assert_eq!(2, reopened.last_version());
+
+    manager.update(nop_action(), false).await.unwrap();
+    manager.wait_for_pending_checkpoint().await;
+    let checkpoint = RegionManifestManager::last_checkpoint(&mut manager.store())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(3, checkpoint.last_version);
+    assert_eq!(2, checkpoint.compacted_actions);
 }
 
 #[tokio::test]
@@ -819,7 +857,7 @@ async fn completed_checkpoint_is_reaped_before_scheduling_the_next_one() {
 
     // Do not explicitly wait/reap the completed handle. The next eligible
     // update must reap it before scheduling another checkpoint.
-    blocker.arm_next_close();
+    blocker.set_armed(true);
     manager.update(nop_action(), false).await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), blocker.wait_until_blocked())
         .await
@@ -1289,4 +1327,57 @@ async fn manifest_cache_write_through_survives_reopen(#[case] compression: Compr
         .unwrap();
     assert_eq!(version, reopened.manifest().manifest_version);
     assert_eq!(usage, reopened.manifest_usage());
+}
+
+#[tokio::test]
+async fn initial_flushed_entry_id_survives_the_first_checkpoint() {
+    use common_test_util::temp_dir::create_temp_dir;
+    use object_store::ObjectStore;
+    use object_store::services::Fs;
+
+    use crate::manifest::manager::RegionManifestOptions;
+    use crate::sst::FormatType;
+
+    let dir = create_temp_dir("manifest-initial-flushed-entry-id");
+    let options = RegionManifestOptions {
+        file_metadata_interner: Default::default(),
+        manifest_dir: "region/".to_string(),
+        object_store: ObjectStore::new(Fs::default().root(dir.path().to_str().unwrap())).unwrap(),
+        compress_type: CompressionType::Uncompressed,
+        checkpoint_distance: 1,
+        remove_file_options: Default::default(),
+        manifest_cache: None,
+        conditional_publication: false,
+    };
+    let mut manager = RegionManifestManager::new(
+        Arc::new(basic_region_metadata()),
+        42,
+        options.clone(),
+        FormatType::PrimaryKey,
+        false,
+        &Default::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(42, manager.manifest().flushed_entry_id);
+    // The checkpoint replaces version 0, which holds the initial edit.
+    for _ in 0..3 {
+        manager.update(nop_action(), false).await.unwrap();
+        wait_for_manifest_checkpoint(&manager).await;
+    }
+    assert!(
+        manager
+            .store()
+            .load_last_checkpoint()
+            .await
+            .unwrap()
+            .is_some()
+    );
+    manager.stop().await;
+
+    let reopened = RegionManifestManager::open(options, &Default::default())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(42, reopened.manifest().flushed_entry_id);
 }

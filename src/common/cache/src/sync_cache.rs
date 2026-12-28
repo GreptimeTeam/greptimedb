@@ -69,6 +69,11 @@ where
         self.inner.run_pending_tasks();
     }
 
+    /// Returns the approximate number of entries in this cache.
+    pub fn entry_count(&self) -> u64 {
+        self.inner.entry_count()
+    }
+
     /// Invalidates a completed entry. Concurrent producers are fenced by the caller.
     pub fn invalidate<Q>(&self, key: &Q)
     where

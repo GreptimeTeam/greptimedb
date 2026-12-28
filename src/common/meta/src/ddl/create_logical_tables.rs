@@ -41,8 +41,8 @@ use table::metadata::{TableId, TableInfo};
 use crate::ddl::DdlContext;
 use crate::ddl::event::table::{TableDdlEvent, TableDdlEventType, TableDdlLocator};
 use crate::ddl::utils::{
-    add_peer_context_if_needed, extract_column_metadatas, map_to_procedure_error,
-    sync_follower_regions,
+    add_peer_context_if_needed, ensure_schema_exists, extract_column_metadatas,
+    map_to_procedure_error, sync_follower_regions,
 };
 use crate::error::Result;
 use crate::key::table_route::TableRouteValue;
@@ -84,7 +84,7 @@ impl CreateLogicalTablesProcedure {
     }
 
     /// On the prepares step, it performs:
-    /// - Checks whether physical table exists.
+    /// - Checks that the schema and physical table exist.
     /// - Checks whether logical tables exist.
     /// - Allocates the table ids.
     /// - Modify tasks to sort logical columns on their names.
@@ -95,6 +95,14 @@ impl CreateLogicalTablesProcedure {
     /// - One of logical tables has existing, and the table creation task without setting `create_if_not_exists`.
     pub(crate) async fn on_prepare(&mut self) -> Result<Status> {
         self.check_input_tasks()?;
+        if let Some(first) = self.data.tasks.first() {
+            ensure_schema_exists(
+                &self.context.table_metadata_manager,
+                &first.create_table.catalog_name,
+                &first.create_table.schema_name,
+            )
+            .await?;
+        }
         // Sets physical region numbers
         self.fill_physical_table_info().await?;
         // Add the physical table's user partition columns to logical table schemas.

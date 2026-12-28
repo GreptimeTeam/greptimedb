@@ -30,9 +30,10 @@ use crate::object_store_wal::format::{
 use crate::object_store_wal::io::{ListedObject, WalObjectRead};
 
 /// Bytes recovery reads from the end of an object in one request. The window
-/// holds the trailer and the footer of an object with up to 1364 regions of
-/// 48 bytes each, so a second request for the footer is rare, and usually the
-/// segment of release records, which is the last segment.
+/// holds the trailer and the footer of an object with up to 1364 regions of 48
+/// bytes each in format version 1 and 1091 of 60 bytes each in version 2, so a
+/// second request for the footer is rare, and usually the segment of release
+/// records, which is the last segment.
 pub(crate) const RECOVERY_TAIL_WINDOW: usize = 64 * 1024;
 /// Largest segment of release records that recovery keeps from the bytes it
 /// read for a footer. It keeps them before it knows which objects are on the
@@ -87,14 +88,8 @@ pub(crate) fn select_chain(headers: &BTreeMap<u64, &Header>) -> Vec<u64> {
     candidates.sort_unstable_by_key(|(object_seq, header)| Reverse((header.epoch, **object_seq)));
     candidates
         .into_iter()
-        .find_map(|(object_seq, _)| chain_ending_at(headers, *object_seq))
+        .find_map(|(object_seq, header)| chain_from(headers, *object_seq, header.reclaim_boundary))
         .unwrap_or_default()
-}
-
-/// Returns, in sequence order, the chain that ends at `tip` if `tip` is
-/// complete, see [`select_chain`].
-pub(crate) fn chain_ending_at(headers: &BTreeMap<u64, &Header>, tip: u64) -> Option<Vec<u64>> {
-    chain_from(headers, tip, headers.get(&tip)?.reclaim_boundary)
 }
 
 /// Walks predecessors down to the inclusive lower object boundary.
@@ -308,7 +303,7 @@ async fn fetch_footer_window(
         )
         .await?
     };
-    let footer = decode_footer(&footer, trailer).map_err(invalid)?;
+    let footer = decode_footer(&footer, trailer, header.version).map_err(invalid)?;
     verify_segment_ranges(&footer, footer_range.start).map_err(invalid)?;
     Ok(FooterWindow {
         index: FetchedFooter { header, footer },

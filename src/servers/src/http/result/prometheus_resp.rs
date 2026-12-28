@@ -86,7 +86,9 @@ impl Serialize for PromSampleValue {
             Self::Number(value) if value.is_finite() => {
                 serializer.serialize_str(Buffer::new().format_finite(*value))
             }
-            Self::Number(value) => serializer.collect_str(value),
+            Self::Number(value) if value.is_nan() => serializer.serialize_str("NaN"),
+            Self::Number(value) if value.is_sign_positive() => serializer.serialize_str("+Inf"),
+            Self::Number(_) => serializer.serialize_str("-Inf"),
             Self::Text(value) => serializer.serialize_str(value),
         }
     }
@@ -117,12 +119,12 @@ fn prometheus_native_histogram(histogram: &NativeHistogram) -> Result<PromNative
 ///
 /// Finite sample strings use ryu's shortest-roundtrip representation and may
 /// differ textually from previous Rust/Prometheus wire formatting; values parse
-/// identically. Non-finite values retain Rust's `f64::to_string()` output.
+/// identically. Non-finite values use Prometheus' `+Inf`, `-Inf` and `NaN`.
 fn format_prometheus_sample_value(value: f64) -> String {
     if value.is_finite() {
         Buffer::new().format_finite(value).to_string()
     } else {
-        value.to_string()
+        format_prometheus_float(value)
     }
 }
 
@@ -214,8 +216,22 @@ impl PrometheusJsonResponse {
     }
 
     /// Merges data and annotations from another expanded PromQL query response.
+    ///
+    /// The first error is kept, a failed response never carries partial data, and
+    /// annotations merge and deduplicate in every case.
     pub(crate) fn append_query_response(&mut self, mut other: Self) {
-        self.data.append(other.data);
+        let self_failed = self.error.is_some();
+        let other_failed = other.error.is_some();
+        if !self_failed && !other_failed {
+            self.data.append(other.data);
+        } else if other_failed && !self_failed {
+            self.status = other.status;
+            self.error = other.error.take();
+            self.error_type = other.error_type.take();
+            self.status_code = other.status_code;
+            self.data = PrometheusResponse::None;
+            self.resp_metrics.clear();
+        }
         merge_annotations(&mut self.warnings, other.warnings.take());
         merge_annotations(&mut self.infos, other.infos.take());
     }
@@ -1122,6 +1138,63 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn append_query_response_keeps_the_first_error() {
+        let success = || {
+            PrometheusJsonResponse::success(PrometheusResponse::PromData(PromData {
+                result_type: "vector".to_string(),
+                result: PromQueryResult::Vector(Vec::new()),
+            }))
+        };
+        let error = |error_type, message| PrometheusJsonResponse::error(error_type, message);
+
+        let mut response = error(StatusCode::Unsupported, "first");
+        response.warnings = Some(vec!["first warning".to_string()]);
+        let mut other = success();
+        other.infos = Some(vec!["other info".to_string()]);
+        response.append_query_response(other);
+        assert_eq!(Some("first".to_string()), response.error);
+        assert_eq!(Some(StatusCode::Unsupported), response.status_code);
+        assert!(matches!(response.data, PrometheusResponse::None));
+        assert_eq!(response.warnings, Some(vec!["first warning".to_string()]));
+        assert_eq!(response.infos, Some(vec!["other info".to_string()]));
+
+        let mut response = success();
+        response.warnings = Some(vec!["left warning".to_string()]);
+        response
+            .resp_metrics
+            .insert("metric".to_string(), serde_json::Value::from(1));
+        let mut other = error(StatusCode::InvalidArguments, "last");
+        other.warnings = Some(vec!["right warning".to_string()]);
+        other.infos = Some(vec!["last info".to_string()]);
+        response.append_query_response(other);
+        assert_eq!(Some("last".to_string()), response.error);
+        assert_eq!(Some(StatusCode::InvalidArguments), response.status_code);
+        assert!(matches!(response.data, PrometheusResponse::None));
+        assert!(response.resp_metrics.is_empty());
+        assert_eq!(
+            response.warnings,
+            Some(vec![
+                "left warning".to_string(),
+                "right warning".to_string()
+            ])
+        );
+        assert_eq!(response.infos, Some(vec!["last info".to_string()]));
+
+        let mut response = error(StatusCode::Unsupported, "first");
+        response.infos = Some(vec!["first info".to_string()]);
+        let mut other = error(StatusCode::InvalidArguments, "last");
+        other.infos = Some(vec!["first info".to_string(), "last info".to_string()]);
+        response.append_query_response(other);
+        assert_eq!(Some("first".to_string()), response.error);
+        assert_eq!(Some(StatusCode::Unsupported), response.status_code);
+        assert!(matches!(response.data, PrometheusResponse::None));
+        assert_eq!(
+            response.infos,
+            Some(vec!["first info".to_string(), "last info".to_string()])
+        );
+    }
+
     #[tokio::test]
     async fn query_response_preserves_and_merges_promql_annotations() {
         let query_id = "query_response_preserves_and_merges_promql_annotations";
@@ -1235,10 +1308,10 @@ mod tests {
     }
 
     #[test]
-    fn format_prometheus_sample_value_preserves_nonfinite_values() {
+    fn format_prometheus_sample_value_spells_nonfinite_values_like_prometheus() {
         assert_eq!(format_prometheus_sample_value(f64::NAN), "NaN");
-        assert_eq!(format_prometheus_sample_value(f64::INFINITY), "inf");
-        assert_eq!(format_prometheus_sample_value(f64::NEG_INFINITY), "-inf");
+        assert_eq!(format_prometheus_sample_value(f64::INFINITY), "+Inf");
+        assert_eq!(format_prometheus_sample_value(f64::NEG_INFINITY), "-Inf");
 
         // Parsing a NaN does not preserve its payload bits, so NaN is checked
         // by its required semantic spelling rather than by to_bits().
@@ -1335,7 +1408,7 @@ mod tests {
             "status": "success",
             "data": {"resultType": "matrix", "result": [{
                 "metric": {"host": "a"},
-                "values": [[1.0, "-0.0"], [2.0, "NaN"], [3.0, "1e-7"], [4.0, "inf"], [5.0, "-inf"]]
+                "values": [[1.0, "-0.0"], [2.0, "NaN"], [3.0, "1e-7"], [4.0, "+Inf"], [5.0, "-Inf"]]
             }]}
         }))
         .unwrap();
@@ -1453,8 +1526,7 @@ mod tests {
     }
 
     #[test]
-    fn record_batches_to_data_preserves_infinity_output() {
-        // NaN and infinities use Rust's `f64::to_string()` output.
+    fn record_batches_to_data_formats_nonfinite_values() {
         let schema = Arc::new(Schema::new(vec![
             ColumnSchema::new(
                 "timestamp",
@@ -1493,7 +1565,7 @@ mod tests {
         assert_eq!(series.len(), 1);
         assert_eq!(
             serde_json::to_value(&series[0].values).unwrap(),
-            serde_json::json!([[1.0, "inf"], [2.0, "-inf"], [3.0, "NaN"]])
+            serde_json::json!([[1.0, "+Inf"], [2.0, "-Inf"], [3.0, "NaN"]])
         );
     }
 

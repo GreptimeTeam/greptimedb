@@ -82,7 +82,7 @@ def geomean(values: list) -> float | None:
 
 
 def read_metrics(path: Path) -> dict:
-    return parse_metrics(path.read_text() if path.exists() else "")
+    return parse_metrics(path.read_text() if path.is_file() else "")
 
 
 def ratio(a, b):

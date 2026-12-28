@@ -6,7 +6,7 @@ license.workspace = true
 
 [features]
 testing = []
-enterprise = ["mito2/enterprise"]
+enterprise = ["metric-engine/enterprise", "mito2/enterprise"]
 
 [lints]
 workspace = true
@@ -64,10 +64,9 @@ prost.workspace = true
 query.workspace = true
 rand.workspace = true
 relational-engine.workspace = true
-reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-servers.workspace = true
+servers-api.workspace = true
 session.workspace = true
 snafu.workspace = true
 store-api.workspace = true

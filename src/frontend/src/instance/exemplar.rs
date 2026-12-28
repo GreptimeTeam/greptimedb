@@ -16,13 +16,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use auth::{PermissionTableTarget, PermissionTableTargets};
-use catalog::process_manager::{QueryStatement as CatalogQueryStatement, SlowQueryTimer};
+use catalog::process_manager::QueryStatement as CatalogQueryStatement;
 use common_base::cancellation::CancellableFuture;
-use common_catalog::consts::METRICS_EXEMPLARS_TABLE;
+use common_catalog::consts::{is_metrics_exemplar_table_name, metrics_exemplar_table_name};
 use common_error::ext::BoxedError;
 use common_query::OutputData;
 use common_query::prelude::{
-    EXEMPLAR_METRIC_COLUMN, greptime_exemplar_labels, greptime_timestamp, greptime_value,
+    EXEMPLAR_METRIC_COLUMN, GREPTIME_PHYSICAL_TABLE, greptime_exemplar_labels, greptime_timestamp,
+    greptime_value,
 };
 use common_query::prometheus::format_prometheus_float;
 use common_recordbatch::RecordBatch;
@@ -37,10 +38,10 @@ use datatypes::vectors::json::array::JsonArray;
 use datatypes::vectors::{Helper, VectorRef};
 use futures::StreamExt;
 use promql_parser::label::{METRIC_NAME, MatchOp, Matcher};
-use servers::error::{self, Result};
-use servers::exemplar::query::{Observation, Query, Selector, Series};
-use servers::interceptor::{PromQueryInterceptor, PromQueryInterceptorRef};
-use servers::prometheus_handler::PrometheusHandler;
+use servers_api::error::{self, Result};
+use servers_api::exemplar::query::{Observation, Query, Selector, Series};
+use servers_api::interceptor::{PromQueryInterceptor, PromQueryInterceptorRef};
+use servers_api::prometheus_handler::PrometheusHandler;
 use session::context::QueryContextRef;
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::metric_engine_consts::{
@@ -52,7 +53,11 @@ use table::metadata::TableInfo;
 use crate::instance::Instance;
 
 type Labels = BTreeMap<String, String>;
+// Group exemplars by the public series labels. Physical series that share a label
+// set are one Prometheus series, so their observations merge into a single entry.
 // Retain NaN payloads and signed zero as distinct observations, using their stored bits.
+// Prometheus treats exemplars with equal labels, timestamp and value as duplicates,
+// so observations from different physical series deduplicate within the merged series.
 type Observations = BTreeMap<Labels, BTreeMap<(i64, u64, Labels), Observation>>;
 
 impl Instance {
@@ -70,58 +75,55 @@ impl Instance {
                 .or_default()
                 .push(selector);
         }
-        // Authorizes every branch before any exemplar scan, including absent destinations.
+        // Authorize every selector branch before resolving exemplar destinations.
+        let catalog = ctx.current_catalog();
+        let mut branches = Vec::new();
         for (schema, selectors) in &groups {
             let local = ctx.fork();
             local.set_current_schema(schema);
             let local = Arc::new(local);
-            let mut targets = vec![PermissionTableTarget::new(
-                ctx.current_catalog(),
-                schema,
-                METRICS_EXEMPLARS_TABLE,
-            )];
+            let mut sources = BTreeSet::new();
+            let mut broad = false;
             for selector in selectors {
-                let sources = selector
-                    .matchers
-                    .iter()
-                    .filter(|matcher| {
-                        matcher.name == METRIC_NAME
-                            && matches!(matcher.op, MatchOp::Equal)
-                            && !matcher.value.is_empty()
-                    })
-                    .map(|matcher| &matcher.value)
-                    .collect::<BTreeSet<_>>();
-                if sources.is_empty() {
-                    self.check_query_target_permission(PermissionTableTargets::Unresolved, &local)
-                        .await?;
+                let mut exact = false;
+                for matcher in &selector.matchers {
+                    if matcher.name == METRIC_NAME
+                        && matches!(matcher.op, MatchOp::Equal)
+                        && !matcher.value.is_empty()
+                    {
+                        sources.insert(matcher.value.as_str());
+                        exact = true;
+                    }
                 }
-                targets.extend(sources.into_iter().map(|source| {
-                    PermissionTableTarget::new(ctx.current_catalog(), schema, source)
-                }));
+                broad |= !exact;
             }
-            self.check_query_target_permission(PermissionTableTargets::resolved(targets), &local)
+            if broad {
+                self.check_query_target_permission(PermissionTableTargets::Unresolved, &local)
+                    .await?;
+            }
+            if !sources.is_empty() {
+                let targets = sources
+                    .iter()
+                    .map(|name| PermissionTableTarget::new(catalog, schema, *name))
+                    .collect();
+                self.check_query_target_permission(
+                    PermissionTableTargets::resolved(targets),
+                    &local,
+                )
                 .await?;
+            }
+            branches.push((schema, selectors, local, (!broad).then_some(sources)));
         }
         let raw_query = format!(
             "query_exemplars({}, start_ns={}, end_ns={})",
             query.expression, query.bounds.0, query.bounds.1
         );
-        let slow_query_timer = self.slow_query_options.enable.then(|| {
-            SlowQueryTimer::new(
-                CatalogQueryStatement::Plan(raw_query.clone()),
-                ctx.current_schema(),
-                self.slow_query_options.threshold,
-                self.slow_query_options.sample_ratio,
-                self.slow_query_options.record_type,
-                self.slow_query_recorder.clone(),
-            )
-        });
-        let ticket = self.process_manager.register_query(
-            ctx.current_catalog().to_string(),
+        let slow_query_timer =
+            self.slow_query_timer(|| CatalogQueryStatement::Plan(raw_query.clone()), &ctx);
+        let ticket = self.register_query(
+            &ctx,
             groups.keys().cloned().collect(),
             raw_query,
-            ctx.conn_info().to_string(),
-            Some(ctx.process_id()),
             slow_query_timer,
         );
         let cancellation = ticket.cancellation_handle.clone();
@@ -137,72 +139,114 @@ impl Instance {
                 MemoryConsumer::new("Prometheus exemplar response").register(&pool);
             let mut observations = Observations::new();
             let mut skipped = 0;
-            for (schema, selectors) in groups {
-                let local = ctx.fork();
-                local.set_current_schema(&schema);
-                let local = Arc::new(local);
-                let Some(table) = self
-                    .catalog_manager
-                    .table(
-                        ctx.current_catalog(),
-                        &schema,
-                        METRICS_EXEMPLARS_TABLE,
-                        Some(&local),
-                    )
-                    .await
-                    .map_err(BoxedError::new)
-                    .context(error::ExecuteQuerySnafu)?
-                else {
-                    continue;
+            let mut scans = Vec::new();
+            for (schema, selectors, local, sources) in branches {
+                let exact = match sources {
+                    Some(sources) => self.exemplar_destinations(sources, &local).await?,
+                    None => None,
                 };
-                let info = table.table_info();
-                operator::insert::validate_exemplar_table(&info)
-                    .map_err(BoxedError::new)
-                    .context(error::ExecuteQuerySnafu)?;
-                let filter = filter(&info, &selectors, query.bounds)?;
-                let source_tags = self.exemplar_source_tags(&selectors, &local).await?;
-                let (projection, tags) = exemplar_projection(&info, source_tags.as_ref());
-                let frame = self
-                    .query_engine
-                    .read_table(table)
-                    .map_err(BoxedError::new)
-                    .context(error::ExecuteQuerySnafu)?;
-                let plan = frame
-                    .filter(filter)
-                    .context(error::DataFusionSnafu)?
-                    .select(projection)
-                    .context(error::DataFusionSnafu)?
-                    .into_unoptimized_plan();
-                interceptor.pre_execute_exemplars(&query, info.table_ref(), local.clone())?;
-                let output = self
-                    .statement_executor
-                    .exec_plan(plan, local)
-                    .await
-                    .map_err(BoxedError::new)
-                    .context(error::ExecuteQuerySnafu)?;
-                match output.data {
-                    OutputData::Stream(mut stream) => {
-                        while let Some(batch) = stream.next().await {
-                            skipped += collect(
-                                batch.context(error::CollectRecordbatchSnafu)?,
-                                &tags,
-                                &mut observations,
-                                &mut reservation,
-                            )?;
-                            tokio::task::yield_now().await;
+                let mut tables = BTreeMap::new();
+                let (names, source_tags) = if let Some((names, tags)) = exact {
+                    for name in &names {
+                        if let Some(table) = self
+                            .catalog_manager
+                            .table(catalog, schema, name, Some(&local))
+                            .await
+                            .map_err(BoxedError::new)
+                            .context(error::ExecuteQuerySnafu)?
+                        {
+                            tables.insert(name.clone(), table);
                         }
                     }
-                    OutputData::RecordBatches(batches) => {
-                        for batch in batches.take() {
-                            skipped += collect(batch, &tags, &mut observations, &mut reservation)?;
-                            tokio::task::yield_now().await;
+                    (names, Some(tags))
+                } else {
+                    // Missing or dropped sources may still have stored observations.
+                    let mut stream = self.catalog_manager.tables(catalog, schema, Some(&local));
+                    while let Some(table) = stream.next().await {
+                        if matches!(
+                            table,
+                            Err(catalog::error::Error::SchemaNotFound { .. }
+                                | catalog::error::Error::CatalogNotFound { .. })
+                        ) {
+                            break;
+                        }
+                        let table = table
+                            .map_err(BoxedError::new)
+                            .context(error::ExecuteQuerySnafu)?;
+                        let info = table.table_info();
+                        if is_exemplar_table_candidate(&info) {
+                            tables.insert(info.name.clone(), table);
                         }
                     }
-                    _ => {
-                        return error::UnexpectedResultSnafu {
-                            reason: "exemplar scan did not return rows",
+                    let mut names = tables.keys().cloned().collect::<BTreeSet<_>>();
+                    if names.is_empty() {
+                        names.insert(metrics_exemplar_table_name(GREPTIME_PHYSICAL_TABLE));
+                    }
+                    (names, None)
+                };
+                let targets = names
+                    .into_iter()
+                    .map(|name| PermissionTableTarget::new(catalog, schema, name))
+                    .collect();
+                self.check_query_target_permission(
+                    PermissionTableTargets::resolved(targets),
+                    &local,
+                )
+                .await?;
+                scans.push((selectors, local, tables, source_tags));
+            }
+            // No interceptor or scan runs until all destinations have been authorized.
+            for (selectors, local, tables, source_tags) in scans {
+                for table in tables.into_values() {
+                    let info = table.table_info();
+                    operator::insert::validate_exemplar_table(&info)
+                        .map_err(BoxedError::new)
+                        .context(error::ExecuteQuerySnafu)?;
+                    let filter = filter(&info, selectors, query.bounds)?;
+                    let (projection, tags) = exemplar_projection(&info, source_tags.as_ref());
+                    let frame = self
+                        .query_engine
+                        .read_table(table)
+                        .map_err(BoxedError::new)
+                        .context(error::ExecuteQuerySnafu)?;
+                    let plan = frame
+                        .filter(filter)
+                        .context(error::DataFusionSnafu)?
+                        .select(projection)
+                        .context(error::DataFusionSnafu)?
+                        .into_unoptimized_plan();
+                    interceptor.pre_execute_exemplars(&query, info.table_ref(), local.clone())?;
+                    let output = self
+                        .statement_executor
+                        .exec_plan(plan, local.clone())
+                        .await
+                        .map_err(BoxedError::new)
+                        .context(error::ExecuteQuerySnafu)?;
+                    match output.data {
+                        OutputData::Stream(mut stream) => {
+                            while let Some(batch) = stream.next().await {
+                                skipped += collect(
+                                    batch.context(error::CollectRecordbatchSnafu)?,
+                                    &tags,
+                                    &mut observations,
+                                    &mut reservation,
+                                )?;
+                                tokio::task::yield_now().await;
+                            }
                         }
-                        .fail();
+                        OutputData::RecordBatches(batches) => {
+                            for batch in batches.take() {
+                                skipped +=
+                                    collect(batch, &tags, &mut observations, &mut reservation)?;
+                                tokio::task::yield_now().await;
+                            }
+                        }
+                        _ => {
+                            return error::UnexpectedResultSnafu {
+                                reason: "exemplar scan did not return rows",
+                            }
+                            .fail();
+                        }
                     }
                 }
             }
@@ -215,8 +259,8 @@ impl Instance {
             }
             Ok(observations
                 .into_iter()
-                .map(|(series_labels, observations)| Series {
-                    series_labels,
+                .map(|(labels, observations)| Series {
+                    series_labels: labels,
                     exemplars: observations.into_values().collect(),
                 })
                 .collect())
@@ -228,25 +272,12 @@ impl Instance {
         result
     }
 
-    async fn exemplar_source_tags(
+    async fn exemplar_destinations(
         &self,
-        selectors: &[&Selector],
+        metrics: BTreeSet<&str>,
         ctx: &QueryContextRef,
-    ) -> Result<Option<BTreeSet<String>>> {
-        let Some(metrics) = selectors
-            .iter()
-            .map(|selector| {
-                selector.matchers.iter().find_map(|matcher| {
-                    (matcher.name == METRIC_NAME
-                        && matches!(matcher.op, MatchOp::Equal)
-                        && !matcher.value.is_empty())
-                    .then_some(matcher.value.as_str())
-                })
-            })
-            .collect::<Option<BTreeSet<_>>>()
-        else {
-            return Ok(None);
-        };
+    ) -> Result<Option<(BTreeSet<String>, BTreeSet<String>)>> {
+        let mut destinations = BTreeSet::new();
         let mut tags = BTreeSet::new();
         for metric in metrics {
             let Some(table) = self
@@ -264,15 +295,10 @@ impl Instance {
                 return Ok(None);
             };
             let info = table.table_info();
-            if info.meta.engine != METRIC_ENGINE_NAME
-                || !info
-                    .meta
-                    .options
-                    .extra_options
-                    .contains_key(LOGICAL_TABLE_METADATA_KEY)
-            {
+            let Some(name) = logical_exemplar_destination(&info) else {
                 return Ok(None);
-            }
+            };
+            destinations.insert(name);
             tags.extend(
                 info.meta
                     .primary_key_indices
@@ -280,8 +306,18 @@ impl Instance {
                     .map(|&index| info.meta.schema.column_schemas()[index].name.clone()),
             );
         }
-        Ok(Some(tags))
+        Ok(Some((destinations, tags)))
     }
+}
+
+pub(super) fn logical_exemplar_destination(info: &TableInfo) -> Option<String> {
+    let phy = info
+        .meta
+        .options
+        .extra_options
+        .get(LOGICAL_TABLE_METADATA_KEY)?;
+    (info.meta.engine == METRIC_ENGINE_NAME && !phy.is_empty())
+        .then(|| metrics_exemplar_table_name(phy))
 }
 
 fn column(name: &str) -> Expr {
@@ -385,6 +421,23 @@ fn matcher_filter(matcher: &Matcher, tags: &BTreeSet<&str>) -> Expr {
     }
 }
 
+/// Ignores unrelated suffix matches before destination authorization.
+/// Direct destinations and discovered candidates both undergo full validation
+/// before scanning.
+fn is_exemplar_table_candidate(info: &TableInfo) -> bool {
+    is_metrics_exemplar_table_name(&info.name)
+        && [
+            EXEMPLAR_METRIC_COLUMN,
+            greptime_timestamp(),
+            greptime_value(),
+            greptime_exemplar_labels(),
+            DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
+            DATA_SCHEMA_TSID_COLUMN_NAME,
+        ]
+        .into_iter()
+        .all(|name| info.meta.schema.contains_column(name))
+}
+
 fn exemplar_projection<'a>(
     info: &'a TableInfo,
     source_tags: Option<&BTreeSet<String>>,
@@ -410,8 +463,6 @@ fn exemplar_projection<'a>(
         greptime_timestamp(),
         greptime_value(),
         greptime_exemplar_labels(),
-        DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
-        DATA_SCHEMA_TSID_COLUMN_NAME,
     ]
     .into_iter()
     .chain(tags.iter().copied())
@@ -441,12 +492,6 @@ fn collect(
     let value = Helper::try_into_vector(batch.column(index(greptime_value())?))
         .map_err(BoxedError::new)
         .context(error::ExecuteQuerySnafu)?;
-    let table_id = Helper::try_into_vector(batch.column(index(DATA_SCHEMA_TABLE_ID_COLUMN_NAME)?))
-        .map_err(BoxedError::new)
-        .context(error::ExecuteQuerySnafu)?;
-    let tsid = Helper::try_into_vector(batch.column(index(DATA_SCHEMA_TSID_COLUMN_NAME)?))
-        .map_err(BoxedError::new)
-        .context(error::ExecuteQuerySnafu)?;
     let value_type = |vector: &VectorRef| {
         let mut data_type = vector.data_type();
         // Storage may dictionary-encode tags; Vector::get returns their decoded values.
@@ -458,9 +503,7 @@ fn collect(
     ensure!(
         value_type(&metric).is_string()
             && value_type(&time).is_timestamp()
-            && value_type(&value) == ConcreteDataType::float64_datatype()
-            && value_type(&table_id) == ConcreteDataType::uint32_datatype()
-            && value_type(&tsid) == ConcreteDataType::uint64_datatype(),
+            && value_type(&value) == ConcreteDataType::float64_datatype(),
         error::UnexpectedResultSnafu {
             reason: "exemplar scan returned incompatible column types",
         }
@@ -502,19 +545,7 @@ fn collect(
             skipped += 1;
             continue;
         };
-        let (Value::UInt32(table_id), Value::UInt64(tsid)) = (table_id.get(row), tsid.get(row))
-        else {
-            skipped += 1;
-            continue;
-        };
-        let mut series = BTreeMap::from([
-            (METRIC_NAME.to_string(), metric.into_string()),
-            (
-                DATA_SCHEMA_TABLE_ID_COLUMN_NAME.to_string(),
-                table_id.to_string(),
-            ),
-            (DATA_SCHEMA_TSID_COLUMN_NAME.to_string(), tsid.to_string()),
-        ]);
+        let mut series = Labels::from([(METRIC_NAME.to_string(), metric.into_string())]);
         for (name, values) in &tags {
             if let Value::String(value) = values.get(row) {
                 series.insert((*name).to_string(), value.into_string());
@@ -584,7 +615,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_exemplar_projection_prunes_tags_and_preserves_source_ids() {
+    fn test_exemplar_projection_prunes_tags_and_merges_matching_series() {
         let labels = StructArray::from(vec![(
             Arc::new(Field::new("trace_id", DataType::Utf8, false)),
             Arc::new(StringArray::from(vec!["trace"; 4])) as ArrayRef,
@@ -641,7 +672,7 @@ mod tests {
         )
         .unwrap();
         let info = TableInfoBuilder::new(
-            METRICS_EXEMPLARS_TABLE,
+            metrics_exemplar_table_name(GREPTIME_PHYSICAL_TABLE),
             TableMetaBuilder::empty()
                 .schema(schema)
                 .primary_key_indices(vec![0, 1, 2, 3, 7])
@@ -661,8 +692,6 @@ mod tests {
                 greptime_timestamp(),
                 greptime_value(),
                 greptime_exemplar_labels(),
-                DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
-                DATA_SCHEMA_TSID_COLUMN_NAME,
                 "job",
             ]
             .map(column)
@@ -673,9 +702,9 @@ mod tests {
         assert_eq!(full_projection, expected_full);
         assert_eq!(full_tags, ["job", "unrelated_tag"]);
         let (no_tag_projection, no_tags) = exemplar_projection(&info, Some(&BTreeSet::new()));
-        assert_eq!(no_tag_projection, projection[..6]);
+        assert_eq!(no_tag_projection, projection[..4]);
         assert!(no_tags.is_empty());
-        let projected = batch.try_project(&[2, 4, 5, 6, 0, 1, 3]).unwrap();
+        let projected = batch.try_project(&[2, 4, 5, 6, 3]).unwrap();
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
         let mut reservation = MemoryConsumer::new("projection test").register(&pool);
         let mut full = Observations::new();
@@ -688,26 +717,37 @@ mod tests {
             collect(projected, &tags, &mut narrow, &mut reservation).unwrap(),
             0
         );
-        assert_eq!(full.len(), 3);
-        assert_eq!(full.values().map(BTreeMap::len).sum::<usize>(), 3);
+        // The two physical series with `job=""` share one public label set, so their
+        // observations merge into a single series keyed by labels alone. Rows that
+        // repeat the same timestamp, value and exemplar labels across the two sources
+        // are duplicates and collapse into one observation.
+        assert_eq!(full.len(), 2);
+        assert_eq!(full.values().map(BTreeMap::len).sum::<usize>(), 2);
         assert_eq!(full, narrow);
-        for table_id in ["1", "2"] {
-            assert!(narrow.keys().any(|labels| {
-                labels[DATA_SCHEMA_TABLE_ID_COLUMN_NAME] == table_id
-                    && labels[DATA_SCHEMA_TSID_COLUMN_NAME] == u64::MAX.to_string()
-                    && labels.get("job").is_some_and(String::is_empty)
-            }));
-        }
-        assert!(narrow.keys().any(|labels| {
-            labels[DATA_SCHEMA_TABLE_ID_COLUMN_NAME] == "2"
-                && labels[DATA_SCHEMA_TSID_COLUMN_NAME] == "2"
-                && !labels.contains_key("job")
-        }));
+        let merged = narrow
+            .iter()
+            .find(|(labels, _)| labels.get("job").is_some_and(String::is_empty))
+            .expect("merged series with empty job");
+        assert_eq!(merged.1.len(), 1);
+        assert!(merged.1.contains_key(&(
+            1,
+            1.0f64.to_bits(),
+            Labels::from([("trace_id".to_string(), "trace".to_string())]),
+        )));
+        assert!(
+            narrow
+                .iter()
+                .any(|(labels, items)| { !labels.contains_key("job") && items.len() == 1 })
+        );
         assert!(
             narrow
                 .keys()
                 .all(|labels| !labels.contains_key("unrelated_tag"))
         );
+        assert!(narrow.keys().all(|labels| {
+            !labels.contains_key(DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
+                && !labels.contains_key(DATA_SCHEMA_TSID_COLUMN_NAME)
+        }));
     }
 
     #[test]

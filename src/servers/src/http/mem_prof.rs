@@ -19,6 +19,10 @@ use axum::extract::Query;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "mem-prof")]
+use servers_api::error::DumpProfileDataSnafu;
+#[cfg(feature = "mem-prof")]
+use snafu::ResultExt;
 
 /// Output format.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -44,10 +48,6 @@ pub struct MemPprofQuery {
 pub async fn mem_prof_handler(
     Query(req): Query<MemPprofQuery>,
 ) -> crate::error::Result<impl IntoResponse> {
-    use snafu::ResultExt;
-
-    use crate::error::DumpProfileDataSnafu;
-
     let dump = match req.output {
         Output::Proto => common_mem_prof::dump_pprof().await,
         Output::Text => common_mem_prof::dump_profile().await,
@@ -61,10 +61,6 @@ pub async fn mem_prof_handler(
 #[cfg(feature = "mem-prof")]
 #[axum_macros::debug_handler]
 pub async fn activate_heap_prof_handler() -> crate::error::Result<impl IntoResponse> {
-    use snafu::ResultExt;
-
-    use crate::error::DumpProfileDataSnafu;
-
     common_mem_prof::activate_heap_profile().context(DumpProfileDataSnafu)?;
 
     Ok((StatusCode::OK, "Heap profiling activated"))
@@ -73,10 +69,6 @@ pub async fn activate_heap_prof_handler() -> crate::error::Result<impl IntoRespo
 #[cfg(feature = "mem-prof")]
 #[axum_macros::debug_handler]
 pub async fn deactivate_heap_prof_handler() -> crate::error::Result<impl IntoResponse> {
-    use snafu::ResultExt;
-
-    use crate::error::DumpProfileDataSnafu;
-
     common_mem_prof::deactivate_heap_profile().context(DumpProfileDataSnafu)?;
 
     Ok((StatusCode::OK, "Heap profiling deactivated"))
@@ -103,10 +95,6 @@ pub async fn activate_heap_prof_handler() -> crate::error::Result<impl IntoRespo
 #[cfg(feature = "mem-prof")]
 #[axum_macros::debug_handler]
 pub async fn heap_prof_status_handler() -> crate::error::Result<impl IntoResponse> {
-    use snafu::ResultExt;
-
-    use crate::error::DumpProfileDataSnafu;
-
     let is_active = common_mem_prof::is_heap_profile_active().context(DumpProfileDataSnafu)?;
 
     Ok((StatusCode::OK, format!("{{\"active\": {}}}", is_active)))
@@ -141,10 +129,6 @@ pub struct GdumpToggleForm {
 pub async fn gdump_toggle_handler(
     Form(form): Form<GdumpToggleForm>,
 ) -> crate::error::Result<impl IntoResponse> {
-    use snafu::ResultExt;
-
-    use crate::error::DumpProfileDataSnafu;
-
     common_mem_prof::set_gdump_active(form.activate).context(DumpProfileDataSnafu)?;
 
     let msg = if form.activate {
@@ -167,10 +151,6 @@ pub async fn gdump_toggle_handler() -> crate::error::Result<impl IntoResponse> {
 #[cfg(feature = "mem-prof")]
 #[axum_macros::debug_handler]
 pub async fn gdump_status_handler() -> crate::error::Result<impl IntoResponse> {
-    use snafu::ResultExt;
-
-    use crate::error::DumpProfileDataSnafu;
-
     let is_active = common_mem_prof::is_gdump_active().context(DumpProfileDataSnafu)?;
     Ok((StatusCode::OK, format!("{{\"active\": {}}}", is_active)))
 }
@@ -189,10 +169,6 @@ pub async fn gdump_status_handler() -> crate::error::Result<impl IntoResponse> {
 pub async fn symbolicate_handler(
     body: axum::body::Bytes,
 ) -> crate::error::Result<impl IntoResponse> {
-    use snafu::ResultExt;
-
-    use crate::error::DumpProfileDataSnafu;
-
     let flamegraph = common_mem_prof::symbolicate_jeheap(&body).context(DumpProfileDataSnafu)?;
 
     Ok((StatusCode::OK, flamegraph))

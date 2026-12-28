@@ -15,7 +15,7 @@
 use std::str::Utf8Error;
 use std::sync::Arc;
 
-use common_error::ext::{BoxedError, ErrorExt, RetryHint};
+use common_error::ext::{BoxedError, ErrorExt, RetryHint, SubmissionDisposition};
 use common_error::status_code::StatusCode;
 use common_macro::stack_trace_debug;
 use common_procedure::ProcedureId;
@@ -275,21 +275,6 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Failed to find table repartition metadata for table id {}", table_id))]
-    TableRepartNotFound {
-        table_id: TableId,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display("Failed to decode protobuf"))]
-    DecodeProto {
-        #[snafu(implicit)]
-        location: Location,
-        #[snafu(source)]
-        error: prost::DecodeError,
-    },
-
     #[snafu(display("Failed to decode packed file references"))]
     DecodePackedFileRefs {
         #[snafu(implicit)]
@@ -411,6 +396,15 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("Candidate discovery failed to list object store prefix {path}"))]
+    ElectionCandidateStorage {
+        path: String,
+        #[snafu(source)]
+        error: object_store::Error,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Metasrv election leader lease expired"))]
     ElectionLeaderLeaseExpired {
         #[snafu(implicit)]
@@ -476,13 +470,6 @@ pub enum Error {
     #[snafu(display("Table not found: '{}'", table_name))]
     TableNotFound {
         table_name: String,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display("Region not found: {}", region_id))]
-    RegionNotFound {
-        region_id: RegionId,
         #[snafu(implicit)]
         location: Location,
     },
@@ -823,16 +810,6 @@ pub enum Error {
     #[snafu(display("Failed to get cache"))]
     GetCache { source: Arc<Error> },
 
-    #[snafu(display(
-        "Failed to get latest cache value after {} attempts due to concurrent invalidation",
-        attempts
-    ))]
-    GetLatestCacheRetryExceeded {
-        attempts: usize,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
     #[cfg(feature = "pg_kvbackend")]
     #[snafu(display("Failed to execute via Postgres, sql: {}", sql))]
     PostgresExecution {
@@ -848,14 +825,6 @@ pub enum Error {
     CreatePostgresPool {
         #[snafu(source)]
         error: deadpool_postgres::CreatePoolError,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[cfg(feature = "pg_kvbackend")]
-    #[snafu(display("Failed to get Postgres connection from pool: {}", reason))]
-    GetPostgresConnection {
-        reason: String,
         #[snafu(implicit)]
         location: Location,
     },
@@ -892,14 +861,6 @@ pub enum Error {
         path: String,
         #[snafu(source)]
         error: std::io::Error,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[cfg(feature = "pg_kvbackend")]
-    #[snafu(display("Invalid TLS configuration: {}", reason))]
-    InvalidTlsConfig {
-        reason: String,
         #[snafu(implicit)]
         location: Location,
     },
@@ -1141,6 +1102,51 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("Authority is closed"))]
+    AuthorityClosed {
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Authority Head requires operator recovery"))]
+    AuthorityRecoveryRequired {
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Authority operation was not executed: {}", reason))]
+    AuthorityRejected {
+        reason: &'static str,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
+        "Authority Head write sequence mismatch: expected {}, actual {}",
+        expected,
+        actual
+    ))]
+    AuthorityWriteSeqMismatch {
+        expected: u64,
+        actual: u64,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Authority {} timed out", operation))]
+    AuthorityTimeout {
+        operation: &'static str,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Authority PUT outcome is unknown"))]
+    AuthorityUnknown {
+        source: Box<Error>,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Failed to open Authority storage"))]
     AuthorityOpen {
         #[snafu(source)]
@@ -1319,7 +1325,6 @@ impl ErrorExt for Error {
             | MoveValues { .. }
             | TombstoneTargetAlreadyExists { .. }
             | GetCache { .. }
-            | GetLatestCacheRetryExceeded { .. }
             | SerializeToJson { .. }
             | DeserializeFromJson { .. }
             | ElectionNoLeader { .. }
@@ -1331,10 +1336,17 @@ impl ErrorExt for Error {
             }
             AuthorityReadHead { source, .. } => source.status_code(),
             AuthorityCapability { .. } | AuthorityProbe { .. } => StatusCode::Unsupported,
-            AuthorityMissing { .. }
+            ElectionCandidateStorage { .. }
+            | AuthorityMissing { .. }
             | AuthorityMetadata { .. }
             | AuthorityStorage { .. }
-            | AuthorityOpen { .. } => StatusCode::StorageUnavailable,
+            | AuthorityOpen { .. }
+            | AuthorityClosed { .. }
+            | AuthorityRecoveryRequired { .. }
+            | AuthorityTimeout { .. }
+            | AuthorityUnknown { .. } => StatusCode::StorageUnavailable,
+            AuthorityRejected { .. } => StatusCode::IllegalState,
+            AuthorityWriteSeqMismatch { .. } => StatusCode::RequestOutdated,
             NoLeader { .. } => StatusCode::TableUnavailable,
             ValueNotExist { .. }
             | ProcedurePoisonConflict { .. }
@@ -1363,12 +1375,10 @@ impl ErrorExt for Error {
             | DecodeJson { .. }
             | PayloadNotExist { .. }
             | ConvertRawKey { .. }
-            | DecodeProto { .. }
             | DecodePackedFileRefs { .. }
             | InvalidPackedFileRefs { .. }
             | BuildTableMeta { .. }
             | TableRouteNotFound { .. }
-            | TableRepartNotFound { .. }
             | RegionOperatingRace { .. }
             | SerializeWalOptions { .. }
             | BuildKafkaClient { .. }
@@ -1391,8 +1401,9 @@ impl ErrorExt for Error {
 
             SchemaAlreadyExists { .. } => StatusCode::DatabaseAlreadyExists,
 
-            ProcedureNotFound { .. }
-            | InvalidViewInfo { .. }
+            ProcedureNotFound { .. } => StatusCode::ResourceNotFound,
+
+            InvalidViewInfo { .. }
             | InvalidFlowOption { .. }
             | PrimaryKeyNotFound { .. }
             | EmptyKey { .. }
@@ -1420,9 +1431,7 @@ impl ErrorExt for Error {
             FlowRouteNotFound { .. } => StatusCode::Unexpected,
             FlowAlreadyExists { .. } => StatusCode::FlowAlreadyExists,
 
-            ViewNotFound { .. } | TableNotFound { .. } | RegionNotFound { .. } => {
-                StatusCode::TableNotFound
-            }
+            ViewNotFound { .. } | TableNotFound { .. } => StatusCode::TableNotFound,
             ViewAlreadyExists { .. }
             | TableAlreadyExists { .. }
             | TableNameTombstoneConflict { .. } => StatusCode::TableAlreadyExists,
@@ -1465,11 +1474,9 @@ impl ErrorExt for Error {
             #[cfg(feature = "pg_kvbackend")]
             PostgresExecution { .. }
             | CreatePostgresPool { .. }
-            | GetPostgresConnection { .. }
             | GetPostgresClient { .. }
             | PostgresTransaction { .. }
-            | PostgresTlsConfig { .. }
-            | InvalidTlsConfig { .. } => StatusCode::Internal,
+            | PostgresTlsConfig { .. } => StatusCode::Internal,
             #[cfg(feature = "mysql_kvbackend")]
             MySqlExecution { .. }
             | CreateMySqlPool { .. }
@@ -1496,17 +1503,16 @@ impl ErrorExt for Error {
                 RetryHint::RetryAfterRouteRefresh => RetryHint::RetryAfterRouteRefresh,
                 RetryHint::Retryable | RetryHint::NonRetryable => RetryHint::Retryable,
             },
-            GetLatestCacheRetryExceeded { .. }
-            | NoLeader { .. }
+            NoLeader { .. }
             | ElectionNoLeader { .. }
             | ElectionLeaderLeaseExpired { .. }
             | ElectionLeaderLeaseChanged { .. } => RetryHint::Retryable,
             ConnectEtcd { error, .. } | EtcdFailed { error, .. } | EtcdTxnFailed { error, .. } => {
                 retry_hint_from_etcd_error(error)
             }
-            WriteObject { error, .. } | ReadObject { error, .. } => {
-                retry_hint_from_opendal_error(error)
-            }
+            WriteObject { error, .. }
+            | ReadObject { error, .. }
+            | ElectionCandidateStorage { error, .. } => retry_hint_from_opendal_error(error),
             BuildKafkaClient { error, .. }
             | BuildKafkaCtrlClient { error, .. }
             | KafkaPartitionClient { error, .. }
@@ -1548,6 +1554,14 @@ impl ErrorExt for Error {
             _ => RetryHint::NonRetryable,
         }
     }
+
+    fn submission_disposition(&self) -> SubmissionDisposition {
+        match self {
+            Error::External { source, .. } => source.submission_disposition(),
+            Error::BatchRequest { source } => source.submission_disposition(),
+            _ => SubmissionDisposition::PotentiallySubmitted,
+        }
+    }
 }
 
 impl Error {
@@ -1557,6 +1571,7 @@ impl Error {
             Self::AuthorityStorage { error, .. } | Self::AuthorityMissing { error, .. } => {
                 Some(error)
             }
+            Self::AuthorityUnknown { source, .. } => source.authority_storage_error(),
             _ => None,
         }
     }
@@ -1587,10 +1602,7 @@ impl Error {
 
     /// Determine whether it is a retry later type through [StatusCode]
     pub fn is_retry_later(&self) -> bool {
-        matches!(
-            self,
-            Error::RetryLater { .. } | Error::GetLatestCacheRetryExceeded { .. }
-        )
+        matches!(self, Error::RetryLater { .. })
     }
 
     /// Determine whether it needs to clean poisons.
@@ -1629,13 +1641,6 @@ mod retry_hint_tests {
     #[test]
     fn test_retry_later_hint_is_retryable() {
         let err = Error::retry_later(MockError::new(StatusCode::Internal));
-
-        assert_eq!(err.retry_hint(), RetryHint::Retryable);
-    }
-
-    #[test]
-    fn test_latest_cache_retry_exceeded_hint_is_retryable() {
-        let err = GetLatestCacheRetryExceededSnafu { attempts: 3_usize }.build();
 
         assert_eq!(err.retry_hint(), RetryHint::Retryable);
     }

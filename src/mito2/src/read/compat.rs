@@ -19,15 +19,13 @@ use std::sync::Arc;
 
 use api::v1::SemanticType;
 use datatypes::arrow::array::{
-    Array, ArrayRef, BinaryArray, BinaryBuilder, DictionaryArray, UInt32Array, new_null_array,
+    Array, ArrayRef, BinaryArray, BinaryBuilder, UInt32Array, new_null_array,
 };
-use datatypes::arrow::compute::{TakeOptions, take};
-use datatypes::arrow::datatypes::{FieldRef, Schema, SchemaRef};
+use datatypes::arrow::compute::{TakeOptions, cast, take};
+use datatypes::arrow::datatypes::{DataType as ArrowDataType, FieldRef, Schema, SchemaRef};
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::data_type::ConcreteDataType;
-use datatypes::prelude::DataType;
 use datatypes::value::Value;
-use datatypes::vectors::{Helper, VectorRef};
 use mito_codec::row_converter::{
     CompositeValues, PrimaryKeyCodec, SortField, build_primary_key_codec,
     build_primary_key_codec_with_fields,
@@ -46,8 +44,8 @@ use crate::sst::internal_fields;
 use crate::sst::parquet::flat_format::{FlatReadFormat, primary_key_column_index};
 use crate::sst::parquet::format::{INTERNAL_COLUMN_NUM, PrimaryKeyArray};
 
-/// Returns true if the columns in the `projection_mapper` and `read_format` have same data types
-/// and primary key encodings.
+/// Returns true if the columns in the `projection_mapper` and `read_format` have the same data
+/// types, primary key order, and primary key encoding.
 pub(crate) fn has_same_columns_and_pk_encoding(
     projection_mapper: &FlatProjectionMapper,
     read_format: &FlatReadFormat,
@@ -55,7 +53,11 @@ pub(crate) fn has_same_columns_and_pk_encoding(
 ) -> bool {
     let left = projection_mapper.metadata();
     let right = read_format.metadata();
-    if left.primary_key_encoding != right.primary_key_encoding {
+    // A projection can hide a key order change. Raw Mito writes use the declared order
+    // for both dense and sparse keys, and the compat reader cannot reorder them.
+    if left.primary_key_encoding != right.primary_key_encoding
+        || left.primary_key != right.primary_key
+    {
         return false;
     }
 
@@ -71,6 +73,37 @@ pub(crate) fn has_same_columns_and_pk_encoding(
     }
 
     &projection_mapper.input_arrow_schema(compaction) == read_format.arrow_schema()
+}
+
+/// Returns whether batches read with `read_format` need no [FlatCompatBatch] to match
+/// the batches `mapper` converts.
+pub(crate) fn read_format_matches_mapper(
+    mapper: &FlatProjectionMapper,
+    read_format: &FlatReadFormat,
+) -> bool {
+    let actual = read_format.metadata();
+    let actual_schema = flat_projected_columns(
+        actual,
+        read_format.format_projection(),
+        read_format.json_target_types(),
+    );
+    same_projected_columns(
+        mapper.metadata(),
+        mapper.batch_schema(),
+        actual,
+        &actual_schema,
+    )
+}
+
+fn same_projected_columns(
+    expected: &RegionMetadata,
+    expect_schema: &[(ColumnId, ConcreteDataType)],
+    actual: &RegionMetadata,
+    actual_schema: &[(ColumnId, ConcreteDataType)],
+) -> bool {
+    expect_schema == actual_schema
+        && actual.primary_key == expected.primary_key
+        && actual.primary_key_encoding == expected.primary_key_encoding
 }
 
 /// A helper struct to adapt schema of the batch to an expected schema.
@@ -102,10 +135,7 @@ impl FlatCompatBatch {
         );
 
         let expect_schema = mapper.batch_schema();
-        if expect_schema == actual_schema
-            && actual.primary_key == mapper.metadata().primary_key
-            && actual.primary_key_encoding == mapper.metadata().primary_key_encoding
-        {
+        if same_projected_columns(mapper.metadata(), expect_schema, actual, &actual_schema) {
             // Although the SST has a different schema, but the schema after projection is the same
             // as expected schema.
             return Ok(None);
@@ -177,7 +207,7 @@ impl FlatCompatBatch {
                             ),
                         }
                     );
-                    cast_type = Some(expect_data_type.clone());
+                    cast_type = Some(column_field.data_type().clone());
                 }
                 // Source has this column.
                 index_or_defaults.push(IndexOrDefault::Index {
@@ -185,16 +215,10 @@ impl FlatCompatBatch {
                     cast_type,
                 });
             } else {
-                // Create a default vector with 1 element for that column.
-                let default_vector = if expect_data_type.is_json2() {
-                    // JSON2 columns do not support defaults, so missing columns use NULL.
-                    // A logical JSON2 placeholder cannot describe a compaction layout.
-                    Helper::try_into_vector(new_null_array(column_field.data_type(), 1)).context(
-                        CreateDefaultSnafu {
-                            region_id: expect_metadata.region_id,
-                            column: &expect_column.column_schema.name,
-                        },
-                    )?
+                let target = column_field.data_type();
+                let default = if expect_data_type.is_json2() {
+                    // Missing JSON2 columns use the physical layout chosen for this scan.
+                    new_null_array(target, 1)
                 } else {
                     expect_column
                         .column_schema
@@ -210,11 +234,15 @@ impl FlatCompatBatch {
                                 expect_column.column_schema.name
                             ),
                         })?
+                        .to_arrow_array()
                 };
-                index_or_defaults.push(IndexOrDefault::DefaultValue {
-                    default_vector,
-                    semantic_type: expect_column.semantic_type,
-                });
+                // Encode the singleton before repeating it so dictionary scans only copy keys.
+                let default = if default.data_type() != target {
+                    cast(&default, target).context(ComputeArrowSnafu)?
+                } else {
+                    default
+                };
+                index_or_defaults.push(IndexOrDefault::DefaultValue(default));
             };
         }
         fields.extend_from_slice(&internal_fields());
@@ -235,6 +263,8 @@ impl FlatCompatBatch {
                 err_msg: "Flat format doesn't support converting sparse encoding back to dense encoding"
             }
         );
+        // Compaction copies the encoded keys into an SST that advertises the region's key order.
+        is_primary_key_same(mapper.metadata(), actual)?;
 
         // Encoded sparse tags are not materialized during compaction. Preserve
         // the projected JSON2 types: metadata only describes their logical shape.
@@ -292,18 +322,23 @@ impl FlatCompatBatch {
                     let old_column = batch.column(*pos);
 
                     if let Some(ty) = cast_type {
-                        let casted =
-                            datatypes::arrow::compute::cast(old_column, &ty.as_arrow_type())
-                                .context(ComputeArrowSnafu)?;
-                        Ok(casted)
+                        cast(old_column, ty).context(ComputeArrowSnafu)
                     } else {
                         Ok(old_column.clone())
                     }
                 }
-                IndexOrDefault::DefaultValue {
-                    default_vector,
-                    semantic_type,
-                } => repeat_vector(default_vector, len, *semantic_type == SemanticType::Tag),
+                IndexOrDefault::DefaultValue(value) => {
+                    assert_eq!(1, value.len());
+                    let indices = UInt32Array::from_value(0, len);
+                    take(
+                        value,
+                        &indices,
+                        Some(TakeOptions {
+                            check_bounds: false,
+                        }),
+                    )
+                    .context(ComputeArrowSnafu)
+                }
             })
             .chain(
                 // Adds internal columns.
@@ -323,33 +358,6 @@ impl FlatCompatBatch {
     /// Makes an encoded primary-key array compatible with the expected metadata.
     pub(crate) fn compat_primary_key(&self, primary_key: &ArrayRef) -> Result<ArrayRef> {
         self.compat_pk.compat(primary_key)
-    }
-}
-
-/// Repeats the vector value `to_len` times.
-fn repeat_vector(vector: &VectorRef, to_len: usize, is_tag: bool) -> Result<ArrayRef> {
-    assert_eq!(1, vector.len());
-    let data_type = vector.data_type();
-    if is_tag && data_type.is_string() {
-        let values = vector.to_arrow_array();
-        if values.is_null(0) {
-            // Creates a dictionary array with `to_len` null keys.
-            let keys = UInt32Array::new_null(to_len);
-            Ok(Arc::new(DictionaryArray::new(keys, values.slice(0, 0))))
-        } else {
-            let keys = UInt32Array::from_value(0, to_len);
-            Ok(Arc::new(DictionaryArray::new(keys, values)))
-        }
-    } else {
-        let keys = UInt32Array::from_value(0, to_len);
-        take(
-            &vector.to_arrow_array(),
-            &keys,
-            Some(TakeOptions {
-                check_bounds: false,
-            }),
-        )
-        .context(ComputeArrowSnafu)
     }
 }
 
@@ -386,15 +394,10 @@ enum IndexOrDefault {
     /// Index of the column in source batch.
     Index {
         pos: usize,
-        cast_type: Option<ConcreteDataType>,
+        cast_type: Option<ArrowDataType>,
     },
-    /// Default value for the column.
-    DefaultValue {
-        /// Default value. The vector has only 1 element.
-        default_vector: VectorRef,
-        /// Semantic type of the column.
-        semantic_type: SemanticType,
-    },
+    /// A single default value in the target Arrow type.
+    DefaultValue(ArrayRef),
 }
 
 /// Helper to rewrite primary key to another encoding for flat format.
@@ -750,6 +753,33 @@ mod tests {
         builder.build().unwrap()
     }
 
+    #[test]
+    fn test_sparse_key_reorder_with_identical_columns() -> Result<()> {
+        let stored = Arc::new(sst_region_metadata_with_encoding(
+            PrimaryKeyEncoding::Sparse,
+        ));
+        let mut current = stored.as_ref().clone();
+        current.primary_key.swap(2, 3);
+        let mapper = FlatProjectionMapper::all(&Arc::new(current))?;
+        let columns = ReadColumns::new(
+            stored
+                .column_metadatas
+                .iter()
+                .map(|column| column.column_id),
+        );
+        let format = FlatReadFormat::new(stored, columns, None, "test", false)?;
+        for compaction in [false, true] {
+            assert!(!has_same_columns_and_pk_encoding(
+                &mapper, &format, compaction
+            ));
+            assert!(matches!(
+                FlatCompatBatch::try_new(&mapper, &format, compaction),
+                Err(crate::error::Error::CompatReader { .. })
+            ));
+        }
+        Ok(())
+    }
+
     /// Encode primary key.
     fn encode_key(keys: &[Option<&str>]) -> Vec<u8> {
         let fields = (0..keys.len())
@@ -787,6 +817,64 @@ mod tests {
             builder.append(pk).unwrap();
         }
         Arc::new(builder.finish())
+    }
+
+    #[test]
+    fn test_has_same_columns_and_pk_encoding_compares_pk_order() {
+        let semantic_types = [
+            (
+                0,
+                SemanticType::Timestamp,
+                ConcreteDataType::timestamp_millisecond_datatype(),
+            ),
+            (1, SemanticType::Tag, ConcreteDataType::string_datatype()),
+            (2, SemanticType::Tag, ConcreteDataType::string_datatype()),
+            (3, SemanticType::Field, ConcreteDataType::int64_datatype()),
+        ];
+        // Same columns, column ids and encoding. Only the primary key order differs:
+        // the SST encodes `(tag_1, tag_2)` while the region expects `(tag_2, tag_1)`.
+        let actual_metadata = Arc::new(new_metadata(&semantic_types, &[1, 2]));
+        let expected_metadata = Arc::new(new_metadata(&semantic_types, &[2, 1]));
+        assert_ne!(
+            actual_metadata.primary_key, expected_metadata.primary_key,
+            "the two metadata must differ in primary key order"
+        );
+
+        // The projection reads only the ordinary field, so neither Arrow schema contains
+        // an individual tag column whose position could reveal the order. This is the
+        // case the primary key comparison has to cover: without it the schemas match and
+        // the reader merges keys encoded in another order.
+        let read_columns = ReadColumns::new([3]);
+        let mapper = FlatProjectionMapper::new_with_read_columns(
+            &expected_metadata,
+            vec![3],
+            read_columns.clone(),
+        )
+        .unwrap();
+        let legacy_schema = crate::sst::to_sst_arrow_schema(&actual_metadata);
+        let read_format = FlatReadFormat::new(
+            actual_metadata.clone(),
+            read_columns,
+            Some(legacy_schema),
+            "test",
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            &mapper.input_arrow_schema(false),
+            read_format.arrow_schema(),
+            "the schemas must match so only the primary key order differs"
+        );
+
+        // Any order mismatch must take the compat path instead of merging the batch.
+        assert!(!has_same_columns_and_pk_encoding(
+            &mapper,
+            &read_format,
+            false
+        ));
+        // The compat path cannot reorder the key, so it rejects the pair loudly instead of
+        // merging keys encoded in another order.
+        assert!(FlatCompatBatch::try_new(&mapper, &read_format, false).is_err());
     }
 
     #[test]

@@ -31,7 +31,7 @@ use table::test_util::MemTable;
 
 use crate::options::QueryOptions;
 use crate::parser::QueryLanguageParser;
-use crate::query_engine::QueryEngineFactory;
+use crate::query_engine::{QueryEngine, QueryEngineFactory};
 
 fn engine(enabled: bool, with_dist_planner: bool) -> crate::query_engine::QueryEngineRef {
     let catalog = catalog::memory::new_memory_catalog_manager().unwrap();
@@ -647,7 +647,7 @@ async fn session_set_false_overrides_server_true() {
 
     // Session never SET: the server-level ON default reaches the query state.
     let ctx = QueryContext::arc();
-    let engine_ctx = df_engine.engine_context_for_tests(ctx.clone());
+    let engine_ctx = df_engine.engine_context(ctx.clone()).unwrap();
     let inherited = engine_ctx.state();
     let inherited_on = inherited
         .config()
@@ -676,7 +676,7 @@ async fn session_set_false_overrides_server_true() {
     ctx.configuration_parameter()
         .set_query_option("experimental_enable_factorized_join_agg", "false")
         .unwrap();
-    let engine_ctx2 = df_engine.engine_context_for_tests(ctx.clone());
+    let engine_ctx2 = df_engine.engine_context(ctx.clone()).unwrap();
     let overridden = engine_ctx2.state();
     let now = overridden
         .config()
@@ -707,7 +707,8 @@ async fn session_set_false_overrides_server_true() {
         .set_query_option("experimental_enable_factorized_join_agg", "true")
         .unwrap();
     let enabled = df_engine_off
-        .engine_context_for_tests(ctx2.clone())
+        .engine_context(ctx2.clone())
+        .unwrap()
         .state()
         .config()
         .options()
@@ -722,7 +723,7 @@ async fn session_set_false_overrides_server_true() {
         .plan(&statement2, ctx2.clone())
         .await
         .unwrap();
-    let enabled_ctx = df_engine_off.engine_context_for_tests(ctx2);
+    let enabled_ctx = df_engine_off.engine_context(ctx2).unwrap();
     let enabled_state = enabled_ctx.state();
     let enabled_plan = enabled_state.optimize(&logical2).unwrap();
     assert!(

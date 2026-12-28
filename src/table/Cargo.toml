@@ -6,6 +6,7 @@ license.workspace = true
 
 [features]
 testing = []
+enterprise = ["store-api/enterprise"]
 
 [lints]
 workspace = true
@@ -17,25 +18,30 @@ async-trait.workspace = true
 chrono.workspace = true
 common-base.workspace = true
 common-catalog.workspace = true
-common-datasource.workspace = true
 common-error.workspace = true
 common-macro.workspace = true
 common-query.workspace = true
 common-recordbatch.workspace = true
-common-sql.workspace = true
 common-telemetry.workspace = true
 common-time.workspace = true
-datafusion.workspace = true
+datafusion-catalog.workspace = true
 datafusion-common.workspace = true
+datafusion-datasource.workspace = true
+datafusion-execution.workspace = true
 datafusion-expr.workspace = true
+datafusion-functions.workspace = true
 datafusion-physical-expr.workspace = true
+datafusion-physical-optimizer.workspace = true
+datafusion-physical-plan.workspace = true
 datatypes.workspace = true
 derive_builder.workspace = true
 futures.workspace = true
 greptime-proto.workspace = true
 humantime.workspace = true
 lazy_static.workspace = true
+object-store.workspace = true
 once_cell.workspace = true
+parquet.workspace = true
 paste.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -46,4 +52,4 @@ url.workspace = true
 
 [dev-dependencies]
 common-test-util.workspace = true
-parquet = { workspace = true, features = ["async"] }
+datafusion.workspace = true

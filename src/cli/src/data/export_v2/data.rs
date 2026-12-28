@@ -12,9 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::time::Duration;
+
 use common_base::secrets::{ExposeSecret, SecretString};
+use common_catalog::consts::DEFAULT_SCHEMA_NAME;
 use common_telemetry::info;
 use object_store::util::{join_path, normalize_path};
+use servers::http::GreptimeQueryOutput;
 use snafu::ResultExt;
 use url::Url;
 
@@ -160,13 +164,22 @@ fn build_copy_location(
     }
 }
 
+/// What one `COPY DATABASE ... TO` request reported.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct CopyDatabaseOutput {
+    pub(crate) rows: u64,
+    pub(crate) server_time: Duration,
+    /// Hostname of the server that ran the COPY, if it reported one.
+    pub(crate) host: Option<String>,
+}
+
 pub(super) async fn execute_copy_database(
     database_client: &DatabaseClient,
     catalog: &str,
     schema: &str,
     target: &CopyTarget,
     options: &CopyOptions,
-) -> Result<()> {
+) -> Result<CopyDatabaseOutput> {
     let with_options = build_with_options(options);
     let sql = format!(
         r#"COPY DATABASE "{}"."{}" TO '{}' WITH ({}){};"#,
@@ -178,11 +191,26 @@ pub(super) async fn execute_copy_database(
     );
     let safe_sql = target.mask_sql(&sql);
     info!("Executing sql: {}", safe_sql);
-    database_client
-        .sql_in_public(&sql)
+    let response = database_client
+        .sql_response(&sql, DEFAULT_SCHEMA_NAME)
         .await
         .context(DatabaseSnafu)?;
-    Ok(())
+    // Row counts are only reported, so an output without one counts as zero
+    // instead of failing a COPY that already succeeded.
+    let rows = response
+        .body
+        .output()
+        .iter()
+        .filter_map(|output| match output {
+            GreptimeQueryOutput::AffectedRows(rows) => Some(*rows as u64),
+            GreptimeQueryOutput::Records(_) => None,
+        })
+        .sum();
+    Ok(CopyDatabaseOutput {
+        rows,
+        server_time: Duration::from_millis(response.body.execution_time_ms()),
+        host: response.host,
+    })
 }
 
 pub(crate) async fn execute_copy_database_from(
@@ -428,6 +456,45 @@ mod tests {
 
     use super::*;
     use crate::common::{PrefixedAzblobConnection, PrefixedGcsConnection, PrefixedOssConnection};
+
+    #[tokio::test]
+    async fn test_execute_copy_database_reports_rows_and_server_time() {
+        let (client, requests, server) = crate::database::tests::test_server(
+            200,
+            r#"{"output":[{"affectedrows":42}],"execution_time_ms":1234}"#,
+        )
+        .await;
+        let target = CopyTarget {
+            location: "/tmp/snapshot/data/public/1/".to_string(),
+            connection: String::new(),
+            secrets: Vec::new(),
+        };
+        let options = CopyOptions {
+            format: DataFormat::Parquet,
+            time_range: TimeRange::unbounded(),
+            parallelism: 1,
+            packed: false,
+        };
+
+        let output = execute_copy_database(&client, "greptime", "public", &target, &options)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            output,
+            CopyDatabaseOutput {
+                rows: 42,
+                server_time: Duration::from_millis(1234),
+                host: None,
+            }
+        );
+        let requests = requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("POST /v1/sql "));
+        assert!(requests[0].contains("COPY+DATABASE"));
+        server.abort();
+        let _ = server.await;
+    }
 
     #[test]
     fn test_packed_copy_options() {

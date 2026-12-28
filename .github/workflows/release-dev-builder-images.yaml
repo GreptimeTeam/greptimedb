@@ -46,6 +46,10 @@ on:
         required: false
         default: false
 
+# Least-privilege default for every job; jobs that need more grant it explicitly.
+permissions:
+  contents: read
+
 jobs:
   changes:
     name: Detect changed components

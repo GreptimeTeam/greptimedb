@@ -15,6 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::task::{Context, Poll};
 
 use common_recordbatch::adapter::{RecordBatchMetrics, RegionWatermarkEntry};
@@ -27,6 +28,7 @@ use futures_util::ready;
 use lazy_static::lazy_static;
 use prometheus::*;
 use session::context::QueryContextRef;
+use store_api::memory_pool::{STRIPES, thread_stripe};
 
 use crate::dist_plan::MergeScanExec;
 use crate::error::Result;
@@ -48,6 +50,62 @@ enum MergeState {
     },
 }
 
+/// Aligned so that neighbouring counters do not share a cache line.
+#[derive(Default)]
+#[repr(align(128))]
+struct GaugeStripe(AtomicI64);
+
+/// An [`IntGauge`] spread over one counter per thread, for a value that every worker thread
+/// changes several times per series.
+#[derive(Clone)]
+pub struct StripedGauge {
+    gauge: IntGauge,
+    /// Only the sum is meaningful: a thread can subtract what another one added.
+    stripes: Arc<[GaugeStripe; STRIPES]>,
+}
+
+impl StripedGauge {
+    fn register(name: &str, help: &str) -> Self {
+        let gauge = Self {
+            gauge: IntGauge::new(name, help).unwrap(),
+            stripes: Arc::new(std::array::from_fn(|_| GaugeStripe::default())),
+        };
+        register(Box::new(gauge.clone())).unwrap();
+        gauge
+    }
+
+    pub fn add(&self, delta: i64) {
+        self.stripes[thread_stripe()]
+            .0
+            .fetch_add(delta, Ordering::Relaxed);
+    }
+
+    pub fn sub(&self, delta: i64) {
+        self.add(-delta);
+    }
+
+    /// Not a snapshot of one moment while other threads update. A release seen without its
+    /// reservation would make the sum negative, which reads as zero.
+    pub fn get(&self) -> i64 {
+        self.stripes
+            .iter()
+            .map(|stripe| stripe.0.load(Ordering::Relaxed))
+            .sum::<i64>()
+            .max(0)
+    }
+}
+
+impl core::Collector for StripedGauge {
+    fn desc(&self) -> Vec<&core::Desc> {
+        self.gauge.desc()
+    }
+
+    fn collect(&self) -> Vec<proto::MetricFamily> {
+        self.gauge.set(self.get());
+        self.gauge.collect()
+    }
+}
+
 lazy_static! {
     /// Timer of different stages in query.
     pub static ref QUERY_STAGE_ELAPSED: HistogramVec = register_histogram_vec!(
@@ -61,12 +119,16 @@ lazy_static! {
         .with_label_values(&["parse_sql"]);
     pub static ref PARSE_PROMQL_ELAPSED: Histogram = QUERY_STAGE_ELAPSED
         .with_label_values(&["parse_promql"]);
+    pub(crate) static ref ANALYZE_LOGICAL_ELAPSED: Histogram = QUERY_STAGE_ELAPSED
+        .with_label_values(&["analyze_logicalplan"]);
     pub static ref OPTIMIZE_LOGICAL_ELAPSED: Histogram = QUERY_STAGE_ELAPSED
         .with_label_values(&["optimize_logicalplan"]);
     pub static ref OPTIMIZE_PHYSICAL_ELAPSED: Histogram = QUERY_STAGE_ELAPSED
         .with_label_values(&["optimize_physicalplan"]);
     pub static ref CREATE_PHYSICAL_ELAPSED: Histogram = QUERY_STAGE_ELAPSED
         .with_label_values(&["create_physicalplan"]);
+    pub(crate) static ref BUILD_PHYSICAL_ELAPSED: Histogram = QUERY_STAGE_ELAPSED
+        .with_label_values(&["build_physicalplan"]);
     pub static ref EXEC_PLAN_ELAPSED: Histogram = QUERY_STAGE_ELAPSED
         .with_label_values(&["execute_plan"]);
     pub static ref MERGE_SCAN_POLL_ELAPSED: Histogram = QUERY_STAGE_ELAPSED
@@ -88,11 +150,10 @@ lazy_static! {
     )
     .unwrap();
 
-    pub static ref QUERY_MEMORY_POOL_USAGE_BYTES: IntGauge = register_int_gauge!(
+    pub static ref QUERY_MEMORY_POOL_USAGE_BYTES: StripedGauge = StripedGauge::register(
         "greptime_query_memory_pool_usage_bytes",
         "current query memory pool usage in bytes"
-    )
-    .unwrap();
+    );
 
     pub static ref QUERY_MEMORY_POOL_REJECTED_TOTAL: IntCounter = register_int_counter!(
         "greptime_query_memory_pool_rejected_total",
@@ -119,11 +180,46 @@ lazy_static! {
     )
     .unwrap();
 
+    /// Slices looked up by the slice aggregate cache, labeled with the result.
+    pub static ref SLICE_AGG_CACHE_SLICES_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "greptime_query_slice_agg_cache_slices_total",
+        "slices looked up by the slice aggregate cache",
+        &["result"]
+    )
+    .unwrap();
+
+    /// Aggregations over a region scan that the slice aggregate cache did not rewrite,
+    /// labeled with the reason.
+    pub static ref SLICE_AGG_CACHE_SKIPPED_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "greptime_query_slice_agg_cache_skipped_total",
+        "aggregations not rewritten by the slice aggregate cache",
+        &["reason"]
+    )
+    .unwrap();
+
+    /// Bytes held by the slice aggregate caches.
+    pub static ref SLICE_AGG_CACHE_BYTES: IntGauge = register_int_gauge!(
+        "greptime_query_slice_agg_cache_bytes",
+        "bytes held by the slice aggregate caches"
+    )
+    .unwrap();
+
     /// Remote dynamic filter encode results, labeled with result.
     pub static ref REMOTE_DYN_FILTER_ENCODE_TOTAL: IntCounterVec = register_int_counter_vec!(
         "greptime_query_remote_dyn_filter_encode_total",
         "remote dynamic filter encode results",
         &["result"]
+    )
+    .unwrap();
+
+    /// Statements the native PromQL route refused, by the cause it recorded.
+    ///
+    /// A refused statement fails: no other route plans it, so the counter and the log line beside
+    /// it are what make its rate observable per cause.
+    pub static ref NATIVE_PROMQL_DECLINED_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "greptime_query_native_promql_declined_total",
+        "native PromQL expressions the route refused, by cause",
+        &["reason"]
     )
     .unwrap();
 }

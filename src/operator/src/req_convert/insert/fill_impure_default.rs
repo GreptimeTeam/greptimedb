@@ -115,7 +115,8 @@ impl ImpureDefaultFiller {
     }
 }
 
-/// Fill impure default values in the request(only for normal insert requests, since instant insert can be filled in flownode directly as a single source of truth)
+/// Fill impure default values in the request (only for normal insert requests, since instant
+/// inserts are discarded instead of stored and never reach the flownode).
 pub fn fill_reqs_with_impure_default(
     table_infos: &HashMap<TableId, Arc<TableInfo>>,
     mut inserts: InstantAndNormalInsertRequests,

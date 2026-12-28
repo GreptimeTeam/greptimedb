@@ -12,21 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use api::v1::RowInsertRequests;
 use common_error::ext::BoxedError;
 use common_query::Output;
 use futures::future::ready;
-use operator::insert::PreparedMetricInserts;
+use operator::insert::{ExemplarBatch, PreparedMetricInserts};
 use session::context::QueryContextRef;
 use snafu::ResultExt;
 
 use crate::batcher::logical_table::LogicalTablePendingRowsBatcher;
 use crate::error::{self, Result};
-use crate::exemplar::{ExemplarRequests, into_rows};
-use crate::http::prom_store::PromWriteBatch;
+use crate::exemplar::ExemplarRequests;
+use crate::http::prom_store::{PHYSICAL_TABLE_PARAM, PromWriteBatch};
 use crate::query_handler::PromStoreProtocolHandlerRef;
 
 #[derive(Default)]
@@ -59,6 +59,7 @@ impl Outcome {
 enum PreparedWrite {
     Metric(PreparedMetricInserts),
     Rows(RowInsertRequests),
+    Exemplars(ExemplarBatch),
 }
 
 /// Preflights all destinations together, retaining per-kind write progress.
@@ -76,39 +77,42 @@ pub(super) async fn write(
             let mut sources = Vec::new();
             let mut prepared = Vec::new();
             let mut source_failed = false;
-            for (kind, ctx, request) in writes {
-                if kind != 2 && metric_engine {
-                    let (pinned, other): (Vec<_>, Vec<_>) =
-                        request.inserts.into_iter().partition(|request| {
-                            targets.contains(&(
-                                ctx.current_catalog().to_string(),
-                                ctx.current_schema(),
-                                request.table_name.clone(),
-                            ))
-                        });
-                    if !other.is_empty() {
-                        prepared.push((
-                            kind,
-                            ctx.clone(),
-                            Ok(PreparedWrite::Rows(RowInsertRequests { inserts: other })),
-                        ));
-                    }
-                    if !pinned.is_empty() {
-                        let result = handler
-                            .prepare_metric_write(
-                                RowInsertRequests { inserts: pinned },
+            for (kind, ctx, batch) in writes {
+                match (kind != 2 && metric_engine, batch) {
+                    (true, PreparedWrite::Rows(request)) => {
+                        let (pinned, other): (Vec<_>, Vec<_>) =
+                            request.inserts.into_iter().partition(|request| {
+                                targets.contains(&(
+                                    ctx.current_catalog().to_string(),
+                                    ctx.current_schema(),
+                                    request.table_name.clone(),
+                                ))
+                            });
+                        if !other.is_empty() {
+                            prepared.push((
+                                kind,
                                 ctx.clone(),
-                            )
-                            .await;
-                        if let Ok(request) = &result {
-                            sources.extend(request.source_tables().cloned());
-                        } else {
-                            source_failed = true;
+                                Ok(PreparedWrite::Rows(RowInsertRequests { inserts: other })),
+                            ));
                         }
-                        prepared.push((kind, ctx, result.map(PreparedWrite::Metric)));
+                        if !pinned.is_empty() {
+                            let result = handler
+                                .prepare_metric_write(
+                                    RowInsertRequests { inserts: pinned },
+                                    ctx.clone(),
+                                )
+                                .await;
+                            if let Ok(request) = &result {
+                                sources.extend(request.source_tables().cloned());
+                            } else {
+                                source_failed = true;
+                            }
+                            prepared.push((kind, ctx, result.map(PreparedWrite::Metric)));
+                        }
                     }
-                } else {
-                    prepared.push((kind, ctx, Ok(PreparedWrite::Rows(request))));
+                    (_, write) => {
+                        prepared.push((kind, ctx, Ok(write)));
+                    }
                 }
             }
             // A failed source preparation must not fall back to a newer table with the same name.
@@ -143,17 +147,20 @@ pub(super) async fn write(
                     Ok(PreparedWrite::Metric(request)) => {
                         handler.write_prepared_metric(request, ctx).await
                     }
-                    Ok(PreparedWrite::Rows(request)) => {
-                        if kind == 2 && !metric_engine {
+                    Ok(PreparedWrite::Exemplars(batch)) => {
+                        if !metric_engine {
                             error::NotSupportedSnafu {
                                 feat: "exemplars require metric-engine ingestion",
                             }
                             .fail()
-                        } else if kind == 2 {
+                        } else {
                             handler
-                                .write_exemplars_with_sources(request, ctx, &sources)
+                                .write_exemplars_with_sources(batch, ctx, &sources)
                                 .await
-                        } else if kind == 0
+                        }
+                    }
+                    Ok(PreparedWrite::Rows(request)) => {
+                        if kind == 0
                             && let Some(batcher) = batcher
                         {
                             deferred = !batcher.is_synchronous();
@@ -231,18 +238,31 @@ async fn prepare(
     exemplars: ExemplarRequests,
     ctx: QueryContextRef,
 ) -> Result<(
-    Vec<(usize, QueryContextRef, RowInsertRequests)>,
+    Vec<(usize, QueryContextRef, PreparedWrite)>,
     HashSet<(String, String, String)>,
 )> {
-    let mut kinds = Vec::new();
-    let mut prepared = Vec::new();
+    let mut writes = Vec::new();
     let mut targets = HashSet::new();
+    let mut physical_tables = HashMap::new();
     for (kind, batches) in [samples, histograms].into_iter().enumerate() {
         for (ctx, request) in batches {
+            // Match the decoded exemplar schema before interceptors can reroute the batch.
+            for insert in &request.inserts {
+                physical_tables
+                    .entry((
+                        ctx.current_catalog().to_string(),
+                        ctx.current_schema(),
+                        insert.table_name.clone(),
+                    ))
+                    .or_insert_with(|| ctx.extension(PHYSICAL_TABLE_PARAM).map(str::to_owned));
+            }
             handler.pre_write(&request, ctx.clone()).await?;
-            kinds.push(kind);
             // Keep per-batch routing options when admitting database-wide totals.
-            prepared.push((Arc::new(ctx.with_confirmed_writes()), request));
+            writes.push((
+                kind,
+                Arc::new(ctx.with_confirmed_writes()),
+                PreparedWrite::Rows(request),
+            ));
         }
     }
     for (schema, exemplars) in exemplars {
@@ -250,34 +270,66 @@ async fn prepare(
         if let Some(schema) = schema {
             target.set_current_schema(&schema);
         }
-        let (request, sources) = into_rows(exemplars)?;
-        let target = Arc::new(target);
-        handler.pre_write(&request, target.clone()).await?;
-        let target = Arc::new(target.with_confirmed_writes());
-        if !sources.is_empty() {
-            handler
-                .check_exemplar_sources(&sources, target.clone())
-                .await?;
-        }
-        targets.extend(sources.into_iter().map(|name| {
-            (
+        let mut groups = BTreeMap::<_, Vec<_>>::new();
+        for exemplar in exemplars {
+            let key = (
                 target.current_catalog().to_string(),
                 target.current_schema(),
-                name,
-            )
-        }));
-        kinds.push(2);
-        prepared.push((target, request));
+                exemplar.metric.to_string(),
+            );
+            let physical = physical_tables
+                .get(&key)
+                .and_then(Option::as_deref)
+                .or_else(|| target.extension(PHYSICAL_TABLE_PARAM));
+            groups.entry(physical).or_default().push(exemplar);
+        }
+        for (physical, rows) in groups {
+            let mut target = target.fork();
+            if let Some(physical) = physical {
+                target.set_extension(PHYSICAL_TABLE_PARAM, physical);
+            }
+            let batch = ExemplarBatch::try_new(rows)?;
+            let target = Arc::new(target);
+            handler.pre_write_exemplars(&batch, target.clone()).await?;
+            let target = Arc::new(target.with_confirmed_writes());
+            targets.extend(batch.sources().iter().map(|name| {
+                (
+                    target.current_catalog().to_string(),
+                    target.current_schema(),
+                    name.clone(),
+                )
+            }));
+            writes.push((2, target, PreparedWrite::Exemplars(batch)));
+        }
     }
-    operator::insert::admit_row_insert_batches(&mut prepared)
-        .await
-        .map_err(BoxedError::new)
-        .context(error::ExecuteGrpcQuerySnafu)?;
-    let writes = kinds
-        .into_iter()
-        .zip(prepared)
-        .map(|(kind, (ctx, request))| (kind, ctx, request))
-        .collect();
+    let counts = writes
+        .iter()
+        .map(|(_, _, write)| match write {
+            PreparedWrite::Rows(requests) => requests
+                .inserts
+                .iter()
+                .filter_map(|r| r.rows.as_ref())
+                .try_fold(0u64, |total, rows| {
+                    total.checked_add(rows.rows.len() as u64).ok_or_else(|| {
+                        error::InvalidPromRemoteRequestSnafu {
+                            msg: "Insert row count exceeds u64::MAX",
+                        }
+                        .build()
+                    })
+                }),
+            PreparedWrite::Exemplars(batch) => Ok(batch.len() as u64),
+            PreparedWrite::Metric(_) => unreachable!(),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    operator::insert::admit_insert_row_counts(
+        writes
+            .iter_mut()
+            .zip(counts)
+            .map(|((_, ctx, _), count)| (ctx, count)),
+    )
+    .await
+    .map_err(BoxedError::new)
+    .context(error::ExecuteGrpcQuerySnafu)?;
     Ok((writes, targets))
 }
 
@@ -419,16 +471,33 @@ mod tests {
             Ok(())
         }
 
-        async fn check_exemplar_sources(
+        async fn pre_write_exemplars(
             &self,
-            sources: &BTreeSet<String>,
+            exemplars: &ExemplarBatch,
             ctx: QueryContextRef,
         ) -> Result<()> {
-            assert_eq!(sources, &BTreeSet::from(["metric".into()]));
             self.events
                 .lock()
                 .unwrap()
-                .push(format!("source:{}", ctx.current_schema()));
+                .push(format!("pre:{}", ctx.current_schema()));
+            assert!(!exemplars.is_empty());
+            if let Some(phy) = ctx.extension(PHYSICAL_TABLE_PARAM) {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("{}:{phy}", exemplars.sources().first().unwrap()));
+            } else {
+                assert_eq!(exemplars.sources(), &BTreeSet::from(["metric".into()]));
+            }
+            if self.deny_schema && ctx.current_schema() == "other" {
+                return error::InvalidPromRemoteRequestSnafu {
+                    msg: "denied destination",
+                }
+                .fail();
+            }
+            if let Some(schema) = ctx.extension("resolved_schema") {
+                ctx.set_current_schema(schema);
+            }
             Ok(())
         }
 
@@ -446,7 +515,7 @@ mod tests {
 
         async fn write_exemplars_prepared(
             &self,
-            _: RowInsertRequests,
+            _: ExemplarBatch,
             ctx: QueryContextRef,
         ) -> Result<Output> {
             assert!(ctx.confirmed_writes());
@@ -544,9 +613,66 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn exemplar_preserves_batch_routing_after_preflight() {
-        use crate::http::prom_store::PHYSICAL_TABLE_PARAM;
+    async fn exemplar_preflight_uses_each_series_physical_table() {
+        let handler = Arc::new(Handler::default());
+        let ctx = QueryContext::arc();
+        let batch = |metric: &str, phy: &str| {
+            let mut local = ctx.fork();
+            local.set_extension(PHYSICAL_TABLE_PARAM, phy);
+            (Arc::new(local), metric_request(&[metric], 1))
+        };
+        let mut requests = exemplar_requests(None);
+        let rows = requests.get_mut(&None).unwrap();
+        rows.push(Exemplar {
+            metric: "latency".into(),
+            ..rows[0].clone()
+        });
+        let (writes, _) = prepare(
+            &(handler.clone() as PromStoreProtocolHandlerRef),
+            vec![batch("metric", "phy_b")],
+            vec![batch("latency", "phy_a")],
+            requests,
+            ctx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(writes.len(), 4);
+        let events = handler.events.lock().unwrap();
+        assert!(events.contains(&"metric:phy_b".into()));
+        assert!(events.contains(&"latency:phy_a".into()));
+    }
 
+    #[tokio::test]
+    async fn exemplar_only_series_shares_request_physical_table() {
+        let handler = Arc::new(Handler::default());
+        let mut ctx = QueryContext::with("greptime", "public");
+        ctx.set_extension(PHYSICAL_TABLE_PARAM, "url_phy");
+        let ctx = Arc::new(ctx);
+        let mut requests = exemplar_requests(None);
+        let rows = requests.get_mut(&None).unwrap();
+        rows.push(Exemplar {
+            metric: "only".into(),
+            ..rows[0].clone()
+        });
+        let (writes, _) = prepare(
+            &(handler.clone() as PromStoreProtocolHandlerRef),
+            vec![(ctx.clone(), metric_request(&["metric"], 1))],
+            vec![],
+            requests,
+            ctx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(writes.len(), 2);
+        assert!(matches!(&writes[1].2, PreparedWrite::Exemplars(batch) if batch.len() == 2));
+        assert_eq!(
+            *handler.events.lock().unwrap(),
+            ["pre:public", "pre:public", "metric:url_phy"]
+        );
+    }
+
+    #[tokio::test]
+    async fn exemplar_preserves_batch_routing_after_preflight() {
         let handler: PromStoreProtocolHandlerRef = Arc::new(Handler::default());
         let mut ctx = QueryContext::with("greptime", "public");
         ctx.set_extension("resolved_schema", "tenant");
@@ -580,7 +706,7 @@ mod tests {
             (0, Some("physical_b")),
             (0, None),
             (1, Some("histogram_physical")),
-            (2, None),
+            (2, Some("physical_a")),
         ];
         assert_eq!(writes.len(), expected.len());
         for ((kind, ctx, request), (expected_kind, physical)) in writes.into_iter().zip(expected) {
@@ -589,7 +715,11 @@ mod tests {
             assert_eq!(ctx.current_schema(), "tenant");
             assert!(ctx.confirmed_writes());
             assert_eq!(ctx.write_rows_to_admit("greptime", "tenant", 1), 0);
-            assert_eq!(request.inserts.len(), 1);
+            match request {
+                PreparedWrite::Rows(request) => assert_eq!(request.inserts.len(), 1),
+                PreparedWrite::Exemplars(batch) => assert_eq!(batch.len(), 1),
+                PreparedWrite::Metric(_) => unreachable!(),
+            }
         }
     }
 
@@ -748,7 +878,7 @@ mod tests {
         use common_memory_manager::OnExhaustedPolicy;
         use prost::Message;
 
-        use crate::batcher::logical_table::test_util::{WorkerCommand, submission_batcher};
+        use crate::batcher::logical_table::submission::{WorkerCommand, submission_batcher};
         use crate::http::extractor::PipelineInfo;
         use crate::http::prom_store::{PromStoreState, RemoteWriteQuery, remote_write_v2};
         use crate::prom_remote_write::REMOTE_WRITE_V2_VERSION;
@@ -819,6 +949,7 @@ mod tests {
                     prom_store_handler: handler.clone(),
                     pipeline_handler: None,
                     prom_store_with_metric_engine: true,
+                    store_exemplars: true,
                     prom_validation_mode: PromValidationMode::Strict,
                     pending_rows_batcher: Some(batcher),
                     memory_limiter: limiter.clone(),
@@ -865,10 +996,7 @@ mod tests {
                 response_tx,
                 _completion,
                 ..
-            } = command
-            else {
-                panic!("expected sample submission")
-            };
+            } = command;
             let affected_rows = if successful_writes { 2 } else { 1 };
             ctx.write_progress().unwrap().add_written(affected_rows);
             let progress = WriteProgress {
@@ -941,10 +1069,7 @@ mod tests {
             } else {
                 assert_eq!(outcome.written, [1, 0, 0]);
                 assert_eq!(outcome.cost, 2);
-                assert_eq!(
-                    *events,
-                    ["pre:public", "pre:public", "source:public", "metric"]
-                );
+                assert_eq!(*events, ["pre:public", "pre:public", "metric"]);
             }
         }
     }

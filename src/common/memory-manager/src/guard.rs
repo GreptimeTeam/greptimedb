@@ -17,9 +17,7 @@ use std::{fmt, mem};
 use snafu::ensure;
 use tokio::sync::{OwnedSemaphorePermit, TryAcquireError};
 
-use crate::error::{
-    MemoryAcquireTimeoutSnafu, MemoryLimitExceededSnafu, MemorySemaphoreClosedSnafu, Result,
-};
+use crate::error::{MemoryAcquireTimeoutSnafu, MemoryLimitExceededSnafu, Result};
 use crate::manager::{MemoryMetrics, MemoryQuota, UnlimitedMemoryQuota};
 use crate::policy::OnExhaustedPolicy;
 
@@ -85,6 +83,33 @@ impl<M: MemoryMetrics> MemoryGuard<M> {
         }
     }
 
+    /// Transfer a grant to an independently owned guard without releasing it to waiters.
+    /// Limited quotas round up to whole permits, just as acquisition does.
+    /// Returns `None` without changing the guard if the grant is insufficient.
+    pub fn split_off(&mut self, bytes: u64) -> Option<Self> {
+        if bytes > self.granted_bytes() {
+            return None;
+        }
+        let state = match &mut self.state {
+            GuardState::Limited { quota, permit } => GuardState::Limited {
+                quota: quota.clone(),
+                permit: permit.split(quota.bytes_to_permits(bytes) as usize)?,
+            },
+            GuardState::Unlimited {
+                quota,
+                granted_bytes,
+            } => {
+                *granted_bytes -= bytes;
+                GuardState::Unlimited {
+                    quota: quota.clone(),
+                    granted_bytes: bytes,
+                }
+            }
+            GuardState::Released => return None,
+        };
+        Some(Self { state })
+    }
+
     /// Acquires additional memory, waiting if necessary until enough is available.
     ///
     /// On success, merges the new memory into this guard.
@@ -122,12 +147,7 @@ impl<M: MemoryMetrics> MemoryGuard<M> {
                     }
                 );
 
-                let additional_permit = quota
-                    .semaphore
-                    .clone()
-                    .acquire_many_owned(additional_permits)
-                    .await
-                    .map_err(|_| MemorySemaphoreClosedSnafu.build())?;
+                let additional_permit = quota.acquire_permits(additional_permits).await?;
 
                 permit.merge(additional_permit);
                 quota.update_in_use_metric();

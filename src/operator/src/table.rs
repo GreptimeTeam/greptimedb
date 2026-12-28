@@ -21,6 +21,7 @@ use common_query::error as query_error;
 use common_query::error::Result as QueryResult;
 use session::context::QueryContextRef;
 use snafu::ResultExt;
+use store_api::region_request::RegionCompactRequest;
 use store_api::storage::RegionId;
 use table::requests::{
     BuildIndexTableRequest, CompactTableRequest, DeleteRequest as TableDeleteRequest,
@@ -125,10 +126,11 @@ impl TableMutationHandler for TableMutationOperator {
     async fn compact_region(
         &self,
         region_id: RegionId,
+        request: RegionCompactRequest,
         ctx: QueryContextRef,
     ) -> QueryResult<AffectedRows> {
         self.requester
-            .handle_region_compaction(region_id, ctx)
+            .handle_region_compaction(region_id, request, ctx)
             .await
             .map_err(BoxedError::new)
             .context(query_error::TableMutationSnafu)

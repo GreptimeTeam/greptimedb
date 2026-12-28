@@ -21,7 +21,7 @@ mod inverted;
 use std::sync::Arc;
 
 use common_error::ext::BoxedError;
-use index::target::IndexTarget;
+use index::target::{IndexTarget, JsonPathTarget};
 
 use crate::config::{BloomFilterConfig, FulltextIndexConfig, InvertedIndexConfig};
 use crate::sst::file::FileMeta;
@@ -64,17 +64,20 @@ impl IndexKindHandler for BuiltinIndexHandler {
     }
 }
 
+fn json_path_indexes<'a>(
+    kind: IndexKind,
+    targets: impl Iterator<Item = &'a IndexTarget> + 'a,
+) -> Box<dyn Iterator<Item = (IndexKind, &'a JsonPathTarget)> + 'a> {
+    Box::new(targets.filter_map(move |target| match target {
+        IndexTarget::JsonPath(path) => Some((kind, path)),
+        IndexTarget::ColumnId(_) => None,
+    }))
+}
+
 fn target_column_id(target: &IndexTarget) -> store_api::storage::ColumnId {
     match target {
         IndexTarget::ColumnId(id) => *id,
         IndexTarget::JsonPath(path) => path.column_id(),
-    }
-}
-
-fn column_target_id(target: &IndexTarget) -> Option<store_api::storage::ColumnId> {
-    match target {
-        IndexTarget::ColumnId(id) => Some(*id),
-        IndexTarget::JsonPath(_) => None,
     }
 }
 

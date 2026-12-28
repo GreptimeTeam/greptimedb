@@ -138,6 +138,7 @@ impl TableBoundCodec for JsonlCodec {
                 .map(|(index, column)| (index, column.name.clone()))
                 .collect(),
             started: false,
+            string_state: JsonStringState::default(),
         }))
     }
 }
@@ -155,6 +156,38 @@ struct JsonlRecordParser {
     /// Whether the first non-whitespace byte of the stream has been
     /// seen; only that byte can be a top-level array's `[`.
     started: bool,
+    string_state: JsonStringState,
+}
+
+/// Only distinguishes string content from discarded JSON whitespace. Syntax
+/// validation and record boundaries remain entirely arrow-json's job.
+#[derive(Clone, Copy, Default)]
+struct JsonStringState {
+    quoted: bool,
+    escaped: bool,
+}
+
+impl JsonStringState {
+    fn prefix(&mut self, data: &[u8], budget: usize) -> (usize, usize) {
+        let mut charged = 0;
+        for (i, &byte) in data.iter().enumerate() {
+            if !self.quoted && is_json_whitespace(byte) {
+                continue;
+            }
+            if charged == budget {
+                return (i, charged);
+            }
+            charged += 1;
+            if self.escaped {
+                self.escaped = false;
+            } else if byte == b'"' {
+                self.quoted = !self.quoted;
+            } else if self.quoted && byte == b'\\' {
+                self.escaped = true;
+            }
+        }
+        (data.len(), charged)
+    }
 }
 
 const TOP_LEVEL_ARRAY_HINT: &str = "format jsonl expects newline-delimited JSON objects, one \
@@ -166,7 +199,12 @@ fn is_json_whitespace(byte: u8) -> bool {
 }
 
 impl RecordParser for JsonlRecordParser {
-    fn feed(&mut self, data: &[u8]) -> PgWireResult<Vec<ParsedRow>> {
+    fn plan_input(&self, data: &[u8], budget: usize) -> (usize, usize) {
+        let mut preview = self.string_state;
+        preview.prefix(data, budget)
+    }
+
+    fn decode(&mut self, data: &[u8]) -> PgWireResult<(usize, usize)> {
         if !self.started {
             // Report the most likely misuse of the `json` alias — a
             // top-level array — specifically; arrow-json would only say
@@ -178,34 +216,20 @@ impl RecordParser for JsonlRecordParser {
                 }
             }
         }
-        let mut buf = data;
-        let mut rows = Vec::new();
-        while !buf.is_empty() {
-            // `decode` returns once `batch_size` objects have been
-            // parsed since the last flush, leaving the rest of `buf` for
-            // the next call — which then consumes nothing, so the flush
-            // below runs mid-stream and the loop carries on.
-            let consumed = self.decoder.decode(buf).map_err(decode_error)?;
-            if consumed == 0 {
-                while let Some(batch) = self.decoder.flush().map_err(decode_error)? {
-                    rows.extend(self.flush_batch(&batch)?);
-                }
-            } else {
-                buf = &buf[consumed..];
-            }
-        }
-        Ok(rows)
+        let consumed = self.decoder.decode(data).map_err(decode_error)?;
+        // The decoder may stop at a full batch partway through the preview.
+        Ok(self.string_state.prefix(&data[..consumed], usize::MAX))
     }
 
-    fn finish(&mut self) -> PgWireResult<Vec<ParsedRow>> {
-        // A trailing record without its newline is already complete
-        // (its `}` closed it); a truncated one fails in `flush` with
-        // "Truncated record". `Decoder::decode(&[])` would be a no-op.
-        let mut rows = Vec::new();
-        while let Some(batch) = self.decoder.flush().map_err(decode_error)? {
-            rows.extend(self.flush_batch(&batch)?);
+    fn is_full(&self) -> bool {
+        self.decoder.len() == COPY_IN_FLUSH_ROWS && !self.decoder.has_partial_record()
+    }
+
+    fn flush(&mut self) -> PgWireResult<Vec<ParsedRow>> {
+        match self.decoder.flush().map_err(decode_error)? {
+            Some(batch) => self.flush_batch(&batch),
+            None => Ok(Vec::new()),
         }
-        Ok(rows)
     }
 }
 
@@ -307,6 +331,27 @@ mod tests {
             None => None,
             Some(ValueData::TimestampMillisecondValue(v)) => Some(*v),
             other => panic!("expected timestamp ms, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_jsonl_input_budget_across_chunks() {
+        let record = br#"{"host":"a\"  b\\  ","ts":0}"#;
+        let data = [record.as_slice(), b" \t\r\n", record].concat();
+        for size in 1..=data.len() {
+            let mut parser = new_parser(&columns());
+            let mut total = 0;
+            for mut chunk in data.chunks(size) {
+                while !chunk.is_empty() {
+                    let (len, charge) = parser.plan_input(chunk, 3);
+                    assert!(len > 0 && charge <= 3);
+                    assert_eq!(parser.decode(&chunk[..len]).unwrap(), (len, charge));
+                    total += charge;
+                    chunk = &chunk[len..];
+                }
+            }
+            assert_eq!(total, 2 * record.len());
+            assert_eq!(parser.finish().unwrap().len(), 2);
         }
     }
 
@@ -532,9 +577,8 @@ mod tests {
 
     #[test]
     fn test_jsonl_multi_batch_sweep_flushes_mid_stream() {
-        // More than two full batches, fed in chunks that align with
-        // nothing, so the mid-stream `consumed == 0` flush path in
-        // `feed` is exercised (the records are tiny to keep it quick).
+        // More than two full batches, fed in chunks that can split records,
+        // so batches must be detected and flushed before the stream ends.
         let total = 2 * COPY_IN_FLUSH_ROWS + 137;
         let mut payload = Vec::new();
         for i in 0..total {

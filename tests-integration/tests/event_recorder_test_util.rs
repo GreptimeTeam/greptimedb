@@ -111,6 +111,45 @@ pub(crate) async fn find_eventually_string(
     panic!("timed out waiting for event query: {query}");
 }
 
+/// Returns the id of the latest submitted `event_type` procedure matching `predicate`.
+pub(crate) async fn find_submitted_procedure_id(
+    instance: &Arc<Instance>,
+    event_type: &str,
+    predicate: &str,
+) -> String {
+    find_eventually_string(
+        instance,
+        &format!(
+            r#"SELECT procedure_id
+FROM greptime_private.events
+WHERE type = '{event_type}'
+  AND json_path_match(procedure_trigger, '$.type == "Submitted"')
+  AND {predicate}
+ORDER BY timestamp DESC
+LIMIT 1"#
+        ),
+        "procedure_id",
+    )
+    .await
+}
+
+/// Asserts that the submitted event records a manual procedure issued over gRPC.
+pub(crate) async fn assert_grpc_event_context(
+    instance: &Arc<Instance>,
+    event_type: &str,
+    procedure_id: &str,
+) {
+    let actual = find_eventually_string(
+        instance,
+        &format!(
+            "SELECT json_to_string(event_context) AS event_context FROM greptime_private.events WHERE type = '{event_type}' AND procedure_id = '{procedure_id}' AND json_path_match(procedure_trigger, '$.type == \"Submitted\"')"
+        ),
+        "event_context",
+    )
+    .await;
+    assert_eq!(r#"{"protocol":"grpc","reason":"manual"}"#, actual);
+}
+
 /// Returns the first non-null u32 from `column` once the query produces one.
 pub(crate) async fn find_eventually_u32(
     instance: &Arc<Instance>,

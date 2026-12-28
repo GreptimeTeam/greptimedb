@@ -23,7 +23,6 @@ use common_macro::stack_trace_debug;
 use common_runtime::JoinError;
 use snafu::{Location, Snafu};
 use store_api::storage::RegionId;
-use table::error::Error as TableError;
 use tokio::time::error::Elapsed;
 
 /// Business error of datanode.
@@ -93,32 +92,11 @@ pub enum Error {
         source: common_query::error::Error,
     },
 
-    #[snafu(display("Schema not found: {}", name))]
-    SchemaNotFound {
-        name: String,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display("Missing timestamp column in request"))]
-    MissingTimestampColumn {
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display("Failed to delete value from table: {}", table_name))]
-    Delete {
-        table_name: String,
-        #[snafu(implicit)]
-        location: Location,
-        source: TableError,
-    },
-
     #[snafu(display("Failed to start server"))]
     StartServer {
         #[snafu(implicit)]
         location: Location,
-        source: servers::error::Error,
+        source: servers_api::error::Error,
     },
 
     #[snafu(display("Failed to parse address {}", addr))]
@@ -135,13 +113,6 @@ pub enum Error {
         error: std::io::Error,
     },
 
-    #[snafu(display("Failed to remove directory {}", dir))]
-    RemoveDir {
-        dir: String,
-        #[snafu(source)]
-        error: std::io::Error,
-    },
-
     #[snafu(display("Failed to open log store"))]
     OpenLogStore {
         #[snafu(implicit)]
@@ -152,23 +123,6 @@ pub enum Error {
     #[snafu(display("Invalid query context: {}", reason))]
     InvalidQueryContext {
         reason: String,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display("Invalid SQL, error: {}", msg))]
-    InvalidSql { msg: String },
-
-    #[snafu(display("Illegal primary keys definition: {}", msg))]
-    IllegalPrimaryKeysDef {
-        msg: String,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display("Schema {} already exists", name))]
-    SchemaExists {
-        name: String,
         #[snafu(implicit)]
         location: Location,
     },
@@ -193,27 +147,9 @@ pub enum Error {
         source: BoxedError,
     },
 
-    #[snafu(display("Failed to build http client"))]
-    BuildHttpClient {
-        #[snafu(implicit)]
-        location: Location,
-        #[snafu(source)]
-        error: reqwest::Error,
-    },
-
     #[snafu(display("Missing required field: {}", name))]
     MissingRequiredField {
         name: String,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display(
-        "No valid default value can be built automatically, column: {}",
-        column,
-    ))]
-    ColumnNoneDefaultValue {
-        column: String,
         #[snafu(implicit)]
         location: Location,
     },
@@ -223,7 +159,7 @@ pub enum Error {
         #[snafu(implicit)]
         location: Location,
         #[snafu(source)]
-        source: servers::error::Error,
+        source: servers_api::error::Error,
     },
 
     #[snafu(display("Failed to shutdown instance"))]
@@ -232,12 +168,6 @@ pub enum Error {
         location: Location,
         #[snafu(source)]
         source: BoxedError,
-    },
-
-    #[snafu(display("Payload not exist"))]
-    PayloadNotExist {
-        #[snafu(implicit)]
-        location: Location,
     },
 
     #[snafu(display("Unexpected, violated: {}", violated))]
@@ -475,6 +405,15 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("Failed to remove directory {path}"))]
+    RemoveDir {
+        path: String,
+        #[snafu(source)]
+        error: object_store::Error,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Failed to run object storage probe for provider '{name}' at step '{step}'"))]
     ObjectStoreProbe {
         name: String,
@@ -489,6 +428,13 @@ pub enum Error {
     ObjectStoreProbeTimeout {
         name: String,
         timeout: Duration,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Sketch reader is unavailable for region {region_id}"))]
+    SketchReaderUnavailable {
+        region_id: RegionId,
         #[snafu(implicit)]
         location: Location,
     },
@@ -515,16 +461,8 @@ impl ErrorExt for Error {
 
             DecodeLogicalPlan { source, .. } => source.status_code(),
 
-            Delete { source, .. } => source.status_code(),
-
             InvalidQueryContext { .. }
-            | InvalidSql { .. }
-            | IllegalPrimaryKeysDef { .. }
-            | MissingTimestampColumn { .. }
-            | SchemaNotFound { .. }
-            | SchemaExists { .. }
             | MissingNodeId { .. }
-            | ColumnNoneDefaultValue { .. }
             | MissingRequiredField { .. }
             | RegionEngineNotFound { .. }
             | GcConfigMismatch { .. }
@@ -535,19 +473,15 @@ impl ErrorExt for Error {
             | ObjectStoreWalNotStandalone { .. }
             | BuildDatanode { .. } => StatusCode::InvalidArguments,
 
-            PayloadNotExist { .. }
-            | Unexpected { .. }
-            | SerializeWalOptions { .. }
-            | WatchAsyncTaskChange { .. }
-            | BuildHttpClient { .. } => StatusCode::Unexpected,
+            Unexpected { .. } | SerializeWalOptions { .. } | WatchAsyncTaskChange { .. } => {
+                StatusCode::Unexpected
+            }
 
             AsyncTaskExecute { source, .. } => source.status_code(),
 
-            CreateDir { .. }
-            | RemoveDir { .. }
-            | ShutdownInstance { .. }
-            | DataFusion { .. }
-            | RuntimeJoin { .. } => StatusCode::Internal,
+            CreateDir { .. } | ShutdownInstance { .. } | DataFusion { .. } | RuntimeJoin { .. } => {
+                StatusCode::Internal
+            }
 
             RegionNotFound { .. } => StatusCode::RegionNotFound,
             RegionNotReady { .. } => StatusCode::RegionNotReady,
@@ -557,7 +491,9 @@ impl ErrorExt for Error {
 
             OpenLogStore { source, .. } => source.status_code(),
             MetaClientInit { source, .. } => source.status_code(),
-            UnsupportedOutput { .. } | NotYetImplemented { .. } => StatusCode::Unsupported,
+            UnsupportedOutput { .. }
+            | NotYetImplemented { .. }
+            | SketchReaderUnavailable { .. } => StatusCode::Unsupported,
             HandleRegionRequest { source, .. }
             | GetRegionMetadata { source, .. }
             | HandleBatchOpenRequest { source, .. }
@@ -575,7 +511,7 @@ impl ErrorExt for Error {
             SerializeJson { .. } => StatusCode::Internal,
 
             ObjectStore { source, .. } => source.status_code(),
-            ObjectStoreProbe { .. } | ObjectStoreProbeTimeout { .. } => {
+            ObjectStoreProbe { .. } | ObjectStoreProbeTimeout { .. } | RemoveDir { .. } => {
                 StatusCode::StorageUnavailable
             }
         }
@@ -602,7 +538,6 @@ impl ErrorExt for Error {
                 source.retry_hint()
             }
             DecodeLogicalPlan { source, .. } => source.retry_hint(),
-            Delete { source, .. } => source.retry_hint(),
             AsyncTaskExecute { source, .. } => source.retry_hint(),
             StartServer { source, .. } | ShutdownServer { source, .. } => source.retry_hint(),
             OpenLogStore { source, .. } => source.retry_hint(),
@@ -618,7 +553,7 @@ impl ErrorExt for Error {
             BuildMetricEngine { source, .. } => source.retry_hint(),
             ListStorageSsts { source, .. } => source.retry_hint(),
             ObjectStore { source, .. } => source.retry_hint(),
-            ObjectStoreProbe { error, .. } => {
+            ObjectStoreProbe { error, .. } | RemoveDir { error, .. } => {
                 object_store::error::retry_hint_from_opendal_error(error)
             }
             _ => RetryHint::NonRetryable,

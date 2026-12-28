@@ -27,6 +27,8 @@ use crate::batching_mode::task::{BatchingExecutionGuard, BatchingTask, ExecuteOn
 #[async_trait::async_trait]
 pub trait BatchingExecution: Send + Sync + 'static {
     /// Execute one round while retaining the guard through all task-state updates.
+    /// `max_window_cnt` of `Some(usize::MAX)` asks for every dirty window, as an explicit
+    /// flush does.
     /// An implementation that continues after caller cancellation must retain the
     /// guard with that work and make it stoppable through [`Self::stop`].
     async fn execute_once(

@@ -83,6 +83,8 @@ pub struct StoreConfig {
     pub(crate) setup_mysql: Option<ServiceProvider>,
     pub enable_flat_format: bool,
     pub enable_gc: bool,
+    /// Render `[query] experimental_native_promql = true` into the server config.
+    pub enable_native_promql: bool,
 }
 
 #[derive(Clone)]
@@ -1061,6 +1063,7 @@ mod tests {
                 setup_mysql: None,
                 enable_flat_format: false,
                 enable_gc: false,
+                enable_native_promql: false,
             },
             vec![],
         )
