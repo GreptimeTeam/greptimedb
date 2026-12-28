@@ -3324,11 +3324,52 @@ async fn test_prometheus_native_bare_selector_over_discovery_limit() {
         }
         assert_eq!(expected_len, seen.len(), "missing series: {data}");
     };
-    let assert_one_native_scan = |context: &str| {
+    // One shared scan answers the 1025 bindings: the frontend reads the physical table's regions
+    // through a single merge scan, and every region the analyze stages list plans exactly one
+    // series scan. The projection those region scans carry is each region's own, so only the shape
+    // is asserted.
+    let assert_one_shared_scan = |context: &str| {
+        fn series_scans(node: &Value) -> usize {
+            let mut scans = usize::from(node["name"].as_str() == Some("SeriesScanExec"));
+            if let Some(children) = node["children"].as_array() {
+                scans += children.iter().map(series_scans).sum::<usize>();
+            }
+            scans
+        }
+
         let plan = route.take_plan();
-        let scans = plan_nodes_named(&plan, "SeriesScanExec").len();
         assert!(executes_fused_series(&plan), "{context}: not native");
-        assert_eq!(scans, 1, "{context}: shared scan: {plan:?}");
+        let merges = plan_nodes_named(&plan, "MergeScanExec");
+        assert_eq!(merges.len(), 1, "{context}: one logical scan: {merges:?}");
+        let stages = query::analyze_plan_metrics_to_json_value(&plan, true)
+            .expect("an executed plan's metrics serialize to JSON");
+        let stages = stages
+            .as_array()
+            .expect("plan metrics are a list of stages");
+        let (frontend, regions): (Vec<&Value>, Vec<&Value>) = stages
+            .iter()
+            .partition(|stage| stage["stage"].as_u64() != Some(1));
+        assert_eq!(
+            frontend.len(),
+            1,
+            "{context}: expected one frontend stage: {stages:?}"
+        );
+        assert_eq!(
+            series_scans(&frontend[0]["plan"]),
+            0,
+            "{context}: the frontend planned a scan of its own: {frontend:?}"
+        );
+        assert!(
+            !regions.is_empty(),
+            "{context}: the merge scan planned no region: {stages:?}"
+        );
+        for (region, stage) in regions.iter().enumerate() {
+            assert_eq!(
+                series_scans(&stage["plan"]),
+                1,
+                "{context}: region {region} must plan exactly one scan: {stage:?}"
+            );
+        }
         assert_eq!(route.take_promql_executions(), 1, "{context}: expanded");
     };
 
@@ -3359,7 +3400,7 @@ async fn test_prometheus_native_bare_selector_over_discovery_limit() {
                 assert!(!executes_fused_series(&plan), "{label} {endpoint}");
                 assert_eq!(2, route.take_promql_executions(), "{label} {endpoint}");
             } else {
-                assert_one_native_scan(&format!("{label} {endpoint}"));
+                assert_one_shared_scan(&format!("{label} {endpoint}"));
             }
         }
     }
