@@ -100,8 +100,8 @@ impl DirtyRange {
 /// Finds the files of the given schemas that hold data written since the run
 /// that recorded `previous`.
 ///
-/// Fails when a region has no stable writable leader. A failed detection has no
-/// effect and can be repeated.
+/// Fails when a region has no stable writable leader or uses the object store
+/// WAL. A failed detection has no effect and can be repeated.
 pub async fn detect(
     client: &DatabaseClient,
     schemas: &[String],
@@ -149,6 +149,11 @@ impl Leader {
             .ok()
             .and_then(|options| options["append_mode"].as_bool())
             .context(UnexpectedValueTypeSnafu)
+    }
+
+    fn uses_object_store_wal(&self) -> bool {
+        serde_json::from_str::<Value>(&self.region_options)
+            .is_ok_and(|options| options["wal_options"]["wal.provider"] == "object_store")
     }
 }
 
@@ -441,6 +446,11 @@ fn writable_leader<'a>(
         .map(Vec::as_slice)
         .unwrap_or_default()
     {
+        // After such a region moves to another node, replay can still add files at or
+        // below the watermark, and `region_info` does not show whether it has finished.
+        [leader] if leader.uses_object_store_wal() => {
+            "uses the object store WAL, which incremental exports do not support".to_string()
+        }
         [leader] if leader.state == WRITABLE_LEADER => return Ok(leader),
         [leader] => format!("is in state {}", leader.state),
         [] => "has no leader".to_string(),
@@ -676,10 +686,15 @@ mod tests {
             state: "Leader(Staging)".to_string(),
             ..leader(1, None)
         };
+        let object_store_wal = Leader {
+            region_options: r#"{"append_mode":false,"wal_options":{"wal.provider":"object_store","wal.object_store.prefix":"wal"}}"#.to_string(),
+            ..leader(1, None)
+        };
         for (rows, expected) in [
             (vec![], "has no leader"),
             (vec![leader(1, None), leader(2, None)], "has 2 leaders"),
             (vec![staging], "is in state Leader(Staging)"),
+            (vec![object_store_wal], "uses the object store WAL"),
         ] {
             let leaders = Leaders::from([(REGION.as_u64(), rows)]);
             let mut first = Source::new(None, vec![]);
