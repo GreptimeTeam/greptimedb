@@ -1858,17 +1858,18 @@ pub fn every_target_has_a_single_source(mapping: &HashMap<RegionId, Vec<RegionId
 /// [`StagingPartitionDirective::RejectAllWrites`](crate::region_request::StagingPartitionDirective::RejectAllWrites),
 /// then sends `Delta`. Entering staging again invalidates the base.
 ///
-/// Repeating a completed phase returns the same paths, and repeating one that still runs fails as
-/// busy. A `Base` for other new regions replaces the current one, even while that one runs. The
-/// `Delta` of the replaced base then fails.
+/// Repeating a completed phase returns the same paths while the export lasts and the source has a
+/// valid lease: a `Base` until the source enters staging, a `Delta` in the staging session in which
+/// it ran. Repeating a phase that still runs fails as busy. A `Base` for other new regions replaces
+/// the current export, even while its base runs. The `Delta` of the replaced one then fails.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SplitPhase {
     /// Export every file while the source keeps serving writes and flushes.
     ///
     /// Once admitted, the source starts no compaction and publishes no new checkpoint; the export
-    /// waits for one that is past cancellation. This ends when the request fails, when the region
-    /// instance goes away, or with a Leader lease from a heartbeat sent at or after the admission.
-    /// The route must therefore already grant only StagingLeader.
+    /// waits for one that is past cancellation. Both pauses and the export end when the request
+    /// fails, when the region instance goes away, or with a Leader lease from a heartbeat sent at or
+    /// after the admission. The route must therefore already grant only StagingLeader.
     Base,
     /// Export the files that the source added after the base, and the base files whose index was
     /// rebuilt since.

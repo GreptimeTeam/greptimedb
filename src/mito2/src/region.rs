@@ -731,12 +731,7 @@ impl MitoRegion {
         paths: HashMap<RegionId, String>,
     ) -> Result<()> {
         let _fence = self.lock_split_base(export)?;
-        ensure!(
-            export.base.set((base, paths)).is_ok(),
-            RegionBusySnafu {
-                region_id: self.region_id
-            }
-        );
+        export.base.get_or_init(|| (base, paths));
         Ok(())
     }
 

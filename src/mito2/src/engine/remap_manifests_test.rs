@@ -1221,8 +1221,20 @@ async fn test_split_that_ended_fails_running_delta(#[case] expired: bool) {
 enum LostFlush {
     Before,
     BeforeAndRetried,
+    /// An update that cannot have landed follows the lost flush.
+    BeforeRejectedUpdate,
     During,
+    /// The base has failed to look for a newer manifest and tries to load the one in storage.
+    DuringLoad,
     After,
+}
+
+/// Fails an update of the source that cannot have landed.
+async fn reject_update(faults: &DeltaFaults, region: &MitoRegionRef) {
+    faults.reject_next_write();
+    let mut manager = region.manifest_ctx.manifest_manager.write().await;
+    let update = manager.update(crate::test_util::nop_action(), false);
+    update.await.unwrap_err();
 }
 
 /// A flush can fail although its update landed. Its rows then stay in the memtable and the next
@@ -1231,8 +1243,11 @@ enum LostFlush {
 #[case::before_base(LostFlush::Before, false)]
 #[case::before_base_without_storage(LostFlush::Before, true)]
 #[case::flushed_again_before_base(LostFlush::BeforeAndRetried, false)]
+#[case::rejected_update_before_base(LostFlush::BeforeRejectedUpdate, false)]
 #[case::during_base(LostFlush::During, false)]
 #[case::during_base_without_storage(LostFlush::During, true)]
+#[case::during_load(LostFlush::DuringLoad, false)]
+#[case::during_load_without_storage(LostFlush::DuringLoad, true)]
 #[case::after_base(LostFlush::After, false)]
 #[tokio::test]
 async fn test_split_exports_rows_of_lost_flush_once(
@@ -1256,8 +1271,9 @@ async fn test_split_exports_rows_of_lost_flush_once(
         put_rows(&engine, SPLIT_SOURCE, rows.clone()).await;
         faults.lose_next_response();
         let flush = RegionRequest::Flush(Default::default());
-        let lost = engine.handle_request(SPLIT_SOURCE, flush).await;
-        lost.unwrap_err();
+        let lost = engine.handle_request(SPLIT_SOURCE, flush);
+        let lost = tokio::time::timeout(Duration::from_secs(5), lost).await;
+        lost.expect("the flush waited for the base").unwrap_err();
         faults.fail_lists(base_cannot_read_storage);
     };
 
@@ -1272,10 +1288,28 @@ async fn test_split_exports_rows_of_lost_flush_once(
             flush_region(&engine, SPLIT_SOURCE, None).await;
             export_base.await
         }
+        LostFlush::BeforeRejectedUpdate => {
+            lose_flush().await;
+            reject_update(&faults, &region).await;
+            export_base.await
+        }
         LostFlush::During => {
             faults.list_gate.arm();
             let (base, ()) = tokio::join!(export_base, async {
                 // The base has read the installed manifest and looks for a newer one in storage.
+                faults.list_gate.wait_entered().await;
+                lose_flush().await;
+                faults.list_gate.release();
+            });
+            base
+        }
+        LostFlush::DuringLoad => {
+            faults.fail_lists(true);
+            faults.list_gate.arm();
+            let (base, ()) = tokio::join!(export_base, async {
+                faults.list_gate.wait_entered().await;
+                faults.list_gate.arm();
+                faults.list_gate.release();
                 faults.list_gate.wait_entered().await;
                 lose_flush().await;
                 faults.list_gate.release();
@@ -1322,10 +1356,7 @@ async fn test_split_export_reads_newer_manifest(#[case] rejected_update: bool) {
     let dir = region.access_layer().build_region_dir(SPLIT_SOURCE);
     let installed = region.manifest_ctx.manifest_version().await;
     if rejected_update {
-        faults.reject_next_write();
-        let mut manager = region.manifest_ctx.manifest_manager.write().await;
-        let update = manager.update(crate::test_util::nop_action(), false);
-        update.await.unwrap_err();
+        reject_update(&faults, &region).await;
     }
     let publish_file = async |version| {
         let file_id = FileId::random();
