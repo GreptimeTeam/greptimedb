@@ -46,6 +46,8 @@ use common_datasource::compression::CompressionType;
 use common_runtime::Runtime;
 use common_runtime::runtime::RuntimeTrait;
 use common_telemetry::warn;
+use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion_expr::Expr;
 use datatypes::arrow::buffer::BooleanBuffer;
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::types::json_type::JsonNativeType;
@@ -648,8 +650,7 @@ pub(crate) struct PrefilterKey {
     row_group_idx: u32,
     row_selection: Option<Arc<Vec<PrefilterRowSelector>>>,
     schema_version: u64,
-    filter_exprs: SmallVec<[String; 1]>,
-    mem_usage: usize,
+    filter_exprs: SmallVec<[Arc<Expr>; 1]>,
 }
 
 impl PrefilterKey {
@@ -671,19 +672,8 @@ impl PrefilterKey {
         row_group_idx: u32,
         row_selection: Option<Arc<Vec<PrefilterRowSelector>>>,
         schema_version: u64,
-        filter_exprs: SmallVec<[String; 1]>,
+        filter_exprs: SmallVec<[Arc<Expr>; 1]>,
     ) -> Self {
-        let row_selection_bytes = row_selection
-            .as_ref()
-            .map(|selection| selection.len() * mem::size_of::<PrefilterRowSelector>())
-            .unwrap_or(0);
-        let spilled_expr_bytes = if filter_exprs.spilled() {
-            filter_exprs.capacity() * mem::size_of::<String>()
-        } else {
-            0
-        };
-        let expr_bytes = filter_exprs.iter().map(|s| s.capacity()).sum::<usize>();
-
         Self {
             narthex_block: None,
             file_id,
@@ -691,36 +681,44 @@ impl PrefilterKey {
             row_selection,
             schema_version,
             filter_exprs,
-            mem_usage: mem::size_of::<Self>()
-                + row_selection_bytes
-                + spilled_expr_bytes
-                + expr_bytes,
         }
     }
 
     fn mem_usage(&self) -> usize {
-        use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
-        use datafusion_expr::Expr;
-
-        let mut bytes = self.mem_usage;
+        let mut bytes = mem::size_of::<Self>();
+        if let Some(selection) = &self.row_selection {
+            bytes += selection.len() * mem::size_of::<PrefilterRowSelector>();
+        }
+        if self.filter_exprs.spilled() {
+            bytes += self.filter_exprs.capacity() * mem::size_of::<Arc<Expr>>();
+        }
+        for predicate in &self.filter_exprs {
+            bytes += 2 * mem::size_of::<usize>() + prefilter_expr_size(predicate);
+        }
         if let Some(block) = &self.narthex_block {
             for predicate in block.predicates.iter() {
-                predicate
-                    .apply(|node| {
-                        bytes += size_of::<Expr>()
-                            + match node {
-                                Expr::Literal(value, _) => value.size() - mem::size_of_val(value),
-                                Expr::Column(column) => column.name.capacity(),
-                                Expr::Cast(cast) => cast.field.size(),
-                                _ => 0,
-                            };
-                        Ok(TreeNodeRecursion::Continue)
-                    })
-                    .expect("size calculation is infallible");
+                bytes += prefilter_expr_size(predicate);
             }
         }
         bytes
     }
+}
+
+fn prefilter_expr_size(predicate: &Expr) -> usize {
+    let mut bytes = 0;
+    predicate
+        .apply(|node| {
+            bytes += size_of::<Expr>()
+                + match node {
+                    Expr::Literal(value, _) => value.size() - mem::size_of_val(value),
+                    Expr::Column(column) => column.name.capacity(),
+                    Expr::Cast(cast) => cast.field.size(),
+                    _ => 0,
+                };
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .expect("size calculation is infallible");
+    bytes
 }
 
 type PrefilterResultCache = Cache<PrefilterKey, Arc<BooleanBuffer>>;
@@ -2531,6 +2529,8 @@ mod tests {
 
     use api::v1::SemanticType;
     use api::v1::index::{BloomFilterMeta, InvertedIndexMetas};
+    use datafusion_common::ScalarValue;
+    use datafusion_expr::{col, lit};
     use datatypes::schema::ColumnSchema;
     use datatypes::vectors::Int64Vector;
     use parquet::file::page_index::offset_index::{OffsetIndexMetaData, PageLocation};
@@ -3626,7 +3626,7 @@ mod tests {
             0,
             None,
             1,
-            SmallVec::from_vec(vec!["tag_0 IN ([a])".to_string()]),
+            SmallVec::from_vec(vec![Arc::new(col("tag_0").in_list(vec![lit("a")], false))]),
         );
         let selection = Arc::new(BooleanBuffer::new_set(3));
 
@@ -3635,7 +3635,7 @@ mod tests {
 
         let cache = Arc::new(
             CacheManager::builder()
-                .prefilter_result_cache_size(1000)
+                .prefilter_result_cache_size(4096)
                 .build(),
         );
         assert!(cache.get_prefilter_result(&key).is_none());
@@ -3672,7 +3672,7 @@ mod tests {
             0,
             row_selection.clone(),
             1,
-            SmallVec::from_vec(vec!["tag_0 IN ([a])".to_string()]),
+            SmallVec::from_vec(vec![Arc::new(col("tag_0").in_list(vec![lit("a")], false))]),
         );
 
         assert_ne!(
@@ -3682,7 +3682,7 @@ mod tests {
                 0,
                 row_selection.clone(),
                 1,
-                SmallVec::from_vec(vec!["tag_0 IN ([a])".to_string()])
+                SmallVec::from_vec(vec![Arc::new(col("tag_0").in_list(vec![lit("a")], false))])
             )
         );
         assert_ne!(
@@ -3692,7 +3692,7 @@ mod tests {
                 1,
                 row_selection.clone(),
                 1,
-                SmallVec::from_vec(vec!["tag_0 IN ([a])".to_string()])
+                SmallVec::from_vec(vec![Arc::new(col("tag_0").in_list(vec![lit("a")], false))])
             )
         );
         assert_ne!(
@@ -3702,7 +3702,7 @@ mod tests {
                 0,
                 other_row_selection,
                 1,
-                SmallVec::from_vec(vec!["tag_0 IN ([a])".to_string()])
+                SmallVec::from_vec(vec![Arc::new(col("tag_0").in_list(vec![lit("a")], false))])
             )
         );
         assert_ne!(
@@ -3712,7 +3712,7 @@ mod tests {
                 0,
                 row_selection.clone(),
                 1,
-                SmallVec::from_vec(vec!["tag_0 IN ([b])".to_string()])
+                SmallVec::from_vec(vec![Arc::new(col("tag_0").in_list(vec![lit("b")], false))])
             )
         );
         assert_ne!(
@@ -3722,7 +3722,7 @@ mod tests {
                 0,
                 row_selection.clone(),
                 2,
-                SmallVec::from_vec(vec!["tag_0 IN ([a])".to_string()])
+                SmallVec::from_vec(vec![Arc::new(col("tag_0").in_list(vec![lit("a")], false))])
             )
         );
         let pk_group = PrefilterKey::new(
@@ -3731,11 +3731,31 @@ mod tests {
             row_selection,
             1,
             SmallVec::from_vec(vec![
-                "tag_0 IN ([a])".to_string(),
-                "tag_1 IN ([x])".to_string(),
+                Arc::new(col("tag_0").in_list(vec![lit("a")], false)),
+                Arc::new(col("tag_1").in_list(vec![lit("x")], false)),
             ]),
         );
         assert_ne!(base, pk_group);
+    }
+
+    #[test]
+    fn test_prefilter_key_weight_accounts_for_expression_allocations() {
+        let value = "a".repeat(4096);
+        let mut reserved = String::with_capacity(8192);
+        reserved.push_str(&value);
+        let expr = |value| Arc::new(Expr::Literal(ScalarValue::Utf8View(Some(value)), None));
+        let file_id = FileId::random();
+        let key =
+            |value| PrefilterKey::new(file_id, 0, None, 1, SmallVec::from_vec(vec![expr(value)]));
+        let compact = key(value);
+        let oversized = key(reserved);
+        let capacity = |key: &PrefilterKey| match key.filter_exprs[0].as_ref() {
+            Expr::Literal(ScalarValue::Utf8View(Some(value)), _) => value.capacity(),
+            _ => unreachable!(),
+        };
+        assert!(capacity(&oversized) > capacity(&compact));
+        assert!(oversized.mem_usage() > compact.mem_usage());
+        assert!(compact.mem_usage() >= 4096);
     }
 
     #[test]
