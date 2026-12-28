@@ -292,7 +292,7 @@ mod tests {
                 assert!(
                     crate::test_util::try_execute_sql(
                         instance,
-                        "SELECT COUNT(*) FROM greptime_metrics_exemplars",
+                        "SELECT COUNT(*) FROM greptime_physical_table_metrics_exemplar",
                     )
                     .await
                     .is_err(),
@@ -425,7 +425,7 @@ mod tests {
         }
 
         let wide_tags_ddl = format!(
-            "CREATE TABLE greptime_metrics_exemplars (__table_id INT UNSIGNED NOT NULL, __tsid BIGINT UNSIGNED NOT NULL, greptime_metric STRING, greptime_timestamp TIMESTAMP(9) TIME INDEX, greptime_value DOUBLE, greptime_exemplar_labels JSON2, job STRING, {}, PRIMARY KEY (__table_id, __tsid, greptime_metric, job, {})) ENGINE=mito WITH ('append_mode'='true', 'primary_key_encoding'='sparse')",
+            "CREATE TABLE probe_physical_metrics_exemplar (__table_id INT UNSIGNED NOT NULL, __tsid BIGINT UNSIGNED NOT NULL, greptime_metric STRING, greptime_timestamp TIMESTAMP(9) TIME INDEX, greptime_value DOUBLE, greptime_exemplar_labels JSON2, job STRING, {}, PRIMARY KEY (__table_id, __tsid, greptime_metric, job, {})) ENGINE=mito WITH ('append_mode'='true', 'primary_key_encoding'='sparse')",
             names
                 .iter()
                 .map(|n| format!("{n} STRING"))
@@ -436,7 +436,7 @@ mod tests {
         // Wide destination JSON2 type hints still expand per hinted field at conversion time
         // and must be rejected non-blockingly under the 4 MiB quota.
         let wide_hints_ddl = format!(
-            "CREATE TABLE greptime_metrics_exemplars (__table_id INT UNSIGNED NOT NULL, __tsid BIGINT UNSIGNED NOT NULL, greptime_metric STRING, greptime_timestamp TIMESTAMP(9) TIME INDEX, greptime_value DOUBLE, greptime_exemplar_labels JSON2(max_auto_expanded_paths=0, trace_id STRING, {hints}), job STRING, PRIMARY KEY (__table_id, __tsid, greptime_metric, job)) ENGINE=mito WITH ('append_mode'='true', 'primary_key_encoding'='sparse')"
+            "CREATE TABLE probe_physical_metrics_exemplar (__table_id INT UNSIGNED NOT NULL, __tsid BIGINT UNSIGNED NOT NULL, greptime_metric STRING, greptime_timestamp TIMESTAMP(9) TIME INDEX, greptime_value DOUBLE, greptime_exemplar_labels JSON2(max_auto_expanded_paths=0, trace_id STRING, {hints}), job STRING, PRIMARY KEY (__table_id, __tsid, greptime_metric, job)) ENGINE=mito WITH ('append_mode'='true', 'primary_key_encoding'='sparse')"
         );
 
         let requests = [
@@ -452,7 +452,7 @@ mod tests {
         for (ddl, reject) in [(&wide_tags_ddl, false), (&wide_hints_ddl, true)] {
             instance
                 .do_query(
-                    "DROP TABLE IF EXISTS greptime_metrics_exemplars",
+                    "DROP TABLE IF EXISTS probe_physical_metrics_exemplar",
                     QueryContext::arc(),
                 )
                 .await
@@ -492,7 +492,7 @@ mod tests {
                 .unwrap();
                 let output = instance
                     .do_query(
-                        "SELECT COUNT(*) FROM greptime_metrics_exemplars",
+                        "SELECT COUNT(*) FROM probe_physical_metrics_exemplar",
                         QueryContext::arc(),
                     )
                     .await
