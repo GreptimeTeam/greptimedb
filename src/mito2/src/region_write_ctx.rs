@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::{iter, mem};
 
 use api::v1::{BulkWalEntry, Mutation, OpType, Rows, WalEntry, WriteHint};
+use common_telemetry::error;
 use common_time::Timestamp;
 use futures::stream::{FuturesUnordered, StreamExt};
 use itertools::Itertools;
@@ -378,6 +379,16 @@ impl RegionWriteCtx {
                 .decoded_bytes()
                 .saturating_sub(prev_decoded_bytes);
             written_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+        }
+        if self.source == WriteSource::WalReplay {
+            // A replay has no waiter to answer.
+            let notifiers = self.wal_notifiers.iter().chain(&self.bulk_notifiers);
+            for err in notifiers.filter_map(|notify| notify.err.as_ref()) {
+                error!(
+                    err; "Failed to replay a write to the memtable, region: {}, entry id: {}",
+                    self.region_id, self.next_entry_id - 1
+                );
+            }
         }
         self.publish_sequence_and_entry_id();
     }
@@ -1815,7 +1826,8 @@ mod tests {
         }
     }
 
-    /// A delete between two puts of a shared part must hide the value of the first one.
+    /// A delete between two puts of a shared part must hide the value of the first one, and
+    /// the memtable must not report `put_only`.
     #[tokio::test]
     async fn test_delete_in_shared_part() {
         let mut ctx = new_write_ctx(&new_last_non_null_region());
@@ -1823,6 +1835,10 @@ mod tests {
         ctx.wal_entry.mutations[1].op_type = OpType::Delete as i32;
         ctx.write_memtables().await;
         assert_eq!([None], merged_values(&ctx)[..]);
+        for (memtable, _) in ctx.version.memtables.list_memtables_with_time_ranges() {
+            let ranges = memtable.ranges(None, RangesOptions::default()).unwrap();
+            assert!(ranges.ranges.values().all(|range| !range.stats().put_only));
+        }
         drop(ctx);
         for waiter in waiters {
             assert_eq!(1, waiter.await.unwrap().unwrap());

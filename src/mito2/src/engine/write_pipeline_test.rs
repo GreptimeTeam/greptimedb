@@ -747,7 +747,7 @@ async fn test_rejected_write_leaves_nothing_in_flight() {
         let rejected = send_request(&engine, region_id, RegionRequest::Put(request));
         assert_eq!(1, wait_paused(paused).await);
         resume.send(()).unwrap();
-        wait_refused(rejected, StatusCode::InvalidArguments).await;
+        wait_refused(rejected, StatusCode::RequestOutdated).await;
     }
 
     log_store.release_creates();

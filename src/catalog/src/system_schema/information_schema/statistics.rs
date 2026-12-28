@@ -37,7 +37,7 @@ use session::context::QueryContextRef;
 use snafu::{OptionExt, ResultExt};
 use store_api::sst_entry::{
     PUFFIN_INDEX_TYPE_BLOOM_FILTER, PUFFIN_INDEX_TYPE_FULLTEXT_BLOOM,
-    PUFFIN_INDEX_TYPE_FULLTEXT_NATIVE, PUFFIN_INDEX_TYPE_INVERTED,
+    PUFFIN_INDEX_TYPE_FULLTEXT_INVERTED, PUFFIN_INDEX_TYPE_INVERTED,
 };
 use store_api::storage::{ScanRequest, TableId};
 
@@ -313,7 +313,7 @@ impl InformationSchemaStatisticsBuilder {
                     {
                         let greptime_index_type = match options.backend {
                             FulltextBackend::Bloom => PUFFIN_INDEX_TYPE_FULLTEXT_BLOOM,
-                            FulltextBackend::Tantivy => PUFFIN_INDEX_TYPE_FULLTEXT_NATIVE,
+                            FulltextBackend::Tantivy => PUFFIN_INDEX_TYPE_FULLTEXT_INVERTED,
                         };
                         let index_name =
                             column_index_name(CONSTRAINT_NAME_FULLTEXT_INDEX, &column.name);

@@ -390,9 +390,7 @@ impl MetadataTagPlan {
             }
             time_only.push(*expr);
         }
-        if !time_only.is_empty()
-            && !super::scan_range_implies_time_conjuncts(context.as_ref(), &time_only)
-        {
+        if !time_only.is_empty() && !super::scan_range_implies_time_conjuncts(input, &time_only) {
             return Err(invalid(
                 "metadata tag scan time predicate is not implied by the scan range",
             ));
@@ -732,6 +730,7 @@ pub(crate) async fn open_sources(
                     .map(|reader| PreparedSamplesSource {
                         reader: Arc::new(reader),
                         file_id: Some(file.file_id()),
+                        time_range: Some(file.time_range()),
                     })
             })
             .buffered(MAX_CONCURRENT_OPENS)
@@ -747,11 +746,12 @@ pub(crate) async fn open_sources(
             if context.is_file_range_index(*index) || !seen.insert(index.index) {
                 continue;
             }
-            let mut add_source = |source| {
+            let mut add_source = |source: MemtableSource, time_range: Option<FileTimeRange>| {
                 let discovery = MemtableSeriesReader::new(&context.input, source, pool.clone());
                 samples.push(PreparedSamplesSource {
                     reader: discovery.samples.clone(),
                     file_id: None,
+                    time_range,
                 });
                 series.push_back((Box::new(discovery), None));
             };
@@ -759,11 +759,12 @@ pub(crate) async fn open_sources(
             if let Some(ExtensionRange::Narthex(reader)) =
                 context.input.extension_range(index.index)
             {
-                add_source(MemtableSource::Remote(reader.clone()));
+                add_source(MemtableSource::Remote(reader.clone()), None);
                 continue;
             }
+            let time_range = context.input.memtables[index.index].container_time_range();
             for range in context.input.build_mem_ranges(*index) {
-                add_source(MemtableSource::Local(range));
+                add_source(MemtableSource::Local(range), time_range);
             }
         }
     }

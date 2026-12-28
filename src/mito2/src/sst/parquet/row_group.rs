@@ -52,6 +52,8 @@ pub struct ParquetFetchMetricsData {
     pub prefilter_cost: std::time::Duration,
     /// Number of rows filtered out by prefiltering.
     pub prefilter_filtered_rows: usize,
+    /// Number of proven rows a time-index Top-K excluded from the full projection.
+    pub time_topk_filtered_rows: usize,
 }
 
 impl ParquetFetchMetricsData {
@@ -90,6 +92,7 @@ impl std::fmt::Debug for ParquetFetchMetrics {
             total_fetch_elapsed,
             prefilter_cost,
             prefilter_filtered_rows,
+            time_topk_filtered_rows,
         } = *data;
 
         write!(f, "{{")?;
@@ -158,6 +161,13 @@ impl std::fmt::Debug for ParquetFetchMetrics {
                 prefilter_filtered_rows
             )?;
         }
+        if time_topk_filtered_rows > 0 {
+            write!(
+                f,
+                ", \"time_topk_filtered_rows\":{}",
+                time_topk_filtered_rows
+            )?;
+        }
 
         write!(f, "}}")
     }
@@ -187,6 +197,7 @@ impl ParquetFetchMetrics {
             total_fetch_elapsed,
             prefilter_cost,
             prefilter_filtered_rows,
+            time_topk_filtered_rows,
         } = *other.data.lock().unwrap();
 
         let mut data = self.data.lock().unwrap();
@@ -205,6 +216,7 @@ impl ParquetFetchMetrics {
         data.total_fetch_elapsed += total_fetch_elapsed;
         data.prefilter_cost += prefilter_cost;
         data.prefilter_filtered_rows += prefilter_filtered_rows;
+        data.time_topk_filtered_rows += time_topk_filtered_rows;
     }
 }
 

@@ -2352,6 +2352,35 @@ async fn native_result_rows(output: Output) -> Vec<(i64, String, f64)> {
     native_rows(output, Some("host")).await
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_histogram_quantile_missing_table_returns_no_rows() {
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_histogram_quantile_missing_table",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+
+    for expression in [
+        r#"histogram_quantile(0.95, sum by(le, value) (avg_over_time(absent_fixture_bucket{job="x",env=~"y",value=~"foo"}[2m] offset 2m))) > 5"#,
+        r#"histogram_quantile(0.95, sum by(le, value) (avg_over_time(absent_fixture_bucket{job="x",env=~"y",value="foo"}[2m] offset 2m))) > 0.5"#,
+    ] {
+        let sql = format!("TQL EVAL (0, 0, '1s') {expression}");
+        observer.clear();
+        let output = native_tql_output(&instance, &sql, true).await;
+        let batches = rows_batches(output).await;
+        assert_eq!(
+            batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+            0,
+            "{sql}"
+        );
+        assert_eq!(
+            observer.answering_node().as_deref(),
+            Some("FusedSeriesExec"),
+            "{sql}"
+        );
+    }
+}
+
 /// An append-mode table writes one series and timestamp twice - `(a, 1000)` as both `1` and `5` -
 /// and both routes answer `5`: the merge order puts the row written last first, so the raw stream
 /// and the existing plan collapse the tie to it.
@@ -9418,7 +9447,7 @@ async fn native_promql_label_rewrites_reach_the_native_route_and_keep_prometheus
     // that at each evaluation point exactly one of them holds a value.
     execute_all(
         &instance,
-        "CREATE TABLE probe_phy (ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric WITH ('physical_metric_table'='true'); \
+        "CREATE TABLE probe_phy (ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric WITH ('physical_metric_table'='true', 'metric_table_partitions'='1'); \
          CREATE TABLE probe (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY(host)) ENGINE=metric WITH ('on_physical_table'='probe_phy'); \
          CREATE TABLE probe_time (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY(host)) ENGINE=metric WITH ('on_physical_table'='probe_phy'); \
          CREATE TABLE probe_two (host STRING, dc STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY(host, dc)) ENGINE=metric WITH ('on_physical_table'='probe_phy'); \
@@ -12096,7 +12125,7 @@ async fn assert_native_promql_discovery_names_each_metric_it_reads(
         &format!(
             r#"
             CREATE TABLE {physical} (job STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (job))
-                ENGINE=metric WITH ("physical_metric_table" = "true"{physical_options});
+                ENGINE=metric WITH ("physical_metric_table" = "true", "metric_table_partitions" = "1"{physical_options});
             CREATE TABLE {alpha} (job STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (job))
                 ENGINE=metric WITH ("on_physical_table" = "{physical}");
             CREATE TABLE {beta} (job STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (job))
@@ -12291,7 +12320,7 @@ async fn native_promql_discovery_shared_scan_scale(
         instance,
         &format!(
             "CREATE TABLE {physical} (job STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (job)) \
-             ENGINE=metric WITH (\"physical_metric_table\" = \"true\", \"sst_format\" = \"narthex\")"
+             ENGINE=metric WITH (\"physical_metric_table\" = \"true\", \"metric_table_partitions\" = \"1\", \"sst_format\" = \"narthex\")"
         ),
         QueryContext::arc(),
     )
@@ -12488,7 +12517,7 @@ async fn native_promql_discovery_keeps_heterogeneous_logical_tags() {
         &instance,
         r#"
         CREATE TABLE native_ht_phy (ts TIMESTAMP TIME INDEX, val DOUBLE)
-            ENGINE=metric WITH ("physical_metric_table" = "true", "sst_format" = "narthex");
+            ENGINE=metric WITH ("physical_metric_table" = "true", "metric_table_partitions" = "1", "sst_format" = "narthex");
         CREATE TABLE native_ht_alpha (job STRING, pod STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (job, pod))
             ENGINE=metric WITH ("on_physical_table" = "native_ht_phy");
         CREATE TABLE native_ht_beta (job STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (job))
@@ -12554,7 +12583,7 @@ async fn native_promql_zero_match_or_real_tql() {
         &instance,
         r#"
         CREATE TABLE zero_match_phy (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (host))
-            ENGINE=metric WITH ("physical_metric_table" = "true");
+            ENGINE=metric WITH ("physical_metric_table" = "true", "metric_table_partitions" = "1");
         CREATE TABLE alpha_total (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (host))
             ENGINE=metric WITH ("on_physical_table" = "zero_match_phy");
         INSERT INTO alpha_total (host, ts, val) VALUES
@@ -15242,7 +15271,7 @@ async fn native_promql_rate_and_abs_rate_match_legacy_across_storage_encodings()
         ),
         (
             "native_rate_sparse",
-            "CREATE TABLE native_rate_sparse_phy (ts TIMESTAMP(3) TIME INDEX, val DOUBLE) ENGINE=metric WITH ('physical_metric_table' = 'true', 'primary_key_encoding' = 'sparse'); CREATE TABLE native_rate_sparse (host STRING, ts TIMESTAMP(3) TIME INDEX, val DOUBLE, PRIMARY KEY (host)) ENGINE=metric WITH ('on_physical_table' = 'native_rate_sparse_phy')",
+            "CREATE TABLE native_rate_sparse_phy (ts TIMESTAMP(3) TIME INDEX, val DOUBLE) ENGINE=metric WITH ('physical_metric_table' = 'true', 'metric_table_partitions' = '1', 'primary_key_encoding' = 'sparse'); CREATE TABLE native_rate_sparse (host STRING, ts TIMESTAMP(3) TIME INDEX, val DOUBLE, PRIMARY KEY (host)) ENGINE=metric WITH ('on_physical_table' = 'native_rate_sparse_phy')",
             "native_rate_sparse_phy",
             PrimaryKeyEncoding::Sparse,
             true,
@@ -15820,7 +15849,7 @@ const CTE_NATIVE_FIXTURE: &str = r#"
 CREATE TABLE cte_native_phy (
     ts TIMESTAMP TIME INDEX,
     val DOUBLE
-) ENGINE=metric WITH ("physical_metric_table" = "true");
+) ENGINE=metric WITH ("physical_metric_table" = "true", "metric_table_partitions" = "1");
 CREATE TABLE cte_native (
     host STRING,
     ts TIMESTAMP TIME INDEX,
@@ -16725,15 +16754,14 @@ async fn native_promql_answers_mito_cross_table_grouping_by_metric_name() {
     );
 }
 
-/// `count_values` over a union: a grouping by metric name answers, an outer fold over one refuses.
+/// `count_values` over a union answers natively for a grouping by metric name and by an absent
+/// label.
 ///
 /// `by (__name__)` folds the two inputs into two groups that differ only in their metric name;
-/// `by (val)` names a label no series carries, so both inputs fall into one group and the outer
-/// `sum` folds what `count_values` wrote there - that fold over a two-input tree is the shape the
-/// runtime does not execute, so the route refuses it and the existing planner's label set for it is
-/// what this test pins.
+/// `by (val)` names a label no series carries, so both inputs fall into one group, which
+/// `count_values` and an outer `sum` over it both run on the native route.
 #[tokio::test(flavor = "multi_thread")]
-async fn native_promql_declines_count_values_groupings_over_a_union() {
+async fn native_promql_answers_count_values_groupings_over_a_union() {
     common_telemetry::init_default_ut_logging();
     let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
         "native_promql_count_values_groups",
@@ -16766,9 +16794,11 @@ async fn native_promql_declines_count_values_groupings_over_a_union() {
 
     // `count_values` writes the value it counted into the label the first argument names, so each
     // row carries that label beside the group's own labels. `val` is no label of either series, so
-    // the second query groups both inputs together and counts each of them once.
-    let by_name = r#"count_values by (__name__) ("sample", native_cv_demo{host="a"} or native_cv_other{host="b"})"#;
-    let by_field = r#"sum(count_values by (val) ("sample", native_cv_demo{host="a"} or native_cv_other{host="b"}))"#;
+    // the `by (val)` queries group both inputs together and count each of them once.
+    let pair = r#"native_cv_demo{host="a"} or native_cv_other{host="b"}"#;
+    let by_name = format!(r#"count_values by (__name__) ("sample", {pair})"#);
+    let by_field_inner = format!(r#"count_values by (val) ("sample", {pair})"#);
+    let by_field = format!("sum({by_field_inner})");
     let counted = |name: &str| {
         std::collections::BTreeMap::from([
             ("__name__".to_string(), name.to_string()),
@@ -16800,14 +16830,29 @@ async fn native_promql_declines_count_values_groupings_over_a_union() {
     );
 
     let sql = format!("TQL EVAL (0, 0, '1s') {by_field}");
-    assert_native_decline(&instance, &sql, "runtime_refuses_the_tree", by_field).await;
-    // The existing planner answers the shape, and its label set is the one this test pins.
-    let (_, legacy_rows) =
-        native_labelled_rows(native_tql_output(&instance, &sql, false).await).await;
+    observer.clear();
+    let (_, native_rows) =
+        native_labelled_rows(native_tql_output(&instance, &sql, true).await).await;
+    assert!(observer.fused().is_some(), "{by_field} runs natively");
     assert_eq!(
         vec![(0, std::collections::BTreeMap::new(), 2.0)],
-        legacy_rows,
-        "{by_field}: the full label sets of every row, not only the values"
+        native_rows,
+        "{by_field}: absent val remains absent"
+    );
+
+    let sql = format!("TQL EVAL (0, 0, '1s') {by_field_inner}");
+    observer.clear();
+    let (_, native_rows) =
+        native_labelled_rows(native_tql_output(&instance, &sql, true).await).await;
+    assert!(observer.fused().is_some(), "{by_field_inner} runs natively");
+    assert_eq!(
+        vec![(
+            0,
+            std::collections::BTreeMap::from([("sample".to_string(), "1".to_string())]),
+            2.0
+        )],
+        native_rows,
+        "{by_field_inner}: the written sample label alone, with no val label"
     );
 }
 
@@ -16938,12 +16983,9 @@ async fn native_promql_rewrites_the_label_count_values_writes() {
     );
 }
 
-/// `topk`/`bottomk` key their groups by series labels, and `by (val)` names no label a series
-/// carries: `val` is the value field, not a label. A grouping by a value field needs a per-point
-/// adapter the runtime does not have, so the route refuses the statement; a label grouping still
-/// runs natively, which is what the second half of the test holds.
+/// `topk`/`bottomk` group by actual series labels; absent `val` remains absent even when it names a field.
 #[tokio::test(flavor = "multi_thread")]
-async fn native_promql_declines_a_value_field_ranking_grouping() {
+async fn native_promql_ranking_groups_only_by_present_labels() {
     common_telemetry::init_default_ut_logging();
     let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
         "native_promql_ranking_value_field",
@@ -16975,14 +17017,20 @@ async fn native_promql_declines_a_value_field_ranking_grouping() {
     .await;
 
     let pair = r#"native_rank_demo{host="x"} or native_rank_other{host="y"}"#;
-    // No series carries a `val` label, so the grouping names the value field: the route refuses the
-    // statement rather than answer one group per sample value.
     for query in [
         format!("topk by (val) (1, {pair})"),
         format!("bottomk by (val) (1, {pair})"),
     ] {
         let sql = format!("TQL EVAL (0, 0, '1s') {query}");
-        assert_native_decline(&instance, &sql, "runtime_refuses_the_tree", &query).await;
+        observer.clear();
+        let rows = native_result_rows(native_tql_output(&instance, &sql, true).await).await;
+        assert_eq!(observer.take().name(), "FusedSeriesExec", "{query}");
+        let expected = if query.starts_with("topk") {
+            vec![(0, "y".to_string(), 8.0)]
+        } else {
+            vec![(0, "x".to_string(), 2.0)]
+        };
+        assert_eq!(rows, expected, "{query}: absent `val` forms one group");
     }
 
     // A label grouping is what the native node does honor, so it still runs natively and keeps every
@@ -16993,7 +17041,119 @@ async fn native_promql_declines_a_value_field_ranking_grouping() {
     assert_eq!(observer.take().name(), "FusedSeriesExec");
     let legacy_rows = native_result_rows(native_tql_output(&instance, &sql, false).await).await;
     assert_eq!(native_rows, legacy_rows);
-    assert_eq!(native_rows.len(), 2);
+    assert_eq!(
+        native_rows,
+        vec![(0, "x".to_string(), 2.0), (0, "y".to_string(), 8.0)]
+    );
+}
+
+/// `by (value)` retains the actual series label rather than normalizing based on a field name.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_max_by_value_field_keeps_only_actual_labels() {
+    common_telemetry::init_default_ut_logging();
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_max_by_value_field",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    execute_all(
+        &instance,
+        r#"CREATE TABLE native_value_phy (
+            ts TIMESTAMP TIME INDEX,
+            "value" DOUBLE
+        ) ENGINE=metric WITH ("physical_metric_table" = "true");
+        CREATE TABLE native_value_metric (
+            host STRING,
+            ts TIMESTAMP TIME INDEX,
+            "value" DOUBLE,
+            PRIMARY KEY (host)
+        ) ENGINE=metric WITH ("on_physical_table" = 'native_value_phy');
+        CREATE TABLE native_amount_phy (
+            ts TIMESTAMP TIME INDEX,
+            amount DOUBLE
+        ) ENGINE=metric WITH ("physical_metric_table" = "true");
+        CREATE TABLE native_amount_metric (
+            host STRING,
+            ts TIMESTAMP TIME INDEX,
+            amount DOUBLE,
+            PRIMARY KEY (host)
+        ) ENGINE=metric WITH ("on_physical_table" = 'native_amount_phy');
+        INSERT INTO native_value_metric (host, ts, "value") VALUES ('h1', 0, 2), ('h1', 60000, 6);
+        INSERT INTO native_value_metric (host, ts, "value") VALUES ('h2', 0, 10), ('h2', 60000, 14);
+        INSERT INTO native_amount_metric (host, ts, amount) VALUES ('h1', 0, 2), ('h1', 60000, 6);
+        INSERT INTO native_amount_metric (host, ts, amount) VALUES ('h2', 0, 10), ('h2', 60000, 14);"#,
+        QueryContext::arc(),
+    )
+    .await;
+
+    let expected = vec![
+        (300_000, BTreeMap::new(), 10.0),
+        (360_000, BTreeMap::new(), 14.0),
+    ];
+    for query in [
+        "max by(value)(native_value_metric)",
+        "max by(value)(native_amount_metric)",
+        "max by(value)(avg_over_time(native_value_metric[59s] offset 5m)>1)",
+        "max by(value)(avg_over_time(native_amount_metric[59s] offset 5m)>1)",
+    ] {
+        let sql = if query.contains("avg_over_time") {
+            format!("TQL EVAL (300, 360, '60s') {query}")
+        } else {
+            format!("TQL EVAL (0, 60, '60s') {query}")
+        };
+        let expected_rows = if query.contains("avg_over_time") {
+            expected.clone()
+        } else {
+            vec![(0, BTreeMap::new(), 10.0), (60_000, BTreeMap::new(), 14.0)]
+        };
+        observer.clear();
+        let (columns, rows) =
+            native_labelled_rows(native_tql_output(&instance, &sql, true).await).await;
+        assert_eq!(observer.take().name(), "FusedSeriesExec", "{query}");
+        assert_eq!(rows, expected_rows, "{query}");
+        assert!(
+            columns.iter().all(|column| column != "value"),
+            "{query}: {columns:?}"
+        );
+    }
+
+    let query =
+        r#"max by(value)(label_replace(native_value_metric, "value", "$1", "host", "(.*)"))"#;
+    let sql = format!("TQL EVAL (0, 60, '60s') {query}");
+    observer.clear();
+    let (columns, rows) =
+        native_labelled_rows(native_tql_output(&instance, &sql, true).await).await;
+    assert_eq!(observer.take().name(), "FusedSeriesExec", "{query}");
+    assert_eq!(
+        rows,
+        vec![
+            (
+                0,
+                BTreeMap::from([("value".to_string(), "h1".to_string())]),
+                2.0
+            ),
+            (
+                60_000,
+                BTreeMap::from([("value".to_string(), "h1".to_string())]),
+                6.0
+            ),
+            (
+                0,
+                BTreeMap::from([("value".to_string(), "h2".to_string())]),
+                10.0
+            ),
+            (
+                60_000,
+                BTreeMap::from([("value".to_string(), "h2".to_string())]),
+                14.0
+            ),
+        ],
+        "{query}"
+    );
+    assert!(
+        columns.iter().any(|column| column == "value"),
+        "{query}: {columns:?}"
+    );
 }
 
 /// A selection answers natively, and the shape it cannot answer reports Prometheus's own error.
@@ -17094,16 +17254,9 @@ async fn native_promql_answers_a_ranked_selection() {
     assert_eq!(rows, vec![(0, "a".to_string(), 8.0)], "{query}");
 }
 
-/// A tree the native runtime cannot execute is refused, naming that cause.
-///
-/// The multi-input route skips the aggregate split, and the split is what refuses a tree the runtime
-/// cannot run. The native node is chosen while planning the logical plan, so the refusal is decided
-/// there and reported as the statement's cause rather than planned around. A grouping by a value
-/// field needs a per-point adapter the runtime does not have, so it is checked here on the shape
-/// that would otherwise reach the node: two aggregates, one per logical table of one physical
-/// table, which is the multi-input case. The existing planner still answers the statement.
+/// Nested grouping by a field-named label keeps its actual series-label semantics.
 #[tokio::test(flavor = "multi_thread")]
-async fn native_promql_declines_a_tree_the_runtime_cannot_execute() {
+async fn native_promql_nested_count_grouping_by_a_field_name() {
     common_telemetry::init_default_ut_logging();
     let (standalone, _observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
         "native_promql_unexecutable_tree",
@@ -17134,18 +17287,10 @@ async fn native_promql_declines_a_tree_the_runtime_cannot_execute() {
     )
     .await;
 
-    // The outer `count` clears the labels the inner grouping writes, so no column check stops this
-    // one: the refusal is the grouping by a value field, which the runtime has no adapter for.
     let query = "count(count by (val) (native_unexec_demo)) / sum(native_unexec_other)";
     let sql = format!("TQL EVAL (0, 0, '1s') {query}");
-    let (_, legacy_rows) =
-        native_labelled_rows(native_tql_output(&instance, &sql, false).await).await;
-    assert!(
-        !legacy_rows.is_empty(),
-        "{query}: the existing plan must answer this, otherwise the refusal is the only answer"
-    );
-
-    assert_native_decline(&instance, &sql, "runtime_refuses_the_tree", query).await;
+    let (_, rows) = native_labelled_rows(native_tql_output(&instance, &sql, true).await).await;
+    assert_eq!(rows, vec![(0, BTreeMap::new(), 0.0625)], "native: {query}");
 }
 
 /// A tag column named `__name__` contradicts the metric name the table gives every series it holds,
@@ -18251,7 +18396,7 @@ async fn native_promql_columnar_fused_series_matches_legacy() {
         &instance,
         &format!(
             "CREATE TABLE {PHYSICAL} (ts TIMESTAMP(3) TIME INDEX, val DOUBLE) ENGINE=metric \
-             WITH ('physical_metric_table' = 'true', 'primary_key_encoding' = 'sparse', 'sst_format' = 'narthex'); \
+             WITH ('physical_metric_table' = 'true', 'metric_table_partitions' = '1', 'primary_key_encoding' = 'sparse', 'sst_format' = 'narthex'); \
              CREATE TABLE {TABLE} (host STRING, ts TIMESTAMP(3) TIME INDEX, val DOUBLE, PRIMARY KEY (host)) \
              ENGINE=metric WITH ('on_physical_table' = '{PHYSICAL}'); \
              INSERT INTO {TABLE} (host, ts, val) VALUES ('a', 60000, 10), ('a', 120000, 30), \
@@ -18387,7 +18532,7 @@ async fn native_promql_columnar_memtable_float64_matches_legacy(#[case] flush_fi
         &instance,
         &format!(
             "CREATE TABLE {PHYSICAL} (ts TIMESTAMP(3) TIME INDEX, val DOUBLE) ENGINE=metric \
-             WITH ('physical_metric_table' = 'true', 'primary_key_encoding' = 'sparse', 'sst_format' = 'narthex'); \
+             WITH ('physical_metric_table' = 'true', 'metric_table_partitions' = '1', 'primary_key_encoding' = 'sparse', 'sst_format' = 'narthex'); \
              CREATE TABLE {TABLE} (host STRING, ts TIMESTAMP(3) TIME INDEX, val DOUBLE, PRIMARY KEY (host)) \
              ENGINE=metric WITH ('on_physical_table' = '{PHYSICAL}'); \
              INSERT INTO {TABLE} (host, ts, val) VALUES ('a', 60000, 10), ('b', 60000, 20); \
@@ -18900,7 +19045,7 @@ async fn native_promql_sum_topk_uses_global_topk_segment() {
     let instance = standalone.fe_instance().clone();
     execute_all(
         &instance,
-        "CREATE TABLE topk_metric_phy (ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric WITH ('physical_metric_table' = 'true'); \
+        "CREATE TABLE topk_metric_phy (ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric WITH ('physical_metric_table' = 'true', 'metric_table_partitions' = '1'); \
          CREATE TABLE topk_metric (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY(host)) ENGINE=metric WITH ('on_physical_table' = 'topk_metric_phy'); \
          INSERT INTO topk_metric (host, ts, val) VALUES \
          ('a', 0, 2), ('b', 0, 7), ('c', 0, 11), ('a', 1000, 3), ('b', 1000, 13), ('c', 1000, 5); \
@@ -20189,7 +20334,7 @@ async fn native_promql_real_query_q07_throttled_periods() {
     // same exact half.
     let mut fixture = String::from(
         r#"CREATE TABLE real_q_phy (ts TIMESTAMP TIME INDEX, val DOUBLE)
-            ENGINE=metric WITH ("physical_metric_table" = "true");
+            ENGINE=metric WITH ("physical_metric_table" = "true", "metric_table_partitions" = "1");
         ALTER TABLE real_q_phy SET 'compaction.twcs.trigger_file_num' = '100';
         ALTER TABLE real_q_phy SET 'compaction.twcs.inactive_window.trigger_file_num' = '100';
         CREATE TABLE container_cpu_cfs_throttled_periods_total (
@@ -20318,7 +20463,7 @@ async fn native_promql_real_query_q04_namespace_cpu_requests() {
     // the division keeps answering what the numbers say.
     let mut fixture = String::from(
         r#"CREATE TABLE real_q04_phy (ts TIMESTAMP TIME INDEX, val DOUBLE)
-            ENGINE=metric WITH ("physical_metric_table" = "true");
+            ENGINE=metric WITH ("physical_metric_table" = "true", "metric_table_partitions" = "1");
         ALTER TABLE real_q04_phy SET 'compaction.twcs.trigger_file_num' = '100';
         ALTER TABLE real_q04_phy SET 'compaction.twcs.inactive_window.trigger_file_num' = '100';
         CREATE TABLE "node_namespace_pod_container:container_cpu_usage_seconds_total:sum_rate5m" (
@@ -20352,15 +20497,27 @@ async fn native_promql_real_query_q04_namespace_cpu_requests() {
         fixture.push_str(" ADMIN FLUSH_TABLE('real_q04_phy');");
     }
     setup_real_query_metric_fixture(&instance, &fixture).await;
+    check_q04_grid(&instance, &observer, 301, "1m").await;
+    // At 267 only app-3 still uses its first sample. Both samples are needed
+    // across the grid, so this also exercises the four independent scan ranges.
+    check_q04_grid(&instance, &observer, 267, "34s").await;
+}
+
+async fn check_q04_grid(
+    instance: &Arc<Instance>,
+    observer: &NativePlanObserver,
+    start: i64,
+    step: &str,
+) {
     let query = r#"sum(max by (cluster, namespace, pod, container) (node_namespace_pod_container:container_cpu_usage_seconds_total:sum_rate5m{cluster="eks-us-east-1-qa1"})) by (namespace) / sum(namespace_cpu:kube_pod_container_resource_requests:sum{cluster="eks-us-east-1-qa1"}) by (namespace)"#;
-    let sql = format!("TQL EVAL (301, 301, '1m') {query}");
+    let sql = format!("TQL EVAL ({start}, 301, '{step}') {query}");
     observer.clear();
     let (legacy_columns, legacy_rows) =
-        native_labelled_rows(native_tql_output(&instance, &sql, false).await).await;
+        native_labelled_rows(native_tql_output(instance, &sql, false).await).await;
     assert!(!legacy_rows.is_empty(), "Q04 legacy rows must be nonempty");
     observer.clear();
     let (native_columns, native_rows) =
-        native_labelled_rows(native_tql_output(&instance, &sql, true).await).await;
+        native_labelled_rows(native_tql_output(instance, &sql, true).await).await;
     let root = observer.root_plan();
     let root_display = datafusion::physical_plan::displayable(root.as_ref())
         .indent(true)
@@ -20381,14 +20538,40 @@ async fn native_promql_real_query_q04_namespace_cpu_requests() {
         root.name(),
         frontend_fused.len()
     );
-    // The work must be partition-wide on both sides of the boundary: every scan read rows on all
-    // four of its partitions, and every region-side fused prefix published values on all four.
-    let scan_report = assert_series_scan_partitions("Q04", &observer);
-    let partitions_report = assert_cross_partition_native_values("Q04", &observer);
+    let scan_report = if start == 301 {
+        // LastRow can coalesce the four selected series into one batch. The
+        // grouped requests side may also read all eight samples.
+        let scans = observed_series_scan_partitions(observer);
+        assert_eq!(scans.len(), 2, "Q04: {scans:?}");
+        let mut totals = scans
+            .iter()
+            .map(|scan| {
+                let rows = scan.as_ref().expect("Q04 scan output rows");
+                assert_eq!(rows.len(), DECLARED_PARTITIONS, "Q04: {scans:?}");
+                rows.iter().sum::<u64>()
+            })
+            .collect::<Vec<_>>();
+        totals.sort_unstable();
+        assert!(matches!(totals.as_slice(), [4, 4 | 8]), "Q04: {scans:?}");
+        format_series_scan_partitions(&scans)
+    } else {
+        assert_series_scan_partitions("Q04", observer)
+    };
+    let partitions_report = assert_cross_partition_native_values("Q04", observer);
     common_telemetry::info!(
         "Q04 series scan partitions: {scan_report} native partition vectors: {partitions_report}"
     );
     assert_eq!(native_rows, legacy_rows, "Q04 labelled rows");
+    let app3 = native_rows
+        .iter()
+        .filter(|(_, labels, _)| labels["namespace"] == "app-3")
+        .map(|(ts, _, value)| (*ts, *value))
+        .collect::<Vec<_>>();
+    if start == 301 {
+        assert_eq!(app3, [(301_000, 0.75)]);
+    } else {
+        assert_eq!(app3, [(267_000, 0.5), (301_000, 0.75)]);
+    }
     assert_eq!(root.name(), "FusedSeriesExec");
     assert_eq!(
         frontend_fused.len(),
@@ -20466,7 +20649,7 @@ async fn native_promql_scalar_multi_field_is_declined() {
     )
     .await;
     let sql = "TQL EVAL (0, 0, '1s') scalar(native_scalar_multi)";
-    assert_native_decline(&instance, sql, "runtime_refuses_the_tree", sql).await;
+    assert_native_decline(&instance, sql, "scalar_requires_one_field", sql).await;
 }
 
 /// A dynamic classic histogram quantile matches each equivalent constant-phi evaluation.
@@ -21452,7 +21635,7 @@ async fn native_promql_corpus_route_matrix() {
     // these four range streams read all four. The flush thresholds keep the four flushed ranges
     // from being merged back before the queries run, so the streams stay separate.
     let mut fixture = String::from(
-        r#"CREATE TABLE corpus_phy (ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric WITH ("physical_metric_table"="true");
+        r#"CREATE TABLE corpus_phy (ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric WITH ("physical_metric_table"="true", "metric_table_partitions"="1");
         ALTER TABLE corpus_phy SET 'compaction.twcs.trigger_file_num'='100';
         ALTER TABLE corpus_phy SET 'compaction.twcs.inactive_window.trigger_file_num'='100';"#,
     );
@@ -24134,15 +24317,13 @@ async fn distributed_native_promql_narthex_count_regex_over_a_tsid_split() {
 /// A physical metric table hash-partitioned on `iceberg_hash(__table_id)` alone: each logical
 /// metric lives in one hash bucket, so a point query reads that region alone.
 ///
-/// `metric_table_partitions = '2'` stores the `iceberg_hash(__table_id) < 0` and
-/// `iceberg_hash(__table_id) >= 0` rules as region 0 and region 1. Logical metrics are created
-/// until one routes to region 0 and one to a non-zero region, so the fixture does not depend on
-/// which bucket consecutive table ids hash to. A point query is evaluated for each metric: the
-/// native TQL rewrite scans the physical table with `__table_id = <logical id>`, and the frontend
-/// `MergeScanExec` must select only the queried metric's region. Both metrics must still answer
-/// from their own series.
+/// Logical metrics are created until one routes to region 0 and one to another of the four regions,
+/// so the fixture does not depend on which bucket consecutive table ids hash to. The native TQL
+/// rewrite scans the physical table by `__table_id`: a point query must select only the queried
+/// metric's region, and a `__name__` regex matching both metrics must select those two regions.
+/// Every metric must still answer from its own series.
 #[tokio::test(flavor = "multi_thread")]
-async fn distributed_native_promql_hash_partitioned_metric_table_reads_only_the_hit_region() {
+async fn distributed_native_promql_hash_partitioned_metric_table_reads_only_the_hit_regions() {
     use std::collections::BTreeSet;
 
     use datatypes::value::Value;
@@ -24167,7 +24348,7 @@ async fn distributed_native_promql_hash_partitioned_metric_table_reads_only_the_
         &format!(
             "CREATE TABLE {PHYSICAL} (host STRING, ts TIMESTAMP(3) TIME INDEX, val DOUBLE, \
              PRIMARY KEY(host)) ENGINE=metric \
-             WITH ('physical_metric_table' = 'true', 'metric_table_partitions' = '2')"
+             WITH ('physical_metric_table' = 'true', 'metric_table_partitions' = '4')"
         ),
         QueryContext::arc(),
     )
@@ -24248,11 +24429,15 @@ async fn distributed_native_promql_hash_partitioned_metric_table_reads_only_the_
     )
     .await;
 
-    for (name, expected_regions, value) in [
-        (&hit_name, BTreeSet::from([hit_region]), 42.0),
-        (&zero_name, BTreeSet::from([0]), 7.0),
+    let both = format!("{{__name__=~\"{hit_name}|{zero_name}\"}}");
+    let hit = (&hit_name, 42.0);
+    let zero = (&zero_name, 7.0);
+    for (selector, expected_regions, series) in [
+        (&hit_name, BTreeSet::from([hit_region]), vec![hit]),
+        (&zero_name, BTreeSet::from([0]), vec![zero]),
+        (&both, BTreeSet::from([0, hit_region]), vec![hit, zero]),
     ] {
-        let sql = format!("TQL EVAL (600, 600, '1s') {name}");
+        let sql = format!("TQL EVAL (600, 600, '1s') {selector}");
         let output = instance
             .do_query(&sql, native_query_context(true, 2))
             .await
@@ -24266,16 +24451,20 @@ async fn distributed_native_promql_hash_partitioned_metric_table_reads_only_the_
         let plan_text = datafusion::physical_plan::displayable(plan.as_ref())
             .indent(true)
             .to_string();
-        let (_, rows) = native_labelled_rows(output).await;
-        let expected_labels = BTreeMap::from([
-            ("__name__".to_string(), name.clone()),
-            ("host".to_string(), "shared".to_string()),
-        ]);
-        assert_eq!(
-            rows,
-            vec![(600_000, expected_labels, value)],
-            "{sql}: {plan_text}"
-        );
+        let (_, mut rows) = native_labelled_rows(output).await;
+        rows.sort_by(|lhs, rhs| lhs.1.cmp(&rhs.1));
+        let mut expected = series
+            .into_iter()
+            .map(|(name, value)| {
+                let labels = BTreeMap::from([
+                    ("__name__".to_string(), name.clone()),
+                    ("host".to_string(), "shared".to_string()),
+                ]);
+                (600_000, labels, value)
+            })
+            .collect::<Vec<_>>();
+        expected.sort_by(|lhs, rhs| lhs.1.cmp(&rhs.1));
+        assert_eq!(rows, expected, "{sql}: {plan_text}");
 
         let scans = native_plan_nodes(&plan)
             .into_iter()
@@ -24289,8 +24478,7 @@ async fn distributed_native_promql_hash_partitioned_metric_table_reads_only_the_
             let remote = format!("{merge:?}");
             assert!(
                 remote.contains(PHYSICAL) && remote.contains(DATA_SCHEMA_TABLE_ID_COLUMN_NAME),
-                "{sql}: the native scan reads the physical table through the __table_id \
-                     equality:\n{remote}"
+                "{sql}: the native scan reads the physical table by __table_id:\n{remote}"
             );
         }
         assert_eq!(regions, expected_regions, "{sql}: {plan_text}");
@@ -26044,6 +26232,7 @@ async fn fresh_rows_until_split(
     instance: &Arc<Instance>,
     statement: &QueryStatement,
     query_ctx: Arc<QueryContext>,
+    region_count: usize,
 ) -> Vec<(i64, String, f64)> {
     let mut last = None;
     for _ in 0..20 {
@@ -26059,7 +26248,7 @@ async fn fresh_rows_until_split(
                     .clone()
                     .expect("the engine reports its physical plan");
                 let regions = merge_scan_region_counts(&physical);
-                if !regions.is_empty() && regions.iter().all(|count| *count == 2) {
+                if !regions.is_empty() && regions.iter().all(|count| *count == region_count) {
                     return native_rows(output, Some("host")).await;
                 }
                 last = Some(format!("the scan read regions {regions:?}"));
@@ -26069,7 +26258,7 @@ async fn fresh_rows_until_split(
         // The frontend's route cache is invalidated asynchronously after the DDL.
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    panic!("a fresh plan never saw both regions: {last:?}");
+    panic!("a fresh plan never saw the new regions: {last:?}");
 }
 
 /// The regions each merge scan in `plan` dispatches its region plan to.
@@ -26085,9 +26274,11 @@ fn merge_scan_region_counts(plan: &Arc<dyn ExecutionPlan>) -> Vec<usize> {
     counts
 }
 
-/// Holds SQL, legacy and native plans over one unpartitioned Narthex table, splits that table by
-/// series identity through the repartition DDL, and checks every held plan is refused as `RequestOutdated`
-/// while fresh SQL and native plans answer both regions.
+/// Holds SQL, legacy and native plans over one unpartitioned Narthex table, splits that table
+/// through the repartition DDL, and checks every held plan is refused as `RequestOutdated` while
+/// fresh SQL and native plans answer from the new regions. Enterprise splits the series of the
+/// logical table across two regions. Open source can only split by table ID, which leaves the
+/// logical table in one region.
 #[tokio::test(flavor = "multi_thread")]
 async fn distributed_narthex_repartition_rejects_stale_plans() {
     common_telemetry::init_default_ut_logging();
@@ -26129,7 +26320,7 @@ async fn distributed_narthex_repartition_rejects_stale_plans() {
         &instance,
         "CREATE TABLE nx_route_phy (ts TIMESTAMP(3) TIME INDEX, val DOUBLE) ENGINE=metric \
          WITH ('physical_metric_table' = 'true', 'primary_key_encoding' = 'sparse', \
-         'sst_format' = 'narthex', 'append_mode' = 'true'); \
+         'metric_table_partitions' = '1', 'sst_format' = 'narthex', 'append_mode' = 'true'); \
          CREATE TABLE nx_route (host STRING, ts TIMESTAMP(3) TIME INDEX, val DOUBLE, PRIMARY KEY (host)) \
          ENGINE=metric WITH ('on_physical_table' = 'nx_route_phy'); \
          INSERT INTO nx_route (host, ts, val) VALUES ('h0', 60000, 60), ('h0', 240000, 240); \
@@ -26185,14 +26376,46 @@ async fn distributed_narthex_repartition_rejects_stale_plans() {
     let root = common_error::root_source(&error).unwrap_or(&error);
     assert!(root.to_string().contains("Narthex requires"), "{root}");
 
+    let physical_table_id = instance
+        .catalog_manager()
+        .table("greptime", "public", "nx_route_phy", None)
+        .await
+        .unwrap()
+        .unwrap()
+        .table_info()
+        .table_id();
+    let (split, region_count) = if cfg!(feature = "enterprise") {
+        ("(__table_id, __tsid) (__tsid < 100, __tsid >= 100)", 2)
+    } else {
+        // User table IDs start at 1024.
+        ("(__table_id) (__table_id < 1024, __table_id >= 1024)", 1)
+    };
     execute_all(
         &instance,
-        "ALTER TABLE nx_route_phy PARTITION ON COLUMNS (__table_id, __tsid) (__tsid < 100, __tsid >= 100)",
+        &format!("ALTER TABLE nx_route_phy PARTITION ON COLUMNS {split}"),
         QueryContext::arc(),
     )
     .await;
+    // In open source, old and new plans both read one region, so the region count alone does not
+    // show that the frontend has the new route.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while instance
+            .partition_manager()
+            .find_physical_table_route(physical_table_id)
+            .await
+            .unwrap()
+            .region_routes
+            .len()
+            != 2
+        {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the frontend never saw the new route");
 
-    let fresh_sql = fresh_rows_until_split(&instance, &sql_statement, sql_ctx.clone()).await;
+    let fresh_sql =
+        fresh_rows_until_split(&instance, &sql_statement, sql_ctx.clone(), region_count).await;
     assert_eq!(
         vec![
             (60_000, "h0".to_string(), 60.0),
@@ -26201,7 +26424,8 @@ async fn distributed_narthex_repartition_rejects_stale_plans() {
         fresh_sql,
         "a fresh SQL plan reads both rows after repartition"
     );
-    let fresh_native = fresh_rows_until_split(&instance, &native_topk, native_ctx.clone()).await;
+    let fresh_native =
+        fresh_rows_until_split(&instance, &native_topk, native_ctx.clone(), region_count).await;
     assert_eq!(
         vec![(300_000, "h0".to_string(), 1.0)],
         fresh_native,
@@ -26676,7 +26900,7 @@ async fn distributed_native_promql_narthex_count_projects_only_its_labels() {
     execute_all(
         &instance,
         "CREATE TABLE narthex_count_phy (ts TIMESTAMP(3) TIME INDEX, val DOUBLE) ENGINE=metric \
-         WITH ('physical_metric_table'='true', 'primary_key_encoding'='sparse', 'sst_format'='narthex'); \
+         WITH ('physical_metric_table'='true', 'metric_table_partitions'='1', 'primary_key_encoding'='sparse', 'sst_format'='narthex'); \
          CREATE TABLE narthex_count (job STRING, instance STRING, pod_zone STRING, ts TIMESTAMP(3) TIME INDEX, \
          val DOUBLE, PRIMARY KEY(job, instance, pod_zone)) ENGINE=metric \
          WITH ('on_physical_table'='narthex_count_phy'); \

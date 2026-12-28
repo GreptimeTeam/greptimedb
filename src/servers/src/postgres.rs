@@ -14,6 +14,7 @@
 
 mod auth_handler;
 mod copy_in;
+mod copy_out;
 mod fixtures;
 mod handler;
 mod server;

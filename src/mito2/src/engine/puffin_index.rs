@@ -29,7 +29,7 @@ use puffin::puffin_manager::{PuffinManager, PuffinReader};
 use serde_json::{Map, Value, json};
 use store_api::sst_entry::{
     PUFFIN_INDEX_TYPE_BLOOM_FILTER, PUFFIN_INDEX_TYPE_FULLTEXT_BLOOM,
-    PUFFIN_INDEX_TYPE_FULLTEXT_NATIVE, PUFFIN_INDEX_TYPE_FULLTEXT_TANTIVY,
+    PUFFIN_INDEX_TYPE_FULLTEXT_INVERTED, PUFFIN_INDEX_TYPE_FULLTEXT_TANTIVY,
     PUFFIN_INDEX_TYPE_INVERTED, PuffinIndexMetaEntry,
 };
 use store_api::storage::{ColumnId, RegionGroup, RegionId, RegionNumber, RegionSeq, TableId};
@@ -488,7 +488,7 @@ impl<'a> BlobIndexTypeTargetKey<'a> {
         {
             Some(BlobIndexTypeTargetKey::FulltextOther(
                 target_key,
-                PUFFIN_INDEX_TYPE_FULLTEXT_NATIVE,
+                PUFFIN_INDEX_TYPE_FULLTEXT_INVERTED,
             ))
         } else if blob_type == INVERTED_BLOB_TYPE {
             Some(BlobIndexTypeTargetKey::Inverted)

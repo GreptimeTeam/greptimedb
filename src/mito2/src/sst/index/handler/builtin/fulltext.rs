@@ -70,7 +70,7 @@ impl FulltextPlan {
                     format_version: if options.backend == FulltextBackend::Bloom {
                         u32::from(fulltext_index::FULLTEXT_BLOOM_VERSION)
                     } else {
-                        0
+                        u32::from(fulltext_index::FULLTEXT_NATIVE_VERSION)
                     },
                 });
                 targets.push((
@@ -166,7 +166,7 @@ impl IndexCreator for FulltextIndexer {
                 format_version: if bloom_targets.contains(target) {
                     u32::from(fulltext_index::FULLTEXT_BLOOM_VERSION)
                 } else {
-                    0
+                    u32::from(fulltext_index::FULLTEXT_NATIVE_VERSION)
                 },
             })
             .collect())

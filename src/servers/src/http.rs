@@ -80,6 +80,7 @@ use session::context::QueryContext;
 use snafu::{ResultExt, ensure};
 use tokio::sync::Mutex;
 use tokio::sync::oneshot::{self, Sender};
+use tokio::task::JoinHandle;
 use tonic::codegen::Service;
 use tower::{Layer, ServiceBuilder};
 use tower_http::compression::CompressionLayer;
@@ -121,7 +122,7 @@ use crate::query_handler::{
     PromStoreProtocolHandlerRef,
 };
 use crate::request_memory_limiter::ServerMemoryLimiter;
-use crate::server::Server;
+use crate::server::{Server, drain_serve_task};
 pub use memory_limit::decoded_body_accounting_middleware;
 pub(crate) use memory_limit::memory_limit_middleware;
 use result::HttpOutputWriter;
@@ -190,6 +191,8 @@ pub(crate) enum HttpServerKind {
 pub struct HttpServer {
     router: StdMutex<Router>,
     shutdown_tx: Mutex<Option<Sender<()>>>,
+    /// The task serving connections; [Server::shutdown] waits for it to drain.
+    serve_task: Mutex<Option<JoinHandle<()>>>,
     user_provider: Option<UserProviderRef>,
     admin_checker: Option<PermissionCheckerRef>,
     memory_limiter: ServerMemoryLimiter,
@@ -829,6 +832,7 @@ impl HttpServerBuilder {
             user_provider: self.user_provider,
             admin_checker: self.admin_checker,
             shutdown_tx: Mutex::new(None),
+            serve_task: Mutex::new(None),
             router: StdMutex::new(self.router),
             bind_addr: None,
             memory_limiter: self.memory_limiter,
@@ -865,6 +869,7 @@ impl HttpServerBuilder {
             user_provider: self.user_provider.clone(),
             admin_checker: self.admin_checker.clone(),
             shutdown_tx: Mutex::new(None),
+            serve_task: Mutex::new(None),
             router: StdMutex::new(self.router.clone()),
             bind_addr: None,
             memory_limiter: self.memory_limiter.clone(),
@@ -885,6 +890,7 @@ impl HttpServerBuilder {
                 user_provider: self.user_provider.clone(),
                 admin_checker: self.admin_checker.clone(),
                 shutdown_tx: Mutex::new(None),
+                serve_task: Mutex::new(None),
                 router: StdMutex::new(self.router),
                 bind_addr: None,
                 memory_limiter: self.memory_limiter,
@@ -1627,11 +1633,14 @@ pub(crate) fn cors_allow_origin(origins: &[String]) -> Result<AllowOrigin> {
 #[async_trait]
 impl Server for HttpServer {
     async fn shutdown(&self) -> Result<()> {
-        let mut shutdown_tx = self.shutdown_tx.lock().await;
-        if let Some(tx) = shutdown_tx.take()
+        if let Some(tx) = self.shutdown_tx.lock().await.take()
             && tx.send(()).is_err()
         {
             info!("Receiver dropped, the HTTP server has already exited");
+        }
+        let serve_task = self.serve_task.lock().await.take();
+        if let Some(serve_task) = serve_task {
+            drain_serve_task(self.kind(), serve_task).await;
         }
         info!("Shutdown {}", self.kind());
 
@@ -1682,7 +1691,7 @@ impl Server for HttpServer {
         let listening = serve.local_addr().context(InternalIoSnafu)?;
         info!("{} server is bound to {}", self.kind(), listening);
 
-        common_runtime::spawn_global(async move {
+        let serve_task = common_runtime::spawn_global(async move {
             if let Err(e) = serve
                 .with_graceful_shutdown(rx.map(drop))
                 .await
@@ -1691,6 +1700,7 @@ impl Server for HttpServer {
                 error!(e; "Failed to shutdown http server");
             }
         });
+        *self.serve_task.lock().await = Some(serve_task);
 
         self.bind_addr = Some(listening);
         Ok(())
@@ -2591,6 +2601,63 @@ mod test {
         )
         .await
         .unwrap_err();
+    }
+
+    #[tokio::test]
+    async fn test_shutdown_waits_for_in_flight_requests() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::sync::Notify;
+
+        use crate::server::Server;
+
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let router = {
+            let (entered, release) = (entered.clone(), release.clone());
+            Router::new().route(
+                "/status/hold",
+                get(move || async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    "done"
+                }),
+            )
+        };
+        let mut server = HttpServerBuilder::new(HttpOptions::default())
+            .with_extra_router(router)
+            .build();
+        server.start("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let addr = server.bind_addr().unwrap();
+        let server = Arc::new(server);
+
+        let request = tokio::spawn(async move {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            stream
+                .write_all(
+                    b"GET /status/hold HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).await.unwrap();
+            response
+        });
+        entered.notified().await;
+
+        let shutdown = tokio::spawn({
+            let server = server.clone();
+            async move { server.shutdown().await }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !shutdown.is_finished(),
+            "shutdown returned while a request was in flight"
+        );
+
+        release.notify_one();
+        shutdown.await.unwrap().unwrap();
+        let response = request.await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
     }
 
     #[tokio::test]

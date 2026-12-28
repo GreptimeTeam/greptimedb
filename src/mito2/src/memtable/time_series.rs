@@ -227,6 +227,7 @@ pub struct TimeSeriesMemtable {
     /// Total written rows in memtable. This also includes deleted and duplicated rows.
     num_rows: AtomicUsize,
     possibly_flushed: AtomicBool,
+    has_delete: AtomicBool,
 }
 
 impl TimeSeriesMemtable {
@@ -253,6 +254,7 @@ impl TimeSeriesMemtable {
             merge_mode,
             num_rows: Default::default(),
             possibly_flushed: AtomicBool::new(false),
+            has_delete: AtomicBool::new(false),
         }
     }
 
@@ -319,6 +321,10 @@ impl Memtable for TimeSeriesMemtable {
 
     fn is_possibly_flushed(&self) -> bool {
         self.possibly_flushed.load(Ordering::Relaxed)
+    }
+
+    fn mark_delete(&self) {
+        self.has_delete.store(true, Ordering::SeqCst);
     }
 
     fn write(&self, kvs: &KeyValues) -> Result<()> {
@@ -451,6 +457,7 @@ impl Memtable for TimeSeriesMemtable {
                 max_sequence: 0,
                 min_sequence: 0,
                 series_count: 0,
+                put_only: false,
             };
         }
         let ts_type = self
@@ -464,6 +471,9 @@ impl Memtable for TimeSeriesMemtable {
         let max_timestamp = ts_type.create_timestamp(self.max_timestamp.load(Ordering::Relaxed));
         let min_timestamp = ts_type.create_timestamp(self.min_timestamp.load(Ordering::Relaxed));
         let series_count = self.series_set.series.read().unwrap().0.len();
+        // Ranges read the live series, so a mutable memtable may gain deletes after this.
+        let put_only =
+            self.alloc_tracker.is_done_allocating() && !self.has_delete.load(Ordering::SeqCst);
         MemtableStats {
             estimated_bytes,
             decoded_bytes: None,
@@ -473,6 +483,7 @@ impl Memtable for TimeSeriesMemtable {
             max_sequence: self.max_sequence.load(Ordering::Relaxed),
             min_sequence: self.min_sequence.load(Ordering::Relaxed),
             series_count,
+            put_only,
         }
     }
 
