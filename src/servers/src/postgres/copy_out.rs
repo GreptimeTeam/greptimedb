@@ -176,10 +176,18 @@ fn set_option<T>(slot: &mut Option<T>, value: T) -> PgWireResult<()> {
     Ok(())
 }
 
+/// Names the option by its leading keywords only: its value can be a secret,
+/// such as the string of `CREDENTIALS`, and the error is logged.
 fn unsupported_option(option: &impl std::fmt::Display) -> PgWireError {
+    let option = option.to_string();
+    let name = option
+        .split_whitespace()
+        .take_while(|word| word.bytes().all(|b| b.is_ascii_uppercase() || b == b'_'))
+        .collect::<Vec<_>>()
+        .join(" ");
     pg_error(
         PgErrorCode::Ec0A000,
-        format!("COPY TO STDOUT does not support option {option}"),
+        format!("COPY TO STDOUT does not support option {name}"),
     )
 }
 

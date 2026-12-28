@@ -198,6 +198,29 @@ impl PostgresServerHandlerInner {
 }
 
 fn statement_to_query(statement: &SqlParserStatement) -> String {
+    // `copy_to_stdout_format` has resolved the options. GreptimeDB's parser
+    // only skips `[WITH] (...)` after STDOUT, and sqlparser does not round-trip
+    // every option value, so the reparsed query carries none of them.
+    if let SqlParserStatement::Copy {
+        target: CopyTarget::Stdout,
+        options,
+        legacy_options,
+        ..
+    } = statement
+        && (!options.is_empty() || !legacy_options.is_empty())
+    {
+        let mut statement = statement.clone();
+        if let SqlParserStatement::Copy {
+            options,
+            legacy_options,
+            ..
+        } = &mut statement
+        {
+            options.clear();
+            legacy_options.clear();
+        }
+        return statement.to_string();
+    }
     if let SqlParserStatement::ShowVariable { variable } = statement
         && variable.len() > 1
         && (variable[0].value.eq_ignore_ascii_case("query")
@@ -1164,6 +1187,42 @@ mod tests {
         ] {
             let err = copy_to_stdout_format(&parse_copy_statement(sql)).unwrap_err();
             assert!(err.to_string().contains(message), "{sql}: {err}");
+        }
+
+        let err = copy_to_stdout_format(&parse_copy_statement(
+            "COPY (SELECT 1) TO STDOUT CREDENTIALS 'sentinel-secret'",
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("does not support option CREDENTIALS"), "{err}");
+        assert!(!err.contains("sentinel-secret"), "{err}");
+    }
+
+    #[test]
+    fn test_copy_to_stdout_reparses_without_its_options() {
+        for sql in [
+            "COPY (SELECT 1) TO STDOUT CSV HEADER",
+            "COPY (SELECT 1) TO STDOUT BINARY",
+            "COPY (SELECT 1) TO STDOUT DELIMITER ';' CSV",
+            "COPY (SELECT 1) TO STDOUT WITH (FORMAT csv, DELIMITER '''', HEADER)",
+        ] {
+            let statement = parse_copy_statement(sql);
+            assert!(
+                copy_to_stdout_format(&statement).unwrap().is_some(),
+                "{sql}"
+            );
+            let query = statement_to_query(&statement);
+            let statements = ParserContext::create_with_dialect(
+                &query,
+                &PostgreSqlDialect {},
+                ParseOptions::default(),
+            )
+            .unwrap_or_else(|e| panic!("{sql} -> {query}: {e}"));
+            assert_eq!(statements.len(), 1, "{sql} -> {query}");
+            assert!(
+                matches!(statements[0], Statement::Query(_)),
+                "{sql} -> {query}"
+            );
         }
     }
 }
