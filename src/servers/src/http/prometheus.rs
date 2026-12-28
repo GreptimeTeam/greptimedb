@@ -588,16 +588,21 @@ pub async fn instant_query(
 fn parse_query_timeout(
     timeout: Option<&str>,
 ) -> std::result::Result<Option<std::time::Duration>, PrometheusJsonResponse> {
-    timeout
-        .map(|timeout| {
-            parse_promql_duration(timeout).map_err(|e| {
-                PrometheusJsonResponse::error(
-                    StatusCode::InvalidArguments,
-                    format!("invalid parameter \"timeout\": {e}"),
-                )
-            })
-        })
-        .transpose()
+    let Some(timeout) = timeout else {
+        return Ok(None);
+    };
+    let invalid = |reason: String| {
+        PrometheusJsonResponse::error(
+            StatusCode::InvalidArguments,
+            format!("invalid parameter \"timeout\": {reason}"),
+        )
+    };
+    let timeout = parse_promql_duration(timeout).map_err(invalid)?;
+    // Prometheus rejects it too: the deadline would already have passed.
+    if timeout.is_zero() {
+        return Err(invalid("timeout must be positive".to_string()));
+    }
+    Ok(Some(timeout))
 }
 
 /// Cancels the query once the `timeout` parameter elapses. The request
@@ -607,17 +612,14 @@ async fn with_query_timeout(
     timeout: Option<std::time::Duration>,
     response: impl Future<Output = PrometheusJsonResponse>,
 ) -> PrometheusJsonResponse {
-    let timed_out =
-        || PrometheusJsonResponse::error(StatusCode::Cancelled, "query timed out".to_string());
-    match timeout {
-        None => response.await,
-        // Already expired. `tokio::time::timeout` would still poll the query
-        // once and return it if it happens to be ready.
-        Some(timeout) if timeout.is_zero() => timed_out(),
-        Some(timeout) => tokio::time::timeout(timeout, response)
-            .await
-            .unwrap_or_else(|_| timed_out()),
-    }
+    let Some(timeout) = timeout else {
+        return response.await;
+    };
+    tokio::time::timeout(timeout, response)
+        .await
+        .unwrap_or_else(|_| {
+            PrometheusJsonResponse::error(StatusCode::Cancelled, "query timed out".to_string())
+        })
 }
 
 /// Applies `experimental_narthex` as the query's native PromQL option; native
@@ -3851,24 +3853,8 @@ mod tests {
             );
         }
 
-        // A zero timeout has already expired, so the query never starts.
-        for timeout in ["0", "0s"] {
-            let handler = new_handler();
-            let response = wait(instant(handler.clone(), Some(timeout), None)).await;
-            assert_eq!(response.status_code, Some(StatusCode::Cancelled));
-            let response = wait(range(handler.clone(), Some(timeout), None)).await;
-            assert_eq!(response.status_code, Some(StatusCode::Cancelled));
-            assert!(handler.queries.lock().unwrap().is_empty());
-        }
-        let ready = with_query_timeout(
-            Some(std::time::Duration::ZERO),
-            std::future::ready(PrometheusJsonResponse::success(PrometheusResponse::None)),
-        )
-        .await;
-        assert_eq!(ready.status_code, Some(StatusCode::Cancelled));
-
-        // Prometheus keeps durations in int64 nanoseconds.
-        for timeout in ["soon", "300y", "10000000000", "-1"] {
+        // Like Prometheus: a timeout must be positive and fit int64 nanoseconds.
+        for timeout in ["soon", "0", "0s", "-1", "300y", "10000000000"] {
             let handler = new_handler();
             let response = wait(instant(handler.clone(), Some(timeout), None)).await;
             assert_eq!(
