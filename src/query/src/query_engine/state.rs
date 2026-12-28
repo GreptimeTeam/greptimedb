@@ -2455,6 +2455,11 @@ mod tests {
             baseline + 120,
             "the granted 120 bytes are published"
         );
+        let exported = prometheus::gather()
+            .iter()
+            .find(|family| family.name() == "greptime_query_memory_pool_usage_bytes")
+            .map(|family| family.get_metric()[0].get_gauge().value());
+        assert_eq!(exported, Some((baseline + 120) as f64));
 
         reservation.try_grow(0).expect("a no-op reserves nothing");
         reservation

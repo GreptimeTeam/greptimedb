@@ -99,7 +99,8 @@ impl Stock {
 /// Scans and PromQL operators adjust reservations several times per series, so a single counter
 /// is written by every worker thread in the process. Here a thread charges the total in batches
 /// and keeps the rest as stock. All stocks are returned to the total before a reservation is
-/// refused.
+/// refused. Bytes that another thread is moving between the total and its stock at that moment
+/// cannot be returned, so a reservation that fits can still be refused close to the limit.
 #[derive(Debug)]
 pub(crate) struct StockedGreedyPool {
     limit: usize,

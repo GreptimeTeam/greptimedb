@@ -625,7 +625,8 @@ parallelism = 0
 ## - "custom": explicitly configure spill path, quota, and compression.
 ## - "disabled": explicitly disable disk spilling.
 ## Set this to "custom" before using the path/quota/compression keys below.
-## Queries spill when they reach `memory_pool_size`, so they do not spill without a limit.
+## Operators that can spill do so when the memory pool refuses a reservation, other queries fail.
+## Without a memory limit nothing spills.
 #+ experimental_spill_mode = "default"
 ## Spill directory path. Ignored unless mode is "custom".
 ## @toml2docs:none-default
