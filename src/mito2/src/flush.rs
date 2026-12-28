@@ -1218,9 +1218,11 @@ impl MemtableSstWriter {
         let build_index = self.engine_config.index.build_mode == IndexBuildMode::Sync;
         for (mut encoded, max_sequence) in flat_sources.encoded {
             #[cfg(feature = "enterprise")]
-            let remote_write = parquet_write.cloned();
-            #[cfg(feature = "enterprise")]
-            let cancellation = state.cancel_token();
+            let context = SstWriteContext {
+                remote_write: parquet_write.cloned(),
+                cancellation: parquet_write.map(|_| state.cancel_token()),
+                ..Default::default()
+            };
             let access_layer = self.access_layer.clone();
             let cache_manager = self.cache_manager.clone();
             let region_id = self.region_id;
@@ -1389,20 +1391,6 @@ impl MemtableSstWriter {
                         (index, delta)
                     }
                     EncodedData::Parquet(data) => {
-                        #[cfg(feature = "enterprise")]
-                        let bypass = remote_write
-                            .as_ref()
-                            .filter(|ctx| ctx.matches_window(encoded.sst_info.time_range.1))
-                            .map(|ctx| {
-                                let path = crate::sst::location::sst_file_path(
-                                    access_layer.table_dir(),
-                                    RegionFileId::new(region_id, encoded.sst_info.file_id),
-                                    access_layer.path_type(),
-                                );
-                                crate::cache::remote_write::RemoteSstBypass::open(
-                                    ctx, path, region_id,
-                                )
-                            });
                         access_layer
                             .put_sst(
                                 data,
@@ -1414,16 +1402,9 @@ impl MemtableSstWriter {
                                 preserve_encoded_ssts,
                                 &mut metrics,
                                 #[cfg(feature = "enterprise")]
-                                bypass.as_deref(),
+                                context,
                             )
                             .await?;
-                        #[cfg(feature = "enterprise")]
-                        if let Some(bypass) = bypass
-                            && !cancellation.is_cancelled()
-                        {
-                            bypass
-                                .finish(encoded.sst_info.file_size, encoded.sst_info.time_range.1);
-                        }
                         if !preserve_encoded_ssts {
                             uncommitted.track(std::slice::from_ref(&encoded.sst_info));
                         }
