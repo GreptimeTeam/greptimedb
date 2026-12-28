@@ -19,6 +19,18 @@ SELECT REGEXP_EXTRACT('version 1.2.3', '\d+\.\d+\.\d+');
 
 SELECT REGEXP_EXTRACT('no match here', '\d+\.\d+\.\d+');
 
+-- Repeated patterns in a column. The invalid pattern belongs to a null input.
+SELECT id, REGEXP_EXTRACT(msg, pat) AS matched
+FROM (VALUES
+    (1, 'x12', '[0-9]+'),
+    (2, 'a2', '[a-z]+'),
+    (3, NULL, '['),
+    (4, '3b', '[0-9]+'),
+    (5, '4c', '[a-z]+'),
+    (6, '5d', NULL)
+) AS t(id, msg, pat)
+ORDER BY id;
+
 -- Test with ~ operator (regex match)
 SELECT 'hello123' ~ '\d+';
 
