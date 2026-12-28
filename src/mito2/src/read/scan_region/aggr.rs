@@ -98,7 +98,7 @@ async fn prepare_with_cold_footer_budget(
     if !allow_partial && !input.memtables.is_empty() {
         return None;
     }
-    let classification = classify(input, request, allow_partial)?;
+    let mut classification = classify(input, request, allow_partial)?;
     // Postings count rows, not the time bounds of the selected rows.
     if classification.terms.is_some() && time_flags.is_some() {
         return None;
@@ -111,10 +111,6 @@ async fn prepare_with_cold_footer_budget(
     {
         return None;
     }
-    if input.append_mode && request.filters.is_empty() && time_flags.is_none() {
-        return resolve(input, classification, time_flags, allow_partial, false);
-    }
-    let mut classification = classification;
     let check_overlap =
         !input.append_mode && classification.exact.len() + classification.remaining.len() > 1;
     if check_overlap {
@@ -127,6 +123,8 @@ async fn prepare_with_cold_footer_budget(
         .as_ref()
         .and_then(|terms| input.region_metadata().column_by_name(&terms.column))
         .map(|column| column.column_id);
+    // Even an unfiltered append COUNT can mix a legacy SST with imported
+    // files whose manifest row counts disagree with their footers.
     let mut proven = vec![false; classification.exact.len()];
     let mut cold_candidates = Vec::new();
     for (pos, &index) in classification.exact.iter().enumerate() {
@@ -2433,7 +2431,10 @@ mod tests {
     #[case::cold(false)]
     #[case::compact_only(true)]
     #[tokio::test]
-    async fn test_metadata_aggr_cold_footer_budget(#[case] compact_only: bool) {
+    async fn test_metadata_aggr_cold_footer_budget(
+        #[case] compact_only: bool,
+        #[values(false, true)] count_only: bool,
+    ) {
         use std::time::Instant;
 
         use api::v1::OpType;
@@ -2546,8 +2547,12 @@ mod tests {
             }
             files.push(file);
         }
-        let hint = MetadataAggrHint::row_count()
-            .with_column(ts_id, ColumnStatFlags::min().union(ColumnStatFlags::max()));
+        let hint = if count_only {
+            MetadataAggrHint::row_count()
+        } else {
+            MetadataAggrHint::row_count()
+                .with_column(ts_id, ColumnStatFlags::min().union(ColumnStatFlags::max()))
+        };
         let request = ScanRequest {
             metadata_aggr_hint: Some(hint.clone()),
             ..Default::default()

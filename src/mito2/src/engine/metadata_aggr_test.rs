@@ -1112,6 +1112,115 @@ async fn test_filtered_append_count_checks_imported_row_count() {
     engine.stop().await.unwrap();
 }
 
+// An unknown legacy count forces partial planning. Only the other files
+// whose footers confirm their manifest row counts can supply exact rows.
+#[rstest::rstest]
+#[case::overcount(&[0, 4], None)]
+#[case::undercount(&[0, 2], None)]
+#[case::verified_neighbor(&[0, 4, 5], Some((5, 6)))]
+#[case::matching_count(&[0, 3], Some((3, 3)))]
+#[tokio::test]
+async fn test_partial_append_count_verifies_candidate_row_counts(
+    #[case] reported: &[u64],
+    #[case] expected_split: Option<(usize, usize)>,
+    #[values("flat", "primary_key")] sst_format: &str,
+) {
+    use store_api::storage::FileId;
+
+    use crate::manifest::action::RegionEdit;
+    use crate::sst::file::FileMeta;
+
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            experimental_metadata_aggr: true,
+            min_compaction_interval: Duration::from_secs(3600),
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let create = CreateRequestBuilder::new()
+        .insert_option("append_mode", "true")
+        .insert_option("sst_format", sst_format)
+        .build();
+    let schema = test_util::rows_schema(&create);
+    let table_dir = create.table_dir.clone();
+    let path_type = create.path_type;
+    engine
+        .handle_request(region_id, RegionRequest::Create(create))
+        .await
+        .unwrap();
+    let mut expected = 0;
+    for rows in [1..4, 10..13, 20..25].into_iter().take(reported.len()) {
+        expected += rows.len();
+        put_and_flush(&engine, region_id, &schema, rows).await;
+    }
+
+    // Copy each SST under a fresh ID so the original cached footer cannot
+    // mask whether the first count actually checks the imported file.
+    let (_, mut files) = engine.find_memtable_and_sst_stats(region_id).unwrap();
+    files.sort_by_key(|file| file.time_range.0);
+    assert_eq!(files.len(), reported.len());
+    let region = engine.get_region(region_id).unwrap();
+    let store = region.access_layer.object_store();
+    let mut files_to_add = Vec::new();
+    for (file, &num_rows) in files.iter().zip(reported) {
+        let imported = FileMeta {
+            file_id: FileId::random(),
+            num_rows,
+            ..file.clone()
+        };
+        store
+            .copy(
+                &file.file_path(&table_dir, path_type),
+                &imported.file_path(&table_dir, path_type),
+            )
+            .await
+            .unwrap();
+        files_to_add.push(imported.into());
+    }
+    engine
+        .edit_region(
+            region_id,
+            RegionEdit {
+                files_to_add,
+                files_to_remove: files,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let request = ScanRequest {
+        metadata_aggr_hint: Some(MetadataAggrHint::row_count()),
+        ..Default::default()
+    };
+    let manifest = region.manifest_ctx.manifest().await;
+    for warm in [false, true] {
+        if warm {
+            assert_eq!(
+                plain_rows(&engine, region_id, ScanRequest::default()).await,
+                expected
+            );
+        }
+        for &id in manifest.files.keys() {
+            let footer = engine
+                .cache_manager()
+                .get_parquet_meta_data_from_mem_cache(RegionFileId::new(region_id, id))
+                .await;
+            assert_eq!(footer.is_some(), warm);
+        }
+        let (plan, count) = sql_count(&engine, region_id, request.clone()).await;
+        assert_eq!(count, expected as i64, "warm={warm}, {plan}");
+        assert_eq!(
+            split_rows(&engine, region_id, request.clone()).await,
+            expected_split
+        );
+    }
+    engine.stop().await.unwrap();
+}
+
 #[rstest::rstest]
 #[case::non_append_key_filter(false, false, "b", 1)]
 #[case::append_time_filter(true, false, "a", 2)]
