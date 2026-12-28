@@ -215,7 +215,7 @@ impl WriteRequest {
     }
 
     /// Rejects a sparse write whose rows do not carry a non-null time index in the second
-    /// column, where the sparse row codec reads it. `check_schema` validates dense writes;
+    /// column, where the sparse row codec reads it. [`Self::check_schema`] validates dense writes;
     /// sparse writes skip that check.
     pub(crate) fn check_sparse_time_index(&self, metadata: &RegionMetadata) -> Result<()> {
         if self.primary_key_encoding() != PrimaryKeyEncoding::Sparse || self.rows.rows.is_empty() {

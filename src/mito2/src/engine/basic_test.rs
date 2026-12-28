@@ -50,7 +50,8 @@ use rstest_reuse::{self, apply};
 use store_api::metadata::ColumnMetadata;
 use store_api::region_request::{
     PathType, RegionBulkInsertsRequest, RegionCompactRequest, RegionCreateRequest,
-    RegionFlushRequest, RegionOpenRequest, RegionPutRequest, RegionRequirements,
+    RegionDeleteRequest, RegionFlushRequest, RegionOpenRequest, RegionPutRequest,
+    RegionRequirements,
 };
 use store_api::storage::RegionId;
 use tokio::sync::Notify;
@@ -851,6 +852,54 @@ async fn test_sparse_put_rejects_null_time_index() {
         .handle_request(region_id, sparse_metric_put(key, 0, None))
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn test_sparse_delete_rejects_invalid_time_index() {
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1, 1);
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Create(sparse_metric_create_request("flat")),
+        )
+        .await
+        .unwrap();
+    let metadata = engine.get_region(region_id).unwrap().metadata();
+    let key = new_sparse_primary_key(&["a"], &metadata, 10, 3);
+
+    // A delete carries the encoded primary key and the time index.
+    let RegionRequest::Put(put) = sparse_metric_put(key, 0, None) else {
+        unreachable!()
+    };
+    let mut rows = put.rows;
+    rows.schema.truncate(2);
+    rows.rows[0].values.truncate(2);
+
+    let mut null_ts = rows.clone();
+    null_ts.rows[0].values[1].value_data = None;
+    let mut misplaced_ts = rows;
+    misplaced_ts.schema.swap(0, 1);
+    misplaced_ts.rows[0].values.swap(0, 1);
+    for (rows, reason) in [
+        (null_ts, "column ts is not null but input has null"),
+        (misplaced_ts, "time index column ts in the second column"),
+    ] {
+        let err = engine
+            .handle_request(
+                region_id,
+                RegionRequest::Delete(RegionDeleteRequest {
+                    rows,
+                    hint: put.hint,
+                    partition_expr_version: None,
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(StatusCode::InvalidArguments, err.status_code());
+        assert!(err.to_string().contains(reason), "{err}");
+    }
 }
 
 #[tokio::test]
