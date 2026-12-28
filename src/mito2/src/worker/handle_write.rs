@@ -908,8 +908,10 @@ struct InFlightWrite {
 enum Conversion {
     /// No conversion was free for the write yet.
     Undecided,
+    /// The conversion has started and the contexts of the write do not have its parts yet.
     Running(JoinHandle<ConvertedParts>),
-    /// None starts, or the contexts of the write have the result.
+    /// No conversion starts for the write, or its conversion has finished and the contexts have
+    /// their parts.
     Settled,
 }
 
