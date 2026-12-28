@@ -249,6 +249,14 @@ pub struct RemoteWriteContext {
     pub queue_capacity: usize,
 }
 
+impl RemoteWriteContext {
+    /// An unrepresentable file end never matches an authorized window.
+    pub(crate) fn matches_window(&self, end: Timestamp) -> bool {
+        crate::cache::window::align_window_start(end, self.time_window_size)
+            == Some(self.cache_window_start)
+    }
+}
+
 impl fmt::Debug for RemoteWriteContext {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RemoteWriteContext")

@@ -416,14 +416,17 @@ impl WriteCache {
             // Mirror the existing upload stream under its authoritative name, one
             // rolled SST at a time. A local close alone never publishes a copy.
             #[cfg(feature = "enterprise")]
-            let bypass = context.remote_write.as_ref().and_then(|ctx| {
-                crate::cache::remote_write::RemoteSstBypass::open_known(
-                    ctx,
-                    parquet_path.clone(),
-                    region_id,
-                    sst.time_range.1,
-                )
-            });
+            let bypass = context
+                .remote_write
+                .as_ref()
+                .filter(|ctx| ctx.matches_window(sst.time_range.1))
+                .map(|ctx| {
+                    crate::cache::remote_write::RemoteSstBypass::open(
+                        ctx,
+                        parquet_path.clone(),
+                        region_id,
+                    )
+                });
             let start = Instant::now();
             if let Err(e) = self
                 .upload_file(

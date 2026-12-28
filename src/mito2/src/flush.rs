@@ -1390,20 +1390,19 @@ impl MemtableSstWriter {
                     }
                     EncodedData::Parquet(data) => {
                         #[cfg(feature = "enterprise")]
-                        let bypass = remote_write.as_ref().and_then(|ctx| {
-                            let sst = &encoded.sst_info;
-                            let path = crate::sst::location::sst_file_path(
-                                access_layer.table_dir(),
-                                RegionFileId::new(region_id, sst.file_id),
-                                access_layer.path_type(),
-                            );
-                            crate::cache::remote_write::RemoteSstBypass::open_known(
-                                ctx,
-                                path,
-                                region_id,
-                                sst.time_range.1,
-                            )
-                        });
+                        let bypass = remote_write
+                            .as_ref()
+                            .filter(|ctx| ctx.matches_window(encoded.sst_info.time_range.1))
+                            .map(|ctx| {
+                                let path = crate::sst::location::sst_file_path(
+                                    access_layer.table_dir(),
+                                    RegionFileId::new(region_id, encoded.sst_info.file_id),
+                                    access_layer.path_type(),
+                                );
+                                crate::cache::remote_write::RemoteSstBypass::open(
+                                    ctx, path, region_id,
+                                )
+                            });
                         access_layer
                             .put_sst(
                                 data,

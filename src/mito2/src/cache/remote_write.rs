@@ -193,18 +193,6 @@ impl RemoteSstBypass {
         state.sender = None;
         self.cancel.cancel();
     }
-
-    /// Skip opening a stream for an already encoded file outside the authorized window.
-    /// `finish` still verifies the length and window after the upload succeeds.
-    pub(crate) fn open_known(
-        ctx: &RemoteWriteContext,
-        path: String,
-        owner: RegionId,
-        end: Timestamp,
-    ) -> Option<Arc<Self>> {
-        (align_window_start(end, ctx.time_window_size) == Some(ctx.cache_window_start))
-            .then(|| Self::open(ctx, path, owner))
-    }
 }
 
 impl Drop for RemoteSstBypass {
