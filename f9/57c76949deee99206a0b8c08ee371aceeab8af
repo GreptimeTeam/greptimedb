@@ -1,0 +1,19 @@
+grafana/dashboards/logs/dashboard.json
+  s_005f02d1bb8267::t_f89beb9335142e 185-189,192
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "f957c76949deee99206a0b8c08ee371aceeab8af",
+  "prompts": {},
+  "sessions": {
+    "s_005f02d1bb8267": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2bae2-b3b5-7ff3-a1b1-5793c8b2b37d",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
