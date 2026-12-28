@@ -441,71 +441,6 @@ async fn full_key_reader_reconstructs_sparse_keys_and_counts() {
 }
 
 #[tokio::test]
-async fn reader_advertises_and_preserves_series_id_order() {
-    let store = store();
-    let meta = metadata();
-    let format = ColumnarSeriesFormat {
-        block_rows: 1,
-        ..Default::default()
-    };
-    let keys = [
-        new_sparse_primary_key(&["a", "x"], &meta, 1, 10),
-        new_sparse_primary_key(&["b", "y"], &meta, 1, 20),
-        new_sparse_primary_key(&["c", "z"], &meta, 2, 10),
-    ];
-    let handle = build(
-        &format,
-        &store,
-        &[batch(&keys[..2], false, 1), batch(&keys[2..], false, 2)],
-    )
-    .await;
-    let reader = format.reader(store, handle).await.unwrap();
-    assert!(reader.supports_ordered_series());
-    let batches = reader
-        .read(request(&[TABLE_ID_COLUMN, TSID_COLUMN]))
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    let ids: Vec<_> = batches
-        .iter()
-        .flat_map(|batch| {
-            let tables = batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<UInt32Array>()
-                .unwrap();
-            let tsids = batch
-                .column(1)
-                .as_any()
-                .downcast_ref::<UInt64Array>()
-                .unwrap();
-            (0..batch.num_rows()).map(move |row| MetricSeriesId {
-                table_id: tables.value(row),
-                tsid: tsids.value(row),
-            })
-        })
-        .collect();
-    assert_eq!(
-        ids,
-        vec![
-            MetricSeriesId {
-                table_id: 1,
-                tsid: 10
-            },
-            MetricSeriesId {
-                table_id: 1,
-                tsid: 20
-            },
-            MetricSeriesId {
-                table_id: 2,
-                tsid: 10
-            },
-        ]
-    );
-}
-
-#[tokio::test]
 async fn aggregation_projection_and_independent_reads() {
     let store = store();
     let meta = metadata();
@@ -526,6 +461,7 @@ async fn aggregation_projection_and_independent_reads() {
     )
     .await;
     let reader = format.reader(store.clone(), handle.clone()).await.unwrap();
+    assert!(reader.supports_ordered_series());
     assert_eq!(reader.schema().fields().len(), 5);
     assert!(reader.schema().index_of("__series_min_ts").is_err());
     let req = request(&[TABLE_ID_COLUMN, TSID_COLUMN, ROW_COUNT_COLUMN, "tag_0"]);
@@ -542,6 +478,23 @@ async fn aggregation_projection_and_independent_reads() {
         "both series scans share one zstd context for pages and column chunks"
     );
     assert_eq!(one.iter().map(|b| b.num_rows()).sum::<usize>(), 3);
+    let ids: Vec<_> = one
+        .iter()
+        .flat_map(|batch| {
+            let tables = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<UInt32Array>()
+                .unwrap();
+            let tsids = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .unwrap();
+            (0..batch.num_rows()).map(move |row| (tables.value(row), tsids.value(row)))
+        })
+        .collect();
+    assert_eq!(ids, [(1, 10), (1, 20), (2, 10)]);
     assert_eq!(
         one[0]
             .column(2)
