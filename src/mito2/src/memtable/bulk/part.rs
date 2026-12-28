@@ -31,8 +31,8 @@ use datafusion_common::pruning::PruningStatistics;
 use datafusion_expr::utils::expr_to_columns;
 use datatypes::arrow;
 use datatypes::arrow::array::{
-    Array, ArrayData, ArrayRef, BinaryArray, BooleanArray, DictionaryArray, MAX_INLINE_VIEW_LEN,
-    OffsetSizeTrait, StringDictionaryBuilder, TimestampMicrosecondArray, TimestampMillisecondArray,
+    Array, ArrayData, ArrayRef, BinaryArray, BooleanArray, MAX_INLINE_VIEW_LEN, OffsetSizeTrait,
+    StringDictionaryBuilder, TimestampMicrosecondArray, TimestampMillisecondArray,
     TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt32Array, UInt64Array,
 };
 use datatypes::arrow::compute::{SortColumn, SortOptions, concat_batches};
@@ -1060,12 +1060,15 @@ impl BulkPartConverter {
         columns.push(values.sequence.to_arrow_array());
         columns.push(values.op_type.to_arrow_array());
 
+        // Release the builders' references so the sort can shrink the arrays in place.
+        drop(values);
+
         // The actual datatype of JSON array is data oriented, not to be derived from the Region
         // metadata, which is static. So here we have to align the schema.
         let schema = align_schema_with_json_array(self.schema, &columns);
         let batch = RecordBatch::try_new(schema, columns).context(NewRecordBatchSnafu)?;
         // Sorts the record batch.
-        let batch = sort_primary_key_record_batch(&batch)?;
+        let batch = sort_built_batch(batch)?;
 
         Ok(BulkPart {
             batch,
@@ -1130,10 +1133,30 @@ fn new_primary_key_column_builders(
         .collect()
 }
 
-/// Sorts the record batch with primary key format.
+/// Sorts a primary-key batch, sharing its columns if already ordered.
 pub fn sort_primary_key_record_batch(batch: &RecordBatch) -> Result<RecordBatch> {
-    let indices = if let Some(indices) = try_sort_primary_key_indices(batch)? {
-        indices
+    if is_primary_key_sorted(batch) {
+        return Ok(batch.clone());
+    }
+    sort_and_take_primary_key_record_batch(batch)
+}
+
+/// Keeps ordered builder output without retaining the builders' spare capacity.
+fn sort_built_batch(batch: RecordBatch) -> Result<RecordBatch> {
+    if !is_primary_key_sorted(&batch) {
+        return sort_and_take_primary_key_record_batch(&batch);
+    }
+
+    let (schema, mut columns, _) = batch.into_parts();
+    for column in &mut columns {
+        column.shrink_to_fit();
+    }
+    RecordBatch::try_new(schema, columns).context(NewRecordBatchSnafu)
+}
+
+fn sort_and_take_primary_key_record_batch(batch: &RecordBatch) -> Result<RecordBatch> {
+    let indices = if let Some((keys, timestamps, sequences)) = primary_key_sort_columns(batch) {
+        sort_primary_key_indices(keys, timestamps, sequences)?
     } else {
         lexsort_primary_key_indices(batch)?
     };
@@ -1141,24 +1164,17 @@ pub fn sort_primary_key_record_batch(batch: &RecordBatch) -> Result<RecordBatch>
     datatypes::arrow::compute::take_record_batch(batch, &indices).context(ComputeArrowSnafu)
 }
 
-/// Sorts the known, non-null primary-key layout without comparing encoded keys for every row.
-///
-/// Returns `None` if the batch does not have the exact layout supported by this fast path.
-fn try_sort_primary_key_indices(batch: &RecordBatch) -> Result<Option<UInt32Array>> {
+/// Borrows sort columns only for the non-null layout supported by the fast path.
+fn primary_key_sort_columns(
+    batch: &RecordBatch,
+) -> Option<(&PrimaryKeyArray, &[i64], &UInt64Array)> {
     let total_columns = batch.num_columns();
     let timestamp = batch.column(total_columns - 4);
     let primary_key = batch.column(total_columns - 3);
     let sequence = batch.column(total_columns - 2);
 
-    let Some(primary_key) = primary_key
-        .as_any()
-        .downcast_ref::<DictionaryArray<UInt32Type>>()
-    else {
-        return Ok(None);
-    };
-    let Some(sequence) = sequence.as_any().downcast_ref::<UInt64Array>() else {
-        return Ok(None);
-    };
+    let primary_key = primary_key.as_any().downcast_ref::<PrimaryKeyArray>()?;
+    let sequence = sequence.as_any().downcast_ref::<UInt64Array>()?;
 
     if batch.num_rows() > u32::MAX as usize
         || primary_key.null_count() != 0
@@ -1168,30 +1184,53 @@ fn try_sort_primary_key_indices(batch: &RecordBatch) -> Result<Option<UInt32Arra
         || timestamp.null_count() != 0
         || sequence.null_count() != 0
     {
-        return Ok(None);
+        return None;
     }
 
-    let indices = match timestamp.data_type() {
+    let timestamps = match timestamp.data_type() {
         ArrowDataType::Timestamp(TimeUnit::Second, _) => timestamp
             .as_any()
-            .downcast_ref::<TimestampSecondArray>()
-            .map(|timestamp| sort_primary_key_indices(primary_key, timestamp.values(), sequence)),
+            .downcast_ref::<TimestampSecondArray>()?
+            .values(),
         ArrowDataType::Timestamp(TimeUnit::Millisecond, _) => timestamp
             .as_any()
-            .downcast_ref::<TimestampMillisecondArray>()
-            .map(|timestamp| sort_primary_key_indices(primary_key, timestamp.values(), sequence)),
+            .downcast_ref::<TimestampMillisecondArray>()?
+            .values(),
         ArrowDataType::Timestamp(TimeUnit::Microsecond, _) => timestamp
             .as_any()
-            .downcast_ref::<TimestampMicrosecondArray>()
-            .map(|timestamp| sort_primary_key_indices(primary_key, timestamp.values(), sequence)),
+            .downcast_ref::<TimestampMicrosecondArray>()?
+            .values(),
         ArrowDataType::Timestamp(TimeUnit::Nanosecond, _) => timestamp
             .as_any()
-            .downcast_ref::<TimestampNanosecondArray>()
-            .map(|timestamp| sort_primary_key_indices(primary_key, timestamp.values(), sequence)),
-        _ => None,
+            .downcast_ref::<TimestampNanosecondArray>()?
+            .values(),
+        _ => return None,
     };
 
-    indices.transpose()
+    Some((primary_key, timestamps, sequence))
+}
+
+/// Checks for an identity permutation before ranking keys and copying every column.
+fn is_primary_key_sorted(batch: &RecordBatch) -> bool {
+    let Some((primary_key, timestamps, sequences)) = primary_key_sort_columns(batch) else {
+        return false;
+    };
+    let Some(values) = primary_key.values().as_any().downcast_ref::<BinaryArray>() else {
+        return false;
+    };
+    let keys = primary_key.keys().values();
+    (1..keys.len()).all(|row| {
+        let prev = keys[row - 1];
+        let curr = keys[row];
+        if prev != curr {
+            // Distinct dictionary entries may encode the same primary key after concatenation.
+            let order = values.value(prev as usize).cmp(values.value(curr as usize));
+            if !order.is_eq() {
+                return order.is_lt();
+            }
+        }
+        compare_time_sequence(timestamps, sequences.values(), (row - 1) as u32, row as u32).is_le()
+    })
 }
 
 /// Computes sorted row indices by ranking dictionary values, scattering rows into primary-key
@@ -1526,8 +1565,8 @@ pub fn convert_bulk_part(
     };
     let batch = RecordBatch::try_new(schema, output_columns).context(NewRecordBatchSnafu)?;
 
-    // Sorts the batch by (primary_key, timestamp, sequence desc)
-    let sorted_batch = sort_primary_key_record_batch(&batch)?;
+    // Materialize even ordered external columns so small slices don't pin large IPC buffers.
+    let sorted_batch = sort_and_take_primary_key_record_batch(&batch)?;
 
     Ok(Some(BulkPart {
         batch: sorted_batch,
@@ -2692,6 +2731,62 @@ mod tests {
             .map(|kv| kv.fields().map(Value::from).collect::<Vec<_>>())
             .collect();
         assert_eq!(vec![vec![list_value]], fields);
+    }
+
+    #[test]
+    fn test_sort_primary_key_record_batch_reuses_ordered_columns() {
+        // The dictionary is out of order and entries 1 and 2 encode the same key.
+        let keys = PrimaryKeyArray::try_new(
+            UInt32Array::from(vec![1, 2, 2, 0]),
+            Arc::new(BinaryArray::from_vec(vec![b"b".as_slice(), b"a", b"a"])),
+        )
+        .unwrap();
+        let batch = |sequences: UInt64Array| {
+            RecordBatch::try_from_iter([
+                (
+                    "row_id",
+                    Arc::new(UInt32Array::from_iter_values(0..4)) as ArrayRef,
+                ),
+                (
+                    "ts",
+                    Arc::new(TimestampMillisecondArray::from(vec![2, 2, 2, 1])),
+                ),
+                (PRIMARY_KEY_COLUMN_NAME, Arc::new(keys.clone())),
+                ("__sequence", Arc::new(sequences)),
+                (
+                    "__op_type",
+                    Arc::new(UInt8Array::from_value(OpType::Put as u8, 4)),
+                ),
+            ])
+            .unwrap()
+        };
+
+        // Equal sort keys retain their input order, as in an already sorted bucket.
+        let sorted = batch(UInt64Array::from(vec![9, 8, 8, 7]));
+        let output = sort_primary_key_record_batch(&sorted).unwrap();
+        for (input, output) in sorted.columns().iter().zip(output.columns()) {
+            assert!(Arc::ptr_eq(input, output));
+        }
+
+        let mut sequences = Vec::with_capacity(1024);
+        sequences.extend([9, 8, 8, 7]);
+        let built = batch(UInt64Array::from(sequences));
+        let bytes = built.column(3).get_buffer_memory_size();
+        let compact = sort_built_batch(built).unwrap();
+        assert_eq!(compact, sorted);
+        assert!(compact.column(3).get_buffer_memory_size() < bytes);
+
+        // A sequence inversion across equal dictionary values still needs sorting.
+        for sequences in [
+            UInt64Array::from(vec![8, 9, 7, 6]),
+            UInt64Array::from(vec![Some(8), None, Some(7), Some(6)]),
+        ] {
+            let input = batch(sequences);
+            let indices = lexsort_primary_key_indices(&input).unwrap();
+            let expected = datatypes::arrow::compute::take_record_batch(&input, &indices).unwrap();
+            assert_eq!(sort_primary_key_record_batch(&input).unwrap(), expected);
+            assert_eq!(sort_built_batch(input).unwrap(), expected);
+        }
     }
 
     #[test]
@@ -3881,7 +3976,9 @@ mod tests {
         // Create input batch with primary key columns (k0, k1)
         let k0_array = Arc::new(arrow::array::StringArray::from(vec!["key1", "key2"]));
         let k1_array = Arc::new(arrow::array::UInt32Array::from(vec![1, 2]));
-        let v0_array = Arc::new(arrow::array::Int64Array::from(vec![100, 200]));
+        // Even ordered external batches must not pin large source buffers.
+        let values = arrow::array::Int64Array::from_iter_values(0..4096);
+        let v0_array = Arc::new(values.slice(100, 2));
         let v1_array = Arc::new(arrow::array::Float64Array::from(vec![1.0, 2.0]));
         let ts_array = Arc::new(TimestampMillisecondArray::from(vec![1000, 2000]));
 
@@ -3937,6 +4034,9 @@ mod tests {
         assert_eq!(converted.max_timestamp, 2000);
         assert_eq!(converted.min_timestamp, 1000);
         assert_eq!(converted.sequence, 3);
+        assert!(
+            converted.batch.column(0).get_buffer_memory_size() < values.get_buffer_memory_size()
+        );
 
         // Verify schema does NOT include individual primary key columns
         let schema = converted.batch.schema();

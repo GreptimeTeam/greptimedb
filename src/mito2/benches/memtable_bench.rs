@@ -136,6 +136,7 @@ fn primary_key_sort(c: &mut Criterion) {
     group.sample_size(20);
 
     for (name, series_count, samples_per_series, sorted_within_series) in [
+        ("sorted_single_series", 1, 8192, true),
         ("sorted_runs", 512, 16, true),
         ("shuffled_runs", 512, 16, false),
         ("high_cardinality", 8192, 1, true),
