@@ -1560,15 +1560,12 @@ impl ParquetReaderBuilder {
 
         let file_id = self.file_handle.file_id().file_id();
         let index_result_cache = self.cache_strategy.index_result_cache();
-        // ScalarValue equality ignores timestamp timezones, which can affect casts and pruning.
         let cached_minmax_key = if index_result_cache.is_some()
             && predicate.dyn_filters().is_empty()
-            && !predicate.exprs().iter().any(|expr| {
-                expr.exists(|expr| {
-                    Ok(matches!(expr, Expr::Literal(value, _) if scalar_has_timestamp_timezone(value)))
-                })
-                .unwrap_or(true)
-            })
+            && !predicate
+                .exprs()
+                .iter()
+                .any(expr_has_timestamp_timezone_literal)
         {
             // Cache min-max pruning results keyed by predicate expressions. This avoids repeatedly
             // building row-group pruning stats for identical predicates across queries.
@@ -2910,6 +2907,21 @@ fn scalar_has_timestamp_timezone(value: &ScalarValue) -> bool {
         ScalarValue::Union(Some((_, value)), _, _) => scalar_has_timestamp_timezone(value),
         _ => false,
     }
+}
+
+/// Returns true if any literal of `expr` carries a timestamp timezone.
+///
+/// Scalar equality ignores timestamp timezones, so results cached by expression can be
+/// wrong for predicates whose value depends on one, e.g. a zoned timestamp cast to a
+/// date. Expressions that cannot be traversed are treated as if they carry one.
+pub(crate) fn expr_has_timestamp_timezone_literal(expr: &Expr) -> bool {
+    expr.exists(|expr| {
+        Ok(matches!(
+            expr,
+            Expr::Literal(value, _) if scalar_has_timestamp_timezone(value)
+        ))
+    })
+    .unwrap_or(true)
 }
 
 fn expr_is_immutable(expr: &Expr) -> bool {

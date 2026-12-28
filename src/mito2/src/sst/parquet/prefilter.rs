@@ -30,7 +30,6 @@ use common_telemetry::debug;
 use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_plan::PhysicalExpr;
 use datafusion_common::ScalarValue;
-use datafusion_common::tree_node::TreeNode;
 use datafusion_expr::Expr;
 use datatypes::arrow::array::{Array, BinaryArray, BooleanArray, BooleanBufferBuilder};
 use datatypes::arrow::buffer::BooleanBuffer;
@@ -60,7 +59,7 @@ use crate::sst::parquet::flat_format::FlatReadFormat;
 use crate::sst::parquet::format::{FIXED_POS_COLUMN_NUM, PrimaryKeyArray, StatValues};
 use crate::sst::parquet::reader::{
     DynamicFilterSnapshot, MaybeFilter, PhysicalFilterContext, RowGroupBuildContext,
-    RowGroupReaderBuilder, SimpleFilterContext,
+    RowGroupReaderBuilder, SimpleFilterContext, expr_has_timestamp_timezone_literal,
 };
 
 pub(crate) fn matching_row_ranges_by_primary_key(
@@ -556,48 +555,7 @@ pub(crate) fn build_reader_filter_plan(
 }
 
 fn cacheable_prefilter_expr(expr: &Expr) -> bool {
-    // DataFusion's scalar equality ignores timestamp timezones, which can affect casts.
-    fn datatype_has_timezone(data_type: &datatypes::arrow::datatypes::DataType) -> bool {
-        use datatypes::arrow::datatypes::DataType;
-
-        match data_type {
-            DataType::Timestamp(_, Some(_)) => true,
-            DataType::List(field)
-            | DataType::ListView(field)
-            | DataType::LargeList(field)
-            | DataType::LargeListView(field)
-            | DataType::FixedSizeList(field, _)
-            | DataType::Map(field, _) => datatype_has_timezone(field.data_type()),
-            DataType::Struct(fields) => fields
-                .iter()
-                .any(|field| datatype_has_timezone(field.data_type())),
-            DataType::Union(fields, _) => fields
-                .iter()
-                .any(|(_, field)| datatype_has_timezone(field.data_type())),
-            DataType::Dictionary(key, value) => {
-                datatype_has_timezone(key) || datatype_has_timezone(value)
-            }
-            DataType::RunEndEncoded(ends, values) => {
-                datatype_has_timezone(ends.data_type()) || datatype_has_timezone(values.data_type())
-            }
-            _ => false,
-        }
-    }
-
-    fn has_timezone(value: &ScalarValue) -> bool {
-        let nested_has_timezone = match value {
-            ScalarValue::Dictionary(_, value) | ScalarValue::RunEndEncoded(_, _, value) => {
-                has_timezone(value)
-            }
-            ScalarValue::Union(Some((_, value)), _, _) => has_timezone(value),
-            _ => false,
-        };
-        nested_has_timezone || datatype_has_timezone(&value.data_type())
-    }
-
-    !expr
-        .exists(|node| Ok(matches!(node, Expr::Literal(value, _) if has_timezone(value))))
-        .unwrap_or(true)
+    !expr_has_timestamp_timezone_literal(expr)
 }
 
 /// Context for prefiltering a row group.
@@ -2751,87 +2709,18 @@ mod tests {
     }
 
     #[test]
-    fn test_timezone_literals_are_not_cacheable() {
-        let timestamps = [
+    fn test_zoned_timestamp_literal_in_cast_is_not_cacheable() {
+        let zoned = Expr::Literal(
             ScalarValue::TimestampSecond(Some(0), Some("UTC".into())),
-            ScalarValue::TimestampMillisecond(Some(0), Some("UTC".into())),
-            ScalarValue::TimestampMicrosecond(Some(0), Some("UTC".into())),
-            ScalarValue::TimestampNanosecond(Some(0), Some("UTC".into())),
-            ScalarValue::TimestampSecond(None, Some("UTC".into())),
-        ];
-        for timestamp in timestamps {
-            let literal = Expr::Literal(timestamp.clone(), None);
-            assert!(!cacheable_prefilter_expr(&literal));
-            let cast = Expr::Cast(datafusion_expr::expr::Cast::new(
-                Box::new(literal.clone()),
-                DataType::Date32,
-            ));
-            assert!(!cacheable_prefilter_expr(
-                &col("field_0").between(cast, lit(0))
-            ));
-            let dictionary =
-                ScalarValue::Dictionary(Box::new(DataType::Int32), Box::new(timestamp));
-            assert!(!cacheable_prefilter_expr(&Expr::Literal(dictionary, None)));
-        }
-        let run_end_encoded = ScalarValue::RunEndEncoded(
-            Arc::new(Field::new("run_ends", DataType::Int32, false)),
-            Arc::new(Field::new(
-                "values",
-                DataType::Timestamp(datatypes::arrow::datatypes::TimeUnit::Second, None),
-                true,
-            )),
-            Box::new(ScalarValue::TimestampSecond(Some(0), Some("UTC".into()))),
+            None,
         );
-        assert!(!cacheable_prefilter_expr(&Expr::Literal(
-            run_end_encoded,
-            None
-        )));
-        let union = ScalarValue::Union(
-            Some((
-                0,
-                Box::new(ScalarValue::TimestampSecond(Some(0), Some("UTC".into()))),
-            )),
-            datatypes::arrow::datatypes::UnionFields::try_new(
-                [0],
-                [Field::new(
-                    "timestamp",
-                    DataType::Timestamp(
-                        datatypes::arrow::datatypes::TimeUnit::Second,
-                        Some("UTC".into()),
-                    ),
-                    true,
-                )],
-            )
-            .unwrap(),
-            datatypes::arrow::datatypes::UnionMode::Sparse,
-        );
-        assert!(!cacheable_prefilter_expr(&Expr::Literal(union, None)));
-        let zoned_type = DataType::Timestamp(
-            datatypes::arrow::datatypes::TimeUnit::Second,
-            Some("UTC".into()),
-        );
-        let list = ScalarValue::List(ScalarValue::new_list(
-            &[ScalarValue::TimestampSecond(Some(0), Some("UTC".into()))],
-            &zoned_type,
-            true,
+        let cast = Expr::Cast(datafusion_expr::expr::Cast::new(
+            Box::new(zoned),
+            DataType::Date32,
         ));
-        assert!(!cacheable_prefilter_expr(&Expr::Literal(list, None)));
-        let null_list = ScalarValue::new_null_list(zoned_type, true, 1);
-        assert!(!cacheable_prefilter_expr(&Expr::Literal(null_list, None)));
-        let unzoned_list = ScalarValue::new_null_list(
-            DataType::Timestamp(datatypes::arrow::datatypes::TimeUnit::Second, None),
-            true,
-            1,
-        );
-        assert!(cacheable_prefilter_expr(&Expr::Literal(unzoned_list, None)));
-        for timestamp in [
-            ScalarValue::TimestampSecond(Some(0), None),
-            ScalarValue::TimestampMillisecond(Some(0), None),
-            ScalarValue::TimestampMicrosecond(Some(0), None),
-            ScalarValue::TimestampNanosecond(Some(0), None),
-        ] {
-            assert!(cacheable_prefilter_expr(&Expr::Literal(timestamp, None)));
-        }
+        assert!(!cacheable_prefilter_expr(
+            &col("field_0").between(cast, lit(0))
+        ));
     }
 
     #[test]

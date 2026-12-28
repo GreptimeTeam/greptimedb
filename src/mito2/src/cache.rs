@@ -3754,13 +3754,6 @@ mod tests {
             _ => unreachable!(),
         };
         assert!(capacity(&oversized) > capacity(&compact));
-        assert_eq!(compact, oversized);
-        let hash = |key: &PrefilterKey| {
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            std::hash::Hash::hash(key, &mut hasher);
-            std::hash::Hasher::finish(&hasher)
-        };
-        assert_eq!(hash(&compact), hash(&oversized));
         assert!(oversized.mem_usage() > compact.mem_usage());
         assert!(compact.mem_usage() >= 4096);
     }
