@@ -16,7 +16,7 @@ use std::cmp::Ordering;
 use std::ops::Deref;
 use std::sync::Arc;
 
-use common_memory_manager::{MemoryAccount, TlsTrackedVec as TrackedVec};
+use common_memory_manager::{MemoryAccount, TrackVec};
 use datafusion::execution::memory_pool::MemoryReservation;
 use snafu::ResultExt;
 
@@ -38,8 +38,8 @@ use crate::series_index::MetricSeriesId;
 /// The reservation covers each candidate's heap bytes and every allocated candidate slot,
 /// including spare capacity.
 pub(crate) struct CandidateRuns {
-    stack: Vec<(TrackedVec<Candidate>, usize)>,
-    run: TrackedVec<Candidate>,
+    stack: Vec<(TrackVec<Candidate>, usize)>,
+    run: TrackVec<Candidate>,
     /// The current reader's previous input key, including keys found to be duplicates.
     /// Empty before the reader’s first ID.
     last_input: Option<MetricSeriesId>,
@@ -55,7 +55,7 @@ impl Default for CandidateRuns {
 }
 
 pub(super) struct CandidateSet {
-    values: TrackedVec<Candidate>,
+    values: TrackVec<Candidate>,
     _account: MemoryAccount,
 }
 
@@ -67,7 +67,7 @@ impl CandidateSet {
 }
 
 impl Deref for CandidateSet {
-    type Target = TrackedVec<Candidate>;
+    type Target = TrackVec<Candidate>;
 
     fn deref(&self) -> &Self::Target {
         &self.values
@@ -78,7 +78,7 @@ impl CandidateRuns {
     pub(super) fn new(account: MemoryAccount) -> Self {
         Self {
             stack: Vec::new(),
-            run: TrackedVec::new_in(account.allocator()),
+            run: TrackVec::new_in(account.allocator()),
             last_input: None,
             run_unsorted: false,
             unsorted_runs: 0,
@@ -137,7 +137,7 @@ impl CandidateRuns {
             .try_grow(candidate.heap_bytes() + slot_bytes)
             .context(ScanMemoryExhaustedSnafu)?;
         if additional > 0 {
-            let before = self.account.requested_bytes();
+            let before = self.account.requested();
             self.run.reserve_exact(additional);
             self.reconcile(reservation, before + slot_bytes);
         }
@@ -152,8 +152,8 @@ impl CandidateRuns {
             *cursor = 0;
         }
         self.last_input = None;
-        let before = self.account.requested_bytes();
-        let replacement = TrackedVec::new_in(*self.run.allocator());
+        let before = self.account.requested();
+        let replacement = TrackVec::new_in(*self.run.allocator());
         let mut run = std::mem::replace(&mut self.run, replacement);
         if std::mem::take(&mut self.run_unsorted) {
             run.sort_unstable_by_key(|candidate| candidate.key);
@@ -207,7 +207,7 @@ impl CandidateRuns {
     pub(crate) fn into_sorted(mut self, reservation: &MemoryReservation) -> Result<CandidateSet> {
         self.finish_run(reservation)?;
         self.collapse(reservation)?;
-        let before = self.account.requested_bytes();
+        let before = self.account.requested();
         if let Some((run, _)) = self.stack.last_mut() {
             run.shrink_to_fit();
         }
@@ -233,12 +233,12 @@ impl CandidateRuns {
             return Err(invalid("merging fewer than two candidate runs"));
         };
         let len = top.len() + below.len();
-        let before = self.account.requested_bytes();
+        let before = self.account.requested();
         let precharged = len * SLOT_BYTES;
         reservation
             .try_grow(precharged)
             .context(ScanMemoryExhaustedSnafu)?;
-        let mut merged = TrackedVec::with_capacity_in(len, *self.run.allocator());
+        let mut merged = TrackVec::with_capacity_in(len, *self.run.allocator());
         let mut top = top.into_iter().peekable();
         let mut below = below.into_iter().peekable();
         while let (Some(a), Some(b)) = (below.peek(), top.peek()) {
@@ -259,7 +259,7 @@ impl CandidateRuns {
     /// Reconciles the slot charge with the bytes the shared allocator holds after an
     /// operation whose allocation was charged beforehand.
     fn reconcile(&self, reservation: &MemoryReservation, charged: usize) {
-        let actual = self.account.requested_bytes();
+        let actual = self.account.requested();
         reservation.resize(reservation.size() - charged + actual);
     }
 }

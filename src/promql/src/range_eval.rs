@@ -19,7 +19,7 @@ use std::cell::Cell;
 use std::ops::Range;
 use std::sync::Arc;
 
-use common_memory_manager::{MemoryAccount, TlsTrackedVec as TrackedVec, TrackingAllocator};
+use common_memory_manager::{MemoryAccount, TrackAlloc, TrackVec};
 use common_query::prelude::{GREPTIME_TEMPORALITY_DELTA, OTLP_AGGREGATION_TEMPORALITY_LABEL};
 use common_query::prometheus::is_prometheus_stale_nan;
 use common_query::promql_annotations::PromqlAnnotationCollector;
@@ -143,8 +143,7 @@ pub(crate) struct FloatWindows<'a> {
 }
 
 /// Computes a batch of one field's windows at once, appending one result per window to `out`.
-pub(crate) type BatchKernel =
-    Box<dyn FnMut(&FloatWindows<'_>, &mut TrackedVec<Option<f64>>) + Send>;
+pub(crate) type BatchKernel = Box<dyn FnMut(&FloatWindows<'_>, &mut TrackVec<Option<f64>>) + Send>;
 
 /// Grid points accumulated before a batch kernel call. Sized to keep the per-field span and
 /// column buffers in cache while staying large enough to amortise the call.
@@ -176,7 +175,7 @@ pub struct RangeEvaluator {
     /// raw input.
     input_grid: Option<GridSpec>,
     series: Option<SeriesState>,
-    fields: TrackedVec<FieldSamples>,
+    fields: TrackVec<FieldSamples>,
     row: Vec<Option<GridSample>>,
     drops_metric_name: bool,
     /// Raised by the first non-empty window, where Prometheus validates function arguments.
@@ -209,12 +208,12 @@ pub struct RangeEvaluator {
 
 /// The buffers the bulk ingest needs for a chunk whose samples are not retained as they arrive:
 /// the timestamps shifted by the selector offset, and one compacted column per field. Every
-/// buffer allocates through the same [`TrackingAllocator`], so `bytes` reads the shared charge
+/// buffer allocates through the same [`TrackAlloc`], so `bytes` reads the shared charge
 /// instead of walking capacities.
 struct BulkScratch {
-    timestamps: TrackedVec<i64>,
-    windows: TrackedVec<i64>,
-    columns: TrackedVec<TrackedVec<f64>>,
+    timestamps: TrackVec<i64>,
+    windows: TrackVec<i64>,
+    columns: TrackVec<TrackVec<f64>>,
     account: MemoryAccount,
 }
 
@@ -225,7 +224,7 @@ impl Default for BulkScratch {
         Self {
             timestamps: allocator.vec(),
             windows: allocator.vec(),
-            columns: TrackedVec::new_in(allocator),
+            columns: TrackVec::new_in(allocator),
             account,
         }
     }
@@ -234,7 +233,7 @@ impl Default for BulkScratch {
 impl BulkScratch {
     /// The bytes these buffers currently hold, as requested from their shared allocator.
     fn bytes(&self) -> usize {
-        self.account.requested_bytes()
+        self.account.requested()
     }
 }
 
@@ -245,26 +244,26 @@ struct PendingBatch {
     /// Not assumed contiguous: `evaluate` skips the grid points whose window ends before the
     /// series has a sample, so a batch can span such a gap and must write each point to its own
     /// row.
-    indices: TrackedVec<usize>,
+    indices: TrackVec<usize>,
     /// Evaluation timestamp of each accumulated point.
-    eval_ts: TrackedVec<i64>,
+    eval_ts: TrackVec<i64>,
     /// The retained-sample range of each point's window, one list per field.
     ///
     /// A span is relative to the retained arrays at the time it was recorded, not an absolute
     /// index, so [`FieldSamples::advance`] invalidates it: that is why `evaluate` flushes the
     /// batch before advancing.
-    spans: TrackedVec<TrackedVec<Range<usize>>>,
+    spans: TrackVec<TrackVec<Range<usize>>>,
     /// One output column per field, written by the batch kernel.
-    columns: TrackedVec<TrackedVec<Option<f64>>>,
+    columns: TrackVec<TrackVec<Option<f64>>>,
     /// Cursor into each field's retained timestamps; valid across batch flushes, but invalidated
     /// when `FieldSamples::advance` drains the retained arrays.
-    ends: TrackedVec<usize>,
+    ends: TrackVec<usize>,
     /// Whether each cursor has been positioned by binary search since the last drain.
-    positioned: TrackedVec<bool>,
+    positioned: TrackVec<bool>,
 }
 
 impl PendingBatch {
-    fn with_fields(fields: usize, allocator: &TrackingAllocator) -> Self {
+    fn with_fields(fields: usize, allocator: &TrackAlloc) -> Self {
         let mut ends = allocator.vec_with_capacity(fields);
         ends.resize(fields, 0);
         let mut positioned = allocator.vec_with_capacity(fields);
@@ -532,15 +531,15 @@ enum Replay {
 
 struct FieldSamples {
     /// The sample times a kernel reads, shifted by the offset.
-    timestamps: TrackedVec<i64>,
+    timestamps: TrackVec<i64>,
     /// The times window membership is decided on, aligned with `timestamps`, when they differ
     /// from them: for raw input finer than a millisecond ([`crate::raw_time`]).
-    windows: Option<TrackedVec<i64>>,
-    values: TrackedVec<f64>,
+    windows: Option<TrackVec<i64>>,
+    values: TrackVec<f64>,
     /// Samples before `head` are behind every remaining window.
     head: usize,
     /// Native histogram samples, kept apart from the floats as Prometheus does.
-    histograms: TrackedVec<(i64, FloatHistogram)>,
+    histograms: TrackVec<(i64, FloatHistogram)>,
     /// Histograms before `histogram_head` are behind every remaining window; their payloads are
     /// released by [`advance_histograms`](Self::advance_histograms).
     histogram_head: usize,
@@ -553,7 +552,7 @@ struct FieldSamples {
     base: u64,
     /// Resets between consecutive retained samples, ascending by position. Maintained only when
     /// `index_resets` is set.
-    resets: TrackedVec<CounterReset>,
+    resets: TrackVec<CounterReset>,
     index_resets: bool,
 }
 
@@ -579,7 +578,7 @@ fn resets_between(resets: &[CounterReset], start: u64, end: u64) -> &[CounterRes
 }
 
 impl FieldSamples {
-    fn new(index_resets: bool, allocator: &TrackingAllocator) -> Self {
+    fn new(index_resets: bool, allocator: &TrackAlloc) -> Self {
         Self {
             timestamps: allocator.vec(),
             windows: None,
@@ -811,7 +810,7 @@ impl RangeEvaluator {
             FieldSamples::new(index_resets, allocator)
         });
         let pending = PendingBatch::with_fields(fields.len(), fields.allocator());
-        account.requested_bytes();
+        account.requested();
         Ok(Self {
             grid,
             window,
@@ -849,7 +848,7 @@ impl RangeEvaluator {
         for field in &mut self.fields {
             field.windows = (!unit.is_whole_millis()).then(|| field.timestamps.allocator().vec());
         }
-        self.account.requested_bytes();
+        self.account.requested();
         self
     }
 
@@ -914,7 +913,7 @@ impl RangeEvaluator {
     /// the bulk scratch. Excludes kernel scratch, the shared grid and the incoming chunk, which
     /// the caller charges for the duration of a push.
     pub(crate) fn retained_bytes(&self) -> usize {
-        let tracked = self.account.requested_bytes();
+        let tracked = self.account.requested();
         let histogram_payload: usize = self.fields.iter().map(|field| field.histogram_bytes).sum();
         let row = self.row.capacity() * std::mem::size_of::<Option<GridSample>>();
         tracked

@@ -18,13 +18,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use allocator_api2::alloc::{AllocError, Allocator, Global, Layout};
 
-/// An [`allocator_api2::vec::Vec`] whose heap buffer is allocated through [`TrackAlloc`].
-pub type TrackedVec<T> = allocator_api2::vec::Vec<T, TrackAlloc>;
+/// An [`allocator_api2::vec::Vec`] whose heap buffer is allocated through [`AtomicTrackAlloc`].
+pub type AtomicTrackVec<T> = allocator_api2::vec::Vec<T, AtomicTrackAlloc>;
 
 /// An [`Allocator`] that forwards every request to [`Global`] and tracks the
 /// total number of requested bytes.
 ///
-/// Clones share one counter, so long-lived state can own a [`TrackedVec`] while
+/// Clones share one counter, so long-lived state can own an [`AtomicTrackVec`] while
 /// temporary vectors borrow the same allocator with
 /// `allocator_api2::vec::Vec::new_in(&alloc)`.
 /// Updates and reads use relaxed atomic operations, so the value is a
@@ -33,10 +33,10 @@ pub type TrackedVec<T> = allocator_api2::vec::Vec<T, TrackAlloc>;
 /// # Example
 ///
 /// ```
-/// use common_memory_manager::{TrackAlloc, TrackedVec};
+/// use common_memory_manager::{AtomicTrackAlloc, AtomicTrackVec};
 ///
-/// let alloc = TrackAlloc::default();
-/// let mut state: TrackedVec<u8> = alloc.vec();
+/// let alloc = AtomicTrackAlloc::default();
+/// let mut state: AtomicTrackVec<u8> = alloc.vec();
 /// state.extend(0..64);
 /// let state_bytes = alloc.requested_bytes();
 ///
@@ -51,23 +51,23 @@ pub type TrackedVec<T> = allocator_api2::vec::Vec<T, TrackAlloc>;
 /// assert_eq!(alloc.requested_bytes(), 0);
 /// ```
 #[derive(Clone, Debug, Default)]
-pub struct TrackAlloc {
+pub struct AtomicTrackAlloc {
     requested_bytes: Arc<AtomicUsize>,
 }
 
-impl TrackAlloc {
+impl AtomicTrackAlloc {
     /// Creates an empty vector charged to this allocator without allocating a buffer.
-    pub fn vec<T>(&self) -> TrackedVec<T> {
-        TrackedVec::new_in(self.clone())
+    pub fn vec<T>(&self) -> AtomicTrackVec<T> {
+        AtomicTrackVec::new_in(self.clone())
     }
 
     /// Creates an empty vector with at least `capacity` slots charged to this allocator.
-    pub fn vec_with_capacity<T>(&self, capacity: usize) -> TrackedVec<T> {
-        TrackedVec::with_capacity_in(capacity, self.clone())
+    pub fn vec_with_capacity<T>(&self, capacity: usize) -> AtomicTrackVec<T> {
+        AtomicTrackVec::with_capacity_in(capacity, self.clone())
     }
 
     /// Creates `len` elements with `f`, passing this allocator to each call.
-    pub fn vec_with<T>(&self, len: usize, mut f: impl FnMut(&Self) -> T) -> TrackedVec<T> {
+    pub fn vec_with<T>(&self, len: usize, mut f: impl FnMut(&Self) -> T) -> AtomicTrackVec<T> {
         let mut values = self.vec_with_capacity(len);
         values.resize_with(len, || f(self));
         values
@@ -82,7 +82,7 @@ impl TrackAlloc {
 
 // SAFETY: Every method forwards its arguments unchanged to the corresponding
 // [`Global`] method, which upholds the [`Allocator`] contract.
-unsafe impl Allocator for TrackAlloc {
+unsafe impl Allocator for AtomicTrackAlloc {
     #[inline]
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
         let ptr = Global.allocate(layout)?;
@@ -183,10 +183,10 @@ mod tests {
 
     #[test]
     fn tracks_growth_of_cloned_containers() {
-        let allocator = TrackAlloc::default();
+        let allocator = AtomicTrackAlloc::default();
         assert_eq!(allocator.requested_bytes(), 0);
 
-        let mut first: TrackedVec<u8> = TrackedVec::new_in(allocator.clone());
+        let mut first: AtomicTrackVec<u8> = AtomicTrackVec::new_in(allocator.clone());
         first.extend(0..128);
         let mut second = first.clone();
         let cloned_bytes = first.capacity() + second.capacity();
@@ -206,8 +206,8 @@ mod tests {
 
     #[test]
     fn clear_retains_bytes_and_shrink_drop_release_them() {
-        let allocator = TrackAlloc::default();
-        let mut values: TrackedVec<u64> = TrackedVec::new_in(allocator.clone());
+        let allocator = AtomicTrackAlloc::default();
+        let mut values: AtomicTrackVec<u64> = AtomicTrackVec::new_in(allocator.clone());
         values.extend(0..64);
         let allocated = values.capacity() * size_of::<u64>();
         assert_eq!(allocator.requested_bytes(), allocated);
@@ -229,9 +229,9 @@ mod tests {
 
     #[test]
     fn tracks_mixed_vec_and_map_on_one_counter() {
-        let allocator = TrackAlloc::default();
-        let mut values: TrackedVec<u64> = TrackedVec::new_in(allocator.clone());
-        let mut map: hashbrown::HashMap<u64, u64, hashbrown::DefaultHashBuilder, TrackAlloc> =
+        let allocator = AtomicTrackAlloc::default();
+        let mut values: AtomicTrackVec<u64> = AtomicTrackVec::new_in(allocator.clone());
+        let mut map: hashbrown::HashMap<u64, u64, hashbrown::DefaultHashBuilder, AtomicTrackAlloc> =
             hashbrown::HashMap::new_in(allocator.clone());
         assert_eq!(allocator.requested_bytes(), 0);
 
@@ -270,25 +270,25 @@ mod tests {
 
     #[test]
     fn nested_vectors_track_growth_shrink_and_drop() {
-        let allocator = TrackAlloc::default();
-        let other = TrackAlloc::default();
-        let mut other_values: TrackedVec<u64> = other.vec();
+        let allocator = AtomicTrackAlloc::default();
+        let other = AtomicTrackAlloc::default();
+        let mut other_values: AtomicTrackVec<u64> = other.vec();
         assert_eq!(other_values.capacity(), 0);
         other_values.push(7);
         let other_bytes = other_values.capacity() * size_of::<u64>();
 
-        let mut values: TrackedVec<TrackedVec<u64>> =
+        let mut values: AtomicTrackVec<AtomicTrackVec<u64>> =
             allocator.vec_with(3, |allocator| allocator.vec());
         assert_eq!(values.len(), 3);
         assert!(values.iter().all(|inner| inner.capacity() == 0));
-        let outer_bytes = values.capacity() * size_of::<TrackedVec<u64>>();
+        let outer_bytes = values.capacity() * size_of::<AtomicTrackVec<u64>>();
         assert_eq!(allocator.requested_bytes(), outer_bytes);
         assert_eq!(other.requested_bytes(), other_bytes);
 
         for (index, inner) in values.iter_mut().enumerate() {
             inner.extend(0..((index + 1) * 32) as u64);
         }
-        let inner_bytes = |values: &TrackedVec<TrackedVec<u64>>| {
+        let inner_bytes = |values: &AtomicTrackVec<AtomicTrackVec<u64>>| {
             values.iter().map(|v| v.capacity()).sum::<usize>() * size_of::<u64>()
         };
         let grown = outer_bytes + inner_bytes(&values);
@@ -316,7 +316,7 @@ mod tests {
 
     #[test]
     fn tracks_direct_operations() {
-        let allocator = TrackAlloc::default();
+        let allocator = AtomicTrackAlloc::default();
         let layout = Layout::from_size_align(16, 8).unwrap();
         let ptr = allocator.allocate_zeroed(layout).unwrap();
         assert_eq!(allocator.requested_bytes(), 16);
@@ -338,7 +338,7 @@ mod tests {
 
     #[test]
     fn failed_grow_leaves_requested_bytes_unchanged() {
-        let allocator = TrackAlloc::default();
+        let allocator = AtomicTrackAlloc::default();
         let layout = Layout::from_size_align(64, 8).unwrap();
         let ptr = std::hint::black_box(allocator.allocate(layout).unwrap());
         assert_eq!(allocator.requested_bytes(), 64);

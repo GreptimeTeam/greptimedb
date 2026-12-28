@@ -14,7 +14,7 @@
 
 use std::sync::Arc;
 
-use common_memory_manager::{TrackAlloc, TrackedVec};
+use common_memory_manager::{AtomicTrackAlloc, AtomicTrackVec};
 
 use arrow::array::AsArray;
 use datafusion::arrow::array::{Array, ArrayRef};
@@ -39,18 +39,18 @@ const DEFAULT_LIST_FIELD_NAME: &str = "item";
 
 #[derive(Debug)]
 pub struct JsonEncodePathAccumulator {
-    lat: TrackedVec<Option<f64>>,
-    lng: TrackedVec<Option<f64>>,
-    timestamp: TrackedVec<Option<i64>>,
+    lat: AtomicTrackVec<Option<f64>>,
+    lng: AtomicTrackVec<Option<f64>>,
+    timestamp: AtomicTrackVec<Option<i64>>,
 }
 
 impl Default for JsonEncodePathAccumulator {
     fn default() -> Self {
-        let allocator = TrackAlloc::default();
+        let allocator = AtomicTrackAlloc::default();
         Self {
-            lat: TrackedVec::new_in(allocator.clone()),
-            lng: TrackedVec::new_in(allocator.clone()),
-            timestamp: TrackedVec::new_in(allocator),
+            lat: AtomicTrackVec::new_in(allocator.clone()),
+            lng: AtomicTrackVec::new_in(allocator.clone()),
+            timestamp: AtomicTrackVec::new_in(allocator),
         }
     }
 }

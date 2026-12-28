@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
-use common_memory_manager::{MemoryAccount, TlsTrackedVec as TrackedVec};
+use common_memory_manager::{MemoryAccount, TrackVec};
 use common_query::prometheus::PROMETHEUS_STALE_NAN_BITS;
 use datafusion::arrow::array::builder::NullBufferBuilder;
 use datafusion::arrow::array::{ArrayRef, Float64Array, TimestampMillisecondArray, UInt32Array};
@@ -1758,13 +1758,13 @@ fn retained_bytes_charges_the_outer_field_arrays_and_releases_them_on_drop() {
     let allocator = evaluator.account.clone();
     let outer = fields
         * (std::mem::size_of::<FieldSamples>()
-            + std::mem::size_of::<TrackedVec<Range<usize>>>()
-            + std::mem::size_of::<TrackedVec<Option<f64>>>());
+            + std::mem::size_of::<TrackVec<Range<usize>>>()
+            + std::mem::size_of::<TrackVec<Option<f64>>>());
     assert!(
-        allocator.requested_bytes() >= outer,
+        allocator.requested() >= outer,
         "an idle {fields}-field evaluator allocates {} bytes, less than the {outer} bytes of its \
          field array and both outer pending arrays",
-        allocator.requested_bytes()
+        allocator.requested()
     );
     let idle = evaluator.retained_bytes();
     evaluator
@@ -1778,7 +1778,7 @@ fn retained_bytes_charges_the_outer_field_arrays_and_releases_them_on_drop() {
          the {samples} bytes the {fields} retained samples occupy"
     );
     drop(evaluator);
-    assert_eq!(allocator.requested_bytes(), 0);
+    assert_eq!(allocator.requested(), 0);
 }
 
 /// A fixed window over a long series of histograms keeps a bounded estimate.
@@ -2696,7 +2696,7 @@ fn offset_overflow_fails_unless_the_sample_is_stale() {
     assert!(scratch.bytes() > 0);
     let allocator = scratch.account.clone();
     drop(evaluator);
-    assert_eq!(allocator.requested_bytes(), 0);
+    assert_eq!(allocator.requested(), 0);
 
     let mut evaluator = probe_evaluator(1, grid(0, 10, 4), window);
     let rows = [(1, vec![Some(1.0)]), (late, vec![Some(stale())])];
@@ -2770,7 +2770,7 @@ fn bulk_scratch_charge_tracks_growth_reuse_and_drop() {
         &output_metric(RangeFunction::SumOverTime, 0),
     );
     evaluator.finish().unwrap();
-    assert_eq!(allocator.requested_bytes(), 0);
+    assert_eq!(allocator.requested(), 0);
 }
 
 fn expected_evaluator_account(evaluator: &RangeEvaluator) -> usize {
@@ -2792,13 +2792,13 @@ fn expected_evaluator_account(evaluator: &RangeEvaluator) -> usize {
             .sum::<usize>()
         + pending.indices.capacity() * size_of::<usize>()
         + pending.eval_ts.capacity() * size_of::<i64>()
-        + pending.spans.capacity() * size_of::<TrackedVec<Range<usize>>>()
+        + pending.spans.capacity() * size_of::<TrackVec<Range<usize>>>()
         + pending
             .spans
             .iter()
             .map(|v| v.capacity() * size_of::<Range<usize>>())
             .sum::<usize>()
-        + pending.columns.capacity() * size_of::<TrackedVec<Option<f64>>>()
+        + pending.columns.capacity() * size_of::<TrackVec<Option<f64>>>()
         + pending
             .columns
             .iter()
@@ -2811,7 +2811,7 @@ fn expected_evaluator_account(evaluator: &RangeEvaluator) -> usize {
 fn expected_scratch_account(scratch: &super::BulkScratch) -> usize {
     scratch.timestamps.capacity() * size_of::<i64>()
         + scratch.windows.capacity() * size_of::<i64>()
-        + scratch.columns.capacity() * size_of::<TrackedVec<f64>>()
+        + scratch.columns.capacity() * size_of::<TrackVec<f64>>()
         + scratch
             .columns
             .iter()
@@ -2837,13 +2837,8 @@ fn evaluator_accounts_survive_thread_handoffs_errors_and_final_drop() {
     let observed_scratch = scratch_account.clone();
 
     let (evaluator, main_bytes, scratch_bytes) = std::thread::spawn(move || {
-        let main_bytes = evaluator.account.requested_bytes();
-        let scratch_bytes = evaluator
-            .bulk_scratch
-            .as_ref()
-            .unwrap()
-            .account
-            .requested_bytes();
+        let main_bytes = evaluator.account.requested();
+        let scratch_bytes = evaluator.bulk_scratch.as_ref().unwrap().account.requested();
         assert_eq!(main_bytes, expected_evaluator_account(&evaluator));
         assert_eq!(
             scratch_bytes,
@@ -2858,8 +2853,8 @@ fn evaluator_accounts_survive_thread_handoffs_errors_and_final_drop() {
     .join()
     .unwrap();
 
-    let expected_main = observed_main.requested_bytes();
-    let expected_scratch = observed_scratch.requested_bytes();
+    let expected_main = observed_main.requested();
+    let expected_scratch = observed_scratch.requested();
     assert!(expected_main > main_bytes && expected_scratch > scratch_bytes);
     assert_eq!(expected_main, expected_evaluator_account(&evaluator));
     assert_eq!(
@@ -2868,14 +2863,9 @@ fn evaluator_accounts_survive_thread_handoffs_errors_and_final_drop() {
     );
     let evaluator = std::thread::spawn(move || {
         let mut evaluator = evaluator;
-        assert_eq!(evaluator.account.requested_bytes(), expected_main);
+        assert_eq!(evaluator.account.requested(), expected_main);
         assert_eq!(
-            evaluator
-                .bulk_scratch
-                .as_ref()
-                .unwrap()
-                .account
-                .requested_bytes(),
+            evaluator.bulk_scratch.as_ref().unwrap().account.requested(),
             expected_scratch
         );
         assert!(
@@ -2887,11 +2877,11 @@ fn evaluator_accounts_survive_thread_handoffs_errors_and_final_drop() {
     })
     .join()
     .unwrap();
-    assert!(main_account.requested_bytes() > 0);
-    assert!(scratch_account.requested_bytes() > 0);
+    assert!(main_account.requested() > 0);
+    assert!(scratch_account.requested() > 0);
     std::thread::spawn(move || drop(evaluator)).join().unwrap();
-    assert_eq!(main_account.requested_bytes(), 0);
-    assert_eq!(scratch_account.requested_bytes(), 0);
+    assert_eq!(main_account.requested(), 0);
+    assert_eq!(scratch_account.requested(), 0);
 }
 
 #[test]
@@ -2924,14 +2914,14 @@ fn evaluated_series_push_publishes_before_handoff() {
     let account = evaluator.account.clone();
     std::thread::spawn(move || {
         assert_eq!(
-            evaluator.account.requested_bytes(),
+            evaluator.account.requested(),
             expected_evaluator_account(&evaluator)
         );
         drop(evaluator);
     })
     .join()
     .unwrap();
-    assert_eq!(account.requested_bytes(), 0);
+    assert_eq!(account.requested(), 0);
 }
 
 #[test]
@@ -2955,21 +2945,21 @@ fn evaluator_error_publishes_growth_before_handoff() {
     let scratch = evaluator.bulk_scratch.as_ref().unwrap().account.clone();
     std::thread::spawn(move || {
         assert_eq!(
-            evaluator.account.requested_bytes(),
+            evaluator.account.requested(),
             expected_evaluator_account(&evaluator)
         );
         let scratch = evaluator.bulk_scratch.as_ref().unwrap();
         assert_eq!(
-            scratch.account.requested_bytes(),
+            scratch.account.requested(),
             expected_scratch_account(scratch)
         );
-        assert!(scratch.account.requested_bytes() > 0);
+        assert!(scratch.account.requested() > 0);
         drop(evaluator);
     })
     .join()
     .unwrap();
-    assert_eq!(main.requested_bytes(), 0);
-    assert_eq!(scratch.requested_bytes(), 0);
+    assert_eq!(main.requested(), 0);
+    assert_eq!(scratch.requested(), 0);
 }
 
 #[test]
@@ -2987,15 +2977,15 @@ fn evaluator_constructor_publishes_before_a_thread_handoff() {
     let account = evaluator.account.clone();
     std::thread::spawn(move || {
         assert_eq!(
-            evaluator.account.requested_bytes(),
+            evaluator.account.requested(),
             expected_evaluator_account(&evaluator)
         );
-        assert!(evaluator.account.requested_bytes() > 0);
+        assert!(evaluator.account.requested() > 0);
         drop(evaluator);
     })
     .join()
     .unwrap();
-    assert_eq!(account.requested_bytes(), 0);
+    assert_eq!(account.requested(), 0);
 }
 
 #[test]

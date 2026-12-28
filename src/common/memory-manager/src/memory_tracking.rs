@@ -46,7 +46,7 @@ fn slots() -> &'static Mutex<Registry> {
     REGISTRY.get_or_init(|| Mutex::new(Registry::default()))
 }
 
-fn account(id: TrackingAllocator) -> Option<Arc<Account>> {
+fn account(id: TrackAlloc) -> Option<Arc<Account>> {
     let registry = slots().lock().unwrap_or_else(|error| error.into_inner());
     match registry.slots.get(id.0) {
         Some(Slot::Live(account)) => account.upgrade(),
@@ -120,13 +120,13 @@ impl Default for MemoryAccount {
 
 impl MemoryAccount {
     /// Returns a copyable allocator that does not keep this account alive.
-    pub fn allocator(&self) -> TrackingAllocator {
-        TrackingAllocator(self.account.id)
+    pub fn allocator(&self) -> TrackAlloc {
+        TrackAlloc(self.account.id)
     }
 
     /// Publishes the current thread's pending delta and returns the total.
     /// Concurrent, unpublished deltas are not part of this snapshot.
-    pub fn requested_bytes(&self) -> usize {
+    pub fn requested(&self) -> usize {
         self.publish();
         self.account.published.load(Ordering::Relaxed).max(0) as usize
     }
@@ -151,28 +151,28 @@ impl Drop for MemoryAccount {
 /// handing allocations to another thread, publish this thread's pending delta
 /// by dropping an account clone on this thread.
 #[derive(Clone, Copy)]
-pub struct TrackingAllocator(usize);
+pub struct TrackAlloc(usize);
 
 /// Vector whose allocation capacity is charged to a [`MemoryAccount`].
-pub type TlsTrackedVec<T> = AllocVec<T, TrackingAllocator>;
+pub type TrackVec<T> = AllocVec<T, TrackAlloc>;
 
 thread_local! {
     static LOCAL: UnsafeCell<Vec<isize>> = const { UnsafeCell::new(Vec::new()) };
 }
 
-impl TrackingAllocator {
+impl TrackAlloc {
     /// Creates an empty vector charged to this allocator.
-    pub fn vec<T>(self) -> TlsTrackedVec<T> {
-        TlsTrackedVec::new_in(self)
+    pub fn vec<T>(self) -> TrackVec<T> {
+        TrackVec::new_in(self)
     }
 
     /// Creates a vector with at least `capacity` slots.
-    pub fn vec_with_capacity<T>(self, capacity: usize) -> TlsTrackedVec<T> {
-        TlsTrackedVec::with_capacity_in(capacity, self)
+    pub fn vec_with_capacity<T>(self, capacity: usize) -> TrackVec<T> {
+        TrackVec::with_capacity_in(capacity, self)
     }
 
     /// Creates `len` elements with `f`, passing this allocator to each call.
-    pub fn vec_with<T>(self, len: usize, mut f: impl FnMut(&Self) -> T) -> TlsTrackedVec<T> {
+    pub fn vec_with<T>(self, len: usize, mut f: impl FnMut(&Self) -> T) -> TrackVec<T> {
         let mut values = self.vec_with_capacity(len);
         values.resize_with(len, || f(&self));
         values
@@ -241,7 +241,7 @@ impl TrackingAllocator {
 // SAFETY: every request is forwarded to `Global`, so a block is only reported
 // as allocated when `Global` allocated it, and the pointer and layout passed
 // back to each method are the ones `Global` produced.
-unsafe impl Allocator for TrackingAllocator {
+unsafe impl Allocator for TrackAlloc {
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
         let ptr = Global.allocate(layout)?;
         self.charge(layout.size());
@@ -302,8 +302,8 @@ mod tests {
     fn negative_snapshot_is_clamped_after_summing_deltas() {
         let account = MemoryAccount::default();
         account.allocator().release(64);
-        assert_eq!(account.requested_bytes(), 0);
+        assert_eq!(account.requested(), 0);
         account.allocator().charge(64);
-        assert_eq!(account.requested_bytes(), 0);
+        assert_eq!(account.requested(), 0);
     }
 }

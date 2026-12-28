@@ -1258,14 +1258,14 @@ async fn shared_reader_retains_candidate_account_until_cancelled() {
         .unwrap()
         .candidates
         .account();
-    let retained = account.requested_bytes();
+    let retained = account.requested();
     assert!(retained > 0);
     let reader = prepared.read_series(0..prepared.num_series()).unwrap();
     drop(prepared);
     drop(scan);
-    assert_eq!(account.requested_bytes(), retained);
+    assert_eq!(account.requested(), retained);
     std::thread::spawn(move || drop(reader)).join().unwrap();
-    assert_eq!(account.requested_bytes(), 0);
+    assert_eq!(account.requested(), 0);
     engine.stop().await.unwrap();
 }
 
@@ -4503,7 +4503,7 @@ fn candidate_account_follows_shared_set_across_threads() {
     let observed = account.clone();
     let (runs, reservation) = std::thread::spawn(move || {
         let allocated = (runs.len().max(16)) * size_of::<Candidate>();
-        assert_eq!(observed.requested_bytes(), allocated);
+        assert_eq!(observed.requested(), allocated);
         (runs, reservation)
     })
     .join()
@@ -4511,13 +4511,13 @@ fn candidate_account_follows_shared_set_across_threads() {
 
     let set = Arc::new(runs.into_sorted(&reservation).unwrap());
     let other = set.clone();
-    let bytes = account.requested_bytes();
+    let bytes = account.requested();
     assert_eq!(bytes, set.capacity() * size_of::<Candidate>());
     std::thread::spawn(move || drop(set)).join().unwrap();
-    assert_eq!(account.requested_bytes(), bytes);
+    assert_eq!(account.requested(), bytes);
     assert!(reservation.size() > 0);
     std::thread::spawn(move || drop(other)).join().unwrap();
-    assert_eq!(account.requested_bytes(), 0);
+    assert_eq!(account.requested(), 0);
     drop(reservation);
     assert_eq!(pool.reserved(), 0);
 }
@@ -4539,7 +4539,7 @@ fn candidate_merge_denial_publishes_released_buffers_on_error() {
             runs.push(tsid_candidate(tsid), &reservation).unwrap();
         }
     }
-    assert!(account.requested_bytes() > 0);
+    assert!(account.requested() > 0);
     let (runs, reservation) = std::thread::spawn(move || {
         let mut runs = runs;
         assert!(runs.finish_run(&reservation).is_err());
@@ -4547,14 +4547,14 @@ fn candidate_merge_denial_publishes_released_buffers_on_error() {
     })
     .join()
     .unwrap();
-    assert_eq!(account.requested_bytes(), 0);
+    assert_eq!(account.requested(), 0);
     std::thread::spawn(move || {
         drop(runs);
         drop(reservation);
     })
     .join()
     .unwrap();
-    assert_eq!(account.requested_bytes(), 0);
+    assert_eq!(account.requested(), 0);
     assert_eq!(pool.reserved(), 0);
 }
 
@@ -4585,13 +4585,13 @@ fn candidate_merge_denial_preserves_other_live_run_across_threads() {
     assert_eq!(runs.len(), 32);
     let observer = account.clone();
     std::thread::spawn(move || {
-        assert_eq!(observer.requested_bytes(), 32 * size_of::<Candidate>());
+        assert_eq!(observer.requested(), 32 * size_of::<Candidate>());
         drop(runs);
         drop(reservation);
     })
     .join()
     .unwrap();
-    assert_eq!(account.requested_bytes(), 0);
+    assert_eq!(account.requested(), 0);
     assert_eq!(pool.reserved(), 0);
 }
 
@@ -4605,14 +4605,14 @@ fn candidate_cancellation_drops_account_on_another_thread() {
     let account = MemoryAccount::default();
     let mut runs = candidates::CandidateRuns::new(account.clone());
     runs.push(tsid_candidate(1), &reservation).unwrap();
-    assert!(account.requested_bytes() > 0);
+    assert!(account.requested() > 0);
     std::thread::spawn(move || {
         drop(runs);
         drop(reservation);
     })
     .join()
     .unwrap();
-    assert_eq!(account.requested_bytes(), 0);
+    assert_eq!(account.requested(), 0);
     assert_eq!(pool.reserved(), 0);
 }
 

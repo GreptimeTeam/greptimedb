@@ -15,7 +15,7 @@
 //! Float range-vector functions as window kernels. Each kernel follows the Prometheus function
 //! of the same name, including its floating point operation order.
 
-use common_memory_manager::TlsTrackedVec as TrackedVec;
+use common_memory_manager::TrackVec;
 
 use crate::functions::{EdgeKind, count_edges, extremum, instant_delta, kahan_inc};
 use crate::go_sort;
@@ -527,7 +527,7 @@ fn extrapolated_change(
 /// to calling the per-window form once per point.
 pub(crate) fn extrapolated_rate_batch<const IS_COUNTER: bool, const IS_RATE: bool>(
     batch: &FloatWindows<'_>,
-    out: &mut TrackedVec<Option<f64>>,
+    out: &mut TrackVec<Option<f64>>,
 ) {
     if IS_COUNTER && !batch.resets.is_empty() {
         extrapolated_rate_batch_dispatch::<IS_COUNTER, IS_RATE, true>(batch, out);
@@ -542,7 +542,7 @@ fn extrapolated_rate_batch_dispatch<
     const INDEX_RESETS: bool,
 >(
     batch: &FloatWindows<'_>,
-    out: &mut TrackedVec<Option<f64>>,
+    out: &mut TrackVec<Option<f64>>,
 ) {
     // A batch with frequent counter resets is more likely to need value-dependent correction.
     let rare_resets = !INDEX_RESETS || batch.resets.len() <= batch.windows.len() / 8;
@@ -618,7 +618,7 @@ fn extrapolated_rate_batch_with<
     const INDEX_RESETS: bool,
 >(
     batch: &FloatWindows<'_>,
-    out: &mut TrackedVec<Option<f64>>,
+    out: &mut TrackVec<Option<f64>>,
 ) {
     out.clear();
     out.reserve(batch.windows.len());
@@ -914,7 +914,7 @@ impl std::hash::Hash for RangeFunction {
 
 #[cfg(test)]
 mod tests {
-    use common_memory_manager::{MemoryAccount, TlsTrackedVec as TrackedVec};
+    use common_memory_manager::{MemoryAccount, TrackVec};
 
     use super::{
         CounterReset, ExtrapolationSpan, FloatWindows, extrapolated_rate_batch,
@@ -946,7 +946,7 @@ mod tests {
             range_ms,
         };
         let account = MemoryAccount::default();
-        let mut actual: TrackedVec<Option<f64>> = TrackedVec::new_in(account.allocator());
+        let mut actual: TrackVec<Option<f64>> = TrackVec::new_in(account.allocator());
         extrapolated_rate_batch_with::<true, true, 1, true>(&batch, &mut actual);
         for ((window, end), value) in windows.into_iter().zip(eval_ts).zip(actual) {
             let (first, last) = (window.start, window.end - 1);
@@ -990,8 +990,8 @@ mod tests {
 
         assert_eq!(window_shape_period(&batch), 2);
         let account = MemoryAccount::default();
-        let mut direct: TrackedVec<Option<f64>> = TrackedVec::new_in(account.allocator());
-        let mut reused: TrackedVec<Option<f64>> = TrackedVec::new_in(account.allocator());
+        let mut direct: TrackVec<Option<f64>> = TrackVec::new_in(account.allocator());
+        let mut reused: TrackVec<Option<f64>> = TrackVec::new_in(account.allocator());
         extrapolated_rate_batch_with::<true, true, 0, false>(&batch, &mut direct);
         extrapolated_rate_batch::<true, true>(&batch, &mut reused);
         assert_eq!(direct.len(), reused.len());
