@@ -14,7 +14,7 @@
 
 use std::sync::Arc;
 
-use common_query::Output;
+use common_query::{Output, OutputData};
 use frontend::instance::Instance;
 use query::datafusion::QUERY_PARALLELISM_HINT;
 use query::options::QUERY_ENABLE_REMOTE_DYNAMIC_FILTER_PUSHDOWN;
@@ -361,6 +361,51 @@ async fn test_time_range_join_chunk_select_e2e() {
             );
         }
     }
+
+    // Only an input that provably writes another table keeps its time segments.
+    let simple_join = r#"
+        SELECT l.host, l.v + r.v AS v, l.ts
+        FROM (SELECT host, ts, sum(v) AS v FROM time_range_join_left
+            WHERE ts >= '2024-01-01T00:00:00Z' AND ts < '2024-01-02T00:00:00Z'
+            GROUP BY host, ts) l
+        INNER JOIN (SELECT host, ts, sum(v) AS v FROM time_range_join_right
+            WHERE ts >= '2024-01-01T00:00:00Z' AND ts < '2024-01-02T00:00:00Z'
+            GROUP BY host, ts) r ON l.host = r.host AND l.ts = r.ts
+    "#;
+    execute_sql(
+        &frontend,
+        "CREATE TABLE join_sink (host STRING, v DOUBLE, ts TIMESTAMP TIME INDEX)",
+    )
+    .await;
+    // The same input written to an independent table keeps its segments ...
+    let insert_query = format!("INSERT INTO join_sink {simple_join}");
+    let Output { data, meta } =
+        execute_sql_with_time_range_join_chunk(&frontend, &insert_query, true).await;
+    assert!(matches!(data, OutputData::AffectedRows(4)));
+    let plan = meta.plan.expect("the insert retains the plan of its input");
+    let metrics = query::analyze_plan_metrics_to_json_value(&plan, false).unwrap();
+    let chunk = plan_nodes(&metrics[0]["plan"], "TimeRangeJoinChunkExec");
+    assert_eq!(1, chunk.len(), "{metrics}");
+    let released = chunk[0]["metrics"]["chunk_segments_released"].as_u64();
+    assert_eq!(Some(4), released, "every segment is released: {metrics}");
+    let read_back = execute_sql(&frontend, "SELECT count(*) n, sum(v) s FROM join_sink").await;
+    assert_eq!(
+        "+---+------+\n| n | s    |\n+---+------+\n| 4 | 50.0 |\n+---+------+",
+        read_back.data.pretty_print().await
+    );
+
+    // ... and none once it writes the table it reads.
+    let self_insert = format!("INSERT INTO time_range_join_left {simple_join}");
+    let Output { data, meta } =
+        execute_sql_with_time_range_join_chunk(&frontend, &self_insert, true).await;
+    assert!(matches!(data, OutputData::AffectedRows(4)));
+    let plan = meta.plan.expect("the insert retains the plan of its input");
+    let metrics = query::analyze_plan_metrics_to_json_value(&plan, false).unwrap();
+    let stage = &metrics[0]["plan"];
+    let no_node = |name: &str| plan_nodes(stage, name).is_empty();
+    assert!(no_node("TimeRangeJoinChunkExec"), "{metrics}");
+    assert!(no_node("ThrottleExec"), "{metrics}");
+    assert_eq!(1, plan_nodes(stage, "HashJoinExec").len(), "{metrics}");
 }
 
 async fn prepare_remote_dyn_filter_tables(frontend: &Arc<Instance>) {
