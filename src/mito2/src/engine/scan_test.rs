@@ -82,6 +82,38 @@ use crate::test_util::{
 };
 
 #[tokio::test]
+async fn test_scan_replica_requirement() -> WhateverResult<()> {
+    use common_error::ext::RetryHint;
+    use store_api::region_engine::RegionRole;
+    use store_api::storage::ReplicaRequirement;
+
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1024, 0);
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Create(sparse_metric_create_request("flat")),
+        )
+        .await?;
+    let request = ScanRequest {
+        replica_requirement: ReplicaRequirement::Leader,
+        ..Default::default()
+    };
+    let scan = engine.scan_region(region_id, request.clone())?;
+    engine.set_region_role(region_id, RegionRole::Follower)?;
+    // Demotion affects new snapshots only.
+    scan.scanner().await?;
+    engine.scan_region(region_id, ScanRequest::default())?;
+    let Err(err) = engine.scan_region(region_id, request) else {
+        panic!("follower accepted a leader scan");
+    };
+    assert_eq!(err.status_code(), StatusCode::RegionNotReady);
+    assert_eq!(err.retry_hint(), RetryHint::RetryAfterRouteRefresh);
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_sparse_upsert_after_adding_nullable_tag() -> WhateverResult<()> {
     check_sparse_upsert_after_adding_nullable_tag("flat").await
 }
@@ -5691,8 +5723,11 @@ async fn check_bulk_once_scan_leaves_range_and_page_caches_untouched(
     assert_eq!(rows, bulk_rows);
 }
 
+#[rstest::rstest]
 #[tokio::test]
-async fn test_single_source_ranges_preserve_batches() {
+async fn test_single_source_ranges_preserve_batches(
+    #[values("last_row", "last_non_null")] merge_mode: &str,
+) {
     for (file_count, row_group_size) in [(1, 64), (1, 16), (2, 16)] {
         let mut env = TestEnv::new().await;
         let engine = env
@@ -5704,6 +5739,7 @@ async fn test_single_source_ranges_preserve_batches() {
         let region_id = RegionId::new(1, 1);
         let request = CreateRequestBuilder::new()
             .insert_option("memtable.type", "bulk")
+            .insert_option("merge_mode", merge_mode)
             .insert_option("max_row_group_row_count", &row_group_size.to_string())
             .build();
         let schema = test_util::rows_schema(&request);

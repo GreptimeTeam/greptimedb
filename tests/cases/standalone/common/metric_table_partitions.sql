@@ -1,5 +1,5 @@
 CREATE TABLE metric_hash_phy (ts TIMESTAMP TIME INDEX, val DOUBLE)
-ENGINE=metric WITH (physical_metric_table='true');
+ENGINE=metric WITH (physical_metric_table='true', metric_table_partitions = '1');
 
 SELECT COUNT(*) FROM information_schema.partitions WHERE table_name = 'metric_hash_phy';
 

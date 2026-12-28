@@ -23,8 +23,7 @@ use api::v1::SemanticType;
 use async_trait::async_trait;
 use catalog_api::error::Result as CatalogResult;
 use catalog_api::{CatalogManager, CatalogManagerRef};
-use common_catalog::consts::FILE_ENGINE;
-use common_catalog::consts::RELATIONAL_ENGINE;
+use common_catalog::consts::{FILE_ENGINE, MITO_ENGINE, RELATIONAL_ENGINE};
 use common_recordbatch::OrderOption;
 use common_recordbatch::filter::SimpleFilterEvaluator;
 use datafusion::catalog::{CatalogProvider, CatalogProviderList, SchemaProvider, Session};
@@ -46,8 +45,8 @@ use store_api::metadata::RegionMetadataRef;
 use store_api::metric_engine_consts::is_metric_engine;
 use store_api::region_engine::RegionEngineRef;
 use store_api::storage::{
-    MetadataAggrHint, MetadataTagScan, RegionId, ScanRequest, TimeSeriesDistribution,
-    TimeSeriesRowSelector,
+    MetadataAggrHint, MetadataTagScan, RegionId, ReplicaRequirement, ScanRequest,
+    TimeSeriesDistribution, TimeSeriesRowSelector, TimeTopK,
 };
 use table::TableRef;
 use table::metadata::{TableId, TableInfoRef};
@@ -427,6 +426,29 @@ impl DummyTableProvider {
         }
     }
 
+    /// Whether this Mito scan may still be asked to select term filter rows.
+    /// A time-index Top-K hint takes precedence: splitting the scan would
+    /// hide it from the Top-K scan optimizations.
+    pub(crate) fn needs_select_term_rows(&self) -> bool {
+        let request = self.scan_request.lock().unwrap();
+        self.engine.name() == MITO_ENGINE
+            && !request.select_term_rows
+            && request.time_topk.is_none()
+    }
+
+    pub(crate) fn with_select_term_rows(&self) {
+        self.scan_request.lock().unwrap().select_term_rows = true;
+    }
+
+    /// Whether this Mito scan may still be told about a time-index Top-K.
+    pub(crate) fn needs_time_topk(&self) -> bool {
+        self.engine.name() == MITO_ENGINE && self.scan_request.lock().unwrap().time_topk.is_none()
+    }
+
+    pub(crate) fn with_time_topk(&self, topk: TimeTopK) {
+        self.scan_request.lock().unwrap().time_topk = Some(topk);
+    }
+
     fn metadata_aggr_hint_allowed(&self) -> bool {
         !self.has_prometheus_metadata_label_query_marker()
             && matches!(self.engine.name(), "mito" | "metric")
@@ -448,11 +470,13 @@ impl DummyTableProvider {
 pub struct DummyTableProviderFactory;
 
 impl DummyTableProviderFactory {
+    /// Builds a region provider with the replica constraint of the routed request.
     pub async fn create_table_provider(
         &self,
         region_id: RegionId,
         engine: RegionEngineRef,
         query_ctx: Option<QueryContextRef>,
+        replica_requirement: ReplicaRequirement,
     ) -> Result<DummyTableProvider> {
         let metadata =
             engine
@@ -468,6 +492,7 @@ impl DummyTableProviderFactory {
         } else {
             ScanRequest::default()
         };
+        scan_request.replica_requirement = replica_requirement;
         scan_request.preserve_pk_dictionary_encoding =
             supports_pk_dictionary_encoding(engine.name());
 
@@ -659,19 +684,24 @@ impl TableProviderFactory for DummyTableProviderFactory {
         region_id: RegionId,
         engine: RegionEngineRef,
         ctx: Option<QueryContextRef>,
+        replica_requirement: ReplicaRequirement,
     ) -> Result<Arc<dyn TableProvider>> {
-        let provider = self.create_table_provider(region_id, engine, ctx).await?;
+        let provider = self
+            .create_table_provider(region_id, engine, ctx, replica_requirement)
+            .await?;
         Ok(Arc::new(provider))
     }
 }
 
 #[async_trait]
 pub trait TableProviderFactory: Send + Sync {
+    /// Creates a provider for scans with the specified replica requirement.
     async fn create(
         &self,
         region_id: RegionId,
         engine: RegionEngineRef,
         ctx: Option<QueryContextRef>,
+        replica_requirement: ReplicaRequirement,
     ) -> Result<Arc<dyn TableProvider>>;
 }
 

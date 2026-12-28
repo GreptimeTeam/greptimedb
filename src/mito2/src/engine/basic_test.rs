@@ -98,7 +98,7 @@ async fn test_engine_new_stop_with_format(flat_format: bool) {
         .await
         .unwrap_err();
     assert!(
-        matches!(err.status_code(), StatusCode::Internal),
+        matches!(err.status_code(), StatusCode::StorageUnavailable),
         "unexpected err: {err}"
     );
 }

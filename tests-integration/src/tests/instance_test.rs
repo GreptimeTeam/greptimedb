@@ -5176,21 +5176,18 @@ async fn test_exemplar_series_identity_uses_the_fixed_hash() {
         .unwrap();
     read_back.sort_by(|a, b| a.series_labels["__name__"].cmp(&b.series_labels["__name__"]));
     let read_back = read_back
-        .iter()
-        .map(|series| {
-            (
-                series.series_labels["__name__"].clone(),
-                series.series_labels[store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME]
-                    .clone(),
-            )
-        })
+        .into_iter()
+        .map(|series| series.series_labels)
         .collect::<Vec<_>>();
+    // The stored identity checked above stays out of the public labels.
     assert_eq!(
         read_back,
-        [
-            ("phy_flat_logical".to_string(), expected.to_string()),
-            ("phy_narthex_logical".to_string(), expected.to_string()),
-        ]
+        ["phy_flat_logical", "phy_narthex_logical"].map(|metric| {
+            BTreeMap::from([
+                ("__name__".to_string(), metric.to_string()),
+                ("host".to_string(), "host1".to_string()),
+            ])
+        })
     );
 }
 
@@ -5608,32 +5605,15 @@ async fn test_exemplar_source_tag_reconciliation() {
         exemplar("first", "later", "present"),
     ];
     let requests = ExemplarBatch::try_new(exemplars.clone()).unwrap();
-    // Both sources write through a flat physical table, which must not change the id an
-    // exemplar is stored under.
-    let tsids = exemplars
-        .iter()
-        .map(|exemplar| {
-            operator::insert::TsidHash::Xxh3
-                .tsid_from_sorted_tags(
-                    exemplar
-                        .series_labels
-                        .iter()
-                        .map(|(name, value)| (name.as_str(), value.as_str())),
-                )
-                .to_string()
-        })
-        .collect::<Vec<_>>();
     frontend
         .write_exemplars_prepared(requests, QueryContext::arc())
         .await
         .unwrap();
-    let mut source_ids = BTreeMap::new();
     for (name, expected) in [
         ("first", vec!["first_only", "later"]),
         ("second", vec!["second_only"]),
     ] {
         let info = get_table(frontend, name).await.table_info();
-        source_ids.insert(name, info.table_id());
         let tags = info
             .meta
             .primary_key_indices
@@ -5655,15 +5635,15 @@ async fn test_exemplar_source_tag_reconciliation() {
         .await
         .unwrap();
     assert_eq!(before.len(), 3);
-    for (exemplar, tsid) in exemplars.iter().zip(tsids) {
+    // The stored source IDs stay out of the reported labels.
+    for exemplar in &exemplars {
         let mut expected = (*exemplar.series_labels).clone();
         expected.insert("__name__".into(), exemplar.metric.to_string());
-        expected.insert(
-            "__table_id".into(),
-            source_ids[exemplar.metric.as_ref()].to_string(),
-        );
-        expected.insert("__tsid".into(), tsid);
         assert!(before.iter().any(|series| series.series_labels == expected));
+    }
+    for series in &before {
+        assert!(!series.series_labels.contains_key("__table_id"));
+        assert!(!series.series_labels.contains_key("__tsid"));
     }
 
     // Disabled automatic DDL and malformed values must not add source tags.
@@ -5708,16 +5688,23 @@ async fn test_exemplar_source_tag_reconciliation() {
         .query_exemplars(query(), QueryContext::arc())
         .await
         .unwrap();
-    let mut pruned = before.clone();
-    for series in &mut pruned {
-        series.series_labels.remove("first_only");
-        series.series_labels.remove("later");
-    }
-    assert_eq!(pruned, after);
+    // Dropping the source prunes its tags; with the stored IDs gone from the
+    // labels, the two pruned `first` series share one label set and merge into
+    // a single entry. Their observations are identical, so only one remains.
+    assert_eq!(after.len(), 2);
+    let first = after
+        .iter()
+        .find(|series| {
+            series.series_labels == BTreeMap::from([("__name__".into(), "first".to_string())])
+        })
+        .unwrap();
     assert_eq!(
-        after.len(),
-        3,
-        "stored IDs must keep pruned series distinct"
+        first.exemplars,
+        vec![servers::exemplar::query::Observation {
+            labels: BTreeMap::from([("trace_id".into(), "trace".to_string())]),
+            value: "1".into(),
+            timestamp: 0.0,
+        }]
     );
     let filtered = frontend
         .query_exemplars(
@@ -5729,8 +5716,8 @@ async fn test_exemplar_source_tag_reconciliation() {
     assert_eq!(filtered.len(), 1);
     assert!(!filtered[0].series_labels.contains_key("later"));
     assert_eq!(
-        filtered[0].series_labels["__table_id"],
-        source_ids["first"].to_string()
+        filtered[0].series_labels,
+        BTreeMap::from([("__name__".into(), "first".to_string())])
     );
     for expression in [
         "{__name__=~\"first|second\"}",
@@ -6130,11 +6117,9 @@ async fn exemplar_protocol_storage_lifecycle(distributed: bool, batching: bool, 
         assert_eq!(value["status"], "success", "{phase}: {value}");
         for series in value["data"].as_array().unwrap() {
             let labels = &series["seriesLabels"];
-            let source = get_table(&context.frontend(), labels["__name__"].as_str().unwrap())
-                .await
-                .table_info();
-            assert_eq!(labels["__table_id"], source.table_id().to_string());
-            assert!(labels["__tsid"].as_str().unwrap().parse::<u64>().is_ok());
+            // Internal source IDs stay out of the label set a client sees.
+            assert!(labels.get("__table_id").is_none(), "{phase}: {value}");
+            assert!(labels.get("__tsid").is_none(), "{phase}: {value}");
         }
         assert_eq!(
             value["data"].as_array().unwrap().len(),
@@ -6331,8 +6316,11 @@ async fn test_exemplar_query_bounds_and_malformed_rows(
             assert!(response.get("warnings").is_none(), "{response}");
         }
         if series > 0 {
-            assert_eq!(response["data"][0]["seriesLabels"]["__table_id"], "42");
-            assert_eq!(response["data"][0]["seriesLabels"]["__tsid"], "7");
+            assert_eq!(
+                response["data"][0]["seriesLabels"],
+                serde_json::json!({"__name__": "metric", "job": "api"}),
+                "{response}"
+            );
             assert_eq!(
                 response["data"][0]["exemplars"].as_array().unwrap().len(),
                 2,
@@ -6651,14 +6639,12 @@ async fn test_exemplar_cross_schema_exact_identity() {
         .query_exemplars(query, QueryContext::arc())
         .await
         .unwrap();
-    assert_eq!(response.len(), 2);
-    assert_ne!(
-        response[0].series_labels["__table_id"],
-        response[1].series_labels["__table_id"]
-    );
+    // Both physical series share the same public label set, so they merge into one
+    // reported series; identical observations across them are deduplicated.
+    assert_eq!(response.len(), 1);
     assert_eq!(
-        response[0].series_labels["__tsid"],
-        response[1].series_labels["__tsid"]
+        response[0].series_labels,
+        BTreeMap::from([("__name__".to_string(), "identity".to_string())])
     );
     let encoded = serde_json::to_string(&response).unwrap();
     for series in &response {

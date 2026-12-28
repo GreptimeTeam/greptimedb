@@ -39,6 +39,8 @@ use store_api::storage::{ColumnId, RegionId, SequenceNumber, SequenceRange};
 use crate::config::MitoConfig;
 use crate::error::{InvalidRegionOptionsSnafu, Result, UnsupportedOperationSnafu};
 use crate::flush::WriteBufferManagerRef;
+use crate::memtable::bulk::tracked::BatchMemory;
+pub use crate::memtable::bulk::tracked::{Derivation as BulkWriteContext, MemoryUsage};
 use crate::memtable::bulk::{BulkMemtableBuilder, BulkMemtableConfig, CompactDispatcher};
 use crate::memtable::time_series::TimeSeriesMemtableBuilder;
 use crate::metrics::WRITE_BUFFER_BYTES;
@@ -379,6 +381,8 @@ pub struct MemtableStats {
     pub min_sequence: SequenceNumber,
     /// Number of estimated timeseries in memtable.
     pub series_count: usize,
+    /// Whether the rows are known to contain no deletes. False when unknown.
+    pub put_only: bool,
 }
 
 impl MemtableStats {
@@ -512,6 +516,10 @@ pub trait Memtable: Send + Sync + fmt::Debug {
     /// Turns a mutable memtable into an immutable memtable.
     fn freeze(&self) -> Result<()>;
 
+    /// Records that rows with deletes are about to be written. Writers call it before the
+    /// write, so a range that reads the deletes also sees the mark.
+    fn mark_delete(&self) {}
+
     /// Marks that a flush may have published this memtable's encoded SSTs.
     ///
     /// The mark is shared by references to this memtable and lasts for its lifetime.
@@ -520,6 +528,25 @@ pub trait Memtable: Send + Sync + fmt::Debug {
     /// Returns whether a previous flush may have published this memtable.
     /// New and forked memtables start unmarked.
     fn is_possibly_flushed(&self) -> bool;
+
+    /// Writes one partition of a batch whose buffers may be shared across partitions.
+    fn write_bulk_partition(
+        &self,
+        part: BulkPart,
+        _source: &mut BulkWriteContext<'_>,
+    ) -> Result<()> {
+        self.write_bulk(part)
+    }
+
+    /// Adds installed bytes to the usage of a set of memtables.
+    fn accumulate_memory(&self, usage: &mut MemoryUsage) {
+        usage.bytes += self.stats().estimated_bytes;
+    }
+
+    /// Decoded bytes written, sampled before and after each write to update region metrics.
+    fn decoded_bytes(&self) -> usize {
+        self.stats().decoded_bytes()
+    }
 
     /// Returns the [MemtableStats] info of Memtable.
     fn stats(&self) -> MemtableStats;
@@ -694,6 +721,15 @@ pub(crate) struct MemoryCharge {
 }
 
 impl MemoryCharge {
+    /// Transfer part of an existing reservation without changing the write buffer totals.
+    fn split(&mut self, bytes: usize) -> Self {
+        self.bytes -= bytes;
+        Self {
+            tracker: self.tracker.clone(),
+            bytes,
+        }
+    }
+
     pub(crate) fn bytes(&self) -> usize {
         self.bytes
     }
@@ -913,7 +949,7 @@ pub struct EncodedRange {
     /// Metadata of the encoded range.
     pub sst_info: SstInfo,
     /// Keeps the write buffer charged for `data`.
-    pub(crate) _charges: Vec<Arc<MemoryCharge>>,
+    pub(crate) _charges: Vec<Arc<BatchMemory>>,
 }
 
 impl EncodedRange {

@@ -3350,6 +3350,123 @@ async fn test_alter_region_preserve_row_sequence_requires_append_mode() {
     );
 }
 
+#[tokio::test]
+async fn test_alter_region_write_buffer_size_append_mode_preserve_order_independent() {
+    common_telemetry::init_default_ut_logging();
+
+    let mut env = TestEnv::with_prefix(
+        "test_alter_region_write_buffer_size_append_mode_preserve_order_independent",
+    )
+    .await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+
+    let size = Some(common_base::readable_size::ReadableSize::mb(128));
+    for (region_id, options) in [
+        (
+            RegionId::new(1, 1),
+            vec![
+                SetRegionOption::WriteBufferSize(size),
+                SetRegionOption::AppendMode(true),
+                SetRegionOption::PreserveRowSequence(true),
+            ],
+        ),
+        (
+            RegionId::new(1, 2),
+            vec![
+                SetRegionOption::AppendMode(true),
+                SetRegionOption::PreserveRowSequence(true),
+                SetRegionOption::WriteBufferSize(size),
+            ],
+        ),
+    ] {
+        let request = CreateRequestBuilder::new().build();
+        let column_schemas = rows_schema(&request);
+        engine
+            .handle_request(region_id, RegionRequest::Create(request))
+            .await
+            .unwrap();
+
+        put_rows(
+            &engine,
+            region_id,
+            Rows {
+                schema: column_schemas,
+                rows: build_rows(0, 2),
+            },
+        )
+        .await;
+
+        engine
+            .handle_request(
+                region_id,
+                RegionRequest::Alter(RegionAlterRequest {
+                    kind: AlterKind::SetRegionOptions { options },
+                }),
+            )
+            .await
+            .unwrap();
+
+        let version = engine.get_region(region_id).unwrap().version();
+        assert!(version.options.append_mode);
+        assert!(version.options.preserve_row_sequence);
+        assert_eq!(version.options.write_buffer_size, size);
+        assert_eq!(0, version.memtables.num_rows());
+    }
+}
+
+#[tokio::test]
+async fn test_alter_region_rejects_conflicting_append_mode_transitions() {
+    common_telemetry::init_default_ut_logging();
+
+    let mut env =
+        TestEnv::with_prefix("test_alter_region_rejects_conflicting_append_mode_transitions").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+
+    let region_id = RegionId::new(1, 1);
+    let mut request = CreateRequestBuilder::new().build();
+    request.options.insert(
+        store_api::mito_engine_options::APPEND_MODE_KEY.to_string(),
+        "false".to_string(),
+    );
+    request.options.insert(
+        store_api::mito_engine_options::MERGE_MODE_KEY.to_string(),
+        "last_non_null".to_string(),
+    );
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+
+    let err = engine
+        .handle_request(
+            region_id,
+            RegionRequest::Alter(RegionAlterRequest {
+                kind: AlterKind::SetRegionOptions {
+                    options: vec![
+                        SetRegionOption::AppendMode(true),
+                        SetRegionOption::AppendMode(false),
+                    ],
+                },
+            }),
+        )
+        .await
+        .unwrap_err();
+    let err = err.as_any().downcast_ref::<error::Error>().unwrap();
+    assert_matches!(
+        err,
+        error::Error::InvalidMetadata { source, .. }
+            if source.to_string().contains("Only allow changing append_mode from false to true")
+    );
+    assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+
+    let version = engine.get_region(region_id).unwrap().version();
+    assert!(!version.options.append_mode);
+    assert_eq!(
+        version.options.merge_mode,
+        Some(crate::region::options::MergeMode::LastNonNull)
+    );
+}
+
 /// Builds a batch against the schema before [add_nullable_field1]
 /// (schema version 0): `(tag_0, field_0, ts)`.
 fn build_schema_v0_batch() -> DfRecordBatch {
