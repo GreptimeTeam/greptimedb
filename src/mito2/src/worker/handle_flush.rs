@@ -30,7 +30,7 @@ use crate::error::{FlushRegionSnafu, RegionBusySnafu, RegionNotFoundSnafu, Resul
 use crate::flush::{FlushReason, MemtableSstWriter, RegionFlushTask};
 use crate::manifest::action::cap_wal_release;
 use crate::region::version::VersionRef;
-use crate::region::{MitoRegion, MitoRegionRef, RegionAction};
+use crate::region::{Admission, MitoRegion, MitoRegionRef, RegionAction};
 use crate::request::{BuildIndexRequest, FlushFailed, FlushFinished, OnFailure, OptionOutputTx};
 use crate::sst::index::IndexBuildType;
 use crate::worker::RegionWorkerLoop;
@@ -96,7 +96,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 region
                     .state()
                     .admission(region.region_id, RegionAction::BackgroundFlush),
-                crate::region::Admission::Proceed
+                Admission::Proceed
             )
     }
 
@@ -408,16 +408,16 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             return;
         }
 
-        // `update_topic_latest_entry_id` also updates `topic_latest_entry_id` when memtables are empty.
-        // But the flush is skipped if memtables are empty. Thus should update the `topic_latest_entry_id`
-        // when handling flush request instead of in `schedule_flush` or `flush_finished`.
+        // Even an empty flush advances the WAL watermark before skipping task creation.
         self.update_topic_latest_entry_id(&region);
+        if region.version().memtables.is_empty() {
+            sender.send(Ok(0));
+            return;
+        }
 
         // A staging region must keep its WAL until staging ends, and a region that awaits its
         // Leader lease cannot commit a flush before it is downgraded, so they flush nothing.
-        if (region.is_staging() || region.manifest_ctx.refuses_commits_awaiting_leader_lease())
-            && !region.version().memtables.is_empty()
-        {
+        if region.is_staging() || region.manifest_ctx.refuses_commits_awaiting_leader_lease() {
             sender.send(match request.reason {
                 // These only ask to advance the flushed position, which can wait.
                 Some(RegionFlushReason::RegionMigration | RegionFlushReason::RemoteWalPrune) => {

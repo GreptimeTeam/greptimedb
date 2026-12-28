@@ -1599,8 +1599,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         }
     }
 
-    /// Preserve receiver order across DDL, edits and completions. Only consecutive
-    /// writes may share a batch, and a control request drains earlier WAL appends.
+    /// Preserves per-region request order. A DDL or edit on another region can
+    /// leave buffered writes together. Submitted WAL appends still drain before
+    /// any control request changes worker state.
     async fn handle_requests(
         &mut self,
         requests: &mut RequestBuffer,
@@ -1623,14 +1624,28 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 }
                 other => other,
             };
-            self.submit_write_requests(write_requests, bulk_requests, true)
-                .await;
-            self.drain_writes(if matches!(control, WorkerRequest::Stop) {
-                DrainReason::Stop
-            } else {
-                DrainReason::Request
-            })
-            .await;
+            if !write_requests.is_empty() || !bulk_requests.is_empty() {
+                let target_region = match &control {
+                    WorkerRequest::Ddl(ddl) => Some(ddl.region_id),
+                    WorkerRequest::EditRegion(edit) => Some(edit.region_id),
+                    _ => None,
+                };
+                if target_region.is_none_or(|id| {
+                    write_requests.iter().any(|w| w.request.region_id == id)
+                        || bulk_requests.iter().any(|w| w.region_id == id)
+                }) {
+                    self.submit_write_requests(write_requests, bulk_requests, true)
+                        .await;
+                }
+            }
+            if !self.inflight_writes.is_empty() {
+                let reason = if matches!(control, WorkerRequest::Stop) {
+                    DrainReason::Stop
+                } else {
+                    DrainReason::Request
+                };
+                self.drain_writes(reason).await;
+            }
             match control {
                 WorkerRequest::Write(_)
                 | WorkerRequest::BatchWrite(_)
