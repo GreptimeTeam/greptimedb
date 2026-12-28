@@ -131,7 +131,12 @@ impl MemoryAccount {
         self.account.published.load(Ordering::Relaxed).max(0) as usize
     }
 
-    fn publish(&self) {
+    /// Publishes the calling thread's pending delta to the shared total, so a reader on another
+    /// thread observes the bytes this thread charged and released.
+    ///
+    /// Only the calling thread's delta is published: a delta another thread has not published is
+    /// not part of the total yet.
+    pub fn publish(&self) {
         let delta = self.allocator().take_delta();
         if delta != 0 {
             self.account.published.fetch_add(delta, Ordering::Relaxed);
@@ -149,7 +154,7 @@ impl Drop for MemoryAccount {
 ///
 /// The account must outlive every allocation made through this handle. Before
 /// handing allocations to another thread, publish this thread's pending delta
-/// by dropping an account clone on this thread.
+/// with [`MemoryAccount::publish`] on this thread.
 #[derive(Clone, Copy)]
 pub struct TrackAlloc(usize);
 

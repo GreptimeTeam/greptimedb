@@ -147,7 +147,6 @@ impl CandidateRuns {
 
     /// Closes the current reader's run. Call it before each reader starts.
     pub(crate) fn finish_run(&mut self, reservation: &MemoryReservation) -> Result<()> {
-        let _publish = self.account.clone();
         for (_, cursor) in &mut self.stack {
             *cursor = 0;
         }
@@ -219,7 +218,6 @@ impl CandidateRuns {
     }
 
     pub(crate) fn collapse(&mut self, reservation: &MemoryReservation) -> Result<()> {
-        let _publish = self.account.clone();
         while self.stack.len() > 1 {
             self.merge_top(reservation)?;
         }
@@ -235,9 +233,15 @@ impl CandidateRuns {
         let len = top.len() + below.len();
         let before = self.account.requested();
         let precharged = len * SLOT_BYTES;
-        reservation
+        if let Err(error) = reservation
             .try_grow(precharged)
-            .context(ScanMemoryExhaustedSnafu)?;
+            .context(ScanMemoryExhaustedSnafu)
+        {
+            // The popped runs free here, so the release is published after they are gone.
+            drop((top, below));
+            self.account.publish();
+            return Err(error);
+        }
         let mut merged = TrackVec::with_capacity_in(len, *self.run.allocator());
         let mut top = top.into_iter().peekable();
         let mut below = below.into_iter().peekable();

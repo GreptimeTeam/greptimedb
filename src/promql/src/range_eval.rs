@@ -810,7 +810,7 @@ impl RangeEvaluator {
             FieldSamples::new(index_resets, allocator)
         });
         let pending = PendingBatch::with_fields(fields.len(), fields.allocator());
-        account.requested();
+        account.publish();
         Ok(Self {
             grid,
             window,
@@ -848,7 +848,7 @@ impl RangeEvaluator {
         for field in &mut self.fields {
             field.windows = (!unit.is_whole_millis()).then(|| field.timestamps.allocator().vec());
         }
-        self.account.requested();
+        self.account.publish();
         self
     }
 
@@ -990,6 +990,18 @@ impl RangeEvaluator {
         &self.output_schema
     }
 
+    /// Runs one synchronous operator call and publishes the deltas it left on this thread, `Err`
+    /// included, so an account read from another thread sees the bytes the call retained or
+    /// released. The bulk scratch allocates through an account of its own.
+    fn publish_after<T>(&mut self, work: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let result = work(self);
+        self.account.publish();
+        if let Some(scratch) = &self.bulk_scratch {
+            scratch.account.publish();
+        }
+        result
+    }
+
     /// Consumes the next chunk of the current series, or starts a new series.
     ///
     /// Returns every position this chunk decided, in one chunk addressed absolutely on the
@@ -1000,39 +1012,47 @@ impl RangeEvaluator {
     /// A series always closes exactly once: on the chunk holding its last rows, or on an empty
     /// chunk after it when nothing is left. The evaluator must not be reused after an error.
     pub fn push(&mut self, chunk: &RawSeriesChunk) -> Result<Option<EvaluatedChunk>> {
-        let _publish = self.account.clone();
-        if self.input_grid.is_some() {
-            return Err(DataFusionError::Execution(
-                "raw series chunk pushed to an evaluator of evaluated series".into(),
-            ));
-        }
-        self.check_parameters()?;
-        self.check_chunk(chunk)?;
-        let ticks = chunk.time.as_buffer();
-        let read_through = if self.raw_time_unit == RawTimeUnit::Millisecond {
-            self.ingest(ticks, None, self.window.offset_ms, &chunk.fields, true)?;
-            i128::from(ticks[ticks.len() - 1]) + i128::from(self.window.offset_ms)
-        } else {
-            let (mut payloads, mut windows) = std::mem::take(&mut self.converted);
-            let ingested = self
-                .raw_time_unit
-                .convert(ticks, self.window.offset_ms, &mut payloads, &mut windows)
-                .and_then(|()| {
-                    let windows = (!self.raw_time_unit.is_whole_millis()).then_some(&windows[..]);
-                    self.ingest(&payloads, windows, 0, &chunk.fields, true)?;
-                    self.raw_time_unit
-                        .floor_ms(ticks[ticks.len() - 1], self.window.offset_ms)
-                });
-            self.converted = (payloads, windows);
-            i128::from(ingested?)
-        };
-        if !chunk.is_last {
-            // Later chunks only hold samples after this one's last, but one in the same
-            // millisecond shares its window time, so only the millisecond before it is settled.
-            self.evaluate(Some(read_through))?;
-            return self.emit();
-        }
-        self.close_series()
+        self.publish_after(|evaluator| {
+            if evaluator.input_grid.is_some() {
+                return Err(DataFusionError::Execution(
+                    "raw series chunk pushed to an evaluator of evaluated series".into(),
+                ));
+            }
+            evaluator.check_parameters()?;
+            evaluator.check_chunk(chunk)?;
+            let ticks = chunk.time.as_buffer();
+            let read_through = if evaluator.raw_time_unit == RawTimeUnit::Millisecond {
+                evaluator.ingest(ticks, None, evaluator.window.offset_ms, &chunk.fields, true)?;
+                i128::from(ticks[ticks.len() - 1]) + i128::from(evaluator.window.offset_ms)
+            } else {
+                let (mut payloads, mut windows) = std::mem::take(&mut evaluator.converted);
+                let ingested = evaluator
+                    .raw_time_unit
+                    .convert(
+                        ticks,
+                        evaluator.window.offset_ms,
+                        &mut payloads,
+                        &mut windows,
+                    )
+                    .and_then(|()| {
+                        let windows =
+                            (!evaluator.raw_time_unit.is_whole_millis()).then_some(&windows[..]);
+                        evaluator.ingest(&payloads, windows, 0, &chunk.fields, true)?;
+                        evaluator
+                            .raw_time_unit
+                            .floor_ms(ticks[ticks.len() - 1], evaluator.window.offset_ms)
+                    });
+                evaluator.converted = (payloads, windows);
+                i128::from(ingested?)
+            };
+            if !chunk.is_last {
+                // Later chunks only hold samples after this one's last, but one in the same
+                // millisecond shares its window time, so only the millisecond before it is settled.
+                evaluator.evaluate(Some(read_through))?;
+                return evaluator.emit();
+            }
+            evaluator.close_series()
+        })
     }
 
     /// Evaluates one delivery of an evaluated series, such as the inner result of a subquery.
@@ -1041,95 +1061,97 @@ impl RangeEvaluator {
     /// A series may arrive in several deliveries; retained samples carry across them and only the
     /// `last` one closes it. An empty delivery is legal only when it is `last`.
     pub fn push_series(&mut self, series: &Series, last: bool) -> Result<Option<EvaluatedChunk>> {
-        let _publish = self.account.clone();
-        self.check_parameters()?;
-        let time = &series.time;
-        let Some(grid) = time.grid() else {
-            return Err(DataFusionError::Execution(
-                "evaluated range input must be a grid series".into(),
-            ));
-        };
-        if self.input_grid != Some(grid.spec())
-            || series.fields.len() != self.fields.len()
-            || series.fields.iter().any(|field| field.len() != time.len())
-        {
-            return Err(DataFusionError::Execution(
-                "evaluated series does not match the input schema".into(),
-            ));
-        }
-        let timestamps = time.timestamps().map_err(external)?;
-        let last_ts = timestamps.last().copied();
-        if !last && last_ts.is_none() {
-            return Err(DataFusionError::Execution(
-                "evaluated range input holds no position before its last run".into(),
-            ));
-        }
-        match &mut self.series {
-            None => {
-                self.output.begin_series();
-                // The existing plan reads the marker off whatever series reaches the window, so
-                // an evaluated series that kept it - a float derived from a delta histogram,
-                // say - is summed too.
-                let delta = self.delta_kernel.is_some() && is_delta_temporality(&series.metric);
-                self.series = Some(SeriesState {
-                    primary_key: None,
-                    metric: series.metric.clone(),
-                    last_ts,
-                    cursor: 0,
-                    closing: false,
-                    emitted_end: 0,
-                    delta,
-                });
+        self.publish_after(|evaluator| {
+            evaluator.check_parameters()?;
+            let time = &series.time;
+            let Some(grid) = time.grid() else {
+                return Err(DataFusionError::Execution(
+                    "evaluated range input must be a grid series".into(),
+                ));
+            };
+            if evaluator.input_grid != Some(grid.spec())
+                || series.fields.len() != evaluator.fields.len()
+                || series.fields.iter().any(|field| field.len() != time.len())
+            {
+                return Err(DataFusionError::Execution(
+                    "evaluated series does not match the input schema".into(),
+                ));
             }
-            Some(state) => {
-                if state.primary_key.is_some() {
-                    return Err(DataFusionError::Execution(
-                        "evaluated series pushed inside a raw series".into(),
-                    ));
+            let timestamps = time.timestamps().map_err(external)?;
+            let last_ts = timestamps.last().copied();
+            if !last && last_ts.is_none() {
+                return Err(DataFusionError::Execution(
+                    "evaluated range input holds no position before its last run".into(),
+                ));
+            }
+            match &mut evaluator.series {
+                None => {
+                    evaluator.output.begin_series();
+                    // The existing plan reads the marker off whatever series reaches the window, so
+                    // an evaluated series that kept it - a float derived from a delta histogram,
+                    // say - is summed too.
+                    let delta =
+                        evaluator.delta_kernel.is_some() && is_delta_temporality(&series.metric);
+                    evaluator.series = Some(SeriesState {
+                        primary_key: None,
+                        metric: series.metric.clone(),
+                        last_ts,
+                        cursor: 0,
+                        closing: false,
+                        emitted_end: 0,
+                        delta,
+                    });
                 }
-                if state.closing {
-                    return Err(DataFusionError::Execution(
-                        "evaluated series pushed after it closed".into(),
-                    ));
-                }
-                if state.metric != series.metric {
-                    return Err(DataFusionError::Execution(
-                        "evaluated series changed identity before its last run".into(),
-                    ));
-                }
-                if let Some(last_ts) = last_ts {
-                    if let Some(previous) = state.last_ts
-                        && timestamps[0] <= previous
-                    {
-                        return Err(DataFusionError::Execution(format!(
-                            "evaluated series runs are not increasing: {} after {previous}",
-                            timestamps[0]
-                        )));
+                Some(state) => {
+                    if state.primary_key.is_some() {
+                        return Err(DataFusionError::Execution(
+                            "evaluated series pushed inside a raw series".into(),
+                        ));
                     }
-                    state.last_ts = Some(last_ts);
+                    if state.closing {
+                        return Err(DataFusionError::Execution(
+                            "evaluated series pushed after it closed".into(),
+                        ));
+                    }
+                    if state.metric != series.metric {
+                        return Err(DataFusionError::Execution(
+                            "evaluated series changed identity before its last run".into(),
+                        ));
+                    }
+                    if let Some(last_ts) = last_ts {
+                        if let Some(previous) = state.last_ts
+                            && timestamps[0] <= previous
+                        {
+                            return Err(DataFusionError::Execution(format!(
+                                "evaluated series runs are not increasing: {} after {previous}",
+                                timestamps[0]
+                            )));
+                        }
+                        state.last_ts = Some(last_ts);
+                    }
                 }
             }
-        }
-        if let Some(last_ts) = last_ts {
-            self.ingest(
-                &timestamps,
-                None,
-                self.window.offset_ms,
-                &series.fields,
-                false,
-            )?;
-            if last {
-                return self.close_series();
+            if let Some(last_ts) = last_ts {
+                evaluator.ingest(
+                    &timestamps,
+                    None,
+                    evaluator.window.offset_ms,
+                    &series.fields,
+                    false,
+                )?;
+                if last {
+                    return evaluator.close_series();
+                }
+                // Later runs only hold samples after `last_ts`, so every point up to it is decided.
+                evaluator.evaluate(Some(
+                    i128::from(last_ts) + i128::from(evaluator.window.offset_ms),
+                ))?;
+                return evaluator.emit();
             }
-            // Later runs only hold samples after `last_ts`, so every point up to it is decided.
-            self.evaluate(Some(
-                i128::from(last_ts) + i128::from(self.window.offset_ms),
-            ))?;
-            return self.emit();
-        }
-        // An empty close still has to evaluate the windows over earlier deliveries' samples.
-        debug_assert!(last, "an empty chunk that is not last is rejected above");
-        self.close_series()
+            // An empty close still has to evaluate the windows over earlier deliveries' samples.
+            debug_assert!(last, "an empty chunk that is not last is rejected above");
+            evaluator.close_series()
+        })
     }
 
     /// Evaluates the rest of the current series and hands out its closing chunk.
@@ -1341,7 +1363,6 @@ impl RangeEvaluator {
             return Ok(());
         }
         let scratch = self.bulk_scratch.get_or_insert_with(BulkScratch::default);
-        let _publish = scratch.account.clone();
         let BulkScratch {
             timestamps: shifted,
             windows: kept_windows,
