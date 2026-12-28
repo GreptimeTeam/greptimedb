@@ -848,24 +848,31 @@ impl ParquetReaderBuilder {
 
         // Create ArrowReaderMetadata for async stream building.
         let mut arrow_reader_options = ArrowReaderOptions::new();
-        if let Some(schema) = view_schema {
-            arrow_reader_options = arrow_reader_options.with_schema(schema);
-        } else if !read_format
+        let has_json = read_format
             .arrow_schema()
             .fields()
             .iter()
-            .any(is_json2_extension_type)
-        {
-            // Read `__primary_key` as Binary when it's too large for dictionary
-            // encoding; convert_batch wraps it back to a DictionaryArray.
-            let schema_for_reader =
-                if read_format.has_fixed_columns() && should_read_pk_as_binary(&parquet_meta) {
-                    read_format.set_pk_as_binary(output_schema.clone());
-                    override_pk_field_to_binary(read_format.arrow_schema())
-                } else {
-                    read_format.arrow_schema().clone()
-                };
-            arrow_reader_options = arrow_reader_options.with_schema(schema_for_reader);
+            .any(is_json2_extension_type);
+        // JSON2 needs the file's concrete structure, including unprojected siblings.
+        let base = if has_json {
+            file_schema
+        } else {
+            read_format.arrow_schema()
+        };
+        let hint = read_format.dictionary_read_schema(
+            base,
+            &output_schema,
+            parquet_meta.file_metadata().schema_descr(),
+        );
+        if !has_json {
+            let mut schema = hint.unwrap_or_else(|| read_format.arrow_schema().clone());
+            if read_format.has_fixed_columns() && should_read_pk_as_binary(&parquet_meta) {
+                read_format.set_pk_as_binary(output_schema.clone());
+                schema = override_pk_field_to_binary(&schema);
+            }
+            arrow_reader_options = arrow_reader_options.with_schema(schema);
+        } else if let Some(schema) = hint.or(view_schema) {
+            arrow_reader_options = arrow_reader_options.with_schema(schema);
         }
         let arrow_metadata =
             ArrowReaderMetadata::try_new(parquet_meta.clone(), arrow_reader_options)
@@ -1259,6 +1266,19 @@ impl ParquetReaderBuilder {
             return output;
         }
 
+        // The proven rows answer the term filters; the other indexes narrow
+        // them further. The fulltext appliers of a proven read hold only the
+        // other filters. Empty proven rows rule the file out at once; other
+        // proven rows wait for the inverted index, which may rule it out
+        // before the selection, up to one range per row, is built.
+        if let Some(rows) = self.exact_rows()
+            && rows.is_empty()
+        {
+            let proven = exact_row_selection(rows, parquet_meta);
+            apply_selection_and_update_metrics(&mut output, &proven, metrics, INDEX_TYPE_FULLTEXT);
+            return output;
+        }
+
         self.prune_row_groups_by_inverted_index(
             read_format.metadata(),
             row_group_size,
@@ -1272,6 +1292,14 @@ impl ParquetReaderBuilder {
             return output;
         }
 
+        if let Some(rows) = self.exact_rows() {
+            let proven = exact_row_selection(rows, parquet_meta);
+            apply_selection_and_update_metrics(&mut output, &proven, metrics, INDEX_TYPE_FULLTEXT);
+            if output.is_empty() {
+                return output;
+            }
+        }
+
         self.prune_row_groups_by_bloom_filter(
             read_format.metadata(),
             row_group_size,
@@ -1282,14 +1310,6 @@ impl ParquetReaderBuilder {
         )
         .await;
         if output.is_empty() {
-            return output;
-        }
-
-        // The proven rows answer the term filters, which the fulltext index
-        // would only look up again.
-        if let Some(rows) = self.exact_rows() {
-            let proven = exact_row_selection(rows, parquet_meta);
-            apply_selection_and_update_metrics(&mut output, &proven, metrics, INDEX_TYPE_FULLTEXT);
             return output;
         }
 

@@ -58,7 +58,7 @@ use crate::error::{
     CreateFlowSnafu, DatafusionSnafu, ExternalSnafu, FlowAlreadyExistSnafu, FlowNotFoundSnafu,
     InvalidQuerySnafu, JoinTaskSnafu, TableNotFoundMetaSnafu, UnexpectedSnafu, UnsupportedSnafu,
 };
-use crate::metrics::METRIC_FLOW_BATCHING_ENGINE_BULK_MARK_TIME_WINDOW;
+use crate::metrics::{METRIC_FLOW_BATCHING_ENGINE_BULK_MARK_TIME_WINDOW, METRIC_FLOW_TASK_COUNT};
 use crate::{CreateFlowArgs, Error, FlowId, TableName};
 
 /// Batching mode Engine, responsible for driving all the batching mode tasks
@@ -91,15 +91,18 @@ impl FlowRuntimeRegistry {
         task: BatchingTask,
         shutdown_tx: oneshot::Sender<()>,
     ) -> (Option<BatchingTask>, Option<oneshot::Sender<()>>) {
-        (
+        let replaced = (
             self.tasks.insert(flow_id, task),
             self.shutdown_txs.insert(flow_id, shutdown_tx),
-        )
+        );
+        METRIC_FLOW_TASK_COUNT.set(self.tasks.len() as i64);
+        replaced
     }
 
     fn remove(&mut self, flow_id: FlowId) -> Option<(BatchingTask, Option<oneshot::Sender<()>>)> {
         let task = self.tasks.remove(&flow_id)?;
         let shutdown_tx = self.shutdown_txs.remove(&flow_id);
+        METRIC_FLOW_TASK_COUNT.set(self.tasks.len() as i64);
         Some((task, shutdown_tx))
     }
 
@@ -2172,6 +2175,27 @@ GROUP BY l.number, time_window
                 .try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
         ));
+    }
+
+    /// Recovery and the consistency checker register and remove tasks without going
+    /// through the flow request handler, so the gauge must follow the registry.
+    #[tokio::test]
+    async fn test_flow_task_count_follows_registered_tasks() {
+        let engine = new_test_engine().await;
+        let (task, shutdown_tx) = new_test_task(42).await;
+        engine.runtime.write().await.insert(42, task, shutdown_tx);
+        assert_eq!(1, METRIC_FLOW_TASK_COUNT.get());
+
+        let (replacement, shutdown_tx) = new_test_task(42).await;
+        let _ = engine
+            .runtime
+            .write()
+            .await
+            .insert(42, replacement, shutdown_tx);
+        assert_eq!(1, METRIC_FLOW_TASK_COUNT.get());
+
+        engine.remove_flow_inner(42).await.unwrap();
+        assert_eq!(0, METRIC_FLOW_TASK_COUNT.get());
     }
 
     #[tokio::test]
