@@ -39,6 +39,8 @@ use store_api::sst_entry::{
     PUFFIN_INDEX_TYPE_BLOOM_FILTER, PUFFIN_INDEX_TYPE_FULLTEXT_BLOOM,
     PUFFIN_INDEX_TYPE_FULLTEXT_INVERTED, PUFFIN_INDEX_TYPE_INVERTED,
 };
+#[cfg(feature = "enterprise")]
+use store_api::sst_entry::{PUFFIN_INDEX_TYPE_HLL, PUFFIN_INDEX_TYPE_KLL, PUFFIN_INDEX_TYPE_MG};
 use store_api::storage::{ScanRequest, TableId};
 
 use crate::CatalogManager;
@@ -49,6 +51,10 @@ use crate::system_schema::SystemTable;
 use crate::system_schema::information_schema::key_column_usage::{
     CONSTRAINT_NAME_FULLTEXT_INDEX, CONSTRAINT_NAME_INVERTED_INDEX, CONSTRAINT_NAME_PRI,
     CONSTRAINT_NAME_SKIPPING_INDEX, CONSTRAINT_NAME_TIME_INDEX,
+};
+#[cfg(feature = "enterprise")]
+use crate::system_schema::information_schema::key_column_usage::{
+    CONSTRAINT_NAME_HLL_INDEX, CONSTRAINT_NAME_KLL_INDEX, CONSTRAINT_NAME_MG_INDEX,
 };
 use crate::system_schema::information_schema::{
     InformationSchemaTableScope, InformationTable, Predicates, STATISTICS,
@@ -66,6 +72,12 @@ const TIME: &str = "TIME";
 const FULLTEXT: &str = "FULLTEXT";
 const INVERTED: &str = "INVERTED";
 const SKIPPING: &str = "SKIPPING";
+#[cfg(feature = "enterprise")]
+const HLL: &str = "HLL";
+#[cfg(feature = "enterprise")]
+const KLL: &str = "KLL";
+#[cfg(feature = "enterprise")]
+const MG: &str = "MG";
 const SECONDARY_INDEX_SEQ: i64 = 1;
 
 /// The `information_schema.statistics` table provides index metadata in a
@@ -348,21 +360,21 @@ impl InformationSchemaStatisticsBuilder {
                     for (enabled, name, index_type, greptime_index_type) in [
                         (
                             matches!(column.hll_options(), Ok(Some(_))),
-                            "HLL INDEX",
-                            "HLL",
-                            "hll",
+                            CONSTRAINT_NAME_HLL_INDEX,
+                            HLL,
+                            PUFFIN_INDEX_TYPE_HLL,
                         ),
                         (
                             matches!(column.kll_options(), Ok(Some(_))),
-                            "KLL INDEX",
-                            "KLL",
-                            "kll",
+                            CONSTRAINT_NAME_KLL_INDEX,
+                            KLL,
+                            PUFFIN_INDEX_TYPE_KLL,
                         ),
                         (
                             matches!(column.mg_options(), Ok(Some(_))),
-                            "MG INDEX",
-                            "MG",
-                            "mg",
+                            CONSTRAINT_NAME_MG_INDEX,
+                            MG,
+                            PUFFIN_INDEX_TYPE_MG,
                         ),
                     ] {
                         if enabled {
