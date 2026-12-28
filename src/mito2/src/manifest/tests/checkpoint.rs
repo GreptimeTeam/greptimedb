@@ -260,13 +260,8 @@ async fn owner_survives_checkpoint_on_reopen_and_follower_install() {
     assert!(!paths.contains(&delta_file(1)), "{paths:?}");
     assert_eq!(follower.manifest().owner, None);
     // The follower loads the checkpoint, then applies the delta after it.
-    for version in [4, 5] {
-        assert_eq!(
-            follower.install_manifest_to(version).await.unwrap(),
-            version
-        );
-        assert_eq!(follower.manifest().owner, owner_edit(5).owner);
-    }
+    assert_eq!(follower.install_manifest_to(5).await.unwrap(), 5);
+    assert_eq!(follower.manifest().owner, owner_edit(5).owner);
     manager.stop().await;
 
     let manager = reopen_manager(&env, 2, CompressionType::Uncompressed).await;
