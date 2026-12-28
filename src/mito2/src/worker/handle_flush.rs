@@ -91,7 +91,7 @@ fn resolve_flush_reason(
 impl<S: LogStore> RegionWorkerLoop<S> {
     /// On region flush job failed.
     pub(crate) async fn handle_flush_failed(&mut self, region_id: RegionId, request: FlushFailed) {
-        let mut pending_ddls = self
+        let pending_ddls = self
             .flush_scheduler
             .on_flush_failed(region_id, request.err.clone());
         for sender in request.senders {
@@ -103,7 +103,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 region_id,
                 pending_ddls.len()
             );
-            self.handle_ddl_requests(&mut pending_ddls).await;
+            self.resume_ddls(region_id, pending_ddls).await;
         }
         // Maybe flush worker again.
         self.maybe_flush_worker();
@@ -579,6 +579,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             self.handle_flush_failed(
                 region_id,
                 FlushFailed {
+                    origin: region.manifest_ctx.clone(),
                     err,
                     senders: Vec::new(),
                 },
@@ -619,12 +620,12 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // Notifies waiters and observes the flush timer.
         request.on_success();
         // Handle pending requests for the region.
-        if let Some((mut ddl_requests, mut write_requests, mut bulk_writes)) =
+        if let Some((ddl_requests, mut write_requests, mut bulk_writes)) =
             self.flush_scheduler.on_flush_success(region_id)
         {
             // Perform DDLs first because they require empty memtables.
-            // Scheduler-owned requests bypass initial admission but retain handler validation.
-            self.handle_ddl_requests(&mut ddl_requests).await;
+            // Return completed prerequisites to the worker queue in their original positions.
+            self.resume_ddls(region_id, ddl_requests).await;
             if self.flush_scheduler.is_flush_requested(region_id) {
                 // The DDL may schedule another flush, e.g. a close-time flush after writes
                 // arrived in the mutable memtable during the previous flush. Keep pending

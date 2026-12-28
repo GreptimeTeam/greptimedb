@@ -73,22 +73,16 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         }
 
         // Retain the compaction fence while the DDL later waits for flush.
-        let (sender, partition_directive) = match self.compaction_scheduler.try_cancel_and_add_ddl(
-            region_id,
-            sender,
-            partition_directive,
-            |partition_directive| {
-                DdlRequest::EnterStaging(EnterStagingRequest {
+        if self.compaction_scheduler.is_compacting(region_id) {
+            self.wait_for_compaction(SenderDdlRequest {
+                region_id,
+                sender,
+                request: DdlRequest::EnterStaging(EnterStagingRequest {
                     partition_directive,
-                })
-            },
-        ) {
-            Ok(()) => {
-                self.listener.on_compaction_cancel_requested(region_id);
-                return;
-            }
-            Err(request) => request,
-        };
+                }),
+            });
+            return;
+        }
 
         let version = region.version();
         if !version.memtables.is_empty() {
@@ -112,14 +106,13 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             }
 
             // Safety: We have requested flush.
-            self.flush_scheduler
-                .add_ddl_request_to_pending(SenderDdlRequest {
-                    region_id,
-                    sender,
-                    request: DdlRequest::EnterStaging(EnterStagingRequest {
-                        partition_directive: partition_directive.clone(),
-                    }),
-                });
+            self.wait_for_flush(SenderDdlRequest {
+                region_id,
+                sender,
+                request: DdlRequest::EnterStaging(EnterStagingRequest {
+                    partition_directive: partition_directive.clone(),
+                }),
+            });
 
             return;
         }
@@ -228,6 +221,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             let notify = WorkerRequest::Background {
                 region_id: region.region_id,
                 notify: BackgroundNotify::EnterStaging(EnterStagingResult {
+                    origin: region.manifest_ctx.clone(),
                     region_id: region.region_id,
                     sender,
                     result,

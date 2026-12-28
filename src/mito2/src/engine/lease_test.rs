@@ -1795,7 +1795,9 @@ async fn test_lease_end_work_runs_after_change_in_same_batch() {
     listener.park_rebuild_admitted.release();
     build.await.unwrap().unwrap();
     listener.park_change_result.wait_entered().await;
-    worker_barrier(&engine).await;
+    // A BuildIndex on REGION_ID would wait for the ALTER held by this test.
+    // The other region shares the worker and can acknowledge the batch independently.
+    crate::test_util::flush_region(&engine, other, None).await;
     assert_eq!(listener.backfill_persists(), 0);
 
     listener.park_change_result.release();

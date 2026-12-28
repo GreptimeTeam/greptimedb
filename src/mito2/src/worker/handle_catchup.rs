@@ -523,8 +523,6 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // Leases apply through the shared region map, so only those from heartbeats sent after
         // the replacement may promote the new instance.
         replacement.manifest_ctx.ignore_earlier_promotions();
-        // Requests waiting for the old instance are rejected as a close rejects them.
-        self.reject_region_requests_as_not_found(region_id);
         // Leases apply through the shared region map, so a writable catchup keeps them from
         // promoting the registered replacement before the promotion below (including while its
         // hook runs); that promotion ends this catchup.
@@ -967,7 +965,7 @@ impl CatchupFinish {
         let region_id = region.region_id;
         if promoted {
             // Finalize leadership: persist backfilled metadata.
-            let drain = drain_ended_staging(&self.worker_sender, region_id);
+            let drain = drain_ended_staging(&self.worker_sender, &region);
             match region
                 .set_role_state_gracefully(SettableRegionRoleState::Leader, drain, || false)
                 .await

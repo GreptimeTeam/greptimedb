@@ -146,9 +146,7 @@ impl<S> RegionWorkerLoop<S> {
                     CompactionTransition::AutomaticFollowupScheduled => {
                         region.update_schedule_compaction_millis()
                     }
-                    CompactionTransition::DdlReady(mut ddls) => {
-                        self.handle_ddl_requests(&mut ddls).await
-                    }
+                    CompactionTransition::DdlReady(ddls) => self.resume_ddls(region_id, ddls).await,
                     CompactionTransition::NoAction => {}
                 }
             }
@@ -184,12 +182,12 @@ impl<S> RegionWorkerLoop<S> {
                 region.update_schedule_compaction_millis();
             }
             CompactionTransition::NoAction => {}
-            CompactionTransition::DdlReady(mut pending_ddls) => {
+            CompactionTransition::DdlReady(pending_ddls) => {
                 if !pending_ddls.is_empty() {
                     // Preserve the lifecycle order observed by listeners: compaction
                     // termination is visible before its dependent DDLs are dispatched.
                     self.listener.on_compaction_result_notified(region_id).await;
-                    self.handle_ddl_requests(&mut pending_ddls).await;
+                    self.resume_ddls(region_id, pending_ddls).await;
                 }
             }
         }
@@ -306,8 +304,8 @@ impl<S> RegionWorkerLoop<S> {
                 region.update_schedule_compaction_millis();
             }
             CompactionTransition::NoAction => {}
-            CompactionTransition::DdlReady(mut pending_ddls) => {
-                self.handle_ddl_requests(&mut pending_ddls).await;
+            CompactionTransition::DdlReady(pending_ddls) => {
+                self.resume_ddls(region_id, pending_ddls).await;
             }
         }
     }
@@ -335,6 +333,14 @@ impl<S> RegionWorkerLoop<S> {
 
     /// Schedule compaction for the region if necessary.
     pub(crate) async fn schedule_compaction(&mut self, region: &MitoRegionRef) {
+        if self.request_queue.has_drop(region.region_id)
+            || !self
+                .regions
+                .get_region(region.region_id)
+                .is_some_and(|current| std::sync::Arc::ptr_eq(&current, region))
+        {
+            return;
+        }
         if region.in_staging_session() || region.is_enter_staging() || region.is_truncating() {
             info!(
                 "Region {} is staging, entering staging, or truncating, skip compaction",

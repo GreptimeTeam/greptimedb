@@ -1838,7 +1838,7 @@ async fn test_alter_precedes_edit_backlog() {
 }
 
 #[tokio::test]
-async fn test_drop_rejects_alter_and_edit_queues_after_flush_commit() {
+async fn test_drop_rejects_new_requests_while_waiting_for_flush_commit() {
     use store_api::region_request::{
         AddColumn, AlterKind, RegionAlterRequest, RegionDropRequest, RegionFlushRequest,
     };
@@ -1917,7 +1917,7 @@ async fn test_drop_rejects_alter_and_edit_queues_after_flush_commit() {
     });
     wait_worker_recv_event(&mut rx).await;
 
-    // The first ALTER waits in the flush scheduler; the second uses pending_ddls.
+    // Neither a new DDL nor an edit can join a drop waiting on a committed flush.
     let mut alters = Vec::new();
     for _ in 0..2 {
         let e = engine.clone();
@@ -1959,10 +1959,10 @@ async fn test_drop_rejects_alter_and_edit_queues_after_flush_commit() {
         assert!(engine.get_region(region_id).is_none());
         for alter in alters {
             let err = alter.await.unwrap().unwrap_err();
-            assert_eq!(err.status_code(), StatusCode::RegionNotFound);
+            assert_eq!(err.status_code(), StatusCode::RegionBusy);
         }
         let err = edit.await.unwrap().unwrap_err();
-        assert_eq!(err.status_code(), StatusCode::RegionNotFound);
+        assert_eq!(err.status_code(), StatusCode::RegionBusy);
     })
     .await
     .expect("DROP left queued ALTER or edit requests unresolved");
@@ -1989,6 +1989,137 @@ async fn submit_control(
         .await
         .unwrap();
     receiver
+}
+
+#[rstest::rstest]
+#[case::success(false)]
+#[case::marker_failure(true)]
+#[tokio::test]
+async fn test_drop_during_edit(#[case] fail_marker: bool) {
+    use super::staging_test::drop_marker_failure_layer;
+    use crate::request::DdlRequest;
+    use std::sync::atomic::AtomicBool;
+    use store_api::region_request::{RegionDropRequest, RegionFlushRequest};
+    let mut env = TestEnv::new()
+        .await
+        .with_mock_layer(drop_marker_failure_layer(Arc::new(AtomicBool::new(
+            fail_marker,
+        ))));
+    let engine = env
+        .create_engine(MitoConfig {
+            num_workers: 1,
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        })
+        .await;
+    let id = RegionId::new(1, 1);
+    let other = RegionId::new(1, 2);
+    for region_id in [id, other] {
+        engine
+            .handle_request(
+                region_id,
+                RegionRequest::Create(CreateRequestBuilder::new().build()),
+            )
+            .await
+            .unwrap();
+    }
+    let region = engine.get_region(id).unwrap();
+    let guard = region.manifest_ctx.manifest_manager.write().await;
+    let e = engine.clone();
+    let active = tokio::spawn(async move {
+        e.edit_region(id, test_region_edit(id, FileId::random()))
+            .await
+    });
+    wait_until_region_is_in_editing(&region).await;
+    let (tx, queued) = oneshot::channel();
+    engine
+        .inner
+        .workers
+        .submit_to_worker(
+            id,
+            WorkerRequest::EditRegion(RegionEditRequest::new(
+                id,
+                test_region_edit(id, FileId::random()),
+                false,
+                tx,
+            )),
+        )
+        .await
+        .unwrap();
+    let flush = submit_control(
+        &engine,
+        id,
+        DdlRequest::Flush(RegionFlushRequest::default()),
+    )
+    .await;
+    let drop_request = || {
+        DdlRequest::Drop(RegionDropRequest {
+            force: false,
+            fast_path: false,
+            partial_drop: false,
+        })
+    };
+    let mut removal = submit_control(&engine, id, drop_request()).await;
+    let duplicate = submit_control(&engine, id, drop_request()).await;
+    let close = if fail_marker {
+        None
+    } else {
+        Some(
+            submit_control(
+                &engine,
+                id,
+                DdlRequest::Close(RegionCloseRequest::default()),
+            )
+            .await,
+        )
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        crate::test_util::flush_region(&engine, other, None).await;
+        assert!(matches!(
+            removal.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert_eq!(
+            duplicate.await.unwrap().unwrap_err().status_code(),
+            StatusCode::RegionBusy
+        );
+        let err = engine
+            .edit_region(id, test_region_edit(id, FileId::random()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::RegionBusy);
+        let err = engine
+            .handle_request(
+                id,
+                RegionRequest::BulkInserts(build_bulk_insert_request(id, 0, 1)),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::RegionBusy);
+        drop(guard);
+        active.await.unwrap().unwrap();
+        let result = removal.await.unwrap();
+        let Some(close) = close else {
+            result.unwrap_err();
+            queued.await.unwrap().unwrap();
+            flush.await.unwrap().unwrap();
+            assert!(region.is_writable());
+            return;
+        };
+        result.unwrap();
+        close.await.unwrap().unwrap();
+        assert_eq!(
+            flush.await.unwrap().unwrap_err().status_code(),
+            StatusCode::RegionNotFound
+        );
+        assert_eq!(
+            queued.await.unwrap().unwrap_err().status_code(),
+            StatusCode::RegionNotFound
+        );
+        assert!(engine.get_region(id).is_none());
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

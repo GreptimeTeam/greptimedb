@@ -164,6 +164,27 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         bulk_requests: &mut Vec<SenderBulkRequest>,
         allow_stall: bool,
     ) {
+        // Reject new writes only. Stalled writes keep their place until Drop completes.
+        if self.request_queue.has_queued_requests() {
+            for write in
+                write_requests.extract_if(.., |r| self.request_queue.has_drop(r.request.region_id))
+            {
+                write.sender.send(
+                    crate::error::RegionBusySnafu {
+                        region_id: write.request.region_id,
+                    }
+                    .fail(),
+                );
+            }
+            for bulk in bulk_requests.extract_if(.., |r| self.request_queue.has_drop(r.region_id)) {
+                bulk.sender.send(
+                    crate::error::RegionBusySnafu {
+                        region_id: bulk.region_id,
+                    }
+                    .fail(),
+                );
+            }
+        }
         if write_requests.is_empty() && bulk_requests.is_empty() {
             return;
         }
@@ -415,7 +436,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             .stalled_requests
             .requests
             .keys()
-            .filter(|region_id| !pressure.stalled_region_ids.contains(region_id))
+            .filter(|region_id| {
+                !pressure.stalled_region_ids.contains(region_id)
+                    && !self.request_queue.has_drop(**region_id)
+            })
             .copied()
             .collect::<Vec<_>>();
 
@@ -486,6 +510,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         region_id: &RegionId,
         allow_stall: bool,
     ) {
+        if self.request_queue.has_drop(*region_id) {
+            return;
+        }
         let (mut requests, mut bulk) = self.take_region_stalled_requests(region_id);
         self.handle_write_requests(&mut requests, &mut bulk, allow_stall)
             .await;
@@ -500,33 +527,6 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         self.stalling_count
             .sub((requests.len() + bulk.len()) as i64);
         (requests, bulk)
-    }
-
-    /// Processes same-batch writes for a region before handling its edit-completion notification.
-    ///
-    /// The worker dispatch loop handles background notifications before the current batch's write
-    /// buffer. Without this step, writes that arrived during edit N could be classified only after
-    /// edit N+1 is started, placing them behind that next edit.
-    pub(crate) async fn handle_buffered_region_write_requests(
-        &mut self,
-        region_id: &RegionId,
-        write_requests: &mut Vec<SenderWriteRequest>,
-        bulk_requests: &mut Vec<SenderBulkRequest>,
-    ) {
-        let mut current_region_write_requests = write_requests
-            .extract_if(.., |r| r.request.region_id == *region_id)
-            .collect::<Vec<_>>();
-
-        let mut current_region_bulk_requests = bulk_requests
-            .extract_if(.., |r| r.region_id == *region_id)
-            .collect::<Vec<_>>();
-
-        self.handle_write_requests(
-            &mut current_region_write_requests,
-            &mut current_region_bulk_requests,
-            true,
-        )
-        .await;
     }
 }
 
@@ -562,7 +562,7 @@ impl<S> RegionWorkerLoop<S> {
             let region_id = sender_req.request.region_id;
 
             // If region is waiting for alteration, add requests to pending writes.
-            if self.flush_scheduler.has_pending_ddls(region_id) {
+            if self.flush_scheduler.has_ddl_waiters(region_id) {
                 // TODO(yingwen): consider adding some metrics for this.
                 // Safety: The region has pending ddls.
                 self.flush_scheduler
@@ -729,7 +729,7 @@ impl<S> RegionWorkerLoop<S> {
         for mut bulk_req in requests.drain(..) {
             let region_id = bulk_req.region_id;
             // If region is waiting for alteration, add requests to pending writes.
-            if self.flush_scheduler.has_pending_ddls(region_id) {
+            if self.flush_scheduler.has_ddl_waiters(region_id) {
                 // Safety: The region has pending ddls.
                 self.flush_scheduler.add_bulk_request_to_pending(bulk_req);
                 continue;

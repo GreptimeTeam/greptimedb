@@ -573,7 +573,7 @@ async fn test_resident_region_ddl_handoff_and_late_replies() {
     assert_eq!(2, ddls.len());
     assert!(!scheduler.is_compacting(id));
     assert!(scheduler.region_status[&id].has_ddl());
-    assert!(scheduler.region_status[&id].pending_ddl_requests.is_empty());
+    assert!(scheduler.region_status[&id].ddl_waiters.is_empty());
     assert!(
         !scheduler
             .schedule_automatic_compaction(
@@ -1296,7 +1296,11 @@ async fn test_cancelled_queued_unit_releases_fenced_ddl(
         [first, second]
     });
 
-    let expected_ddl = std::mem::discriminant(&ddl_request);
+    let expected_ddl = if matches!(ddl_request, DdlRequest::Truncate(_)) {
+        DdlWaitKind::Truncate
+    } else {
+        DdlWaitKind::EnterStaging
+    };
     let (ddl_tx, mut ddl_rx) = oneshot::channel();
     assert!(
         scheduler
@@ -1340,7 +1344,7 @@ async fn test_cancelled_queued_unit_releases_fenced_ddl(
     assert_eq!(1, ddls.len());
     let ddl = ddls.pop().unwrap();
     assert_eq!(region_id, ddl.region_id);
-    assert_eq!(expected_ddl, std::mem::discriminant(&ddl.request));
+    assert_eq!(expected_ddl, ddl.kind);
     assert_matches!(ddl_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty));
     ddl.sender.send(Ok(0));
     assert_eq!(
@@ -1827,7 +1831,7 @@ mod remote_units {
                 })
             })
             .unwrap();
-        assert!(scheduler.blocks_region_edits(id));
+        assert!(scheduler.has_ddl_fence(id));
         let (_, result, next) =
             acknowledge_unit(&mut scheduler, &mut worker, id, &manifest, schemas).await;
         assert_matches!(
@@ -1851,7 +1855,7 @@ mod remote_units {
         scheduler.on_ddl_complete(id, generation, index);
         response.await.unwrap().unwrap();
         held.finish(Ok(RegionEdit::default())).await;
-        assert!(!scheduler.blocks_region_edits(id));
+        assert!(!scheduler.has_ddl_fence(id));
         assert!(!scheduler.is_compacting(id));
         assert!(worker.try_recv().is_err());
     }

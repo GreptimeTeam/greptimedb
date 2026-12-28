@@ -405,8 +405,11 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   Tail replays never run for them: entering staging fails while tails are pending.
 - Direct SST imports without a staging binding and direct SST ingestion are rejected in staging.
   Direct ingestion counts newly visible Parquet bytes once per open region instance.
-  `worker/handle_manifest.rs` seals edit admission while EnterStaging drains accepted
-  edits. Scheduler-owned DDLs resume through execution, bypassing initial admission.
+  `worker/pending.rs` owns admission and dispatch for conflicting DDLs and edits.
+  Keep FIFO across task waits. Drop takes the next turn and Alter precedes the
+  trailing edit backlog. Batch only adjacent compatible edits.
+  A close without a required flush can bypass ordinary waiters.
+  EnterStaging seals admission to unbound edits while accepted edits drain.
 - On a node whose writes need a lease, a region that a catchup made writable waits for a
   Leader or StagingLeader lease sent after the catchup (`awaits_leader_lease`). Until then
   `ManifestContext::update_locked` refuses its commits unless they are staged or the region is

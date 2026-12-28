@@ -115,7 +115,7 @@ use crate::wal::Wal;
 use crate::worker::handle_flush::StagingRegionsRef;
 use crate::worker::handle_reload::warn_reload_refused;
 use crate::worker::handle_write::{DrainReason, InFlightWrites};
-use crate::worker::pending::PendingRequests;
+use crate::worker::pending::RegionRequestQueue;
 
 /// Identifier for a worker.
 pub(crate) type WorkerId = u32;
@@ -951,7 +951,7 @@ impl<S: LogStore> WorkerStarter<S> {
             stalling_count: self.stalling_count,
             region_count: REGION_COUNT.with_label_values(&[&id_string]),
             request_wait_time: REQUEST_WAIT_TIME.with_label_values(&[&id_string]),
-            pending_requests: PendingRequests::default(),
+            request_queue: RegionRequestQueue::default(),
             schema_metadata_manager: self.schema_metadata_manager,
             series_index_cache: self.series_index_cache,
             file_ref_manager: self.file_ref_manager.clone(),
@@ -1256,11 +1256,12 @@ impl StalledRequests {
 
 /// Has the worker handle the writes it stalled while the region was ending staging, and waits
 /// until it has. Await it only as `MitoRegion::end_staging` does.
-async fn drain_ended_staging(sender: &Sender<WorkerRequestWithTime>, region_id: RegionId) {
+async fn drain_ended_staging(sender: &Sender<WorkerRequestWithTime>, region: &MitoRegionRef) {
+    let region_id = region.region_id;
     let (drained, wait) = oneshot::channel();
     let notify = WorkerRequest::Background {
         region_id,
-        notify: BackgroundNotify::StagingEnded(drained),
+        notify: BackgroundNotify::StagingEnded(region.manifest_ctx.clone(), drained),
     };
     let _ = sender.send(WorkerRequestWithTime::new(notify)).await;
     let _ = wait.await;
@@ -1336,7 +1337,7 @@ struct RegionWorkerLoop<S> {
     /// Histogram of request wait time for this worker.
     request_wait_time: Histogram,
     /// Admitted DDLs and edits waiting for their region.
-    pending_requests: PendingRequests,
+    request_queue: RegionRequestQueue,
     /// Database level metadata manager.
     schema_metadata_manager: SchemaMetadataManagerRef,
     /// Cache of the Narthex series index rows the flush path may omit.
@@ -1387,15 +1388,18 @@ pub(crate) struct DeferredLeaseWork {
 
 impl<S: LogStore> RegionWorkerLoop<S> {
     /// Fails writes, DDLs and edits waiting on a removed or replaced region instance.
-    fn reject_region_requests_as_not_found(&mut self, region_id: RegionId) {
+    fn retire_region_requests(&mut self, region_id: RegionId) {
         self.fail_region_stalled_requests_as_not_found(&region_id);
-        self.pending_requests.reject_all_as_not_found(region_id);
+        self.stalled_requests.remove_staging_drain(&region_id);
+        self.request_queue.retire_region(region_id);
     }
 
     /// Publishes a loaded region together with its resident compaction state.
     fn register_region(&mut self, region: MitoRegionRef) {
         if let Some(old) = self.regions.get_region(region.region_id) {
             if !Arc::ptr_eq(&old, &region) {
+                self.retire_region_requests(region.region_id);
+                self.flush_scheduler.on_region_closed(region.region_id);
                 self.series_index_task_state.cancel_instance(&old);
                 self.series_index_task_state.forget_wake(region.region_id);
                 // A reload, catchup or create opens a region from a manifest this node did not
@@ -1438,10 +1442,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             Vec::with_capacity(self.config.worker_request_batch_size);
         let mut bulk_req_buffer: Vec<SenderBulkRequest> =
             Vec::with_capacity(self.config.worker_request_batch_size);
-        let mut ddl_req_buffer: Vec<SenderDdlRequest> =
-            Vec::with_capacity(self.config.worker_request_batch_size);
-        let mut general_req_buffer: Vec<WorkerRequest> =
-            RequestBuffer::with_capacity(self.config.worker_request_batch_size);
+        let mut requests = RequestBuffer::with_capacity(self.config.worker_request_batch_size);
 
         while self.running.load(Ordering::Relaxed) {
             // The rows of an applied write moved from in flight to the memtables, so its regions
@@ -1456,9 +1457,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 
             // Clear the buffer before handling next batch of requests.
             write_req_buffer.clear();
-            ddl_req_buffer.clear();
-            general_req_buffer.clear();
-            let mut bulk_insert_req_num = 0;
+            requests.clear();
 
             let max_wait_time = self.time_provider.wait_duration(CHECK_REGION_INTERVAL);
             let sleep = tokio::time::sleep(max_wait_time);
@@ -1472,17 +1471,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                             let wait_time = request_with_time.created_at.elapsed();
                             self.request_wait_time.observe(wait_time.as_secs_f64());
 
-                            match request_with_time.request {
-                                WorkerRequest::Write(sender_req) => write_req_buffer.push(sender_req),
-                                WorkerRequest::BatchWrite(sender_reqs) => write_req_buffer.extend(sender_reqs),
-                                WorkerRequest::Ddl(sender_req) => ddl_req_buffer.push(sender_req),
-                                WorkerRequest::BulkInserts(bulk_insert) => {
-                                    bulk_insert_req_num += 1;
-                                    self.buffer_bulk_insert_request(bulk_insert, &mut bulk_req_buffer)
-                                        .await;
-                                }
-                                req => general_req_buffer.push(req),
-                            }
+                            requests.push(request_with_time.request);
                         },
                         // The channel is disconnected.
                         None => break,
@@ -1556,19 +1545,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                         let wait_time = request_with_time.created_at.elapsed();
                         self.request_wait_time.observe(wait_time.as_secs_f64());
 
-                        match request_with_time.request {
-                            WorkerRequest::Write(sender_req) => write_req_buffer.push(sender_req),
-                            WorkerRequest::BatchWrite(sender_reqs) => {
-                                write_req_buffer.extend(sender_reqs)
-                            }
-                            WorkerRequest::Ddl(sender_req) => ddl_req_buffer.push(sender_req),
-                            WorkerRequest::BulkInserts(bulk_insert) => {
-                                bulk_insert_req_num += 1;
-                                self.buffer_bulk_insert_request(bulk_insert, &mut bulk_req_buffer)
-                                    .await
-                            }
-                            req => general_req_buffer.push(req),
-                        }
+                        requests.push(request_with_time.request);
                     }
                     // We still need to handle remaining requests.
                     Err(_) => break,
@@ -1576,19 +1553,16 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             }
 
             self.listener.on_recv_requests(
-                write_req_buffer.len()
-                    + ddl_req_buffer.len()
-                    + general_req_buffer.len()
-                    + bulk_insert_req_num,
+                requests
+                    .iter()
+                    .map(|req| match req {
+                        WorkerRequest::BatchWrite(batch) => batch.len(),
+                        _ => 1,
+                    })
+                    .sum(),
             );
-
-            self.handle_requests(
-                &mut write_req_buffer,
-                &mut ddl_req_buffer,
-                &mut general_req_buffer,
-                &mut bulk_req_buffer,
-            )
-            .await;
+            self.handle_requests(&mut requests, &mut write_req_buffer, &mut bulk_req_buffer)
+                .await;
             self.sweep_deferred_lease_work().await;
 
             self.handle_periodical_tasks().await;
@@ -1625,51 +1599,44 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         }
     }
 
-    /// Dispatches and processes requests.
-    ///
-    /// `general_requests` should not contain categorized write, ddl, or bulk insert requests.
+    /// Preserve receiver order across DDL, edits and completions. Only consecutive
+    /// writes may share a batch, and a control request drains earlier WAL appends.
     async fn handle_requests(
         &mut self,
+        requests: &mut RequestBuffer,
         write_requests: &mut Vec<SenderWriteRequest>,
-        ddl_requests: &mut Vec<SenderDdlRequest>,
-        general_requests: &mut Vec<WorkerRequest>,
         bulk_requests: &mut Vec<SenderBulkRequest>,
     ) {
-        // Any request other than a write may change a region's state.
-        if !general_requests.is_empty() {
-            let reason = if general_requests
-                .iter()
-                .any(|req| matches!(req, WorkerRequest::Stop))
-            {
+        for request in requests.drain(..) {
+            let control = match request {
+                WorkerRequest::Write(write) => {
+                    write_requests.push(write);
+                    continue;
+                }
+                WorkerRequest::BatchWrite(batch) => {
+                    write_requests.extend(batch);
+                    continue;
+                }
+                WorkerRequest::BulkInserts(bulk) => {
+                    self.buffer_bulk_insert_request(bulk, bulk_requests).await;
+                    continue;
+                }
+                other => other,
+            };
+            self.submit_write_requests(write_requests, bulk_requests, true)
+                .await;
+            self.drain_writes(if matches!(control, WorkerRequest::Stop) {
                 DrainReason::Stop
             } else {
                 DrainReason::Request
-            };
-            self.drain_writes(reason).await;
-        }
-        for worker_req in general_requests.drain(..) {
-            match worker_req {
-                WorkerRequest::Write(_) | WorkerRequest::BatchWrite(_) | WorkerRequest::Ddl(_) => {
-                    // These requests are categorized before dispatching general requests.
-                    continue;
-                }
-                WorkerRequest::BulkInserts(_) => unreachable!("bulk inserts are buffered"),
+            })
+            .await;
+            match control {
+                WorkerRequest::Write(_)
+                | WorkerRequest::BatchWrite(_)
+                | WorkerRequest::BulkInserts(_) => unreachable!(),
+                WorkerRequest::Ddl(ddl) => self.admit_ddl(ddl).await,
                 WorkerRequest::Background { region_id, notify } => {
-                    if matches!(
-                        &notify,
-                        BackgroundNotify::RegionEdit(edit_result)
-                            if edit_result.editing.is_some()
-                    ) {
-                        // The worker classifies this batch's writes before finishing the edit.
-                        // Completion drains stalled writes before dispatching the next edit.
-                        self.handle_buffered_region_write_requests(
-                            &region_id,
-                            write_requests,
-                            bulk_requests,
-                        )
-                        .await;
-                    }
-                    // For background notify, we handle it directly.
                     self.handle_background_notify(region_id, notify).await;
                 }
                 WorkerRequest::SetRegionRoleStateGracefully {
@@ -1681,7 +1648,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                         .await;
                 }
                 WorkerRequest::EditRegion(request) => {
-                    self.handle_incoming_region_edit(request);
+                    self.admit_edit(request);
                 }
                 WorkerRequest::FinalizeLeasePromotion { region_id, sender } => {
                     self.finalize_lease_promotion(region_id, sender);
@@ -1737,34 +1704,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             }
         }
 
-        // Handles all write requests first. So we can alter regions without
-        // considering existing write requests.
-        if ddl_requests.is_empty() {
+        if !write_requests.is_empty() || !bulk_requests.is_empty() {
             self.pipeline_write_requests(write_requests, bulk_requests)
                 .await;
-        } else {
-            self.submit_write_requests(write_requests, bulk_requests, true)
-                .await;
-            self.drain_writes(DrainReason::Request).await;
-        }
-
-        for ddl in ddl_requests.drain(..) {
-            let region_id = ddl.region_id;
-            if self.should_defer_region_ddl(&ddl) {
-                if let Err(ddl) = self.pending_requests.enqueue_ddl(ddl) {
-                    ddl.sender.send(error::RegionBusySnafu { region_id }.fail());
-                }
-            } else {
-                self.execute_ddl_request(ddl).await;
-            }
-            self.dispatch_pending_region_requests(region_id).await;
-        }
-    }
-
-    /// Takes and handles all ddl requests.
-    async fn handle_ddl_requests(&mut self, ddl_requests: &mut Vec<SenderDdlRequest>) {
-        for ddl in ddl_requests.drain(..) {
-            self.execute_ddl_request(ddl).await;
         }
     }
 
@@ -1901,6 +1843,42 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 
     /// Handles region background request
     async fn handle_background_notify(&mut self, region_id: RegionId, notify: BackgroundNotify) {
+        // A close or replacement may have retired the task while its notification
+        // was in the channel. Never release a successor's dependency by region id.
+        let stale = |origin: &crate::region::ManifestContextRef| {
+            !self
+                .regions
+                .get_region(region_id)
+                .is_some_and(|r| Arc::ptr_eq(&r.manifest_ctx, origin))
+        };
+        let not_found = || error::RegionNotFoundSnafu { region_id }.fail();
+        let notify = match notify {
+            BackgroundNotify::RegionChange(r) if stale(&r.origin) => {
+                return r.sender.send(not_found());
+            }
+            BackgroundNotify::EnterStaging(r) if stale(&r.origin) => {
+                return r.sender.send(not_found());
+            }
+            BackgroundNotify::Truncate(r) if stale(&r.origin) => return r.sender.send(not_found()),
+            BackgroundNotify::DiscardUnflushed(r) if stale(&r.origin) => {
+                return r.sender.send(not_found());
+            }
+            BackgroundNotify::StagingEnded(origin, ack) if stale(&origin) => {
+                let _ = ack.send(());
+                return;
+            }
+            BackgroundNotify::FlushFinished(mut r) if stale(&r.origin) => {
+                r.on_shared_failure(Arc::new(error::RegionNotFoundSnafu { region_id }.build()));
+                return;
+            }
+            BackgroundNotify::FlushFailed(r) if stale(&r.origin) => {
+                for sender in r.senders {
+                    sender.send(Err(r.err.clone()).context(error::FlushRegionSnafu { region_id }));
+                }
+                return;
+            }
+            current => current,
+        };
         // A reload that fails for good would otherwise restart itself forever.
         let is_reload_result = matches!(notify, BackgroundNotify::RegionReloaded { .. });
         let should_dispatch_pending = notify.should_dispatch_pending();
@@ -1956,7 +1934,33 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 self.handle_manifest_region_change_result(req).await
             }
             BackgroundNotify::EnterStaging(req) => self.handle_enter_staging_result(req).await,
-            BackgroundNotify::StagingEnded(drained) => {
+            BackgroundNotify::StagingEditReady(origin, request) => {
+                if stale(&origin.manifest_ctx) {
+                    request
+                        .waiters
+                        .reply_with(|| match self.regions.get_region(region_id) {
+                            Some(current) => error::RegionStateSnafu {
+                                region_id,
+                                state: current.state(),
+                                expect: crate::region::RegionState::Leader(
+                                    crate::region::LeaderState::STAGING,
+                                ),
+                            }
+                            .fail(),
+                            None => error::RegionNotFoundSnafu { region_id }.fail(),
+                        });
+                    return;
+                }
+                // The parent already owns its turn. Its child cannot queue behind it.
+                self.handle_region_edit(request, true);
+            }
+            BackgroundNotify::ApplyStagingFinished(origin) => {
+                if stale(&origin.manifest_ctx) {
+                    return;
+                }
+                self.request_queue.finish_applying_staging(region_id);
+            }
+            BackgroundNotify::StagingEnded(_, drained) => {
                 self.stalled_requests.remove_staging_drain(&region_id);
                 self.handle_region_stalled_requests(&region_id, true).await;
                 let _ = drained.send(());
@@ -2089,7 +2093,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 .then(|| self.wal.durability_barrier(region_id, &region.provider));
             // We need to do this in background as we need the manifest lock.
             common_runtime::spawn_global(async move {
-                let drain = drain_ended_staging(&request_sender, region_id);
+                let drain = drain_ended_staging(&request_sender, &region);
                 let result = match region
                     .set_role_state_gracefully(region_role_state, drain, || sender.is_closed())
                     .await
@@ -2184,13 +2188,17 @@ impl<S> RegionWorkerLoop<S> {
     }
 
     /// Cleans up the worker.
-    async fn clean(&mut self) {
+    async fn clean(&mut self)
+    where
+        S: LogStore,
+    {
         for (_, state) in self.tail_replays.values() {
             let _ = state.request_cancel();
         }
         // Closes remaining regions.
         let regions = self.regions.list_regions();
         for region in &regions {
+            self.retire_region_requests(region.region_id);
             region.deactivate_region_metrics();
             region.stop().await;
         }

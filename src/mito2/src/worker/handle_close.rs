@@ -54,7 +54,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             let _manager = region.manifest_ctx.manifest_manager.write().await;
             region.abort_staging();
             // Edits queued behind a staged edit belong to the staging that has just ended.
-            self.pending_requests.reject_edits_as_not_found(region_id);
+            self.request_queue.reject_edits_as_not_found(region_id);
         }
 
         // The refusal and the flush decision use one snapshot of the state, so a concurrent role
@@ -82,12 +82,11 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             }
             info!("Region {} has pending data, waiting for flush", region_id);
             if self.flush_scheduler.is_flush_requested(region_id) {
-                self.flush_scheduler
-                    .add_ddl_request_to_pending(SenderDdlRequest {
-                        region_id,
-                        sender,
-                        request: DdlRequest::Close(request),
-                    });
+                self.wait_for_flush(SenderDdlRequest {
+                    region_id,
+                    sender,
+                    request: DdlRequest::Close(request),
+                });
                 self.attach_pending_closes_to_flush(region_id);
                 return;
             }
@@ -105,7 +104,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             return;
         }
 
-        let pending_closes = self.pending_requests.take_closes(region_id);
+        let pending_closes = self.request_queue.take_closes(region_id);
         self.close_region(region_id).await;
         for ddl in pending_closes {
             ddl.sender.send(Ok(0));
@@ -154,7 +153,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         self.deferred_lease_work.remove(&region_id);
         region.deactivate_region_metrics();
         self.cancel_tail_replay(region_id);
-        self.reject_region_requests_as_not_found(region_id);
+        self.retire_region_requests(region_id);
         // A later instance of this region reads the same directories, so its flush path must
         // not inherit windows that the previous instance filled.
         if let Some(cache) = &self.series_index_cache {
@@ -179,8 +178,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 
     /// Gives closes accepted during an edit the same terminal flush result.
     fn attach_pending_closes_to_flush(&mut self, region_id: RegionId) {
-        for ddl in self.pending_requests.take_closes(region_id) {
-            self.flush_scheduler.add_ddl_request_to_pending(ddl);
+        for ddl in self.request_queue.take_closes(region_id) {
+            self.wait_for_flush(ddl);
         }
     }
 }

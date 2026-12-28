@@ -177,7 +177,13 @@ impl RegionState {
     pub(crate) fn blocks_ddl(self) -> bool {
         matches!(
             self.operation(),
-            Some(RegionOperation::Edit | RegionOperation::Alter | RegionOperation::EnterStaging)
+            Some(
+                RegionOperation::Edit
+                    | RegionOperation::Alter
+                    | RegionOperation::EnterStaging
+                    | RegionOperation::Truncate
+                    | RegionOperation::EndStaging
+            )
         )
     }
 
