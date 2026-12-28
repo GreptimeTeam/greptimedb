@@ -29,7 +29,7 @@ use datatypes::arrow::array::{
     TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray,
 };
 use datatypes::arrow::buffer::{BooleanBuffer, MutableBuffer};
-use datatypes::arrow::datatypes::{DataType, Int64Type, SchemaRef};
+use datatypes::arrow::datatypes::{DataType, SchemaRef};
 use mito_codec::key_values::KeyValue;
 use mito_codec::row_converter::{PrimaryKeyCodec, build_primary_key_codec};
 use smallvec::{SmallVec, smallvec};
@@ -41,6 +41,7 @@ use crate::error::{InvalidRequestSnafu, Result};
 use crate::memtable::bulk::part::{BulkPart, BulkPartConverter};
 use crate::memtable::bulk::tracked::{Derivation, MemoryUsage};
 use crate::memtable::{KeyValues, MemtableBuilderRef, MemtableId, MemtableRef};
+use crate::read::timestamp_array_to_i64_slice;
 use crate::sst::{FlatSchemaOptions, to_flat_sst_arrow_schema};
 
 /// Initial time window if not specified.
@@ -632,8 +633,8 @@ impl TimePartitions {
         inner.parts.clone()
     }
 
-    /// Find existing partitions that match the bulk data's time range and identify
-    /// any new partitions that need to be created
+    /// Finds partitions overlapping the batch and the starts of missing partitions
+    /// that have rows in the batch.
     fn find_partitions_by_time_range<'a>(
         &self,
         ts_array: &ArrayRef,
@@ -677,68 +678,80 @@ impl TimePartitions {
             .unwrap()
             .value()
             .div_euclid(part_duration_sec);
-        let bucket_num = (end_bucket - start_bucket + 1) as usize;
+        let bucket_distance = end_bucket.abs_diff(start_bucket);
 
-        let num_timestamps = ts_array.len();
-        let missing = if bucket_num <= num_timestamps {
-            (start_bucket..=end_bucket)
-                .map(|bucket| {
-                    bucket
-                        .checked_mul(part_duration_sec)
-                        .and_then(|start| Timestamp::new_second(start).convert_to(timestamp_unit))
-                        // Only the first partition can start before the time index does.
-                        .unwrap_or(Timestamp::new(i64::MIN, timestamp_unit))
-                })
-                .filter(|start| present.insert(start.value()))
-                .collect()
-        } else {
-            let ts_primitive = match ts_array.data_type() {
-                DataType::Timestamp(unit, _) => match unit {
-                    arrow::datatypes::TimeUnit::Second => ts_array
-                        .as_any()
-                        .downcast_ref::<TimestampSecondArray>()
-                        .unwrap()
-                        .reinterpret_cast::<Int64Type>(),
-                    arrow::datatypes::TimeUnit::Millisecond => ts_array
-                        .as_any()
-                        .downcast_ref::<TimestampMillisecondArray>()
-                        .unwrap()
-                        .reinterpret_cast::<Int64Type>(),
-                    arrow::datatypes::TimeUnit::Microsecond => ts_array
-                        .as_any()
-                        .downcast_ref::<TimestampMicrosecondArray>()
-                        .unwrap()
-                        .reinterpret_cast::<Int64Type>(),
-                    arrow::datatypes::TimeUnit::Nanosecond => ts_array
-                        .as_any()
-                        .downcast_ref::<TimestampNanosecondArray>()
-                        .unwrap()
-                        .reinterpret_cast::<Int64Type>(),
-                },
-                _ => unreachable!(),
+        let missing = if bucket_distance < ts_array.len() as u64 {
+            let bucket_start = |bucket: i64| {
+                bucket
+                    .checked_mul(part_duration_sec)
+                    .and_then(|start| Timestamp::new_second(start).convert_to(timestamp_unit))
+                    // Only the first partition can start before the time index does.
+                    .unwrap_or(Timestamp::new(i64::MIN, timestamp_unit))
             };
 
-            ts_primitive
-                .values()
-                .iter()
-                .filter_map(|ts| {
-                    let ts = self.metadata.time_index_type().create_timestamp(*ts);
-                    let Some(bucket_start) = partition_start_timestamp(ts, part_duration) else {
-                        return Some(
-                            InvalidRequestSnafu {
-                                region_id: self.metadata.region_id,
-                                reason: format!("Timestamp out of range: {:?}", ts),
-                            }
-                            .fail(),
-                        );
-                    };
-                    if present.insert(bucket_start.value()) {
-                        Some(Ok(bucket_start))
-                    } else {
-                        None
+            // The endpoints contain rows, but there may be gaps even when there are
+            // more rows than buckets. Avoid creating and filtering empty memtables.
+            let mut occupied = Vec::new();
+            if bucket_distance > 1 && present.len() as u64 <= bucket_distance {
+                let last = bucket_distance as usize;
+                occupied.resize(last + 1, false);
+                occupied[0] = true;
+                occupied[last] = true;
+
+                // Only the outer buckets can be clipped at timestamp limits.
+                // Both ends of the first interior bucket are representable.
+                let mut interior = &mut occupied[1..last];
+                let mut start = bucket_start(start_bucket + 1).value();
+                let mut end = bucket_start(end_bucket).value();
+                let width = bucket_start(start_bucket + 2).value() - start;
+                for &value in timestamp_array_to_i64_slice(ts_array) {
+                    if !(start..end).contains(&value) {
+                        continue;
                     }
-                })
-                .collect::<Result<Vec<_>>>()?
+                    let idx = (value.abs_diff(start) / width as u64) as usize;
+                    interior[idx] = true;
+
+                    // Skip occupied buckets on either side of the remaining gaps.
+                    while let [true, rest @ ..] = interior {
+                        interior = rest;
+                        start += width;
+                    }
+                    while let [rest @ .., true] = interior {
+                        interior = rest;
+                        end -= width;
+                    }
+                    if interior.is_empty() {
+                        break;
+                    }
+                }
+            }
+            (start_bucket..=end_bucket)
+                .enumerate()
+                .filter(|(idx, _)| occupied.is_empty() || occupied[*idx])
+                .map(|(_, bucket)| bucket_start(bucket))
+                .filter(|start| !present.contains(&start.value()))
+                .collect()
+        } else {
+            // Avoid allocating a slot per bucket when the span exceeds the row count.
+            let mut missing = Vec::new();
+            let mut previous = 0..0;
+            for &value in timestamp_array_to_i64_slice(ts_array) {
+                if previous.contains(&value) {
+                    continue;
+                }
+                let ts = Timestamp::new(value, timestamp_unit);
+                let range = PartTimeRange::containing(ts, part_duration).with_context(|| {
+                    InvalidRequestSnafu {
+                        region_id: self.metadata.region_id,
+                        reason: format!("Timestamp out of range: {ts:?}"),
+                    }
+                })?;
+                previous = range.min_timestamp.value()..range.max_timestamp.value();
+                if present.insert(range.min_timestamp.value()) {
+                    missing.push(range.min_timestamp);
+                }
+            }
+            missing
         };
         Ok((matching, missing))
     }
@@ -1359,6 +1372,52 @@ mod tests {
         assert_eq!(missing[1].value(), 100000000000);
     }
 
+    #[test]
+    fn test_missing_partitions_follow_actual_timestamps() {
+        let partitions = TimePartitions::new(
+            memtable_util::metadata_for_test(),
+            Arc::new(TimeSeriesMemtableBuilder::default()),
+            0,
+            Some(Duration::from_secs(5)),
+        );
+        let missing = |values: &[i64]| {
+            let part = build_part(values, 0);
+            let (_, starts) = partitions
+                .find_partitions_by_time_range(
+                    part.timestamps(),
+                    &[],
+                    Timestamp::new_millisecond(part.min_timestamp),
+                    Timestamp::new_millisecond(part.max_timestamp),
+                )
+                .unwrap();
+            starts.into_iter().map(|ts| ts.value()).collect::<Vec<_>>()
+        };
+        // Five buckets and five unsorted rows, including a repeated negative timestamp.
+        assert_eq!(
+            vec![-10000, 0, 10000],
+            missing(&[10000, -5001, 0, -5001, 4999])
+        );
+        // Encounter the second interior bucket first, then fill the gap.
+        assert_eq!(
+            vec![0, 5000, 10000, 15000],
+            missing(&[0, 10000, 5000, 15000, 9999])
+        );
+        // The clipped first bucket is shorter than the interior buckets.
+        let first_full = (i64::MIN.div_euclid(5000) + 1) * 5000;
+        assert_eq!(
+            vec![i64::MIN, first_full, first_full + 10000],
+            missing(&[i64::MIN, first_full, first_full, first_full + 10000])
+        );
+        // A clipped last bucket and an empty bucket before the occupied suffix.
+        let last = i64::MAX.div_euclid(5000) * 5000;
+        assert_eq!(
+            vec![last - 15000, last - 5000, last],
+            missing(&[last - 15000, last - 5000, last - 5000, i64::MAX - 1])
+        );
+        // A wider span than the number of rows keeps first-seen order.
+        assert_eq!(vec![10000, i64::MIN, 0], missing(&[10000, i64::MIN, 0]));
+    }
+
     fn build_part(ts: &[i64], sequence: SequenceNumber) -> BulkPart {
         let schema = Arc::new(Schema::new(vec![
             Field::new(
@@ -1478,6 +1537,27 @@ mod tests {
             .unwrap();
         let timestamps = collect_iter_timestamps(iter);
         assert_eq!(&[11000, 12000], &timestamps[..]);
+
+        // More rows than time buckets, but no rows in the intervening buckets.
+        // The existing [10000, 15000) partition still receives its row.
+        partitions
+            .write_bulk(build_part(&[13000, 30000, 31000, 32000, 33000, 34000], 4))
+            .unwrap();
+        let parts = partitions.list_partitions();
+        assert_eq!(4, parts.len());
+        assert_eq!(30000, parts[3].time_range.min_timestamp.value());
+        for (part, expected) in [
+            (&parts[2], vec![11000, 12000, 13000]),
+            (&parts[3], vec![30000, 31000, 32000, 33000, 34000]),
+        ] {
+            let iter = part
+                .memtable
+                .ranges(None, RangesOptions::default())
+                .unwrap()
+                .build(None)
+                .unwrap();
+            assert_eq!(expected, collect_iter_timestamps(iter));
+        }
 
         // Test case 4: Write with no time range partitioning
         let partitions = TimePartitions::new(metadata.clone(), builder, 3, None);
