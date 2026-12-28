@@ -22,7 +22,7 @@ use store_api::storage::RegionId;
 use crate::error::{RegionNotFoundSnafu, Result, StagingPartitionExprMismatchSnafu};
 use crate::flush::FlushReason;
 use crate::manifest::action::{RegionMetaAction, RegionMetaActionList, RegionPartitionExprChange};
-use crate::region::{MitoRegionRef, RegionLeaderState, StagingPartitionInfo, StagingReentry};
+use crate::region::{MitoRegionRef, StagingPartitionInfo, StagingReentry};
 use crate::request::{
     BackgroundNotify, DdlRequest, EnterStagingResult, OptionOutputTx, SenderDdlRequest,
     WorkerRequest, WorkerRequestWithTime,
@@ -135,10 +135,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // First step: clear all staging manifest files.
         {
             let mut manager = region.manifest_ctx.manifest_manager.write().await;
-            // `set_entering_staging` has already stopped new normal manifest
-            // publications. Wait for an older checkpoint to finish cleanup
-            // before exposing staging to repartition remap readers.
-            manager.wait_for_pending_checkpoint().await;
+            // EnteringStaging fences new checkpoints. An older one that started publication
+            // must finish cleanup before remap can list and fetch its deltas.
+            manager.cancel_pending_checkpoint().await;
             manager
                 .clear_staging_manifest_and_dir()
                 .await
@@ -179,7 +178,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             RegionMetaActionList::with_action(RegionMetaAction::PartitionExprChange(change));
         region
             .manifest_ctx
-            .update_manifest(RegionLeaderState::EnteringStaging, action_list, true)
+            .update_manifest_for_enter_staging(action_list)
             .await?;
 
         Ok(())
@@ -285,7 +284,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     })
             }
             Err(e) => {
-                region.switch_state_to_writable(RegionLeaderState::EnteringStaging);
+                region.cancel_entering_staging();
                 Err(e)
             }
         };

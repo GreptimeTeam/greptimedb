@@ -77,7 +77,7 @@ mod tests {
     use session::context::{QueryContextBuilder, generate_remote_query_id};
     use session::hints::{
         INITIAL_REMOTE_DYN_FILTER_REGISTRATIONS_EXTENSION_KEY, READ_PREFERENCE_EXTENSION_KEY,
-        REMOTE_QUERY_ID_EXTENSION_KEY,
+        REMOTE_QUERY_ID_EXTENSION_KEY, SCAN_READ_POLICY_EXTENSION_KEY,
     };
 
     use super::apply_hints;
@@ -108,6 +108,10 @@ mod tests {
                     "follower".to_string(),
                 ),
                 (
+                    SCAN_READ_POLICY_EXTENSION_KEY.to_string(),
+                    "bulk_once".to_string(),
+                ),
+                (
                     FLOW_SCHEDULED_TIME_MILLIS.to_string(),
                     "1700000000000".to_string(),
                 ),
@@ -128,6 +132,11 @@ mod tests {
         );
         assert_eq!(query_ctx.read_preference(), session::ReadPreference::Leader);
         assert!(query_ctx.extension(READ_PREFERENCE_EXTENSION_KEY).is_none());
+        assert!(
+            query_ctx
+                .extension(SCAN_READ_POLICY_EXTENSION_KEY)
+                .is_none()
+        );
         assert_eq!(
             query_ctx.extension(FLOW_SCHEDULED_TIME_MILLIS),
             Some("1700000000000")

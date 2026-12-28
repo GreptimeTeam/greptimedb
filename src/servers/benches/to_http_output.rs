@@ -169,24 +169,14 @@ impl SqlQueryHandler for StreamingSqlHandler {
     }
 }
 
-#[derive(Clone, Copy)]
-enum LimitPlacement {
-    Late,
-    Early,
-}
-
-async fn limited_response(
-    handler: Arc<StreamingSqlHandler>,
-    limit: usize,
-    placement: LimitPlacement,
-) -> bytes::Bytes {
+async fn limited_response(handler: Arc<StreamingSqlHandler>, limit: usize) -> bytes::Bytes {
     let response = sql(
         State(ApiState {
             sql_handler: handler.clone(),
         }),
         Query(SqlQuery {
             sql: Some("select * from benchmark_input".to_string()),
-            limit: matches!(placement, LimitPlacement::Early).then_some(limit),
+            limit: Some(limit),
             ..Default::default()
         }),
         Extension(QueryContext::with_db_name(None)),
@@ -194,11 +184,6 @@ async fn limited_response(
         Form(SqlQuery::default()),
     )
     .await;
-    // Reconstruct the old path with the existing post-conversion truncation API.
-    let response = match placement {
-        LimitPlacement::Late => response.with_limit(limit),
-        LimitPlacement::Early => response,
-    };
     let response = response.with_execution_time(0).into_response();
     assert!(response.status().is_success());
     assert_eq!(handler.consumed.load(Ordering::Relaxed), handler.rows);
@@ -224,18 +209,8 @@ fn bench_http_sql_limit(c: &mut Criterion) {
     ] {
         let handler = Arc::new(StreamingSqlHandler::new(rows));
         {
-            let late = runtime.block_on(limited_response(
-                handler.clone(),
-                limit,
-                LimitPlacement::Late,
-            ));
-            let early = runtime.block_on(limited_response(
-                handler.clone(),
-                limit,
-                LimitPlacement::Early,
-            ));
-            assert_eq!(late, early);
-            let json: serde_json::Value = serde_json::from_slice(&early).unwrap();
+            let response = runtime.block_on(limited_response(handler.clone(), limit));
+            let json: serde_json::Value = serde_json::from_slice(&response).unwrap();
             assert_eq!(
                 json["output"][0]["records"]["rows"]
                     .as_array()
@@ -245,19 +220,12 @@ fn bench_http_sql_limit(c: &mut Criterion) {
             );
         }
         group.throughput(Throughput::Elements(rows as u64));
-        for (name, placement) in [
-            ("late", LimitPlacement::Late),
-            ("early", LimitPlacement::Early),
-        ] {
-            group.bench_function(
-                BenchmarkId::new(name, format!("rows_{rows}_limit_{limit}")),
-                |b| {
-                    b.iter(|| {
-                        runtime.block_on(limited_response(handler.clone(), limit, placement))
-                    });
-                },
-            );
-        }
+        group.bench_function(
+            BenchmarkId::new("limit", format!("rows_{rows}_limit_{limit}")),
+            |b| {
+                b.iter(|| runtime.block_on(limited_response(handler.clone(), limit)));
+            },
+        );
     }
     group.finish();
 }
@@ -277,17 +245,12 @@ criterion_group!(
 
 fn main() {
     // Run each memory case in a fresh process, e.g. with `/usr/bin/time -v`:
-    // GREPTIME_HTTP_LIMIT_MEMORY_CASE=late,1000000,100 <bench executable>
+    // GREPTIME_HTTP_LIMIT_MEMORY_CASE=1000000,100 <bench executable>
     if let Ok(case) = std::env::var("GREPTIME_HTTP_LIMIT_MEMORY_CASE") {
         let parts: Vec<_> = case.split(',').collect();
-        assert_eq!(parts.len(), 3, "expected late|early,rows,limit");
-        let placement = match parts[0] {
-            "late" => LimitPlacement::Late,
-            "early" => LimitPlacement::Early,
-            _ => panic!("expected late or early"),
-        };
-        let rows = parts[1].parse().unwrap();
-        let limit = parts[2].parse().unwrap();
+        assert_eq!(parts.len(), 2, "expected rows,limit");
+        let rows = parts[0].parse().unwrap();
+        let limit = parts[1].parse().unwrap();
         let handler = Arc::new(StreamingSqlHandler::new(rows));
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
@@ -297,7 +260,7 @@ fn main() {
         #[cfg(not(windows))]
         let before = allocated.get();
         let start = Instant::now();
-        let response = runtime.block_on(limited_response(handler, limit, placement));
+        let response = runtime.block_on(limited_response(handler, limit));
         let elapsed = start.elapsed();
         // Memory mode writes measurements to stdout for external benchmark tools.
         #[allow(clippy::print_stdout)]

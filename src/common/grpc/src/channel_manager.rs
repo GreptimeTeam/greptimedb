@@ -33,6 +33,8 @@ use tower::Service;
 use crate::error::{CreateChannelSnafu, InvalidConfigFilePathSnafu, Result};
 use crate::reloadable_tls::{ReloadableTlsConfig, TlsConfigLoader, maybe_watch_tls_config};
 
+static NEXT_CHANNEL_ID: AtomicU64 = AtomicU64::new(0);
+
 const RECYCLE_CHANNEL_INTERVAL_SECS: u64 = 60;
 pub const DEFAULT_GRPC_REQUEST_TIMEOUT_SECS: u64 = 10;
 pub const DEFAULT_GRPC_CONNECT_TIMEOUT_SECS: u64 = 1;
@@ -118,9 +120,23 @@ impl ChannelManager {
     }
 
     pub fn get(&self, addr: impl AsRef<str>) -> Result<InnerChannel> {
+        self.get_with_id(addr.as_ref()).map(|(channel, _)| channel)
+    }
+
+    /// Returns a channel and a one-shot callback that evicts only this pool entry.
+    /// Existing channel clones keep working. A late failure cannot evict a
+    /// replacement, and custom connectors cannot be recreated from an address.
+    pub fn get_with_invalidator<'a>(
+        &'a self,
+        addr: &'a str,
+    ) -> Result<(InnerChannel, impl FnOnce() + 'a)> {
+        let (channel, id) = self.get_with_id(addr)?;
+        Ok((channel, move || self.pool().invalidate(addr, id)))
+    }
+
+    fn get_with_id(&self, addr: &str) -> Result<(InnerChannel, u64)> {
         self.trigger_channel_recycling();
 
-        let addr = addr.as_ref();
         // It will acquire the read lock.
         if let Some(inner_ch) = self.pool().get(addr) {
             return Ok(inner_ch);
@@ -137,6 +153,7 @@ impl ChannelManager {
                 let inner_channel = endpoint.connect_lazy();
 
                 let channel = Channel {
+                    id: NEXT_CHANNEL_ID.fetch_add(1, Ordering::Relaxed),
                     channel: inner_channel,
                     access: AtomicUsize::new(1),
                     use_default_connector: true,
@@ -144,7 +161,7 @@ impl ChannelManager {
                 entry.insert(channel)
             }
         };
-        Ok(entry.channel.clone())
+        Ok((entry.channel.clone(), entry.id))
     }
 
     pub fn reset_with_connector<C>(
@@ -162,6 +179,7 @@ impl ChannelManager {
         let endpoint = self.build_endpoint(addr)?;
         let inner_channel = endpoint.connect_with_connector_lazy(connector);
         let channel = Channel {
+            id: NEXT_CHANNEL_ID.fetch_add(1, Ordering::Relaxed),
             channel: inner_channel.clone(),
             access: AtomicUsize::new(1),
             use_default_connector: false,
@@ -522,6 +540,7 @@ impl ChannelConfig {
 
 #[derive(Debug)]
 pub struct Channel {
+    id: u64,
     channel: InnerChannel,
     access: AtomicUsize,
     use_default_connector: bool,
@@ -550,11 +569,11 @@ struct Pool {
 }
 
 impl Pool {
-    fn get(&self, addr: &str) -> Option<InnerChannel> {
+    fn get(&self, addr: &str) -> Option<(InnerChannel, u64)> {
         let channel = self.channels.get(addr);
         channel.map(|ch| {
             ch.increase_access();
-            ch.channel.clone()
+            (ch.channel.clone(), ch.id)
         })
     }
 
@@ -566,6 +585,11 @@ impl Pool {
     fn get_access(&self, addr: &str) -> Option<usize> {
         let channel = self.channels.get(addr);
         channel.map(|ch| ch.access())
+    }
+
+    fn invalidate(&self, addr: &str, id: u64) {
+        self.channels
+            .remove_if(addr, |_, ch| ch.id == id && ch.use_default_connector);
     }
 
     fn put(&self, addr: &str, channel: Channel) {
@@ -817,6 +841,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_invalidate_only_failed_channel() {
+        let mgr = ChannelManager::new();
+        let addr = "localhost:3002";
+        let (_, first) = mgr.get_with_invalidator(addr).unwrap();
+        let (_, concurrent) = mgr.get_with_invalidator(addr).unwrap();
+        first();
+        assert!(mgr.pool().get(addr).is_none());
+        let _replacement = mgr.get(addr).unwrap();
+        concurrent();
+        assert!(mgr.pool().get(addr).is_some());
+    }
+
+    #[tokio::test]
     async fn test_channel_with_connector() {
         let mgr = ChannelManager::new();
 
@@ -842,6 +879,9 @@ mod tests {
 
         let _ = res.unwrap();
 
+        let (_, invalidate) = mgr.get_with_invalidator(addr).unwrap();
+        invalidate();
+        assert!(mgr.pool().get(addr).is_some());
         mgr.retain_channel(|addr, channel| {
             assert_eq!("test_addr", addr);
             assert!(!channel.use_default_connector());

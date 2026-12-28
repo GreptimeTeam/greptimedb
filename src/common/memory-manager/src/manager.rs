@@ -335,7 +335,7 @@ impl<M: MemoryMetrics> UnlimitedMemoryQuota<M> {
 
         let previous = self
             .current_bytes
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 Some(current.saturating_add(bytes))
             })
             .unwrap();
@@ -354,7 +354,7 @@ impl<M: MemoryMetrics> UnlimitedMemoryQuota<M> {
 
         let previous = self
             .current_bytes
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 Some(current.saturating_sub(bytes))
             })
             .unwrap();

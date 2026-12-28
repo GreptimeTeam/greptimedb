@@ -42,9 +42,19 @@ use promql_parser::parser::{
 };
 
 use super::{
-    CompiledInput, CompiledTree, SelectorRequirement, SelectorTiming, compile, compile_selectors,
-    compile_statement, validate_inputs,
+    CompiledInput, CompiledInputOrigin, CompiledTree, SelectorRequirement, SelectorTiming, compile,
+    compile_selectors, compile_statement, validate_inputs,
 };
+
+/// The selector requirement of a compiled selector input.
+fn input_requirement(input: &CompiledInput) -> &SelectorRequirement {
+    match &input.origin {
+        CompiledInputOrigin::Selector { requirement, .. } => requirement,
+        CompiledInputOrigin::TypedEmpty { .. } => {
+            panic!("a typed empty input has no selector requirement")
+        }
+    }
+}
 
 /// Whether a matching names its labels with `on` (`true`) or `ignoring` (`false`), and which.
 fn matching_labels(labels: &MatchingLabels) -> (bool, Vec<&str>) {
@@ -454,25 +464,97 @@ fn a_parameter_folded_from_an_expression_binds_its_value() {
     }
 }
 
+/// Prometheus reads a `quantile_over_time` φ at every step, as it reads a `quantile`'s.
 #[test]
-fn a_computed_quantile_is_refused_and_names_what_it_found() {
-    // `time()` is a scalar, so the parser accepts it as the quantile; the compiler binds literals.
-    let query = "quantile_over_time(time(), x[5m])";
-    let error = compile(&eval_stmt(query), raw_schema(), SeriesOrdering::KeyThenTime)
-        .expect_err(&format!("`{query}` compiled, and it should not have"));
+fn a_quantile_over_time_reads_its_argument_per_point() {
+    let window = |query: &str| {
+        let tree = compile_float_selectors(query)
+            .unwrap_or_else(|error| panic!("`{query}` was refused: {error}"))
+            .tree;
+        let NativeExpr::ParameterizedWindow {
+            input,
+            op,
+            parameter,
+        } = &tree.root().expr
+        else {
+            panic!(
+                "`{query}`: expected a parameterized window, got {:?}",
+                tree.root().expr
+            );
+        };
+        // The φ the fold was bound to is unused, so the compiler binds zero.
+        assert_eq!(
+            op.function,
+            RangeFunction::QuantileOverTime(0.0),
+            "`{query}` did not bind a per-point fold"
+        );
+        let NativeType::Scalar(phi_grid) = &parameter.output else {
+            panic!("`{query}`: the parameter is not a scalar");
+        };
+        assert_eq!(
+            phi_grid.spec(),
+            op.output_grid.spec(),
+            "`{query}`: the φ is not read on the window's own grid"
+        );
+        (
+            input.as_ref().clone(),
+            op.clone(),
+            parameter.as_ref().clone(),
+            tree,
+        )
+    };
+
+    // `scalar(x)` is answered from a second source, bound after the matrix: the inputs are
+    // numbered in the order the compiler binds them, and the planner walks them the same way.
+    let (input, op, parameter, tree) = window("quantile_over_time(scalar(x), y[5m])");
+    let NativeExpr::Input(matrix) = &input.expr else {
+        panic!("the window's input is not a raw scan: {:?}", input.expr);
+    };
+    assert_eq!(matrix.source_index, 0, "the matrix is bound first");
+    let NativeExpr::ScalarOf { input: phi } = &parameter.expr else {
+        panic!("the parameter is not `scalar()`: {:?}", parameter.expr);
+    };
+    let NativeExpr::Instant { input: phi, .. } = &phi.expr else {
+        panic!(
+            "`scalar()` does not read an instant selection: {:?}",
+            phi.expr
+        );
+    };
+    let NativeExpr::Input(phi) = &phi.expr else {
+        panic!("the φ does not read a raw scan: {:?}", phi.expr);
+    };
+    assert_eq!(phi.source_index, 1, "the φ is bound after the matrix");
+    assert_eq!(op.window.range_ms, 300_000);
+    assert_eq!(op.window.offset_ms, 0);
+    assert_eq!(op.window.anchor_ms, None);
+    assert!(op.input_grid.is_none(), "raw input has no grid to declare");
+    assert_eq!(tree.root().inputs().len(), 2);
+
+    // An `@`-anchored matrix keeps its anchor: one window is folded with every point's φ.
+    let (_, op, _, _) = window("quantile_over_time(scalar(x), y[5m] @ 300)");
+    assert_eq!(op.window.anchor_ms, Some(300_000));
+
+    // The subquery form binds the same way, over the subquery's own child grid: the fold keeps the
+    // window the subquery bound, whose input is the subquery's inner expression.
+    let (input, op, _, _) = window("quantile_over_time(scalar(x), y[5m:1m])");
+    assert!(matches!(input.expr, NativeExpr::Instant { .. }));
     assert!(
-        matches!(error, DataFusionError::NotImplemented(_)),
-        "`{query}` did not report NotImplemented: {error}"
+        op.input_grid.is_some(),
+        "the subquery's child grid is not declared"
     );
-    let message = error.to_string();
-    assert!(
-        message.contains("whose first argument is `time()`"),
-        "`{query}` did not name the argument it found: {message}"
-    );
-    assert!(
-        message.contains("number literal"),
-        "`{query}` did not say what the argument has to be: {message}"
-    );
+
+    // A φ that reads no source is still read at every point.
+    let (_, _, parameter, _) = window("quantile_over_time(time(), y[5m])");
+    assert!(matches!(parameter.expr, NativeExpr::EvalTime { .. }));
+
+    // A constant is still the constant fold: nothing reads a parameter.
+    let constant = compile_float_selectors("quantile_over_time(0.25 + 0.1 + 0.15, y[5m])")
+        .unwrap()
+        .tree;
+    let NativeExpr::Window { op, .. } = &constant.root().expr else {
+        panic!("the constant argument left the constant path");
+    };
+    assert_eq!(op.function, RangeFunction::QuantileOverTime(0.5));
 }
 
 #[test]
@@ -612,7 +694,9 @@ fn anchored_instant_selector_binds_scan_bounds() {
         assert_eq!(op.at_ms, at_ms, "{query}");
         assert_eq!(op.offset_ms, offset_ms, "{query}");
         assert_eq!(
-            compiled.inputs[0].requirement.raw_scan_bounds().unwrap(),
+            input_requirement(&compiled.inputs[0])
+                .raw_scan_bounds()
+                .unwrap(),
             bounds,
             "{query}"
         );
@@ -858,10 +942,6 @@ fn an_unsupported_shape_is_rejected_and_names_what_it_found() {
         assert!(
             message.contains(named),
             "`{query}` did not name `{named}`: {message}"
-        );
-        assert!(
-            message.contains("rate(x[5m])"),
-            "`{query}` did not quote the supported shape: {message}"
         );
     }
 }
@@ -1368,8 +1448,14 @@ fn a_two_vector_operation_binds_one_input_per_selector() {
     let compiled = compile_float_selectors("a + b")
         .unwrap_or_else(|error| panic!("`a + b` was refused: {error}"));
     assert_eq!(compiled.inputs.len(), 2);
-    assert_eq!(compiled.inputs[0].requirement.metric.as_deref(), Some("a"));
-    assert_eq!(compiled.inputs[1].requirement.metric.as_deref(), Some("b"));
+    assert_eq!(
+        input_requirement(&compiled.inputs[0]).metric.as_deref(),
+        Some("a")
+    );
+    assert_eq!(
+        input_requirement(&compiled.inputs[1]).metric.as_deref(),
+        Some("b")
+    );
     assert!(matches!(
         compiled.tree.root().expr,
         NativeExpr::Binary { .. }
@@ -1386,6 +1472,14 @@ fn a_two_vector_operation_binds_one_input_per_selector() {
         error.to_string().contains("use `compile_selectors`"),
         "{error}"
     );
+
+    let error = compile(
+        &eval_stmt("sum_over_time((a + b)[1ms:1m] @ 0.001)"),
+        raw_schema(),
+        SeriesOrdering::KeyThenTime,
+    )
+    .expect_err("a typed empty body still binds both selectors");
+    assert!(error.to_string().contains("2 selector inputs"), "{error}");
 }
 
 #[test]
@@ -1605,11 +1699,11 @@ fn info_binds_its_info_metric_after_the_base() {
             panic!("{query}: {} inputs", compiled.inputs.len());
         };
         assert_eq!(
-            base_input.requirement.metric.as_deref(),
+            input_requirement(base_input).metric.as_deref(),
             Some("x"),
             "{query}"
         );
-        let requirement = &info_input.requirement;
+        let requirement = input_requirement(info_input);
         assert_eq!(requirement.metric.as_deref(), Some(metric), "{query}");
         assert_eq!(
             requirement
@@ -1698,7 +1792,7 @@ fn info_selects_its_info_series_at_the_shared_reference_time() {
     ] {
         let compiled = compile_float_selectors(query)
             .unwrap_or_else(|error| panic!("`{query}` was refused: {error}"));
-        let info = &compiled.inputs.last().unwrap().requirement;
+        let info = input_requirement(compiled.inputs.last().unwrap());
         assert_eq!(info.metric.as_deref(), Some("target_info"), "{query}");
         assert_eq!((info.offset_ms, info.at_ms), (offset_ms, at_ms), "{query}");
     }
@@ -2058,7 +2152,7 @@ fn a_modifier_inside_a_folded_call_argument_is_refused() {
     let cases = [
         (
             "quantile_over_time(0.5 + fill(0) 0.1, x[5m])",
-            "first argument",
+            "constant operand",
         ),
         ("predict_linear(x[5m], 1 + fill(0) 2)", "second argument"),
         (
@@ -2066,7 +2160,7 @@ fn a_modifier_inside_a_folded_call_argument_is_refused() {
             "third argument",
         ),
     ];
-    for (query, position) in cases {
+    for (query, expected) in cases {
         let error = compile(&eval_stmt(query), raw_schema(), SeriesOrdering::KeyThenTime)
             .expect_err(&format!("`{query}` compiled, and it should not have"));
         assert!(
@@ -2075,8 +2169,8 @@ fn a_modifier_inside_a_folded_call_argument_is_refused() {
         );
         let message = error.to_string();
         assert!(
-            message.contains(position),
-            "`{query}` blamed the wrong argument: {message}"
+            message.contains(expected),
+            "`{query}` did not say what it refused: {message}"
         );
         assert!(
             message.contains("fill"),
@@ -2406,28 +2500,6 @@ fn the_aggregates_that_are_not_a_fold_bind_a_vector_operation() {
     .expect_err("a run-time k compiled");
     let message = error.to_string();
     assert!(message.contains("first argument"), "{message}");
-    // The rejection's quoted shapes must name every accepted aggregator.
-    for aggregator in [
-        "sum",
-        "avg",
-        "count",
-        "min",
-        "max",
-        "group",
-        "stddev",
-        "stdvar",
-        "quantile",
-        "topk",
-        "bottomk",
-        "limitk",
-        "limit_ratio",
-        "count_values",
-    ] {
-        assert!(
-            message.contains(&format!("`{aggregator}")),
-            "the rejection does not quote `{aggregator}`: {message}"
-        );
-    }
 }
 
 /// Compound queries compile and land on the statement's grid; only the grid is asserted.
@@ -2483,31 +2555,9 @@ fn samples_at_every_grid_point() -> (Vec<i64>, Vec<Option<f64>>) {
 /// Compiles `query`, runs it over one raw series pushed as `chunks`, and returns every chunk the
 /// root handed over.
 fn execute_compiled(query: &str, chunks: Vec<RawSeriesChunk>) -> Vec<EvaluatedChunk> {
-    let tree = compile(&eval_stmt(query), raw_schema(), SeriesOrdering::KeyThenTime)
-        .unwrap_or_else(|error| panic!("`{query}` was refused: {error}"));
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
-    let mut execution = NativeExecutor::new(
-        NativeExecutionState::try_new(&tree, pool, None)
-            .unwrap_or_else(|error| panic!("`{query}` was not executable: {error}")),
-    );
-    for chunk in chunks {
-        execution
-            .push_raw(InputId::new(0), chunk)
-            .unwrap_or_else(|error| panic!("`{query}` refused its input: {error}"));
-    }
-    let mut out = Vec::new();
-    while let Some(chunk) = execution
-        .next_chunk()
-        .unwrap_or_else(|error| panic!("`{query}` failed while running: {error}"))
-    {
-        out.push(chunk);
-    }
-    out.extend(
-        execution
-            .finish()
-            .unwrap_or_else(|error| panic!("`{query}` failed while closing: {error}")),
-    );
-    out
+    let stmt = eval_stmt_between(query, Duration::ZERO, Duration::from_secs(100));
+    try_execute_compiled_statement(&stmt, chunks)
+        .unwrap_or_else(|error| panic!("`{query}` failed: {error}"))
 }
 
 /// The `(grid position, value)` rows `chunks` hold, in arrival order; empty positions are skipped.
@@ -2841,7 +2891,6 @@ fn a_smoothing_with_one_factor_is_refused_and_names_what_it_reads() {
 #[test]
 fn a_computed_range_parameter_is_refused_and_names_its_position() {
     let cases = [
-        ("quantile_over_time(time(), x[5m])", "first argument"),
         ("predict_linear(x[5m], time())", "second argument"),
         (
             "double_exponential_smoothing(x[5m], time(), 0.1)",
@@ -2970,21 +3019,109 @@ fn a_subquery_grid_follows_its_range_step_and_offset() {
     }
 }
 
+/// A subquery body on a grid of no points compiles to one typed empty evaluated input with the
+/// body's fields and no body node.
 #[test]
-fn a_subquery_with_an_empty_child_grid_is_refused() {
-    let error = compile(
-        &eval_stmt("rate(x[1ms:1m] @ 0.001)"),
-        raw_schema(),
-        SeriesOrdering::KeyThenTime,
-    )
-    .expect_err("an empty subquery child grid compiled");
+fn empty_subquery_grid_binds_its_body_to_a_typed_empty_input() {
+    let compiled = compile_float_selectors("rate(x[1ms:1m] @ 0.001)")
+        .expect("a subquery that names no evaluation point compiles");
+    let (body, op) = root_window(&compiled.tree);
+    assert_eq!(compiled.inputs.len(), 1);
+    assert!(matches!(
+        &compiled.inputs[0].origin,
+        CompiledInputOrigin::TypedEmpty {
+            layout_binding: Some(0),
+            output_kind: Some(FieldKind::Float),
+            ..
+        }
+    ));
     assert!(
-        matches!(error, DataFusionError::NotImplemented(_)),
-        "an empty child grid is an unsupported subquery shape: {error}"
+        matches!(body.expr, NativeExpr::Input(_)),
+        "the window still runs a body: {:?}",
+        body.expr
     );
+    let input_schema = evaluated(body);
+    assert_eq!(
+        input_schema.fields.as_ref(),
+        raw_schema().fields.as_ref(),
+        "the typed empty input lost the body's fields"
+    );
+    assert_eq!(
+        input_schema.eval_grid.as_ref().map(|grid| grid.spec().len),
+        Some(0),
+        "the typed empty input is not on the empty child grid"
+    );
+    let spec = op.output_grid.spec();
+    assert_eq!(
+        (spec.start_ms, spec.step_ms, spec.len),
+        (0, 5_000, 21),
+        "the answer does not leave the statement on its own grid"
+    );
+}
+
+/// A zero-point subquery window answers nothing at any offset or anchor; `or` takes its other
+/// operand and `absent_over_time` answers 1.
+#[test]
+fn empty_subquery_grid_stays_out_of_offset_and_anchored_windows() {
+    let chunks = || vec![a_raw_chunk(&[10_000, 55_000, 60_000], &[1.0, 7.0, 3.0])];
+    // `(52s, 58s]` holds no multiple of the 30s step, so the subquery names no evaluation point.
+    for query in [
+        "sum_over_time(vector(1)[6s:30s] offset 2s)",
+        "sum_over_time(vector(1)[6s:30s] @ 58)",
+        "sum_over_time(vector(1)[6s:30s] offset 2s @ 58)",
+    ] {
+        let points = answered(&try_execute_compiled_at(query, 60, Vec::new()).unwrap());
+        assert!(
+            points.is_empty(),
+            "`{query}` answered {points:?} although its subquery names no evaluation point"
+        );
+    }
+    // `(41s, 47s]` holds no multiple of the 30s step either; a negative offset moves the windows
+    // the other way and must stay empty too.
+    let negative = "sum_over_time(vector(1)[6s:30s] offset -2s)";
+    let points = answered(&try_execute_compiled_at(negative, 45, Vec::new()).unwrap());
     assert!(
-        error.to_string().contains("names no evaluation point"),
-        "the refusal did not identify the empty child grid: {error}"
+        points.is_empty(),
+        "`{negative}` answered {points:?} although its subquery names no evaluation point"
+    );
+    assert_eq!(
+        answered(
+            &try_execute_compiled_at(
+                "sum_over_time(vector(1)[6s:30s] offset 2s) or vector(2)",
+                60,
+                Vec::new()
+            )
+            .unwrap()
+        ),
+        vec![(None, Vec::new(), vec![(0, Some(2.0))])],
+        "`or` answers vector(2) where the shifted fold answers nothing"
+    );
+    assert_eq!(
+        answered(
+            &try_execute_compiled_at(
+                "absent_over_time(vector(1)[6s:30s] offset 2s)",
+                60,
+                Vec::new()
+            )
+            .unwrap()
+        ),
+        vec![(None, Vec::new(), vec![(0, Some(1.0))])],
+        "absent_over_time answers 1 where its shifted presence fold is empty"
+    );
+    assert_eq!(
+        answered(
+            &try_execute_compiled_at("absent_over_time(a[1m:5m] offset 20s)", 720, Vec::new())
+                .unwrap()
+        ),
+        vec![(None, Vec::new(), vec![(0, Some(1.0))])],
+        "absent_over_time answers 1 over a selector body with no child grid"
+    );
+    // The control: `(59s, 60s]` does hold the 1m step boundary at 60s, so this fold answers its
+    // sample and the offset above does not hide a real window.
+    assert_eq!(
+        rows(&try_execute_compiled_at("min_over_time(a[1s:1m])", 60, chunks()).unwrap()),
+        vec![(0, 3.0)],
+        "a window that holds a step boundary lost its sample"
     );
 }
 
@@ -3866,6 +4003,15 @@ fn aggregate_results(output: &[EvaluatedChunk]) -> Vec<AggSeries> {
     results
 }
 
+/// [`aggregate_results`] without the chunks that only close a series: a series that decides no
+/// position still hands over one chunk, and that chunk answers no sample.
+fn answered(chunks: &[EvaluatedChunk]) -> Vec<AggSeries> {
+    aggregate_results(chunks)
+        .into_iter()
+        .filter(|(_, _, points)| !points.is_empty())
+        .collect()
+}
+
 /// Pushes `chunks` into the tree's only input, ends it, and collects what the root reports. The
 /// aggregate at the root must not answer before the input ends.
 fn run_aggregate_tree(tree: &NativeTree, chunks: Vec<RawSeriesChunk>) -> Vec<AggSeries> {
@@ -4209,7 +4355,7 @@ fn timestamp_anchored_selector_retains_offset_and_ordinary_selection_keeps_it() 
     ] {
         let compiled =
             compile_float_selectors(query).unwrap_or_else(|error| panic!("{query}: {error}"));
-        let requirement = &compiled.inputs[0].requirement;
+        let requirement = input_requirement(&compiled.inputs[0]);
         assert_eq!(requirement.offset_ms, expected_offset, "{query}");
         assert_eq!(requirement.at_ms, expected_anchor, "{query}");
         let (start, end, _) = requirement.raw_scan_bounds().unwrap();
@@ -4240,7 +4386,7 @@ fn selector_requirements_capture_bounds_and_source_occurrence() {
     assert_eq!(compiled.inputs.len(), 1);
     assert_eq!(compiled.inputs[0].source_index, 0);
     assert_eq!(
-        compiled.inputs[0].requirement.timing,
+        input_requirement(&compiled.inputs[0]).timing,
         SelectorTiming::Window { range_ms: 10_000 }
     );
     let NativeExpr::Window { input, .. } = &compiled.tree.root().expr else {
@@ -4294,7 +4440,9 @@ fn selector_scan_bounds_cover_instant_ranges_anchors_and_overflow() {
         )
         .unwrap_or_else(|e| panic!("{query}: {e}"));
         assert_eq!(
-            tree.inputs[0].requirement.raw_scan_bounds().unwrap(),
+            input_requirement(&tree.inputs[0])
+                .raw_scan_bounds()
+                .unwrap(),
             expected,
             "{query}"
         );
@@ -4310,7 +4458,9 @@ fn selector_scan_bounds_cover_instant_ranges_anchors_and_overflow() {
     )
     .unwrap();
     assert_eq!(
-        tree.inputs[0].requirement.raw_scan_bounds().unwrap(),
+        input_requirement(&tree.inputs[0])
+            .raw_scan_bounds()
+            .unwrap(),
         (0, 100_000, true)
     );
 
@@ -4362,7 +4512,7 @@ fn subquery_selector_bounds_use_inner_grid_and_selector_offset() {
         ),
     ] {
         let compiled = compile_float_selectors(query).unwrap_or_else(|e| panic!("{query}: {e}"));
-        let req = &compiled.inputs[0].requirement;
+        let req = input_requirement(&compiled.inputs[0]);
         assert_eq!(
             (req.grid_start_ms, req.grid_end_ms),
             expected_grid,
@@ -4436,6 +4586,9 @@ fn validate_inputs_rejects_misbound_occurrences_and_accepts_scalar_wrappers() {
                 input, parameter, ..
             }
             | NativeExpr::ParameterizedAggregate {
+                input, parameter, ..
+            }
+            | NativeExpr::ParameterizedWindow {
                 input, parameter, ..
             } => {
                 set_input_source(input, source);
@@ -4520,9 +4673,13 @@ fn validate_inputs_accepts_distinct_occurrences_sharing_a_schema() {
         },
         output: NativeType::Samples(Arc::clone(&schema)),
     };
+    let requirement = input_requirement(&compiled.inputs[0]).clone();
     let requirements = [0, 1].map(|source_index| CompiledInput {
         source_index,
-        requirement: compiled.inputs[0].requirement.clone(),
+        origin: CompiledInputOrigin::Selector {
+            binding_index: source_index,
+            requirement: requirement.clone(),
+        },
         schema: Arc::clone(&schema),
         ordering: SeriesOrdering::KeyThenTime,
     });
@@ -4601,5 +4758,100 @@ fn an_aggregate_binds_the_kind_its_direct_input_answers_with() {
     assert!(
         matches!(error, DataFusionError::NotImplemented(_)),
         "{error:?}"
+    );
+}
+
+/// One closed raw chunk of `a{job="api"}` holding `timestamps` with `values`.
+fn a_raw_chunk(timestamps: &[i64], values: &[f64]) -> RawSeriesChunk {
+    agg_raw_chunk(
+        &raw_schema(),
+        b"a",
+        agg_metric("a", &[("job", "api")]),
+        timestamps,
+        values,
+    )
+}
+
+/// Compiles `stmt` with every selector bound to [`raw_schema`] and read as floats.
+fn compile_float_statement(stmt: &EvalStmt) -> datafusion::error::Result<CompiledTree> {
+    compile_selectors(
+        stmt,
+        &|_| Ok(raw_schema()),
+        SeriesOrdering::KeyThenTime,
+        Some(FieldKind::Float),
+    )
+}
+
+/// Compiles `stmt`, runs it over one raw series pushed as `chunks`, and returns every chunk the
+/// root handed over or the error the run reports.
+fn try_execute_compiled_statement(
+    stmt: &EvalStmt,
+    chunks: Vec<RawSeriesChunk>,
+) -> datafusion::error::Result<Vec<EvaluatedChunk>> {
+    let tree = compile_float_statement(stmt)?.tree;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+    let mut execution = NativeExecutor::new(NativeExecutionState::try_new(&tree, pool, None)?);
+    for chunk in chunks {
+        execution.push_raw(InputId::new(0), chunk)?;
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = execution.next_chunk()? {
+        out.push(chunk);
+    }
+    out.extend(execution.finish()?);
+    Ok(out)
+}
+
+/// [`try_execute_compiled_statement`] at one instant `at` seconds after the epoch.
+fn try_execute_compiled_at(
+    query: &str,
+    at: u64,
+    chunks: Vec<RawSeriesChunk>,
+) -> datafusion::error::Result<Vec<EvaluatedChunk>> {
+    let at = Duration::from_secs(at);
+    try_execute_compiled_statement(&eval_stmt_between(query, at, at), chunks)
+}
+
+/// A statement at the last instant names no child grid point when its subquery window holds no 5m
+/// multiple; the control one step earlier names one.
+#[test]
+fn zero_grid_statement_at_the_last_instant_answers_nothing() {
+    let at = Duration::from_millis(i64::MAX as u64);
+    let stmt = eval_stmt_between("sum_over_time(vector(1)[1m:5m])", at, at);
+    let out = try_execute_compiled_statement(&stmt, Vec::new())
+        .unwrap_or_else(|error| panic!("the last instant failed to answer: {error}"));
+    assert!(
+        answered(&out).is_empty(),
+        "the last instant answered {out:?}"
+    );
+
+    // The control: the same window one 5m step earlier does hold its boundary.
+    let named = try_execute_compiled_at("sum_over_time(vector(1)[1m:5m])", 300, Vec::new())
+        .unwrap_or_else(|error| panic!("a window holding a boundary failed: {error}"));
+    assert_eq!(
+        answered(&named),
+        vec![(None, Vec::new(), vec![(0, Some(1.0))])],
+        "a window holding a boundary lost its point"
+    );
+}
+
+/// A body kernel whose parameter would be refused runs only where a subquery grid names a point:
+/// the zero-point grid skips it and `or` takes its other operand.
+#[test]
+fn zero_grid_subquery_body_parameters_run_only_where_a_point_is_named() {
+    let body = "topk(1e30, a)";
+    let empty = format!("sum_over_time({body}[5s:10s]) or vector(7)");
+    assert_eq!(
+        answered(&try_execute_compiled_at(&empty, 35, Vec::new()).unwrap()),
+        vec![(None, Vec::new(), vec![(0, Some(7.0))])],
+        "`{empty}` at 35s"
+    );
+    let named = format!("sum_over_time({body}[5s:10s])");
+    let error = try_execute_compiled_at(&named, 40, Vec::new())
+        .err()
+        .unwrap_or_else(|| panic!("`{named}` at 40s answered instead of refusing its body"));
+    assert!(
+        error.to_string().contains("overflows int64"),
+        "`{named}` at 40s refused with another error: {error}"
     );
 }

@@ -14,6 +14,7 @@
 
 //! Codec utilities for the Mito protocol.
 
+pub mod batch_modifier;
 pub mod error;
 pub mod index;
 pub mod key_values;

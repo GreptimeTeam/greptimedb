@@ -29,7 +29,6 @@
 
 //! Implementations of `rate`, `increase` and `delta` functions in PromQL.
 
-use std::fmt::Display;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -500,24 +499,6 @@ impl ExtrapolatedRate<true, false> {
 
     pub fn scalar_udf() -> ScalarUDF {
         Self::scalar_udf_with_name(Self::name())
-    }
-}
-
-impl Display for ExtrapolatedRate<false, false> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("PromQL Delta Function")
-    }
-}
-
-impl Display for ExtrapolatedRate<true, true> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("PromQL Rate Function")
-    }
-}
-
-impl Display for ExtrapolatedRate<true, false> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("PromQL Increase Function")
     }
 }
 

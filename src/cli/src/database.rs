@@ -106,6 +106,10 @@ impl DatabaseClient {
         self.sql(sql, DEFAULT_SCHEMA_NAME).await
     }
 
+    pub(crate) fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
     pub(crate) fn catalog(&self) -> &str {
         &self.catalog
     }

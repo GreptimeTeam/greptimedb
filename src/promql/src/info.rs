@@ -61,17 +61,8 @@ pub struct InfoSelector {
 /// already has are kept; two info metrics setting one label to different values is an error. A
 /// base series without identifying labels matches nothing, and one that is itself an info metric
 /// passes through. Results sharing a label set merge; a field held twice at one point is an error.
-pub fn info(
-    schema: &Arc<SeriesSchema>,
-    base: &[Series],
-    info: &[Series],
-    selector: &InfoSelector,
-) -> Result<Vec<Series>> {
-    info_with_reservation(schema, base, info, selector, &mut |_| Ok(()))
-}
-
-/// [`info()`], reserving its workspace through `reserve` before allocating it. A refused
-/// reservation fails the operation with that error.
+/// The workspace is reserved through `reserve` before it is allocated; a refused reservation
+/// fails the operation with that error.
 pub(crate) fn info_with_reservation(
     schema: &Arc<SeriesSchema>,
     base: &[Series],

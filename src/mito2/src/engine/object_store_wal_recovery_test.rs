@@ -64,14 +64,14 @@ use crate::engine::pending_tail_test::set_pending_tails;
 use crate::manifest::action::{
     PendingTail, RegionEdit, RegionMetaAction, RegionMetaActionList, UptoKind,
 };
-use crate::region::{MitoRegionRef, RegionLeaderState, RegionRoleState};
+use crate::region::{LeaderState, MitoRegionRef, RegionState};
 use crate::request::WorkerRequest;
 use crate::sst::location::region_dir_from_table_dir;
 use crate::test_util::{
     CreateRequestBuilder, TestEnv, build_rows, build_rows_for_key, encode_delta, flush_region,
     nop_action, publish_delta, put_rows, rows_schema, tail,
 };
-use crate::wal::entry_distributor::WalEntryReceiver;
+use crate::wal::entry_distributor::{WalDelivery, WalEntryReceiver};
 
 /// The root the store derives its node prefix from.
 const ROOT: &str = "cluster-a/wal";
@@ -2112,7 +2112,7 @@ async fn test_catchup_again_failed_replay_keeps_rows(#[case] empty_replay: bool)
             None,
         );
         // The replay reads no entry.
-        drop(entry_sender);
+        entry_sender.send(WalDelivery::End).await.unwrap();
         let workers = &engine.inner.workers;
         workers.submit_to_worker(REGION_A, request).await.unwrap();
         let result = tokio::time::timeout(WAIT, response).await.unwrap().unwrap();
@@ -3016,13 +3016,13 @@ async fn wait_for_pressure_admission(
 /// Both regions pin the oldest object and belong to different workers.
 /// With `awaiting_leader_lease`, region A is a writable leader that awaits its Leader lease.
 #[rstest]
-#[case::writable(RegionRoleState::Leader(RegionLeaderState::Writable), false)]
-#[case::follower(RegionRoleState::Follower, false)]
-#[case::staging(RegionRoleState::Leader(RegionLeaderState::Staging), false)]
-#[case::awaiting_leader_lease(RegionRoleState::Leader(RegionLeaderState::Writable), true)]
+#[case::writable(RegionState::Leader(LeaderState::NORMAL), false)]
+#[case::follower(RegionState::Follower, false)]
+#[case::staging(RegionState::Leader(LeaderState::STAGING), false)]
+#[case::awaiting_leader_lease(RegionState::Leader(LeaderState::NORMAL), true)]
 #[tokio::test]
 async fn test_wal_pressure_flushes_blockers_across_workers(
-    #[case] state: RegionRoleState,
+    #[case] state: RegionState,
     #[case] awaiting_leader_lease: bool,
 ) {
     use crate::time_provider::mock::MockTimeProvider;
@@ -3126,14 +3126,14 @@ async fn test_wal_pressure_flushes_blockers_across_workers(
     let expected_b = latest(&store, REGION_B);
     let region_a = region(&engine, REGION_A);
     match state {
-        RegionRoleState::Follower => engine
+        RegionState::Follower => engine
             .set_region_role(REGION_A, RegionRole::Follower)
             .unwrap(),
-        RegionRoleState::Leader(RegionLeaderState::Staging) => {
+        RegionState::Leader(LeaderState::STAGING) => {
             let mut manager = region_a.manifest_ctx.manifest_manager.write().await;
             region_a.set_staging(&mut manager).await.unwrap();
         }
-        RegionRoleState::Leader(RegionLeaderState::Writable) => {}
+        RegionState::Leader(LeaderState::NORMAL) => {}
         _ => unreachable!(),
     }
     let lease_deadline = std::time::Instant::now() + Duration::from_secs(600);
@@ -3147,7 +3147,7 @@ async fn test_wal_pressure_flushes_blockers_across_workers(
             .start_leader_lease_wait_for_test(REGION_A, None);
     }
     clock.set_now(now + 240_000);
-    if state != RegionRoleState::Leader(RegionLeaderState::Writable) || awaiting_leader_lease {
+    if state != RegionState::Leader(LeaderState::NORMAL) || awaiting_leader_lease {
         // Observe admission itself: a failed manifest commit would also leave
         // the watermark unchanged, but must not make this assertion pass.
         assert!(!wait_for_pressure_admission(&mut observations, REGION_A).await);

@@ -30,8 +30,8 @@ use mito2::config::MitoConfig;
 pub(crate) use object_store::config::ObjectStoreConfig;
 use query::options::QueryOptions;
 use serde::{Deserialize, Serialize};
-use servers::grpc::GrpcOptions;
-use servers::http::HttpOptions;
+use servers_api::grpc::GrpcOptions;
+use servers_api::http::HttpOptions;
 
 /// Storage engine config
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

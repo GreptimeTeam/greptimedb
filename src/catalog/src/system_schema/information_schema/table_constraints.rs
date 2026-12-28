@@ -15,7 +15,9 @@
 use std::sync::{Arc, Weak};
 
 use arrow_schema::SchemaRef as ArrowSchemaRef;
-use common_catalog::consts::INFORMATION_SCHEMA_TABLE_CONSTRAINTS_TABLE_ID;
+use common_catalog::consts::{
+    INFORMATION_SCHEMA_NAME, INFORMATION_SCHEMA_TABLE_CONSTRAINTS_TABLE_ID,
+};
 use common_error::ext::BoxedError;
 use common_recordbatch::adapter::RecordBatchStreamAdapter;
 use common_recordbatch::{RecordBatch, SendableRecordBatchStream};
@@ -29,6 +31,7 @@ use datatypes::schema::{ColumnSchema, Schema, SchemaRef};
 use datatypes::value::Value;
 use datatypes::vectors::{StringVector, StringVectorBuilder, VectorRef};
 use futures::TryStreamExt;
+use session::context::QueryContextRef;
 use snafu::{OptionExt, ResultExt};
 use store_api::storage::{ScanRequest, TableId};
 
@@ -44,6 +47,7 @@ use crate::system_schema::SystemTable;
 use crate::system_schema::information_schema::{
     InformationSchemaTableScope, InformationTable, TABLE_CONSTRAINTS,
 };
+use crate::system_schema::visibility::{MetadataObject, RowVisibility};
 
 /// The `TABLE_CONSTRAINTS` table describes which tables have constraints.
 #[derive(Debug)]
@@ -51,6 +55,7 @@ pub(super) struct InformationSchemaTableConstraints {
     schema: SchemaRef,
     catalog_name: String,
     catalog_manager: Weak<dyn CatalogManager>,
+    query_ctx: Option<QueryContextRef>,
 }
 
 const CONSTRAINT_CATALOG: &str = "constraint_catalog";
@@ -67,11 +72,16 @@ const TIME_INDEX_CONSTRAINT_TYPE: &str = "TIME INDEX";
 const PRI_KEY_CONSTRAINT_TYPE: &str = "PRIMARY KEY";
 
 impl InformationSchemaTableConstraints {
-    pub(super) fn new(catalog_name: String, catalog_manager: Weak<dyn CatalogManager>) -> Self {
+    pub(super) fn with_query_ctx(
+        catalog_name: String,
+        catalog_manager: Weak<dyn CatalogManager>,
+        query_ctx: Option<QueryContextRef>,
+    ) -> Self {
         Self {
             schema: Self::schema(),
             catalog_name,
             catalog_manager,
+            query_ctx,
         }
     }
 
@@ -100,6 +110,7 @@ impl InformationSchemaTableConstraints {
             self.schema.clone(),
             self.catalog_name.clone(),
             self.catalog_manager.clone(),
+            self.query_ctx.clone(),
         )
     }
 }
@@ -148,6 +159,7 @@ struct InformationSchemaTableConstraintsBuilder {
     schema: SchemaRef,
     catalog_name: String,
     catalog_manager: Weak<dyn CatalogManager>,
+    query_ctx: Option<QueryContextRef>,
 
     constraint_schemas: StringVectorBuilder,
     constraint_names: StringVectorBuilder,
@@ -161,11 +173,13 @@ impl InformationSchemaTableConstraintsBuilder {
         schema: SchemaRef,
         catalog_name: String,
         catalog_manager: Weak<dyn CatalogManager>,
+        query_ctx: Option<QueryContextRef>,
     ) -> Self {
         Self {
             schema,
             catalog_name,
             catalog_manager,
+            query_ctx,
             constraint_schemas: StringVectorBuilder::with_capacity(INIT_CAPACITY),
             constraint_names: StringVectorBuilder::with_capacity(INIT_CAPACITY),
             table_schemas: StringVectorBuilder::with_capacity(INIT_CAPACITY),
@@ -184,13 +198,27 @@ impl InformationSchemaTableConstraintsBuilder {
             .catalog_manager
             .upgrade()
             .context(UpgradeWeakCatalogManagerRefSnafu)?;
+        let visibility = RowVisibility::for_scan(
+            catalog_manager.as_ref(),
+            self.query_ctx.as_ref(),
+            &catalog_name,
+            INFORMATION_SCHEMA_NAME,
+        )?;
         let predicates = Predicates::from_scan_request(&request);
 
         for schema_name in catalog_manager.schema_names(&catalog_name, None).await? {
             let mut stream = catalog_manager.tables(&catalog_name, &schema_name, None);
 
             while let Some(table) = stream.try_next().await? {
-                let keys = &table.table_info().meta.primary_key_indices;
+                let table_info = table.table_info();
+                if !visibility.is_visible(MetadataObject::table(
+                    &catalog_name,
+                    &schema_name,
+                    &table_info,
+                ))? {
+                    continue;
+                }
+                let keys = &table_info.meta.primary_key_indices;
                 let schema = table.schema();
 
                 if schema.timestamp_index().is_some() {
@@ -199,7 +227,7 @@ impl InformationSchemaTableConstraintsBuilder {
                         &schema_name,
                         CONSTRAINT_NAME_TIME_INDEX,
                         &schema_name,
-                        &table.table_info().name,
+                        &table_info.name,
                         TIME_INDEX_CONSTRAINT_TYPE,
                     );
                 }
@@ -210,7 +238,7 @@ impl InformationSchemaTableConstraintsBuilder {
                         &schema_name,
                         CONSTRAINT_NAME_PRI,
                         &schema_name,
-                        &table.table_info().name,
+                        &table_info.name,
                         PRI_KEY_CONSTRAINT_TYPE,
                     );
                 }

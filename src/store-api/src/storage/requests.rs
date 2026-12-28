@@ -45,6 +45,16 @@ pub enum TimeSeriesDistribution {
     PerSeries,
 }
 
+/// How a scan interacts with caches that only pay off when it is repeated.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum ScanReadPolicy {
+    #[default]
+    Default,
+    /// A large scan that nothing is expected to repeat. The engine keeps its
+    /// results out of the result caches.
+    BulkOnce,
+}
+
 /// Builtin aggregate families that can be answered or merged from region
 /// metadata statistics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,11 +153,59 @@ impl MetadataAggrHint {
     }
 }
 
+/// The first `fetch` rows by the time index, in one direction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimeTopK {
+    pub fetch: usize,
+    pub descending: bool,
+}
+
+/// Requests a metadata-only tag projection from live series metadata.
+///
+/// The engine derives the tag column ids from the scan's transformed
+/// projection and must not fall back to scanning samples when it cannot answer
+/// the request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MetadataTagScan {
+    /// A logical metric region; the value is its table id.
+    Logical(u32),
+    /// A physical metric region whose accepted filters carry a non-empty exact
+    /// UInt32 `__table_id` equality, `IN` list, or equality `OR` restriction.
+    ///
+    /// This is also the marker emitted before a scan enters the metric engine:
+    /// logical metric requests bind it to [`MetadataTagScan::Logical`] with the
+    /// logical region's table id, while physical requests keep it and require
+    /// the `__table_id` projection plus an exact `__table_id` filter.
+    Physical,
+}
+
+/// Replica constraint at the time the engine takes the scan snapshot.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ReplicaRequirement {
+    /// Allows the local replica regardless of its role.
+    #[default]
+    Any,
+    /// Rejects a follower so the caller can refresh its route.
+    Leader,
+}
+
 #[derive(Default, Clone, Debug, PartialEq)]
 pub struct ScanRequest {
+    /// Constrains replica selection at the scan snapshot. Internal reads default to [`ReplicaRequirement::Any`].
+    pub replica_requirement: ReplicaRequirement,
+    /// Requests a metadata-only tag scan; see [`MetadataTagScan`].
+    pub metadata_tag_scan: Option<MetadataTagScan>,
     /// Requests bounded asynchronous statistics preparation for metadata
     /// aggregation. Unsupported scans retain normal execution.
     pub metadata_aggr_hint: Option<MetadataAggrHint>,
+    /// Asks the engine to prepare, for the files whose fulltext postings prove
+    /// the `matches_term` filters, a separate scan of only the matching rows
+    /// without the filtered text column. Unsupported scans ignore it.
+    pub select_term_rows: bool,
+    /// Asks the engine, when the caller keeps only these first rows by the time
+    /// index of the filtered scan, to skip reading the other columns of rows
+    /// that can't be among them. Unsupported scans ignore it.
+    pub time_topk: Option<TimeTopK>,
     /// Optional projection information for the scan. `None` reads all root
     /// columns.
     pub projection: Option<Vec<usize>>,
@@ -194,6 +252,8 @@ pub struct ScanRequest {
     pub json_type_hint: HashMap<String, JsonNativeType>,
     /// Whether Mito should keep string primary-key columns dictionary encoded in its output.
     pub preserve_pk_dictionary_encoding: bool,
+    /// Optional hint on how the scan uses result caches. It never changes the returned rows.
+    pub read_policy: ScanReadPolicy,
 }
 
 impl Display for ScanRequest {
@@ -289,6 +349,22 @@ impl Display for ScanRequest {
                 delimiter.as_str()
             )?;
         }
+        if self.replica_requirement != ReplicaRequirement::Any {
+            write!(
+                f,
+                "{}replica_requirement: {:?}",
+                delimiter.as_str(),
+                self.replica_requirement
+            )?;
+        }
+        if self.read_policy != ScanReadPolicy::Default {
+            write!(
+                f,
+                "{}read_policy: {:?}",
+                delimiter.as_str(),
+                self.read_policy
+            )?;
+        }
         if let Some(distribution) = &self.distribution {
             write!(f, "{}distribution: {}", delimiter.as_str(), distribution)?;
         }
@@ -319,6 +395,15 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(request.to_string(), "ScanRequest {  }");
+
+        let request = ScanRequest {
+            replica_requirement: ReplicaRequirement::Leader,
+            ..Default::default()
+        };
+        assert_eq!(
+            request.to_string(),
+            "ScanRequest { replica_requirement: Leader }"
+        );
 
         let projection = Some(vec![1, 2]);
         let request = ScanRequest {
@@ -380,5 +465,11 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(request.to_string(), "ScanRequest { skip_sst_files: true }");
+
+        let request = ScanRequest {
+            read_policy: ScanReadPolicy::BulkOnce,
+            ..Default::default()
+        };
+        assert_eq!(request.to_string(), "ScanRequest { read_policy: BulkOnce }");
     }
 }

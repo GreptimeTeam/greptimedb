@@ -13,22 +13,27 @@
 // limitations under the License.
 
 use std::fmt::Debug;
+use std::io::{self, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use common_runtime::JoinHandle;
 use common_telemetry::{error, info, warn};
+use snafu::ResultExt;
 use store_api::storage::RegionId;
 use store_api::{MIN_VERSION, ManifestVersion};
 #[cfg(test)]
 use tokio::sync::Notify;
 use tokio::sync::watch;
 
-use crate::error::Result;
+use crate::error::{JoinSnafu, Result};
 use crate::manifest::action::{RegionCheckpoint, RegionManifest};
 use crate::manifest::manager::RegionManifestOptions;
 use crate::manifest::storage::ManifestObjectStore;
 use crate::metrics::MANIFEST_OP_ELAPSED;
+use crate::schedule::{CancellableTaskState, RequestCancelResult};
+#[cfg(test)]
+use crate::test_util::Gate;
 
 /// [`Checkpointer`] is responsible for doing checkpoint for a region, in an asynchronous way.
 #[derive(Debug)]
@@ -44,6 +49,7 @@ pub(crate) struct Checkpointer {
 #[derive(Debug)]
 struct CheckpointTask {
     handle: JoinHandle<()>,
+    state: CancellableTaskState,
     /// Closes when the task ends, so that it can be awaited without borrowing the checkpointer.
     done: watch::Receiver<()>,
 }
@@ -53,28 +59,71 @@ struct Inner {
     region_id: RegionId,
     manifest_store: ManifestObjectStore,
     last_checkpoint_version: AtomicU64,
+    #[cfg(test)]
+    before_publish: Arc<Gate>,
+}
+
+/// Poll every 64 KiB to stop long encodes promptly without locking the token on every field.
+const CANCEL_CHECK_INTERVAL: usize = 64 * 1024;
+
+struct CancellableCheckpointWriter<'a> {
+    buffer: Vec<u8>,
+    next_cancel_check_offset: usize,
+    state: &'a CancellableTaskState,
+}
+
+impl Write for CancellableCheckpointWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.buffer.len() >= self.next_cancel_check_offset {
+            if self.state.is_cancelled() {
+                return Err(io::Error::other("checkpoint cancelled"));
+            }
+            self.next_cancel_check_offset = self.buffer.len() + CANCEL_CHECK_INTERVAL;
+        }
+        self.buffer.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.buffer.flush()
+    }
 }
 
 impl Inner {
-    async fn do_checkpoint(&self, checkpoint: RegionCheckpoint) {
+    async fn do_checkpoint(&self, checkpoint: RegionCheckpoint, state: CancellableTaskState) {
         let _t = MANIFEST_OP_ELAPSED
             .with_label_values(&["checkpoint"])
             .start_timer();
 
         let region_id = self.region_id();
         let version = checkpoint.last_version();
-        let checkpoint = match checkpoint.encode() {
-            Ok(checkpoint) => checkpoint,
+        let storage = self.manifest_store.checkpoint_storage();
+        let encoded = Self::encode_checkpoint(checkpoint, state.clone()).await;
+        if state.is_cancelled() {
+            return;
+        }
+        let bytes = match encoded {
+            Ok(bytes) => bytes,
             Err(e) => {
-                error!(e; "Failed to encode checkpoint {:?}", checkpoint);
+                error!(e; "Failed to encode checkpoint for region {}", region_id);
                 return;
             }
         };
-        if let Err(e) = self
-            .manifest_store
-            .save_checkpoint(version, &checkpoint)
-            .await
-        {
+        let checkpoint = match storage.prepare_checkpoint(version, bytes).await {
+            Ok(prepared) => prepared,
+            Err(e) => {
+                error!(e; "Failed to prepare checkpoint for region {}", region_id);
+                return;
+            }
+        };
+
+        #[cfg(test)]
+        self.before_publish.pass().await;
+        // Recovery can find the checkpoint object by LIST even before `_last_checkpoint`
+        // is written. From the first write through delta cleanup, staging must wait.
+        if !state.mark_commit_started() {
+            return;
+        }
+        if let Err(e) = storage.publish_checkpoint(checkpoint).await {
             error!(e; "Failed to save checkpoint for region {}", region_id);
             return;
         }
@@ -100,6 +149,23 @@ impl Inner {
         );
     }
 
+    async fn encode_checkpoint(
+        checkpoint: RegionCheckpoint,
+        state: CancellableTaskState,
+    ) -> Result<Vec<u8>> {
+        common_runtime::spawn_blocking_global(move || {
+            let mut writer = CancellableCheckpointWriter {
+                buffer: Vec::new(),
+                next_cancel_check_offset: 0,
+                state: &state,
+            };
+            checkpoint.encode_to(&mut writer)?;
+            Ok(writer.buffer)
+        })
+        .await
+        .context(JoinSnafu)?
+    }
+
     fn region_id(&self) -> RegionId {
         self.region_id
     }
@@ -118,6 +184,8 @@ impl Checkpointer {
                 region_id,
                 manifest_store,
                 last_checkpoint_version: AtomicU64::new(last_checkpoint_version),
+                #[cfg(test)]
+                before_publish: Arc::default(),
             }),
             checkpoint_task: None,
             #[cfg(test)]
@@ -197,12 +265,27 @@ impl Checkpointer {
     fn do_checkpoint(&mut self, checkpoint: RegionCheckpoint) {
         let inner = self.inner.clone();
         let (done_sender, done) = watch::channel(());
+        let state = CancellableTaskState::new();
+        let task_state = state.clone();
         let handle = common_runtime::spawn_global(async move {
             // The sender is dropped however the task ends, which closes the channel.
             let _done_sender = done_sender;
-            inner.do_checkpoint(checkpoint).await;
+            inner.do_checkpoint(checkpoint, task_state).await;
         });
-        self.checkpoint_task = Some(CheckpointTask { handle, done });
+        self.checkpoint_task = Some(CheckpointTask {
+            handle,
+            state,
+            done,
+        });
+    }
+
+    /// Returns true if cancellation fenced off publication and cleanup.
+    ///
+    /// Keep the handle: a stop or the next checkpoint still needs to reap the task.
+    pub(crate) fn try_cancel_before_publication(&self) -> bool {
+        self.checkpoint_task
+            .as_ref()
+            .is_some_and(|task| task.state.request_cancel() != RequestCancelResult::TooLateToCancel)
     }
 
     /// Returns a future that resolves once the checkpoint task running now has ended.
@@ -251,6 +334,11 @@ impl Checkpointer {
     }
 
     #[cfg(test)]
+    pub(crate) fn before_publish(&self) -> Arc<Gate> {
+        self.inner.before_publish.clone()
+    }
+
+    #[cfg(test)]
     pub(crate) fn is_doing_checkpoint(&self) -> bool {
         self.checkpoint_task
             .as_ref()
@@ -269,5 +357,33 @@ impl Checkpointer {
     #[cfg(test)]
     pub(crate) fn pending_checkpoint_wait_started(&self) -> Arc<Notify> {
         self.pending_checkpoint_wait_started.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_checkpoint_writer_cancels_at_next_interval() {
+        let state = CancellableTaskState::new();
+        let mut writer = CancellableCheckpointWriter {
+            buffer: Vec::new(),
+            next_cancel_check_offset: 0,
+            state: &state,
+        };
+        // Start the encode with JSON whitespace so the next poll falls inside the object.
+        writer
+            .write_all(&[b' '; CANCEL_CHECK_INTERVAL - 1])
+            .unwrap();
+        assert_eq!(RequestCancelResult::CancelIssued, state.request_cancel());
+        let checkpoint = RegionCheckpoint {
+            last_version: 1,
+            compacted_actions: 1,
+            checkpoint: None,
+        };
+        assert!(checkpoint.encode_to(&mut writer).is_err());
+        assert_eq!(CANCEL_CHECK_INTERVAL, writer.buffer.len());
+        assert!(!state.mark_commit_started());
     }
 }

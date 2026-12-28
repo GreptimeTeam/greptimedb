@@ -20,6 +20,7 @@ pub use opendal::{
 };
 
 pub mod config;
+pub mod connection;
 pub mod error;
 pub mod factory;
 pub mod layers;

@@ -15,8 +15,15 @@
 use lazy_static::lazy_static;
 use prometheus::{HistogramVec, IntCounterVec, register_histogram_vec, register_int_counter_vec};
 
+use crate::storage::RegionId;
+
 /// Region id label.
 pub const REGION_LABEL: &str = "region_id";
+
+/// Prometheus label used to record and remove per-region query load.
+pub fn region_query_load_label(region_id: RegionId) -> String {
+    region_id.to_string()
+}
 
 lazy_static! {
     pub static ref CONVERT_REGION_BULK_REQUEST: HistogramVec = register_histogram_vec!(

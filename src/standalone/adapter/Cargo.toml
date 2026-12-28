@@ -1,0 +1,35 @@
+[package]
+name = "standalone-adapter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+api.workspace = true
+async-trait.workspace = true
+catalog.workspace = true
+client.workspace = true
+common-error.workspace = true
+common-macro.workspace = true
+common-meta.workspace = true
+common-procedure.workspace = true
+common-query.workspace = true
+common-recordbatch.workspace = true
+common-stat.workspace = true
+common-telemetry.workspace = true
+common-time.workspace = true
+common-version.workspace = true
+datanode.workspace = true
+flow.workspace = true
+hostname.workspace = true
+servers-api.workspace = true
+snafu.workspace = true
+store-api.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+datanode = { workspace = true, features = ["testing"] }
+mito2 = { workspace = true, features = ["test"] }

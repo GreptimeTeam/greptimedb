@@ -35,8 +35,7 @@ use crate::region::catchup::{
 };
 use crate::region::opener::{RegionOpener, maybe_preload_caches};
 use crate::region::{
-    AwaitedPromotion, CatchupRegionsRef, MitoRegion, MitoRegionRef, RegionLeaderState,
-    RegionRoleState,
+    AwaitedPromotion, CatchupRegionsRef, LeaderState, MitoRegion, MitoRegionRef, RegionState,
 };
 use crate::request::{
     BackgroundNotify, BuildIndexRequest, CaughtUpAgain, HandedOver, OptionOutputTx,
@@ -48,6 +47,7 @@ use crate::tail_replay::{notify_worker, release_wal_to_replay_start};
 #[cfg(feature = "hdfs-object-store")]
 use crate::temp_file_sweeper;
 use crate::wal::entry_distributor::WalEntryReceiver;
+use crate::worker::handle_write::DrainReason;
 use crate::worker::{
     DeferredLeaseWork, RegionWorkerLoop, WorkerListener, drain_ended_staging, handle_reload,
     handle_tail_replay,
@@ -208,8 +208,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             sender.send(Err(error::RegionBusySnafu { region_id }.build()));
             return;
         }
-        // The worker writes a region inline, so every write acknowledged so far has an entry id
-        // at or below this one.
+        // The worker drained its writes in flight before this request, so every write
+        // acknowledged so far has an entry id at or below this one.
         let last_entry_id = region.version_control.current().last_entry_id;
         // A takeover reopens the region if its manifest is behind the version the engine read or
         // its memtable has rows (see reopen_region_for_takeover), and another handover with rows
@@ -364,8 +364,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         let region_id = region.region_id;
         warn!("Region {region_id} awaits its Leader lease, catching it up again");
         self.cancel_tail_replay(region_id);
-        // The worker writes a region inline, so every write acknowledged so far has an entry id
-        // at or below this one, and a later write changes the last sequence.
+        // The worker drained its writes in flight before this request, so every write
+        // acknowledged so far has an entry id at or below this one, and a later write changes
+        // the last sequence.
         let current = region.version_control.current();
         let (acknowledged_entry_id, last_sequence) = (current.last_entry_id, current.last_sequence);
         let opener = match self.region_reopener(&region) {
@@ -523,7 +524,6 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // the replacement may promote the new instance.
         replacement.manifest_ctx.ignore_earlier_promotions();
         // Requests waiting for the old instance are rejected as a close rejects them.
-        self.fail_region_stalled_requests_as_not_found(&region_id);
         self.reject_region_requests_as_not_found(region_id);
         // Leases apply through the shared region map, so a writable catchup keeps them from
         // promoting the registered replacement before the promotion below (including while its
@@ -808,7 +808,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // As for any flush, the completion of these handles the stalled writes.
         self.maybe_flush_worker();
         self.maybe_flush_write_regions(HashSet::from([region_id]));
-        if region.state() == RegionRoleState::Leader(RegionLeaderState::Writable) {
+        if region.state() == RegionState::Leader(LeaderState::NORMAL) {
             self.schedule_compaction(&region).await;
         } else {
             info!(
@@ -840,6 +840,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             .filter_map(|region_id| self.regions.get_region(*region_id))
             .filter(|region| region.may_finish_deferred_lease_work())
             .collect();
+        if regions.is_empty() {
+            return;
+        }
+        self.drain_writes(DrainReason::DeferredLeaseWork).await;
         for region in regions {
             self.finish_deferred_lease_work(region).await;
         }

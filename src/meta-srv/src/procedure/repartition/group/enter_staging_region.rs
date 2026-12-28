@@ -182,7 +182,11 @@ impl EnterStagingRegion {
         let results = join_all(tasks).await;
         let result = handle_multiple_results(&results);
         match result {
-            HandleMultipleResult::AllSuccessful => Ok(()),
+            HandleMultipleResult::AllSuccessful => {
+                ctx.volatile_ctx.use_remap_staging_blob =
+                    results.iter().all(|result| matches!(result, Ok(true)));
+                Ok(())
+            }
             HandleMultipleResult::AllRetryable(retryable_errors) => error::RetryLaterSnafu {
                 reason: format!(
                     "All retryable errors during entering staging regions for repartition table {}, group id {}: {:?}",
@@ -246,7 +250,7 @@ impl EnterStagingRegion {
         peer: &Peer,
         enter_staging_regions: &[common_meta::instruction::EnterStagingRegion],
         timeout: Duration,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let ch = Channel::Datanode(peer.id);
         let instruction = Instruction::EnterStagingRegions(enter_staging_regions.to_vec());
         let tracing_ctx = TracingContext::from_current_span();
@@ -289,8 +293,10 @@ impl EnterStagingRegion {
             Ok(msg) => {
                 let reply = HeartbeatMailbox::json_reply(&msg)?;
                 let elapsed = now.elapsed();
-                let InstructionReply::EnterStagingRegions(EnterStagingRegionsReply { replies }) =
-                    reply
+                let InstructionReply::EnterStagingRegions(EnterStagingRegionsReply {
+                    replies,
+                    supports_remap_staging_blob,
+                }) = reply
                 else {
                     return error::UnexpectedInstructionReplySnafu {
                         mailbox_message: msg.to_string(),
@@ -315,7 +321,7 @@ impl EnterStagingRegion {
                     peer, total, ready, not_ready, with_error, elapsed
                 );
 
-                Ok(())
+                Ok(supports_remap_staging_blob)
             },
             Err(error::Error::MailboxChannelClosed {..})=> error::RetryLaterSnafu {
                 reason: format!(
@@ -737,7 +743,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_enter_staging_regions_all_successful() {
+    async fn test_negotiate_remap_staging_blob_support() {
+        assert_remap_staging_blob_support(true).await;
+        assert_remap_staging_blob_support(false).await;
+    }
+
+    async fn assert_remap_staging_blob_support(all_supported: bool) {
         let mut env = TestingEnv::new();
         let table_id = 1024;
         let targets = test_targets();
@@ -748,14 +759,17 @@ mod tests {
         env.mailbox_ctx
             .insert_heartbeat_response_receiver(Channel::Datanode(1), tx)
             .await;
-        send_mock_reply(env.mailbox_ctx.mailbox().clone(), rx, |id| {
-            Ok(new_enter_staging_region_reply(
-                id,
-                RegionId::new(1024, 1),
-                true,
-                true,
-                None,
-            ))
+        send_mock_reply(env.mailbox_ctx.mailbox().clone(), rx, move |id| {
+            let mut reply =
+                new_enter_staging_region_reply(id, RegionId::new(1024, 1), true, true, None);
+            if !all_supported {
+                let legacy = concat!(
+                    r#"{"type":"enter_staging_regions","replies":["#,
+                    r#"{"region_id":4398046511105,"ready":true,"exists":true,"error":null}]}"#,
+                );
+                reply.payload = Some(api::v1::meta::mailbox_message::Payload::Json(legacy.into()));
+            }
+            Ok(reply)
         });
         let (tx, rx) = tokio::sync::mpsc::channel(1);
         env.mailbox_ctx
@@ -775,6 +789,7 @@ mod tests {
             .enter_staging_regions(&mut ctx)
             .await
             .unwrap();
+        assert_eq!(ctx.volatile_ctx.use_remap_staging_blob, all_supported);
     }
 
     #[tokio::test]

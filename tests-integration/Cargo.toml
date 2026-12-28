@@ -48,6 +48,7 @@ datatypes.workspace = true
 dotenv.workspace = true
 flow.workspace = true
 frontend.workspace = true
+frontend-server.workspace = true
 futures.workspace = true
 futures-util.workspace = true
 http.workspace = true

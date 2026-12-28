@@ -55,7 +55,6 @@ impl FunctionState {
 
         use api::v1::meta::{ProcedureStatus, ReconcileRequest};
         use async_trait::async_trait;
-        use catalog::CatalogManagerRef;
         use common_base::AffectedRows;
         use common_meta::rpc::procedure::{
             GcRegionsRequest, GcResponse, GcTableRequest, ManageRegionFollowerRequest,
@@ -145,10 +144,6 @@ impl FunctionState {
                     deleted_files: 0,
                     deleted_indexes: 0,
                 })
-            }
-
-            fn catalog_manager(&self) -> &CatalogManagerRef {
-                unimplemented!()
             }
         }
 

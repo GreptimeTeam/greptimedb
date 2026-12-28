@@ -21,10 +21,10 @@ use axum::http::{StatusCode, Uri, header};
 use axum::response::Response;
 use common_telemetry::{debug, error};
 use rust_embed::RustEmbed;
+use servers_api::error::{BuildHttpResponseSnafu, InvalidParameterSnafu, Result};
 use session::context::{Channel, QueryContext};
 use snafu::{ResultExt, ensure};
 
-use crate::error::{BuildHttpResponseSnafu, InvalidParameterSnafu, Result};
 use crate::http::DashboardState;
 use crate::http::result::greptime_manage_resp::{DashboardOutput, GreptimedbManageResponse};
 

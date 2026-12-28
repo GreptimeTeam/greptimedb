@@ -253,7 +253,7 @@ impl PageReference {
         Ok(reference)
     }
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Column {
     pub role: u32,
     pub id: u32,
@@ -326,7 +326,7 @@ pub(super) struct Areas {
     pub metadata_start: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Block {
     /// Coarse `(table_id, tsid)` prefix decoded from the block's exact key.
     ///
@@ -390,7 +390,7 @@ impl BlockOrder {
             "sample key references compared across groups",
         )?;
         require(self.id <= next.id, "unordered sample series keys")?;
-        if next.key == self.key {
+        if next.key == self.key && next.id == self.id {
             self.continues(next, adjacent)?;
         } else {
             // A different series must place its one key copy after the previous series' copy.
@@ -428,6 +428,25 @@ impl BlockOrder {
 }
 
 impl Block {
+    /// A placeholder that a reader overwrites block by block.
+    pub(super) fn empty() -> Self {
+        Self {
+            id: MetricSeriesId {
+                table_id: 0,
+                tsid: 0,
+            },
+            key: KeyRef {
+                offset: 0,
+                length: 0,
+            },
+            min: 0,
+            max: 0,
+            ordinal: 0,
+            rows: 0,
+            columns: Vec::new(),
+        }
+    }
+
     /// Finds a value column using the projection's position in the validated manifest.
     pub(super) fn field_column(
         &self,
@@ -481,10 +500,12 @@ impl Block {
             max: self.max,
         }
     }
-    pub fn encode(&self, out: &mut Vec<u8>) {
+    fn encode(&self, out: &mut Vec<u8>, by_id: bool) {
         put_u32(out, self.id.table_id);
         put_u64(out, self.id.tsid);
-        self.key.encode(out);
+        if !by_id {
+            self.key.encode(out);
+        }
         put_u64(out, self.min as u64);
         put_u64(out, self.max as u64);
         put_u64(out, self.ordinal);
@@ -511,8 +532,17 @@ impl Block {
         // descriptor never grows with the key and a request that prunes this block never
         // reads it; the reader validates the reference and its `(table_id, tsid)` prefix
         // when it fetches the key for a block it actually selects.
-        let key = KeyRef::decode(c)?;
-        key.validate(areas.keys)?;
+        let key = if manifest.schema.layout.by_id() {
+            require(areas.keys.start == areas.keys.end, "unexpected sample keys")?;
+            KeyRef {
+                offset: 0,
+                length: 0,
+            }
+        } else {
+            let key = KeyRef::decode(c)?;
+            key.validate(areas.keys)?;
+            key
+        };
         let min = c.u64()? as i64;
         let max = c.u64()? as i64;
         let ordinal = c.u64()?;
@@ -643,18 +673,18 @@ impl Page {
     #[cfg(test)]
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        self.encode_into(&mut out);
+        self.encode_into(&mut out, false);
         out
     }
 
-    pub(super) fn encode_into(&self, out: &mut Vec<u8>) {
+    pub(super) fn encode_into(&self, out: &mut Vec<u8>, by_id: bool) {
         out.clear();
         match self {
             Self::Leaf(v) => {
                 put_u32(out, 0);
                 put_u64(out, v.len() as u64);
                 for block in v {
-                    block.encode(out);
+                    block.encode(out, by_id);
                 }
             }
             Self::Internal(v) => {
@@ -686,7 +716,13 @@ impl Page {
         let page = match (kind, depth) {
             (0, 1) => {
                 require(
-                    count <= c.remaining() / MIN_BLOCK_BYTES,
+                    count
+                        <= c.remaining()
+                            / if manifest.schema.layout.by_id() {
+                                MIN_BLOCK_BYTES - 12
+                            } else {
+                                MIN_BLOCK_BYTES
+                            },
                     "sample block count exceeds page",
                 )?;
                 let mut blocks: Vec<Block> = Vec::with_capacity(count);
@@ -896,8 +932,8 @@ fn decode_group(entry: &[u8; GROUP_BYTES], start: u64, end: u64) -> Result<Group
             && rows >= blocks
             && blocks > 0
             && start < payload_end
-            && payload_end < key_end
-            && payload_end < logical_key_end
+            && ((payload_end < key_end && payload_end < logical_key_end)
+                || (payload_end == key_end && payload_end == logical_key_end))
             && next <= end,
         "invalid sample group boundaries",
     )?;

@@ -216,6 +216,8 @@ async fn test_reader_reads_existing_store_without_modifying_it() {
         .unwrap();
     writer.append_batch(vec![entry]).await.unwrap();
     let last = writer.latest_entry_id(&provider).unwrap();
+    // A running writer deletes reclaimable objects in the background.
+    writer.stop().await.unwrap();
     let io = ObjectStoreIo::new(store.clone(), PREFIX).unwrap();
     let before = io.list().await.unwrap();
     let registry = ObjectStoreWalReaders::new(store);
@@ -243,7 +245,6 @@ async fn test_reader_reads_existing_store_without_modifying_it() {
         );
     }
     assert_eq!(before, io.list().await.unwrap());
-    writer.stop().await.unwrap();
 }
 
 #[tokio::test]

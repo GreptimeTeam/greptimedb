@@ -31,7 +31,7 @@ use arc_swap::ArcSwapOption;
 use common_base::readable_size::ReadableSize;
 use common_memory_manager::{MemoryManager, MemoryMetrics, PermitGranularity};
 use common_telemetry::tracing::Span;
-pub use datafusion::physical_plan::SendableRecordBatchStream as DfSendableRecordBatchStream;
+pub use datafusion_physical_plan::SendableRecordBatchStream as DfSendableRecordBatchStream;
 use datatypes::arrow::array::{Array, ArrayRef, AsArray, StringBuilder};
 use datatypes::arrow::compute::SortOptions;
 use datatypes::arrow::datatypes::{DataType as ArrowDataType, Field};

@@ -21,7 +21,7 @@ use client::region::{
 };
 use common_error::ext::BoxedError;
 use common_meta::node_manager::NodeManagerRef;
-use common_query::request::QueryRequest;
+use common_query::request::{BatchScanBoundsRequest, BatchScanBoundsResponse, QueryRequest};
 use partition::manager::PartitionRuleManagerRef;
 use query::error::{RegionQuerySnafu, Result as QueryResult};
 use query::region_query::{RegionQueryHandler, RegionQueryTarget};
@@ -93,6 +93,19 @@ impl RegionQueryHandler for FrontendRegionQueryHandler {
             .await
             .map_err(BoxedError::new)
             .context(RegionQuerySnafu)
+    }
+
+    async fn do_get_scan_bounds(
+        &self,
+        target: &RegionQueryTarget,
+        request: BatchScanBoundsRequest,
+    ) -> Option<BatchScanBoundsResponse> {
+        self.node_manager
+            .datanode(target.peer())
+            .await
+            .handle_scan_bounds(request)
+            .await
+            .ok()
     }
 }
 

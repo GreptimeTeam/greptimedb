@@ -42,7 +42,8 @@ use crate::error::Result;
 use crate::insert::Inserter;
 use crate::req_convert::TablePartitioner;
 use crate::req_convert::insert;
-use crate::write_dispatcher::{WriteAttempt, WriteAttribution};
+use crate::write_dispatcher::WriteAttempt;
+use crate::write_request::WriteAttribution;
 use crate::{error, metrics};
 
 impl Inserter {
@@ -180,27 +181,26 @@ impl Inserter {
         // The filled column is sent along, so the datanode stores the value the row was
         // routed by instead of filling the default itself.
         // TODO(yingwen): Fill impure defaults of the other columns here as well.
-        let (record_batch, raw_flight_data, schema_bytes) =
-            match partitioner.fill_bulk_partition_columns(&record_batch, &table_info)? {
-                Some(batch) => {
-                    let (schema, data_header, data_body) =
-                        common_grpc::flight::record_batch_to_ipc(batch.clone())
-                            .map_err(BoxedError::new)
-                            .context(error::ExternalSnafu)?;
-                    let flight_data = FlightData {
-                        data_header,
-                        data_body,
-                        ..Default::default()
-                    };
-                    (batch, flight_data, schema)
-                }
-                None => (record_batch, raw_flight_data, schema_bytes),
-            };
-        let region_masks = partitioner.bulk_insert_masks(&record_batch)?;
+        let filled = partitioner.fill_bulk_partition_columns(&record_batch, &table_info)?;
+        let logical = filled.as_ref().unwrap_or(&record_batch);
+        let (encoded, region_masks) = partitioner.prepare_bulk(logical)?;
+        self.maybe_update_flow_dirty_window(table_info.clone(), logical.clone());
+        let (record_batch, raw_flight_data, schema_bytes) = match encoded.or(filled) {
+            Some(batch) => {
+                let (schema, data_header, data_body) =
+                    common_grpc::flight::record_batch_to_ipc(batch.clone())
+                        .map_err(BoxedError::new)
+                        .context(error::ExternalSnafu)?;
+                let flight_data = FlightData {
+                    data_header,
+                    data_body,
+                    ..Default::default()
+                };
+                (batch, flight_data, schema)
+            }
+            None => (record_batch, raw_flight_data, schema_bytes),
+        };
         partition_timer.observe_duration();
-
-        // notify flownode to update dirty timestamps if flow is configured.
-        self.maybe_update_flow_dirty_window(table_info.clone(), record_batch.clone());
 
         // fast path: only one region.
         if region_masks.len() == 1 {

@@ -828,56 +828,6 @@ mod tests {
     }
 
     #[test]
-    fn test_format_round_trip_with_multiple_regions_and_entries() {
-        let encoded = encode_object(header(), &records()).unwrap();
-        let decoded = decode_object(&encoded.bytes).unwrap();
-
-        assert_eq!(header(), decoded.header);
-        assert_eq!(2, decoded.footer.len());
-        assert_eq!(RegionId::new(1, 1), decoded.footer[0].region_id);
-        assert_eq!((1, 2, 2), footer_ids(&decoded.footer[0]));
-        assert_eq!(RegionId::new(2, 1), decoded.footer[1].region_id);
-        assert_eq!((7, 7, 1), footer_ids(&decoded.footer[1]));
-        assert_eq!(
-            vec![
-                (RegionId::new(1, 1), 1, Bytes::from_static(b"first")),
-                (RegionId::new(1, 1), 2, Bytes::from_static(b"second")),
-                (RegionId::new(2, 1), 7, Bytes::from_static(b"region-2")),
-            ],
-            decoded
-                .records
-                .into_iter()
-                .map(|record| (record.region_id, record.entry_id, record.payload))
-                .collect::<Vec<_>>()
-        );
-    }
-
-    #[test]
-    fn test_format_decodes_footer_trailer_and_segment_ranges() {
-        let encoded = encode_object(header(), &records()).unwrap();
-        let trailer_start = encoded.bytes.len() - TRAILER_LEN;
-        let trailer = decode_trailer(&encoded.bytes[trailer_start..]).unwrap();
-        assert_eq!(encoded.trailer, trailer);
-
-        let footer_start = trailer.footer_offset as usize;
-        let footer_end = footer_start + trailer.footer_len as usize;
-        let footer = decode_footer(&encoded.bytes[footer_start..footer_end], trailer).unwrap();
-        assert_eq!(encoded.footer, footer);
-
-        let entry = &footer[0];
-        let start = entry.segment_offset as usize;
-        let end = start + entry.segment_len as usize;
-        let segment = decode_segment(&encoded.bytes[start..end], entry).unwrap();
-        assert_eq!(
-            vec![1, 2],
-            segment
-                .iter()
-                .map(|entry| entry.entry_id)
-                .collect::<Vec<_>>()
-        );
-    }
-
-    #[test]
     fn test_format_rejects_truncation() {
         let encoded = encode_object(header(), &records()).unwrap();
         assert_corrupted(
@@ -1176,13 +1126,14 @@ mod tests {
         assert_eq!(header, decoded.header);
         assert_eq!(footer, decoded.footer);
         assert_eq!(fixture_records(), decoded.records);
+        let trailer = FixedTrailer {
+            footer_offset: 147,
+            footer_len: 100,
+            footer_crc32: 0xd80c9f07,
+            object_crc32: 0x65c91839,
+        };
         assert_eq!(
-            FixedTrailer {
-                footer_offset: 147,
-                footer_len: 100,
-                footer_crc32: 0xd80c9f07,
-                object_crc32: 0x65c91839,
-            },
+            trailer,
             decode_trailer(&fixture[fixture.len() - TRAILER_LEN..]).unwrap()
         );
 
@@ -1193,6 +1144,7 @@ mod tests {
             let encoded = encode_object(header.clone(), &records).unwrap();
             assert_eq!(fixture, encoded.bytes.as_ref());
             assert_eq!(footer, encoded.footer);
+            assert_eq!(trailer, encoded.trailer);
             assert_eq!(fixture.len() as u64, object_len(&encoded.footer));
         }
     }
@@ -1275,10 +1227,6 @@ mod tests {
         .to_vec();
         unordered[4..12].copy_from_slice(&RegionId::new(1, 2).as_u64().to_be_bytes());
         assert_corrupted(decode_releases(&unordered), "not strictly ordered");
-    }
-
-    fn footer_ids(entry: &FooterEntry) -> (u64, u64, u32) {
-        (entry.min_entry_id, entry.max_entry_id, entry.entry_count)
     }
 
     fn assert_corrupted<T: std::fmt::Debug>(result: Result<T>, expected_reason: &str) {

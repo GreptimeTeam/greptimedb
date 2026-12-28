@@ -25,25 +25,29 @@
 use std::sync::Arc;
 
 use common_query::native_histogram::native_histogram_value_type;
-use common_query::series_frame::raw_series_frame_schema_with_ordering;
+use common_query::series_frame::frame_schema_with;
+use common_telemetry::warn;
 use datafusion::arrow::datatypes::{DataType as ArrowDataType, Field, TimeUnit as ArrowTimeUnit};
-use datafusion::common::{DFSchema, DFSchemaRef};
-use datafusion::logical_expr::{Extension, LogicalPlan};
+use datafusion::common::{DFSchema, DFSchemaRef, TableReference};
+use datafusion::error::DataFusionError;
+use datafusion::logical_expr::{Extension, LogicalPlan, Union};
 use datatypes::data_type::DataType as _;
 use datatypes::series::SeriesOrdering;
-use datatypes::series::frame::{FrameContent, FrameLabelMode, SeriesFrameDeclaration};
+use datatypes::series::frame::{FrameLabelMode, SeriesFrameDeclaration};
 use datatypes::series::time::EvalGrid;
-use store_api::region_engine::RawLabelSource;
 
 use crate::extension_plan::{
     FieldKind, FusedOutputFormat, FusedSeries, FusedSeriesBinding, InputLocality, RawSeriesSource,
-    input_locality, tree_source_fields,
+    RowSeriesSource, input_locality, matching_operands_drop_key, tree_source_fields,
 };
+use crate::native::plan::isolated_candidate_ranking;
 use crate::native::plan::native_tree_supported;
 use crate::native::plan::{
-    BoundInput, METRIC_NAME, NativeExpr, NativeNode, NativeTree, NativeType, reads_across_series,
+    BoundInput, InstantValue, METRIC_NAME, MapOp, NativeExpr, NativeNode, NativeTree, NativeType,
+    fused_output_tags, map_writes_only_fresh_ordinary_labels, pointwise_input, reads_across_series,
+    samples_side,
 };
-use crate::vector_match::Cardinality;
+use crate::vector_match::MatchingLabels;
 
 /// The planner's output tag columns for a node, given each source's tag columns.
 pub type OutputTags = fn(&NativeNode, &[Vec<String>]) -> Option<Vec<String>>;
@@ -55,65 +59,625 @@ pub type FieldNames = fn(&str, &[String]) -> Vec<String>;
 /// be named once.
 pub type RootSchema = fn(&str, &NativeTree, &[Vec<String>], &str, FieldKind) -> Option<DFSchemaRef>;
 
-/// Whether `node` evaluates each series on its own, directly over a scan, so one partitioned
-/// execution is one answer.
-pub fn pointwise_operand(node: &NativeNode) -> bool {
+/// Whether `node` is an instant or window operation directly over one input leaf.
+fn pointwise_leaf(node: &NativeNode) -> bool {
     match &node.expr {
         NativeExpr::Instant { input, .. } | NativeExpr::Window { input, .. } => {
             matches!(input.expr, NativeExpr::Input(_))
         }
-        NativeExpr::Map { input, .. } | NativeExpr::Timestamp { input } => pointwise_operand(input),
-        NativeExpr::ParameterizedMap {
-            input, parameters, ..
-        } => pointwise_operand(input) && parameters.iter().all(NativeNode::is_data_free),
-        NativeExpr::Binary {
-            left,
-            right,
-            matching,
-        } => {
-            let scalar = |side: &NativeNode| matches!(side.output, NativeType::Scalar(_));
-            matching.cardinality == Cardinality::OneToOne
-                && match (scalar(left), scalar(right)) {
-                    (true, false) => left.is_data_free() && pointwise_operand(right),
-                    (false, true) => right.is_data_free() && pointwise_operand(left),
-                    _ => false,
-                }
-        }
-        NativeExpr::Input(_)
-        | NativeExpr::Scalar(_)
-        | NativeExpr::EvalTime { .. }
-        | NativeExpr::VectorOf { .. }
-        | NativeExpr::ScalarOf { .. }
-        | NativeExpr::ParameterizedTopK { .. }
-        | NativeExpr::ParameterizedHistogram { .. }
-        | NativeExpr::ParameterizedAggregate { .. }
-        | NativeExpr::Aggregate { .. }
-        | NativeExpr::Vector { .. }
-        | NativeExpr::Set { .. }
-        | NativeExpr::Merge { .. }
-        | NativeExpr::Info { .. } => false,
+        _ => false,
     }
 }
 
-pub fn independent_scan_pair(root: &NativeNode) -> bool {
-    let (left, right) = match &root.expr {
-        NativeExpr::Binary { left, right, .. } => match (&left.expr, &right.expr) {
-            (NativeExpr::Scalar(_), NativeExpr::Scalar(_)) => return false,
-            (NativeExpr::Scalar(_), _) => return independent_scan_pair(right),
-            (_, NativeExpr::Scalar(_)) => return independent_scan_pair(left),
-            _ => (left, right),
-        },
-        NativeExpr::Map { input, .. } => return independent_scan_pair(input),
-        NativeExpr::Set { left, right, .. } => {
-            return scan_operand(left) && scan_operand(right);
-        }
-        NativeExpr::Info { base, info, .. } => {
-            return pointwise_operand(base) && pointwise_operand(info);
-        }
-        _ => return false,
-    };
+/// Whether `node` evaluates each series on its own, directly over a scan, so one partitioned
+/// execution is one answer.
+pub fn pointwise_operand(node: &NativeNode) -> bool {
+    pointwise_leaf(node)
+        || pointwise_input(&node.expr, |_, child| child.is_data_free())
+            .is_some_and(|(_, input)| pointwise_operand(input))
+}
 
-    scan_operand(left) && scan_operand(right)
+/// A whole statement uses the direct frame producer. Otherwise each cut replaces the
+/// corresponding selector occurrence in `frontend`, keeping source indices stable.
+pub struct RegionalPlacement {
+    frontend: Option<NativeTree>,
+    cuts: Vec<(usize, NativeNode)>,
+    regional_pair: bool,
+}
+
+/// What one selector occurrence proved for regional placement.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SelectorRoute {
+    /// Every series of the scan stays complete inside one region.
+    pub whole_series: bool,
+    /// The logical tags keep series distinct after a metadata drop.
+    pub keys_survive_metadata_drop: bool,
+    /// The scan's table and physical partition keys when the complete route keeps equal
+    /// partition keys in one region.
+    pub colocation: Option<ColocationRoute>,
+}
+
+/// The table and physical partition keys a proven complete route routes its rows by.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ColocationRoute {
+    pub table_id: u32,
+    pub partition_keys: Arc<[String]>,
+}
+
+/// A vector match whose matching key determines every routing key of its scans and whose
+/// operands and result keep them unchanged.
+#[derive(Clone, Debug)]
+pub struct RegionalBinaryPair {
+    preserved: Arc<[String]>,
+}
+
+impl RegionalBinaryPair {
+    /// Whether the match determines `label` and keeps it unchanged in both operands and its result.
+    pub fn preserves(&self, label: &str) -> bool {
+        self.preserved
+            .iter()
+            .any(|candidate| candidate.as_str() == label)
+    }
+}
+
+/// The regional match over `root`, when it pairs two vectors. `source_tags` gives each source
+/// index the labels its series carry. The result lists the labels that the matching signature
+/// determines, both operands and the result keep unchanged, and both operands' scans carry.
+pub fn build_regional_binary_pair(
+    root: &NativeNode,
+    source_tags: &[Vec<String>],
+) -> Option<RegionalBinaryPair> {
+    if root.output_field_kind(Some(FieldKind::Float)) != Some(FieldKind::Float) {
+        return None;
+    }
+    let node = regional_match_node(root, source_tags)?;
+    let NativeExpr::Binary {
+        left,
+        right,
+        matching,
+    } = &node.expr
+    else {
+        return None;
+    };
+    let left_tags = fused_output_tags(left, source_tags)?;
+    let right_tags = fused_output_tags(right, source_tags)?;
+    let output_tags = fused_output_tags(node, source_tags)?;
+    let root_tags = fused_output_tags(root, source_tags)?;
+    let left_inputs = left.inputs();
+    let right_inputs = right.inputs();
+    let source_carries = |label: &str| {
+        !left_inputs.is_empty()
+            && !right_inputs.is_empty()
+            && left_inputs.iter().chain(&right_inputs).all(|input| {
+                source_tags
+                    .get(input.source_index)
+                    .is_some_and(|tags| tags.iter().any(|tag| tag.as_str() == label))
+            })
+    };
+    let preserved = output_tags
+        .into_iter()
+        .filter(|label| {
+            matching_preserves_label(&matching.labels, label)
+                && left_tags.contains(label)
+                && right_tags.contains(label)
+                && root_tags.contains(label)
+                && source_carries(label)
+        })
+        .collect::<Vec<_>>();
+    Some(RegionalBinaryPair {
+        preserved: preserved.into(),
+    })
+}
+
+/// The vector child a pointwise wrapper passes through, judging only the wrapper shape.
+fn wrapper_input(expr: &NativeExpr) -> Option<&NativeNode> {
+    pointwise_input(expr, |_, child| child.is_data_free()).map(|(_, input)| input)
+}
+
+/// The vector child a pointwise wrapper passes through, when the wrapper is eligible to sit above
+/// a regional pair. `source_tags` gives the labels each source carries.
+fn regional_wrapper_input<'a>(
+    expr: &'a NativeExpr,
+    source_tags: &[Vec<String>],
+) -> Option<&'a NativeNode> {
+    match expr {
+        NativeExpr::Map { input, op } => {
+            let eligible = op.ops.iter().all(|op| matches!(op, MapOp::Math(_)))
+                || map_writes_only_fresh_ordinary_labels(input, op, source_tags);
+            eligible.then_some(input.as_ref())
+        }
+        _ => wrapper_input(expr),
+    }
+}
+
+/// The vector match `node` carries, looking through pointwise wrappers that keep existing labels.
+fn regional_match_node<'a>(
+    node: &'a NativeNode,
+    source_tags: &[Vec<String>],
+) -> Option<&'a NativeNode> {
+    match &node.expr {
+        NativeExpr::Binary { left, right, .. }
+            if left.output.samples().is_some() && right.output.samples().is_some() =>
+        {
+            Some(node)
+        }
+        expr => regional_match_node(regional_wrapper_input(expr, source_tags)?, source_tags),
+    }
+}
+
+fn matching_preserves_label(matching: &MatchingLabels, label: &str) -> bool {
+    match matching {
+        MatchingLabels::On(names) => names.iter().any(|name| name.as_ref() == label),
+        MatchingLabels::Ignoring(ignored) => {
+            label != METRIC_NAME && !ignored.iter().any(|name| name.as_ref() == label)
+        }
+    }
+}
+
+/// Whether both children are per-source prefixes of one proven route, and the match determines
+/// and keeps every physical partition key of that route. A match group then shares those key
+/// values and so one region.
+fn regional_binary_pair_placement(
+    node: &NativeNode,
+    children: &[(NativeNode, Placement)],
+    routes: &[SelectorRoute],
+    source_tags: &[Vec<String>],
+) -> Option<usize> {
+    let [left, right] = children else {
+        return None;
+    };
+    let (Placement::Evaluated(left_prefix), Placement::Evaluated(right_prefix)) = (left.1, right.1)
+    else {
+        return None;
+    };
+    if left_prefix.boundary != 0 || right_prefix.boundary != 0 || !independent_scan_pair(node) {
+        return None;
+    }
+    let (Some(left_route), Some(right_route)) = (
+        routes.get(left_prefix.source),
+        routes.get(right_prefix.source),
+    ) else {
+        return None;
+    };
+    let (Some(left_colocation), Some(right_colocation)) =
+        (&left_route.colocation, &right_route.colocation)
+    else {
+        return None;
+    };
+    // A match on labels dropped by either operand must route the evaluated frames, not the
+    // raw scans. Fusing that pair would gather both scans into one partition.
+    if left_colocation != right_colocation || matching_operands_drop_key(node) {
+        return None;
+    }
+    let pair = build_regional_binary_pair(node, source_tags)?;
+    left_colocation
+        .partition_keys
+        .iter()
+        .all(|key| pair.preserves(key))
+        .then_some(left_prefix.source)
+}
+
+/// A route-proven per-series prefix over one scan whose cut has not been placed yet: the prefix
+/// may still be cut at this node or on the chain below it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EvaluatedPrefix {
+    /// The scan the prefix reads.
+    source: usize,
+    /// The fewest grid points any legal cut on the prefix has on its output grid so far.
+    points: u64,
+    /// Chain steps below this node's own root where that cut stands; `0` for this node itself.
+    boundary: u64,
+}
+
+impl EvaluatedPrefix {
+    /// The prefix a pointwise node continues: a boundary at the child's own top moves up to this
+    /// node, which keeps the grid, and one below it stays where it is.
+    fn continued(self) -> Self {
+        let boundary = if self.boundary == 0 {
+            0
+        } else {
+            self.boundary + 1
+        };
+        Self { boundary, ..self }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Placement {
+    DataFree,
+    Raw(usize),
+    Evaluated(EvaluatedPrefix),
+    RegionalBinaryPair(usize),
+    NotRegionLocal,
+}
+
+fn keys_survive(routes: &[SelectorRoute], source: usize) -> bool {
+    routes
+        .get(source)
+        .is_some_and(|route| route.keys_survive_metadata_drop)
+}
+
+/// The prefix a node on an evaluated grid starts, with the boundary at its own output grid.
+fn placed_prefix(node: &NativeNode, source: usize) -> Placement {
+    node.output
+        .grid()
+        .map_or(Placement::NotRegionLocal, |grid| {
+            Placement::Evaluated(EvaluatedPrefix {
+                source,
+                points: grid.spec().len,
+                boundary: 0,
+            })
+        })
+}
+
+/// Keeps a pointwise operation in a region prefix only while the scan's keys keep the output
+/// identities distinct. A value that reads no source has no stored identity to fold.
+fn identity_preserving_placement(
+    placement: Placement,
+    node: &NativeNode,
+    routes: &[SelectorRoute],
+    source_tags: &[Vec<String>],
+) -> Placement {
+    match placement {
+        Placement::DataFree => Placement::DataFree,
+        Placement::Evaluated(prefix) if keys_survive(routes, prefix.source) => {
+            Placement::Evaluated(prefix.continued())
+        }
+        Placement::RegionalBinaryPair(source)
+            if routes
+                .get(source)
+                .and_then(|route| route.colocation.as_ref())
+                .is_some_and(|colocation| {
+                    fused_output_tags(node, source_tags).is_some_and(|tags| {
+                        colocation
+                            .partition_keys
+                            .iter()
+                            .all(|key| tags.contains(key))
+                    })
+                }) =>
+        {
+            placement
+        }
+        _ => Placement::NotRegionLocal,
+    }
+}
+
+/// The prefix a node continues without changing the grid or the keys it carries.
+fn continued_placement(placement: Placement) -> Placement {
+    match placement {
+        Placement::Evaluated(prefix) => Placement::Evaluated(prefix.continued()),
+        other => other,
+    }
+}
+
+/// The child a placed per-series prefix continues through.
+fn chain_child_mut(node: &mut NativeNode) -> &mut NativeNode {
+    match &mut node.expr {
+        NativeExpr::Window { input, .. }
+        | NativeExpr::Map { input, .. }
+        | NativeExpr::Timestamp { input }
+        | NativeExpr::ParameterizedMap { input, .. } => input,
+        NativeExpr::Binary { left, right, .. } => match samples_side(&left.output, &right.output) {
+            Some(0) => left,
+            Some(1) => right,
+            _ => panic!("a placed boundary lies on the per-series chain"),
+        },
+        _ => panic!("a placed boundary lies on the per-series chain"),
+    }
+}
+
+/// Splits `node` at the chosen boundary `depth` chain steps below its root: the subtree there is
+/// cut out as a producer and the nodes above it read its frames.
+fn split_boundary(mut node: NativeNode, depth: u64, source: usize) -> (NativeNode, NativeNode) {
+    let mut cursor = &mut node;
+    for _ in 0..depth {
+        cursor = chain_child_mut(cursor);
+    }
+    let input = frame_input(source, &cursor.output);
+    let cut = std::mem::replace(cursor, input);
+    (node, cut)
+}
+
+/// Places a float tree, cutting each safe per-series prefix into a regional producer. A canonical
+/// merge keeps to the frontend over the prefix it reads. `routes` is indexed by selector
+/// occurrence, and `source_tags` gives each occurrence's runtime labels, including `__name__` for
+/// a named scan. `allow_candidates` admits a fixed-`k` `topk` or `bottomk` over a placed per-series
+/// prefix as a candidate: the region ranks its own whole series and the frontend keeps the same
+/// ranking over the frames it publishes. Returns `None` if there is no safe export; construction
+/// failures are errors.
+///
+/// A subquery window over a per-series prefix joins the prefix when a region may run the window, so
+/// a chain of them cuts at the node whose output grid has the fewest grid points per series.
+pub fn regional_placement(
+    tree: &NativeTree,
+    routes: &[SelectorRoute],
+    source_tags: &[Vec<String>],
+    allow_candidates: bool,
+) -> datafusion::common::Result<Option<RegionalPlacement>> {
+    fn fold(
+        node: &NativeNode,
+        pair_node: Option<&NativeNode>,
+        routes: &[SelectorRoute],
+        source_tags: &[Vec<String>],
+        cuts: &mut Vec<(usize, NativeNode)>,
+        allow_candidates: bool,
+    ) -> (NativeNode, Placement) {
+        stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
+            fold_within_stack(node, pair_node, routes, source_tags, cuts, allow_candidates)
+        })
+    }
+
+    fn fold_within_stack(
+        node: &NativeNode,
+        pair_node: Option<&NativeNode>,
+        routes: &[SelectorRoute],
+        source_tags: &[Vec<String>],
+        cuts: &mut Vec<(usize, NativeNode)>,
+        allow_candidates: bool,
+    ) -> (NativeNode, Placement) {
+        let child_candidates = allow_candidates
+            && !matches!(
+                &node.expr,
+                NativeExpr::Window { op, .. } | NativeExpr::ParameterizedWindow { op, .. }
+                    if op.input_grid.is_some()
+            );
+        let children = node
+            .expr
+            .children()
+            .into_iter()
+            .map(|child| {
+                fold(
+                    child,
+                    pair_node,
+                    routes,
+                    source_tags,
+                    cuts,
+                    child_candidates,
+                )
+            })
+            .collect::<Vec<_>>();
+        if allow_candidates
+            && routes.len() == 1
+            && children.first().is_some_and(|(_, placement)| {
+                matches!(
+                    placement,
+                    Placement::Evaluated(EvaluatedPrefix {
+                        source: 0,
+                        boundary: 0,
+                        ..
+                    })
+                )
+            })
+            && isolated_candidate_ranking(node)
+        {
+            let NativeExpr::Vector { op, .. } = &node.expr else {
+                unreachable!("a candidate ranking is a vector operation");
+            };
+            let (child, _) = children
+                .into_iter()
+                .next()
+                .expect("a candidate ranking reads one input");
+            let candidate = NativeNode {
+                expr: node.expr.with_children(vec![child]),
+                output: node.output.clone(),
+            };
+            let frontend = NativeNode {
+                expr: NativeExpr::Vector {
+                    input: Box::new(frame_input(0, &node.output)),
+                    op: op.clone(),
+                },
+                output: node.output.clone(),
+            };
+            cuts.push((0, candidate));
+            return (frontend, Placement::NotRegionLocal);
+        }
+        let child_placement = |index: usize| {
+            children
+                .get(index)
+                .map_or(Placement::NotRegionLocal, |(_, placement)| *placement)
+        };
+        let regional_pair = if matches!(&node.expr, NativeExpr::Binary { .. })
+            && pair_node.is_some_and(|pair| std::ptr::eq(pair, node))
+        {
+            regional_binary_pair_placement(node, &children, routes, source_tags)
+        } else {
+            None
+        };
+        let placement = match &node.expr {
+            NativeExpr::Input(input)
+                if routes
+                    .get(input.source_index)
+                    .is_some_and(|route| route.whole_series)
+                    && input
+                        .output
+                        .samples()
+                        .is_some_and(|schema| schema.eval_grid.is_none()) =>
+            {
+                Placement::Raw(input.source_index)
+            }
+            NativeExpr::Scalar(_) | NativeExpr::EvalTime { .. } => Placement::DataFree,
+            NativeExpr::Binary { .. } | NativeExpr::VectorOf { .. }
+                if children
+                    .iter()
+                    .all(|(_, placement)| *placement == Placement::DataFree) =>
+            {
+                Placement::DataFree
+            }
+            NativeExpr::Instant { op, .. } => match children[0].1 {
+                Placement::Raw(source) if op.value != InstantValue::InfoTimestamp => {
+                    if op.value != InstantValue::Timestamp || keys_survive(routes, source) {
+                        placed_prefix(node, source)
+                    } else {
+                        Placement::NotRegionLocal
+                    }
+                }
+                _ => Placement::NotRegionLocal,
+            },
+            NativeExpr::Window { op, .. } if op.input_grid.is_none() => match children[0].1 {
+                Placement::Raw(source)
+                    if !op.function.drops_metric_name() || keys_survive(routes, source) =>
+                {
+                    placed_prefix(node, source)
+                }
+                _ => Placement::NotRegionLocal,
+            },
+            // A subquery window over an open per-series prefix stays with it when the region may run
+            // the window. `points` is the fewest grid points on any legal cut's output grid below:
+            // a window whose output grid has no more grid points moves the cut up to itself, tie
+            // included, and a wider output grid leaves the boundary where it is.
+            NativeExpr::Window { op, .. } => match children[0].1 {
+                Placement::Evaluated(prefix)
+                    if region_local_segment(node)
+                        && (!op.function.drops_metric_name()
+                            || keys_survive(routes, prefix.source)) =>
+                {
+                    if op.output_grid.spec().len <= prefix.points {
+                        placed_prefix(node, prefix.source)
+                    } else {
+                        Placement::Evaluated(EvaluatedPrefix {
+                            boundary: prefix.boundary + 1,
+                            ..prefix
+                        })
+                    }
+                }
+                _ => Placement::NotRegionLocal,
+            },
+            // A label rewrite that writes a carried or metadata label can collapse two series onto
+            // one canonical label set, so the canonical boundary that judges that overlap stays
+            // above it.
+            NativeExpr::Map { input, op } => {
+                let child = child_placement(0);
+                if op.ops.iter().all(|op| matches!(op, MapOp::Math(_)))
+                    || (matches!(
+                        child,
+                        Placement::Evaluated(_) | Placement::RegionalBinaryPair(_)
+                    ) && map_writes_only_fresh_ordinary_labels(input, op, source_tags))
+                {
+                    identity_preserving_placement(child, node, routes, source_tags)
+                } else {
+                    Placement::NotRegionLocal
+                }
+            }
+            NativeExpr::Timestamp { .. } => {
+                identity_preserving_placement(child_placement(0), node, routes, source_tags)
+            }
+            NativeExpr::ParameterizedMap { parameters, .. }
+                if parameters
+                    .iter()
+                    .enumerate()
+                    .all(|(index, _)| child_placement(index + 1) == Placement::DataFree) =>
+            {
+                identity_preserving_placement(child_placement(0), node, routes, source_tags)
+            }
+            NativeExpr::Binary { .. } if regional_pair.is_some() => {
+                Placement::RegionalBinaryPair(regional_pair.unwrap_or_default())
+            }
+            NativeExpr::Binary { matching, .. }
+                if !matching.op.is_comparison() || matching.return_bool =>
+            {
+                match pointwise_input(&node.expr, |index, _| {
+                    child_placement(index) == Placement::DataFree
+                }) {
+                    Some((index, _)) => identity_preserving_placement(
+                        child_placement(index),
+                        node,
+                        routes,
+                        source_tags,
+                    ),
+                    None => Placement::NotRegionLocal,
+                }
+            }
+            expr if exportable(node) => pointwise_input(expr, |index, _| {
+                child_placement(index) == Placement::DataFree
+            })
+            .map_or(Placement::NotRegionLocal, |(index, _)| {
+                continued_placement(child_placement(index))
+            }),
+            _ => Placement::NotRegionLocal,
+        };
+        let children = children
+            .into_iter()
+            .map(|(child, location)| {
+                // A raw source alone never crosses an evaluated boundary: only a parent that
+                // cannot take the prefix commits its cut, independently for each input.
+                if placement == Placement::NotRegionLocal
+                    && let Placement::Evaluated(prefix) = location
+                {
+                    let (frontend, cut) = split_boundary(child, prefix.boundary, prefix.source);
+                    cuts.push((prefix.source, cut));
+                    frontend
+                } else {
+                    child
+                }
+            })
+            .collect();
+        (
+            NativeNode {
+                expr: node.expr.with_children(children),
+                output: node.output.clone(),
+            },
+            placement,
+        )
+    }
+
+    let mut cuts = Vec::new();
+    let pair_node = regional_match_node(tree.root(), source_tags);
+    let (root, placement) = fold(
+        tree.root(),
+        pair_node,
+        routes,
+        source_tags,
+        &mut cuts,
+        allow_candidates,
+    );
+    let root = match placement {
+        Placement::Evaluated(prefix) if prefix.boundary == 0 => {
+            return Ok(Some(RegionalPlacement {
+                frontend: None,
+                cuts,
+                regional_pair: false,
+            }));
+        }
+        // A boundary inside the root keeps the nodes above it in the frontend.
+        Placement::Evaluated(prefix) => {
+            let (frontend, cut) = split_boundary(root, prefix.boundary, prefix.source);
+            cuts.push((prefix.source, cut));
+            frontend
+        }
+        Placement::RegionalBinaryPair(_) => {
+            return Ok(Some(RegionalPlacement {
+                frontend: None,
+                cuts,
+                regional_pair: true,
+            }));
+        }
+        _ if cuts.is_empty() => return Ok(None),
+        _ => root,
+    };
+    let frontend = NativeTree::try_new(root).map_err(|error| {
+        DataFusionError::Context(
+            "cannot rebuild the frontend tree after regional placement".to_string(),
+            Box::new(error),
+        )
+    })?;
+    Ok(Some(RegionalPlacement {
+        frontend: Some(frontend),
+        cuts,
+        regional_pair: false,
+    }))
+}
+
+pub fn independent_scan_pair(root: &NativeNode) -> bool {
+    match &root.expr {
+        NativeExpr::Binary { left, right, .. }
+            if left.output.samples().is_some() && right.output.samples().is_some() =>
+        {
+            scan_operand(left) && scan_operand(right)
+        }
+        NativeExpr::Set { left, right, .. } => scan_operand(left) && scan_operand(right),
+        NativeExpr::Info { base, info, .. } => pointwise_operand(base) && pointwise_operand(info),
+        expr => wrapper_input(expr).is_some_and(independent_scan_pair),
+    }
 }
 
 fn scan_operand(node: &NativeNode) -> bool {
@@ -153,9 +717,9 @@ fn segmentable(node: &NativeNode) -> bool {
     }
 }
 
-/// Whether a segment over `node` can run inside a region. Shared by `segment_tree` and the
-/// `FusedSeries` arm of `Categorizer::check_extension_plan`; a cut that fails it reads its inputs'
-/// series frames instead of a bare scan.
+/// Whether the operators of `node` can run on each region's partitions, whatever input a segment
+/// over it reads. Shared by `segment_tree` and the `FusedSeries` arm of
+/// `Categorizer::check_extension_plan`; choosing a bare scan or the inputs' frames is separate.
 pub fn region_local_segment(node: &NativeNode) -> bool {
     !reads_across_series(node) || pointwise_operand(node) || independent_scan_pair(node)
 }
@@ -194,9 +758,7 @@ fn cut_as_segment(node: &NativeNode, canonical_segmentation: bool) -> bool {
 pub fn canonical_local_prefix(node: &NativeNode) -> bool {
     match &node.expr {
         NativeExpr::Input(_) => true,
-        NativeExpr::Instant { input, .. } | NativeExpr::Window { input, .. } => {
-            matches!(input.expr, NativeExpr::Input(_))
-        }
+        NativeExpr::Instant { .. } | NativeExpr::Window { .. } => pointwise_leaf(node),
         NativeExpr::Map { input, .. } | NativeExpr::Timestamp { input } => {
             canonical_local_prefix(input)
         }
@@ -258,6 +820,17 @@ fn collect_segment(
     cut: &mut Vec<NativeNode>,
     canonical_segmentation: bool,
 ) {
+    stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
+        collect_segment_within_stack(node, sources, cut, canonical_segmentation)
+    })
+}
+
+fn collect_segment_within_stack(
+    node: &NativeNode,
+    sources: &mut Vec<usize>,
+    cut: &mut Vec<NativeNode>,
+    canonical_segmentation: bool,
+) {
     match &node.expr {
         NativeExpr::Input(input) => {
             if !sources.contains(&input.source_index) {
@@ -278,15 +851,23 @@ fn collect_segment(
 
 /// Collects every scan input in a selected segment without looking for nested cuts.
 fn collect_segment_inputs(node: &NativeNode, sources: &mut Vec<usize>) {
-    for input in node.inputs() {
-        if !sources.contains(&input.source_index) {
-            sources.push(input.source_index);
+    stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
+        for input in node.inputs() {
+            if !sources.contains(&input.source_index) {
+                sources.push(input.source_index);
+            }
         }
-    }
+    })
 }
 
 /// Rewrites every input leaf in a selected segment to its index in the segment's own space.
 fn rewrite_inner_segment(node: &NativeNode, sources: &[usize]) -> NativeNode {
+    stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
+        rewrite_inner_segment_within_stack(node, sources)
+    })
+}
+
+fn rewrite_inner_segment_within_stack(node: &NativeNode, sources: &[usize]) -> NativeNode {
     let expr = match &node.expr {
         NativeExpr::Input(input) => NativeExpr::Input(BoundInput {
             source_index: sources
@@ -310,8 +891,32 @@ fn rewrite_inner_segment(node: &NativeNode, sources: &[usize]) -> NativeNode {
     }
 }
 
+fn frame_input(source_index: usize, output: &NativeType) -> NativeNode {
+    NativeNode {
+        expr: NativeExpr::Input(BoundInput {
+            source_index,
+            output: output.clone(),
+            ordering: NATIVE_ORDERING,
+            time_unit: Default::default(),
+        }),
+        output: output.clone(),
+    }
+}
+
 /// Rewrites a segment's tree so every leaf names its index in the segment's own space.
 fn rewrite_segment(
+    node: &NativeNode,
+    sources: &[usize],
+    cut_base: usize,
+    next_cut: &mut usize,
+    canonical_segmentation: bool,
+) -> NativeNode {
+    stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
+        rewrite_segment_within_stack(node, sources, cut_base, next_cut, canonical_segmentation)
+    })
+}
+
+fn rewrite_segment_within_stack(
     node: &NativeNode,
     sources: &[usize],
     cut_base: usize,
@@ -336,15 +941,7 @@ fn rewrite_segment(
                     if cut_as_segment(child, canonical_segmentation) {
                         let index = cut_base + *next_cut;
                         *next_cut += 1;
-                        NativeNode {
-                            expr: NativeExpr::Input(BoundInput {
-                                source_index: index,
-                                output: child.output.clone(),
-                                ordering: NATIVE_ORDERING,
-                                time_unit: Default::default(),
-                            }),
-                            output: child.output.clone(),
-                        }
+                        frame_input(index, &child.output)
                     } else {
                         rewrite_segment(child, sources, cut_base, next_cut, canonical_segmentation)
                     }
@@ -519,8 +1116,37 @@ pub fn canonical_boundary_stages(
     if format == FusedOutputFormat::SeriesFrame {
         return Some((producer, output_tags));
     }
+    let plan = rows_consumer(
+        promql,
+        schema,
+        Arc::clone(grid),
+        time_index,
+        &output_tags,
+        metric.clone(),
+        output_schema,
+        producer,
+    )
+    .ok()?;
+    Some((plan, output_tags))
+}
+
+/// Builds the rows consumer of an evaluated frame: the producer's frame as its one input.
+///
+/// `tags` are the labels the frame reports, and `metric_name` names the source metric only when a
+/// tag column carries it.
+#[allow(clippy::too_many_arguments)]
+fn rows_consumer(
+    promql: Arc<str>,
+    schema: &Arc<datatypes::series::samples::SeriesSchema>,
+    grid: Arc<EvalGrid>,
+    time_index: &str,
+    tags: &[String],
+    metric_name: Option<Arc<str>>,
+    output_schema: DFSchemaRef,
+    producer: LogicalPlan,
+) -> datafusion::common::Result<LogicalPlan> {
     let evaluated = NativeType::Samples(Arc::clone(schema));
-    let consumer_tree = NativeTree::try_new(NativeNode {
+    let tree = NativeTree::try_new(NativeNode {
         expr: NativeExpr::Input(BoundInput {
             source_index: 0,
             output: evaluated.clone(),
@@ -528,34 +1154,82 @@ pub fn canonical_boundary_stages(
             time_unit: Default::default(),
         }),
         output: evaluated,
-    })
-    .ok()?;
+    })?;
     // A frame names each series' own metric, so the binding names one only when a tag column does.
-    let consumer_metric = if output_tags.iter().any(|tag| tag == METRIC_NAME) {
-        metric.clone()
+    let metric_name = if tags.iter().any(|tag| tag == METRIC_NAME) {
+        metric_name
     } else {
         None
     };
     let consumer = FusedSeries::try_new_with_format(
-        Arc::clone(&promql),
-        consumer_tree,
+        promql,
+        tree,
         FusedSeriesBinding {
-            grid: Arc::clone(grid),
+            grid,
             time_index: time_index.to_string(),
-            tags: output_tags.clone(),
-            metric_name: consumer_metric,
+            tags: tags.to_vec(),
+            metric_name,
         },
         vec![producer],
         output_schema,
         FusedOutputFormat::PlainRows,
+    )?;
+    Ok(LogicalPlan::Extension(Extension {
+        node: Arc::new(consumer),
+    }))
+}
+
+/// Lowers a per-series tree to a producer that runs where its scan is read and, for a rows
+/// statement, a consumer that reads the producer's evaluated frames.
+///
+/// A region plans the producer over a `SeriesScanExec`, whose whole-series contract hands each
+/// series to one scan partition; the binding must name the one metric that scan reads.
+/// `output_schema` is the rows layout the caller publishes for [`FusedOutputFormat::PlainRows`],
+/// and `frame_tags` are the labels the producer's root reports. `Ok(None)` when `tree` has no
+/// evaluated samples root; construction failures are errors.
+pub fn evaluated_frame_stages(
+    promql: Arc<str>,
+    tree: NativeTree,
+    child: LogicalPlan,
+    binding: FusedSeriesBinding,
+    format: FusedOutputFormat,
+    output_schema: DFSchemaRef,
+    frame_tags: &[String],
+) -> datafusion::common::Result<Option<LogicalPlan>> {
+    let NativeType::Samples(schema) = &tree.root().output else {
+        return Ok(None);
+    };
+    if schema.eval_grid.is_none() {
+        return Ok(None);
+    }
+    let schema = Arc::clone(schema);
+    let frame = FusedSeries::series_frame_schema(&tree)?;
+    let frame = DFSchema::try_from(frame.as_ref().clone())?;
+    let producer = FusedSeries::try_new_with_format(
+        Arc::clone(&promql),
+        tree,
+        binding.clone(),
+        vec![child],
+        Arc::new(frame),
+        FusedOutputFormat::SeriesFrame,
+    )?;
+    let producer = LogicalPlan::Extension(Extension {
+        node: Arc::new(producer),
+    });
+    if format == FusedOutputFormat::SeriesFrame {
+        return Ok(Some(producer));
+    }
+    rows_consumer(
+        promql,
+        &schema,
+        Arc::clone(&binding.grid),
+        &binding.time_index,
+        frame_tags,
+        binding.metric_name.clone(),
+        output_schema,
+        producer,
     )
-    .ok()?;
-    Some((
-        LogicalPlan::Extension(Extension {
-            node: Arc::new(consumer),
-        }),
-        output_tags,
-    ))
+    .map(Some)
 }
 
 fn is_raw_series_source(plan: &LogicalPlan) -> bool {
@@ -565,10 +1239,69 @@ fn is_raw_series_source(plan: &LogicalPlan) -> bool {
     }
 }
 
-/// Whether `plan` is a discovered selector's [`RawSeriesSource`], or the `Union` of several. It is
-/// used as is: wrapping it in another source is refused by the physical planner.
-fn is_sourced_plan(plan: &LogicalPlan) -> bool {
-    matches!(plan, LogicalPlan::Union(_)) || is_raw_series_source(plan)
+/// Whether `plan` is a discovered selector's [`RawSeriesSource`] or [`RowSeriesSource`], or the
+/// `Union` of several. It is used as is: wrapping it in another source is refused by the physical
+/// planner.
+pub fn is_sourced_plan(plan: &LogicalPlan) -> bool {
+    matches!(plan, LogicalPlan::Union(_))
+        || is_raw_series_source(plan)
+        || is_row_series_source(plan)
+}
+
+fn is_row_series_source(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::Extension(extension) => extension.node.as_any().is::<RowSeriesSource>(),
+        _ => false,
+    }
+}
+
+/// One input of a split native aggregate or one metric's raw source behind a discovered selector:
+/// the plan it reads and the metric and tag binding it is read under.
+pub struct DiscoveredRawSource {
+    /// The bare scan, or the plan a split folds when the routes did not prove the series whole.
+    pub input: LogicalPlan,
+    /// The bound metric; `None` for a split that folds an unnamed discovered union.
+    pub metric: Option<Arc<str>>,
+    pub tags: Vec<String>,
+}
+
+impl From<&RawSeriesSource> for DiscoveredRawSource {
+    fn from(source: &RawSeriesSource) -> Self {
+        Self {
+            input: source.input().clone(),
+            metric: Some(Arc::from(source.metric_name())),
+            tags: source.tags().to_vec(),
+        }
+    }
+}
+
+/// Borrows the [`RawSeriesSource`] nodes behind `plan` when it is one or the `Union` of them, all
+/// reading one physical table without merging label sets or restoring names. A frame
+/// redeclaration is not accepted as a raw source. Layouts are not compared here.
+pub fn discovered_raw_sources(plan: &LogicalPlan) -> Option<Vec<&RawSeriesSource>> {
+    let (sources, single): (&[Arc<LogicalPlan>], Option<&LogicalPlan>) = match plan {
+        LogicalPlan::Union(union) => (union.inputs.as_slice(), None),
+        single => (&[], Some(single)),
+    };
+    let mut table: Option<&TableReference> = None;
+    let mut scans = Vec::with_capacity(sources.len() + usize::from(single.is_some()));
+    for source in sources.iter().map(Arc::as_ref).chain(single) {
+        let LogicalPlan::Extension(extension) = source else {
+            return None;
+        };
+        let source = extension.node.as_any().downcast_ref::<RawSeriesSource>()?;
+        if source.merges_label_sets() || source.restores_bound_names() {
+            return None;
+        }
+        let LogicalPlan::TableScan(table_scan) = source.input() else {
+            return None;
+        };
+        if *table.get_or_insert(&table_scan.table_name) != &table_scan.table_name {
+            return None;
+        }
+        scans.push(source);
+    }
+    Some(scans)
 }
 
 fn find_input_node(node: &NativeNode, source_index: usize) -> Option<&BoundInput> {
@@ -577,9 +1310,10 @@ fn find_input_node(node: &NativeNode, source_index: usize) -> Option<&BoundInput
         .find(|input| input.source_index == source_index)
 }
 
-/// Whether `plan` is the typed empty input of a discovered selector that matched no table: an
-/// `EmptyRelation` declaring the raw explicit-label frame.
-pub fn is_empty_discovered_input(plan: &LogicalPlan) -> bool {
+/// Whether `plan` is a typed empty input: an `EmptyRelation` declaring an explicit-label series
+/// frame, raw for a discovered selector that matched no table or evaluated for a subquery body
+/// whose grid names no point.
+pub fn is_typed_empty_input(plan: &LogicalPlan) -> bool {
     let LogicalPlan::EmptyRelation(relation) = plan else {
         return false;
     };
@@ -589,14 +1323,13 @@ pub fn is_empty_discovered_input(plan: &LogicalPlan) -> bool {
     let Ok(declaration) = SeriesFrameDeclaration::parse(relation.schema.as_arrow()) else {
         return false;
     };
-    if declaration.content() != FrameContent::Raw
-        || declaration.labels() != FrameLabelMode::Explicit
-    {
+    if declaration.labels() != FrameLabelMode::Explicit {
         return false;
     }
-    let Ok(frame) = raw_series_frame_schema_with_ordering(
+    let Ok(frame) = frame_schema_with(
         declaration.series(),
-        &RawLabelSource::Explicit,
+        FrameLabelMode::Explicit,
+        None,
         NATIVE_ORDERING,
     ) else {
         return false;
@@ -635,7 +1368,7 @@ fn build_evaluated_segment(
             .samples()
             .is_some_and(|schema| schema.eval_grid.is_some())
             || is_sourced_plan(&child)
-            || is_empty_discovered_input(&child)
+            || is_typed_empty_input(&child)
         {
             inputs.push(child);
             local_tags.push(source_tags.get(index)?.clone());
@@ -678,32 +1411,162 @@ fn build_evaluated_segment(
         return Some((plan, tags));
     }
     let output_tags = output_tags_of(tree.root(), &local_tags)?;
+    let binding = FusedSeriesBinding {
+        grid: fused_publish_grid(tree.root(), grid),
+        time_index: time_index.to_string(),
+        tags: output_tags.clone(),
+        metric_name: None,
+    };
+    let plan = match frame_segment(tree, binding, inputs) {
+        Ok(Some(plan)) => plan,
+        Ok(None) => return None,
+        Err(error) => {
+            warn!(
+                "cannot build regional segment over sources {:?}: {error}",
+                sources
+            );
+            return None;
+        }
+    };
+    Some((plan, output_tags))
+}
+
+/// `Ok(None)` when the native runtime does not support `tree`; construction failures are errors.
+fn frame_segment(
+    tree: NativeTree,
+    binding: FusedSeriesBinding,
+    inputs: Vec<LogicalPlan>,
+) -> datafusion::common::Result<Option<LogicalPlan>> {
     if !native_tree_supported(&tree) {
-        return None;
+        return Ok(None);
     }
-    let frame = FusedSeries::series_frame_schema(&tree).ok()?;
-    let frame = DFSchema::try_from(frame.as_ref().clone()).ok()?;
-    let publish_grid = fused_publish_grid(tree.root(), grid);
+    let frame = FusedSeries::series_frame_schema(&tree)?;
+    let frame = DFSchema::try_from(frame.as_ref().clone())?;
     let plan = FusedSeries::try_new_with_format(
         Arc::from("segment"),
         tree,
-        FusedSeriesBinding {
-            grid: publish_grid,
-            time_index: time_index.to_string(),
-            tags: output_tags.clone(),
-            metric_name: None,
-        },
+        binding,
         inputs,
         Arc::new(frame),
         FusedOutputFormat::SeriesFrame,
-    )
-    .ok()?;
-    Some((
-        LogicalPlan::Extension(Extension {
-            node: Arc::new(plan),
-        }),
-        output_tags,
-    ))
+    )?;
+    Ok(Some(LogicalPlan::Extension(Extension {
+        node: Arc::new(plan),
+    })))
+}
+
+impl RegionalPlacement {
+    /// Whether the complete tree is a single regional producer.
+    pub fn at_root(&self) -> bool {
+        self.frontend.is_none()
+    }
+
+    /// Whether the regional producer is a proven vector match rather than a per-series prefix.
+    pub fn is_regional_pair(&self) -> bool {
+        self.regional_pair
+    }
+
+    /// Whether the frontend consumes a regional producer for this source.
+    pub fn cuts_source(&self, index: usize) -> bool {
+        self.frontend.is_some() && self.cuts.iter().any(|(source, _)| *source == index)
+    }
+
+    /// Replaces each cut by a frame in its original source slot. Returns `Ok(None)` when a cut
+    /// is not a bare-scan source, so the caller keeps the unmodified tree and its unmarked raw
+    /// inputs; construction failures are errors.
+    #[allow(clippy::type_complexity)]
+    pub fn into_frontend(
+        self,
+        children: &mut [LogicalPlan],
+        source_tags: &mut [Vec<String>],
+        per_source: &[(Option<Arc<str>>, String, Vec<String>)],
+        grid: &Arc<EvalGrid>,
+        output_tags_of: OutputTags,
+    ) -> datafusion::common::Result<Option<NativeTree>> {
+        let Some(frontend) = self.frontend else {
+            return Ok(None);
+        };
+        if children.len() != source_tags.len() {
+            return Err(DataFusionError::Internal(format!(
+                "regional placement has {} child plans and {} source tag lists",
+                children.len(),
+                source_tags.len()
+            )));
+        }
+        let cuts = self.cuts;
+        let mut producers = Vec::with_capacity(cuts.len());
+        for (index, node) in cuts {
+            let Some(child) = children.get(index) else {
+                return Err(DataFusionError::Internal(format!(
+                    "regional cut source {index} is out of range for {} child plans",
+                    children.len()
+                )));
+            };
+            let Some(sources) = discovered_raw_sources(child) else {
+                return Ok(None);
+            };
+            let Some(tags) = output_tags_of(&node, source_tags) else {
+                return Ok(None);
+            };
+            let local = NativeTree::try_new(if index == 0 {
+                node
+            } else {
+                rewrite_inner_segment(&node, &[index])
+            })
+            .map_err(|error| {
+                DataFusionError::Context(
+                    format!("cannot build regional segment over source {index}"),
+                    Box::new(error),
+                )
+            })?;
+            let Some((_, time_index, _)) = per_source.get(index) else {
+                return Err(DataFusionError::Internal(format!(
+                    "regional cut source {index} is out of range for {} prepared sources",
+                    per_source.len()
+                )));
+            };
+            let publish_grid = fused_publish_grid(local.root(), grid);
+            let mut plans = Vec::with_capacity(sources.len());
+            for source in sources {
+                let source = DiscoveredRawSource::from(source);
+                let binding = FusedSeriesBinding {
+                    grid: Arc::clone(&publish_grid),
+                    time_index: time_index.clone(),
+                    tags: source.tags,
+                    metric_name: source.metric,
+                };
+                let Some(plan) = frame_segment(local.clone(), binding, vec![source.input])
+                    .map_err(|error| {
+                        DataFusionError::Context(
+                            format!("cannot build regional segment over source {index}"),
+                            Box::new(error),
+                        )
+                    })?
+                else {
+                    return Ok(None);
+                };
+                plans.push(plan);
+            }
+            let plan = match plans.len() {
+                1 => plans.pop().expect("one regional producer"),
+                _ => LogicalPlan::Union(
+                    Union::try_new_with_loose_types(plans.into_iter().map(Arc::new).collect())
+                        .map_err(|error| {
+                            DataFusionError::Context(
+                                format!("cannot union regional segments over source {index}"),
+                                Box::new(error),
+                            )
+                        })?,
+                ),
+            };
+            producers.push((index, plan, tags));
+        }
+        for (index, plan, tags) in producers {
+            children[index] = plan;
+            source_tags[index] = tags;
+        }
+        Ok(Some(frontend))
+    }
 }
 
 /// Builds one segment's plan from a subtree without cutting again, and returns it with its output
@@ -736,13 +1599,13 @@ fn build_inner_segment(
         let (metric, time_index, tags) = per_source.get(*index)?;
         (scans, metric.clone(), time_index.clone(), tags.clone())
     } else {
-        // One binding cannot describe several sources, so each child gets its own
-        // explicit-label source.
+        // One binding cannot describe several sources, so each child that does not already answer
+        // the frame gets its own explicit-label source.
         let source_fields = tree_source_fields(&tree).ok()?;
         let mut children = Vec::with_capacity(sources.len());
         for (local_index, &source_index) in sources.iter().enumerate() {
             let scan = scans.get(local_index)?;
-            if is_sourced_plan(scan) {
+            if is_sourced_plan(scan) || is_typed_empty_input(scan) {
                 children.push(scan.clone());
                 continue;
             }
@@ -766,45 +1629,39 @@ fn build_inner_segment(
         let time_index = per_source.get(*sources.first()?)?.1.clone();
         (children, None, time_index, output_tags.clone())
     };
-    if !native_tree_supported(&tree) {
-        return None;
-    }
-    let frame = FusedSeries::series_frame_schema(&tree).ok()?;
-    let frame = DFSchema::try_from(frame.as_ref().clone()).ok()?;
-    let plan = FusedSeries::try_new_with_format(
-        Arc::from("segment"),
-        tree,
-        FusedSeriesBinding {
-            grid: segment_grid,
-            time_index: time_index.clone(),
-            tags: tags.clone(),
-            metric_name: metric.clone(),
-        },
-        inputs,
-        Arc::new(frame),
-        FusedOutputFormat::SeriesFrame,
-    )
-    .ok()?;
-    Some((
-        LogicalPlan::Extension(Extension {
-            node: Arc::new(plan),
-        }),
-        output_tags,
-    ))
+    let binding = FusedSeriesBinding {
+        grid: segment_grid,
+        time_index,
+        tags,
+        metric_name: metric,
+    };
+    let plan = match frame_segment(tree, binding, inputs) {
+        Ok(Some(plan)) => plan,
+        Ok(None) => return None,
+        Err(error) => {
+            warn!(
+                "cannot build regional segment over sources {:?}: {error}",
+                sources
+            );
+            return None;
+        }
+    };
+    Some((plan, output_tags))
 }
 
 /// Plans `tree` as several segments, or `None` when there is nothing to cut or a segment cannot be
 /// built; the caller then keeps the unsegmented plan.
 ///
 /// Nested segments publish frames for their parents; only the statement root publishes rows, named
-/// through [`FieldNames`] and [`RootSchema`].
+/// through [`FieldNames`] and [`RootSchema`]. `bare_scans` names the scans an operator-local cut
+/// may read directly; `None` makes every cut read the inputs the caller already built.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn segment_tree(
     promql: Arc<str>,
     tree: &NativeTree,
     children: &[LogicalPlan],
     source_tags: &[Vec<String>],
-    bare_scans: &[LogicalPlan],
+    bare_scans: Option<&[LogicalPlan]>,
     per_source: &[(Option<Arc<str>>, String, Vec<String>)],
     grid: &Arc<EvalGrid>,
     time_index: &str,
@@ -813,7 +1670,6 @@ pub fn segment_tree(
     format: FusedOutputFormat,
     canonical_segmentation: bool,
     root_kind: FieldKind,
-    remote_raw_boundary: bool,
     output_tags_of: OutputTags,
     field_names: FieldNames,
     root_schema: RootSchema,
@@ -824,7 +1680,18 @@ pub fn segment_tree(
     let mut current_tree = tree.clone();
     let mut current_children = children.to_vec();
     let mut current_tags = source_tags.to_vec();
-    let mut current_source_ids = (0..children.len()).map(Some).collect::<Vec<_>>();
+    // An evaluated input already names a producer, not its underlying scan. Only raw
+    // inputs may contribute their metric and time column to a subsequent binding.
+    let mut current_source_ids = vec![None; children.len()];
+    for input in tree.root().inputs() {
+        if input
+            .output
+            .samples()
+            .is_some_and(|schema| schema.eval_grid.is_none())
+        {
+            *current_source_ids.get_mut(input.source_index)? = Some(input.source_index);
+        }
+    }
     let mut first_iteration = true;
     let mut changed = false;
     loop {
@@ -863,7 +1730,6 @@ pub fn segment_tree(
                 FusedOutputFormat::SeriesFrame,
                 canonical_segmentation,
                 root_kind,
-                remote_raw_boundary,
                 output_tags_of,
                 field_names,
                 root_schema,
@@ -878,8 +1744,8 @@ pub fn segment_tree(
                 segmented_cut(cut)
             } else if first_iteration
                 && !canonical
-                && !remote_raw_boundary
                 && region_local_segment(cut)
+                && let Some(bare_scans) = bare_scans
             {
                 build_inner_segment(cut, bare_scans, per_source, grid, output_tags_of)
             } else {
@@ -1006,7 +1872,14 @@ pub fn segment_tree(
         }
         per_source.get(source).map_or_else(
             || (metric.clone(), time_index.to_string()),
-            |(metric, time, _)| (metric.clone(), time.clone()),
+            |(metric, time, _)| {
+                let time = if format == FusedOutputFormat::PlainRows {
+                    time_index.to_string()
+                } else {
+                    time.clone()
+                };
+                (metric.clone(), time)
+            },
         )
     };
     let (segment_metric, segment_time_index) = segment_binding(&current_source_ids);
@@ -1037,6 +1910,8 @@ pub fn segment_tree(
 mod tests {
     use std::sync::Arc;
 
+    use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
+    use datafusion::logical_expr::{EmptyRelation, TableScanBuilder, TableSource, Union};
     use datatypes::series::SeriesOrdering;
     use datatypes::series::samples::{FieldSpec, SeriesSchema};
     use datatypes::series::time::{EvalGrid, GridSpec};
@@ -1045,8 +1920,10 @@ mod tests {
     use crate::map::MathOp;
     use crate::native::plan::{
         AggregateKind, AggregateStage, BoundAggregate, BoundInput, BoundInstant, BoundMap,
-        Grouping, InstantValue, MapOp,
+        BoundScalar, BoundWindow, Grouping, InstantValue, MapOp,
     };
+    use crate::range_eval::{RangeFunction, RangeWindow};
+    use crate::vector_match::{BinaryMatching, BinaryOp, Cardinality, FillValues, MatchingLabels};
 
     fn grid() -> Arc<EvalGrid> {
         Arc::new(EvalGrid::try_new(GridSpec::try_new(0, 1, 4).unwrap()).unwrap())
@@ -1099,6 +1976,400 @@ mod tests {
         }
     }
 
+    fn point_count_grid(step_ms: i64, len: u64) -> Arc<EvalGrid> {
+        Arc::new(EvalGrid::try_new(GridSpec::try_new(0, step_ms, len).unwrap()).unwrap())
+    }
+
+    /// A subquery window over `inner`, which is evaluated on `input_grid`, answering on
+    /// `output_grid`.
+    fn subquery_window(
+        inner: NativeNode,
+        input_grid: &Arc<EvalGrid>,
+        output_grid: &Arc<EvalGrid>,
+        function: RangeFunction,
+    ) -> NativeNode {
+        NativeNode {
+            expr: NativeExpr::Window {
+                input: Box::new(inner),
+                op: BoundWindow {
+                    function,
+                    window: RangeWindow {
+                        range_ms: 60_000,
+                        offset_ms: 0,
+                        anchor_ms: None,
+                        modifier: None,
+                    },
+                    input_grid: Some(Arc::clone(input_grid)),
+                    output_grid: Arc::clone(output_grid),
+                },
+            },
+            output: evaluated(output_grid),
+        }
+    }
+
+    fn proven_route() -> SelectorRoute {
+        SelectorRoute {
+            whole_series: true,
+            keys_survive_metadata_drop: true,
+            colocation: None,
+        }
+    }
+
+    fn instant_on(input_grid: &Arc<EvalGrid>) -> NativeNode {
+        selection(raw_input_node(0), evaluated(input_grid))
+    }
+
+    #[derive(Debug)]
+    struct TestTableSource(SchemaRef);
+
+    impl TableSource for TestTableSource {
+        fn schema(&self) -> SchemaRef {
+            Arc::clone(&self.0)
+        }
+    }
+
+    fn table_scan(name: &str) -> LogicalPlan {
+        let schema = Arc::new(Schema::new(vec![Field::new("ts", DataType::Int64, false)]));
+        LogicalPlan::TableScan(
+            TableScanBuilder::new(name, Arc::new(TestTableSource(schema)))
+                .build()
+                .unwrap(),
+        )
+    }
+
+    fn raw_source_over(child: LogicalPlan) -> LogicalPlan {
+        LogicalPlan::Extension(Extension {
+            node: Arc::new(
+                RawSeriesSource::try_new(
+                    Arc::from("cpu"),
+                    vec!["host".to_string()],
+                    vec!["value".to_string()],
+                    child,
+                )
+                .unwrap(),
+            ),
+        })
+    }
+
+    fn table_raw_source(name: &str) -> LogicalPlan {
+        raw_source_over(table_scan(name))
+    }
+
+    fn empty_input() -> LogicalPlan {
+        LogicalPlan::EmptyRelation(EmptyRelation {
+            produce_one_row: false,
+            schema: Arc::new(DFSchema::empty()),
+        })
+    }
+
+    fn scalar_node(grid: &Arc<EvalGrid>) -> NativeNode {
+        NativeNode {
+            expr: NativeExpr::EvalTime { date: None },
+            output: NativeType::Scalar(Arc::clone(grid)),
+        }
+    }
+
+    fn row_source() -> LogicalPlan {
+        LogicalPlan::Extension(Extension {
+            node: Arc::new(
+                RowSeriesSource::try_new(
+                    Arc::from("cpu"),
+                    vec!["host".to_string()],
+                    "ts".to_string(),
+                    vec!["value".to_string()],
+                    empty_input(),
+                )
+                .unwrap(),
+            ),
+        })
+    }
+
+    fn raw_source() -> LogicalPlan {
+        raw_source_over(empty_input())
+    }
+
+    fn segment_child_of(child: LogicalPlan, grid: &Arc<EvalGrid>) -> LogicalPlan {
+        let node = selection(raw_input_node(0), evaluated(grid));
+        let (plan, _) = build_evaluated_segment(
+            Arc::from("value"),
+            &node,
+            std::slice::from_ref(&child),
+            &[vec!["host".to_string()]],
+            &[Some(0)],
+            &[(
+                Some(Arc::from("cpu")),
+                "ts".to_string(),
+                vec!["host".to_string()],
+            )],
+            grid,
+            "ts",
+            FieldKind::Float,
+            |_, tags| Some(tags.first()?.clone()),
+            |_, fields| fields.to_vec(),
+        )
+        .expect("the segment builds");
+        let LogicalPlan::Extension(extension) = plan else {
+            panic!("the segment is a FusedSeries extension");
+        };
+        let fused = extension
+            .node
+            .as_any()
+            .downcast_ref::<FusedSeries>()
+            .expect("the segment is a FusedSeries");
+        let [child] = fused.children() else {
+            panic!("the segment has one source");
+        };
+        child.clone()
+    }
+
+    #[test]
+    fn frame_segment_returns_construction_errors_as_errors() {
+        let grid = grid();
+        let binding = FusedSeriesBinding {
+            grid: Arc::clone(&grid),
+            time_index: "ts".to_string(),
+            tags: vec!["host".to_string()],
+            metric_name: Some(Arc::from("cpu")),
+        };
+        let scalar = NativeTree::try_new(scalar_node(&grid)).unwrap();
+        let error = frame_segment(scalar, binding.clone(), vec![raw_source()])
+            .expect_err("a scalar segment cannot declare a frame schema");
+        assert!(error.to_string().contains("scalar root"), "{error}");
+
+        let raw_tree = NativeTree::try_new(raw_input_node(0)).unwrap();
+        assert!(
+            frame_segment(raw_tree, binding, vec![raw_source()])
+                .expect("an unsupported tree is not an error")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn into_frontend_rejects_a_length_mismatch_and_an_out_of_range_cut() {
+        let grid = grid();
+        let mut children = vec![raw_source()];
+        let mut source_tags = vec![vec!["host".to_string()], vec!["host".to_string()]];
+        let mismatch = RegionalPlacement {
+            frontend: Some(NativeTree::try_new(scalar_node(&grid)).unwrap()),
+            cuts: Vec::new(),
+            regional_pair: false,
+        };
+        let error = mismatch
+            .into_frontend(&mut children, &mut source_tags, &[], &grid, |_, tags| {
+                Some(tags.first()?.clone())
+            })
+            .expect_err("a child/tag length mismatch is a planner bug");
+        assert!(error.to_string().contains("source tag lists"), "{error}");
+
+        let mut source_tags = vec![vec!["host".to_string()]];
+        let out_of_range = RegionalPlacement {
+            frontend: Some(NativeTree::try_new(scalar_node(&grid)).unwrap()),
+            cuts: vec![(1, selection(raw_input_node(1), evaluated(&grid)))],
+            regional_pair: false,
+        };
+        let error = out_of_range
+            .into_frontend(
+                &mut children,
+                &mut source_tags,
+                &[(
+                    Some(Arc::from("cpu")),
+                    "ts".to_string(),
+                    vec!["host".to_string()],
+                )],
+                &grid,
+                |_, tags| Some(tags.first()?.clone()),
+            )
+            .expect_err("a cut naming a missing child is a planner bug");
+        assert!(
+            error.to_string().contains("source 1 is out of range"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn into_frontend_propagates_a_failed_producer() {
+        let grid = grid();
+        let mut children = vec![table_raw_source("a"), table_raw_source("b")];
+        let mut source_tags = vec![vec!["host".to_string()], vec!["host".to_string()]];
+        let original_children = children.clone();
+        let original_tags = source_tags.clone();
+        let per_source = vec![
+            (
+                Some(Arc::from("cpu")),
+                "ts".to_string(),
+                vec!["host".to_string()],
+            );
+            2
+        ];
+        let placement = RegionalPlacement {
+            frontend: Some(NativeTree::try_new(scalar_node(&grid)).unwrap()),
+            cuts: vec![
+                (0, selection(raw_input_node(0), evaluated(&grid))),
+                (1, scalar_node(&grid)),
+            ],
+            regional_pair: false,
+        };
+        let error = placement
+            .into_frontend(
+                &mut children,
+                &mut source_tags,
+                &per_source,
+                &grid,
+                |_, _| Some(vec!["renamed_host".to_string()]),
+            )
+            .expect_err("a failed second producer must not be discarded");
+        let message = error.to_string();
+        assert!(message.contains("source 1"), "{message}");
+        assert!(message.contains("scalar root"), "{message}");
+        assert_eq!(children, original_children);
+        assert_eq!(source_tags, original_tags);
+    }
+
+    #[test]
+    fn a_sourced_plan_is_not_wrapped_in_another_source() {
+        let grid = grid();
+        let row = row_source();
+        let raw = raw_source();
+        let union = LogicalPlan::Union(
+            Union::try_new(vec![Arc::new(row.clone()), Arc::new(row.clone())]).unwrap(),
+        );
+        let table = LogicalPlan::EmptyRelation(EmptyRelation {
+            produce_one_row: true,
+            schema: Arc::new(DFSchema::empty()),
+        });
+        assert!(!is_sourced_plan(&table));
+
+        assert_eq!(segment_child_of(row.clone(), &grid), row);
+        assert_eq!(segment_child_of(raw.clone(), &grid), raw);
+        assert_eq!(segment_child_of(union.clone(), &grid), union);
+    }
+
+    #[test]
+    fn discovered_raw_sources_rejects_a_union_over_two_tables() {
+        let same_table = LogicalPlan::Union(
+            Union::try_new(vec![
+                Arc::new(table_raw_source("a")),
+                Arc::new(table_raw_source("a")),
+            ])
+            .unwrap(),
+        );
+        assert_eq!(
+            2,
+            discovered_raw_sources(&same_table)
+                .expect("a union over one physical table yields one input per source")
+                .len()
+        );
+        let two_tables = LogicalPlan::Union(
+            Union::try_new(vec![
+                Arc::new(table_raw_source("a")),
+                Arc::new(table_raw_source("b")),
+            ])
+            .unwrap(),
+        );
+        assert!(
+            discovered_raw_sources(&two_tables).is_none(),
+            "a union over two physical tables is not one discovered selector's source"
+        );
+    }
+
+    fn raw_input_node(source_index: usize) -> NativeNode {
+        let raw = NativeType::Samples(Arc::new(SeriesSchema {
+            fields: vec![FieldSpec {
+                name: Arc::from("value"),
+            }]
+            .into(),
+            eval_grid: None,
+        }));
+        NativeNode {
+            expr: NativeExpr::Input(BoundInput {
+                source_index,
+                output: raw.clone(),
+                ordering: SeriesOrdering::Contiguous,
+                time_unit: Default::default(),
+            }),
+            output: raw,
+        }
+    }
+
+    #[test]
+    fn regional_placement_cuts_both_operands_when_the_match_key_is_computed() {
+        let grid = grid();
+        let binary = |left, op, labels, right| NativeNode {
+            expr: NativeExpr::Binary {
+                left: Box::new(left),
+                right: Box::new(right),
+                matching: BinaryMatching {
+                    op,
+                    return_bool: false,
+                    labels,
+                    cardinality: Cardinality::OneToOne,
+                    fill: FillValues::default(),
+                },
+            },
+            output: evaluated(&grid),
+        };
+        let product = |source| {
+            binary(
+                selection(raw_input_node(source), evaluated(&grid)),
+                BinaryOp::Mul,
+                MatchingLabels::Ignoring(vec![]),
+                NativeNode {
+                    expr: NativeExpr::Scalar(BoundScalar { value: 2.0 }),
+                    output: NativeType::Scalar(Arc::clone(&grid)),
+                },
+            )
+        };
+        let route = SelectorRoute {
+            colocation: Some(ColocationRoute {
+                table_id: 1,
+                partition_keys: vec!["host".to_string()].into(),
+            }),
+            ..proven_route()
+        };
+        let routes = [route.clone(), route];
+        let tags = vec![vec![METRIC_NAME.to_string(), "host".to_string()]; 2];
+        let place = |labels| {
+            let root = binary(
+                product(0),
+                BinaryOp::Add,
+                MatchingLabels::On(labels),
+                product(1),
+            );
+            regional_placement(&NativeTree::try_new(root).unwrap(), &routes, &tags, false)
+                .unwrap()
+                .unwrap()
+        };
+        let cut = place(vec![Arc::from(METRIC_NAME), Arc::from("host")]);
+        assert!(!cut.is_regional_pair());
+        assert!(
+            matches!(cut.cuts.as_slice(), [(0, left), (1, right)] if exportable(left) && exportable(right))
+        );
+        assert!(place(vec![Arc::from("host")]).is_regional_pair());
+    }
+
+    #[test]
+    fn regional_placement_evaluates_an_instant_prefix_over_proven_raw_input() {
+        let grid = grid();
+        let instant = selection(raw_input_node(0), evaluated(&grid));
+        let tree = NativeTree::try_new(instant).unwrap();
+        let placement = regional_placement(
+            &tree,
+            &[SelectorRoute {
+                whole_series: true,
+                keys_survive_metadata_drop: true,
+                ..Default::default()
+            }],
+            &[],
+            true,
+        )
+        .unwrap()
+        .expect("an instant selection over a proven raw input places in the region");
+        assert!(
+            placement.at_root(),
+            "the whole per-series instant prefix is one regional producer"
+        );
+    }
+
     #[test]
     fn a_fold_that_reads_its_parameter_is_a_global_consumer() {
         let grid = grid();
@@ -1139,6 +2410,471 @@ mod tests {
         assert!(
             !contains_global_consumer(&map_over(selection(source, output))),
             "a selection is not a whole-vector consumer"
+        );
+    }
+
+    #[test]
+    fn regional_placement_folds_a_subquery_window_when_its_grid_is_no_larger() {
+        let input_grid = grid();
+        let coarse = point_count_grid(2, 2);
+        let equal = point_count_grid(2, 4);
+        let wider = point_count_grid(1, 8);
+        let routes = [proven_route()];
+        let window_tree = |output_grid: &Arc<EvalGrid>| {
+            NativeTree::try_new(subquery_window(
+                instant_on(&input_grid),
+                &input_grid,
+                output_grid,
+                RangeFunction::MaxOverTime,
+            ))
+            .unwrap()
+        };
+
+        for (output_grid, message) in [
+            (
+                &coarse,
+                "a smaller output grid folds where its input is read",
+            ),
+            (
+                &equal,
+                "an equal output grid point count folds on the regions too",
+            ),
+        ] {
+            let placed = regional_placement(&window_tree(output_grid), &routes, &[], true)
+                .unwrap()
+                .expect("a proven subquery window places");
+            assert!(placed.at_root(), "{message}");
+            assert!(placed.cuts.is_empty(), "{message}");
+        }
+
+        let placement = regional_placement(&window_tree(&wider), &routes, &[], true)
+            .unwrap()
+            .expect("the inner evaluated prefix still places");
+        assert!(
+            !placement.at_root(),
+            "a wider output grid keeps the inner cut"
+        );
+        assert!(
+            matches!(placement.cuts.as_slice(), [(0, cut)] if matches!(cut.expr, NativeExpr::Instant { .. })),
+            "the boundary is the evaluated input grid the window folds"
+        );
+        let frontend = placement
+            .frontend
+            .as_ref()
+            .expect("the outer window stays above the cut");
+        assert!(matches!(frontend.root().expr, NativeExpr::Window { .. }));
+    }
+
+    #[test]
+    fn regional_placement_keeps_the_inner_cut_when_a_metadata_drop_is_unsafe() {
+        let input_grid = grid();
+        let coarse = point_count_grid(2, 2);
+        let routes = [SelectorRoute {
+            whole_series: true,
+            keys_survive_metadata_drop: false,
+            colocation: None,
+        }];
+        let window_tree = |function| {
+            NativeTree::try_new(subquery_window(
+                instant_on(&input_grid),
+                &input_grid,
+                &coarse,
+                function,
+            ))
+            .unwrap()
+        };
+
+        let kept = regional_placement(&window_tree(RangeFunction::MaxOverTime), &routes, &[], true)
+            .unwrap()
+            .expect("the inner evaluated prefix places without the name");
+        assert!(
+            !kept.at_root(),
+            "a name-dropping window whose keys collide stays above the cut"
+        );
+        assert!(
+            matches!(kept.cuts.as_slice(), [(0, cut)] if matches!(cut.expr, NativeExpr::Instant { .. })),
+            "the inner evaluated grid stays the boundary"
+        );
+
+        let kept_name = regional_placement(
+            &window_tree(RangeFunction::LastOverTime),
+            &routes,
+            &[],
+            true,
+        )
+        .unwrap()
+        .expect("a name-keeping window folds where its input is read");
+        assert!(
+            kept_name.at_root(),
+            "`last_over_time` keeps the name, so no key is dropped"
+        );
+    }
+
+    #[test]
+    fn regional_placement_folds_a_nested_name_keeping_window_chain_by_its_grids() {
+        let inner_grid = point_count_grid(60_000, 8);
+        let middle_grid = point_count_grid(60_000, 4);
+        let coarse = point_count_grid(60_000, 2);
+        let routes = [proven_route()];
+        let chain = |output_grid: &Arc<EvalGrid>| {
+            NativeTree::try_new(subquery_window(
+                subquery_window(
+                    instant_on(&inner_grid),
+                    &inner_grid,
+                    &middle_grid,
+                    RangeFunction::LastOverTime,
+                ),
+                &middle_grid,
+                output_grid,
+                RangeFunction::MaxOverTime,
+            ))
+            .unwrap()
+        };
+
+        let folded = regional_placement(&chain(&coarse), &routes, &[], true)
+            .unwrap()
+            .expect("a name-keeping window chain places");
+        assert!(
+            folded.at_root(),
+            "each window in the chain shrinks the grid it publishes"
+        );
+        assert!(folded.cuts.is_empty());
+
+        let tied = regional_placement(&chain(&middle_grid), &routes, &[], true)
+            .unwrap()
+            .expect("an equal-grid outer window joins the chain");
+        assert!(
+            tied.at_root(),
+            "an outer grid with the same grid point count joins the regional chain"
+        );
+        assert!(tied.cuts.is_empty());
+
+        let placement = regional_placement(&chain(&inner_grid), &routes, &[], true)
+            .unwrap()
+            .expect("the name-keeping inner window still places");
+        assert!(
+            !placement.at_root(),
+            "an outer grid wider than its input keeps the inner boundary"
+        );
+        assert!(
+            matches!(
+                placement.cuts.as_slice(),
+                [(0, cut)]
+                    if matches!(&cut.expr, NativeExpr::Window { input, .. }
+                        if matches!(input.expr, NativeExpr::Instant { .. }))
+            ),
+            "the inner window, not the finer evaluated grid it folds, is the boundary"
+        );
+    }
+
+    #[test]
+    fn regional_placement_cuts_a_non_monotonic_window_chain_at_its_cheapest_boundary() {
+        let inner_grid = point_count_grid(60_000, 10);
+        let wide = point_count_grid(60_000, 100);
+        let coarse = point_count_grid(60_000, 2);
+        let too_wide = point_count_grid(60_000, 200);
+        let middle = point_count_grid(60_000, 20);
+        let routes = [proven_route()];
+        let chain = |outer_grid: &Arc<EvalGrid>| {
+            NativeTree::try_new(subquery_window(
+                subquery_window(
+                    instant_on(&inner_grid),
+                    &inner_grid,
+                    &wide,
+                    RangeFunction::LastOverTime,
+                ),
+                &wide,
+                outer_grid,
+                RangeFunction::MaxOverTime,
+            ))
+            .unwrap()
+        };
+
+        let folded = regional_placement(&chain(&coarse), &routes, &[], true)
+            .unwrap()
+            .expect("a proven window chain places");
+        assert!(
+            folded.at_root(),
+            "the outer grid is cheaper than the evaluated input grid below the wider window"
+        );
+        assert!(folded.cuts.is_empty());
+
+        let kept = regional_placement(&chain(&middle), &routes, &[], true)
+            .unwrap()
+            .expect("a chain with a 20-point outer grid still places");
+        assert!(
+            !kept.at_root(),
+            "a 20-point outer grid does not beat the 10-point evaluated grid"
+        );
+        assert!(
+            matches!(
+                kept.cuts.as_slice(),
+                [(0, cut)]
+                    if matches!(cut.expr, NativeExpr::Instant { .. })
+                        && cut.output.grid().is_some_and(|grid| grid.spec().len == 10)
+            ),
+            "the cut hands over the evaluated 10-point grid, not the wider window or its 20-point consumer"
+        );
+
+        let growing = regional_placement(&chain(&too_wide), &routes, &[], true)
+            .unwrap()
+            .expect("a chain whose grids only widen still places its cheapest cut");
+        assert!(!growing.at_root());
+        assert!(
+            matches!(growing.cuts.as_slice(), [(0, cut)] if matches!(cut.expr, NativeExpr::Instant { .. })),
+            "no window on the chain beats the evaluated grid, so it stays the boundary"
+        );
+        let frontend = growing
+            .frontend
+            .as_ref()
+            .expect("both windows stay above the cut");
+        assert!(
+            matches!(&frontend.root().expr, NativeExpr::Window { input, .. }
+                if matches!(&input.expr, NativeExpr::Window { input, .. }
+                    if matches!(input.expr, NativeExpr::Input(_)))),
+            "the frames enter the inner window first"
+        );
+    }
+
+    #[test]
+    fn regional_placement_tracks_a_deeper_boundary_through_a_filtering_comparison() {
+        let inner_grid = point_count_grid(60_000, 10);
+        let wide = point_count_grid(60_000, 100);
+        let routes = [proven_route()];
+        let window = subquery_window(
+            instant_on(&inner_grid),
+            &inner_grid,
+            &wide,
+            RangeFunction::LastOverTime,
+        );
+        let comparison = NativeNode {
+            expr: NativeExpr::Binary {
+                left: Box::new(window),
+                right: Box::new(NativeNode {
+                    expr: NativeExpr::Scalar(BoundScalar { value: 0.0 }),
+                    output: NativeType::Scalar(Arc::clone(&wide)),
+                }),
+                matching: BinaryMatching {
+                    op: BinaryOp::Gt,
+                    return_bool: false,
+                    labels: MatchingLabels::Ignoring(Vec::new()),
+                    cardinality: Cardinality::OneToOne,
+                    fill: FillValues::default(),
+                },
+            },
+            output: evaluated(&wide),
+        };
+        let placement = regional_placement(
+            &NativeTree::try_new(comparison).unwrap(),
+            &routes,
+            &[],
+            true,
+        )
+        .unwrap()
+        .expect("the evaluated grid below the comparison places");
+        assert!(
+            !placement.at_root(),
+            "the comparison keeps the boundary the window chose below it"
+        );
+        assert!(
+            matches!(placement.cuts.as_slice(), [(0, cut)] if matches!(cut.expr, NativeExpr::Instant { .. })),
+            "the cut stays at the evaluated grid, not the wider window output"
+        );
+    }
+
+    #[test]
+    fn regional_placement_tracks_a_deeper_boundary_through_a_scalar_on_the_left() {
+        let inner_grid = point_count_grid(60_000, 10);
+        let wide = point_count_grid(60_000, 100);
+        let routes = [proven_route()];
+        let window = subquery_window(
+            instant_on(&inner_grid),
+            &inner_grid,
+            &wide,
+            RangeFunction::LastOverTime,
+        );
+        let product = NativeNode {
+            expr: NativeExpr::Binary {
+                left: Box::new(NativeNode {
+                    expr: NativeExpr::Scalar(BoundScalar { value: 2.0 }),
+                    output: NativeType::Scalar(Arc::clone(&wide)),
+                }),
+                right: Box::new(window),
+                matching: BinaryMatching {
+                    op: BinaryOp::Mul,
+                    return_bool: false,
+                    labels: MatchingLabels::Ignoring(Vec::new()),
+                    cardinality: Cardinality::OneToOne,
+                    fill: FillValues::default(),
+                },
+            },
+            output: evaluated(&wide),
+        };
+        let placement =
+            regional_placement(&NativeTree::try_new(product).unwrap(), &routes, &[], true)
+                .unwrap()
+                .expect("the evaluated grid below a scalar-left multiplication places");
+        assert!(
+            !placement.at_root(),
+            "the multiplication keeps the boundary the window chose below it"
+        );
+        assert!(
+            matches!(placement.cuts.as_slice(), [(0, cut)] if matches!(cut.expr, NativeExpr::Instant { .. })),
+            "the cut follows the sample operand, not the scalar on the left"
+        );
+        let frontend = placement
+            .frontend
+            .as_ref()
+            .expect("the multiplication stays above the cut");
+        assert!(
+            matches!(&frontend.root().expr, NativeExpr::Binary { left, right, .. }
+                if matches!(left.expr, NativeExpr::Scalar(_))
+                    && matches!(&right.expr, NativeExpr::Window { input, .. }
+                        if matches!(input.expr, NativeExpr::Input(_)))),
+            "the frames enter the window to the scalar's right"
+        );
+    }
+
+    #[test]
+    fn regional_placement_keeps_the_inner_cut_when_the_outer_window_reads_across_series() {
+        let input_grid = grid();
+        let coarse = point_count_grid(2, 2);
+        // `max_over_time(rate(x[5m])[1h:15s])`: the raw window below makes the outer window read
+        // across series, so no region may run the outer window and the inner window stays the cut.
+        let inner = NativeNode {
+            expr: NativeExpr::Window {
+                input: Box::new(raw_input_node(0)),
+                op: BoundWindow {
+                    function: RangeFunction::Rate,
+                    window: RangeWindow {
+                        range_ms: 300_000,
+                        offset_ms: 0,
+                        anchor_ms: None,
+                        modifier: None,
+                    },
+                    input_grid: None,
+                    output_grid: Arc::clone(&input_grid),
+                },
+            },
+            output: evaluated(&input_grid),
+        };
+        let tree = NativeTree::try_new(subquery_window(
+            inner,
+            &input_grid,
+            &coarse,
+            RangeFunction::MaxOverTime,
+        ))
+        .unwrap();
+        assert!(
+            !region_local_segment(tree.root()),
+            "the outer window folds an input that may hand over fragments"
+        );
+        let placement = regional_placement(&tree, &[proven_route()], &[], true)
+            .unwrap()
+            .expect("the inner raw window still places");
+        assert!(!placement.at_root());
+        assert!(
+            matches!(placement.cuts.as_slice(), [(0, cut)] if matches!(cut.expr, NativeExpr::Window { .. })),
+            "the raw window stays the regional boundary"
+        );
+    }
+
+    #[test]
+    fn regional_placement_leaves_an_unproven_subquery_window_alone() {
+        let input_grid = grid();
+        let coarse = point_count_grid(2, 2);
+        let tree = NativeTree::try_new(subquery_window(
+            instant_on(&input_grid),
+            &input_grid,
+            &coarse,
+            RangeFunction::MaxOverTime,
+        ))
+        .unwrap();
+        let placement = regional_placement(
+            &tree,
+            &[SelectorRoute {
+                whole_series: false,
+                keys_survive_metadata_drop: true,
+                colocation: None,
+            }],
+            &[],
+            true,
+        )
+        .unwrap();
+        assert!(
+            placement.is_none(),
+            "a route that may split a series has no per-series prefix to place"
+        );
+    }
+
+    #[test]
+    fn regional_placement_propagates_a_subquery_window_proof_through_pointwise_chain() {
+        let input_grid = grid();
+        let coarse = point_count_grid(2, 2);
+        let routes = [proven_route()];
+        let window = |output_grid: &Arc<EvalGrid>| {
+            subquery_window(
+                instant_on(&input_grid),
+                &input_grid,
+                output_grid,
+                RangeFunction::MaxOverTime,
+            )
+        };
+
+        let placed = regional_placement(
+            &NativeTree::try_new(map_over(window(&coarse))).unwrap(),
+            &routes,
+            &[],
+            true,
+        )
+        .unwrap()
+        .expect("a pointwise parent keeps the window's proof");
+        assert!(placed.at_root(), "the map folds with the window it wraps");
+
+        let aggregate = |output_grid: &Arc<EvalGrid>| NativeNode {
+            expr: NativeExpr::Aggregate {
+                input: Box::new(map_over(window(output_grid))),
+                op: BoundAggregate {
+                    kind: AggregateKind::Sum,
+                    group: Grouping::By(Arc::from([])),
+                    stage: AggregateStage::Complete,
+                    field_kind: FieldKind::Float,
+                },
+            },
+            output: evaluated(output_grid),
+        };
+        let gathered = regional_placement(
+            &NativeTree::try_new(aggregate(&coarse)).unwrap(),
+            &routes,
+            &[],
+            true,
+        )
+        .unwrap()
+        .expect("the per-series prefix below the aggregate places");
+        assert!(!gathered.at_root());
+        let frontend = gathered
+            .frontend
+            .as_ref()
+            .expect("the aggregate gathers in the frontend");
+        assert!(matches!(frontend.root().expr, NativeExpr::Aggregate { .. }));
+        assert_eq!(gathered.cuts.len(), 1);
+        assert!(
+            matches!(&gathered.cuts[0].1.expr, NativeExpr::Map { input, .. } if matches!(input.expr, NativeExpr::Window { .. })),
+            "the cut is the map over the outer window, not the inner evaluated grid"
+        );
+
+        let wider = point_count_grid(1, 8);
+        let gathered_inner = regional_placement(
+            &NativeTree::try_new(aggregate(&wider)).unwrap(),
+            &routes,
+            &[],
+            true,
+        )
+        .unwrap()
+        .expect("the inner evaluated prefix still places below the aggregate");
+        assert!(
+            matches!(gathered_inner.cuts.as_slice(), [(0, cut)] if matches!(cut.expr, NativeExpr::Instant { .. })),
+            "a wider output grid keeps the inner cut in a nested placement as well"
         );
     }
 }

@@ -48,7 +48,7 @@ def _value(text: str) -> str:
 
 
 def parse_env(text: str) -> dict[str, str]:
-    """Parse the three managed keys, without validating their values."""
+    """Read image settings, including the optional read-only platform preference."""
     lines = text.splitlines()
     result: dict[str, str] = {}
     for number, original in enumerate(lines, 1):
@@ -62,7 +62,7 @@ def parse_env(text: str) -> dict[str, str]:
         if not separator:
             continue
         key = key.strip()
-        if key in MANAGED_KEYS:
+        if key in MANAGED_KEYS or key == "IMAGE_PLATFORM":
             try:
                 result[key] = _value(raw)
             except ValueError as error:

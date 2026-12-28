@@ -392,6 +392,14 @@ pub enum Error {
         location: Location,
     },
 
+    #[cfg(feature = "enterprise")]
+    #[snafu(display("Failed to set default KLL index option"))]
+    SetKllIndexOption {
+        source: datatypes::error::Error,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Failed to set SKIPPING index option"))]
     SetSkippingIndexOption {
         source: datatypes::error::Error,
@@ -472,6 +480,8 @@ impl ErrorExt for Error {
             | UnsupportedRegionRequest { .. } => StatusCode::Unsupported,
             MissingFiles { .. } => StatusCode::StorageUnavailable,
 
+            #[cfg(feature = "enterprise")]
+            SetKllIndexOption { .. } => StatusCode::Unexpected,
             DeserializeColumnMetadata { .. }
             | SerializeColumnMetadata { .. }
             | DecodeColumnValue { .. }
