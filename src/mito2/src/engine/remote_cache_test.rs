@@ -77,6 +77,7 @@ fn plugins_with(cache: &Arc<InMemoryRemoteCache>) -> Plugins {
 async fn test_remote_cache_parquet_flush(
     #[values(false, true)] staged: bool,
     #[values(false, true)] encoded: bool,
+    #[values(false, true)] cache_metadata: bool,
 ) {
     use common_base::readable_size::ReadableSize;
 
@@ -91,7 +92,11 @@ async fn test_remote_cache_parquet_flush(
             MitoConfig {
                 enable_write_cache: staged,
                 page_cache_size: ReadableSize(0),
-                sst_meta_cache_size: ReadableSize(0),
+                sst_meta_cache_size: if cache_metadata {
+                    ReadableSize::mb(8)
+                } else {
+                    ReadableSize(0)
+                },
                 ..Default::default()
             },
             plugins_with(&memory),
@@ -204,6 +209,15 @@ async fn test_remote_cache_parquet_flush(
     };
     wait_cached(sentinel).await;
     assert!(disk.get(key).await.is_none());
+    // The next scan must refill on a full data miss even if the footer is still hot.
+    assert_eq!(
+        engine
+            .cache_manager()
+            .get_parquet_meta_data_from_mem_cache(file.file_id())
+            .await
+            .is_some(),
+        cache_metadata
+    );
     memory.stop_answering();
     assert_eq!(scan().await, expected);
     wait_cached(key).await;

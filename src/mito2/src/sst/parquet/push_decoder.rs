@@ -46,12 +46,45 @@ use crate::error::{
 };
 use crate::metrics::{READ_AHEAD_BYTES, READ_STAGE_ELAPSED, READ_STAGE_FETCH_PAGES};
 use crate::sst::byte_range;
-use crate::sst::file::RegionFileId;
 #[cfg(feature = "enterprise")]
-use crate::sst::parquet::reader::ParquetRefill;
+use crate::sst::file::FileHandle;
+use crate::sst::file::RegionFileId;
 #[cfg(feature = "enterprise")]
 use crate::sst::parquet::row_group::compute_total_range_size_with_gap;
 use crate::sst::parquet::row_group::{ParquetFetchMetrics, compute_total_range_size};
+
+/// Shares one best-effort refill across all row groups and read-ahead fetches of a file scan.
+#[cfg(feature = "enterprise")]
+pub(crate) struct ParquetRefill {
+    pin: FileHandle,
+    queued: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(feature = "enterprise")]
+impl ParquetRefill {
+    pub(crate) fn new(pin: FileHandle) -> Self {
+        Self {
+            pin,
+            queued: false.into(),
+        }
+    }
+
+    fn queue_once(&self, fetcher: &SstParquetRangeFetcher, key: IndexKey) {
+        let Some(cache) = fetcher.cache_strategy.write_cache() else {
+            return;
+        };
+        if self.queued.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        cache.file_cache().queue_download(
+            key,
+            fetcher.file_path.clone(),
+            fetcher.object_store.clone(),
+            self.pin.meta_ref().file_size,
+            Some(self.pin.clone()),
+        );
+    }
+}
 
 /// Fetches parquet byte ranges through Greptime's cache hierarchy.
 ///
@@ -111,7 +144,7 @@ impl SstParquetRangeFetcher {
 
     /// Reads data ranges from the shared cache before the object store.
     #[cfg(feature = "enterprise")]
-    pub(super) fn with_remote_read(
+    pub(crate) fn with_remote_read(
         mut self,
         remote: Option<RemoteReadTarget>,
         local_refill: Option<Arc<ParquetRefill>>,
@@ -119,22 +152,6 @@ impl SstParquetRangeFetcher {
         self.remote = remote;
         self.local_refill = local_refill;
         self
-    }
-
-    #[cfg(feature = "enterprise")]
-    fn queue_refill(&self, key: IndexKey) {
-        if let Some(refill) = &self.local_refill
-            && let Some(cache) = self.cache_strategy.write_cache()
-            && !refill.queued.swap(true, Ordering::Relaxed)
-        {
-            cache.file_cache().queue_download(
-                key,
-                self.file_path.clone(),
-                self.object_store.clone(),
-                refill.pin.meta_ref().file_size,
-                Some(refill.pin.clone()),
-            );
-        }
     }
 
     /// Serves the decoder's first fetch from `prefetched` when it covers the same ranges.
@@ -489,7 +506,9 @@ impl ParquetRangeReader<'_> {
                 let gap = if shared.iter().flatten().any(|bytes| !bytes.is_empty()) {
                     0
                 } else {
-                    fetcher.queue_refill(key);
+                    if let Some(refill) = &fetcher.local_refill {
+                        refill.queue_once(fetcher, key);
+                    }
                     byte_range::MERGE_GAP
                 };
                 let _timer = READ_STAGE_ELAPSED
@@ -994,7 +1013,7 @@ mod tests {
 
         use crate::cache::CacheManager;
         use crate::cache::test_util::{InMemoryRemoteCache, test_remote_object};
-        use crate::sst::file::{FileHandle, FileMeta};
+        use crate::sst::file::FileMeta;
         use crate::test_util::{TestEnv, new_noop_file_purger};
 
         let env = TestEnv::new().await;
@@ -1019,10 +1038,7 @@ mod tests {
         );
         let id = pin.file_id();
         let key = IndexKey::new(id.region_id(), id.file_id(), FileType::Parquet);
-        let refill = Arc::new(ParquetRefill {
-            pin,
-            queued: false.into(),
-        });
+        let refill = Arc::new(ParquetRefill::new(pin));
         let manager = CacheManager::builder()
             .write_cache(Some(write_cache))
             .remote_cache(Some(cache.clone()))

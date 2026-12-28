@@ -99,11 +99,15 @@ use crate::sst::parquet::prefilter::{
     PrefilterContextBuilder, build_reader_filter_plan, execute_prefilter,
     has_cached_prefilter_result, identity_row_selection, prefilter_read_projection,
 };
+#[cfg(feature = "enterprise")]
+use crate::sst::parquet::push_decoder::ParquetRefill;
 use crate::sst::parquet::push_decoder::{
     PrefetchedRanges, SstParquetRangeFetcher, build_sst_parquet_record_batch_stream,
     first_fetch_ranges,
 };
 use crate::sst::parquet::read_columns::{ProjectionMaskPlan, build_projection_plan};
+#[cfg(feature = "enterprise")]
+use crate::sst::parquet::row_group;
 use crate::sst::parquet::row_group::ParquetFetchMetrics;
 use crate::sst::parquet::row_selection::RowGroupSelection;
 use crate::sst::parquet::stats::RowGroupPruningStats;
@@ -761,26 +765,22 @@ impl ParquetReaderBuilder {
         } else {
             self.remote_read.clone()
         };
-        // Only an ordinary scan with a disk cache can refill. When shared reads
-        // are enabled, wait for the data ranges rather than racing them to storage.
-        let refill = cache_miss && !selection.is_empty();
+        // With shared reads, data misses decide refill even when metadata is cached.
         #[cfg(feature = "enterprise")]
-        let local_refill = if refill
+        let local_refill = if !selection.is_empty()
             && remote_read.is_some()
             && let CacheStrategy::EnableAll(manager) = &self.cache_strategy
             && manager.remote_cache().is_some()
             && manager.write_cache().is_some()
         {
-            Some(Arc::new(ParquetRefill {
-                pin: self.file_handle.clone(),
-                queued: false.into(),
-            }))
+            Some(Arc::new(ParquetRefill::new(self.file_handle.clone())))
         } else {
             None
         };
+        let refill_on_metadata_miss = cache_miss && !selection.is_empty();
         #[cfg(feature = "enterprise")]
-        let refill = refill && local_refill.is_none();
-        if refill {
+        let refill_on_metadata_miss = refill_on_metadata_miss && local_refill.is_none();
+        if refill_on_metadata_miss {
             use crate::cache::file_cache::{FileType, IndexKey};
             let index_key = IndexKey::new(
                 self.file_handle.region_id(),
@@ -1958,14 +1958,6 @@ impl ReaderMetrics {
     }
 }
 
-/// The first batch that misses both caches triggers a single best-effort download
-/// across all row groups and read-ahead fetches for this file scan.
-#[cfg(feature = "enterprise")]
-pub(super) struct ParquetRefill {
-    pub(super) pin: FileHandle,
-    pub(super) queued: std::sync::atomic::AtomicBool,
-}
-
 /// Builder to build a parquet record batch stream for a row group.
 pub(crate) struct RowGroupReaderBuilder {
     /// SST file to read.
@@ -2233,7 +2225,7 @@ impl RowGroupReaderBuilder {
             charge.max(
                 ranges
                     .iter()
-                    .map(|r| super::row_group::align_to_pooled_buf_size(r.end - r.start))
+                    .map(|r| row_group::align_to_pooled_buf_size(r.end - r.start))
                     .sum(),
             )
         } else {

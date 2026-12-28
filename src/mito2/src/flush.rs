@@ -1093,7 +1093,7 @@ impl MemtableSstWriter {
             cache_window_start,
             time_window_size,
             // Allow two default 8 MiB staging reads without growing with user buffer sizes.
-            max_pending_bytes: 16 * 1024 * 1024,
+            max_pending_bytes: 2 * crate::sst::DEFAULT_WRITE_BUFFER_SIZE.as_bytes() as usize,
             queue_capacity: DEFAULT_BYPASS_QUEUE_CAPACITY,
         }))
     }
