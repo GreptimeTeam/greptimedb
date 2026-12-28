@@ -33,6 +33,8 @@ pub struct NativeIndexReader<'a, R> {
     source: &'a R,
     /// End of the frames that addresses may point into.
     frames_end: u64,
+    /// Frame bytes immediately before `frames_end`, shared with the footer read.
+    frame_tail: Bytes,
     /// Row count of the SST; every row id in a posting is below it.
     rows: u32,
     /// Terms were indexed as written, without lowercasing.
@@ -53,7 +55,7 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
             return Err(invalid("blob too small"));
         }
         let tail_start = size.saturating_sub(FOOTER_READ_BYTES);
-        let tail = source.read(tail_start..size).await.context(IoSnafu)?;
+        let mut tail = source.read(tail_start..size).await.context(IoSnafu)?;
         if tail.len() as u64 != size - tail_start {
             return Err(invalid("short read"));
         }
@@ -63,10 +65,12 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
         if range.end != frames_end || address & DIRECT != 0 {
             return Err(invalid("footer address out of range"));
         }
-        let footer = if range.start >= tail_start {
-            tail.slice((range.start - tail_start) as usize..(frames_end - tail_start) as usize)
+        let (footer, frame_tail) = if range.start >= tail_start {
+            let mut footer = tail.split_off((range.start - tail_start) as usize);
+            footer.truncate((range.end - range.start) as usize);
+            (footer, tail)
         } else {
-            read_exact(source, range.clone()).await?
+            (read_exact(source, range.clone()).await?, Bytes::new())
         };
         let mut content = frame_content(&footer)?;
         if take(&mut content, 1)?[0] != FORMAT_VERSION {
@@ -92,6 +96,7 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
         Ok(Self {
             source,
             frames_end: range.start,
+            frame_tail,
             rows: written_rows,
             case_sensitive,
             regular,
@@ -187,7 +192,16 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
 
     /// Reads and verifies a frame, returning its content.
     async fn read_frame(&self, address: u64) -> Result<Bytes> {
-        let frame = read_exact(self.source, frame_range(address, self.frames_end)?).await?;
+        let range = frame_range(address, self.frames_end)?;
+        let tail_start = self.frames_end - self.frame_tail.len() as u64;
+        // The validated range ends at or before frames_end. Read a straddling
+        // frame in full so checksum verification always sees a single slice.
+        let frame = if range.start >= tail_start {
+            self.frame_tail
+                .slice((range.start - tail_start) as usize..(range.end - tail_start) as usize)
+        } else {
+            read_exact(self.source, range).await?
+        };
         let len = frame_content(&frame)?.len();
         Ok(frame.slice(..len))
     }
