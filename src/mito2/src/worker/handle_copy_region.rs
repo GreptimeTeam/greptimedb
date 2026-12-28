@@ -191,12 +191,11 @@ impl<S> RegionWorkerLoop<S> {
     ) {
         let region_id = request.region_id;
         let sender = request.sender;
-        let region = match self.regions.writable_region(region_id) {
-            Ok(region) => region,
-            Err(e) => {
-                let _ = sender.send(Err(e));
-                return;
-            }
+        // The manifest commit also accepts a downgrading leader, so install the edit in any
+        // state, as flush and compaction do.
+        let Some(region) = self.regions.get_region(region_id) else {
+            let _ = sender.send(crate::error::RegionNotFoundSnafu { region_id }.fail());
+            return;
         };
 
         let copied_file_ids = request

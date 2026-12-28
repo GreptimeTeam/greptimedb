@@ -519,10 +519,19 @@ impl Stream for PutRecordBatchRequestStream {
                             schema_bytes,
                             decoder,
                         } => {
-                            // Extract request_id and time range from FlightData before decoding
+                            // Extract request_id and time range from FlightData before decoding.
+                            // Empty metadata is accepted and acknowledged as request 0.
                             let metadata = if !flight_data.app_metadata.is_empty() {
-                                serde_json::from_slice::<DoPutMetadata>(&flight_data.app_metadata)
-                                    .ok()
+                                match serde_json::from_slice::<DoPutMetadata>(
+                                    &flight_data.app_metadata,
+                                ) {
+                                    Ok(metadata) => Some(metadata),
+                                    Err(e) => {
+                                        return Poll::Ready(Some(Err(Status::invalid_argument(
+                                            format!("Invalid DoPut metadata JSON: {e}"),
+                                        ))));
+                                    }
+                                }
                             } else {
                                 None
                             };
@@ -766,6 +775,67 @@ mod tests {
 
         let err = extract_flow_extensions(&metadata).unwrap_err();
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    }
+
+    /// Encodes the schema message and one single-row batch carrying `app_metadata`.
+    fn put_flight_data(app_metadata: &[u8]) -> Vec<FlightData> {
+        use datatypes::arrow::array::Int64Array;
+        use datatypes::arrow::datatypes::{DataType, Field, Schema};
+
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+        let batch =
+            DfRecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![1]))])
+                .unwrap();
+        let mut encoder = common_grpc::flight::FlightEncoder::default();
+        let mut schema_data = encoder.encode_schema(&schema);
+        schema_data.flight_descriptor = Some(FlightDescriptor::new_path(vec!["t".to_string()]));
+        let mut batch_data = encoder
+            .encode(FlightMessage::RecordBatch(batch))
+            .split_off_last()
+            .1;
+        batch_data.app_metadata = Bytes::copy_from_slice(app_metadata);
+        vec![schema_data, batch_data]
+    }
+
+    #[tokio::test]
+    async fn test_put_stream_rejects_malformed_metadata() {
+        let stream = PutRecordBatchRequestStream::new(
+            futures::stream::iter(put_flight_data(b"not-json").into_iter().map(Ok)),
+            "greptime".to_string(),
+            "public".to_string(),
+            None,
+        )
+        .await
+        .unwrap();
+        let results = stream.collect::<Vec<_>>().await;
+        let [Err(status)] = results.as_slice() else {
+            panic!(
+                "expected one error, got {:?}",
+                results
+                    .iter()
+                    .map(|r| r.as_ref().map(|req| req.request_id))
+                    .collect::<Vec<_>>()
+            );
+        };
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+    }
+
+    #[tokio::test]
+    async fn test_put_stream_accepts_absent_metadata() {
+        let stream = PutRecordBatchRequestStream::new(
+            futures::stream::iter(put_flight_data(b"").into_iter().map(Ok)),
+            "greptime".to_string(),
+            "public".to_string(),
+            None,
+        )
+        .await
+        .unwrap();
+        let request_ids = stream
+            .map_ok(|req| req.request_id)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(request_ids, vec![0]);
     }
 
     #[tokio::test]
