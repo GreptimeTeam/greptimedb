@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod ddl;
+
 use std::sync::Arc;
 
 use arrow::record_batch::RecordBatch;
@@ -20,6 +22,7 @@ use common_query::Output;
 use session::context::QueryContextRef;
 use table::metadata::TableInfoRef;
 
+pub use self::ddl::{DdlBatchHandler, DdlBatcher};
 use crate::error::Result;
 
 /// Keeps a request's admission slot and conversion memory alive across its submissions.

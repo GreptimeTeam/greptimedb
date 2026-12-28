@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::future::Future;
 use std::hash::Hash;
+use std::time::Duration;
 
 use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
@@ -92,6 +94,40 @@ impl<K: Eq + Hash, T> WorkerRegistry<K, T> {
         }
     }
 
+    /// Executes one batch at a time, taking up to the channel capacity without
+    /// waiting for more items. Submissions during execution form the next batch.
+    ///
+    /// On idle expiry, reserving the whole channel excludes both queued items
+    /// and outstanding send permits. Close it while holding the reservation so
+    /// a replacement can never execute alongside a draining worker.
+    pub async fn run_serial_worker<F, Fut>(
+        &self,
+        key: K,
+        tx: Sender<T>,
+        mut rx: Receiver<T>,
+        idle_timeout: Duration,
+        mut execute: F,
+    ) where
+        F: FnMut(Vec<T>) -> Fut,
+        Fut: Future<Output = ()>,
+    {
+        let capacity = tx.max_capacity();
+        loop {
+            let mut batch = Vec::new();
+            match tokio::time::timeout(idle_timeout, rx.recv_many(&mut batch, capacity)).await {
+                Ok(0) => break,
+                Ok(_) => execute(batch).await,
+                Err(_) => {
+                    if let Ok(_reservation) = tx.try_reserve_many(capacity) {
+                        rx.close();
+                        break;
+                    }
+                }
+            }
+        }
+        self.remove_if_same(&key, &tx).await;
+    }
+
     /// Removes the key only if it still points to this worker's channel.
     pub async fn remove_if_same(&self, key: &K, tx: &Sender<T>) -> bool {
         self.workers
@@ -113,6 +149,7 @@ impl<K: Eq + Hash, T> WorkerRegistry<K, T> {
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     use tokio::sync::{Barrier, mpsc};
 
@@ -261,5 +298,32 @@ mod tests {
         assert!(first.0.same_channel(&second.0));
         assert_ne!(first.1.is_some(), second.1.is_some());
         assert_eq!(1, registry.len().await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_serial_worker_preserves_reserved_send_and_retires() {
+        let registry = WorkerRegistry::new();
+        let (tx, rx) = registry.get_or_create(1, 3).await;
+        let permit = tx.clone().reserve_owned().await.unwrap();
+        tx.send(1).await.unwrap();
+        tx.send(2).await.unwrap();
+        let mut batches = vec![];
+        let idle = Duration::from_secs(1);
+        {
+            let worker = registry.run_serial_worker(1, tx.clone(), rx.unwrap(), idle, |items| {
+                batches.push(items);
+                std::future::ready(())
+            });
+            tokio::pin!(worker);
+            assert!(futures::poll!(&mut worker).is_pending());
+            tokio::time::advance(idle).await;
+            assert!(futures::poll!(&mut worker).is_pending());
+            assert!(!tx.is_closed());
+            permit.send(3);
+            worker.await;
+        }
+        assert_eq!(vec![vec![1, 2], vec![3]], batches);
+        assert!(tx.is_closed());
+        assert!(registry.is_empty().await);
     }
 }

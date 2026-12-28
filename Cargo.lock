@@ -10089,6 +10089,7 @@ dependencies = [
  "chrono",
  "client",
  "common-base",
+ "common-batcher",
  "common-catalog",
  "common-datasource",
  "common-error",

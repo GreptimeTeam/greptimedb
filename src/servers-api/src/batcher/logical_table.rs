@@ -14,6 +14,7 @@
 
 mod batch;
 mod batch_convert;
+mod ddl;
 mod flow_notifier;
 mod pending_worker;
 mod region_write;
@@ -44,6 +45,7 @@ use common_time::TimeToLive;
 use common_time::timestamp::TimeUnit;
 use meter_core::data::MeterRecord;
 use meter_macros::write_meter;
+use operator::batcher::DdlBatcher;
 use operator::write_dispatcher::WriteDispatcherRef;
 use partition::manager::PartitionRuleManagerRef;
 use session::context::QueryContextRef;
@@ -55,6 +57,7 @@ use tokio::sync::{Semaphore, broadcast, mpsc, oneshot};
 use crate::batcher::flow_notifier::{FlowNotifier, start_flow_notification_worker};
 pub use crate::batcher::logical_table::batch::flush_batch_physical;
 pub use crate::batcher::logical_table::batch_convert::{RecordBatchWithTsIdx, TableBatch};
+use crate::batcher::logical_table::ddl::LogicalTableDdlHandler;
 use crate::batcher::logical_table::pending_worker::{
     PendingWorker, WorkerCommand, remove_worker_if_same_channel, start_worker,
 };
@@ -86,21 +89,23 @@ pub(crate) struct BatchKey {
 
 // Requests can share a batch only when their write target and WAL policy match.
 pub(crate) fn batch_key_from_ctx(ctx: &QueryContextRef) -> BatchKey {
-    let physical_table = ctx
-        .extension(PHYSICAL_TABLE_KEY)
-        .unwrap_or(GREPTIME_PHYSICAL_TABLE)
-        .to_string();
     BatchKey {
         catalog: ctx.current_catalog().to_string(),
         schema: ctx.current_schema(),
-        physical_table,
+        physical_table: physical_table_name(ctx).to_string(),
         skip_wal: ctx.skip_wal(),
     }
 }
 
-/// Prometheus remote write pending rows batcher.
+fn physical_table_name(ctx: &QueryContextRef) -> &str {
+    ctx.extension(PHYSICAL_TABLE_KEY)
+        .unwrap_or(GREPTIME_PHYSICAL_TABLE)
+}
+
+/// Shared pending rows batcher for Prometheus and OTLP logical tables.
 pub struct LogicalTablePendingRowsBatcher {
     workers: Arc<WorkerRegistry<BatchKey, WorkerCommand>>,
+    ddl_batcher: DdlBatcher<LogicalTableDdlHandler>,
     flush_interval: Duration,
     flush_policy: TimingFlushPolicy,
     partition_manager: PartitionRuleManagerRef,
@@ -153,6 +158,11 @@ impl LogicalTablePendingRowsBatcher {
         let (shutdown, _) = broadcast::channel(1);
         let pending_rows_batch_sync = pending_rows_batch_sync_enabled();
         let workers = Arc::new(WorkerRegistry::new());
+        let ddl_batcher = DdlBatcher::try_new(
+            LogicalTableDdlHandler::new(catalog_manager.clone(), schema_alterer.clone()),
+            worker_channel_capacity,
+            worker_idle_timeout(flush_interval),
+        )?;
         PENDING_WORKERS.set(0);
         start_flow_notification_worker(
             flow_notification_rx,
@@ -162,6 +172,7 @@ impl LogicalTablePendingRowsBatcher {
 
         Some(Arc::new(Self {
             workers,
+            ddl_batcher,
             flush_interval,
             flush_policy,
             partition_manager,
@@ -457,11 +468,6 @@ impl LogicalTablePendingRowsBatcher {
         tx: mpsc::Sender<WorkerCommand>,
         rx: mpsc::Receiver<WorkerCommand>,
     ) {
-        let worker_idle_timeout = self
-            .flush_interval
-            .checked_mul(WORKER_IDLE_TIMEOUT_MULTIPLIER)
-            .unwrap_or(self.flush_interval);
-
         start_worker(
             key,
             tx,
@@ -472,11 +478,17 @@ impl LogicalTablePendingRowsBatcher {
             self.write_dispatcher.clone(),
             self.catalog_manager.clone(),
             self.flow_notification_tx.clone(),
-            worker_idle_timeout,
+            worker_idle_timeout(self.flush_interval),
             self.flush_policy,
             self.flush_limiter.clone(),
         );
     }
+}
+
+fn worker_idle_timeout(flush_interval: Duration) -> Duration {
+    flush_interval
+        .checked_mul(WORKER_IDLE_TIMEOUT_MULTIPLIER)
+        .unwrap_or(flush_interval)
 }
 
 impl Drop for LogicalTablePendingRowsBatcher {

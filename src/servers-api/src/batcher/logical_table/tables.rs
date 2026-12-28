@@ -24,6 +24,7 @@ use snafu::OptionExt;
 
 use crate::batcher::logical_table::LogicalTablePendingRowsBatcher;
 use crate::batcher::logical_table::batch_convert::RecordBatchWithTsIdx;
+use crate::batcher::logical_table::ddl::SchemaChange;
 use crate::error;
 use crate::error::Result;
 use crate::metrics::PENDING_ROWS_BATCH_INGEST_STAGE_ELAPSED;
@@ -267,20 +268,12 @@ impl LogicalTablePendingRowsBatcher {
             return Ok(());
         }
 
-        let create_refs: Vec<(&str, &[ColumnSchema])> = plan
+        let changes = plan
             .tables_to_create
-            .iter()
-            .map(|(name, schema)| (name.as_str(), schema.as_slice()))
+            .iter_mut()
+            .map(|(name, columns)| (name.clone(), std::mem::take(columns)))
             .collect();
-
-        {
-            let _timer = PENDING_ROWS_BATCH_INGEST_STAGE_ELAPSED
-                .with_label_values(&["align_batch_create_tables"])
-                .start_timer();
-            self.schema_alterer
-                .create_tables_if_missing_batch(catalog, schema, &create_refs, ctx.clone())
-                .await?;
-        }
+        self.submit_ddl(ctx, SchemaChange::Create(changes)).await?;
 
         let created_table_results = {
             let _timer = PENDING_ROWS_BATCH_INGEST_STAGE_ELAPSED
@@ -369,19 +362,12 @@ impl LogicalTablePendingRowsBatcher {
             return Ok(());
         }
 
-        let alter_refs: Vec<(&str, &[String])> = plan
+        let changes = plan
             .tables_to_alter
-            .iter()
-            .map(|(name, cols)| (name.as_str(), cols.as_slice()))
+            .iter_mut()
+            .map(|(name, columns)| (name.clone(), std::mem::take(columns)))
             .collect();
-        {
-            let _timer = PENDING_ROWS_BATCH_INGEST_STAGE_ELAPSED
-                .with_label_values(&["align_batch_add_missing_columns"])
-                .start_timer();
-            self.schema_alterer
-                .add_missing_prom_tag_columns_batch(catalog, schema, &alter_refs, ctx.clone())
-                .await?;
-        }
+        self.submit_ddl(ctx, SchemaChange::Alter(changes)).await?;
 
         let altered_table_results = {
             let _timer = PENDING_ROWS_BATCH_INGEST_STAGE_ELAPSED

@@ -15,6 +15,7 @@
 use std::any::Any;
 use std::net::SocketAddr;
 use std::string::FromUtf8Error;
+use std::sync::Arc;
 
 use axum::http::StatusCode as HttpStatusCode;
 use axum::response::{IntoResponse, Response};
@@ -59,6 +60,13 @@ pub enum Error {
 
     #[snafu(display("Pending rows batcher channel closed"))]
     BatcherChannelClosed,
+
+    #[snafu(display("Failed to execute logical table DDL batch: {source}"))]
+    LogicalTableDdl {
+        source: Arc<Error>,
+        #[snafu(implicit)]
+        location: Location,
+    },
 
     #[snafu(display("Write rejected: {error}"))]
     WriteRejected {
@@ -717,6 +725,7 @@ impl ErrorExt for Error {
             #[cfg(not(windows))]
             UpdateJemallocMetrics { .. } => StatusCode::Internal,
 
+            LogicalTableDdl { source, .. } => source.status_code(),
             CollectRecordbatch { source, .. } => source.status_code(),
 
             ExecuteQuery { source, .. }
@@ -838,6 +847,7 @@ impl ErrorExt for Error {
             | CheckDatabaseValidity { source, .. }
             | DescribeStatement { source } => source.retry_hint(),
 
+            LogicalTableDdl { source, .. } => source.retry_hint(),
             Pipeline { source, .. } => source.retry_hint(),
             Catalog { source, .. } => source.retry_hint(),
             RowWriter { source, .. } => source.retry_hint(),
