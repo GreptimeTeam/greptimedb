@@ -9117,6 +9117,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_json_remainder_same_path_range_prefilter_keeps_each_bound() {
+        let sst = two_json_leaf_no_stats_sst().await;
+        let predicate = || {
+            Predicate::new(vec![
+                json_leaf_s("note").gt(lit(ScalarValue::Utf8View(Some("a2".to_string())))),
+                json_leaf_s("note").lt_eq(lit(ScalarValue::Utf8View(Some("a5".to_string())))),
+            ])
+        };
+        let mut metrics = ReaderMetrics::default();
+        let (context, selection) =
+            json_leaf_prefilter_builder(&sst, predicate(), two_json_leaf_read_columns(&sst))
+                .batch_size(1)
+                .build_reader_input(&mut metrics)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            vec![0, 1, 2, 3],
+            selection
+                .iter()
+                .map(|(group, _)| *group)
+                .collect::<Vec<_>>()
+        );
+        // Both bounds run in the prefilter pass, so the normal path keeps neither.
+        assert!(context.filters().is_empty());
+
+        let reader_builder = context.reader_builder();
+        let prefilter = reader_builder.prefilter_builder.as_ref().unwrap().build(1);
+        let projection =
+            prefilter_read_projection(&prefilter, sst.parquet_meta.file_metadata().schema_descr())
+                .unwrap();
+        for leaf in [
+            two_json_remainder_leaf(&sst, "j", "metadata"),
+            two_json_remainder_leaf(&sst, "j", "value"),
+        ] {
+            assert!(projection.leaf_included(leaf));
+        }
+
+        // The prefilter builds its stream through this same method, and row group 1 has
+        // two rows, so `batch_size(1)` has to reach it as two one-row batches.
+        let mut stream = reader_builder
+            .build_with_projection(1, None, projection, None, None)
+            .await
+            .unwrap();
+        let mut prefilter_batches = 0;
+        while let Some(batch) = stream.next().await {
+            let batch = batch.unwrap();
+            if batch.num_rows() > 0 {
+                assert_eq!(1, batch.num_rows());
+                prefilter_batches += 1;
+            }
+        }
+        assert_eq!(2, prefilter_batches);
+
+        // Row group 1 holds `a2` and `a3`: `a2` fails the lower bound, `a3` passes both.
+        // Row group 2 holds a null and `a5`. Each keeps only its second row, so the next
+        // batch must project its own remainder instead of reusing the previous array.
+        for row_group in [1, 2] {
+            let result = execute_test_prefilter(reader_builder, row_group).await;
+            assert_eq!(
+                RowSelection::from(vec![RowSelector::skip(1), RowSelector::select(1)]),
+                result.refined_selection,
+                "row group {row_group}"
+            );
+            assert_eq!(1, result.filtered_rows, "row group {row_group}");
+        }
+
+        let mut reader = ParquetReader::new(Arc::new(context), selection)
+            .await
+            .unwrap();
+        let mut batches = Vec::new();
+        while let Some(batch) = reader.next_record_batch().await.unwrap() {
+            batches.push(batch);
+        }
+        assert_eq!(vec![3, 5], json_leaf_row_timestamps(&batches));
+    }
+
+    #[tokio::test]
     async fn test_json_remainder_prefilter_mixes_with_materialized_leaf() {
         let sst = two_json_leaf_no_stats_sst().await;
         let read_cols = two_json_leaf_read_columns(&sst);

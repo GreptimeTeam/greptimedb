@@ -1312,11 +1312,13 @@ async fn build_prefilter_masks(
         }
         rows_before_filter += num_rows;
 
+        let mut remainder_reuse = RemainderArrayReuse::default();
         let mut batch_mask = BooleanBuffer::new_set(num_rows);
         for (idx, entry) in entries.iter().enumerate() {
             let mask = eval_entry_mask(
                 &batch,
                 prefilter_ctx,
+                &mut remainder_reuse,
                 entry.kind,
                 reader_builder.file_path(),
             )?;
@@ -1587,16 +1589,54 @@ fn refined_selection_from_mask(
     }
 }
 
+/// Reuses the array projected from a JSON2 root remainder across the filters of one
+/// prefilter batch.
+///
+/// Filters bound to the same path read the same parent value from the same batch, so the
+/// most recent successful projection is kept for the next filter. Only that one binding is
+/// reused: alternating bindings, such as `A B A`, project again on the third filter. A
+/// failed projection is not remembered, and each filter still evaluates its own mask from
+/// the shared array.
+#[derive(Default)]
+struct RemainderArrayReuse {
+    /// Binding and array of the most recent successful remainder projection in this batch.
+    last: Option<(JsonFilterBinding, ArrayRef)>,
+}
+
+impl RemainderArrayReuse {
+    fn array_in_batch(
+        &mut self,
+        binding: &JsonFilterBinding,
+        batch: &RecordBatch,
+    ) -> Option<ArrayRef> {
+        if !binding.is_remainder() {
+            return binding.array_in_batch(batch);
+        }
+        if let Some((cached, array)) = &self.last
+            && cached == binding
+        {
+            return Some(array.clone());
+        }
+        let array = binding.array_in_batch(batch)?;
+        self.last = Some((binding.clone(), array.clone()));
+        Some(array)
+    }
+}
+
 fn eval_entry_mask(
     batch: &RecordBatch,
     prefilter_ctx: &mut PrefilterContext,
+    remainder_reuse: &mut RemainderArrayReuse,
     kind: PrefilterEntryKind,
     file_path: &str,
 ) -> Result<BooleanBuffer> {
     match kind {
-        PrefilterEntryKind::Simple(idx) => {
-            eval_simple_filter_mask(batch, &prefilter_ctx.filters[idx], file_path)
-        }
+        PrefilterEntryKind::Simple(idx) => eval_simple_filter_mask_with_reuse(
+            batch,
+            &prefilter_ctx.filters[idx],
+            remainder_reuse,
+            file_path,
+        ),
         PrefilterEntryKind::Physical(idx) => {
             let filter_ctx = &prefilter_ctx.physical_filters[idx];
             let Some(snapshot) = prefilter_ctx
@@ -1609,12 +1649,24 @@ fn eval_entry_mask(
                 let Some(filter) = filter_ctx.filter() else {
                     return Ok(BooleanBuffer::new_set(batch.num_rows()));
                 };
-                return evaluate_physical_mask(batch, filter_ctx, filter, file_path);
+                return evaluate_physical_mask_with_reuse(
+                    batch,
+                    filter_ctx,
+                    filter,
+                    remainder_reuse,
+                    file_path,
+                );
             };
             // A producer-owned expression is only checked against the prefilter schema
             // when it is snapshotted. Keep every row if evaluating it fails, exactly like
             // any other unsupported prefilter candidate.
-            match evaluate_physical_mask(batch, filter_ctx, &snapshot.expr, file_path) {
+            match evaluate_physical_mask_with_reuse(
+                batch,
+                filter_ctx,
+                &snapshot.expr,
+                remainder_reuse,
+                file_path,
+            ) {
                 Ok(mask) => Ok(mask),
                 Err(error) => {
                     // The producer owns the expression, so a snapshot that cannot be
@@ -1664,10 +1716,11 @@ fn filter_column_array(
     batch: &RecordBatch,
     column_name: &str,
     leaf: Option<&JsonFilterBinding>,
+    remainder_reuse: &mut RemainderArrayReuse,
     file_path: &str,
 ) -> Result<Option<ArrayRef>> {
     if let Some(binding) = leaf {
-        let array = binding.array_in_batch(batch);
+        let array = remainder_reuse.array_in_batch(binding, batch);
         if array.is_none() && binding.is_remainder() {
             return Ok(None);
         }
@@ -1687,9 +1740,24 @@ fn filter_column_array(
     Ok(batch.column_by_name(column_name).cloned())
 }
 
+#[cfg(test)]
 pub(crate) fn eval_simple_filter_mask(
     batch: &RecordBatch,
     filter_ctx: &SimpleFilterContext,
+    file_path: &str,
+) -> Result<BooleanBuffer> {
+    eval_simple_filter_mask_with_reuse(
+        batch,
+        filter_ctx,
+        &mut RemainderArrayReuse::default(),
+        file_path,
+    )
+}
+
+fn eval_simple_filter_mask_with_reuse(
+    batch: &RecordBatch,
+    filter_ctx: &SimpleFilterContext,
+    remainder_reuse: &mut RemainderArrayReuse,
     file_path: &str,
 ) -> Result<BooleanBuffer> {
     let filter = match filter_ctx.filter() {
@@ -1705,6 +1773,7 @@ pub(crate) fn eval_simple_filter_mask(
         batch,
         filter.column_name(),
         filter_ctx.leaf_binding(),
+        remainder_reuse,
         file_path,
     )?
     else {
@@ -1734,10 +1803,27 @@ pub(crate) fn eval_simple_filter_mask(
 /// already a necessary condition for the enclosing operation; legacy consumer-side NULL
 /// guards may admit additional rows that the operation does not need. No `IS NULL` guard
 /// is added here because the producer owns the null semantics of its expression.
+#[cfg(test)]
 pub(crate) fn evaluate_physical_mask(
     batch: &RecordBatch,
     filter_ctx: &PhysicalFilterContext,
     filter: &Arc<dyn PhysicalExpr>,
+    file_path: &str,
+) -> Result<BooleanBuffer> {
+    evaluate_physical_mask_with_reuse(
+        batch,
+        filter_ctx,
+        filter,
+        &mut RemainderArrayReuse::default(),
+        file_path,
+    )
+}
+
+fn evaluate_physical_mask_with_reuse(
+    batch: &RecordBatch,
+    filter_ctx: &PhysicalFilterContext,
+    filter: &Arc<dyn PhysicalExpr>,
+    remainder_reuse: &mut RemainderArrayReuse,
     file_path: &str,
 ) -> Result<BooleanBuffer> {
     let is_remainder = filter_ctx
@@ -1747,6 +1833,7 @@ pub(crate) fn evaluate_physical_mask(
         batch,
         filter_ctx.column_name(),
         filter_ctx.leaf_binding(),
+        remainder_reuse,
         file_path,
     )?
     else {
