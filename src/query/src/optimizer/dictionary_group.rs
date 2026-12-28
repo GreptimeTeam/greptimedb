@@ -45,8 +45,7 @@ use datatypes::extension::json::is_json2_extension_type;
 use datatypes::schema::STRING_DICTIONARY_TYPE;
 use futures::TryStreamExt;
 
-/// Group by dictionary keys locally, restoring the original string type before
-/// exchange so regions can independently accept or decline the scan hint.
+/// Group on dictionary keys and restore the original string type at the aggregate output.
 #[derive(Debug)]
 pub(crate) struct DictionaryGroupPhysicalRule;
 
@@ -83,7 +82,8 @@ fn specialize_dictionary_aggregate(
     let Some(key) = dictionary_key(arg, &agg.input().schema())? else {
         return Ok(Transformed::no(plan));
     };
-    if can_count_rows(agg)? {
+    // Position counts need a final aggregate to merge equal keys across batches.
+    if agg.mode() == &AggregateMode::Partial && can_count_rows(agg)? {
         let exec = PositionCountExec::new(agg.input().clone(), key, agg.schema());
         return Ok(Transformed::yes(Arc::new(exec)));
     }
@@ -94,7 +94,8 @@ fn specialize_dictionary_aggregate(
         agg.filter_expr().to_vec(),
         agg.input().clone(),
         agg.input().schema(),
-    )?;
+    )?
+    .with_limit_options(agg.limit_options());
     Ok(Transformed::yes(Arc::new(restore_string_group(
         grouped,
         &agg.schema(),
@@ -103,9 +104,9 @@ fn specialize_dictionary_aggregate(
 }
 
 fn string_group(agg: &AggregateExec) -> Option<(&ScalarFunctionExpr, &str)> {
-    if agg.mode() != &AggregateMode::Partial
+    if !matches!(agg.mode(), AggregateMode::Partial | AggregateMode::Single)
         || agg.input().boundedness().is_unbounded()
-        || agg.limit_options().is_some()
+        || (agg.limit_options().is_some() && !agg.is_unordered_unfiltered_group_by_distinct())
         || !agg.group_expr().is_single()
     {
         return None;
@@ -420,10 +421,13 @@ fn emit_counts(schema: &SchemaRef, totals: &mut Totals) -> Result<RecordBatch> {
 
 #[cfg(test)]
 mod tests {
-    use arrow::array::StringArray;
+    use arrow::array::{ArrayRef, StringArray};
     use common_function::function_registry::FUNCTION_REGISTRY;
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+    use datafusion::physical_plan::collect;
     use datafusion::physical_plan::streaming::StreamingTableExec;
+    use datafusion::prelude::{SessionConfig, SessionContext};
+    use datafusion_expr::ScalarUDF;
 
     use super::*;
 
@@ -434,6 +438,59 @@ mod tests {
         ]))
     }
 
+    fn low_cardinality_udf() -> Result<ScalarUDF> {
+        Ok(FUNCTION_REGISTRY
+            .get_function("to_low_cardinality")
+            .ok_or_else(|| internal_datafusion_err!("missing to_low_cardinality"))?
+            .provide(Default::default()))
+    }
+
+    #[tokio::test]
+    async fn test_single_dictionary_group() -> Result<()> {
+        let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
+        ctx.register_udf(low_cardinality_udf()?);
+
+        let value = "x".repeat(300 * 1024);
+        let dict = DictionaryArray::try_new(
+            Int32Array::from(vec![0; 8192]),
+            Arc::new(StringArray::from(vec![value.as_str()])),
+        )?;
+        let batch = RecordBatch::try_from_iter(vec![
+            ("host", Arc::new(dict) as ArrayRef),
+            ("ts", Arc::new(Int64Array::from_value(1, 8192))),
+        ])?;
+        ctx.register_batch("t", batch)?;
+        for (sql, limit) in [
+            (
+                "SELECT to_low_cardinality(host) AS k, count(ts) FROM t GROUP BY k",
+                None,
+            ),
+            (
+                "SELECT to_low_cardinality(host) AS k FROM t GROUP BY k LIMIT 1",
+                Some(1),
+            ),
+        ] {
+            let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+            let plan = DictionaryGroupPhysicalRule.optimize(plan, &ConfigOptions::default())?;
+            assert!(plan.exists(|node| {
+                Ok(node.downcast_ref::<AggregateExec>().is_some_and(|agg| {
+                    agg.mode() == &AggregateMode::Single
+                        && agg.limit_options().map(|opts| opts.limit) == limit
+                        && agg.schema().field(0).data_type() == &*STRING_DICTIONARY_TYPE
+                }))
+            })?);
+            let batches = collect(plan, ctx.task_ctx()).await?;
+            assert_eq!(batches.len(), 1);
+            let result = &batches[0];
+            assert_eq!(result.num_rows(), 1);
+            assert_eq!(result.column(0).as_string::<i32>().value(0), value);
+            if limit.is_none() {
+                assert_eq!(result.column(1).as_ref(), &Int64Array::from(vec![8192]));
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn test_dictionary_group_requires_bounded_input() -> Result<()> {
         let schema = Arc::new(Schema::new(vec![Field::new(
@@ -441,12 +498,8 @@ mod tests {
             STRING_DICTIONARY_TYPE.clone(),
             true,
         )]));
-        let udf = FUNCTION_REGISTRY
-            .get_function("to_low_cardinality")
-            .ok_or_else(|| internal_datafusion_err!("missing to_low_cardinality"))?
-            .provide(Default::default());
         let marker = Arc::new(ScalarFunctionExpr::try_new(
-            Arc::new(udf),
+            Arc::new(low_cardinality_udf()?),
             vec![Arc::new(PhysicalColumn::new("key", 0))],
             &schema,
             Arc::default(),
