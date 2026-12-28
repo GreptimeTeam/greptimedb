@@ -76,6 +76,8 @@ pub struct AlterTableProcedure {
     /// If we recover the procedure from json, then the table info value is not cached.
     /// But we already validated it in the prepare step.
     new_table_info: Option<TableInfo>,
+    /// A later failed attempt cannot rule out a write from an earlier attempt.
+    regions_may_have_changed: bool,
     /// The alter table executor.
     executor: AlterTableExecutor,
 }
@@ -119,6 +121,7 @@ impl AlterTableProcedure {
             context,
             data,
             new_table_info: None,
+            regions_may_have_changed: false,
             executor,
         })
     }
@@ -128,6 +131,11 @@ impl AlterTableProcedure {
         let executor = build_executor_from_alter_expr(&data);
 
         Ok(AlterTableProcedure {
+            // Retries do not checkpoint the results of individual region requests.
+            regions_may_have_changed: matches!(
+                data.state,
+                AlterTableState::SubmitAlterRegionRequests
+            ),
             context,
             data,
             new_table_info: None,
@@ -370,7 +378,7 @@ impl AlterTableProcedure {
 
         match handle_multiple_results(results) {
             MultipleResults::PartialRetryable(error) => {
-                // Just returns the error, and wait for the next try.
+                self.regions_may_have_changed = true;
                 Err(error)
             }
             MultipleResults::PartialNonRetryable(error) => {
@@ -382,10 +390,9 @@ impl AlterTableProcedure {
                 ))
             }
             MultipleResults::AllRetryable(error) => {
-                // Just returns the error, and wait for the next try.
                 let err = BoxedError::new(error);
                 Err(err).context(RetryLaterSnafu {
-                    clean_poisons: true,
+                    clean_poisons: !self.regions_may_have_changed,
                 })
             }
             MultipleResults::Ok(results) => {
@@ -396,12 +403,10 @@ impl AlterTableProcedure {
             }
             MultipleResults::AllNonRetryable(error) => {
                 error!(error; "All alter requests returned non-retryable errors for table {}, table_id: {}", self.data.table_ref(), self.data.table_id());
-                // It assumes the metadata on datanode is not changed.
-                // Case: The alter region request is sent but not applied. (e.g., InvalidArgument)
 
                 let err = BoxedError::new(error);
                 Err(err).context(AbortProcedureSnafu {
-                    clean_poisons: true,
+                    clean_poisons: !self.regions_may_have_changed,
                 })
             }
         }
