@@ -18,6 +18,7 @@ in one step when the run completes. Detection uses the per-region flushed
 sequence and the SST file metadata that the server already exposes over SQL, so
 the mode needs no server change. It works for every Mito table type, including
 append-mode tables and Metric tables in the default and the packed layout.
+Regions on the experimental object store WAL are not supported yet.
 
 Sequences are used only to decide which time ranges changed. Data is still
 exported by time range and restored by `COPY DATABASE FROM`.
@@ -281,7 +282,10 @@ The leader row is the single row of the region whose `role` starts with
 - a region in scope has no leader row, or more than one, in step 1 or step 3;
 - the `state` of that row is not `Leader(Writable)` in step 1 or step 3. This
   includes staging, editing, altering, truncating and downgrading states;
-- the leader's `node_id` differs between step 1 and step 3.
+- the leader's `node_id` differs between step 1 and step 3;
+- the `region_options` of that row name the `object_store` WAL provider. That
+  WAL is experimental; see
+  [Decisions still requiring implementation review](#decisions-still-requiring-implementation-review).
 
 A failed detection changes nothing and can be retried.
 
@@ -1009,10 +1013,12 @@ it would also turn a change to one table into a new export of all of them.
    at or below a stored watermark. They are the only such files: a file written
    later by a flush, a compaction or a region edit, on the same leader or on a
    later one, has a sequence above the watermark or holds only rows that were
-   already exported. No code path in this repository creates pending tails, and
-   `region_info` does not report them. A deployment that has them needs a guard
-   that fails detection while a region has pending tails, which requires
-   exposing them.
+   already exported. A region can have pending tails after it moves to another
+   datanode with the experimental object store WAL
+   ([#10641](https://github.com/GreptimeTeam/greptimedb/pull/10641)), and
+   `region_info` does not report them. Detection therefore fails for every
+   region that uses that WAL. Supporting it needs `region_info` to report
+   pending tails, so that detection fails only while a region has them.
 2. **Scans answered by an older copy of a region.** The first assumption in
    [What the argument assumes](#what-the-argument-assumes) can only be enforced
    by the server, for example by a datanode that rejects a scan for a region it
@@ -1052,7 +1058,8 @@ it would also turn a change to one table into a new export of all of them.
 - A region whose table was renamed loses its stored state even when its listing
   is empty.
 - Detection fails without changing the snapshot when a region in scope has no
-  leader row and when its leader changes between the two reads.
+  leader row, when its leader changes between the two reads, and when it uses
+  the object store WAL.
 - A region whose listing is empty keeps its stored watermark while its recorded
   name and `append_mode` match, and a file that was flushed before that run is
   exported by the next run that lists it. A truncated region is exported
