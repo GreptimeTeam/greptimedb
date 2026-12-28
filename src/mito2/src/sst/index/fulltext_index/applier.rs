@@ -798,18 +798,37 @@ fn is_invalid_native_index(err: &IndexError) -> bool {
 }
 
 /// Keeps the parts of each searched row group's ranges that hold a row of
-/// `rows`. Ranges are offsets from the start of the file.
+/// `rows`. Ranges are disjoint and ordered by file offset.
 fn intersect_rows(rows: &RoaringBitmap, output: &mut [(usize, Vec<Range<usize>>)]) {
+    let num_hits = rows.len();
     for (_, ranges) in output {
+        // The first index starts with one range per row group. A fully
+        // covered range can stay in place.
+        if let [range] = ranges.as_slice()
+            && !range.is_empty()
+            && range.len() as u64 <= num_hits
+            && let Ok(end) = u32::try_from(range.end)
+            && rows.contains_range(range.start as u32..end)
+        {
+            continue;
+        }
         let mut kept: Vec<Range<usize>> = Vec::new();
         for range in ranges.drain(..) {
-            for row in rows.range(range.start as u32..range.end as u32) {
+            if range.is_empty() {
+                continue;
+            }
+            let Ok(start) = u32::try_from(range.start) else {
+                continue;
+            };
+            let last = (range.end - 1).min(u32::MAX as usize) as u32;
+            // Roaring specializes the fold behind for_each per container.
+            rows.range(start..=last).for_each(|row| {
                 let row = row as usize;
                 match kept.last_mut() {
                     Some(last) if last.end == row => last.end += 1,
                     _ => kept.push(row..row + 1),
                 }
-            }
+            });
         }
         *ranges = kept;
     }
@@ -1024,6 +1043,28 @@ mod tests {
     use crate::sst::index::fulltext_index::applier::builder::{
         FulltextLike, FulltextRegex, FulltextTerm, OrBranch,
     };
+
+    #[test]
+    #[allow(clippy::single_range_in_vec_init)]
+    fn test_intersect_rows_skips_covered_groups_and_gaps() {
+        let mut output = vec![
+            (0, vec![0..3]),
+            (1, vec![3..3]),
+            (3, vec![5..9]),
+            (4, vec![9..11, 11..13, 15..17]),
+        ];
+        let rows = RoaringBitmap::from_iter([0, 1, 2, 4, 5, 8, 10, 11, 13, 16]);
+        intersect_rows(&rows, &mut output);
+        assert_eq!(
+            output,
+            vec![
+                (0, vec![0..3]),
+                (1, vec![]),
+                (3, vec![5..6, 8..9]),
+                (4, vec![10..12, 16..17]),
+            ]
+        );
+    }
 
     #[tokio::test]
     async fn test_native_drops_or_groups_with_unusable_leaves() {
