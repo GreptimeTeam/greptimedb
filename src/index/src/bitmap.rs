@@ -201,7 +201,15 @@ impl Bitmap {
             }
             (Bitmap::Roaring(roaring1), bitmap) => {
                 let roaring2 = bitmap.into_roaring();
-                *roaring1 |= roaring2;
+                // High-cardinality keys often occur in just one segment. Insert that
+                // segment in place instead of rebuilding the sparse array on each union.
+                if let Some(segment) = roaring2.min()
+                    && roaring2.max() == Some(segment)
+                {
+                    roaring1.insert(segment);
+                } else {
+                    *roaring1 |= roaring2;
+                }
             }
         }
     }
@@ -501,6 +509,19 @@ mod tests {
         let rb2 = Bitmap::new_roaring();
         rb1.union(rb2);
         assert_eq!(rb1, Bitmap::full_roaring(8));
+    }
+
+    #[test]
+    fn test_union_roaring_singletons() {
+        let mut result = Bitmap::new_roaring();
+        let mut expected = RoaringBitmap::new();
+        // Include duplicates, out-of-order inserts and different Roaring containers.
+        for segment in [8, 42, 0, 8, 65536, 65535, u32::MAX, 42] {
+            let other = RoaringBitmap::from_iter([segment]);
+            expected |= &other;
+            result.union(Bitmap::Roaring(other));
+            assert_eq!(result, Bitmap::Roaring(expected.clone()));
+        }
     }
 
     #[test]
