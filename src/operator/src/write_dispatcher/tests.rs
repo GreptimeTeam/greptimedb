@@ -3914,7 +3914,10 @@ async fn test_capture_whole_rpc_failure_keeps_unknown_outcome() {
             entry.disposition(),
             SubmissionDisposition::PotentiallySubmitted
         );
-        assert!(entry.request().is_some());
+        assert_eq!(
+            write_request::write_region_id(entry.request().unwrap()).unwrap(),
+            entry.region_id()
+        );
     }
     assert_eq!(*server.service.request_sizes.lock().unwrap(), vec![2]);
     assert_eq!(
@@ -4504,27 +4507,23 @@ async fn test_capture_retains_requests_only_for_replay_candidates() {
     );
     assert!(entries[2].request().is_none());
 
-    // Whole-RPC failures retain the individual requests even for merged batches.
     let server = RegionTestServer::start().await;
     let dispatcher = server.create_dispatcher(0).await;
-    for regions in [vec![(1, 1)], vec![(1, 1), (2, 1)]] {
-        server
-            .service
-            .rpc_rejections
-            .lock()
-            .unwrap()
-            .push_back(Status::unavailable("lost response"));
-        let captured = dispatcher
-            .capture_first_round(vec![build_capture_insert_request(&regions)], None)
-            .await
-            .unwrap();
-        let entries = captured.report.entries();
-        assert_eq!(entries.len(), regions.len());
-        for entry in entries {
-            assert_eq!(
-                write_request::write_region_id(entry.request().unwrap()).unwrap(),
-                entry.region_id()
-            );
-        }
-    }
+    server
+        .service
+        .rpc_rejections
+        .lock()
+        .unwrap()
+        .push_back(Status::unavailable("lost response"));
+    let captured = dispatcher
+        .capture_first_round(vec![build_capture_insert_request(&[(1, 1)])], None)
+        .await
+        .unwrap();
+    let [entry] = captured.report.entries() else {
+        panic!("expected a single attempt");
+    };
+    assert_eq!(
+        write_request::write_region_id(entry.request().unwrap()).unwrap(),
+        entry.region_id()
+    );
 }
