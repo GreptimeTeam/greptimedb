@@ -646,9 +646,9 @@ fn invalid(reason: impl Into<String>) -> DataFusionError {
 
 /// Cross-chunk validation state for raw producer fragment chains. Every chain's chunks must be
 /// contiguous, including for `Interleaved`; this validator checks adjacent chunks only and retains
-/// the previous owned key (not an Arrow buffer), timestamp, metric, and finality. An `Interleaved`
-/// chain releases that state on closure, so later fragment chains may recur with the same key,
-/// labels, and timestamps independently.
+/// the previous owned key (not an Arrow buffer), timestamp, and finality, and the metric while its
+/// chain is open. An `Interleaved` chain releases that state on closure, so later fragment chains
+/// may recur with the same key, labels, and timestamps independently.
 ///
 /// Both frame streams run it - [`pack_raw_series`] over what a producer publishes and
 /// [`unpack_raw_series`] over what a consumer receives - and it is reachable on its own for the one
@@ -729,7 +729,11 @@ impl SequenceValidator {
         } else {
             self.previous_key = Some(key.clone());
             self.previous_timestamp = Some(timestamp);
-            self.previous_metric = chunk.metric.clone();
+            self.previous_metric = if chunk.is_last {
+                None
+            } else {
+                chunk.metric.clone()
+            };
             self.previous_is_last = chunk.is_last;
         }
         Ok(())

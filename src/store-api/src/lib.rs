@@ -21,6 +21,7 @@ pub mod data_source;
 pub mod index_snapshot;
 mod inspect;
 pub mod logstore;
+pub mod memory_pool;
 pub mod metadata;
 pub mod metric_engine_consts;
 pub mod metrics;

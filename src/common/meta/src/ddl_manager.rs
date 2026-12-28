@@ -1060,7 +1060,10 @@ impl DdlManager {
                     )
                     .await
                 }
-                DropLogicalTables(_) => todo!(),
+                DropLogicalTables(_) => UnsupportedSnafu {
+                    operation: "drop logical tables",
+                }
+                .fail(),
                 CreateDatabase(create_database_task) => {
                     handle_create_database_task(self, create_database_task, procedure_context).await
                 }
@@ -2134,6 +2137,22 @@ mod tests {
             assert_eq!(result.is_ok(), succeeds, "{result:?}");
         }
         manager.procedure_manager.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_drop_logical_tables_task_is_unsupported() {
+        let ddl_manager = build_soft_drop_test_ddl_manager();
+        let err = ddl_manager
+            .submit_ddl_task(
+                ExecutorContext {
+                    query_context: Some(QueryContext::default()),
+                    ..Default::default()
+                },
+                SubmitDdlTaskRequest::new(DdlTask::DropLogicalTables(vec![])),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::Unsupported);
     }
 
     #[cfg(feature = "enterprise")]

@@ -117,6 +117,7 @@ pub(crate) struct SeriesReadRequest {
     /// Predicates the reader applies to select rows, including when mask caching is disabled.
     pub(crate) filters: Vec<SimpleFilterEvaluator>,
     /// Original expressions in filter order, used for structural mask-cache identity.
+    /// An empty list opts the request out of the mask cache.
     pub(crate) filter_exprs: std::sync::Arc<[datafusion::logical_expr::Expr]>,
     /// Scan range `[start, end)`. Readers with per-series time bounds skip series that
     /// have no sample in it; others ignore it.
