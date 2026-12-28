@@ -651,6 +651,7 @@ mod tests {
     use datafusion_common::{DFSchema, ScalarValue, ToDFSchema};
     use datafusion_expr::expr::{Between, BinaryExpr, Like};
     use datafusion_expr::expr_fn::{cast, col, try_cast};
+    use datafusion_expr::expr_rewriter::unnormalize_col;
     use datafusion_expr::{
         Expr, LogicalPlan, LogicalPlanBuilder, Operator, TableProviderFilterPushDown, TableScan,
         TableSource, TableType, lit,
@@ -1125,7 +1126,8 @@ mod tests {
             let LogicalPlan::Filter(filter) = analyzed else {
                 panic!("expected filter plan");
             };
-            let Expr::Like(Like { pattern, .. }) = &filter.predicate else {
+            let predicate = unnormalize_col(filter.predicate);
+            let Expr::Like(Like { pattern, .. }) = &predicate else {
                 panic!("expected LIKE predicate");
             };
             assert_eq!(
@@ -1133,7 +1135,7 @@ mod tests {
                 pattern.as_ref().as_literal()
             );
 
-            let physical = Predicate::to_physical_expr(&filter.predicate, &scan_schema)
+            let physical = Predicate::to_physical_expr(&predicate, &scan_schema)
                 .expect("LIKE on a dictionary tag must plan against its Utf8 scan schema");
             let result = physical
                 .evaluate(&batch)
