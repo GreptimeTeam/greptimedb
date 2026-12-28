@@ -1,0 +1,48 @@
+src/operator/src/batcher/ddl.rs
+  s_efb9a45ae717cb::t_76e3ea282893b1 15,91-125,137-138,146
+  s_efb9a45ae717cb::t_47aa523bfa16d6 132-135,140-145
+  s_efb9a45ae717cb::t_bc41a4abce14a0 82,86-89,126-128,136,147,149-197,199-212,214-223
+  s_efb9a45ae717cb::t_c7c0e21eac6394 19-77
+  s_efb9a45ae717cb::t_d621c810e21568 1-14,16-18,78-81,83-85,90,129-131,139,148,198,213
+src/servers-api/src/batcher/logical_table/ddl/tests.rs
+  s_efb9a45ae717cb::t_fd35583bb969ff 53,69,74,96,114,122,138,209,226,236,266-323,325-341,343-353
+  s_efb9a45ae717cb::t_47aa523bfa16d6 43,54,93-94,100,125,141-142,184-185,187,265,354-400
+  s_efb9a45ae717cb::t_94478bbd224d32 1-42,44-52,55-68,70-73,75-92,95,97-99,101-113,115-121,123-124,126-137,139-140,143-183,186,188-208,210-225,227-235,237-264,324,342
+src/operator/src/batcher.rs
+  s_efb9a45ae717cb::t_c7c0e21eac6394 25
+  s_efb9a45ae717cb::t_bbc48fec29381b 15-16
+src/servers-api/src/batcher/logical_table/ddl.rs
+  s_efb9a45ae717cb::t_47aa523bfa16d6 121-135,137-143,235
+  s_efb9a45ae717cb::t_76e3ea282893b1 89-113,136,158-214
+  s_efb9a45ae717cb::t_13f1a461c616fb 1-88,114-120,144-157,215-234,236-263
+Cargo.lock
+  s_efb9a45ae717cb::t_6f955b5aec8507 10092
+src/common/batcher/src/lib.rs
+  s_efb9a45ae717cb::t_9b5b0904a26984 15
+src/common/batcher/src/worker_registry.rs
+  s_efb9a45ae717cb::t_9452828d19b62b 15,17,97-130,152,302-328
+src/operator/Cargo.toml
+  s_efb9a45ae717cb::t_a9d074f5388c8b 36
+src/servers-api/src/batcher/logical_table.rs
+  s_efb9a45ae717cb::t_38b94eeefa8b74 17,48,60,95,100-105,108,161-165,175,481,488-493
+src/servers-api/src/batcher/logical_table/tables.rs
+  s_efb9a45ae717cb::t_4d5ef063dd9771 27,271,273-274,276,365,367-368,370
+src/servers-api/src/error.rs
+  s_efb9a45ae717cb::t_983ee84cc80848 18,64-70,728,850
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "d02c6d13535c0d1e9460fc9956805a128e8f3245",
+  "prompts": {},
+  "sessions": {
+    "s_efb9a45ae717cb": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2bcca-dcb4-7cb2-9dc3-96c7c830cf6a",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
