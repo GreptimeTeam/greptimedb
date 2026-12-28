@@ -115,8 +115,8 @@ spellings of the same path.
 
 The rewrite decodes and writes the Arrow record batches into a new physical
 layout. It copies region metadata, recomputes decoded value sizes when present,
-and drops the `greptimedb.deduped` marker. Inspect the result before using it
-as an SST:
+lists the row groups with NaN values again, and drops the `greptimedb.deduped`
+marker. Inspect the result before using it as an SST:
 
 ```bash
 $GREPTIME datanode parquet-meta \
@@ -125,6 +125,12 @@ $GREPTIME datanode parquet-meta \
 
 The dumped properties are inferred primarily from the first row group. Review
 them when the source uses different properties across row groups.
+
+Rewrite SSTs with this version or a later one. The list of row groups with NaN
+values depends on the row group boundaries. A rewrite tool from a version before
+the list existed copies it unchanged, so if the rewrite changes the row group
+boundaries and keeps the number of row groups, the copied list can point to the
+wrong row groups, and readers can skip NaN rows again.
 
 ## Benchmark an SST
 
