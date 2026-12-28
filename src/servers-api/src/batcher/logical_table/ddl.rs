@@ -35,6 +35,7 @@ use crate::batcher::logical_table::{
 use crate::error::{self, Error, Result};
 use crate::metrics::PENDING_ROWS_BATCH_INGEST_STAGE_ELAPSED;
 
+/// One request's missing logical tables or tag columns for a physical table.
 pub(crate) enum SchemaChange {
     Create(Vec<(String, Vec<ColumnSchema>)>),
     Alter(Vec<(String, Vec<String>)>),
@@ -42,12 +43,15 @@ pub(crate) enum SchemaChange {
 
 type ResponseSender = oneshot::Sender<Result<(), Arc<Error>>>;
 
+/// A schema change and the completion channel for its originating request.
 pub(crate) struct DdlRequest {
     change: SchemaChange,
     response: ResponseSender,
 }
 
 impl LogicalTablePendingRowsBatcher {
+    /// Waits for the shared DDL result before the caller refreshes its schemas.
+    /// Returns the batch error or a channel error if the worker exits without replying.
     pub(crate) async fn submit_ddl(
         &self,
         ctx: &QueryContextRef,
@@ -67,12 +71,15 @@ impl LogicalTablePendingRowsBatcher {
     }
 }
 
+/// Merges compatible CREATE schemas and deduplicates ALTER tags per table.
+/// Conflicting CREATE definitions execute separately, each with its own waiters.
 pub(crate) struct LogicalTableDdlHandler {
     catalog_manager: CatalogManagerRef,
     schema_alterer: PendingRowsSchemaAltererRef,
 }
 
 impl LogicalTableDdlHandler {
+    /// Uses the catalog to recheck pending tags before submitting changes.
     pub(crate) fn new(
         catalog_manager: CatalogManagerRef,
         schema_alterer: PendingRowsSchemaAltererRef,

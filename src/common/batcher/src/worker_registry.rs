@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
+use tokio::sync::broadcast;
 use tokio::sync::mpsc::{self, Receiver, Sender};
 
 /// Registers worker senders by key, without owning workers or their execution.
@@ -97,6 +98,10 @@ impl<K: Eq + Hash, T> WorkerRegistry<K, T> {
     /// Executes one batch at a time, taking up to the channel capacity without
     /// waiting for more items. Submissions during execution form the next batch.
     ///
+    /// Signal shutdown after stopping submissions. A signal or a closed
+    /// shutdown channel closes admission and drains accepted sends, including
+    /// outstanding permits, without interrupting an executing batch.
+    ///
     /// On idle expiry, reserving the whole channel excludes both queued items
     /// and outstanding send permits. Close it while holding the reservation so
     /// a replacement can never execute alongside a draining worker.
@@ -106,6 +111,7 @@ impl<K: Eq + Hash, T> WorkerRegistry<K, T> {
         tx: Sender<T>,
         mut rx: Receiver<T>,
         idle_timeout: Duration,
+        mut shutdown: broadcast::Receiver<()>,
         mut execute: F,
     ) where
         F: FnMut(Vec<T>) -> Fut,
@@ -114,10 +120,16 @@ impl<K: Eq + Hash, T> WorkerRegistry<K, T> {
         let capacity = tx.max_capacity();
         loop {
             let mut batch = Vec::new();
-            match tokio::time::timeout(idle_timeout, rx.recv_many(&mut batch, capacity)).await {
-                Ok(0) => break,
-                Ok(_) => execute(batch).await,
-                Err(_) => {
+            tokio::select! {
+                biased;
+                _ = shutdown.recv(), if !rx.is_closed() => rx.close(),
+                count = rx.recv_many(&mut batch, capacity) => {
+                    if count == 0 {
+                        break;
+                    }
+                    execute(batch).await;
+                }
+                _ = tokio::time::sleep(idle_timeout), if !rx.is_closed() => {
                     if let Ok(_reservation) = tx.try_reserve_many(capacity) {
                         rx.close();
                         break;
@@ -151,7 +163,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use tokio::sync::{Barrier, mpsc};
+    use tokio::sync::{Barrier, broadcast, mpsc};
 
     use crate::worker_registry::WorkerRegistry;
 
@@ -310,10 +322,18 @@ mod tests {
         let mut batches = vec![];
         let idle = Duration::from_secs(1);
         {
-            let worker = registry.run_serial_worker(1, tx.clone(), rx.unwrap(), idle, |items| {
-                batches.push(items);
-                std::future::ready(())
-            });
+            let (_shutdown, shutdown_rx) = broadcast::channel(1);
+            let worker = registry.run_serial_worker(
+                1,
+                tx.clone(),
+                rx.unwrap(),
+                idle,
+                shutdown_rx,
+                |items| {
+                    batches.push(items);
+                    std::future::ready(())
+                },
+            );
             tokio::pin!(worker);
             assert!(futures::poll!(&mut worker).is_pending());
             tokio::time::advance(idle).await;
@@ -324,6 +344,38 @@ mod tests {
         }
         assert_eq!(vec![vec![1, 2], vec![3]], batches);
         assert!(tx.is_closed());
+        assert!(registry.is_empty().await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_serial_worker_shutdown_drains_reserved_send() {
+        let registry = WorkerRegistry::new();
+        let (tx, rx) = registry.get_or_create(1, 3).await;
+        let permit = tx.clone().reserve_owned().await.unwrap();
+        tx.send(1).await.unwrap();
+        let (shutdown, shutdown_rx) = broadcast::channel(1);
+        let mut delivered = Vec::new();
+        let idle = Duration::from_secs(60);
+        {
+            let worker = registry.run_serial_worker(
+                1,
+                tx.clone(),
+                rx.unwrap(),
+                idle,
+                shutdown_rx,
+                |batch| {
+                    delivered.extend(batch);
+                    std::future::ready(())
+                },
+            );
+            tokio::pin!(worker);
+            shutdown.send(()).unwrap();
+            assert!(futures::poll!(&mut worker).is_pending());
+            assert!(tx.is_closed());
+            permit.send(2);
+            assert!(futures::poll!(&mut worker).is_ready());
+        }
+        assert_eq!(vec![1, 2], delivered);
         assert!(registry.is_empty().await);
     }
 }

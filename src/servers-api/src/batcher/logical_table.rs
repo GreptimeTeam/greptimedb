@@ -162,6 +162,7 @@ impl LogicalTablePendingRowsBatcher {
             LogicalTableDdlHandler::new(catalog_manager.clone(), schema_alterer.clone()),
             worker_channel_capacity,
             worker_idle_timeout(flush_interval),
+            shutdown.clone(),
         )?;
         PENDING_WORKERS.set(0);
         start_flow_notification_worker(

@@ -26,7 +26,7 @@ use operator::batcher::DdlBatcher;
 use session::context::QueryContext;
 use table::dist_table::DistTable;
 use table::test_util::table_info::test_table_info;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, broadcast};
 
 use super::*;
 use crate::batcher::logical_table::PendingRowsSchemaAlterer;
@@ -51,6 +51,25 @@ impl RecordingAlterer {
             creates: Mutex::default(),
             alters: Mutex::default(),
         })
+    }
+
+    fn record(
+        &self,
+        calls: &Mutex<Vec<Changes>>,
+        changes: Changes,
+        failure: &'static str,
+    ) -> Result<()> {
+        let rejected = changes.values().flatten().any(|tag| tag == "rejected");
+        if !rejected {
+            for (name, tags) in &changes {
+                self.install(name, tags);
+            }
+        }
+        calls.lock().unwrap().push(changes);
+        if rejected {
+            return error::InvalidPromRemoteRequestSnafu { msg: failure }.fail();
+        }
+        Ok(())
     }
 
     fn install(&self, name: &str, tags: &[String]) {
@@ -117,11 +136,9 @@ impl PendingRowsSchemaAlterer for RecordingAlterer {
                 .filter(|c| c.semantic_type == SemanticType::Tag as i32)
                 .map(|c| c.column_name.clone())
                 .collect::<Vec<_>>();
-            self.install(name, &tags);
             assert!(changes.insert(name.into(), tags).is_none());
         }
-        self.creates.lock().unwrap().push(changes);
-        Ok(())
+        self.record(&self.creates, changes, "CREATE failed")
     }
 
     async fn add_missing_prom_tag_columns_batch(
@@ -133,11 +150,9 @@ impl PendingRowsSchemaAlterer for RecordingAlterer {
     ) -> Result<()> {
         let mut changes = Changes::new();
         for &(name, columns) in tables {
-            self.install(name, columns);
             assert!(changes.insert(name.into(), columns.to_vec()).is_none());
         }
-        self.alters.lock().unwrap().push(changes);
-        Ok(())
+        self.record(&self.alters, changes, "ALTER failed")
     }
 }
 
@@ -195,6 +210,7 @@ async fn test_cross_request_create_and_alter() {
         LogicalTableDdlHandler::new(recorder.catalog.clone(), recorder.clone()),
         16,
         Duration::from_secs(1),
+        batcher.shutdown.clone(),
     )
     .unwrap();
 
@@ -296,7 +312,13 @@ async fn test_ddl_batching_ablation() {
             handler: LogicalTableDdlHandler::new(recorder.catalog.clone(), recorder.clone()),
             merge,
         };
-        let batcher = DdlBatcher::try_new(handler, 2 * TABLES, Duration::from_secs(1)).unwrap();
+        let batcher = DdlBatcher::try_new(
+            handler,
+            2 * TABLES,
+            Duration::from_secs(1),
+            broadcast::Sender::new(1),
+        )
+        .unwrap();
         let mut changes = vec![SchemaChange::Create(vec![("first".into(), vec![])])];
         for i in 0..TABLES {
             let name = format!("new_{i}");
@@ -352,17 +374,18 @@ async fn test_ddl_batching_ablation() {
     }
 }
 
+fn columns(tag: &str) -> Vec<ColumnSchema> {
+    request("cpu", tag)
+        .inserts
+        .pop()
+        .unwrap()
+        .rows
+        .unwrap()
+        .schema
+}
+
 #[test]
 fn test_merge_only_compatible_tags() {
-    let columns = |tag| {
-        request("cpu", tag)
-            .inserts
-            .pop()
-            .unwrap()
-            .rows
-            .unwrap()
-            .schema
-    };
     let mut schema = LogicalTableSchema::new(columns("host"));
     let zone = columns("zone");
     assert!(schema.compatible(&zone));
@@ -379,22 +402,60 @@ fn test_merge_only_compatible_tags() {
 }
 
 #[tokio::test]
-async fn test_failed_ddl_notifies_remaining_waiters() {
+async fn test_execute_separates_conflicting_creates_and_notifies_each_batch() {
     use common_error::ext::ErrorExt;
 
-    let (cancelled, rx) = oneshot::channel();
-    drop(rx);
-    let (first, a) = oneshot::channel();
-    let (second, b) = oneshot::channel();
-    let error = error::InvalidPromRemoteRequestSnafu { msg: "invalid tag" }.build();
-    let status = error.status_code();
-    let retry = error.retry_hint();
-    notify(vec![cancelled, first, second], Err(error));
-    for rx in [a, b] {
-        let result = rx.await.unwrap().context(error::LogicalTableDdlSnafu);
-        let err = result.unwrap_err();
-        assert_eq!(status, err.status_code());
-        assert_eq!(retry, err.retry_hint());
-        assert!(err.to_string().contains("invalid tag"));
+    let recorder = RecordingAlterer::new();
+    recorder.install("disk", &[]);
+    let handler = LogicalTableDdlHandler::new(recorder.catalog.clone(), recorder.clone());
+    let create = |columns| SchemaChange::Create(vec![("cpu".into(), columns)]);
+    let alter = |tag: &str| SchemaChange::Alter(vec![("disk".into(), vec![tag.into()])]);
+    let mut conflicting = columns("zone");
+    conflicting[1].column_name = "other_value".into();
+
+    let mut requests = Vec::new();
+    let mut enqueue = |change| {
+        let (response, rx) = oneshot::channel();
+        requests.push(DdlRequest { change, response });
+        rx
+    };
+    drop(enqueue(create(columns("host"))));
+    let first = enqueue(create(columns("host")));
+    let second = enqueue(create(columns("rejected")));
+    let third = enqueue(create(conflicting));
+    let fourth = enqueue(alter("env"));
+    let fifth = enqueue(alter("rejected"));
+
+    handler.execute(QueryContext::arc(), requests).await;
+    assert_eq!(
+        vec![
+            Changes::from([("cpu".into(), vec!["host".into(), "rejected".into()])]),
+            Changes::from([("cpu".into(), vec!["zone".into()])]),
+        ],
+        *recorder.creates.lock().unwrap()
+    );
+    assert_eq!(
+        vec![Changes::from([(
+            "disk".into(),
+            vec!["env".into(), "rejected".into()]
+        )])],
+        *recorder.alters.lock().unwrap()
+    );
+    third.await.unwrap().unwrap();
+    for (waiters, msg) in [
+        ([first, second], "CREATE failed"),
+        ([fourth, fifth], "ALTER failed"),
+    ] {
+        let expected = error::InvalidPromRemoteRequestSnafu { msg }.build();
+        for rx in waiters {
+            let err = rx
+                .await
+                .unwrap()
+                .context(error::LogicalTableDdlSnafu)
+                .unwrap_err();
+            assert_eq!(expected.status_code(), err.status_code());
+            assert_eq!(expected.retry_hint(), err.retry_hint());
+            assert!(err.to_string().contains(msg));
+        }
     }
 }

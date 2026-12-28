@@ -21,6 +21,7 @@ use common_batcher::worker_registry::WorkerRegistry;
 use common_meta::rpc::ddl::QueryContext as MetaQueryContext;
 use session::context::{QueryContextRef, REMOTE_QUERY_ID_EXTENSION_KEY};
 use table::table_name::TableName;
+use tokio::sync::broadcast;
 
 use crate::utils::to_meta_query_context;
 
@@ -40,11 +41,22 @@ pub struct DdlBatcher<H: DdlBatchHandler> {
     handler: Arc<H>,
     capacity: usize,
     idle_timeout: Duration,
+    shutdown: broadcast::Sender<()>,
 }
 
 impl<H: DdlBatchHandler> DdlBatcher<H> {
-    /// Uses the same bound for the channel and the number of requests per batch.
-    pub fn try_new(handler: H, capacity: usize, idle_timeout: Duration) -> Option<Self> {
+    /// Uses `capacity` for both the channel bound and the maximum requests per
+    /// batch. Workers retire after `idle_timeout` without submissions. The owner
+    /// signals `shutdown` after stopping submissions to drain all workers.
+    ///
+    /// Returns `None` for zero capacity, capacity above [`tokio::sync::Semaphore::MAX_PERMITS`],
+    /// or a zero idle timeout.
+    pub fn try_new(
+        handler: H,
+        capacity: usize,
+        idle_timeout: Duration,
+        shutdown: broadcast::Sender<()>,
+    ) -> Option<Self> {
         if !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&capacity) || idle_timeout.is_zero()
         {
             return None;
@@ -54,6 +66,7 @@ impl<H: DdlBatchHandler> DdlBatcher<H> {
             handler: Arc::new(handler),
             capacity,
             idle_timeout,
+            shutdown,
         })
     }
 
@@ -70,13 +83,22 @@ impl<H: DdlBatchHandler> DdlBatcher<H> {
                 let worker_tx = tx.clone();
                 let idle_timeout = self.idle_timeout;
                 let handler = self.handler.clone();
+                // Subscribe before spawning so shutdown cannot race the first poll.
+                let shutdown_rx = self.shutdown.subscribe();
                 common_runtime::spawn_ingest(async move {
                     workers
-                        .run_serial_worker(key, worker_tx, rx, idle_timeout, |batch| async {
-                            for (ctx, items) in group_by_context(batch) {
-                                handler.execute(ctx, items).await;
-                            }
-                        })
+                        .run_serial_worker(
+                            key,
+                            worker_tx,
+                            rx,
+                            idle_timeout,
+                            shutdown_rx,
+                            |batch| async {
+                                for (ctx, items) in group_by_context(batch) {
+                                    handler.execute(ctx, items).await;
+                                }
+                            },
+                        )
                         .await;
                 });
             }
@@ -189,15 +211,46 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn test_serial_per_physical_table() {
-        let (started, mut calls) = mpsc::unbounded_channel();
+    fn recording_batcher(
+        idle_timeout: Duration,
+    ) -> (
+        DdlBatcher<RecordingHandler>,
+        mpsc::UnboundedReceiver<Vec<usize>>,
+        Arc<Notify>,
+    ) {
+        let (started, calls) = mpsc::unbounded_channel();
         let release = Arc::new(Notify::new());
         let handler = RecordingHandler {
             started,
             release: release.clone(),
         };
-        let batcher = DdlBatcher::try_new(handler, 8, Duration::from_secs(1)).unwrap();
+        let batcher =
+            DdlBatcher::try_new(handler, 8, idle_timeout, broadcast::Sender::new(1)).unwrap();
+        (batcher, calls, release)
+    }
+
+    #[tokio::test]
+    async fn test_drop_drains_ddl_without_waiting_for_idle_timeout() {
+        let (batcher, mut calls, release) = recording_batcher(Duration::from_secs(3600));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            batcher.submit("metrics", QueryContext::arc(), 1).await;
+            assert_eq!(Some(vec![1]), calls.recv().await);
+            for i in 2..=3 {
+                batcher.submit("metrics", QueryContext::arc(), i).await;
+            }
+            drop(batcher);
+            release.notify_one();
+            assert_eq!(Some(vec![2, 3]), calls.recv().await);
+            // The last handler drops its sender when the worker exits.
+            assert_eq!(None, calls.recv().await);
+        })
+        .await
+        .expect("worker retained the handler after draining accepted DDL");
+    }
+
+    #[tokio::test]
+    async fn test_serial_per_physical_table() {
+        let (batcher, mut calls, release) = recording_batcher(Duration::from_secs(1));
         tokio::time::timeout(Duration::from_secs(5), async {
             batcher.submit("metrics", QueryContext::arc(), 1).await;
             assert_eq!(Some(vec![1]), calls.recv().await);
