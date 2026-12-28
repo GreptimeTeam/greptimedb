@@ -169,7 +169,7 @@ fn rewrite_like_expr(
     else {
         return Ok(None);
     };
-    let Some(mut constants) = target.normalize_constants(&constants) else {
+    let Some(mut constants) = target.normalize_pattern_constants(&constants) else {
         return Ok(None);
     };
 
@@ -323,6 +323,26 @@ impl NormalizationTarget<'_> {
             NormalizationKind::TimestampDowncast { .. } => None,
             NormalizationKind::Lossless => try_cast_literal_to_type(constant, &self.data_type),
         }
+    }
+
+    /// Normalizes a pattern without wrapping it in the column's dictionary type.
+    ///
+    /// DataFusion's LIKE coercion keeps a Utf8 dictionary column as is and casts the pattern to
+    /// Utf8; a dictionary-typed pattern is not a valid physical LIKE pattern, and a scan may
+    /// publish that column as plain Utf8.
+    fn normalize_pattern_constants(&self, constants: &[ScalarValue]) -> Option<Vec<ScalarValue>> {
+        let pattern_type = match &self.data_type {
+            DataType::Dictionary(_, value_type) => value_type.as_ref(),
+            data_type => data_type,
+        };
+
+        constants
+            .iter()
+            .map(|constant| match self.kind {
+                NormalizationKind::TimestampDowncast { .. } => None,
+                NormalizationKind::Lossless => try_cast_literal_to_type(constant, pattern_type),
+            })
+            .collect()
     }
 
     /// Rewrites predicates over timestamp downcasts into source-side half-open bounds.
@@ -613,7 +633,7 @@ fn timestamp_scalar(unit: ArrowTimeUnit, timezone: Option<Arc<str>>, value: i64)
 mod tests {
     use std::sync::Arc;
 
-    use arrow::array::{DictionaryArray, StringArray, UInt32Array};
+    use arrow::array::{AsArray, BooleanArray, DictionaryArray, StringArray, UInt32Array};
     use arrow_schema::{DataType, TimeUnit as ArrowTimeUnit};
     use async_trait::async_trait;
     use common_time::Timestamp;
@@ -639,7 +659,7 @@ mod tests {
     use datafusion_optimizer::optimizer::{Optimizer, OptimizerContext};
     use datafusion_optimizer::push_down_filter::PushDownFilter;
     use datafusion_optimizer::simplify_expressions::SimplifyExpressions;
-    use table::predicate::build_time_range_predicate;
+    use table::predicate::{Predicate, build_time_range_predicate};
 
     use super::{
         ConstNormalizationRule, PatternMatchKind, lower_bound_for_ge,
@@ -1058,6 +1078,101 @@ mod tests {
                 Operator::RegexMatch,
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn test_dictionary_like_pattern_stays_utf8_for_utf8_scan() {
+        let dictionary_type =
+            DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Utf8));
+        let logical_fields = vec![Field::new("host", dictionary_type, true)];
+        let scan_schema = Arc::new(arrow_schema::Schema::new(vec![Field::new(
+            "host",
+            DataType::Utf8,
+            true,
+        )]));
+        let batch = datafusion::arrow::record_batch::RecordBatch::try_new(
+            scan_schema.clone(),
+            vec![Arc::new(StringArray::from(vec![
+                Some("grid-1"),
+                Some("grid-2"),
+                Some("api-1"),
+                None,
+            ]))],
+        )
+        .unwrap();
+
+        for (negated, expected) in [
+            (
+                false,
+                BooleanArray::from(vec![Some(true), Some(true), Some(false), None]),
+            ),
+            (
+                true,
+                BooleanArray::from(vec![Some(false), Some(false), Some(true), None]),
+            ),
+        ] {
+            let analyzed = analyze_filter(
+                logical_fields.clone(),
+                Expr::Like(Like::new(
+                    negated,
+                    Box::new(col("host")),
+                    Box::new(lit("grid%")),
+                    None,
+                    false,
+                )),
+            );
+            let LogicalPlan::Filter(filter) = analyzed else {
+                panic!("expected filter plan");
+            };
+            let Expr::Like(Like { pattern, .. }) = &filter.predicate else {
+                panic!("expected LIKE predicate");
+            };
+            assert_eq!(
+                Some(&ScalarValue::Utf8(Some("grid%".to_string()))),
+                pattern.as_ref().as_literal()
+            );
+
+            let physical = Predicate::to_physical_expr(&filter.predicate, &scan_schema)
+                .expect("LIKE on a dictionary tag must plan against its Utf8 scan schema");
+            let result = physical
+                .evaluate(&batch)
+                .unwrap()
+                .into_array(batch.num_rows())
+                .unwrap();
+            assert_eq!(&expected, result.as_boolean());
+        }
+    }
+
+    #[test]
+    fn test_dictionary_like_scan_filter_stays_utf8() {
+        let scan = build_scan_plan(test_schema(vec![Field::new(
+            "host",
+            DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Utf8)),
+            true,
+        )]));
+        let LogicalPlan::TableScan(scan) = scan else {
+            panic!("expected table scan");
+        };
+        let plan = LogicalPlan::TableScan(TableScan {
+            filters: vec![Expr::Like(Like::new(
+                true,
+                Box::new(col("host")),
+                Box::new(lit("grid%")),
+                None,
+                false,
+            ))],
+            ..scan
+        });
+
+        let analyzed = analyze_plan(plan);
+        let filters = extract_scan_filters(&analyzed);
+        let Expr::Like(Like { pattern, .. }) = &filters[0] else {
+            panic!("expected LIKE filter");
+        };
+        assert_eq!(
+            Some(&ScalarValue::Utf8(Some("grid%".to_string()))),
+            pattern.as_ref().as_literal()
         );
     }
 
