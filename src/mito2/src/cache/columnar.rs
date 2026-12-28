@@ -12,29 +12,35 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Immutable Narthex reader metadata shares the decoded SST reservation.
+//! Narthex reader access to shared SST metadata, byte pages, and cached files.
 
+use std::num::NonZeroU64;
 use std::ops::Range;
 use std::sync::Arc;
 
+use common_cache::page::PageLayout;
 use datatypes::arrow::datatypes::SchemaRef;
 use snafu::IntoError;
 use store_api::storage::FileId;
 
 use crate::cache::file_cache::{FileCacheRef, FileType, IndexKey};
 use crate::cache::index::result_cache::{IndexResultCache, SeriesIndexKey};
+use crate::cache::sst_page::{PageReadMode, SstPageCache};
 use crate::cache::write_cache::WriteCacheRef;
 use crate::cache::{
-    CacheManagerRef, CacheStrategy, MetaValue, NarthexPrefilterBlock, PrefilterKey,
-    SstDecodedMetaCache, SstDecodedMetaKey,
+    CacheManagerRef, CacheStrategy, DecodedMeta, MetaValue, NarthexPrefilterBlock, PrefilterKey,
+    SstDecodedMetaCache, SstDecodedMetaKey, UsageRegistration,
 };
 use crate::error::Result;
 use crate::metrics::{CACHE_HIT, CACHE_MISS};
 use crate::series_index::columnar as series;
 use crate::series_index::samples;
+use crate::sst::byte_range;
 
+/// Identifies one immutable part across the metadata and byte caches.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct MetadataPart {
+pub(crate) struct NarthexPartKey {
+    /// The region and file prefix further distinguish samples at different locations.
     pub(crate) samples_location: Option<(store_api::storage::RegionId, Arc<str>)>,
     pub(crate) generation: FileId,
     pub(crate) part_id: u32,
@@ -45,23 +51,38 @@ pub(crate) struct MetadataPart {
 pub(crate) enum MetadataIdentity {
     SeriesCatalog(FileId),
     SamplesTails(crate::sst::file::RegionFileId),
-    SeriesTrailer(MetadataPart),
-    SamplesDirectory(MetadataPart),
+    SeriesTrailer(NarthexPartKey),
+    SamplesDirectory(NarthexPartKey),
     SamplesKeyFrame {
-        part: MetadataPart,
+        part: NarthexPartKey,
         range: std::ops::Range<u64>,
         decoded: usize,
     },
     SeriesPage {
-        part: MetadataPart,
+        part: NarthexPartKey,
         reference: series::PageReference,
         depth: u32,
     },
     SamplesPage {
-        part: MetadataPart,
+        part: NarthexPartKey,
         reference: samples::PageReference,
         depth: u32,
     },
+}
+
+impl MetadataIdentity {
+    /// Returns the file that holds the metadata.
+    pub(crate) fn file_id(&self) -> FileId {
+        match self {
+            Self::SeriesCatalog(file_id) => *file_id,
+            Self::SamplesTails(file_id) => file_id.file_id(),
+            Self::SeriesTrailer(part)
+            | Self::SamplesDirectory(part)
+            | Self::SamplesKeyFrame { part, .. }
+            | Self::SeriesPage { part, .. }
+            | Self::SamplesPage { part, .. } => part.generation,
+        }
+    }
 }
 
 pub(crate) const COLUMNAR_META: &str = "columnar_metadata";
@@ -75,7 +96,7 @@ pub(crate) enum NarthexMetadata {
     SamplesDirectory(Arc<Vec<samples::Group>>),
     SamplesKeyFrame(bytes::Bytes),
     SeriesPage(Arc<series::Page>),
-    SamplesPage(Arc<samples::Page>),
+    SamplesPage(Arc<samples::CachedPage>),
 }
 
 pub(crate) trait MetadataValue: Sized {
@@ -103,64 +124,119 @@ metadata_value!(samples::reader::SamplesDescriptor, SamplesTails);
 metadata_value!(series::Trailer, SeriesTrailer);
 metadata_value!(Vec<samples::Group>, SamplesDirectory);
 metadata_value!(series::Page, SeriesPage);
-metadata_value!(samples::Page, SamplesPage);
+metadata_value!(samples::CachedPage, SamplesPage);
 
 #[derive(Clone)]
 pub(crate) struct DecodedValue {
     value: NarthexMetadata,
     pub(crate) weight: u32,
 }
-/// Cache context for immutable Narthex objects.
+
+#[cfg(test)]
+impl DecodedValue {
+    pub(crate) fn empty_directory(weight: u32) -> Self {
+        Self {
+            value: NarthexMetadata::SamplesDirectory(Arc::default()),
+            weight,
+        }
+    }
+}
+
+/// Selects the caches a Narthex reader may access for a given operation.
 #[derive(Clone)]
-pub(crate) struct MetadataCache {
-    memory: Option<CacheManagerRef>,
+pub(crate) struct NarthexCache {
+    memory: MemoryCache,
     disk: Option<WriteCacheRef>,
     download_on_miss: bool,
-    /// Whether Narthex payload page, prefilter, and series-index result caches are enabled.
-    data_caches: bool,
 }
+
+#[derive(Clone)]
+enum MemoryCache {
+    All(CacheManagerRef),
+    MetadataOnly(CacheManagerRef),
+    /// Local series merges reuse completed pages without populating any cache.
+    LookupOnly(SstPageCache),
+    Disabled,
+}
+
 impl CacheStrategy {
-    pub(crate) fn columnar_metadata(&self) -> Option<MetadataCache> {
+    /// Selects Narthex read caches for the current scan.
+    pub(crate) fn narthex_cache(&self) -> Option<NarthexCache> {
         match self {
-            Self::EnableAll(manager) => Some(MetadataCache {
-                memory: Some(manager.clone()),
+            Self::EnableAll(manager) => Some(NarthexCache {
+                memory: MemoryCache::All(manager.clone()),
                 disk: manager.write_cache().cloned(),
                 download_on_miss: true,
-                data_caches: true,
             }),
-            Self::BulkOnce(manager) => Some(MetadataCache {
-                memory: Some(manager.clone()),
+            Self::BulkOnce(manager) => Some(NarthexCache {
+                memory: MemoryCache::MetadataOnly(manager.clone()),
                 disk: manager.write_cache().cloned(),
                 download_on_miss: false,
-                data_caches: false,
             }),
-            Self::Compaction(manager) => MetadataCache::maintenance(manager.write_cache()),
+            Self::Compaction(manager) => NarthexCache::maintenance(manager.write_cache()),
             Self::Disabled => None,
         }
     }
 }
 
-impl MetadataCache {
+impl NarthexCache {
+    /// Allows maintenance reads to use files already present on disk.
     pub(crate) fn maintenance(disk: Option<&WriteCacheRef>) -> Option<Self> {
         Some(Self {
-            memory: None,
+            memory: MemoryCache::Disabled,
             disk: Some(disk?.clone()),
             download_on_miss: false,
-            data_caches: false,
         })
     }
 
+    /// Keeps file-cache fallback and leaves decoded metadata and downloads disabled.
+    pub(crate) fn series_merge(manager: &CacheManagerRef) -> Option<Self> {
+        let Some(pages) = &manager.page_cache else {
+            return Self::maintenance(manager.write_cache());
+        };
+        Some(Self {
+            memory: MemoryCache::LookupOnly(pages.clone()),
+            disk: manager.write_cache().cloned(),
+            download_on_miss: false,
+        })
+    }
+
+    /// Returns the write cache used for local reads and merged output.
+    pub(crate) fn write_cache(&self) -> Option<&WriteCacheRef> {
+        self.disk.as_ref()
+    }
+
+    /// Allows preloading while the decoded metadata cache has spare capacity.
     pub(crate) fn preload(manager: &CacheManagerRef) -> Option<Self> {
         let cache = manager.sst_decoded_meta_cache.as_ref()?;
         if manager.columnar_load_metrics.is_none() || cache.weighted_size() >= cache.capacity() {
             return None;
         }
         Some(Self {
-            memory: Some(manager.clone()),
+            memory: MemoryCache::All(manager.clone()),
             disk: manager.write_cache().cloned(),
             download_on_miss: false,
-            data_caches: true,
         })
+    }
+
+    /// Whether decoded metadata is retained after a read.
+    pub(crate) fn retains_metadata(&self) -> bool {
+        self.metadata_manager()
+            .is_some_and(|manager| manager.sst_decoded_meta_cache.is_some())
+    }
+
+    fn metadata_manager(&self) -> Option<&CacheManagerRef> {
+        match &self.memory {
+            MemoryCache::All(manager) | MemoryCache::MetadataOnly(manager) => Some(manager),
+            MemoryCache::LookupOnly(_) | MemoryCache::Disabled => None,
+        }
+    }
+
+    fn data_manager(&self) -> Option<&CacheManagerRef> {
+        match &self.memory {
+            MemoryCache::All(manager) => Some(manager),
+            _ => None,
+        }
     }
 }
 
@@ -170,6 +246,7 @@ impl MetadataCache {
 pub(crate) struct ObjectReader {
     remote: object_store::Reader,
     refill_on_read: bool,
+    coalesce_local_ranges: bool,
     refill: Option<Arc<NarthexRefill>>,
     local: Option<(FileCacheRef, IndexKey)>,
 }
@@ -184,7 +261,7 @@ struct NarthexRefill {
 
 impl ObjectReader {
     pub(crate) async fn open(
-        cache: Option<&MetadataCache>,
+        cache: Option<&NarthexCache>,
         file: Option<&crate::sst::file::FileHandle>,
         kind: FileType,
         store: &object_store::ObjectStore,
@@ -194,7 +271,7 @@ impl ObjectReader {
         use snafu::ResultExt;
         let download = cache.is_some_and(|c| c.download_on_miss);
         let local = cache
-            .and_then(|c| c.disk.as_ref())
+            .and_then(NarthexCache::write_cache)
             .zip(file)
             .map(|(cache, file)| {
                 let disk = cache.file_cache();
@@ -210,20 +287,26 @@ impl ObjectReader {
                 queued: false.into(),
             })
         });
-        let gap = match kind {
-            FileType::Series(_) => crate::sst::parquet::helper::MERGE_GAP,
+        const READ_CHUNK: usize = 256 * 1024;
+        let gap = match (kind, cache.map(|c| &c.memory)) {
+            // OpenDAL splits each merged range into chunks. Skipping a cached
+            // gap of at least one chunk can never add a request. Smaller gaps
+            // stay coalesced to avoid fragmenting a sequential merge.
+            (FileType::Series(_), Some(MemoryCache::LookupOnly(_))) => READ_CHUNK - 1,
+            (FileType::Series(_), _) => byte_range::MERGE_GAP,
             _ => 0,
         };
         let remote = store
             .reader_with(path)
-            .concurrent(8)
-            .chunk(256 * 1024)
+            .concurrent(byte_range::FETCH_PARALLELISM)
+            .chunk(READ_CHUNK)
             .gap(gap)
             .await
             .context(crate::error::OpenDalSnafu)?;
         Ok(Self {
             remote,
             refill_on_read: false,
+            coalesce_local_ranges: false,
             local,
             refill,
         })
@@ -255,33 +338,47 @@ impl ObjectReader {
         &self,
         ranges: Vec<std::ops::Range<u64>>,
     ) -> object_store::Result<Vec<bytes::Bytes>> {
-        if let Some((cache, key)) = &self.local
-            && let Some(bytes) = cache.read_ranges(*key, &ranges).await
-        {
+        if let Some((cache, key)) = &self.local {
+            let bytes = if self.coalesce_local_ranges {
+                // Local reads aren't chunked. Keep a merge window to one read,
+                // even if the first and last missing pages are far apart.
+                cache.read_ranges_with_gap(*key, &ranges, usize::MAX).await
+            } else {
+                cache.read_ranges(*key, &ranges).await
+            };
+            if let Some(bytes) = bytes {
+                return Ok(bytes);
+            }
+        }
+        if self.refill_on_read {
+            self.queue_refill();
+        }
+        byte_range::fetch_from_reader(&self.remote, ranges).await
+    }
+
+    /// Reads a single range, falling back to the remote object on a file cache miss.
+    pub(crate) async fn read(&self, range: Range<u64>) -> object_store::Result<bytes::Bytes> {
+        if let Some(bytes) = self.read_local(&range).await {
             return Ok(bytes);
         }
         if self.refill_on_read {
             self.queue_refill();
         }
-        self.remote
-            .fetch(ranges)
-            .await
-            .map(|buffers| buffers.into_iter().map(|b| b.to_bytes()).collect())
+        self.remote.read(range).await.map(|b| b.to_bytes())
     }
 
-    pub(crate) async fn read(
-        &self,
-        range: std::ops::Range<u64>,
-    ) -> object_store::Result<bytes::Bytes> {
-        if let Some((cache, key)) = &self.local
-            && let Some(mut bytes) = cache.read_ranges(*key, std::slice::from_ref(&range)).await
-        {
-            return Ok(bytes.pop().unwrap());
-        }
-        if self.refill_on_read {
-            self.queue_refill();
-        }
-        self.remote.read(range).await.map(|b| b.to_bytes())
+    fn has_local_file(&self) -> bool {
+        self.local
+            .as_ref()
+            .is_some_and(|(cache, key)| cache.contains_key(key))
+    }
+
+    async fn read_local(&self, range: &Range<u64>) -> Option<bytes::Bytes> {
+        let (cache, key) = self.local.as_ref()?;
+        cache
+            .read_ranges(*key, std::slice::from_ref(range))
+            .await?
+            .pop()
     }
 }
 
@@ -289,8 +386,8 @@ impl ObjectReader {
 #[derive(Clone)]
 pub(crate) struct PartArea {
     pub(crate) reader: ObjectReader,
-    cache: Option<MetadataCache>,
-    part: MetadataPart,
+    cache: Option<NarthexCache>,
+    part: NarthexPartKey,
     bounds: std::ops::Range<u64>,
 }
 
@@ -307,8 +404,8 @@ impl PartArea {
 
     pub(crate) fn new(
         reader: ObjectReader,
-        cache: Option<MetadataCache>,
-        part: MetadataPart,
+        cache: Option<NarthexCache>,
+        part: NarthexPartKey,
         bounds: std::ops::Range<u64>,
     ) -> Self {
         Self {
@@ -324,8 +421,7 @@ impl PartArea {
         block_offset: u64,
         exprs: &Arc<[datafusion::logical_expr::Expr]>,
     ) -> Option<(&CacheManagerRef, PrefilterKey)> {
-        let context = self.cache.as_ref().filter(|c| c.data_caches)?;
-        let manager = context.memory.as_ref()?;
+        let manager = self.cache.as_ref()?.data_manager()?;
         manager.prefilter_result_cache.as_ref()?;
         let mut key = PrefilterKey::new(self.part.generation, 0, None, 0, Default::default());
         key.narthex_block = Some(NarthexPrefilterBlock {
@@ -338,13 +434,7 @@ impl PartArea {
 
     /// Returns the index result cache and the location of a series payload.
     pub(crate) fn series_index(&self, offset: u64) -> Option<(&IndexResultCache, SeriesIndexKey)> {
-        let cache = self
-            .cache
-            .as_ref()
-            .filter(|c| c.data_caches)?
-            .memory
-            .as_ref()?
-            .index_result_cache()?;
+        let cache = self.cache.as_ref()?.data_manager()?.index_result_cache()?;
         Some((
             cache,
             SeriesIndexKey {
@@ -366,7 +456,7 @@ impl PartArea {
         let Some(cache) = self
             .cache
             .as_ref()
-            .and_then(|cache| cache.memory.as_ref())
+            .and_then(NarthexCache::metadata_manager)
             .and_then(|manager| manager.sst_decoded_meta_cache.as_ref())
         else {
             return loader.await;
@@ -379,7 +469,8 @@ impl PartArea {
             range,
             decoded,
         });
-        if let Some(MetaValue::Narthex(entry)) = cache.get(&key).await
+        if let Some(value) = cache.get(&key).await
+            && let DecodedMeta::Narthex(entry) = value.metadata
             && let NarthexMetadata::SamplesKeyFrame(bytes) = entry.value
         {
             CACHE_HIT.with_label_values(&[SAMPLE_KEY_FRAME]).inc();
@@ -391,10 +482,11 @@ impl PartArea {
         cache
             .insert(
                 key,
-                MetaValue::Narthex(DecodedValue {
+                DecodedMeta::Narthex(DecodedValue {
                     value: NarthexMetadata::SamplesKeyFrame(bytes.clone()),
                     weight,
-                }),
+                })
+                .into(),
             )
             .await;
         Ok(bytes)
@@ -402,48 +494,120 @@ impl PartArea {
 
     /// Peak temporary bytes for aligned pages and slices of ranges sorted by start.
     pub(crate) fn sorted_page_fetch_bytes(&self, ranges: &[Range<u64>]) -> Option<usize> {
-        let pages = self
-            .cache
-            .as_ref()
-            .filter(|c| c.data_caches)?
-            .memory
-            .as_ref()?
-            .page_cache
-            .as_ref()?;
+        let pages = self.cache.as_ref()?.data_manager()?.page_cache.as_ref()?;
         aligned_page_fetch_bytes(&self.bounds, pages.page_size(), ranges)
     }
 
-    /// A worker can outlive the requesting stream. Keep its read guard until I/O finishes.
+    fn relative_range(&self, range: &Range<u64>) -> Range<u64> {
+        range.start - self.bounds.start..range.end - self.bounds.start
+    }
+
+    /// When both edges miss, one contiguous local read covers the entire
+    /// window. An eviction falls back to page lookup for the remote read.
+    async fn read_local_window(&self, window: &Range<u64>) -> Option<bytes::Bytes> {
+        let MemoryCache::LookupOnly(pages) = &self.cache.as_ref()?.memory else {
+            return None;
+        };
+        if !self.reader.has_local_file() {
+            return None;
+        }
+        let layout = PageLayout::new(
+            NonZeroU64::new(pages.page_size())?,
+            self.bounds.end - self.bounds.start,
+        );
+        let mut ids = layout.page_ids(self.relative_range(window)).ok()?;
+        let cached = |id| pages.contains_narthex_page(&self.part, &self.bounds, id);
+        if cached(ids.next()?).await {
+            return None;
+        }
+        if let Some(last) = ids.next_back()
+            && cached(last).await
+        {
+            return None;
+        }
+        self.reader.read_local(window).await
+    }
+
+    /// Returns the series payload and bytes loaded for misses, excluding gaps
+    /// read while coalescing ranges.
+    pub(crate) async fn read_payload(&self, range: Range<u64>) -> Result<(bytes::Bytes, u64)> {
+        use snafu::ResultExt;
+
+        if let Some(bytes) = self.read_local_window(&range).await {
+            return Ok((bytes, range.end - range.start));
+        }
+        if let Some((mut buffers, stats)) = self
+            .cached_ranges(std::slice::from_ref(&range), None)
+            .await?
+        {
+            let bytes = buffers
+                .pop()
+                .ok_or_else(|| series::invalid("missing series payload range"))?;
+            return Ok((bytes, stats.loaded_bytes()));
+        }
+        let bytes = self
+            .reader
+            .read(range)
+            .await
+            .context(crate::error::OpenDalSnafu)?;
+        let fetched = bytes.len() as u64;
+        Ok((bytes, fetched))
+    }
+
+    fn page_cache(&self, ranges: &[Range<u64>]) -> Option<(&SstPageCache, PageReadMode<'_>)> {
+        let cache = self.cache.as_ref()?;
+        match &cache.memory {
+            MemoryCache::Disabled | MemoryCache::MetadataOnly(_) => None,
+            MemoryCache::All(manager) => Some((
+                manager.page_cache.as_ref()?,
+                PageReadMode::Load(manager.narthex_load_pool()),
+            )),
+            MemoryCache::LookupOnly(pages) => {
+                // A merge must never read beyond its window, even after an
+                // oversized chunk shifts the next window off a page boundary.
+                let aligned = |offset: u64| {
+                    offset == self.bounds.end
+                        || (offset - self.bounds.start).is_multiple_of(pages.page_size())
+                };
+                ranges
+                    .iter()
+                    .all(|r| aligned(r.start) && aligned(r.end))
+                    .then_some((pages, PageReadMode::LookupOnly))
+            }
+        }
+    }
+
+    /// Keeps the read guard alive until I/O finishes, even if a worker outlives the stream.
     pub(crate) async fn cached_ranges(
         &self,
-        ranges: &[std::ops::Range<u64>],
+        ranges: &[Range<u64>],
         guard: Option<Arc<dyn Send + Sync>>,
     ) -> Result<Option<(Vec<bytes::Bytes>, common_cache::paged::PageFetchStats)>> {
-        let Some((manager, pages)) = self.cache.as_ref().filter(|c| c.data_caches).and_then(|c| {
-            let manager = c.memory.as_ref()?;
-            Some((manager, manager.page_cache.as_ref()?))
-        }) else {
+        let Some((pages, mode)) = self.page_cache(ranges) else {
             return Ok(None);
         };
         let relative = ranges
             .iter()
-            .map(|r| r.start - self.bounds.start..r.end - self.bounds.start)
+            .map(|r| self.relative_range(r))
             .collect::<Vec<_>>();
-        let reader = Arc::new(NarthexPageReader {
-            reader: self.reader.clone(),
+        let reader = NarthexPageReader {
+            reader: ObjectReader {
+                coalesce_local_ranges: matches!(mode, PageReadMode::LookupOnly),
+                ..self.reader.clone()
+            },
             bounds: self.bounds.clone(),
             _guard: guard,
-        });
+        };
         pages
-            .fetch_narthex(
-                manager.narthex_load_pool(),
-                self.part.clone(),
-                self.bounds.clone(),
-                &relative,
-                reader,
-            )
+            .fetch_narthex(mode, &self.part, &self.bounds, &relative, reader)
             .await
-            .map(Some)
+            .map(|(buffers, mut stats)| {
+                for range in &mut stats.loaded_ranges {
+                    range.start += self.bounds.start;
+                    range.end += self.bounds.start;
+                }
+                Some((buffers, stats))
+            })
             .map_err(|error| {
                 if let Some(source) = super::find_shared_page_source::<crate::error::Error>(&error)
                 {
@@ -527,7 +691,7 @@ enum Uncached<T> {
 /// reference and traversal depth used to validate the decoded page.
 /// Oversized entries bypass admission; disabled caches perform the same validation.
 pub(crate) async fn load<T, F>(
-    cache: Option<&MetadataCache>,
+    cache: Option<&NarthexCache>,
     identity: MetadataIdentity,
     weight: impl FnOnce(&T) -> usize + Send + 'static,
     loader: impl FnOnce() -> F + Clone + Send + 'static,
@@ -536,41 +700,47 @@ where
     T: MetadataValue + Send + Sync + 'static,
     F: Future<Output = Result<T>> + Send + 'static,
 {
-    let Some(manager) = cache.and_then(|c| c.memory.as_ref()) else {
-        return loader().await.map(Arc::new);
+    let Some(manager) = cache.and_then(NarthexCache::metadata_manager) else {
+        return Box::pin(loader()).await.map(Arc::new);
     };
     let (Some(decoded), Some(metrics)) = (
         &manager.sst_decoded_meta_cache,
         &manager.columnar_load_metrics,
     ) else {
-        return loader().await.map(Arc::new);
+        return Box::pin(loader()).await.map(Arc::new);
     };
     let key = SstDecodedMetaKey::Narthex(identity);
     if let Some(hit) = lookup(decoded, &key).await {
         return Ok(hit);
     }
-    let job = {
-        let decoded = decoded.clone();
-        let metrics = metrics.clone();
-        let worker_load = loader.clone();
-        async move {
-            load_cached(&decoded, &metrics, key, weight, async move {
-                worker_load().await
-            })
-            .await
+    // Read-ahead queues move each load to the heap. Boxing the miss keeps a hit cheap to queue.
+    Box::pin(async move {
+        let job = {
+            let decoded = decoded.clone();
+            let metrics = metrics.clone();
+            let worker_load = loader.clone();
+            async move {
+                load_cached(&decoded, &metrics, key, weight, async move {
+                    worker_load().await
+                })
+                .await
+            }
+        };
+        match manager.narthex_load_pool().run(job).await {
+            Some(result) => result,
+            None => metrics.loads.observe(loader()).await.map(Arc::new),
         }
-    };
-    match manager.narthex_load_pool().run(job).await {
-        Some(result) => result,
-        None => metrics.loads.observe(loader()).await.map(Arc::new),
-    }
+    })
+    .await
 }
 
 async fn lookup<T: MetadataValue>(
     cache: &SstDecodedMetaCache,
     key: &SstDecodedMetaKey,
 ) -> Option<Arc<T>> {
-    if let Some(MetaValue::Narthex(hit)) = cache.get(key).await {
+    if let Some(value) = cache.get(key).await
+        && let DecodedMeta::Narthex(hit) = value.metadata
+    {
         CACHE_HIT.with_label_values(&[COLUMNAR_META]).inc();
         Some(T::extract(hit.value))
     } else {
@@ -580,7 +750,11 @@ async fn lookup<T: MetadataValue>(
 }
 
 fn decoded_metadata_weight(cache: &SstDecodedMetaCache, bytes: usize) -> Option<u32> {
-    let overhead = size_of::<SstDecodedMetaKey>() + size_of::<MetaValue>() + 2 * size_of::<usize>();
+    // The usage registration holds another copy of the key.
+    let overhead = 2 * size_of::<SstDecodedMetaKey>()
+        + size_of::<MetaValue>()
+        + size_of::<UsageRegistration>()
+        + 2 * size_of::<usize>();
     u32::try_from(bytes.saturating_add(overhead))
         .ok()
         .filter(|&weight| u64::from(weight) <= cache.capacity())
@@ -606,18 +780,18 @@ where
                     .map_err(|e| Uncached::Error(Arc::new(e)))?,
             );
             if let Some(weight) = decoded_metadata_weight(cache, weight(&value)) {
-                Ok(MetaValue::Narthex(DecodedValue {
+                Ok(MetaValue::from(DecodedMeta::Narthex(DecodedValue {
                     value: T::wrap(value),
                     weight,
-                }))
+                })))
             } else {
                 Err(Uncached::Value(value))
             }
         })
         .await;
-    match result {
-        Ok(MetaValue::Narthex(entry)) => Ok(T::extract(entry.value)),
-        Ok(MetaValue::Parquet(_)) => unreachable!("Narthex key contains Parquet metadata"),
+    match result.map(|value| value.metadata) {
+        Ok(DecodedMeta::Narthex(entry)) => Ok(T::extract(entry.value)),
+        Ok(DecodedMeta::Parquet(_)) => unreachable!("Narthex key contains Parquet metadata"),
         Err(result) => match result.as_ref() {
             Uncached::Value(value) => Ok(value.clone()),
             Uncached::Error(error) => Err(crate::error::LoadSstMetaSnafu.into_error(error.clone())),
@@ -629,6 +803,7 @@ where
 mod tests {
     use super::*;
     use crate::cache::CacheManager;
+    use common_cache::LoadPool;
 
     #[test]
     fn page_fetch_charge_counts_shared_pages_once() {
@@ -655,7 +830,7 @@ mod tests {
             .build();
         manager
             .narthex_load_pool
-            .get_or_init(|| common_cache::LoadPool::new(std::num::NonZeroUsize::MIN, tokio::spawn));
+            .get_or_init(|| LoadPool::new(std::num::NonZeroUsize::MIN, tokio::spawn));
         let cache = manager.index_result_cache().unwrap();
         let key = SeriesIndexKey {
             generation: FileId::random(),
@@ -690,7 +865,7 @@ mod tests {
             part_id: 0,
             offset: 32,
         };
-        let mut metrics = crate::metrics::ColumnarReadMetrics::default();
+        let mut metrics = crate::read::scan_util::SeriesReadMetrics::default();
         for (key, rows) in [
             (key, 3),
             (
@@ -706,14 +881,14 @@ mod tests {
         ] {
             let value = cache
                 .load_series_column(key, async {
-                    *metrics.counts.entry("series_column_reads").or_default() += 1;
+                    metrics.series_column_reads += 1;
                     Ok(Decoded::Null(rows))
                 })
                 .await
                 .unwrap();
             assert!(matches!(*value, Decoded::Null(n) if n == rows));
         }
-        assert_eq!(metrics.counts["series_column_reads"], 4);
+        assert_eq!(metrics.series_column_reads, 4);
         let block = cache
             .load_series_block(key, async {
                 Ok(DecodedProjection::from([(
@@ -731,7 +906,7 @@ mod tests {
         let strategy = CacheStrategy::EnableAll(Arc::new(
             CacheManager::builder().sst_meta_cache_size(8192).build(),
         ));
-        let cache = strategy.columnar_metadata().unwrap();
+        let cache = strategy.narthex_cache().unwrap();
         let store =
             object_store::ObjectStore::new(object_store::services::Memory::default()).unwrap();
         let reader = ObjectReader::open(None, None, FileType::Samples(0), &store, "samples", 128)
@@ -740,7 +915,7 @@ mod tests {
         let mut part = PartArea::new(
             reader,
             Some(cache),
-            MetadataPart {
+            NarthexPartKey {
                 samples_location: None,
                 generation: FileId::random(),
                 part_id: 0,
@@ -783,12 +958,12 @@ mod tests {
         let strategy = CacheStrategy::EnableAll(Arc::new(
             CacheManager::builder().sst_meta_cache_size(8192).build(),
         ));
-        let cache = strategy.columnar_metadata().unwrap();
+        let cache = strategy.narthex_cache().unwrap();
         let generation = FileId::random();
         for expected in [1, 2] {
             let value = load(
                 Some(&cache),
-                MetadataIdentity::SamplesDirectory(MetadataPart {
+                MetadataIdentity::SamplesDirectory(NarthexPartKey {
                     samples_location: None,
                     generation,
                     part_id: 0,
@@ -805,12 +980,12 @@ mod tests {
     #[tokio::test]
     async fn lost_worker_reply_retries_metadata_without_caching() {
         let manager = CacheManager::builder().sst_meta_cache_size(8192).build();
-        // The second load must succeed on the same worker that ran the panicking job.
+        // The second load needs the only slot back from the panicking job.
         manager
             .narthex_load_pool
-            .get_or_init(|| common_cache::LoadPool::new(std::num::NonZeroUsize::MIN, tokio::spawn));
+            .get_or_init(|| LoadPool::new(std::num::NonZeroUsize::MIN, tokio::spawn));
         let strategy = CacheStrategy::EnableAll(Arc::new(manager));
-        let cache = strategy.columnar_metadata().unwrap();
+        let cache = strategy.narthex_cache().unwrap();
         let generation = FileId::random();
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let loader = {
@@ -824,7 +999,7 @@ mod tests {
         let read = || {
             load(
                 Some(&cache),
-                MetadataIdentity::SamplesDirectory(MetadataPart {
+                MetadataIdentity::SamplesDirectory(NarthexPartKey {
                     samples_location: None,
                     generation,
                     part_id: 0,
@@ -843,7 +1018,7 @@ mod tests {
         let strategy = CacheStrategy::EnableAll(Arc::new(
             CacheManager::builder().sst_meta_cache_size(8192).build(),
         ));
-        let cache = strategy.columnar_metadata().unwrap();
+        let cache = strategy.narthex_cache().unwrap();
         let generation = FileId::random();
         let started = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
@@ -858,7 +1033,7 @@ mod tests {
         };
         let mut first = Box::pin(load(
             Some(&cache),
-            MetadataIdentity::SamplesDirectory(MetadataPart {
+            MetadataIdentity::SamplesDirectory(NarthexPartKey {
                 samples_location: None,
                 generation,
                 part_id: 0,
@@ -870,7 +1045,7 @@ mod tests {
         started.notified().await;
         let mut second = Box::pin(load(
             Some(&cache),
-            MetadataIdentity::SamplesDirectory(MetadataPart {
+            MetadataIdentity::SamplesDirectory(NarthexPartKey {
                 samples_location: None,
                 generation,
                 part_id: 0,
@@ -903,10 +1078,10 @@ mod tests {
         );
         let enable_all = CacheStrategy::EnableAll(manager.clone());
         let bulk = CacheStrategy::BulkOnce(manager);
-        let warm_cache = enable_all.columnar_metadata().unwrap();
-        let bulk_cache = bulk.columnar_metadata().unwrap();
+        let warm_cache = enable_all.narthex_cache().unwrap();
+        let bulk_cache = bulk.narthex_cache().unwrap();
         assert!(!bulk_cache.download_on_miss);
-        assert!(!bulk_cache.data_caches);
+        assert!(bulk_cache.data_manager().is_none());
 
         let store =
             object_store::ObjectStore::new(object_store::services::Memory::default()).unwrap();
@@ -922,7 +1097,7 @@ mod tests {
         .unwrap();
         assert!(reader.refill.is_none());
 
-        let part_meta = MetadataPart {
+        let part_meta = NarthexPartKey {
             samples_location: None,
             generation: FileId::random(),
             part_id: 0,

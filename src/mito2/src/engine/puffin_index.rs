@@ -29,7 +29,8 @@ use puffin::puffin_manager::{PuffinManager, PuffinReader};
 use serde_json::{Map, Value, json};
 use store_api::sst_entry::{
     PUFFIN_INDEX_TYPE_BLOOM_FILTER, PUFFIN_INDEX_TYPE_FULLTEXT_BLOOM,
-    PUFFIN_INDEX_TYPE_FULLTEXT_TANTIVY, PUFFIN_INDEX_TYPE_INVERTED, PuffinIndexMetaEntry,
+    PUFFIN_INDEX_TYPE_FULLTEXT_INVERTED, PUFFIN_INDEX_TYPE_FULLTEXT_TANTIVY,
+    PUFFIN_INDEX_TYPE_INVERTED, PuffinIndexMetaEntry,
 };
 use store_api::storage::{ColumnId, RegionGroup, RegionId, RegionNumber, RegionSeq, TableId};
 
@@ -42,6 +43,7 @@ use crate::sst::index::bloom_filter::INDEX_BLOB_TYPE as BLOOM_BLOB_TYPE;
 use crate::sst::index::fulltext_index::{
     FULLTEXT_BLOOM_VERSION, INDEX_BLOB_TYPE_BLOOM as FULLTEXT_BLOOM_BLOB_TYPE,
     INDEX_BLOB_TYPE_BLOOM_V1 as FULLTEXT_BLOOM_V1_BLOB_TYPE,
+    INDEX_BLOB_TYPE_NATIVE as FULLTEXT_NATIVE_BLOB_TYPE,
     INDEX_BLOB_TYPE_TANTIVY as FULLTEXT_TANTIVY_BLOB_TYPE,
 };
 use crate::sst::index::inverted_index::INDEX_BLOB_TYPE as INVERTED_BLOB_TYPE;
@@ -158,13 +160,13 @@ pub(crate) async fn collect_index_entries_from_puffin(
                 );
                 entries.push(entry);
             }
-            Some(BlobIndexTypeTargetKey::FulltextTantivy(target_key)) => {
+            Some(BlobIndexTypeTargetKey::FulltextOther(target_key, index_type)) => {
                 let fulltext_value = Some(fulltext_meta_value(blob, None));
                 let (target_type, target_json) = decode_target_info(target_key);
                 let meta_json = build_meta_json(None, fulltext_value, None);
                 let entry = build_index_entry(
                     &context,
-                    PUFFIN_INDEX_TYPE_FULLTEXT_TANTIVY,
+                    index_type,
                     target_type,
                     target_key.to_string(),
                     target_json,
@@ -453,7 +455,8 @@ enum BlobIndexTypeTargetKey<'a> {
     BloomFilter(&'a str),
     /// Target key and version of a fulltext bloom blob.
     FulltextBloom(&'a str, u8),
-    FulltextTantivy(&'a str),
+    /// Target key and index type of a fulltext blob without bloom metadata.
+    FulltextOther(&'a str, &'static str),
     Inverted,
 }
 
@@ -476,7 +479,17 @@ impl<'a> BlobIndexTypeTargetKey<'a> {
         } else if let Some(target_key) =
             Self::target_key_from_blob(blob_type, FULLTEXT_TANTIVY_BLOB_TYPE)
         {
-            Some(BlobIndexTypeTargetKey::FulltextTantivy(target_key))
+            Some(BlobIndexTypeTargetKey::FulltextOther(
+                target_key,
+                PUFFIN_INDEX_TYPE_FULLTEXT_TANTIVY,
+            ))
+        } else if let Some(target_key) =
+            Self::target_key_from_blob(blob_type, FULLTEXT_NATIVE_BLOB_TYPE)
+        {
+            Some(BlobIndexTypeTargetKey::FulltextOther(
+                target_key,
+                PUFFIN_INDEX_TYPE_FULLTEXT_INVERTED,
+            ))
         } else if blob_type == INVERTED_BLOB_TYPE {
             Some(BlobIndexTypeTargetKey::Inverted)
         } else {

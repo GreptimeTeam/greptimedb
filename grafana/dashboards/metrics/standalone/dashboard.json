@@ -17896,7 +17896,7 @@
             "type": "prometheus",
             "uid": "${metrics}"
           },
-          "description": "P99 and P50 of how long an append waits for its acknowledgement in the durable mode, the write latency callers see. Appends in the enqueued mode are acknowledged on admission and not sampled.",
+          "description": "P99 and P50 of the time from queuing an append until the store acknowledges it in the durable mode. A write also waits for its turn in the region worker and for the memtable, so callers see a higher latency. Appends in the enqueued mode are acknowledged on admission and not sampled.",
           "fieldConfig": {
             "defaults": {
               "color": {

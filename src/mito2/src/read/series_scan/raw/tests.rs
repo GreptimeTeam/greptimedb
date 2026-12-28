@@ -18,7 +18,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use api::v1::SemanticType;
 use common_error::ext::ErrorExt;
@@ -27,7 +27,6 @@ use common_query::native_histogram::{
 };
 use datafusion::physical_plan::PhysicalExpr;
 use datafusion::physical_plan::expressions::{BinaryExpr, Column, lit as physical_lit};
-use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion_common::ScalarValue;
 use datafusion_expr::{ColumnarValue, Operator};
 use datatypes::arrow::array::{
@@ -49,22 +48,10 @@ use store_api::storage::RegionId;
 
 use super::make_stream;
 use crate::error::{Error, InvalidRecordBatchSnafu, Result};
-use crate::read::scan_util::PartitionMetrics;
 use crate::read::series_scan::{FlatSeriesBatch, SeriesBatch};
 use crate::read::stream::{ScanBatch, ScanBatchStream};
 use crate::sst::parquet::flat_format::{time_index_column_index, wrap_pk_binary_to_dict};
 use crate::sst::parquet::format::PrimaryKeyArray;
-
-fn metrics() -> PartitionMetrics {
-    PartitionMetrics::new(
-        RegionId::new(1, 0),
-        0,
-        "raw-test",
-        Instant::now(),
-        false,
-        &ExecutionPlanMetricsSet::new(),
-    )
-}
 
 fn schema() -> Arc<SeriesSchema> {
     Arc::new(SeriesSchema {
@@ -299,7 +286,7 @@ fn convert_with_source(
         schema,
         source,
         vec![(0, field_type)],
-        metrics(),
+        |_| {},
         vec![],
         ordering,
         false,
@@ -313,7 +300,7 @@ fn convert_append(inner: ScanBatchStream, schema: Arc<SeriesSchema>) -> Sendable
         schema,
         primary_key_source(metadata()),
         vec![(0, ConcreteDataType::int64_datatype())],
-        metrics(),
+        |_| {},
         vec![],
         SeriesOrdering::KeyThenTime,
         true,
@@ -370,7 +357,7 @@ fn convert_with_predicate_ordering(
         schema,
         primary_key_source(metadata()),
         vec![(0, ConcreteDataType::int64_datatype())],
-        metrics(),
+        |_| {},
         vec![predicate],
         ordering,
         false,
@@ -679,7 +666,7 @@ async fn typed_predicate_filters_before_numeric_samples_are_cast() {
         schema(),
         primary_key_source(metadata()),
         vec![(0, ConcreteDataType::int64_datatype())],
-        metrics(),
+        |_| {},
         vec![predicate],
         SeriesOrdering::Contiguous,
         false,
@@ -710,7 +697,7 @@ async fn predicate_error_is_terminal() {
         schema(),
         primary_key_source(metadata()),
         vec![(0, ConcreteDataType::int64_datatype())],
-        metrics(),
+        |_| {},
         vec![predicate],
         SeriesOrdering::Contiguous,
         false,

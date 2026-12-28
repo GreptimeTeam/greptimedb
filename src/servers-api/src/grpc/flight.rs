@@ -67,6 +67,14 @@ pub type TonicStream<T> = Pin<Box<dyn Stream<Item = TonicResult<T>> + Send + 'st
 /// A subset of [FlightService]
 #[async_trait]
 pub trait FlightCraft: Send + Sync + 'static {
+    async fn get_flight_info(
+        &self,
+        request: Request<FlightDescriptor>,
+    ) -> TonicResult<Response<FlightInfo>> {
+        let _ = request;
+        Err(Status::unimplemented("Not yet implemented"))
+    }
+
     async fn do_get(
         &self,
         request: Request<Ticket>,
@@ -93,6 +101,13 @@ impl<T: FlightCraft> From<T> for FlightCraftWrapper<T> {
 
 #[async_trait]
 impl FlightCraft for FlightCraftRef {
+    async fn get_flight_info(
+        &self,
+        request: Request<FlightDescriptor>,
+    ) -> TonicResult<Response<FlightInfo>> {
+        (**self).get_flight_info(request).await
+    }
+
     async fn do_get(
         &self,
         request: Request<Ticket>,
@@ -130,9 +145,9 @@ impl<T: FlightCraft> FlightService for FlightCraftWrapper<T> {
 
     async fn get_flight_info(
         &self,
-        _: Request<FlightDescriptor>,
+        request: Request<FlightDescriptor>,
     ) -> TonicResult<Response<FlightInfo>> {
-        Err(Status::unimplemented("Not yet implemented"))
+        self.0.get_flight_info(request).await
     }
 
     async fn poll_flight_info(
@@ -191,6 +206,17 @@ impl<T: FlightCraft> FlightService for FlightCraftWrapper<T> {
 
 #[async_trait]
 impl FlightCraft for GreptimeRequestHandler {
+    async fn get_flight_info(
+        &self,
+        request: Request<FlightDescriptor>,
+    ) -> TonicResult<Response<FlightInfo>> {
+        // Public Frontend and standalone Flight endpoints must not serve or forward internal
+        // Datanode scan-bounds `GetFlightInfo` descriptors, so external clients cannot probe
+        // region row bounds or spend Datanode metadata inspection budgets.
+        let _ = request;
+        Err(Status::unimplemented("Not yet implemented"))
+    }
+
     async fn do_get(
         &self,
         request: Request<Ticket>,
@@ -740,5 +766,66 @@ mod tests {
 
         let err = extract_flow_extensions(&metadata).unwrap_err();
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    }
+
+    #[tokio::test]
+    async fn test_public_flight_handler_rejects_scan_bounds_get_flight_info() {
+        use std::time::Duration;
+
+        use api::v1::greptime_request::Request as ApiRequest;
+        use common_query::request::BatchScanBoundsRequest;
+        use futures::stream::{self, BoxStream};
+        use store_api::storage::RegionId;
+
+        use crate::query_handler::grpc::GrpcQueryHandler;
+
+        struct RejectingGrpcQueryHandler;
+
+        #[async_trait]
+        impl GrpcQueryHandler for RejectingGrpcQueryHandler {
+            async fn do_query(&self, _: ApiRequest, _: QueryContextRef) -> Result<Output> {
+                panic!("public GetFlightInfo must not invoke GrpcQueryHandler::do_query")
+            }
+
+            fn handle_put_record_batch_stream(
+                &self,
+                _: PutRecordBatchRequestStream,
+                _: QueryContextRef,
+            ) -> BoxStream<'static, Result<common_grpc::flight::do_put::DoPutResponse>>
+            {
+                Box::pin(stream::empty())
+            }
+        }
+
+        let handler = GreptimeRequestHandler::new(
+            Arc::new(RejectingGrpcQueryHandler),
+            None,
+            None,
+            FlightCompression::default(),
+        );
+        let scan_bounds_req = BatchScanBoundsRequest::empty_for_test(
+            1024,
+            vec![RegionId::new(1024, 0)],
+            Duration::from_secs(2),
+        );
+        let wire_bytes = scan_bounds_req.encode_flight_cmd().unwrap();
+        let descriptor = FlightDescriptor::new_cmd(wire_bytes);
+
+        let direct_err = FlightService::get_flight_info(
+            &FlightCraftWrapper(handler.clone()),
+            Request::new(descriptor.clone()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(direct_err.code(), tonic::Code::Unimplemented);
+
+        let boxed_handler: FlightCraftRef = Arc::new(handler);
+        let wrapped_err = FlightService::get_flight_info(
+            &FlightCraftWrapper(boxed_handler),
+            Request::new(descriptor),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(wrapped_err.code(), tonic::Code::Unimplemented);
     }
 }

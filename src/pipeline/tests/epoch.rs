@@ -138,27 +138,27 @@ transform:
     let output = common::parse_and_exec(test_input, pipeline_yaml);
     assert_eq!(output.schema, expected_schema);
 
-    for i in 0..2 {
+    for value in &output.rows[0].values[0..2] {
         assert_eq!(
-            output.rows[0].values[i].value_data,
+            value.value_data,
             Some(ValueData::TimestampSecondValue(1722580862))
         );
     }
-    for i in 3..6 {
+    for value in &output.rows[0].values[3..6] {
         assert_eq!(
-            output.rows[0].values[i].value_data,
+            value.value_data,
             Some(ValueData::TimestampMillisecondValue(1722580887794))
         );
     }
-    for i in 7..9 {
+    for value in &output.rows[0].values[7..9] {
         assert_eq!(
-            output.rows[0].values[i].value_data,
+            value.value_data,
             Some(ValueData::TimestampMicrosecondValue(1722580905423969))
         );
     }
-    for i in 10..12 {
+    for value in &output.rows[0].values[10..12] {
         assert_eq!(
-            output.rows[0].values[i].value_data,
+            value.value_data,
             Some(ValueData::TimestampNanosecondValue(1722580929863842048))
         );
     }

@@ -53,7 +53,7 @@ use tests_integration::cluster::partition::{
 };
 use tests_integration::cluster::{GreptimeDbCluster, GreptimeDbClusterBuilder};
 use tests_integration::test_util::{
-    StorageType, get_test_store_config, setup_mysql_server_for_frontend_instance,
+    StorageType, execute_sql, get_test_store_config, setup_mysql_server_for_frontend_instance,
     setup_pg_server_for_frontend_instance,
 };
 use tokio::sync::oneshot;
@@ -409,6 +409,96 @@ fn metric_written_bytes(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn test_parquet_partition_keys_before_first_logical_table() {
+    let (cluster, _home) = repartition_cluster("parquet_partition_keys").await;
+    let instance = cluster.fe_instance();
+
+    for (name, keys, tag) in [
+        ("by_id", "__table_id", ""),
+        (
+            "by_id_tsid",
+            if cfg!(feature = "enterprise") {
+                "__table_id, __tsid"
+            } else {
+                "__table_id"
+            },
+            ", host STRING NOT NULL PRIMARY KEY",
+        ),
+    ] {
+        let physical = format!("{name}_phy");
+        let create = format!(
+            "CREATE TABLE {physical} (ts TIMESTAMP TIME INDEX, val DOUBLE{tag})
+             ENGINE=metric WITH (physical_metric_table='true', metric_table_partitions='1')"
+        );
+        execute_sql(instance, &create).await;
+
+        let id = get_table_id(&cluster.metasrv, &physical).await;
+        let manager = cluster.metasrv.table_metadata_manager();
+        let info = manager.table_info_manager().get(id).await.unwrap().unwrap();
+        let schema = &info.table_info.meta.schema;
+        if !tag.is_empty() {
+            assert!(!schema.column_schema_by_name("host").unwrap().is_nullable());
+        }
+        assert!(
+            schema
+                .column_schema_by_name(DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
+                .unwrap()
+                .is_skipping_indexed()
+        );
+
+        for sql in [
+            format!(
+                "ALTER TABLE {physical} PARTITION ON COLUMNS ({keys})
+                 (__table_id < 10000, __table_id >= 10000)"
+            ),
+            METRIC_LOGICAL.replace("{t}", name),
+            METRIC_ROWS.replace("{t}", name),
+        ] {
+            execute_sql(instance, &sql).await;
+        }
+
+        assert_partition_expression(instance, &physical, keys).await;
+        let rows = query_output(instance, &format!("SELECT host FROM {name} ORDER BY host")).await;
+        assert_eq!(
+            rows,
+            "+--------+\n| host   |\n+--------+\n| a_host |\n| b_host |\n| n_host |\n| z_host |\n+--------+"
+        );
+    }
+
+    execute_sql(instance, &METRIC_PHYSICAL.replace("{t}", "by_tsid")).await;
+    let split_by_tsid = "ALTER TABLE by_tsid_phy PARTITION ON COLUMNS (__table_id, __tsid) (
+            __table_id < 100,
+            __table_id >= 100 AND __tsid < 500,
+            __table_id >= 100 AND __tsid >= 500
+        )";
+    if !cfg!(feature = "enterprise") {
+        assert_tsid_split_rejected(instance, split_by_tsid).await;
+        return;
+    }
+    execute_sql(instance, split_by_tsid).await;
+    let partitions = query_output(instance, &query_partitions_sql("by_tsid_phy")).await;
+    assert!(
+        partitions.contains("__table_id >= 100 AND __tsid < 500"),
+        "{partitions}"
+    );
+    assert!(
+        partitions.contains("__table_id >= 100 AND __tsid >= 500"),
+        "{partitions}"
+    );
+}
+
+async fn assert_tsid_split_rejected(instance: &Arc<Instance>, sql: &str) {
+    let err = run_sql(instance, sql, QueryContext::arc())
+        .await
+        .unwrap_err();
+    let root = root_source(&err).unwrap_or(&err);
+    assert!(
+        root.to_string().contains("requires GreptimeDB Enterprise"),
+        "{root}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn test_narthex_partition_keys_before_first_logical_table() {
     let (cluster, _home) = repartition_cluster("narthex_partition_keys").await;
     let instance = cluster.fe_instance();
@@ -416,7 +506,7 @@ async fn test_narthex_partition_keys_before_first_logical_table() {
     run_sql(
         instance,
         "CREATE TABLE phy (ts TIMESTAMP TIME INDEX, val DOUBLE)
-        ENGINE=metric WITH (physical_metric_table='true', sst_format='narthex')",
+        ENGINE=metric WITH (physical_metric_table='true', sst_format='narthex', metric_table_partitions='1')",
         ctx.clone(),
     )
     .await
@@ -451,6 +541,10 @@ async fn test_narthex_partition_keys_before_first_logical_table() {
     ];
     for (count, partition_keys, ddl) in steps {
         if let Some(sql) = ddl {
+            if count == 3 && !cfg!(feature = "enterprise") {
+                assert_tsid_split_rejected(instance, sql).await;
+                break;
+            }
             run_sql(instance, sql, ctx.clone()).await.unwrap();
         }
         let info = manager.table_info_manager().get(id).await.unwrap().unwrap();
@@ -1680,7 +1774,7 @@ const DEVICE_ROWS: &str = "INSERT INTO {t} VALUES (1000, 'Aachen', 1), (1000, 'Z
      (1000, 'Paris', 2), (1000, 'Aachen', 10), (1000, 'Zurich', 10), (1000, 'Beijing', 20)";
 const PARTITION_DEVICES: &str = "ALTER TABLE {t} PARTITION ON COLUMNS (device_id) \
      (device_id < 10, device_id >= 10 AND device_id < 20, device_id >= 20)";
-const METRIC_PHYSICAL: &str = r#"CREATE TABLE {t}_phy (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING PRIMARY KEY) ENGINE = metric WITH ("physical_metric_table" = "true")"#;
+const METRIC_PHYSICAL: &str = r#"CREATE TABLE {t}_phy (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING PRIMARY KEY) ENGINE = metric WITH ("physical_metric_table" = "true", "metric_table_partitions" = "1")"#;
 const METRIC_LOGICAL: &str = r#"CREATE TABLE {t} (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING PRIMARY KEY) ENGINE = metric WITH ("on_physical_table" = "{t}_phy")"#;
 const METRIC_LOGICAL_NO_HOST: &str = r#"CREATE TABLE {t}_job (ts TIMESTAMP TIME INDEX, val DOUBLE, job STRING PRIMARY KEY) ENGINE = metric WITH ("on_physical_table" = "{t}_phy")"#;
 const METRIC_ROWS: &str = "INSERT INTO {t} (host, ts, val) VALUES ('a_host', 1000, 1), \
@@ -2306,7 +2400,7 @@ pub async fn test_partition_unpartitioned_metric(store_type: StorageType) {
           `host` STRING PRIMARY KEY
         ) ENGINE = metric
         WITH (
-          "physical_metric_table" = "true"
+          "physical_metric_table" = "true", "metric_table_partitions" = "1"
         );
     "#;
     run_sql(instance, sql, query_ctx.clone()).await.unwrap();
@@ -2471,7 +2565,7 @@ pub async fn test_partition_unpartitioned_metric_by_table_id(
           `host` STRING PRIMARY KEY
         ) ENGINE = metric
         WITH (
-          "physical_metric_table" = "true",
+          "physical_metric_table" = "true", "metric_table_partitions" = "1",
           "sst_format" = "{sst_format}",
           "primary_key_encoding" = "{primary_key_encoding}"
         );

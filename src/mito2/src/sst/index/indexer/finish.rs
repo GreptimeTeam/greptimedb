@@ -16,9 +16,10 @@ use std::sync::Arc;
 
 use common_error::ext::BoxedError;
 use common_telemetry::warn;
+use index::target::IndexTarget;
 use puffin::puffin_manager::{PuffinManager, PuffinWriter};
 
-use crate::sst::file::{RegionFileId, RegionIndexId};
+use crate::sst::file::{JsonPathIndexSkip, RegionFileId, RegionIndexId};
 use crate::sst::index::puffin_manager::SstPuffinWriter;
 use crate::sst::index::statistics::ByteCount;
 use crate::sst::index::{IndexOutput, Indexer};
@@ -51,6 +52,11 @@ impl Indexer {
                         self.do_abort().await;
                         return unfinished();
                     }
+                    for target in active.creator.skipped_targets() {
+                        for kind in &active.kinds {
+                            self.skipped.push((*kind, target.clone()));
+                        }
+                    }
                     output.entries.extend(entries);
                 }
                 Err(err) => {
@@ -65,6 +71,29 @@ impl Indexer {
                 }
             }
         }
+        // A JSON path skip is not recorded: path skips satisfy any backend, so a
+        // later switch to Bloom would leave the path unindexed.
+        let mut skips: Vec<_> = self
+            .skipped
+            .iter()
+            .filter_map(|(kind, target)| match target {
+                IndexTarget::ColumnId(column_id) => Some(JsonPathIndexSkip {
+                    column_id: *column_id,
+                    path: Vec::new(),
+                    index_type: kind.index_type(),
+                }),
+                IndexTarget::JsonPath(_) => None,
+            })
+            .collect();
+        // Rebuilds compare skip lists in order, and creators report targets unordered.
+        skips.sort_unstable_by_key(|skip| (skip.column_id, skip.index_type));
+        if output.entries.is_empty() {
+            // Every target was skipped: publish the skips without a Puffin file.
+            drop(writer);
+            self.do_abort().await;
+            output.json_path_index_skips = skips;
+            return output;
+        }
         self.do_prune_intm_sst_dir().await;
         output.file_size = self.do_finish_puffin_writer(writer).await;
         if output.file_size == 0 {
@@ -73,6 +102,7 @@ impl Indexer {
             return unfinished();
         }
         output.version = self.index_version;
+        output.json_path_index_skips = skips;
         output
     }
 

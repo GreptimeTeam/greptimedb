@@ -70,7 +70,7 @@ use crate::metrics::{CACHE_FILL_DOWNLOADED_FILES, CACHE_FILL_PENDING_FILES};
 use crate::region::options::RegionOptions;
 use crate::region::version::{Version, VersionBuilder, VersionControl, VersionControlRef};
 use crate::region::{
-    ManifestContext, ManifestStats, MitoRegion, MitoRegionRef, RegionLeaderState, RegionRoleState,
+    LeaderState, ManifestContext, ManifestStats, MitoRegion, MitoRegionRef, RegionState,
     RegionStats, StorageStatsSnapshot,
 };
 use crate::region_write_ctx::{RegionWriteCtx, WriteSource};
@@ -477,7 +477,7 @@ impl RegionOpener {
             // Region is writable after it is created.
             manifest_ctx: Arc::new(ManifestContext::new(
                 manifest_manager,
-                RegionRoleState::Leader(RegionLeaderState::Writable),
+                RegionState::Leader(LeaderState::NORMAL),
                 self.hook.clone(),
                 self.node_lease.clone(),
             )),
@@ -734,7 +734,7 @@ impl RegionOpener {
             // Region is always opened in read only mode.
             manifest_ctx: Arc::new(ManifestContext::new(
                 manifest_manager,
-                RegionRoleState::Follower,
+                RegionState::Follower,
                 self.hook.clone(),
                 self.node_lease.clone(),
             )),
@@ -1384,7 +1384,7 @@ async fn preload_narthex_descriptor(
     region_dir: &str,
     local_store: Option<&object_store::ObjectStore>,
 ) -> Result<bool> {
-    let Some(context) = crate::cache::columnar::MetadataCache::preload(manager) else {
+    let Some(context) = crate::cache::columnar::NarthexCache::preload(manager) else {
         return Ok(false);
     };
     let series = matches!(&file.meta_ref().format, FileFormat::NarthexSeriesIndex(_));
@@ -1443,6 +1443,7 @@ async fn preload_narthex_descriptor(
 /// - If the region storage backend is local filesystem (`Scheme::Fs`), it may also load metadata
 ///   directly from the local store.
 /// - It will not fetch metadata from remote object stores (S3/GCS/OSS/...).
+/// - Parquet metadata is loaded from the newest file on, until the next one does not fit.
 #[allow(clippy::too_many_arguments)]
 async fn preload_sst_meta_cache_for_files(
     region_id: RegionId,
@@ -1464,6 +1465,7 @@ async fn preload_sst_meta_cache_for_files(
     files.sort_by_key(|b| std::cmp::Reverse(b.meta_ref().time_range.1));
 
     let mut loaded = 0usize;
+    let mut parquet_cache_full = false;
     for file_handle in files {
         let file_id = file_handle.file_id();
         if !matches!(
@@ -1484,7 +1486,8 @@ async fn preload_sst_meta_cache_for_files(
             }
             continue;
         }
-        if cache_manager.sst_meta_cache_is_full() {
+        // Older files must not evict the newer ones that are already loaded.
+        if parquet_cache_full {
             continue;
         }
         let mut cache_metrics = MetadataCacheMetrics::default();
@@ -1526,8 +1529,11 @@ async fn preload_sst_meta_cache_for_files(
                 }
                 match metadata {
                     SstMetaPreparation::Prepared(metadata) => {
-                        cache_manager.put_compact_sst_meta(file_id, metadata.compact);
-                        loaded += 1;
+                        if cache_manager.put_compact_sst_meta_if_fits(file_id, metadata.compact) {
+                            loaded += 1;
+                        } else {
+                            parquet_cache_full = true;
+                        }
                     }
                     SstMetaPreparation::DecodedOnly { encoding_error, .. } => warn!(
                         encoding_error;
@@ -1569,8 +1575,11 @@ async fn preload_sst_meta_cache_for_files(
                     Ok(SstMetaPreparation::Prepared(metadata)) => {
                         // Preload the compact canonical entry only. Query traffic promotes decoded
                         // entries into the separate acceleration tier according to actual demand.
-                        cache_manager.put_compact_sst_meta(file_id, metadata.compact);
-                        loaded += 1;
+                        if cache_manager.put_compact_sst_meta_if_fits(file_id, metadata.compact) {
+                            loaded += 1;
+                        } else {
+                            parquet_cache_full = true;
+                        }
                     }
                     Ok(SstMetaPreparation::DecodedOnly { encoding_error, .. }) => warn!(
                         encoding_error;
@@ -1669,25 +1678,15 @@ fn maybe_preload_sst_meta_cache(
     });
 }
 
-fn can_load_cache(state: RegionRoleState) -> bool {
-    match state {
-        RegionRoleState::Leader(RegionLeaderState::Writable)
-        | RegionRoleState::Leader(RegionLeaderState::Staging)
-        | RegionRoleState::Leader(RegionLeaderState::EndingStaging)
-        | RegionRoleState::Leader(RegionLeaderState::Altering)
-        | RegionRoleState::Leader(RegionLeaderState::EnteringStaging)
-        | RegionRoleState::Leader(RegionLeaderState::Editing)
-        | RegionRoleState::Follower => true,
-        // The region will be closed soon if it is downgrading.
-        RegionRoleState::Leader(RegionLeaderState::Downgrading)
-        | RegionRoleState::Leader(RegionLeaderState::Dropping)
-        | RegionRoleState::Leader(RegionLeaderState::Truncating) => false,
-    }
+fn can_load_cache(state: RegionState) -> bool {
+    // A follower may warm the cache while opening.
+    state
+        .into_leader_state()
+        .is_none_or(LeaderState::can_preload)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     use std::sync::Arc;
     use store_api::codec::PrimaryKeyEncoding;
 
@@ -1737,7 +1736,7 @@ mod tests {
     fn build_test_manifest(sst_format: FormatType) -> RegionManifest {
         RegionManifest {
             metadata: Arc::new(sst_region_metadata()),
-            files: HashMap::new(),
+            files: Default::default(),
             removed_files: RemovedFilesRecord::default(),
             flushed_entry_id: 0,
             flushed_sequence: 0,
@@ -2298,5 +2297,64 @@ mod tests {
                 .await
                 .is_some()
         );
+    }
+
+    #[tokio::test]
+    async fn test_preload_sst_meta_cache_keeps_newest_files() {
+        const NUM_FILES: usize = 64;
+        let cache_manager = Arc::new(
+            CacheManager::builder()
+                .sst_meta_cache_size(32 * 1024)
+                .build(),
+        );
+        let region_id = RegionId::new(1, 1);
+        let col = Arc::new(Int64Array::from_iter_values([1, 2, 3])) as ArrayRef;
+        let batch = RecordBatch::try_from_iter([("col", col)]).unwrap();
+        let parquet_bytes = sst_parquet_bytes(&batch);
+        let root = create_temp_dir("parquet-meta-preload-newest");
+        let object_store =
+            ObjectStore::new(Fs::default().root(root.path().to_str().unwrap())).unwrap();
+
+        let mut files = Vec::with_capacity(NUM_FILES);
+        for i in 0..NUM_FILES as i64 {
+            let file_meta = FileMeta {
+                region_id,
+                file_id: FileId::random(),
+                time_range: (Timestamp::new_millisecond(i), Timestamp::new_millisecond(i)),
+                num_rows: 3,
+                num_row_groups: 1,
+                ..Default::default()
+            };
+            let file = FileHandle::new(file_meta, Arc::new(NoopFilePurger));
+            object_store
+                .write(
+                    &file.file_path("test_table", PathType::Bare),
+                    parquet_bytes.clone(),
+                )
+                .await
+                .unwrap();
+            files.push(file);
+        }
+
+        let loaded = preload_sst_meta_cache_for_files(
+            region_id,
+            cache_manager.clone(),
+            32 * 1024,
+            "test_table".to_string(),
+            PathType::Bare,
+            object_store,
+            Arc::new(sst_region_metadata()),
+            files.clone(),
+        )
+        .await;
+
+        assert!(loaded > 0 && loaded < NUM_FILES, "loaded {loaded}");
+        for (i, file) in files.iter().rev().enumerate() {
+            let cached = cache_manager
+                .get_compact_sst_meta_data(file.file_id(), PageIndexPolicy::Optional)
+                .await
+                .is_some();
+            assert_eq!(i < loaded, cached, "file {i} from the newest");
+        }
     }
 }

@@ -610,7 +610,7 @@ mod tests {
     use common_time::Timestamp;
 
     use super::*;
-    use crate::sketch::RankPopulation;
+    use crate::sketch::{RankPopulation, RankTransform};
 
     fn response() -> SketchResponse {
         SketchResponse {
@@ -651,6 +651,7 @@ mod tests {
             results: vec![ColumnSketchResult {
                 group_index: 0,
                 query: SketchQuery::Rank {
+                    transform: RankTransform::Identity,
                     value: Value::UInt32(42),
                     population: RankPopulation::AllRowsNullsFirst,
                 },

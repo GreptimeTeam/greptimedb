@@ -1,4 +1,4 @@
-CREATE TABLE phy (ts timestamp time index, val double) engine=metric with ("physical_metric_table" = "");
+CREATE TABLE phy (ts timestamp time index, val double) engine=metric with ("physical_metric_table" = "", "metric_table_partitions" = "1");
 
 Affected Rows: 0
 
@@ -64,9 +64,9 @@ SHOW CREATE TABLE phy_new;
 |         |   TIME INDEX ("ts"),                   |
 |         |   PRIMARY KEY ("host")                 |
 |         | )                                      |
-|         |                                        |
 |         | ENGINE=metric                          |
 |         | WITH(                                  |
+|         |   metric_table_partitions = '1',       |
 |         |   physical_metric_table = ''           |
 |         | )                                      |
 +---------+----------------------------------------+
@@ -115,7 +115,7 @@ SELECT host, val FROM logical_copy;
 +------+-----+
 
 -- Reusing the old physical table name must not re-bind the existing logical table.
-CREATE TABLE phy (ts timestamp time index, val double) engine=metric with ("physical_metric_table" = "");
+CREATE TABLE phy (ts timestamp time index, val double) engine=metric with ("physical_metric_table" = "", "metric_table_partitions" = "1");
 
 Affected Rows: 0
 
@@ -166,7 +166,7 @@ CREATE TABLE nphy (
   ts TIMESTAMP TIME INDEX,
   host STRING PRIMARY KEY,
   cpu DOUBLE
-) ENGINE=metric WITH (physical_metric_table='true', sst_format='narthex');
+) ENGINE=metric WITH (physical_metric_table='true', metric_table_partitions = '1', sst_format='narthex');
 
 Affected Rows: 0
 

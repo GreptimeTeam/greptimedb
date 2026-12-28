@@ -719,7 +719,7 @@ impl TailReplayMemory {
     /// Reserves `bytes` of the pool. Returns false if the pool has not enough left.
     fn try_reserve(&self, bytes: usize) -> bool {
         self.reserved
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |reserved| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |reserved| {
                 (reserved + bytes <= self.pool).then_some(reserved + bytes)
             })
             .is_ok()

@@ -27,6 +27,10 @@ pub const LIVE_ANALYZE_METRICS_EXTENSION_KEY: &str = "query.live_analyze_metrics
 pub const INSERT_SKIP_WAL_HINT: &str = "insert_skip_wal";
 
 pub const READ_PREFERENCE_HINT: &str = "read_preference";
+/// On gRPC `PromRangeQuery`, `v1` requests evaluated native vector samples with explicit
+/// labels and a grid. Missing samples are gaps, and tabular row order is not preserved.
+/// Older servers may ignore the hint, so readers must validate the returned frame schema.
+pub const PROMQL_SERIES_FRAME: &str = "promql-series-frame";
 /// Extension key marking a query as not cacheable by the rollup cache.
 pub const PROMQL_ROLLUP_CACHE_NOCACHE: &str = "internal.promql_rollup_cache_nocache";
 /// Extension key marking a Prometheus metadata label query intent.

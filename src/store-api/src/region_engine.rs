@@ -31,7 +31,7 @@ use common_recordbatch::adapter::RegionQueryStatCounters;
 use common_recordbatch::{EmptyRecordBatchStream, QueryMemoryTracker, SendableRecordBatchStream};
 use common_time::Timestamp;
 use datafusion_common::ScalarValue;
-use datafusion_execution::memory_pool::{MemoryPool, UnboundedMemoryPool};
+use datafusion_execution::memory_pool::MemoryPool;
 use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion_physical_plan::{DisplayAs, DisplayFormatType, PhysicalExpr};
 use datatypes::schema::SchemaRef;
@@ -46,6 +46,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
 use crate::logstore::entry;
+use crate::memory_pool::StripedUnboundedPool;
 use crate::metadata::RegionMetadataRef;
 use crate::region_request::{
     BatchRegionDdlRequest, RegionCatchupRequest, RegionOpenRequest, RegionPutRequest, RegionRequest,
@@ -315,7 +316,7 @@ impl ScannerPartitioning {
 }
 
 /// Represents one data range within a partition
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct PartitionRange {
     /// Start time of time index column. Inclusive.
     pub start: Timestamp,
@@ -325,6 +326,15 @@ pub struct PartitionRange {
     pub num_rows: usize,
     /// Identifier to this range. Assigned by storage engine.
     pub identifier: usize,
+    /// Whether `num_rows` originates from a source whose physical row count is unknown.
+    pub num_rows_unknown: bool,
+}
+
+impl PartitionRange {
+    /// Returns whether this range contains any source with an unknown physical row count.
+    pub const fn has_unknown_rows(&self) -> bool {
+        self.num_rows_unknown
+    }
 }
 
 /// Proven extremum of one column across a metadata-answered source subset.
@@ -409,6 +419,9 @@ pub struct ScannerProperties {
 
     /// The target partitions of the scanner. 0 indicates using the number of partitions as target partitions.
     target_partitions: usize,
+
+    /// Number of distinct SST files scanned by this scanner.
+    num_sst_files: usize,
 
     /// Whether the scanner reads one logical metric region, including a physical
     /// metric region constrained by a table-ID filter.
@@ -501,6 +514,17 @@ impl ScannerProperties {
         self
     }
 
+    /// Sets the number of distinct SST files scanned by this scanner.
+    pub fn with_num_sst_files(mut self, num_sst_files: usize) -> Self {
+        self.num_sst_files = num_sst_files;
+        self
+    }
+
+    /// Returns the number of distinct SST files scanned by this scanner.
+    pub const fn num_sst_files(&self) -> usize {
+        self.num_sst_files
+    }
+
     /// Sets prepared metadata-aggregation statistics for the complete scan.
     pub fn with_metadata_aggr_stats(mut self, stats: Option<MetadataAggrStats>) -> Self {
         self.metadata_aggr_stats = stats.filter(|stats| !stats.is_empty());
@@ -545,6 +569,7 @@ impl ScannerProperties {
             has_dyn_filters: false,
             distinguish_partition_range: false,
             target_partitions: 0,
+            num_sst_files: 0,
             logical_region: false,
             query_load_region_id: None,
             query_stat_counters: None,
@@ -640,7 +665,15 @@ fn same_partition_ranges(left: &[Vec<PartitionRange>], right: &[Vec<PartitionRan
     if left.len() != right.len() {
         return false;
     }
-    let key = |range: &&PartitionRange| (range.identifier, range.start, range.end, range.num_rows);
+    let key = |range: &&PartitionRange| {
+        (
+            range.identifier,
+            range.start,
+            range.end,
+            range.num_rows,
+            range.num_rows_unknown,
+        )
+    };
     left.sort_unstable_by_key(key);
     right.sort_unstable_by_key(key);
     left == right
@@ -693,7 +726,7 @@ impl Default for QueryScanContext {
     fn default() -> Self {
         Self {
             explain_verbose: false,
-            memory_pool: Arc::new(UnboundedMemoryPool::default()),
+            memory_pool: Arc::new(StripedUnboundedPool::default()),
         }
     }
 }
@@ -862,6 +895,17 @@ impl TimeRangeFingerprint {
     }
 }
 
+/// A scan of the rows matching term filters split into two source-disjoint
+/// scans.
+#[derive(Debug)]
+pub struct TermRowsSplit {
+    /// Scan of the sources whose term filter rows are proven, without the
+    /// filtered column and already restricted to the matching rows.
+    pub proven: RegionScannerRef,
+    /// Scan of the remaining sources with the original output and filters.
+    pub residual: RegionScannerRef,
+}
+
 /// A scan split into sources answered from metadata and a residual scan.
 ///
 /// The two parts are source-disjoint when row-set equivalence holds: no row
@@ -892,6 +936,21 @@ impl StatisticsSplit {
     }
 }
 
+/// Which kind of [`ScanSplit`] an optimizer rule takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanSplitKind {
+    Statistics,
+    TermRows,
+}
+
+/// Sources of a scan an engine split off for an optimizer rule to rewrite the
+/// plan with. An engine prepares at most one split per scan.
+#[derive(Debug)]
+pub enum ScanSplit {
+    Statistics(StatisticsSplit),
+    TermRows(TermRowsSplit),
+}
+
 /// A scanner that provides a way to scan the region concurrently.
 ///
 /// The scanner splits the region into partitions so that each partition can be scanned concurrently.
@@ -901,16 +960,21 @@ pub trait RegionScanner: Debug + DisplayAs + Send {
 
     /// Borrows the metadata statistics of a prepared split without consuming
     /// it, allowing an optimizer rule to validate all aggregate expressions
-    /// before committing to [`Self::take_statistics_split`].
+    /// before taking it with [`Self::take_split`].
     fn statistics_split_stats(&self) -> Option<&MetadataAggrStats> {
         None
     }
 
-    /// Takes the source split an engine prepared for a scan hinted with
-    /// `metadata_aggr_hint`. On success the caller must replace this scanner
-    /// with the residual scan and merge `stats` once. Partition assignments
-    /// must use the residual scanner's ranges.
-    fn take_statistics_split(&mut self) -> Option<StatisticsSplit> {
+    /// Takes the split of `kind` an engine prepared for this scan, if any.
+    ///
+    /// A [`ScanSplit::Statistics`] answers a scan hinted with
+    /// `metadata_aggr_hint`: the caller must replace this scanner with the
+    /// residual scan and merge `stats` once, and partition assignments must use
+    /// the residual scanner's ranges. A [`ScanSplit::TermRows`] answers a scan
+    /// hinted with `select_term_rows`: the caller must replace this scan with
+    /// the union of both scans, applying the term filters to the residual scan
+    /// only.
+    fn take_split(&mut self, _kind: ScanSplitKind) -> Option<ScanSplit> {
         None
     }
 
@@ -1159,6 +1223,10 @@ pub struct RegionStatistic {
     /// when false.
     #[serde(default, skip_serializing_if = "crate::is_false")]
     pub has_pending_tails: bool,
+    /// Share of the region's visible sample SST bytes that already sit in level 1,
+    /// in `[0.0, 1.0]`. Absent for engines that do not report compaction progress.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_progress: Option<f64>,
 }
 
 /// The manifest info of a region.
@@ -1345,6 +1413,7 @@ mod tests {
             end: Timestamp::new_millisecond(1),
             num_rows: 5,
             identifier: 0,
+            num_rows_unknown: false,
         };
         let later = PartitionRange {
             start: range.end,
@@ -1384,6 +1453,7 @@ mod tests {
             end: Timestamp::new_millisecond(1),
             num_rows: 5,
             identifier: 0,
+            num_rows_unknown: false,
         };
         let later = PartitionRange {
             start: range.end,

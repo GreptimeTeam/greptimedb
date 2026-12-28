@@ -19,11 +19,12 @@ use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
+use common_cache::paged::PageFetchStats;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datatypes::arrow::array::{
     Array, ArrayRef, BinaryArray, DictionaryArray, Float64Array, Int64Array,
     TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
-    TimestampSecondArray, UInt32Array, UInt64Array, new_null_array,
+    TimestampSecondArray, UInt8Array, UInt32Array, UInt64Array, new_null_array,
 };
 use datatypes::arrow::buffer::{Buffer, ScalarBuffer};
 use datatypes::arrow::compute::{cast, take};
@@ -37,27 +38,29 @@ use store_api::storage::{RegionId, SequenceNumber, consts};
 use tokio::sync::OnceCell;
 
 use crate::cache::columnar::{
-    self as metadata_cache, MetadataCache, MetadataIdentity, MetadataPart, ObjectReader, PartArea,
+    self as metadata_cache, MetadataIdentity, NarthexCache, NarthexPartKey, ObjectReader, PartArea,
 };
 use crate::error::{ComputeArrowSnafu, NewRecordBatchSnafu, OpenDalSnafu, Result};
-use crate::metrics::ColumnarReadMetrics;
+use crate::read::scan_util::SamplesReadMetrics;
 use crate::series_index::format::{
     FloatPutBlock, MergeSamples, PutSequence, SampleTimeView, SampleTimestamps, SamplesBatch,
     SamplesFormatReader, SamplesReadRequest,
 };
 use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::samples::bulk::NarthexBulkPart;
+use crate::series_index::samples::cached_page::Leaf;
 use crate::series_index::samples::ipc_pages;
 use crate::series_index::samples::metadata::{
     self, Areas, Block, BlockOrder, Bounds, Column, Page, PageReference,
 };
 use crate::series_index::samples::{
-    FLOAT64_ENCODING, Manifest, MetricSeriesId, PartDescriptor, SHUFFLED_FLOAT64_ENCODING,
-    SamplesSchema, TimestampUnit, ValueColumn, codec, histogram, invalid, require, unsupported,
+    CachedPage, FLOAT64_ENCODING, Manifest, MetricSeriesId, PartDescriptor,
+    SHUFFLED_FLOAT64_ENCODING, SamplesSchema, TimestampUnit, ValueColumn, codec, histogram,
+    invalid, require, unsupported,
 };
+use crate::sst::byte_range;
 use crate::sst::file::{FileFormat, FileHandle, NarthexSamplePartMeta, NarthexSamplesMeta};
 use crate::sst::location;
-use crate::sst::parquet::helper::MERGE_GAP;
 
 pub(crate) struct SamplesDescriptor {
     use_file_sequence: bool,
@@ -122,6 +125,7 @@ fn decode_nonnull_float_column(
 pub(crate) struct NarthexBlocks {
     part: NarthexBulkPart,
     schema: SchemaRef,
+    pub(crate) selection: crate::series_index::format::SampleSelection,
     next: usize,
     raw_key: Vec<u8>,
     labels: Option<crate::series_index::columnar::reader::MergeBlock>,
@@ -135,6 +139,10 @@ impl NarthexBlocks {
         keep: &mut dyn FnMut(&[u8], usize) -> Result<bool>,
     ) -> Result<bool> {
         while let Some((_, block)) = self.part.0.blocks.get(self.next) {
+            if !self.selection.includes(block.id) {
+                self.next += 1;
+                continue;
+            }
             self.raw_key = self.part.series().raw_key(block.id, &mut self.labels)?;
             match keep(&self.raw_key, block.rows as usize) {
                 Ok(true) => return Ok(true),
@@ -161,6 +169,7 @@ impl NarthexBulkPart {
         NarthexBlocks {
             part: self.clone(),
             schema,
+            selection: Default::default(),
             next: 0,
             raw_key: Vec::new(),
             labels: None,
@@ -200,6 +209,12 @@ impl NarthexBulkPart {
     }
 }
 
+#[cfg(all(test, feature = "enterprise"))]
+std::thread_local! {
+    /// Leader-tail tests poll the in-memory decoder on the current thread.
+    pub(crate) static DECODED_MEMTABLE_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn decode_block(
     part: &NarthexBulkPart,
     schema: &SchemaRef,
@@ -208,6 +223,8 @@ fn decode_block(
     key: &[u8],
 ) -> Result<RecordBatch> {
     let rows = block.rows as usize;
+    #[cfg(all(test, feature = "enterprise"))]
+    DECODED_MEMTABLE_ROWS.set(DECODED_MEMTABLE_ROWS.get() + rows);
     let columns = schema
         .fields()
         .iter()
@@ -284,7 +301,7 @@ pub(crate) struct SamplesReader {
     store: ObjectStore,
     manifest: Arc<Manifest>,
     schema: SchemaRef,
-    cache: Option<MetadataCache>,
+    cache: Option<NarthexCache>,
     handle: FileHandle,
     parts: PartReaders,
     prefix: Arc<str>,
@@ -292,20 +309,32 @@ pub(crate) struct SamplesReader {
 impl SamplesReader {
     /// A foreign file belongs to a different sequence domain. A local file's sequence is
     /// normally only an upper bound; substitute it only when the producer opted in.
+    /// A copied file has no sequence of its own and keeps the one it was read at.
     pub(crate) fn sequence_override(&self, target: RegionId) -> Option<SequenceNumber> {
         let file = self.handle.meta_ref();
-        if file.region_id != target || (!file.preserve_row_sequence && self.use_file_sequence) {
-            file.sequence.map(|seq| seq.get())
-        } else {
-            None
-        }
+        let admitted =
+            file.region_id != target || (!file.preserve_row_sequence && self.use_file_sequence);
+        file.sequence
+            .filter(|_| admitted)
+            .or(file.copied_row_sequence)
+            .map(|seq| seq.get())
     }
 
     pub(crate) async fn open_cached(
         store: ObjectStore,
         handle: FileHandle,
         region_dir: &str,
-        cache: Option<MetadataCache>,
+        cache: Option<NarthexCache>,
+    ) -> Result<Self> {
+        Self::open_for_scan(store, handle, region_dir, cache, None).await
+    }
+
+    pub(crate) async fn open_for_scan(
+        store: ObjectStore,
+        handle: FileHandle,
+        region_dir: &str,
+        cache: Option<NarthexCache>,
+        reporter: Option<crate::read::scan_util::PartitionMetrics>,
     ) -> Result<Self> {
         let file = handle.meta_ref();
         require(file.valid_inventory(), "invalid sample tail inventory")?;
@@ -354,6 +383,7 @@ impl SamplesReader {
                     loader_handle,
                     &loader_prefix,
                     loader_cache.as_ref(),
+                    reporter.as_ref(),
                 )
                 .await?;
                 let _ = loader_parts.set(readers);
@@ -397,7 +427,8 @@ impl SamplesReader {
         store: ObjectStore,
         handle: FileHandle,
         prefix: &str,
-        cache: Option<&MetadataCache>,
+        cache: Option<&NarthexCache>,
+        reporter: Option<&crate::read::scan_util::PartitionMetrics>,
     ) -> Result<(SamplesDescriptor, PartReaders)> {
         let file = handle.meta_ref();
         let samples = samples_meta(&handle)?;
@@ -405,7 +436,8 @@ impl SamplesReader {
         let mut use_file_sequence = true;
         let mut directories = Vec::with_capacity(samples.parts.len());
         let mut readers = Vec::with_capacity(samples.parts.len());
-        let mut metrics = ColumnarReadMetrics::default();
+        let mut reporter = SamplesReadMetrics::for_scan(reporter);
+        let metrics = &mut reporter.data;
         for (index, part) in samples.parts.iter().enumerate() {
             let tail_size = part.tail_size;
             let part_id = u32::try_from(index).map_err(|_| invalid("too many sample parts"))?;
@@ -432,13 +464,13 @@ impl SamplesReader {
                 part.file_size,
             )
             .await?;
-            metrics.add_elapsed("samples_part_reader", started.elapsed());
+            metrics.samples_part_reader += started.elapsed();
             let started = Instant::now();
             let tail = reader
                 .read(start..part.file_size)
                 .await
                 .context(OpenDalSnafu)?;
-            metrics.add_elapsed("samples_part_footer_read", started.elapsed());
+            metrics.samples_part_footer_read += started.elapsed();
             require(
                 tail.len() as u64 == tail_size,
                 "truncated sample metadata tail",
@@ -482,7 +514,7 @@ impl SamplesReader {
             }
             directories.push(directory);
             readers.push(OnceCell::new_with(Some(reader)));
-            metrics.add_elapsed("samples_part_index_decode", started.elapsed());
+            metrics.samples_part_index_decode += started.elapsed();
         }
         let manifest = manifest.ok_or_else(|| invalid("missing sample part tail"))?;
         Ok((
@@ -575,7 +607,8 @@ impl SamplesFormatReader for SamplesReader {
                 let consumer = |name| {
                     request.memory_pool.as_ref().map(|pool| MemoryConsumer::new(name).register(pool))
                 };
-                let mut metrics = ColumnarReadMetrics::default();
+                let mut reporter = SamplesReadMetrics::for_scan(request.metrics.as_ref());
+                let metrics = &mut reporter.data;
                 for part in &manifest.files {
                     let bounds = Bounds { first: part.first, last: part.last, min: part.min_timestamp, max: part.max_timestamp };
                     if !matches(bounds, &request, ids) { continue; }
@@ -584,11 +617,11 @@ impl SamplesFormatReader for SamplesReader {
                         let part_open_started = Instant::now();
                         let result =
                         ObjectReader::open(cache.as_ref(), Some(&handle), crate::cache::file_cache::FileType::Samples(part.part_id), &store, &path, samples.parts[part.part_id as usize].file_size).await;
-                        metrics.add_elapsed("samples_part_reader", part_open_started.elapsed());
+                        metrics.samples_part_reader += part_open_started.elapsed();
                         result
                     }).await?;
                     let reader = reader.clone().with_refill();
-                    let object = MetadataPart { samples_location: Some((handle.region_id(), prefix.clone())), generation: manifest.file_id, part_id: part.part_id };
+                    let object = NarthexPartKey { samples_location: Some((handle.region_id(), prefix.clone())), generation: manifest.file_id, part_id: part.part_id };
                     let descriptor = part.clone();
                     let point = ids.filter(|ids| ids.len() == 1).and_then(|ids| ids.first()).copied();
                     let groups = if let Some(id) = point {
@@ -596,11 +629,12 @@ impl SamplesFormatReader for SamplesReader {
                     } else {
                         let tail_groups = tail_groups.clone();
                         metadata_cache::load(
-                            cache.as_ref(), MetadataIdentity::SamplesDirectory(object),
+                            cache.as_ref(), MetadataIdentity::SamplesDirectory(object.clone()),
                             |groups: &Vec<metadata::Group>| groups.capacity() * std::mem::size_of::<metadata::Group>(),
                             move || async move { tail_groups[descriptor.part_id as usize].all(&descriptor) },
                         ).await?
                     };
+                    let area = PartArea::new(reader.clone(), cache.clone(), object, 0..samples.parts[part.part_id as usize].file_size);
                     // A full sample scan can stream adjacent groups with one bounded read.
                     let read_ahead = complete
                         && projection.iter().any(|&column| column >= 2);
@@ -634,8 +668,8 @@ impl SamplesFormatReader for SamplesReader {
                                     let started = Instant::now();
                                     let bytes = reader.read(start..end).await.context(OpenDalSnafu)?;
                                     require(bytes.len() as u64 == end - start, "truncated IPC group window")?;
-                                    ipc_pages::record_group_io(&mut metrics, 1, bytes.len(), started);
-                                    *metrics.counts.entry("payload_reads").or_default() += 1;
+                                    ipc_pages::record_group_io(metrics, 1, bytes.len(), started);
+                                    metrics.payload_reads += 1;
                                     window = Some(bytes);
                                     window_offset = start;
                                     window_limit = limit;
@@ -651,7 +685,9 @@ impl SamplesFormatReader for SamplesReader {
                             )),
                             None => None,
                         };
-                        for batch in decoder.read_group(&reader, group, prefetched, &request, ids, &projection, projected.clone(), disk_schema.clone(), page_schema.as_ref(), &mut metrics, reservation.as_ref()).await? {
+                        for batch in decoder.read_group(&area, group, prefetched, &request, ids, &projection, projected.clone(), disk_schema.clone(), page_schema.as_ref(), metrics, reservation.as_ref()).await? {
+                            metrics.batches += 1;
+                            metrics.output_rows += batch.num_rows() as u64;
                             yield MergeSamples::Batch(batch);
                         }
                     }
@@ -659,16 +695,25 @@ impl SamplesFormatReader for SamplesReader {
             }));
         }
         Ok(Box::pin(async_stream::try_stream! {
-            let mut metrics = ColumnarReadMetrics::default();
+            let mut reporter = SamplesReadMetrics::for_scan(request.metrics.as_ref());
+            let metrics = &mut reporter.data;
             if empty { return; }
             let ids = request.selection.ids();
             let payload_projection = PayloadProjection::new(&projection, &manifest.schema.fields);
             let max_gap = prefetch_gap(&request, &manifest);
+            let tail_skip = request.last_row_block_tail
+                && manifest.schema.layout.by_id()
+                && request.selection.by_id();
             let samples = samples_meta(&handle)?;
             // The stream reuses its output and read buffers. Only the synchronous decoder
             // uses the current worker's Zstd context, so waiting for I/O never pins it.
             let mut decoder = codec::PayloadDecoder::default();
             let mut scratch = ReadScratch::for_stream();
+            let mut current = Block::empty();
+            // Holds the probed tail block while `current` holds the first block of its run.
+            let mut tail_block = Block::empty();
+            let current_reservation = request.memory_pool.as_ref()
+                .map(|pool| MemoryConsumer::new("ColumnarSamplesBlock").register(pool));
             // Only the consumer identity is hoisted: a reservation still belongs to one block's
             // batch, so it is registered per block and released with that batch.
             let buffers_consumer = request.memory_pool.as_ref()
@@ -699,7 +744,7 @@ impl SamplesFormatReader for SamplesReader {
                 let reader = parts[part.part_id as usize].get_or_try_init(|| async {
                     ObjectReader::open(cache.as_ref(), Some(&handle), crate::cache::file_cache::FileType::Samples(part.part_id), &store, &path, samples.parts[part.part_id as usize].file_size).await
                 }).await?;
-                let object = MetadataPart { samples_location: Some((handle.region_id(), prefix.clone())), generation: manifest.file_id, part_id: part.part_id };
+                let object = NarthexPartKey { samples_location: Some((handle.region_id(), prefix.clone())), generation: manifest.file_id, part_id: part.part_id };
                 let metadata_started = Instant::now();
                 let directories = tail_groups.clone();
                 let descriptor = part.clone();
@@ -708,7 +753,7 @@ impl SamplesFormatReader for SamplesReader {
                     |groups: &Vec<metadata::Group>| groups.capacity() * std::mem::size_of::<metadata::Group>(),
                     move || async move { directories[descriptor.part_id as usize].all(&descriptor) },
                 ).await?;
-                metrics.add_elapsed("columnar_metadata_wall", metadata_started.elapsed());
+                metrics.columnar_metadata_wall += metadata_started.elapsed();
                 let selected = (0..groups.len()).filter(|&i| matches(groups[i].root.bounds, &request, ids));
                 let roots = futures::stream::iter(selected).map(|index| {
                     let group = &groups[index];
@@ -726,12 +771,20 @@ impl SamplesFormatReader for SamplesReader {
                     adjacent &= index == next_index;
                     next_index = index + 1;
                     group_id = group_id.checked_add(1).ok_or_else(|| invalid("too many sample groups"))?;
-                    metrics.add_elapsed("columnar_metadata_wall", elapsed);
+                    metrics.columnar_metadata_wall += elapsed;
                     let group = &groups[index];
                     let payload = PartArea::new(reader.clone(), cache.clone(), object.clone(), group.start..group.payload_end);
                     let keys = PartArea::new(reader.clone(), cache.clone(), object.clone(), group.payload_end..group.key_end);
-                    let (mut active, children) = match root.as_ref() { Page::Leaf(_) => (Some(root.clone()), Vec::new()), Page::Internal(children) => (None, children.clone()) };
-                    let mut children = children.into_iter(); let mut row_count = 0u64; let mut block_count = 0u64;
+                    let (mut active, children) = match root.children() { None => (Some(root.clone()), Vec::new()), Some(children) => (None, children.to_vec()) };
+                    let leaves = futures::stream::iter(
+                        (0..children.len()).filter(|&i| matches(children[i].bounds, &request, ids)),
+                    ).map(|i| {
+                        let page = load_metadata_page(cache.as_ref(), reader, object.clone(), &children[i], 1, group.areas(), &manifest);
+                        async move { Ok::<_, crate::error::Error>((i, page.await?)) }
+                    }).buffered(LEAF_READ_AHEAD);
+                    futures::pin_mut!(leaves);
+                    let mut next_leaf = 0;
+                    let mut row_count = 0u64; let mut block_count = 0u64;
                     let mut payload_position = group.start;
                     // Exact keys live in the group's key area, outside every metadata page. Every
                     // block of one series references the same copy, so one load serves them all.
@@ -743,47 +796,111 @@ impl SamplesFormatReader for SamplesReader {
                     let mut frames = GroupKeyReader::default();
                     loop {
                         let page = if let Some(page) = active.take() { page } else {
-                            let Some(child) = children.next() else { break; };
-                            if !matches(child.bounds, &request, ids) { adjacent = false; continue; }
                             let started = Instant::now();
-                            let page = load_metadata_page(cache.as_ref(), reader, object.clone(), &child, 1, group.areas(), &manifest).await?;
-                            metrics.add_elapsed("columnar_metadata_wall", started.elapsed());
+                            let leaf = leaves.try_next().await?;
+                            metrics.columnar_metadata_wall += started.elapsed();
+                            let Some((leaf_index, page)) = leaf else {
+                                adjacent &= next_leaf == children.len();
+                                break;
+                            };
+                            adjacent &= leaf_index == next_leaf;
+                            next_leaf = leaf_index + 1;
                             page
                         };
-                        let blocks = match page.as_ref() { Page::Leaf(blocks) => blocks, Page::Internal(_) => Err(unsupported("internal child in sample depth-two tree"))? };
+                        let leaf = page.leaf()?;
                         let table_span = request.table_id.filter(|_| ids.is_none())
-                            .map(|table_id| leaf_table_span(blocks, table_id));
+                            .map(|table_id| leaf.table_span(table_id));
+                        let tail_runs = tail_skip.then(|| {
+                            leaf_tail_runs(
+                                leaf,
+                                &table_span,
+                                &request,
+                                ids,
+                                &payload_projection,
+                                &mut tail_block,
+                            )
+                        });
                         let mut prefetched = PrefetchedBlocks::default();
-                        for (block_index, block) in blocks.iter().enumerate() {
+                        let mut pending_tail: Option<PendingTailBlock> = None;
+                        for block_index in 0..leaf.len() {
+                            let block = leaf.read(block_index, &mut current);
+                            reserve_scratch(current_reservation.as_ref(), leaf.scratch_size(block) + leaf.scratch_size(&tail_block))?;
                             row_count = row_count.checked_add(u64::from(block.rows)).ok_or_else(|| invalid("samples row count overflow"))?;
                             block_count += 1;
-                            let order = block.order(group_id);
-                            if let Some(prior) = &previous {
-                                if id_layout {
-                                    require(prior.id() <= order.id(), "unordered sample series IDs")?;
-                                    if prior.id() == order.id() { prior.continues(&order, adjacent)?; }
-                                    else if adjacent { require(block.ordinal == 0, "first sample block has nonzero ordinal")?; }
-                                } else if prior.group() == order.group() {
-                                    // References name one group’s key area: only a block of the same
-                                    // group may be compared with the previous block's reference.
-                                    prior.precedes(&order, adjacent)?;
-                                } else {
-                                    // Across a group boundary the references name unrelated key areas,
-                                    // so only the ordered identifier applies here. Whether the same
-                                    // series continues is decided on the exact keys below.
-                                    require(prior.id() <= order.id(), "unordered sample series keys")?;
-                                }
-                            } else if complete { require(block.ordinal == 0, "initial sample ordinal is not zero")?; }
-                            for column in &block.columns {
-                                column.payload.validate(payload_position, group.payload_end, false)?;
-                                payload_position = column.payload.end()?;
+                            let tail_run = tail_runs.as_deref().and_then(|runs| tail_run_at(runs, block_index));
+                            if pending_tail.as_ref().is_some_and(|pending| block_index > pending.result_index) {
+                                pending_tail = None;
                             }
+                            if let Some(run) = tail_run
+                                && block_index == run.start
+                            {
+                                pending_tail = None;
+                                let last = run.probe;
+                                validate_leaf_run(
+                                    leaf,
+                                    block_index..last + 1,
+                                    &mut tail_block,
+                                    group_id,
+                                    id_layout,
+                                    complete,
+                                    previous,
+                                    adjacent,
+                                    payload_position,
+                                    group.payload_end,
+                                )?;
+                                let probe = leaf.read(last, &mut tail_block);
+                                reserve_scratch(current_reservation.as_ref(), leaf.scratch_size(block) + leaf.scratch_size(probe))?;
+                                drop(std::mem::take(&mut prefetched));
+                                scratch.release();
+                                metrics.blocks += 1;
+                                metrics.decoded_rows += u64::from(probe.rows);
+                                let mut direct = PrefetchedBlocks::default();
+                                let result = read_block(
+                                    &payload,
+                                    probe,
+                                    None,
+                                    &manifest,
+                                    &request,
+                                    allow_float_put,
+                                    buffers_consumer.as_ref(),
+                                    &projection,
+                                    &payload_projection,
+                                    projected.clone(),
+                                    &mut direct,
+                                    &mut scratch,
+                                    &mut decoder,
+                                    metrics,
+                                )
+                                .await;
+                                scratch.release();
+                                let result = result?;
+                                if let Some((batch, reservation, true)) = result {
+                                    pending_tail = Some(PendingTailBlock {
+                                        result_index: last,
+                                        batch,
+                                        reservation,
+                                    });
+                                }
+                            }
+                            let order = block.order(group_id);
+                            payload_position = validate_leaf_block(
+                                block,
+                                order,
+                                id_layout,
+                                complete,
+                                previous,
+                                adjacent,
+                                payload_position,
+                                group.payload_end,
+                            )?;
                             let key_id = (block.key.offset, block.key.length);
-                            let selected = match &table_span {
-                                Some(span) => span.contains(&block_index)
-                                    && overlaps_time(block.min, block.max, &request),
-                                None => matches(block.bounds(), &request, ids),
-                            };
+                            let selected = leaf_block_selected(
+                                block_index,
+                                block.bounds(),
+                                &table_span,
+                                &request,
+                                ids,
+                            );
                             if selected && !by_id {
                                 if let std::collections::hash_map::Entry::Vacant(slot) =
                                     group_keys.entry(key_id)
@@ -791,7 +908,7 @@ impl SamplesFormatReader for SamplesReader {
                                     let carried = spanning_key.as_ref().filter(|key|
                                         loaded_key.as_ref().is_some_and(|last| last.group() != group_id)
                                         && key.id() == block.id && key.bytes().len() == block.key.length as usize);
-                                    let key = frames.key(&keys, group, block, carried, keys_reservation.as_ref(), &mut metrics).await?;
+                                    let key = frames.key(&keys, group, block, carried, keys_reservation.as_ref(), metrics).await?;
                                     slot.insert(key);
                                 }
                                 let key = group_keys
@@ -838,22 +955,30 @@ impl SamplesFormatReader for SamplesReader {
                                 loaded_key = Some(order);
                             }
                             let batch = if selected {
-                                if block_index >= prefetched.end {
-                                    // Release the previous window before reserving the next one.
-                                    drop(std::mem::take(&mut prefetched));
-                                    prefetched = prefetch_blocks(&payload, blocks, block_index, &payload_projection, &request, ids, group.areas(), max_gap, &mut metrics).await?;
+                                if pending_tail.as_ref().is_some_and(|pending| block_index < pending.result_index) {
+                                    None
+                                } else if let Some(pending) = pending_tail.take_if(|pending| block_index == pending.result_index) {
+                                    Some((pending.batch, pending.reservation))
+                                } else {
+                                    let protected_tail_run = tail_run.is_some();
+                                    if !protected_tail_run && block_index >= prefetched.end {
+                                        // Release the previous window before reserving the next one.
+                                        drop(std::mem::take(&mut prefetched));
+                                        let protect_from = tail_runs.as_deref().and_then(|runs| next_tail_run_start(runs, block_index));
+                                        prefetched = prefetch_blocks(&payload, leaf, block_index, &payload_projection, &request, ids, group.areas(), max_gap, protect_from, metrics).await?;
+                                    }
+                                    metrics.blocks += 1;
+                                    metrics.decoded_rows += u64::from(block.rows);
+                                    let prepared = if protected_tail_run { None } else { prefetched.plan(block_index) };
+                                    read_block(&payload, block, prepared, &manifest, &request, allow_float_put, buffers_consumer.as_ref(), &projection, &payload_projection, projected.clone(), &mut prefetched, &mut scratch, &mut decoder, metrics).await?.map(|(batch, reservation, _)| (batch, reservation))
                                 }
-                                *metrics.counts.entry("blocks").or_default() += 1;
-                                *metrics.counts.entry("decoded_rows").or_default() += u64::from(block.rows);
-                                let prepared = prefetched.plan(block_index);
-                                read_block(&payload, block, prepared, &manifest, &request, allow_float_put, buffers_consumer.as_ref(), &projection, &payload_projection, projected.clone(), &mut prefetched, &mut scratch, &mut decoder, &mut metrics).await?
                             } else { None };
                             // The block's payload slices are shared with the read-ahead window and
                             // the group cache, so they are dropped before the yield: the block's
                             // reservation is then the only charge alive with the batch.
                             scratch.release();
                             if let Some((batch, _reservation)) = batch {
-                                *metrics.counts.entry("batches").or_default() += 1;
+                                metrics.batches += 1;
                                 let (rows, output) = match batch {
                                     DecodedBlock::Arrow(batch) if by_id => (batch.num_rows(), MergeSamples::Batch(SamplesBatch::Metric { batch, id: block.id })),
                                     DecodedBlock::Arrow(batch) => {
@@ -862,7 +987,7 @@ impl SamplesFormatReader for SamplesReader {
                                     },
                                     DecodedBlock::FloatPut(block) => (block.time.len(), MergeSamples::FloatPut { id: order.id(), block }),
                                 };
-                                *metrics.counts.entry("output_rows").or_default() += rows as u64;
+                                metrics.output_rows += rows as u64;
                                 yield output;
                             }
                             previous = Some(order); adjacent = true;
@@ -960,7 +1085,7 @@ impl GroupKeyReader {
         reader: &PartArea,
         group: &metadata::Group,
         pool: Option<&MemoryReservation>,
-        metrics: &mut ColumnarReadMetrics,
+        metrics: &mut SamplesReadMetrics,
     ) -> Result<()> {
         let logical = group.logical_key_end - group.payload_end;
         let count = logical.div_ceil(super::key_pages::PAGE_BYTES as u64);
@@ -996,7 +1121,7 @@ impl GroupKeyReader {
         block: &Block,
         carried: Option<&Arc<ExactSeriesKey>>,
         pool: Option<&MemoryReservation>,
-        metrics: &mut ColumnarReadMetrics,
+        metrics: &mut SamplesReadMetrics,
     ) -> Result<Arc<ExactSeriesKey>> {
         use super::key_pages::PAGE_BYTES;
         block.key.validate(group.keys())?;
@@ -1109,11 +1234,175 @@ impl GroupKeyReader {
     }
 }
 
-/// Leaf decoding validates ordering by table and series ID.
-fn leaf_table_span(blocks: &[Block], table_id: u32) -> Range<usize> {
-    let start = blocks.partition_point(|block| block.id.table_id < table_id);
-    let end = start + blocks[start..].partition_point(|block| block.id.table_id == table_id);
-    start..end
+/// Reserves the memory of the blocks a stream unpacks into. They keep their allocation when a plain
+/// leaf follows, so the reservation only grows.
+fn reserve_scratch(reservation: Option<&MemoryReservation>, bytes: usize) -> Result<()> {
+    if let Some(reservation) = reservation
+        && bytes > reservation.size()
+    {
+        reservation
+            .try_resize(bytes)
+            .context(crate::error::ScanMemoryExhaustedSnafu)?;
+    }
+    Ok(())
+}
+
+fn leaf_block_selected(
+    block_index: usize,
+    bounds: Bounds,
+    table_span: &Option<Range<usize>>,
+    request: &SamplesReadRequest,
+    ids: Option<&[MetricSeriesId]>,
+) -> bool {
+    match table_span {
+        Some(span) => span.contains(&block_index) && overlaps_time(bounds.min, bounds.max, request),
+        None => matches(bounds, request, ids),
+    }
+}
+
+fn tail_probe_candidate(block: &Block, payload_projection: &PayloadProjection<'_>) -> bool {
+    let PayloadFields::One {
+        index,
+        float_put: true,
+    } = &payload_projection.fields
+    else {
+        return false;
+    };
+    block.rows > 2
+        && block
+            .columns
+            .first()
+            .is_some_and(|column| matches!(column.payload.encoding, 1 | 2))
+        && block
+            .columns
+            .get(1)
+            .is_some_and(|column| matches!(column.payload.encoding, 3 | 4))
+        && block
+            .columns
+            .get(2)
+            .is_some_and(|column| column.payload.encoding == 6)
+        && block
+            .field_column(*index, payload_projection.manifest_fields)
+            .is_some_and(|column| {
+                column.nulls == 0 && column.payload.encoding == SHUFFLED_FLOAT64_ENCODING
+            })
+}
+
+fn leaf_tail_runs(
+    leaf: Leaf<'_>,
+    table_span: &Option<Range<usize>>,
+    request: &SamplesReadRequest,
+    ids: Option<&[MetricSeriesId]>,
+    payload_projection: &PayloadProjection<'_>,
+    scratch: &mut Block,
+) -> Vec<TailRun> {
+    let mut runs = Vec::new();
+    let mut start = 0usize;
+    while start < leaf.len() {
+        let id = leaf.bounds(start).first;
+        let mut end = start + 1;
+        while end < leaf.len() && leaf.bounds(end).first == id {
+            end += 1;
+        }
+        if end - start >= 2 {
+            let mut selected = 0usize;
+            let mut probe = None;
+            for index in start..end {
+                if leaf_block_selected(index, leaf.bounds(index), table_span, request, ids) {
+                    selected += 1;
+                    probe = Some(index);
+                }
+            }
+            if selected >= 2
+                && let Some(probe) = probe
+                && tail_probe_candidate(leaf.read(probe, scratch), payload_projection)
+            {
+                runs.push(TailRun { start, end, probe });
+            }
+        }
+        start = end;
+    }
+    runs
+}
+
+fn tail_run_at(runs: &[TailRun], block_index: usize) -> Option<TailRun> {
+    let index = runs.partition_point(|run| run.end <= block_index);
+    runs.get(index)
+        .copied()
+        .filter(|run| run.start <= block_index)
+}
+
+fn next_tail_run_start(runs: &[TailRun], start: usize) -> Option<usize> {
+    let index = runs.partition_point(|run| run.end <= start);
+    runs.get(index).map(|run| run.start.max(start))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_leaf_block(
+    block: &Block,
+    order: BlockOrder,
+    id_layout: bool,
+    complete: bool,
+    previous: Option<BlockOrder>,
+    adjacent: bool,
+    mut payload_position: u64,
+    payload_end: u64,
+) -> Result<u64> {
+    if let Some(prior) = &previous {
+        if id_layout {
+            require(prior.id() <= order.id(), "unordered sample series IDs")?;
+            if prior.id() == order.id() {
+                prior.continues(&order, adjacent)?;
+            } else if adjacent {
+                require(block.ordinal == 0, "first sample block has nonzero ordinal")?;
+            }
+        } else if prior.group() == order.group() {
+            prior.precedes(&order, adjacent)?;
+        } else {
+            require(prior.id() <= order.id(), "unordered sample series keys")?;
+        }
+    } else if complete {
+        require(block.ordinal == 0, "initial sample ordinal is not zero")?;
+    }
+    for column in &block.columns {
+        column
+            .payload
+            .validate(payload_position, payload_end, false)?;
+        payload_position = column.payload.end()?;
+    }
+    Ok(payload_position)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_leaf_run(
+    leaf: Leaf<'_>,
+    range: Range<usize>,
+    scratch: &mut Block,
+    group_id: u64,
+    id_layout: bool,
+    complete: bool,
+    mut previous: Option<BlockOrder>,
+    mut adjacent: bool,
+    mut payload_position: u64,
+    payload_end: u64,
+) -> Result<()> {
+    for index in range {
+        let block = leaf.read(index, scratch);
+        let order = block.order(group_id);
+        payload_position = validate_leaf_block(
+            block,
+            order,
+            id_layout,
+            complete,
+            previous,
+            adjacent,
+            payload_position,
+            payload_end,
+        )?;
+        previous = Some(order);
+        adjacent = true;
+    }
+    Ok(())
 }
 
 fn overlaps_time(min: i64, max: i64, request: &SamplesReadRequest) -> bool {
@@ -1148,17 +1437,19 @@ fn matches(bounds: Bounds, request: &SamplesReadRequest, ids: Option<&[MetricSer
 
 /// Reuses validated immutable metadata; traversal remains local to each stream.
 async fn load_metadata_page(
-    cache: Option<&MetadataCache>,
+    cache: Option<&NarthexCache>,
     reader: &ObjectReader,
-    part: MetadataPart,
+    part: NarthexPartKey,
     reference: &PageReference,
     depth: u32,
     areas: Areas,
     manifest: &Arc<Manifest>,
-) -> Result<Arc<Page>> {
+) -> Result<Arc<CachedPage>> {
     let reader = reader.clone();
     let reference = *reference;
     let manifest = manifest.clone();
+    // Packing only pays off for a page that stays in the cache.
+    let retained = cache.is_some_and(NarthexCache::retains_metadata);
     metadata_cache::load(
         cache,
         MetadataIdentity::SamplesPage {
@@ -1166,7 +1457,7 @@ async fn load_metadata_page(
             reference,
             depth,
         },
-        Page::retained_size,
+        CachedPage::retained_size,
         move || async move {
             if reference.payload.encoding != 1 {
                 return Err(unsupported("sample metadata codec"));
@@ -1175,13 +1466,18 @@ async fn load_metadata_page(
                 .read(reference.payload.offset..reference.payload.end()?)
                 .await
                 .context(OpenDalSnafu)?;
-            Page::decode(
+            let page = Page::decode(
                 &reference.payload.unpack(&bytes)?,
                 &reference,
                 depth,
                 areas,
                 &manifest,
-            )
+            )?;
+            Ok(if retained {
+                CachedPage::new(page)
+            } else {
+                CachedPage::Plain(page)
+            })
         },
     )
     .await
@@ -1289,6 +1585,19 @@ enum DecodedBlock {
     FloatPut(FloatPutBlock),
 }
 
+struct PendingTailBlock {
+    result_index: usize,
+    batch: DecodedBlock,
+    reservation: Option<MemoryReservation>,
+}
+
+#[derive(Clone, Copy)]
+struct TailRun {
+    start: usize,
+    end: usize,
+    probe: usize,
+}
+
 enum PayloadFields {
     None,
     One { index: usize, float_put: bool },
@@ -1375,8 +1684,8 @@ async fn read_block(
     prefetched: &mut PrefetchedBlocks,
     scratch: &mut ReadScratch,
     decoder: &mut codec::PayloadDecoder,
-    metrics: &mut ColumnarReadMetrics,
-) -> Result<Option<(DecodedBlock, Option<MemoryReservation>)>> {
+    metrics: &mut SamplesReadMetrics,
+) -> Result<Option<(DecodedBlock, Option<MemoryReservation>, bool)>> {
     let boundary = request.start.is_some_and(|start| start > block.min)
         || request.end.is_some_and(|end| end <= block.max);
     let needs_time = boundary || payload_projection.time;
@@ -1494,86 +1803,117 @@ async fn read_block(
             }
         }
         if selected.is_empty() {
-            metrics.add_elapsed("columnar_decode", decode_started.elapsed());
+            metrics.columnar_decode += decode_started.elapsed();
             return Ok(None);
         }
         times = Some(values);
     }
-    metrics.add_elapsed("columnar_decode", decode_started.elapsed());
+    metrics.columnar_decode += decode_started.elapsed();
     if boundary {
-        decoder.release();
         let remaining = columns
             .into_iter()
             .filter(|column| column.role != 1)
             .collect::<Vec<_>>();
-        fetch_columns(
-            reader,
-            &remaining,
-            &mut scratch.buffers,
-            reservation.as_ref(),
-            metrics,
-        )
-        .await?;
+        if !remaining.is_empty() {
+            decoder.release();
+            fetch_columns(
+                reader,
+                &remaining,
+                &mut scratch.buffers,
+                reservation.as_ref(),
+                metrics,
+            )
+            .await?;
+        }
     }
+    // Adjacent blocks of one series satisfy prev.max <= block.min < penultimate < block.max <= next.min.
+    // Disjoint sources leave the penultimate row unshadowable; the last row may tie the next block.
     let decode_started = Instant::now();
-    if allow_float_put
+    let float_value = match &payload_projection.fields {
+        PayloadFields::One {
+            index,
+            float_put: true,
+        } => block
+            .field_column(*index, payload_projection.manifest_fields)
+            .filter(|column| column.nulls == 0),
+        _ => None,
+    };
+    let float_put_request = allow_float_put
         && matches!(manifest.schema.timestamp.unit, TimestampUnit::Millisecond)
+        && float_value.is_some_and(|column| {
+            matches!(
+                column.payload.encoding,
+                FLOAT64_ENCODING | SHUFFLED_FLOAT64_ENCODING
+            )
+        });
+    let last_row_tail_request = request.last_row_block_tail
+        && manifest.schema.layout.by_id()
+        && request.selection.by_id()
+        && selected.len() > 2
+        && float_value.is_some_and(|column| column.payload.encoding == SHUFFLED_FLOAT64_ENCODING);
+    let put_block = (float_put_request || last_row_tail_request)
         && times
             .as_ref()
             .is_some_and(|time| time.view().strictly_increasing(0..rows))
         && block.columns[2].payload.encoding == 6
-        && let PayloadFields::One {
-            index,
-            float_put: true,
-        } = &payload_projection.fields
-        && let Some(value) = block.field_column(*index, payload_projection.manifest_fields)
-        && value.nulls == 0
-        && matches!(
-            value.payload.encoding,
-            FLOAT64_ENCODING | SHUFFLED_FLOAT64_ENCODING
-        )
-    {
-        let operation = load_column_chunk(&scratch.buffers, &block.columns[2], decoder)?;
-        require(
-            operation.len() == 1 && operation[0] <= 1,
-            "invalid constant sample operation",
-        )?;
-        if operation[0] == api::v1::OpType::Put as u8 {
-            let column = &block.columns[1];
-            let sequence = load_column_chunk(&scratch.buffers, column, decoder)?;
-            let start = selected.start;
-            let len = selected.len();
-            let sequence = if column.payload.encoding == 3 {
-                PutSequence::Constant(u64::from_le_bytes(
-                    sequence
-                        .try_into()
-                        .map_err(|_| invalid("invalid constant sample sequence"))?,
-                ))
-            } else {
-                let values = codec::decode_numbers(sequence, column.payload.encoding, rows)?;
-                PutSequence::PerRow(ScalarBuffer::from(values).slice(start, len))
-            };
-            let payload = load_column_chunk(&scratch.buffers, value, decoder)?;
-            let values = decode_nonnull_float_column(
-                payload,
-                value.payload.encoding,
-                rows,
-                selected.clone(),
+        && {
+            let operation = load_column_chunk(&scratch.buffers, &block.columns[2], decoder)?;
+            require(
+                operation.len() == 1 && operation[0] <= 1,
+                "invalid constant sample operation",
             )?;
-            let time = times
-                .ok_or_else(|| invalid("missing decoded sample time"))?
-                .slice(selected);
-            *metrics.counts.entry("float_put_blocks").or_default() += 1;
-            metrics.add_elapsed("columnar_decode", decode_started.elapsed());
-            return Ok(Some((
-                DecodedBlock::FloatPut(FloatPutBlock {
-                    time,
-                    values,
-                    sequence,
-                }),
-                reservation,
-            )));
-        }
+            operation[0] == api::v1::OpType::Put as u8
+        };
+    let strict_put_tail = last_row_tail_request && put_block;
+    if strict_put_tail {
+        selected = (selected.end - 2)..selected.end;
+    }
+    if float_put_request
+        && put_block
+        && let Some(value) = float_value
+    {
+        let column = &block.columns[1];
+        let sequence = load_column_chunk(&scratch.buffers, column, decoder)?;
+        let start = selected.start;
+        let len = selected.len();
+        let sequence = if column.payload.encoding == 3 {
+            PutSequence::Constant(u64::from_le_bytes(
+                sequence
+                    .try_into()
+                    .map_err(|_| invalid("invalid constant sample sequence"))?,
+            ))
+        } else {
+            let values = codec::decode_numbers(sequence, column.payload.encoding, rows)?;
+            let values = if strict_put_tail {
+                ScalarBuffer::from(values[selected.clone()].to_vec())
+            } else {
+                ScalarBuffer::from(values).slice(start, len)
+            };
+            PutSequence::PerRow(values)
+        };
+        let payload = load_column_chunk(&scratch.buffers, value, decoder)?;
+        let values =
+            decode_nonnull_float_column(payload, value.payload.encoding, rows, selected.clone())?;
+        let time = match (
+            strict_put_tail,
+            times.ok_or_else(|| invalid("missing decoded sample time"))?,
+        ) {
+            (true, SampleTimestamps::Explicit(time)) => {
+                SampleTimestamps::Explicit(ScalarBuffer::from(time[selected.clone()].to_vec()))
+            }
+            (_, time) => time.slice(selected),
+        };
+        metrics.float_put_blocks += 1;
+        metrics.columnar_decode += decode_started.elapsed();
+        return Ok(Some((
+            DecodedBlock::FloatPut(FloatPutBlock {
+                time,
+                values,
+                sequence,
+            }),
+            reservation,
+            strict_put_tail,
+        )));
     }
     scratch.arrays.clear();
     // Visit columns in physical order, regardless of requested output order.
@@ -1622,10 +1962,12 @@ async fn read_block(
                         };
                         require(ordered, "unordered sample sequences")?;
                     }
-                    Arc::new(UInt64Array::new(
-                        ScalarBuffer::from(values).slice(selected.start, selected.len()),
-                        None,
-                    ))
+                    let sequence = if strict_put_tail {
+                        ScalarBuffer::from(values[selected.clone()].to_vec())
+                    } else {
+                        ScalarBuffer::from(values).slice(selected.start, selected.len())
+                    };
+                    Arc::new(UInt64Array::new(sequence, None))
                 }
                 4 => {
                     let column = &block.columns[2];
@@ -1634,8 +1976,13 @@ async fn read_block(
                         column.payload.encoding,
                         block.rows as usize,
                     )?;
-                    // Sorted timestamps and half-open time clipping leave a contiguous slice.
-                    Arc::new(values.slice(selected.start, selected.len()))
+                    let operations = if strict_put_tail {
+                        UInt8Array::from_iter_values(selected.clone().map(|i| values.value(i)))
+                    } else {
+                        // Sorted timestamps and half-open time clipping leave a contiguous slice.
+                        values.slice(selected.start, selected.len())
+                    };
+                    Arc::new(operations)
                 }
                 field => {
                     let field_index = field - 5;
@@ -1728,8 +2075,12 @@ async fn read_block(
         &RecordBatchOptions::new().with_row_count(Some(selected.len())),
     )
     .context(NewRecordBatchSnafu)?;
-    metrics.add_elapsed("columnar_decode", decode_started.elapsed());
-    Ok(Some((DecodedBlock::Arrow(batch), reservation)))
+    metrics.columnar_decode += decode_started.elapsed();
+    Ok(Some((
+        DecodedBlock::Arrow(batch),
+        reservation,
+        strict_put_tail,
+    )))
 }
 
 /// Fetch selected ranges with bounded gap coalescing and shared-buffer slices.
@@ -1740,7 +2091,7 @@ async fn fetch_columns(
     columns: &[&Column],
     buffers: &mut HashMap<u64, bytes::Bytes>,
     reservation: Option<&MemoryReservation>,
-    metrics: &mut ColumnarReadMetrics,
+    metrics: &mut SamplesReadMetrics,
 ) -> Result<()> {
     let columns: Vec<_> = columns
         .iter()
@@ -1761,66 +2112,72 @@ async fn fetch_columns(
     Ok(())
 }
 
+/// Reads sorted ranges through the page cache, or returns `None` when the cache is off or the
+/// scan has no memory for its aligned pages.
+pub(super) async fn fetch_cached(
+    reader: &PartArea,
+    ranges: &[Range<u64>],
+    reservation: Option<&MemoryReservation>,
+) -> Result<Option<(Vec<bytes::Bytes>, PageFetchStats)>> {
+    let Some(reservation) = reservation else {
+        return reader.cached_ranges(ranges, None).await;
+    };
+    // Charge aligned I/O to the existing key, block, or read-ahead consumer.
+    // The worker keeps this part of the charge if the requesting stream is dropped.
+    let Some(bytes) = reader.sorted_page_fetch_bytes(ranges) else {
+        return Ok(None);
+    };
+    if reservation.try_grow(bytes).is_err() {
+        return Ok(None);
+    }
+    let charge = Arc::new(reservation.split(bytes));
+    let cached = reader.cached_ranges(ranges, Some(charge.clone())).await?;
+    // Retain only the requested bytes under the caller's original reservation.
+    Ok(cached.map(|(buffers, stats)| {
+        let buffers = buffers
+            .iter()
+            .map(|b| bytes::Bytes::copy_from_slice(b))
+            .collect();
+        (buffers, stats)
+    }))
+}
+
 /// Fetches nearby ranges in bounded merged reads.
 async fn fetch_ranges(
     reader: &PartArea,
     ranges: &[Range<u64>],
     max_gap: u64,
     reservation: Option<&MemoryReservation>,
-    metrics: &mut ColumnarReadMetrics,
+    metrics: &mut SamplesReadMetrics,
 ) -> Result<Vec<bytes::Bytes>> {
-    *metrics.counts.entry("column_ranges").or_default() += ranges.len() as u64;
-    *metrics.bytes.entry("requested").or_default() +=
-        ranges.iter().map(|r| r.end - r.start).sum::<u64>();
+    metrics.column_ranges += ranges.len() as u64;
+    metrics.requested_bytes += ranges.iter().map(|r| r.end - r.start).sum::<u64>();
     if ranges.is_empty() {
         return Ok(Vec::new());
     }
 
     // The page cache aligns its own reads. Only the direct path merges ranges here.
     let started = Instant::now();
-    let cached = if let Some(reservation) = reservation {
-        // Charge aligned I/O to the existing key, block, or read-ahead consumer.
-        // The worker keeps this part of the charge if the requesting stream is dropped.
-        if let Some(bytes) = reader.sorted_page_fetch_bytes(ranges)
-            && reservation.try_grow(bytes).is_ok()
-        {
-            let charge = Arc::new(reservation.split(bytes));
-            reader
-                .cached_ranges(ranges, Some(charge.clone()))
-                .await?
-                .map(|(buffers, stats)| {
-                    // Retain only the requested bytes under the caller's original reservation.
-                    let buffers = buffers
-                        .iter()
-                        .map(|b| bytes::Bytes::copy_from_slice(b))
-                        .collect();
-                    (buffers, stats)
-                })
-        } else {
-            None
-        }
-    } else {
-        reader.cached_ranges(ranges, None).await?
-    };
+    let cached = fetch_cached(reader, ranges, reservation).await?;
     if let Some((buffers, stats)) = cached {
-        metrics.add_elapsed("columnar_payload_fetch_wall", started.elapsed());
-        *metrics.counts.entry("payload_cache_misses").or_default() += stats.cache_miss as u64;
-        *metrics.counts.entry("payload_reads").or_default() += u64::from(stats.loaded_bytes > 0);
-        *metrics.counts.entry("payload_cache_hits").or_default() += stats.cache_hit as u64;
-        *metrics.bytes.entry("fetched").or_default() += stats.loaded_bytes;
+        metrics.columnar_payload_fetch_wall += started.elapsed();
+        metrics.payload_cache_misses += stats.cache_miss as u64;
+        metrics.payload_reads += u64::from(stats.loaded_bytes() > 0);
+        metrics.payload_cache_hits += stats.cache_hit as u64;
+        metrics.fetched_bytes += stats.loaded_bytes();
         return Ok(buffers);
     }
 
     // Merging is bounded by [`MAX_READ_BYTES`], and a requested range never exceeds that, so
     // every range lies inside exactly one merged read.
     let merged = merge_read_ranges(ranges, max_gap);
-    *metrics.counts.entry("payload_reads").or_default() += 1;
+    metrics.payload_reads += 1;
     let fetched = reader
         .reader
         .fetch(merged.clone())
         .await
         .context(OpenDalSnafu)?;
-    metrics.add_elapsed("columnar_payload_fetch_wall", started.elapsed());
+    metrics.columnar_payload_fetch_wall += started.elapsed();
     require(
         fetched.len() == merged.len(),
         "sample fetch response count mismatch",
@@ -1832,7 +2189,7 @@ async fn fetch_ranges(
             bytes.len() as u64 == range.end - range.start,
             "sample range length mismatch",
         )?;
-        *metrics.bytes.entry("fetched").or_default() += bytes.len() as u64;
+        metrics.fetched_bytes += bytes.len() as u64;
         while let Some(requested) = ranges.get(index) {
             if requested.start >= range.end {
                 break;
@@ -1854,8 +2211,11 @@ async fn fetch_ranges(
 const MAX_READ_GAP: u64 = 4 * 1024;
 const MAX_READ_BYTES: u64 = 256 * 1024;
 
+/// Leaf pages of one group requested before the scan reaches them.
+const LEAF_READ_AHEAD: usize = 8;
+
 /// A full scan can skip a value column between every pair of timestamp blocks.
-/// Full-scan read-ahead shares Parquet's `MERGE_GAP` with the series reader
+/// Full-scan read-ahead shares [`byte_range::MERGE_GAP`] with the series reader
 /// to amortize remote reads across skipped chunks. The window still caps bytes
 /// fetched. Filtered scans and single-block retries keep the smaller gap.
 fn prefetch_gap(request: &SamplesReadRequest, manifest: &Manifest) -> u64 {
@@ -1872,7 +2232,7 @@ fn prefetch_gap(request: &SamplesReadRequest, manifest: &Manifest) -> u64 {
     {
         return MAX_READ_GAP;
     }
-    MERGE_GAP as u64
+    byte_range::MERGE_GAP as u64
 }
 
 /// Allows bounded over-read to amortize filesystem and scheduling costs.
@@ -2011,17 +2371,34 @@ impl PrefetchedBlocks {
     }
 }
 
+/// Whether the window is expected to hold samples of a block it cuts. A window that reaches
+/// either end of the block holds the sample there. Inside the block, one average sampling
+/// interval is enough to hold a regular sample.
+fn window_expects_samples(block: &Block, request: &SamplesReadRequest) -> bool {
+    let start = request.start.map_or(block.min, |t| t.max(block.min));
+    let end = request
+        .end
+        .map_or(block.max, |t| t.saturating_sub(1).min(block.max));
+    if start == block.min || end == block.max {
+        return true;
+    }
+    let covered = i128::from(end) - i128::from(start) + 1;
+    let span = i128::from(block.max) - i128::from(block.min);
+    covered * (i128::from(block.rows) - 1) >= span
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn prefetch_blocks(
     reader: &PartArea,
-    blocks: &[Block],
+    leaf: Leaf<'_>,
     start: usize,
     payload_projection: &PayloadProjection<'_>,
     request: &SamplesReadRequest,
     ids: Option<&[MetricSeriesId]>,
     areas: Areas,
     max_gap: u64,
-    metrics: &mut ColumnarReadMetrics,
+    protect_from: Option<usize>,
+    metrics: &mut SamplesReadMetrics,
 ) -> Result<PrefetchedBlocks> {
     const MAX_BLOCKS: usize = 128;
     let mut ranges = Vec::new();
@@ -2029,17 +2406,24 @@ async fn prefetch_blocks(
     let mut size = CoalescedReadSize::default();
 
     let mut end = start;
-    for block in blocks.iter().skip(start).take(MAX_BLOCKS) {
-        if !matches(block.bounds(), request, ids) {
+    let mut current = Block::empty();
+    for index in start..leaf.len().min(start + MAX_BLOCKS) {
+        if protect_from.is_some_and(|limit| index >= limit) {
+            break;
+        }
+        if !matches(leaf.bounds(index), request, ids) {
             end += 1;
             continue;
         }
+        let block = leaf.read(index, &mut current);
         let boundary = request.start.is_some_and(|t| t > block.min)
             || request.end.is_some_and(|t| t <= block.max);
-        // A boundary block keeps the per-block plan for timestamp pruning.
+        // A block the window may well miss reads its timestamps first, so its other columns
+        // are fetched only if some rows are selected.
+        let timestamps_only = boundary && !window_expects_samples(block, request);
         let selected = payload_projection
             .columns(block, boundary || payload_projection.time)
-            .filter(|column| !boundary || column.role == 1);
+            .filter(|column| !timestamps_only || column.role == 1);
         let mut next_size = size.clone();
         let mut block_size = CoalescedReadSize::default();
         let first = ranges.len();
@@ -2061,7 +2445,7 @@ async fn prefetch_blocks(
             break;
         }
         size = next_size;
-        if !boundary {
+        if !timestamps_only {
             plans.push(PrefetchedBlock {
                 index: end,
                 ranges: first..ranges.len(),
@@ -2075,6 +2459,8 @@ async fn prefetch_blocks(
         }
         end += 1;
     }
+    // Not needed while the ranges are fetched.
+    drop(current);
     // A single oversized block uses the existing per-block reservation and read path.
     let end = end.max(start + 1);
     let reservation = request
@@ -2151,28 +2537,6 @@ mod tests {
     }
 
     #[test]
-    fn leaf_table_span_contains_only_requested_table_blocks() {
-        let blocks = [1, 1, 3, 3, 4].map(|table_id| Block {
-            id: MetricSeriesId { table_id, tsid: 0 },
-            key: metadata::KeyRef {
-                offset: 0,
-                length: 1,
-            },
-            min: 0,
-            max: 0,
-            ordinal: 0,
-            rows: 1,
-            columns: vec![],
-        });
-        assert_eq!(leaf_table_span(&blocks, 0), 0..0);
-        assert_eq!(leaf_table_span(&blocks, 1), 0..2);
-        assert_eq!(leaf_table_span(&blocks, 2), 2..2);
-        assert_eq!(leaf_table_span(&blocks, 3), 2..4);
-        assert_eq!(leaf_table_span(&blocks, 4), 4..5);
-        assert_eq!(leaf_table_span(&blocks, 5), 5..5);
-    }
-
-    #[test]
     fn field_lookup_uses_manifest_order_with_omitted_columns() {
         let field_ids = [19, 3, 22, 7];
         let fields = field_ids.map(|column_id| super::super::ValueColumn {
@@ -2238,7 +2602,7 @@ mod tests {
             vec![0..MAX_READ_BYTES, MAX_READ_BYTES..MAX_READ_BYTES + 1],
             merge_read_ranges(
                 &[0..MAX_READ_BYTES, MAX_READ_BYTES..MAX_READ_BYTES + 1],
-                MERGE_GAP as u64
+                byte_range::MERGE_GAP as u64
             )
         );
     }

@@ -35,6 +35,7 @@ use mito2::manifest::action::{RegionCheckpoint, RegionManifest, RemovedFilesReco
 use mito2::memtable::sort_primary_key_record_batch;
 use mito2::read::FlatSource;
 use mito2::sst::file::{FileMeta, FileMetaRef, RegionFileId};
+use mito2::sst::file_map::FileMap;
 use mito2::sst::index::{Indexer, IndexerBuilder};
 use mito2::sst::parquet::writer::ParquetWriter;
 use mito2::sst::parquet::{SstInfo, WriteOptions};
@@ -191,8 +192,8 @@ fn tag_value(col: &ColumnConfig, series: usize) -> String {
 
 fn series_for_row(layout: &LayoutConfig, sst_idx: usize, base_row: usize, row: usize) -> usize {
     match layout.series_layout.as_str() {
-        "round_robin" | "timestamp_major" => (base_row + row) % layout.series_count.get(),
-        "per_sst" => sst_idx % layout.series_count.get(),
+        "round_robin" | "timestamp_major" => (base_row + row) % layout.series_count,
+        "per_sst" => sst_idx % layout.series_count,
         other => panic!("unsupported series_layout {other}"),
     }
 }
@@ -200,7 +201,7 @@ fn series_for_row(layout: &LayoutConfig, sst_idx: usize, base_row: usize, row: u
 fn timestamp_for_row(layout: &LayoutConfig, base_row: usize, row: usize) -> i64 {
     let logical_row = base_row + row;
     let timestamp_step = if layout.series_layout == "timestamp_major" {
-        logical_row / layout.series_count.get()
+        logical_row / layout.series_count
     } else {
         logical_row
     };
@@ -318,6 +319,7 @@ fn file_meta_from_sst_info(
         preserve_row_sequence: false,
         dedup_marker_trusted: false,
         row_sequence_provenance: None,
+        copied_row_sequence: None,
         format: Default::default(),
     }
 }
@@ -451,7 +453,7 @@ pub(super) async fn run_direct_sst(args: DirectArgs) {
     let ostorage = ObjectStore::new(FsBuilder::default().root(&obj_store_dir.to_string_lossy()))
         .expect("failed to create filesystem object store for fixture output");
     let metadata: RegionMetadataRef = Arc::new(build_region_metadata(table, region_id));
-    let mut files = HashMap::with_capacity(layout.sst_count);
+    let mut files = FileMap::with_capacity(layout.sst_count);
     let mut next_file_index = 1;
     for i in 0..layout.sst_count {
         let sequence = 1000 + i as u64;

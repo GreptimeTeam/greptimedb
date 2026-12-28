@@ -1,4 +1,4 @@
-CREATE TABLE phy (ts timestamp time index, val double) engine=metric with ("physical_metric_table" = "");
+CREATE TABLE phy (ts timestamp time index, val double) engine=metric with ("physical_metric_table" = "", "metric_table_partitions" = "1");
 
 CREATE TABLE logical_tbl (ts timestamp time index, val double, host string primary key) engine=metric with ("on_physical_table" = "phy");
 
@@ -23,7 +23,7 @@ INSERT INTO logical_copy (ts, val, host) VALUES (2, 2.0, 'b');
 SELECT host, val FROM logical_copy;
 
 -- Reusing the old physical table name must not re-bind the existing logical table.
-CREATE TABLE phy (ts timestamp time index, val double) engine=metric with ("physical_metric_table" = "");
+CREATE TABLE phy (ts timestamp time index, val double) engine=metric with ("physical_metric_table" = "", "metric_table_partitions" = "1");
 
 CREATE TABLE other_logical (ts timestamp time index, val double, job string primary key) engine=metric with ("on_physical_table" = "phy");
 
@@ -39,7 +39,7 @@ CREATE TABLE nphy (
   ts TIMESTAMP TIME INDEX,
   host STRING PRIMARY KEY,
   cpu DOUBLE
-) ENGINE=metric WITH (physical_metric_table='true', sst_format='narthex');
+) ENGINE=metric WITH (physical_metric_table='true', metric_table_partitions = '1', sst_format='narthex');
 
 CREATE TABLE nlogical (
   ts TIMESTAMP TIME INDEX,

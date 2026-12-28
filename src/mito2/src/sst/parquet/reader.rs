@@ -15,6 +15,7 @@
 //! Parquet reader.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -22,31 +23,40 @@ use api::v1::SemanticType;
 use arrow_schema::extension::{
     EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY, ExtensionType,
 };
-use common_recordbatch::QueryMemoryTracker;
 use common_recordbatch::filter::{SimpleFilterEvaluator, TimestampUnitCast};
+use common_recordbatch::{QueryMemoryReservation, QueryMemoryTracker};
 use common_telemetry::{debug, error, tracing, warn};
 use datafusion::physical_expr::utils::{collect_columns, reassign_expr_columns};
 use datafusion::physical_plan::PhysicalExpr;
 use datafusion::physical_plan::expressions::DynamicFilterPhysicalExpr;
+use datafusion_common::ScalarValue;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_expr::utils::expr_to_columns;
 use datafusion_expr::{Expr, Volatility};
-use datatypes::arrow::array::ArrayRef;
+use datatypes::arrow::array::{ArrayRef, AsArray};
+use datatypes::arrow::compute::cast;
+use datatypes::arrow::datatypes::{DataType as ArrowDataType, Int64Type};
 use datatypes::arrow::datatypes::{Field, Schema as ArrowSchema, SchemaRef};
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::data_type::ConcreteDataType;
-use datatypes::extension::json::{Json2ExtensionType, is_json2_extension_type};
+use datatypes::extension::json::{
+    Json2ExtensionType, is_json2_extension_type, json2_string_schema,
+};
 use datatypes::prelude::DataType;
+use datatypes::types::json_type::JsonStringEncoding;
 use datatypes::vectors::json::json2_physical_data_type;
 use futures::StreamExt;
 use mito_codec::row_converter::build_primary_key_codec;
 use object_store::ObjectStore;
-use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, RowSelection};
+use parquet::arrow::arrow_reader::{
+    ArrowReaderMetadata, ArrowReaderOptions, RowSelection, RowSelector,
+};
 use parquet::arrow::{ProjectionMask, parquet_to_arrow_schema};
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData};
 use parquet::file::properties::DEFAULT_DICTIONARY_PAGE_SIZE_LIMIT;
 use partition::expr::PartitionExpr;
-use snafu::{OptionExt, ResultExt};
+use roaring::RoaringBitmap;
+use snafu::{OptionExt, ResultExt, ensure};
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::metadata::{ColumnMetadata, RegionMetadata, RegionMetadataRef};
 use store_api::region_request::PathType;
@@ -54,13 +64,15 @@ use store_api::storage::{ColumnId, FileId};
 use table::predicate::Predicate;
 
 use crate::cache::index::result_cache::PredicateKey;
+#[cfg(feature = "enterprise")]
+use crate::cache::remote_cache::{RemoteObjectInfo, RemoteReadContext, RemoteReadTarget};
 use crate::cache::{
     CacheStrategy, CachedSstMeta, SstMetaObservation, SstMetaPreparation, SstMetaResolution,
     prepare_sst_meta,
 };
 use crate::error::{
-    ParquetToArrowSchemaSnafu, ReadDataPartSnafu, Result, SerializePartitionExprSnafu,
-    UnexpectedSnafu,
+    ComputeArrowSnafu, ParquetToArrowSchemaSnafu, ReadDataPartSnafu, Result,
+    SerializePartitionExprSnafu, UnexpectedSnafu,
 };
 use crate::metrics::{READ_ROWS_TOTAL, READ_STAGE_ELAPSED};
 use crate::read::compat::read_format_matches_mapper;
@@ -187,6 +199,101 @@ macro_rules! handle_index_error {
     };
 }
 
+/// Whether every row group but the last has the row count of the first.
+fn has_uniform_row_groups(parquet_meta: &ParquetMetaData) -> bool {
+    let row_groups = parquet_meta.row_groups();
+    let Some((_, init)) = row_groups.split_last() else {
+        return true;
+    };
+    init.iter()
+        .all(|row_group| row_group.num_rows() == row_groups[0].num_rows())
+        && row_groups
+            .last()
+            .is_some_and(|last| last.num_rows() <= row_groups[0].num_rows())
+}
+
+/// Selects `rows`, offsets in the file, in the row groups `kept` holds, or in
+/// all of them. Row groups are split by the row count each actually has.
+fn exact_row_selection(rows: &RoaringBitmap, parquet_meta: &ParquetMetaData) -> RowGroupSelection {
+    let mut start = 0u64;
+    let mut max_len = 0;
+    let mut ranges = Vec::new();
+    for row_group in 0..parquet_meta.num_row_groups() {
+        let len = parquet_meta.row_group(row_group).num_rows() as u64;
+        let end = start + len;
+        let mut row_group_ranges: Vec<Range<usize>> = Vec::new();
+        if len > 0 && start <= u32::MAX as u64 {
+            let last = (end - 1).min(u32::MAX as u64) as u32;
+            for row in rows.range(start as u32..=last) {
+                let offset = (row as u64 - start) as usize;
+                match row_group_ranges.last_mut() {
+                    Some(range) if range.end == offset => range.end += 1,
+                    _ => row_group_ranges.push(offset..offset + 1),
+                }
+            }
+        }
+        if !row_group_ranges.is_empty() {
+            ranges.push((row_group, row_group_ranges));
+        }
+        max_len = max_len.max(len as usize);
+        start = end;
+    }
+    RowGroupSelection::from_row_ranges(ranges, max_len)
+}
+
+/// Rows of a file the reader narrows its read to.
+#[derive(Clone)]
+pub(crate) enum ProvenRows {
+    /// Rows known to match filters the predicate no longer carries.
+    Exact(Arc<RoaringBitmap>),
+    /// Rows of which each row group reads only the ones a time-index Top-K
+    /// may keep.
+    TimeTopK(TimeTopKSelection),
+}
+
+/// The rows of a file a sort over the time index keeping the first `fetch`
+/// rows needs: in each row group, the proven `rows` whose time index is not
+/// strictly worse than the `fetch`-th best of them.
+#[derive(Clone)]
+pub(crate) struct TimeTopKSelection {
+    /// Offsets in the file of rows that satisfy every filter of the scan.
+    pub(crate) rows: Arc<RoaringBitmap>,
+    pub(crate) fetch: usize,
+    pub(crate) descending: bool,
+}
+
+/// A [TimeTopKSelection] with the root column of the time index.
+struct TimeTopKRead {
+    selection: TimeTopKSelection,
+    time_index: usize,
+}
+
+/// Returns the offsets in a row group of `len` rows starting at file offset
+/// `start` that `row_selection` selects and `rows` holds. Rows past the end of
+/// a shorter selection aren't selected.
+fn selected_proven_offsets(
+    row_selection: Option<&RowSelection>,
+    rows: &RoaringBitmap,
+    start: u64,
+    len: usize,
+    proven: usize,
+) -> Vec<usize> {
+    let is_proven = |offset: usize| rows.contains((start + offset as u64) as u32);
+    let mut offsets = Vec::with_capacity(proven);
+    let Some(row_selection) = row_selection else {
+        offsets.extend((0..len).filter(|&offset| is_proven(offset)));
+        return offsets;
+    };
+    let mut position = 0;
+    for selector in row_selection.iter() {
+        if !selector.skip {
+            offsets.extend((position..position + selector.row_count).filter(|&o| is_proven(o)));
+        }
+        position += selector.row_count;
+    }
+    offsets
+}
+
 /// Parquet SST reader builder.
 pub struct ParquetReaderBuilder {
     /// Index snapshot and store used to determine range-index availability.
@@ -232,6 +339,12 @@ pub struct ParquetReaderBuilder {
     /// Mapper of the scan, set when its batches may leave out the time index and
     /// internal columns. See [Self::skip_fixed_columns].
     fixed_columns_mapper: Option<Arc<FlatProjectionMapper>>,
+    proven_rows: Option<ProvenRows>,
+    /// Whether an earlier read of the footer missed the metadata cache.
+    footer_cache_miss: bool,
+    /// Remote-cache settings of the scan that opened this reader.
+    #[cfg(feature = "enterprise")]
+    remote_read: Option<Arc<RemoteReadContext>>,
 }
 
 impl ParquetReaderBuilder {
@@ -270,7 +383,45 @@ impl ParquetReaderBuilder {
             defer_optional_page_index: false,
             batch_size: DEFAULT_READ_BATCH_SIZE,
             fixed_columns_mapper: None,
+            proven_rows: None,
+            footer_cache_miss: false,
+            #[cfg(feature = "enterprise")]
+            remote_read: None,
         }
+    }
+
+    /// Narrows the read to `rows`.
+    #[must_use]
+    pub(crate) fn proven_rows(mut self, rows: Option<ProvenRows>) -> Self {
+        self.proven_rows = rows;
+        self
+    }
+
+    /// Downloads the file in the background, as a miss of the reader's own
+    /// footer read would, if an earlier footer read that warmed the metadata
+    /// cache missed it.
+    #[must_use]
+    pub(crate) fn footer_cache_miss(mut self, miss: bool) -> Self {
+        self.footer_cache_miss = miss;
+        self
+    }
+
+    fn exact_rows(&self) -> Option<&RoaringBitmap> {
+        match &self.proven_rows {
+            Some(ProvenRows::Exact(rows)) => Some(rows),
+            _ => None,
+        }
+    }
+
+    /// Reads data ranges from the shared cache before the object store.
+    ///
+    /// Absent or `None` keeps every read on the object store and the local
+    /// caches.
+    #[cfg(feature = "enterprise")]
+    #[must_use]
+    pub(crate) fn remote_read(mut self, context: Option<Arc<RemoteReadContext>>) -> Self {
+        self.remote_read = context;
+        self
     }
 
     /// Leaves the time index and internal columns out of the batches of a flat SST
@@ -465,6 +616,7 @@ impl ParquetReaderBuilder {
                 footer.as_mut(),
             )
             .await?;
+        cache_miss |= self.footer_cache_miss;
         let mut parquet_meta = sst_meta.parquet_metadata();
         let mut parquet_metadata_size = sst_meta.parquet_metadata_size();
         let region_meta = sst_meta.region_metadata();
@@ -491,6 +643,10 @@ impl ParquetReaderBuilder {
             parquet_to_arrow_schema(parquet_schema_desc, file_metadata.key_value_metadata())
                 .context(ParquetToArrowSchemaSnafu { file: &file_path })?,
         );
+        // Flush can preserve either Utf8 or Utf8View in the Arrow schema.
+        // Decode both directly as views, including reads for compaction.
+        let view_schema = json2_string_schema(&file_schema, JsonStringEncoding::Utf8View);
+        let file_schema = view_schema.as_ref().unwrap_or(&file_schema);
         let mut read_format = FlatReadFormat::new(
             region_meta.clone(),
             read_cols,
@@ -541,7 +697,7 @@ impl ParquetReaderBuilder {
         // Computes the projection mask.
         let parquet_read_cols = read_format.parquet_read_columns();
         let projection_plan =
-            build_projection_plan(parquet_read_cols, parquet_schema_desc, &file_schema)?;
+            build_projection_plan(parquet_read_cols, parquet_schema_desc, file_schema)?;
         let has_nested_projection = parquet_read_cols.has_nested();
         let selection = self
             .row_groups_to_read(&read_format, &parquet_meta, &mut metrics.filter_metrics)
@@ -577,8 +733,10 @@ impl ParquetReaderBuilder {
             &parquet_meta,
         );
 
+        // Narrowing to the Top-K rows skips pages only with the page index.
         if deferred
             && (filter_plan.prefilter_builder.is_some()
+                || matches!(self.proven_rows, Some(ProvenRows::TimeTopK(_)))
                 || has_row_level_selection(&selection, &parquet_meta))
         {
             let (sst_meta, page_index_cache_miss) = self
@@ -617,7 +775,9 @@ impl ParquetReaderBuilder {
 
         // Create ArrowReaderMetadata for async stream building.
         let mut arrow_reader_options = ArrowReaderOptions::new();
-        if !read_format
+        if let Some(schema) = view_schema {
+            arrow_reader_options = arrow_reader_options.with_schema(schema);
+        } else if !read_format
             .arrow_schema()
             .fields()
             .iter()
@@ -659,7 +819,33 @@ impl ParquetReaderBuilder {
             })
             .collect::<Result<HashMap<_, _>>>()?;
 
+        let time_topk = match &self.proven_rows {
+            Some(ProvenRows::TimeTopK(selection)) => {
+                let name = &read_format
+                    .metadata()
+                    .time_index_column()
+                    .column_schema
+                    .name;
+                arrow_metadata
+                    .schema()
+                    .index_of(name)
+                    .ok()
+                    .map(|time_index| TimeTopKRead {
+                        selection: selection.clone(),
+                        time_index,
+                    })
+            }
+            _ => None,
+        };
         let reader_builder = RowGroupReaderBuilder {
+            // A compaction reads its L0 inputs once; sharing them would evict the
+            // outputs later merges and queries reuse.
+            #[cfg(feature = "enterprise")]
+            remote_read: if self.compaction && self.file_handle.meta_ref().level == 0 {
+                None
+            } else {
+                self.remote_read.clone()
+            },
             memory_tracker: self.memory_tracker.clone(),
             file_handle: self.file_handle.clone(),
             file_path,
@@ -673,6 +859,7 @@ impl ParquetReaderBuilder {
             has_nested_projection,
             cache_strategy: self.cache_strategy.clone(),
             prefilter_builder: filter_plan.prefilter_builder,
+            time_topk,
             batch_size: self.batch_size,
         };
 
@@ -782,15 +969,19 @@ impl ParquetReaderBuilder {
 
     /// Reads the file's Parquet metadata for callers that only need file and
     /// row group statistics. Uses the same metadata caches as scans and skips
-    /// the page index.
+    /// the page index unless `page_index_policy` asks for it.
     pub(crate) async fn read_statistics(&self) -> Result<Arc<CachedSstMeta>> {
+        Ok(self.read_statistics_with_miss().await?.0)
+    }
+
+    /// Like [Self::read_statistics], also returning whether the read missed
+    /// the metadata cache.
+    pub(crate) async fn read_statistics_with_miss(&self) -> Result<(Arc<CachedSstMeta>, bool)> {
         let file_path = self.file_handle.file_path(&self.table_dir, self.path_type);
         let file_size = self.file_handle.meta_ref().file_size;
         let mut metrics = MetadataCacheMetrics::default();
-        let (metadata, _) = self
-            .read_parquet_metadata(&file_path, file_size, &mut metrics, PageIndexPolicy::Skip)
-            .await?;
-        Ok(metadata)
+        self.read_parquet_metadata(&file_path, file_size, &mut metrics, self.page_index_policy)
+            .await
     }
 
     /// Reads parquet metadata of specific file.
@@ -969,6 +1160,14 @@ impl ParquetReaderBuilder {
         // Compute skip_fields once for all pruning operations
         let skip_fields = self.pre_filter_mode.skip_fields();
 
+        // Min-max pruning sizes every row group like the first, so it can't
+        // tell which proven rows a row group holds otherwise.
+        if let Some(rows) = self.exact_rows()
+            && !has_uniform_row_groups(parquet_meta)
+        {
+            return exact_row_selection(rows, parquet_meta);
+        }
+
         let mut output = self
             .row_groups_by_minmax(
                 read_format,
@@ -1006,6 +1205,14 @@ impl ParquetReaderBuilder {
         )
         .await;
         if output.is_empty() {
+            return output;
+        }
+
+        // The proven rows answer the term filters, which the fulltext index
+        // would only look up again.
+        if let Some(rows) = self.exact_rows() {
+            let proven = exact_row_selection(rows, parquet_meta);
+            apply_selection_and_update_metrics(&mut output, &proven, metrics, INDEX_TYPE_FULLTEXT);
             return output;
         }
 
@@ -1317,29 +1524,31 @@ impl ParquetReaderBuilder {
 
         let file_id = self.file_handle.file_id().file_id();
         let index_result_cache = self.cache_strategy.index_result_cache();
-        let cached_minmax_key =
-            if index_result_cache.is_some() && predicate.dyn_filters().is_empty() {
-                // Cache min-max pruning results keyed by predicate expressions. This avoids repeatedly
-                // building row-group pruning stats for identical predicates across queries.
-                let mut exprs = predicate
-                    .exprs()
-                    .iter()
-                    .map(|expr| format!("{expr:?}"))
-                    .collect::<Vec<_>>();
-                exprs.sort();
-                let schema_version = self
-                    .expected_metadata
-                    .as_ref()
-                    .map(|meta| meta.schema_version)
-                    .unwrap_or_else(|| read_format.metadata().schema_version);
-                Some(PredicateKey::new_minmax(
-                    Arc::new(exprs),
-                    schema_version,
-                    skip_fields,
-                ))
-            } else {
-                None
-            };
+        // ScalarValue equality ignores timestamp timezones, which can affect casts and pruning.
+        let cached_minmax_key = if index_result_cache.is_some()
+            && predicate.dyn_filters().is_empty()
+            && !predicate.exprs().iter().any(|expr| {
+                expr.exists(|expr| {
+                    Ok(matches!(expr, Expr::Literal(value, _) if scalar_has_timestamp_timezone(value)))
+                })
+                .unwrap_or(true)
+            })
+        {
+            // Cache min-max pruning results keyed by predicate expressions. This avoids repeatedly
+            // building row-group pruning stats for identical predicates across queries.
+            let schema_version = self
+                .expected_metadata
+                .as_ref()
+                .map(|meta| meta.schema_version)
+                .unwrap_or_else(|| read_format.metadata().schema_version);
+            Some(PredicateKey::new_minmax(
+                predicate.shared_exprs(),
+                schema_version,
+                skip_fields,
+            ))
+        } else {
+            None
+        };
 
         if let Some(index_result_cache) = index_result_cache
             && let Some(predicate_key) = cached_minmax_key.as_ref()
@@ -1422,6 +1631,21 @@ impl ParquetReaderBuilder {
                 .put(predicate_key.clone(), file_id, Arc::new(result))
                 .await;
         }
+    }
+}
+
+/// Keeps `reservation` until `stream` is dropped.
+fn hold(
+    stream: ProjectedRecordBatchStream,
+    reservation: Option<QueryMemoryReservation>,
+) -> ProjectedRecordBatchStream {
+    match reservation {
+        Some(reservation) => stream
+            .inspect(move |_| {
+                let _held = &reservation;
+            })
+            .boxed(),
+        None => stream,
     }
 }
 
@@ -1744,10 +1968,14 @@ pub(crate) struct RowGroupReaderBuilder {
     cache_strategy: CacheStrategy,
     /// Pre-built prefilter state. `None` if prefiltering is not applicable.
     prefilter_builder: Option<PrefilterContextBuilder>,
+    time_topk: Option<TimeTopKRead>,
     /// Hint for rows in a decoded batch.
     batch_size: usize,
     /// Optional shared quota for projected row-group decoding.
     memory_tracker: Option<QueryMemoryTracker>,
+    /// Remote-cache settings of the scan that opened this file.
+    #[cfg(feature = "enterprise")]
+    remote_read: Option<Arc<RemoteReadContext>>,
 }
 
 /// Context passed to [RowGroupReaderBuilder::build()] carrying all information
@@ -1786,6 +2014,29 @@ impl RowGroupReaderBuilder {
         &self.cache_strategy
     }
 
+    /// Returns the object a shared cache would hold for this file.
+    ///
+    /// The manifest entry supplies the physical owner, the path and the time
+    /// bounds; the scan supplies the storage alias and window width.
+    #[cfg(feature = "enterprise")]
+    fn remote_read_target(&self) -> Option<RemoteReadTarget> {
+        let cache = self.cache_strategy.remote_cache()?.clone();
+        let context = self.remote_read.as_deref()?;
+        let meta = self.file_handle.meta_ref();
+        Some(RemoteReadTarget {
+            cache,
+            object: RemoteObjectInfo::parquet(
+                context.storage_name.as_deref(),
+                self.file_path.clone(),
+                meta.file_size,
+                meta.region_id,
+                meta.time_range.1,
+                context.time_window_size,
+                context.logical_region_id,
+            ),
+        })
+    }
+
     pub(crate) fn has_predicate_prefilter(&self) -> bool {
         self.prefilter_builder.is_some()
     }
@@ -1810,8 +2061,15 @@ impl RowGroupReaderBuilder {
     /// added here.
     pub(crate) async fn build(
         &self,
-        build_ctx: RowGroupBuildContext<'_>,
+        mut build_ctx: RowGroupBuildContext<'_>,
     ) -> Result<ProjectedRecordBatchStream> {
+        let mut selectors = None;
+        if let Some(topk) = &self.time_topk
+            && let Some((selection, reservation)) = self.select_time_topk(topk, &build_ctx).await?
+        {
+            build_ctx.row_selection = Some(selection);
+            selectors = reservation;
+        }
         let prefilter_ctx = self
             .prefilter_builder
             .as_ref()
@@ -1828,7 +2086,7 @@ impl RowGroupReaderBuilder {
                     build_ctx.prefetched,
                 )
                 .await?;
-            return self.make_projected_stream(stream);
+            return Ok(hold(self.make_projected_stream(stream)?, selectors));
         };
 
         let prefilter_start = Instant::now();
@@ -1851,7 +2109,7 @@ impl RowGroupReaderBuilder {
                 build_ctx.prefetched,
             )
             .await?;
-        self.make_projected_stream(stream)
+        Ok(hold(self.make_projected_stream(stream)?, selectors))
     }
 
     fn make_projected_stream(
@@ -1890,6 +2148,17 @@ impl RowGroupReaderBuilder {
         mut row_selection: Option<RowSelection>,
         max_len: u64,
     ) -> Option<PrefetchedRanges> {
+        // Reading ahead would fetch the rows the Top-K selection drops, unless
+        // the selection holds no more than the `fetch` rows it keeps.
+        if let Some(topk) = &self.time_topk {
+            let selected = row_selection.as_ref().map_or(
+                self.parquet_meta.row_group(row_group_idx).num_rows() as usize,
+                RowSelection::row_count,
+            );
+            if selected > topk.selection.fetch {
+                return None;
+            }
+        }
         let projection = match &self.prefilter_builder {
             Some(builder) => {
                 let prefilter_ctx = builder.build(row_group_idx);
@@ -1926,7 +2195,7 @@ impl RowGroupReaderBuilder {
         let charge = PrefetchedRanges::charge_of(
             &ranges,
             self.cache_strategy
-                .parquet_page_cache()
+                .sst_page_cache()
                 .map(|cache| cache.page_size()),
         );
         if charge > max_len {
@@ -1945,7 +2214,143 @@ impl RowGroupReaderBuilder {
             None,
         )
         .with_file_size(self.file_handle.meta_ref().file_size);
+        #[cfg(feature = "enterprise")]
+        let fetcher = fetcher.with_remote_read(self.remote_read_target());
         Some(PrefetchedRanges::new(fetcher, ranges, charge, reservation))
+    }
+
+    /// Narrows the selection of a row group to the proven rows a sort over
+    /// the time index can keep. A proven row strictly worse than the
+    /// `fetch`-th best proven row of the selection is beaten by `fetch` rows
+    /// that satisfy every filter, so it can't be among the first `fetch`.
+    /// Ties are kept for the other sort keys. Returns `None` to keep the
+    /// selection, or the narrowed selection with the memory its selectors
+    /// hold.
+    async fn select_time_topk(
+        &self,
+        topk: &TimeTopKRead,
+        build_ctx: &RowGroupBuildContext<'_>,
+    ) -> Result<Option<(RowSelection, Option<QueryMemoryReservation>)>> {
+        let selection = &topk.selection;
+        let row_group_idx = build_ctx.row_group_idx;
+        let start: u64 = (0..row_group_idx)
+            .map(|index| self.parquet_meta.row_group(index).num_rows() as u64)
+            .sum();
+        let len = self.parquet_meta.row_group(row_group_idx).num_rows() as u64;
+        // The bitmap holds offsets below 2^32 only.
+        if len == 0 || start + len > u64::from(u32::MAX) + 1 {
+            return Ok(None);
+        }
+        let proven = selection
+            .rows
+            .range_cardinality(start as u32..=(start + len - 1) as u32)
+            as usize;
+        if proven <= selection.fetch {
+            return Ok(None);
+        }
+        // Per proven row of the row group, the scratch space holds its offset,
+        // time and sorted time, and the selection holds a skip and a select
+        // for a fragmented selection, plus a trailing skip, in a buffer
+        // `from_consecutive_ranges` can grow to twice that. The selection
+        // outlives this call, so its share stays reserved until the reader
+        // drops it. The Top-K only saves reads, so without the memory the row
+        // group is read in full.
+        let reserve = |bytes| match &self.memory_tracker {
+            Some(tracker) => tracker.try_reserve_optional(bytes).map(Some),
+            None => Some(None),
+        };
+        let Some(selectors) = reserve((4 * proven + 2) * size_of::<RowSelector>()) else {
+            return Ok(None);
+        };
+        let Some(_scratch) = reserve(proven * (size_of::<usize>() + 2 * size_of::<i64>())) else {
+            return Ok(None);
+        };
+        let offsets = selected_proven_offsets(
+            build_ctx.row_selection.as_ref(),
+            &selection.rows,
+            start,
+            len as usize,
+            proven,
+        );
+        let count = offsets.len();
+        if count <= selection.fetch {
+            return Ok(None);
+        }
+        let select = |offsets: &mut dyn Iterator<Item = usize>| {
+            let mut offsets = offsets.peekable();
+            let ranges = std::iter::from_fn(|| {
+                let start = offsets.next()?;
+                let mut end = start + 1;
+                while offsets.next_if_eq(&end).is_some() {
+                    end += 1;
+                }
+                Some(start..end)
+            });
+            RowSelection::from_consecutive_ranges(ranges, len as usize)
+        };
+        let candidates = select(&mut offsets.iter().copied());
+        let mask = ProjectionMask::roots(
+            self.parquet_meta.file_metadata().schema_descr(),
+            [topk.time_index],
+        );
+        let mut stream = self
+            .build_with_projection(
+                row_group_idx,
+                Some(candidates),
+                mask,
+                build_ctx.fetch_metrics,
+                None,
+            )
+            .await?;
+        let mut times = Vec::with_capacity(count);
+        while let Some(batch) = stream.next().await {
+            let batch = batch?;
+            let column = cast(batch.column(0), &ArrowDataType::Int64).context(ComputeArrowSnafu)?;
+            ensure!(
+                column.null_count() == 0,
+                UnexpectedSnafu {
+                    reason: format!("Null time index in {}", self.file_path),
+                }
+            );
+            times.extend_from_slice(column.as_primitive::<Int64Type>().values());
+        }
+        // Frees the candidate selection before the kept one is built.
+        drop(stream);
+        ensure!(
+            times.len() == count,
+            UnexpectedSnafu {
+                reason: format!(
+                    "Read {} time index values of {count} selected rows in {}",
+                    times.len(),
+                    self.file_path
+                ),
+            }
+        );
+        let mut order = times.clone();
+        let threshold = if selection.descending {
+            *order
+                .select_nth_unstable_by(selection.fetch - 1, |a, b| b.cmp(a))
+                .1
+        } else {
+            *order.select_nth_unstable(selection.fetch - 1).1
+        };
+        let kept = select(
+            &mut offsets
+                .iter()
+                .zip(&times)
+                .filter(|(_, time)| {
+                    if selection.descending {
+                        **time >= threshold
+                    } else {
+                        **time <= threshold
+                    }
+                })
+                .map(|(offset, _)| *offset),
+        );
+        if let Some(metrics) = build_ctx.fetch_metrics {
+            metrics.data.lock().unwrap().time_topk_filtered_rows += count - kept.row_count();
+        }
+        Ok(Some((kept, selectors)))
     }
 
     /// Builds a parquet record batch stream with a custom projection mask.
@@ -1964,9 +2369,12 @@ impl RowGroupReaderBuilder {
             self.cache_strategy.clone(),
             fetch_metrics.cloned(),
         )
-        .with_file_size(self.file_handle.meta_ref().file_size)
-        .with_memory_tracker(self.memory_tracker.clone())
-        .with_prefetched(prefetched);
+        .with_file_size(self.file_handle.meta_ref().file_size);
+        #[cfg(feature = "enterprise")]
+        let range_fetcher = range_fetcher.with_remote_read(self.remote_read_target());
+        let range_fetcher = range_fetcher
+            .with_memory_tracker(self.memory_tracker.clone())
+            .with_prefetched(prefetched);
 
         build_sst_parquet_record_batch_stream(
             self.arrow_metadata.clone(),
@@ -2431,6 +2839,20 @@ impl PhysicalFilterContext {
     }
 }
 
+fn scalar_has_timestamp_timezone(value: &ScalarValue) -> bool {
+    match value {
+        ScalarValue::TimestampSecond(_, Some(_))
+        | ScalarValue::TimestampMillisecond(_, Some(_))
+        | ScalarValue::TimestampMicrosecond(_, Some(_))
+        | ScalarValue::TimestampNanosecond(_, Some(_)) => true,
+        ScalarValue::Dictionary(_, value) | ScalarValue::RunEndEncoded(_, _, value) => {
+            scalar_has_timestamp_timezone(value)
+        }
+        ScalarValue::Union(Some((_, value)), _, _) => scalar_has_timestamp_timezone(value),
+        _ => false,
+    }
+}
+
 fn expr_is_immutable(expr: &Expr) -> bool {
     let mut is_immutable = true;
     let _ = expr.apply(|expr| match expr {
@@ -2631,6 +3053,7 @@ mod tests {
     use std::fmt::{Debug, Formatter};
     use std::sync::{Arc, LazyLock};
 
+    use crate::sst::parquet::PARQUET_METADATA_KEY;
     use api::v1::OpType;
     use common_error::ext::WhateverResult;
     use common_function::scalars::json::json_get::JsonGetWithType;
@@ -2651,18 +3074,21 @@ mod tests {
         Volatility, col, lit,
     };
     use datatypes::arrow::array::{
-        ArrayRef, BinaryDictionaryBuilder, Int64Array, StringArray, StructArray,
-        TimestampMillisecondArray, UInt8Array, UInt64Array,
+        ArrayRef, AsArray, BinaryDictionaryBuilder, Int32Array, Int64Array, StringArray,
+        StringDictionaryBuilder, StructArray, TimestampMillisecondArray, UInt8Array, UInt64Array,
     };
+    use datatypes::arrow::compute::cast;
     use datatypes::arrow::datatypes::{Fields, Schema, UInt32Type};
     use datatypes::arrow::record_batch::RecordBatch;
     use datatypes::extension::json::Json2ExtensionType;
+    use datatypes::json::JsonSettings;
     use datatypes::prelude::ConcreteDataType;
     use datatypes::schema::ColumnSchema;
     use object_store::layers::mock::MockLayerBuilder;
     use object_store::services::Memory;
     use parquet::arrow::ArrowWriter;
     use parquet::arrow::arrow_reader::RowSelector;
+    use parquet::file::metadata::{KeyValue, ParquetMetaDataReader};
     use parquet::file::properties::WriterProperties;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use store_api::codec::PrimaryKeyEncoding;
@@ -2681,7 +3107,8 @@ mod tests {
     use crate::sst::parquet::read_columns::{ParquetReadColumn, ParquetReadColumns};
     use crate::sst::parquet::row_group::ParquetFetchMetrics;
     use crate::test_util::sst_util::{
-        new_record_batch_with_custom_sequence, sst_file_handle, sst_region_metadata,
+        new_json2_record_batch_with_settings, new_record_batch_with_custom_sequence,
+        sst_file_handle, sst_region_metadata,
     };
 
     #[rstest::rstest]
@@ -2697,7 +3124,6 @@ mod tests {
         #[case] padding: usize,
         #[case] expected_reads: usize,
     ) {
-        use parquet::file::metadata::KeyValue;
         use parquet::file::properties::EnabledStatistics;
         use tokio::sync::Semaphore;
 
@@ -2708,10 +3134,7 @@ mod tests {
             .set_statistics_enabled(EnabledStatistics::Chunk)
             .set_offset_index_disabled(!has_index)
             .set_key_value_metadata(Some(vec![
-                KeyValue::new(
-                    crate::sst::parquet::PARQUET_METADATA_KEY.to_string(),
-                    source.to_json().unwrap(),
-                ),
+                KeyValue::new(PARQUET_METADATA_KEY.to_string(), source.to_json().unwrap()),
                 KeyValue::new("padding".to_string(), "x".repeat(padding)),
             ]))
             .build();
@@ -2841,14 +3264,7 @@ mod tests {
             .write(&file_cache.cache_file_path(key), bytes.clone())
             .await
             .unwrap();
-        file_cache
-            .put(
-                key,
-                IndexValue {
-                    file_size: bytes.len() as _,
-                },
-            )
-            .await;
+        file_cache.put(key, IndexValue::new(bytes.len() as _)).await;
         let cache = Arc::new(
             CacheManager::builder()
                 .sst_meta_cache_size(1024 * 1024)
@@ -3066,7 +3482,7 @@ mod tests {
         );
         let props = WriterProperties::builder()
             .set_key_value_metadata(Some(vec![parquet::file::metadata::KeyValue::new(
-                crate::sst::parquet::PARQUET_METADATA_KEY.to_string(),
+                PARQUET_METADATA_KEY.to_string(),
                 source.to_json().unwrap(),
             )]))
             .build();
@@ -3309,7 +3725,10 @@ mod tests {
                 has_nested_projection: false,
                 cache_strategy,
                 prefilter_builder: filter_plan.prefilter_builder,
+                time_topk: None,
                 batch_size: DEFAULT_READ_BATCH_SIZE,
+                #[cfg(feature = "enterprise")]
+                remote_read: None,
             },
             metadata,
         )
@@ -4024,6 +4443,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_json2_utf8_sst_decodes_as_views() -> Result<(), Box<dyn std::error::Error>> {
+        let text = "a string longer than twelve bytes";
+        let root = StructArray::from(vec![(
+            Arc::new(Field::new("message", DataType::Utf8, true)),
+            Arc::new(StringArray::from(vec![text, "short"])) as ArrayRef,
+        )]);
+        let (metadata, batch) =
+            new_json2_record_batch_with_settings(JsonSettings::default(), root)?;
+        let schema = json2_string_schema(batch.schema_ref(), JsonStringEncoding::Utf8)
+            .ok_or("expected a JSON2 string field")?;
+        let mut columns = batch.columns().to_vec();
+        columns[0] = cast(batch.column(0), schema.field(0).data_type())?;
+        let batch = RecordBatch::try_new(schema, columns)?;
+        assert_eq!(
+            batch.column(0).as_struct()["message"]
+                .as_string::<i32>()
+                .value(0),
+            text
+        );
+        let props = WriterProperties::builder()
+            .set_key_value_metadata(Some(vec![KeyValue::new(
+                PARQUET_METADATA_KEY.to_string(),
+                metadata.to_json()?,
+            )]))
+            .build();
+        let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props))?;
+        writer.write(&batch)?;
+        let store = ObjectStore::new(Memory::default())?;
+        let handle = sst_file_handle(1, 2);
+        let path = handle.file_path("json2", PathType::Bare);
+        store.write(&path, writer.into_inner()?).await?;
+
+        for compaction in [false, true] {
+            let mut reader = ParquetReaderBuilder::new(
+                "json2".into(),
+                PathType::Bare,
+                handle.clone(),
+                store.clone(),
+            )
+            .compaction(compaction)
+            .build()
+            .await?
+            .ok_or("missing SST reader")?;
+            let decoded = reader.next_record_batch().await?.ok_or("missing batch")?;
+            let messages = decoded.column(0).as_struct()["message"].as_string_view();
+            assert_eq!(messages.value(0), text);
+            assert_eq!(messages.value(1), "short");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_nested_projection_reads_partial_json2_physical_fields() -> WhateverResult<()> {
         // Write a full JSON2-like Arrow struct:
         // j: { a: { x: int, y: string }, b: string }.
@@ -4228,6 +4699,470 @@ mod tests {
             .await;
 
         assert!(!selection.is_empty());
+    }
+
+    async fn minmax_selection_for_predicate(
+        object_store: &ObjectStore,
+        file_handle: &FileHandle,
+        metadata: &RegionMetadataRef,
+        parquet_meta: &ParquetMetaData,
+        read_format: &FlatReadFormat,
+        predicate: Predicate,
+        cache: CacheStrategy,
+    ) -> (RowGroupSelection, ReaderFilterMetrics) {
+        let builder = ParquetReaderBuilder::new(
+            "minmax_cache_in_list".to_string(),
+            PathType::Bare,
+            file_handle.clone(),
+            object_store.clone(),
+        )
+        .expected_metadata(Some(metadata.clone()))
+        .predicate(Some(predicate))
+        .cache(cache)
+        .enable_predicate_prefilter(false);
+        let row_group_size = parquet_meta.row_group(0).num_rows() as usize;
+        let total_row_count = parquet_meta.file_metadata().num_rows() as usize;
+        let mut metrics = ReaderFilterMetrics::default();
+        let selection = builder
+            .row_groups_by_minmax(
+                read_format,
+                parquet_meta,
+                row_group_size,
+                total_row_count,
+                &mut metrics,
+                false,
+            )
+            .await;
+        (selection, metrics)
+    }
+
+    fn assert_same_row_group_selection(actual: &RowGroupSelection, expected: &RowGroupSelection) {
+        assert_eq!(actual.row_group_count(), expected.row_group_count());
+        assert_eq!(actual.row_count(), expected.row_count());
+        for (row_group, expected_selection) in expected.iter() {
+            assert_eq!(actual.get(*row_group), Some(expected_selection));
+        }
+    }
+
+    async fn assert_minmax_cache_sequence(
+        object_store: &ObjectStore,
+        file_handle: &FileHandle,
+        metadata: &RegionMetadataRef,
+        parquet_meta: &ParquetMetaData,
+        read_format: &FlatReadFormat,
+        queries: &[(Predicate, RowGroupSelection)],
+    ) {
+        let cache = CacheStrategy::EnableAll(Arc::new(
+            CacheManager::builder()
+                .index_result_cache_size(1024 * 1024)
+                .build(),
+        ));
+        let expected_misses = [1, 1, 0];
+        let expected_hits = [0, 0, 1];
+        for (step, (predicate, expected)) in queries.iter().enumerate() {
+            let (selection, metrics) = minmax_selection_for_predicate(
+                object_store,
+                file_handle,
+                metadata,
+                parquet_meta,
+                read_format,
+                predicate.clone(),
+                cache.clone(),
+            )
+            .await;
+            assert_same_row_group_selection(&selection, expected);
+            assert_eq!(expected_misses[step], metrics.minmax_cache_miss);
+            assert_eq!(expected_hits[step], metrics.minmax_cache_hit);
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_minmax_cache_separates_in_lists_with_identical_debug() {
+        use parquet::file::properties::EnabledStatistics;
+
+        use crate::sst::{FlatSchemaOptions, to_flat_sst_arrow_schema};
+
+        let metadata: RegionMetadataRef = Arc::new({
+            let mut builder = RegionMetadataBuilder::new(RegionId::new(1024, 1));
+            builder
+                .push_column_metadata(ColumnMetadata {
+                    column_schema: ColumnSchema::new(
+                        "tag_0".to_string(),
+                        ConcreteDataType::string_datatype(),
+                        true,
+                    ),
+                    semantic_type: SemanticType::Tag,
+                    column_id: 0,
+                })
+                .push_column_metadata(ColumnMetadata {
+                    column_schema: ColumnSchema::new(
+                        "label".to_string(),
+                        ConcreteDataType::utf8_view_datatype(),
+                        true,
+                    ),
+                    semantic_type: SemanticType::Field,
+                    column_id: 1,
+                })
+                .push_column_metadata(ColumnMetadata {
+                    column_schema: ColumnSchema::new(
+                        "ts".to_string(),
+                        ConcreteDataType::timestamp_millisecond_datatype(),
+                        false,
+                    ),
+                    semantic_type: SemanticType::Timestamp,
+                    column_id: 2,
+                })
+                .primary_key(vec![0]);
+            builder.build().unwrap()
+        });
+
+        let rows = 3;
+        let flat_schema = to_flat_sst_arrow_schema(&metadata, &FlatSchemaOptions::default());
+        let mut tag_builder = StringDictionaryBuilder::<UInt32Type>::new();
+        let mut pk_builder = BinaryDictionaryBuilder::<UInt32Type>::new();
+        let pk = crate::test_util::sst_util::new_primary_key(&["t"]);
+        for _ in 0..rows {
+            tag_builder.append_value("t");
+            pk_builder.append(&pk).unwrap();
+        }
+        let batch = RecordBatch::try_new(
+            flat_schema,
+            vec![
+                Arc::new(tag_builder.finish()) as ArrayRef,
+                Arc::new(datatypes::arrow::array::StringViewArray::from(vec![
+                    "a";
+                    rows
+                ])),
+                Arc::new(TimestampMillisecondArray::from_iter_values(0..rows as i64)),
+                Arc::new(pk_builder.finish()) as ArrayRef,
+                Arc::new(UInt64Array::from_value(1, rows)),
+                Arc::new(UInt8Array::from_value(OpType::Put as u8, rows)),
+            ],
+        )
+        .unwrap();
+
+        let props = WriterProperties::builder()
+            .set_statistics_enabled(EnabledStatistics::Chunk)
+            .build();
+        let mut bytes = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let object_store = ObjectStore::new(Memory::default()).unwrap();
+        let file_handle = sst_file_handle(0, rows as i64);
+        let file_path = file_handle.file_path("minmax_cache_in_list", PathType::Bare);
+        let file_size = bytes.len() as u64;
+        object_store.write(&file_path, bytes).await.unwrap();
+
+        let mut metadata_cache_metrics = MetadataCacheMetrics::default();
+        let loader = MetadataLoader::new(object_store.clone(), &file_path, file_size);
+        let parquet_meta = loader.load(&mut metadata_cache_metrics).await.unwrap();
+        assert_eq!(1, parquet_meta.num_row_groups());
+
+        let read_format = FlatReadFormat::new(
+            metadata.clone(),
+            ReadColumns::new(
+                metadata
+                    .column_metadatas
+                    .iter()
+                    .map(|column| column.column_id),
+            ),
+            None,
+            &file_path,
+            false,
+        )
+        .unwrap();
+
+        let d = "\"), None), Literal(Utf8View(\"";
+        let (a, b, c) = ("a", "b", "c");
+        let in_list = |values: Vec<String>| {
+            let list = values
+                .into_iter()
+                .map(|value| lit(ScalarValue::Utf8View(Some(value))))
+                .collect();
+            Predicate::new(vec![col("label").in_list(list, false)])
+        };
+        let colliding = in_list(vec![format!("{a}{d}{b}"), c.to_string()]);
+        let matching = in_list(vec![a.to_string(), format!("{b}{d}{c}")]);
+        assert_eq!(
+            format!("{:?}", colliding.exprs()[0]),
+            format!("{:?}", matching.exprs()[0])
+        );
+
+        let truth_colliding = minmax_selection_for_predicate(
+            &object_store,
+            &file_handle,
+            &metadata,
+            &parquet_meta,
+            &read_format,
+            colliding.clone(),
+            CacheStrategy::Disabled,
+        )
+        .await;
+        assert!(truth_colliding.0.is_empty());
+        assert_eq!(0, truth_colliding.1.minmax_cache_hit);
+        assert_eq!(0, truth_colliding.1.minmax_cache_miss);
+
+        let truth_matching = minmax_selection_for_predicate(
+            &object_store,
+            &file_handle,
+            &metadata,
+            &parquet_meta,
+            &read_format,
+            matching.clone(),
+            CacheStrategy::Disabled,
+        )
+        .await;
+        assert_eq!(1, truth_matching.0.row_group_count());
+        assert_eq!(rows, truth_matching.0.row_count());
+        assert!(truth_matching.0.contains_non_empty_row_group(0));
+        assert_eq!(0, truth_matching.1.minmax_cache_hit);
+        assert_eq!(0, truth_matching.1.minmax_cache_miss);
+
+        assert_minmax_cache_sequence(
+            &object_store,
+            &file_handle,
+            &metadata,
+            &parquet_meta,
+            &read_format,
+            &[
+                (colliding.clone(), truth_colliding.0.clone()),
+                (matching.clone(), truth_matching.0.clone()),
+                (colliding.clone(), truth_colliding.0.clone()),
+            ],
+        )
+        .await;
+        assert_minmax_cache_sequence(
+            &object_store,
+            &file_handle,
+            &metadata,
+            &parquet_meta,
+            &read_format,
+            &[
+                (matching.clone(), truth_matching.0.clone()),
+                (colliding.clone(), truth_colliding.0.clone()),
+                (matching, truth_matching.0.clone()),
+            ],
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_minmax_cache_separates_timestamp_cast_timezones() {
+        use datafusion_expr::expr::Cast;
+        use datatypes::arrow::array::Date32Array;
+        use parquet::file::properties::EnabledStatistics;
+        use parquet::file::statistics::Statistics;
+
+        use crate::sst::{FlatSchemaOptions, to_flat_sst_arrow_schema};
+
+        let mut metadata = sst_region_metadata();
+        metadata.column_metadatas[2].column_schema = ColumnSchema::new(
+            "date_col".to_string(),
+            ConcreteDataType::date_datatype(),
+            true,
+        );
+        let metadata: RegionMetadataRef = Arc::new(
+            RegionMetadataBuilder::from_existing(metadata)
+                .build()
+                .unwrap(),
+        );
+        let mut tags = StringDictionaryBuilder::<UInt32Type>::new();
+        let mut keys = BinaryDictionaryBuilder::<UInt32Type>::new();
+        let key = crate::test_util::sst_util::new_primary_key(&["t", "t"]);
+        for _ in 0..2 {
+            tags.append_value("t");
+            keys.append(&key).unwrap();
+        }
+        let tags = Arc::new(tags.finish()) as ArrayRef;
+        let batch = RecordBatch::try_new(
+            to_flat_sst_arrow_schema(&metadata, &FlatSchemaOptions::default()),
+            vec![
+                tags.clone(),
+                tags,
+                Arc::new(Date32Array::from(vec![-1, 0])),
+                Arc::new(TimestampMillisecondArray::from_iter_values(0..2)),
+                Arc::new(keys.finish()),
+                Arc::new(UInt64Array::from_value(1, 2)),
+                Arc::new(UInt8Array::from_value(OpType::Put as u8, 2)),
+            ],
+        )
+        .unwrap();
+        let props = WriterProperties::builder()
+            .set_statistics_enabled(EnabledStatistics::Chunk)
+            .set_max_row_group_row_count(Some(1))
+            .set_key_value_metadata(Some(vec![KeyValue::new(
+                PARQUET_METADATA_KEY.to_string(),
+                metadata.to_json().unwrap(),
+            )]))
+            .build();
+        let mut bytes = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let object_store = ObjectStore::new(Memory::default()).unwrap();
+        let file_handle = sst_file_handle(0, 2);
+        let table_dir = "minmax_cache_timezones";
+        let file_path = file_handle.file_path(table_dir, PathType::Bare);
+        let file_size = bytes.len() as u64;
+        object_store.write(&file_path, bytes).await.unwrap();
+        let parquet_meta = MetadataLoader::new(object_store.clone(), &file_path, file_size)
+            .load(&mut MetadataCacheMetrics::default())
+            .await
+            .unwrap();
+        assert_eq!(2, parquet_meta.num_row_groups());
+        let date_index = parquet_meta
+            .file_metadata()
+            .schema_descr()
+            .columns()
+            .iter()
+            .position(|column| column.name() == "date_col")
+            .unwrap();
+        for (row_group, expected) in parquet_meta.row_groups().iter().zip([-1, 0]) {
+            let Some(Statistics::Int32(stats)) = row_group.column(date_index).statistics() else {
+                panic!("missing Date32 statistics");
+            };
+            assert_eq!(Some(&expected), stats.min_opt());
+            assert_eq!(Some(&expected), stats.max_opt());
+        }
+
+        let utc = ScalarValue::TimestampSecond(Some(0), Some("UTC".into()));
+        let los_angeles = ScalarValue::TimestampSecond(Some(0), Some("America/Los_Angeles".into()));
+        assert_ne!(utc.data_type(), los_angeles.data_type());
+        assert_eq!(
+            ScalarValue::Date32(Some(0)),
+            utc.cast_to(&DataType::Date32).unwrap()
+        );
+        assert_eq!(
+            ScalarValue::Date32(Some(-1)),
+            los_angeles.cast_to(&DataType::Date32).unwrap()
+        );
+        let predicate = |lower| {
+            Predicate::new(vec![col("date_col").between(
+                Expr::Cast(Cast::new(Box::new(lit(lower)), DataType::Date32)),
+                lit(ScalarValue::Date32(Some(0))),
+            )])
+        };
+        let narrow = predicate(utc);
+        let wide = predicate(los_angeles);
+        let read = |predicate: Predicate, cache: CacheStrategy| {
+            let builder = ParquetReaderBuilder::new(
+                table_dir.to_string(),
+                PathType::Bare,
+                file_handle.clone(),
+                object_store.clone(),
+            )
+            .expected_metadata(Some(metadata.clone()))
+            .predicate(Some(predicate))
+            .cache(cache)
+            .pre_filter_mode(PreFilterMode::All)
+            .enable_predicate_prefilter(false)
+            .page_index_policy(PageIndexPolicy::Skip);
+            async move {
+                let mut metrics = ReaderMetrics::default();
+                let (context, selection) = builder
+                    .build_reader_input(&mut metrics)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(!context.reader_builder().has_predicate_prefilter());
+                (selection, metrics.filter_metrics)
+            }
+        };
+        let (narrow_cold, narrow_metrics) = read(narrow.clone(), CacheStrategy::Disabled).await;
+        let (wide_cold, wide_metrics) = read(wide.clone(), CacheStrategy::Disabled).await;
+        assert_same_row_group_selection(
+            &narrow_cold,
+            &RowGroupSelection::from_full_row_group_ids([1], 1, 2),
+        );
+        assert_same_row_group_selection(
+            &wide_cold,
+            &RowGroupSelection::from_full_row_group_ids([0, 1], 1, 2),
+        );
+        assert_eq!(1, narrow_metrics.rg_minmax_filtered);
+        assert_eq!(0, wide_metrics.rg_minmax_filtered);
+        assert_eq!(
+            0,
+            narrow_metrics.minmax_cache_hit + narrow_metrics.minmax_cache_miss
+        );
+        assert_eq!(
+            0,
+            wide_metrics.minmax_cache_hit + wide_metrics.minmax_cache_miss
+        );
+
+        let shared_cache = CacheStrategy::EnableAll(Arc::new(
+            CacheManager::builder()
+                .index_result_cache_size(1024 * 1024)
+                .build(),
+        ));
+        assert!(shared_cache.index_result_cache().is_some());
+        let (narrow_warmup, narrow_metrics) = read(narrow, shared_cache.clone()).await;
+        assert_same_row_group_selection(&narrow_warmup, &narrow_cold);
+        let (wide_warm, wide_metrics) = read(wide, shared_cache).await;
+        assert_eq!(
+            wide_cold.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            wide_warm.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            "narrow hits/misses: {}/{}, wide hits/misses: {}/{}",
+            narrow_metrics.minmax_cache_hit,
+            narrow_metrics.minmax_cache_miss,
+            wide_metrics.minmax_cache_hit,
+            wide_metrics.minmax_cache_miss,
+        );
+        assert_same_row_group_selection(&wide_warm, &wide_cold);
+        assert_eq!(0, narrow_metrics.minmax_cache_hit);
+        assert_eq!(0, narrow_metrics.minmax_cache_miss);
+        assert_eq!(0, wide_metrics.minmax_cache_hit);
+        assert_eq!(0, wide_metrics.minmax_cache_miss);
+    }
+
+    #[test]
+    fn test_scalar_has_timestamp_timezone() {
+        use datatypes::arrow::datatypes::{UnionFields, UnionMode};
+
+        let with_timezone = [
+            ScalarValue::TimestampSecond(Some(0), Some("UTC".into())),
+            ScalarValue::TimestampMillisecond(Some(0), Some("UTC".into())),
+            ScalarValue::TimestampMicrosecond(Some(0), Some("UTC".into())),
+            ScalarValue::TimestampNanosecond(Some(0), Some("UTC".into())),
+            ScalarValue::TimestampSecond(None, Some("UTC".into())),
+            ScalarValue::TimestampMillisecond(None, Some("UTC".into())),
+            ScalarValue::TimestampMicrosecond(None, Some("UTC".into())),
+            ScalarValue::TimestampNanosecond(None, Some("UTC".into())),
+        ];
+        let without_timezone = [
+            ScalarValue::TimestampSecond(Some(0), None),
+            ScalarValue::TimestampMillisecond(None, None),
+            ScalarValue::TimestampMicrosecond(Some(0), None),
+            ScalarValue::TimestampNanosecond(None, None),
+            ScalarValue::Date32(Some(0)),
+        ];
+        for value in &with_timezone {
+            assert!(scalar_has_timestamp_timezone(value));
+        }
+        for value in &without_timezone {
+            assert!(!scalar_has_timestamp_timezone(value));
+        }
+
+        let wrap = |value: ScalarValue| {
+            let union_fields =
+                UnionFields::try_new([0], [Field::new("value", value.data_type(), true)]).unwrap();
+            let union =
+                ScalarValue::Union(Some((0, Box::new(value))), union_fields, UnionMode::Dense);
+            let value_field = Arc::new(Field::new("values", union.data_type(), true));
+            let run_ends = Arc::new(Field::new("run_ends", DataType::Int32, false));
+            let run = ScalarValue::RunEndEncoded(run_ends, value_field, Box::new(union));
+            ScalarValue::Dictionary(Box::new(DataType::Int32), Box::new(run))
+        };
+        assert!(scalar_has_timestamp_timezone(&wrap(
+            with_timezone[0].clone()
+        )));
+        assert!(!scalar_has_timestamp_timezone(&wrap(
+            without_timezone[0].clone()
+        )));
+        let null_union = ScalarValue::Union(None, UnionFields::empty(), UnionMode::Dense);
+        assert!(!scalar_has_timestamp_timezone(&null_union));
     }
 
     #[test]
@@ -4877,5 +5812,154 @@ mod tests {
         let meta = load_parquet_meta(bytes);
 
         assert!(should_read_pk_as_binary_with_limit(&meta, 1024));
+    }
+    fn parquet_meta_with_row_groups(lens: &[i32]) -> ParquetMetaData {
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int32, false)]));
+        let mut bytes = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut bytes, schema.clone(), None).unwrap();
+        for &len in lens {
+            let values = Int32Array::from_iter_values(0..len);
+            let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(values)]).unwrap();
+            writer.write(&batch).unwrap();
+            writer.flush().unwrap();
+        }
+        writer.close().unwrap();
+        ParquetMetaDataReader::new()
+            .parse_and_finish(&bytes::Bytes::from(bytes))
+            .unwrap()
+    }
+
+    #[test]
+    fn test_selected_proven_offsets_stay_in_selection() {
+        let rows: RoaringBitmap = [10, 11, 13, 15, 17].into_iter().collect();
+        // Row group of 8 rows at file offset 10; the selection ends at row 6,
+        // before proven row 7.
+        let selection = RowSelection::from(vec![
+            RowSelector::select(2),
+            RowSelector::skip(2),
+            RowSelector::select(2),
+        ]);
+        assert_eq!(
+            vec![0, 1, 5],
+            selected_proven_offsets(Some(&selection), &rows, 10, 8, 5)
+        );
+        assert_eq!(
+            vec![0, 1, 3, 5, 7],
+            selected_proven_offsets(None, &rows, 10, 8, 5)
+        );
+    }
+
+    #[test]
+    fn test_exact_row_selection_uses_actual_row_group_sizes() {
+        let parquet_meta = parquet_meta_with_row_groups(&[3, 5, 2]);
+        assert!(!has_uniform_row_groups(&parquet_meta));
+        let rows = RoaringBitmap::from_iter([1, 2, 3, 7, 8, 9]);
+        // Sizing by the first row group would end row group 1 before row 7.
+        let selection = exact_row_selection(&rows, &parquet_meta);
+        let selected: Vec<_> = selection
+            .iter()
+            .map(|(row_group, selection)| (*row_group, selection.clone()))
+            .collect();
+        assert_eq!(
+            selected,
+            vec![
+                (
+                    0,
+                    RowSelection::from(vec![RowSelector::skip(1), RowSelector::select(2)])
+                ),
+                (
+                    1,
+                    RowSelection::from(vec![
+                        RowSelector::select(1),
+                        RowSelector::skip(3),
+                        RowSelector::select(1),
+                    ])
+                ),
+                (2, RowSelection::from(vec![RowSelector::select(2)])),
+            ]
+        );
+
+        // Sized by a larger first row group, min-max pruning sees two row
+        // groups, so the reader selects without it.
+        let parquet_meta = parquet_meta_with_row_groups(&[5, 3, 2]);
+        assert!(!has_uniform_row_groups(&parquet_meta));
+        let selection = exact_row_selection(&RoaringBitmap::from_iter([9]), &parquet_meta);
+        let selected: Vec<_> = selection
+            .iter()
+            .map(|(row_group, selection)| (*row_group, selection.clone()))
+            .collect();
+        assert_eq!(
+            selected,
+            vec![(
+                2,
+                RowSelection::from(vec![RowSelector::skip(1), RowSelector::select(1)])
+            )]
+        );
+        assert!(has_uniform_row_groups(&parquet_meta_with_row_groups(&[
+            3, 3, 2
+        ])));
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[tokio::test]
+    async fn test_remote_read_target_is_shared_across_observing_regions() {
+        use bytes::Bytes;
+        use object_store::services::Memory;
+        use store_api::storage::RegionId;
+
+        use crate::cache::CacheManager;
+        use crate::cache::remote_cache::RemoteReadContext;
+        use crate::cache::remote_cache::read_data_ranges;
+        use crate::cache::test_util::InMemoryRemoteCache;
+        use table::predicate::Predicate;
+
+        // Two logical regions read the same physical SST after a split or merge.
+        // The target comes from the real reader, so routing inputs are whatever
+        // the manifest entry and scan provide, not a test fixture.
+        let memory = Arc::new(InMemoryRemoteCache::default());
+        let strategy = CacheStrategy::EnableAll(Arc::new(
+            CacheManager::builder()
+                .remote_cache(Some(memory.clone()))
+                .build(),
+        ));
+        let (mut builder, _metadata) = prefilter_test_builder(
+            ObjectStore::new(Memory::default()).unwrap(),
+            Predicate::new(vec![col("field_0").gt_eq(lit(0_u64))]),
+            strategy,
+        )
+        .await;
+
+        let context = |region: RegionId| {
+            Arc::new(RemoteReadContext {
+                storage_name: Some("S3".to_string()),
+                time_window_size: Some(60),
+                logical_region_id: Some(region),
+            })
+        };
+        builder.remote_read = Some(context(RegionId::new(1, 2)));
+        let first = builder.remote_read_target().unwrap();
+        builder.remote_read = Some(context(RegionId::new(1, 3)));
+        let second = builder.remote_read_target().unwrap();
+
+        assert_eq!(first.object.storage_name, second.object.storage_name);
+        assert_eq!(first.object.path, second.object.path);
+        assert_eq!(
+            first.object.physical_region_id,
+            second.object.physical_region_id
+        );
+        assert_eq!(
+            first.object.time_window_start,
+            second.object.time_window_start
+        );
+        assert_ne!(
+            first.object.logical_region_id,
+            second.object.logical_region_id
+        );
+
+        // A read from the second observer reuses what the first one published.
+        memory.insert(&first.object, Bytes::from_static(b"shared"));
+        let hits =
+            read_data_ranges(&second.cache, &second.object, std::slice::from_ref(&(0..6))).await;
+        assert_eq!(hits[0].as_deref(), Some(&b"shared"[..]));
     }
 }

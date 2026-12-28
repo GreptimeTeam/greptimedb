@@ -18,7 +18,7 @@ use api::region::RegionResponse;
 use api::v1::flow::{DirtyWindowRequests, FlowRequest, FlowResponse};
 use api::v1::region::{InsertRequests, RegionRequest};
 pub use common_base::AffectedRows;
-use common_query::request::QueryRequest;
+use common_query::request::{BatchScanBoundsRequest, BatchScanBoundsResponse, QueryRequest};
 use common_recordbatch::SendableRecordBatchStream;
 
 use crate::error::Result;
@@ -32,6 +32,16 @@ pub trait Datanode: Send + Sync {
 
     /// Handles query requests
     async fn handle_query(&self, request: QueryRequest) -> Result<SendableRecordBatchStream>;
+
+    /// Handles memory-only batch scan upper-bound requests.
+    async fn handle_scan_bounds(
+        &self,
+        request: BatchScanBoundsRequest,
+    ) -> Result<BatchScanBoundsResponse> {
+        Ok(BatchScanBoundsResponse::unknown_for_regions(
+            &request.region_ids,
+        ))
+    }
 }
 
 impl dyn Datanode + '_ {
