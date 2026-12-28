@@ -1238,11 +1238,13 @@ impl LogStore for ObjectStoreLogStore {
         oldest_pinned_first(candidates)
     }
 
-    /// Returns `max_batch_bytes`, but at most 8 MiB, in the `durable` mode.
+    /// Returns `max_batch_bytes`, but at most [`MAX_APPEND_BYTES`], in the
+    /// `durable` mode.
     ///
     /// Asks for no split in the `enqueued` mode, whose callers do not wait for
-    /// uploads, and with a `max_batch_bytes` above half of the append budget,
-    /// where the appends could use up the budget before a batch seals on size.
+    /// uploads, and with a `max_batch_bytes` above half of
+    /// [`MAX_PENDING_APPEND_BYTES`], where the appends could use up the budget
+    /// before a batch seals on size.
     fn max_append_bytes(&self) -> Option<usize> {
         let max_batch_bytes = self.config.max_batch_bytes.as_bytes();
         if self.ack_mode == AckMode::Enqueued

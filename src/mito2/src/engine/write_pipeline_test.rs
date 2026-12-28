@@ -87,7 +87,8 @@ async fn new_engine(
 }
 
 /// Creates an engine with one worker on a durable object store WAL, which seals on
-/// `max_batch_bytes` or on request. The worker splits a round into appends of about that size.
+/// `max_batch_bytes` or on request. The worker splits a round into appends of about the log
+/// store's max append size.
 async fn new_splitting_engine(
     env: &mut TestEnv,
     config: MitoConfig,
@@ -385,7 +386,7 @@ async fn test_round_splits_into_appends() {
     let mut requests = vec![RegionRequest::BulkInserts(build_bulk_insert_request(
         region_id, 3,
     ))];
-    // The appends take two writes, the large one, two writes, and the last with the bulk insert.
+    // The appends take two writes, then the large one, then two writes, and the last with the bulk insert.
     for rows in [
         row("a", 1),
         row("c", 1),

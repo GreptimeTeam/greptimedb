@@ -211,7 +211,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         }
 
         let parts = match self.wal.store().max_append_bytes() {
-            Some(max_bytes) => split_off_parts(write_requests, max_bytes),
+            Some(max_bytes) => split_parts_before_last(write_requests, max_bytes),
             None => Vec::new(),
         };
         // All requests count from now on, as the submission of an earlier part may wait.
@@ -270,13 +270,13 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             return;
         }
 
-        // Dropped first, so that no other worker sees the requests counted twice.
-        drop(waiting_charge);
         // The rows count from now on, as the submission may wait.
         let charge = Charge::new(
             region_bytes.into_values().collect(),
             self.inflight_writes.engine_bytes.clone(),
         );
+        // Dropped after the rows count, so that the limits never miss them.
+        drop(waiting_charge);
         let submitted_at = Instant::now();
         let ticket = match submit_wal(&self.wal, &mut region_ctxs).await {
             // Failed to submit to the WAL, all waiters are notified with the error.
@@ -1086,24 +1086,25 @@ impl InFlightWrites {
 /// Splits the requests, in order, into parts. A part takes the requests whose estimated sizes sum
 /// to at most `max_bytes`, and at least one request. Returns the parts before the last, which stays
 /// in `requests`.
-fn split_off_parts(
+fn split_parts_before_last(
     requests: &mut Vec<SenderWriteRequest>,
     max_bytes: usize,
 ) -> Vec<Vec<SenderWriteRequest>> {
-    let mut lens = Vec::new();
+    let mut part_lens = Vec::new();
     let (mut len, mut bytes) = (0, 0);
     for sender_req in requests.iter() {
         let size = sender_req.request.estimated_size();
         if len > 0 && bytes + size > max_bytes {
-            lens.push(len);
+            part_lens.push(len);
             (len, bytes) = (0, 0);
         }
         len += 1;
         bytes += size;
     }
-    let mut split_off = requests.drain(..lens.iter().sum::<usize>());
-    lens.into_iter()
-        .map(|len| split_off.by_ref().take(len).collect())
+    let mut drained = requests.drain(..part_lens.iter().sum::<usize>());
+    part_lens
+        .into_iter()
+        .map(|len| drained.by_ref().take(len).collect())
         .collect()
 }
 
@@ -1455,7 +1456,7 @@ pub(crate) mod tests {
     #[derive(Debug, Default)]
     pub(crate) struct MockLogStore {
         pub(crate) failing_region: Option<RegionId>,
-        /// If set, the store also assigns entry ids, the number of the submission.
+        /// If set, the store returns this limit and assigns each entry the id of its submission.
         pub(crate) max_append_bytes: Option<usize>,
         /// Number of submissions so far.
         pub(crate) submissions: AtomicU64,
