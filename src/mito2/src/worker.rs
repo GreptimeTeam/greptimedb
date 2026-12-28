@@ -1287,7 +1287,7 @@ struct RegionWorkerLoop<S> {
     sender: Sender<WorkerRequestWithTime>,
     /// Request receiver.
     receiver: Receiver<WorkerRequestWithTime>,
-    /// Writes whose WAL append is in flight.
+    /// Writes that were submitted and are not applied yet.
     inflight_writes: InFlightWrites,
     /// WAL of the engine.
     wal: Wal<S>,
