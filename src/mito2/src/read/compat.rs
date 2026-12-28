@@ -22,10 +22,9 @@ use datatypes::arrow::array::{
     Array, ArrayRef, BinaryArray, BinaryBuilder, UInt32Array, new_null_array,
 };
 use datatypes::arrow::compute::{TakeOptions, cast, take};
-use datatypes::arrow::datatypes::{FieldRef, Schema, SchemaRef};
+use datatypes::arrow::datatypes::{DataType as ArrowDataType, FieldRef, Schema, SchemaRef};
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::data_type::ConcreteDataType;
-use datatypes::prelude::DataType;
 use datatypes::value::Value;
 use mito_codec::row_converter::{
     CompositeValues, PrimaryKeyCodec, SortField, build_primary_key_codec,
@@ -208,7 +207,7 @@ impl FlatCompatBatch {
                             ),
                         }
                     );
-                    cast_type = Some(expect_data_type.clone());
+                    cast_type = Some(column_field.data_type().clone());
                 }
                 // Source has this column.
                 index_or_defaults.push(IndexOrDefault::Index {
@@ -323,9 +322,7 @@ impl FlatCompatBatch {
                     let old_column = batch.column(*pos);
 
                     if let Some(ty) = cast_type {
-                        let casted =
-                            cast(old_column, &ty.as_arrow_type()).context(ComputeArrowSnafu)?;
-                        Ok(casted)
+                        cast(old_column, ty).context(ComputeArrowSnafu)
                     } else {
                         Ok(old_column.clone())
                     }
@@ -397,7 +394,7 @@ enum IndexOrDefault {
     /// Index of the column in source batch.
     Index {
         pos: usize,
-        cast_type: Option<ConcreteDataType>,
+        cast_type: Option<ArrowDataType>,
     },
     /// A single default value in the target Arrow type.
     DefaultValue(ArrayRef),

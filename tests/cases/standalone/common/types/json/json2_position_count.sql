@@ -249,3 +249,21 @@ EXPLAIN ANALYZE VERBOSE SELECT to_low_cardinality(zone) AS k, count(*) AS n
 FROM low_cardinality_defaults GROUP BY k ORDER BY k;
 
 DROP TABLE low_cardinality_defaults;
+
+-- Group the same value across an integer SST and a string SST.
+CREATE TABLE low_cardinality_modify (
+    host INT,
+    ts TIMESTAMP TIME INDEX
+) WITH ('append_mode' = 'true', 'sst_format' = 'flat');
+
+INSERT INTO low_cardinality_modify VALUES (1, 1), (2, 2);
+ADMIN FLUSH_TABLE('low_cardinality_modify');
+
+ALTER TABLE low_cardinality_modify MODIFY COLUMN host STRING;
+INSERT INTO low_cardinality_modify VALUES ('1', 3), ('node', 4);
+ADMIN FLUSH_TABLE('low_cardinality_modify');
+
+SELECT to_low_cardinality(host) AS k, count(*) AS n
+FROM low_cardinality_modify GROUP BY k ORDER BY k;
+
+DROP TABLE low_cardinality_modify;

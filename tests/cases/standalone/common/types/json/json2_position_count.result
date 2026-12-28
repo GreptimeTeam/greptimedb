@@ -577,3 +577,54 @@ DROP TABLE low_cardinality_defaults;
 
 Affected Rows: 0
 
+-- Group the same value across an integer SST and a string SST.
+CREATE TABLE low_cardinality_modify (
+    host INT,
+    ts TIMESTAMP TIME INDEX
+) WITH ('append_mode' = 'true', 'sst_format' = 'flat');
+
+Affected Rows: 0
+
+INSERT INTO low_cardinality_modify VALUES (1, 1), (2, 2);
+
+Affected Rows: 2
+
+ADMIN FLUSH_TABLE('low_cardinality_modify');
+
++---------------------------------------------+
+| ADMIN FLUSH_TABLE('low_cardinality_modify') |
++---------------------------------------------+
+| 0                                           |
++---------------------------------------------+
+
+ALTER TABLE low_cardinality_modify MODIFY COLUMN host STRING;
+
+Affected Rows: 0
+
+INSERT INTO low_cardinality_modify VALUES ('1', 3), ('node', 4);
+
+Affected Rows: 2
+
+ADMIN FLUSH_TABLE('low_cardinality_modify');
+
++---------------------------------------------+
+| ADMIN FLUSH_TABLE('low_cardinality_modify') |
++---------------------------------------------+
+| 0                                           |
++---------------------------------------------+
+
+SELECT to_low_cardinality(host) AS k, count(*) AS n
+FROM low_cardinality_modify GROUP BY k ORDER BY k;
+
++------+---+
+| k    | n |
++------+---+
+| 1    | 2 |
+| 2    | 1 |
+| node | 1 |
++------+---+
+
+DROP TABLE low_cardinality_modify;
+
+Affected Rows: 0
+
