@@ -2348,9 +2348,7 @@ impl Actor {
             // While an append is held back, the actor does not read the ones
             // queued behind it, so none would learn of the error before an
             // upload completes.
-            if self.ack_mode == AckMode::Durable
-                && let Some((_, response)) = self.take_stalled()
-            {
+            if let Some((_, response)) = self.take_stalled() {
                 let _ = response.send(Err(shared(&error)));
             }
         }
@@ -8882,13 +8880,22 @@ mod tests {
 
     #[tokio::test]
     async fn test_store_last_sequence_fails_the_appends_held_back_by_full_batches() {
+        last_sequence_fails_the_appends_held_back(eager()).await;
+    }
+
+    #[tokio::test]
+    async fn test_store_last_sequence_fails_the_enqueued_appends_held_back_by_full_batches() {
+        last_sequence_fails_the_appends_held_back(enqueued(eager())).await;
+    }
+
+    async fn last_sequence_fails_the_appends_held_back(config: ObjectStoreWalConfig) {
         let _serialized = SERIALIZED.lock().await;
         let object_store = memory_store();
         let last = OBJECT_SEQ_LIMIT - 1;
         // The batches that fill the queue leave the last sequence free.
         let listed = last - MAX_SEALED_BATCHES as u64 - 1;
         put_object(&object_store, listed, region(1), &[id(listed, 1)]).await;
-        let (store, io, mut parked) = open_parking_creates(object_store, &eager()).await;
+        let (store, io, mut parked) = open_parking_creates(object_store, &config).await;
         let region_id = region(1);
         let appends = spawn_appends(&store, region_id, MAX_SEALED_BATCHES - 1).await;
         let releases = parked_operations(&mut parked, MAX_IN_FLIGHT_CREATES).await;
