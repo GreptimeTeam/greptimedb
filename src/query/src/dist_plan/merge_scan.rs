@@ -3286,8 +3286,7 @@ mod tests {
         assert!(!entries[0].fanout_started_for_test());
     }
 
-    #[tokio::test]
-    async fn stale_do_get_refreshes_cached_leader() {
+    async fn stale_route_fixture() -> (RegionId, RouteLayout, Arc<QueryEngineState>, RecordBatch) {
         let table_id = 1024;
         let region_id = RegionId::new(table_id, 1);
         let mut routes = vec![route_partition(table_id, 1, None)];
@@ -3308,10 +3307,16 @@ mod tests {
                 Arc::new(Int64Vector::from_slice([12])) as _,
             ],
         );
+        (region_id, layout, state, batch)
+    }
+
+    #[tokio::test]
+    async fn stale_do_get_refreshes_cached_leader() {
+        let (region_id, layout, state, batch) = stale_route_fixture().await;
         let handler = Arc::new(TestRegionQueryHandler {
             routing: Some(TestRouting {
-                manager,
-                missing_peer: old_peer.id,
+                manager: state.partition_rule_manager().unwrap().clone(),
+                missing_peer: 1,
                 targets: Mutex::default(),
             }),
             ..TestRegionQueryHandler::new([(region_id, batch)])
@@ -3334,6 +3339,62 @@ mod tests {
         assert_eq!(*routing.targets.lock().unwrap(), [1, 2]);
         assert_eq!(batches.len(), 1);
         assert_int64_batch(&batches[0], (11, 12));
+    }
+
+    #[tokio::test]
+    async fn stream_retry_keeps_the_route_and_stops_after_an_empty_batch() {
+        // The OSS common-session crate only defines Leader. The enterprise
+        // workspace supplies the follower preference for the same query tests.
+        let mut cases = vec![(ReadPreference::Leader, false)];
+        if let Ok(follower) = "follower".parse::<ReadPreference>() {
+            cases.extend([(follower, false), (follower, true)]);
+        }
+        for (preference, emit_empty) in cases {
+            let (region_id, layout, state, batch) = stale_route_fixture().await;
+            let mut batches = Vec::new();
+            if emit_empty {
+                batches.push(Ok(RecordBatch::new_empty(batch.schema.clone())));
+            }
+            let cause =
+                MockError::new(StatusCode::RegionNotReady).with_retry_hint(RetryHint::Retryable);
+            batches.push(Err(
+                common_recordbatch::error::ExternalSnafu.into_error(BoxedError::new(cause))
+            ));
+            let handler = Arc::new(TestRegionQueryHandler {
+                routing: Some(TestRouting {
+                    manager: state.partition_rule_manager().unwrap().clone(),
+                    missing_peer: 2,
+                    targets: Mutex::default(),
+                }),
+                first_stream: Mutex::new(Some(TestRecordBatchStream {
+                    schema: batch.schema.clone(),
+                    batches,
+                })),
+                ..TestRegionQueryHandler::new([(region_id, batch)])
+            });
+            let exec = merge_scan_exec_with_handler(
+                vec![region_id],
+                expected_int64_schema(),
+                handler.clone(),
+                1,
+            )
+            .with_route_layout(layout);
+            exec.query_ctx.set_read_preference(preference);
+            let ctx = task_context_with_engine_state(state, exec.query_ctx.clone());
+            let mut stream = exec.execute(0, ctx).unwrap();
+            let routing = handler.routing.as_ref().unwrap();
+            if emit_empty {
+                assert_eq!(stream.next().await.unwrap().unwrap().num_rows(), 0);
+            }
+            if preference == ReadPreference::Leader || emit_empty {
+                assert!(stream.next().await.unwrap().is_err());
+                assert_eq!(*routing.targets.lock().unwrap(), [1]);
+            } else {
+                assert_int64_batch(&stream.next().await.unwrap().unwrap(), (11, 12));
+                assert!(stream.next().await.is_none());
+                assert_eq!(*routing.targets.lock().unwrap(), [1, 1]);
+            }
+        }
     }
 
     #[tokio::test]
@@ -3650,6 +3711,7 @@ mod tests {
 
     #[derive(Default)]
     struct TestRegionQueryHandler {
+        first_stream: Mutex<Option<TestRecordBatchStream>>,
         routing: Option<TestRouting>,
         responses: HashMap<RegionId, TestRegionResponse>,
         do_get_delay: Duration,
@@ -4111,6 +4173,11 @@ mod tests {
 
     #[async_trait]
     impl RegionQueryHandler for TestRegionQueryHandler {
+        fn should_retry_stream(&self, preference: ReadPreference, error: &dyn ErrorExt) -> bool {
+            assert_ne!(preference, ReadPreference::Leader);
+            error.retry_hint() == RetryHint::Retryable
+        }
+
         async fn select_target(
             &self,
             _read_preference: ReadPreference,
@@ -4140,6 +4207,9 @@ mod tests {
                 tokio::time::sleep(self.do_get_delay).await;
             }
             self.requests.lock().unwrap().push(request.clone());
+            if let Some(stream) = self.first_stream.lock().unwrap().take() {
+                return Ok(Box::pin(stream));
+            }
             let response = self
                 .responses
                 .get(&request.region_id)

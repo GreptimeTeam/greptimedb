@@ -1712,7 +1712,8 @@ impl Error {
                 .as_any()
                 .downcast_ref::<Self>()
                 .is_some_and(Self::is_object_not_found),
-            Self::LoadParquetPage { .. }
+            Self::OpenDal { .. }
+            | Self::LoadParquetPage { .. }
             | Self::LoadRangeResult { .. }
             | Self::LoadSstMeta { .. } => source.is_object_not_found(),
             _ => false,
