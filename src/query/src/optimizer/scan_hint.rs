@@ -305,11 +305,11 @@ impl ScanHintRule {
     /// no text values.
     fn set_select_term_rows_hint(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
         let input = match &plan {
-            LogicalPlan::Aggregate(aggregate) => &aggregate.input,
-            plan => match Self::plain_projection_input(plan) {
-                Some(input) => input,
-                None => return Ok(Transformed::no(plan.clone())),
-            },
+            LogicalPlan::Aggregate(aggregate) => Some(aggregate.input.as_ref()),
+            plan => Self::plain_projection_input(plan),
+        };
+        let Some(input) = input else {
+            return Ok(Transformed::no(plan));
         };
         let Some(term) = term_filter(input).filter(|term| term.scan.fetch.is_none()) else {
             return Ok(Transformed::no(plan));

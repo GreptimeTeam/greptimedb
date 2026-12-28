@@ -1183,13 +1183,15 @@ impl ParquetReaderBuilder {
 
         // The proven rows answer the term filters; the other indexes narrow
         // them further. The fulltext appliers of a proven read hold only the
-        // other filters.
-        if let Some(rows) = self.exact_rows() {
+        // other filters. Empty proven rows rule the file out at once; other
+        // proven rows wait for the inverted index, which may rule it out
+        // before the selection, up to one range per row, is built.
+        if let Some(rows) = self.exact_rows()
+            && rows.is_empty()
+        {
             let proven = exact_row_selection(rows, parquet_meta);
             apply_selection_and_update_metrics(&mut output, &proven, metrics, INDEX_TYPE_FULLTEXT);
-            if output.is_empty() {
-                return output;
-            }
+            return output;
         }
 
         self.prune_row_groups_by_inverted_index(
@@ -1203,6 +1205,14 @@ impl ParquetReaderBuilder {
         .await;
         if output.is_empty() {
             return output;
+        }
+
+        if let Some(rows) = self.exact_rows() {
+            let proven = exact_row_selection(rows, parquet_meta);
+            apply_selection_and_update_metrics(&mut output, &proven, metrics, INDEX_TYPE_FULLTEXT);
+            if output.is_empty() {
+                return output;
+            }
         }
 
         self.prune_row_groups_by_bloom_filter(
