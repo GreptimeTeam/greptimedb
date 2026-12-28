@@ -1,0 +1,108 @@
+src/common/meta/src/ddl/alter_logical_tables/executor.rs
+  s_caf2887dd68321::t_4eedc1374d6605 60-65
+  s_caf2887dd68321::t_64668b05f21e48 34,181,185
+  s_caf2887dd68321::t_f8cc231293a001 27,52-53,72,85,107-110
+  s_caf2887dd68321::t_db2cf8d66c9c0f 26,41,45-49,58-59,66-67,112
+src/common/meta/src/ddl/utils/region_metadata_lister.rs
+  s_caf2887dd68321::t_3890bb03ccc0e2 47,49-52,55-58,99,101,108
+  s_caf2887dd68321::t_f8cc231293a001 48,53-54,100,102,112
+  s_caf2887dd68321::t_c3f37d8303428a 103
+src/common/meta/src/ddl/create_logical_tables.rs
+  s_caf2887dd68321::t_f8cc231293a001 39,44,46,127,156-157,165-171,183-184
+  s_caf2887dd68321::t_64668b05f21e48 130,172-182,226
+  s_caf2887dd68321::t_b2237380238804 38,70,102,124-126,129,131-151,217,236-239,317-318
+src/common/meta/src/ddl/create_logical_tables/region_request.rs
+  s_caf2887dd68321::t_4eedc1374d6605 111
+  s_caf2887dd68321::t_f8cc231293a001 28,61,103,106,108-109,117
+  s_caf2887dd68321::t_b16f2eab2165d9 110,112-116,118-121
+src/meta-srv/src/procedure/tests.rs
+  s_caf2887dd68321::t_294404d9a71425 296-299
+src/common/meta/src/reconciliation/reconcile_table/resolve_column_metadata.rs
+  s_caf2887dd68321::t_294404d9a71425 166-171
+  s_caf2887dd68321::t_4eedc1374d6605 16,93,162-164
+  s_caf2887dd68321::t_f8cc231293a001 160,165,172
+src/common/meta/src/ddl/tests/alter_logical_tables.rs
+  s_caf2887dd68321::t_f8cc231293a001 607-608,625,690,692-693
+  s_caf2887dd68321::t_6e6aa682e7473c 24-26,38,296,378,461,584-606,609-624,626-648,681-685,691,702-720
+src/common/meta/src/key.rs
+  s_caf2887dd68321::t_3890bb03ccc0e2 1598-1600,1602-1613
+  s_caf2887dd68321::t_0ee80b88ab4d99 1601
+src/common/meta/src/key/table_info.rs
+  s_caf2887dd68321::t_f8cc231293a001 89
+  s_caf2887dd68321::t_3890bb03ccc0e2 86-88,97,105,116,320
+src/datanode/src/region_server.rs
+  s_caf2887dd68321::t_f8cc231293a001 1087
+  s_caf2887dd68321::t_7d2cea4507cddc 1085-1086,1088-1089
+src/common/meta/src/ddl/utils/metric_column_ids.rs
+  s_caf2887dd68321::t_64668b05f21e48 50,79,86,91-92,127-128,142,147,180,187-188,220-290,429,463,470,473,490,498,501
+  s_caf2887dd68321::t_065174269abd39 17-24,28-30,34,37-40,44-45,49,54-56,62,71,77-78,82-85,95-101,107,124,129,131,141,144-145,148-179,181-186,189-217,294-301,307,309,323-324,344-358,419,421,424,430-452,454,461,471,477,488,499
+  s_caf2887dd68321::t_f8cc231293a001 360-416
+  s_caf2887dd68321::t_669b2704c4cc5e 46
+  s_caf2887dd68321::t_3890bb03ccc0e2 1-14
+  s_caf2887dd68321::t_4eedc1374d6605 32,116,118,130,132,135-138,146,319-320
+  s_caf2887dd68321::t_0ecc3c62055fba 15-16,25,27,31,33,36,41-43,47-48,51-53,59-61,64-66,68-70,72-76,93-94,102-106,108-115,117,119-123,126,139,218,291,311,313-314,316-318,321-322,325-343,417,502-503
+  s_caf2887dd68321::t_e2a01d0b977f7c 26,35,57-58,63,67,80-81,87-90,125,133-134,140,143,219,292-293,302-306,308,310,312,315,359,418,420,422-423,425-428,453,455-460,462,464-469,472,474-476,478-487,489,491-497,500
+src/common/meta/src/ddl/utils.rs
+  s_caf2887dd68321::t_3890bb03ccc0e2 15
+src/common/meta/src/ddl/create_logical_tables/metadata.rs
+  s_caf2887dd68321::t_64668b05f21e48 55,58-59
+  s_caf2887dd68321::t_a3e8f7ba3f2032 29
+  s_caf2887dd68321::t_53500e9170688c 25-26,30-32,37-42,62
+src/common/meta/src/ddl/create_table/template.rs
+  s_caf2887dd68321::t_f8cc231293a001 58-59
+src/common/meta/src/ddl/utils/raw_table_info.rs
+  s_caf2887dd68321::t_669b2704c4cc5e 15,26-27,37-38,40-42,50,54,68-71,146-174
+  s_caf2887dd68321::t_629a089fff96f0 175
+src/metric-engine/src/data_region.rs
+  s_caf2887dd68321::t_f8cc231293a001 146
+  s_caf2887dd68321::t_70644440cc321f 15,144-145,147-161,163-181,212-214,333-370
+src/store-api/src/metric_engine_consts.rs
+  s_caf2887dd68321::t_f8cc231293a001 164
+  s_caf2887dd68321::t_d042d463f93a9c 161-163
+src/common/meta/src/ddl/tests/create_logical_tables.rs
+  s_caf2887dd68321::t_f8cc231293a001 286-287,320-321,590-593
+  s_caf2887dd68321::t_9c6bd08bcd6ab4 24-25,41-44,252,266-285,309-313,315-319,322,336,377,396,415,467,481,498-502,540,559,634-636,690
+src/metric-engine/src/engine/create.rs
+  s_caf2887dd68321::t_f8cc231293a001 261
+  s_caf2887dd68321::t_7b751e7bb1c243 256-260,262-266
+src/common/meta/src/ddl/tests/drop_table.rs
+  s_caf2887dd68321::t_4eedc1374d6605 49-50,53
+  s_caf2887dd68321::t_109346f978cf46 2674-2675,2709
+src/common/meta/src/ddl/alter_logical_tables.rs
+  s_caf2887dd68321::t_64668b05f21e48 40,153-174,184-187,193-196,198-207,209
+  s_caf2887dd68321::t_f8cc231293a001 22,39,152,293,309-312,397-398,411
+  s_caf2887dd68321::t_dc95a1f0fd1840 48,50,81,103,197,277
+src/common/meta/src/ddl/create_logical_tables/update_metadata.rs
+  s_caf2887dd68321::t_f8cc231293a001 60
+  s_caf2887dd68321::t_4eedc1374d6605 56-57
+  s_caf2887dd68321::t_84f6073b2def13 58-59,64
+src/common/meta/src/reconciliation/utils.rs
+  s_caf2887dd68321::t_669b2704c4cc5e 29,362-374,376-386,472-476,555
+  s_caf2887dd68321::t_52260acb598f07 361,375
+src/common/meta/src/ddl/alter_logical_tables/update_metadata.rs
+  s_caf2887dd68321::t_6b6f9b64e17608 45
+src/common/meta/src/ddl/test_util.rs
+  s_caf2887dd68321::t_a70901a60c6c07 67-74,80-108
+src/common/meta/src/reconciliation/reconcile_table/reconcile_regions.rs
+  s_caf2887dd68321::t_222d99da935fdd 148-151
+src/metric-engine/src/engine.rs
+  s_caf2887dd68321::t_d7000500f9de9a 746-747,801-802
+tests/compatibility/meta/metric_column_ids/table_info.json
+  s_caf2887dd68321::t_14743c04f94f3b 1
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "8b458a67a3c521f33cd7249a17a254bab0690b76",
+  "prompts": {},
+  "sessions": {
+    "s_caf2887dd68321": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a7fc-50a4-7671-84d9-20e67fdf9d82",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
