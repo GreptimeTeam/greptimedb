@@ -2371,7 +2371,7 @@ mod tests {
 
     #[test]
     fn test_region_owner_fixtures() {
-        let delta = REGION_OWNER_DELTA.trim_end();
+        let delta = REGION_OWNER_DELTA.strip_suffix('\n').unwrap();
         let actions = RegionMetaActionList::decode(delta.as_bytes()).unwrap();
         let [RegionMetaAction::Edit(edit)] = actions.actions.as_slice() else {
             panic!("unexpected actions: {actions:?}");
