@@ -541,29 +541,37 @@ mod tests {
             Arc::downgrade(&manager),
             None,
         );
-        let batch = statistics
-            .builder()
-            .make_statistics(Some(ScanRequest {
-                filters: vec![col(TABLE_NAME).eq(lit("metrics"))],
-                ..Default::default()
-            }))
-            .await
-            .unwrap();
-        let strings = |name| batch.column_by_name(name).unwrap().as_string::<i32>();
-        let rows = (0..batch.num_rows())
-            .map(|i| {
-                [COLUMN_NAME, INDEX_NAME, INDEX_TYPE, GREPTIME_INDEX_TYPE]
-                    .map(|name| strings(name).value(i))
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(
-            rows,
-            [
-                ["val", "HLL_INDEX_val", "HLL", "hll"],
-                ["val", "KLL_INDEX_val", "KLL", "kll"],
-                ["val", "MG_INDEX_val", "MG", "mg"],
-                ["__tsid", "KLL_INDEX___tsid", "KLL", "kll"],
-            ]
-        );
+
+        let val_hll = ["val", "HLL_INDEX_val", "HLL", "hll"];
+        let val_kll = ["val", "KLL_INDEX_val", "KLL", "kll"];
+        let val_mg = ["val", "MG_INDEX_val", "MG", "mg"];
+        let tsid_kll = ["__tsid", "KLL_INDEX___tsid", "KLL", "kll"];
+        for (filter, expected) in [
+            (
+                col(TABLE_NAME).eq(lit("metrics")),
+                vec![val_hll, val_kll, val_mg, tsid_kll],
+            ),
+            (
+                col(GREPTIME_INDEX_TYPE).eq(lit("kll")),
+                vec![val_kll, tsid_kll],
+            ),
+        ] {
+            let batch = statistics
+                .builder()
+                .make_statistics(Some(ScanRequest {
+                    filters: vec![filter],
+                    ..Default::default()
+                }))
+                .await
+                .unwrap();
+            let strings = |name| batch.column_by_name(name).unwrap().as_string::<i32>();
+            let rows = (0..batch.num_rows())
+                .map(|i| {
+                    [COLUMN_NAME, INDEX_NAME, INDEX_TYPE, GREPTIME_INDEX_TYPE]
+                        .map(|name| strings(name).value(i))
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(rows, expected);
+        }
     }
 }
