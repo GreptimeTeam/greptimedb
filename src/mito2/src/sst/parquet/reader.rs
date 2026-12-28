@@ -7837,8 +7837,8 @@ mod tests {
         assert_eq!(1, cached.len());
         assert_eq!(vec!["status".to_string()], cached[0].path);
         assert_eq!(
-            two_json_leaf_index(&sst, &["j", "status"]),
-            cached[0].leaf_index
+            Some(two_json_leaf_index(&sst, &["j", "status"])),
+            cached[0].leaf_index()
         );
         assert_eq!(leaf.predicate.exprs()[0], leaf.predicate.exprs()[1]);
         assert_eq!(predicate.exprs()[2], leaf.predicate.exprs()[2]);
@@ -7848,10 +7848,11 @@ mod tests {
             &dynamic_filter,
             &leaf.predicate.dyn_filters()[0]
         ));
-        assert!(matches!(
-            leaf.bindings.by_name(&cached[0].synthetic_name),
-            Some(JsonFilterBinding::Materialized(_))
-        ));
+        assert!(
+            leaf.bindings
+                .by_name(&cached[0].synthetic_name)
+                .is_some_and(|binding| !binding.is_remainder())
+        );
 
         let remainder_bound = bind_json_predicate(
             &leaf.predicate,
@@ -7906,17 +7907,6 @@ mod tests {
         )
         .unwrap();
         assert!(!predicate_has_json_get(&only_leaf_bound.predicate));
-        assert!(
-            bind_json_predicate(
-                &only_leaf_bound.predicate,
-                &sst.metadata,
-                Some(sst.metadata.as_ref()),
-                &read_format,
-                parquet_schema,
-                BindingMode::Remainder,
-            )
-            .is_none()
-        );
         let only_remainder = Predicate::new(vec![remainder()]);
         assert!(
             bind_json_predicate(
@@ -8625,6 +8615,105 @@ mod tests {
             batches.push(batch);
         }
         assert_eq!(vec![4, 5], json_leaf_row_timestamps(&batches));
+    }
+
+    /// A read of `j` and `ts` counts five Parquet roots, so the materialized `j.status`
+    /// leaf with the `ts` filter costs two of them. A `r.note` remainder makes it three,
+    /// and the budget gives up only that remainder, so the materialized leaf keeps pruning.
+    #[tokio::test]
+    async fn test_json_prefilter_budget_keeps_materialized_leaf_and_drops_remainder() {
+        let sst = two_json_leaf_no_stats_sst().await;
+        let ts = sst.metadata.time_index_column().column_id;
+        let read_cols = ReadColumns::new(vec![0, ts])
+            .with_json_target_types(BTreeMap::from([(1, JsonNativeType::Variant)]));
+        let parquet_schema = sst.parquet_meta.file_metadata().schema_descr();
+        let status_leaf = two_json_leaf_index(&sst, &["j", "status"]);
+        let r_metadata_leaf = two_json_remainder_leaf(&sst, "r", "metadata");
+        let r_value_leaf = two_json_remainder_leaf(&sst, "r", "value");
+        let status = || json_leaf_i("status").eq(lit(ScalarValue::Int64(Some(500))));
+        let r_note = || {
+            Expr::ScalarFunction(ScalarFunction::new_udf(
+                JsonGetWithType::udf(),
+                vec![col("r"), lit("note")],
+            ))
+            .eq(lit(ScalarValue::Utf8View(Some("b0".to_string()))))
+        };
+        let ts_filter = || col("ts").gt_eq(lit(ScalarValue::TimestampMillisecond(Some(0), None)));
+
+        let (context, _) = json_leaf_prefilter_builder(
+            &sst,
+            Predicate::new(vec![status(), ts_filter()]),
+            read_cols.clone(),
+        )
+        .build_reader_input(&mut ReaderMetrics::default())
+        .await
+        .unwrap()
+        .unwrap();
+        let reader_builder = context.reader_builder();
+        assert!(
+            reader_builder.prefilter_builder.is_some(),
+            "two of five columns meet the budget"
+        );
+        assert_eq!(
+            5,
+            context
+                .read_format()
+                .parquet_read_columns()
+                .root_indices()
+                .len()
+        );
+        let prefilter = reader_builder.prefilter_builder.as_ref().unwrap().build(0);
+        let projection = prefilter_read_projection(&prefilter, parquet_schema).unwrap();
+        assert!(projection.leaf_included(status_leaf));
+        let (_, batches) = json_leaf_read_with_predicate(
+            &sst,
+            Predicate::new(vec![status(), ts_filter()]),
+            read_cols.clone(),
+        )
+        .await;
+        assert_eq!(vec![0, 4, 6], json_leaf_row_timestamps(&batches));
+
+        // Without the `ts` filter both bound leaves fit, so the remainder really binds.
+        let (context, _) = json_leaf_prefilter_builder(
+            &sst,
+            Predicate::new(vec![status(), r_note()]),
+            read_cols.clone(),
+        )
+        .build_reader_input(&mut ReaderMetrics::default())
+        .await
+        .unwrap()
+        .unwrap();
+        let reader_builder = context.reader_builder();
+        let prefilter = reader_builder.prefilter_builder.as_ref().unwrap().build(0);
+        let projection = prefilter_read_projection(&prefilter, parquet_schema).unwrap();
+        assert!(projection.leaf_included(status_leaf));
+        assert!(projection.leaf_included(r_metadata_leaf));
+        assert!(projection.leaf_included(r_value_leaf));
+
+        let (context, _) = json_leaf_prefilter_builder(
+            &sst,
+            Predicate::new(vec![status(), r_note(), ts_filter()]),
+            read_cols,
+        )
+        .build_reader_input(&mut ReaderMetrics::default())
+        .await
+        .unwrap()
+        .unwrap();
+        let reader_builder = context.reader_builder();
+        assert!(
+            reader_builder.prefilter_builder.is_some(),
+            "the remainder alone gives way"
+        );
+        let prefilter = reader_builder.prefilter_builder.as_ref().unwrap().build(0);
+        let projection = prefilter_read_projection(&prefilter, parquet_schema).unwrap();
+        assert!(projection.leaf_included(status_leaf));
+        assert!(!projection.leaf_included(r_metadata_leaf));
+        assert!(!projection.leaf_included(r_value_leaf));
+        for (group, kept, filtered) in [(0, 1, 1), (1, 0, 2), (2, 1, 1), (3, 1, 1)] {
+            let result = execute_test_prefilter(reader_builder, group).await;
+            assert_eq!(filtered, result.filtered_rows, "group {group}");
+            assert_eq!(kept, result.refined_selection.row_count(), "group {group}");
+        }
     }
 
     #[tokio::test]

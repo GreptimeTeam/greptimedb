@@ -715,30 +715,50 @@ impl PrefilterContextBuilder {
             }
         }
 
-        let leaf_root_names = filters
+        let arrow_schema = read_format.arrow_schema();
+        // A bound leaf reads its whole root, so it counts as reading that root, and several
+        // leaves of one root still count once. The counted set grows from the ordinary filter
+        // columns to the materialized roots and then to the remainder roots, so each budget
+        // step takes its count from the same set instead of rebuilding one.
+        let mut counted_column_names = prefilter_column_names;
+        let base_prefilter_count = compute_projection_count(&counted_column_names, arrow_schema);
+        let mut has_materialized_leaf = false;
+        for binding in filters
             .iter()
-            .filter_map(|filter_ctx| {
-                filter_ctx
-                    .leaf_binding()
-                    .map(|binding| binding.root_column_name().to_string())
-            })
-            .chain(physical_filters.iter().filter_map(|filter_ctx| {
-                filter_ctx
-                    .leaf_binding()
-                    .map(|binding| binding.root_column_name().to_string())
-            }))
-            .collect::<HashSet<_>>();
-
-        // A bound leaf reads part of its root, so it counts as reading that root.
-        let base_prefilter_count =
-            compute_projection_count(&prefilter_column_names, read_format.arrow_schema());
-        // Without a bound leaf the counted set is the base one, so it is not cloned.
-        let prefilter_count = if leaf_root_names.is_empty() {
-            base_prefilter_count
+            .filter_map(|filter_ctx| filter_ctx.leaf_binding())
+            .chain(
+                physical_filters
+                    .iter()
+                    .filter_map(|filter_ctx| filter_ctx.leaf_binding()),
+            )
+            .filter(|binding| !binding.is_remainder())
+        {
+            has_materialized_leaf = true;
+            counted_column_names.insert(binding.root_column_name().to_string());
+        }
+        let materialized_prefilter_count = if has_materialized_leaf {
+            compute_projection_count(&counted_column_names, arrow_schema)
         } else {
-            let mut counted_column_names = prefilter_column_names.clone();
-            counted_column_names.extend(leaf_root_names.iter().cloned());
-            compute_projection_count(&counted_column_names, read_format.arrow_schema())
+            base_prefilter_count
+        };
+        let mut has_remainder = false;
+        for binding in filters
+            .iter()
+            .filter_map(|filter_ctx| filter_ctx.leaf_binding())
+            .chain(
+                physical_filters
+                    .iter()
+                    .filter_map(|filter_ctx| filter_ctx.leaf_binding()),
+            )
+            .filter(|binding| binding.is_remainder())
+        {
+            has_remainder = true;
+            counted_column_names.insert(binding.root_column_name().to_string());
+        }
+        let prefilter_count = if has_remainder {
+            compute_projection_count(&counted_column_names, arrow_schema)
+        } else {
+            materialized_prefilter_count
         };
 
         if prefilter_count == 0 {
@@ -757,17 +777,40 @@ impl PrefilterContextBuilder {
             read_format.parquet_read_columns().root_indices().len() + skipped_fixed_columns;
 
         if !within_prefilter_budget(prefilter_count, total_count, pk_filters.is_some()) {
-            if leaf_root_names.is_empty()
+            let has_bound_leaf = has_materialized_leaf || has_remainder;
+            if has_remainder
+                && materialized_prefilter_count != 0
+                && within_prefilter_budget(
+                    materialized_prefilter_count,
+                    total_count,
+                    pk_filters.is_some(),
+                )
+            {
+                // A remainder only narrows its root to the variant pair, so a pass that
+                // fits without the remainders keeps the materialized leaves that prune.
+                filters.retain(|filter_ctx| {
+                    !filter_ctx
+                        .leaf_binding()
+                        .is_some_and(JsonFilterBinding::is_remainder)
+                });
+                physical_filters.retain(|filter_ctx| {
+                    !filter_ctx
+                        .leaf_binding()
+                        .is_some_and(JsonFilterBinding::is_remainder)
+                });
+            } else if !has_bound_leaf
                 || base_prefilter_count == 0
                 || !within_prefilter_budget(base_prefilter_count, total_count, pk_filters.is_some())
             {
                 return None;
+            } else {
+                // The bound leaf filters are the part of this plan added on top of the PK
+                // and column filters that already justify the pass, so they are what it
+                // gives up when they push it over the budget those filters meet on their
+                // own.
+                filters.retain(|filter_ctx| filter_ctx.leaf_binding().is_none());
+                physical_filters.retain(|filter_ctx| filter_ctx.leaf_binding().is_none());
             }
-            // The bound leaf filters are the part of this plan added on top of the PK and
-            // column filters that already justify the pass, so they are what it gives up
-            // when they push it over the budget those filters meet on their own.
-            filters.retain(|filter_ctx| filter_ctx.leaf_binding().is_none());
-            physical_filters.retain(|filter_ctx| filter_ctx.leaf_binding().is_none());
         }
 
         let proven_simple_filters =

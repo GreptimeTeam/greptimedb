@@ -29,6 +29,7 @@ use std::sync::Arc;
 use api::v1::SemanticType;
 use arrow_schema::extension::ExtensionType;
 use common_query::json_get;
+use common_telemetry::debug;
 use datafusion_common::Column;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_expr::Expr;
@@ -51,19 +52,28 @@ use table::predicate::Predicate;
 use crate::sst::parquet::flat_format::FlatReadFormat;
 use crate::sst::parquet::read_columns::find_json_leaf_index;
 
-#[derive(Debug, Clone)]
-pub(crate) enum JsonFilterBinding {
-    Materialized(JsonLeafBinding),
+/// Physical storage of the value a binding reads.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum JsonFilterSource {
+    /// A scalar leaf column already stores the value.
+    Materialized {
+        /// Index of the unique non-repeated parquet leaf column.
+        leaf_index: usize,
+    },
+    /// The value is stored only in the variant pair of the root remainder.
     Remainder {
-        binding: JsonLeafBinding,
+        /// Index of the parquet leaf column that stores the remainder `metadata` field.
+        metadata_leaf_index: usize,
+        /// Index of the parquet leaf column that stores the remainder `value` field.
         value_leaf_index: usize,
+        /// Type the remainder path is projected through before the cast to the bound type.
         intermediate_type: Option<ArrowDataType>,
     },
 }
 
-/// One proven JSON2 path access bound to one physical scalar leaf.
+/// One proven JSON2 path access bound to the physical columns that store its value.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct JsonLeafBinding {
+pub(crate) struct JsonFilterBinding {
     /// Internal column name that replaces the equivalent `json_get` subtree.
     pub(crate) synthetic_name: String,
     /// Name of the JSON2 root column.
@@ -72,13 +82,13 @@ pub(crate) struct JsonLeafBinding {
     pub(crate) root_column_id: ColumnId,
     /// Exact object path segments below the root column.
     pub(crate) path: Vec<String>,
-    /// Index of the unique non-repeated parquet leaf column.
-    pub(crate) leaf_index: usize,
-    /// Arrow type of the physical leaf, with explicit strings normalized to `Utf8View`.
+    /// Arrow type of the bound value, with explicit strings normalized to `Utf8View`.
     pub(crate) leaf_type: ArrowDataType,
+    /// Physical storage of the bound value.
+    pub(crate) source: JsonFilterSource,
 }
 
-impl JsonLeafBinding {
+impl JsonFilterBinding {
     pub(crate) fn root_column_name(&self) -> &str {
         &self.root_column_name
     }
@@ -91,12 +101,39 @@ impl JsonLeafBinding {
         &self.path
     }
 
-    pub(crate) fn leaf_index(&self) -> usize {
-        self.leaf_index
-    }
-
     pub(crate) fn leaf_type(&self) -> &ArrowDataType {
         &self.leaf_type
+    }
+
+    /// Returns whether the value lives in the root remainder instead of a leaf column.
+    pub(crate) fn is_remainder(&self) -> bool {
+        matches!(self.source, JsonFilterSource::Remainder { .. })
+    }
+
+    /// Returns the leaf column that stores the value of the bound path.
+    ///
+    /// A remainder value is spread over its variant pair, so it has no leaf of its own and
+    /// row-group pruning cannot use the binding.
+    pub(crate) fn leaf_index(&self) -> Option<usize> {
+        match self.source {
+            JsonFilterSource::Materialized { leaf_index } => Some(leaf_index),
+            JsonFilterSource::Remainder { .. } => None,
+        }
+    }
+
+    /// Appends every parquet leaf column the binding reads.
+    pub(crate) fn append_leaf_indices(&self, indices: &mut Vec<usize>) {
+        match self.source {
+            JsonFilterSource::Materialized { leaf_index } => indices.push(leaf_index),
+            JsonFilterSource::Remainder {
+                metadata_leaf_index,
+                value_leaf_index,
+                ..
+            } => {
+                indices.push(metadata_leaf_index);
+                indices.push(value_leaf_index);
+            }
+        }
     }
 
     /// Returns whether the bound root still matches both metadata views.
@@ -113,8 +150,21 @@ impl JsonLeafBinding {
             && column.column_schema.data_type.is_json2()
     }
 
-    /// Fetches the leaf array from a batch carrying the root column as a nested struct.
+    /// Fetches the bound array from a batch that carries the root column.
+    ///
+    /// Returns `None` when the value cannot be projected, which callers treat as an unusable
+    /// binding so that prefiltering stays fail-open.
     pub(crate) fn array_in_batch(&self, batch: &RecordBatch) -> Option<ArrayRef> {
+        match &self.source {
+            JsonFilterSource::Materialized { .. } => self.materialized_array_in_batch(batch),
+            JsonFilterSource::Remainder {
+                intermediate_type, ..
+            } => self.remainder_array_in_batch(batch, intermediate_type.as_ref()),
+        }
+    }
+
+    /// Fetches the leaf array from a batch carrying the root column as a nested struct.
+    fn materialized_array_in_batch(&self, batch: &RecordBatch) -> Option<ArrayRef> {
         let (root_idx, _) = batch.schema().column_with_name(&self.root_column_name)?;
         let mut array = batch.column(root_idx).clone();
         for segment in &self.path {
@@ -129,93 +179,54 @@ impl JsonLeafBinding {
         }
         None
     }
-}
 
-impl JsonFilterBinding {
-    fn binding(&self) -> &JsonLeafBinding {
-        match self {
-            Self::Materialized(binding) | Self::Remainder { binding, .. } => binding,
-        }
-    }
-
-    pub(crate) fn root_column_name(&self) -> &str {
-        self.binding().root_column_name()
-    }
-
-    pub(crate) fn root_column_id(&self) -> ColumnId {
-        self.binding().root_column_id()
-    }
-
-    pub(crate) fn path(&self) -> &[String] {
-        self.binding().path()
-    }
-
-    pub(crate) fn leaf_type(&self) -> &ArrowDataType {
-        self.binding().leaf_type()
-    }
-
-    pub(crate) fn validate_root(
+    /// Fetches the value projected from the root remainder.
+    fn remainder_array_in_batch(
         &self,
-        sst_meta: &RegionMetadataRef,
-        expected_meta: Option<&RegionMetadata>,
-    ) -> bool {
-        self.binding().validate_root(sst_meta, expected_meta)
-    }
-
-    pub(crate) fn is_remainder(&self) -> bool {
-        matches!(self, Self::Remainder { .. })
-    }
-
-    pub(crate) fn leaf_index(&self) -> Option<usize> {
-        match self {
-            Self::Materialized(binding) => Some(binding.leaf_index()),
-            Self::Remainder { .. } => None,
-        }
-    }
-
-    pub(crate) fn append_leaf_indices(&self, indices: &mut Vec<usize>) {
-        indices.push(self.binding().leaf_index);
-        if let Self::Remainder {
-            value_leaf_index, ..
-        } = self
-        {
-            indices.push(*value_leaf_index);
-        }
-    }
-
-    pub(crate) fn array_in_batch(&self, batch: &RecordBatch) -> Option<ArrayRef> {
-        match self {
-            Self::Materialized(binding) => binding.array_in_batch(batch),
-            Self::Remainder {
-                binding,
-                intermediate_type,
-                ..
-            } => {
-                let (root_idx, _) = batch.schema().column_with_name(&binding.root_column_name)?;
-                let root = batch.column(root_idx).clone();
-                let extracted = match intermediate_type {
-                    Some(intermediate_type) => {
-                        let intermediate = JsonArray::from(&root)
-                            .project_remainder_path(&binding.path, intermediate_type)
-                            .ok()?;
-                        JsonArray::from(&intermediate)
-                            .project_to(&binding.leaf_type)
-                            .ok()?
-                    }
-                    None => JsonArray::from(&root)
-                        .project_remainder_path(&binding.path, &binding.leaf_type)
-                        .ok()?,
-                };
-                (extracted.data_type() == &binding.leaf_type).then_some(extracted)
+        batch: &RecordBatch,
+        intermediate_type: Option<&ArrowDataType>,
+    ) -> Option<ArrayRef> {
+        let (root_idx, _) = batch.schema().column_with_name(&self.root_column_name)?;
+        let root = batch.column(root_idx);
+        let projected = match intermediate_type {
+            Some(intermediate_type) => JsonArray::from(root)
+                .project_remainder_path(&self.path, intermediate_type)
+                .and_then(|intermediate| {
+                    JsonArray::from(&intermediate).project_to(&self.leaf_type)
+                }),
+            None => JsonArray::from(root).project_remainder_path(&self.path, &self.leaf_type),
+        };
+        let projected = match projected {
+            Ok(projected) => projected,
+            Err(error) => {
+                debug!(
+                    "Failed to project the JSON2 remainder binding of column '{}' (id {}) at path {:?} to {:?}: {}",
+                    self.root_column_name, self.root_column_id, self.path, self.leaf_type, error
+                );
+                return None;
             }
+        };
+        if projected.data_type() != &self.leaf_type {
+            debug!(
+                "Projected JSON2 remainder binding of column '{}' (id {}) at path {:?} has type {}, but {:?} is required",
+                self.root_column_name,
+                self.root_column_id,
+                self.path,
+                projected.data_type(),
+                self.leaf_type
+            );
+            return None;
         }
+        Some(projected)
     }
 }
 
 /// File-local collection of proven JSON2 leaf bindings.
 #[derive(Debug, Clone)]
 pub(crate) struct JsonLeafBindings {
-    bindings: Arc<[JsonLeafBinding]>,
+    /// Bindings backed by a materialized leaf, which alone back pruning statistics.
+    bindings: Arc<[JsonFilterBinding]>,
+    /// Every binding, keyed by its synthetic column name.
     by_name: HashMap<String, JsonFilterBinding>,
 }
 
@@ -232,7 +243,8 @@ impl JsonLeafBindings {
             .collect()
     }
 
-    pub(crate) fn bindings(&self) -> Arc<[JsonLeafBinding]> {
+    /// Returns the bindings backed by a materialized leaf.
+    pub(crate) fn bindings(&self) -> Arc<[JsonFilterBinding]> {
         Arc::clone(&self.bindings)
     }
 
@@ -301,10 +313,7 @@ pub(crate) fn bind_json_predicate(
         bindings: builder
             .bindings
             .into_iter()
-            .filter_map(|binding| match binding {
-                JsonFilterBinding::Materialized(binding) => Some(binding),
-                JsonFilterBinding::Remainder { .. } => None,
-            })
+            .filter(|binding| !binding.is_remainder())
             .collect::<Vec<_>>()
             .into(),
         by_name: builder.by_name,
@@ -374,32 +383,19 @@ impl BindingBuilder<'_> {
         if let Some(bound) = self.bound_column(&key) {
             return Some(bound);
         }
-        let (leaf_index, remainder) = match self.mode {
-            BindingMode::Materialized => (self.bind_materialized(&call)?, None),
-            BindingMode::Remainder => {
-                let (metadata_leaf_index, value_leaf_index, intermediate_type) =
-                    self.bind_remainder(&call)?;
-                (
-                    metadata_leaf_index,
-                    Some((value_leaf_index, intermediate_type)),
-                )
-            }
+        let source = match self.mode {
+            BindingMode::Materialized => JsonFilterSource::Materialized {
+                leaf_index: self.bind_materialized(&call)?,
+            },
+            BindingMode::Remainder => self.bind_remainder(&call)?,
         };
-        let binding = JsonLeafBinding {
+        let binding = JsonFilterBinding {
             synthetic_name: self.next_synthetic_name(),
             root_column_name: call.root_name,
             root_column_id: call.root_column_id,
             path: call.path,
             leaf_type: call.return_type,
-            leaf_index,
-        };
-        let binding = match remainder {
-            None => JsonFilterBinding::Materialized(binding),
-            Some((value_leaf_index, intermediate_type)) => JsonFilterBinding::Remainder {
-                binding,
-                value_leaf_index,
-                intermediate_type,
-            },
+            source,
         };
         Some(self.push_binding(key, binding))
     }
@@ -426,7 +422,7 @@ impl BindingBuilder<'_> {
         let index = self.by_key.get(key)?;
         let binding = self.bindings.get(*index)?;
         Some(Expr::Column(Column::from_name(
-            binding.binding().synthetic_name.clone(),
+            binding.synthetic_name.clone(),
         )))
     }
 
@@ -441,7 +437,7 @@ impl BindingBuilder<'_> {
     }
 
     fn push_binding(&mut self, key: JsonLeafKey, binding: JsonFilterBinding) -> Expr {
-        let synthetic_name = binding.binding().synthetic_name.clone();
+        let synthetic_name = binding.synthetic_name.clone();
         let index = self.bindings.len();
         self.by_name.insert(synthetic_name.clone(), binding.clone());
         self.by_key.insert(key, index);
@@ -495,7 +491,7 @@ impl BindingBuilder<'_> {
         find_json_leaf_index(self.parquet_schema, &full_path)
     }
 
-    fn bind_remainder(&self, call: &JsonLeafCall) -> Option<(usize, usize, Option<ArrowDataType>)> {
+    fn bind_remainder(&self, call: &JsonLeafCall) -> Option<JsonFilterSource> {
         // `Float16` is primitive but has no concrete vector type.
         if !JsonNativeType::try_from(&call.return_type)
             .ok()
@@ -529,15 +525,17 @@ impl BindingBuilder<'_> {
             return None;
         }
         let (root_index, root_field) = self.arrow_schema.column_with_name(&call.root_name)?;
-        let remainder = json2_remainder_field(root_field).ok()??;
-        if !is_unshredded_variant(remainder) {
-            return None;
-        }
+        // The root must expose a V2 remainder that carries the Variant extension.
+        let _ = json2_remainder_field(root_field).ok()??;
         prove_remainder_only_path(root_field, &call.path)?;
         let (metadata_leaf_index, value_leaf_index) =
             prove_remainder_leaves(self.parquet_schema, root_index, &call.root_name)?;
 
-        Some((metadata_leaf_index, value_leaf_index, intermediate_type))
+        Some(JsonFilterSource::Remainder {
+            metadata_leaf_index,
+            value_leaf_index,
+            intermediate_type,
+        })
     }
 }
 
@@ -628,28 +626,6 @@ fn is_variant_field(field: &Field) -> bool {
     field.extension_type_name() == Some(VariantType::NAME)
 }
 
-/// A shredded variant cannot be projected from the metadata/value pair alone.
-fn is_unshredded_variant(field: &Field) -> bool {
-    let ArrowDataType::Struct(children) = field.data_type() else {
-        return false;
-    };
-    if children.len() != 2 {
-        return false;
-    }
-    let (metadata, value) = (&children[0], &children[1]);
-    metadata.name() == "metadata"
-        && value.name() == "value"
-        && is_binary_type(metadata.data_type())
-        && is_binary_type(value.data_type())
-}
-
-fn is_binary_type(data_type: &ArrowDataType) -> bool {
-    matches!(
-        data_type,
-        ArrowDataType::Binary | ArrowDataType::LargeBinary | ArrowDataType::BinaryView
-    )
-}
-
 /// Reject paths overlapping an expanded leaf or an ambiguous child.
 fn prove_remainder_only_path(root_field: &Field, path: &[String]) -> Option<()> {
     let mut field = root_field;
@@ -674,6 +650,10 @@ fn prove_remainder_only_path(root_field: &Field, path: &[String]) -> Option<()> 
     None
 }
 
+/// Proves the root remainder stores its whole value in the `metadata`/`value` leaf pair.
+///
+/// A physically shredded variant keeps a typed child next to that pair, so it never matches here
+/// and the two proven leaves are the only ones a remainder binding can read.
 fn prove_remainder_leaves(
     parquet_schema: &SchemaDescriptor,
     root_index: usize,
