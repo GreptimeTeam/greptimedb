@@ -60,8 +60,8 @@ pub use prepare::{PreparedMetrics, prepare_metrics};
 mod translator;
 
 pub(crate) use attributes::{
-    MAX_FLATTENED_LABELS_PER_SET, OTEL_SCOPE_LABEL_PREFIX, flatten_metric_attributes,
-    is_plain_scalar_attribute_set, metric_attribute_label_names,
+    OTEL_SCOPE_LABEL_PREFIX, flatten_metric_attributes, is_plain_scalar_attribute_set,
+    metric_attribute_label_names,
 };
 pub use resource_info::OTEL_RESOURCE_INFO_TABLE_NAME;
 use resource_info::ResourceInfoData;
@@ -929,12 +929,10 @@ fn write_attributes(
     };
 
     let prefix = (attribute_type == AttributeType::Scope).then_some(OTEL_SCOPE_LABEL_PREFIX);
-    // Scalar-only sets with at most the per-set cap cannot exceed it even if
-    // every original key is distinct. Write them the same way as pre-flattening
-    // ingest: one translated `(key, value)` per scalar, no HashMap. Nested,
-    // array, or bytes attributes, and oversized sets, go through flattening so
-    // the 256-label cap and composite rules stay exact.
-    if attrs.len() <= MAX_FLATTENED_LABELS_PER_SET && is_plain_scalar_attribute_set(attrs) {
+    // Scalar-only sets write the same way as pre-flattening ingest: one
+    // translated `(key, value)` per scalar, no HashMap. Nested, array, or bytes
+    // attributes go through flattening so the composite rules hold.
+    if is_plain_scalar_attribute_set(attrs) {
         write_plain_scalar_attributes(
             writer,
             row,
@@ -2276,13 +2274,42 @@ mod tests {
     }
 
     #[test]
-    fn test_scalar_attribute_set_at_limit_is_accepted() {
+    fn test_attribute_sets_beyond_former_caps_are_accepted() {
         set_default_prefix(None).unwrap();
-        let attributes = (0..MAX_FLATTENED_LABELS_PER_SET)
-            .map(|i| keyvalue(&format!("k{i}"), "v"))
+        let plain: Vec<KeyValue> = (0..257).map(|i| keyvalue(&format!("k{i}"), "v")).collect();
+        // 257 flattened labels from five maps, each within the per-map limit.
+        let mut nested: Vec<KeyValue> = (0..5)
+            .map(|m| {
+                let leaves: usize = if m == 4 { 1 } else { 64 };
+                kvlist_keyvalue(
+                    &format!("map{m}"),
+                    (0..leaves)
+                        .map(|i| keyvalue(&format!("c{i}"), "v"))
+                        .collect(),
+                )
+            })
             .collect();
-        let request = metrics_request(vec![Metric {
-            name: "capped".to_string(),
+        nested.push(array_keyvalue(
+            "tags",
+            vec![
+                AnyValue {
+                    value: Some(Val::IntValue(1)),
+                },
+                AnyValue {
+                    value: Some(Val::IntValue(2)),
+                },
+            ],
+        ));
+        nested.push(bytes_keyvalue("raw", vec![0xde, 0xad, 0xbe]));
+        // 257 plain scalars plus a compliant nested map in one set.
+        let mut mixed = plain.clone();
+        mixed.push(kvlist_keyvalue(
+            "Dimensions",
+            vec![keyvalue("InstanceId", "i-1")],
+        ));
+
+        let gauge = |name: &str, attributes| Metric {
+            name: name.to_string(),
             data: Some(metric::Data::Gauge(Gauge {
                 data_points: vec![NumberDataPoint {
                     attributes,
@@ -2292,27 +2319,94 @@ mod tests {
                 }],
             })),
             ..Default::default()
-        }]);
+        };
+        let request = metrics_request(vec![
+            gauge("plain", plain),
+            gauge("nested", nested),
+            gauge("mixed", mixed),
+        ]);
         let conversion = to_grpc_insert_requests(request, &mut OtlpMetricCtx::default()).unwrap();
-        assert_eq!(conversion.outcome.accepted_data_points, 1);
+        assert_eq!(conversion.outcome.accepted_data_points, 3);
         assert_eq!(conversion.outcome.rejected_data_points, 0);
-        let cols = column_names(&conversion.requests, "capped");
-        for i in 0..MAX_FLATTENED_LABELS_PER_SET {
-            assert!(
-                cols.contains(&format!("k{i}")),
-                "missing scalar label k{i} in {cols:?}"
-            );
+
+        for table in ["plain", "mixed"] {
+            let cols = column_names(&conversion.requests, table);
+            for i in 0..257 {
+                assert!(
+                    cols.contains(&format!("k{i}")),
+                    "missing scalar label k{i} on {table} in {cols:?}"
+                );
+            }
         }
+        let cols = column_names(&conversion.requests, "nested");
+        for m in 0..5 {
+            let leaves: usize = if m == 4 { 1 } else { 64 };
+            for i in 0..leaves {
+                assert!(
+                    cols.contains(&format!("map{m}_c{i}")),
+                    "missing flattened label map{m}_c{i} in {cols:?}"
+                );
+            }
+        }
+        assert_eq!(
+            tag_values(&conversion.requests, "nested", "tags"),
+            vec!["[1,2]".to_string()]
+        );
+        assert_eq!(
+            tag_values(&conversion.requests, "nested", "raw"),
+            vec!["deadbe".to_string()]
+        );
+        assert_eq!(
+            tag_values(&conversion.requests, "mixed", "Dimensions_InstanceId"),
+            vec!["i-1".to_string()]
+        );
     }
 
     #[test]
-    fn test_scalar_attribute_set_over_limit_rejects_data_point() {
+    fn test_oversized_map_expansion_rejects_data_point() {
         set_default_prefix(None).unwrap();
-        let attributes = (0..=MAX_FLATTENED_LABELS_PER_SET)
-            .map(|i| keyvalue(&format!("k{i}"), "v"))
-            .collect();
+        let too_many_leaves = vec![kvlist_keyvalue(
+            "map",
+            (0..65).map(|i| keyvalue(&format!("k{i}"), "v")).collect(),
+        )];
+        let long_path = vec![kvlist_keyvalue(
+            "map",
+            vec![keyvalue(&"k".repeat(256), "v")],
+        )];
+        let gauge = |attributes| Metric {
+            name: "wide".to_string(),
+            data: Some(metric::Data::Gauge(Gauge {
+                data_points: vec![NumberDataPoint {
+                    attributes,
+                    time_unix_nano: 1_000_000,
+                    value: Some(Value::AsDouble(1.0)),
+                    ..Default::default()
+                }],
+            })),
+            ..Default::default()
+        };
+        let request = metrics_request(vec![gauge(too_many_leaves), gauge(long_path)]);
+        let conversion = to_grpc_insert_requests(request, &mut OtlpMetricCtx::default()).unwrap();
+        assert_eq!(conversion.outcome.accepted_data_points, 0);
+        assert_eq!(conversion.outcome.rejected_data_points, 2);
+        assert!(
+            conversion
+                .outcome
+                .error_message
+                .unwrap_or_default()
+                .contains("exceeding the limit"),
+        );
+    }
+
+    #[test]
+    fn test_oversized_nested_name_rejects_data_point() {
+        set_default_prefix(None).unwrap();
+        let attributes = vec![kvlist_keyvalue(
+            "map",
+            vec![keyvalue(&"k".repeat(256), "v")],
+        )];
         let request = metrics_request(vec![Metric {
-            name: "capped".to_string(),
+            name: "wide".to_string(),
             data: Some(metric::Data::Gauge(Gauge {
                 data_points: vec![NumberDataPoint {
                     attributes,
@@ -2331,7 +2425,7 @@ mod tests {
                 .outcome
                 .error_message
                 .unwrap_or_default()
-                .contains("attribute set flattened into more than"),
+                .contains("key limit"),
         );
     }
 

@@ -21,15 +21,14 @@
 //! on duplicate generated names.
 //!
 //! Collisions that involve a flattened map, array, or bytes value are rejected.
-//! Recursion depth is a single shared budget ([`MAX_ATTRIBUTE_FLATTEN_DEPTH`])
-//! across `KvlistValue` flattening and JSON-encoded `ArrayValue` contents: the
-//! walk depth is carried into the JSON encoder, so mixed nesting cannot exceed
-//! the limit. Per-attribute label count and key/value length of composite
-//! output are bounded. The per-set label cap ([`MAX_FLATTENED_LABELS_PER_SET`])
-//! applies to the entire attribute set, including plain scalar attributes, not
-//! only flattened composite output. Label-level bounds are enforced while
-//! walking; the JSON byte bound is enforced while writing, after a nested map's
-//! entries are collected for sorting and duplicate detection.
+//! Generated labels are not capped per set, top-level keys are not length
+//! capped, and composite values are not length capped. Map expansion walks one
+//! reusable path buffer (appended and truncated per child, never rebuilt per
+//! sibling) and is bounded per original map attribute
+//! ([`MAX_FLATTENED_LABELS_PER_ATTRIBUTE`]); a nested leaf's generated name is
+//! bounded by [`MAX_ATTRIBUTE_LABEL_KEY_LEN`]. Paths that emit nothing are not
+//! measured. Recursion depth is bounded by [`MAX_ATTRIBUTE_FLATTEN_DEPTH`] for
+//! stack safety.
 //!
 //! Flattened labels become tag columns on the destination metric table (and, with
 //! the metric engine, on the shared physical table). There is no ingest-time
@@ -37,7 +36,6 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::io;
 
 use otel_arrow_rust::proto::opentelemetry::common::v1::{AnyValue, KeyValue, any_value};
 use serde::ser::{Error as _, SerializeMap, SerializeSeq};
@@ -48,26 +46,32 @@ use snafu::ensure;
 use crate::error::{self, Result};
 use crate::otlp::metrics::translate_label_name;
 
-/// Shared nesting budget for `KvlistValue` flattening and JSON-encoded
-/// `ArrayValue` / nested-map contents. Walk depth is carried into JSON
-/// encoding so mixed map/array nesting cannot exceed this limit.
+/// Nesting budget shared by `KvlistValue` flattening and the recursive JSON
+/// encoder for `ArrayValue` / nested-map contents. Walk depth is carried into
+/// JSON encoding so mixed map/array nesting cannot exceed it.
+///
+/// Both the walk and the encoder recurse over already-decoded protobuf, and
+/// this workspace decodes protobuf with prost's `no-recursion-limit` feature
+/// (`Cargo.toml`), so nothing upstream bounds nesting: a nesting level costs a
+/// few bytes on the wire, and without this budget a small request would
+/// overflow the stack instead of failing conversion.
 pub(crate) const MAX_ATTRIBUTE_FLATTEN_DEPTH: usize = 16;
 
-/// Maximum labels produced from a single original OTLP attribute.
+/// Maximum leaves one original map attribute expands into. Expanding a map
+/// copies the parent path into every child path, so an unbounded map multiplies
+/// generated label bytes per input byte. Plain scalars, top-level arrays, and
+/// top-level bytes produce a single leaf and are never rejected by this.
 pub(crate) const MAX_FLATTENED_LABELS_PER_ATTRIBUTE: usize = 64;
 
-/// Maximum distinct generated labels from one attribute set (resource, scope,
-/// or data point). This cap applies to the whole set, including plain scalar
-/// attributes; it is not limited to flattened composite output.
-pub(crate) const MAX_FLATTENED_LABELS_PER_SET: usize = 256;
-
-/// Maximum bytes of a generated (translated, possibly prefixed) label name.
-/// Applied to composite output (flattened maps, arrays, bytes), not plain scalars.
+/// Maximum bytes of a nested leaf's generated (translated, possibly prefixed)
+/// label name. Top-level scalar, array, and bytes keys are not bounded here.
 pub(crate) const MAX_ATTRIBUTE_LABEL_KEY_LEN: usize = 256;
 
-/// Maximum bytes of a generated composite label value (hex or JSON, or a
-/// nested map leaf). Plain scalar strings are not bounded here.
-pub(crate) const MAX_ATTRIBUTE_LABEL_VALUE_LEN: usize = 4096;
+/// Raw bytes a nested path may reach before its label is copied. A generated
+/// name character can hide up to four raw bytes (a multi-byte character is
+/// escaped to one `_`), so the raw budget is four times the name budget; the
+/// name check stays authoritative.
+const MAX_ATTRIBUTE_NESTED_PATH_BYTES: usize = MAX_ATTRIBUTE_LABEL_KEY_LEN * 4;
 
 pub(crate) const OTEL_SCOPE_LABEL_PREFIX: &str = "otel_scope_";
 
@@ -93,9 +97,7 @@ pub(crate) fn is_plain_scalar_attribute_set(attrs: &[KeyValue]) -> bool {
 /// [`OTEL_SCOPE_LABEL_PREFIX`]). Collisions that involve composite output are
 /// rejected. When `scalar_last_write_wins` is true, two plain scalars that
 /// share a generated name keep last-write-wins; when false, both values are
-/// emitted so the caller can reject the duplicate (exemplars). The per-set cap
-/// ([`MAX_FLATTENED_LABELS_PER_SET`]) counts every distinct generated label in
-/// the set, including plain scalars.
+/// emitted so the caller can reject the duplicate (exemplars).
 pub(crate) fn flatten_metric_attributes(
     attrs: &[KeyValue],
     strategy: OtlpMetricTranslationStrategy,
@@ -108,7 +110,7 @@ pub(crate) fn flatten_metric_attributes(
         walk_attribute(attr, |path, value, depth| {
             let is_composite = is_composite_leaf(&attr.key, &path, value);
             let claimed = names.claim(&attr.key, path, is_composite, labels.len())?;
-            let value = encode_label_value(&attr.key, value, is_composite, depth)?;
+            let value = encode_label_value(&attr.key, value, depth)?;
             if let Some(index) = claimed.replace_index {
                 labels[index] = (claimed.name, value);
             } else {
@@ -123,10 +125,9 @@ pub(crate) fn flatten_metric_attributes(
 /// Label names that this attribute set will emit, for batch layout grouping.
 ///
 /// This walks names only: values are not cloned, hex-encoded, or serialized.
-/// Name-level failures (depth, label count, key length, duplicates) fall back
-/// to the original keys so grouping still has a stable identity; conversion
-/// rejects the data point later with the same error. Value-limit failures are
-/// only detected during conversion, which rejects the data point.
+/// Failures (depth, map expansion limits, duplicates) fall back to the original
+/// keys so grouping still has a stable identity; conversion rejects the data
+/// point later with the same error.
 pub(crate) fn metric_attribute_label_names(
     attrs: &[KeyValue],
     strategy: OtlpMetricTranslationStrategy,
@@ -229,7 +230,8 @@ impl<'a> LabelNames<'a> {
         if let Some(prefix) = self.key_prefix {
             name = format!("{prefix}{name}");
         }
-        if is_composite {
+        // Bounds a nested map leaf's generated name, not a top-level key.
+        if path.as_str() != original_key {
             ensure!(
                 name.len() <= MAX_ATTRIBUTE_LABEL_KEY_LEN,
                 error::InvalidOtlpMetricInputSnafu {
@@ -275,15 +277,6 @@ impl<'a> LabelNames<'a> {
                 replace_index: Some(index),
             });
         }
-        // Counts every generated name in the set, including plain scalars.
-        ensure!(
-            self.seen.len() < MAX_FLATTENED_LABELS_PER_SET,
-            error::InvalidOtlpMetricInputSnafu {
-                reason: format!(
-                    "OTLP attribute set flattened into more than {MAX_FLATTENED_LABELS_PER_SET} labels, exceeding the limit of {MAX_FLATTENED_LABELS_PER_SET}"
-                ),
-            }
-        );
         self.seen.insert(
             name.clone(),
             SeenLabel {
@@ -300,19 +293,22 @@ impl<'a> LabelNames<'a> {
 }
 
 /// Walks one attribute, calling `on_leaf` with each generated path, the value
-/// stored under it, and the current walk depth. Depth and the per-attribute
-/// label count are checked as the walk proceeds, so an oversized attribute
-/// fails on the first label past the limit. The walk depth is the JSON
+/// stored under it, and the current walk depth. The walk depth is the JSON
 /// encoder's starting depth so `KvlistValue` and `ArrayValue` share
-/// [`MAX_ATTRIBUTE_FLATTEN_DEPTH`].
+/// [`MAX_ATTRIBUTE_FLATTEN_DEPTH`]. Map expansion is bounded per original
+/// attribute ([`MAX_FLATTENED_LABELS_PER_ATTRIBUTE`]) and per nested leaf name
+/// ([`MAX_ATTRIBUTE_LABEL_KEY_LEN`]).
 fn walk_attribute<'v, F>(attr: &'v KeyValue, mut on_leaf: F) -> Result<()>
 where
     F: FnMut(String, &'v any_value::Value, usize) -> Result<()>,
 {
     let mut produced = 0;
+    // One buffer for the whole attribute: children append and truncate instead
+    // of copying the parent path, and only leaves copy a path out of it.
+    let mut path = String::from(attr.key.as_str());
     walk_value(
         &attr.key,
-        &attr.key,
+        &mut path,
         attr.value.as_ref(),
         0,
         &mut produced,
@@ -322,7 +318,7 @@ where
 
 fn walk_value<'v, F>(
     original_key: &str,
-    path: &str,
+    path: &mut String,
     value: Option<&'v AnyValue>,
     depth: usize,
     produced: &mut usize,
@@ -335,7 +331,8 @@ where
         depth <= MAX_ATTRIBUTE_FLATTEN_DEPTH,
         error::InvalidOtlpMetricInputSnafu {
             reason: format!(
-                "OTLP attribute `{path}` exceeds the nested-attribute depth limit of {MAX_ATTRIBUTE_FLATTEN_DEPTH}"
+                "OTLP attribute `{}` exceeds the nested-attribute depth limit of {MAX_ATTRIBUTE_FLATTEN_DEPTH}",
+                path.as_str()
             ),
         }
     );
@@ -355,96 +352,78 @@ where
                 ensure!(
                     !child.key.is_empty(),
                     error::InvalidOtlpMetricInputSnafu {
-                        reason: format!("OTLP attribute `{path}` contains an empty nested key"),
+                        reason: format!(
+                            "OTLP attribute `{}` contains an empty nested key",
+                            path.as_str()
+                        ),
                     }
                 );
-                let child_path = format!("{path}.{}", child.key);
-                walk_value(
+                let outer_len = path.len();
+                path.push('.');
+                path.push_str(&child.key);
+                let walked = walk_value(
                     original_key,
-                    &child_path,
+                    &mut *path,
                     child.value.as_ref(),
                     next_depth,
                     produced,
                     on_leaf,
-                )?;
+                );
+                path.truncate(outer_len);
+                walked?;
             }
             Ok(())
         }
         leaf => {
+            // Only nested leaves copy a generated path, and a path that emitted
+            // nothing never reaches here, so both checks are leaf-only.
+            if path.as_str() != original_key {
+                ensure!(
+                    path.len() <= MAX_ATTRIBUTE_NESTED_PATH_BYTES,
+                    error::InvalidOtlpMetricInputSnafu {
+                        reason: format!(
+                            "OTLP attribute `{original_key}` expands into a nested path longer than the {MAX_ATTRIBUTE_NESTED_PATH_BYTES}-byte limit"
+                        ),
+                    }
+                );
+            }
             ensure!(
                 *produced < MAX_FLATTENED_LABELS_PER_ATTRIBUTE,
                 error::InvalidOtlpMetricInputSnafu {
                     reason: format!(
-                        "OTLP attribute `{original_key}` flattens into more than {MAX_FLATTENED_LABELS_PER_ATTRIBUTE} labels, exceeding the limit of {MAX_FLATTENED_LABELS_PER_ATTRIBUTE}"
+                        "OTLP attribute `{}` expands into more than {MAX_FLATTENED_LABELS_PER_ATTRIBUTE} labels, exceeding the limit of {MAX_FLATTENED_LABELS_PER_ATTRIBUTE}",
+                        path.as_str()
                     ),
                 }
             );
             *produced += 1;
-            on_leaf(path.to_string(), leaf, depth)
+            on_leaf(path.clone(), leaf, depth)
         }
     }
 }
 
-fn value_limit_error(original_key: &str) -> error::Error {
-    error::InvalidOtlpMetricInputSnafu {
-        reason: format!(
-            "OTLP attribute `{original_key}` generated a value exceeding the {MAX_ATTRIBUTE_LABEL_VALUE_LEN}-byte limit"
-        ),
-    }
-    .build()
-}
-
-/// Encodes a non-map leaf value, checking the value limit before any copy or
-/// encoding work that would exceed it. Length bounds apply to composite
-/// output only; plain scalar strings are copied as-is.
+/// Encodes a non-map leaf value. Plain scalars are copied as-is; bytes become
+/// hex; arrays and maps become compact JSON.
 fn encode_label_value(
     original_key: &str,
     value: &any_value::Value,
-    is_composite: bool,
     depth: usize,
 ) -> Result<String> {
-    let encoded = match value {
-        any_value::Value::StringValue(s) => {
-            if is_composite && s.len() > MAX_ATTRIBUTE_LABEL_VALUE_LEN {
-                return Err(value_limit_error(original_key));
-            }
-            s.clone()
-        }
+    Ok(match value {
+        any_value::Value::StringValue(s) => s.clone(),
         any_value::Value::IntValue(v) => v.to_string(),
         any_value::Value::DoubleValue(v) => v.to_string(),
         any_value::Value::BoolValue(v) => v.to_string(),
-        any_value::Value::BytesValue(bytes) => {
-            if bytes.len().saturating_mul(2) > MAX_ATTRIBUTE_LABEL_VALUE_LEN {
-                return Err(value_limit_error(original_key));
-            }
-            hex::encode(bytes)
-        }
+        any_value::Value::BytesValue(bytes) => hex::encode(bytes),
         any_value::Value::ArrayValue(_) => encode_array_json(original_key, value, depth)?,
         // Maps are expanded by `walk_value` and never reach here; encode them as
         // JSON for completeness.
         any_value::Value::KvlistValue(_) => encode_array_json(original_key, value, depth)?,
-    };
-    if is_composite && encoded.len() > MAX_ATTRIBUTE_LABEL_VALUE_LEN {
-        return Err(value_limit_error(original_key));
-    }
-    Ok(encoded)
+    })
 }
 
 fn encode_array_json(original_key: &str, value: &any_value::Value, depth: usize) -> Result<String> {
-    let mut writer = CappedWriter::new(MAX_ATTRIBUTE_LABEL_VALUE_LEN);
-    let json = JsonAnyValue { value, depth };
-    if let Err(error) = serde_json::to_writer(&mut writer, &json) {
-        if error.is_io() {
-            return Err(value_limit_error(original_key));
-        }
-        return error::InvalidOtlpMetricInputSnafu {
-            reason: format!(
-                "OTLP attribute `{original_key}` could not be encoded as JSON: {error}"
-            ),
-        }
-        .fail();
-    }
-    String::from_utf8(writer.buf).map_err(|error| {
+    serde_json::to_string(&JsonAnyValue { value, depth }).map_err(|error| {
         error::InvalidOtlpMetricInputSnafu {
             reason: format!(
                 "OTLP attribute `{original_key}` could not be encoded as JSON: {error}"
@@ -452,38 +431,6 @@ fn encode_array_json(original_key: &str, value: &any_value::Value, depth: usize)
         }
         .build()
     })
-}
-
-/// A writer that fails as soon as the output would exceed `limit` bytes, so
-/// oversized JSON stops serializing instead of being built in full.
-struct CappedWriter {
-    buf: Vec<u8>,
-    limit: usize,
-}
-
-impl CappedWriter {
-    fn new(limit: usize) -> Self {
-        Self {
-            buf: Vec::new(),
-            limit,
-        }
-    }
-}
-
-impl io::Write for CappedWriter {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        if self.buf.len().saturating_add(data.len()) > self.limit {
-            return Err(io::Error::other(
-                "generated label value exceeds the byte limit",
-            ));
-        }
-        self.buf.extend_from_slice(data);
-        Ok(data.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
 }
 
 /// Serializes an `AnyValue` as JSON straight from the protobuf, without
@@ -519,14 +466,7 @@ impl Serialize for JsonAnyValue<'_> {
             any_value::Value::BoolValue(v) => serializer.serialize_bool(*v),
             any_value::Value::IntValue(v) => serializer.serialize_i64(*v),
             any_value::Value::DoubleValue(v) => serialize_f64(*v, serializer),
-            any_value::Value::BytesValue(bytes) => {
-                if bytes.len().saturating_mul(2) > MAX_ATTRIBUTE_LABEL_VALUE_LEN {
-                    return Err(S::Error::custom(format!(
-                        "nested bytes value exceeds the {MAX_ATTRIBUTE_LABEL_VALUE_LEN}-byte value limit"
-                    )));
-                }
-                serializer.serialize_str(&hex::encode(bytes))
-            }
+            any_value::Value::BytesValue(bytes) => serializer.serialize_str(&hex::encode(bytes)),
             any_value::Value::ArrayValue(array) => {
                 let mut seq = serializer.serialize_seq(Some(array.values.len()))?;
                 for item in &array.values {
@@ -897,79 +837,159 @@ mod tests {
     }
 
     #[test]
-    fn rejects_flattened_label_count_limit() {
-        let children = (0..=MAX_FLATTENED_LABELS_PER_ATTRIBUTE)
+    fn keeps_map_expansion_at_the_leaf_limit() {
+        let children = (0..MAX_FLATTENED_LABELS_PER_ATTRIBUTE)
             .map(|i| string_kv(&format!("k{i}"), "v"))
             .collect();
         let attrs = vec![kv("map", kvlist_value(children))];
-        let error = flatten(&attrs, OtlpMetricTranslationStrategy::NoTranslation).unwrap_err();
-        assert!(
-            error.to_string().contains("exceeding the limit"),
-            "{}",
-            error
+        let labels = flatten(&attrs, OtlpMetricTranslationStrategy::NoTranslation).unwrap();
+        assert_eq!(labels.len(), MAX_FLATTENED_LABELS_PER_ATTRIBUTE);
+        assert_eq!(labels[0].0, "map.k0");
+        assert_eq!(
+            labels[MAX_FLATTENED_LABELS_PER_ATTRIBUTE - 1].0,
+            format!("map.k{}", MAX_FLATTENED_LABELS_PER_ATTRIBUTE - 1)
         );
     }
 
     #[test]
-    fn accepts_generated_key_length_at_limit() {
-        // `"m."` + 254 bytes = 256-byte generated path.
+    fn rejects_map_expansion_past_the_leaf_limit() {
+        let children = (0..=MAX_FLATTENED_LABELS_PER_ATTRIBUTE)
+            .map(|i| string_kv(&format!("k{i}"), "v"))
+            .collect();
+        let attrs = vec![kv("map", kvlist_value(children))];
+        let message = flatten(&attrs, OtlpMetricTranslationStrategy::NoTranslation)
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("exceeding the limit"), "{message}");
+    }
+
+    #[test]
+    fn keeps_nested_name_at_the_byte_limit() {
+        // `"m."` + 254 bytes = a 256-byte generated name.
         let child = "k".repeat(MAX_ATTRIBUTE_LABEL_KEY_LEN - 2);
         let attrs = vec![kv("m", kvlist_value(vec![string_kv(&child, "v")]))];
         let labels = flatten(&attrs, OtlpMetricTranslationStrategy::NoTranslation).unwrap();
+        assert_eq!(labels[0].0, format!("m.{child}"));
         assert_eq!(labels[0].0.len(), MAX_ATTRIBUTE_LABEL_KEY_LEN);
 
-        // The limit is on the generated name, including the scope prefix.
-        let child = "k".repeat(MAX_ATTRIBUTE_LABEL_KEY_LEN - OTEL_SCOPE_LABEL_PREFIX.len() - 2);
-        let attrs = vec![kv("m", kvlist_value(vec![string_kv(&child, "v")]))];
-        let labels = flatten_metric_attributes(
-            &attrs,
-            OtlpMetricTranslationStrategy::NoTranslation,
-            Some(OTEL_SCOPE_LABEL_PREFIX),
-            true,
-        )
-        .unwrap();
+        // A deeper path shares the same byte budget.
+        let inner = "k".repeat(MAX_ATTRIBUTE_LABEL_KEY_LEN - 4);
+        let attrs = vec![kv(
+            "a",
+            kvlist_value(vec![kv("b", kvlist_value(vec![string_kv(&inner, "v")]))]),
+        )];
+        let labels = flatten(&attrs, OtlpMetricTranslationStrategy::NoTranslation).unwrap();
+        assert_eq!(labels[0].0, format!("a.b.{inner}"));
         assert_eq!(labels[0].0.len(), MAX_ATTRIBUTE_LABEL_KEY_LEN);
-        assert!(labels[0].0.starts_with(OTEL_SCOPE_LABEL_PREFIX));
     }
 
     #[test]
-    fn rejects_generated_key_length_limit() {
-        // `"m."` + 255 bytes = 257-byte generated path.
+    fn rejects_nested_name_past_the_byte_limit() {
+        // `"m."` + 255 bytes = a 257-byte generated name.
         let child = "k".repeat(MAX_ATTRIBUTE_LABEL_KEY_LEN - 1);
         let attrs = vec![kv("m", kvlist_value(vec![string_kv(&child, "v")]))];
-        let error = flatten(&attrs, OtlpMetricTranslationStrategy::NoTranslation).unwrap_err();
-        assert!(error.to_string().contains("key limit"), "{}", error);
-
-        let child = "k".repeat(MAX_ATTRIBUTE_LABEL_KEY_LEN - OTEL_SCOPE_LABEL_PREFIX.len() - 1);
-        let attrs = vec![kv("m", kvlist_value(vec![string_kv(&child, "v")]))];
-        let error = flatten_metric_attributes(
-            &attrs,
-            OtlpMetricTranslationStrategy::NoTranslation,
-            Some(OTEL_SCOPE_LABEL_PREFIX),
-            true,
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("key limit"), "{}", error);
+        let message = flatten(&attrs, OtlpMetricTranslationStrategy::NoTranslation)
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("key limit"), "{message}");
     }
 
     #[test]
-    fn rejects_composite_value_length_limit() {
-        let value = "v".repeat(MAX_ATTRIBUTE_LABEL_VALUE_LEN + 1);
+    fn keeps_escaped_unicode_nested_name() {
+        // 255 raw bytes escape to 85 characters, so the 87-byte generated name
+        // is accepted even though the raw path is longer than the name budget.
+        let child = "界".repeat(85);
+        let attrs = vec![kv("m", kvlist_value(vec![string_kv(&child, "v")]))];
+        let labels = flatten(
+            &attrs,
+            OtlpMetricTranslationStrategy::UnderscoreEscapingWithSuffixes,
+        )
+        .unwrap();
+        assert_eq!(labels[0].0, format!("m_{}", "_".repeat(85)));
+        assert_eq!(labels[0].0.len(), 87);
+    }
+
+    #[test]
+    fn rejects_nested_path_past_the_raw_budget() {
+        // 1200 raw bytes exceed the four-bytes-per-name-byte budget.
+        let child = "界".repeat(400);
+        let attrs = vec![kv("m", kvlist_value(vec![string_kv(&child, "v")]))];
+        let message = flatten(
+            &attrs,
+            OtlpMetricTranslationStrategy::UnderscoreEscapingWithSuffixes,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(message.contains("nested path longer"), "{message}");
+    }
+
+    #[test]
+    fn keeps_non_emitting_long_paths() {
+        let long = "k".repeat(8 * 1024);
+        let attrs = vec![
+            kv(
+                "a",
+                kvlist_value(vec![KeyValue {
+                    key: long.clone(),
+                    value: None,
+                }]),
+            ),
+            kv("b", kvlist_value(vec![])),
+            kv("c", kvlist_value(vec![kv(&long, kvlist_value(vec![]))])),
+            kv(
+                "d",
+                kvlist_value(vec![
+                    string_kv("ok", "v"),
+                    KeyValue {
+                        key: long,
+                        value: None,
+                    },
+                ]),
+            ),
+        ];
+        let labels = flatten(&attrs, OtlpMetricTranslationStrategy::NoTranslation).unwrap();
+        assert_eq!(labels, vec![("d.ok".to_string(), "v".to_string())]);
+    }
+
+    #[test]
+    fn keeps_large_composite_values() {
+        let value = "v".repeat(16 * 1024);
         let attrs = vec![kv(
             "Dimensions",
             kvlist_value(vec![string_kv("InstanceId", &value)]),
         )];
-        let error = flatten(&attrs, OtlpMetricTranslationStrategy::NoTranslation).unwrap_err();
-        assert!(error.to_string().contains("value exceeding"), "{}", error);
+        let labels = flatten(&attrs, OtlpMetricTranslationStrategy::NoTranslation).unwrap();
+        assert_eq!(labels, vec![("Dimensions.InstanceId".to_string(), value)]);
     }
 
     #[test]
     fn accepts_unbounded_scalar_key_and_value() {
-        let key = "k".repeat(MAX_ATTRIBUTE_LABEL_KEY_LEN + 1);
-        let value = "v".repeat(MAX_ATTRIBUTE_LABEL_VALUE_LEN + 1);
+        let key = "k".repeat(4 * 1024);
+        let value = "v".repeat(16 * 1024);
         let attrs = vec![string_kv(&key, &value)];
         let labels = flatten(&attrs, OtlpMetricTranslationStrategy::NoTranslation).unwrap();
         assert_eq!(labels, vec![(key, value)]);
+    }
+
+    #[test]
+    fn keeps_long_top_level_array_and_bytes_keys() {
+        let array_key = "a".repeat(4 * 1024);
+        let bytes_key = "b".repeat(4 * 1024);
+        let attrs = vec![
+            kv(
+                &array_key,
+                array_value(vec![any(any_value::Value::IntValue(1))]),
+            ),
+            kv(&bytes_key, any_value::Value::BytesValue(vec![0xab])),
+        ];
+        let labels = flatten(&attrs, OtlpMetricTranslationStrategy::NoTranslation).unwrap();
+        assert_eq!(
+            labels,
+            vec![
+                (array_key, "[1]".to_string()),
+                (bytes_key, "ab".to_string())
+            ]
+        );
     }
 
     #[test]
@@ -1044,55 +1064,31 @@ mod tests {
     }
 
     #[test]
-    fn label_count_limit_fails_before_walking_remaining_children() {
-        // The child after the limit is deeper than the depth limit; failing on
-        // the label count first shows the walk stops at the 65th label.
-        let mut children: Vec<KeyValue> = (0..=MAX_FLATTENED_LABELS_PER_ATTRIBUTE)
-            .map(|i| string_kv(&format!("k{i}"), "v"))
-            .collect();
+    fn deep_child_is_rejected_inside_a_compliant_map() {
+        let mut children: Vec<KeyValue> =
+            (0..10).map(|i| string_kv(&format!("k{i}"), "v")).collect();
         children.push(kv("deep", nested_kvlist(MAX_ATTRIBUTE_FLATTEN_DEPTH + 1)));
         let attrs = vec![kv("map", kvlist_value(children))];
         let message = flatten(&attrs, OtlpMetricTranslationStrategy::NoTranslation)
             .unwrap_err()
             .to_string();
-        assert!(message.contains("exceeding the limit"), "{message}");
-        assert!(!message.contains("depth limit"), "{message}");
+        assert!(message.contains("depth limit"), "{message}");
     }
 
     #[test]
-    fn accepts_label_count_at_limit() {
-        let children = (0..MAX_FLATTENED_LABELS_PER_ATTRIBUTE)
-            .map(|i| string_kv(&format!("k{i}"), "v"))
+    fn keeps_labels_from_each_attribute() {
+        let maps: Vec<_> = (0..8)
+            .map(|m| {
+                kv(
+                    &format!("map{m}"),
+                    kvlist_value((0..40).map(|i| string_kv(&format!("c{i}"), "v")).collect()),
+                )
+            })
             .collect();
-        let attrs = vec![kv("map", kvlist_value(children))];
-        let labels = flatten(&attrs, OtlpMetricTranslationStrategy::NoTranslation).unwrap();
-        assert_eq!(labels.len(), MAX_FLATTENED_LABELS_PER_ATTRIBUTE);
-    }
-
-    #[test]
-    fn label_count_limit_is_per_attribute() {
-        let children = |prefix: &str| {
-            (0..MAX_FLATTENED_LABELS_PER_ATTRIBUTE)
-                .map(|i| string_kv(&format!("{prefix}{i}"), "v"))
-                .collect()
-        };
-        let attrs = vec![
-            kv("first", kvlist_value(children("a"))),
-            kv("second", kvlist_value(children("b"))),
-        ];
-        let labels = flatten(&attrs, OtlpMetricTranslationStrategy::NoTranslation).unwrap();
-        assert_eq!(labels.len(), 2 * MAX_FLATTENED_LABELS_PER_ATTRIBUTE);
-    }
-
-    #[test]
-    fn string_value_limit_is_inclusive() {
-        let value = "v".repeat(MAX_ATTRIBUTE_LABEL_VALUE_LEN);
-        let attrs = vec![kv(
-            "Dimensions",
-            kvlist_value(vec![string_kv("InstanceId", &value)]),
-        )];
-        let labels = flatten(&attrs, OtlpMetricTranslationStrategy::NoTranslation).unwrap();
-        assert_eq!(labels[0].1.len(), MAX_ATTRIBUTE_LABEL_VALUE_LEN);
+        let labels = flatten(&maps, OtlpMetricTranslationStrategy::NoTranslation).unwrap();
+        assert_eq!(labels.len(), 320);
+        assert_eq!(labels[0].0, "map0.c0");
+        assert_eq!(labels[319].0, "map7.c39");
     }
 
     #[test]
@@ -1141,124 +1137,78 @@ mod tests {
     }
 
     #[test]
-    fn accepts_attribute_set_label_count_at_limit() {
+    fn keeps_attribute_sets_beyond_the_former_label_cap() {
         let labels = flatten(
-            &scalar_attrs(MAX_FLATTENED_LABELS_PER_SET),
+            &scalar_attrs(257),
             OtlpMetricTranslationStrategy::NoTranslation,
         )
         .unwrap();
-        assert_eq!(labels.len(), MAX_FLATTENED_LABELS_PER_SET);
+        assert_eq!(labels.len(), 257);
+        assert_eq!(labels[0].0, "k0");
+        assert_eq!(labels[256].0, "k256");
 
+        // 257 labels from five maps, each within the per-map leaf limit.
         let labels = flatten(
-            &flattened_attrs(MAX_FLATTENED_LABELS_PER_SET),
+            &flattened_attrs(257),
             OtlpMetricTranslationStrategy::NoTranslation,
         )
         .unwrap();
-        assert_eq!(labels.len(), MAX_FLATTENED_LABELS_PER_SET);
+        assert_eq!(labels.len(), 257);
+        assert_eq!(labels[0].0, "map0.m0_0");
+        assert_eq!(labels[256].0, "map4.m4_0");
     }
 
     #[test]
-    fn rejects_attribute_set_label_count_over_limit() {
-        let message = flatten(
-            &scalar_attrs(MAX_FLATTENED_LABELS_PER_SET + 1),
-            OtlpMetricTranslationStrategy::NoTranslation,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(
-            message.contains("attribute set flattened into more than"),
-            "{message}"
-        );
-
-        let message = flatten(
-            &flattened_attrs(MAX_FLATTENED_LABELS_PER_SET + 1),
-            OtlpMetricTranslationStrategy::NoTranslation,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(
-            message.contains("attribute set flattened into more than"),
-            "{message}"
-        );
-    }
-
-    #[test]
-    fn bytes_value_limit_is_checked_before_hex_encoding() {
-        let at_limit = vec![kv(
-            "raw",
-            any_value::Value::BytesValue(vec![0xab; MAX_ATTRIBUTE_LABEL_VALUE_LEN / 2]),
-        )];
-        let labels = flatten(&at_limit, OtlpMetricTranslationStrategy::NoTranslation).unwrap();
-        assert_eq!(labels[0].1.len(), MAX_ATTRIBUTE_LABEL_VALUE_LEN);
-
-        let over_limit = vec![kv(
-            "raw",
-            any_value::Value::BytesValue(vec![0xab; MAX_ATTRIBUTE_LABEL_VALUE_LEN / 2 + 1]),
-        )];
-        let message = flatten(&over_limit, OtlpMetricTranslationStrategy::NoTranslation)
-            .unwrap_err()
-            .to_string();
-        assert!(message.contains("value exceeding"), "{message}");
-    }
-
-    #[test]
-    fn array_json_limit_is_enforced_while_writing() {
-        // `["..."]` adds four bytes around the string.
-        let fits = "s".repeat(MAX_ATTRIBUTE_LABEL_VALUE_LEN - 4);
-        let attrs = vec![kv(
-            "tags",
-            array_value(vec![any(any_value::Value::StringValue(fits))]),
-        )];
+    fn keeps_scalars_mixed_with_compliant_maps_beyond_the_former_cap() {
+        let mut attrs = scalar_attrs(257);
+        attrs.push(kv(
+            "Dimensions",
+            kvlist_value(vec![string_kv("InstanceId", "i-1"), string_kv("Zone", "z")]),
+        ));
         let labels = flatten(&attrs, OtlpMetricTranslationStrategy::NoTranslation).unwrap();
-        assert_eq!(labels[0].1.len(), MAX_ATTRIBUTE_LABEL_VALUE_LEN);
+        assert_eq!(labels.len(), 259);
+        assert_eq!(labels[257].0, "Dimensions.InstanceId");
+        assert_eq!(labels[258].0, "Dimensions.Zone");
+    }
 
-        let too_long = "s".repeat(MAX_ATTRIBUTE_LABEL_VALUE_LEN - 3);
-        let attrs = vec![kv(
-            "tags",
-            array_value(vec![any(any_value::Value::StringValue(too_long))]),
-        )];
-        let message = flatten(&attrs, OtlpMetricTranslationStrategy::NoTranslation)
-            .unwrap_err()
-            .to_string();
-        assert!(message.contains("value exceeding"), "{message}");
+    #[test]
+    fn keeps_large_bytes_as_hex() {
+        let bytes = vec![0xab; 3000];
+        let attrs = vec![kv("raw", any_value::Value::BytesValue(bytes))];
+        let labels = flatten(&attrs, OtlpMetricTranslationStrategy::NoTranslation).unwrap();
+        assert_eq!(labels[0].1.len(), 6000);
+        assert!(labels[0].1.chars().all(|c| c == 'a' || c == 'b'));
+    }
 
-        // Many small elements overflow the cap too.
-        let items = (0..MAX_ATTRIBUTE_LABEL_VALUE_LEN)
+    #[test]
+    fn keeps_large_array_json() {
+        let items = (0..4096)
             .map(|i| any(any_value::Value::IntValue(i as i64)))
             .collect();
         let attrs = vec![kv("tags", array_value(items))];
-        let message = flatten(&attrs, OtlpMetricTranslationStrategy::NoTranslation)
-            .unwrap_err()
-            .to_string();
-        assert!(message.contains("value exceeding"), "{message}");
-    }
+        let labels = flatten(&attrs, OtlpMetricTranslationStrategy::NoTranslation).unwrap();
+        assert!(labels[0].1.starts_with("[0,1,2,"), "{}", labels[0].1);
+        assert!(labels[0].1.ends_with(",4095]"), "{}", labels[0].1);
 
-    #[test]
-    fn capped_writer_stops_at_limit() {
-        use std::io::Write;
-
-        let mut writer = CappedWriter::new(4);
-        writer.write_all(b"ab").unwrap();
-        writer.write_all(b"cd").unwrap();
-        assert!(writer.write_all(b"e").is_err());
-        assert_eq!(writer.buf, b"abcd");
-    }
-
-    #[test]
-    fn array_nested_bytes_limit_is_checked_before_hex_encoding() {
+        let long = "s".repeat(16 * 1024);
         let attrs = vec![kv(
             "tags",
-            array_value(vec![any(any_value::Value::BytesValue(vec![
-                0;
-                MAX_ATTRIBUTE_LABEL_VALUE_LEN
-                    / 2
-                    + 1
-            ]))]),
+            array_value(vec![any(any_value::Value::StringValue(long.clone()))]),
         )];
-        let message = flatten(&attrs, OtlpMetricTranslationStrategy::NoTranslation)
-            .unwrap_err()
-            .to_string();
-        assert!(message.contains("byte value limit"), "{message}");
+        let labels = flatten(&attrs, OtlpMetricTranslationStrategy::NoTranslation).unwrap();
+        assert_eq!(labels[0].1, format!("[\"{long}\"]"));
+    }
+
+    #[test]
+    fn keeps_large_nested_bytes_as_hex() {
+        let attrs = vec![kv(
+            "tags",
+            array_value(vec![any(any_value::Value::BytesValue(vec![0xab; 3000]))]),
+        )];
+        let labels = flatten(&attrs, OtlpMetricTranslationStrategy::NoTranslation).unwrap();
+        // `["` + 6000 hex chars + `"]`
+        assert_eq!(labels[0].1.len(), 6004);
+        assert!(labels[0].1.starts_with("[\"abab"), "{}", labels[0].1);
     }
 
     #[test]
@@ -1481,10 +1431,10 @@ mod tests {
     }
 
     #[test]
-    fn grouping_names_do_not_encode_values() {
-        // Names are collected without converting values, so an oversized value
-        // does not change the layout names; conversion rejects it later.
-        let value = "v".repeat(MAX_ATTRIBUTE_LABEL_VALUE_LEN + 1);
+    fn grouping_names_match_large_composite_labels() {
+        // Names are collected without encoding values, so a large value does
+        // not change the layout names.
+        let value = "v".repeat(16 * 1024);
         let attrs = vec![kv(
             "Dimensions",
             kvlist_value(vec![string_kv("InstanceId", &value)]),
@@ -1494,6 +1444,9 @@ mod tests {
             metric_attribute_label_names(&attrs, strategy),
             vec!["Dimensions.InstanceId".to_string()]
         );
-        assert!(flatten(&attrs, strategy).is_err());
+        assert_eq!(
+            flatten(&attrs, strategy).unwrap(),
+            vec![("Dimensions.InstanceId".to_string(), value)]
+        );
     }
 }
