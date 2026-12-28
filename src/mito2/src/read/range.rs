@@ -590,6 +590,11 @@ impl FileRangeBuilder {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn context(&self) -> Option<&FileRangeContextRef> {
+        self.context.as_ref()
+    }
+
     /// Builds file ranges to read.
     /// Negative `row_group_index` indicates all row groups.
     pub fn build_ranges(&self, row_group_index: i64, ranges: &mut SmallVec<[FileRange; 2]>) {
