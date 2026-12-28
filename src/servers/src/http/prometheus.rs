@@ -1604,7 +1604,7 @@ fn current_schema_metric_targets(
 
 fn is_internal_metric_table(table: &TableRef) -> bool {
     let info = table.table_info();
-    info.is_physical_table() || info.name == consts::METRICS_EXEMPLARS_TABLE
+    info.is_physical_table() || consts::is_metrics_exemplar_table_name(&info.name)
 }
 
 fn promql_expr_to_metric_name(expr: &PromqlExpr) -> Option<String> {
@@ -5733,7 +5733,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_exemplar_table_is_hidden_from_metadata() {
-        use common_catalog::consts::METRICS_EXEMPLARS_TABLE;
+        const DEFAULT_EXEMPLAR: &str = "greptime_physical_table_metrics_exemplar";
+        const CUSTOM: &str = "custom_metrics_exemplar";
         use common_query::prelude::{EXEMPLAR_METRIC_COLUMN, greptime_exemplar_labels};
         use datatypes::types::json_type::JsonNativeType;
 
@@ -5747,8 +5748,15 @@ mod tests {
                 ConcreteDataType::float64_datatype(),
             ),
             (
+                1026,
+                CUSTOM,
+                EXEMPLAR_METRIC_COLUMN,
+                greptime_exemplar_labels(),
+                ConcreteDataType::json2(JsonNativeType::Null),
+            ),
+            (
                 1025,
-                METRICS_EXEMPLARS_TABLE,
+                DEFAULT_EXEMPLAR,
                 EXEMPLAR_METRIC_COLUMN,
                 greptime_exemplar_labels(),
                 ConcreteDataType::json2(JsonNativeType::Null),
@@ -5780,7 +5788,7 @@ mod tests {
             fused_series_planner: false,
             catalog_manager: manager.clone(),
             deny_operation: false,
-            denied_table: Some(METRICS_EXEMPLARS_TABLE),
+            denied_table: Some(DEFAULT_EXEMPLAR),
             metric_names: Vec::new(),
             label_metric_names: Vec::new(),
             label_lookups: Mutex::new(Vec::new()),
@@ -5805,7 +5813,7 @@ mod tests {
             PrometheusResponse::Labels(vec![METRIC_NAME_LABEL.into(), "host".into()])
         );
 
-        let targets = ["cpu_usage", METRICS_EXEMPLARS_TABLE].map(|name| {
+        let targets = ["cpu_usage", DEFAULT_EXEMPLAR, CUSTOM].map(|name| {
             PermissionTableTarget::new(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, name)
         });
         assert_eq!(
@@ -5815,8 +5823,8 @@ mod tests {
             HashSet::from(["host".to_string()])
         );
 
-        let exemplar_selector = format!(r#"{{__name__=~"{METRICS_EXEMPLARS_TABLE}"}}"#);
-        let mixed_selector = format!(r#"{{__name__=~"cpu_usage|{METRICS_EXEMPLARS_TABLE}"}}"#);
+        let exemplar_selector = format!(r#"{{__name__=~"{DEFAULT_EXEMPLAR}"}}"#);
+        let mixed_selector = format!(r#"{{__name__=~"cpu_usage|{DEFAULT_EXEMPLAR}"}}"#);
         for (label, selectors, expected) in [
             (FIELD_NAME_LABEL, vec![], vec!["value"]),
             (FIELD_NAME_LABEL, vec!["cpu_usage"], vec!["value"]),
@@ -5825,9 +5833,10 @@ mod tests {
                 vec![mixed_selector.as_str()],
                 vec!["value"],
             ),
-            (FIELD_NAME_LABEL, vec![METRICS_EXEMPLARS_TABLE], vec![]),
+            (FIELD_NAME_LABEL, vec![DEFAULT_EXEMPLAR], vec![]),
+            (FIELD_NAME_LABEL, vec![CUSTOM], vec![]),
             (FIELD_NAME_LABEL, vec![exemplar_selector.as_str()], vec![]),
-            ("__schema__", vec![METRICS_EXEMPLARS_TABLE], vec![]),
+            ("__schema__", vec![DEFAULT_EXEMPLAR], vec![]),
             ("__schema__", vec![exemplar_selector.as_str()], vec![]),
             (
                 "__schema__",
