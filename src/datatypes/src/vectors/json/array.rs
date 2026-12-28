@@ -32,6 +32,7 @@ use crate::arrow_array::{binary_array_value, string_array_value};
 use crate::data_type::{ConcreteDataType, DataType as _};
 use crate::error::{
     AlignJsonArraySnafu, ArrowComputeSnafu, InvalidJsonSnafu, InvalidJsonbSnafu, Result,
+    UnsupportedArrowTypeSnafu,
 };
 use crate::extension::json::{
     JSON2_REMAINDER_FIELD_NAME, json2_remainder_field, json2_string_type,
@@ -129,9 +130,20 @@ impl JsonArray<'_> {
     /// siblings under expanded structs are allowed. Rows with a null root or a
     /// missing path project as null.
     ///
+    /// The target must be a scalar Arrow type: dictionary and nested targets are
+    /// rejected with an unsupported-type error. A successful projection returns
+    /// exactly `target`; targets whose stored encoding cannot reproduce it, such
+    /// as `LargeBinary` or a timestamp with a time zone, are rejected as well.
+    ///
     /// A `Float32` target converts directly; a query's narrow projection through
     /// `Float64` may round differently.
     pub fn project_remainder_path(&self, path: &[String], target: &DataType) -> Result<ArrayRef> {
+        if target.is_nested() || matches!(target, DataType::Dictionary(..)) {
+            return UnsupportedArrowTypeSnafu {
+                arrow_type: target.clone(),
+            }
+            .fail();
+        }
         let structs = self.inner.as_struct_opt().context(AlignJsonArraySnafu {
             reason: "JSON2 layout v2 root array must be a struct",
         })?;
@@ -196,7 +208,14 @@ impl JsonArray<'_> {
                 *value = Value::Null;
             }
         }
-        project_json_values(values, target)
+        let projected = project_json_values(values, target)?;
+        if projected.data_type() != target {
+            return UnsupportedArrowTypeSnafu {
+                arrow_type: target.clone(),
+            }
+            .fail();
+        }
+        Ok(projected)
     }
 
     /// Rewrites a JSON2 array from the current physical layout into the specified
@@ -457,7 +476,7 @@ fn can_fast_cast_types(from_type: &DataType, to_type: &DataType) -> bool {
 }
 
 fn project_json_values(values: Vec<Value>, to_type: &DataType) -> Result<ArrayRef> {
-    let concrete_type = ConcreteDataType::from_arrow_type(to_type);
+    let concrete_type = ConcreteDataType::try_from(to_type)?;
     let mut builder = concrete_type.create_mutable_vector(values.len());
     for value in values {
         let value = coerce_json_value_to_type(value, &concrete_type);
@@ -481,10 +500,11 @@ mod test {
         BinaryArray, BooleanArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array,
         Int64Array, ListArray, StringArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
     };
-    use arrow_schema::{Field, Fields};
+    use arrow_schema::{Field, Fields, TimeUnit};
     use serde_json::json;
 
     use super::*;
+    use crate::error::Error;
     use crate::extension::json::{Json2ExtensionType, JsonMetadata};
     use crate::json::{JsonSettings, JsonTypeHint};
     use crate::value::ValueRef;
@@ -1255,6 +1275,41 @@ mod test {
                 )
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_project_remainder_path_rejects_unsupported_target() -> Result<()> {
+        let settings = JsonSettings::try_new(vec![], Some(0))?;
+        let array = build_json2_v2(&settings, &[Some(json!({"n": 1}))])?;
+        let path = vec!["n".to_string()];
+        let int_dictionary =
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+        let string_dictionary =
+            DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Utf8));
+        let cases = [
+            DataType::Float16,
+            DataType::Date64,
+            DataType::LargeBinary,
+            DataType::Timestamp(TimeUnit::Nanosecond, Some("Asia/Shanghai".into())),
+            int_dictionary.clone(),
+            string_dictionary.clone(),
+            DataType::Dictionary(
+                Box::new(DataType::Int32),
+                Box::new(string_dictionary.clone()),
+            ),
+            DataType::List(Arc::new(Field::new_list_field(int_dictionary, true))),
+            DataType::Struct(vec![Arc::new(Field::new("d", string_dictionary, true))].into()),
+        ];
+        for target in &cases {
+            let error = JsonArray::from(&array)
+                .project_remainder_path(&path, target)
+                .unwrap_err();
+            let Error::UnsupportedArrowType { arrow_type, .. } = &error else {
+                panic!("target {target:?}, unexpected error {error}");
+            };
+            assert_eq!(target, arrow_type);
+        }
         Ok(())
     }
 }
