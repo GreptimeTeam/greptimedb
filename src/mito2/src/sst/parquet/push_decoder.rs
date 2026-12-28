@@ -460,11 +460,6 @@ impl ParquetRangeReader<'_> {
         #[cfg(feature = "enterprise")]
         if let Some(target) = fetcher.remote.as_ref() {
             let mut shared = read_data_ranges(&target.cache, &target.object, ranges).await;
-            if let Some(refill) = &fetcher.deferred_refill
-                && ranges.iter().any(|r| !r.is_empty())
-            {
-                refill.observe(shared.iter().flatten().any(|bytes| !bytes.is_empty()));
-            }
             let missing = ranges
                 .iter()
                 .enumerate()
@@ -472,6 +467,12 @@ impl ParquetRangeReader<'_> {
                 .map(|(_, range)| range.clone())
                 .collect::<Vec<_>>();
             if !missing.is_empty() {
+                // Empty ranges are answered locally with empty buffers, not cache hits.
+                if let Some(refill) = &fetcher.deferred_refill
+                    && shared.iter().flatten().all(Bytes::is_empty)
+                {
+                    refill.queue_once();
+                }
                 let _timer = READ_STAGE_ELAPSED
                     .with_label_values(&["cache_miss_read"])
                     .start_timer();

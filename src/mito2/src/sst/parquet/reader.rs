@@ -776,8 +776,7 @@ impl ParquetReaderBuilder {
                 file: self.file_handle.clone(),
                 path: file_path.clone(),
                 store: self.object_store.clone(),
-                hit: false.into(),
-                miss: false.into(),
+                queued: false.into(),
             }))
         } else {
             None
@@ -1962,32 +1961,23 @@ impl ReaderMetrics {
     }
 }
 
-/// Shared by all row groups and read-ahead fetches for one file scan. A hit in
-/// any batch rules out a whole-file download, even if another batch misses first.
+/// The first batch that misses both caches triggers a single best-effort download
+/// across all row groups and read-ahead fetches for this file scan.
 #[cfg(feature = "enterprise")]
 pub(super) struct DeferredRefill {
     cache: crate::cache::file_cache::FileCacheRef,
     file: FileHandle,
     path: String,
     store: ObjectStore,
-    hit: std::sync::atomic::AtomicBool,
-    miss: std::sync::atomic::AtomicBool,
+    queued: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(feature = "enterprise")]
 impl DeferredRefill {
-    pub(super) fn observe(&self, hit: bool) {
-        let flag = if hit { &self.hit } else { &self.miss };
-        flag.store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
-#[cfg(feature = "enterprise")]
-impl Drop for DeferredRefill {
-    fn drop(&mut self) {
+    pub(super) fn queue_once(&self) {
         use crate::cache::file_cache::{FileType, IndexKey};
 
-        if *self.hit.get_mut() || !*self.miss.get_mut() {
+        if self.queued.swap(true, std::sync::atomic::Ordering::Relaxed) {
             return;
         }
         let key = IndexKey::new(
@@ -1997,7 +1987,7 @@ impl Drop for DeferredRefill {
         );
         self.cache.queue_download(
             key,
-            std::mem::take(&mut self.path),
+            self.path.clone(),
             self.store.clone(),
             self.file.meta_ref().file_size,
             Some(self.file.clone()),
