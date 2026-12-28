@@ -17,8 +17,9 @@
 use crate::error::Result;
 use crate::series_index::samples::codec::{self, Cursor, put_u32, put_u64};
 use crate::series_index::samples::{
-    FLOAT64_ENCODING, Manifest, MetricSeriesId, SHUFFLED_FLOAT64_ENCODING, ValueColumn, histogram,
-    invalid, require, unsupported, valid_rows,
+    DECIMAL_FLOAT64_ENCODING, FLOAT64_ENCODING, GRID_TIME_ENCODING, Manifest, MetricSeriesId,
+    SHUFFLED_FLOAT64_ENCODING, ValueColumn, histogram, invalid, is_dense_float, require,
+    unsupported, valid_rows,
 };
 
 pub(super) const HEADER_SIZE: u64 = 16;
@@ -133,7 +134,10 @@ pub(super) fn pack_chunk_tail(
         "sample encoded payload exceeds limit",
     )?;
     let mut compression = 0;
-    if decoded > SMALL_CHUNK_BYTES {
+    // One Zstd frame would make a reader decompress every run to decode one.
+    if decoded > SMALL_CHUNK_BYTES
+        && !matches!(encoding, DECIMAL_FLOAT64_ENCODING | GRID_TIME_ENCODING)
+    {
         compressed.clear();
         compressed.reserve(zstd::zstd_safe::compress_bound(decoded));
         compressor
@@ -320,6 +324,8 @@ pub(super) struct Areas {
     pub payload_start: u64,
     /// End of the column payload area and start of the key area.
     pub payload_end: u64,
+    /// Start of the shared timestamps, which end the payload area. `None` when unknown.
+    pub shared_start: Option<u64>,
     /// The key area every block descriptor references.
     pub keys: KeyArea,
     /// Start of the metadata area, which is the end of the key area.
@@ -491,6 +497,26 @@ impl Block {
             .precedes(&self.order(PAGE_SCOPE), adjacent)
     }
 
+    /// Whether the timestamps are in the shared area behind the blocks of the group, and not in
+    /// front of the other columns.
+    pub(crate) fn shares_time(&self) -> bool {
+        matches!(&self.columns[..], [time, next, ..] if time.payload.offset > next.payload.offset)
+    }
+
+    /// Checks that the block's own payloads follow `start` in column order and returns their end.
+    /// Shared timestamps have to lie between them and `end`.
+    pub(crate) fn validate_payloads(&self, mut start: u64, end: u64) -> Result<u64> {
+        let shared = usize::from(self.shares_time());
+        for column in &self.columns[shared..] {
+            column.payload.validate(start, end, false)?;
+            start = column.payload.end()?;
+        }
+        for column in &self.columns[..shared] {
+            column.payload.validate(start, end, false)?;
+        }
+        Ok(start)
+    }
+
     /// The coarse bounds used for pruning. Exact ownership lives in `key`.
     pub fn bounds(&self) -> Bounds {
         Bounds {
@@ -564,7 +590,8 @@ impl Block {
             let payload = PayloadReference::decode(c)?;
             let nulls = c.u32()?;
             let known_encoding = payload.encoding <= histogram::ENCODING
-                || payload.encoding == SHUFFLED_FLOAT64_ENCODING;
+                || is_dense_float(payload.encoding)
+                || payload.encoding == GRID_TIME_ENCODING;
             if index < 3 {
                 require(
                     role == index as u32 + 1
@@ -594,29 +621,28 @@ impl Block {
                     let field_encoding = manifest.schema.fields[position].encoding()?;
                     require(
                         payload.encoding == field_encoding
-                            || (payload.encoding == SHUFFLED_FLOAT64_ENCODING
+                            || (is_dense_float(payload.encoding)
                                 && field_encoding == FLOAT64_ENCODING
                                 && nulls == 0
-                                && payload.decoded == rows * 8),
+                                && (payload.encoding != SHUFFLED_FLOAT64_ENCODING
+                                    || payload.decoded == rows * 8)),
                         "sample field codec does not match its field type, null count, or length",
                     )?;
                 }
             }
             if known_encoding {
                 let valid = match role {
-                    1 => matches!(payload.encoding, 1 | 2),
+                    1 => matches!(payload.encoding, 1 | 2 | GRID_TIME_ENCODING),
                     2 => matches!(payload.encoding, 3 | 4),
                     3 => matches!(payload.encoding, 6 | 7),
-                    4 => matches!(
-                        payload.encoding,
-                        FLOAT64_ENCODING | histogram::ENCODING | SHUFFLED_FLOAT64_ENCODING
-                    ),
+                    4 => {
+                        matches!(payload.encoding, FLOAT64_ENCODING | histogram::ENCODING)
+                            || is_dense_float(payload.encoding)
+                    }
                     _ => false,
                 };
                 require(valid, "sample codec role mismatch")?;
             }
-            payload.validate(*previous_end, areas.payload_end, false)?;
-            *previous_end = payload.end()?;
             columns.push(Column {
                 role,
                 id: column_id,
@@ -624,7 +650,7 @@ impl Block {
                 nulls,
             });
         }
-        Ok(Self {
+        let block = Self {
             id,
             key,
             min,
@@ -632,7 +658,9 @@ impl Block {
             ordinal,
             rows,
             columns,
-        })
+        };
+        *previous_end = block.validate_payloads(*previous_end, areas.payload_end)?;
+        Ok(block)
     }
 }
 #[derive(Debug)]
@@ -734,6 +762,22 @@ impl Page {
                     }
                     blocks.push(block);
                 }
+                // A query may select a block without the blocks its timestamps would overlap.
+                let shared_start = areas.shared_start.unwrap_or(end);
+                let valid_time = |block: &Block| {
+                    let time = &block.columns[0].payload;
+                    if block.shares_time() {
+                        time.offset >= shared_start
+                    } else {
+                        areas.shared_start.is_none()
+                            || time.offset + u64::from(time.stored)
+                                == block.columns[1].payload.offset
+                    }
+                };
+                require(
+                    end <= shared_start && blocks.iter().all(valid_time),
+                    "sample timestamps overlap other columns",
+                )?;
                 Self::Leaf(blocks)
             }
             (1, 2) => {
@@ -784,6 +828,9 @@ pub(crate) struct Group {
     pub payload_end: u64,
     pub key_end: u64,
     pub logical_key_end: u64,
+    /// Bytes of shared timestamps before `payload_end`. Zero if there are none, and in files
+    /// that do not record it.
+    pub shared_bytes: u32,
 }
 impl Group {
     pub fn keys(&self) -> KeyArea {
@@ -798,6 +845,8 @@ impl Group {
         Areas {
             payload_start: self.start,
             payload_end: self.payload_end,
+            shared_start: (self.shared_bytes > 0)
+                .then(|| self.payload_end - u64::from(self.shared_bytes)),
             keys: self.keys(),
             metadata_start: self.key_end,
         }
@@ -805,6 +854,9 @@ impl Group {
 
     fn encode(&self, out: &mut Vec<u8>) {
         self.root.encode(out);
+        // The reserved field of the root reference.
+        let reserved = out.len() - 4;
+        out[reserved..].copy_from_slice(&self.shared_bytes.to_le_bytes());
         put_u32(out, self.depth);
         for value in [
             self.payload_end,
@@ -916,7 +968,7 @@ fn decode_group(entry: &[u8; GROUP_BYTES], start: u64, end: u64) -> Result<Group
         },
     };
     root.bounds.validate()?;
-    require(u32_at(60) == 0, "nonzero sample payload reserved field")?;
+    let shared_bytes = u32_at(60);
     if root.payload.encoding != 1 || root.payload.compression > 1 {
         return Err(unsupported("samples metadata codec"));
     }
@@ -932,6 +984,7 @@ fn decode_group(entry: &[u8; GROUP_BYTES], start: u64, end: u64) -> Result<Group
             && rows >= blocks
             && blocks > 0
             && start < payload_end
+            && u64::from(shared_bytes) < payload_end - start
             && ((payload_end < key_end && payload_end < logical_key_end)
                 || (payload_end == key_end && payload_end == logical_key_end))
             && next <= end,
@@ -947,6 +1000,7 @@ fn decode_group(entry: &[u8; GROUP_BYTES], start: u64, end: u64) -> Result<Group
         payload_end,
         key_end,
         logical_key_end,
+        shared_bytes,
     })
 }
 

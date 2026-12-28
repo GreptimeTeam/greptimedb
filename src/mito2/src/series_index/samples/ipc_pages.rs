@@ -338,6 +338,7 @@ impl Encoder {
                 payload_end,
                 key_end,
                 logical_key_end: key_end,
+                shared_bytes: 0,
             },
             runs,
         }))
