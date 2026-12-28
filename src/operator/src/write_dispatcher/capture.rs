@@ -55,7 +55,7 @@ pub(crate) struct FirstRoundEntry {
     /// The region targeted by the attempt.
     region_id: RegionId,
     /// The peer targeted by the attempt.
-    peer: Peer,
+    peer: PeerRef,
     /// The slot of the attempt within its peer batch.
     peer_batch_slot: u32,
     /// The immutable first-round outcome.
@@ -91,7 +91,7 @@ impl FirstRoundEntry {
 
     /// The peer targeted by the attempt.
     pub(crate) fn peer(&self) -> &Peer {
-        &self.peer
+        self.peer.as_ref()
     }
 
     /// The slot of the attempt within its peer batch.
@@ -169,7 +169,7 @@ pub(crate) struct FirstRoundReport {
     /// One entry per original region attempt, in ordinal order.
     entries: Vec<FirstRoundEntry>,
     /// Aggregate server acknowledgements, including those that could not be attributed.
-    pub(crate) affected_rows: usize,
+    pub(crate) affected_rows: u128,
 }
 
 impl FirstRoundReport {
@@ -339,13 +339,8 @@ impl WriteDispatcher {
                 let slots = by_peer
                     .entry(Arc::clone(&attempts[index].peer))
                     .or_default();
-                let slot = u32::try_from(slots.len()).map_err(|_| {
-                    UnexpectedSnafu {
-                        err_msg: "too many attempts in one peer batch to capture",
-                    }
-                    .build()
-                })?;
-                attempts[index].peer_batch_slot = slot;
+                // Only earlier ordinals occupy slots, so the slot fits in the checked ordinal's type.
+                attempts[index].peer_batch_slot = slots.len() as u32;
                 slots.push(index);
             }
             for (peer, indices) in by_peer {
@@ -479,14 +474,22 @@ fn classify_first_round(
         entries: capture.entries.into_iter().flatten().collect(),
         affected_rows: capture.affected_rows,
     };
-    let result = match select_first_round_error(&report.entries) {
-        Some(error) => Err(Arc::clone(error)),
-        None => Ok(RegionResponse {
-            affected_rows: report.affected_rows,
+    let result = if let Some(error) = select_first_round_error(&report.entries) {
+        Err(Arc::clone(error))
+    } else if let Ok(affected_rows) = usize::try_from(report.affected_rows) {
+        Ok(RegionResponse {
+            affected_rows,
             extensions: capture.extensions,
             metadata: capture.metadata,
             sketch: None,
-        }),
+        })
+    } else {
+        Err(Arc::new(
+            UnexpectedSnafu {
+                err_msg: "First-round affected row count overflows usize",
+            }
+            .build(),
+        ))
     };
     CapturedFirstRound { result, report }
 }
@@ -504,7 +507,8 @@ fn select_first_round_error(entries: &[FirstRoundEntry]) -> Option<&Arc<Error>> 
 /// Accumulates the deterministic aggregate for one first round.
 struct FirstRoundCapture {
     entries: Vec<Option<FirstRoundEntry>>,
-    affected_rows: usize,
+    // At most 2^32 batches can each report a u64 count, even for invalid acknowledgements.
+    affected_rows: u128,
     extensions: HashMap<String, Vec<u8>>,
     /// Metadata of the last successful peer response in ascending batch order.
     /// Every successful response overwrites it, including with empty metadata,
@@ -539,7 +543,7 @@ impl FirstRoundCapture {
         indices: &[usize],
         response: RegionResponse,
     ) {
-        self.affected_rows += response.affected_rows;
+        self.affected_rows += response.affected_rows as u128;
         let single = indices.len() == 1;
         let row_accounted = indices
             .iter()
@@ -624,7 +628,7 @@ impl FirstRoundCapture {
             extensions,
             failures,
         } = response;
-        self.affected_rows += affected_rows;
+        self.affected_rows += affected_rows as u128;
         // The write response decoder validates slot bounds and uniqueness.
         let failure_map = failures.into_iter().collect::<HashMap<_, _>>();
 
@@ -761,7 +765,7 @@ fn entry_from(
     FirstRoundEntry {
         ordinal: attempt.ordinal,
         region_id: attempt.region_id,
-        peer: (*attempt.peer).clone(),
+        peer: Arc::clone(&attempt.peer),
         peer_batch_slot: attempt.peer_batch_slot,
         outcome,
         error,

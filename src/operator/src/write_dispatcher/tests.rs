@@ -3973,7 +3973,7 @@ async fn test_capture_rejects_mismatched_acknowledgements() {
             .unwrap();
         let error = captured.result.unwrap_err();
         assert!(error.output_msg().contains("does not cover the peer batch"));
-        assert_eq!(captured.report.affected_rows, affected_rows);
+        assert_eq!(captured.report.affected_rows, affected_rows as u128);
         assert_eq!(progress.written(), expected_progress);
         assert_eq!(captured.report.entries().len(), 2);
         for entry in captured.report.entries() {
@@ -4075,9 +4075,49 @@ async fn test_capture_rejects_mismatched_acknowledgements() {
             selected.output_msg(),
             entries[1].error().unwrap().output_msg()
         );
-        assert_eq!(captured.report.affected_rows, affected_rows);
+        assert_eq!(captured.report.affected_rows, affected_rows as u128);
         assert_eq!(progress.written(), expected_progress);
     }
+}
+
+#[tokio::test]
+async fn test_capture_preserves_peer_acknowledgements_exceeding_usize() {
+    let a = RegionTestServer::start().await;
+    let mut b = RegionTestServer::start().await;
+    b.peer.id = 2;
+    let dispatcher = capture_dispatcher_for_peers(&a.peer, &b.peer).await;
+    *a.service.response_rows.lock().unwrap() = Some(usize::MAX);
+    let progress = Arc::new(WriteProgress::default());
+    let captured = dispatcher
+        .capture_first_round(
+            vec![build_capture_insert_request(&[(1, 1), (2, 1)])],
+            Some(progress.clone()),
+        )
+        .await
+        .unwrap();
+
+    let [invalid, valid] = captured.report.entries() else {
+        panic!("expected one entry per peer");
+    };
+    assert_eq!(captured.report.affected_rows, usize::MAX as u128 + 1);
+    assert_eq!(progress.written(), 1);
+    assert_eq!(
+        invalid.outcome(),
+        FirstRoundOutcome::Applied {
+            affected_rows: Some(usize::MAX)
+        }
+    );
+    assert!(invalid.request().is_none());
+    let error = captured.result.unwrap_err();
+    assert!(error.output_msg().contains("cannot attribute"));
+    assert_eq!(error.output_msg(), invalid.error().unwrap().output_msg());
+    assert_eq!(
+        valid.outcome(),
+        FirstRoundOutcome::Applied {
+            affected_rows: Some(1)
+        }
+    );
+    assert!(valid.error().is_none());
 }
 
 #[tokio::test]
