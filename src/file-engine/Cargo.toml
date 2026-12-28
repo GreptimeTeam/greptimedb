@@ -38,3 +38,4 @@ tokio.workspace = true
 [dev-dependencies]
 api.workspace = true
 common-test-util.workspace = true
+object-store = { workspace = true, features = ["testing"] }

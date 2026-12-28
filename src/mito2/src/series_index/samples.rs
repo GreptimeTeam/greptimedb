@@ -15,6 +15,8 @@
 //! Narthex samples files. Wire contract: `docs/formats/mito-samples.md`.
 
 pub(crate) mod bulk;
+mod cached_page;
+pub(crate) use cached_page::CachedPage;
 mod codec;
 mod histogram;
 mod ipc_pages;
@@ -23,7 +25,7 @@ mod key_pages;
 mod metadata;
 #[cfg(test)]
 pub(crate) use histogram::tests::{TestHistogram, histogram_array};
-pub(crate) use metadata::{Group, Page, PageReference};
+pub(crate) use metadata::{Group, PageReference};
 pub(crate) mod reader;
 #[cfg(test)]
 mod tests;

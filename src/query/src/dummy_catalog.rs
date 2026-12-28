@@ -23,8 +23,7 @@ use api::v1::SemanticType;
 use async_trait::async_trait;
 use catalog_api::error::Result as CatalogResult;
 use catalog_api::{CatalogManager, CatalogManagerRef};
-use common_catalog::consts::FILE_ENGINE;
-use common_catalog::consts::RELATIONAL_ENGINE;
+use common_catalog::consts::{FILE_ENGINE, MITO_ENGINE, RELATIONAL_ENGINE};
 use common_recordbatch::OrderOption;
 use common_recordbatch::filter::SimpleFilterEvaluator;
 use datafusion::catalog::{CatalogProvider, CatalogProviderList, SchemaProvider, Session};
@@ -47,7 +46,7 @@ use store_api::metric_engine_consts::is_metric_engine;
 use store_api::region_engine::RegionEngineRef;
 use store_api::storage::{
     MetadataAggrHint, MetadataTagScan, RegionId, ReplicaRequirement, ScanRequest,
-    TimeSeriesDistribution, TimeSeriesRowSelector,
+    TimeSeriesDistribution, TimeSeriesRowSelector, TimeTopK,
 };
 use table::TableRef;
 use table::metadata::{TableId, TableInfoRef};
@@ -425,6 +424,29 @@ impl DummyTableProvider {
         if self.metadata_aggr_hint_allowed() && !hint.is_empty() {
             self.scan_request.lock().unwrap().metadata_aggr_hint = Some(hint);
         }
+    }
+
+    /// Whether this Mito scan may still be asked to select term filter rows.
+    /// A time-index Top-K hint takes precedence: splitting the scan would
+    /// hide it from the Top-K scan optimizations.
+    pub(crate) fn needs_select_term_rows(&self) -> bool {
+        let request = self.scan_request.lock().unwrap();
+        self.engine.name() == MITO_ENGINE
+            && !request.select_term_rows
+            && request.time_topk.is_none()
+    }
+
+    pub(crate) fn with_select_term_rows(&self) {
+        self.scan_request.lock().unwrap().select_term_rows = true;
+    }
+
+    /// Whether this Mito scan may still be told about a time-index Top-K.
+    pub(crate) fn needs_time_topk(&self) -> bool {
+        self.engine.name() == MITO_ENGINE && self.scan_request.lock().unwrap().time_topk.is_none()
+    }
+
+    pub(crate) fn with_time_topk(&self, topk: TimeTopK) {
+        self.scan_request.lock().unwrap().time_topk = Some(topk);
     }
 
     fn metadata_aggr_hint_allowed(&self) -> bool {
