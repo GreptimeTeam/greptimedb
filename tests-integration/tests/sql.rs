@@ -236,13 +236,12 @@ pub async fn test_mysql_stmts(store_type: StorageType) {
 
     conn.execute("SET TRANSACTION READ ONLY").await.unwrap();
 
-    // empty statements
+    // comment-only queries return OK, matching MySQL 8.4 (OPTION_FOUND_COMMENT)
     // Only when "--" is followed by a whitespace is it considered a valid comment in MySQL,
     // see https://dev.mysql.com/doc/refman/8.4/en/ansi-diff-comments.html
-    let err = conn.execute("      -- -----  ;").await.unwrap_err();
-    assert!(err.to_string().contains("empty statements"));
-    let err = conn.execute("-- --------\n;").await.unwrap_err();
-    assert!(err.to_string().contains("empty statements"));
+    conn.execute("      -- -----  ;").await.unwrap();
+    conn.execute("-- --------\n;").await.unwrap();
+    // empty statements without comments still return an error
     let err = conn.execute("        ;").await.unwrap_err();
     assert!(err.to_string().contains("empty statements"));
     let err = conn.execute("    \n    ;").await.unwrap_err();

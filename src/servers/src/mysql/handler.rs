@@ -144,6 +144,10 @@ impl MysqlInstanceShim {
             crate::mysql::federated::check(query, query_ctx.clone(), self.session.clone())
         {
             vec![Ok(output)]
+        } else if is_comment_only_query(query) {
+            // MySQL accepts queries containing only comments (`OPTION_FOUND_COMMENT`) with an OK
+            // packet, while blank or semicolon-only queries still return an empty-query error.
+            vec![Ok(Output::new_with_affected_rows(0))]
         } else {
             self.query_handler.do_query(query, query_ctx.clone()).await
         }
@@ -1042,6 +1046,57 @@ fn replace_plan_params<P>(
         .context(DataFrameSnafu)
 }
 
+/// Returns `true` if `query` contains at least one valid, terminated MySQL comment and no
+/// executable statement.
+///
+/// Matches MySQL's `OPTION_FOUND_COMMENT` behavior: comment-only queries (including `-- c`,
+/// `# c`, `/* c */`, and comments followed by `;`) are answered with an OK packet, while blank
+/// or semicolon-only queries, leading `;` before a comment, executable `/*!...*/` comments,
+/// optimizer hint `/*+...*/` comments, invalid `--` sequences, and unterminated block comments
+/// fall through to the SQL parser.
+fn is_comment_only_query(query: &str) -> bool {
+    let is_mysql_space = |c: char| c.is_ascii_whitespace() || c == '\x0b';
+    let mut rest = query.trim_start_matches(is_mysql_space);
+    let mut found_comment = false;
+
+    while !rest.is_empty() {
+        if rest.starts_with("/*!") || rest.starts_with("/*+") {
+            return false;
+        }
+        if let Some(tail) = rest.strip_prefix("/*") {
+            let Some(end) = tail.find("*/") else {
+                return false;
+            };
+            found_comment = true;
+            rest = &tail[end + 2..];
+        } else if rest.starts_with('#')
+            // MySQL recognizes `--` as a comment only when followed by whitespace, a control
+            // character, or EOF.
+            || (rest.starts_with("--")
+                && rest[2..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| c.is_ascii_whitespace() || c.is_ascii_control()))
+        {
+            found_comment = true;
+            let Some(end) = rest.find('\n') else {
+                return true;
+            };
+            rest = &rest[end + 1..];
+        } else if let Some(tail) = rest.strip_prefix(';') {
+            if !found_comment {
+                return false;
+            }
+            rest = tail;
+        } else {
+            return false;
+        }
+        rest = rest.trim_start_matches(is_mysql_space);
+    }
+
+    found_comment
+}
+
 async fn validate_query(query: &str) -> Result<Statement> {
     let statement =
         ParserContext::create_with_dialect(query, &MySqlDialect {}, ParseOptions::default());
@@ -1513,6 +1568,208 @@ mod tests {
                 assert_eq!(total_rows, 0);
             }
             other => panic!("Expected RecordBatches, got {:?}", other),
+        }
+    }
+
+    struct ParsingQueryHandler {
+        calls: Arc<AtomicU32>,
+    }
+
+    #[async_trait]
+    impl SqlQueryHandler for ParsingQueryHandler {
+        async fn do_query(&self, query: &str, query_ctx: QueryContextRef) -> Vec<Result<Output>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            match ParserContext::create_with_dialect(
+                query,
+                query_ctx.sql_dialect(),
+                ParseOptions::default(),
+            ) {
+                Ok(stmts) if stmts.is_empty() => vec![
+                    crate::error::InternalSnafu {
+                        err_msg: "Invalid SQL, error: empty statements",
+                    }
+                    .fail(),
+                ],
+                Ok(_) => vec![Ok(Output::new_with_affected_rows(0))],
+                Err(e) => vec![
+                    crate::error::InternalSnafu {
+                        err_msg: format!("syntax error: {e}"),
+                    }
+                    .fail(),
+                ],
+            }
+        }
+
+        async fn do_analyze_stream_query(&self, _: &str, _: QueryContextRef) -> Result<Output> {
+            unimplemented!()
+        }
+
+        async fn do_promql_query(&self, _: &PromQuery, _: QueryContextRef) -> Vec<Result<Output>> {
+            unimplemented!()
+        }
+
+        async fn do_exec_plan(
+            &self,
+            _: LogicalPlan,
+            _: Option<Statement>,
+            _: QueryContextRef,
+        ) -> Result<Output> {
+            unimplemented!()
+        }
+
+        async fn do_describe(
+            &self,
+            _: Statement,
+            _: QueryContextRef,
+        ) -> Result<Option<DescribeResult>> {
+            unimplemented!()
+        }
+
+        async fn is_valid_schema(&self, _: &str, _: &str) -> Result<bool> {
+            Ok(true)
+        }
+    }
+
+    #[test]
+    fn test_is_comment_only_query() {
+        for query in [
+            "-- c",
+            "-- c\n",
+            "-- c\r\n",
+            "--",
+            "--\tc",
+            "--\x0bc",
+            "\x0b-- c",
+            "/* c */\x0b",
+            "-- c\rSELECT 1",
+            "# c",
+            "#",
+            "# c\n# d",
+            "/* c */",
+            "/**/",
+            "/* a */ /* b */",
+            "-- c\n# d\n/* e */",
+            "  \t\n-- c",
+            "      -- -----  ;",
+            "-- --------\n;",
+            "/* c */;",
+            "/* c */ ; -- d",
+            "-- /* unterminated",
+            "# /* unterminated",
+            "/* -- */",
+            "/* # */",
+            "/* a ; */",
+            "/* 你好 */",
+            "-- 你好",
+        ] {
+            assert!(is_comment_only_query(query), "expected true for {query:?}");
+        }
+
+        for query in [
+            "",
+            "   \t\r\n",
+            ";",
+            "        ;",
+            "    \n    ;",
+            "; -- c",
+            "--x",
+            "--1",
+            "---",
+            "/*/",
+            "/* unterminated",
+            "/* a */ /* unterminated",
+            "/*!40101 SELECT 1 */",
+            "/*!40101 */",
+            "/* c */ /*!40101 SELECT 1 */",
+            "/*+ MAX_EXECUTION_TIME(1000) */",
+            "/*+ */",
+            "/* c */ /*+ BKA(t1) */",
+            "/* c */ SELECT 1",
+            "-- c\nSELECT 1",
+            "/* c */\n; SELECT 1",
+            "/* outer /* inner */ tail",
+            "\u{00a0}-- c",
+            "SELECT 1",
+        ] {
+            assert!(
+                !is_comment_only_query(query),
+                "expected false for {query:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_do_query_comment_only_and_invalid_queries() {
+        let calls = Arc::new(AtomicU32::new(0));
+        let mut shim = MysqlInstanceShim::create(
+            Arc::new(ParsingQueryHandler {
+                calls: calls.clone(),
+            }),
+            None,
+            "127.0.0.1:3306".parse().unwrap(),
+            1,
+            1024,
+        );
+        let query_ctx = shim.new_query_context();
+
+        for query in [
+            "-- c",
+            "# c",
+            "/* c */",
+            "      -- -----  ;",
+            "-- --------\n;",
+            "/* c */;",
+        ] {
+            let before = calls.load(Ordering::SeqCst);
+            let outputs = shim.do_query(query, query_ctx.clone()).await;
+            assert_eq!(outputs.len(), 1, "unexpected output count for {query:?}");
+            let output = outputs.into_iter().next().unwrap().unwrap();
+            assert!(
+                matches!(output.data, common_query::OutputData::AffectedRows(0)),
+                "expected AffectedRows(0) for {query:?}"
+            );
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                before,
+                "comment-only query should not reach query_handler: {query:?}"
+            );
+        }
+
+        for query in ["", "   \t\r\n", ";", "        ;", "    \n    ;", "; -- c"] {
+            let before = calls.load(Ordering::SeqCst);
+            let outputs = shim.do_query(query, query_ctx.clone()).await;
+            assert_eq!(outputs.len(), 1, "unexpected output count for {query:?}");
+            let err = outputs.into_iter().next().unwrap().unwrap_err();
+            assert!(
+                err.to_string().contains("empty statements"),
+                "expected empty statements error for {query:?}, got {err}"
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), before + 1, "{query:?}");
+        }
+
+        for query in ["/* unterminated", "/*/", "/* a */ /* unterminated", "--x"] {
+            let before = calls.load(Ordering::SeqCst);
+            let outputs = shim.do_query(query, query_ctx.clone()).await;
+            assert_eq!(outputs.len(), 1, "unexpected output count for {query:?}");
+            let err = outputs.into_iter().next().unwrap().unwrap_err();
+            assert!(
+                err.to_string().contains("syntax error"),
+                "expected syntax error for {query:?}, got {err}"
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), before + 1, "{query:?}");
+        }
+
+        // Prepared statements must keep rejecting comment-only queries instead of saving a shortcut.
+        for query in ["-- c", "# c", "/* c */"] {
+            let err = shim
+                .do_prepare(query, query_ctx.clone(), format!("stmt_{query}"))
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("prepare statement only support single statement"),
+                "unexpected prepare error for {query:?}: {err}"
+            );
         }
     }
 }
