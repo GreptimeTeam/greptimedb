@@ -8,8 +8,8 @@ cargo nextest run -p mito2 -E 'test(test_region_owner_fixtures) | test(test_regi
 ```
 
 The first test decodes both files. It requires the encoder to reproduce `delta.json` byte for byte,
-and the `owner` of `checkpoint.json` exactly; the rest of the checkpoint embeds region metadata,
-whose encoding may gain compatible fields. The second test decodes both files with shapes that do
+except for the newline at the end of the file, and the `owner` of `checkpoint.json` exactly; the
+rest of the checkpoint embeds region metadata, whose encoding may gain compatible fields. The second test decodes both files with shapes that do
 not know the owner, which must ignore it. What those shapes write back must decode without an owner,
 and a manifest without an owner must encode exactly as they do.
 

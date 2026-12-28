@@ -264,6 +264,7 @@ mod tests {
     use crate::error::{Error, Result};
     use crate::manifest::action::RegionEdit;
     use crate::request::OptionOutputTx;
+    use crate::test_util::owner_edit;
 
     fn ddl(region_id: RegionId, request: DdlRequest) -> SenderDdlRequest {
         SenderDdlRequest {
@@ -445,5 +446,26 @@ mod tests {
                 assert!(pending.regions.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn test_edit_with_owner_is_not_merged() {
+        let region_id = RegionId::new(1, 1);
+        let mut pending = PendingRequests::default();
+        let (first, mut first_receiver) = edit(region_id);
+        let (mut second, mut second_receiver) = edit(region_id);
+        second.edit = owner_edit(5);
+        pending.enqueue_edit(first).unwrap();
+        pending.enqueue_edit(second).unwrap();
+
+        let first = pop_edit(&mut pending, region_id);
+        first.waiters.reply_with(|| Ok(()));
+        assert!(first_receiver.try_recv().unwrap().is_ok());
+        assert!(matches!(
+            second_receiver.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        let second = pop_edit(&mut pending, region_id);
+        assert_eq!(second.edit.owner, owner_edit(5).owner);
     }
 }

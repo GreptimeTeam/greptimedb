@@ -238,15 +238,19 @@ async fn wal_recovery_records_survive_reopen(#[case] checkpoint_distance: u64) {
 }
 
 #[tokio::test]
-async fn owner_survives_checkpoint_and_reopen() {
-    let (env, mut manager) = build_manager(1, CompressionType::Uncompressed).await;
+async fn owner_survives_checkpoint_on_reopen_and_follower_install() {
+    let (env, mut manager) = build_manager(2, CompressionType::Uncompressed).await;
+    let mut follower = reopen_manager(&env, 2, CompressionType::Uncompressed).await;
     let owner_action = RegionMetaActionList::with_action(RegionMetaAction::Edit(owner_edit(5)));
-    for actions in [owner_action, nop_action(), nop_action()] {
-        manager.update(actions, false).await.unwrap();
+    manager.update(owner_action, false).await.unwrap();
+    for _ in 0..4 {
+        manager.update(nop_action(), false).await.unwrap();
         wait_for_manifest_checkpoint(&manager).await;
     }
 
-    // The checkpoint removed the delta that carries the owner.
+    // Only the checkpoint carries the owner, and a delta follows the checkpoint.
+    let checkpoint = manager.store().load_last_checkpoint().await.unwrap();
+    assert_eq!(checkpoint.unwrap().0, 4);
     let paths = manager
         .store()
         .delta_storage()
@@ -254,9 +258,18 @@ async fn owner_survives_checkpoint_and_reopen() {
         .await
         .unwrap();
     assert!(!paths.contains(&delta_file(1)), "{paths:?}");
+    assert_eq!(follower.manifest().owner, None);
+    // The follower loads the checkpoint, then applies the delta after it.
+    for version in [4, 5] {
+        assert_eq!(
+            follower.install_manifest_to(version).await.unwrap(),
+            version
+        );
+        assert_eq!(follower.manifest().owner, owner_edit(5).owner);
+    }
     manager.stop().await;
 
-    let manager = reopen_manager(&env, 1, CompressionType::Uncompressed).await;
+    let manager = reopen_manager(&env, 2, CompressionType::Uncompressed).await;
     assert_eq!(manager.manifest().owner, owner_edit(5).owner);
 }
 

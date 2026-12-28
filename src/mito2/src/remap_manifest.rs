@@ -1089,7 +1089,16 @@ mod tests {
                 Err(Error::StagingPartitionExprMismatch { .. })
             ));
         }
+        // A full manifest staged for the target may hold an owner, which the import leaves out.
+        let mut full = expected[&child].clone();
+        full.owner = source_manifest.owner;
+        let full = RemapStagingBlob::decode_staged("full", &serde_json::to_vec(&full).unwrap())
+            .unwrap()
+            .into_region_edit(child, &expr)
+            .unwrap();
+        assert_eq!(full.owner, None);
         let imported = shared.into_region_edit(child, &expr).unwrap();
+        assert_eq!(imported.owner, None);
         assert_eq!(imported.files_to_add.len(), source_manifest.files.len());
         assert_eq!(
             imported.series_indexes_to_add.len(),

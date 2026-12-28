@@ -123,10 +123,12 @@ pub struct RegionEdit {
 }
 
 /// The ownership term a leader of the region wrote, and the datanode process that wrote it.
+///
+/// It belongs to one region: a manifest or edit built for another region must leave it out.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RegionOwner {
-    /// Grows whenever the leader of the region changes. It orders the leaders of one region
-    /// only, so a manifest or edit built for another region must not carry it.
+    /// The term the writer supplied. Edits apply in order, so a stored term is replaced by the
+    /// next one written even if that is smaller.
     pub owner_term: u64,
     /// Id of the datanode that wrote the term.
     pub node_id: u64,
@@ -2330,7 +2332,6 @@ mod tests {
         let delta: serde_json::Value = serde_json::from_str(delta).unwrap();
         let old_edit: OldRegionEdit =
             serde_json::from_value(delta["actions"][0]["Edit"].clone()).unwrap();
-        assert_eq!(old_edit.committed_sequence, Some((1 << 40) + 5));
         let old_json = serde_json::to_string(&old_edit).unwrap();
         let edit: RegionEdit = serde_json::from_str(&old_json).unwrap();
         assert_eq!(serde_json::to_string(&edit).unwrap(), old_json);
@@ -2338,7 +2339,6 @@ mod tests {
         let checkpoint: serde_json::Value = serde_json::from_str(checkpoint).unwrap();
         let old_manifest: OldRegionManifest =
             serde_json::from_value(checkpoint["checkpoint"].clone()).unwrap();
-        assert_eq!(old_manifest.flushed_entry_id, 1 << 32);
         let old_json = serde_json::to_string(&old_manifest).unwrap();
         let manifest: RegionManifest = serde_json::from_str(&old_json).unwrap();
         assert_eq!(serde_json::to_string(&manifest).unwrap(), old_json);
@@ -2350,7 +2350,9 @@ mod tests {
     fn test_pending_tails_old_shape_compat() {
         let (edit, manifest) =
             rewrite_with_old_shapes(PENDING_TAILS_DELTA, PENDING_TAILS_CHECKPOINT);
+        assert_eq!(edit.committed_sequence, Some((1 << 40) + 5));
         assert_eq!(edit.wal_recovery, WalRecoveryEdit::default());
+        assert_eq!(manifest.flushed_entry_id, 1 << 32);
         assert!(manifest.pending_tails.is_empty() && manifest.handoff_floors.is_empty());
     }
 
@@ -2392,13 +2394,41 @@ mod tests {
         );
     }
 
-    /// Checks the fixtures against shapes that do not know the owner. The fixtures have no series
-    /// indexes or pending tails, the other fields those shapes lack.
+    /// Checks the fixtures against shapes that do not know the owner. It is the only field of the
+    /// fixtures that those shapes lack.
     #[test]
     fn test_region_owner_old_shape_compat() {
         let (edit, manifest) = rewrite_with_old_shapes(REGION_OWNER_DELTA, REGION_OWNER_CHECKPOINT);
         assert_eq!(edit.owner, None);
         assert_eq!(manifest.owner, None);
+    }
+
+    /// An edit shape that knows the WAL recovery fields but not the owner finds the owner among
+    /// the keys left for its flattened fields.
+    #[test]
+    fn test_flattened_old_edit_ignores_owner() {
+        #[derive(Serialize, Deserialize)]
+        struct OldWalRecoveryEdit {
+            #[serde(flatten)]
+            edit: OldRegionEdit,
+            #[serde(flatten)]
+            wal_recovery: WalRecoveryEdit,
+        }
+
+        let frozen = RegionMetaActionList::decode(PENDING_TAILS_DELTA.as_bytes()).unwrap();
+        let [RegionMetaAction::Edit(without_owner)] = frozen.actions.as_slice() else {
+            panic!("unexpected actions: {frozen:?}");
+        };
+        let with_owner = RegionEdit {
+            owner: Some(fixture_owner()),
+            ..without_owner.clone()
+        };
+        let json = serde_json::to_string(&with_owner).unwrap();
+        let old_edit: OldWalRecoveryEdit = serde_json::from_str(&json).unwrap();
+        assert_eq!(old_edit.wal_recovery, without_owner.wal_recovery);
+        let old_json = serde_json::to_string(&old_edit).unwrap();
+        let edit: RegionEdit = serde_json::from_str(&old_json).unwrap();
+        assert_eq!(&edit, without_owner);
     }
 
     #[test]
@@ -2440,9 +2470,23 @@ mod tests {
             assert_eq!(builder.owner, first);
         }
 
-        // The last edit wins, even with a smaller term.
-        builder.apply_edit(6, owner_edit(4));
-        assert_eq!(builder.try_build().unwrap().owner, owner_edit(4).owner);
+        // The last edit replaces the whole owner, even with a smaller term.
+        let last = RegionEdit {
+            owner: Some(RegionOwner {
+                owner_term: 0,
+                node_id: 2,
+                node_epoch: 50,
+            }),
+            ..Default::default()
+        };
+        builder.apply_edit(6, last.clone());
+        let manifest = builder.try_build().unwrap();
+        assert_eq!(manifest.owner, last.owner);
+
+        let mut builder =
+            RegionManifestBuilder::from_shared_manifest(Some(manifest.clone()), Default::default());
+        builder.apply_edit(6, last);
+        assert_eq!(builder.try_build().unwrap(), manifest);
     }
 
     #[test]
