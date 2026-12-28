@@ -455,8 +455,6 @@ impl PrometheusJsonResponse {
         }
         .await;
 
-        let result_type_string = result_type.to_string();
-
         let mut response = match response {
             Ok(resp) => resp,
             Err(err) => {
@@ -464,10 +462,7 @@ impl PrometheusJsonResponse {
                 if err.status_code() == StatusCode::TableNotFound
                     || err.status_code() == StatusCode::TableColumnNotFound
                 {
-                    Self::success(PrometheusResponse::PromData(PromData {
-                        result_type: result_type_string,
-                        ..Default::default()
-                    }))
+                    Self::success(empty_data(result_type))
                 } else {
                     Self::error(err.status_code(), err.output_msg())
                 }
@@ -1009,6 +1004,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::error::TableNotFoundSnafu;
 
     #[tokio::test]
     async fn empty_stream_reads_as_empty_data() {
@@ -1351,6 +1347,37 @@ mod tests {
             json["infos"],
             serde_json::json!(["left info", "right info"])
         );
+    }
+
+    #[tokio::test]
+    async fn missing_table_reads_as_empty_data_while_other_errors_do_not() {
+        let missing = TableNotFoundSnafu {
+            catalog: "greptime",
+            schema: "public",
+            table: "metrics",
+        }
+        .build();
+        let response =
+            PrometheusJsonResponse::from_query_result(Err(missing), None, ValueType::Vector, None)
+                .await;
+
+        assert_eq!(response.status, "success");
+        assert!(response.error.is_none());
+        assert!(response.status_code.is_none());
+        assert_eq!(
+            serde_json::to_value(&response.data).unwrap(),
+            serde_json::json!({"resultType": "vector", "result": []})
+        );
+
+        let other = UnexpectedResultSnafu { reason: "boom" }.build();
+        let response =
+            PrometheusJsonResponse::from_query_result(Err(other), None, ValueType::Vector, None)
+                .await;
+
+        assert_eq!(response.status, "error");
+        assert_eq!(response.error.as_deref(), Some("boom"));
+        assert_eq!(response.error_type.as_deref(), Some("Unexpected"));
+        assert_eq!(response.status_code, Some(StatusCode::Unexpected));
     }
 
     fn sample_histogram() -> NativeHistogram {
