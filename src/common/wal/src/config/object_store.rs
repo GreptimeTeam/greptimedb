@@ -81,8 +81,8 @@ pub struct ObjectStoreWalConfig {
     #[serde(with = "humantime_serde")]
     pub flush_interval: Duration,
     /// How long after its first append a batch may seal in the `durable` mode,
-    /// ahead of the flush interval and while fewer than four creates are in
-    /// flight and fewer than four sealed batches are not indexed yet. Greater
+    /// ahead of the flush interval and while fewer than 16 creates are in
+    /// flight and fewer than 16 sealed batches are not indexed yet. Greater
     /// than 0 and at most
     /// [`flush_interval`](Self::flush_interval), at which no batch seals early
     /// whatever [`durable_batch_wait_adaptive`](Self::durable_batch_wait_adaptive)

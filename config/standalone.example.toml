@@ -478,7 +478,7 @@ overwrite_entry_start_id = false
 
 ## How long after its first append a batch may seal in `durable` mode, ahead of `flush_interval`, defaults to `6250us`.
 ## It must be greater than 0 and at most `flush_interval`. At `flush_interval` no batch seals early, whatever `durable_batch_wait_adaptive` says.
-## A batch seals early only while fewer than four creates are in flight and fewer than four sealed batches are not indexed yet, and only if neither its size nor the timer seals it first. Sealing early can raise the throughput of writers that wait for each acknowledgement, and it can create more objects, so more object requests.
+## A batch seals early only while fewer than 16 creates are in flight and fewer than 16 sealed batches are not indexed yet, and only if neither its size nor the timer seals it first. Sealing early can raise the throughput of writers that wait for each acknowledgement, and it can create more objects, so more object requests.
 ## **It's only used when the provider is `experimental_object_store` and `ack_mode` is `durable`**.
 #+ durable_batch_wait = "6250us"
 
