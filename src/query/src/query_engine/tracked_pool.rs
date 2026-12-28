@@ -22,6 +22,10 @@ use datafusion::execution::memory_pool::{
 };
 use parking_lot::{Mutex, MutexGuard};
 
+/// More shards make every refusal slower, as [`ShardedTrackConsumersPool::report_top`] locks all of
+/// them, and operators that spill are refused repeatedly.
+const SHARDS: usize = 256;
+
 struct TrackedConsumer {
     id: usize,
     name: String,
@@ -39,25 +43,24 @@ struct Shard(Mutex<Vec<TrackedConsumer>>);
 ///
 /// Does what DataFusion's `TrackConsumersPool` does, whose single lock is taken by every
 /// registration, growth and shrink in the process. Scans and PromQL operators make several of
-/// those per block, so the consumers are spread over several locks by ID here. IDs are sequential:
-/// with more shards than live consumers, few consumers share a lock.
+/// those per block, so the consumers are spread over [`SHARDS`] locks by ID here.
 pub(crate) struct ShardedTrackConsumersPool<I> {
     inner: I,
     top: usize,
-    shards: Box<[Shard]>,
+    shards: [Shard; SHARDS],
 }
 
 impl<I: MemoryPool> ShardedTrackConsumersPool<I> {
-    pub(crate) fn new(inner: I, top: usize, shards: usize) -> Self {
+    pub(crate) fn new(inner: I, top: usize) -> Self {
         Self {
             inner,
             top,
-            shards: (0..shards).map(|_| Shard::default()).collect(),
+            shards: std::array::from_fn(|_| Shard::default()),
         }
     }
 
     fn shard(&self, consumer: &MemoryConsumer) -> MutexGuard<'_, Vec<TrackedConsumer>> {
-        self.shards[consumer.id() % self.shards.len()].0.lock()
+        self.shards[consumer.id() % SHARDS].0.lock()
     }
 
     fn update(&self, consumer: &MemoryConsumer, update: impl FnOnce(&mut TrackedConsumer)) {
@@ -226,16 +229,41 @@ mod tests {
             expected.contains("a(can spill: false) consumed 350"),
             "{expected}"
         );
-        // With 2 shards, several consumers share one.
-        for shards in [2, 64] {
-            assert_eq!(
-                expected,
-                refusal(Arc::new(ShardedTrackConsumersPool::new(
-                    StockedGreedyPool::new(1000),
-                    3,
-                    shards
-                )))
-            );
+        assert_eq!(
+            expected,
+            refusal(Arc::new(ShardedTrackConsumersPool::new(
+                StockedGreedyPool::new(1000),
+                3
+            )))
+        );
+    }
+
+    #[test]
+    fn consumers_sharing_a_shard_are_tracked_apart() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(ShardedTrackConsumersPool::new(
+            StockedGreedyPool::new(1000),
+            3,
+        ));
+        let kept = MemoryConsumer::new("kept");
+        let mut dropped = MemoryConsumer::new("dropped");
+        while dropped.id() % SHARDS != kept.id() % SHARDS {
+            dropped = MemoryConsumer::new("dropped");
         }
+        let (kept, dropped) = (kept.register(&pool), dropped.register(&pool));
+        kept.try_grow(100).unwrap();
+        dropped.try_grow(300).unwrap();
+
+        let refusal = || kept.try_grow(1000).unwrap_err().to_string();
+        let kept_line = format!(
+            "kept#{}(can spill: false) consumed 100.0 B",
+            kept.consumer().id()
+        );
+        let message = refusal();
+        assert!(message.contains(&kept_line), "{message}");
+        assert!(message.contains("consumed 300.0 B"), "{message}");
+        drop(dropped);
+        let message = refusal();
+        assert!(message.contains(&kept_line), "{message}");
+        assert!(!message.contains("dropped#"), "{message}");
     }
 }
