@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use api::v1::OpType;
+use common_runtime::JoinHandle;
 use common_telemetry::{debug, error};
 use futures::FutureExt;
 use prometheus::IntGauge;
@@ -33,6 +34,7 @@ use crate::error::{
     RejectWriteInStagingSnafu, RejectWriteSnafu, Result, UnacknowledgedWriteSnafu,
     WorkerStoppedSnafu,
 };
+use crate::memtable::bulk::part::BulkPart;
 use crate::metrics;
 use crate::metrics::{
     WRITE_APPLY_BATCHES, WRITE_DRAIN_ELAPSED, WRITE_REJECT_TOTAL, WRITE_ROWS_TOTAL,
@@ -46,6 +48,9 @@ use crate::request::{
 use crate::sst::FormatType;
 use crate::wal::{Wal, WalTicket};
 use crate::worker::{RegionWorkerLoop, WorkerId};
+
+/// Number of write batches in flight of a worker that convert their rows to columns at a time.
+const MAX_CONVERSIONS: usize = 4;
 
 /// Checks the lease and staging directive once when opening a write context.
 /// Each request still checks the directive and partition version before enqueueing.
@@ -85,8 +90,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         self.drain_writes(DrainReason::Synchronous).await;
     }
 
-    /// Takes the write requests of a batch without DDL requests and applies the writes whose
-    /// WAL append has completed. The others stay in flight.
+    /// Takes the write requests of a batch without DDL requests and applies the writes that are
+    /// ready. The others stay in flight.
     pub(crate) async fn pipeline_write_requests(
         &mut self,
         write_requests: &mut Vec<SenderWriteRequest>,
@@ -133,20 +138,22 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     }
 
     /// Applies the front write in flight, whose append completed with `result`, and the writes
-    /// behind it whose append has completed.
+    /// behind it that are ready.
     pub(crate) async fn apply_front_write(&mut self, result: Option<Result<AppendBatchResponse>>) {
         // Safety: the caller waited for the front write.
         let write = self.inflight_writes.queue.pop_front().unwrap();
         let mut writes = vec![(write, result)];
         self.inflight_writes.take_ready(&mut writes);
         self.apply_writes(writes).await;
+        self.inflight_writes.start_conversions();
     }
 
-    /// Applies the writes at the front of the queue whose append has completed.
+    /// Applies the writes at the front of the queue that are ready.
     async fn apply_ready_writes(&mut self) {
         let mut writes = Vec::new();
         self.inflight_writes.take_ready(&mut writes);
         self.apply_writes(writes).await;
+        self.inflight_writes.start_conversions();
     }
 
     /// Prepares the write requests and submits their WAL entries. The writes wait in flight
@@ -343,7 +350,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     }
 
     /// Submits stalled write requests whose regions no longer need to stall, and applies the
-    /// writes whose WAL append has completed. The others stay in flight.
+    /// writes that are ready. The others stay in flight.
     pub(crate) async fn pipeline_stalled_requests(&mut self) {
         let region_ids = self
             .stalled_requests
@@ -800,15 +807,17 @@ impl<S> RegionWorkerLoop<S> {
         }
     }
 
-    /// Fails the waiters of writes whose WAL append completed at or after their region's Leader
-    /// deadline. The writes still go to the memtables, as their entries are in the WAL.
+    /// Fails the waiters of writes that the worker applies at or after their region's Leader
+    /// deadline. Applying a write waits for its WAL append and its conversion, and a Leader grant
+    /// that arrives before that counts. The writes still go to the memtables, as their entries are
+    /// in the WAL.
     fn fail_writes_after_lease_expiry(&self, region_ctxs: &mut HashMap<RegionId, RegionWriteCtx>) {
         if !self.node_lease.is_enabled() {
             return;
         }
         let now = self.node_lease.now();
         for (region_id, region_ctx) in region_ctxs.iter_mut() {
-            // A Leader grant may have extended the deadline during the append.
+            // A Leader grant may have extended the deadline while the write was in flight.
             let expired = region_ctx.lease.as_ref().is_some_and(|(region, deadline)| {
                 now >= *deadline && now >= region.manifest_ctx.leader_deadline.get()
             });
@@ -897,8 +906,70 @@ struct InFlightWrite {
     ticket: Option<WalTicket>,
     submitted_at: Instant,
     worker_id: WorkerId,
-    charge: Charge,
+    charge: Arc<Charge>,
+    conversion: Conversion,
     batches: IntGauge,
+}
+
+/// Conversion of the rows of a write to columns while it is in flight.
+enum Conversion {
+    /// No conversion was free for the write yet.
+    Undecided,
+    /// The conversion has started and the contexts of the write do not have its parts yet.
+    Running(JoinHandle<ConvertedParts>),
+    /// No conversion starts for the write, or its conversion has finished and the contexts have
+    /// their parts.
+    Settled,
+}
+
+/// Converted mutations of the contexts of a write.
+type ConvertedParts = Vec<(RegionId, Vec<Result<(BulkPart, bool)>>)>;
+
+impl InFlightWrite {
+    /// Starts to convert the rows that [RegionWriteCtx::start_conversion] allows. Returns whether
+    /// a conversion started.
+    fn start_conversion(&mut self) -> bool {
+        self.conversion = Conversion::Settled;
+        let conversions = self
+            .region_ctxs
+            .iter_mut()
+            .filter_map(|(region_id, ctx)| Some((*region_id, ctx.start_conversion()?)))
+            .collect::<Vec<_>>();
+        if conversions.is_empty() {
+            return false;
+        }
+        let charge = self.charge.clone();
+        let conversion = common_runtime::spawn_blocking_global(move || {
+            // The rows count until the conversion ends, even if the write is dropped before.
+            let _charge = charge;
+            conversions
+                .into_iter()
+                .map(|(region_id, convert)| (region_id, convert()))
+                .collect()
+        });
+        self.conversion = Conversion::Running(conversion);
+        true
+    }
+
+    /// Waits until the write is ready: its conversion has ended, if one has started, and its
+    /// append has completed. Returns the result of the append, `None` if it has no WAL entry.
+    ///
+    /// The caller may drop the future before it completes and call this again.
+    async fn wait_ready(&mut self) -> Option<Result<AppendBatchResponse>> {
+        if let Conversion::Running(conversion) = &mut self.conversion {
+            let parts = conversion.await.unwrap();
+            self.conversion = Conversion::Settled;
+            for (region_id, parts) in parts {
+                // Safety: The conversion has parts of the contexts of this write only.
+                let region_ctx = self.region_ctxs.get_mut(&region_id).unwrap();
+                region_ctx.finish_conversion(parts);
+            }
+        }
+        match self.ticket.as_mut() {
+            None => None,
+            Some(ticket) => Some(ticket.as_mut().await),
+        }
+    }
 }
 
 impl Drop for InFlightWrite {
@@ -915,9 +986,9 @@ impl Drop for InFlightWrite {
 /// A write taken from the queue with the result of its append, `None` if it has no WAL entry.
 type CompletedWrite = (InFlightWrite, Option<Result<AppendBatchResponse>>);
 
-/// What a write counts toward the write buffer limits until it is dropped. A write drops it after
-/// the memtables take its rows, and the limits read it before the memtable usage, so they may
-/// count a row twice for a moment but never miss it.
+/// What a write counts toward the write buffer limits until the write and its conversion are
+/// dropped. A write is dropped after the memtables take its rows, and the limits read this before
+/// the memtable usage, so they may count a row twice for a moment but never miss it.
 struct Charge {
     /// The regions the write has requests of, with the estimated size of the requests.
     regions: Vec<(MitoRegionRef, usize)>,
@@ -991,44 +1062,67 @@ impl InFlightWrites {
     fn push_back(
         &mut self,
         region_ctxs: HashMap<RegionId, RegionWriteCtx>,
-        ticket: Option<WalTicket>,
+        mut ticket: Option<WalTicket>,
         submitted_at: Instant,
         charge: Charge,
     ) {
+        let completed = ticket.as_mut().and_then(|ticket| ticket.now_or_never());
+        let conversion = match completed {
+            // There is no append to wait for, as for every write in the `enqueued` mode.
+            Some(result) => {
+                ticket = Some(Box::pin(std::future::ready(result)));
+                Conversion::Settled
+            }
+            None => Conversion::Undecided,
+        };
         self.batches.inc();
         self.queue.push_back(InFlightWrite {
             region_ctxs,
             ticket,
             submitted_at,
             worker_id: self.worker_id,
-            charge,
+            charge: Arc::new(charge),
+            conversion,
             batches: self.batches.clone(),
         });
+        self.start_conversions();
     }
 
-    /// Moves the writes at the front of the queue whose append has completed to `writes`.
+    /// Starts to convert the rows of the earliest undecided writes in flight, while fewer than
+    /// [MAX_CONVERSIONS] conversions run.
+    fn start_conversions(&mut self) {
+        let mut num_running = 0;
+        // The writes are decided in this order, so every running conversion is in front of the
+        // first undecided write and has been counted there.
+        for write in &mut self.queue {
+            if num_running >= MAX_CONVERSIONS {
+                break;
+            }
+            let is_running = match &write.conversion {
+                Conversion::Undecided => write.start_conversion(),
+                Conversion::Running(conversion) => !conversion.is_finished(),
+                Conversion::Settled => false,
+            };
+            num_running += usize::from(is_running);
+        }
+    }
+
+    /// Moves the writes at the front of the queue that are ready to `writes`.
     fn take_ready(&mut self, writes: &mut Vec<CompletedWrite>) {
         while let Some(front) = self.queue.front_mut() {
-            let result = match front.ticket.as_mut() {
-                None => None,
-                Some(ticket) => match ticket.as_mut().now_or_never() {
-                    Some(result) => Some(result),
-                    None => break,
-                },
+            let Some(result) = front.wait_ready().now_or_never() else {
+                break;
             };
             writes.push((self.queue.pop_front().unwrap(), result));
         }
     }
 
-    /// Waits for the append of the front write, and stays pending while the queue is empty.
+    /// Waits until the front write is ready, and stays pending while the queue is empty.
     /// The front write stays in the queue.
     pub(crate) async fn wait_front(&mut self) -> Option<Result<AppendBatchResponse>> {
         match self.queue.front_mut() {
             None => std::future::pending().await,
-            Some(write) => match write.ticket.as_mut() {
-                None => None,
-                Some(ticket) => Some(ticket.as_mut().await),
-            },
+            Some(write) => write.wait_ready().await,
         }
     }
 }
@@ -2038,6 +2132,149 @@ pub(crate) mod tests {
             ),
             "unexpected error: {source:?}"
         );
+    }
+
+    /// The rows of a conversion that outlives its write still count toward the write buffer.
+    #[tokio::test]
+    async fn test_dropped_write_counts_until_its_conversion_ends() {
+        let engine_bytes = Arc::new(AtomicUsize::new(0));
+        let batches = IntGauge::new("test_converting_batches", "test").unwrap();
+        let mut writes = InFlightWrites::new(7, engine_bytes.clone(), batches);
+        let region_id = RegionId::new(1, 1);
+        let version_control = Arc::new(VersionControlBuilder::new().build());
+        let mut barrier = crate::region_write_ctx::test_hooks::arm_conversion_barrier(
+            region_id,
+            version_control.clone(),
+        );
+        let provider = Provider::object_store_provider(region_id, "wal".to_string());
+        let (ctx, mut rx) =
+            new_region_ctx_with_provider(region_id, &version_control, provider, false);
+        let mut charge = Charge::new(Vec::new(), engine_bytes.clone());
+        charge.total = 100;
+        engine_bytes.store(100, Ordering::Relaxed);
+        let ctxs = HashMap::from([(region_id, ctx)]);
+        let ticket: WalTicket = Box::pin(std::future::pending());
+        writes.push_back(ctxs, Some(ticket), Instant::now(), charge);
+        tokio::time::timeout(Duration::from_secs(10), barrier.wait_until_reached())
+            .await
+            .expect("no conversion started");
+
+        drop(writes);
+        assert!(rx.try_recv().unwrap().is_err());
+        assert_eq!(100, engine_bytes.load(Ordering::Relaxed));
+        barrier.release();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while engine_bytes.load(Ordering::Relaxed) != 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    /// Free conversions go to the earliest writes that have rows to convert, also if their append
+    /// has completed since their submission. Such a write is not ready before its conversion ends.
+    #[tokio::test]
+    async fn test_completed_append_starts_a_conversion() {
+        let engine_bytes = Arc::new(AtomicUsize::new(0));
+        let batches = IntGauge::new("test_undecided_batches", "test").unwrap();
+        let mut writes = InFlightWrites::new(7, engine_bytes.clone(), batches);
+        let [converting, completed, waiting] = [1, 2, 3].map(|number| RegionId::new(1, number));
+        let version_control = Arc::new(VersionControlBuilder::new().build());
+        let [mut converting_barrier, mut completed_barrier] =
+            [converting, completed].map(|region_id| {
+                crate::region_write_ctx::test_hooks::arm_conversion_barrier(
+                    region_id,
+                    version_control.clone(),
+                )
+            });
+        let mut tickets = Vec::new();
+        for region_id in [converting; MAX_CONVERSIONS]
+            .into_iter()
+            .chain([completed, waiting, waiting, waiting])
+        {
+            // The last write but one has nothing to convert.
+            let provider = if tickets.len() == MAX_CONVERSIONS + 2 {
+                Provider::raft_engine_provider(region_id.as_u64())
+            } else {
+                Provider::object_store_provider(region_id, "wal".to_string())
+            };
+            let (ctx, _) =
+                new_region_ctx_with_provider(region_id, &version_control, provider, false);
+            let (ticket, pending) = oneshot::channel();
+            if tickets.len() == MAX_CONVERSIONS + 3 {
+                // The append of the last write completes before its submission returns.
+                assert!(ticket.send(Ok(AppendBatchResponse::default())).is_ok());
+            } else {
+                tickets.push(ticket);
+            }
+            writes.push_back(
+                HashMap::from([(region_id, ctx)]),
+                Some(Box::pin(async move { pending.await.unwrap() })),
+                Instant::now(),
+                Charge::new(Vec::new(), engine_bytes.clone()),
+            );
+        }
+
+        let states = |writes: &InFlightWrites| {
+            let state = |write: &InFlightWrite| match write.conversion {
+                Conversion::Undecided => 'u',
+                Conversion::Running(_) => 'r',
+                Conversion::Settled => 's',
+            };
+            writes.queue.iter().map(state).collect::<String>()
+        };
+        for ticket in tickets.drain(..=MAX_CONVERSIONS) {
+            assert!(ticket.send(Ok(AppendBatchResponse::default())).is_ok());
+        }
+        writes.start_conversions();
+        assert_eq!("rrrruuus", states(&writes));
+
+        converting_barrier.release();
+        wait_conversions(&writes, MAX_CONVERSIONS).await;
+        writes.start_conversions();
+        assert_eq!("rrrrrrss", states(&writes));
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            completed_barrier.wait_until_reached(),
+        )
+        .await
+        .expect("no conversion started");
+        let mut ready = Vec::new();
+        writes.take_ready(&mut ready);
+        assert_eq!(MAX_CONVERSIONS, ready.len());
+
+        completed_barrier.release();
+        wait_conversions(&writes, 1).await;
+        writes.take_ready(&mut ready);
+        assert_eq!(MAX_CONVERSIONS + 1, ready.len());
+
+        for ticket in tickets {
+            assert!(ticket.send(Ok(AppendBatchResponse::default())).is_ok());
+        }
+        while !writes.is_empty() {
+            let result = tokio::time::timeout(Duration::from_secs(10), writes.wait_front())
+                .await
+                .unwrap();
+            ready.push((writes.queue.pop_front().unwrap(), result));
+        }
+        assert!(
+            ready
+                .iter()
+                .all(|(_, result)| matches!(result, Some(Ok(_))))
+        );
+    }
+
+    /// Waits until the conversions of the first `n` writes have ended.
+    async fn wait_conversions(writes: &InFlightWrites, n: usize) {
+        let is_finished = |write: &InFlightWrite| matches!(&write.conversion, Conversion::Running(conversion) if conversion.is_finished());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !writes.queue.iter().take(n).all(is_finished) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     async fn check_wal_failure(
