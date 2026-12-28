@@ -245,7 +245,7 @@ async fn owner_survives_checkpoint_on_reopen_and_follower_install() {
     manager.update(owner_action, false).await.unwrap();
     for _ in 0..4 {
         manager.update(nop_action(), false).await.unwrap();
-        wait_for_manifest_checkpoint(&manager).await;
+        manager.wait_for_pending_checkpoint().await;
     }
 
     // Only the checkpoint carries the owner, and a delta follows the checkpoint.

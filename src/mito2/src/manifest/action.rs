@@ -132,7 +132,7 @@ pub struct RegionOwner {
     pub owner_term: u64,
     /// Id of the datanode that wrote the term.
     pub node_id: u64,
-    /// Epoch of the datanode process that wrote the term, which grows when the node restarts.
+    /// Epoch that identifies the datanode process that wrote the term.
     pub node_epoch: u64,
 }
 
@@ -2379,15 +2379,14 @@ mod tests {
         assert_eq!(edit.owner, Some(fixture_owner()));
         assert_eq!(actions.encode().unwrap(), delta.as_bytes());
 
-        let checkpoint = REGION_OWNER_CHECKPOINT.trim_end();
-        let decoded = RegionCheckpoint::decode(checkpoint.as_bytes()).unwrap();
+        let decoded = RegionCheckpoint::decode(REGION_OWNER_CHECKPOINT.as_bytes()).unwrap();
         assert_eq!(
             decoded.checkpoint.as_ref().unwrap().owner,
             Some(fixture_owner())
         );
         let encoded: serde_json::Value =
             serde_json::from_slice(&decoded.encode().unwrap()).unwrap();
-        let frozen: serde_json::Value = serde_json::from_str(checkpoint).unwrap();
+        let frozen: serde_json::Value = serde_json::from_str(REGION_OWNER_CHECKPOINT).unwrap();
         assert_eq!(
             encoded["checkpoint"]["owner"],
             frozen["checkpoint"]["owner"]
@@ -2431,20 +2430,45 @@ mod tests {
         assert_eq!(&edit, without_owner);
     }
 
+    /// Returns an edit whose owner differs from that of `owner_edit` in every value and has the
+    /// smallest term.
+    fn other_owner_edit() -> RegionEdit {
+        RegionEdit {
+            owner: Some(RegionOwner {
+                owner_term: 0,
+                node_id: 2,
+                node_epoch: 50,
+            }),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn test_owner_changes_only_when_an_edit_carries_it() {
         let mut builder = manifest_builder();
+        let mut metadata = builder.metadata.as_deref().unwrap().clone();
+        metadata.schema_version += 1;
         let change = RegionChange {
-            metadata: builder.metadata.clone().unwrap(),
+            metadata: metadata.into(),
             sst_format: FormatType::PrimaryKey,
             append_mode: None,
         };
         let partition_expr_change = RegionPartitionExprChange {
-            partition_expr: None,
+            partition_expr: Some("expr".to_string()),
         };
+        let files = [FileId::random(), FileId::random()].map(|file_id| FileMeta {
+            file_id,
+            ..Default::default()
+        });
         let first = owner_edit(5).owner;
 
-        builder.apply_edit(1, owner_edit(5));
+        builder.apply_edit(
+            1,
+            RegionEdit {
+                files_to_add: files.iter().cloned().map(Into::into).collect(),
+                ..owner_edit(5)
+            },
+        );
         assert_eq!(builder.owner, first);
         builder.apply_edit(2, RegionEdit::default());
         assert_eq!(builder.owner, first);
@@ -2453,12 +2477,12 @@ mod tests {
         builder.apply_partition_expr_change(4, partition_expr_change);
         assert_eq!(builder.owner, first);
         for kind in [
+            TruncateKind::Partial {
+                files_to_remove: files[..1].to_vec(),
+            },
             TruncateKind::All {
                 truncated_entry_id: 1,
                 truncated_sequence: 1,
-            },
-            TruncateKind::Partial {
-                files_to_remove: vec![],
             },
         ] {
             let truncate = RegionTruncate {
@@ -2471,29 +2495,21 @@ mod tests {
         }
 
         // The last edit replaces the whole owner, even with a smaller term.
-        let last = RegionEdit {
-            owner: Some(RegionOwner {
-                owner_term: 0,
-                node_id: 2,
-                node_epoch: 50,
-            }),
-            ..Default::default()
-        };
-        builder.apply_edit(6, last.clone());
+        builder.apply_edit(6, other_owner_edit());
         let manifest = builder.try_build().unwrap();
-        assert_eq!(manifest.owner, last.owner);
+        assert_eq!(manifest.owner, other_owner_edit().owner);
 
         let mut builder =
             RegionManifestBuilder::from_shared_manifest(Some(manifest.clone()), Default::default());
-        builder.apply_edit(6, last);
+        builder.apply_edit(6, other_owner_edit());
         assert_eq!(builder.try_build().unwrap(), manifest);
     }
 
     #[test]
     fn test_split_takes_the_last_owner() {
-        let edits = [owner_edit(5), owner_edit(4), RegionEdit::default()];
+        let edits = [owner_edit(5), other_owner_edit(), RegionEdit::default()];
         let actions = RegionMetaActionList::new(edits.map(RegionMetaAction::Edit).into());
         let (_, _, edit) = actions.split_region_change_and_edit();
-        assert_eq!(edit.owner, owner_edit(4).owner);
+        assert_eq!(edit.owner, other_owner_edit().owner);
     }
 }
