@@ -265,7 +265,7 @@ impl WriteCache {
             .dest_path_provider
             .build_sst_file_path(region_file_id);
         let mut result = self
-            .upload_file(
+            .upload_with_cancellation(
                 parquet_key,
                 &remote_path,
                 remote_store,
@@ -429,7 +429,7 @@ impl WriteCache {
                 });
             let start = Instant::now();
             if let Err(e) = self
-                .upload_file(
+                .upload_with_cancellation(
                     parquet_key,
                     &parquet_path,
                     remote_store,
@@ -474,6 +474,8 @@ impl WriteCache {
                             write_buffer_size: DEFAULT_WRITE_BUFFER_SIZE,
                         },
                         context.cancellation.as_ref(),
+                        #[cfg(feature = "enterprise")]
+                        None,
                     )
                     .await
                 {
@@ -516,31 +518,19 @@ impl WriteCache {
         remote_store: &ObjectStore,
         options: UploadOptions,
     ) -> Result<()> {
-        self.upload_with_cancellation(index_key, upload_path, remote_store, options, None)
-            .await
-    }
-
-    async fn upload_with_cancellation(
-        &self,
-        index_key: IndexKey,
-        upload_path: &str,
-        remote_store: &ObjectStore,
-        options: UploadOptions,
-        cancellation: Option<&CancellationToken>,
-    ) -> Result<()> {
-        self.upload_file(
+        self.upload_with_cancellation(
             index_key,
             upload_path,
             remote_store,
             options,
-            cancellation,
+            None,
             #[cfg(feature = "enterprise")]
             None,
         )
         .await
     }
 
-    async fn upload_file(
+    async fn upload_with_cancellation(
         &self,
         index_key: IndexKey,
         upload_path: &str,
@@ -711,6 +701,8 @@ impl NarthexUpload {
                     write_buffer_size: DEFAULT_WRITE_BUFFER_SIZE,
                 },
                 self.cancellation.as_ref(),
+                #[cfg(feature = "enterprise")]
+                None,
             )
             .await
     }
@@ -921,6 +913,8 @@ mod tests {
                     write_buffer_size: ReadableSize::kb(1),
                 },
                 Some(&cancellation),
+                #[cfg(feature = "enterprise")]
+                None,
             )
             .await;
         assert!(matches!(
