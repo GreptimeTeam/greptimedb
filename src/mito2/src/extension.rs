@@ -28,7 +28,7 @@ use crate::read::range::RowGroupIndex;
 use crate::read::scan_region::{ScanRegion, StreamContext, file_in_range};
 use crate::read::scan_util::PartitionMetrics;
 use crate::read::stream::ScanBatchStream;
-use crate::region::version::VersionRef;
+use crate::region::version::{VersionControlData, VersionRef};
 use crate::region::{MitoRegion, MitoRegionRef};
 use crate::sst::FormatType;
 use crate::sst::file::{FileMeta, overlaps};
@@ -241,10 +241,9 @@ impl MitoRegion {
         let upper = request
             .memtable_max_sequence
             .context(StaleLeaderViewSnafu { region_id })?;
-        let current = self.version_control.current();
+        let current = self.leader_read_version()?;
         let version = current.version;
-        if self.region_role() != RegionRole::Leader
-            || version.flushed_sequence != flushed_sequence
+        if version.flushed_sequence != flushed_sequence
             || version.metadata.schema_version != schema_version
             || version.options.sst_format != Some(FormatType::Narthex)
             || current.committed_sequence < upper
@@ -270,14 +269,7 @@ impl MitoRegion {
 
     /// Captures both file lists and the unflushed tail from one version.
     pub fn capture_narthex_sources(&self, time: TimestampRange) -> Result<NarthexSources> {
-        let current = self.version_control.current();
-        // A file-only view has no later tail read to catch a demotion.
-        ensure!(
-            self.region_role() == RegionRole::Leader,
-            StaleLeaderViewSnafu {
-                region_id: self.region_id()
-            }
-        );
+        let current = self.leader_read_version()?;
         let version = current.version;
         version.ensure_no_pending_tails()?;
         ensure!(
@@ -335,6 +327,19 @@ impl MitoRegion {
             flushed_sequence: version.flushed_sequence,
             committed_sequence: current.committed_sequence,
         })
+    }
+
+    /// Catchup installs its edit before promoting the follower. A separate role
+    /// check could pair the pre-catchup version with the new leader role.
+    fn leader_read_version(&self) -> Result<VersionControlData> {
+        let (current, state) = self.version_control.current_with_state(&self.manifest_ctx);
+        ensure!(
+            state.reported_role() == RegionRole::Leader,
+            StaleLeaderViewSnafu {
+                region_id: self.region_id()
+            }
+        );
+        Ok(current)
     }
 }
 
