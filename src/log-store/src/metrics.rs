@@ -400,8 +400,30 @@ object_store_wal_metrics! {
     )
     .unwrap();
 
+    /// Number of object store logstores that currently allow `durable` batches
+    /// to seal before the flush interval ends, during a test or not. A store in
+    /// the `enqueued` mode or with `durable_batch_wait` at `flush_interval`
+    /// never counts, whatever `durable_batch_wait_adaptive` says. Without
+    /// `durable_batch_wait_adaptive`, any other store always counts. A poisoned
+    /// store does not count.
+    pub static ref METRIC_OBJECT_STORE_WAL_EARLY_SEAL_ALLOWED: IntGauge = register_int_gauge!(
+        "greptime_logstore_object_store_wal_early_seal_allowed",
+        "object store logstores that currently allow batches to seal before the flush interval ends",
+    )
+    .unwrap();
+
+    /// Number of object store logstores that are testing whether early sealing
+    /// raises the throughput. Such a store also counts in
+    /// [`METRIC_OBJECT_STORE_WAL_EARLY_SEAL_ALLOWED`] during the parts of the
+    /// test that seal early.
+    pub static ref METRIC_OBJECT_STORE_WAL_EARLY_SEAL_TESTING: IntGauge = register_int_gauge!(
+        "greptime_logstore_object_store_wal_early_seal_testing",
+        "object store logstores that are testing whether sealing batches early raises the throughput",
+    )
+    .unwrap();
+
     /// Counter of appends the object store logstore rejected while its
-    /// backlog is refused, see the gauge above. They take no entry id and
+    /// backlog is refused, see [`METRIC_OBJECT_STORE_WAL_FAILING`]. They take no entry id and
     /// fail with a retryable error. Releases of dropped regions failed in
     /// that state count too; their records wait for the next object.
     pub static ref METRIC_OBJECT_STORE_WAL_REJECTED_APPENDS_TOTAL: IntCounter = register_int_counter!(

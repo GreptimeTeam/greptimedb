@@ -40,6 +40,7 @@ pin-project.workspace = true
 prometheus.workspace = true
 prost.workspace = true
 raft-engine.workspace = true
+rand.workspace = true
 rskafka.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -55,5 +56,4 @@ common-meta = { workspace = true, features = ["testing"] }
 common-test-util.workspace = true
 common-wal = { workspace = true, features = ["testing"] }
 object-store = { workspace = true, features = ["testing"] }
-rand.workspace = true
 rskafka = { workspace = true, features = ["unstable-fuzzing"] }
