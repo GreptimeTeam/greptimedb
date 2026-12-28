@@ -80,6 +80,25 @@ pub struct ObjectStoreWalConfig {
     /// [`MIN_FLUSH_INTERVAL`], defaults to 100ms.
     #[serde(with = "humantime_serde")]
     pub flush_interval: Duration,
+    /// How long after its first append a batch may seal in the `durable` mode,
+    /// ahead of the flush interval and while fewer than four creates are in
+    /// flight and fewer than four sealed batches are not indexed yet. Greater
+    /// than 0 and at most
+    /// [`flush_interval`](Self::flush_interval), at which no batch seals early
+    /// whatever [`durable_batch_wait_adaptive`](Self::durable_batch_wait_adaptive)
+    /// says. The size limit or the flush interval may seal the batch first.
+    /// Defaults to 6250us.
+    #[serde(with = "humantime_serde")]
+    pub durable_batch_wait: Duration,
+    /// Whether tests at run time decide if batches may seal after
+    /// [`durable_batch_wait`](Self::durable_batch_wait). Each comparison of a
+    /// test uses two rates of appended bytes: both leave out the 100 ms with the
+    /// most bytes on each side, and one also caps other large bursts, so they
+    /// can differ from the total bytes per second. Early sealing switches on for
+    /// a time only after a test in which the same rate was more than 1.15 times
+    /// as high with it in three comparisons. When false, batches may seal early
+    /// at any time, whether or not that raises the throughput. Defaults to true.
+    pub durable_batch_wait_adaptive: bool,
     /// The max size of a single batch object, defaults to 8MiB.
     pub max_batch_bytes: ReadableSize,
     /// When an append returns, defaults to `durable`.
@@ -108,6 +127,8 @@ impl Default for ObjectStoreWalConfig {
             storage_provider: String::new(),
             prefix: "wal".to_string(),
             flush_interval: Duration::from_millis(100),
+            durable_batch_wait: Duration::from_micros(6250),
+            durable_batch_wait_adaptive: true,
             max_batch_bytes: ReadableSize::mb(8),
             ack_mode: AckMode::Durable,
             max_unpersisted_bytes: ReadableSize::mb(64),
@@ -136,15 +157,25 @@ impl fmt::Display for InvalidSetting {
 }
 
 impl ObjectStoreWalConfig {
-    /// Validates the flush interval and the sizes and age that bound batches
-    /// and the unpersisted backlog. The prefix is validated by
-    /// [`validate_prefix`](Self::validate_prefix).
+    /// Validates the flush interval, the durable batch wait and the sizes and
+    /// age that bound batches and the unpersisted backlog. The prefix is
+    /// validated by [`validate_prefix`](Self::validate_prefix).
     pub fn validate(&self) -> Result<(), InvalidSetting> {
         if self.flush_interval < MIN_FLUSH_INTERVAL {
             return Err(InvalidSetting {
                 field: "flush_interval",
                 value: format!("{:?}", self.flush_interval),
                 reason: format!("must be at least {MIN_FLUSH_INTERVAL:?}"),
+            });
+        }
+        if self.durable_batch_wait.is_zero() || self.durable_batch_wait > self.flush_interval {
+            return Err(InvalidSetting {
+                field: "durable_batch_wait",
+                value: format!("{:?}", self.durable_batch_wait),
+                reason: format!(
+                    "must be greater than 0 and at most flush_interval ({:?})",
+                    self.flush_interval
+                ),
             });
         }
         if self.max_batch_bytes.as_bytes() == 0 {
@@ -173,7 +204,7 @@ impl ObjectStoreWalConfig {
 
     /// Validates the public root prefix without changing its stored identity.
     /// Other WAL settings are irrelevant to metasrv; [`validate`](Self::validate)
-    /// checks the flush interval and the limits.
+    /// checks the intervals and the limits.
     pub fn validate_prefix(&self) -> Result<(), &'static str> {
         let prefix = self.prefix.trim();
         if prefix.is_empty() {
@@ -244,6 +275,12 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(Ok(()), config.validate());
+        // Early sealing is off when the wait is the flush interval.
+        let config = ObjectStoreWalConfig {
+            durable_batch_wait: Duration::from_millis(100),
+            ..Default::default()
+        };
+        assert_eq!(Ok(()), config.validate());
         // The prefix is left to `validate_prefix`.
         let config = ObjectStoreWalConfig {
             prefix: "/absolute".to_string(),
@@ -258,6 +295,20 @@ mod tests {
                     ..Default::default()
                 },
                 r#"flush_interval = "9ms": must be at least 10ms"#,
+            ),
+            (
+                ObjectStoreWalConfig {
+                    durable_batch_wait: Duration::ZERO,
+                    ..Default::default()
+                },
+                r#"durable_batch_wait = "0ns": must be greater than 0 and at most flush_interval (100ms)"#,
+            ),
+            (
+                ObjectStoreWalConfig {
+                    durable_batch_wait: Duration::from_millis(101),
+                    ..Default::default()
+                },
+                r#"durable_batch_wait = "101ms": must be greater than 0 and at most flush_interval (100ms)"#,
             ),
             (
                 ObjectStoreWalConfig {

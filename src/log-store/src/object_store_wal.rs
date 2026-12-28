@@ -104,6 +104,7 @@
 
 mod batch;
 mod catalog;
+mod early_seal;
 mod format;
 mod history;
 mod index;
