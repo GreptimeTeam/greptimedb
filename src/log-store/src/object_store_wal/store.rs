@@ -103,8 +103,6 @@ const MAX_PENDING_APPEND_BYTES: usize = 128 * 1024 * 1024;
 /// append small against [`MAX_PENDING_APPEND_BYTES`], so that several can be
 /// pending at a time.
 const MAX_APPEND_BYTES: usize = 8 * 1024 * 1024;
-const MAX_IN_FLIGHT_CREATES: usize = 16;
-const MAX_IN_FLIGHT_DELETES: usize = MAX_IN_FLIGHT_CREATES;
 /// Delay before retrying a transiently failed enqueued create, and the initial
 /// delay for retained releases after a durable rollback.
 const CREATE_RETRY_DELAY: Duration = Duration::from_millis(100);
@@ -126,12 +124,6 @@ const FLUSH_DESCRIPTOR_THRESHOLD: usize = if cfg!(test) { 8 } else { 1 << 20 };
 const LONG_HISTORY_STALL: Duration = Duration::from_secs(300);
 /// Regions that the warning about a long history lists at most.
 const MAX_LOGGED_REGIONS: usize = 10;
-/// Number of sealed batches that may wait to be created or indexed. One
-/// admission can seal two batches, the open batch before an append that would
-/// exhaust its positions and the append's own batch, so the actor admits an
-/// append only while two more fit and holds it back otherwise: a stalled
-/// object store holds callers back instead of growing the backlog.
-const MAX_SEALED_BATCHES: usize = 2 * MAX_IN_FLIGHT_CREATES;
 /// Number of objects whose footers recovery fetches at a time. On S3 an
 /// object costs two reads, its header and its tail, tens of milliseconds per
 /// lane however many vCPUs the node has, and recovery time scales with objects
@@ -142,6 +134,32 @@ const MAX_SEALED_BATCHES: usize = 2 * MAX_IN_FLIGHT_CREATES;
 /// [`crate::object_store_wal::index::RECOVERY_TAIL_WINDOW`], 4 MiB in all.
 const RECOVERY_CONCURRENCY: usize = 64;
 
+/// The limits of the upload queue, all derived from
+/// [`max_in_flight_creates`](ObjectStoreWalConfig::max_in_flight_creates).
+#[derive(Debug, Clone, Copy)]
+struct UploadLimits {
+    /// Creates in flight.
+    creates: usize,
+    /// Deletes in flight.
+    deletes: usize,
+    /// Sealed batches that may wait to be created or indexed. One admission
+    /// can seal two batches, the open batch before an append that would
+    /// exhaust its positions and the append's own batch, so the actor admits an
+    /// append only while two more fit and holds it back otherwise: a stalled
+    /// object store holds callers back instead of growing the backlog.
+    sealed_batches: usize,
+}
+
+impl UploadLimits {
+    const fn new(max_in_flight_creates: usize) -> Self {
+        Self {
+            creates: max_in_flight_creates,
+            deletes: max_in_flight_creates,
+            sealed_batches: 2 * max_in_flight_creates,
+        }
+    }
+}
+
 /// A log store over the immutable WAL objects under one prefix.
 ///
 /// Appends are admitted into an open batch. A background actor seals the batch
@@ -149,12 +167,14 @@ const RECOVERY_CONCURRENCY: usize = 64;
 /// `durable` mode earlier, see
 /// [`durable_batch_wait`](ObjectStoreWalConfig::durable_batch_wait), and creates
 /// the object under the next sequence while it keeps admitting entries into the
-/// next batch; up to [`MAX_IN_FLIGHT_CREATES`] creates run at a time.
+/// next batch; up to
+/// [`max_in_flight_creates`](ObjectStoreWalConfig::max_in_flight_creates)
+/// creates run at a time.
 /// Objects are indexed in the catalog in sequence order. In the `durable`
 /// acknowledgement mode an append returns once its object is durable and
 /// indexed, so an acknowledged entry never has a missing predecessor; in the
 /// `enqueued` mode it returns on admission and the object is created in the
-/// background. While [`MAX_SEALED_BATCHES`] batches
+/// background. While twice as many batches as `max_in_flight_creates`
 /// wait to become durable no append is admitted, in the `durable` mode an
 /// append waits while the pending ones leave it too little of 128 MiB, and in
 /// the `enqueued` mode appends are rejected while the object store refuses the
@@ -519,6 +539,7 @@ impl ObjectStoreLogStore {
             lease_expirations: lease_expirations.clone(),
             append_rx,
             ack_mode: config.ack_mode,
+            limits: UploadLimits::new(config.max_in_flight_creates),
             max_unpersisted_bytes,
             max_unpersisted_age: config.max_unpersisted_age,
             open_batch: OpenBatch::new(max_batch_bytes),
@@ -2140,7 +2161,7 @@ impl Failing {
 /// durable.
 ///
 /// Sealed batches form a pipeline in sequence order. A batch is created under
-/// its sequence as soon as one of [`MAX_IN_FLIGHT_CREATES`] slots is free, but
+/// its sequence as soon as one of [`UploadLimits::creates`] slots is free, but
 /// it is indexed and acknowledged only once every earlier batch is, so the
 /// acknowledged history of a region never has a missing predecessor. Every
 /// batch links to its pipeline predecessor, the batch sealed before it, or to
@@ -2184,7 +2205,7 @@ impl Failing {
 /// is recomputed after every `obsolete`, every release and every indexed
 /// object and never moves down. The boundary of the last indexed object is
 /// durable: every present object below it, indexed or not, is deleted in the
-/// background, up to [`MAX_IN_FLIGHT_DELETES`] at a time, after an
+/// background, up to [`UploadLimits::deletes`] at a time, after an
 /// `obsolete`, a release or an indexing that moved it. An indexed object is
 /// unindexed once its delete succeeded; a failed delete is attempted again at
 /// the next collection. Nothing is
@@ -2208,6 +2229,7 @@ struct Actor {
     lease_expirations: Arc<AtomicU64>,
     append_rx: mpsc::Receiver<QueuedAppend>,
     ack_mode: AckMode,
+    limits: UploadLimits,
     max_unpersisted_bytes: usize,
     max_unpersisted_age: Duration,
     open_batch: OpenBatch,
@@ -2408,14 +2430,14 @@ impl Actor {
     }
 
     /// Returns when the open batch seals ahead of the flush interval, if it
-    /// does. No batch seals early while [`MAX_IN_FLIGHT_CREATES`] creates are in
+    /// does. No batch seals early while [`UploadLimits::creates`] creates are in
     /// flight or as many sealed batches are not indexed yet, the created ones
     /// behind a slow create included, so appends gather in the open batch
     /// instead.
     fn early_seal_at(&self) -> Option<Instant> {
         let wait = self.early_seal_wait?;
-        if self.sealed.len() >= MAX_IN_FLIGHT_CREATES
-            || self.creates.len() >= MAX_IN_FLIGHT_CREATES
+        if self.sealed.len() >= self.limits.creates
+            || self.creates.len() >= self.limits.creates
             || self.is_stopped()
             || !self.seals_early()
         {
@@ -2573,7 +2595,7 @@ impl Actor {
     /// batches leave no room for the two an admission can seal, or in the
     /// `enqueued` mode the unpersisted backlog is at a threshold.
     fn should_hold_back(&self) -> bool {
-        self.sealed.len() + 2 > MAX_SEALED_BATCHES
+        self.sealed.len() + 2 > self.limits.sealed_batches
             || (self.ack_mode == AckMode::Enqueued && self.backlog_at_threshold())
     }
 
@@ -2670,7 +2692,7 @@ impl Actor {
                 || (self.stop.is_empty()
                     && (self.failing.is_some()
                         || self.release_retry.is_waiting(Instant::now())
-                        || self.sealed.len() >= MAX_SEALED_BATCHES
+                        || self.sealed.len() >= self.limits.sealed_batches
                         || self.backlog_at_threshold())))
         {
             return false;
@@ -2774,7 +2796,7 @@ impl Actor {
     }
 
     /// Starts the creates of pending batches in sequence order while fewer
-    /// than [`MAX_IN_FLIGHT_CREATES`] are in flight, counting the creates of
+    /// than [`UploadLimits::creates`] are in flight, counting the creates of
     /// batches that already failed. Nothing starts once stop began, except
     /// the backlog of the `enqueued` mode and, once the stop command was
     /// handled, the release records [`handle_stop`](Self::handle_stop)
@@ -2799,7 +2821,7 @@ impl Actor {
         }
         let mut in_flight = self.creates.len();
         for index in 0..self.sealed.len() {
-            if in_flight >= MAX_IN_FLIGHT_CREATES {
+            if in_flight >= self.limits.creates {
                 break;
             }
             let batch = &self.sealed[index];
@@ -3524,8 +3546,9 @@ impl Actor {
     /// The watermark is not clamped to the durable entry id in the `enqueued`
     /// mode: a released region is never replayed, and the record is durable
     /// only once every object sealed before it is. A release arrives as a
-    /// command, so [`MAX_SEALED_BATCHES`] does not hold it back; every caller
-    /// waits for its own object, so releases add at most one batch per caller.
+    /// command, so [`UploadLimits::sealed_batches`] does not hold it back; every
+    /// caller waits for its own object, so releases add at most one batch per
+    /// caller.
     fn handle_release(
         &mut self,
         region_id: RegionId,
@@ -3596,7 +3619,7 @@ impl Actor {
     }
 
     /// Starts deleting the objects below the durable reclaim boundary while
-    /// fewer than [`MAX_IN_FLIGHT_DELETES`] deletes are in flight, skipping
+    /// fewer than [`UploadLimits::deletes`] deletes are in flight, skipping
     /// objects whose create is in flight or whose delete failed since the
     /// collection started.
     fn start_deletes(&mut self) {
@@ -3607,7 +3630,7 @@ impl Actor {
             self.io_blocked = true;
             return;
         }
-        let free = MAX_IN_FLIGHT_DELETES.saturating_sub(self.deletes.len());
+        let free = self.limits.deletes.saturating_sub(self.deletes.len());
         let boundary = self.durable_reclaim_boundary;
         let candidates = {
             let catalog = self.catalog.read().unwrap_or_else(PoisonError::into_inner);
@@ -4505,7 +4528,7 @@ mod tests {
 
     use common_error::ext::{ErrorExt, RetryHint};
     use common_error::status_code::StatusCode;
-    use common_wal::config::object_store::MIN_FLUSH_INTERVAL;
+    use common_wal::config::object_store::{DEFAULT_MAX_IN_FLIGHT_CREATES, MIN_FLUSH_INTERVAL};
     use futures::stream::BoxStream;
     use futures::{FutureExt, Stream};
     use object_store::layers::mock::{self, MockLayerBuilder, oio};
@@ -4532,6 +4555,11 @@ mod tests {
 
     const PREFIX: &str = "wal/datanodes/1/epochs/2";
     const WAIT: Duration = Duration::from_secs(30);
+    /// The limits of a store with the default configuration.
+    const DEFAULT_LIMITS: UploadLimits = UploadLimits::new(DEFAULT_MAX_IN_FLIGHT_CREATES);
+    const MAX_IN_FLIGHT_CREATES: usize = DEFAULT_LIMITS.creates;
+    const MAX_IN_FLIGHT_DELETES: usize = DEFAULT_LIMITS.deletes;
+    const MAX_SEALED_BATCHES: usize = DEFAULT_LIMITS.sealed_batches;
     /// Held by every test of the module: the metrics of the store are
     /// process-wide, so tests running in one process would otherwise move the
     /// counters and gauges that another test asserts on.
@@ -10774,6 +10802,43 @@ mod tests {
         assert_eq!(MAX_IN_FLIGHT_CREATES + 1, acknowledged);
     }
 
+    #[tokio::test]
+    async fn test_store_limits_creates_and_sealed_batches_as_configured() {
+        let _serialized = SERIALIZED.lock().await;
+        let config = ObjectStoreWalConfig {
+            max_in_flight_creates: 2,
+            ..eager()
+        };
+        let (store, io, mut parked) = open_parking_creates(memory_store(), &config).await;
+        let region_id = region(1);
+        let stalled = METRIC_OBJECT_STORE_WAL_STALLED_APPENDS_TOTAL.get();
+
+        // Four batches may be sealed, and an append is admitted only while two
+        // more fit, so the fourth append is held back.
+        let mut appends = spawn_appends(&store, region_id, 3).await;
+        let entries = vec![entry(&store, region_id, "a4")];
+        appends.push(spawn_append_batch(&store, entries));
+        wait_until(|| METRIC_OBJECT_STORE_WAL_STALLED_APPENDS_TOTAL.get() == stalled + 1).await;
+        let releases = parked_operations(&mut parked, 2).await;
+        round_trip_actor(&store).await;
+        assert!(parked.try_recv().is_err());
+        let state = inspect_actor(&store, |a| (a.sealed.len(), a.creates.len())).await;
+        assert_eq!((3, 2), state);
+
+        for release in releases.into_values() {
+            release.send(true).unwrap();
+        }
+        for _ in 0..2 {
+            let (_, release) = next_parked_operation(&mut parked).await;
+            release.send(true).unwrap();
+        }
+        for append in appends {
+            timeout(WAIT, append).await.unwrap().unwrap().unwrap();
+        }
+        assert_eq!(2, io.max_in_flight.load(Ordering::SeqCst));
+        store.stop().await.unwrap();
+    }
+
     fn queue_gauges() -> QueueGauges {
         QueueGauges {
             creates_in_flight: METRIC_OBJECT_STORE_WAL_CREATES_IN_FLIGHT.get(),
@@ -13339,6 +13404,40 @@ mod tests {
                 object_seqs(io.as_ref()).await
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_store_limits_deletes_as_configured() {
+        let _serialized = SERIALIZED.lock().await;
+        let config = ObjectStoreWalConfig {
+            max_in_flight_creates: 2,
+            ..eager()
+        };
+        let (io, mut parked) = ParkedIo::parking_creates(memory_store());
+        let store = open_over(io.clone(), &config).await;
+        io.deletes_parked.store(true, Ordering::SeqCst);
+        let region_id = region(1);
+        for data in ["a1", "a2", "a3"] {
+            append(&store, region_id, data).await.unwrap();
+        }
+        store
+            .obsolete(&provider(region_id), region_id, id(3, 1))
+            .await
+            .unwrap();
+        append(&store, region_id, "last").await.unwrap();
+
+        // The start object and objects 1 to 3 are below the durable boundary.
+        let releases = parked_operations(&mut parked, 2).await;
+        round_trip_actor(&store).await;
+        assert!(parked.try_recv().is_err());
+
+        io.deletes_parked.store(false, Ordering::SeqCst);
+        for release in releases.into_values() {
+            release.send(true).unwrap();
+        }
+        assert_eq!(vec![4], collected_object_seqs(&store).await);
+        assert_eq!(2, io.max_in_flight.load(Ordering::SeqCst));
+        store.stop().await.unwrap();
     }
 
     #[tokio::test]

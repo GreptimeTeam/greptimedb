@@ -251,7 +251,7 @@ overwrite_entry_start_id = false
 
 ## How long after its first append a batch may seal in `durable` mode, ahead of `flush_interval`, defaults to `6250us`.
 ## It must be greater than 0 and at most `flush_interval`. At `flush_interval` no batch seals early, whatever `durable_batch_wait_adaptive` says.
-## A batch seals early only while fewer than 16 creates are in flight and fewer than 16 sealed batches are not indexed yet, and only if neither its size nor the timer seals it first. Sealing early can raise the throughput of writers that wait for each acknowledgement, and it can create more objects, so more object requests.
+## A batch seals early only while the creates in flight and the sealed batches not indexed yet are each fewer than `max_in_flight_creates`, and only if neither its size nor the timer seals it first. Sealing early can raise the throughput of writers that wait for each acknowledgement, and it can create more objects, so more object requests.
 ## **It's only used when the provider is `experimental_object_store` and `ack_mode` is `durable`**.
 #+ durable_batch_wait = "6250us"
 
@@ -275,6 +275,11 @@ overwrite_entry_start_id = false
 ## A region that is never released keeps its objects for good, for example one whose table was dropped during a crash (#9577). No flush reaches it, so the older version cannot open this WAL.
 ## **It's only used when the provider is `experimental_object_store`**.
 #+ compress_segments = true
+
+## The number of object creates that may be in flight at a time, from 2 to 64, defaults to `16`. The same limit applies to object deletes, and at most twice as many sealed batches wait to be indexed before new appends stall.
+## Lower it for an object store that throttles requests. In `durable` mode the pending appends are also limited to 128 MiB, so at most 16 full batches of 8 MiB upload at a time whatever this option says, and a larger value only helps with smaller objects. In `enqueued` mode `max_unpersisted_bytes` limits the batches that wait in the same way.
+## **It's only used when the provider is `experimental_object_store`**.
+#+ max_in_flight_creates = 16
 
 ## When an append to the object store WAL returns.
 ## - `durable`: an append returns after the object holding its entries is durable (the default).
