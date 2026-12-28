@@ -110,9 +110,7 @@ impl JsonLeafBinding {
         if array.data_type() == &self.leaf_type {
             return Some(array);
         }
-        if is_string_type(array.data_type())
-            && normalize_json_string_type(array.data_type()) == self.leaf_type
-        {
+        if normalize_json_string_type(array.data_type()) == self.leaf_type {
             return cast(array.as_ref(), &self.leaf_type).ok();
         }
         None
@@ -373,13 +371,6 @@ fn normalize_json_string_type(data_type: &ArrowDataType) -> ArrowDataType {
         ArrowDataType::Utf8 | ArrowDataType::LargeUtf8 => ArrowDataType::Utf8View,
         data_type => data_type.clone(),
     }
-}
-
-fn is_string_type(data_type: &ArrowDataType) -> bool {
-    matches!(
-        data_type,
-        ArrowDataType::Utf8 | ArrowDataType::LargeUtf8 | ArrowDataType::Utf8View
-    )
 }
 
 fn resolve_leaf_field<'a>(root_field: &'a Field, path: &[String]) -> Option<&'a Field> {
