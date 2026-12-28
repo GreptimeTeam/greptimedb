@@ -73,6 +73,13 @@ FROM json2_query_respect_type_hint;
 EXPLAIN SELECT j.b::STRING, json_get(j, 'b')::STRING
 FROM json2_query_respect_type_hint;
 
+-- json_get reads strings as Utf8View, so a string CAST or arrow_cast over a
+-- hinted path yields the same type as over an unhinted one.
+SELECT arrow_typeof(j.b::STRING) AS cast_type,
+       arrow_typeof(arrow_cast(j.b, 'Utf8')) AS arrow_cast_type,
+       arrow_typeof(arrow_cast(json_get(j, 'unhinted'), 'Utf8')) AS unhinted_arrow_cast_type
+FROM json2_query_respect_type_hint LIMIT 1;
+
 -- An explicit CAST changes the expression result type.
 SELECT
     j.a::STRING AS cast_string,
