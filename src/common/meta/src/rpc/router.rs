@@ -681,6 +681,12 @@ mod tests {
             serde_json::to_value(&route).unwrap(),
             serde_json::from_str::<serde_json::Value>(fixture).unwrap()
         );
+        for key in ["owner_term", "leader_start_term"] {
+            let mut incomplete: serde_json::Value = serde_json::from_str(fixture).unwrap();
+            let ownership = incomplete["ownership"].as_object_mut().unwrap();
+            ownership.remove(key).unwrap();
+            assert!(serde_json::from_value::<RegionRoute>(incomplete).is_err());
+        }
 
         let old_route: OldRegionRoute = serde_json::from_str(fixture).unwrap();
         let old_json = serde_json::to_string(&old_route).unwrap();
@@ -710,11 +716,11 @@ mod tests {
             );
         }
 
-        // The clock is in milliseconds.
         route.ownership = None;
+        let start = current_time_millis() as u64;
         route.issue_owner_term();
         let owner_term = route.ownership.unwrap().owner_term;
-        assert!((1_700_000_000_000..100_000_000_000_000).contains(&owner_term));
+        assert!((start..=current_time_millis() as u64).contains(&owner_term));
     }
 
     #[test]

@@ -1254,8 +1254,10 @@ mod tests {
         assert_matches!(rx.try_recv(), Ok(Event::RegisterFailureDetectors(r)) if r == source);
         assert_matches!(rx.try_recv(), Ok(Event::ResetFailureDetectors(r)) if r == [(2, switched)]);
         assert!(rx.try_recv().is_err());
-        let storage = env.table_metadata_manager().table_route_manager();
-        let storage = storage.table_route_storage();
+        let storage = env
+            .table_metadata_manager()
+            .table_route_manager()
+            .table_route_storage();
         let table_route = storage.get(unswitched.table_id()).await.unwrap().unwrap();
         let region_routes = table_route.region_routes().unwrap();
         let region_route = &region_routes[0];
