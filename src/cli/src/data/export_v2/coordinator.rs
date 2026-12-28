@@ -36,17 +36,40 @@ use crate::database::DatabaseClient;
 /// `catalog`/`schemas`/`format` are cloned from the manifest up front so the
 /// export futures never borrow the manifest, leaving the coordinator free to
 /// mutate and persist it while chunks are in flight.
-struct ExportContext<'a> {
-    storage: &'a dyn SnapshotStorage,
-    database_client: &'a DatabaseClient,
-    snapshot_uri: &'a str,
-    storage_config: &'a ObjectStoreConfig,
-    catalog: String,
-    schemas: Vec<String>,
-    format: DataFormat,
-    parallelism: usize,
-    packed: bool,
-    resume: bool,
+pub(crate) struct ExportContext<'a> {
+    pub(crate) storage: &'a dyn SnapshotStorage,
+    pub(crate) database_client: &'a DatabaseClient,
+    pub(crate) snapshot_uri: &'a str,
+    pub(crate) storage_config: &'a ObjectStoreConfig,
+    pub(crate) catalog: String,
+    pub(crate) schemas: Vec<String>,
+    pub(crate) format: DataFormat,
+    pub(crate) parallelism: usize,
+    pub(crate) packed: bool,
+    pub(crate) resume: bool,
+}
+
+impl<'a> ExportContext<'a> {
+    /// Collects what the exports of a snapshot's chunks have in common.
+    pub(crate) fn new(
+        storage: &'a dyn SnapshotStorage,
+        database_client: &'a DatabaseClient,
+        manifest: &Manifest,
+        options: &ExportDataOptions<'a>,
+    ) -> Self {
+        Self {
+            storage,
+            database_client,
+            snapshot_uri: options.snapshot_uri,
+            storage_config: options.storage_config,
+            catalog: manifest.catalog.clone(),
+            schemas: manifest.schemas.clone(),
+            format: manifest.format,
+            packed: manifest.is_packed(),
+            parallelism: options.parallelism,
+            resume: options.resume,
+        }
+    }
 }
 
 pub struct ExportDataOptions<'a> {
@@ -68,18 +91,7 @@ pub async fn export_data(
         return Ok(());
     }
 
-    let context = ExportContext {
-        storage,
-        database_client,
-        snapshot_uri: options.snapshot_uri,
-        storage_config: options.storage_config,
-        catalog: manifest.catalog.clone(),
-        schemas: manifest.schemas.clone(),
-        format: manifest.format,
-        packed: manifest.is_packed(),
-        parallelism: options.parallelism,
-        resume: options.resume,
-    };
+    let context = ExportContext::new(storage, database_client, manifest, &options);
 
     let already_done = manifest.completed_count() + manifest.skipped_count();
     let chunks_left = manifest.chunks.len() - already_done;
@@ -164,29 +176,29 @@ const COPY_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 /// Number of slowest chunks the data phase summary names.
 const SLOWEST_CHUNK_COUNT: usize = 5;
 
-/// What one `COPY DATABASE ... TO` request reported.
-struct SchemaCopy {
-    schema: String,
-    rows: u64,
+/// What the COPY requests of one schema reported.
+pub(crate) struct SchemaCopy {
+    pub(crate) schema: String,
+    pub(crate) rows: u64,
     /// Execution time the server reported.
-    server: Duration,
+    pub(crate) server: Duration,
     /// Time the client waited for the response.
-    wall: Duration,
+    pub(crate) wall: Duration,
     /// Hostname of the server that ran the COPY, if it reported one.
-    host: Option<String>,
+    pub(crate) host: Option<String>,
 }
 
 /// What one chunk export observed.
-struct ChunkStats {
-    id: u32,
-    time_range: TimeRange,
-    copies: Vec<SchemaCopy>,
+pub(crate) struct ChunkStats {
+    pub(crate) id: u32,
+    pub(crate) time_range: TimeRange,
+    pub(crate) copies: Vec<SchemaCopy>,
     /// File listing plus packed index verification.
-    finalize: Duration,
+    pub(crate) finalize: Duration,
     /// Sum of the file lengths the chunk listing reported.
-    bytes: u64,
+    pub(crate) bytes: u64,
     /// Time from the start of the chunk export to its end.
-    wall: Duration,
+    pub(crate) wall: Duration,
 }
 
 impl fmt::Display for ChunkStats {
@@ -221,7 +233,7 @@ impl fmt::Display for ChunkStats {
 
 /// Totals over the chunks one `export_data` call finished.
 #[derive(Debug)]
-struct DataPhaseSummary {
+pub(crate) struct DataPhaseSummary {
     chunks: usize,
     rows: u64,
     /// Wall time of the whole data phase.
@@ -270,7 +282,7 @@ impl fmt::Display for DataPhaseSummary {
     }
 }
 
-fn summarize_data_phase(
+pub(crate) fn summarize_data_phase(
     stats: &[ChunkStats],
     elapsed: Duration,
     max_copies_in_flight: usize,
@@ -571,9 +583,8 @@ async fn export_chunk(
     Ok((files, stats))
 }
 
-/// Runs one schema's COPY DATABASE for a chunk, logging every
-/// [`COPY_HEARTBEAT_INTERVAL`] until the server answers.
-async fn copy_schema(
+/// Runs one schema's COPY DATABASE for a chunk.
+pub(crate) async fn copy_schema(
     context: &ExportContext<'_>,
     chunk_id: u32,
     schema: &str,
@@ -593,22 +604,7 @@ async fn copy_schema(
         &target,
         copy_options,
     );
-    tokio::pin!(copy);
-    let mut heartbeat = tokio::time::interval_at(
-        tokio::time::Instant::now() + COPY_HEARTBEAT_INTERVAL,
-        COPY_HEARTBEAT_INTERVAL,
-    );
-    // The default `Burst` would log every missed heartbeat at once after a stall.
-    heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let output = loop {
-        tokio::select! {
-            output = &mut copy => break output?,
-            _ = heartbeat.tick() => info!(
-                "Chunk {chunk_id} schema {schema} still copying, elapsed {:.0?}",
-                started.elapsed()
-            ),
-        }
-    };
+    let output = with_heartbeat(chunk_id, schema, copy).await?;
     Ok(SchemaCopy {
         schema: schema.to_string(),
         rows: output.rows,
@@ -618,8 +614,34 @@ async fn copy_schema(
     })
 }
 
+/// Waits for a chunk's copy of a schema, logging every [`COPY_HEARTBEAT_INTERVAL`]
+/// until it ends.
+pub(crate) async fn with_heartbeat<T>(
+    chunk_id: u32,
+    schema: &str,
+    copy: impl Future<Output = T>,
+) -> T {
+    let started = Instant::now();
+    tokio::pin!(copy);
+    let mut heartbeat = tokio::time::interval_at(
+        tokio::time::Instant::now() + COPY_HEARTBEAT_INTERVAL,
+        COPY_HEARTBEAT_INTERVAL,
+    );
+    // The default `Burst` would log every missed heartbeat at once after a stall.
+    heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            output = &mut copy => return output,
+            _ = heartbeat.tick() => info!(
+                "Chunk {chunk_id} schema {schema} still copying, elapsed {:.0?}",
+                started.elapsed()
+            ),
+        }
+    }
+}
+
 /// Returns the chunk's sorted file paths and the sum of their lengths.
-async fn list_chunk_files(
+pub(crate) async fn list_chunk_files(
     storage: &dyn SnapshotStorage,
     schemas: &[String],
     chunk_id: u32,
@@ -818,6 +840,7 @@ mod tests {
         }
         async fn write_schema(
             &self,
+            _: &str,
             _: &crate::data::export_v2::schema::SchemaSnapshot,
         ) -> Result<()> {
             unreachable!()
@@ -835,6 +858,15 @@ mod tests {
             unreachable!()
         }
         async fn list_file_sizes_recursive(&self, _: &str) -> Result<Vec<(String, u64)>> {
+            unreachable!()
+        }
+        async fn list_id_dirs(&self, _: &str) -> Result<Vec<u32>> {
+            unreachable!()
+        }
+        async fn copy_file(&self, _: &str, _: &str) -> Result<()> {
+            unreachable!()
+        }
+        async fn delete_dir(&self, _: &str) -> Result<()> {
             unreachable!()
         }
         async fn delete_snapshot(&self) -> Result<()> {

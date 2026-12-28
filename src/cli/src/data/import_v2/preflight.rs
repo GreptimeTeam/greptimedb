@@ -155,7 +155,8 @@ async fn check_batch(
     Ok(())
 }
 
-fn table_name<'a>(name: &'a ObjectName, catalog: &str, schema: &str) -> Result<&'a str> {
+/// Returns the table name of an object in the given catalog and schema.
+pub(crate) fn table_name<'a>(name: &'a ObjectName, catalog: &str, schema: &str) -> Result<&'a str> {
     let parts: Vec<_> = name
         .0
         .iter()

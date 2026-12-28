@@ -255,7 +255,7 @@ async fn read_leaders(
 }
 
 async fn list_files(client: &DatabaseClient, tables: &BTreeMap<TableId, Table>) -> Result<Files> {
-    let rows: Vec<Vec<SstFile>> = futures::stream::iter(tables.keys())
+    let rows: Vec<Vec<SstFile>> = futures::stream::iter(tables.keys().copied())
         .map(|table_id| async move {
             query(
                 client,

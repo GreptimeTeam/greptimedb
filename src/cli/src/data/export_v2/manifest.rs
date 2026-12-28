@@ -28,8 +28,9 @@ use crate::data::export_v2::error::{
     ChunkTimeWindowRequiresBoundsSnafu, Result as ExportResult, TimeParseEndBeforeStartSnafu,
     TimeParseInvalidFormatSnafu,
 };
-use crate::data::export_v2::incremental::{self, IncrementalState};
+use crate::data::export_v2::incremental::{self, IncrementalState, PendingRun};
 use crate::data::export_v2::schema::SCHEMA_DIR;
+use crate::data::path::schema_dir_for_run;
 
 /// Default standalone manifest version. Packed data snapshots use version 2.
 pub const MANIFEST_VERSION: u32 = 1;
@@ -396,11 +397,21 @@ impl Manifest {
         self.version == INCREMENTAL_MANIFEST_VERSION
     }
 
+    /// Returns the run of an incremental snapshot that is not published yet.
+    pub fn pending_run(&self) -> Option<&PendingRun> {
+        self.incremental.as_ref()?.pending.as_ref()
+    }
+
+    /// Returns the run of an incremental snapshot that is not published yet.
+    pub(crate) fn pending_run_mut(&mut self) -> Option<&mut PendingRun> {
+        self.incremental.as_mut()?.pending.as_mut()
+    }
+
     /// Returns the directory of the schema files, or `None` for an incremental
     /// snapshot whose first run is not published.
     pub fn schema_dir(&self) -> Option<String> {
         if self.is_incremental() {
-            self.schema_id.map(|id| format!("{SCHEMA_DIR}/{id}"))
+            self.schema_id.map(schema_dir_for_run)
         } else {
             Some(SCHEMA_DIR.to_string())
         }

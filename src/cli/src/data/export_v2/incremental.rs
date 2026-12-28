@@ -21,7 +21,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::data::export_v2::chunker::generate_chunks;
-use crate::data::export_v2::manifest::{ChunkStatus, Manifest, TimeRange};
+use crate::data::export_v2::manifest::{ChunkMeta, ChunkStatus, Manifest, TimeRange};
 
 /// Table names by schema.
 pub type TablesBySchema = BTreeMap<String, BTreeSet<String>>;
@@ -42,6 +42,20 @@ pub struct IncrementalState {
     pub dropped_columns: DroppedColumns,
     /// The run in progress, or `None` between runs.
     pub pending: Option<PendingRun>,
+}
+
+impl IncrementalState {
+    /// Gives new ids to the planned chunks that are not exported. The source can
+    /// still write into the directories of an interrupted attempt.
+    pub(crate) fn renew_pending_ids(&mut self) {
+        let Some(run) = &mut self.pending else {
+            return;
+        };
+        for chunk in run.chunks.iter_mut().filter(|c| c.status.is_none()) {
+            chunk.id = self.next_chunk_id;
+            self.next_chunk_id += 1;
+        }
+    }
 }
 
 /// What a run recorded about a region when it listed the region's files.
@@ -81,6 +95,13 @@ impl PendingRun {
     pub fn exported_count(&self) -> usize {
         self.chunks.iter().filter(|c| c.status.is_some()).count()
     }
+
+    /// Returns the ids of the chunks whose directories the run uses.
+    pub(crate) fn chunk_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.chunks
+            .iter()
+            .flat_map(|chunk| std::iter::once(chunk.id).chain(chunk.carry_over_from))
+    }
 }
 
 /// A chunk that a pending run exports.
@@ -104,6 +125,35 @@ pub struct PendingChunk {
     /// Present once the chunk is exported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files: Option<Vec<String>>,
+}
+
+/// Switches the snapshot to the state of the pending run, whose chunks must all
+/// be exported.
+pub(crate) fn publish(manifest: &mut Manifest) {
+    let Some(state) = &mut manifest.incremental else {
+        return;
+    };
+    let Some(run) = state.pending.take() else {
+        return;
+    };
+    state.regions = run.regions;
+    state.dropped_columns = run.dropped_columns;
+    manifest.schema_id = Some(run.schema_id);
+    manifest.time_range.end = Some(run.range_end);
+
+    let replaced: HashSet<_> = run.chunks.iter().flat_map(|c| &c.replaces).collect();
+    manifest
+        .chunks
+        .retain(|chunk| !replaced.contains(&chunk.id));
+    manifest
+        .chunks
+        .extend(run.chunks.iter().map(|chunk| ChunkMeta {
+            status: chunk.status.unwrap_or_default(),
+            files: chunk.files.clone().unwrap_or_default(),
+            ..ChunkMeta::new(chunk.id, chunk.time_range.clone())
+        }));
+    manifest.chunks.sort_by_key(|chunk| chunk.time_range.start);
+    manifest.touch();
 }
 
 /// Validates the rules that apply to version-3 manifests only.
@@ -280,6 +330,45 @@ pub(crate) mod tests {
                 serde_json::from_str::<Value>(fixture).unwrap()
             );
         }
+    }
+
+    #[test]
+    fn publish_switches_to_the_state_of_the_run() {
+        let mut manifest = decode(&sample_manifest()).unwrap();
+        let state = manifest.incremental.as_mut().unwrap();
+        state.renew_pending_ids();
+        assert_eq!(state.next_chunk_id, 7);
+        let run = state.pending.as_mut().unwrap();
+        // Chunk 4 is exported and keeps its id.
+        assert_eq!(run.chunks.iter().map(|c| c.id).collect::<Vec<_>>(), [4, 6]);
+        run.chunks[1].status = Some(ChunkStatus::Skipped);
+        run.chunks[1].files = Some(Vec::new());
+        let run = run.clone();
+
+        publish(&mut manifest);
+        manifest.validate_layout().unwrap();
+        assert_eq!(manifest.schema_id, Some(run.schema_id));
+        assert_eq!(manifest.time_range.end, Some(run.range_end));
+        assert_eq!(
+            manifest
+                .chunks
+                .iter()
+                .map(|c| (c.id, c.status))
+                .collect::<Vec<_>>(),
+            [
+                (1, ChunkStatus::Skipped),
+                (4, ChunkStatus::Completed),
+                (6, ChunkStatus::Skipped),
+            ]
+        );
+        assert_eq!(
+            manifest.chunks[1].files,
+            *run.chunks[0].files.as_ref().unwrap()
+        );
+        let state = manifest.incremental.unwrap();
+        assert_eq!(state.regions, run.regions);
+        assert_eq!(state.dropped_columns, run.dropped_columns);
+        assert_eq!(state.pending, None);
     }
 
     #[test]

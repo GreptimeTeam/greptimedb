@@ -102,6 +102,22 @@ impl TableDefinition {
         }
     }
 
+    /// Returns whether the table is a Metric physical table, which holds the data
+    /// of the logical tables on it and is not exported itself.
+    pub(crate) fn is_metric_physical(&self) -> bool {
+        matches!(self, Self::Table(table) if role(table) == TableRole::MetricPhysical)
+    }
+
+    /// Returns the physical table of a Metric logical table.
+    pub(crate) fn physical_table(&self) -> Option<&str> {
+        match self {
+            Self::Table(table) if role(table) == TableRole::MetricLogical => {
+                table.options.get(LOGICAL_TABLE_METADATA_KEY)
+            }
+            _ => None,
+        }
+    }
+
     /// External tables can infer their columns from the source. Only compare engines for them.
     pub(crate) fn compare<'a>(&'a self, target: &'a Self) -> Vec<Difference<'a>> {
         let (from, to) = match (self, target) {

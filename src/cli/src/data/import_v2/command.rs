@@ -804,6 +804,7 @@ mod tests {
 
         async fn write_schema(
             &self,
+            _schema_dir: &str,
             _snapshot: &SchemaSnapshot,
         ) -> crate::data::export_v2::error::Result<()> {
             unimplemented!("not needed in import_v2::command tests")
@@ -829,6 +830,25 @@ mod tests {
             &self,
             _prefix: &str,
         ) -> crate::data::export_v2::error::Result<Vec<(String, u64)>> {
+            unimplemented!("not needed in import_v2::command tests")
+        }
+
+        async fn list_id_dirs(
+            &self,
+            _prefix: &str,
+        ) -> crate::data::export_v2::error::Result<Vec<u32>> {
+            unimplemented!("not needed in import_v2::command tests")
+        }
+
+        async fn copy_file(
+            &self,
+            _from: &str,
+            _to: &str,
+        ) -> crate::data::export_v2::error::Result<()> {
+            unimplemented!("not needed in import_v2::command tests")
+        }
+
+        async fn delete_dir(&self, _path: &str) -> crate::data::export_v2::error::Result<()> {
             unimplemented!("not needed in import_v2::command tests")
         }
 

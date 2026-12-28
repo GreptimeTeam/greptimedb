@@ -228,8 +228,52 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Resuming an incremental snapshot (manifest version 3) is not supported"))]
-    IncrementalResumeUnsupported {
+    #[snafu(display(
+        "The snapshot is incremental. Use --incremental to extend it, or --force to recreate it."
+    ))]
+    IncrementalFlagMissing {
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
+        "Cannot use --incremental on a snapshot that was created without it. Use --force to recreate it."
+    ))]
+    NotIncremental {
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Cannot use --incremental: {reason}"))]
+    IncrementalUnsupported {
+        reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
+        "Incremental runs do not support these table changes yet: {changes}. \
+         Export to a new location, or use --force to recreate the snapshot."
+    ))]
+    TableChangesUnsupported {
+        changes: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Cannot read the table definitions of schema '{schema}'"))]
+    ParseDdl {
+        schema: String,
+        #[snafu(source)]
+        error: crate::error::Error,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Chunk {chunk_id} lacks the file '{path}' that was just written"))]
+    ChunkFileMissing {
+        chunk_id: u32,
+        path: String,
         #[snafu(implicit)]
         location: Location,
     },
@@ -259,7 +303,10 @@ impl ErrorExt for Error {
             | Error::SchemaOnlyModeMismatch { .. }
             | Error::ResumeConfigMismatch { .. }
             | Error::ManifestVersionMismatch { .. }
-            | Error::IncrementalResumeUnsupported { .. }
+            | Error::IncrementalFlagMissing { .. }
+            | Error::NotIncremental { .. }
+            | Error::IncrementalUnsupported { .. }
+            | Error::TableChangesUnsupported { .. }
             | Error::SchemaOnlyArgsNotAllowed { .. }
             | Error::SnapshotVerifyFailed { .. } => StatusCode::InvalidArguments,
             Error::TimeParseInvalidFormat { .. }
@@ -273,6 +320,8 @@ impl ErrorExt for Error {
             | Error::BuildObjectStore { .. } => StatusCode::StorageUnavailable,
 
             Error::EmptyResult { .. }
+            | Error::ChunkFileMissing { .. }
+            | Error::ParseDdl { .. }
             | Error::UnexpectedValueType { .. }
             | Error::UrlParse { .. } => StatusCode::Internal,
 

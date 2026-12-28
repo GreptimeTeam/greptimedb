@@ -44,6 +44,7 @@ mod repartition_event;
 mod repartition_expr_version;
 mod export_logical_tables;
 mod export_v2_detection;
+mod export_v2_incremental;
 mod mysql;
 mod native_prefix;
 mod object_store_authority;

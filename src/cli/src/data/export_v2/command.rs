@@ -22,37 +22,40 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use chrono::SecondsFormat;
 use clap::{Parser, Subcommand};
+use common_catalog::consts::DEFAULT_CATALOG_NAME;
 use common_error::ext::BoxedError;
 use common_telemetry::{info, warn};
 use serde_json::Value;
-use snafu::ResultExt;
+use snafu::{ResultExt, ensure};
 
 use crate::Tool;
 use crate::common::ObjectStoreConfig;
 use crate::data::export_v2::coordinator::{ExportDataOptions, export_data};
 use crate::data::export_v2::error::{
-    ChunkTimeWindowRequiresBoundsSnafu, DatabaseSnafu, IncrementalResumeUnsupportedSnafu, IoSnafu,
+    ChunkTimeWindowRequiresBoundsSnafu, DatabaseSnafu, IncrementalFlagMissingSnafu, IoSnafu,
     ManifestVersionMismatchSnafu, MetricExportRequiresParquetSnafu, Result,
     ResumeConfigMismatchSnafu, SchemaOnlyArgsNotAllowedSnafu, SchemaOnlyModeMismatchSnafu,
     SchemaPathCollisionSnafu, SnapshotVerifyFailedSnafu, UnexpectedValueTypeSnafu,
 };
 use crate::data::export_v2::extractor::SchemaExtractor;
-use crate::data::export_v2::incremental::PendingRun;
 use crate::data::export_v2::manifest::{
     ChunkMeta, ChunkStatus, DataFormat, MANIFEST_FILE, MANIFEST_VERSION, Manifest, TimeRange,
 };
-use crate::data::export_v2::schema::{DDL_DIR, SCHEMAS_FILE, SchemaSnapshot};
+use crate::data::export_v2::run::{IncrementalConfig, IncrementalExport};
+use crate::data::export_v2::schema::{DDL_DIR, SCHEMA_DIR, SCHEMAS_FILE, SchemaSnapshot};
 use crate::data::path::{
-    data_dir_for_schema_chunk, ddl_path_for_schema, ddl_path_in, encode_path_segment,
+    data_dir_for_schema, data_dir_for_schema_chunk, ddl_path_for_schema, ddl_path_in,
+    encode_path_segment,
 };
 use crate::data::progress::{ProgressMode, build_progress_reporter};
 use crate::data::resolve_requested_schema;
 use crate::data::schema_export::append_schema_ddl;
 use crate::data::snapshot_storage::{
-    OpenDalStorage, SnapshotStorage, validate_snapshot_uri, validate_uri,
+    OpenDalStorage, SnapshotStorage, parse_id, validate_snapshot_uri, validate_uri,
 };
 use crate::data::sql::escape_sql_literal;
 use crate::database::{DatabaseClient, parse_proxy_opts};
+use crate::error::InvalidArgumentsSnafu;
 
 /// Export V2 commands.
 #[derive(Debug, Subcommand)]
@@ -280,22 +283,35 @@ pub struct ExportCreateCommand {
     #[clap(long)]
     schema_only: bool,
 
+    /// Create a snapshot that later runs of the same command bring up to date
+    /// (experimental).
+    ///
+    /// Each run extends the snapshot to --end-time and exports the chunks again that
+    /// received data since the previous run. An interrupted run is finished by the
+    /// next one. Do not run two exports to one snapshot at the same time.
+    #[clap(long, conflicts_with_all = ["schema_only", "pack_metric_data"])]
+    incremental: bool,
+
     /// Time range start (ISO 8601 format, e.g., 2024-01-01T00:00:00Z).
+    /// Required to create an incremental snapshot.
     #[clap(long)]
     start_time: Option<String>,
 
     /// Time range end (ISO 8601 format, e.g., 2024-12-31T23:59:59Z).
+    /// An incremental run ends at the current time by default.
     #[clap(long)]
     end_time: Option<String>,
 
     /// Chunk time window (e.g., 1h, 6h, 1d, 7d).
-    /// Requires both --start-time and --end-time when specified.
+    /// Requires both --start-time and --end-time when specified, except with
+    /// --incremental. Required to create an incremental snapshot.
     #[clap(long, value_parser = humantime::parse_duration)]
     chunk_time_window: Option<Duration>,
 
-    /// Data format: parquet, csv, json.
-    #[clap(long, value_enum, default_value = "parquet")]
-    format: DataFormat,
+    /// Data format: parquet (default), csv, json.
+    /// Later runs of an incremental export use the format of the snapshot.
+    #[clap(long, value_enum)]
+    format: Option<DataFormat>,
 
     /// Use shared Metric physical scans and packed objects (Parquet only).
     /// Resume uses the manifest layout and requires that previous export and storage
@@ -352,8 +368,12 @@ impl ExportCreateCommand {
 
         let time_range = TimeRange::parse(self.start_time.as_deref(), self.end_time.as_deref())
             .map_err(BoxedError::new)?;
+        if self.incremental {
+            return self.build_incremental(time_range);
+        }
+        let format = self.format.unwrap_or_default();
         if self.pack_metric_data && time_range.is_bounded() && time_range.start == time_range.end {
-            return crate::error::InvalidArgumentsSnafu {
+            return InvalidArgumentsSnafu {
                 msg: "Packed export requires --start-time to be earlier than --end-time",
             }
             .fail()
@@ -375,7 +395,7 @@ impl ExportCreateCommand {
             if self.chunk_time_window.is_some() {
                 invalid_args.push("--chunk-time-window");
             }
-            if self.format != DataFormat::Parquet {
+            if format != DataFormat::Parquet {
                 invalid_args.push("--format");
             }
             if self.parallelism != 1 {
@@ -393,27 +413,11 @@ impl ExportCreateCommand {
             }
         }
 
-        // Parse schemas (empty vec means all schemas)
-        let schemas = if self.schemas.is_empty() {
-            None
-        } else {
-            Some(self.schemas.clone())
-        };
-
-        // Build database client
-        let proxy = parse_proxy_opts(self.proxy.clone(), self.no_proxy)?;
-        let database_client = DatabaseClient::new(
-            self.addr.clone(),
-            self.catalog.clone(),
-            self.auth_basic.clone(),
-            self.timeout.unwrap_or(Duration::from_secs(60)),
-            proxy,
-            self.no_proxy,
-        );
+        let database_client = self.database_client()?;
 
         // The filesystem storage constructor can create the snapshot root.
         if self.pack_metric_data {
-            require_metric_export_format(self.format).map_err(BoxedError::new)?;
+            require_metric_export_format(format).map_err(BoxedError::new)?;
             if !self.schema_only {
                 database_client
                     .require_packed_export()
@@ -427,9 +431,9 @@ impl ExportCreateCommand {
         Ok(Box::new(ExportCreate {
             config: ExportConfig {
                 catalog: self.catalog.clone(),
-                schemas,
+                schemas: self.schema_selection(),
                 schema_only: self.schema_only,
-                format: self.format,
+                format,
                 packed: self.pack_metric_data,
                 force: self.force,
                 time_range,
@@ -443,6 +447,66 @@ impl ExportCreateCommand {
             storage: Box::new(storage),
             database_client,
         }))
+    }
+
+    fn build_incremental(
+        &self,
+        time_range: TimeRange,
+    ) -> std::result::Result<Box<dyn Tool>, BoxedError> {
+        self.validate_incremental().map_err(BoxedError::new)?;
+        let client = self.database_client()?;
+        let storage = OpenDalStorage::from_uri(&self.to, &self.storage).map_err(BoxedError::new)?;
+        Ok(Box::new(IncrementalExport {
+            config: IncrementalConfig {
+                schemas: self.schema_selection(),
+                time_range,
+                chunk_time_window: self.chunk_time_window,
+                format: self.format,
+                force: self.force,
+                parallelism: self.parallelism,
+                chunk_parallelism: self.chunk_parallelism,
+                progress: self.progress,
+                snapshot_uri: self.to.clone(),
+                storage_config: self.storage.clone(),
+            },
+            storage: Box::new(storage),
+            client,
+        }))
+    }
+
+    fn validate_incremental(&self) -> crate::error::Result<()> {
+        // Only this catalog has the system tables that list regions and files.
+        ensure!(
+            self.catalog == DEFAULT_CATALOG_NAME,
+            InvalidArgumentsSnafu {
+                msg: "--incremental requires the default catalog",
+            }
+        );
+        ensure!(
+            self.chunk_time_window
+                .is_none_or(|window| !window.is_zero() && window.subsec_nanos() == 0),
+            InvalidArgumentsSnafu {
+                msg: "--incremental requires a --chunk-time-window of whole seconds",
+            }
+        );
+        Ok(())
+    }
+
+    /// Returns the requested schemas, or `None` for all of them.
+    fn schema_selection(&self) -> Option<Vec<String>> {
+        (!self.schemas.is_empty()).then(|| self.schemas.clone())
+    }
+
+    fn database_client(&self) -> std::result::Result<DatabaseClient, BoxedError> {
+        let proxy = parse_proxy_opts(self.proxy.clone(), self.no_proxy)?;
+        Ok(DatabaseClient::new(
+            self.addr.clone(),
+            self.catalog.clone(),
+            self.auth_basic.clone(),
+            self.timeout.unwrap_or(Duration::from_secs(60)),
+            proxy,
+            self.no_proxy,
+        ))
     }
 }
 
@@ -542,7 +606,7 @@ impl ExportCreate {
                 .fail();
             }
             if manifest.is_incremental() {
-                return IncrementalResumeUnsupportedSnafu.fail();
+                return IncrementalFlagMissingSnafu.fail();
             }
 
             validate_resume_config(&manifest, &self.config)?;
@@ -659,14 +723,17 @@ impl ExportCreate {
         }
 
         // 4. Write schema files
-        self.storage.write_schema(&schema_snapshot).await?;
+        self.storage
+            .write_schema(SCHEMA_DIR, &schema_snapshot)
+            .await?;
         info!("Exported {} schemas", schema_snapshot.schemas.len());
 
         // 5. Export DDL files for import recovery.
         let mut sorted_schemas = schema_names;
         sorted_schemas.sort();
         for schema in sorted_schemas {
-            let ddl = self.build_schema_ddl(&schema).await?;
+            let ddl =
+                build_schema_ddl(&self.database_client, &self.config.catalog, &schema).await?;
             let ddl_path = ddl_path_for_schema(&schema);
             self.storage.write_text(&ddl_path, &ddl).await?;
             info!("Exported DDL for schema {} to {}", schema, ddl_path);
@@ -708,78 +775,75 @@ impl ExportCreate {
 
         Ok(())
     }
+}
 
-    async fn build_schema_ddl(&self, schema: &str) -> Result<String> {
-        let (mut physical_tables, mut tables, mut views) = self.get_schema_objects(schema).await?;
-        physical_tables.sort();
-        tables.sort();
-        views.sort();
-        let objects = std::iter::once(("DATABASE", None))
-            .chain(
-                physical_tables
-                    .iter()
-                    .chain(&tables)
-                    .map(|table| ("TABLE", Some(table.as_str()))),
-            )
-            .chain(views.iter().map(|view| ("VIEW", Some(view.as_str()))));
-        let mut ddl = format!("-- Schema: {schema}\n");
-        append_schema_ddl(
-            &self.database_client,
-            &self.config.catalog,
-            schema,
-            objects,
-            &mut ddl,
+/// Returns the DDL of a schema in the order that import runs it.
+pub(crate) async fn build_schema_ddl(
+    client: &DatabaseClient,
+    catalog: &str,
+    schema: &str,
+) -> Result<String> {
+    let (mut physical_tables, mut tables, mut views) =
+        get_schema_objects(client, catalog, schema).await?;
+    physical_tables.sort();
+    tables.sort();
+    views.sort();
+    let objects = std::iter::once(("DATABASE", None))
+        .chain(
+            physical_tables
+                .iter()
+                .chain(&tables)
+                .map(|table| ("TABLE", Some(table.as_str()))),
         )
+        .chain(views.iter().map(|view| ("VIEW", Some(view.as_str()))));
+    let mut ddl = format!("-- Schema: {schema}\n");
+    append_schema_ddl(client, catalog, schema, objects, &mut ddl)
         .await
         .context(DatabaseSnafu)?;
-        ddl.push('\n');
-        Ok(ddl)
-    }
+    ddl.push('\n');
+    Ok(ddl)
+}
 
-    async fn get_schema_objects(
-        &self,
-        schema: &str,
-    ) -> Result<(Vec<String>, Vec<String>, Vec<String>)> {
-        let physical_tables =
-            get_metric_physical_tables(&self.database_client, &self.config.catalog, schema).await?;
-        let physical_set: HashSet<&str> = physical_tables.iter().map(String::as_str).collect();
-        let sql = format!(
-            "SELECT table_name, table_type FROM information_schema.tables \
-             WHERE table_catalog = '{}' AND table_schema = '{}' \
-             AND (table_type = 'BASE TABLE' OR table_type = 'VIEW')",
-            escape_sql_literal(&self.config.catalog),
-            escape_sql_literal(schema)
-        );
-        let records: Option<Vec<Vec<Value>>> = self
-            .database_client
-            .sql_in_public(&sql)
-            .await
-            .context(DatabaseSnafu)?;
+async fn get_schema_objects(
+    client: &DatabaseClient,
+    catalog: &str,
+    schema: &str,
+) -> Result<(Vec<String>, Vec<String>, Vec<String>)> {
+    let physical_tables = get_metric_physical_tables(client, catalog, schema).await?;
+    let physical_set: HashSet<&str> = physical_tables.iter().map(String::as_str).collect();
+    let sql = format!(
+        "SELECT table_name, table_type FROM information_schema.tables \
+         WHERE table_catalog = '{}' AND table_schema = '{}' \
+         AND (table_type = 'BASE TABLE' OR table_type = 'VIEW')",
+        escape_sql_literal(catalog),
+        escape_sql_literal(schema)
+    );
+    let records: Option<Vec<Vec<Value>>> =
+        client.sql_in_public(&sql).await.context(DatabaseSnafu)?;
 
-        let mut tables = Vec::new();
-        let mut views = Vec::new();
-        if let Some(rows) = records {
-            for row in rows {
-                let name = match row.first() {
-                    Some(Value::String(name)) => name.clone(),
-                    _ => return UnexpectedValueTypeSnafu.fail(),
-                };
-                let table_type = match row.get(1) {
-                    Some(Value::String(table_type)) => table_type.as_str(),
-                    _ => return UnexpectedValueTypeSnafu.fail(),
-                };
-                if !physical_set.contains(name.as_str()) {
-                    if table_type == "VIEW" {
-                        views.push(name);
-                    } else {
-                        tables.push(name);
-                    }
+    let mut tables = Vec::new();
+    let mut views = Vec::new();
+    if let Some(rows) = records {
+        for row in rows {
+            let name = match row.first() {
+                Some(Value::String(name)) => name.clone(),
+                _ => return UnexpectedValueTypeSnafu.fail(),
+            };
+            let table_type = match row.get(1) {
+                Some(Value::String(table_type)) => table_type.as_str(),
+                _ => return UnexpectedValueTypeSnafu.fail(),
+            };
+            if !physical_set.contains(name.as_str()) {
+                if table_type == "VIEW" {
+                    views.push(name);
+                } else {
+                    tables.push(name);
                 }
             }
         }
-
-        Ok((physical_tables, tables, views))
     }
+
+    Ok((physical_tables, tables, views))
 }
 
 /// Returns the names of the Metric physical tables of a schema.
@@ -823,7 +887,7 @@ fn require_metric_export_format(format: DataFormat) -> Result<()> {
 /// Every per-schema export path embeds `encode_path_segment(schema)` verbatim, so
 /// `Prod` and `prod` own the same DDL file and data directories on the
 /// case-insensitive filesystems of macOS and Windows.
-fn ensure_distinct_export_paths(schemas: &[String]) -> Result<()> {
+pub(crate) fn ensure_distinct_export_paths(schemas: &[String]) -> Result<()> {
     let mut collisions = Vec::new();
     for (index, schema) in schemas.iter().enumerate() {
         let segment = encode_path_segment(schema);
@@ -947,7 +1011,7 @@ fn packed_layout_warning(manifest: &Manifest, config: &ExportConfig) -> Option<S
 
 /// Maps requested spellings onto the names the snapshot stores: an exact name
 /// wins, otherwise a unique case-insensitive match is accepted.
-fn resolve_schema_selection(
+pub(crate) fn resolve_schema_selection(
     existing: &[String],
     requested: &[String],
 ) -> std::result::Result<Vec<String>, Vec<String>> {
@@ -970,7 +1034,8 @@ fn resolve_schema_selection(
     Ok(resolved)
 }
 
-fn schema_selection_matches(existing: &[String], requested: &[String]) -> bool {
+/// Returns whether two selections name the same schemas.
+pub(crate) fn schema_selection_matches(existing: &[String], requested: &[String]) -> bool {
     canonical_schema_selection(existing) == canonical_schema_selection(requested)
 }
 
@@ -988,7 +1053,8 @@ fn canonical_schema_selection(schemas: &[String]) -> Vec<String> {
     canonicalized
 }
 
-fn format_schema_selection(schemas: &[String]) -> String {
+/// Formats a schema selection for messages.
+pub(crate) fn format_schema_selection(schemas: &[String]) -> String {
     format!("[{}]", schemas.join(", "))
 }
 
@@ -1118,7 +1184,7 @@ fn snapshot_status(manifest: &Manifest) -> &'static str {
     } else if manifest.schema_only {
         "schema-only"
     } else if manifest.is_complete() {
-        if pending_run(manifest).is_some() {
+        if manifest.pending_run().is_some() {
             "complete, run pending"
         } else {
             "complete"
@@ -1126,10 +1192,6 @@ fn snapshot_status(manifest: &Manifest) -> &'static str {
     } else {
         "incomplete"
     }
-}
-
-fn pending_run(manifest: &Manifest) -> Option<&PendingRun> {
-    manifest.incremental.as_ref()?.pending.as_ref()
 }
 
 fn format_list_chunks(manifest: &Manifest) -> String {
@@ -1184,6 +1246,8 @@ struct VerifyReport {
     chunk_summary: VerifyChunkSummary,
     data_files_total: usize,
     data_files_verified: usize,
+    /// Files in chunk directories that no run uses anymore.
+    leftover_files: usize,
     problems: Vec<VerifyProblem>,
 }
 
@@ -1246,6 +1310,7 @@ async fn verify_snapshot(storage: &OpenDalStorage) -> Result<VerifyReport> {
         chunk_summary: VerifyChunkSummary::default(),
         data_files_total: 0,
         data_files_verified: 0,
+        leftover_files: 0,
         problems: Vec::new(),
     };
 
@@ -1324,6 +1389,7 @@ fn verify_unpublished_snapshot(manifest: Manifest) -> VerifyReport {
         ddl_file_count: 0,
         data_files_total: 0,
         data_files_verified: 0,
+        leftover_files: 0,
         problems: Vec::new(),
     };
     if let Err(reason) = layout {
@@ -1376,6 +1442,7 @@ struct VerifyPlan {
 #[derive(Debug)]
 struct VerifyDataScan {
     existing_claimed_data_files: HashSet<String>,
+    leftover_files: usize,
     unexpected_data_files: Vec<String>,
 }
 
@@ -1392,7 +1459,8 @@ async fn verify_chunks_and_data_files(
     report: &mut VerifyReport,
 ) -> Result<()> {
     let plan = build_verify_plan(&report.manifest);
-    let scan = scan_data_files(storage, &plan).await?;
+    let scan = scan_data_files(storage, &report.manifest, &plan).await?;
+    report.leftover_files = scan.leftover_files;
     let outcome = reconcile_plan_with_scan(plan, scan);
 
     report.data_files_total = outcome.data_files_total;
@@ -1492,14 +1560,12 @@ fn build_verify_plan(manifest: &Manifest) -> VerifyPlan {
 
 /// Returns the directories that only a pending run refers to.
 fn pending_chunk_dirs(manifest: &Manifest) -> HashSet<String> {
-    let Some(pending) = pending_run(manifest) else {
+    let Some(pending) = manifest.pending_run() else {
         return HashSet::new();
     };
     let published: HashSet<_> = manifest.chunks.iter().map(|chunk| chunk.id).collect();
     pending
-        .chunks
-        .iter()
-        .flat_map(|chunk| std::iter::once(chunk.id).chain(chunk.carry_over_from))
+        .chunk_ids()
         .filter(|id| !published.contains(id))
         .flat_map(|id| {
             manifest
@@ -1517,10 +1583,27 @@ fn chunk_dir_of(path: &str) -> Option<&str> {
         .map(|(index, _)| &path[..=index])
 }
 
+/// Returns whether a file is in a chunk directory that an incremental snapshot
+/// no longer uses. The next run deletes such directories.
+fn is_leftover_file(manifest: &Manifest, path: &str) -> bool {
+    manifest.is_incremental()
+        && manifest.schemas.iter().any(|schema| {
+            path.strip_prefix(&data_dir_for_schema(schema))
+                .and_then(|rest| rest.split_once('/'))
+                .and_then(|(id, _)| parse_id(id))
+                .is_some_and(|id| manifest.chunks.iter().all(|chunk| chunk.id != id))
+        })
+}
+
 /// Streams data files under `data/` and classifies each path against the plan.
-async fn scan_data_files(storage: &OpenDalStorage, plan: &VerifyPlan) -> Result<VerifyDataScan> {
+async fn scan_data_files(
+    storage: &OpenDalStorage,
+    manifest: &Manifest,
+    plan: &VerifyPlan,
+) -> Result<VerifyDataScan> {
     let mut scan = VerifyDataScan {
         existing_claimed_data_files: HashSet::new(),
+        leftover_files: 0,
         unexpected_data_files: Vec::new(),
     };
 
@@ -1528,7 +1611,11 @@ async fn scan_data_files(storage: &OpenDalStorage, plan: &VerifyPlan) -> Result<
         .for_each_file_recursive("data/", |path, _| {
             if plan.claimed_data_files.contains(&path) {
                 scan.existing_claimed_data_files.insert(path);
-            } else if !chunk_dir_of(&path).is_some_and(|dir| plan.pending_dirs.contains(dir)) {
+            } else if chunk_dir_of(&path).is_some_and(|dir| plan.pending_dirs.contains(dir)) {
+                // The pending run can still write here.
+            } else if is_leftover_file(manifest, &path) {
+                scan.leftover_files += 1;
+            } else {
                 scan.unexpected_data_files.push(path);
             }
             Ok(())
@@ -1652,7 +1739,7 @@ fn print_verify_report(snapshot: &str, report: &VerifyReport) {
         );
     }
 
-    if let Some(pending) = pending_run(&report.manifest) {
+    if let Some(pending) = report.manifest.pending_run() {
         println!(
             "  Pending run:  {}/{} chunks exported, up to {} (not verified)",
             pending.exported_count(),
@@ -1660,6 +1747,13 @@ fn print_verify_report(snapshot: &str, report: &VerifyReport) {
             pending
                 .range_end
                 .to_rfc3339_opts(SecondsFormat::AutoSi, true)
+        );
+    }
+
+    if report.leftover_files > 0 {
+        println!(
+            "  Leftovers:    {} file(s) of earlier runs, deleted by the next run",
+            report.leftover_files
         );
     }
 
@@ -1713,7 +1807,7 @@ fn format_delete_chunks(manifest: &Manifest) -> String {
             summary.failed
         )
     };
-    if let Some(pending) = pending_run(manifest) {
+    if let Some(pending) = manifest.pending_run() {
         text.push_str(&format!(
             ", pending run: {}/{} chunks exported",
             pending.exported_count(),
@@ -1803,6 +1897,44 @@ mod tests {
         let error = result.err().unwrap().to_string();
 
         assert!(error.contains("chunk_time_window requires both --start-time and --end-time"));
+    }
+
+    #[tokio::test]
+    async fn test_incremental_flags() {
+        let dir = tempdir().unwrap();
+        let uri = Url::from_directory_path(dir.path()).unwrap().to_string();
+        let parse = |args: &[&str]| {
+            ExportCreateCommand::try_parse_from(
+                [
+                    "export-v2-create",
+                    "--addr",
+                    "127.0.0.1:1",
+                    "--to",
+                    &uri,
+                    "--incremental",
+                ]
+                .iter()
+                .chain(args),
+            )
+        };
+        for conflict in ["--schema-only", "--pack-metric-data"] {
+            assert!(parse(&[conflict]).is_err(), "{conflict}");
+        }
+        for (args, message) in [
+            (["--catalog", "other"], "default catalog"),
+            (["--chunk-time-window", "0s"], "whole seconds"),
+            (["--chunk-time-window", "1500ms"], "whole seconds"),
+        ] {
+            let error = parse(&args).unwrap().build().await.err().unwrap();
+            assert!(error.to_string().contains(message), "{args:?}: {error}");
+        }
+        // The other flags are optional once the snapshot exists.
+        parse(&[]).unwrap().build().await.unwrap();
+        parse(&["--chunk-time-window", "1h"])
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -2892,10 +3024,17 @@ mod tests {
 
         std::fs::remove_file(dir.path().join("schema/41/ddl/public.sql")).unwrap();
         std::fs::remove_file(dir.path().join("data/public/2/cpu.parquet")).unwrap();
-        write_snapshot_file(dir.path(), "data/public/9/cpu.parquet", b"data");
-        let messages = verify_snapshot(&storage)
-            .await
-            .unwrap()
+        for path in [
+            "data/public/9/cpu.parquet",
+            "data/public/1/cpu.parquet",
+            "data/public/3/disk.parquet",
+            "data/other/9/cpu.parquet",
+        ] {
+            write_snapshot_file(dir.path(), path, b"data");
+        }
+        let report = verify_snapshot(&storage).await.unwrap();
+        assert_eq!(report.leftover_files, 1);
+        let messages = report
             .problems
             .into_iter()
             .map(|problem| problem.message)
@@ -2905,7 +3044,9 @@ mod tests {
             [
                 "Schema 'public': missing DDL file 'schema/41/ddl/public.sql'",
                 "Chunk 2: missing file 'data/public/2/cpu.parquet'",
-                "Unexpected data file 'data/public/9/cpu.parquet' is not listed in manifest",
+                "Unexpected data file 'data/other/9/cpu.parquet' is not listed in manifest",
+                "Unexpected data file 'data/public/1/cpu.parquet' is not listed in manifest",
+                "Unexpected data file 'data/public/3/disk.parquet' is not listed in manifest",
             ]
         );
     }
@@ -2929,7 +3070,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_create_rejects_incremental_snapshot() {
+    async fn test_create_without_the_flag_rejects_incremental_snapshot() {
         let dir = tempdir().unwrap();
         write_incremental_snapshot(dir.path());
         let manifest = std::fs::read(dir.path().join(MANIFEST_FILE)).unwrap();
@@ -2952,7 +3093,7 @@ mod tests {
 
         assert_eq!(
             error,
-            "Resuming an incremental snapshot (manifest version 3) is not supported"
+            "The snapshot is incremental. Use --incremental to extend it, or --force to recreate it."
         );
         assert_eq!(
             std::fs::read(dir.path().join(MANIFEST_FILE)).unwrap(),

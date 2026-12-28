@@ -30,8 +30,19 @@ pub(crate) fn ddl_path_in(schema_dir: &str, schema: &str) -> String {
     )
 }
 
+/// Returns the directory of the schema files that a run of an incremental
+/// snapshot publishes.
+pub(crate) fn schema_dir_for_run(schema_id: u32) -> String {
+    format!("{SCHEMA_DIR}/{schema_id}")
+}
+
+/// Returns the directory that holds the chunk directories of a schema.
+pub(crate) fn data_dir_for_schema(schema: &str) -> String {
+    format!("data/{}/", encode_path_segment(schema))
+}
+
 pub(crate) fn data_dir_for_schema_chunk(schema: &str, chunk_id: u32) -> String {
-    format!("data/{}/{}/", encode_path_segment(schema), chunk_id)
+    format!("{}{}/", data_dir_for_schema(schema), chunk_id)
 }
 
 pub(crate) fn encode_path_segment(value: &str) -> String {
