@@ -1852,7 +1852,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         }
         // Retries the reloads that failed, and starts those no notification started.
         for region in reloads {
-            self.maybe_reload_region(region.region_id);
+            self.maybe_reload_region(region.region_id).await;
         }
     }
 
@@ -2036,7 +2036,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // A commit or a tail replay that found a newer manifest fenced the region before its job
         // reported here.
         if !is_reload_result {
-            self.maybe_reload_region(region_id);
+            self.maybe_reload_region(region_id).await;
         }
     }
 

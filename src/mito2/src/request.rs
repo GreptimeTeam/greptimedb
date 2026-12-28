@@ -1464,10 +1464,7 @@ pub(crate) enum BackgroundNotify {
 impl BackgroundNotify {
     /// Whether the worker dispatches pending requests after handling this notification.
     ///
-    /// Dispatch consumes queued requests and can determine their terminal errors. A fenced
-    /// region must let reload reject its old requests as not found, rather than dispatching
-    /// them against the fenced instance and returning busy.
-    /// Keep this exhaustive so new notifications must declare their scheduling effect.
+    /// This match is exhaustive so each notification declares its scheduling effect.
     pub(crate) fn should_dispatch_pending(&self) -> bool {
         match self {
             Self::CompactionUnit(_)

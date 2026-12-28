@@ -565,15 +565,34 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         }
     }
 
+    /// A fenced instance cannot resume its queue. Close still checks its flush
+    /// requirements, in arrival order, without waiting for the replacement.
+    pub(crate) async fn retire_fenced_requests(&mut self, region_id: RegionId) {
+        if self.request_queue.front(region_id).is_none() {
+            return;
+        }
+        let closes = self.request_queue.take_closes(region_id);
+        self.retire_region_requests(region_id);
+        for close in closes {
+            self.execute_ddl_request(close).await;
+        }
+    }
+
     /// Resumes admitted requests while the region and its schedulers allow progress.
     pub(crate) async fn dispatch_pending_region_requests(&mut self, region_id: RegionId) {
         while let Some(front) = self.request_queue.front(region_id) {
             let dropping = front.is_drop();
             let region = self.regions.get_region(region_id);
-            if region.as_ref().is_some_and(|region| {
-                region.manifest_ctx.is_reload_pending() || region.state().blocks_ddl()
-            }) {
-                return;
+            if let Some(region) = &region {
+                if region.manifest_ctx.is_reload_pending() {
+                    if region.is_follower() {
+                        self.retire_fenced_requests(region_id).await;
+                    }
+                    return;
+                }
+                if region.state().blocks_ddl() {
+                    return;
+                }
             }
             if !dropping && self.request_queue.applying_staging.contains(&region_id) {
                 return;
