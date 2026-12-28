@@ -19,6 +19,7 @@ use std::slice;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use api::v1::OpType;
 use common_telemetry::debug;
 use common_time::Timestamp;
 use common_time::timestamp::TimeUnit;
@@ -38,6 +39,7 @@ use store_api::metadata::RegionMetadataRef;
 use crate::error;
 use crate::error::{InvalidRequestSnafu, Result};
 use crate::memtable::bulk::part::{BulkPart, BulkPartConverter};
+use crate::memtable::bulk::tracked::{Derivation, MemoryUsage};
 use crate::memtable::{KeyValues, MemtableBuilderRef, MemtableId, MemtableRef};
 use crate::sst::{FlatSchemaOptions, to_flat_sst_arrow_schema};
 
@@ -61,6 +63,9 @@ impl TimePartition {
 
     /// Write rows to the part.
     fn write(&self, kvs: &KeyValues) -> Result<()> {
+        if has_delete(kvs) {
+            self.memtable.mark_delete();
+        }
         self.memtable.write(kvs)
     }
 
@@ -70,7 +75,12 @@ impl TimePartition {
     }
 
     /// Write a partial [BulkPart] according to [TimePartition::time_range].
-    fn write_record_batch_partial(&self, part: &BulkPart) -> Result<()> {
+    fn write_record_batch_partial<'a>(
+        &self,
+        part: &'a BulkPart,
+        source: &mut Option<Derivation<'a>>,
+        has_delete: bool,
+    ) -> Result<()> {
         let Some(filtered) = filter_record_batch(
             part,
             self.time_range.min_timestamp.value(),
@@ -79,8 +89,22 @@ impl TimePartition {
         else {
             return Ok(());
         };
+        if has_delete {
+            self.memtable.mark_delete();
+        }
+        if filtered.num_rows() < part.num_rows() {
+            return self.memtable.write_bulk_partition(
+                filtered,
+                source.get_or_insert_with(|| Derivation::partition(&part.batch)),
+            );
+        }
         self.write_record_batch(filtered)
     }
+}
+
+/// Returns whether the mutation may write deletes.
+fn has_delete(kvs: &KeyValues) -> bool {
+    kvs.mutation.op_type != OpType::Put as i32
 }
 
 macro_rules! create_filter_buffer {
@@ -251,7 +275,7 @@ impl TimePartitions {
     pub fn write(&self, kvs: &KeyValues) -> Result<()> {
         if let Some(bulk_schema) = &self.bulk_schema {
             let part = self.convert_mutations(slice::from_ref(kvs), bulk_schema)?;
-            return self.write_bulk_inner(part);
+            return self.write_bulk_inner(part, has_delete(kvs));
         }
 
         // Get all parts.
@@ -326,7 +350,7 @@ impl TimePartitions {
         // Safety: Mutations can only share a part if there is a bulk schema.
         let bulk_schema = self.bulk_schema.as_ref().unwrap();
         match self.convert_mutations(mutations, bulk_schema) {
-            Ok(part) => Some(self.write_bulk_inner(part)),
+            Ok(part) => Some(self.write_bulk_inner(part, mutations.iter().any(has_delete))),
             Err(err) => {
                 debug!(
                     "Failed to convert {} mutations of region {} together: {err:?}",
@@ -358,11 +382,12 @@ impl TimePartitions {
             part
         };
 
-        self.write_bulk_inner(part)
+        // Bulk inserts only carry puts.
+        self.write_bulk_inner(part, false)
     }
 
-    /// Writes a bulk part without converting.
-    fn write_bulk_inner(&self, part: BulkPart) -> Result<()> {
+    /// Writes a bulk part without converting. `has_delete` marks the memtables it writes to.
+    fn write_bulk_inner(&self, part: BulkPart, has_delete: bool) -> Result<()> {
         let time_type = self
             .metadata
             .time_index_column()
@@ -382,11 +407,15 @@ impl TimePartitions {
 
         if matching_parts.len() == 1 && missing_parts.is_empty() {
             // fast path: all timestamps fall in one time partition.
+            if has_delete {
+                matching_parts[0].memtable.mark_delete();
+            }
             return matching_parts[0].write_record_batch(part);
         }
 
+        let mut source = None;
         for matching in matching_parts {
-            matching.write_record_batch_partial(&part)?
+            matching.write_record_batch_partial(&part, &mut source, has_delete)?
         }
 
         for missing in missing_parts {
@@ -394,7 +423,7 @@ impl TimePartitions {
                 let mut inner = self.inner.lock().unwrap();
                 self.get_or_create_time_partition(missing, &mut inner)?
             };
-            new_part.write_record_batch_partial(&part)?;
+            new_part.write_record_batch_partial(&part, &mut source, has_delete)?;
         }
         Ok(())
     }
@@ -545,11 +574,11 @@ impl TimePartitions {
     /// Returns memory usage.
     pub(crate) fn memory_usage(&self) -> usize {
         let inner = self.inner.lock().unwrap();
-        inner
-            .parts
-            .iter()
-            .map(|part| part.memtable.stats().estimated_bytes)
-            .sum()
+        let mut usage = MemoryUsage::default();
+        for part in &inner.parts {
+            part.memtable.accumulate_memory(&mut usage);
+        }
+        usage.bytes
     }
 
     /// Returns the estimated bytes of the rows once decoded.
@@ -558,7 +587,7 @@ impl TimePartitions {
         inner
             .parts
             .iter()
-            .map(|part| part.memtable.stats().decoded_bytes())
+            .map(|part| part.memtable.decoded_bytes())
             .sum()
     }
 
@@ -758,8 +787,12 @@ impl TimePartitions {
             }
         }
 
+        let has_delete = has_delete(kvs);
         // Writes rows to existing parts.
         for part_to_write in parts_to_write.into_values() {
+            if has_delete {
+                part_to_write.partition.memtable.mark_delete();
+            }
             for kv in part_to_write.key_values {
                 part_to_write.partition.memtable.write_one(kv)?;
             }
@@ -770,6 +803,9 @@ impl TimePartitions {
         let mut inner = self.inner.lock().unwrap();
         for (part_start, key_values) in missing_parts {
             let partition = self.get_or_create_time_partition(part_start, &mut inner)?;
+            if has_delete {
+                partition.memtable.mark_delete();
+            }
             for kv in key_values {
                 partition.memtable.write_one(kv)?;
             }

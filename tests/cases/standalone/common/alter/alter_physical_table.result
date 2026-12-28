@@ -1,4 +1,4 @@
-CREATE TABLE phy (ts timestamp time index, val double, a_label STRING, PRIMARY KEY(a_label)) engine=metric with ("physical_metric_table" = "");
+CREATE TABLE phy (ts timestamp time index, val double, a_label STRING, PRIMARY KEY(a_label)) engine=metric with ("physical_metric_table" = "", "metric_table_partitions" = "1");
 
 Affected Rows: 0
 
@@ -26,9 +26,9 @@ SHOW CREATE TABLE phy;
 |       |   TIME INDEX ("ts"),               |
 |       |   PRIMARY KEY ("a_label")          |
 |       | )                                  |
-|       |                                    |
 |       | ENGINE=metric                      |
 |       | WITH(                              |
+|       |   metric_table_partitions = '1',   |
 |       |   physical_metric_table = '',      |
 |       |   ttl = '1day'                     |
 |       | )                                  |
@@ -50,9 +50,9 @@ SHOW CREATE TABLE phy;
 |       |   TIME INDEX ("ts"),               |
 |       |   PRIMARY KEY ("a_label")          |
 |       | )                                  |
-|       |                                    |
 |       | ENGINE=metric                      |
 |       | WITH(                              |
+|       |   metric_table_partitions = '1',   |
 |       |   physical_metric_table = ''       |
 |       | )                                  |
 +-------+------------------------------------+
@@ -73,9 +73,9 @@ SHOW CREATE TABLE phy;
 |       |   TIME INDEX ("ts"),                    |
 |       |   PRIMARY KEY ("a_label")               |
 |       | )                                       |
-|       |                                         |
 |       | ENGINE=metric                           |
 |       | WITH(                                   |
+|       |   metric_table_partitions = '1',        |
 |       |   physical_metric_table = ''            |
 |       | )                                       |
 +-------+-----------------------------------------+
@@ -96,9 +96,9 @@ SHOW CREATE TABLE phy;
 |       |   TIME INDEX ("ts"),               |
 |       |   PRIMARY KEY ("a_label")          |
 |       | )                                  |
-|       |                                    |
 |       | ENGINE=metric                      |
 |       | WITH(                              |
+|       |   metric_table_partitions = '1',   |
 |       |   physical_metric_table = ''       |
 |       | )                                  |
 +-------+------------------------------------+

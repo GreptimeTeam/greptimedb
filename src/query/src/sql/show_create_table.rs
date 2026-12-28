@@ -43,7 +43,7 @@ use table::metadata::{TableInfoRef, TableMeta};
 use table::requests::{
     COMMENT_KEY as TABLE_COMMENT_KEY, FILE_TABLE_META_KEY, RELATIONAL_CONNECTION_KEY,
     RELATIONAL_META_KEY, RELATIONAL_REMOTE_TABLE_KEY, RelationalOptions, SKIP_WAL_KEY, TTL_KEY,
-    WRITE_BUFFER_SIZE_KEY,
+    WRITE_BUFFER_SIZE_KEY, canonical_storage_key,
 };
 
 use crate::error::{
@@ -93,11 +93,9 @@ fn create_sql_options(table_meta: &TableMeta, schema_options: Option<SchemaOptio
     {
         options.insert(TTL_KEY.to_string(), database_ttl);
     }
-    for (k, v) in table_opts
-        .extra_options
-        .iter()
-        .filter(|(k, _)| k != &FILE_TABLE_META_KEY && k != &RELATIONAL_META_KEY)
-    {
+    for (k, v) in table_opts.extra_options.iter().filter(|(k, _)| {
+        k != &FILE_TABLE_META_KEY && k != &RELATIONAL_META_KEY && canonical_storage_key(k).is_none()
+    }) {
         options.insert(k.clone(), v.clone());
     }
     if let Some(encoded) = table_opts.extra_options.get(RELATIONAL_META_KEY)
@@ -792,5 +790,56 @@ WITH(
         assert!(sql.contains("\"host\" STRING NULL"), "{sql}");
         assert!(!sql.contains(greptime_native_histogram()), "{sql}");
         assert!(!sql.contains(DATA_SCHEMA_TABLE_ID_COLUMN_NAME), "{sql}");
+    }
+
+    #[test]
+    fn test_create_sql_options_skips_legacy_mixed_case_storage_keys() {
+        let schema = SchemaRef::new(Schema::new(vec![
+            ColumnSchema::new(
+                "ts",
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                false,
+            )
+            .with_time_index(true),
+            ColumnSchema::new("v", ConcreteDataType::int32_datatype(), true),
+        ]));
+        let mut options = TableOptions::default();
+        options
+            .extra_options
+            .insert("TTL".to_string(), "instant".to_string());
+        options
+            .extra_options
+            .insert("append_mode".to_string(), "true".to_string());
+        options
+            .extra_options
+            .insert("Extension.Key".to_string(), "KeepCase".to_string());
+        let meta = TableMetaBuilder::empty()
+            .schema(schema)
+            .primary_key_indices(vec![])
+            .engine("mito".to_string())
+            .next_column_id(2)
+            .options(options)
+            .created_on(Default::default())
+            .build()
+            .unwrap();
+        let info = Arc::new(
+            TableInfoBuilder::default()
+                .table_id(1024)
+                .name("legacy_src")
+                .catalog_name("greptime")
+                .schema_name("public")
+                .table_version(0)
+                .table_type(TableType::Base)
+                .meta(meta)
+                .build()
+                .unwrap(),
+        );
+
+        let stmt = create_table_stmt(&info, None, '"').unwrap();
+        let opts = stmt.options.to_str_map();
+        assert!(!opts.contains_key("TTL"));
+        assert!(!opts.contains_key(TTL_KEY));
+        assert_eq!(opts.get("append_mode"), Some(&"true"));
+        assert_eq!(opts.get("Extension.Key"), Some(&"KeepCase"));
     }
 }

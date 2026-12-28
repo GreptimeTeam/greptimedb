@@ -15,6 +15,7 @@
 //! Parquet reader.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -22,8 +23,8 @@ use api::v1::SemanticType;
 use arrow_schema::extension::{
     EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY, ExtensionType,
 };
-use common_recordbatch::QueryMemoryTracker;
 use common_recordbatch::filter::{SimpleFilterEvaluator, TimestampUnitCast};
+use common_recordbatch::{QueryMemoryReservation, QueryMemoryTracker};
 use common_telemetry::{debug, error, tracing, warn};
 use datafusion::physical_expr::utils::{collect_columns, reassign_expr_columns};
 use datafusion::physical_plan::PhysicalExpr;
@@ -31,7 +32,9 @@ use datafusion::physical_plan::expressions::DynamicFilterPhysicalExpr;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_expr::utils::expr_to_columns;
 use datafusion_expr::{Expr, Volatility};
-use datatypes::arrow::array::ArrayRef;
+use datatypes::arrow::array::{ArrayRef, AsArray};
+use datatypes::arrow::compute::cast;
+use datatypes::arrow::datatypes::{DataType as ArrowDataType, Int64Type};
 use datatypes::arrow::datatypes::{Field, Schema as ArrowSchema, SchemaRef};
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::data_type::ConcreteDataType;
@@ -44,12 +47,15 @@ use datatypes::vectors::json::json2_physical_data_type;
 use futures::StreamExt;
 use mito_codec::row_converter::build_primary_key_codec;
 use object_store::ObjectStore;
-use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, RowSelection};
+use parquet::arrow::arrow_reader::{
+    ArrowReaderMetadata, ArrowReaderOptions, RowSelection, RowSelector,
+};
 use parquet::arrow::{ProjectionMask, parquet_to_arrow_schema};
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData};
 use parquet::file::properties::DEFAULT_DICTIONARY_PAGE_SIZE_LIMIT;
 use partition::expr::PartitionExpr;
-use snafu::{OptionExt, ResultExt};
+use roaring::RoaringBitmap;
+use snafu::{OptionExt, ResultExt, ensure};
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::metadata::{ColumnMetadata, RegionMetadata, RegionMetadataRef};
 use store_api::region_request::PathType;
@@ -64,8 +70,8 @@ use crate::cache::{
     prepare_sst_meta,
 };
 use crate::error::{
-    ParquetToArrowSchemaSnafu, ReadDataPartSnafu, Result, SerializePartitionExprSnafu,
-    UnexpectedSnafu,
+    ComputeArrowSnafu, ParquetToArrowSchemaSnafu, ReadDataPartSnafu, Result,
+    SerializePartitionExprSnafu, UnexpectedSnafu,
 };
 use crate::metrics::{READ_ROWS_TOTAL, READ_STAGE_ELAPSED};
 use crate::read::compat::read_format_matches_mapper;
@@ -192,6 +198,101 @@ macro_rules! handle_index_error {
     };
 }
 
+/// Whether every row group but the last has the row count of the first.
+fn has_uniform_row_groups(parquet_meta: &ParquetMetaData) -> bool {
+    let row_groups = parquet_meta.row_groups();
+    let Some((_, init)) = row_groups.split_last() else {
+        return true;
+    };
+    init.iter()
+        .all(|row_group| row_group.num_rows() == row_groups[0].num_rows())
+        && row_groups
+            .last()
+            .is_some_and(|last| last.num_rows() <= row_groups[0].num_rows())
+}
+
+/// Selects `rows`, offsets in the file, in the row groups `kept` holds, or in
+/// all of them. Row groups are split by the row count each actually has.
+fn exact_row_selection(rows: &RoaringBitmap, parquet_meta: &ParquetMetaData) -> RowGroupSelection {
+    let mut start = 0u64;
+    let mut max_len = 0;
+    let mut ranges = Vec::new();
+    for row_group in 0..parquet_meta.num_row_groups() {
+        let len = parquet_meta.row_group(row_group).num_rows() as u64;
+        let end = start + len;
+        let mut row_group_ranges: Vec<Range<usize>> = Vec::new();
+        if len > 0 && start <= u32::MAX as u64 {
+            let last = (end - 1).min(u32::MAX as u64) as u32;
+            for row in rows.range(start as u32..=last) {
+                let offset = (row as u64 - start) as usize;
+                match row_group_ranges.last_mut() {
+                    Some(range) if range.end == offset => range.end += 1,
+                    _ => row_group_ranges.push(offset..offset + 1),
+                }
+            }
+        }
+        if !row_group_ranges.is_empty() {
+            ranges.push((row_group, row_group_ranges));
+        }
+        max_len = max_len.max(len as usize);
+        start = end;
+    }
+    RowGroupSelection::from_row_ranges(ranges, max_len)
+}
+
+/// Rows of a file the reader narrows its read to.
+#[derive(Clone)]
+pub(crate) enum ProvenRows {
+    /// Rows known to match filters the predicate no longer carries.
+    Exact(Arc<RoaringBitmap>),
+    /// Rows of which each row group reads only the ones a time-index Top-K
+    /// may keep.
+    TimeTopK(TimeTopKSelection),
+}
+
+/// The rows of a file a sort over the time index keeping the first `fetch`
+/// rows needs: in each row group, the proven `rows` whose time index is not
+/// strictly worse than the `fetch`-th best of them.
+#[derive(Clone)]
+pub(crate) struct TimeTopKSelection {
+    /// Offsets in the file of rows that satisfy every filter of the scan.
+    pub(crate) rows: Arc<RoaringBitmap>,
+    pub(crate) fetch: usize,
+    pub(crate) descending: bool,
+}
+
+/// A [TimeTopKSelection] with the root column of the time index.
+struct TimeTopKRead {
+    selection: TimeTopKSelection,
+    time_index: usize,
+}
+
+/// Returns the offsets in a row group of `len` rows starting at file offset
+/// `start` that `row_selection` selects and `rows` holds. Rows past the end of
+/// a shorter selection aren't selected.
+fn selected_proven_offsets(
+    row_selection: Option<&RowSelection>,
+    rows: &RoaringBitmap,
+    start: u64,
+    len: usize,
+    proven: usize,
+) -> Vec<usize> {
+    let is_proven = |offset: usize| rows.contains((start + offset as u64) as u32);
+    let mut offsets = Vec::with_capacity(proven);
+    let Some(row_selection) = row_selection else {
+        offsets.extend((0..len).filter(|&offset| is_proven(offset)));
+        return offsets;
+    };
+    let mut position = 0;
+    for selector in row_selection.iter() {
+        if !selector.skip {
+            offsets.extend((position..position + selector.row_count).filter(|&o| is_proven(o)));
+        }
+        position += selector.row_count;
+    }
+    offsets
+}
+
 /// Parquet SST reader builder.
 pub struct ParquetReaderBuilder {
     /// Index snapshot and store used to determine range-index availability.
@@ -237,6 +338,9 @@ pub struct ParquetReaderBuilder {
     /// Mapper of the scan, set when its batches may leave out the time index and
     /// internal columns. See [Self::skip_fixed_columns].
     fixed_columns_mapper: Option<Arc<FlatProjectionMapper>>,
+    proven_rows: Option<ProvenRows>,
+    /// Whether an earlier read of the footer missed the metadata cache.
+    footer_cache_miss: bool,
     /// Remote-cache settings of the scan that opened this reader.
     #[cfg(feature = "enterprise")]
     remote_read: Option<Arc<RemoteReadContext>>,
@@ -278,8 +382,33 @@ impl ParquetReaderBuilder {
             defer_optional_page_index: false,
             batch_size: DEFAULT_READ_BATCH_SIZE,
             fixed_columns_mapper: None,
+            proven_rows: None,
+            footer_cache_miss: false,
             #[cfg(feature = "enterprise")]
             remote_read: None,
+        }
+    }
+
+    /// Narrows the read to `rows`.
+    #[must_use]
+    pub(crate) fn proven_rows(mut self, rows: Option<ProvenRows>) -> Self {
+        self.proven_rows = rows;
+        self
+    }
+
+    /// Downloads the file in the background, as a miss of the reader's own
+    /// footer read would, if an earlier footer read that warmed the metadata
+    /// cache missed it.
+    #[must_use]
+    pub(crate) fn footer_cache_miss(mut self, miss: bool) -> Self {
+        self.footer_cache_miss = miss;
+        self
+    }
+
+    fn exact_rows(&self) -> Option<&RoaringBitmap> {
+        match &self.proven_rows {
+            Some(ProvenRows::Exact(rows)) => Some(rows),
+            _ => None,
         }
     }
 
@@ -486,6 +615,7 @@ impl ParquetReaderBuilder {
                 footer.as_mut(),
             )
             .await?;
+        cache_miss |= self.footer_cache_miss;
         let mut parquet_meta = sst_meta.parquet_metadata();
         let mut parquet_metadata_size = sst_meta.parquet_metadata_size();
         let region_meta = sst_meta.region_metadata();
@@ -602,8 +732,10 @@ impl ParquetReaderBuilder {
             &parquet_meta,
         );
 
+        // Narrowing to the Top-K rows skips pages only with the page index.
         if deferred
             && (filter_plan.prefilter_builder.is_some()
+                || matches!(self.proven_rows, Some(ProvenRows::TimeTopK(_)))
                 || has_row_level_selection(&selection, &parquet_meta))
         {
             let (sst_meta, page_index_cache_miss) = self
@@ -686,6 +818,24 @@ impl ParquetReaderBuilder {
             })
             .collect::<Result<HashMap<_, _>>>()?;
 
+        let time_topk = match &self.proven_rows {
+            Some(ProvenRows::TimeTopK(selection)) => {
+                let name = &read_format
+                    .metadata()
+                    .time_index_column()
+                    .column_schema
+                    .name;
+                arrow_metadata
+                    .schema()
+                    .index_of(name)
+                    .ok()
+                    .map(|time_index| TimeTopKRead {
+                        selection: selection.clone(),
+                        time_index,
+                    })
+            }
+            _ => None,
+        };
         let reader_builder = RowGroupReaderBuilder {
             // A compaction reads its L0 inputs once; sharing them would evict the
             // outputs later merges and queries reuse.
@@ -708,6 +858,7 @@ impl ParquetReaderBuilder {
             has_nested_projection,
             cache_strategy: self.cache_strategy.clone(),
             prefilter_builder: filter_plan.prefilter_builder,
+            time_topk,
             batch_size: self.batch_size,
         };
 
@@ -817,15 +968,19 @@ impl ParquetReaderBuilder {
 
     /// Reads the file's Parquet metadata for callers that only need file and
     /// row group statistics. Uses the same metadata caches as scans and skips
-    /// the page index.
+    /// the page index unless `page_index_policy` asks for it.
     pub(crate) async fn read_statistics(&self) -> Result<Arc<CachedSstMeta>> {
+        Ok(self.read_statistics_with_miss().await?.0)
+    }
+
+    /// Like [Self::read_statistics], also returning whether the read missed
+    /// the metadata cache.
+    pub(crate) async fn read_statistics_with_miss(&self) -> Result<(Arc<CachedSstMeta>, bool)> {
         let file_path = self.file_handle.file_path(&self.table_dir, self.path_type);
         let file_size = self.file_handle.meta_ref().file_size;
         let mut metrics = MetadataCacheMetrics::default();
-        let (metadata, _) = self
-            .read_parquet_metadata(&file_path, file_size, &mut metrics, PageIndexPolicy::Skip)
-            .await?;
-        Ok(metadata)
+        self.read_parquet_metadata(&file_path, file_size, &mut metrics, self.page_index_policy)
+            .await
     }
 
     /// Reads parquet metadata of specific file.
@@ -1004,6 +1159,14 @@ impl ParquetReaderBuilder {
         // Compute skip_fields once for all pruning operations
         let skip_fields = self.pre_filter_mode.skip_fields();
 
+        // Min-max pruning sizes every row group like the first, so it can't
+        // tell which proven rows a row group holds otherwise.
+        if let Some(rows) = self.exact_rows()
+            && !has_uniform_row_groups(parquet_meta)
+        {
+            return exact_row_selection(rows, parquet_meta);
+        }
+
         let mut output = self
             .row_groups_by_minmax(
                 read_format,
@@ -1041,6 +1204,14 @@ impl ParquetReaderBuilder {
         )
         .await;
         if output.is_empty() {
+            return output;
+        }
+
+        // The proven rows answer the term filters, which the fulltext index
+        // would only look up again.
+        if let Some(rows) = self.exact_rows() {
+            let proven = exact_row_selection(rows, parquet_meta);
+            apply_selection_and_update_metrics(&mut output, &proven, metrics, INDEX_TYPE_FULLTEXT);
             return output;
         }
 
@@ -1460,6 +1631,21 @@ impl ParquetReaderBuilder {
     }
 }
 
+/// Keeps `reservation` until `stream` is dropped.
+fn hold(
+    stream: ProjectedRecordBatchStream,
+    reservation: Option<QueryMemoryReservation>,
+) -> ProjectedRecordBatchStream {
+    match reservation {
+        Some(reservation) => stream
+            .inspect(move |_| {
+                let _held = &reservation;
+            })
+            .boxed(),
+        None => stream,
+    }
+}
+
 fn has_row_level_selection(selection: &RowGroupSelection, parquet_meta: &ParquetMetaData) -> bool {
     selection.iter().any(|(row_group_idx, row_selection)| {
         let Some(row_group) = parquet_meta.row_groups().get(*row_group_idx) else {
@@ -1779,6 +1965,7 @@ pub(crate) struct RowGroupReaderBuilder {
     cache_strategy: CacheStrategy,
     /// Pre-built prefilter state. `None` if prefiltering is not applicable.
     prefilter_builder: Option<PrefilterContextBuilder>,
+    time_topk: Option<TimeTopKRead>,
     /// Hint for rows in a decoded batch.
     batch_size: usize,
     /// Optional shared quota for projected row-group decoding.
@@ -1871,8 +2058,15 @@ impl RowGroupReaderBuilder {
     /// added here.
     pub(crate) async fn build(
         &self,
-        build_ctx: RowGroupBuildContext<'_>,
+        mut build_ctx: RowGroupBuildContext<'_>,
     ) -> Result<ProjectedRecordBatchStream> {
+        let mut selectors = None;
+        if let Some(topk) = &self.time_topk
+            && let Some((selection, reservation)) = self.select_time_topk(topk, &build_ctx).await?
+        {
+            build_ctx.row_selection = Some(selection);
+            selectors = reservation;
+        }
         let prefilter_ctx = self
             .prefilter_builder
             .as_ref()
@@ -1889,7 +2083,7 @@ impl RowGroupReaderBuilder {
                     build_ctx.prefetched,
                 )
                 .await?;
-            return self.make_projected_stream(stream);
+            return Ok(hold(self.make_projected_stream(stream)?, selectors));
         };
 
         let prefilter_start = Instant::now();
@@ -1912,7 +2106,7 @@ impl RowGroupReaderBuilder {
                 build_ctx.prefetched,
             )
             .await?;
-        self.make_projected_stream(stream)
+        Ok(hold(self.make_projected_stream(stream)?, selectors))
     }
 
     fn make_projected_stream(
@@ -1951,6 +2145,17 @@ impl RowGroupReaderBuilder {
         mut row_selection: Option<RowSelection>,
         max_len: u64,
     ) -> Option<PrefetchedRanges> {
+        // Reading ahead would fetch the rows the Top-K selection drops, unless
+        // the selection holds no more than the `fetch` rows it keeps.
+        if let Some(topk) = &self.time_topk {
+            let selected = row_selection.as_ref().map_or(
+                self.parquet_meta.row_group(row_group_idx).num_rows() as usize,
+                RowSelection::row_count,
+            );
+            if selected > topk.selection.fetch {
+                return None;
+            }
+        }
         let projection = match &self.prefilter_builder {
             Some(builder) => {
                 let prefilter_ctx = builder.build(row_group_idx);
@@ -2009,6 +2214,140 @@ impl RowGroupReaderBuilder {
         #[cfg(feature = "enterprise")]
         let fetcher = fetcher.with_remote_read(self.remote_read_target());
         Some(PrefetchedRanges::new(fetcher, ranges, charge, reservation))
+    }
+
+    /// Narrows the selection of a row group to the proven rows a sort over
+    /// the time index can keep. A proven row strictly worse than the
+    /// `fetch`-th best proven row of the selection is beaten by `fetch` rows
+    /// that satisfy every filter, so it can't be among the first `fetch`.
+    /// Ties are kept for the other sort keys. Returns `None` to keep the
+    /// selection, or the narrowed selection with the memory its selectors
+    /// hold.
+    async fn select_time_topk(
+        &self,
+        topk: &TimeTopKRead,
+        build_ctx: &RowGroupBuildContext<'_>,
+    ) -> Result<Option<(RowSelection, Option<QueryMemoryReservation>)>> {
+        let selection = &topk.selection;
+        let row_group_idx = build_ctx.row_group_idx;
+        let start: u64 = (0..row_group_idx)
+            .map(|index| self.parquet_meta.row_group(index).num_rows() as u64)
+            .sum();
+        let len = self.parquet_meta.row_group(row_group_idx).num_rows() as u64;
+        // The bitmap holds offsets below 2^32 only.
+        if len == 0 || start + len > u64::from(u32::MAX) + 1 {
+            return Ok(None);
+        }
+        let proven = selection
+            .rows
+            .range_cardinality(start as u32..=(start + len - 1) as u32)
+            as usize;
+        if proven <= selection.fetch {
+            return Ok(None);
+        }
+        // Per proven row of the row group, the scratch space holds its offset,
+        // time and sorted time, and the selection holds a skip and a select
+        // for a fragmented selection, plus a trailing skip, in a buffer
+        // `from_consecutive_ranges` can grow to twice that. The selection
+        // outlives this call, so its share stays reserved until the reader
+        // drops it. The Top-K only saves reads, so without the memory the row
+        // group is read in full.
+        let reserve = |bytes| match &self.memory_tracker {
+            Some(tracker) => tracker.try_reserve_optional(bytes).map(Some),
+            None => Some(None),
+        };
+        let Some(selectors) = reserve((4 * proven + 2) * size_of::<RowSelector>()) else {
+            return Ok(None);
+        };
+        let Some(_scratch) = reserve(proven * (size_of::<usize>() + 2 * size_of::<i64>())) else {
+            return Ok(None);
+        };
+        let offsets = selected_proven_offsets(
+            build_ctx.row_selection.as_ref(),
+            &selection.rows,
+            start,
+            len as usize,
+            proven,
+        );
+        let count = offsets.len();
+        if count <= selection.fetch {
+            return Ok(None);
+        }
+        let select = |offsets: &mut dyn Iterator<Item = usize>| {
+            let mut offsets = offsets.peekable();
+            let ranges = std::iter::from_fn(|| {
+                let start = offsets.next()?;
+                let mut end = start + 1;
+                while offsets.next_if_eq(&end).is_some() {
+                    end += 1;
+                }
+                Some(start..end)
+            });
+            RowSelection::from_consecutive_ranges(ranges, len as usize)
+        };
+        let candidates = select(&mut offsets.iter().copied());
+        let mask = ProjectionMask::roots(
+            self.parquet_meta.file_metadata().schema_descr(),
+            [topk.time_index],
+        );
+        let mut stream = self
+            .build_with_projection(
+                row_group_idx,
+                Some(candidates),
+                mask,
+                build_ctx.fetch_metrics,
+                None,
+            )
+            .await?;
+        let mut times = Vec::with_capacity(count);
+        while let Some(batch) = stream.next().await {
+            let batch = batch?;
+            let column = cast(batch.column(0), &ArrowDataType::Int64).context(ComputeArrowSnafu)?;
+            ensure!(
+                column.null_count() == 0,
+                UnexpectedSnafu {
+                    reason: format!("Null time index in {}", self.file_path),
+                }
+            );
+            times.extend_from_slice(column.as_primitive::<Int64Type>().values());
+        }
+        // Frees the candidate selection before the kept one is built.
+        drop(stream);
+        ensure!(
+            times.len() == count,
+            UnexpectedSnafu {
+                reason: format!(
+                    "Read {} time index values of {count} selected rows in {}",
+                    times.len(),
+                    self.file_path
+                ),
+            }
+        );
+        let mut order = times.clone();
+        let threshold = if selection.descending {
+            *order
+                .select_nth_unstable_by(selection.fetch - 1, |a, b| b.cmp(a))
+                .1
+        } else {
+            *order.select_nth_unstable(selection.fetch - 1).1
+        };
+        let kept = select(
+            &mut offsets
+                .iter()
+                .zip(&times)
+                .filter(|(_, time)| {
+                    if selection.descending {
+                        **time >= threshold
+                    } else {
+                        **time <= threshold
+                    }
+                })
+                .map(|(offset, _)| *offset),
+        );
+        if let Some(metrics) = build_ctx.fetch_metrics {
+            metrics.data.lock().unwrap().time_topk_filtered_rows += count - kept.row_count();
+        }
+        Ok(Some((kept, selectors)))
     }
 
     /// Builds a parquet record batch stream with a custom projection mask.
@@ -2718,8 +3057,8 @@ mod tests {
         Volatility, col, lit,
     };
     use datatypes::arrow::array::{
-        ArrayRef, AsArray, BinaryDictionaryBuilder, Int64Array, StringArray, StructArray,
-        TimestampMillisecondArray, UInt8Array, UInt64Array,
+        ArrayRef, AsArray, BinaryDictionaryBuilder, Int32Array, Int64Array, StringArray,
+        StructArray, TimestampMillisecondArray, UInt8Array, UInt64Array,
     };
     use datatypes::arrow::compute::cast;
     use datatypes::arrow::datatypes::{Fields, Schema, UInt32Type};
@@ -2732,7 +3071,7 @@ mod tests {
     use object_store::services::Memory;
     use parquet::arrow::ArrowWriter;
     use parquet::arrow::arrow_reader::RowSelector;
-    use parquet::file::metadata::KeyValue;
+    use parquet::file::metadata::{KeyValue, ParquetMetaDataReader};
     use parquet::file::properties::WriterProperties;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use store_api::codec::PrimaryKeyEncoding;
@@ -3369,6 +3708,7 @@ mod tests {
                 has_nested_projection: false,
                 cache_strategy,
                 prefilter_builder: filter_plan.prefilter_builder,
+                time_topk: None,
                 batch_size: DEFAULT_READ_BATCH_SIZE,
                 #[cfg(feature = "enterprise")]
                 remote_read: None,
@@ -4991,6 +5331,92 @@ mod tests {
         let meta = load_parquet_meta(bytes);
 
         assert!(should_read_pk_as_binary_with_limit(&meta, 1024));
+    }
+    fn parquet_meta_with_row_groups(lens: &[i32]) -> ParquetMetaData {
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int32, false)]));
+        let mut bytes = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut bytes, schema.clone(), None).unwrap();
+        for &len in lens {
+            let values = Int32Array::from_iter_values(0..len);
+            let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(values)]).unwrap();
+            writer.write(&batch).unwrap();
+            writer.flush().unwrap();
+        }
+        writer.close().unwrap();
+        ParquetMetaDataReader::new()
+            .parse_and_finish(&bytes::Bytes::from(bytes))
+            .unwrap()
+    }
+
+    #[test]
+    fn test_selected_proven_offsets_stay_in_selection() {
+        let rows: RoaringBitmap = [10, 11, 13, 15, 17].into_iter().collect();
+        // Row group of 8 rows at file offset 10; the selection ends at row 6,
+        // before proven row 7.
+        let selection = RowSelection::from(vec![
+            RowSelector::select(2),
+            RowSelector::skip(2),
+            RowSelector::select(2),
+        ]);
+        assert_eq!(
+            vec![0, 1, 5],
+            selected_proven_offsets(Some(&selection), &rows, 10, 8, 5)
+        );
+        assert_eq!(
+            vec![0, 1, 3, 5, 7],
+            selected_proven_offsets(None, &rows, 10, 8, 5)
+        );
+    }
+
+    #[test]
+    fn test_exact_row_selection_uses_actual_row_group_sizes() {
+        let parquet_meta = parquet_meta_with_row_groups(&[3, 5, 2]);
+        assert!(!has_uniform_row_groups(&parquet_meta));
+        let rows = RoaringBitmap::from_iter([1, 2, 3, 7, 8, 9]);
+        // Sizing by the first row group would end row group 1 before row 7.
+        let selection = exact_row_selection(&rows, &parquet_meta);
+        let selected: Vec<_> = selection
+            .iter()
+            .map(|(row_group, selection)| (*row_group, selection.clone()))
+            .collect();
+        assert_eq!(
+            selected,
+            vec![
+                (
+                    0,
+                    RowSelection::from(vec![RowSelector::skip(1), RowSelector::select(2)])
+                ),
+                (
+                    1,
+                    RowSelection::from(vec![
+                        RowSelector::select(1),
+                        RowSelector::skip(3),
+                        RowSelector::select(1),
+                    ])
+                ),
+                (2, RowSelection::from(vec![RowSelector::select(2)])),
+            ]
+        );
+
+        // Sized by a larger first row group, min-max pruning sees two row
+        // groups, so the reader selects without it.
+        let parquet_meta = parquet_meta_with_row_groups(&[5, 3, 2]);
+        assert!(!has_uniform_row_groups(&parquet_meta));
+        let selection = exact_row_selection(&RoaringBitmap::from_iter([9]), &parquet_meta);
+        let selected: Vec<_> = selection
+            .iter()
+            .map(|(row_group, selection)| (*row_group, selection.clone()))
+            .collect();
+        assert_eq!(
+            selected,
+            vec![(
+                2,
+                RowSelection::from(vec![RowSelector::skip(1), RowSelector::select(1)])
+            )]
+        );
+        assert!(has_uniform_row_groups(&parquet_meta_with_row_groups(&[
+            3, 3, 2
+        ])));
     }
 
     #[cfg(feature = "enterprise")]

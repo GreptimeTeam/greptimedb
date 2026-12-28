@@ -404,41 +404,32 @@ impl RegionManifestManager {
         );
 
         let version = MIN_VERSION;
-        let mut manifest_builder = RegionManifestBuilder::new(file_metadata_interner.clone());
-        // set the initial metadata.
-        manifest_builder.apply_change(
-            version,
-            RegionChange {
-                metadata: metadata.clone(),
-                sst_format,
-                append_mode: Some(append_mode),
-            },
-        );
-        let manifest = manifest_builder.try_build()?;
         let region_id = metadata.region_id;
+        let change = RegionChange {
+            metadata,
+            sst_format,
+            append_mode: Some(append_mode),
+        };
+        let initial_edit = (flushed_entry_id > 0).then(|| RegionEdit {
+            flushed_entry_id: Some(flushed_entry_id),
+            ..Default::default()
+        });
+        // The in-memory manifest must match the persisted v0: a checkpoint built from it
+        // replaces v0 once later deltas are compacted.
+        let mut manifest_builder = RegionManifestBuilder::new(file_metadata_interner.clone());
+        manifest_builder.apply_change(version, change.clone());
+        if let Some(edit) = &initial_edit {
+            manifest_builder.apply_edit(version, edit.clone());
+        }
+        let manifest = manifest_builder.try_build()?;
 
         debug!(
             "Build region manifest in {}, manifest: {:?}",
             options.manifest_dir, manifest
         );
 
-        let mut actions = vec![RegionMetaAction::Change(RegionChange {
-            metadata,
-            sst_format,
-            append_mode: Some(append_mode),
-        })];
-        if flushed_entry_id > 0 {
-            actions.push(RegionMetaAction::Edit(RegionEdit {
-                files_to_add: vec![],
-                files_to_remove: vec![],
-                timestamp_ms: None,
-                compaction_time_window: None,
-                flushed_entry_id: Some(flushed_entry_id),
-                flushed_sequence: None,
-                committed_sequence: None,
-                ..Default::default()
-            }));
-        }
+        let mut actions = vec![RegionMetaAction::Change(change)];
+        actions.extend(initial_edit.map(RegionMetaAction::Edit));
 
         // Persist region change.
         let action_list = RegionMetaActionList::new(actions);
