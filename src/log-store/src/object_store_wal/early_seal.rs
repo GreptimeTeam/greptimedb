@@ -496,6 +496,15 @@ impl EarlySealPolicy {
         }
     }
 
+    /// Creates a policy at the start of a test whose first half seals early if
+    /// `early`.
+    pub(crate) fn testing(early: bool) -> Self {
+        let mut policy = Self::new(Instant::now());
+        policy.orders = VecDeque::from([early]);
+        policy.state = policy.pair(false, [Tally::default(); 2]);
+        policy
+    }
+
     /// Creates a policy in a test that starts early sealing at its next won
     /// pair.
     pub(crate) fn one_pair_short() -> Self {

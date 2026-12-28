@@ -258,7 +258,7 @@ overwrite_entry_start_id = false
 ## Whether tests at run time decide if batches may seal after `durable_batch_wait`, defaults to `true`.
 ## - `true`: the WAL compares the rate of appended bytes with and without early sealing in short tests. Batches may seal early during about half of each test. Each comparison uses two rates: both leave out the 100 ms with the most bytes on each side, and one also caps other large bursts, so they can differ from the total bytes per second. Early sealing switches on only after a test in which the same rate was more than 1.15 times as high with it in three comparisons, and then stays on for 8 to 64 seconds until the next test.
 ## - `false`: batches may seal after `durable_batch_wait` at any time, within the limits described there, whether or not that raises the throughput.
-## The gauge `greptime_logstore_object_store_wal_early_seal` shows whether batches may seal early.
+## The gauge `greptime_logstore_object_store_wal_early_seal_allowed` counts the WALs that currently allow batches to seal early, and `greptime_logstore_object_store_wal_early_seal_testing` the WALs that are running a test.
 ## **It's only used when the provider is `experimental_object_store` and `ack_mode` is `durable`**.
 #+ durable_batch_wait_adaptive = true
 

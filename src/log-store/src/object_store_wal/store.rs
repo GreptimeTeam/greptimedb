@@ -56,9 +56,10 @@ use crate::metrics::{
     METRIC_OBJECT_STORE_WAL_APPEND_ACK_SECONDS, METRIC_OBJECT_STORE_WAL_CREATE_CONFLICTS_TOTAL,
     METRIC_OBJECT_STORE_WAL_CREATE_FAILURES_TOTAL, METRIC_OBJECT_STORE_WAL_CREATED_OBJECTS_TOTAL,
     METRIC_OBJECT_STORE_WAL_CREATES_IN_FLIGHT, METRIC_OBJECT_STORE_WAL_DELETED_OBJECTS_TOTAL,
-    METRIC_OBJECT_STORE_WAL_EARLY_SEAL, METRIC_OBJECT_STORE_WAL_FAILED_DELETES_TOTAL,
-    METRIC_OBJECT_STORE_WAL_FAILING, METRIC_OBJECT_STORE_WAL_INDEXED_BYTES,
-    METRIC_OBJECT_STORE_WAL_INDEXED_OBJECTS, METRIC_OBJECT_STORE_WAL_IO_PERMISSION_UNAVAILABLE,
+    METRIC_OBJECT_STORE_WAL_EARLY_SEAL_ALLOWED, METRIC_OBJECT_STORE_WAL_EARLY_SEAL_TESTING,
+    METRIC_OBJECT_STORE_WAL_FAILED_DELETES_TOTAL, METRIC_OBJECT_STORE_WAL_FAILING,
+    METRIC_OBJECT_STORE_WAL_INDEXED_BYTES, METRIC_OBJECT_STORE_WAL_INDEXED_OBJECTS,
+    METRIC_OBJECT_STORE_WAL_IO_PERMISSION_UNAVAILABLE,
     METRIC_OBJECT_STORE_WAL_MISSING_HISTORY_ACCEPTED_TOTAL, METRIC_OBJECT_STORE_WAL_OBJECT_BYTES,
     METRIC_OBJECT_STORE_WAL_OBJECT_ENTRIES, METRIC_OBJECT_STORE_WAL_POISONED_TOTAL,
     METRIC_OBJECT_STORE_WAL_READ_SECONDS, METRIC_OBJECT_STORE_WAL_RECOVERED_OBJECTS_TOTAL,
@@ -494,7 +495,7 @@ impl ObjectStoreLogStore {
             flush_interval: config.flush_interval,
             early_seal_wait,
             early_seal_policy,
-            published_early_seal: 0,
+            published_early_seal: EarlySealGauges::default(),
             #[cfg(any(test, feature = "testing"))]
             admitted_appends: admitted_appends_tx,
             #[cfg(any(test, feature = "testing"))]
@@ -1871,8 +1872,8 @@ struct Actor {
     early_seal_wait: Option<Duration>,
     /// Decides when `early_seal_wait` applies, `None` when it always does.
     early_seal_policy: Option<EarlySealPolicy>,
-    /// What the actor last added to the early sealing gauge.
-    published_early_seal: i64,
+    /// What the actor last added to the early sealing gauges.
+    published_early_seal: EarlySealGauges,
     #[cfg(any(test, feature = "testing"))]
     admitted_appends: watch::Sender<usize>,
     #[cfg(any(test, feature = "testing"))]
@@ -2039,18 +2040,15 @@ impl Actor {
         }
     }
 
-    /// Moves the early sealing gauge by the change of this actor, as
-    /// [`QueueGauges`] does the upload queue gauges.
     fn publish_early_seal(&mut self) {
         let testing = self
             .early_seal_policy
             .as_ref()
             .is_some_and(EarlySealPolicy::is_testing);
-        let current = i64::from(self.seals_early()) + 2 * i64::from(testing);
-        if current != self.published_early_seal {
-            METRIC_OBJECT_STORE_WAL_EARLY_SEAL.add(current - self.published_early_seal);
-            self.published_early_seal = current;
-        }
+        self.published_early_seal.publish(EarlySealGauges {
+            allowed: i64::from(self.seals_early()),
+            testing: i64::from(testing),
+        });
     }
 
     fn publish_queue(&mut self) {
@@ -3496,7 +3494,8 @@ impl Drop for Actor {
             METRIC_OBJECT_STORE_WAL_IO_PERMISSION_UNAVAILABLE.dec();
         }
         self.published_queue.publish(QueueGauges::default());
-        METRIC_OBJECT_STORE_WAL_EARLY_SEAL.sub(self.published_early_seal);
+        self.published_early_seal
+            .publish(EarlySealGauges::default());
         #[cfg(test)]
         LIVE_ACTORS.fetch_sub(1, Ordering::SeqCst);
     }
@@ -3536,6 +3535,25 @@ impl QueueGauges {
                 gauge.add(current - *published);
                 *published = current;
             }
+        }
+    }
+}
+
+/// What one actor last added to the early sealing gauges, which the stores
+/// share like the [`QueueGauges`]: 0 or 1 each.
+#[derive(Default, PartialEq)]
+#[cfg_attr(test, derive(Clone, Copy, Debug))]
+struct EarlySealGauges {
+    allowed: i64,
+    testing: i64,
+}
+
+impl EarlySealGauges {
+    fn publish(&mut self, current: EarlySealGauges) {
+        if current != *self {
+            METRIC_OBJECT_STORE_WAL_EARLY_SEAL_ALLOWED.add(current.allowed - self.allowed);
+            METRIC_OBJECT_STORE_WAL_EARLY_SEAL_TESTING.add(current.testing - self.testing);
+            *self = current;
         }
     }
 }
@@ -8291,6 +8309,13 @@ mod tests {
         }
     }
 
+    fn early_seal_gauges() -> EarlySealGauges {
+        EarlySealGauges {
+            allowed: METRIC_OBJECT_STORE_WAL_EARLY_SEAL_ALLOWED.get(),
+            testing: METRIC_OBJECT_STORE_WAL_EARLY_SEAL_TESTING.get(),
+        }
+    }
+
     #[tokio::test]
     async fn test_early_seal_waits_from_the_first_append() {
         let _serialized = SERIALIZED.lock().await;
@@ -8308,7 +8333,11 @@ mod tests {
             let store = open(memory_store(), &cfg).await;
             // Published before the actor handles anything.
             let published = inspect_actor(&store, |a| a.published_early_seal).await;
-            assert_eq!(i64::from(expected.is_some()), published, "{cfg:?}");
+            assert_eq!(
+                (i64::from(expected.is_some()), 0),
+                (published.allowed, published.testing),
+                "{cfg:?}"
+            );
             let first = submit(&store, region(1), "a1").await;
             store.wait_for_admitted_appends(1).await.unwrap();
             let admitted_at =
@@ -8347,13 +8376,51 @@ mod tests {
             })
             .await;
             assert_eq!(expected, sealed_after);
-            // The actor publishes the gauge before it takes the next command.
+            // The actor publishes the gauges before it takes the next command.
             let published = inspect_actor(&store, |a| a.published_early_seal).await;
-            assert_eq!(i64::from(early), published);
+            assert_eq!(
+                (i64::from(early), 0),
+                (published.allowed, published.testing)
+            );
         }
         store.seal_open_batch().await.unwrap();
         timeout(WAIT, append).await.unwrap().unwrap();
         store.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_early_seal_gauges_count_the_stores_in_each_state() {
+        let _serialized = SERIALIZED.lock().await;
+        wait_until(|| LIVE_ACTORS.load(Ordering::SeqCst) == 0).await;
+        let base = early_seal_gauges();
+        let interval = Duration::from_secs(60);
+        let wait = Duration::from_secs(7);
+        // The other store always allows early sealing and never tests it.
+        let other = open(memory_store(), &early_sealing(interval, wait, false)).await;
+        inspect_actor(&other, |_| ()).await;
+        let store = open(memory_store(), &early_sealing(interval, wait, true)).await;
+        for (policy, allowed, testing) in [
+            (EarlySealPolicy::fixed(false), 1, 0),
+            (EarlySealPolicy::fixed(true), 2, 0),
+            (EarlySealPolicy::testing(false), 1, 1),
+            (EarlySealPolicy::testing(true), 2, 1),
+        ] {
+            inspect_actor(&store, |a| a.early_seal_policy = Some(policy)).await;
+            // The actor publishes the gauges before it takes the next command.
+            let exported = inspect_actor(&store, |_| early_seal_gauges()).await;
+            assert_eq!(
+                (allowed, testing),
+                (
+                    exported.allowed - base.allowed,
+                    exported.testing - base.testing
+                )
+            );
+        }
+
+        store.stop().await.unwrap();
+        other.stop().await.unwrap();
+        wait_until(|| LIVE_ACTORS.load(Ordering::SeqCst) == 0).await;
+        assert_eq!(base, early_seal_gauges());
     }
 
     /// A deadline that was set before stop began does not seal once it did and
@@ -8450,7 +8517,7 @@ mod tests {
     async fn test_early_seal_test_ends_when_the_store_is_poisoned() {
         let _serialized = SERIALIZED.lock().await;
         wait_until(|| LIVE_ACTORS.load(Ordering::SeqCst) == 0).await;
-        let gauge = METRIC_OBJECT_STORE_WAL_EARLY_SEAL.get();
+        let gauges = early_seal_gauges();
         let object_store = memory_store();
         // The wait is long, so the batch stays open in either half of a pair.
         let cfg = early_sealing(Duration::from_secs(3600), Duration::from_secs(1800), true);
@@ -8463,7 +8530,8 @@ mod tests {
         put_foreign(&object_store, 1, 1).await;
         let append = submit(&store, region(1), "a1").await;
         store.wait_for_admitted_appends(1).await.unwrap();
-        assert!(inspect_actor(&store, |a| a.published_early_seal).await >= 2);
+        let published = inspect_actor(&store, |a| a.published_early_seal).await;
+        assert_eq!(1, published.testing);
 
         assert!(store.seal_open_batch().await.is_err());
         let error = timeout(WAIT, append).await.unwrap().unwrap_err();
@@ -8476,11 +8544,11 @@ mod tests {
             (
                 a.early_seal_policy.is_some(),
                 a.seals_early(),
-                METRIC_OBJECT_STORE_WAL_EARLY_SEAL.get(),
+                early_seal_gauges(),
             )
         })
         .await;
-        assert_eq!((false, false, gauge), state);
+        assert_eq!((false, false, gauges), state);
         store.stop().await.unwrap();
     }
 
@@ -8488,7 +8556,7 @@ mod tests {
     async fn test_early_seal_tests_by_default_and_exports_its_state() {
         let _serialized = SERIALIZED.lock().await;
         wait_until(|| LIVE_ACTORS.load(Ordering::SeqCst) == 0).await;
-        let base = METRIC_OBJECT_STORE_WAL_EARLY_SEAL.get();
+        let base = early_seal_gauges();
         let store = open(memory_store(), &ObjectStoreWalConfig::default()).await;
         // The first test starts with the first tick of the policy.
         let (early, exported) = timeout(WAIT, async {
@@ -8497,24 +8565,28 @@ mod tests {
                     let policy = a.early_seal_policy.as_ref();
                     (
                         policy.map(|policy| (policy.is_testing(), policy.seals_early())),
-                        METRIC_OBJECT_STORE_WAL_EARLY_SEAL.get(),
+                        early_seal_gauges(),
                     )
                 })
                 .await;
                 let (testing, early) = state.expect("the default configuration has a policy");
                 if testing {
-                    return (early, exported - base);
+                    return (early, exported);
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
         .unwrap();
-        assert_eq!(2 + i64::from(early), exported);
+        let expected = EarlySealGauges {
+            allowed: base.allowed + i64::from(early),
+            testing: base.testing + 1,
+        };
+        assert_eq!(expected, exported);
 
         store.stop().await.unwrap();
         wait_until(|| LIVE_ACTORS.load(Ordering::SeqCst) == 0).await;
-        assert_eq!(base, METRIC_OBJECT_STORE_WAL_EARLY_SEAL.get());
+        assert_eq!(base, early_seal_gauges());
     }
 
     #[tokio::test]
@@ -9317,7 +9389,8 @@ mod tests {
             "greptime_logstore_object_store_wal_stalled_append_seconds",
             "greptime_logstore_object_store_wal_io_permission_unavailable",
             "greptime_logstore_object_store_wal_failing",
-            "greptime_logstore_object_store_wal_early_seal",
+            "greptime_logstore_object_store_wal_early_seal_allowed",
+            "greptime_logstore_object_store_wal_early_seal_testing",
         ]);
         assert_eq!(OBJECT_STORE_WAL_METRIC_COUNT, expected.len());
         let exported: BTreeSet<_> = abandoned
@@ -9336,7 +9409,8 @@ mod tests {
             "greptime_logstore_object_store_wal_sealed_batches",
             "greptime_logstore_object_store_wal_unpersisted_bytes",
             "greptime_logstore_object_store_wal_failing",
-            "greptime_logstore_object_store_wal_early_seal",
+            "greptime_logstore_object_store_wal_early_seal_allowed",
+            "greptime_logstore_object_store_wal_early_seal_testing",
         ] {
             let family = families
                 .iter()
