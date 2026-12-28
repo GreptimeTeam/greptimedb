@@ -993,7 +993,7 @@ impl MemtableSstWriter {
                     delta,
                     metrics,
                     original_row_sequences,
-                } = result?;
+                } = result.map_err(map_flush_write_error)?;
                 if let Some(mut index) = index {
                     index.partition_expr = partition_expr.clone().map(Into::into);
                     series_indexes.push(index.into());
@@ -1579,6 +1579,14 @@ impl FlushedSsts {
         self.samples.extend(other.samples);
         self.series_indexes.extend(other.series_indexes);
         self.deltas.extend(other.deltas);
+    }
+}
+
+// A writer can observe cancellation after select! polls the token but before join_all completes.
+fn map_flush_write_error(err: Error) -> Error {
+    match err {
+        Error::SstWriteCancelled { .. } => FlushCancelledSnafu.build(),
+        other => other,
     }
 }
 
@@ -3130,6 +3138,18 @@ mod tests {
             .iter()
             .filter(|entry| entry.path().ends_with(".parquet"))
             .count()
+    }
+
+    #[test]
+    fn test_flush_write_error_mapping() {
+        assert!(matches!(
+            map_flush_write_error(crate::error::SstWriteCancelledSnafu.build()),
+            Error::FlushCancelled { .. }
+        ));
+        assert!(matches!(
+            map_flush_write_error(InvalidSchedulerStateSnafu.build()),
+            Error::InvalidSchedulerState { .. }
+        ));
     }
 
     #[tokio::test]
