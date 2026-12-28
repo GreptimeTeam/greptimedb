@@ -226,19 +226,18 @@ impl fmt::Debug for RemoteReadTarget {
     }
 }
 
-/// Authorization of one compaction output bypass.
-///
-/// The window comes from the TWCS picker of the region that planned the merge;
-/// an output whose actual window differs is not shared.
+/// Authorizes output copies for the window selected by the TWCS picker for a
+/// remote merge, or the natural window at flush start. The file's final inclusive
+/// end must align to that same window before its copy can be published.
 #[derive(Clone)]
 pub struct RemoteWriteContext {
     /// Shared cache.
     pub cache: RemoteCacheRef,
     /// Object store alias of the region. `None` is the default store.
     pub storage_name: Option<String>,
-    /// Region that planned the merge.
+    /// Region that initiated the write.
     pub logical_region_id: RegionId,
-    /// Window start the picker approved, in seconds.
+    /// Authorized window start, in seconds.
     pub cache_window_start: i64,
     /// Window width, in seconds.
     pub time_window_size: i64,

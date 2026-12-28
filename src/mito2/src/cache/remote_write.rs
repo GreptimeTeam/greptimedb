@@ -55,7 +55,7 @@ pub(crate) struct RemoteSstBypass {
 impl RemoteSstBypass {
     /// Opens a bypass for the output at `path`.
     ///
-    /// The object is registered under the window the picker approved; a file
+    /// The object is registered under the authorized window; a file
     /// that ends elsewhere is discarded by [Self::finish].
     pub(crate) fn open(
         ctx: &RemoteWriteContext,
@@ -192,6 +192,18 @@ impl RemoteSstBypass {
     fn abandon_locked(&self, state: &mut BypassState) {
         state.sender = None;
         self.cancel.cancel();
+    }
+
+    /// Skip opening a stream for an already encoded file outside the authorized window.
+    /// `finish` still verifies the length and window after the upload succeeds.
+    pub(crate) fn open_known(
+        ctx: &RemoteWriteContext,
+        path: String,
+        owner: RegionId,
+        end: Timestamp,
+    ) -> Option<Arc<Self>> {
+        (align_window_start(end, ctx.time_window_size) == Some(ctx.cache_window_start))
+            .then(|| Self::open(ctx, path, owner))
     }
 }
 

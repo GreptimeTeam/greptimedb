@@ -754,8 +754,37 @@ impl ParquetReaderBuilder {
 
         drop(footer);
 
-        // Trigger background download if metadata had a cache miss and selection is not empty
-        if cache_miss && !selection.is_empty() {
+        // Compaction consumes L0 once. Do not let a skipped shared read defer refill.
+        #[cfg(feature = "enterprise")]
+        let remote_read = if self.compaction && self.file_handle.meta_ref().level == 0 {
+            None
+        } else {
+            self.remote_read.clone()
+        };
+        // Only an ordinary scan with a disk cache can refill. When shared reads
+        // are enabled, wait for the data ranges rather than racing them to storage.
+        let refill = cache_miss && !selection.is_empty();
+        #[cfg(feature = "enterprise")]
+        let deferred_refill = if refill
+            && remote_read.is_some()
+            && let CacheStrategy::EnableAll(manager) = &self.cache_strategy
+            && manager.remote_cache().is_some()
+            && let Some(disk) = manager.write_cache()
+        {
+            Some(Arc::new(DeferredRefill {
+                cache: disk.file_cache(),
+                file: self.file_handle.clone(),
+                path: file_path.clone(),
+                store: self.object_store.clone(),
+                hit: false.into(),
+                miss: false.into(),
+            }))
+        } else {
+            None
+        };
+        #[cfg(feature = "enterprise")]
+        let refill = refill && deferred_refill.is_none();
+        if refill {
             use crate::cache::file_cache::{FileType, IndexKey};
             let index_key = IndexKey::new(
                 self.file_handle.region_id(),
@@ -837,14 +866,10 @@ impl ParquetReaderBuilder {
             _ => None,
         };
         let reader_builder = RowGroupReaderBuilder {
-            // A compaction reads its L0 inputs once; sharing them would evict the
-            // outputs later merges and queries reuse.
             #[cfg(feature = "enterprise")]
-            remote_read: if self.compaction && self.file_handle.meta_ref().level == 0 {
-                None
-            } else {
-                self.remote_read.clone()
-            },
+            deferred_refill,
+            #[cfg(feature = "enterprise")]
+            remote_read,
             memory_tracker: self.memory_tracker.clone(),
             file_handle: self.file_handle.clone(),
             file_path,
@@ -1937,6 +1962,49 @@ impl ReaderMetrics {
     }
 }
 
+/// Shared by all row groups and read-ahead fetches for one file scan. A hit in
+/// any batch rules out a whole-file download, even if another batch misses first.
+#[cfg(feature = "enterprise")]
+pub(super) struct DeferredRefill {
+    cache: crate::cache::file_cache::FileCacheRef,
+    file: FileHandle,
+    path: String,
+    store: ObjectStore,
+    hit: std::sync::atomic::AtomicBool,
+    miss: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(feature = "enterprise")]
+impl DeferredRefill {
+    pub(super) fn observe(&self, hit: bool) {
+        let flag = if hit { &self.hit } else { &self.miss };
+        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(feature = "enterprise")]
+impl Drop for DeferredRefill {
+    fn drop(&mut self) {
+        use crate::cache::file_cache::{FileType, IndexKey};
+
+        if *self.hit.get_mut() || !*self.miss.get_mut() {
+            return;
+        }
+        let key = IndexKey::new(
+            self.file.region_id(),
+            self.file.file_id().file_id(),
+            FileType::Parquet,
+        );
+        self.cache.queue_download(
+            key,
+            std::mem::take(&mut self.path),
+            self.store.clone(),
+            self.file.meta_ref().file_size,
+            Some(self.file.clone()),
+        );
+    }
+}
+
 /// Builder to build a parquet record batch stream for a row group.
 pub(crate) struct RowGroupReaderBuilder {
     /// SST file to read.
@@ -1970,6 +2038,8 @@ pub(crate) struct RowGroupReaderBuilder {
     batch_size: usize,
     /// Optional shared quota for projected row-group decoding.
     memory_tracker: Option<QueryMemoryTracker>,
+    #[cfg(feature = "enterprise")]
+    deferred_refill: Option<Arc<DeferredRefill>>,
     /// Remote-cache settings of the scan that opened this file.
     #[cfg(feature = "enterprise")]
     remote_read: Option<Arc<RemoteReadContext>>,
@@ -2212,7 +2282,8 @@ impl RowGroupReaderBuilder {
         )
         .with_file_size(self.file_handle.meta_ref().file_size);
         #[cfg(feature = "enterprise")]
-        let fetcher = fetcher.with_remote_read(self.remote_read_target());
+        let fetcher =
+            fetcher.with_remote_read(self.remote_read_target(), self.deferred_refill.clone());
         Some(PrefetchedRanges::new(fetcher, ranges, charge, reservation))
     }
 
@@ -2368,7 +2439,8 @@ impl RowGroupReaderBuilder {
         )
         .with_file_size(self.file_handle.meta_ref().file_size);
         #[cfg(feature = "enterprise")]
-        let range_fetcher = range_fetcher.with_remote_read(self.remote_read_target());
+        let range_fetcher =
+            range_fetcher.with_remote_read(self.remote_read_target(), self.deferred_refill.clone());
         let range_fetcher = range_fetcher
             .with_memory_tracker(self.memory_tracker.clone())
             .with_prefetched(prefetched);
@@ -3712,6 +3784,8 @@ mod tests {
                 batch_size: DEFAULT_READ_BATCH_SIZE,
                 #[cfg(feature = "enterprise")]
                 remote_read: None,
+                #[cfg(feature = "enterprise")]
+                deferred_refill: None,
             },
             metadata,
         )

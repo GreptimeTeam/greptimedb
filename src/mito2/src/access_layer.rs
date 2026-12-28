@@ -658,6 +658,7 @@ impl AccessLayer {
         index_build_params: Option<EncodedSstIndexBuildParams>,
         preserve_existing: bool,
         metrics: &mut Metrics,
+        #[cfg(feature = "enterprise")] bypass: Option<&crate::cache::remote_write::RemoteSstBypass>,
     ) -> Result<()> {
         let region_file_id = RegionFileId::new(region_id, sst_info.file_id);
         if let Some(write_cache) = cache_manager.write_cache() {
@@ -679,6 +680,8 @@ impl AccessLayer {
                     index_build_params,
                     preserve_existing,
                     metrics,
+                    #[cfg(feature = "enterprise")]
+                    bypass,
                 )
                 .await
         } else {
@@ -694,6 +697,10 @@ impl AccessLayer {
                 .concurrent(DEFAULT_WRITE_CONCURRENCY)
                 .await
                 .context(OpenDalSnafu)?;
+            #[cfg(feature = "enterprise")]
+            if let Some(bypass) = bypass {
+                bypass.write(data);
+            }
             if let Err(err) = writer.write(data.clone()).await.context(OpenDalSnafu) {
                 cleaner.clean_by_file_id(region_file_id.file_id()).await;
                 return Err(err);
@@ -1128,6 +1135,8 @@ mod tests {
                 None,
                 false,
                 &mut Metrics::new(WriteType::Flush),
+                #[cfg(feature = "enterprise")]
+                None,
             )
             .await
             .unwrap();
@@ -1200,6 +1209,8 @@ mod tests {
                 None,
                 true,
                 &mut Metrics::new(WriteType::Flush),
+                #[cfg(feature = "enterprise")]
+                None,
             )
             .await
             .unwrap_err();

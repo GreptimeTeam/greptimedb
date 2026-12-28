@@ -9,7 +9,7 @@
 // distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND,
 // either express or implied.
 
-//! Queries that read through an installed shared cache.
+//! Parquet flush and query behavior with an installed shared cache.
 
 use std::sync::Arc;
 
@@ -72,6 +72,143 @@ fn plugins_with(cache: &Arc<InMemoryRemoteCache>) -> Plugins {
     plugins
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn test_remote_cache_parquet_flush(
+    #[values(false, true)] staged: bool,
+    #[values(false, true)] encoded: bool,
+) {
+    use common_base::readable_size::ReadableSize;
+
+    use crate::cache::file_cache::{FileType, IndexKey};
+    use crate::memtable::RangesOptions;
+    use crate::test_util::build_rows_for_key;
+
+    let mut env = TestEnv::new().await;
+    let memory = Arc::new(InMemoryRemoteCache::default());
+    let engine = env
+        .create_engine_with_plugins(
+            MitoConfig {
+                enable_write_cache: staged,
+                page_cache_size: ReadableSize(0),
+                sst_meta_cache_size: ReadableSize(0),
+                ..Default::default()
+            },
+            plugins_with(&memory),
+        )
+        .await;
+    let region_id = RegionId::new(1024, 1);
+    // The epoch and the test clock are in the same 100-year bucket.
+    let mut builder = CreateRequestBuilder::new()
+        .insert_option("sst_format", "flat")
+        .insert_option("compaction.type", "twcs")
+        .insert_option("compaction.twcs.time_window", "36500d");
+    if encoded {
+        builder = builder
+            .insert_option("append_mode", "true")
+            .insert_option("memtable.type", "bulk")
+            .insert_option("memtable.bulk.merge_threshold", "2")
+            .insert_option("memtable.bulk.encode_row_threshold", "1");
+    }
+    let request = builder.build();
+    let schema = rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    for start in [0, 1024] {
+        put_rows(
+            &engine,
+            region_id,
+            Rows {
+                schema: schema.clone(),
+                rows: build_rows_for_key("a", start, start + 1024, 0),
+            },
+        )
+        .await;
+    }
+    let region = engine.get_region(region_id).unwrap();
+    if encoded {
+        let mut parts = Vec::new();
+        for mem in region.version().memtables.list_memtables() {
+            mem.compact(false).unwrap();
+            parts.extend(
+                mem.ranges(None, RangesOptions::for_flush())
+                    .unwrap()
+                    .ranges
+                    .into_values(),
+            );
+        }
+        assert_eq!(parts.len(), 1);
+        assert!(parts[0].encoded().is_some());
+    }
+    flush_region(&engine, region_id, None).await;
+    memory.wait_published(1).await;
+    let version = region.version();
+    let file = version.ssts.levels()[0].files().next().unwrap();
+    let path = file.file_path(region.table_dir(), region.path_type());
+    let store = region.access_layer.object_store();
+    let bytes = store.read(&path).await.unwrap().to_bytes();
+    assert_eq!(memory.published(), vec![(path.clone(), bytes.clone())]);
+    let key = IndexKey::new(region_id, file.file_id().file_id(), FileType::Parquet);
+    let disk = engine
+        .cache_manager()
+        .write_cache()
+        .map(|cache| cache.file_cache());
+    assert_eq!(disk.is_some(), staged);
+    if let Some(disk) = &disk {
+        let range = 0..bytes.len() as u64;
+        assert_eq!(
+            disk.read_ranges(key, std::slice::from_ref(&range))
+                .await
+                .unwrap(),
+            vec![bytes]
+        );
+        disk.remove(key).await;
+    }
+    let scan = || async {
+        let stream = engine
+            .scan_to_stream(region_id, ScanRequest::default())
+            .await
+            .unwrap();
+        RecordBatches::try_collect(stream)
+            .await
+            .unwrap()
+            .pretty_print()
+            .unwrap()
+    };
+    let expected = scan().await;
+    assert!(memory.hits() > 0);
+    let Some(disk) = disk else { return };
+    // A later FIFO download proves the hit did not enqueue a whole-file refill.
+    let sentinel = IndexKey::new(
+        region_id,
+        store_api::storage::FileId::random(),
+        FileType::Parquet,
+    );
+    disk.queue_download(
+        sentinel,
+        path,
+        store.clone(),
+        file.meta_ref().file_size,
+        None,
+    );
+    let wait_cached = async |key| {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while disk.get(key).await.is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    wait_cached(sentinel).await;
+    assert!(disk.get(key).await.is_none());
+    memory.stop_answering();
+    assert_eq!(scan().await, expected);
+    wait_cached(key).await;
+}
+
 #[tokio::test]
 async fn test_scan_reads_and_falls_back_through_the_shared_cache() {
     common_telemetry::init_default_ut_logging();
@@ -126,6 +263,8 @@ async fn test_scan_reads_and_falls_back_through_the_shared_cache() {
     };
     let expected = scan().await;
 
+    // An absent window must never authorize a flush, even for an epoch SST.
+    memory.assert_nothing_published().await;
     // 1. The scan reached the shared cache with the physical identity of the SST.
     let queries = memory.queries();
     let object = queries

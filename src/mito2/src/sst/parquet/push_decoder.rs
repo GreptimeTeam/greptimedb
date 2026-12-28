@@ -75,6 +75,8 @@ pub struct SstParquetRangeFetcher {
     /// Object this file occupies in the shared cache, when reads may use it.
     #[cfg(feature = "enterprise")]
     remote: Option<RemoteReadTarget>,
+    #[cfg(feature = "enterprise")]
+    deferred_refill: Option<Arc<super::reader::DeferredRefill>>,
 }
 
 impl SstParquetRangeFetcher {
@@ -98,13 +100,20 @@ impl SstParquetRangeFetcher {
             prefetched: None,
             #[cfg(feature = "enterprise")]
             remote: None,
+            #[cfg(feature = "enterprise")]
+            deferred_refill: None,
         }
     }
 
     /// Reads data ranges from the shared cache before the object store.
     #[cfg(feature = "enterprise")]
-    pub(crate) fn with_remote_read(mut self, remote: Option<RemoteReadTarget>) -> Self {
+    pub(super) fn with_remote_read(
+        mut self,
+        remote: Option<RemoteReadTarget>,
+        refill: Option<Arc<super::reader::DeferredRefill>>,
+    ) -> Self {
         self.remote = remote;
+        self.deferred_refill = refill;
         self
     }
 
@@ -451,6 +460,11 @@ impl ParquetRangeReader<'_> {
         #[cfg(feature = "enterprise")]
         if let Some(target) = fetcher.remote.as_ref() {
             let mut shared = read_data_ranges(&target.cache, &target.object, ranges).await;
+            if let Some(refill) = &fetcher.deferred_refill
+                && ranges.iter().any(|r| !r.is_empty())
+            {
+                refill.observe(shared.iter().flatten().any(|bytes| !bytes.is_empty()));
+            }
             let missing = ranges
                 .iter()
                 .enumerate()
@@ -924,7 +938,7 @@ mod tests {
             CacheStrategy::Disabled,
             Some(metrics.clone()),
         )
-        .with_remote_read(Some(RemoteReadTarget { cache, object }));
+        .with_remote_read(Some(RemoteReadTarget { cache, object }), None);
 
         assert_eq!(
             fetcher
