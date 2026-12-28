@@ -768,9 +768,9 @@ fn interval_only_in_expr(expr: &Expr) -> bool {
             }) if matches!(field.data_type(), DataType::Interval(_))
                 && matches!(&**expr, Expr::Literal(ScalarValue::Utf8(_), _))
         ) {
-            // Stop checking the sub `expr`,
-            // which is a `Utf8` type and has already been tested above.
-            return Ok(TreeNodeRecursion::Stop);
+            // Skip the `Utf8` child checked above, but keep walking the siblings:
+            // `Stop` would end the whole walk and accept `'1 day'::INTERVAL + now()`.
+            return Ok(TreeNodeRecursion::Jump);
         }
 
         if !(matches!(
@@ -1904,5 +1904,17 @@ mod test {
         ));
 
         assert!(interval_only_in_expr(&expr));
+
+        // `'1 day'::INTERVAL + now()`: a string cast to an interval must not end the walk
+        // before the other operand is checked.
+        let expr = Expr::BinaryExpr(BinaryExpr {
+            left: Box::new(Expr::Cast(Cast::new(
+                Box::new("1 day".lit()),
+                DataType::Interval(IntervalUnit::MonthDayNano),
+            ))),
+            op: Operator::Plus,
+            right: Box::new(datafusion_functions::datetime::expr_fn::now()),
+        });
+        assert!(!interval_only_in_expr(&expr));
     }
 }
