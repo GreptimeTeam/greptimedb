@@ -934,14 +934,19 @@ struct RangeSelectStream {
 /// Accumulators for a series, ordered by window start and then by range expression.
 type SeriesState = BTreeMap<Millisecond, Vec<Box<dyn Accumulator>>>;
 
-/// A window that has rows: group ID, aligned timestamp, and its part of the row list from
-/// [`assign_windows`].
-type WindowRows = (usize, Millisecond, Range<usize>);
+/// A window that has rows.
+struct WindowRows {
+    group_id: usize,
+    align_ts: Millisecond,
+    /// The part of the row list from [`assign_windows`] that belongs to this window.
+    rows: Range<usize>,
+}
 
 /// Assigns the rows of a batch to the aligned windows of their groups.
 ///
 /// Returns a list of row indices, and the windows that have rows, ordered by group and time. Each
-/// window sees its rows in input order, since an aggregate can depend on it.
+/// window sees its rows in input order, since an aggregate can depend on it. A window that starts
+/// or ends outside the range of [`Millisecond`] is left out. Group IDs must fit in 32 bits.
 ///
 /// Sorted by group and time, the rows of a window are contiguous, so windows share the sorted rows.
 /// Only a window whose sorted rows are not in input order gets its own copy of them.
@@ -952,69 +957,98 @@ fn assign_windows(
     ts_column: &[Millisecond],
     group_ids: &[usize],
 ) -> (Vec<u32>, Vec<WindowRows>) {
-    // Orders by group, time and row. Sorting one integer is faster than sorting a tuple.
-    let sort_key = |group_id: usize, ts: Millisecond, row: usize| {
-        // Flipping the sign bit puts negative timestamps first.
-        let ts = ts as u64 ^ (1 << 63);
-        (group_id as u128) << 96 | (ts as u128) << 32 | row as u128
-    };
-    // `div_euclid` equals `div_floor` for positive divisors (`align`).
-    let last_window = |ts: Millisecond| (ts - align_to).div_euclid(align) * align + align_to;
+    // Times below are counted from `origin`, the smallest aligned timestamp, and fit in a `u64`.
+    // Windows start at multiples of `align`. The last one that ends at a valid timestamp starts at
+    // `last_window`.
+    let origin = Millisecond::MIN
+        + (align_to.rem_euclid(align) - Millisecond::MIN.rem_euclid(align)).rem_euclid(align);
+    let (range, align) = (range as u64, align as u64);
+    let last_window = (Millisecond::MAX.abs_diff(origin) - range) / align * align;
 
-    // Windows start at an aligned timestamp and end at this offset from one. Rows between two such
-    // points share all windows, so they get the same time in the key and stay in input order.
+    // Orders by group, time and row. Sorting one integer is faster than sorting a tuple.
+    let sort_key = |group_id: usize, time: u64, row: usize| {
+        (group_id as u128) << 96 | (time as u128) << 32 | row as u128
+    };
+    let group_of = |key: u128| (key >> 96) as usize;
+    let time_of = |key: u128| (key >> 32) as u64;
+    let row_of = |key: u128| key as u32;
+
+    // Every window starts at a multiple of `align` and ends `end_offset` after one. A key holds the
+    // time of its row rounded down to the last such point. No window starts or ends after that
+    // point and at or before the row, so comparing either time with the start or the end of a
+    // window gives the same answer. Rows between two points are in the same windows, and with equal
+    // times they stay in input order.
     let end_offset = range % align;
     let mut keys = Vec::with_capacity(ts_column.len());
     for (row, (&ts, &group_id)) in ts_column.iter().zip(group_ids).enumerate() {
-        let last = last_window(ts);
-        // A row can fall in no window when `range` is smaller than `align`.
-        if last <= ts && ts < last + range {
-            let offset = if ts < last + end_offset {
-                0
+        if ts < origin {
+            continue;
+        }
+        let time = ts.abs_diff(origin);
+        let offset = time % align;
+        // A row can also fall between two windows when `range` is smaller than `align`.
+        if offset < range && time < last_window + range {
+            let after_point = if offset < end_offset {
+                offset
             } else {
-                end_offset
+                offset - end_offset
             };
-            keys.push(sort_key(group_id, last + offset, row));
+            keys.push(sort_key(group_id, time - after_point, row));
         }
     }
     keys.sort_unstable();
-    let mut rows: Vec<u32> = keys.iter().map(|&key| key as u32).collect();
 
+    let mut rows = Vec::with_capacity(keys.len());
     let mut windows = Vec::new();
-    // `start..end` are the sorted rows of the current window, `next` is the window after it.
+    // `start..end` are the keys of the current window. Neither bound ever moves back.
     let (mut start, mut end) = (0, 0);
-    let mut next = (0, Millisecond::MIN);
-    // The last sorted position whose row comes before its predecessor in the input.
+    let mut window = 0;
+    // The last key whose row comes before the row of its predecessor in the input. Keys are compared
+    // only within a window and `start` only grows, so the rows of the current window are out of
+    // order exactly if this is after `start`.
     let mut unordered = 0;
+    // The end of the last window that shares its rows.
+    let mut shared_end = 0;
     while start < keys.len() {
-        let row = rows[start] as usize;
-        let (group_id, ts) = (group_ids[row], ts_column[row]);
-        let last = last_window(ts);
-        // Windows before `last` that hold `ts` and start at a representable timestamp.
-        let num_earlier =
-            ((last + range - ts - 1) / align).min(last.saturating_sub(Millisecond::MIN) / align);
-        // Skips windows without rows.
-        let (_, align_ts) = next.max((group_id, last - num_earlier * align));
+        let group_id = group_of(keys[start]);
+        window = if start < end {
+            // The previous window left this row for the next one.
+            window + align
+        } else {
+            // No window had this row yet. Skips to the first one that has it.
+            time_of(keys[start])
+                .checked_sub(range)
+                .map_or(0, |time| (time / align + 1) * align)
+        };
 
-        let end_key = sort_key(group_id, align_ts + range, 0);
+        let end_key = sort_key(group_id, window + range, 0);
         while end < keys.len() && keys[end] < end_key {
-            if end > start && rows[end] < rows[end - 1] {
+            if end > start && row_of(keys[end]) < row_of(keys[end - 1]) {
                 unordered = end;
             }
             end += 1;
         }
-        let mut window_rows = start..end;
+        // Both branches leave the rows of the window at the end of `rows`.
         if unordered > start {
-            let offset = rows.len();
-            rows.extend_from_within(window_rows);
-            rows[offset..].sort_unstable();
-            window_rows = offset..rows.len();
+            let copy = rows.len();
+            rows.extend(keys[start..end].iter().map(|&key| row_of(key)));
+            rows[copy..].sort_unstable();
+        } else {
+            // Adds the rows that the last sharing window does not have. If a copy was made since,
+            // it has two neighbors out of order. That window ends before the second of them, and
+            // this one does not start before it, so they have no rows in common.
+            let unshared = &keys[start.max(shared_end)..end];
+            rows.extend(unshared.iter().map(|&key| row_of(key)));
+            shared_end = end;
         }
-        windows.push((group_id, align_ts, window_rows));
+        windows.push(WindowRows {
+            group_id,
+            align_ts: origin.saturating_add_unsigned(window),
+            rows: rows.len() - (end - start)..rows.len(),
+        });
 
-        next = (group_id, align_ts.saturating_add(align));
-        let next_key = sort_key(group_id, next.1, 0);
-        while start < end && keys[start] < next_key {
+        // Skips the rows that are not in the next window.
+        while start < end && (window == last_window || time_of(keys[start]) - window < align) {
             start += 1;
         }
     }
@@ -1079,6 +1113,12 @@ impl RangeSelectStream {
         let by_arrays = self.evaluate_many(&batch, &self.by)?;
         let mut group_ids = Vec::new();
         self.group_values.intern(&by_arrays, &mut group_ids)?;
+        // `assign_windows` keeps 32 bits of a group ID.
+        if self.group_values.len() > u32::MAX as usize {
+            return Err(DataFusionError::Execution(
+                "RANGE query has more than 4294967295 groups".into(),
+            ));
+        }
         self.series
             .resize_with(self.group_values.len(), SeriesState::default);
 
@@ -1092,12 +1132,12 @@ impl RangeSelectStream {
                 &group_ids,
             );
             let args = take_arrays(&args, &UInt32Array::from(rows), None)?;
-            for (group_id, ts, rows) in windows {
+            for window in windows {
                 let sliced_arrays: Vec<_> = args
                     .iter()
-                    .map(|array| array.slice(rows.start, rows.len()))
+                    .map(|array| array.slice(window.rows.start, window.rows.len()))
                     .collect();
-                let accumulators = match self.series[group_id].entry(ts) {
+                let accumulators = match self.series[window.group_id].entry(window.align_ts) {
                     Entry::Occupied(e) => e.into_mut(),
                     Entry::Vacant(e) => {
                         let accumulators = self
@@ -1325,6 +1365,7 @@ mod test {
         };
     }
 
+    use std::collections::BTreeSet;
     use std::sync::Arc;
 
     use arrow_schema::SortOptions;
@@ -1691,18 +1732,26 @@ mod test {
         }
     }
 
-    /// The definition of a window, checked for every row against every aligned timestamp nearby.
+    /// The rows of each window, ordered by group and time.
+    type RowsOfWindows = Vec<((usize, Millisecond), Vec<u32>)>;
+
+    /// The windows of each row, computed in `i128` so that nothing overflows.
     fn windows_by_definition(
         align_to: i64,
         range: Millisecond,
         align: Millisecond,
         ts_column: &[Millisecond],
         group_ids: &[usize],
-    ) -> BTreeMap<(usize, Millisecond), Vec<u32>> {
+    ) -> RowsOfWindows {
         let mut windows = BTreeMap::<_, Vec<u32>>::new();
         for (row, (&ts, &group_id)) in ts_column.iter().zip(group_ids).enumerate() {
-            for align_ts in (-200..200).map(|slot| align_to + slot * align) {
-                if align_ts <= ts && ts < align_ts + range {
+            let last = ts as i128 - (ts as i128 - align_to as i128).rem_euclid(align as i128);
+            for align_ts in (0..).map(|slot| last - slot * align as i128) {
+                let end = align_ts + range as i128;
+                if end <= ts as i128 {
+                    break;
+                }
+                if let (Ok(align_ts), Ok(_)) = (i64::try_from(align_ts), i64::try_from(end)) {
                     windows
                         .entry((group_id, align_ts))
                         .or_default()
@@ -1710,62 +1759,102 @@ mod test {
                 }
             }
         }
-        windows
+        windows.into_iter().collect()
+    }
+
+    /// The row list from [`assign_windows`], and the rows of each window.
+    fn assigned_windows(
+        align_to: i64,
+        range: Millisecond,
+        align: Millisecond,
+        ts_column: &[Millisecond],
+        group_ids: &[usize],
+    ) -> (Vec<u32>, RowsOfWindows) {
+        let (rows, windows) = assign_windows(align_to, range, align, ts_column, group_ids);
+        let windows = windows
+            .into_iter()
+            .map(|window| {
+                let key = (window.group_id, window.align_ts);
+                (key, rows[window.rows].to_vec())
+            })
+            .collect();
+        (rows, windows)
     }
 
     #[test]
     fn assign_windows_matches_definition() {
         let mut rng = fastrand::Rng::with_seed(0);
-        for (range, align) in [(5, 5), (50, 5), (12, 5), (3, 5), (1, 5), (7, 1)] {
-            for case in 0..100 {
-                let align_to = rng.i64(-7..7);
+        for (range, align) in [(5, 5), (50, 5), (12, 5), (6, 5), (3, 5), (1, 5), (7, 1)] {
+            for case in 0..300 {
+                let around = [0, Millisecond::MIN, Millisecond::MAX][case % 3];
+                let align_to = [0, -28_800_000, 1_700_000_000_000][case % 9 / 3] + rng.i64(-7..7);
                 let num_rows = rng.usize(0..40);
-                let mut ts_column: Vec<_> = (0..num_rows).map(|_| rng.i64(-60..60)).collect();
+                let mut ts_column: Vec<_> = (0..num_rows)
+                    .map(|_| rng.i64(-60..60).saturating_add(around))
+                    .collect();
                 if case % 2 == 0 {
                     ts_column.sort_unstable();
                 }
                 let group_ids: Vec<_> = (0..num_rows).map(|_| rng.usize(0..3)).collect();
+                let context = format!("{align_to} {range} {align} {ts_column:?} {group_ids:?}");
 
+                let expected =
+                    windows_by_definition(align_to, range, align, &ts_column, &group_ids);
                 let (rows, windows) =
-                    assign_windows(align_to, range, align, &ts_column, &group_ids);
-                let windows: Vec<_> = windows
-                    .into_iter()
-                    .map(|(group_id, align_ts, part)| ((group_id, align_ts), rows[part].to_vec()))
-                    .collect();
-                let expected: Vec<_> =
-                    windows_by_definition(align_to, range, align, &ts_column, &group_ids)
-                        .into_iter()
-                        .collect();
-                assert_eq!(
-                    expected, windows,
-                    "{align_to} {range} {align} {ts_column:?} {group_ids:?}"
-                );
+                    assigned_windows(align_to, range, align, &ts_column, &group_ids);
+                if ts_column.is_sorted() {
+                    // Windows share all their rows.
+                    let used: BTreeSet<_> = expected.iter().flat_map(|window| &window.1).collect();
+                    assert_eq!(used.len(), rows.len(), "{context}");
+                } else {
+                    let window_sizes = expected.iter().map(|window| window.1.len());
+                    assert!(rows.len() <= window_sizes.sum(), "{context}");
+                }
+                assert_eq!(expected, windows, "{context}");
             }
         }
     }
 
     #[test]
     fn assign_windows_at_timestamp_limits() {
-        let ts_column = [
-            Millisecond::MIN,
-            Millisecond::MIN + 5,
-            Millisecond::MAX - 10,
-        ];
-        let (rows, windows) = assign_windows(0, 6, 2, &ts_column, &[0; 3]);
-        let windows: Vec<_> = windows
-            .into_iter()
-            .map(|(_, align_ts, part)| (align_ts, rows[part].to_vec()))
-            .collect();
-        assert_eq!(
-            vec![
-                (Millisecond::MIN, vec![0, 1]),
-                (Millisecond::MIN + 2, vec![1]),
-                (Millisecond::MIN + 4, vec![1]),
-                (Millisecond::MAX - 15, vec![2]),
-                (Millisecond::MAX - 13, vec![2]),
-                (Millisecond::MAX - 11, vec![2]),
+        const MIN: Millisecond = Millisecond::MIN;
+        const MAX: Millisecond = Millisecond::MAX;
+
+        let check = |(align_to, range, align), ts_column: &[_], expected: &[(_, Vec<u32>)]| {
+            let group_ids = vec![0; ts_column.len()];
+            let (_, windows) = assigned_windows(align_to, range, align, ts_column, &group_ids);
+            let windows: Vec<_> = windows
+                .into_iter()
+                .map(|((_, align_ts), rows)| (align_ts, rows))
+                .collect();
+            assert_eq!(expected, windows, "{align_to} {range} {align}");
+        };
+
+        // `RANGE` smaller than `ALIGN`: the second row falls between two windows.
+        check((-5, 5, 10), &[MAX - 8, MAX - 4], &[(MAX - 12, vec![0])]);
+        check((0, 5, 10), &[MAX - 7, MAX], &[(MAX - 7, vec![0])]);
+        // `ALIGN '1d'` in UTC+8.
+        check(
+            (-28_800_000, 600_000, 86_400_000),
+            &[9223372036800000000, 9223372036851951616],
+            &[(9223372036800000000, vec![0])],
+        );
+        // Rows whose windows would all start before `MIN`.
+        check((1, 20, 7), &[MIN, MIN + 5], &[(MIN + 2, vec![1])]);
+        check((0, 3, 3), &[MIN, MIN + 1, MIN + 2], &[(MIN + 2, vec![2])]);
+        // `MAX` is in no window, since the end of a window is exclusive.
+        check((1, 6, 2), &[MAX, MAX - 1], &[(MAX - 6, vec![1])]);
+        check(
+            (0, 6, 2),
+            &[MIN, MIN + 5, MAX - 10],
+            &[
+                (MIN, vec![0, 1]),
+                (MIN + 2, vec![1]),
+                (MIN + 4, vec![1]),
+                (MAX - 15, vec![2]),
+                (MAX - 13, vec![2]),
+                (MAX - 11, vec![2]),
             ],
-            windows
         );
     }
 
