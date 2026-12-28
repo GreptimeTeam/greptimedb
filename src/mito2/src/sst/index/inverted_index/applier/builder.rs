@@ -353,6 +353,32 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+
+        // A string cast matches only over a string hint; over a number it
+        // formats the value.
+        let cast = |path, data_type| {
+            Expr::Cast(datafusion_expr::Cast::new(
+                Box::new(json_expr(path, None)),
+                data_type,
+            ))
+        };
+        let (target, _) = builder
+            .expr_to_index_target(&cast("$.a", arrow_schema::DataType::Utf8))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            target,
+            IndexTarget::new_json_path(1, vec!["a".into()]).unwrap()
+        );
+        for expr in [
+            cast("$.n", arrow_schema::DataType::Utf8),
+            cast("$.a", arrow_schema::DataType::Int64),
+        ] {
+            assert!(
+                builder.expr_to_index_target(&expr).unwrap().is_none(),
+                "{expr}"
+            );
+        }
         assert!(
             builder
                 .expr_to_index_target(&col("attrs"))
