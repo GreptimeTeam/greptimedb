@@ -22,6 +22,7 @@ use datatypes::arrow::buffer::{Buffer, ScalarBuffer};
 use datatypes::series::SeriesOrdering;
 use datatypes::series::raw::{RawSeriesChunk, RawTimestamps};
 use datatypes::series::samples::{FieldSpec, SampleRef, Samples, SeriesFields, SeriesSchema};
+use datatypes::series::time::{EvalGrid, GridSpec};
 use datatypes::series::{Label, SeriesLabels};
 use promql::evaluated::EvaluatedChunk;
 use promql::extension_plan::FieldKind;
@@ -43,7 +44,7 @@ use promql_parser::parser::{
 
 use super::{
     CompiledInput, CompiledInputOrigin, CompiledTree, SelectorRequirement, SelectorTiming, compile,
-    compile_selectors, compile_statement, validate_inputs,
+    compile_selectors, compile_selectors_with_grid, compile_statement, validate_inputs,
 };
 
 /// The selector requirement of a compiled selector input.
@@ -4789,8 +4790,15 @@ fn try_execute_compiled_statement(
     chunks: Vec<RawSeriesChunk>,
 ) -> datafusion::error::Result<Vec<EvaluatedChunk>> {
     let tree = compile_float_statement(stmt)?.tree;
+    try_execute_compiled_tree(&tree, chunks)
+}
+
+fn try_execute_compiled_tree(
+    tree: &NativeTree,
+    chunks: Vec<RawSeriesChunk>,
+) -> datafusion::error::Result<Vec<EvaluatedChunk>> {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
-    let mut execution = NativeExecutor::new(NativeExecutionState::try_new(&tree, pool, None)?);
+    let mut execution = NativeExecutor::new(NativeExecutionState::try_new(tree, pool, None)?);
     for chunk in chunks {
         execution.push_raw(InputId::new(0), chunk)?;
     }
@@ -4812,20 +4820,30 @@ fn try_execute_compiled_at(
     try_execute_compiled_statement(&eval_stmt_between(query, at, at), chunks)
 }
 
-/// A statement at the last instant names no child grid point when its subquery window holds no 5m
-/// multiple; the control one step earlier names one.
+/// A window at the last instant names no child grid point; a window at 300s names one.
 #[test]
 fn zero_grid_statement_at_the_last_instant_answers_nothing() {
-    let at = Duration::from_millis(i64::MAX as u64);
-    let stmt = eval_stmt_between("sum_over_time(vector(1)[1m:5m])", at, at);
-    let out = try_execute_compiled_statement(&stmt, Vec::new())
+    let stmt = eval_stmt("sum_over_time(vector(1)[1m:5m])");
+    let grid =
+        Arc::new(EvalGrid::try_deferred(GridSpec::try_new(i64::MAX, 5_000, 1).unwrap()).unwrap());
+    let tree = compile_selectors_with_grid(
+        &stmt,
+        &|_| Ok(raw_schema()),
+        SeriesOrdering::KeyThenTime,
+        grid,
+        Some(FieldKind::Float),
+        &[],
+    )
+    .unwrap()
+    .tree;
+    let out = try_execute_compiled_tree(&tree, Vec::new())
         .unwrap_or_else(|error| panic!("the last instant failed to answer: {error}"));
     assert!(
         answered(&out).is_empty(),
         "the last instant answered {out:?}"
     );
 
-    // The control: the same window one 5m step earlier does hold its boundary.
+    // At 300s the window holds a 5m boundary.
     let named = try_execute_compiled_at("sum_over_time(vector(1)[1m:5m])", 300, Vec::new())
         .unwrap_or_else(|error| panic!("a window holding a boundary failed: {error}"));
     assert_eq!(
