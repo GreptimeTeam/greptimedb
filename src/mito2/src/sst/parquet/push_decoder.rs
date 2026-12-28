@@ -1352,6 +1352,19 @@ mod tests {
                     assert!(matches!(error, Error::OpenDal { .. }));
                     baseline = Some(semantics);
                 }
+                #[cfg(feature = "enterprise")]
+                {
+                    use common_error::ext::RetryHint;
+                    use common_error::status_code::StatusCode;
+
+                    let mapped = error.into_extension_scan_error(RegionId::new(1, 1));
+                    let expected = if kind == object_store::ErrorKind::NotFound {
+                        (StatusCode::RegionNotReady, RetryHint::Retryable)
+                    } else {
+                        (semantics.0, semantics.1)
+                    };
+                    assert_eq!((mapped.status_code(), mapped.retry_hint()), expected);
+                }
                 // Failed shared loads must not poison the cache.
                 fail.store(false, Ordering::Relaxed);
                 assert_eq!(
