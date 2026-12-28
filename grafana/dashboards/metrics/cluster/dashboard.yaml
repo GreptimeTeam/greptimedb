@@ -2361,7 +2361,7 @@ groups:
               legendFormat: '[{{instance}}]-[{{pod}}]-p50'
         - title: Create and Seal-to-Durable P99
           type: timeseries
-          description: P99 of one object create at the object store, client retries included, and of seal to durable, which adds the wait for an upload slot and any repeated attempts. Create also counts failed attempts and the create at open, while seal to durable counts only batches that became durable, so a wide gap is a reason to check the Upload Queue and Create Failures panels, not a measure of the slot wait.
+          description: P99 of one object create at the object store, client retries included, and of seal to durable, which adds the wait for an upload slot, the encoding of the object with its wait for a blocking thread, and any repeated attempts. Create also counts failed attempts and the create at open, while seal to durable counts only batches that became durable, so a wide gap is a reason to check the Upload Queue and Create Failures panels, not a measure of the slot wait.
           unit: s
           queries:
             - expr: histogram_quantile(0.99, sum by(instance, pod, le) (rate(greptime_logstore_object_store_wal_create_seconds_bucket{instance=~"$datanode"}[$__rate_interval])))
@@ -2396,7 +2396,7 @@ groups:
               legendFormat: '[{{instance}}]-[{{pod}}]-unpersisted-bytes'
         - title: Object Rate and Throughput
           type: timeseries
-          description: Objects created per second, with the bytes of the objects sealed per second on the right axis.
+          description: Objects created per second, with the bytes of the objects encoded per second on the right axis.
           unit: ops
           queries:
             - expr: sum by(instance, pod) (rate(greptime_logstore_object_store_wal_created_objects_total{instance=~"$datanode"}[$__rate_interval]))
@@ -2411,7 +2411,7 @@ groups:
               legendFormat: '[{{instance}}]-[{{pod}}]-bytes'
         - title: Object Size P50
           type: timeseries
-          description: Median size of the objects sealed. Small objects at a low write rate usually mean batches are sealed by the flush interval.
+          description: Median size of the objects encoded. Small objects at a low write rate usually mean batches are sealed by the flush interval.
           unit: bytes
           queries:
             - expr: histogram_quantile(0.5, sum by(instance, pod, le) (rate(greptime_logstore_object_store_wal_object_bytes_bucket{instance=~"$datanode"}[$__rate_interval])))
