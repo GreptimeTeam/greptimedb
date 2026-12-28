@@ -405,6 +405,10 @@ impl ObjectCatalog {
 
     /// Returns the regions with a live segment in the indexed object
     /// `object_seq`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the object `object_seq` is not indexed.
     pub(crate) fn live_regions_in(&self, object_seq: u64) -> impl Iterator<Item = RegionId> + '_ {
         self.objects[&object_seq]
             .footer
@@ -544,8 +548,8 @@ mod tests {
             assert!(flush_candidates(catalog, 1_200, 4).is_empty());
         };
 
-        // The deletes of objects 1 and 2 fail, and later ones succeed without
-        // a write to the objects left below them.
+        // Objects 3 and 4 are removed while 1 and 2 stay, as if the deletes of
+        // 1 and 2 had failed. The descriptor positions of 1 and 2 do not move.
         let before = positions(&catalog);
         for object_seq in [3, 4] {
             assert!(catalog.remove_object(object_seq).is_some());

@@ -2622,7 +2622,7 @@ impl Actor {
         if let Some((descriptors, region_ids)) = self.long_history(now, FLUSH_DESCRIPTOR_THRESHOLD)
         {
             warn!(
-                "Object store WAL needs a long history of {} objects and segments. Its reclaim boundary has been {} for {:?}. Regions with a live segment in that object: {:?} (at most {} are listed)",
+                "Object store WAL holds a long history of {} objects and segments. Its reclaim boundary has been {} for {:?}. Regions with a live segment in that object: {:?} (at most {} are listed)",
                 descriptors,
                 self.reclaim_boundary,
                 now.saturating_duration_since(self.reclaim_boundary_moved_at),
