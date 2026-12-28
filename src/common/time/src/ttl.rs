@@ -139,8 +139,7 @@ impl TimeToLive {
         }
     }
 
-    /// Check if the TimeToLive is expired
-    /// with the given `created_at` and `now` timestamp
+    /// A finite duration expires only when the elapsed time strictly exceeds it.
     pub fn is_expired(
         &self,
         created_at: &Timestamp,
@@ -149,7 +148,19 @@ impl TimeToLive {
         Ok(match self {
             TimeToLive::Instant => true,
             TimeToLive::Forever => false,
-            TimeToLive::Duration(d) => now.sub_duration(*d)? > *created_at,
+            TimeToLive::Duration(d) => {
+                // sub_duration keeps the unit of now, dropping any fractional tick.
+                // A finer-grained file timestamp can fall inside that missing fraction.
+                let cutoff = now.sub_duration(*d)?;
+                let remainder = d.subsec_nanos() % now.unit().factor();
+                if remainder == 0 {
+                    cutoff > *created_at
+                } else {
+                    let nanos =
+                        |ts: &Timestamp| i128::from(ts.value()) * i128::from(ts.unit().factor());
+                    nanos(&cutoff) - i128::from(remainder) > nanos(created_at)
+                }
+            }
         })
     }
 
@@ -184,6 +195,30 @@ impl From<humantime::Duration> for TimeToLive {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn test_expiration_with_sub_millisecond_ttl() {
+        let ttl = TimeToLive::from_humantime_or_str("1s 500us").unwrap();
+        let now = Timestamp::new_millisecond(2_000);
+        for (micros, expired) in [(999_499, true), (999_500, false), (999_750, false)] {
+            let created_at = Timestamp::new_microsecond(micros);
+            assert_eq!(ttl.is_expired(&created_at, &now).unwrap(), expired);
+        }
+    }
+
+    #[test]
+    fn test_expiration_before_epoch() {
+        let ttl = TimeToLive::from(Duration::from_nanos(1));
+        let now = Timestamp::new_second(0);
+        assert!(
+            !ttl.is_expired(&Timestamp::new_nanosecond(-1), &now)
+                .unwrap()
+        );
+        assert!(
+            ttl.is_expired(&Timestamp::new_nanosecond(-2), &now)
+                .unwrap()
+        );
+    }
 
     #[test]
     fn test_db_ttl_table_ttl() {
