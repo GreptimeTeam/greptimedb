@@ -39,7 +39,7 @@ use datatypes::arrow::compute::{cast, filter_record_batch, max, min, take_record
 use datatypes::arrow::datatypes::{DataType, Schema, SchemaRef, TimeUnit, UInt32Type};
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::series::raw::{RawSeriesChunk, SeriesIdentity};
-use datatypes::series::{SeriesLabelBatch, SeriesLabels, SeriesOrdering};
+use datatypes::series::{LocalLabels, SeriesLabelBatch, SeriesLabels, SeriesOrdering};
 use datatypes::value::Value;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
@@ -1760,6 +1760,7 @@ impl PreparedSeriesSource for ColumnarPreparedSource {
             let mut pending: Option<RawSeriesChunk> = None;
             // Output is ordered by ID. Some candidates have no visible samples.
             let mut remaining = &candidates[range];
+            let mut local_labels = LocalLabels::default();
             let mut attach = |mut chunk: RawSeriesChunk| {
                 let SeriesIdentity::Metric(id) = chunk.identity else {
                     return Err(BoxedError::new(invalid("expected metric identity")));
@@ -1769,8 +1770,9 @@ impl PreparedSeriesSource for ColumnarPreparedSource {
                 }
                 let candidate = remaining.first().filter(|c| c.key == id)
                     .ok_or_else(|| BoxedError::new(invalid("unknown merged series identity")))?;
-                chunk.metric = Some(candidate.metric.clone()
-                    .ok_or_else(|| BoxedError::new(invalid("missing series labels")))?);
+                let metric = candidate.metric.as_ref()
+                    .ok_or_else(|| BoxedError::new(invalid("missing series labels")))?;
+                chunk.metric = Some(local_labels.localize(metric));
                 Ok(chunk)
             };
             while let Some(item) = output.try_next().await.map_err(BoxedError::new)? {

@@ -21,18 +21,23 @@ use api::v1::region::{StrictWindow, compact_request};
 use common_error::ext::{ErrorExt, RetryHint};
 use common_function::utils::partition_expr_version;
 use common_recordbatch::RecordBatches;
+use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datatypes::arrow::array::{AsArray, UInt64Array};
 use datatypes::arrow::datatypes::Float64Type;
+use datatypes::series::samples::SampleRef;
 use datatypes::value::Value;
+use futures::TryStreamExt;
 use partition::expr::{PartitionExpr, col};
+use store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME;
 use store_api::region_engine::{
-    RegionEngine, RegionRole, RemapManifestsRequest, SettableRegionRoleState,
+    BoundTag, QueryScanContext, RawLabelSource, RegionEngine, RegionRole, RemapManifestsRequest,
+    SettableRegionRoleState,
 };
 use store_api::region_request::{
     ApplyStagingManifestRequest, EnterStagingRequest, RegionCompactRequest, RegionFlushRequest,
     RegionPutRequest, RegionRequest, StagingPartitionDirective,
 };
-use store_api::storage::{FileId, RegionId};
+use store_api::storage::{FileId, RegionId, TimeSeriesDistribution};
 
 use super::ScanRequest;
 use crate::config::MitoConfig;
@@ -44,9 +49,10 @@ use crate::manifest::action::{
 use crate::sst::FormatType;
 use crate::sst::file::FileMeta;
 use crate::sst::file_metadata::MetadataRef;
+use crate::test_util::sst_util::new_sparse_primary_key;
 use crate::test_util::{
-    CreateRequestBuilder, DeltaFaults, TestEnv, build_rows, build_rows_for_key, put_rows,
-    reopen_region, rows_schema,
+    CreateRequestBuilder, DeltaFaults, TestEnv, build_rows, build_rows_for_key, flush_region,
+    put_rows, reopen_region, rows_schema, sparse_metric_create_request, sparse_metric_put,
 };
 
 fn range_expr(col_name: &str, start: i64, end: i64) -> PartitionExpr {
@@ -586,21 +592,8 @@ async fn assert_target_value(
     region_id: RegionId,
     expected: f64,
 ) {
-    let scan = engine
-        .scan_to_stream(region_id, ScanRequest::default())
-        .await
-        .unwrap();
-    let batches = RecordBatches::try_collect(scan).await.unwrap();
-    assert_eq!(
-        batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
-        1
-    );
-    let batch = batches.iter().next().unwrap();
-    let values = batch
-        .column_by_name("field_0")
-        .unwrap()
-        .as_primitive::<Float64Type>();
-    assert_eq!(values.value(0), expected);
+    let values = scan_values(engine, region_id, ScanRequest::default()).await;
+    assert_eq!(values, [expected]);
 }
 
 fn float_range_expr(col_name: &str, start: f64, end: f64) -> PartitionExpr {
@@ -1877,4 +1870,428 @@ async fn test_apply_staging_manifest_retries_failed_commit(#[case] landed: bool)
         committed.metadata.partition_expr,
         reopened.metadata.partition_expr
     );
+}
+
+fn tag_below(end: &str) -> String {
+    col("tag_0").lt(Value::from(end)).as_json_str().unwrap()
+}
+
+fn tag_between(start: &str, end: &str) -> String {
+    col("tag_0")
+        .gt_eq(Value::from(start))
+        .and(col("tag_0").lt(Value::from(end)))
+        .as_json_str()
+        .unwrap()
+}
+
+async fn create_partition(
+    engine: &crate::engine::MitoEngine,
+    region_id: RegionId,
+    partition_expr: &str,
+    options: &[(&str, &str)],
+) {
+    let mut builder =
+        CreateRequestBuilder::new().partition_expr_json(Some(partition_expr.to_string()));
+    for (key, value) in options {
+        builder = builder.insert_option(key, value);
+    }
+    engine
+        .handle_request(region_id, RegionRequest::Create(builder.build()))
+        .await
+        .unwrap();
+}
+
+/// Writes `value` at second 0 for `tag`.
+async fn put_partition(
+    engine: &crate::engine::MitoEngine,
+    region_id: RegionId,
+    partition_expr: &str,
+    tag: &str,
+    value: usize,
+) {
+    let request = RegionPutRequest {
+        skip_wal: false,
+        rows: Rows {
+            schema: rows_schema(&CreateRequestBuilder::new().build()),
+            rows: build_rows_for_key(tag, 0, 1, value),
+        },
+        hint: None,
+        partition_expr_version: Some(partition_expr_version(Some(partition_expr))),
+    };
+    engine
+        .handle_request(region_id, RegionRequest::Put(request))
+        .await
+        .unwrap();
+}
+
+async fn enter_staging(
+    engine: &crate::engine::MitoEngine,
+    region_id: RegionId,
+    partition_directive: StagingPartitionDirective,
+) {
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::EnterStaging(EnterStagingRequest {
+                partition_directive,
+            }),
+        )
+        .await
+        .unwrap();
+}
+
+/// Remaps the files of `sources` to `targets` and imports them. The first target is the central
+/// region.
+async fn import_files(
+    engine: &crate::engine::MitoEngine,
+    sources: &[RegionId],
+    targets: &[(RegionId, &str)],
+) {
+    let central_region_id = targets[0].0;
+    let target_ids = targets.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+    let paths = engine
+        .remap_manifests(RemapManifestsRequest {
+            region_id: central_region_id,
+            input_regions: sources.to_vec(),
+            region_mapping: sources
+                .iter()
+                .map(|source| (*source, target_ids.clone()))
+                .collect(),
+            new_partition_exprs: targets
+                .iter()
+                .map(|(id, expr)| (*id, expr.to_string()))
+                .collect(),
+            use_remap_staging_blob: true,
+            validate_only: false,
+        })
+        .await
+        .unwrap()
+        .manifest_paths;
+    for (region_id, partition_expr) in targets.iter().rev() {
+        engine
+            .handle_request(
+                *region_id,
+                RegionRequest::ApplyStagingManifest(ApplyStagingManifestRequest {
+                    partition_expr: partition_expr.to_string(),
+                    central_region_id,
+                    manifest_path: paths[region_id].clone(),
+                }),
+            )
+            .await
+            .unwrap();
+    }
+}
+
+/// Splits `source` into itself and `new_region` without concurrent writes.
+async fn split_region(
+    engine: &crate::engine::MitoEngine,
+    source: (RegionId, &str),
+    new_region: (RegionId, &str),
+) {
+    for (region_id, partition_expr) in [source, new_region] {
+        let directive = StagingPartitionDirective::UpdatePartitionExpr(partition_expr.to_string());
+        enter_staging(engine, region_id, directive).await;
+    }
+    import_files(engine, &[source.0], &[source, new_region]).await;
+}
+
+/// Returns the sequence of the only file of `region_id` that `creator` wrote.
+async fn file_sequence(
+    engine: &crate::engine::MitoEngine,
+    region_id: RegionId,
+    creator: RegionId,
+) -> u64 {
+    let region = engine.get_region(region_id).unwrap();
+    let manifest = region.manifest_ctx.manifest().await;
+    let mut files = manifest
+        .files
+        .values()
+        .filter(|file| file.region_id == creator);
+    let sequence = files.next().unwrap().sequence.unwrap().get();
+    assert!(files.next().is_none());
+    sequence
+}
+
+/// Returns the values of `field_0`, sorted.
+async fn scan_values(
+    engine: &crate::engine::MitoEngine,
+    region_id: RegionId,
+    request: ScanRequest,
+) -> Vec<f64> {
+    let stream = engine.scan_to_stream(region_id, request).await.unwrap();
+    let batches = RecordBatches::try_collect(stream).await.unwrap();
+    let mut values = batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column_by_name("field_0")
+                .unwrap()
+                .as_primitive::<Float64Type>()
+                .values()
+                .to_vec()
+        })
+        .collect::<Vec<_>>();
+    values.sort_by(f64::total_cmp);
+    values
+}
+
+#[rstest::rstest]
+#[case::flat(true)]
+#[case::primary_key(false)]
+#[tokio::test]
+async fn test_split_import_keeps_newer_target_rows(#[case] flat_format: bool) {
+    let mut env = TestEnv::with_prefix("split-import-order").await;
+    let engine = env
+        .create_engine(MitoConfig {
+            default_flat_format: flat_format,
+            ..Default::default()
+        })
+        .await;
+    let (source, target) = (RegionId::new(1, 1), RegionId::new(1, 2));
+    let (all, low, high) = (tag_below("z"), tag_below("m"), tag_between("m", "z"));
+    create_partition(&engine, source, &all, &[]).await;
+    put_partition(&engine, source, &all, "a", 1).await;
+    flush_region(&engine, source, None).await;
+
+    // The new region takes writes before it enters staging.
+    create_partition(&engine, target, &low, &[]).await;
+    put_partition(&engine, target, &low, "a", 90).await;
+    split_region(&engine, (source, &high), (target, &low)).await;
+
+    assert_eq!(file_sequence(&engine, target, source).await, 1);
+    assert_eq!(file_sequence(&engine, target, target).await, 2);
+    assert_target_value(&engine, target, 90.0).await;
+    reopen_region(
+        &engine,
+        target,
+        "test".to_string(),
+        true,
+        Default::default(),
+    )
+    .await;
+    assert_target_value(&engine, target, 90.0).await;
+}
+
+#[rstest::rstest]
+#[case::flat(true)]
+#[case::primary_key(false)]
+#[tokio::test]
+async fn test_merge_import_keeps_newer_target_rows(#[case] flat_format: bool) {
+    let mut env = TestEnv::with_prefix("merge-import-order").await;
+    let engine = env
+        .create_engine(MitoConfig {
+            default_flat_format: flat_format,
+            ..Default::default()
+        })
+        .await;
+    let (target, source) = (RegionId::new(1, 1), RegionId::new(1, 2));
+    let (all, low, high) = (tag_below("z"), tag_below("m"), tag_between("m", "z"));
+    create_partition(&engine, target, &low, &[]).await;
+    create_partition(&engine, source, &high, &[]).await;
+    put_partition(&engine, source, &high, "x", 1).await;
+    put_partition(&engine, source, &high, "y", 5).await;
+    flush_region(&engine, source, None).await;
+
+    let directive = StagingPartitionDirective::UpdatePartitionExpr(all.clone());
+    enter_staging(&engine, target, directive).await;
+    enter_staging(&engine, source, StagingPartitionDirective::RejectAllWrites).await;
+    put_partition(&engine, target, &all, "x", 90).await;
+    import_files(&engine, &[target, source], &[(target, &all)]).await;
+
+    let values = scan_values(&engine, target, ScanRequest::default()).await;
+    assert_eq!(values, [5.0, 90.0]);
+    reopen_region(
+        &engine,
+        target,
+        "test".to_string(),
+        true,
+        Default::default(),
+    )
+    .await;
+    let values = scan_values(&engine, target, ScanRequest::default()).await;
+    assert_eq!(values, [5.0, 90.0]);
+}
+
+/// The region holds imported files and newer rows of its own when it is split again.
+#[tokio::test]
+async fn test_second_split_keeps_order_of_existing_files() {
+    let mut env = TestEnv::with_prefix("second-split-order").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let ids = [1, 2, 3].map(|number| RegionId::new(1, number));
+    let (all, low, high) = (tag_below("z"), tag_below("m"), tag_between("m", "z"));
+    create_partition(&engine, ids[0], &all, &[]).await;
+    put_partition(&engine, ids[0], &all, "a", 1).await;
+    flush_region(&engine, ids[0], None).await;
+    create_partition(&engine, ids[1], &low, &[]).await;
+    put_partition(&engine, ids[1], &low, "a", 90).await;
+    split_region(&engine, (ids[0], &high), (ids[1], &low)).await;
+    let imported = file_sequence(&engine, ids[1], ids[0]).await;
+    let own = file_sequence(&engine, ids[1], ids[1]).await;
+
+    let (kept, moved) = (tag_below("f"), tag_between("f", "m"));
+    create_partition(&engine, ids[2], &moved, &[]).await;
+    split_region(&engine, (ids[1], &kept), (ids[2], &moved)).await;
+
+    assert_eq!(file_sequence(&engine, ids[1], ids[0]).await, imported);
+    assert_eq!(file_sequence(&engine, ids[1], ids[1]).await, own);
+    assert_target_value(&engine, ids[1], 90.0).await;
+}
+
+#[rstest::rstest]
+#[case::before_first_write(true)]
+#[case::after_first_write(false)]
+#[tokio::test]
+async fn test_import_after_target_reopen_keeps_newer_rows(#[case] reopen_first: bool) {
+    let mut env = TestEnv::with_prefix("reopen-import-order").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let (source, target) = (RegionId::new(1, 1), RegionId::new(1, 2));
+    let (all, low, high) = (tag_below("z"), tag_below("m"), tag_between("m", "z"));
+    create_partition(&engine, source, &all, &[]).await;
+    put_partition(&engine, source, &all, "a", 1).await;
+    flush_region(&engine, source, None).await;
+
+    create_partition(&engine, target, &low, &[]).await;
+    if !reopen_first {
+        put_partition(&engine, target, &low, "a", 90).await;
+    }
+    reopen_region(
+        &engine,
+        target,
+        "test".to_string(),
+        true,
+        Default::default(),
+    )
+    .await;
+    if reopen_first {
+        put_partition(&engine, target, &low, "a", 90).await;
+    }
+    split_region(&engine, (source, &high), (target, &low)).await;
+
+    assert_eq!(file_sequence(&engine, target, source).await, 1);
+    assert_eq!(file_sequence(&engine, target, target).await, 2);
+    assert_target_value(&engine, target, 90.0).await;
+}
+
+/// An append-only Narthex region still drops duplicates when it reads raw series.
+#[tokio::test]
+async fn test_narthex_raw_read_after_split_keeps_newer_target_row() {
+    let mut env = TestEnv::with_prefix("split-narthex-raw-read").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let (source, target) = (RegionId::new(1, 1), RegionId::new(1, 2));
+    let tsid = || col(DATA_SCHEMA_TSID_COLUMN_NAME);
+    let all = tsid().lt(Value::UInt64(9)).as_json_str().unwrap();
+    let low = tsid().lt(Value::UInt64(8)).as_json_str().unwrap();
+    let high = tsid()
+        .gt_eq(Value::UInt64(8))
+        .and(tsid().lt(Value::UInt64(9)))
+        .as_json_str()
+        .unwrap();
+    // Only the source has a sample at 2000.
+    for (region_id, partition_expr, samples) in [
+        (source, &all, vec![(1000, 1.0), (2000, 2.0)]),
+        (target, &low, vec![(1000, 90.0)]),
+    ] {
+        let mut request = sparse_metric_create_request("narthex");
+        request
+            .options
+            .insert("append_mode".to_string(), "true".to_string());
+        request.partition_expr_json = Some(partition_expr.clone());
+        engine
+            .handle_request(region_id, RegionRequest::Create(request))
+            .await
+            .unwrap();
+        let metadata = engine.get_region(region_id).unwrap().metadata();
+        let key = new_sparse_primary_key(&["a"], &metadata, 42, 7);
+        for (ts, value) in samples {
+            engine
+                .handle_request(region_id, sparse_metric_put(key.clone(), ts, Some(value)))
+                .await
+                .unwrap();
+        }
+        flush_region(&engine, region_id, None).await;
+    }
+    split_region(&engine, (source, &high), (target, &low)).await;
+
+    let request = ScanRequest {
+        distribution: Some(TimeSeriesDistribution::PerSeries),
+        ..Default::default()
+    };
+    let scanner = engine.handle_query(target, request).await.unwrap();
+    let labels = RawLabelSource::PrimaryKey {
+        metric_name: Arc::from("metric"),
+        physical_metadata: scanner.metadata(),
+        logical_tags: Arc::from([BoundTag {
+            column_id: 0,
+            name: Arc::from("tag_0"),
+        }]),
+    };
+    let series = scanner
+        .prepare_series(
+            &QueryScanContext::default(),
+            &ExecutionPlanMetricsSet::new(),
+            &labels,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let chunks = series
+        .read_series(0..series.num_series())
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let mut samples = Vec::new();
+    for chunk in &chunks {
+        for row in 0..chunk.time.len() {
+            let SampleRef::Float(value) = chunk.fields.get(0).unwrap().sample(row) else {
+                panic!("expected a float");
+            };
+            samples.push((chunk.time.timestamp(row).unwrap(), value));
+        }
+    }
+    assert_eq!(samples, [(1000, 90.0), (2000, 2.0)]);
+}
+
+/// An exact sequence scan that continues after the split reads the imported files. Files the
+/// source keeps are not new and must not show up again.
+#[tokio::test]
+async fn test_incremental_scan_after_split_reads_imported_files() {
+    let mut env = TestEnv::with_prefix("split-incremental-scan").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let (source, target) = (RegionId::new(1, 1), RegionId::new(1, 2));
+    let (all, low, high) = (tag_below("z"), tag_below("m"), tag_between("m", "z"));
+    let options = [("append_mode", "true"), ("preserve_row_sequence", "true")];
+    create_partition(&engine, source, &all, &options).await;
+    put_partition(&engine, source, &all, "a", 1).await;
+    put_partition(&engine, source, &all, "x", 2).await;
+    flush_region(&engine, source, None).await;
+    create_partition(&engine, target, &low, &options).await;
+    put_partition(&engine, target, &low, "a", 80).await;
+
+    let committed = |region_id| {
+        engine
+            .get_region(region_id)
+            .unwrap()
+            .find_committed_sequence()
+    };
+    let scan_after = |min| ScanRequest {
+        exact_sequence_range: true,
+        memtable_min_sequence: Some(min),
+        memtable_max_sequence: Some(100),
+        ..Default::default()
+    };
+    let target_checkpoint = committed(target);
+    assert_eq!((committed(source), target_checkpoint), (2, 1));
+    let values = scan_values(&engine, target, scan_after(0)).await;
+    assert_eq!(values, [80.0]);
+
+    split_region(&engine, (source, &high), (target, &low)).await;
+    put_partition(&engine, target, &low, "a", 90).await;
+    put_partition(&engine, source, &high, "x", 3).await;
+
+    let values = scan_values(&engine, target, scan_after(target_checkpoint)).await;
+    assert_eq!(values, [1.0, 90.0]);
+    // Inside the range of the file the source keeps, so the scan needs its row sequences.
+    let values = scan_values(&engine, source, scan_after(1)).await;
+    assert_eq!(values, [2.0, 3.0]);
 }

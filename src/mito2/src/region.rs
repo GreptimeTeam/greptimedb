@@ -82,7 +82,7 @@ use crate::memtable::version::MemtableVersion;
 use crate::metrics::manifest_size::RegionManifestSizeMetric;
 use crate::region::options::RegionOptions;
 use crate::region::state::{AtomicRegionState, RoleTransition};
-use crate::region::version::{VersionControlRef, VersionRef};
+use crate::region::version::{NEW_REGION_IMPORT_SEQUENCE, VersionControlRef, VersionRef};
 use crate::request::{OnFailure, OptionOutputTx};
 use crate::sst::file::{FileHandle, FileMeta, FileMetaRef, FileTimeRange, RegionFileId, overlaps};
 use crate::sst::file_metadata::FileMetadataInternerRef;
@@ -274,6 +274,13 @@ pub type MitoRegionRef = Arc<MitoRegion>;
 pub(crate) struct StagingPartitionInfo {
     pub(crate) partition_directive: StagingPartitionDirective,
     pub(crate) partition_rule_version: u64,
+    /// Sequence of the files this staging imports. It is below the rows the region takes from
+    /// this staging entry on, or from its creation if it was created with the staged expression,
+    /// because those rows are newer than the imported ones.
+    /// `None` leaves the import to take the region's next sequence. That is for a region that
+    /// preserves row sequences: an exact sequence scan of it finds the imported files by a
+    /// sequence above its checkpoint.
+    pub(crate) import_sequence: Option<SequenceNumber>,
 }
 
 impl StagingPartitionInfo {
@@ -293,6 +300,7 @@ impl StagingPartitionInfo {
         Self {
             partition_directive,
             partition_rule_version,
+            import_sequence: None,
         }
     }
 }
@@ -1130,7 +1138,24 @@ impl MitoRegion {
     /// EnteringStaging to Staging. The info goes first, so a staging region always has it.
     /// A role change may have left EnteringStaging after it cleared the info; the info is then
     /// cleared again, so it does not outlive the staging entry.
-    pub(crate) fn finish_entering_staging(&self, info: StagingPartitionInfo) -> Result<()> {
+    pub(crate) fn finish_entering_staging(&self, mut info: StagingPartitionInfo) -> Result<()> {
+        let current = self.version_control.current();
+        if !current.version.options.preserve_row_sequence
+            && let Some(staged_expr) = info.partition_expr()
+        {
+            let committed_expr = current.version.metadata.partition_expr.as_deref();
+            // A region created with the staged expression may have taken rows already, and left
+            // room below them. Otherwise the imported files go above the rows the region has.
+            info.import_sequence = if committed_expr == Some(staged_expr) {
+                Some(NEW_REGION_IMPORT_SEQUENCE)
+            } else {
+                // The import reports the error if the sequence is exhausted.
+                current.last_sequence.checked_add(1)
+            };
+            if let Some(sequence) = info.import_sequence {
+                self.version_control.update_last_sequence(sequence);
+            }
+        }
         self.manifest_ctx.set_staging_partition_info(info);
         self.compare_exchange_state(
             LeaderState::ENTERING_STAGING,
