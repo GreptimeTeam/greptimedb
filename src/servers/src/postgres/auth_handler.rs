@@ -346,8 +346,14 @@ impl StartupHandler for PostgresServerHandlerInner {
                 let _ = metadata.insert(super::METADATA_CATALOG.to_owned(), catalog);
                 let _ = metadata.insert(super::METADATA_SCHEMA.to_owned(), schema);
 
-                // try to set TimeZone
-                if let Some(tz) = client.metadata().get("TimeZone") {
+                // try to set TimeZone. PostgreSQL parameter names are
+                // case-insensitive: libpq sends `timezone` (lowercase) while
+                // other clients may use `TimeZone`, so match either casing.
+                let tz = client
+                    .metadata()
+                    .iter()
+                    .find_map(|(k, v)| k.eq_ignore_ascii_case("timezone").then_some(v.as_str()));
+                if let Some(tz) = tz {
                     match Timezone::from_tz_string(tz) {
                         Ok(tz) => self.session.set_timezone(tz),
                         Err(_) => {
