@@ -1334,6 +1334,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::memtable::bulk::part::BulkPart;
+    use crate::region_write_ctx::test_hooks::assert_interrupted;
     use crate::request::OptionOutputTx;
     use crate::test_util::ts_ms_value;
     use crate::test_util::version_util::VersionControlBuilder;
@@ -1589,8 +1590,9 @@ pub(crate) mod tests {
         for v in [&vc, &other_vc] {
             assert_eq!(0, v.committed_sequence());
         }
-        let results = [row_rx.await.unwrap(), bulk_rx.await.unwrap()];
-        assert!(results.iter().all(Result::is_err), "{results:?}");
+        for result in [row_rx.await.unwrap(), bulk_rx.await.unwrap()] {
+            assert_interrupted(result);
+        }
     }
 
     #[tokio::test]
@@ -1616,8 +1618,7 @@ pub(crate) mod tests {
         assert!(ctx.write_memtables().now_or_never().is_none());
         drop(ctx);
         assert_eq!(0, vc.committed_sequence());
-        let result = rx.await.unwrap();
-        assert!(result.is_err(), "{result:?}");
+        assert_interrupted(rx.await.unwrap());
     }
 
     #[tokio::test]
@@ -1694,11 +1695,7 @@ pub(crate) mod tests {
         reopened.stop().await.unwrap();
         assert_eq!(acknowledged, recovered);
         assert!(target.is_empty());
-        assert!(
-            result.is_err(),
-            "cancelled write returned {result:?}, recovered {} control entries and {target:?} for the cancelled region",
-            recovered.len()
-        );
+        assert_interrupted(result);
     }
 
     #[tokio::test]

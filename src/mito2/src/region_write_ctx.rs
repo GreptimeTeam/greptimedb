@@ -321,12 +321,12 @@ impl RegionWriteCtx {
 
     /// Sets error for all notifiers. The writes still go to the memtables.
     pub(crate) fn fail_waiters(&mut self, err: Arc<Error>) {
-        for notify in self.notifiers() {
+        for notify in self.notifiers_mut() {
             notify.err = Some(err.clone());
         }
     }
 
-    fn notifiers(&mut self) -> impl Iterator<Item = &mut WriteNotify> {
+    fn notifiers_mut(&mut self) -> impl Iterator<Item = &mut WriteNotify> {
         self.wal_notifiers
             .iter_mut()
             .chain(self.memtable_mutations.iter_mut().map(|(_, notify)| notify))
@@ -349,7 +349,8 @@ impl RegionWriteCtx {
         self.next_entry_id
     }
 
-    /// Installs ordinary and bulk writes, then publishes their sequence and entry ID.
+    /// Installs ordinary and bulk writes, publishes their sequence and entry ID, and then answers
+    /// the waiters.
     pub(crate) async fn write_memtables(&mut self) {
         if self.failed {
             return;
@@ -394,7 +395,7 @@ impl RegionWriteCtx {
             }
         }
         self.publish_sequence_and_entry_id();
-        for notify in self.notifiers() {
+        for notify in self.notifiers_mut() {
             notify.notify_result();
         }
     }
@@ -732,7 +733,24 @@ pub(crate) mod test_hooks {
     use store_api::storage::RegionId;
     use tokio::sync::watch;
 
+    use crate::error::{Error, Result};
     use crate::region::version::VersionControlRef;
+
+    /// Asserts that `result` is the error of a write dropped before publication.
+    pub(crate) fn assert_interrupted<T: std::fmt::Debug>(result: Result<T>) {
+        let error = result.unwrap_err();
+        let Error::WriteGroup { source, .. } = &error else {
+            panic!("unexpected error: {error:?}");
+        };
+        assert!(
+            matches!(
+                source.as_ref(),
+                Error::Unexpected { reason, .. }
+                    if reason == "the write was interrupted before publication"
+            ),
+            "unexpected error: {source:?}"
+        );
+    }
 
     /// Channels of an armed bulk-install barrier; dropping the senders (by
     /// disarming) unblocks writes paused on it.
@@ -891,7 +909,7 @@ mod tests {
             panic!("interrupt the write");
         }))
         .unwrap_err();
-        assert!(rx.blocking_recv().unwrap().is_err());
+        test_hooks::assert_interrupted(rx.blocking_recv().unwrap());
     }
 
     #[test]
