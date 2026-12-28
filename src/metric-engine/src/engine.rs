@@ -619,6 +619,16 @@ pub struct PutGroupResult {
 }
 
 impl MetricEngine {
+    /// A partial demotion is not enough to skip a metadata compaction pause.
+    pub fn is_physical_region_follower(&self, region_id: RegionId) -> bool {
+        self.role(region_id) == Some(RegionRole::Follower)
+            && self
+                .inner
+                .mito
+                .role(utils::to_metadata_region_id(region_id))
+                == Some(RegionRole::Follower)
+    }
+
     /// Pauses compaction on the metadata half of a physical metric region.
     pub async fn pause_metadata_compaction(
         &self,
@@ -1747,6 +1757,53 @@ mod test {
 
         assert!(grant(Instant::now()));
         assert_eq!(engine.role(physical_region_id), Some(RegionRole::Leader));
+    }
+
+    #[rstest]
+    #[case::data_first(false)]
+    #[case::metadata_first(true)]
+    #[tokio::test]
+    async fn test_retry_catchup_after_partial_promotion(#[case] metadata_first: bool) {
+        let env = TestEnv::new().await;
+        env.init_metric_region().await;
+        let (engine, mito) = (env.metric(), env.mito());
+        mito.require_write_lease();
+        mito.renew_node_lease(Instant::now() + LEASE);
+        let id = env.default_physical_region_id();
+        engine
+            .set_region_role_state_gracefully(id, SettableRegionRoleState::Follower)
+            .await
+            .unwrap();
+        let request = RegionCatchupRequest {
+            set_writable: true,
+            candidate_lease_id: Some(7),
+            ..Default::default()
+        };
+        // Only one half of the first upgrade reached promotion before the reply was lost.
+        let first = if metadata_first {
+            utils::to_metadata_region_id(id)
+        } else {
+            utils::to_data_region_id(id)
+        };
+        mito.handle_request(first, RegionRequest::Catchup(request))
+            .await
+            .unwrap();
+        assert_eq!(Some(RegionRole::Leader), mito.role(first));
+        assert_eq!(Some(false), engine.is_confirmed_leader(id));
+
+        let mut results = engine
+            .handle_batch_catchup_requests(1, vec![(id, request)])
+            .await
+            .unwrap();
+        assert_eq!(1, results.len());
+        results.pop().unwrap().1.unwrap();
+        for region_id in [
+            utils::to_metadata_region_id(id),
+            utils::to_data_region_id(id),
+        ] {
+            assert_eq!(Some(RegionRole::Leader), mito.role(region_id));
+        }
+        assert_eq!(Some(false), engine.is_confirmed_leader(id));
     }
 
     #[tokio::test]

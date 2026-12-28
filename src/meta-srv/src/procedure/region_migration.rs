@@ -328,6 +328,8 @@ impl Drop for Metrics {
 /// The additional remote fetches are only required in the worst cases.
 #[derive(Debug, Clone, Default)]
 pub struct VolatileContext {
+    /// An open sent before recovery may still be scanning the source metadata.
+    recovered: bool,
     /// `opening_region_guard` will be set after the
     /// [OpenCandidateRegion](crate::procedure::region_migration::open_candidate_region::OpenCandidateRegion) step.
     ///
@@ -875,7 +877,8 @@ impl RegionMigrationProcedure {
             })
             .collect::<Vec<_>>();
 
-        let context = context_factory.new_context(persistent_ctx);
+        let mut context = context_factory.new_context(persistent_ctx);
+        context.volatile_ctx.recovered = true;
 
         Ok(Self {
             state: Box::new(RegionMigrationStart),
@@ -1420,7 +1423,7 @@ mod tests {
 
     /// Returns the procedure recovered from the dump of a migration that was persisted at
     /// [OpenCandidateRegion].
-    fn recover_procedure(
+    pub(super) fn recover_procedure(
         env: &TestingEnv,
         persistent_ctx: PersistentContext,
     ) -> RegionMigrationProcedure {

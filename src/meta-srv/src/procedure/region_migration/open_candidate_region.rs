@@ -15,6 +15,7 @@
 use std::any::Any;
 use std::collections::HashSet;
 use std::ops::Div;
+use std::time::Duration;
 
 use api::v1::meta::MailboxMessage;
 use common_meta::RegionIdent;
@@ -26,16 +27,19 @@ use common_meta::key::datanode_table::RegionInfo;
 use common_procedure::{Context as ProcedureContext, Status};
 use common_telemetry::info;
 use common_telemetry::tracing_context::TracingContext;
+use futures::future::join_all;
 use serde::{Deserialize, Serialize};
 use snafu::{OptionExt, ResultExt, ensure};
+use store_api::metric_engine_consts::METRIC_ENGINE_NAME;
 use store_api::region_request::RegionRequirements;
+use store_api::storage::RegionId;
 use tokio::time::Instant;
 
 use crate::error::{self, Result};
 use crate::handler::HeartbeatMailbox;
 use crate::procedure::region_migration::flush_leader_region::PreFlushRegion;
 use crate::procedure::region_migration::{Context, RegionMigrationTriggerReason, State, utils};
-use crate::procedure::utils::instruction_error_result;
+use crate::procedure::utils::{MetadataCompactionPause, instruction_error_result};
 use crate::service::mailbox::Channel;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -143,9 +147,8 @@ impl OpenCandidateRegion {
         let region_ids = &pc.region_ids;
         let candidate = &pc.to_peer;
 
-        // This method might be invoked multiple times.
-        // Only registers the guard if `opening_region_guard` is absent.
-        if vc.opening_region_guards.is_empty() {
+        let first_attempt = vc.opening_region_guards.is_empty();
+        if first_attempt {
             for region_id in region_ids {
                 // Registers the opening region.
                 let guard = ctx
@@ -159,6 +162,7 @@ impl OpenCandidateRegion {
             }
         }
 
+        let mut downgrading = HashSet::new();
         // A follower can be added on the candidate after the submission checked the routes, so
         // every attempt checks them while it holds the candidate registrations.
         {
@@ -176,6 +180,9 @@ impl OpenCandidateRegion {
                     .iter()
                     .filter(|region_route| region_id_set.contains(&region_route.region.id))
                 {
+                    if region_route.is_leader_downgrading() {
+                        downgrading.insert(region_route.region.id);
+                    }
                     ensure!(
                         !utils::has_peer_conflict(region_route, candidate.id),
                         error::MigrationAbortSnafu {
@@ -207,9 +214,18 @@ impl OpenCandidateRegion {
                 .context(error::ExceededDeadlineSnafu {
                     operation: "Open candidate region",
                 })?;
-        let operation_timeout = operation_timeout
-            .div(2)
-            .max(default_distributed_time_constants().region_lease);
+        let region_lease = default_distributed_time_constants().region_lease;
+        let operation_timeout = operation_timeout.div(2).max(region_lease);
+        let source = &pc.from_peer;
+        let pauses = Self::pause_metadata_compaction(
+            ctx,
+            open_instruction,
+            &downgrading,
+            operation_timeout,
+            region_lease,
+        )
+        .await?;
+
         let ch = Channel::Datanode(candidate.id);
         let now = Instant::now();
         let receiver = ctx.mailbox.send(&ch, msg, operation_timeout).await?;
@@ -232,6 +248,14 @@ impl OpenCandidateRegion {
                 };
 
                 if result {
+                    // After a timeout or recovery, a previous open may still be scanning
+                    // metadata. Leave the renewed pauses to expire on the source.
+                    if first_attempt && !ctx.volatile_ctx.recovered {
+                        join_all(pauses.into_iter().map(|pause| {
+                            pause.release(&ctx.mailbox, ctx.server_addr(), source, region_lease)
+                        }))
+                        .await;
+                    }
                     Ok(())
                 } else if let Some(error) = error {
                     instruction_error_result(
@@ -264,6 +288,59 @@ impl OpenCandidateRegion {
             Err(e) => Err(e),
         }
     }
+
+    async fn pause_metadata_compaction(
+        ctx: &Context,
+        open_instruction: Instruction,
+        downgrading: &HashSet<RegionId>,
+        operation_timeout: Duration,
+        region_lease: Duration,
+    ) -> Result<Vec<MetadataCompactionPause>> {
+        // The pause covers both mailbox waits, the procedure retry backoff (up to 60s
+        // plus 25% jitter) and a heartbeat lease for the next request to arrive.
+        let pause_ttl = operation_timeout
+            .saturating_mul(2)
+            .saturating_add(Duration::from_secs(75))
+            .saturating_add(region_lease);
+        let source = &ctx.persistent_ctx.from_peer;
+        let Some(regions) = open_instruction.into_open_regions() else {
+            return Ok(Vec::new());
+        };
+        // Dropping a pending receiver on the first error fails the heartbeat
+        // carrying its acknowledgement, so the whole batch drains first.
+        let pauses = join_all(
+            regions
+                .iter()
+                .filter(|region| {
+                    region.reason == Some(OpenRegionReason::RegionMigration)
+                        && region.region_ident.engine == METRIC_ENGINE_NAME
+                })
+                .map(|region| {
+                    MetadataCompactionPause::acquire(
+                        &ctx.mailbox,
+                        ctx.server_addr(),
+                        source,
+                        region.region_ident.get_region_id(),
+                        pause_ttl,
+                        operation_timeout,
+                    )
+                }),
+        )
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
+
+        for pause in &pauses {
+            // Recovery restarts at Open. A source already demoted on a downgrading
+            // route cannot regain leadership through lease renewal.
+            if matches!(pause, MetadataCompactionPause::Follower(id) if downgrading.contains(id)) {
+                continue;
+            }
+            pause.require_paused()?;
+        }
+
+        Ok(pauses)
+    }
 }
 
 #[cfg(test)]
@@ -281,7 +358,6 @@ mod tests {
     use common_meta::peer::Peer;
     use common_meta::rpc::router::{Region, RegionRoute};
     use store_api::region_engine::RegionRole;
-    use store_api::storage::RegionId;
 
     use super::*;
     use crate::error::Error;
@@ -708,6 +784,185 @@ mod tests {
 
         assert_matches!(err, Error::Unexpected { .. });
         assert!(!err.is_retryable());
+    }
+
+    #[tokio::test]
+    async fn test_metric_open_renews_pause_on_retry_and_releases_on_first_success() {
+        use common_meta::instruction::MetadataCompaction;
+        use common_meta::rpc::router::LeaderState;
+
+        use crate::procedure::region_migration::tests::recover_procedure;
+
+        for case in [
+            "success",
+            "open_timeout",
+            "open_error",
+            "pause_timeout",
+            "rejected",
+            "follower",
+            "recovered",
+            "failover",
+        ] {
+            let mut env = TestingEnv::new();
+            let mut pc = new_persistent_context();
+            let first = pc.region_ids[0];
+            let second = RegionId::new(first.table_id(), 2);
+            pc.region_ids.push(second);
+            if case == "failover" {
+                pc.trigger_reason = RegionMigrationTriggerReason::Failover;
+            }
+            let mut table = new_test_table_info(first.table_id());
+            table.meta.engine = METRIC_ENGINE_NAME.to_string();
+            let routes = pc
+                .region_ids
+                .iter()
+                .map(|&id| {
+                    let mut route = RegionRoute {
+                        region: Region::new_test(id),
+                        leader_peer: Some(pc.from_peer.clone()),
+                        ..Default::default()
+                    };
+                    if case == "recovered" && id == first {
+                        route.set_leader_state(Some(LeaderState::Downgrading));
+                    }
+                    route
+                })
+                .collect();
+            env.create_physical_table_metadata(table, routes).await;
+            let (source_tx, mut source_rx) = tokio::sync::mpsc::channel(2);
+            let (target_tx, mut target_rx) = tokio::sync::mpsc::channel(1);
+            let mailbox = env.mailbox_context().mailbox().clone();
+            env.mailbox_context()
+                .insert_heartbeat_response_receiver(Channel::Datanode(pc.from_peer.id), source_tx)
+                .await;
+            env.mailbox_context()
+                .insert_heartbeat_response_receiver(Channel::Datanode(pc.to_peer.id), target_tx)
+                .await;
+            let mut ctx = if case == "recovered" {
+                recover_procedure(&env, pc).context
+            } else {
+                env.context_factory().new_context(pc)
+            };
+            let mut state = OpenCandidateRegion;
+            let procedure = new_procedure_context();
+            let retry = !matches!(case, "success" | "recovered" | "failover");
+            let peers = async {
+                for attempt in 0..=usize::from(retry) {
+                    let reject_pause =
+                        attempt == 0 && matches!(case, "rejected" | "follower" | "pause_timeout");
+                    if case != "failover" {
+                        let mut pending = HashSet::from([first, second]);
+                        for _ in 0..2 {
+                            let mut msg = tokio::select! {
+                                response = source_rx.recv() => response.unwrap().unwrap().mailbox_message.unwrap(),
+                                _ = target_rx.recv() => panic!("candidate opened before the pause"),
+                            };
+                            let Instruction::MetadataCompaction(MetadataCompaction::Pause {
+                                region_id,
+                                remaining,
+                            }) = HeartbeatMailbox::json_instruction(&msg).unwrap()
+                            else {
+                                panic!("expected pause")
+                            };
+                            assert!(pending.remove(&region_id));
+                            assert!(
+                                remaining
+                                    >= Duration::from_secs(75)
+                                        + 2 * default_distributed_time_constants().region_lease
+                            );
+                            assert!(target_rx.try_recv().is_err());
+                            if reject_pause && case == "pause_timeout" && region_id == first {
+                                mailbox
+                                    .on_recv(
+                                        msg.id,
+                                        error::MailboxTimeoutSnafu { id: msg.id }.fail(),
+                                    )
+                                    .await
+                                    .unwrap();
+                                continue;
+                            }
+                            let follower = attempt == 0
+                                && region_id == first
+                                && matches!(case, "follower" | "recovered");
+                            let reply = SimpleReply {
+                                result: !(follower || reject_pause && region_id == first),
+                                error: follower.then(|| {
+                                    InstructionError::new(
+                                        StatusCode::NotLeader,
+                                        "source is a follower",
+                                        RetryHint::Retryable,
+                                    )
+                                }),
+                            };
+                            msg.payload = Some(api::v1::meta::mailbox_message::Payload::Json(
+                                serde_json::to_string(&InstructionReply::MetadataCompaction(reply))
+                                    .unwrap(),
+                            ));
+                            mailbox.on_recv(msg.id, Ok(msg)).await.unwrap();
+                            // Let the first rejection reach the caller before the other ACK.
+                            tokio::task::yield_now().await;
+                        }
+                        if reject_pause {
+                            continue;
+                        }
+                    }
+                    let open = target_rx
+                        .recv()
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .mailbox_message
+                        .unwrap();
+                    assert_matches!(HeartbeatMailbox::json_instruction(&open).unwrap(), Instruction::OpenRegions(ref regions) if regions.len() == 2);
+                    assert!(source_rx.try_recv().is_err());
+                    let reply = match (case, attempt) {
+                        ("open_timeout", 0) => error::MailboxTimeoutSnafu { id: open.id }.fail(),
+                        ("open_error", 0) => Ok(new_open_region_reply_with_error(
+                            open.id,
+                            false,
+                            Some(InstructionError::new(
+                                StatusCode::StorageUnavailable,
+                                "retry open",
+                                RetryHint::Retryable,
+                            )),
+                        )),
+                        _ => Ok(new_open_region_reply(open.id, true, None)),
+                    };
+                    mailbox.on_recv(open.id, reply).await.unwrap();
+                }
+            };
+            let migration = async {
+                if retry {
+                    assert_matches!(
+                        state.next(&mut ctx, &procedure).await,
+                        Err(Error::RetryLater { .. })
+                    );
+                }
+                state.next(&mut ctx, &procedure).await
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(biased; migration, peers)
+            })
+            .await
+            .unwrap_or_else(|_| panic!("timed out in {case}"));
+            assert!(result.unwrap().0.as_any().is::<PreFlushRegion>());
+            let mut released = Vec::new();
+            while let Ok(response) = source_rx.try_recv() {
+                let msg = response.unwrap().mailbox_message.unwrap();
+                let Instruction::MetadataCompaction(MetadataCompaction::Release { region_id }) =
+                    HeartbeatMailbox::json_instruction(&msg).unwrap()
+                else {
+                    panic!("expected release")
+                };
+                released.push(region_id);
+            }
+            released.sort_unstable();
+            let expected = match case {
+                "success" => vec![first, second],
+                _ => vec![],
+            };
+            assert_eq!(expected, released, "{case}");
+        }
     }
 
     #[tokio::test]

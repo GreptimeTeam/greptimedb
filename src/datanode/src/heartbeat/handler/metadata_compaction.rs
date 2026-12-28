@@ -16,6 +16,8 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::{Arc, Mutex};
 
+use common_error::ext::RetryHint;
+use common_error::status_code::StatusCode;
 use common_meta::instruction::{
     InstructionError, InstructionReply, InstructionResult, MetadataCompaction, SimpleReply,
 };
@@ -103,6 +105,13 @@ impl MetadataCompactionHandler {
                 ))
             })?;
         if ctx.region_server.is_region_leader(region_id) != Some(true) {
+            if metric.is_physical_region_follower(region_id) {
+                return Err(InstructionError::new(
+                    StatusCode::NotLeader,
+                    format!("Source region {region_id} is a follower"),
+                    RetryHint::Retryable,
+                ));
+            }
             return Err(InstructionError::legacy_internal_retryable(format!(
                 "Source region {region_id} is not writable"
             )));
@@ -172,7 +181,7 @@ mod tests {
     use store_api::metric_engine_consts::{
         METRIC_ENGINE_NAME, METRIC_METADATA_REGION_GROUP, PHYSICAL_TABLE_METADATA_KEY,
     };
-    use store_api::region_engine::RegionEngine;
+    use store_api::region_engine::{RegionEngine, RegionRole};
     use store_api::region_request::RegionRequest;
     use store_api::storage::RegionId;
 
@@ -248,5 +257,21 @@ mod tests {
         .await
         .unwrap();
         compact().await.unwrap();
+
+        // A partial role change must not tell a migration to skip the pause.
+        mito.set_region_role(region_id, RegionRole::Follower)
+            .unwrap();
+        let error = handler
+            .pause(&ctx, region_id, Duration::from_secs(30))
+            .await
+            .unwrap_err();
+        assert_ne!(error.code, StatusCode::NotLeader);
+        mito.set_region_role(meta, RegionRole::Follower).unwrap();
+        let error = handler
+            .pause(&ctx, region_id, Duration::from_secs(30))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, StatusCode::NotLeader);
+        assert!(error.retry_hint.is_retryable());
     }
 }

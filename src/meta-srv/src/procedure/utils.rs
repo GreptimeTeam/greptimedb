@@ -15,13 +15,15 @@
 use std::time::Duration;
 
 use api::v1::meta::MailboxMessage;
+use common_error::status_code::StatusCode;
 use common_meta::instruction::{
     FlushErrorStrategy, FlushRegions, Instruction, InstructionError, InstructionReply,
+    MetadataCompaction,
 };
 use common_meta::peer::Peer;
 use common_telemetry::tracing_context::TracingContext;
 use common_telemetry::{info, warn};
-use snafu::ResultExt;
+use snafu::{OptionExt, ResultExt, ensure};
 use store_api::region_request::RegionFlushReason;
 use store_api::storage::RegionId;
 use tokio::time::Instant;
@@ -70,6 +72,167 @@ pub(crate) fn instruction_to_error(error: &InstructionError, reason: String) -> 
 
 pub(crate) fn instruction_error_result<T>(error: &InstructionError, reason: String) -> Result<T> {
     Err(instruction_to_error(error, reason))
+}
+
+/// A follower cannot compact, but cannot serve as the source of a repartition sync.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum MetadataCompactionPause {
+    Paused(RegionId),
+    Follower(RegionId),
+}
+
+impl MetadataCompactionPause {
+    /// Requests a pause for `remaining`, with a separate bound on waiting for the acknowledgement.
+    pub(crate) async fn acquire(
+        mailbox: &MailboxRef,
+        server_addr: &str,
+        source: &Peer,
+        region_id: RegionId,
+        remaining: Duration,
+        timeout: Duration,
+    ) -> Result<Self> {
+        let pause = Instruction::MetadataCompaction(MetadataCompaction::Pause {
+            region_id,
+            remaining,
+        });
+        let reply = request_datanode(mailbox, server_addr, source, pause, timeout).await?;
+        let InstructionReply::MetadataCompaction(reply) = reply else {
+            return error::UnexpectedInstructionReplySnafu {
+                mailbox_message: reply.to_string(),
+                reason: "expected source metadata compaction pause acknowledgement",
+            }
+            .fail();
+        };
+        if let Some(err) = reply.error {
+            if err.code == StatusCode::NotLeader {
+                return Ok(Self::Follower(region_id));
+            }
+            return instruction_error_result(
+                &err,
+                format!(
+                    "Failed to pause compaction for {}: {}",
+                    region_id, err.message
+                ),
+            );
+        }
+        ensure!(
+            reply.result,
+            error::RetryLaterSnafu {
+                reason: format!(
+                    "Source {} did not confirm metadata compaction pause",
+                    region_id
+                )
+            }
+        );
+
+        Ok(Self::Paused(region_id))
+    }
+
+    /// A follower on a normal route can regain leadership on the next heartbeat.
+    pub(crate) fn require_paused(&self) -> Result<()> {
+        if let Self::Follower(region_id) = self {
+            return error::RetryLaterSnafu {
+                reason: format!("Source {region_id} is a follower"),
+            }
+            .fail();
+        }
+        Ok(())
+    }
+
+    /// Releases the source guard early. A lost release leaves the lease to expire.
+    pub(crate) async fn release(
+        self,
+        mailbox: &MailboxRef,
+        server_addr: &str,
+        source: &Peer,
+        timeout: Duration,
+    ) {
+        let Self::Paused(region_id) = self else {
+            return;
+        };
+        let release = Instruction::MetadataCompaction(MetadataCompaction::Release { region_id });
+        let send = async {
+            let msg = instruction_message(server_addr, source, &release)?;
+            let channel = Channel::Datanode(source.id);
+            tokio::time::timeout(timeout, mailbox.send_oneway(&channel, msg))
+                .await
+                .ok()
+                .context(error::ExceededDeadlineSnafu {
+                    operation: "Release source metadata compaction",
+                })?
+        };
+        if let Err(err) = send.await {
+            warn!(err; "Failed to release source metadata compaction for {region_id}");
+        }
+    }
+}
+
+/// Sends an instruction and maps a missing pusher or lost reply to a procedure retry.
+pub(crate) async fn request_datanode(
+    mailbox: &MailboxRef,
+    server_addr: &str,
+    peer: &Peer,
+    instruction: Instruction,
+    timeout: Duration,
+) -> Result<InstructionReply> {
+    let ch = Channel::Datanode(peer.id);
+    let message = instruction_message(server_addr, peer, &instruction)?;
+    let now = std::time::Instant::now();
+    let receiver = mailbox.send(&ch, message, timeout).await;
+
+    let receiver = match receiver {
+        Ok(receiver) => receiver,
+        Err(error::Error::PusherNotFound { .. }) => error::RetryLaterSnafu {
+            reason: format!(
+                "Pusher not found for {instruction} on datanode {:?}, elapsed: {:?}",
+                peer,
+                now.elapsed()
+            ),
+        }
+        .fail()?,
+        Err(err) => {
+            return Err(err);
+        }
+    };
+
+    match receiver.await {
+        Ok(msg) => HeartbeatMailbox::json_reply(&msg),
+        Err(error::Error::MailboxChannelClosed { .. }) => error::RetryLaterSnafu {
+            reason: format!(
+                "Mailbox closed when sending {instruction} to datanode {:?}, elapsed: {:?}",
+                peer,
+                now.elapsed()
+            ),
+        }
+        .fail()?,
+        Err(error::Error::MailboxTimeout { .. }) => {
+            let reason = format!(
+                "Mailbox received timeout for {instruction} on datanode {:?}, elapsed: {:?}",
+                peer,
+                now.elapsed()
+            );
+            error::RetryLaterSnafu { reason }.fail()
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn instruction_message(
+    server_addr: &str,
+    peer: &Peer,
+    instruction: &Instruction,
+) -> Result<MailboxMessage> {
+    MailboxMessage::json_message(
+        &instruction.to_string(),
+        &format!("Metasrv@{server_addr}"),
+        &format!("Datanode-{}@{}", peer.id, peer.addr),
+        common_time::util::current_time_millis(),
+        instruction,
+        Some(TracingContext::from_current_span().to_w3c()),
+    )
+    .with_context(|_| error::SerializeToJsonSnafu {
+        input: instruction.to_string(),
+    })
 }
 
 fn handle_flush_region_reply(
