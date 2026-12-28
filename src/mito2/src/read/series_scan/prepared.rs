@@ -424,7 +424,6 @@ pub(crate) struct WindowSeriesChunk {
     range: Range<usize>,
     parent: Arc<SharedWindows>,
     completed: bool,
-    delivered: bool,
 }
 
 impl WindowSeriesChunk {
@@ -438,11 +437,6 @@ impl WindowSeriesChunk {
             metrics,
         };
         PreparedSeriesSource::read_series(&source, self.range.clone())
-    }
-
-    /// Records that the chunk produced at least one output chunk.
-    pub(crate) fn mark_delivered(&mut self) {
-        self.delivered = true;
     }
 
     /// Marks the chunk completely consumed; a chunk dropped earlier loses data.
@@ -459,9 +453,6 @@ impl Drop for WindowSeriesChunk {
     fn drop(&mut self) {
         if !self.completed {
             let mut state = self.parent.state.lock().unwrap();
-            if !self.delivered {
-                state.lost_unread = true;
-            }
             state.incomplete = true;
             state.unfinished_chunks = state.unfinished_chunks.saturating_sub(1);
             if state.active == 0 {
@@ -495,7 +486,6 @@ struct WindowState {
     unfinished_chunks: usize,
     canceled: bool,
     incomplete: bool,
-    lost_unread: bool,
     plan: Option<WindowPlanMetrics>,
     started: Option<Instant>,
     first_chunk: bool,
@@ -657,7 +647,6 @@ impl SharedWindows {
                 unfinished_chunks: 0,
                 canceled: false,
                 incomplete: false,
-                lost_unread: false,
                 plan: None,
                 started: None,
                 first_chunk: false,
@@ -749,7 +738,6 @@ impl WindowClaim {
                             range: start..end,
                             parent: Arc::clone(shared),
                             completed: false,
-                            delivered: false,
                         }));
                     }
                     let exhausted = state.window.take();
@@ -773,10 +761,10 @@ impl WindowClaim {
                         ));
                     }
                     Some(WindowTerminal::Completed) => {
-                        if state.lost_unread {
+                        if state.incomplete {
                             return Err(BoxedError::new(
                                 InvalidRecordBatchSnafu {
-                                    reason: "streamed scan dropped a claimed series range before emitting it",
+                                    reason: "lost a claimed series range, execution incomplete",
                                 }
                                 .build(),
                             ));
@@ -1291,6 +1279,38 @@ impl PreparedData {
                 let mut tag_values = 0_u64;
                 let mut batch_series = 0_u64;
                 for (retained_row, (id, row)) in fresh.into_iter().enumerate() {
+                    if let Some(sender) = &window_sender
+                        && candidates.len() >= WINDOW_CANDIDATES
+                        && window_last_id.is_some_and(|previous| previous != id)
+                    {
+                        let sort_started = Instant::now();
+                        let mut completed = std::mem::take(&mut candidates);
+                        let window_reservation = std::mem::replace(
+                            &mut reservation,
+                            MemoryConsumer::new("ColumnarPreparedSource").register(&scan_pool),
+                        );
+                        completed.finish_run(&window_reservation)?;
+                        unique_series_total += completed.len() as u64;
+                        unsorted_runs_total += completed.unsorted_runs();
+                        let window_candidates = completed.into_sorted(&window_reservation)?;
+                        preparation_metrics.columnar_prepare_sort += sort_started.elapsed();
+                        let source = Arc::new(ColumnarPreparedSource {
+                            data: Arc::new(prepared_data(
+                                window_candidates,
+                                window_reservation,
+                                has_large_tag,
+                            )),
+                            metrics: metrics.clone(),
+                        });
+                        let wait_started = Instant::now();
+                        let sent = sender
+                            .send(source)
+                            .await
+                            .map_err(|_| invalid("prepared series window receiver closed"));
+                        let waited = wait_started.elapsed();
+                        sender_wait += waited;
+                        sent?;
+                    }
                     let mut values = HashMap::new();
                     if sample_schema.is_none() || batch_output {
                         values.reserve(tag_arrays.len());
@@ -1335,38 +1355,6 @@ impl PreparedData {
                     } else {
                         None
                     };
-                    if let Some(sender) = &window_sender
-                        && candidates.len() >= WINDOW_CANDIDATES
-                        && window_last_id.is_some_and(|previous| previous != id)
-                    {
-                        let sort_started = Instant::now();
-                        let mut completed = std::mem::take(&mut candidates);
-                        let window_reservation = std::mem::replace(
-                            &mut reservation,
-                            MemoryConsumer::new("ColumnarPreparedSource").register(&scan_pool),
-                        );
-                        completed.finish_run(&window_reservation)?;
-                        unique_series_total += completed.len() as u64;
-                        unsorted_runs_total += completed.unsorted_runs();
-                        let window_candidates = completed.into_sorted(&window_reservation)?;
-                        preparation_metrics.columnar_prepare_sort += sort_started.elapsed();
-                        let source = Arc::new(ColumnarPreparedSource {
-                            data: Arc::new(prepared_data(
-                                window_candidates,
-                                window_reservation,
-                                has_large_tag,
-                            )),
-                            metrics: metrics.clone(),
-                        });
-                        let wait_started = Instant::now();
-                        let sent = sender
-                            .send(source)
-                            .await
-                            .map_err(|_| invalid("prepared series window receiver closed"));
-                        let waited = wait_started.elapsed();
-                        sender_wait += waited;
-                        sent?;
-                    }
                     window_last_id = Some(id);
                     let candidate = Candidate {
                         key: id,

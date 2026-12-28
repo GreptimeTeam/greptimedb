@@ -4993,12 +4993,12 @@ async fn narthex_multi_partition_streams_windows_with_one_discovery() {
     engine.stop().await.unwrap();
 }
 
-const REVIEW_SERIES: u64 = 64;
+const TWO_PARTITION_SERIES: u64 = 64;
 
 /// Opens the two-partition shared window execution of a flushed Narthex region.
-async fn review_scan(name: &str) -> (TestEnv, MitoEngine, RegionScannerRef, RawLabelSource) {
+async fn two_partition_scan(name: &str) -> (TestEnv, MitoEngine, RegionScannerRef, RawLabelSource) {
     let (env, engine, region) = narthex_region(name, RegionId::new(94, 0), false).await;
-    write_narthex_series(&engine, &region, REVIEW_SERIES, &[]).await;
+    write_narthex_series(&engine, &region, TWO_PARTITION_SERIES, &[]).await;
     assert_eq!(1, region.version().ssts.series_indexes().len());
     let request = ScanRequest {
         distribution: Some(TimeSeriesDistribution::PerSeries),
@@ -5035,8 +5035,8 @@ fn raw_stream(
 /// A claim dropped after delivering part of its multi-series range loses the rest of that range,
 /// so the surviving partition must see an incomplete execution, not a normal end of stream.
 #[tokio::test]
-async fn narthex_review_dropped_range_fails_the_survivor() {
-    let (_env, engine, scan, binding) = review_scan("review-dropped-range").await;
+async fn narthex_two_partition_dropped_range_fails_the_survivor() {
+    let (_env, engine, scan, binding) = two_partition_scan("two-partition-dropped-range").await;
     let ctx = QueryScanContext::default();
     let metrics = ExecutionPlanMetricsSet::new();
 
@@ -5074,8 +5074,8 @@ async fn narthex_review_dropped_range_fails_the_survivor() {
 /// Every polled partition records its own first poll, an empty one included; a claim reports none
 /// only until it is polled.
 #[tokio::test]
-async fn narthex_review_polled_empty_sibling_reports_first_poll() {
-    let (_env, engine, scan, binding) = review_scan("review-first-poll").await;
+async fn narthex_two_partition_empty_sibling_reports_first_poll() {
+    let (_env, engine, scan, binding) = two_partition_scan("two-partition-first-poll").await;
     let ctx = QueryScanContext {
         explain_verbose: true,
         ..Default::default()
@@ -5087,7 +5087,7 @@ async fn narthex_review_polled_empty_sibling_reports_first_poll() {
         .await
         .expect("must not hang")
         .expect("must not fail");
-    assert_eq!(REVIEW_SERIES as usize, chunks.len());
+    assert_eq!(TWO_PARTITION_SERIES as usize, chunks.len());
 
     let mut sibling = raw_stream(scan.as_ref(), &ctx, &metrics, 1, &binding);
     let unpolled = verbose_metrics(scan.as_ref());
@@ -5100,8 +5100,8 @@ async fn narthex_review_polled_empty_sibling_reports_first_poll() {
     assert!(next.is_none(), "the sibling has nothing left");
     let polled = verbose_metrics(scan.as_ref());
     assert_ne!(Some("0ns"), polled[0]["metrics"]["first_poll"].as_str());
-    let polled_sibling = polled[1]["metrics"]["first_poll"].as_str();
-    assert_ne!(Some("0ns"), polled_sibling);
+    let polled_sibling = polled[1]["metrics"]["first_poll"].as_str().unwrap();
+    assert_ne!("0ns", polled_sibling);
     engine.stop().await.unwrap();
 }
 

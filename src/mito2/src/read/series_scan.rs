@@ -1148,6 +1148,7 @@ impl RegionScanner for SeriesScan {
                 self.metrics_list.set(partition, metrics.clone());
                 let stream_metrics = metrics_set.clone();
                 let stream = try_stream! {
+                    metrics.on_first_poll();
                     MetricBuilder::new(&stream_metrics)
                         .counter("narthex_prepare_window_partitions", partition)
                         .add(1);
@@ -1159,7 +1160,6 @@ impl RegionScanner for SeriesScan {
                         };
                         let mut reader = chunk.read_series(metrics.clone())?;
                         while let Some(series_chunk) = reader.try_next().await? {
-                            chunk.mark_delivered();
                             if first {
                                 first = false;
                                 claim.record_first_chunk();
