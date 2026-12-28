@@ -77,8 +77,8 @@ pub fn as_aggr_func_creator(args: TokenStream, input: TokenStream) -> TokenStrea
 /// - `display_name`: The display name of the generated UDF function.
 /// - `evaluator`: Optional path to a specialized evaluator with the calling convention
 ///   `fn(&[ColumnarValue], &str) -> Result<ColumnarValue, DataFusionError>`. When supplied,
-///   the generated UDF `calc` delegates directly to it; without it, the default expansion is
-///   unchanged.
+///   the generated UDF `calc` delegates directly to it. Otherwise, `calc` slices each input
+///   array per window. Each input needs a `slice(offset, length)` method that returns its own type.
 #[proc_macro_attribute]
 pub fn range_fn(args: TokenStream, input: TokenStream) -> TokenStream {
     process_range_fn(args, input)

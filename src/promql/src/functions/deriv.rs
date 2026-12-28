@@ -68,6 +68,19 @@ mod test {
     }
 
     #[test]
+    fn deriv_uses_independent_timestamp_and_value_offsets() {
+        let times = Arc::new(TimestampMillisecondArray::from_iter_values([0, 1000, 3000]));
+        let values = Arc::new(Float64Array::from(vec![2.0, 8.0, 9.0]));
+        simple_range_udf_runner(
+            Deriv::scalar_udf(),
+            RangeArray::from_ranges(times, [(1, 2), (0, 2)]).unwrap(),
+            RangeArray::from_ranges(values, [(0, 2), (1, 2)]).unwrap(),
+            vec![],
+            vec![Some(3.0), Some(1.0)],
+        );
+    }
+
+    #[test]
     fn calculate_deriv() {
         let (ts_array, value_array) = build_test_range_arrays();
         simple_range_udf_runner(
