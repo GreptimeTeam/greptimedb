@@ -3247,16 +3247,6 @@ fn assert_one_field_native_layout(batches: &common_recordbatch::RecordBatches, q
     );
 }
 
-/// A TQL flow runs on the native route and writes the same sink table and rows as the existing
-/// route.
-///
-/// The flow creates its sink table from the columns its plan publishes, so a plan that published
-/// the native root's columns would create a different table (with a metric-name column) than the
-/// same flow planned by the existing route. The aggregates are shapes the native planner places
-/// differently: one selector, and two occurrences of a selector. The rest keep one row per series
-/// with two labels each, so the published labels are paired with the native ones by name. In
-/// `m / scalar(sum(m))` the existing plan's only aggregate groups by time alone, yet both labels of
-/// `m` stay sink keys.
 #[test]
 fn native_promql_tql_flow_matches_the_sink_table() {
     // Flushing a flow overflows the default test stack in a debug build.
@@ -3400,6 +3390,57 @@ async fn native_promql_tql_flow_matches_the_sink_table_impl() {
                 "{flow} runs the fused plan exactly when the route is requested:\n{}",
                 cte_native_observed_plan_trees(&observer)
             );
+            if name == "rate" && native {
+                let table = format!("{flow}_sink");
+                for read_native in [false, true] {
+                    let sql = format!("TQL EVAL (now() - '5s'::interval, now(), '5s') {table}");
+                    observer.clear();
+                    let (_, mut rows) =
+                        native_labelled_rows(native_tql_output(&instance, &sql, read_native).await)
+                            .await;
+                    assert_eq!(
+                        observer.fused().is_some(),
+                        read_native,
+                        "{sql}: requested read route"
+                    );
+                    assert!(!rows.is_empty(), "{sql}: {rows:?}");
+                    for (_, labels, _) in &mut rows {
+                        assert_eq!(
+                            labels.remove("__name__"),
+                            read_native.then(|| table.clone()),
+                            "{sql}: the selector's metric name"
+                        );
+                    }
+                    let expected = [
+                        ("s1", "A", 1.0 / 12.0),
+                        ("s1", "B", 1.0 / 6.0),
+                        ("s2", "A", 0.0),
+                    ];
+                    for (sensor, loc, value) in expected {
+                        let labels = BTreeMap::from([
+                            ("sensor".to_string(), sensor.to_string()),
+                            ("loc".to_string(), loc.to_string()),
+                        ]);
+                        assert!(
+                            rows.iter().any(|(_, actual_labels, actual)| {
+                                actual_labels == &labels && (*actual - value).abs() < 1e-9
+                            }),
+                            "native={read_native}, {sql}: {rows:?}"
+                        );
+                    }
+                    assert!(
+                        rows.iter().all(|(_, labels, value)| expected.iter().any(
+                            |(sensor, loc, expected)| {
+                                labels.len() == 2
+                                    && labels.get("sensor").map(String::as_str) == Some(*sensor)
+                                    && labels.get("loc").map(String::as_str) == Some(*loc)
+                                    && (*value - expected).abs() < 1e-9
+                            }
+                        )),
+                        "native={read_native}, {sql}: {rows:?}"
+                    );
+                }
+            }
             sinks.push((
                 sql_output(format!("DESC TABLE {flow}_sink")).await,
                 rows_without_ts(format!("{flow}_sink")).await,
@@ -3421,19 +3462,15 @@ async fn native_promql_tql_flow_matches_the_sink_table_impl() {
                 "{name}: {rows}"
             );
         }
-        // The route a flow was created with decides the sink's columns (and is persisted with the
-        // flow), so the two sinks declare different columns while answering the same rows: the
-        // native one names the value from the expression and carries `__name__`, the existing one
-        // keeps the established names. What has to agree are the answers.
         let (legacy_desc, legacy_rows) = &sinks[0];
         let (native_desc, native_rows) = &sinks[1];
         assert!(
             !legacy_desc.contains("__name__"),
             "{name}: the existing route's sink declares no name column:\n{legacy_desc}"
         );
-        assert!(
-            native_desc.contains("__name__"),
-            "{name}: the native route's sink declares the name column:\n{native_desc}"
+        assert_eq!(
+            legacy_desc, native_desc,
+            "{name}: the native sink must use the existing relation schema"
         );
         assert_eq!(
             legacy_rows, native_rows,
@@ -3447,12 +3484,6 @@ async fn native_promql_tql_flow_matches_the_sink_table_impl() {
         .unwrap();
 }
 
-/// One line per row, as `label=value` pairs sorted by label name, then `value=<v>`.
-///
-/// The two routes declare different columns for the same answers: a native sink names its value
-/// from the expression and carries `__name__`, the existing one keeps the established names. So
-/// the value column is keyed the same way on both sides and `__name__` is left out; every other
-/// column is a label and is compared with its name, so a row with a wrong label does not pass.
 fn canonical_rows(batches: &[datatypes::arrow::array::RecordBatch]) -> Vec<String> {
     batches
         .iter()
@@ -3493,12 +3524,6 @@ fn canonical_rows(batches: &[datatypes::arrow::array::RecordBatch]) -> Vec<Strin
         .collect()
 }
 
-/// A TQL flow's sink takes the route the flow was created with, and keeps it.
-///
-/// The route is resolved when the flow is created and persisted with it, so a later session's
-/// query options cannot change how the flow plans. A flow created on the native route gets the
-/// native plan's own columns - the expression-named value and `__name__` - instead of failing over
-/// columns it was never asked to produce.
 #[test]
 fn native_promql_tql_flow_sink_takes_the_route_it_was_created_with() {
     // Flushing a flow overflows the default test stack in a debug build.
@@ -3519,7 +3544,7 @@ fn native_promql_tql_flow_sink_takes_the_route_it_was_created_with() {
 
 async fn native_promql_tql_flow_sink_takes_the_route_it_was_created_with_impl() {
     common_telemetry::init_default_ut_logging();
-    let (standalone, _observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
         "native_promql_tql_flow_sink_route",
     ))
     .await;
@@ -3558,7 +3583,6 @@ async fn native_promql_tql_flow_sink_takes_the_route_it_was_created_with_impl() 
         )
     };
 
-    // Created on the native route: the sink carries the native plan's columns.
     execute_all(
         &instance,
         &create("route_native", "route_native_sink"),
@@ -3566,30 +3590,107 @@ async fn native_promql_tql_flow_sink_takes_the_route_it_was_created_with_impl() 
     )
     .await;
     let native_desc = sql_output("DESC TABLE route_native_sink".to_string()).await;
+    let columns = native_desc
+        .lines()
+        .filter(|line| line.starts_with('|'))
+        .map(|line| line.split('|').map(str::trim).collect::<Vec<_>>())
+        .collect::<Vec<_>>();
+    let value = columns
+        .iter()
+        .find(|columns| columns.get(1) == Some(&"count_values(\"code\", route_src)"))
+        .expect("native expression is the sink value column");
+    assert_eq!(value.get(2), Some(&"Float64"), "{native_desc}");
+    assert_eq!(value.get(6), Some(&"FIELD"), "{native_desc}");
     assert!(
-        native_desc.contains("count_values(\"code\", route_src)"),
-        "the sink is created from the native plan's columns: {native_desc}"
-    );
-    assert!(
-        native_desc.contains("__name__"),
-        "the native rows layout carries the name column: {native_desc}"
+        !columns
+            .iter()
+            .any(|columns| columns.get(1) == Some(&"__name__")),
+        "the sink must not declare a metric-name tag: {native_desc}"
     );
 
-    // The flow writes it.
+    observer.clear();
     execute_all(
         &instance,
         "ADMIN FLUSH_FLOW('route_native')",
         QueryContext::arc(),
     )
     .await;
-    let rows = sql_output("SELECT * FROM route_native_sink".to_string()).await;
-    // `count_values("code", route_src)` keys a series per distinct sample value and counts them:
-    // both source rows hold 1.0, so each point answers one series, `code="1"`, with a count of 2.
-    // The metric name is dropped, which the empty `__name__` records.
     assert!(
-        rows.contains("| 2.0 ") && rows.contains("| 1 "),
-        "the native flow writes its count into the sink it created: {rows}"
+        observed_physical_nodes(&observer)
+            .into_iter()
+            .any(|node| node.name() == "FusedSeriesExec"),
+        "count_values flow must run on the native route"
     );
+    let output = instance
+        .do_query("SELECT * FROM route_native_sink", QueryContext::arc())
+        .await
+        .remove(0)
+        .unwrap();
+    let (_, rows) = native_labelled_rows(output).await;
+    assert!(!rows.is_empty(), "the flow must write to its sink");
+    assert!(
+        rows.iter().all(|(_, labels, value)| {
+            labels == &BTreeMap::from([("code".to_string(), "1".to_string())]) && *value == 2.0
+        }),
+        "the flow counts both source series as code=1: {rows:?}"
+    );
+
+    for native in [false, true] {
+        observer.clear();
+        let (_, mut readback) = native_labelled_rows(
+            native_tql_output(
+                &instance,
+                "TQL EVAL (now() - '5s'::interval, now(), '5s') route_native_sink",
+                native,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(observer.fused().is_some(), native, "selector read route");
+        assert!(
+            !readback.is_empty(),
+            "native={native}: TQL must read the flushed sink"
+        );
+        for (_, labels, _) in &mut readback {
+            assert_eq!(
+                labels.remove("__name__"),
+                native.then(|| "route_native_sink".to_string()),
+                "the selector reports its metric name"
+            );
+        }
+        assert!(
+            readback.iter().all(|(_, labels, value)| {
+                labels == &BTreeMap::from([("code".to_string(), "1".to_string())]) && *value == 2.0
+            }),
+            "native={native}: TQL must read code=1 and count=2: {readback:?}"
+        );
+        observer.clear();
+        let (_, counted) = native_labelled_rows(
+            native_tql_output(
+                &instance,
+                "TQL EVAL (now() - '5s'::interval, now(), '5s') count_values(\"sample\", route_native_sink)",
+                native,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(
+            observer.fused().is_some(),
+            native,
+            "count_values read route"
+        );
+        assert!(
+            !counted.is_empty(),
+            "native={native}: count_values must read the flushed sink"
+        );
+        assert!(
+            counted.iter().all(|(_, labels, value)| {
+                labels == &BTreeMap::from([("sample".to_string(), "2".to_string())])
+                    && *value == 1.0
+            }),
+            "native={native}: TQL must count one sink series with value 2: {counted:?}"
+        );
+    }
 
     // Re-creating the same flow finds the sink it created and plans the same way.
     execute_all(
@@ -3605,8 +3706,6 @@ async fn native_promql_tql_flow_sink_takes_the_route_it_was_created_with_impl() 
         "OR REPLACE keeps the sink the flow was created with"
     );
 
-    // The same flow created on the existing route keeps the established columns, unaffected by a
-    // later session that asks for the native route.
     execute_all(
         &instance,
         &create("route_legacy", "route_legacy_sink"),
