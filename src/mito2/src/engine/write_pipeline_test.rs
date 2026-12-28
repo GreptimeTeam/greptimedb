@@ -751,8 +751,8 @@ async fn test_lease_expires_while_a_converted_write_is_in_flight() {
     assert_eq!(3, count_rows(&engine, region_id).await);
 }
 
-/// The rows of a write with a pre-encoded primary key are not checked against the region schema.
-/// One without a timestamp fails, and the worker goes on.
+/// A sparse write without a timestamp column is rejected at admission before conversion starts,
+/// and the worker goes on.
 #[tokio::test]
 async fn test_converted_write_without_a_timestamp_fails() {
     let mut env = TestEnv::with_prefix("pipeline-no-timestamp").await;
@@ -768,15 +768,15 @@ async fn test_converted_write_without_a_timestamp_fails() {
     put.rows.rows[0].values.truncate(1);
 
     log_store.hold_creates();
-    let mut barrier = arm_conversion_barrier(region_id, region.version_control.clone());
+    let barrier = arm_conversion_barrier(region_id, region.version_control.clone());
     let write = send_request(&engine, region_id, request);
-    wait_conversion(&mut barrier).await;
-    barrier.release();
-    log_store.release_creates();
     let error = tokio::time::timeout(WAIT, write).await;
-    let error = error.expect("the write never failed").unwrap();
-    let error = format!("{:?}", error.unwrap_err());
-    assert!(error.contains("sparse destination layout"), "{error}");
+    let error = error.expect("the write never failed").unwrap().unwrap_err();
+    assert_eq!(StatusCode::InvalidArguments, error.status_code());
+    assert!(error.to_string().contains("time index column"), "{error}");
+    assert!(!barrier.is_reached());
+    drop(barrier);
+    log_store.release_creates();
     let next = put_range(&engine, region_id, &schema, 0, 3);
     assert_eq!(3, wait_written(next).await);
     assert_eq!(3, count_rows(&engine, region_id).await);
