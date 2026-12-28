@@ -937,7 +937,12 @@ impl RegionManifestManager {
         // Set this before awaiting storage: dropping the future can also lose a response.
         let previous_uncertainty =
             std::mem::replace(&mut self.may_have_unapplied_manifest_update, true);
-        self.store.save(version, bytes).await?;
+        if let Err(e) = self.store.save(version, bytes).await {
+            if !e.may_have_persisted_manifest_update() {
+                self.may_have_unapplied_manifest_update = previous_uncertainty;
+            }
+            return Err(e);
+        }
         if conditional {
             if must_verify() {
                 self.store.ensure_version_not_checkpointed(version).await?;
@@ -1082,6 +1087,18 @@ impl RegionManifestManager {
         self.checkpointer.try_cancel_before_publication()
     }
 
+    /// Cancels a checkpoint still in preparation. Otherwise, the returned future waits out its
+    /// publication and cleanup. The caller can await it without the manifest lock.
+    pub(crate) fn checkpoint_barrier(&self) -> impl Future<Output = ()> + Send + use<> {
+        let pending =
+            (!self.try_cancel_pending_checkpoint()).then(|| self.pending_checkpoint_completion());
+        async move {
+            if let Some(done) = pending {
+                done.await;
+            }
+        }
+    }
+
     /// Cancels a checkpoint still in preparation and waits out any publication and cleanup.
     pub(crate) async fn cancel_pending_checkpoint(&mut self) {
         if !self.try_cancel_pending_checkpoint() {
@@ -1123,6 +1140,12 @@ impl RegionManifestManager {
     /// Returns the committed view only if no publication was left unresolved since open.
     pub(crate) fn committed_manifest_if_certain(&self) -> Option<Arc<RegionManifest>> {
         (!self.stopped && !self.may_have_unapplied_manifest_update).then(|| self.manifest())
+    }
+
+    /// Returns the committed view only if storage may hold an update of this manager that is
+    /// missing from it, because the save failed with an unknown result.
+    pub(crate) fn manifest_if_uncertain(&self) -> Option<Arc<RegionManifest>> {
+        (!self.stopped && self.may_have_unapplied_manifest_update).then(|| self.manifest())
     }
 
     /// Returns the manifest with the staged actions applied, or `None` if nothing is staged.
@@ -1183,7 +1206,6 @@ impl RegionManifestManager {
         self.store.clone()
     }
 
-    #[cfg(test)]
     pub(crate) fn checkpointer(&self) -> &Checkpointer {
         &self.checkpointer
     }

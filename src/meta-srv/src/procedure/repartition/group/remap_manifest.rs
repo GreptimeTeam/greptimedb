@@ -125,6 +125,7 @@ impl RemapManifest {
             new_partition_exprs,
             validate_only: false,
             use_remap_staging_blob,
+            split_phase: None,
         })
     }
 

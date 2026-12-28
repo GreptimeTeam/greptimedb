@@ -247,6 +247,7 @@ mod tests {
                 RemapManifest {
                     validate_only: false,
                     use_remap_staging_blob: false,
+                    split_phase: None,
                     region_id,
                     input_regions: vec![region_id, region_id2],
                     region_mapping: HashMap::from([

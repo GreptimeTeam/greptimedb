@@ -227,6 +227,7 @@ fn build_validate_only_instruction(
         new_partition_exprs,
         validate_only: true,
         use_remap_staging_blob: false,
+        split_phase: None,
     })
 }
 
