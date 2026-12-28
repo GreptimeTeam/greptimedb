@@ -2377,7 +2377,7 @@ mod tests {
             .map(|ts| (ts.len(), push_value(&mut ctx, Via::Wal, ts, Some(1.0))));
         convert_ahead(&mut ctx);
         ctx.write_memtables().await;
-        // The sequence of a part is that of its last row.
+        // A part has the largest sequence of its rows.
         assert_eq!(vec![2, 5, 1029, 1031], memtable.bulk_writes());
         drop(ctx);
         for (i, (num_rows, waiter)) in waiters.into_iter().enumerate() {
@@ -2387,7 +2387,8 @@ mod tests {
         }
     }
 
-    /// A write that can't be converted or stored fails alone, wherever it is among small writes.
+    /// A write that can't be converted, or whose timestamp no time partition holds, fails alone,
+    /// wherever it is among small writes.
     #[tokio::test]
     async fn test_failed_small_write_leaves_the_others() {
         for failed in 0..4 {
