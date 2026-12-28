@@ -27,7 +27,7 @@ use crate::metrics::{
     COMPACTION_REQUEST_COUNT, REMOTE_COMPACTION_L0_INPUT_BYTES, REMOTE_COMPACTION_L0_INPUT_FILES,
     REMOTE_COMPACTION_L0_INPUT_ROWS,
 };
-use crate::region::MitoRegionRef;
+use crate::region::{MitoRegionRef, RegionAction};
 use crate::request::{
     BuildIndexRequest, CompactionFailed, CompactionFinished, CompactionUnitNotification, OnFailure,
     OptionOutputTx,
@@ -198,10 +198,14 @@ impl<S> RegionWorkerLoop<S> {
         &mut self,
         region_id: RegionId,
         req: RegionCompactRequest,
-        mut sender: OptionOutputTx,
+        sender: OptionOutputTx,
     ) {
-        let Some(region) = self.regions.writable_region_or(region_id, &mut sender) else {
-            return;
+        let region = match self.get_region_for_action(region_id, RegionAction::Compact) {
+            Ok(region) => region,
+            Err(error) => {
+                sender.send(Err(error));
+                return;
+            }
         };
         COMPACTION_REQUEST_COUNT.inc();
         let parallelism = req.parallelism.unwrap_or(1) as usize;

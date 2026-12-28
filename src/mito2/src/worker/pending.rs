@@ -27,9 +27,10 @@ use tokio::sync::oneshot;
 use crate::error::{RegionBusySnafu, RegionNotFoundSnafu};
 use crate::manifest::action::WalRecoveryEdit;
 use crate::metrics::EDIT_STAGE_ELAPSED;
-use crate::region::{MitoRegionRef, RegionOperation};
+use crate::region::{Admission, MitoRegionRef, RegionAction};
 use crate::request::{
-    DdlRequest, DdlWaiter, OptionOutputTx, RegionEditKind, RegionEditRequest, SenderDdlRequest,
+    BuildIndexRequest, DdlRequest, DdlWaiter, OptionOutputTx, RegionEditKind, RegionEditRequest,
+    SenderDdlRequest,
 };
 use crate::sst::file;
 use crate::worker::handle_manifest::RegionEditDispatch;
@@ -47,10 +48,14 @@ pub(crate) struct RegionRequestQueue {
     applying_staging: HashSet<RegionId>,
 }
 
-/// One admitted DDL or a batch of adjacent compatible edits.
+/// A queued operation or a DDL awaiting its prerequisite.
 #[derive(Debug)]
-pub(crate) enum PendingRequest {
+enum PendingRequest {
     Ddl(SenderDdlRequest),
+    Index {
+        request: BuildIndexRequest,
+        is_retry: bool,
+    },
     Edit(RegionEditRequest),
     Waiting(DdlRequest, oneshot::Receiver<OptionOutputTx>),
 }
@@ -62,6 +67,11 @@ impl PendingRequest {
 
     fn reject(self, region_id: RegionId) {
         match self {
+            Self::Index { request, .. } => {
+                for sender in request.result_senders {
+                    let _ = sender.try_send(RegionNotFoundSnafu { region_id }.fail());
+                }
+            }
             Self::Waiting(_, mut ready) => {
                 if let Ok(sender) = ready.try_recv() {
                     sender.send(RegionNotFoundSnafu { region_id }.fail());
@@ -92,19 +102,21 @@ impl RegionRequestQueue {
         self.applying_staging.remove(&region_id);
     }
 
-    /// Keep the original operation ahead of later arrivals while its task runs.
+    /// A schema change may finish after the build has already read its input.
+    /// Keeps the original reason and waiters until the worker can reselect the files.
+    pub(crate) fn enqueue_index(&mut self, request: BuildIndexRequest, is_retry: bool) {
+        self.regions
+            .entry(request.region_id)
+            .or_default()
+            .push_back(PendingRequest::Index { request, is_retry });
+    }
+
+    /// Keeps the original operation ahead of later arrivals while its task runs.
     pub(crate) fn wait_for_task(&mut self, ddl: SenderDdlRequest) -> DdlWaiter {
         let queue = self.regions.entry(ddl.region_id).or_default();
         let (waiter, request, ready) = DdlWaiter::split(ddl);
         queue.push_front(PendingRequest::Waiting(request, ready));
         waiter
-    }
-
-    fn waiting_for_task(&self, region_id: RegionId) -> bool {
-        matches!(
-            self.regions.get(&region_id).and_then(|q| q.front()),
-            Some(PendingRequest::Waiting(..))
-        )
     }
 
     /// The first drop has a reserved slot even when the ordinary queue is full.
@@ -137,7 +149,9 @@ impl RegionRequestQueue {
     fn ddl_limit_reached(queue: &VecDeque<PendingRequest>) -> bool {
         queue
             .iter()
-            .filter(|r| !matches!(r, PendingRequest::Edit(_)) && !r.is_drop())
+            .filter(|r| {
+                !matches!(r, PendingRequest::Edit(_) | PendingRequest::Index { .. }) && !r.is_drop()
+            })
             .count()
             >= MAX_PENDING_DDLS_PER_REGION
     }
@@ -160,19 +174,22 @@ impl RegionRequestQueue {
         Ok(())
     }
 
+    /// Returns whether any region has queued requests to check before writing.
     pub(crate) fn has_queued_requests(&self) -> bool {
         !self.regions.is_empty()
     }
 
-    pub(crate) fn has_pending(&self, region_id: RegionId) -> bool {
+    fn has_pending(&self, region_id: RegionId) -> bool {
         self.applying_staging.contains(&region_id) || self.regions.contains_key(&region_id)
     }
 
+    fn front(&self, region_id: RegionId) -> Option<&PendingRequest> {
+        self.regions.get(&region_id)?.front()
+    }
+
+    /// Returns whether Drop owns the next turn, blocking new writes and edits.
     pub(crate) fn has_drop(&self, region_id: RegionId) -> bool {
-        self.regions
-            .get(&region_id)
-            .and_then(|q| q.front())
-            .is_some_and(PendingRequest::is_drop)
+        self.front(region_id).is_some_and(PendingRequest::is_drop)
     }
 
     fn has_ddl(&self, region_id: RegionId, matches: impl Fn(&DdlRequest) -> bool) -> bool {
@@ -180,20 +197,20 @@ impl RegionRequestQueue {
             queue.iter().any(|r| match r {
                 PendingRequest::Ddl(ddl) => matches(&ddl.request),
                 PendingRequest::Waiting(req, _) => matches(req),
-                PendingRequest::Edit(_) => false,
+                PendingRequest::Edit(_) | PendingRequest::Index { .. } => false,
             })
         })
     }
 
-    pub(crate) fn has_close(&self, region_id: RegionId) -> bool {
+    fn has_close(&self, region_id: RegionId) -> bool {
         self.has_ddl(region_id, |r| matches!(r, DdlRequest::Close(_)))
     }
 
-    pub(crate) fn has_enter_staging(&self, region_id: RegionId) -> bool {
+    fn has_enter_staging(&self, region_id: RegionId) -> bool {
         self.has_ddl(region_id, |r| matches!(r, DdlRequest::EnterStaging(_)))
     }
 
-    pub(crate) fn pop_next(&mut self, region_id: RegionId) -> Option<PendingRequest> {
+    fn pop_next(&mut self, region_id: RegionId) -> Option<PendingRequest> {
         self.take_from_region(region_id, |queue| {
             loop {
                 if let Some(PendingRequest::Waiting(_, ready)) = queue.front_mut() {
@@ -260,6 +277,7 @@ impl RegionRequestQueue {
         })
     }
 
+    /// Rejects edits bound to a staging session abandoned by Close.
     pub(crate) fn reject_edits_as_not_found(&mut self, region_id: RegionId) {
         self.take_from_region(region_id, |queue| {
             let mut remaining = VecDeque::new();
@@ -273,6 +291,7 @@ impl RegionRequestQueue {
         });
     }
 
+    /// Releases the old instance and fails its remaining requests.
     pub(crate) fn retire_region(&mut self, region_id: RegionId) {
         self.finish_applying_staging(region_id);
         if let Some(queue) = self.regions.remove(&region_id) {
@@ -373,25 +392,42 @@ impl RegionRequestQueue {
     }
 }
 
+impl<S> RegionWorkerLoop<S> {
+    /// Rechecks the current instance when executing an admitted request. Only the
+    /// admission path may put it at the tail of the queue.
+    pub(crate) fn get_region_for_action(
+        &self,
+        id: RegionId,
+        action: RegionAction,
+    ) -> crate::error::Result<MitoRegionRef> {
+        let region = self.regions.get_region_or_not_found(id)?;
+        match region.state().admission(id, action) {
+            Admission::Proceed => Ok(region),
+            Admission::Reject(err) => Err(err),
+            Admission::Enqueue => RegionBusySnafu { region_id: id }.fail(),
+        }
+    }
+}
+
 impl<S: LogStore> RegionWorkerLoop<S> {
-    /// Independent flushes and compactions can overlap an edit. A task that
-    /// holds a DDL reply keeps its turn through the final execution step.
-    fn has_task_waiters(&self, region_id: RegionId) -> bool {
-        self.flush_scheduler.has_ddl_waiters(region_id)
-            || self.compaction_scheduler.has_ddl_fence(region_id)
+    /// A closing flush and a DDL handed back by compaction can still own the
+    /// region after leaving the queue. Ordinary waits have a queue entry.
+    fn has_active_ddl(&self, region_id: RegionId) -> bool {
+        self.flush_scheduler.has_close_time_flush(region_id)
+            || self.compaction_scheduler.is_executing_ddl(region_id)
     }
 
     fn has_pending_work(&self, region_id: RegionId) -> bool {
-        self.request_queue.has_pending(region_id) || self.has_task_waiters(region_id)
+        self.request_queue.has_pending(region_id) || self.has_active_ddl(region_id)
     }
 
+    /// Keeps the DDL at the front until the flush completes.
     pub(crate) fn wait_for_flush(&mut self, ddl: SenderDdlRequest) {
         self.flush_scheduler
             .add_ddl_waiter(self.request_queue.wait_for_task(ddl));
     }
 
-    /// A truncate may need both cancellations. Keep its original turn while
-    /// compaction releases its resources and only then cancel a running flush.
+    /// A truncate keeps its turn while it cancels compaction and then a running flush.
     pub(crate) fn wait_for_compaction(&mut self, ddl: SenderDdlRequest) {
         let id = ddl.region_id;
         self.compaction_scheduler
@@ -399,6 +435,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         self.listener.on_compaction_cancel_requested(id);
     }
 
+    /// Checks pending lifecycle requests before admitting a new edit.
     pub(crate) fn admit_edit(&mut self, mut request: RegionEditRequest) {
         EDIT_STAGE_ELAPSED
             .with_label_values(&["worker_queue"])
@@ -417,16 +454,19 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         self.handle_region_edit(request, false);
     }
 
-    /// Only an incoming edit may join the queue. A staged child already owns
-    /// its parent's turn. A resumed edit must never go back to the tail.
-    pub(crate) fn should_queue_edit(&self, region: &MitoRegionRef) -> bool {
-        matches!(
-            region.state().operation(),
-            Some(RegionOperation::Edit | RegionOperation::Alter)
-        ) || (region.is_writable() && self.has_pending_work(region.region_id))
+    /// A resumed edit and a staging child already own their turn.
+    pub(crate) fn edit_admission(&self, region: &MitoRegionRef, admitted: bool) -> Admission {
+        let id = region.region_id;
+        match region.state().admission(id, RegionAction::Edit) {
+            Admission::Proceed if !admitted && self.has_pending_work(id) => Admission::Enqueue,
+            Admission::Enqueue if admitted => {
+                Admission::Reject(RegionBusySnafu { region_id: id }.build())
+            }
+            decision => decision,
+        }
     }
 
-    /// Resume only through the same dispatch loop as newly admitted requests.
+    /// Resumes DDLs in their original queue positions.
     pub(crate) async fn resume_ddls(&mut self, region_id: RegionId, waiters: Vec<DdlWaiter>) {
         for waiter in waiters {
             waiter.resume();
@@ -438,85 +478,99 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     /// keeps its place while waiting for a prerequisite.
     pub(crate) async fn admit_ddl(&mut self, ddl: SenderDdlRequest) {
         let region_id = ddl.region_id;
-        let dropping = matches!(ddl.request, DdlRequest::Drop(_));
-        let drop_pending = self.request_queue.has_drop(region_id);
-        if (dropping && self.flush_scheduler.has_close_time_flush(region_id))
-            || (drop_pending && !matches!(ddl.request, DdlRequest::Close(_)))
-        {
-            ddl.sender.send(RegionBusySnafu { region_id }.fail());
-            return;
-        }
-        let defer = drop_pending
-            || self.regions.get_region(region_id).is_some_and(|region| {
-                self.can_defer_ddl_request(&ddl, &region)
-                    && (dropping || self.has_pending_work(region_id) || region.state().blocks_ddl())
-            });
-        if defer {
-            if let Err(ddl) = self.request_queue.enqueue_ddl(ddl) {
-                ddl.sender.send(RegionBusySnafu { region_id }.fail());
+        match self.ddl_admission(&ddl) {
+            Admission::Proceed => self.execute_ddl_request(ddl).await,
+            Admission::Enqueue => {
+                if let Err(ddl) = self.request_queue.enqueue_ddl(ddl) {
+                    ddl.sender.send(RegionBusySnafu { region_id }.fail());
+                    return;
+                }
+            }
+            Admission::Reject(err) => {
+                ddl.sender.send(Err(err));
                 return;
             }
-        } else {
-            self.execute_ddl_request(ddl).await;
         }
         self.dispatch_pending_region_requests(region_id).await;
     }
 
-    /// Whether this request may wait for ongoing work in the current region state.
-    /// Ineligible requests go directly to their handlers for normal validation.
-    fn can_defer_ddl_request(&self, ddl: &SenderDdlRequest, region: &MitoRegionRef) -> bool {
+    /// Fast close and role changes cannot wait on work they may have to stop.
+    fn ddl_admission(&self, ddl: &SenderDdlRequest) -> Admission {
+        let id = ddl.region_id;
+        let dropping = self.request_queue.has_drop(id);
+        if dropping && !matches!(ddl.request, DdlRequest::Close(_)) {
+            return Admission::Reject(RegionBusySnafu { region_id: id }.build());
+        }
+        if matches!(ddl.request, DdlRequest::Drop(_))
+            && self.flush_scheduler.has_close_time_flush(id)
+        {
+            return Admission::Reject(RegionBusySnafu { region_id: id }.build());
+        }
+        let Some(region) = self.regions.get_region(id) else {
+            return Admission::Proceed;
+        };
         let state = region.state();
-        // A migration flush must report a retry while staging ends. Only a
-        // drop can wait for StagingEnded regardless of the staging result.
-        if state.operation() == Some(RegionOperation::EndStaging) {
-            return matches!(ddl.request, DdlRequest::Drop(_));
-        }
-        if !state.is_writable() && !state.blocks_ddl() {
-            return false;
-        }
-        let version = region.version();
-        match &ddl.request {
-            DdlRequest::Drop(_)
-            | DdlRequest::Compact(_)
-            | DdlRequest::BuildIndex(_)
-            | DdlRequest::Truncate(_)
-            | DdlRequest::Alter(_)
-            | DdlRequest::Flush(_)
-            | DdlRequest::ApplyStagingManifest(_) => true,
+        let action = match &ddl.request {
+            DdlRequest::Drop(_) => RegionAction::Drop,
+            DdlRequest::Compact(_) => RegionAction::Compact,
+            DdlRequest::BuildIndex(_) => RegionAction::BuildIndex,
+            DdlRequest::Truncate(_) => RegionAction::Truncate,
+            // A follower can apply an in-memory skip-WAL change. The handler
+            // checks the option and the catchup fence.
+            DdlRequest::Alter(_) if region.is_follower() => return Admission::Proceed,
+            DdlRequest::Alter(_) => RegionAction::Alter,
+            DdlRequest::Flush(_) => RegionAction::Flush,
+            DdlRequest::ApplyStagingManifest(_) => RegionAction::ApplyStaging,
             DdlRequest::EnterStaging(request) => {
-                if version.has_pending_tails() {
-                    return false;
-                }
-                // A different directive is not temporary contention with the active staging.
-                if let Some(info) = region.manifest_ctx.staging_partition_info()
-                    && info.partition_directive != request.partition_directive
+                if region.version().has_pending_tails()
+                    || region
+                        .manifest_ctx
+                        .staging_partition_info()
+                        .is_some_and(|info| info.partition_directive != request.partition_directive)
                 {
-                    return false;
+                    return Admission::Proceed;
                 }
-                true
+                RegionAction::EnterStaging
             }
-            DdlRequest::Close(request) if !region.in_staging_session() => {
-                // Another Close can take queued closes and reply without executing their
-                // handlers, so reject invalid flush-on-close requests before that handoff.
-                !self.flush_scheduler.has_close_time_flush(ddl.region_id)
-                    && !(request.flush_on_close && version.has_pending_tails())
-                    // A later close cannot bypass an earlier close's flush requirement.
-                    && (handle_close::close_needs_flush(region, request)
-                        || self.request_queue.has_close(ddl.region_id))
+            DdlRequest::Close(request) => {
+                // Another close can acknowledge queued closes without running their handlers.
+                if request.flush_on_close
+                    && let Err(err) = region.version().ensure_no_pending_tails()
+                {
+                    return Admission::Reject(err);
+                }
+                if dropping {
+                    return Admission::Enqueue;
+                }
+                if !region.in_staging_session()
+                    && !self.flush_scheduler.has_close_time_flush(id)
+                    && (handle_close::close_needs_flush(&region, request)
+                        || self.request_queue.has_close(id))
+                    && (state.blocks_ddl() || self.has_pending_work(id))
+                {
+                    return Admission::Enqueue;
+                }
+                return Admission::Proceed;
             }
-            DdlRequest::Close(_)
-            | DdlRequest::Catchup(_)
+            DdlRequest::Catchup(_)
             | DdlRequest::Create(_)
             | DdlRequest::Open(_)
-            | DdlRequest::OfflineCleanup(_) => false,
+            | DdlRequest::OfflineCleanup(_) => return Admission::Proceed,
+        };
+        match state.admission(id, action) {
+            Admission::Proceed if action == RegionAction::Drop || self.has_pending_work(id) => {
+                Admission::Enqueue
+            }
+            decision => decision,
         }
     }
 
     /// Resumes admitted requests while the region and its schedulers allow progress.
     pub(crate) async fn dispatch_pending_region_requests(&mut self, region_id: RegionId) {
-        while self.request_queue.has_pending(region_id) {
-            let dropping = self.request_queue.has_drop(region_id);
-            if self.regions.get_region(region_id).is_some_and(|region| {
+        while let Some(front) = self.request_queue.front(region_id) {
+            let dropping = front.is_drop();
+            let region = self.regions.get_region(region_id);
+            if region.as_ref().is_some_and(|region| {
                 region.manifest_ctx.is_reload_pending() || region.state().blocks_ddl()
             }) {
                 return;
@@ -524,12 +578,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             if !dropping && self.request_queue.applying_staging.contains(&region_id) {
                 return;
             }
-            if dropping
-                && self
-                    .regions
-                    .get_region(region_id)
-                    .is_some_and(|region| region.is_writable())
-            {
+            if dropping && region.is_some_and(|region| region.state().is_normal_or_staging()) {
                 if self.flush_scheduler.cancel_for_drop(region_id) {
                     self.listener.on_flush_cancel_requested(region_id);
                 }
@@ -537,12 +586,16 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     return;
                 }
             } else if !dropping
-                && !self.request_queue.waiting_for_task(region_id)
-                && self.has_task_waiters(region_id)
+                && !matches!(front, PendingRequest::Waiting(..))
+                && self.has_active_ddl(region_id)
             {
                 return;
             }
             match self.request_queue.pop_next(region_id) {
+                Some(PendingRequest::Index { request, is_retry }) => {
+                    self.handle_rebuild_index_inner(request, OptionOutputTx::none(), is_retry)
+                        .await;
+                }
                 Some(PendingRequest::Ddl(ddl)) => {
                     self.execute_ddl_request(ddl).await;
                     if dropping && self.regions.is_region_exists(region_id) {

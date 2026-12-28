@@ -95,7 +95,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             return;
         };
 
-        if region.is_writable() && !region.manifest_ctx.awaits_leader_lease() {
+        if region.state().is_normal_or_staging() && !region.manifest_ctx.awaits_leader_lease() {
             debug!("Region {region_id} is writable, skip catchup");
             sender.send(Ok(0));
             return;
@@ -692,7 +692,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 return error::RegionBusySnafu { region_id }.fail();
             }
         }
-        debug_assert!(!reopened_region.is_writable());
+        debug_assert!(!reopened_region.state().is_normal_or_staging());
         if reopen_for != ReopenFor::Catchup {
             let cache_manager = Some(self.cache_manager.clone());
             maybe_preload_caches(&reopened_region, &self.config, &cache_manager);

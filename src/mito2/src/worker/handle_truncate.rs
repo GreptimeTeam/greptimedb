@@ -21,7 +21,7 @@ use store_api::storage::RegionId;
 
 use crate::error::RegionNotFoundSnafu;
 use crate::manifest::action::{RegionTruncate, TruncateKind};
-use crate::region::LeaderState;
+use crate::region::{LeaderState, RegionAction};
 use crate::request::{
     DdlRequest, DiscardUnflushedResult, OptionOutputTx, SenderDdlRequest, TruncateResult,
 };
@@ -34,7 +34,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         req: RegionTruncateRequest,
         sender: OptionOutputTx,
     ) {
-        let region = match self.regions.writable_non_staging_region(region_id) {
+        let region = match self.get_region_for_action(region_id, RegionAction::Truncate) {
             Ok(region) => region,
             Err(e) => {
                 sender.send(Err(e));

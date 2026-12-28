@@ -38,10 +38,10 @@ use crate::error::{InvalidMetadataSnafu, InvalidRegionRequestSnafu, RegionBusySn
 use crate::flush::FlushReason;
 use crate::manifest::action::RegionChange;
 use crate::memtable::ensure_json2_uses_flat_format;
-use crate::region::MitoRegionRef;
 use crate::region::options::CompactionOptions::Twcs;
 use crate::region::options::{RegionOptions, TwcsOptions, is_valid_compaction_time_window};
 use crate::region::version::VersionRef;
+use crate::region::{MitoRegionRef, RegionAction};
 use crate::request::{DdlRequest, OptionOutputTx, SenderDdlRequest};
 use crate::sst::FormatType;
 use crate::worker::RegionWorkerLoop;
@@ -54,23 +54,23 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         sender: OptionOutputTx,
     ) {
         let requested_skip_wal = skip_wal_value(&request.kind);
-        let (region, follower_skip_wal) = match self.regions.writable_non_staging_region(region_id)
-        {
-            Ok(region) => (region, None),
-            Err(_) if requested_skip_wal.is_some() => {
-                match self.regions.follower_region(region_id) {
-                    Ok(region) => (region, requested_skip_wal),
-                    Err(e) => {
-                        sender.send(Err(e));
-                        return;
+        let (region, follower_skip_wal) =
+            match self.get_region_for_action(region_id, RegionAction::Alter) {
+                Ok(region) => (region, None),
+                Err(_) if requested_skip_wal.is_some() => {
+                    match self.regions.follower_region(region_id) {
+                        Ok(region) => (region, requested_skip_wal),
+                        Err(e) => {
+                            sender.send(Err(e));
+                            return;
+                        }
                     }
                 }
-            }
-            Err(e) => {
-                sender.send(Err(e));
-                return;
-            }
-        };
+                Err(e) => {
+                    sender.send(Err(e));
+                    return;
+                }
+            };
 
         info!("Try to alter region: {}, request: {:?}", region_id, request);
 

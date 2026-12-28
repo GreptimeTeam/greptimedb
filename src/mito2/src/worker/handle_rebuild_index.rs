@@ -33,7 +33,9 @@ use crate::error::{
 use crate::manifest::action::RegionEdit;
 use crate::metrics::INDEX_PUBLICATION_STALE_TOTAL;
 use crate::region::options::IndexOptions;
-use crate::region::{IndexBuildSource, LeaderState, MitoRegionRef, RegionState};
+use crate::region::{
+    Admission, IndexBuildSource, LeaderState, MitoRegionRef, RegionAction, RegionState,
+};
 use crate::request::{BuildIndexRequest, IndexBuildFinished, IndexBuildStopped, OptionOutputTx};
 use crate::sst::file::{
     FileFormat, FileHandle, FileMeta, FileMetaRef, RegionFileId, RegionIndexId,
@@ -194,9 +196,13 @@ impl<S> RegionWorkerLoop<S> {
     }
 
     /// Submits manual reconciliation without blocking the region worker on index I/O.
-    fn handle_build_series_index_request(&self, region_id: RegionId, mut sender: OptionOutputTx) {
-        let Some(region) = self.regions.writable_region_or(region_id, &mut sender) else {
-            return;
+    fn handle_build_series_index_request(&self, region_id: RegionId, sender: OptionOutputTx) {
+        let region = match self.get_region_for_action(region_id, RegionAction::SeriesIndex) {
+            Ok(region) => region,
+            Err(error) => {
+                sender.send(Err(error));
+                return;
+            }
         };
         if region.version().options.sst_format != Some(crate::sst::FormatType::Narthex) {
             sender.send(
@@ -246,12 +252,32 @@ impl<S> RegionWorkerLoop<S> {
         let region_id = request.region_id;
         // A retry has no caller to try again, so each check of the region's state below that
         // refuses one keeps it until the region is a writable leader with its Leader lease.
-        let Some(region) = self.regions.writable_region_or(region_id, &mut sender) else {
-            if is_retry {
-                self.keep_index_build_retry(request);
-            }
-            return self.regions.get_region(region_id).is_some();
+        let Some(region) = self.regions.get_region_or(region_id, &mut sender) else {
+            return false;
         };
+        let action = match request.build_type {
+            IndexBuildType::Flush | IndexBuildType::Compact => RegionAction::BackgroundIndex,
+            _ => RegionAction::BuildIndex,
+        };
+        match region.state().admission(region_id, action) {
+            Admission::Proceed => {}
+            Admission::Enqueue if is_retry || action == RegionAction::BackgroundIndex => {
+                self.request_queue.enqueue_index(request, is_retry);
+                return false;
+            }
+            Admission::Enqueue => {
+                sender.send(crate::error::RegionBusySnafu { region_id }.fail());
+                return true;
+            }
+            Admission::Reject(err) => {
+                if is_retry {
+                    self.keep_index_build_retry(request);
+                } else {
+                    sender.send(Err(err));
+                }
+                return true;
+            }
+        }
         // Staging regions are writable but must not publish indexes.
         if region.should_abort_index() {
             if is_retry {

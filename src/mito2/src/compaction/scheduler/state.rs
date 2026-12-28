@@ -398,10 +398,8 @@ pub(super) struct CompactionStatus {
     pub(super) pending_request: Option<PendingCompaction>,
     /// Metadata for the pending manual request, moved to the active cycle on promotion.
     pub(crate) pending_task_state: Option<CompactionTaskState>,
-    /// Pending DDL requests that should run when compaction is done.
-    ///
-    /// Only reply handles are retained. The worker owns request order.
-    pub(super) ddl_waiters: Vec<DdlWaiter>,
+    /// Reply handles for DDLs waiting on compaction. The worker owns request order.
+    pub(crate) ddl_waiters: Vec<DdlWaiter>,
     /// DDLs already handed to the worker keep new compaction paused until their replies.
     pub(crate) executing_ddl: Option<DdlExecution>,
 }
@@ -712,8 +710,9 @@ impl CompactionStatus {
         true
     }
 
+    /// Ends the cancelled cycle and returns the DDLs it was blocking.
     #[must_use]
-    pub(super) fn on_cancel(&mut self) -> Vec<DdlWaiter> {
+    pub(crate) fn on_cancel(&mut self) -> Vec<DdlWaiter> {
         let mut active = std::mem::replace(&mut self.active, ActiveCompaction::idle());
         for waiter in active.waiters.drain(..) {
             waiter.send(CompactionCancelledSnafu.fail());

@@ -42,7 +42,9 @@ use crate::metrics::{EDIT_STAGE_ELAPSED, NARTHEX_INGEST_PAIRS};
 use crate::region::opener::{sanitize_region_options, version_builder_from_manifest_fields};
 use crate::region::options::RegionOptions;
 use crate::region::version::VersionControlRef;
-use crate::region::{LeaderMode, LeaderState, MitoRegionRef, RegionState, parse_partition_expr};
+use crate::region::{
+    Admission, LeaderMode, LeaderState, MitoRegionRef, RegionState, parse_partition_expr,
+};
 use crate::request::{
     BackgroundNotify, BuildIndexRequest, DiscardUnflushedResult, OptionOutputTx,
     RegionChangeResult, RegionEditKind, RegionEditOutcome, RegionEditRequest, RegionEditResult,
@@ -276,14 +278,21 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         #[cfg(test)]
         super::staging_binding_pause::pause_before_writability_check(region_id);
 
-        if !already_admitted && self.should_queue_edit(&region) {
-            return match self.request_queue.enqueue_edit(request) {
-                Ok(()) => RegionEditDispatch::Queued,
-                Err(request) => reject_busy_edit(request),
-            };
-        }
-        if !region.is_writable() {
-            return reject_busy_edit(request);
+        match self.edit_admission(&region, already_admitted) {
+            Admission::Proceed => {}
+            Admission::Enqueue => {
+                return match self.request_queue.enqueue_edit(request) {
+                    Ok(()) => RegionEditDispatch::Queued,
+                    Err(request) => reject_busy_edit(request),
+                };
+            }
+            Admission::Reject(err) => {
+                let source = Arc::new(err);
+                request
+                    .waiters
+                    .reply_with(|| Err(source.clone()).context(EditRegionSnafu { region_id }));
+                return RegionEditDispatch::Rejected;
+            }
         }
 
         if !already_admitted {

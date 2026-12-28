@@ -1409,7 +1409,8 @@ async fn test_reimport_of_own_l0_meta_keeps_the_visible_proof() {
     );
 }
 
-async fn wait_until_region_is_in_editing(region: &MitoRegionRef) {
+/// Waits for an ordinary edit to enter the manifest update phase.
+pub(crate) async fn wait_until_region_is_in_editing(region: &MitoRegionRef) {
     tokio::time::timeout(Duration::from_secs(3), async {
         while region.state() != RegionState::Leader(LeaderState::EDITING) {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1464,7 +1465,8 @@ async fn wait_worker_recv_event(rx: &mut mpsc::UnboundedReceiver<usize>) {
         .unwrap();
 }
 
-fn test_region_edit(region_id: RegionId, file_id: FileId) -> RegionEdit {
+/// Builds an edit that adds one level-zero file without changing flush progress.
+pub(crate) fn test_region_edit(region_id: RegionId, file_id: FileId) -> RegionEdit {
     RegionEdit {
         files_to_add: vec![
             FileMeta {
@@ -1991,6 +1993,76 @@ async fn submit_control(
     receiver
 }
 
+fn drop_request() -> crate::request::DdlRequest {
+    crate::request::DdlRequest::Drop(store_api::region_request::RegionDropRequest {
+        force: false,
+        fast_path: false,
+        partial_drop: false,
+    })
+}
+
+#[tokio::test]
+async fn test_failed_drop_preserves_flush_on_close_rejection() {
+    use std::sync::atomic::AtomicBool;
+
+    use super::pending_tail_test::set_pending_tails;
+    use super::staging_test::drop_marker_failure_layer;
+    use crate::request::DdlRequest;
+    use crate::test_util::tail;
+
+    let mut env = TestEnv::new()
+        .await
+        .with_node_id(1)
+        .with_mock_layer(drop_marker_failure_layer(Arc::new(AtomicBool::new(true))));
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let id = RegionId::new(1, 1);
+    engine
+        .handle_request(
+            id,
+            RegionRequest::Create(CreateRequestBuilder::new().build()),
+        )
+        .await
+        .unwrap();
+    set_pending_tails(&engine, id, vec![tail(1, 0, 1)]).await;
+    let region = engine.get_region(id).unwrap();
+    let guard = region.manifest_ctx.manifest_manager.write().await;
+    let writer = engine.clone();
+    let edit = tokio::spawn(async move {
+        writer
+            .edit_region(id, test_region_edit(id, FileId::random()))
+            .await
+    });
+    wait_until_region_is_in_editing(&region).await;
+
+    let removal = submit_control(&engine, id, drop_request()).await;
+    let close = submit_control(
+        &engine,
+        id,
+        DdlRequest::Close(RegionCloseRequest::default()),
+    )
+    .await;
+    let strict = submit_control(
+        &engine,
+        id,
+        DdlRequest::Close(RegionCloseRequest {
+            flush_on_close: true,
+        }),
+    )
+    .await;
+    drop(guard);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        edit.await.unwrap().unwrap();
+        removal.await.unwrap().unwrap_err();
+        close.await.unwrap().unwrap();
+        assert!(matches!(
+            strict.await.unwrap(),
+            Err(crate::error::Error::RegionPendingTails { .. })
+        ));
+    })
+    .await
+    .unwrap();
+}
+
 #[rstest::rstest]
 #[case::success(false)]
 #[case::marker_failure(true)]
@@ -1999,7 +2071,7 @@ async fn test_drop_during_edit(#[case] fail_marker: bool) {
     use super::staging_test::drop_marker_failure_layer;
     use crate::request::DdlRequest;
     use std::sync::atomic::AtomicBool;
-    use store_api::region_request::{RegionDropRequest, RegionFlushRequest};
+    use store_api::region_request::RegionFlushRequest;
     let mut env = TestEnv::new()
         .await
         .with_mock_layer(drop_marker_failure_layer(Arc::new(AtomicBool::new(
@@ -2052,13 +2124,6 @@ async fn test_drop_during_edit(#[case] fail_marker: bool) {
         DdlRequest::Flush(RegionFlushRequest::default()),
     )
     .await;
-    let drop_request = || {
-        DdlRequest::Drop(RegionDropRequest {
-            force: false,
-            fast_path: false,
-            partial_drop: false,
-        })
-    };
     let mut removal = submit_control(&engine, id, drop_request()).await;
     let duplicate = submit_control(&engine, id, drop_request()).await;
     let close = if fail_marker {
@@ -2439,6 +2504,78 @@ async fn test_staging_drains_accepted_edits_before_later_controls() {
         crate::error::Error::RejectWriteInStaging { .. }
     ));
     engine.stop().await.unwrap();
+}
+
+#[rstest::rstest]
+#[case::serial(false)]
+#[case::overlap(true)]
+#[tokio::test]
+async fn test_flush_manifest_during_edit(#[case] overlap: bool) {
+    use store_api::region_request::RegionFlushRequest;
+
+    use super::object_store_wal_test::wait_until;
+    use crate::request::DdlRequest;
+
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            num_workers: 1,
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        })
+        .await;
+    let id = RegionId::new(1, 1);
+    let create = CreateRequestBuilder::new().build();
+    let schema = rows_schema(&create);
+    engine
+        .handle_request(id, RegionRequest::Create(create))
+        .await
+        .unwrap();
+    put_rows(
+        &engine,
+        id,
+        Rows {
+            schema,
+            rows: build_rows(0, 3),
+        },
+    )
+    .await;
+    let region = engine.get_region(id).unwrap();
+    let manager = &region.manifest_ctx.manifest_manager;
+    let file_id = FileId::from_bytes([42; 16]);
+    let edit = || engine.edit_region(id, test_region_edit(id, file_id));
+    tokio::time::timeout(Duration::from_secs(15), async {
+        // Tokio's fair RwLock blocks new readers once the flush writer queues.
+        // An edit admitted now enters Editing but cannot publish before that flush.
+        let guard = manager.read().await;
+        let flush = submit_control(
+            &engine,
+            id,
+            DdlRequest::Flush(RegionFlushRequest::default()),
+        )
+        .await;
+        wait_until(|| manager.try_read().is_err()).await;
+        if overlap {
+            let (edited, flushed) = tokio::join!(edit(), async {
+                wait_until_region_is_in_editing(&region).await;
+                drop(guard);
+                flush.await.unwrap()
+            });
+            edited.unwrap();
+            flushed.unwrap();
+        } else {
+            drop(guard);
+            flush.await.unwrap().unwrap();
+            edit().await.unwrap();
+        }
+        let manifest = region.manifest_ctx.manifest().await;
+        assert_eq!(manifest.files.len(), 2);
+        assert!(manifest.files.contains_key(&file_id));
+        assert!(region.version().memtables.is_empty());
+        assert_eq!(manifest.flushed_sequence, 3);
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -3364,4 +3501,67 @@ async fn test_narthex_queued_pairs_one_commit_distinct_sequences(#[case] invalid
         );
     }
     assert_eq!(reopened.version_control.current().last_sequence, 4);
+}
+
+#[tokio::test]
+async fn test_periodic_flush_during_edit() {
+    use super::object_store_wal_test::wait_until;
+    let now = current_time_millis();
+    let clock = Arc::new(MockTimeProvider::new(now));
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine_with_time(
+            MitoConfig {
+                num_workers: 1,
+                auto_flush_interval: Duration::from_secs(60),
+                schedule_compaction_after_edit: false,
+                ..Default::default()
+            },
+            None,
+            None,
+            clock.clone(),
+        )
+        .await;
+    let id = RegionId::new(1, 1);
+    let other = RegionId::new(1, 2);
+    let create = CreateRequestBuilder::new().build();
+    let schema = rows_schema(&create);
+    for target in [id, other] {
+        engine
+            .handle_request(target, RegionRequest::Create(create.clone()))
+            .await
+            .unwrap();
+    }
+    let rows = || Rows {
+        schema: schema.clone(),
+        rows: build_rows(0, 3),
+    };
+    put_rows(&engine, id, rows()).await;
+    let region = engine.get_region(id).unwrap();
+    let witness = engine.get_region(other).unwrap();
+    let manager = &region.manifest_ctx.manifest_manager;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let guard = manager.read().await;
+        let edit = engine.edit_region(id, test_region_edit(id, FileId::from_bytes([1; 16])));
+        let (result, ()) = tokio::join!(edit, async {
+            wait_until_region_is_in_editing(&region).await;
+            put_rows(&engine, other, rows()).await;
+            let at = now + 600_000;
+            clock.set_now(at);
+            clock.set_elapsed(600_000);
+            wait_until(|| witness.last_flush_millis() == at).await;
+            clock.set_elapsed(0);
+            // The edit still holds up publication. The worker must have frozen
+            // the target memtable at the same periodic check as the witness.
+            assert_eq!(region.version().memtables.immutables().len(), 1);
+            drop(guard);
+        });
+        result.unwrap();
+        wait_until(|| region.version().memtables.is_empty()).await;
+        let manifest = region.manifest_ctx.manifest().await;
+        assert_eq!(manifest.files.len(), 2);
+        assert!(manifest.flushed_entry_id > 0);
+    })
+    .await
+    .unwrap();
 }

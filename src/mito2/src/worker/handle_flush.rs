@@ -30,7 +30,7 @@ use crate::error::{FlushRegionSnafu, RegionBusySnafu, RegionNotFoundSnafu, Resul
 use crate::flush::{FlushReason, MemtableSstWriter, RegionFlushTask};
 use crate::manifest::action::cap_wal_release;
 use crate::region::version::VersionRef;
-use crate::region::{MitoRegion, MitoRegionRef};
+use crate::region::{MitoRegion, MitoRegionRef, RegionAction};
 use crate::request::{BuildIndexRequest, FlushFailed, FlushFinished, OnFailure, OptionOutputTx};
 use crate::sst::index::IndexBuildType;
 use crate::worker::RegionWorkerLoop;
@@ -89,6 +89,17 @@ fn resolve_flush_reason(
 }
 
 impl<S: LogStore> RegionWorkerLoop<S> {
+    /// Pressure and periodic checks share the same state and drop fence.
+    fn can_start_background_flush(&self, region: &MitoRegion) -> bool {
+        !self.request_queue.has_drop(region.region_id)
+            && matches!(
+                region
+                    .state()
+                    .admission(region.region_id, RegionAction::BackgroundFlush),
+                crate::region::Admission::Proceed
+            )
+    }
+
     /// On region flush job failed.
     pub(crate) async fn handle_flush_failed(&mut self, region_id: RegionId, request: FlushFailed) {
         let pending_ddls = self
@@ -136,7 +147,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 
         for region in &regions {
             if self.flush_scheduler.is_flush_requested(region.region_id)
-                || !region.is_writable()
+                || !self.can_start_background_flush(region)
                 || region.defers_background_flush()
             {
                 // Already flushing, not writable, staging, whose rows must stay in the WAL, or
@@ -222,7 +233,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             let Some(region) = self.regions.get_region(region_id) else {
                 continue;
             };
-            if !region.is_writable() {
+            if !region.is_staging() && !self.can_start_background_flush(&region) {
                 continue;
             }
 
@@ -382,7 +393,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         request: RegionFlushRequest,
         sender: OptionOutputTx,
     ) {
-        let region = match self.regions.flushable_region(region_id) {
+        let region = match self.get_region_for_action(region_id, RegionAction::Flush) {
             Ok(region) => region,
             Err(e) => {
                 sender.send(Err(e));
@@ -447,7 +458,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             let release_capped = version.pending_tails.iter().any(|tail| {
                 Some(tail.node_id) == node_id && tail.after <= version.flushed_entry_id
             });
-            if !region.is_writable()
+            if !self.can_start_background_flush(&region)
                 || region.defers_background_flush()
                 || self.flush_scheduler.is_flush_requested(region_id)
                 || region_memtable_usage(&version) == 0
@@ -469,7 +480,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         let now = self.time_provider.current_time_millis();
 
         for region in &regions {
-            if self.flush_scheduler.is_flush_requested(region.region_id) || !region.is_writable() {
+            if self.flush_scheduler.is_flush_requested(region.region_id)
+                || (!region.is_staging() && !self.can_start_background_flush(region))
+            {
                 // Already flushing or not writable.
                 continue;
             }

@@ -22,7 +22,7 @@ use crate::error::{RegionStateSnafu, Result, StagingPartitionExprMismatchSnafu, 
 use crate::manifest::action::{RegionEdit, RemapStagingBlob};
 use crate::manifest::storage::manifest_dir;
 use crate::manifest::storage::staging::{StagingBlobStorage, staging_blob_path};
-use crate::region::{LeaderState, MitoRegionRef, RegionState};
+use crate::region::{LeaderState, MitoRegionRef, RegionAction, RegionState};
 use crate::request::{
     BackgroundNotify, OptionOutputTx, RegionEditRequest, WorkerRequest, WorkerRequestWithTime,
 };
@@ -38,7 +38,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         request: ApplyStagingManifestRequest,
         sender: OptionOutputTx,
     ) {
-        let region = match self.regions.writable_region(region_id) {
+        let region = match self.get_region_for_action(region_id, RegionAction::ApplyStaging) {
             Ok(region) => region,
             Err(e) => {
                 sender.send(Err(e));

@@ -31,7 +31,7 @@ use tokio::time::sleep;
 use crate::cache::CacheManagerRef;
 use crate::engine::region_hook::RegionHookRef;
 use crate::error::{OpenDalSnafu, Result};
-use crate::region::{MitoRegionRef, RegionMapRef};
+use crate::region::{MitoRegionRef, RegionAction, RegionMapRef};
 use crate::request::OptionOutputTx;
 use crate::sst::index::intermediate::IntermediateManager;
 use crate::worker::{DROPPING_MARKER_FILE, RegionWorkerLoop};
@@ -49,7 +49,7 @@ where
         req: RegionDropRequest,
         sender: OptionOutputTx,
     ) {
-        let region = match self.regions.writable_region(region_id) {
+        let region = match self.get_region_for_action(region_id, RegionAction::Drop) {
             Ok(region) => region,
             Err(e) => {
                 sender.send(Err(e));

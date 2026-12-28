@@ -1831,7 +1831,8 @@ mod remote_units {
                 })
             })
             .unwrap();
-        assert!(scheduler.has_ddl_fence(id));
+        assert!(scheduler.has_pending_ddls(id));
+        assert!(!scheduler.is_executing_ddl(id));
         let (_, result, next) =
             acknowledge_unit(&mut scheduler, &mut worker, id, &manifest, schemas).await;
         assert_matches!(
@@ -1841,6 +1842,7 @@ mod remote_units {
         let CompactionTransition::DdlReady(mut ddls) = next else {
             panic!("staging should not wait for the remote result")
         };
+        assert!(scheduler.is_executing_ddl(id));
         assert_eq!(1, ddls.len());
         assert!(
             held.job
@@ -1855,7 +1857,8 @@ mod remote_units {
         scheduler.on_ddl_complete(id, generation, index);
         response.await.unwrap().unwrap();
         held.finish(Ok(RegionEdit::default())).await;
-        assert!(!scheduler.has_ddl_fence(id));
+        assert!(!scheduler.has_pending_ddls(id));
+        assert!(!scheduler.is_executing_ddl(id));
         assert!(!scheduler.is_compacting(id));
         assert!(worker.try_recv().is_err());
     }

@@ -544,11 +544,11 @@ impl CompactionScheduler {
         Ok(())
     }
 
-    /// Pending and handed-off DDLs retain their turn until the final reply.
-    pub(crate) fn has_ddl_fence(&self, region_id: RegionId) -> bool {
+    /// Returns whether a DDL has left compaction but its final reply is outstanding.
+    pub(crate) fn is_executing_ddl(&self, region_id: RegionId) -> bool {
         self.region_status
             .get(&region_id)
-            .is_some_and(|status| status.has_ddl())
+            .is_some_and(|status| status.executing_ddl.is_some())
     }
 }
 
