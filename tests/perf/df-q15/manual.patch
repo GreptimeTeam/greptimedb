@@ -1,0 +1,387 @@
+diff --git a/datafusion/common/src/memory_tracking.rs b/datafusion/common/src/memory_tracking.rs
+index 2fe814bad62..ec1e320f335 100644
+--- a/datafusion/common/src/memory_tracking.rs
++++ b/datafusion/common/src/memory_tracking.rs
+@@ -209,6 +209,44 @@ pub struct TrackAlloc(usize);
+ #[doc(hidden)]
+ pub type TrackVec<T> = AllocVec<T, TrackAlloc>;
+ 
++/// Vector that allocates like a [`TrackVec`] but charges no account, for
++/// callers that account for the capacity themselves.
++///
++/// # Public Only for Internal Use:
++///
++/// This is not a public API and is for internal use only; see [API policy] for details.
++///
++/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
++#[doc(hidden)]
++pub type ManualVec<T> = AllocVec<T, NoopAlloc>;
++
++/// Copyable allocation handle that charges no account.
++///
++/// Every request goes to `Global`, so a [`ManualVec`] allocates exactly like a
++/// [`TrackVec`] over the same elements. The payload only keeps the handle the
++/// same size as a [`TrackAlloc`].
++///
++/// # Public Only for Internal Use:
++///
++/// This is not a public API and is for internal use only; see [API policy] for details.
++///
++/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
++#[doc(hidden)]
++#[derive(Clone, Copy)]
++pub struct NoopAlloc(usize);
++
++impl From<TrackAlloc> for NoopAlloc {
++    fn from(allocator: TrackAlloc) -> Self {
++        Self(allocator.0)
++    }
++}
++
++impl std::fmt::Debug for NoopAlloc {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_tuple("NoopAlloc").field(&self.0).finish()
++    }
++}
++
+ thread_local! {
+     static LOCAL: UnsafeCell<Vec<isize>> = const { UnsafeCell::new(Vec::new()) };
+ }
+@@ -315,6 +353,36 @@ unsafe impl Allocator for TrackAlloc {
+     }
+ }
+ 
++// SAFETY: as for `TrackAlloc`, every request is forwarded to `Global`, so the
++// pointer and layout handed back are the ones `Global` produced.
++unsafe impl Allocator for NoopAlloc {
++    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
++        Global.allocate(layout)
++    }
++
++    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
++        unsafe { Global.deallocate(ptr, layout) }
++    }
++
++    unsafe fn grow(
++        &self,
++        ptr: NonNull<u8>,
++        old_layout: Layout,
++        new_layout: Layout,
++    ) -> Result<NonNull<[u8]>, AllocError> {
++        unsafe { Global.grow(ptr, old_layout, new_layout) }
++    }
++
++    unsafe fn shrink(
++        &self,
++        ptr: NonNull<u8>,
++        old_layout: Layout,
++        new_layout: Layout,
++    ) -> Result<NonNull<[u8]>, AllocError> {
++        unsafe { Global.shrink(ptr, old_layout, new_layout) }
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::{MemoryAccount, TrackVec};
+diff --git a/datafusion/functions-aggregate-common/src/aggregate/groups_accumulator.rs b/datafusion/functions-aggregate-common/src/aggregate/groups_accumulator.rs
+index 0207b000734..83bd74b5f5c 100644
+--- a/datafusion/functions-aggregate-common/src/aggregate/groups_accumulator.rs
++++ b/datafusion/functions-aggregate-common/src/aggregate/groups_accumulator.rs
+@@ -21,7 +21,7 @@ use arrow::{
+     compute::take_arrays,
+     datatypes::UInt32Type,
+ };
+-use datafusion_common::memory_tracking::{TrackAlloc, TrackVec};
++use datafusion_common::memory_tracking::{ManualVec, NoopAlloc, TrackAlloc};
+ use datafusion_common::{Result, ScalarValue, arrow_datafusion_err};
+ use datafusion_expr_common::accumulator::{
+     Accumulator, AggregateMetric, AggregateMetricRecorder, AggregateMetrics,
+@@ -83,9 +83,10 @@ use datafusion_expr_common::groups_accumulator::{
+ /// using [`compute::take`]
+ pub struct GroupsAccumulatorAdapter {
+     /// state for each group, stored in group_index order
+-    states: TrackVec<AccumulatorState>,
++    states: ManualVec<AccumulatorState>,
+ 
+-    /// Incrementally maintained part of `size()`: the memory the group
++    /// Incrementally maintained part of `size()`: the capacity of `states`,
++    /// the row indices each group retains, and the memory the group
+     /// accumulators report for their own state.
+     ///
+     /// Note this is incrementally updated with deltas to avoid the
+@@ -94,6 +95,10 @@ pub struct GroupsAccumulatorAdapter {
+     /// distinct groups.
+     allocation_bytes: usize,
+ 
++    /// Capacity retained by the scratch buffers, recomputed from their
++    /// capacities when a batch finishes and when they are released.
++    scratch_bytes: usize,
++
+     /// Metrics supplied by the aggregate execution operator.
+     metrics: Option<Arc<dyn AggregateMetrics>>,
+ 
+@@ -111,14 +116,14 @@ pub struct GroupsAccumulatorAdapter {
+ struct Scratch {
+     /// Group indexes that have rows in the batch, in order of first
+     /// appearance in the batch
+-    groups_with_rows: TrackVec<usize>,
++    groups_with_rows: ManualVec<usize>,
+ 
+     /// `offsets[i]` is the index into `batch_indices` where the rows for
+     /// `groups_with_rows[i]` start
+-    offsets: TrackVec<usize>,
++    offsets: ManualVec<usize>,
+ 
+     /// Indices into the batch rows, with the rows of each group contiguous
+-    batch_indices: TrackVec<u32>,
++    batch_indices: ManualVec<u32>,
+ }
+ 
+ /// A scratch buffer keeps its capacity after a batch unless that capacity is
+@@ -131,19 +136,26 @@ const MAX_RETAINED_SCRATCH_ENTRIES: usize = 64 * 1024;
+ const SCRATCH_RETAIN_RATIO: usize = 4;
+ 
+ impl Scratch {
+-    fn new(allocator: TrackAlloc) -> Self {
++    fn new(allocator: NoopAlloc) -> Self {
+         Self {
+-            groups_with_rows: TrackVec::new_in(allocator),
+-            offsets: TrackVec::new_in(allocator),
+-            batch_indices: TrackVec::new_in(allocator),
++            groups_with_rows: ManualVec::new_in(allocator),
++            offsets: ManualVec::new_in(allocator),
++            batch_indices: ManualVec::new_in(allocator),
+         }
+     }
+ 
++    /// Size of the capacity every buffer still holds.
++    fn allocated_size(&self) -> usize {
++        self.groups_with_rows.capacity() * size_of::<usize>()
++            + self.offsets.capacity() * size_of::<usize>()
++            + self.batch_indices.capacity() * size_of::<u32>()
++    }
++
+     /// Shrink each buffer that is much larger than the batch that just used
+     /// it. Call this after the batch, before the buffers are cleared for the
+     /// next batch.
+     fn release_oversized(&mut self) {
+-        fn release_if_oversized<T>(buffer: &mut TrackVec<T>) {
++        fn release_if_oversized<T>(buffer: &mut ManualVec<T>) {
+             let keep = SCRATCH_RETAIN_RATIO * buffer.len();
+             if buffer.capacity() > MAX_RETAINED_SCRATCH_ENTRIES
+                 && buffer.capacity() > keep
+@@ -169,26 +181,26 @@ struct AccumulatorState {
+     /// this accumulator. Stores indexes as `u32` to match the arrow
+     /// `take` kernel input.
+     ///
+-    /// Its capacity is charged to the adapter's allocator while the buffer is
+-    /// held, including while it is lent to the `take` kernels.
+-    indices: TrackVec<u32>,
++    /// Its capacity is charged to the adapter's manual accounting while the
++    /// buffer is held, including while it is lent to the `take` kernels.
++    indices: ManualVec<u32>,
+ 
+     /// [`Accumulator`] that stores the per-group state
+     accumulator: Box<dyn Accumulator>,
+ }
+ 
+ impl AccumulatorState {
+-    fn new(accumulator: Box<dyn Accumulator>, allocator: TrackAlloc) -> Self {
++    fn new(accumulator: Box<dyn Accumulator>, allocator: NoopAlloc) -> Self {
+         Self {
+             accumulator,
+-            indices: TrackVec::new_in(allocator),
++            indices: ManualVec::new_in(allocator),
+         }
+     }
+ 
+     /// Returns the memory the accumulator reports for this group.
+     ///
+     /// The state slot itself belongs to the `states` buffer and the indices to
+-    /// the adapter's allocator, so neither is counted here.
++    /// the adapter's manual accounting, so neither is counted here.
+     fn size(&self) -> usize {
+         self.accumulator.size()
+     }
+@@ -201,10 +213,14 @@ impl GroupsAccumulatorAdapter {
+     where
+         F: Fn() -> Result<Box<dyn Accumulator>> + Send + 'static,
+     {
++        // The adapter books its own capacities, so it allocates through a
++        // handle that only keeps the tracked one's footprint
++        let allocator = NoopAlloc::from(allocator);
+         Self {
+             factory: Box::new(factory),
+-            states: TrackVec::new_in(allocator),
++            states: ManualVec::new_in(allocator),
+             allocation_bytes: 0,
++            scratch_bytes: 0,
+             metrics: None,
+             grouped_update_metric: OnceLock::new(),
+             scratch: Scratch::new(allocator),
+@@ -242,7 +258,10 @@ impl GroupsAccumulatorAdapter {
+             let accumulator = self.create_accumulator()?;
+             let state = AccumulatorState::new(accumulator, *self.states.allocator());
+             self.add_allocation(state.size());
++            let capacity_pre = self.states.capacity();
+             self.states.push(state);
++            let capacity_post = self.states.capacity();
++            self.adjust_states_capacity(capacity_pre, capacity_post);
+         }
+ 
+         Ok(())
+@@ -312,14 +331,19 @@ impl GroupsAccumulatorAdapter {
+         // figure out which input rows correspond to which groups.
+         // Note that states[*].indices starts empty for all groups (it is
+         // cleared out below), so an empty one is exactly a group that this
+-        // batch has not reached yet. Growing the buffers is charged to the
+-        // shared allocator.
++        // batch has not reached yet. Growing a group's buffer is charged as
++        // the capacity it takes.
++        let mut indices_bytes = 0;
+         for (idx, group_index) in group_indices.iter().enumerate() {
+             let indices = &mut states[*group_index].indices;
+             if indices.is_empty() {
+                 groups_with_rows.push(*group_index);
+             }
++            let capacity_pre = indices.capacity();
+             indices.push(idx as u32);
++            if indices.capacity() != capacity_pre {
++                indices_bytes += (indices.capacity() - capacity_pre) * size_of::<u32>();
++            }
+         }
+ 
+         // offsets[i] is index into batch_indices where the rows for
+@@ -335,7 +359,7 @@ impl GroupsAccumulatorAdapter {
+         // Move the buffer into an array without a copy, for the take kernels.
+         // The kernels only borrow it, so it comes back at the end of the batch
+         // and the next batch reuses its capacity.
+-        let empty = TrackVec::new_in(*batch_indices.allocator());
++        let empty = ManualVec::new_in(*batch_indices.allocator());
+         let indices_buffer =
+             ScalarBuffer::<u32>::from_owner(std::mem::replace(batch_indices, empty));
+         let indices_array = PrimitiveArray::<UInt32Type>::new(indices_buffer, None);
+@@ -353,7 +377,7 @@ impl GroupsAccumulatorAdapter {
+         // Take the buffer back before an error propagates, so the scratch
+         // keeps the capacity it already owns
+         let (_, indices_buffer, _) = indices_array.into_parts();
+-        if let Ok(indices) = indices_buffer.try_into_owner::<TrackVec<u32>>() {
++        if let Ok(indices) = indices_buffer.try_into_owner::<ManualVec<u32>>() {
+             *batch_indices = indices;
+         }
+ 
+@@ -438,7 +462,9 @@ impl GroupsAccumulatorAdapter {
+         })();
+ 
+         self.adjust_allocation(sizes_pre, sizes_post);
++        self.add_allocation(indices_bytes);
+         self.scratch.release_oversized();
++        self.settle_scratch();
+         result
+     }
+ 
+@@ -462,14 +488,15 @@ impl GroupsAccumulatorAdapter {
+     ///
+     /// All taken states are dropped by the caller, even if the emit fails, so
+     /// their whole charge is released here.
+-    fn take_states(&mut self, emit_to: EmitTo) -> TrackVec<AccumulatorState> {
++    fn take_states(&mut self, emit_to: EmitTo) -> ManualVec<AccumulatorState> {
+         let allocator = *self.states.allocator();
++        let capacity_pre = self.states.capacity();
+         let states = match emit_to {
+             EmitTo::All => {
+-                std::mem::replace(&mut self.states, TrackVec::new_in(allocator))
++                std::mem::replace(&mut self.states, ManualVec::new_in(allocator))
+             }
+             EmitTo::First(n) if n <= self.states.len() / 2 => {
+-                let mut taken = TrackVec::with_capacity_in(n, allocator);
++                let mut taken = ManualVec::with_capacity_in(n, allocator);
+                 taken.extend(self.states.drain(..n));
+                 taken
+             }
+@@ -482,7 +509,16 @@ impl GroupsAccumulatorAdapter {
+             self.allocation_bytes = 0;
+             self.free_scratch();
+         } else {
+-            self.free_allocation(states.iter().map(AccumulatorState::size).sum());
++            self.free_allocation(
++                states
++                    .iter()
++                    .map(|state| {
++                        state.size() + state.indices.capacity() * size_of::<u32>()
++                    })
++                    .sum(),
++            );
++            let capacity_post = self.states.capacity();
++            self.adjust_states_capacity(capacity_pre, capacity_post);
+         }
+         states
+     }
+@@ -490,6 +526,21 @@ impl GroupsAccumulatorAdapter {
+     /// Release the scratch buffers. The next batch allocates them again.
+     fn free_scratch(&mut self) {
+         self.scratch = Scratch::new(*self.states.allocator());
++        self.scratch_bytes = 0;
++    }
++
++    /// Charge the scratch buffers at the capacity they hold now.
++    fn settle_scratch(&mut self) {
++        self.scratch_bytes = self.scratch.allocated_size();
++    }
++
++    /// Adjusts the charge for the `states` buffer after its capacity changed
++    /// from `old_capacity` to `new_capacity`.
++    fn adjust_states_capacity(&mut self, old_capacity: usize, new_capacity: usize) {
++        self.adjust_allocation(
++            old_capacity * size_of::<AccumulatorState>(),
++            new_capacity * size_of::<AccumulatorState>(),
++        )
+     }
+ 
+     /// Adjusts the allocation for something that started with
+@@ -620,17 +671,24 @@ impl GroupsAccumulator for GroupsAccumulatorAdapter {
+     }
+ 
+     fn size(&self) -> usize {
+-        self.allocation_bytes
++        self.allocation_bytes + self.scratch_bytes
+     }
+ 
+     fn shrink_to_fit(&mut self) {
+         self.free_scratch();
+         // Each group keeps the capacity of its row indices after a batch, so
+         // a group that had many rows in the last batch still holds them
++        let mut released = 0;
+         for state in &mut self.states {
++            let capacity_pre = state.indices.capacity();
+             state.indices.shrink_to_fit();
++            released += (capacity_pre - state.indices.capacity()) * size_of::<u32>();
+         }
++        self.free_allocation(released);
++        let capacity_pre = self.states.capacity();
+         self.states.shrink_to_fit();
++        let capacity_post = self.states.capacity();
++        self.adjust_states_capacity(capacity_pre, capacity_post);
+     }
+ 
+     fn convert_to_state(
+@@ -781,17 +839,7 @@ mod tests {
+     use arrow::datatypes::{DataType, Int64Type};
+     use datafusion_common::memory_tracking::MemoryAccount;
+ 
+-    impl Scratch {
+-        /// Size of the retained capacity, for tests that check the accounting
+-        /// against the capacities rather than the tracker itself
+-        fn allocated_size(&self) -> usize {
+-            self.groups_with_rows.capacity() * size_of::<usize>()
+-                + self.offsets.capacity() * size_of::<usize>()
+-                + self.batch_indices.capacity() * size_of::<u32>()
+-        }
+-    }
+-
+-    /// Bytes reported by the adapter and tracked allocator, computed from capacities.
++    /// Bytes reported by the adapter, computed from the capacities it holds.
+     fn expected_size(adapter: &GroupsAccumulatorAdapter) -> usize {
+         adapter.states.capacity() * size_of::<AccumulatorState>()
+             + adapter

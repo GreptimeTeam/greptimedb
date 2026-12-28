@@ -214,7 +214,8 @@ jobs:
     # lets the job run when provision was intentionally skipped because a
     # literal runner label was selected; a failed or cancelled provision still
     # blocks the run because no ECS runner would be waiting.
-    if: ${{ !failure() && !cancelled() }}
+    # The manual case=df-q15-wall dispatch is owned by df-q15-wall below.
+    if: ${{ !failure() && !cancelled() && !(github.event_name == 'workflow_dispatch' && inputs.case == 'df-q15-wall' && inputs.runner == 'aliyun-ecs') }}
     runs-on: ${{ needs.provision.outputs.label || inputs.runner }}
     timeout-minutes: 180
     env:
@@ -953,14 +954,68 @@ jobs:
         if: ${{ steps.run.outputs.status != '0' }}
         run: exit 1
 
+  df-q15-wall:
+    # Dedicated experimental comparison, dispatched manually as
+    # case=df-q15-wall with runner=aliyun-ecs: a DataFusion ClickBench q15
+    # wall-clock run of TLS versus manual group-memory accounting. It uses only
+    # the label provision created for this run, and no secrets reach the
+    # benchmark. Toolchain, paths and environment are owned by run.sh.
+    needs: [provision, test-tooling]
+    if: ${{ !failure() && !cancelled() && github.event_name == 'workflow_dispatch' && inputs.case == 'df-q15-wall' && inputs.runner == 'aliyun-ecs' }}
+    runs-on: ${{ needs.provision.outputs.label }}
+    timeout-minutes: 180
+    steps:
+      - name: Checkout df-q15 harness
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Capture machine specs
+        shell: bash
+        run: |
+          set -euo pipefail
+          specs="${GITHUB_WORKSPACE}/df-q15-results/machine-specs.txt"
+          mkdir -p "$(dirname "${specs}")"
+          {
+            uname -a
+            printf 'cpus=%s\n' "$(nproc)"
+            free -h
+            df -h /
+          } 2>&1 | tee "${specs}"
+          {
+            printf '## df-q15 machine specs\n\n```\n'
+            cat "${specs}"
+            printf '```\n'
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Run df-q15 wall-clock comparison
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash tests/perf/df-q15/run.sh \
+            "${GITHUB_WORKSPACE}/df-q15-work" \
+            "${GITHUB_WORKSPACE}/df-q15-results"
+
+      - name: Upload df-q15 results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: df-q15-wall-results
+          path: df-q15-results/
+          if-no-files-found: warn
+          retention-days: 7
+          overwrite: true
+
   teardown:
     # Releases the dynamically provisioned ECS runner. Runs even when the
-    # benchmark job fails or is cancelled; skipped when a literal runner label
-    # was selected because the provision outputs are empty, or when the
-    # dispatch set keep_instance to preserve the machine for post-mortem
+    # benchmark job fails, is skipped, or is cancelled; skipped when a literal
+    # runner label was selected because the provision outputs are empty, or when
+    # the dispatch set keep_instance to preserve the machine for post-mortem
     # debugging (the janitor sweep still reclaims it after the TTL).
     if: ${{ always() && needs.provision.outputs.instance_id != '' && !inputs.keep_instance }}
-    needs: [provision, query-regression]
+    needs: [provision, query-regression, df-q15-wall]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
