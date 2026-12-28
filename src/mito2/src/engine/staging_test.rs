@@ -598,7 +598,7 @@ async fn test_staging_exit_success_with_manifests_with_format(flat_format: bool)
         .unwrap();
 
     let region = engine.get_region(region_id).unwrap();
-    for (file, expected) in source_files.into_iter().zip([11, 12]) {
+    for file in source_files {
         submit_staging_edit(
             &engine,
             region_id,
@@ -608,8 +608,8 @@ async fn test_staging_exit_success_with_manifests_with_format(flat_format: bool)
         .await
         .unwrap();
         let current = region.version_control.current();
-        assert_eq!(current.last_sequence, expected);
-        assert_eq!(current.committed_sequence, 10);
+        assert_eq!(current.last_sequence, 11);
+        assert_eq!(current.committed_sequence, 11);
     }
 
     // Staging keeps its actions in memory and takes no version.
@@ -622,6 +622,14 @@ async fn test_staging_exit_success_with_manifests_with_format(flat_format: bool)
         assert_eq!(manager.staged_actions().unwrap().actions.len(), 3);
         let staging_manifest = manager.staging_manifest().unwrap();
         assert_eq!(staging_manifest.files.len(), 3);
+        // Above the 3 rows flushed before staging, below the rows written during staging.
+        let imported = staging_manifest
+            .files
+            .values()
+            .filter(|file| file.region_id == source_region_id)
+            .map(|file| file.sequence.unwrap().get())
+            .collect::<Vec<_>>();
+        assert_eq!(imported, [4, 4]);
         assert_eq!(
             staging_manifest.metadata.partition_expr.as_ref().unwrap(),
             &partition_expr
@@ -790,7 +798,7 @@ async fn test_staging_exit_success_with_manifests_with_format(flat_format: bool)
     let current = region.version_control.current();
     assert_eq!(
         (current.last_sequence, current.committed_sequence),
-        (12, 12)
+        (11, 11)
     );
     assert!(
         !region.is_staging(),
