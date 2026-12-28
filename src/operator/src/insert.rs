@@ -5505,6 +5505,7 @@ mod tests {
                         leader_state: None,
                         leader_down_since: None,
                         write_route_policy: None,
+                        ..Default::default()
                     },
                 ]),
                 std::collections::HashMap::new(),
@@ -11019,6 +11020,7 @@ mod tests {
             leader_state: None,
             leader_down_since: None,
             write_route_policy: None,
+            ..Default::default()
         };
         let below = PartitionExpr::new(
             Operand::Column("a".to_string()),

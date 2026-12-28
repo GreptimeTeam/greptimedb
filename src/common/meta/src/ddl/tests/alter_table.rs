@@ -75,6 +75,7 @@ fn prepare_table_route(table_id: u32) -> TableRouteValue {
             leader_state: None,
             leader_down_since: None,
             write_route_policy: None,
+            ..Default::default()
         },
         RegionRoute {
             region: Region::new_test(RegionId::new(table_id, 2)),
@@ -83,6 +84,7 @@ fn prepare_table_route(table_id: u32) -> TableRouteValue {
             leader_state: None,
             leader_down_since: None,
             write_route_policy: None,
+            ..Default::default()
         },
         RegionRoute {
             region: Region::new_test(RegionId::new(table_id, 3)),
@@ -91,6 +93,7 @@ fn prepare_table_route(table_id: u32) -> TableRouteValue {
             leader_state: None,
             leader_down_since: None,
             write_route_policy: None,
+            ..Default::default()
         },
     ])
 }
@@ -538,6 +541,7 @@ async fn test_on_update_metadata_add_columns() {
         leader_state: None,
         leader_down_since: None,
         write_route_policy: None,
+        ..Default::default()
     }];
     // Puts a value to table name key.
     ddl_context
@@ -707,6 +711,7 @@ async fn test_on_update_table_options() {
         leader_state: None,
         leader_down_since: None,
         write_route_policy: None,
+        ..Default::default()
     }];
     // Puts a value to table name key.
     ddl_context

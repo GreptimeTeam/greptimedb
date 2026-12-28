@@ -172,6 +172,7 @@ mod tests {
                 leader_state: None,
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             },
             RegionRoute {
                 region: Region::new_test(RegionId::new(1024, 2)),
@@ -180,6 +181,7 @@ mod tests {
                 leader_state: None,
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             },
             RegionRoute {
                 region: Region::new_test(RegionId::new(1024, 3)),
@@ -188,6 +190,7 @@ mod tests {
                 leader_state: None,
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             },
         ];
         let region_metadatas = lister.list(1024, &region_routes).await.unwrap();
@@ -227,6 +230,7 @@ mod tests {
                 leader_state: None,
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             },
             RegionRoute {
                 region: Region::new_test(RegionId::new(1024, 1)),
@@ -235,6 +239,7 @@ mod tests {
                 leader_state: None,
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             },
         ];
         let region_metadatas = lister.list(1024, &region_routes).await.unwrap();

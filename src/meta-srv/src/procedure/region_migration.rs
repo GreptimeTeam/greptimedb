@@ -1082,7 +1082,7 @@ mod tests {
     use common_meta::key::MetadataKey;
     use common_meta::key::table_route::TableRouteKey;
     use common_meta::key::test_utils::{new_test_table_info, new_test_table_info_with_name};
-    use common_meta::rpc::router::{LeaderState, Region, RegionRoute};
+    use common_meta::rpc::router::{LeaderState, Region, RegionOwnership, RegionRoute};
     use common_meta::rpc::store::PutRequest;
 
     use super::*;
@@ -1182,6 +1182,10 @@ mod tests {
         let switched = RegionId::new(1024, 1);
         let unswitched = RegionId::new(1025, 1);
         let dropped = RegionId::new(1026, 1);
+        let ownership = RegionOwnership {
+            owner_term: 1 << 60,
+            leader_start_term: 5,
+        };
         for (region_id, leader) in [(switched, 2), (unswitched, 1)] {
             let table_id = region_id.table_id();
             let table_info = new_test_table_info_with_name(table_id, &format!("table_{table_id}"));
@@ -1189,6 +1193,7 @@ mod tests {
                 region: Region::new_test(region_id),
                 leader_peer: Some(Peer::empty(leader)),
                 leader_state: (region_id == unswitched).then_some(LeaderState::Downgrading),
+                ownership: Some(ownership),
                 ..Default::default()
             }];
             env.create_physical_table_metadata(table_info, region_routes)
@@ -1215,15 +1220,33 @@ mod tests {
         assert_matches!(rx.try_recv(), Ok(Event::RegisterFailureDetectors(r)) if r == source);
         assert_matches!(rx.try_recv(), Ok(Event::ResetFailureDetectors(r)) if r == [(2, switched)]);
         assert!(rx.try_recv().is_err());
-        let table_route = env
-            .table_metadata_manager()
-            .table_route_manager()
-            .table_route_storage()
-            .get(unswitched.table_id())
+        let storage = env.table_metadata_manager().table_route_manager();
+        let storage = storage.table_route_storage();
+        let table_route = storage.get(unswitched.table_id()).await.unwrap().unwrap();
+        let region_route = &table_route.region_routes().unwrap()[0];
+        assert_eq!(region_route.leader_state, None);
+        assert_eq!(
+            region_route.ownership,
+            Some(RegionOwnership {
+                owner_term: ownership.owner_term + 1,
+                ..ownership
+            })
+        );
+        let switched_route = storage.get(switched.table_id()).await.unwrap().unwrap();
+        assert_eq!(
+            switched_route.region_routes().unwrap()[0].ownership,
+            Some(ownership)
+        );
+
+        // The rollback finds no mark.
+        procedure
+            .rollback_inner(&new_procedure_context())
             .await
-            .unwrap()
             .unwrap();
-        assert_eq!(table_route.region_routes().unwrap()[0].leader_state, None);
+        assert_eq!(
+            storage.get(unswitched.table_id()).await.unwrap().unwrap(),
+            table_route
+        );
     }
 
     #[tokio::test]

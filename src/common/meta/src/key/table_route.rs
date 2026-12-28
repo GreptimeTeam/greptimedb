@@ -1019,6 +1019,7 @@ mod tests {
                     leader_state: None,
                     leader_down_since: None,
                     write_route_policy: None,
+                    ..Default::default()
                 },
                 RegionRoute {
                     region: Region {
@@ -1035,6 +1036,7 @@ mod tests {
                     leader_state: None,
                     leader_down_since: None,
                     write_route_policy: None,
+                    ..Default::default()
                 },
             ],
             max_region_number: 1,

@@ -79,7 +79,7 @@ mod tests {
 
     use common_meta::key::test_utils::new_test_table_info;
     use common_meta::peer::Peer;
-    use common_meta::rpc::router::{LeaderState, Region, RegionRoute};
+    use common_meta::rpc::router::{LeaderState, Region, RegionOwnership, RegionRoute};
     use common_procedure_test::MockContextProvider;
     use store_api::storage::RegionId;
 
@@ -124,17 +124,23 @@ mod tests {
         let table_id = ctx.persistent_ctx.region_ids[0].table_id();
 
         let table_info = new_test_table_info(1024);
+        let ownership = RegionOwnership {
+            owner_term: 1 << 60,
+            leader_start_term: 5,
+        };
         let region_routes = vec![
             RegionRoute {
                 region: Region::new_test(RegionId::new(1024, 1)),
                 leader_peer: Some(from_peer.clone()),
                 leader_state: Some(LeaderState::Downgrading),
+                ownership: Some(ownership),
                 ..Default::default()
             },
             RegionRoute {
                 region: Region::new_test(RegionId::new(1024, 2)),
                 leader_peer: Some(Peer::empty(4)),
                 leader_state: Some(LeaderState::Downgrading),
+                ownership: Some(ownership),
                 ..Default::default()
             },
             RegionRoute {
@@ -147,6 +153,10 @@ mod tests {
         let expected_region_routes = {
             let mut region_routes = region_routes.clone();
             region_routes[0].leader_state = None;
+            region_routes[0].ownership = Some(RegionOwnership {
+                owner_term: ownership.owner_term + 1,
+                ..ownership
+            });
             region_routes
         };
 
@@ -168,17 +178,21 @@ mod tests {
             Error::MigrationAbort { reason, .. } if reason == "Failed to upgrade the candidate region."
         );
 
-        let table_route = table_metadata_manager
+        let storage = table_metadata_manager
             .table_route_manager()
-            .table_route_storage()
-            .get(table_id)
-            .await
-            .unwrap()
-            .unwrap();
+            .table_route_storage();
+        let table_route = storage.get(table_id).await.unwrap().unwrap();
         assert_eq!(
             &expected_region_routes,
             table_route.region_routes().unwrap()
         );
+
+        // The rollback finds no mark.
+        UpdateMetadata::Rollback
+            .next(&mut ctx, &procedure_ctx)
+            .await
+            .unwrap();
+        assert_eq!(storage.get(table_id).await.unwrap().unwrap(), table_route);
     }
 
     #[tokio::test]

@@ -268,7 +268,7 @@ mod tests {
     use std::collections::HashSet;
 
     use common_meta::peer::Peer;
-    use common_meta::rpc::router::{LeaderState, Region, RegionRoute};
+    use common_meta::rpc::router::{LeaderState, Region, RegionOwnership, RegionRoute};
     use common_wal::options::{KafkaWalOptions, WalOptions};
     use store_api::storage::RegionId;
     use uuid::Uuid;
@@ -294,6 +294,7 @@ mod tests {
             leader_state: None,
             leader_down_since: None,
             write_route_policy: None,
+            ..Default::default()
         }
     }
 
@@ -444,7 +445,7 @@ mod tests {
     fn test_rollback_group_metadata_routes_split_case() {
         let group_id = Uuid::new_v4();
         let table_id = 1024;
-        let original_region_routes = vec![
+        let mut original_region_routes = vec![
             new_staged_region_route(
                 RegionId::new(table_id, 1),
                 &range_expr("x", 0, 100).as_json_str().unwrap(),
@@ -459,6 +460,12 @@ mod tests {
             ),
             new_staged_region_route(RegionId::new(table_id, 3), "", None, false),
         ];
+        for route in &mut original_region_routes {
+            route.ownership = Some(RegionOwnership {
+                owner_term: 6,
+                leader_start_term: 5,
+            });
+        }
         let sources = vec![SourceRegionDescriptor::partitioned(
             RegionId::new(table_id, 1),
             range_expr("x", 0, 100),

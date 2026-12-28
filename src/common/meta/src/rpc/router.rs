@@ -186,6 +186,21 @@ pub struct RegionRoute {
     #[builder(setter(into, strip_option), default)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub write_route_policy: Option<WriteRoutePolicy>,
+    /// `None` means the term is unknown, not that it is 0: no term was issued, or a version that
+    /// does not know this field rewrote the route without it.
+    #[builder(setter(into, strip_option), default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ownership: Option<RegionOwnership>,
+}
+
+/// The ownership term of a region and the first term of its current leader.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+pub struct RegionOwnership {
+    /// The last term issued for the region: to the migration target when the leader was marked as
+    /// downgrading, to the leader when that mark was cleared.
+    pub owner_term: u64,
+    /// The term from which the current leader has led without a break.
+    pub leader_start_term: u64,
 }
 
 impl RegionRouteBuilder {
@@ -320,6 +335,25 @@ impl RegionRoute {
         self.leader_state = state;
         updated
     }
+
+    /// Issues a new ownership term.
+    ///
+    /// The term is at least the current time in milliseconds, so it also exceeds the earlier
+    /// terms if the stored one was lost, provided that the clock has not gone back past the last
+    /// issue.
+    pub fn issue_owner_term(&mut self) {
+        let now = current_time_millis().max(0) as u64;
+        self.ownership = Some(match self.ownership {
+            Some(ownership) => RegionOwnership {
+                owner_term: now.max(ownership.owner_term + 1),
+                ..ownership
+            },
+            None => RegionOwnership {
+                owner_term: now,
+                leader_start_term: now,
+            },
+        });
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -433,6 +467,7 @@ mod tests {
             leader_state: None,
             leader_down_since: None,
             write_route_policy: None,
+            ..Default::default()
         }
     }
 
@@ -471,6 +506,7 @@ mod tests {
             leader_state: None,
             leader_down_since: None,
             write_route_policy: None,
+            ..Default::default()
         };
 
         assert!(!region_route.is_leader_downgrading());
@@ -494,6 +530,7 @@ mod tests {
             leader_state: None,
             leader_down_since: None,
             write_route_policy: None,
+            ..Default::default()
         };
 
         let input = r#"{"region":{"id":2,"name":"r2","partition":null,"attrs":{}},"leader_peer":{"id":1,"addr":"a1"},"follower_peers":[{"id":2,"addr":"a2"},{"id":3,"addr":"a3"}]}"#;
@@ -517,6 +554,7 @@ mod tests {
             leader_state: Some(LeaderState::Downgrading),
             leader_down_since: None,
             write_route_policy: None,
+            ..Default::default()
         };
         let input = r#"{"region":{"id":2,"name":"r2","partition":null,"attrs":{}},"leader_peer":{"id":1,"addr":"a1"},"follower_peers":[{"id":2,"addr":"a2"},{"id":3,"addr":"a3"}],"leader_state":"Downgraded","leader_down_since":null}"#;
         let decoded: RegionRoute = serde_json::from_str(input).unwrap();
@@ -534,6 +572,7 @@ mod tests {
             leader_state: Some(LeaderState::Downgrading),
             leader_down_since: None,
             write_route_policy: None,
+            ..Default::default()
         };
         let input = r#"{"region":{"id":2,"name":"r2","partition":null,"attrs":{}},"leader_peer":{"id":1,"addr":"a1"},"follower_peers":[{"id":2,"addr":"a2"},{"id":3,"addr":"a3"}],"leader_status":"Downgraded","leader_down_since":null}"#;
         let decoded: RegionRoute = serde_json::from_str(input).unwrap();
@@ -551,6 +590,7 @@ mod tests {
             leader_state: Some(LeaderState::Downgrading),
             leader_down_since: None,
             write_route_policy: None,
+            ..Default::default()
         };
         let input = r#"{"region":{"id":2,"name":"r2","partition":null,"attrs":{}},"leader_peer":{"id":1,"addr":"a1"},"follower_peers":[{"id":2,"addr":"a2"},{"id":3,"addr":"a3"}],"leader_state":"Downgrading","leader_down_since":null}"#;
         let decoded: RegionRoute = serde_json::from_str(input).unwrap();
@@ -568,6 +608,7 @@ mod tests {
             leader_state: Some(LeaderState::Downgrading),
             leader_down_since: None,
             write_route_policy: None,
+            ..Default::default()
         };
         let input = r#"{"region":{"id":2,"name":"r2","partition":null,"attrs":{}},"leader_peer":{"id":1,"addr":"a1"},"follower_peers":[{"id":2,"addr":"a2"},{"id":3,"addr":"a3"}],"leader_status":"Downgrading","leader_down_since":null}"#;
         let decoded: RegionRoute = serde_json::from_str(input).unwrap();
@@ -596,10 +637,84 @@ mod tests {
             leader_state: None,
             leader_down_since: None,
             write_route_policy: None,
+            ..Default::default()
         };
 
         let encoded = serde_json::to_string(&region_route).unwrap();
         assert!(!encoded.contains("write_route_policy"));
+    }
+
+    #[test]
+    fn test_region_route_ownership_compatibility() {
+        /// The shape of [RegionRoute] before it had an ownership.
+        #[derive(Serialize, Deserialize)]
+        struct OldRegionRoute {
+            region: Region,
+            leader_peer: Option<Peer>,
+            follower_peers: Vec<Peer>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            leader_state: Option<LeaderState>,
+            leader_down_since: Option<i64>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            write_route_policy: Option<WriteRoutePolicy>,
+        }
+
+        let fixture =
+            include_str!("../../../../../tests/compatibility/meta/region_route/ownership.json");
+        let route: RegionRoute = serde_json::from_str(fixture).unwrap();
+        assert_eq!(
+            route.ownership,
+            Some(RegionOwnership {
+                owner_term: 1766880000000,
+                leader_start_term: 1766793600000,
+            })
+        );
+        assert_eq!(serde_json::to_string(&route).unwrap(), fixture);
+
+        let old_route: OldRegionRoute = serde_json::from_str(fixture).unwrap();
+        let old_json = serde_json::to_string(&old_route).unwrap();
+        let rewritten: RegionRoute = serde_json::from_str(&old_json).unwrap();
+        assert_eq!(
+            rewritten,
+            RegionRoute {
+                ownership: None,
+                ..route
+            }
+        );
+        assert_eq!(serde_json::to_string(&rewritten).unwrap(), old_json);
+    }
+
+    #[test]
+    fn test_issue_owner_term() {
+        let mut route = new_test_region_route(RegionId::new(1, 1));
+        let now = current_time_millis() as u64;
+        route.issue_owner_term();
+        let first = route.ownership.unwrap();
+        assert!(first.owner_term >= now);
+        assert_eq!(first.leader_start_term, first.owner_term);
+
+        // The stored term is behind the clock, then ahead of it.
+        route.ownership = Some(RegionOwnership {
+            owner_term: 6,
+            leader_start_term: 5,
+        });
+        route.issue_owner_term();
+        let second = route.ownership.unwrap();
+        assert!(second.owner_term >= now);
+        assert_eq!(second.leader_start_term, 5);
+
+        route.ownership = Some(RegionOwnership {
+            owner_term: 1 << 60,
+            leader_start_term: 5,
+        });
+        route.issue_owner_term();
+        assert_eq!(
+            route.ownership,
+            Some(RegionOwnership {
+                owner_term: (1 << 60) + 1,
+                leader_start_term: 5,
+            })
+        );
     }
 
     #[test]
@@ -611,6 +726,7 @@ mod tests {
             leader_state: None,
             leader_down_since: None,
             write_route_policy: None,
+            ..Default::default()
         };
 
         assert!(!region_route.is_ignore_all_writes());
@@ -694,6 +810,7 @@ mod tests {
                 leader_state: None,
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             },
             RegionRoute {
                 region: Region {
@@ -707,6 +824,7 @@ mod tests {
                 leader_state: None,
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             },
         ];
 
