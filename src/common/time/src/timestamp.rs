@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use arrow::datatypes::TimeUnit as ArrowTimeUnit;
 use chrono::{
-    DateTime, Days, LocalResult, Months, NaiveDate, NaiveDateTime, NaiveTime, Offset, TimeDelta,
+    DateTime, Days, Months, NaiveDate, NaiveDateTime, NaiveTime, Offset, TimeDelta,
     TimeZone as ChronoTimeZone, Utc,
 };
 use serde::{Deserialize, Serialize};
@@ -495,17 +495,12 @@ impl Timestamp {
         datetime: NaiveDateTime,
         timezone: &Timezone,
     ) -> crate::error::Result<Timestamp> {
-        match datetime_to_utc(&datetime, timezone) {
-            LocalResult::Single(utc) | LocalResult::Ambiguous(utc, _) => {
-                Timestamp::from_chrono_datetime(utc).context(ParseTimestampSnafu {
-                    raw: format!("{datetime} (timezone {timezone})"),
-                })
-            }
-            LocalResult::None => ParseTimestampSnafu {
+        datetime_to_utc(&datetime, timezone)
+            .earliest()
+            .and_then(Self::from_chrono_datetime)
+            .with_context(|| ParseTimestampSnafu {
                 raw: format!("{datetime} (timezone {timezone})"),
-            }
-            .fail(),
-        }
+            })
     }
 
     pub fn negative(mut self) -> Self {
@@ -1029,7 +1024,11 @@ mod tests {
             .unwrap()
             .and_hms_opt(2, 30, 0)
             .unwrap();
-        assert!(Timestamp::from_naive_datetime(gap, &new_york).is_err());
+        assert!(matches!(
+            Timestamp::from_naive_datetime(gap, &new_york),
+            Err(error::Error::ParseTimestamp { raw, .. })
+                if raw == "2026-03-08 02:30:00 (timezone America/New_York)"
+        ));
 
         // 2026-11-01 01:30 is ambiguous in America/New_York; picks the first
         // instant (EDT, UTC-4).
@@ -1045,6 +1044,17 @@ mod tests {
                 .unwrap()
                 .to_string()
         );
+
+        // The local time exists but exceeds the nanosecond timestamp range by one.
+        let overflow = NaiveDate::from_ymd_opt(2262, 4, 11)
+            .unwrap()
+            .and_hms_nano_opt(23, 47, 16, 854_775_808)
+            .unwrap();
+        assert!(matches!(
+            Timestamp::from_naive_datetime(overflow, &Timezone::Named(Tz::UTC)),
+            Err(error::Error::ParseTimestamp { raw, .. })
+                if raw == "2262-04-11 23:47:16.854775808 (timezone UTC)"
+        ));
     }
 
     #[test]
