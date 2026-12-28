@@ -153,7 +153,7 @@ fn test_prom_interceptor_wrappers() {
         (&absent, false),
         (&absent.as_ref(), false),
     ];
-    let table = TableReference::bare("greptime_metrics_exemplars");
+    let table = TableReference::bare("greptime_physical_table_metrics_exemplar");
     for (wrapper, forwards) in wrappers {
         for expression in ["up", "down"] {
             let rejected = forwards && expression == "up";
