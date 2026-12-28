@@ -407,13 +407,15 @@ impl<S> RegionWorkerLoop<S> {
             return false;
         }
 
-        let file_ids = build_tasks
-            .iter()
-            .map(|(file, _)| file.meta_ref().file_id)
-            .collect::<Vec<_>>();
-        let build_type = request.build_type.clone();
-        // Each task holds a sender and reports at most once, so sends never block.
-        let (tx, mut rx) = mpsc::channel::<Result<IndexBuildOutcome>>(build_tasks.len());
+        // A retry already carries the original waiters. Each task reports at most once.
+        let results = (!is_retry).then(|| {
+            let file_ids = build_tasks
+                .iter()
+                .map(|(file, _)| file.meta_ref().file_id)
+                .collect::<Vec<_>>();
+            let (tx, rx) = mpsc::channel(build_tasks.len());
+            (tx, rx, file_ids)
+        });
         let mut stopped = false;
         for (file_handle, file_meta) in build_tasks {
             debug!(
@@ -434,13 +436,18 @@ impl<S> RegionWorkerLoop<S> {
                 // which the region keeps until it is a writable leader again.
                 if is_retry {
                     self.keep_index_build_retry(request);
+                    return true;
                 }
                 stopped = true;
                 break;
             }
 
             let mut result_senders = request.result_senders.clone();
-            result_senders.push(tx.clone());
+            if let Some((tx, ..)) = &results {
+                result_senders.push(tx.clone());
+            }
+            #[cfg(test)]
+            self.listener.on_index_build_scheduled(result_senders.len());
             let task = self.new_index_build_task(
                 &region,
                 &snapshot,
@@ -459,7 +466,11 @@ impl<S> RegionWorkerLoop<S> {
                     .await;
             }
         }
+        let Some((tx, mut rx, file_ids)) = results else {
+            return stopped;
+        };
         drop(tx);
+        let build_type = request.build_type;
 
         // Wait for all index build tasks to finish and notify the caller.
         common_runtime::spawn_global(async move {

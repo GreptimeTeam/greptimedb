@@ -546,6 +546,7 @@ enum IndexPublicationPhase {
 }
 
 struct IndexPublicationGate {
+    waiter_count: AtomicUsize,
     phase: IndexPublicationPhase,
     entered: AtomicUsize,
     entered_notify: Notify,
@@ -559,6 +560,7 @@ impl IndexPublicationGate {
     fn new(phase: IndexPublicationPhase) -> Self {
         Self {
             phase,
+            waiter_count: AtomicUsize::new(0),
             entered: AtomicUsize::new(0),
             entered_notify: Notify::new(),
             permits: Semaphore::new(0),
@@ -605,6 +607,10 @@ impl IndexPublicationGate {
 
 #[async_trait]
 impl EventListener for IndexPublicationGate {
+    fn on_index_build_scheduled(&self, waiters: usize) {
+        self.waiter_count.store(waiters, Ordering::Relaxed);
+    }
+
     async fn on_index_build_before_manifest_commit(&self, _region_file_id: RegionFileId) {
         if self.phase == IndexPublicationPhase::BeforeManifestCommit {
             self.enter().await;
@@ -5303,10 +5309,11 @@ async fn test_flush_index_during_edit(#[case] editing: bool) {
 }
 
 #[rstest::rstest]
-#[case::edit(false)]
-#[case::alter(true)]
+#[case::edit(0)]
+#[case::alter(1)]
+#[case::repeated_alter(2)]
 #[tokio::test]
-async fn test_index_publication_during_region_change(#[case] alter: bool) {
+async fn test_index_publication_during_region_change(#[case] alters: usize) {
     use super::edit_region_test::{test_region_edit, wait_until_region_is_in_editing};
     use super::object_store_wal_test::wait_until;
     use crate::region::{LeaderState, RegionState};
@@ -5351,22 +5358,35 @@ async fn test_index_publication_during_region_change(#[case] alter: bool) {
             .next()
             .unwrap();
         let manager = &region.manifest_ctx.manifest_manager;
-        let guard = manager.read().await;
-        gate.release(1);
-        wait_until(|| manager.try_read().is_err()).await;
-        if alter {
-            let request = RegionRequest::Alter(RegionAlterRequest {
-                kind: super::pending_tail_test::add_field(None),
-            });
-            let (result, ()) = tokio::join!(engine.handle_request(id, request), async {
-                wait_until(|| region.state() == RegionState::Leader(LeaderState::ALTERING)).await;
-                drop(guard);
-            });
-            result.unwrap();
-            // The old task aborted. Its retry must publish against the new schema.
-            gate.wait_entered(2).await;
+        let start_publication = || async {
+            let guard = manager.read().await;
+            gate.release(1);
+            wait_until(|| manager.try_read().is_err()).await;
+            guard
+        };
+        if alters > 0 {
+            let changes = [
+                super::pending_tail_test::add_field(None),
+                AlterKind::DropColumns {
+                    names: vec!["field_1".to_string()],
+                },
+            ];
+            for (i, kind) in changes.into_iter().take(alters).enumerate() {
+                let guard = start_publication().await;
+                let request = RegionRequest::Alter(RegionAlterRequest { kind });
+                let (result, ()) = tokio::join!(engine.handle_request(id, request), async {
+                    wait_until(|| region.state() == RegionState::Leader(LeaderState::ALTERING))
+                        .await;
+                    drop(guard);
+                });
+                result.unwrap();
+                gate.wait_entered(i + 2).await;
+                // Each retry reports to the original waiter only.
+                assert_eq!(1, gate.waiter_count.load(Ordering::Relaxed));
+            }
             gate.release(1);
         } else {
+            let guard = start_publication().await;
             let edit = engine.edit_region(id, test_region_edit(id, FileId::from_bytes([42; 16])));
             let (result, ()) = tokio::join!(edit, async {
                 wait_until_region_is_in_editing(&region).await;
@@ -5380,7 +5400,8 @@ async fn test_index_publication_during_region_change(#[case] alter: bool) {
             .available_indexes
             .contains(&IndexType::InvertedIndex);
         let aborted = gate.abort_count.load(Ordering::Relaxed);
-        assert_eq!(aborted, usize::from(alter));
+        assert_eq!(aborted, alters);
+        assert_eq!(1, gate.finish_count.load(Ordering::Relaxed));
         assert!(indexed);
     })
     .await
