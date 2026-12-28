@@ -3040,9 +3040,7 @@ impl SeriesFrameDecoder {
                     .checked_add(span.len())
                     .ok_or_else(|| err("grid span length overflow"))
             })?;
-            let previous = rows
-                .last()
-                .map(|prev: &(SeriesLabels, Vec<GridSpan>, Vec<Samples>, bool)| &prev.0);
+            let previous = rows.last().map(|(metric, ..)| metric);
             let metric = row_labels(names, labels, row, "null labels list", previous)?;
             let samples = payloads
                 .iter()
