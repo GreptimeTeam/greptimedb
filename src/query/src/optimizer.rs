@@ -16,6 +16,7 @@ pub mod const_normalization;
 pub mod constant_term;
 pub mod count_nest_aggr;
 pub mod count_wildcard;
+pub(crate) mod dictionary_group;
 pub mod enforce_sorting;
 pub(crate) mod expr_depth;
 pub(crate) mod factorized_join_agg;
@@ -41,11 +42,16 @@ pub mod transcribe_atat;
 pub mod type_conversion;
 pub mod windowed_sort;
 
+use std::sync::Arc;
+
+use datafusion::datasource::{DefaultTableSource, TableProvider, provider_as_source};
 use datafusion_common::Result;
 use datafusion_common::config::ConfigOptions;
-use datafusion_expr::LogicalPlan;
+use datafusion_expr::{LogicalPlan, TableScan};
+use table::table::adapter::{DfTableProviderAdapter, ScanTypeHintTarget};
 
 use crate::QueryEngineContext;
+use crate::dummy_catalog::DummyTableProvider;
 
 /// [`ExtensionAnalyzerRule`]s transform [`LogicalPlan`]s in some way to make
 /// the plan valid prior to the rest of the DataFusion optimization process.
@@ -58,4 +64,44 @@ pub trait ExtensionAnalyzerRule {
         ctx: &QueryEngineContext,
         config: &ConfigOptions,
     ) -> Result<LogicalPlan>;
+}
+
+/// Fork only the hinted scan so a self-join can use independent layouts.
+fn apply_scan_type_hint(
+    scan: &mut TableScan,
+    update: impl FnOnce(&dyn ScanTypeHintTarget) -> Result<bool>,
+) -> Result<bool> {
+    let Some(source) = scan.source.downcast_ref::<DefaultTableSource>() else {
+        return Ok(false);
+    };
+    let provider =
+        if let Some(provider) = source.table_provider.downcast_ref::<DummyTableProvider>() {
+            update_provider(provider.clone_for_scan()?, update)?
+        } else if let Some(provider) = source
+            .table_provider
+            .downcast_ref::<DfTableProviderAdapter>()
+        {
+            update_provider(provider.clone_for_scan()?, update)?
+        } else {
+            return Ok(false);
+        };
+    let Some(provider) = provider else {
+        return Ok(false);
+    };
+    scan.source = provider_as_source(provider);
+    Ok(true)
+}
+
+fn update_provider<P>(
+    provider: P,
+    update: impl FnOnce(&dyn ScanTypeHintTarget) -> Result<bool>,
+) -> Result<Option<Arc<dyn TableProvider>>>
+where
+    P: TableProvider + ScanTypeHintTarget + 'static,
+{
+    if update(&provider)? {
+        Ok(Some(Arc::new(provider)))
+    } else {
+        Ok(None)
+    }
 }

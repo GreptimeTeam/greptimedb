@@ -44,6 +44,7 @@ use datafusion_expr::Expr;
 use datafusion_expr::simplify::SimplifyContext;
 use datafusion_expr::utils::expr_to_columns;
 use datatypes::arrow::array::{ArrayRef, BooleanArray, UInt64Array};
+use datatypes::arrow::datatypes::DataType as ArrowType;
 use datatypes::extension::json::is_json2_extension_type;
 use datatypes::prelude::ConcreteDataType;
 use datatypes::types::json_type::JsonNativeType;
@@ -618,8 +619,9 @@ impl ScanRegion {
         // Only SeqScan, and UnorderedScan for term counts, consume a split.
         // Other scanners can still use a full count when every source is
         // covered.
+        let series_scan = self.use_series_scan();
         let allow_partial =
-            (!self.use_unordered_scan() || self.may_split_term_count()) && !self.use_series_scan();
+            (!self.use_unordered_scan() || self.may_split_term_count()) && !series_scan;
         let time_range = self.build_time_range_predicate();
         #[cfg(feature = "enterprise")]
         let (extension_ranges, replace_memtables) = if !self.request.skip_sst_files
@@ -945,6 +947,13 @@ impl ScanRegion {
             && let Some(topk) = aggr::TimeTopKRows::new(&input, &self.request)
         {
             input.file_rows = Some(aggr::FileRows::TimeTopK(Arc::new(topk)));
+        }
+
+        // Apply hints only after planning has decided whether to split the scan.
+        if !series_scan {
+            for (name, ty) in &self.request.physical_type_hints {
+                input.try_apply_physical_type(name, ty);
+            }
         }
         Ok(input)
     }
@@ -1504,6 +1513,35 @@ pub(crate) struct ScanInputBuilder {
 }
 
 impl ScanInput {
+    fn try_apply_physical_type(&mut self, root: &str, ty: &ArrowType) {
+        #[cfg(feature = "enterprise")]
+        if !self.extension_ranges.is_empty() {
+            return;
+        }
+        if !self.explain_flat_format
+            || self.compaction
+            || self.files.is_empty()
+            || !self.memtables.is_empty()
+            || self.split.is_some()
+            || self.predicate.predicate_without_region().is_some()
+        {
+            return;
+        }
+        // Partition predicates are evaluated against the logical schema.
+        if let Some(expr) = &self.region_partition_expr {
+            let mut columns = HashSet::new();
+            expr.collect_column_names(&mut columns);
+            if columns.contains(root) {
+                return;
+            }
+        }
+        if let Some(mapper) = Arc::get_mut(&mut self.mapper)
+            && mapper.try_apply_physical_type(root, ty).is_some()
+        {
+            self.read_cols = mapper.read_columns().clone();
+        }
+    }
+
     /// Returns this scan restricted to the given sources, sharing the read
     /// view and every query setting. Opens no SST data.
     pub(crate) fn with_sources(
@@ -3103,6 +3141,18 @@ impl StreamContext {
                     serde_json::to_string(&named_targets).map_err(|_| fmt::Error)?
                 )?;
             }
+            let overrides = &self.input.read_cols.physical_field_overrides;
+            if !overrides.is_empty() {
+                let fields: BTreeMap<_, _> = overrides
+                    .values()
+                    .map(|f| (f.name(), f.data_type().to_string()))
+                    .collect();
+                write!(
+                    f,
+                    ", \"physical_field_overrides\": {}",
+                    serde_json::to_string(&fields).map_err(|_| fmt::Error)?
+                )?;
+            }
             self.format_verbose_content(f)?;
         }
 
@@ -4044,7 +4094,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_build_scan_fingerprint_uses_json_target_types() {
+    async fn test_build_scan_fingerprint_uses_json_target_types()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
         let mut builder = RegionMetadataBuilder::new(RegionId::new(123, 456));
         builder
             .push_column_metadata(ColumnMetadata {
@@ -4102,17 +4153,22 @@ mod tests {
         };
 
         let int_target = JsonNativeType::i64();
-        let string_target = JsonNativeType::String;
+        let string_target =
+            JsonNativeType::Object([("collection".into(), JsonNativeType::String)].into());
         let int_input = make_input(int_target.clone()).await;
         let string_input = make_input(string_target).await;
-        let int_fingerprint = int_input.scan_fingerprint().unwrap();
-        let string_fingerprint = string_input.scan_fingerprint().unwrap();
-
-        assert_ne!(int_fingerprint, string_fingerprint);
+        let int_fingerprint = int_input
+            .scan_fingerprint()
+            .ok_or("expected integer scan fingerprint")?;
+        let string_fingerprint = string_input
+            .scan_fingerprint()
+            .ok_or("expected string scan fingerprint")?;
+        assert_ne!(string_fingerprint, int_fingerprint);
         assert_eq!(
             Some(&Some(ConcreteDataType::json2(int_target))),
             int_fingerprint.read_column_types().get(2)
         );
+        Ok(())
     }
 
     #[tokio::test]
