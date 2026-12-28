@@ -197,7 +197,7 @@ SELECT ts FROM json2_index_query WHERE attrs.duration::BIGINT = 1 ORDER BY ts;
 -- SQLNESS REPLACE ,\s"dyn_filters":\s\[.* REDACTED
 -- SQLNESS REPLACE "index_size":\d+ "index_size":REDACTED
 -- SQLNESS REPLACE "max_part_range":\s*\{[^}]*\} "max_part_range":REDACTED
-EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_index_query WHERE attrs.service.name = 'absent';
+EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_index_query WHERE attrs.service.name = 'banana';
 
 +-+-+-+
 | stage | node | plan_|
@@ -205,14 +205,14 @@ EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_index_query WHERE attrs.service.nam
 | 0_| 0_|_CooperativeExec metrics=REDACTED_|
 |_|_|_MergeScanExec: REDACTED
 |_|_|_|
-| 1_| 0_|_FilterExec: json_get(attrs@1, $.service.name, NULL) = absent, projection=[ts@0] metrics=REDACTED_|
+| 1_| 0_|_FilterExec: json_get(attrs@1, $.service.name, NULL) = banana, projection=[ts@0] metrics=REDACTED_|
 |_|_|_RepartitionExec: partitioning=REDACTED
-|_|_|_UnorderedScan: region=REDACTED, {"partition_count":{"count":1, "mem_ranges":0, "files":1, "file_ranges":1}, "projection": ["ts", "attrs"], "filters": ["json_get(attrs, Utf8(\"$.service.name\"), Utf8View(NULL)) = Utf8View(\"absent\")"], "time_range": "TimestampRange{{[#,#)}}", "file_summary": {"files":1,"rows":4,"row_groups":1,"size":REDACTED,"index_size":REDACTED}, "max_part_range":REDACTED, "json_target_types": {"attrs":{"service":{"name":"String"}}}, "files": [{"file_id":"REDACTED","level":0,"time_range_start":"REDACTED","time_range_end":"REDACTED","rows":4,"size":REDACTED,"index_size":REDACTED}], "flat_format":REDACTED, "metrics_per_partition":{"rows_inverted_filtered":4} metrics=REDACTED |
+|_|_|_UnorderedScan: region=REDACTED, {"partition_count":{"count":1, "mem_ranges":0, "files":1, "file_ranges":1}, "projection": ["ts", "attrs"], "filters": ["json_get(attrs, Utf8(\"$.service.name\"), Utf8View(NULL)) = Utf8View(\"banana\")"], "time_range": "TimestampRange{{[#,#)}}", "file_summary": {"files":1,"rows":4,"row_groups":1,"size":REDACTED,"index_size":REDACTED}, "max_part_range":REDACTED, "json_target_types": {"attrs":{"service":{"name":"String"}}}, "files": [{"file_id":"REDACTED","level":0,"time_range_start":"REDACTED","time_range_end":"REDACTED","rows":4,"size":REDACTED,"index_size":REDACTED}], "flat_format":REDACTED, "metrics_per_partition":{"rows_inverted_filtered":4} metrics=REDACTED |
 |_|_|_|
 |_|_| Total rows: REDACTED_|
 +-+-+-+
 
--- A numeric range prunes all four rows.
+-- A numeric range retains the matching row and prunes the others.
 -- SQLNESS REPLACE "metrics_per_partition":.*("rows_inverted_filtered":\d+).*metrics= "metrics_per_partition":{$1} metrics=
 -- SQLNESS REPLACE "metrics_per_partition":\s*\[.*metrics= "metrics_per_partition":REDACTED metrics=
 -- SQLNESS REPLACE (metrics=\{.*\}) metrics=REDACTED
@@ -230,7 +230,7 @@ EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_index_query WHERE attrs.service.nam
 -- SQLNESS REPLACE ,\s"dyn_filters":\s\[.* REDACTED
 -- SQLNESS REPLACE "index_size":\d+ "index_size":REDACTED
 -- SQLNESS REPLACE "max_part_range":\s*\{[^}]*\} "max_part_range":REDACTED
-EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_index_query WHERE attrs.status::BIGINT > 600;
+EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_index_query WHERE attrs.status::BIGINT > 300;
 
 +-+-+-+
 | stage | node | plan_|
@@ -238,9 +238,9 @@ EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_index_query WHERE attrs.status::BIG
 | 0_| 0_|_CooperativeExec metrics=REDACTED_|
 |_|_|_MergeScanExec: REDACTED
 |_|_|_|
-| 1_| 0_|_FilterExec: json_get(attrs@1, $.status, NULL) > 600, projection=[ts@0] metrics=REDACTED_|
+| 1_| 0_|_FilterExec: json_get(attrs@1, $.status, NULL) > 300, projection=[ts@0] metrics=REDACTED_|
 |_|_|_RepartitionExec: partitioning=REDACTED
-|_|_|_UnorderedScan: region=REDACTED, {"partition_count":{"count":1, "mem_ranges":0, "files":1, "file_ranges":1}, "projection": ["ts", "attrs"], "filters": ["json_get(attrs, Utf8(\"$.status\"), Int64(NULL)) > Int64(600)"], "time_range": "TimestampRange{{[#,#)}}", "file_summary": {"files":1,"rows":4,"row_groups":1,"size":REDACTED,"index_size":REDACTED}, "max_part_range":REDACTED, "json_target_types": {"attrs":{"status":"I64"}}, "files": [{"file_id":"REDACTED","level":0,"time_range_start":"REDACTED","time_range_end":"REDACTED","rows":4,"size":REDACTED,"index_size":REDACTED}], "flat_format":REDACTED, "metrics_per_partition":{"rows_inverted_filtered":4} metrics=REDACTED |
+|_|_|_UnorderedScan: region=REDACTED, {"partition_count":{"count":1, "mem_ranges":0, "files":1, "file_ranges":1}, "projection": ["ts", "attrs"], "filters": ["json_get(attrs, Utf8(\"$.status\"), Int64(NULL)) > Int64(300)"], "time_range": "TimestampRange{{[#,#)}}", "file_summary": {"files":1,"rows":4,"row_groups":1,"size":REDACTED,"index_size":REDACTED}, "max_part_range":REDACTED, "json_target_types": {"attrs":{"status":"I64"}}, "files": [{"file_id":"REDACTED","level":0,"time_range_start":"REDACTED","time_range_end":"REDACTED","rows":4,"size":REDACTED,"index_size":REDACTED}], "flat_format":REDACTED, "metrics_per_partition":{"rows_inverted_filtered":3} metrics=REDACTED |
 |_|_|_|
 |_|_| Total rows: REDACTED_|
 +-+-+-+
@@ -263,7 +263,7 @@ EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_index_query WHERE attrs.status::BIG
 -- SQLNESS REPLACE ,\s"dyn_filters":\s\[.* REDACTED
 -- SQLNESS REPLACE "index_size":\d+ "index_size":REDACTED
 -- SQLNESS REPLACE "max_part_range":\s*\{[^}]*\} "max_part_range":REDACTED
-EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_index_query WHERE attrs.service.name ~ '^z.*[ip]$';
+EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_index_query WHERE attrs.service.name ~ '^b.*[ip]$';
 
 +-+-+-+
 | stage | node | plan_|
@@ -271,9 +271,9 @@ EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_index_query WHERE attrs.service.nam
 | 0_| 0_|_CooperativeExec metrics=REDACTED_|
 |_|_|_MergeScanExec: REDACTED
 |_|_|_|
-| 1_| 0_|_FilterExec: json_get(attrs@1, $.service.name, NULL) ~ ^z.*[ip]$, projection=[ts@0] metrics=REDACTED_|
+| 1_| 0_|_FilterExec: json_get(attrs@1, $.service.name, NULL) ~ ^b.*[ip]$, projection=[ts@0] metrics=REDACTED_|
 |_|_|_RepartitionExec: partitioning=REDACTED
-|_|_|_UnorderedScan: region=REDACTED, {"partition_count":{"count":1, "mem_ranges":0, "files":1, "file_ranges":1}, "projection": ["ts", "attrs"], "filters": ["json_get(attrs, Utf8(\"$.service.name\"), Utf8View(NULL)) ~ Utf8View(\"^z.*[ip]$\")"], "time_range": "TimestampRange{{[#,#)}}", "file_summary": {"files":1,"rows":4,"row_groups":1,"size":REDACTED,"index_size":REDACTED}, "max_part_range":REDACTED, "json_target_types": {"attrs":{"service":{"name":"String"}}}, "files": [{"file_id":"REDACTED","level":0,"time_range_start":"REDACTED","time_range_end":"REDACTED","rows":4,"size":REDACTED,"index_size":REDACTED}], "flat_format":REDACTED, "metrics_per_partition":{"rows_inverted_filtered":4} metrics=REDACTED |
+|_|_|_UnorderedScan: region=REDACTED, {"partition_count":{"count":1, "mem_ranges":0, "files":1, "file_ranges":1}, "projection": ["ts", "attrs"], "filters": ["json_get(attrs, Utf8(\"$.service.name\"), Utf8View(NULL)) ~ Utf8View(\"^b.*[ip]$\")"], "time_range": "TimestampRange{{[#,#)}}", "file_summary": {"files":1,"rows":4,"row_groups":1,"size":REDACTED,"index_size":REDACTED}, "max_part_range":REDACTED, "json_target_types": {"attrs":{"service":{"name":"String"}}}, "files": [{"file_id":"REDACTED","level":0,"time_range_start":"REDACTED","time_range_end":"REDACTED","rows":4,"size":REDACTED,"index_size":REDACTED}], "flat_format":REDACTED, "metrics_per_partition":{"rows_inverted_filtered":4} metrics=REDACTED |
 |_|_|_|
 |_|_| Total rows: REDACTED_|
 +-+-+-+
@@ -304,7 +304,7 @@ SELECT ts FROM json2_index_query WHERE json_get(attrs, '$.status', NULL::BIGINT)
 -- SQLNESS REPLACE ,\s"dyn_filters":\s\[.* REDACTED
 -- SQLNESS REPLACE "index_size":\d+ "index_size":REDACTED
 -- SQLNESS REPLACE "max_part_range":\s*\{[^}]*\} "max_part_range":REDACTED
-EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_index_query WHERE json_get(attrs, '$.status', NULL::BIGINT) > 600;
+EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_index_query WHERE json_get(attrs, '$.status', NULL::BIGINT) > 300;
 
 +-+-+-+
 | stage | node | plan_|
@@ -312,9 +312,9 @@ EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_index_query WHERE json_get(attrs, '
 | 0_| 0_|_CooperativeExec metrics=REDACTED_|
 |_|_|_MergeScanExec: REDACTED
 |_|_|_|
-| 1_| 0_|_FilterExec: json_get(attrs@1, $.status, NULL) > 600, projection=[ts@0] metrics=REDACTED_|
+| 1_| 0_|_FilterExec: json_get(attrs@1, $.status, NULL) > 300, projection=[ts@0] metrics=REDACTED_|
 |_|_|_RepartitionExec: partitioning=REDACTED
-|_|_|_UnorderedScan: region=REDACTED, {"partition_count":{"count":1, "mem_ranges":0, "files":1, "file_ranges":1}, "projection": ["ts", "attrs"], "filters": ["json_get(attrs, Utf8(\"$.status\"), Int64(NULL)) > Int64(600)"], "time_range": "TimestampRange{{[#,#)}}", "file_summary": {"files":1,"rows":4,"row_groups":1,"size":REDACTED,"index_size":REDACTED}, "max_part_range":REDACTED, "json_target_types": {"attrs":{"status":"I64"}}, "files": [{"file_id":"REDACTED","level":0,"time_range_start":"REDACTED","time_range_end":"REDACTED","rows":4,"size":REDACTED,"index_size":REDACTED}], "flat_format":REDACTED, "metrics_per_partition":{"rows_inverted_filtered":4} metrics=REDACTED |
+|_|_|_UnorderedScan: region=REDACTED, {"partition_count":{"count":1, "mem_ranges":0, "files":1, "file_ranges":1}, "projection": ["ts", "attrs"], "filters": ["json_get(attrs, Utf8(\"$.status\"), Int64(NULL)) > Int64(300)"], "time_range": "TimestampRange{{[#,#)}}", "file_summary": {"files":1,"rows":4,"row_groups":1,"size":REDACTED,"index_size":REDACTED}, "max_part_range":REDACTED, "json_target_types": {"attrs":{"status":"I64"}}, "files": [{"file_id":"REDACTED","level":0,"time_range_start":"REDACTED","time_range_end":"REDACTED","rows":4,"size":REDACTED,"index_size":REDACTED}], "flat_format":REDACTED, "metrics_per_partition":{"rows_inverted_filtered":3} metrics=REDACTED |
 |_|_|_|
 |_|_| Total rows: REDACTED_|
 +-+-+-+

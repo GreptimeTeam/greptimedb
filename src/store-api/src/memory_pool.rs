@@ -22,7 +22,17 @@ use datafusion_execution::memory_pool::{
     MemoryLimit, MemoryPool, MemoryReservation, UnboundedMemoryPool, human_readable_size,
 };
 
-const STRIPES: usize = 64;
+/// Number of counters a process-wide total is spread over.
+pub const STRIPES: usize = 64;
+
+/// The counter the current thread updates, below [`STRIPES`].
+pub fn thread_stripe() -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static INDEX: usize = NEXT.fetch_add(1, Ordering::Relaxed) % STRIPES;
+    }
+    INDEX.with(|index| *index)
+}
 
 /// Aligned so that neighbouring counters do not share a cache line.
 #[derive(Debug, Default)]
@@ -50,11 +60,7 @@ impl Default for StripedUnboundedPool {
 
 impl StripedUnboundedPool {
     fn stripe(&self) -> &AtomicUsize {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        thread_local! {
-            static INDEX: usize = NEXT.fetch_add(1, Ordering::Relaxed) % STRIPES;
-        }
-        &self.stripes[INDEX.with(|index| *index)].0
+        &self.stripes[thread_stripe()].0
     }
 }
 

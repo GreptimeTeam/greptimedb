@@ -33,6 +33,7 @@ use crate::series_index::columnar::reader::{Decoded, DecodedProjection};
 use crate::sst::index::fulltext_index::applier::builder::{
     FulltextLike, FulltextRegex, FulltextRequest, FulltextTerm, OrBranch, OrBranchLeaf,
 };
+use crate::sst::parquet::json_leaf::JsonLeafBinding;
 use crate::sst::parquet::row_selection::RowGroupSelection;
 
 const INDEX_RESULT_TYPE: &str = "index_result";
@@ -311,6 +312,21 @@ impl PredicateKey {
         Self::MinMax(MinMaxKey::new(exprs, schema_version, skip_fields))
     }
 
+    /// Creates a new min-max pruning key for a predicate with bound JSON2 leaf columns.
+    pub(crate) fn new_minmax_with_bindings(
+        exprs: Arc<Vec<Expr>>,
+        bindings: Arc<[JsonLeafBinding]>,
+        schema_version: u64,
+        skip_fields: bool,
+    ) -> Self {
+        Self::MinMax(MinMaxKey::new_with_bindings(
+            exprs,
+            bindings,
+            schema_version,
+            skip_fields,
+        ))
+    }
+
     /// Returns the memory usage of this key.
     pub fn mem_usage(&self) -> usize {
         match self {
@@ -454,6 +470,7 @@ impl InvertedIndexKey {
 #[derive(Debug, Clone, Default)]
 pub struct MinMaxKey {
     exprs: Arc<Vec<Expr>>,
+    bindings: Arc<[JsonLeafBinding]>,
     schema_version: u64,
     skip_fields: bool,
     mem_usage: usize,
@@ -462,6 +479,7 @@ pub struct MinMaxKey {
 impl PartialEq for MinMaxKey {
     fn eq(&self, other: &Self) -> bool {
         self.exprs == other.exprs
+            && self.bindings == other.bindings
             && self.schema_version == other.schema_version
             && self.skip_fields == other.skip_fields
     }
@@ -472,6 +490,7 @@ impl Eq for MinMaxKey {}
 impl Hash for MinMaxKey {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.exprs.hash(state);
+        self.bindings.hash(state);
         self.schema_version.hash(state);
         self.skip_fields.hash(state);
     }
@@ -479,8 +498,17 @@ impl Hash for MinMaxKey {
 
 impl MinMaxKey {
     pub fn new(exprs: Arc<Vec<Expr>>, schema_version: u64, skip_fields: bool) -> Self {
+        Self::new_with_bindings(exprs, Arc::default(), schema_version, skip_fields)
+    }
+
+    pub(crate) fn new_with_bindings(
+        exprs: Arc<Vec<Expr>>,
+        bindings: Arc<[JsonLeafBinding]>,
+        schema_version: u64,
+        skip_fields: bool,
+    ) -> Self {
         let mut mem_usage = size_of::<Vec<Expr>>()
-            + 2 * size_of::<usize>()
+            + 4 * size_of::<usize>()
             + (exprs.capacity() - exprs.len()) * size_of::<Expr>();
         for expr in exprs.iter() {
             expr.apply(|node| {
@@ -495,8 +523,20 @@ impl MinMaxKey {
             })
             .expect("size calculation is infallible");
         }
+        for binding in bindings.iter() {
+            mem_usage += size_of::<JsonLeafBinding>()
+                + binding.synthetic_name.capacity()
+                + binding.root_column_name.capacity()
+                + binding.path.capacity() * size_of::<String>()
+                + binding
+                    .path
+                    .iter()
+                    .map(|segment| segment.capacity())
+                    .sum::<usize>();
+        }
         Self {
             exprs,
+            bindings,
             schema_version,
             skip_fields,
             mem_usage,
@@ -508,6 +548,7 @@ impl MinMaxKey {
 mod tests {
     use datafusion_common::ScalarValue;
     use datafusion_expr::{col, lit};
+    use datatypes::arrow::datatypes::DataType as ArrowDataType;
     use index::inverted_index::search::predicate::Range;
 
     use super::*;
@@ -581,6 +622,81 @@ mod tests {
         assert_eq!(ordered, equal);
         assert_eq!(hash(&ordered), hash(&equal));
         assert_ne!(ordered, reversed);
+    }
+
+    #[test]
+    fn test_minmax_key_isolates_structured_bindings() {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let exprs = || Arc::new(vec![col("__json_leaf_0").eq(lit(1_i64))]);
+        let base_binding = || JsonLeafBinding {
+            synthetic_name: "__json_leaf_0".to_string(),
+            root_column_name: "code".to_string(),
+            root_column_id: 0,
+            path: vec!["code".to_string()],
+            leaf_index: 3,
+            leaf_type: ArrowDataType::Int64,
+        };
+        let key = |bindings: Vec<JsonLeafBinding>| {
+            PredicateKey::new_minmax_with_bindings(exprs(), bindings.into(), 0, false)
+        };
+        let plain = PredicateKey::new_minmax(exprs(), 0, false);
+        let bound = key(vec![base_binding()]);
+        let shared: Arc<[JsonLeafBinding]> = vec![base_binding()].into();
+        let shared_key = PredicateKey::new_minmax_with_bindings(exprs(), shared.clone(), 0, false);
+        let PredicateKey::MinMax(shared_key) = shared_key else {
+            unreachable!();
+        };
+        assert!(Arc::ptr_eq(&shared, &shared_key.bindings));
+
+        assert_ne!(plain, bound);
+        for binding in [
+            JsonLeafBinding {
+                leaf_index: 4,
+                ..base_binding()
+            },
+            JsonLeafBinding {
+                leaf_type: ArrowDataType::Utf8View,
+                ..base_binding()
+            },
+            JsonLeafBinding {
+                path: vec!["other".to_string()],
+                ..base_binding()
+            },
+            JsonLeafBinding {
+                root_column_name: "other".to_string(),
+                ..base_binding()
+            },
+            JsonLeafBinding {
+                root_column_id: 1,
+                ..base_binding()
+            },
+            JsonLeafBinding {
+                synthetic_name: "__json_leaf_1".to_string(),
+                ..base_binding()
+            },
+        ] {
+            assert_ne!(bound, key(vec![binding]));
+        }
+        assert_ne!(bound, key(vec![base_binding(), base_binding()]));
+        assert_eq!(bound, key(vec![base_binding()]));
+
+        let mut padded = base_binding();
+        let mut segment = String::with_capacity(64);
+        segment.push_str("code");
+        padded.path = vec![segment];
+        let padded_key = key(vec![padded]);
+        assert_eq!(bound, padded_key);
+        assert!(bound.mem_usage() > plain.mem_usage());
+        assert!(padded_key.mem_usage() > bound.mem_usage());
+
+        let hash = |key: &PredicateKey| {
+            let mut hasher = DefaultHasher::new();
+            key.hash(&mut hasher);
+            hasher.finish()
+        };
+        assert_eq!(hash(&bound), hash(&padded_key));
     }
 
     #[tokio::test]

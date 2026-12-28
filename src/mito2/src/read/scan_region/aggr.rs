@@ -47,7 +47,7 @@ use tokio::sync::OnceCell;
 use crate::access_layer::AccessLayerRef;
 use crate::cache::{CacheStrategy, CachedSstMeta};
 use crate::read::scan_region::aggr::overlap::{Extent, find_overlaps};
-use crate::read::scan_region::{ScanInput, request_preserves_rows};
+use crate::read::scan_region::{ScanInput, TermSelectionPlan, request_preserves_rows};
 use crate::sst::file::{FileHandle, IndexType};
 use crate::sst::index::fulltext_index::FULLTEXT_NATIVE_VERSION;
 use crate::sst::index::fulltext_index::applier::FulltextIndexApplierRef;
@@ -67,6 +67,9 @@ pub(crate) enum MetadataAggr {
     Exact(MetadataAggrStats),
     /// Some files are exact; the rest of the sources must still be scanned.
     Split(StatisticsSplitPlan),
+    /// No statistics. Indexes into `ScanInput::files` of the files whose
+    /// postings failed to count the term filters.
+    Uncounted(Vec<usize>),
 }
 
 /// Disjoint source sets for an exact part and a residual scan of one read view.
@@ -77,6 +80,11 @@ pub(crate) struct StatisticsSplitPlan {
     /// Indexes into `ScanInput::files` of the other files intersecting the query
     /// time range. Memtable ranges always stay in the residual scan.
     pub(crate) remaining_file_indices: Vec<usize>,
+    /// Indexes of the remaining files whose postings failed to count the term
+    /// filters. The residual scan reads them without trying the postings again.
+    pub(crate) uncounted_file_indices: Vec<usize>,
+    /// Term selection of the residual scan, over the remaining files only.
+    pub(crate) term_selection: Option<Box<TermSelectionPlan>>,
 }
 
 /// Classifies sources once. Candidates whose footers are read verify physical
@@ -192,15 +200,13 @@ async fn prepare_with_cold_footer_budget(
 async fn count_term_rows(
     input: &ScanInput,
     classification: &mut Classification,
-    terms: &TermConjunction,
+    terms: &TermFormula,
 ) -> Option<()> {
     let column_id = input
         .region_metadata()
         .column_by_name(&terms.column)?
         .column_id;
     let applier = input.fulltext_index_appliers.iter().flatten().next();
-    let positives: Vec<_> = terms.positives.iter().map(String::as_str).collect();
-    let negatives: Vec<_> = terms.negatives.iter().map(String::as_str).collect();
     let counts: Vec<_> = futures::stream::iter(classification.exact.iter().copied())
         .map(|index| {
             let file = &input.files[index];
@@ -212,8 +218,8 @@ async fn count_term_rows(
                         Some(file.meta_ref().index_file_size()),
                         file.num_rows(),
                         column_id,
-                        &positives,
-                        &negatives,
+                        &terms.clauses,
+                        &terms.negatives,
                     );
                     async move {
                         match rows.await {
@@ -241,7 +247,10 @@ async fn count_term_rows(
                 exact_rows = exact_rows.checked_add(usize::try_from(rows).ok()?)?;
                 exact.push(index);
             }
-            None => classification.remaining.push(index),
+            None => {
+                classification.remaining.push(index);
+                classification.uncounted.push(index);
+            }
         }
     }
     classification.exact = exact;
@@ -254,17 +263,15 @@ async fn count_term_rows(
 /// filters. Each file is decided once, when a part of the split scan first
 /// reads it, and both parts follow that decision. Selecting the rows per file
 /// keeps the scan's row multiset only without deduplication across files.
-/// Other filters must be ones the scan applies exactly by itself.
+/// The proven part reads without the term column, so no other filter may
+/// read it (see [`selection_terms`]).
 pub(crate) struct TermDecision {
     applier: FulltextIndexApplierRef,
     /// The text column the term filters read.
     column_id: ColumnId,
     /// The time index of the scan, checked against each file's footer.
     time_id: ColumnId,
-    /// Terms a proven row must contain, all of them.
-    positives: Vec<String>,
-    /// Terms a proven row must not contain, any of them.
-    negatives: Vec<String>,
+    terms: TermFormula,
     access_layer: AccessLayerRef,
     cache_strategy: CacheStrategy,
     /// Files with a native index on the column; the others are never proven.
@@ -289,7 +296,7 @@ impl TermDecision {
             return None;
         }
         let metadata = input.region_metadata();
-        let terms = AggrFilters::new(metadata, &request.filters)?.terms?;
+        let terms = selection_terms(metadata, &request.filters)?;
         let column_id = metadata.column_by_name(&terms.column)?.column_id;
         let files: Vec<_> = input
             .files
@@ -309,8 +316,7 @@ impl TermDecision {
                 .clone(),
             column_id,
             time_id: metadata.time_index_column().column_id,
-            positives: terms.positives,
-            negatives: terms.negatives,
+            terms,
             access_layer: input.access_layer.clone(),
             cache_strategy: input.cache_strategy.clone(),
             rows: files
@@ -319,6 +325,15 @@ impl TermDecision {
                 .collect(),
             files,
         })
+    }
+
+    /// Leaves `files` to the residual part without reading their postings.
+    /// Returns `None` if no file is left to decide.
+    pub(crate) fn without(mut self, files: &HashSet<FileId>) -> Option<Self> {
+        self.files
+            .retain(|file| !files.contains(&file.file_id().file_id()));
+        self.rows.retain(|file_id, _| !files.contains(file_id));
+        (!self.files.is_empty()).then_some(self)
     }
 
     pub(crate) fn files(&self) -> &[FileHandle] {
@@ -377,16 +392,14 @@ impl TermDecision {
         {
             return None;
         }
-        let positives: Vec<_> = self.positives.iter().map(String::as_str).collect();
-        let negatives: Vec<_> = self.negatives.iter().map(String::as_str).collect();
         self.applier
             .exact_term_rows(
                 file.index_id(),
                 Some(file.meta_ref().index_file_size()),
                 file.num_rows(),
                 self.column_id,
-                &positives,
-                &negatives,
+                &self.terms.clauses,
+                &self.terms.negatives,
             )
             .await
             .unwrap_or_else(|err| {
@@ -538,8 +551,34 @@ pub(crate) fn term_column(metadata: &RegionMetadata, request: &ScanRequest) -> O
     {
         return None;
     }
-    let terms = AggrFilters::new(metadata, &request.filters)?.terms?;
+    let terms = selection_terms(metadata, &request.filters)?;
     Some(metadata.column_by_name(&terms.column)?.column_id)
+}
+
+/// Returns the term clauses of `filters` whose rows postings can select.
+/// Other conjuncts may be anything that doesn't read the term column.
+fn selection_terms(metadata: &RegionMetadata, filters: &[Expr]) -> Option<TermFormula> {
+    let mut conjuncts = Vec::new();
+    for expr in filters {
+        split_and(expr, &mut conjuncts);
+    }
+    let mut terms = TermFormula::default();
+    let mut others = Vec::new();
+    for expr in conjuncts {
+        match term_clause(expr) {
+            Some(clause) => terms.push(clause)?,
+            None => others.push(expr),
+        }
+    }
+    let terms = terms.checked(metadata)?;
+    let mut columns = HashSet::new();
+    for expr in others {
+        datafusion_expr::utils::expr_to_columns(expr, &mut columns).ok()?;
+    }
+    columns
+        .iter()
+        .all(|column| column.name != terms.column)
+        .then_some(terms)
 }
 
 /// Returns the conjuncts of `filters` other than the term filters that
@@ -551,7 +590,7 @@ pub(crate) fn without_term_filters(filters: &[Expr]) -> Vec<Expr> {
     }
     conjuncts
         .into_iter()
-        .filter(|expr| term_leaf(expr).is_none())
+        .filter(|expr| term_clause(expr).is_none())
         .cloned()
         .collect()
 }
@@ -611,7 +650,8 @@ fn resolve(
         return Some(MetadataAggr::Exact(stats));
     }
     if !allow_partial || classification.exact.is_empty() {
-        return None;
+        return (!classification.uncounted.is_empty())
+            .then_some(MetadataAggr::Uncounted(classification.uncounted));
     }
     let stats = build_stats(
         input,
@@ -622,6 +662,8 @@ fn resolve(
     Some(MetadataAggr::Split(StatisticsSplitPlan {
         stats,
         remaining_file_indices: classification.remaining,
+        uncounted_file_indices: classification.uncounted,
+        term_selection: None,
     }))
 }
 
@@ -817,7 +859,9 @@ struct Classification {
     /// Whether the filter proof depends on key bounds.
     key_filter: bool,
     /// Term filters whose rows the exact files must count from postings.
-    terms: Option<TermConjunction>,
+    terms: Option<TermFormula>,
+    /// Indexes of the files in `remaining` whose postings failed to count.
+    uncounted: Vec<usize>,
 }
 
 impl Classification {
@@ -922,6 +966,7 @@ fn classify(
         exact_rows: 0,
         key_filter: filters.codec.is_some(),
         terms: filters.terms,
+        uncounted: Vec::new(),
     };
     for (position, (index, candidate)) in intersecting.into_iter().enumerate() {
         let file = &input.files[index];
@@ -1115,50 +1160,89 @@ pub(crate) struct AggrFilters {
     contradictory: bool,
     required_not_null_col_ids: BTreeSet<ColumnId>,
     required_null_col_ids: BTreeSet<ColumnId>,
-    terms: Option<TermConjunction>,
+    terms: Option<TermFormula>,
 }
 
-/// A conjunction of `matches_term(lower(column), term)` leaves on one column,
-/// at least one of them not negated.
-#[derive(Debug, PartialEq)]
-struct TermConjunction {
+/// `matches_term(lower(column), term)` filters on one column: the rows
+/// holding a term of every clause and none of `negatives`. At least one
+/// clause, so NULL text never matches.
+#[derive(Debug, Default, PartialEq)]
+struct TermFormula {
     column: String,
-    positives: Vec<String>,
+    /// Each clause is a disjunction of terms.
+    clauses: Vec<Vec<String>>,
     negatives: Vec<String>,
 }
 
-impl TermConjunction {
-    fn push(&mut self, leaf: TermLeaf<'_>) -> Option<()> {
+impl TermFormula {
+    fn push(&mut self, clause: TermClause<'_>) -> Option<()> {
         if self.column.is_empty() {
-            self.column = leaf.column.to_string();
-        } else if self.column != leaf.column {
+            self.column = clause.column.to_string();
+        } else if self.column != clause.column {
             return None;
         }
-        let terms = if leaf.negated {
-            &mut self.negatives
+        let terms = clause.terms.into_iter().map(str::to_string);
+        if clause.negated {
+            self.negatives.extend(terms);
         } else {
-            &mut self.positives
-        };
-        terms.push(leaf.term.to_string());
+            self.clauses.push(terms.collect());
+        }
         Some(())
+    }
+
+    /// Returns the formula if lowered native postings answer it.
+    fn checked(self, metadata: &RegionMetadata) -> Option<Self> {
+        // Negated terms alone would also count the rows whose text is NULL.
+        let column = metadata.column_by_name(&self.column)?;
+        if self.clauses.is_empty() || !column.column_schema.data_type.is_string() {
+            return None;
+        }
+        // Only lowered native postings can count.
+        let options = column.column_schema.fulltext_options().ok()??;
+        (options.enable && options.backend != FulltextBackend::Bloom && !options.case_sensitive)
+            .then_some(self)
     }
 }
 
-struct TermLeaf<'a> {
+/// A disjunction of term calls on one column, or its negation.
+struct TermClause<'a> {
     negated: bool,
     column: &'a str,
-    term: &'a str,
+    terms: Vec<&'a str>,
 }
 
-/// Parses `[NOT] matches_term(lower(column), 'term')` where the term is ASCII
-/// lowercase letters and digits. `matches_term` matches such a term exactly
-/// where the lowercased text has it as a whole token, so its native posting
-/// holds exactly the matching rows.
-fn term_leaf(expr: &Expr) -> Option<TermLeaf<'_>> {
+/// Parses `[NOT] (t1 OR t2 ...)` where each `t` is a [`term_call`] on the
+/// same column. A negated term inside a disjunction is rejected: it would
+/// need the complement of a posting, which includes NULL rows that SQL `NOT`
+/// excludes.
+fn term_clause(expr: &Expr) -> Option<TermClause<'_>> {
     let (negated, expr) = match expr {
         Expr::Not(inner) => (true, inner.as_ref()),
         expr => (false, expr),
     };
+    let calls = datafusion_expr::utils::split_binary(expr, Operator::Or);
+    let mut column = None;
+    let mut terms = Vec::with_capacity(calls.len());
+    for call in calls {
+        let (name, term) = term_call(call)?;
+        if column.is_some_and(|column| column != name) {
+            return None;
+        }
+        column = Some(name);
+        terms.push(term);
+    }
+    Some(TermClause {
+        negated,
+        column: column?,
+        terms,
+    })
+}
+
+/// Parses `matches_term(lower(column), 'term')` where the term is ASCII
+/// lowercase letters and digits, returning the column and the term.
+/// `matches_term` matches such a term exactly where the lowercased text has
+/// it as a whole token, so its native posting holds exactly the matching rows.
+fn term_call(expr: &Expr) -> Option<(&str, &str)> {
     let Expr::ScalarFunction(func) = expr else {
         return None;
     };
@@ -1177,7 +1261,7 @@ fn term_leaf(expr: &Expr) -> Option<TermLeaf<'_>> {
     let [Expr::Column(column)] = lower.args.as_slice() else {
         return None;
     };
-    // `TermConjunction` reads an empty column name as no term leaf at all.
+    // `TermFormula` reads an empty column name as no term clause at all.
     (func.name() == "matches_term"
         && lower.name() == "lower"
         && !column.name.is_empty()
@@ -1186,18 +1270,14 @@ fn term_leaf(expr: &Expr) -> Option<TermLeaf<'_>> {
         && term
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
-    .then_some(TermLeaf {
-        negated,
-        column: &column.name,
-        term,
-    })
+    .then_some((column.name.as_str(), term.as_str()))
 }
 
 impl AggrFilters {
     /// Strict mode for metadata counts: returns `None` if any conjunct is neither a
     /// time-index comparison, an equality between the leftmost primary key column
-    /// and a literal, nor a term leaf (see [`term_leaf`]). Term leaves must share
-    /// one string column and include a positive one.
+    /// and a literal, nor a term clause (see [`term_clause`]). Term clauses must
+    /// share one string column and include a positive one.
     fn new(metadata: &RegionMetadata, filters: &[Expr]) -> Option<Self> {
         let time_col = metadata.time_index_column();
         let time_unit = time_col.column_schema.data_type.as_timestamp()?.unit();
@@ -1212,18 +1292,14 @@ impl AggrFilters {
         let mut encoded_targets = Vec::new();
         let mut compare_codec: Option<DensePrimaryKeyCodec> = None;
         let mut contradictory = false;
-        let mut terms = TermConjunction {
-            column: String::new(),
-            positives: Vec::new(),
-            negatives: Vec::new(),
-        };
+        let mut terms = TermFormula::default();
         for expr in conjuncts {
             if time_filter(expr, &time_index.name, &time_type) {
                 let _ = time_window.apply_conjunct(expr, &time_index.name, &time_type);
                 continue;
             }
-            if let Some(leaf) = term_leaf(expr) {
-                terms.push(leaf)?;
+            if let Some(clause) = term_clause(expr) {
+                terms.push(clause)?;
                 continue;
             }
             let pk0 = leftmost_primary_key(metadata)?;
@@ -1243,20 +1319,7 @@ impl AggrFilters {
         let terms = if terms.column.is_empty() {
             None
         } else {
-            // A negated leaf alone would also count the rows whose text is NULL.
-            let column = metadata.column_by_name(&terms.column)?;
-            if terms.positives.is_empty() || !column.column_schema.data_type.is_string() {
-                return None;
-            }
-            // Only lowered native postings can count.
-            let options = column.column_schema.fulltext_options().ok()??;
-            if !options.enable
-                || options.backend == FulltextBackend::Bloom
-                || options.case_sensitive
-            {
-                return None;
-            }
-            Some(terms)
+            Some(terms.checked(metadata)?)
         };
         let codec = (!leftmost_values.is_empty()).then(|| build_primary_key_codec(metadata));
         Some(Self {
@@ -1729,7 +1792,7 @@ mod tests {
     fn exact_count(input: &ScanInput, request: &ScanRequest) -> Option<usize> {
         match counted(input, request)? {
             MetadataAggr::Exact(stats) => stats.exact_rows,
-            MetadataAggr::Split(_) => None,
+            MetadataAggr::Split(_) | MetadataAggr::Uncounted(_) => None,
         }
     }
 
@@ -2156,7 +2219,7 @@ mod tests {
     }
 
     #[test]
-    fn test_aggr_filters_term_conjunction() {
+    fn test_aggr_filters_term_formula() {
         use common_function::function::FunctionRef;
         use common_function::function_factory::ScalarFunctionFactory;
         use common_function::scalars::matches_term::MatchesTermFunction;
@@ -2190,10 +2253,13 @@ mod tests {
         let metadata = indexed(false, FulltextBackend::Tantivy);
         let parse =
             |filters: Vec<Expr>| AggrFilters::new(&metadata, &filters).map(|filters| filters.terms);
-        let terms = |positives: &[&str], negatives: &[&str]| {
-            Some(Some(TermConjunction {
+        let terms = |clauses: &[&[&str]], negatives: &[&str]| {
+            Some(Some(TermFormula {
                 column: "k0".to_string(),
-                positives: positives.iter().map(|s| s.to_string()).collect(),
+                clauses: clauses
+                    .iter()
+                    .map(|clause| clause.iter().map(|s| s.to_string()).collect())
+                    .collect(),
                 negatives: negatives.iter().map(|s| s.to_string()).collect(),
             }))
         };
@@ -2205,7 +2271,15 @@ mod tests {
                 term("k0", "b2").and(not(term("k0", "c"))),
                 col("ts").gt_eq(ts),
             ]),
-            terms(&["a", "b2"], &["c"])
+            terms(&[&["a"], &["b2"]], &["c"])
+        );
+        assert_eq!(
+            parse(vec![
+                term("k0", "a")
+                    .or(term("k0", "b").or(term("k0", "c")))
+                    .and(not(term("k0", "d").or(term("k0", "e")))),
+            ]),
+            terms(&[&["a", "b", "c"]], &["d", "e"])
         );
         assert_eq!(parse(vec![col("k0").eq(lit("x"))]), Some(None));
         for filters in [
@@ -2220,11 +2294,32 @@ mod tests {
             vec![term("k0", "a_b")],
             vec![term("k0", "")],
             vec![term("k0", "a"), term("k0", "a b")],
-            // Disjunctions and term calls on the raw column.
-            vec![term("k0", "a").or(term("k0", "b"))],
+            vec![not(term("k0", "a").or(term("k0", "b")))],
+            vec![term("k0", "a").or(not(term("k0", "b")))],
+            vec![term("k0", "a").or(term("v0", "b"))],
+            vec![term("k0", "a").or(col("k0").eq(lit("x")))],
+            vec![term("k0", "a").and(term("k0", "b")).or(term("k0", "c"))],
+            // Term calls on the raw column.
             vec![udf.call(vec![col("k0"), lit("a")])],
         ] {
             assert_eq!(parse(filters.clone()), None, "{filters:?}");
+        }
+        // A row selection keeps conditions on other columns, but the proven
+        // part can't evaluate one on the text column.
+        let select = |filters: Vec<Expr>| selection_terms(&metadata, &filters);
+        let other = col("k1").eq(lit("x")).or(col("v0").gt(lit(1)));
+        assert_eq!(parse(vec![term("k0", "a"), other.clone()]), None);
+        assert_eq!(
+            select(vec![term("k0", "a"), other.clone()]),
+            terms(&[&["a"]], &[]).flatten()
+        );
+        for filters in [
+            vec![term("k0", "a"), col("k0").like(lit("%b%"))],
+            vec![term("k0", "a"), other.clone().or(col("k0").eq(lit("x")))],
+            vec![term("k0", "a").or(other.clone())],
+            vec![not(term("k0", "a")), other],
+        ] {
+            assert_eq!(select(filters.clone()), None, "{filters:?}");
         }
         // The column must have lowered native postings.
         for metadata in [
@@ -2484,7 +2579,7 @@ mod tests {
                     Some((plan.stats.exact_rows?, plan.remaining_file_indices.len()))
                 }
                 Some(MetadataAggr::Exact(_)) => panic!("unexpected exact count"),
-                None => None,
+                Some(MetadataAggr::Uncounted(_)) | None => None,
             }
         };
         // A residual file with an unknown row count is scanned as usual.
@@ -2511,7 +2606,7 @@ mod tests {
                     Some((plan.stats.exact_rows?, plan.remaining_file_indices.len()))
                 }
                 Some(MetadataAggr::Exact(_)) => panic!("memtables must stay residual"),
-                None => None,
+                Some(MetadataAggr::Uncounted(_)) | None => None,
             }
         };
         // The memtable only holds a row at 0, but its container reaches 15,

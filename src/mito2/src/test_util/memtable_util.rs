@@ -16,6 +16,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::ThreadId;
 
 use api::helper::ColumnDataTypeWrapper;
 use api::v1::value::ValueData;
@@ -47,8 +48,9 @@ pub struct EmptyMemtable {
     /// Time range to return.
     time_range: Option<(Timestamp, Timestamp)>,
     possibly_flushed: AtomicBool,
-    /// Sequences of the parts that `write_bulk` got, if the first one must fail.
-    bulk_writes: Option<Mutex<Vec<SequenceNumber>>>,
+    /// Sequences of the parts that `write_bulk` got and the threads that wrote them, if the first
+    /// one must fail.
+    bulk_writes: Option<Mutex<Vec<(SequenceNumber, ThreadId)>>>,
 }
 
 impl EmptyMemtable {
@@ -69,7 +71,14 @@ impl EmptyMemtable {
 
     /// Returns the sequences of the parts that `write_bulk` got, including the failed one.
     pub(crate) fn bulk_writes(&self) -> Vec<SequenceNumber> {
-        self.bulk_writes.as_ref().unwrap().lock().unwrap().clone()
+        let bulk_writes = self.bulk_writes.as_ref().unwrap().lock().unwrap();
+        bulk_writes.iter().map(|(sequence, _)| *sequence).collect()
+    }
+
+    /// Returns the threads that called `write_bulk`, one for each part.
+    pub(crate) fn bulk_write_threads(&self) -> Vec<ThreadId> {
+        let bulk_writes = self.bulk_writes.as_ref().unwrap().lock().unwrap();
+        bulk_writes.iter().map(|(_, thread)| *thread).collect()
     }
 
     /// Attaches the time range to the memtable.
@@ -105,7 +114,7 @@ impl Memtable for EmptyMemtable {
             return Ok(());
         };
         let mut bulk_writes = bulk_writes.lock().unwrap();
-        bulk_writes.push(part.sequence);
+        bulk_writes.push((part.sequence, std::thread::current().id()));
         ensure!(
             bulk_writes.len() > 1,
             UnexpectedSnafu {

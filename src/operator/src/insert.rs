@@ -44,10 +44,10 @@ use catalog::CatalogManagerRef;
 use client::{OutputData, OutputMeta};
 use common_base::readable_size::ReadableSize;
 use common_catalog::consts::{
-    DEFAULT_PRIVATE_SCHEMA_NAME, METRICS_EXEMPLARS_TABLE, PARENT_SPAN_ID_COLUMN,
-    SERVICE_NAME_COLUMN, SPAN_ID_COLUMN, TIMESTAMP_END_COLUMN, TRACE_ID_COLUMN, TRACE_TABLE_NAME,
-    TRACE_TABLE_NAME_SESSION_KEY, default_engine, is_ddl_reserved_table,
-    trace_operations_table_name, trace_services_table_name,
+    DEFAULT_PRIVATE_SCHEMA_NAME, PARENT_SPAN_ID_COLUMN, SERVICE_NAME_COLUMN, SPAN_ID_COLUMN,
+    TIMESTAMP_END_COLUMN, TRACE_ID_COLUMN, TRACE_TABLE_NAME, TRACE_TABLE_NAME_SESSION_KEY,
+    default_engine, is_ddl_reserved_table, metrics_exemplar_table_name,
+    metrics_native_histogram_table_name, trace_operations_table_name, trace_services_table_name,
 };
 use common_event_recorder::DEFAULT_EVENTS_TABLE_NAME;
 use common_frontend::slow_query_event::SLOW_QUERY_TABLE_NAME;
@@ -89,7 +89,7 @@ use store_api::metric_engine_consts::{
 };
 use store_api::mito_engine_options::{
     APPEND_MODE_KEY, COMPACTION_OPTION_KEYS, COMPACTION_TWCS_PREFIX, COMPACTION_TYPE,
-    COMPACTION_TYPE_TWCS, MERGE_MODE_KEY, SST_FORMAT_KEY, TTL_KEY,
+    COMPACTION_TYPE_TWCS, MERGE_MODE_KEY, SKIP_WAL_KEY, SST_FORMAT_KEY, TTL_KEY,
 };
 use store_api::storage::consts::ReservedColumnId;
 use store_api::storage::{RegionId, RegionNumber, TableId};
@@ -452,27 +452,34 @@ impl Inserter {
             return meter_empty_exemplar_write(&ctx).await;
         }
 
-        let resolved_table_ids = self
+        let resolved = self
             .resolve_exemplar_sources(&exemplars, &ctx, sources, statement_executor)
             .await?;
         let mut drops = ExemplarDrops {
             unresolved_source: exemplars
-                .retain(|exemplar| resolved_table_ids.contains_key(exemplar.metric.as_ref())),
+                .retain(|exemplar| resolved.contains_key(exemplar.metric.as_ref())),
             missing_destination_tag: 0,
         };
         if exemplars.is_empty() {
             return Ok(drops.record_on_success(meter_empty_exemplar_write(&ctx).await?));
         }
 
-        let mut schema_requests = RowInsertRequests {
-            inserts: vec![RowInsertRequest {
-                table_name: METRICS_EXEMPLARS_TABLE.to_string(),
+        let groups =
+            exemplars.partition_by_destination(|metric| &resolved[metric].destination_table)?;
+        let resolved_table_ids = resolved
+            .into_iter()
+            .map(|(name, source)| (name, source.table_id))
+            .collect();
+        let mut schema_requests = RowInsertRequests::default();
+        for (name, group) in &groups {
+            schema_requests.inserts.push(RowInsertRequest {
+                table_name: name.clone(),
                 rows: Some(Rows {
-                    schema: exemplars.request_schema()?,
+                    schema: group.request_schema()?,
                     rows: Vec::new(),
                 }),
-            }],
-        };
+            });
+        }
         let CreateAlterTableResult {
             instant_table_ids,
             table_infos,
@@ -484,51 +491,64 @@ impl Inserter {
                 statement_executor,
                 false,
                 false,
-                Some(TimeUnit::Nanosecond),
+                None,
             )
             .await?;
-        let destination = table_infos
-            .values()
-            .next()
-            .cloned()
-            .context(TableNotFoundSnafu {
-                table_name: METRICS_EXEMPLARS_TABLE,
-            })?;
-        let missing_tags = exemplars
-            .distinct_tags()
-            .iter()
-            .filter(|tag| !destination.meta.schema.contains_column(tag.as_str()))
-            .cloned()
-            .collect::<BTreeSet<_>>();
-        if !missing_tags.is_empty() {
-            debug!(
-                "Dropping exemplars with tags {missing_tags:?} missing from {}",
-                destination.name
-            );
-            drops.missing_destination_tag = exemplars.retain(|exemplar| {
-                exemplar
-                    .series_labels
-                    .keys()
-                    .all(|tag| !missing_tags.contains(tag))
-            });
-            if exemplars.is_empty() {
-                return Ok(drops.record_on_success(meter_empty_exemplar_write(&ctx).await?));
+        let mut destinations = table_infos
+            .into_values()
+            .map(|info| (info.name.clone(), info))
+            .collect::<HashMap<_, _>>();
+        let mut outputs = Vec::<Output>::with_capacity(groups.len());
+        for (name, mut group) in groups {
+            let result = async {
+                let destination = destinations
+                    .remove(&name)
+                    .context(TableNotFoundSnafu { table_name: name })?;
+                let schema = &destination.meta.schema;
+                if group
+                    .distinct_tags()
+                    .iter()
+                    .any(|tag| !schema.contains_column(tag))
+                {
+                    drops.missing_destination_tag += group.retain(|exemplar| {
+                        exemplar
+                            .series_labels
+                            .keys()
+                            .all(|tag| schema.contains_column(tag))
+                    });
+                    if group.is_empty() {
+                        return Ok(None);
+                    }
+                }
+                let instant = instant_table_ids.contains(&destination.table_id());
+                self.execute_exemplar_write(
+                    group,
+                    &resolved_table_ids,
+                    destination,
+                    instant,
+                    ctx.clone(),
+                )
+                .await
+                .map(Some)
+            }
+            .await;
+            match result {
+                Ok(Some(output)) => outputs.push(output),
+                Ok(None) => (),
+                Err(error) => {
+                    record_exemplar_failure(&mut outputs, error, &ctx).await?;
+                    break;
+                }
             }
         }
-
-        let output = self
-            .execute_exemplar_write(
-                exemplars,
-                resolved_table_ids,
-                destination,
-                !instant_table_ids.is_empty(),
-                ctx,
-            )
-            .await?;
+        let output = match merge_exemplar_outputs(outputs) {
+            Some(output) => output,
+            None => meter_empty_exemplar_write(&ctx).await?,
+        };
         Ok(drops.record_on_success(output))
     }
 
-    /// Resolves the table ID of every exemplar source that can be written.
+    /// Resolves the pinned ID and exemplar destination of each writable source.
     ///
     /// Sources that are missing, are not logical metric-engine tables, or need new tags while
     /// automatic DDL is disabled are left out of the result.
@@ -538,7 +558,8 @@ impl Inserter {
         ctx: &QueryContextRef,
         sources: &[TableInfoRef],
         statement_executor: &StatementExecutor,
-    ) -> Result<HashMap<String, TableId>> {
+    ) -> Result<HashMap<String, ResolvedExemplarSource>> {
+        let mut resolved = HashMap::new();
         let mut tables = HashMap::new();
         for info in sources.iter().filter(|info| {
             info.catalog_name == ctx.current_catalog() && info.schema_name == ctx.current_schema()
@@ -568,17 +589,21 @@ impl Inserter {
                 tables.insert(name.clone(), table.table_info());
             }
             let info = &tables[name];
-            if info.meta.engine != METRIC_ENGINE_NAME
-                || !info
-                    .meta
-                    .options
-                    .extra_options
-                    .contains_key(LOGICAL_TABLE_METADATA_KEY)
+            if let Some(phy) = info
+                .meta
+                .options
+                .extra_options
+                .get(LOGICAL_TABLE_METADATA_KEY)
+                && info.meta.engine == METRIC_ENGINE_NAME
+                && !phy.is_empty()
             {
-                debug!(
-                    "Dropping exemplars of source {name}, which is not a logical metric-engine table"
+                resolved.insert(
+                    name.clone(),
+                    ResolvedExemplarSource {
+                        table_id: info.table_id(),
+                        destination_table: metrics_exemplar_table_name(phy),
+                    },
                 );
-                tables.remove(name);
             }
         }
 
@@ -587,7 +612,7 @@ impl Inserter {
         for exemplar in exemplars
             .exemplars()
             .iter()
-            .filter(|exemplar| tables.contains_key(exemplar.metric.as_ref()))
+            .filter(|exemplar| resolved.contains_key(exemplar.metric.as_ref()))
         {
             let series_ref: &BTreeMap<String, String> = &exemplar.series_labels;
             if let Some((prev_metric, prev_series)) = last_series
@@ -620,7 +645,7 @@ impl Inserter {
                     debug!(
                         "Dropping exemplars of source {name}, which requires new tags while automatic DDL is disabled"
                     );
-                    tables.remove(&name);
+                    resolved.remove(&name);
                     continue;
                 }
                 alters.push((
@@ -636,16 +661,18 @@ impl Inserter {
             }
         }
         if !alters.is_empty() {
-            if let Some(table) = self
-                .get_table(
-                    ctx.current_catalog(),
-                    &ctx.current_schema(),
-                    METRICS_EXEMPLARS_TABLE,
-                )
-                .await?
-            {
-                // Reject an incompatible destination before changing any source schema.
-                validate_exemplar_table(&table.table_info())?;
+            // Validate all affected destinations before changing any source schema.
+            let destinations = alters
+                .iter()
+                .map(|(_, alter)| &resolved[&alter.table_name].destination_table)
+                .collect::<BTreeSet<_>>();
+            for name in destinations {
+                if let Some(table) = self
+                    .get_table(ctx.current_catalog(), &ctx.current_schema(), name)
+                    .await?
+                {
+                    validate_exemplar_table(&table.table_info())?;
+                }
             }
             statement_executor
                 .alter_logical_tables_with_ids(alters, ctx.clone(), TriggerReason::AutoAlter)
@@ -680,14 +707,9 @@ impl Inserter {
                         ),
                     }
                 );
-                tables.insert(pinned.name.clone(), info);
             }
         }
-
-        Ok(tables
-            .into_iter()
-            .map(|(name, info)| (name, info.table_id()))
-            .collect())
+        Ok(resolved)
     }
 
     /// Meters the exemplar rows before they are persisted or discarded.
@@ -714,7 +736,7 @@ impl Inserter {
     async fn execute_exemplar_write(
         &self,
         exemplars: ExemplarBatch,
-        resolved_table_ids: HashMap<String, TableId>,
+        resolved_table_ids: &HashMap<String, TableId>,
         destination: TableInfoRef,
         is_instant: bool,
         ctx: QueryContextRef,
@@ -727,10 +749,10 @@ impl Inserter {
                 destination.meta.schema.contains_column(tag)
             })?;
             if !has_flow {
-                exemplars.validate_for_destination(&resolved_table_ids, &destination)?;
+                exemplars.validate_for_destination(resolved_table_ids, &destination)?;
             }
             let write_cost = self
-                .meter_exemplars(&exemplars, &resolved_table_ids, &destination, true, &ctx)
+                .meter_exemplars(&exemplars, resolved_table_ids, &destination, true, &ctx)
                 .await?;
             return Ok(Output::new(
                 OutputData::AffectedRows(0),
@@ -751,9 +773,9 @@ impl Inserter {
                 )
                 .await?;
             let batch =
-                exemplars_to_sparse_record_batch(&exemplars, &resolved_table_ids, &destination)?;
+                exemplars_to_sparse_record_batch(&exemplars, resolved_table_ids, &destination)?;
             let write_cost = self
-                .meter_exemplars(&exemplars, &resolved_table_ids, &destination, false, &ctx)
+                .meter_exemplars(&exemplars, resolved_table_ids, &destination, false, &ctx)
                 .await?;
 
             let mut target_ctx = ctx.fork();
@@ -769,10 +791,9 @@ impl Inserter {
             || estimated_exemplar_record_batch_bytes(&exemplars, &destination),
             &ctx,
         )?;
-        let batch =
-            exemplars_to_sparse_record_batch(&exemplars, &resolved_table_ids, &destination)?;
+        let batch = exemplars_to_sparse_record_batch(&exemplars, resolved_table_ids, &destination)?;
         let write_cost = self
-            .meter_exemplars(&exemplars, &resolved_table_ids, &destination, false, &ctx)
+            .meter_exemplars(&exemplars, resolved_table_ids, &destination, false, &ctx)
             .await?;
 
         self.dispatch_sparse_bulk_batch(
@@ -854,9 +875,6 @@ impl Inserter {
         is_single_value: bool,
     ) -> Result<Output> {
         let skip_wal = ctx.skip_wal();
-        let align_time_index_unit =
-            matches!(create_type, AutoCreateTableType::Exemplar).then_some(TimeUnit::Nanosecond);
-
         let batcher = self
             .pending_rows_batcher
             .as_ref()
@@ -882,7 +900,7 @@ impl Inserter {
                 statement_executor,
                 accommodate_existing_schema,
                 is_single_value,
-                align_time_index_unit,
+                None,
             )
             .await?;
 
@@ -1079,30 +1097,15 @@ impl Inserter {
         });
         validate_column_count_match(&requests)?;
 
-        // The selected backing table is needed only by new logical targets.
-        let mut has_new_tables = false;
-        for request in &requests.inserts {
-            if self
-                .get_table(
-                    ctx.current_catalog(),
-                    &ctx.current_schema(),
-                    &request.table_name,
-                )
-                .await?
-                .is_none()
-            {
-                has_new_tables = true;
-                break;
-            }
-        }
-        let new_table_unit = if has_new_tables {
-            let physical = self
-                .create_physical_table_on_demand(&ctx, physical_table.clone(), statement_executor)
-                .await?;
-            table_time_index_unit(&physical)
-        } else {
-            None
-        };
+        let targets = self
+            .resolve_metric_targets(
+                &requests,
+                &ctx,
+                &physical_table,
+                None,
+                Some(statement_executor),
+            )
+            .await?;
         let CreateAlterTableResult {
             instant_table_ids,
             table_infos,
@@ -1110,11 +1113,11 @@ impl Inserter {
             .create_or_alter_tables_on_demand(
                 &mut requests,
                 &ctx,
-                AutoCreateTableType::Logical(physical_table.clone()),
+                AutoCreateTableType::Logical(physical_table),
                 statement_executor,
                 true,
                 true,
-                new_table_unit,
+                Some(&targets),
             )
             .await?;
         if narthex_requested(&ctx) {
@@ -1635,6 +1638,57 @@ pub async fn admit_row_insert_batches(
     .await
 }
 
+/// Keep partial progress for confirmed callers. Other callers receive the dispatch
+/// error only after previously accepted writes settle.
+async fn record_exemplar_failure(
+    outputs: &mut Vec<Output>,
+    error: crate::error::Error,
+    ctx: &QueryContextRef,
+) -> Result<()> {
+    if ctx.confirmed_writes() && !outputs.is_empty() {
+        outputs.push(collect_batcher_outputs(vec![Err(error)], 0, ctx).await?);
+        return Ok(());
+    }
+    for output in outputs.drain(..) {
+        output.write_progress().await;
+    }
+    Err(error)
+}
+
+fn merge_exemplar_outputs(outputs: Vec<Output>) -> Option<Output> {
+    if outputs.len() <= 1 {
+        return outputs.into_iter().next();
+    }
+    let mut rows = 0;
+    let mut sync_rows = 0;
+    let mut meta = OutputMeta::default();
+    for output in outputs {
+        let (count, cost) = output.extract_rows_and_cost();
+        rows += count;
+        meta.cost += cost;
+        if output.meta.write_completions.is_empty() {
+            sync_rows += count;
+        }
+        meta.write_completions.extend(output.meta.write_completions);
+    }
+    // write_progress counts only completions when any are present.
+    if sync_rows > 0 && !meta.write_completions.is_empty() {
+        meta.write_completions
+            .push(common_query::WriteCompletion::with_progress(
+                std::future::ready(common_query::WriteProgress {
+                    affected_rows: sync_rows,
+                    error: None,
+                }),
+            ));
+    }
+    Some(Output::new(OutputData::AffectedRows(rows), meta))
+}
+
+struct ResolvedExemplarSource {
+    table_id: TableId,
+    destination_table: String,
+}
+
 /// Exemplars dropped from one write, by reason, waiting for the write to succeed.
 struct ExemplarDrops {
     unresolved_source: usize,
@@ -2127,7 +2181,7 @@ impl Inserter {
     /// remote write. This will modify the `RowInsertRequests` in place.
     /// `is_single_value` indicates whether the default schema only contains single value column so we can accommodate it.
     ///
-    /// `align_time_index_unit` supplies the selected physical table's time-index
+    /// `targets` supplies each selected physical table's time-index
     /// unit for new logical tables. Existing logical targets always use their
     /// own unit, even when this argument is `None` because no new target needs
     /// the selected backing table. Rows for a new table keep their unit until
@@ -2142,7 +2196,7 @@ impl Inserter {
         statement_executor: &StatementExecutor,
         accommodate_existing_schema: bool,
         is_single_value: bool,
-        align_time_index_unit: Option<TimeUnit>,
+        targets: Option<&LogicalCreateTargets>,
     ) -> Result<CreateAlterTableResult> {
         let is_exemplar = matches!(&auto_create_table_type, AutoCreateTableType::Exemplar);
         let _timer = crate::metrics::CREATE_ALTER_ON_DEMAND
@@ -2154,6 +2208,7 @@ impl Inserter {
         let auto_create_disabled_reason = self.auto_create_disabled_reason(ctx)?;
         let mut table_infos = HashMap::new();
         let mut create_tables = vec![];
+        let mut queued_creates = HashSet::new();
         let mut alter_tables = vec![];
         let mut need_refresh_table_infos = HashSet::new();
         let mut instant_table_ids = HashSet::new();
@@ -2166,9 +2221,23 @@ impl Inserter {
             // Mixed batches need a per-table decision so an exempt table cannot authorize others.
             let auto_create_allowed = auto_create_disabled_reason.is_none()
                 || Self::is_auto_create_exempt_private_table(&schema, &req.table_name);
-            match self.get_table(catalog, &schema, &req.table_name).await? {
+            let table = match targets.and_then(|targets| targets.observations.get(&req.table_name))
+            {
+                Some(Some(table)) => Some(table.clone()),
+                // Only deferred CREATE IF NOT EXISTS reads back the catalog winner.
+                Some(None)
+                    if auto_create_allowed && !is_ddl_reserved_table(&schema, &req.table_name) =>
+                {
+                    None
+                }
+                _ => self.get_table(catalog, &schema, &req.table_name).await?,
+            };
+            match table {
                 Some(table) => {
                     let table_info = table.table_info();
+                    if targets.is_some() {
+                        ensure_logical_destination(!table_info.is_physical_table())?;
+                    }
                     if matches!(auto_create_table_type, AutoCreateTableType::Exemplar) {
                         validate_exemplar_table(&table_info)?;
                     }
@@ -2178,7 +2247,9 @@ impl Inserter {
                     if table_info.is_ttl_instant_table() {
                         instant_table_ids.insert(table_info.table_id());
                     }
-                    let rows = req.rows.as_mut().unwrap();
+                    let rows = req.rows.as_mut().context(InvalidInsertRequestSnafu {
+                        reason: "missing insert rows",
+                    })?;
                     // Metric path: an existing destination table keeps its
                     // own time index unit (it may be bound to another
                     // physical table than the one selected by this request).
@@ -2237,24 +2308,40 @@ impl Inserter {
                 }
                 None => {
                     // The first request for a missing table defines its CREATE.
-                    if !create_tables
-                        .iter()
-                        .any(|expr: &CreateTableExpr| expr.table_name == req.table_name)
-                    {
+                    if queued_creates.insert(req.table_name.as_str()) {
                         let semantic_index = per_table_semantics
                             .get_or_insert_with(|| parse_per_table_semantic_index(ctx))
                             .as_ref();
+                        let schema = &req
+                            .rows
+                            .as_ref()
+                            .context(InvalidInsertRequestSnafu {
+                                reason: "missing insert rows",
+                            })?
+                            .schema;
+                        let logical;
+                        let (create_type, unit) = if let Some(targets) = targets {
+                            let target =
+                                targets.target_for(classify_metric_sample_kind(schema)?)?;
+                            logical = AutoCreateTableType::Logical(target.physical_table.clone());
+                            (&logical, target.time_index_unit)
+                        } else {
+                            (
+                                &auto_create_table_type,
+                                is_exemplar.then_some(TimeUnit::Nanosecond),
+                            )
+                        };
                         let mut create_expr = self.get_create_table_expr_on_demand(
                             &req.table_name,
-                            &req.rows.as_ref().unwrap().schema,
-                            &auto_create_table_type,
+                            schema,
+                            create_type,
                             ctx,
                             semantic_index,
                         )?;
                         // Metric path: a new table uses the selected physical
                         // table's unit. The rows keep their own unit until the
                         // table that exists after the CREATE is known.
-                        if let Some(physical_unit) = align_time_index_unit {
+                        if let Some(physical_unit) = unit {
                             set_time_index_unit(&mut create_expr, physical_unit);
                         }
                         create_tables.push(create_expr);
@@ -2271,10 +2358,26 @@ impl Inserter {
                     // Creates logical tables in batch. They are read back from the
                     // catalog, so a table that a concurrent writer created comes
                     // with its actual schema.
-                    let tables = self
-                        .create_logical_tables(create_tables, ctx, statement_executor)
+                    let mut groups = BTreeMap::<String, Vec<_>>::new();
+                    for expr in create_tables {
+                        groups
+                            .entry(
+                                expr.table_options
+                                    .get(LOGICAL_TABLE_METADATA_KEY)
+                                    .cloned()
+                                    .context(crate::error::UnexpectedSnafu {
+                                        violated: "missing physical table for logical metric",
+                                    })?,
+                            )
+                            .or_default()
+                            .push(expr);
+                    }
+                    let tables =
+                        future::try_join_all(groups.into_values().map(|group| {
+                            self.create_logical_tables(group, ctx, statement_executor)
+                        }))
                         .await?;
-                    for table in tables {
+                    for table in tables.into_iter().flatten() {
                         created_tables.insert(table.table_info().name.clone(), table);
                     }
                 }
@@ -2435,7 +2538,12 @@ impl Inserter {
                 .context(TableNotFoundSnafu {
                     table_name: &req.table_name,
                 })?;
-            let rows = req.rows.as_mut().unwrap();
+            let rows = req.rows.as_mut().context(InvalidInsertRequestSnafu {
+                reason: "missing insert rows",
+            })?;
+            if targets.is_some() {
+                ensure_logical_destination(!table.table_info().is_physical_table())?;
+            }
             // Metric path: convert the rows once, to the unit of the table that
             // exists after the CREATE.
             if matches!(auto_create_table_type, AutoCreateTableType::Logical(_))
@@ -2539,47 +2647,254 @@ impl Inserter {
         physical_table: String,
         statement_executor: &StatementExecutor,
     ) -> Result<TableRef> {
-        let table = self
-            .get_or_create_physical_table(ctx, physical_table, statement_executor)
+        let existing = self
+            .get_table(
+                ctx.current_catalog(),
+                &ctx.current_schema(),
+                &physical_table,
+            )
             .await?;
-        // Also covers a table another request created concurrently without Narthex.
-        if narthex_requested(ctx) {
-            ensure_narthex_physical_table(&table.table_info())?;
-        }
+        let table = match existing {
+            Some(table) => table,
+            None => {
+                let target = resolve_metric_physical_target(
+                    &physical_table,
+                    None,
+                    narthex_requested(ctx),
+                    MetricSampleKind::Float,
+                )?;
+                self.create_metric_physical_table(ctx, &target, None, statement_executor)
+                    .await?
+            }
+        };
+        resolve_metric_physical_target(
+            &physical_table,
+            Some(&table),
+            narthex_requested(ctx),
+            MetricSampleKind::Float,
+        )?;
         Ok(table)
     }
 
-    /// Rejects an `experimental_narthex` write when the selected physical table
-    /// or an existing destination's physical table is not stored in Narthex.
-    /// A missing physical table passes: it is created with Narthex storage.
+    /// Validates Narthex routing, including [metrics_native_histogram_table_name],
+    /// before Prometheus remote write dispatches any batch, short-circuiting non-Narthex
+    /// selections and Auto-mode scalar-only writes to an existing float Narthex table.
     pub async fn ensure_narthex_metric_targets(
         &self,
         requests: &RowInsertRequests,
         ctx: &QueryContextRef,
         physical_table: &str,
     ) -> Result<()> {
-        if !narthex_requested(ctx) {
-            return Ok(());
-        }
-        let mut destinations = Vec::new();
-        for request in &requests.inserts {
-            if let Some(table) = self
-                .get_table(
-                    ctx.current_catalog(),
-                    &ctx.current_schema(),
-                    &request.table_name,
-                )
+        let base = if narthex_requested(ctx) {
+            None
+        } else {
+            let Some(table) = self
+                .get_table(ctx.current_catalog(), &ctx.current_schema(), physical_table)
                 .await?
+            else {
+                return Ok(());
+            };
+            let info = table.table_info();
+            if info.meta.engine != METRIC_ENGINE_NAME
+                || !info.meta.options.is_narthex_physical_table()
             {
-                destinations.push(table.table_info());
+                return Ok(());
+            }
+            let (has_histogram, _) = classify_table_field_kinds(&info);
+            if !has_histogram {
+                let mut scalar_only = true;
+                for req in &requests.inserts {
+                    let Some(rows) = req.rows.as_ref().filter(|rows| !rows.rows.is_empty()) else {
+                        continue;
+                    };
+                    ensure_logical_destination(req.table_name != physical_table)?;
+                    if classify_metric_sample_kind(&rows.schema)? != MetricSampleKind::Float {
+                        scalar_only = false;
+                        break;
+                    }
+                }
+                if scalar_only {
+                    return Ok(());
+                }
+            }
+            Some(table)
+        };
+        self.resolve_metric_targets(requests, ctx, physical_table, base, None)
+            .await?;
+        Ok(())
+    }
+
+    /// Resolves physical target tables for logical metric writes, creating missing
+    /// physical tables when `executor` is [`Some`] or running as a read-only
+    /// protocol preflight when `executor` is [`None`].
+    async fn resolve_metric_targets(
+        &self,
+        requests: &RowInsertRequests,
+        ctx: &QueryContextRef,
+        name: &str,
+        base: Option<TableRef>,
+        executor: Option<&StatementExecutor>,
+    ) -> Result<LogicalCreateTargets> {
+        let catalog = ctx.current_catalog();
+        let schema = ctx.current_schema();
+        let requested = narthex_requested(ctx);
+        let mut observations: HashMap<String, Option<TableRef>> = HashMap::new();
+        let mut missing = HashMap::new();
+        let mut needs_float = false;
+        let mut needs_histogram = false;
+        for request in &requests.inserts {
+            let Some(rows) = request.rows.as_ref().filter(|rows| !rows.rows.is_empty()) else {
+                continue;
+            };
+            let metric = request.table_name.as_str();
+            let table = match observations.get(metric) {
+                Some(table) => table,
+                None => observations
+                    .entry(metric.to_string())
+                    .or_insert(self.get_table(catalog, &schema, metric).await?),
+            };
+            if let Some(table) = table {
+                ensure_logical_destination(!table.table_info().is_physical_table())?;
+                continue;
+            }
+            let kind = classify_metric_sample_kind(&rows.schema)?;
+            ensure!(
+                missing.insert(metric, kind).is_none_or(|old| old == kind),
+                InvalidInsertRequestSnafu {
+                    reason: format!(
+                        "Table `{metric}` cannot mix native histogram and float sample fields"
+                    )
+                }
+            );
+            match kind {
+                MetricSampleKind::Float => needs_float = true,
+                MetricSampleKind::NativeHistogram => needs_histogram = true,
             }
         }
-        self.ensure_narthex_backing(
-            ctx,
-            Some(physical_table),
-            destinations.iter().map(|info| info.as_ref()),
-        )
-        .await
+        if requested && executor.is_none() {
+            let destinations = observations
+                .values()
+                .flatten()
+                .map(|table| table.table_info())
+                .collect::<Vec<_>>();
+            self.ensure_narthex_backing(
+                ctx,
+                missing.is_empty().then_some(name),
+                destinations.iter().map(AsRef::as_ref),
+            )
+            .await?;
+        }
+        if missing.is_empty() {
+            let mut targets = LogicalCreateTargets::default();
+            if executor.is_some() {
+                targets.observations = observations;
+            }
+            return Ok(targets);
+        }
+        let mut base = match base {
+            Some(table) => Some(table),
+            None => self.get_table(catalog, &schema, name).await?,
+        };
+        let resolve = |base: Option<&TableRef>, sample| {
+            let target = resolve_metric_physical_target(name, base, requested, sample)?;
+            ensure_logical_destination(!missing.contains_key(target.physical_table.as_str()))?;
+            Ok::<_, crate::error::Error>(target)
+        };
+        let resolve_all = |base: Option<&TableRef>| -> Result<LogicalCreateTargets> {
+            let float = needs_float
+                .then(|| resolve(base, MetricSampleKind::Float))
+                .transpose()?;
+            let histogram = needs_histogram
+                .then(|| resolve(base, MetricSampleKind::NativeHistogram))
+                .transpose()?;
+            if let (Some(float), Some(histogram)) = (&float, &histogram)
+                && float.physical_table == histogram.physical_table
+                && float.kind != histogram.kind
+            {
+                return InvalidInsertRequestSnafu {
+                    reason: format!("Physical table `{name}` cannot store both float and native histogram samples in Narthex; select a different float physical table"),
+                }.fail();
+            }
+            Ok(LogicalCreateTargets {
+                observations: HashMap::new(),
+                float,
+                histogram,
+            })
+        };
+        let mut targets = resolve_all(base.as_ref())?;
+        let mut physical_created = false;
+        let lookup_companion = async |target: &PhysicalCreateTarget| -> Result<Option<TableRef>> {
+            let table = self
+                .get_table(catalog, &schema, &target.physical_table)
+                .await?;
+            if let Some(table) = &table {
+                validate_narthex_histogram_physical_table(&table.table_info())?;
+            }
+            Ok(table)
+        };
+        // Check collisions before a mixed batch creates its scalar table.
+        let mut existing_companion = if let Some(target) = &targets.histogram
+            && target.physical_table != name
+        {
+            lookup_companion(target).await?
+        } else {
+            None
+        };
+        // Re-resolve against the catalog winner. Auto may have lost to a Narthex writer.
+        if base.is_none()
+            && let Some(selected) = targets.float.as_ref().or(targets.histogram.as_ref())
+            && selected.physical_table == name
+            && let Some(executor) = executor
+        {
+            base = Some(
+                self.create_metric_physical_table(ctx, selected, None, executor)
+                    .await?,
+            );
+            physical_created = true;
+            let resolved = resolve_all(base.as_ref())?;
+            if !requested
+                && let Some(target) = &resolved.histogram
+                && target.physical_table != name
+            {
+                existing_companion = lookup_companion(target).await?;
+            }
+            targets = resolved;
+        }
+        if let Some(target) = &mut targets.histogram
+            && target.physical_table != name
+        {
+            let table = match existing_companion {
+                Some(table) => table,
+                None => {
+                    let Some(executor) = executor else {
+                        return Ok(targets);
+                    };
+                    let created = self
+                        .create_metric_physical_table(
+                            ctx,
+                            target,
+                            base.as_ref().map(|t| t.table_info()),
+                            executor,
+                        )
+                        .await?;
+                    physical_created = true;
+                    validate_narthex_histogram_physical_table(&created.table_info())?;
+                    created
+                }
+            };
+            target.time_index_unit = table_time_index_unit(&table);
+            if base.is_none()
+                && executor.is_some()
+                && let Some(winner) = self.get_table(catalog, &schema, name).await?
+            {
+                ensure_narthex_physical_table(&winner.table_info())?;
+            }
+        }
+        // Physical DDL can invalidate even previously existing destinations.
+        if executor.is_some() && !physical_created {
+            targets.observations = observations;
+        }
+        Ok(targets)
     }
 
     async fn ensure_narthex_backing<'a>(
@@ -2617,22 +2932,16 @@ impl Inserter {
         Ok(())
     }
 
-    async fn get_or_create_physical_table(
+    async fn create_metric_physical_table(
         &self,
         ctx: &QueryContextRef,
-        physical_table: String,
+        target: &PhysicalCreateTarget,
+        base: Option<TableInfoRef>,
         statement_executor: &StatementExecutor,
     ) -> Result<TableRef> {
         let catalog_name = ctx.current_catalog();
         let schema_name = ctx.current_schema();
-
-        if let Some(table) = self
-            .get_table(catalog_name, &schema_name, &physical_table)
-            .await?
-        {
-            return Ok(table);
-        }
-
+        let physical_table = target.physical_table.as_str();
         // Gate here too, otherwise a disabled switch would still leak the physical table.
         if let Some(disabled_reason) = self.auto_create_disabled_reason(ctx)? {
             return InvalidInsertRequestSnafu {
@@ -2643,33 +2952,25 @@ impl Inserter {
             .fail();
         }
 
-        let table_reference = TableReference::full(catalog_name, &schema_name, &physical_table);
-        debug!("Ensuring physical metric table `{table_reference}` exists for insert");
-
-        let create_table_expr = &mut build_metric_physical_create_table_expr(
-            &table_reference,
-            self.auto_create_physical_table_timestamp_unit,
-            narthex_requested(ctx),
-        )?;
-        apply_retention_ttl_hint(&mut create_table_expr.table_options, ctx);
-
-        // create physical table
-        let res = statement_executor
-            .create_table_inner(
-                create_table_expr,
-                None,
-                ctx.clone(),
-                TriggerReason::AutoCreate,
-            )
-            .await;
-
-        match res {
-            Ok(table) => Ok(table),
-            Err(err) => {
-                error!(err; "Failed to create table {table_reference}");
-                Err(err)
-            }
-        }
+        let table = TableReference::full(catalog_name, &schema_name, physical_table);
+        let unit = self.auto_create_physical_table_timestamp_unit;
+        let mut expr = if target.kind == MetricPhysicalSchemaKind::NarthexHistogram {
+            build_companion_histogram_create_table_expr(&table, base.as_deref(), unit, ctx)?
+        } else {
+            let mut expr =
+                build_metric_physical_create_table_expr_with_kind(&table, unit, target.kind)?;
+            apply_retention_ttl_hint(&mut expr.table_options, ctx);
+            expr
+        };
+        statement_executor
+            .create_table_inner(&mut expr, None, ctx.clone(), TriggerReason::AutoCreate)
+            .await?;
+        // CREATE IF NOT EXISTS can return local metadata with a concurrent winner's id.
+        self.get_table(catalog_name, &schema_name, physical_table)
+            .await?
+            .context(TableNotFoundSnafu {
+                table_name: physical_table,
+            })
     }
 
     async fn get_table(
@@ -2982,21 +3283,26 @@ fn single_request_field_column(request_schema: &[ColumnSchema]) -> Option<&Colum
     fields.next().is_none().then_some(first)
 }
 
+/// Returns whether `col` carries the native histogram struct schema,
+/// short-circuiting non-struct columns before cloning `datatype_extension`.
 fn is_native_histogram_request_column(col: &ColumnSchema) -> bool {
-    api::helper::is_column_type_value_eq(
-        col.datatype,
-        col.datatype_extension.clone(),
-        native_histogram_value_type(),
-    )
+    col.datatype == ColumnDataType::Struct as i32
+        && api::helper::is_column_type_value_eq(
+            col.datatype,
+            col.datatype_extension.clone(),
+            native_histogram_value_type(),
+        )
 }
 
 /// Returns the table's time index unit, if any. A metric table without a
 /// timestamp column is left alone by the unit alignment: the metric engine
 /// rejects it anyway.
 fn table_time_index_unit(table: &TableRef) -> Option<TimeUnit> {
-    table
-        .table_info()
-        .meta
+    table_info_time_index_unit(&table.table_info())
+}
+
+fn table_info_time_index_unit(info: &TableInfo) -> Option<TimeUnit> {
+    info.meta
         .schema
         .timestamp_column()
         .and_then(|col| col.data_type.as_timestamp().map(|ts| ts.unit()))
@@ -3088,7 +3394,9 @@ fn single_table_field_column(table: &TableRef) -> Option<datatypes::schema::Colu
 
 fn validate_column_count_match(requests: &RowInsertRequests) -> Result<()> {
     for request in &requests.inserts {
-        let rows = request.rows.as_ref().unwrap();
+        let rows = request.rows.as_ref().context(InvalidInsertRequestSnafu {
+            reason: "missing insert rows",
+        })?;
         let column_count = rows.schema.len();
         rows.rows.iter().try_for_each(|r| {
             ensure!(
@@ -3143,7 +3451,8 @@ pub fn validate_exemplar_table(table: &TableInfo) -> Result<()> {
                 .is_some_and(|v| v.eq_ignore_ascii_case("sparse")),
         InvalidInsertRequestSnafu {
             reason: format!(
-                "{METRICS_EXEMPLARS_TABLE} requires Mito, append_mode=true and primary_key_encoding=sparse"
+                "{} requires Mito, append_mode=true and primary_key_encoding=sparse",
+                table.name
             )
         }
     );
@@ -3443,8 +3752,29 @@ pub fn apply_per_table_semantic_options(
     }
 }
 
-/// Builds a `CreateTableExpr` for an auto-created physical metric table with
-/// the given time index unit and the float (`greptime_value`) sample field.
+/// Physical metric table schema layout determined by the underlying storage format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetricPhysicalSchemaKind {
+    /// Parquet physical table carrying both float (`greptime_value`) and native
+    /// histogram (`greptime_native_histogram`) sample fields.
+    ParquetBoth,
+    /// Single-field Narthex physical table carrying float (`greptime_value`) samples.
+    NarthexFloat,
+    /// Single-field Narthex table for native histograms, either the scalar table's
+    /// [metrics_native_histogram_table_name] or an explicitly selected histogram table.
+    NarthexHistogram,
+}
+
+/// Returns whether a normalized [RowInsertRequest] carries a single native histogram field.
+pub fn is_native_histogram_row_insert_request(req: &RowInsertRequest) -> bool {
+    req.rows
+        .as_ref()
+        .and_then(|rows| single_request_field_column(&rows.schema))
+        .is_some_and(is_native_histogram_request_column)
+}
+
+/// Builds a [CreateTableExpr] for an auto-created physical metric table with
+/// the given [TimeUnit] and the float (`greptime_value`) sample field.
 /// A Parquet table also gets the native histogram (`greptime_native_histogram`)
 /// field; Narthex storage accepts only one value field.
 pub fn build_metric_physical_create_table_expr(
@@ -3452,23 +3782,41 @@ pub fn build_metric_physical_create_table_expr(
     unit: TimeUnit,
     narthex: bool,
 ) -> Result<CreateTableExpr> {
-    let mut default_schema = vec![
-        ColumnSchema {
-            column_name: greptime_timestamp().to_string(),
-            datatype: api::helper::timestamp_datatype(unit) as _,
-            semantic_type: SemanticType::Timestamp as _,
-            datatype_extension: None,
-            options: None,
+    build_metric_physical_create_table_expr_with_kind(
+        table,
+        unit,
+        if narthex {
+            MetricPhysicalSchemaKind::NarthexFloat
+        } else {
+            MetricPhysicalSchemaKind::ParquetBoth
         },
-        ColumnSchema {
+    )
+}
+
+/// Builds a metric physical [CreateTableExpr] with the sample fields supported by `kind`
+/// ([MetricPhysicalSchemaKind]).
+pub fn build_metric_physical_create_table_expr_with_kind(
+    table: &TableReference<'_>,
+    unit: TimeUnit,
+    kind: MetricPhysicalSchemaKind,
+) -> Result<CreateTableExpr> {
+    let mut default_schema = vec![ColumnSchema {
+        column_name: greptime_timestamp().to_string(),
+        datatype: api::helper::timestamp_datatype(unit) as _,
+        semantic_type: SemanticType::Timestamp as _,
+        datatype_extension: None,
+        options: None,
+    }];
+    if kind != MetricPhysicalSchemaKind::NarthexHistogram {
+        default_schema.push(ColumnSchema {
             column_name: greptime_value().to_string(),
             datatype: ColumnDataType::Float64 as _,
             semantic_type: SemanticType::Field as _,
             datatype_extension: None,
             options: None,
-        },
-    ];
-    if !narthex {
+        });
+    }
+    if kind != MetricPhysicalSchemaKind::NarthexFloat {
         default_schema.push(native_histogram_column_schema().map_err(|err| {
             InvalidInsertRequestSnafu {
                 reason: err.to_string(),
@@ -3481,12 +3829,228 @@ pub fn build_metric_physical_create_table_expr(
     create_table_expr
         .table_options
         .insert(PHYSICAL_TABLE_METADATA_KEY.to_string(), "true".to_string());
-    if narthex {
+    if kind != MetricPhysicalSchemaKind::ParquetBoth {
         create_table_expr
             .table_options
             .insert(SST_FORMAT_KEY.to_string(), NARTHEX_SST_FORMAT.to_string());
     }
     Ok(create_table_expr)
+}
+
+/// Sample value family carried by a single-value metric write request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum MetricSampleKind {
+    /// Scalar `Float64` sample (`greptime_value`).
+    Float,
+    /// Prometheus/OTLP native histogram struct sample (`greptime_native_histogram`).
+    NativeHistogram,
+}
+
+struct PhysicalCreateTarget {
+    physical_table: String,
+    time_index_unit: Option<TimeUnit>,
+    kind: MetricPhysicalSchemaKind,
+}
+
+#[derive(Default)]
+struct LogicalCreateTargets {
+    observations: HashMap<String, Option<TableRef>>,
+    float: Option<PhysicalCreateTarget>,
+    histogram: Option<PhysicalCreateTarget>,
+}
+
+impl LogicalCreateTargets {
+    fn target_for(&self, kind: MetricSampleKind) -> Result<&PhysicalCreateTarget> {
+        match kind {
+            MetricSampleKind::Float => self.float.as_ref(),
+            MetricSampleKind::NativeHistogram => self.histogram.as_ref(),
+        }
+        .context(crate::error::TableUnavailableSnafu {
+            reason: "metric destination disappeared during creation; retry the write",
+        })
+    }
+}
+
+/// Resolves the target physical metric table name and [MetricPhysicalSchemaKind] for
+/// `sample`. Narthex histograms use [metrics_native_histogram_table_name] unless
+/// the selected table already stores histograms. The caller looks up redirected targets.
+fn resolve_metric_physical_target(
+    name: &str,
+    base: Option<&TableRef>,
+    requested: bool,
+    sample: MetricSampleKind,
+) -> Result<PhysicalCreateTarget> {
+    ensure!(
+        !name.is_empty(),
+        crate::error::InvalidTableNameSnafu { table_name: name }
+    );
+    let mut physical_table = name.to_string();
+    let mut kind = MetricPhysicalSchemaKind::ParquetBoth;
+    let mut narthex = requested;
+    let mut stores_histogram = false;
+    if let Some(table) = base {
+        let info = table.table_info();
+        ensure!(
+            info.meta.engine == METRIC_ENGINE_NAME && info.is_physical_table(),
+            InvalidInsertRequestSnafu {
+                reason: format!("Selected physical table `{name}` is not a physical metric table")
+            }
+        );
+        if requested {
+            ensure_narthex_physical_table(&info)?;
+        }
+        narthex = info.meta.options.is_narthex_physical_table();
+        if narthex && let fields @ (true, _) = classify_table_field_kinds(&info) {
+            stores_histogram = true;
+            ensure!(
+                sample == MetricSampleKind::NativeHistogram,
+                InvalidInsertRequestSnafu {
+                    reason: format!(
+                        "Physical table `{name}` stores native histograms and cannot host float logical tables; target a float physical table instead"
+                    )
+                }
+            );
+            validate_histogram_fields(&info, fields)?;
+        }
+    }
+    if narthex {
+        kind = match sample {
+            MetricSampleKind::Float => MetricPhysicalSchemaKind::NarthexFloat,
+            MetricSampleKind::NativeHistogram => {
+                if !stores_histogram {
+                    physical_table = metrics_native_histogram_table_name(name);
+                }
+                MetricPhysicalSchemaKind::NarthexHistogram
+            }
+        };
+    }
+    Ok(PhysicalCreateTarget {
+        physical_table,
+        kind,
+        time_index_unit: base.and_then(table_time_index_unit),
+    })
+}
+
+fn build_companion_histogram_create_table_expr(
+    table: &TableReference<'_>,
+    base: Option<&TableInfo>,
+    default_unit: TimeUnit,
+    ctx: &QueryContextRef,
+) -> Result<CreateTableExpr> {
+    let unit = base
+        .and_then(table_info_time_index_unit)
+        .unwrap_or(default_unit);
+    let mut expr = build_metric_physical_create_table_expr_with_kind(
+        table,
+        unit,
+        MetricPhysicalSchemaKind::NarthexHistogram,
+    )?;
+    let opts = &mut expr.table_options;
+    if let Some(ttl) = base
+        .and_then(|info| info.meta.options.ttl)
+        .filter(|ttl| !ttl.is_instant())
+    {
+        opts.insert(TTL_KEY.into(), ttl.to_string());
+    } else {
+        apply_retention_ttl_hint(opts, ctx);
+    }
+    if let Some(info) = base {
+        let options = &info.meta.options;
+        if options.skip_wal {
+            opts.insert(SKIP_WAL_KEY.into(), "true".into());
+        }
+        for key in COMPACTION_OPTION_KEYS
+            .into_iter()
+            .chain([APPEND_MODE_KEY, MERGE_MODE_KEY])
+        {
+            if let Some(value) = options.extra_options.get(key) {
+                opts.insert(key.into(), value.clone());
+            }
+        }
+    }
+    Ok(expr)
+}
+
+fn classify_metric_sample_kind(schema: &[ColumnSchema]) -> Result<MetricSampleKind> {
+    let mut fields = schema
+        .iter()
+        .filter(|col| col.semantic_type == SemanticType::Field as i32);
+    if fields.any(is_native_histogram_request_column) {
+        ensure!(
+            single_request_field_column(schema).is_some(),
+            InvalidInsertRequestSnafu {
+                reason: "cannot mix native histogram and float sample fields"
+            }
+        );
+        Ok(MetricSampleKind::NativeHistogram)
+    } else {
+        Ok(MetricSampleKind::Float)
+    }
+}
+
+fn classify_table_field_kinds(info: &TableInfo) -> (bool, bool) {
+    let cols = info.meta.schema.column_schemas();
+    let mut is_pk = vec![false; cols.len()];
+    for &idx in &info.meta.primary_key_indices {
+        if let Some(slot) = is_pk.get_mut(idx) {
+            *slot = true;
+        }
+    }
+    let (mut has_histogram, mut has_non_histogram) = (false, false);
+    for (idx, col) in cols.iter().enumerate() {
+        if is_pk[idx] || col.is_time_index() {
+            continue;
+        }
+        let histogram = is_native_histogram_value_type(&col.data_type);
+        has_histogram |= histogram;
+        has_non_histogram |= !histogram;
+    }
+    (has_histogram, has_non_histogram)
+}
+
+fn validate_narthex_histogram_physical_table(info: &TableInfo) -> Result<()> {
+    validate_histogram_fields(info, classify_table_field_kinds(info))
+}
+
+fn validate_histogram_fields(
+    info: &TableInfo,
+    (has_histogram, has_non_histogram): (bool, bool),
+) -> Result<()> {
+    let conflict = if info.meta.engine != METRIC_ENGINE_NAME || !info.is_physical_table() {
+        "is not a physical metric table"
+    } else if !info.meta.options.is_narthex_physical_table() {
+        "does not use Narthex storage"
+    } else if !has_histogram {
+        "has no native histogram field"
+    } else if has_non_histogram {
+        "contains a non-histogram field"
+    } else if info
+        .meta
+        .schema
+        .column_schema_by_name(greptime_native_histogram())
+        .is_none_or(|col| !is_native_histogram_value_type(&col.data_type))
+    {
+        "does not expose `greptime_native_histogram`"
+    } else {
+        return Ok(());
+    };
+    InvalidInsertRequestSnafu {
+        reason: format!(
+            "Physical table `{}` {conflict}; select another table with an explicit physical_table override",
+            info.name
+        ),
+    }
+    .fail()
+}
+
+fn ensure_logical_destination(valid: bool) -> Result<()> {
+    ensure!(
+        valid,
+        InvalidInsertRequestSnafu {
+            reason: "direct writes to a physical metric table are forbidden"
+        }
+    );
+    Ok(())
 }
 
 const NARTHEX_SST_FORMAT: &str = "narthex";
@@ -3496,14 +4060,8 @@ fn narthex_requested(ctx: &QueryContextRef) -> bool {
 }
 
 fn ensure_narthex_physical_table(info: &TableInfo) -> Result<()> {
-    let narthex = info
-        .meta
-        .options
-        .extra_options
-        .get(SST_FORMAT_KEY)
-        .is_some_and(|format| format.eq_ignore_ascii_case(NARTHEX_SST_FORMAT));
     ensure!(
-        narthex,
+        info.meta.engine == METRIC_ENGINE_NAME && info.meta.options.is_narthex_physical_table(),
         InvalidInsertRequestSnafu {
             reason: format!(
                 "Physical table `{}` does not use Narthex storage; \
@@ -4238,8 +4796,7 @@ mod tests {
         Datanode, DatanodeManager, DatanodeRef, FlownodeManager, FlownodeRef,
     };
     use common_meta::test_util::{MockDatanodeManager, MockFlownodeHandler, MockFlownodeManager};
-    use common_query::native_histogram::NATIVE_HISTOGRAM_FIELD;
-    use common_query::prelude::{greptime_native_histogram, set_default_prefix};
+    use common_query::prelude::greptime_native_histogram;
     use datatypes::data_type::ConcreteDataType;
     use datatypes::schema::ColumnSchema;
     use moka::future::Cache;
@@ -4560,10 +5117,11 @@ mod tests {
 
     #[test]
     fn test_native_histogram_detection_survives_prefix_change() {
-        set_default_prefix(Some("custom")).unwrap();
+        // Model a persisted schema from before the prefix changed without mutating global state.
+        let stored_field = "legacy_native_histogram";
         let table = make_table_ref_with_schema(
             "custom_timestamp",
-            NATIVE_HISTOGRAM_FIELD,
+            stored_field,
             native_histogram_value_type().clone(),
         );
         let (datatype, datatype_extension) =
@@ -4571,7 +5129,7 @@ mod tests {
                 .unwrap()
                 .into_parts();
         let incoming_hist_field = greptime_native_histogram();
-        assert_ne!(incoming_hist_field, NATIVE_HISTOGRAM_FIELD);
+        assert_ne!(incoming_hist_field, stored_field);
 
         let mut histogram_schema = vec![
             time_index_column_schema(greptime_timestamp(), ColumnDataType::TimestampMillisecond),
@@ -4586,7 +5144,7 @@ mod tests {
         accommodate_existing_table_schema(&mut histogram_schema, &table, true, true).unwrap();
         assert_eq!(
             schema_column_names(&histogram_schema),
-            vec!["custom_timestamp", NATIVE_HISTOGRAM_FIELD]
+            vec!["custom_timestamp", stored_field]
         );
 
         let mut float_schema = vec![
@@ -4890,7 +5448,7 @@ mod tests {
         let mut info = TableInfoBuilder::default()
             .table_id(id)
             .table_version(0)
-            .name(METRICS_EXEMPLARS_TABLE)
+            .name(metrics_exemplar_table_name("phy"))
             .catalog_name(catalog)
             .schema_name(schema)
             .meta(
@@ -5564,7 +6122,7 @@ mod tests {
             let ex_out = inserter
                 .execute_exemplar_write(
                     ex_batch.clone(),
-                    resolved.clone(),
+                    &resolved,
                     exemplar_info.clone(),
                     false,
                     ex_ctx.clone(),
@@ -5582,7 +6140,7 @@ mod tests {
             }
             meter.reject.store(true, Ordering::Relaxed);
             let rejected = inserter
-                .execute_exemplar_write(ex_batch, resolved, exemplar_info, false, ex_ctx)
+                .execute_exemplar_write(ex_batch, &resolved, exemplar_info, false, ex_ctx)
                 .await;
             if enabled {
                 assert_eq!(rejected.unwrap_err().status_code(), StatusCode::RateLimited);
@@ -8151,7 +8709,7 @@ mod tests {
             let error = inserter
                 .execute_exemplar_write(
                     batch("host"),
-                    resolved.clone(),
+                    &resolved,
                     make_exemplar_table(id, true),
                     true,
                     ctx.clone(),
@@ -8167,13 +8725,7 @@ mod tests {
         let normal_dest = make_exemplar_table(10, false);
         register_unpartitioned_table_route(&kv_backend, &normal_dest).await;
         let output = inserter
-            .execute_exemplar_write(
-                batch("job"),
-                resolved.clone(),
-                normal_dest,
-                false,
-                ctx.clone(),
-            )
+            .execute_exemplar_write(batch("job"), &resolved, normal_dest, false, ctx.clone())
             .await
             .unwrap();
         assert!(matches!(output.data, OutputData::AffectedRows(1)));
@@ -8192,7 +8744,7 @@ mod tests {
         let instant_dest = make_exemplar_table(11, true);
         register_unpartitioned_table_route(&kv_backend, &instant_dest).await;
         let output = inserter
-            .execute_exemplar_write(batch("job"), resolved, instant_dest, true, ctx)
+            .execute_exemplar_write(batch("job"), &resolved, instant_dest, true, ctx)
             .await
             .unwrap();
         assert!(matches!(output.data, OutputData::AffectedRows(0)));
@@ -8209,7 +8761,10 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct RecordingDdlProcedureExecutor {
+    pub(crate) struct RecordingDdlProcedureExecutor {
+        on_create: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        logical_winners: std::sync::Mutex<HashMap<String, TableRef>>,
+        catalog: Option<Arc<catalog::memory::MemoryCatalogManager>>,
         requests: std::sync::Mutex<Vec<common_meta::rpc::ddl::SubmitDdlTaskRequest>>,
     }
 
@@ -8221,7 +8776,37 @@ mod tests {
             request: common_meta::rpc::ddl::SubmitDdlTaskRequest,
         ) -> common_meta::error::Result<common_meta::rpc::ddl::SubmitDdlTaskResponse> {
             let table_ids = match &request.task {
-                common_meta::rpc::ddl::DdlTask::CreateTable(_) => vec![50],
+                common_meta::rpc::ddl::DdlTask::CreateTable(_) => {
+                    let hook = self.on_create.lock().unwrap().take();
+                    if let Some(hook) = hook {
+                        hook();
+                    }
+                    vec![50]
+                }
+                common_meta::rpc::ddl::DdlTask::CreateLogicalTables(tasks) => tasks
+                    .iter()
+                    .map(|task| {
+                        let table = self
+                            .logical_winners
+                            .lock()
+                            .unwrap()
+                            .remove(&task.create_table.table_name)
+                            .unwrap();
+                        let info = table.table_info();
+                        self.catalog
+                            .as_ref()
+                            .unwrap()
+                            .register_table_sync(catalog::RegisterTableRequest {
+                                catalog: info.catalog_name.clone(),
+                                schema: info.schema_name.clone(),
+                                table_name: info.name.clone(),
+                                table_id: info.table_id(),
+                                table,
+                            })
+                            .unwrap();
+                        info.table_id()
+                    })
+                    .collect(),
                 _ => Vec::new(),
             };
             self.requests.lock().unwrap().push(request);
@@ -8265,7 +8850,7 @@ mod tests {
         }
     }
 
-    async fn make_ddl_test_harness(
+    pub(crate) async fn make_ddl_test_harness(
         tables: &[&TableRef],
         auto_create_table: bool,
     ) -> (
@@ -8330,7 +8915,10 @@ mod tests {
             query::options::QueryOptions::default(),
         )
         .query_engine();
-        let procedure_executor = Arc::new(RecordingDdlProcedureExecutor::default());
+        let procedure_executor = Arc::new(RecordingDdlProcedureExecutor {
+            catalog: Some(catalog.clone()),
+            ..Default::default()
+        });
         let statement_executor = StatementExecutor::new(
             catalog.clone(),
             query_engine,
@@ -8722,11 +9310,11 @@ mod tests {
         schema.iter().map(|c| c.column_name.as_str()).collect()
     }
 
-    fn prom_float_request(table_name: &str, tags: &[(&str, &str)]) -> RowInsertRequest {
+    pub(crate) fn prom_float_request(table_name: &str, tags: &[(&str, &str)]) -> RowInsertRequest {
         float_request(table_name, greptime_value(), tags)
     }
 
-    fn prom_histogram_request(table_name: &str) -> RowInsertRequest {
+    pub(crate) fn prom_histogram_request(table_name: &str) -> RowInsertRequest {
         let (datatype, datatype_extension) =
             ColumnDataTypeWrapper::try_from(native_histogram_value_type().clone())
                 .unwrap()
@@ -8759,7 +9347,875 @@ mod tests {
         }
     }
 
-    fn default_ctx() -> QueryContextRef {
+    pub(crate) fn metric_physical(name: &str, format: &str, histogram: bool) -> TableRef {
+        let field = if histogram {
+            (
+                greptime_native_histogram(),
+                native_histogram_value_type().clone(),
+            )
+        } else {
+            (greptime_value(), ConcreteDataType::float64_datatype())
+        };
+        make_custom_table_ref_with_options(
+            if name == "phy" { 49 } else { 50 },
+            DEFAULT_SCHEMA_NAME,
+            name,
+            METRIC_ENGINE_NAME,
+            greptime_timestamp(),
+            TimeUnit::Microsecond,
+            &[field],
+            &["job"],
+            &[
+                (PHYSICAL_TABLE_METADATA_KEY, "true"),
+                (SST_FORMAT_KEY, format),
+            ],
+        )
+    }
+
+    fn narthex_ctx() -> QueryContextRef {
+        let mut ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
+        ctx.set_extension(EXPERIMENTAL_NARTHEX_EXTENSION_KEY, "true");
+        Arc::new(ctx)
+    }
+
+    #[test]
+    fn field_kinds_skip_time_and_unsorted_primary_keys() {
+        let float = (greptime_value(), ConcreteDataType::float64_datatype());
+        let histogram = (
+            greptime_native_histogram(),
+            native_histogram_value_type().clone(),
+        );
+        for (fields, expected) in [
+            (vec![float.clone()], (false, true)),
+            (vec![histogram.clone()], (true, false)),
+            (vec![float, histogram], (true, true)),
+        ] {
+            let table = make_custom_table_ref(
+                51,
+                DEFAULT_SCHEMA_NAME,
+                "phy",
+                METRIC_ENGINE_NAME,
+                greptime_timestamp(),
+                TimeUnit::Millisecond,
+                &fields,
+                &["a", "b", "c", "d"],
+            );
+            let mut info = (*table.table_info()).clone();
+            info.meta.primary_key_indices.swap(0, 3);
+            info.meta.primary_key_indices.push(usize::MAX);
+            assert_eq!(expected, classify_table_field_kinds(&info));
+        }
+    }
+
+    pub(crate) fn logical_float(id: TableId, name: &str, backing: &str) -> TableRef {
+        make_custom_table_ref_with_options(
+            id,
+            DEFAULT_SCHEMA_NAME,
+            name,
+            METRIC_ENGINE_NAME,
+            greptime_timestamp(),
+            TimeUnit::Microsecond,
+            &[(greptime_value(), ConcreteDataType::float64_datatype())],
+            &["job"],
+            &[(LOGICAL_TABLE_METADATA_KEY, backing)],
+        )
+    }
+
+    struct CountingCatalog {
+        inner: CatalogManagerRef,
+        calls: std::sync::Mutex<HashMap<String, usize>>,
+    }
+
+    #[async_trait::async_trait]
+    impl catalog::CatalogManager for CountingCatalog {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        async fn table(
+            &self,
+            catalog: &str,
+            schema: &str,
+            name: &str,
+            ctx: Option<&QueryContext>,
+        ) -> catalog::error::Result<Option<TableRef>> {
+            *self
+                .calls
+                .lock()
+                .unwrap()
+                .entry(name.to_string())
+                .or_default() += 1;
+            self.inner.table(catalog, schema, name, ctx).await
+        }
+
+        async fn catalog_names(&self) -> catalog::error::Result<Vec<String>> {
+            self.inner.catalog_names().await
+        }
+
+        async fn schema_names(
+            &self,
+            catalog: &str,
+            ctx: Option<&QueryContext>,
+        ) -> catalog::error::Result<Vec<String>> {
+            self.inner.schema_names(catalog, ctx).await
+        }
+
+        async fn table_names(
+            &self,
+            catalog: &str,
+            schema: &str,
+            ctx: Option<&QueryContext>,
+        ) -> catalog::error::Result<Vec<String>> {
+            self.inner.table_names(catalog, schema, ctx).await
+        }
+
+        async fn catalog_exists(&self, catalog: &str) -> catalog::error::Result<bool> {
+            self.inner.catalog_exists(catalog).await
+        }
+
+        async fn schema_exists(
+            &self,
+            catalog: &str,
+            schema: &str,
+            ctx: Option<&QueryContext>,
+        ) -> catalog::error::Result<bool> {
+            self.inner.schema_exists(catalog, schema, ctx).await
+        }
+
+        async fn table_exists(
+            &self,
+            catalog: &str,
+            schema: &str,
+            name: &str,
+            ctx: Option<&QueryContext>,
+        ) -> catalog::error::Result<bool> {
+            self.inner.table_exists(catalog, schema, name, ctx).await
+        }
+
+        async fn table_info_by_id(
+            &self,
+            id: TableId,
+        ) -> catalog::error::Result<Option<TableInfoRef>> {
+            self.inner.table_info_by_id(id).await
+        }
+
+        async fn tables_by_ids(
+            &self,
+            catalog: &str,
+            schema: &str,
+            ids: &[TableId],
+        ) -> catalog::error::Result<Vec<TableRef>> {
+            self.inner.tables_by_ids(catalog, schema, ids).await
+        }
+
+        fn tables<'a>(
+            &'a self,
+            catalog: &'a str,
+            schema: &'a str,
+            ctx: Option<&'a QueryContext>,
+        ) -> futures::stream::BoxStream<'a, catalog::error::Result<TableRef>> {
+            self.inner.tables(catalog, schema, ctx)
+        }
+    }
+
+    #[tokio::test]
+    async fn metric_preparation_looks_up_each_destination_once() {
+        let base = metric_physical("phy", "narthex", false);
+        let cpu = logical_float(51, "cpu", "phy");
+        let disk = logical_float(52, "disk", "phy");
+        let (original, executor, ddl, catalog, backend) =
+            make_ddl_test_harness(&[&base, &cpu, &disk], true).await;
+        let counting = Arc::new(CountingCatalog {
+            inner: catalog,
+            calls: Default::default(),
+        });
+        // The executor keeps its own catalog for authoritative CREATE readbacks.
+        let inserter = Inserter::new(
+            counting.clone(),
+            original.partition_manager.clone(),
+            original.node_manager.clone(),
+            original.table_flownode_set_cache.clone(),
+            true,
+        );
+        for table in [
+            cpu,
+            disk,
+            logical_float(53, "ram", "phy"),
+            logical_float(54, "net", "phy"),
+        ] {
+            let info = table.table_info();
+            register_unpartitioned_table_route(&backend, &info).await;
+            if matches!(info.name.as_str(), "ram" | "net") {
+                ddl.logical_winners
+                    .lock()
+                    .unwrap()
+                    .insert(info.name.clone(), table);
+            }
+        }
+        for names in [
+            &["cpu", "disk", "cpu"][..],
+            &["cpu", "disk", "ram", "net", "ram", "cpu"],
+        ] {
+            counting.calls.lock().unwrap().clear();
+            let requests = RowInsertRequests {
+                inserts: names
+                    .iter()
+                    .map(|name| prom_float_request(name, &[]))
+                    .collect(),
+            };
+            inserter
+                .prepare_metric_row_inserts(requests, default_ctx(), &executor, "phy".into())
+                .await
+                .unwrap();
+            let calls = counting.calls.lock().unwrap();
+            for name in names {
+                assert_eq!(1, calls[*name], "{name}");
+            }
+        }
+        assert_eq!(1, ddl.requests.lock().unwrap().len());
+    }
+
+    #[tokio::test]
+    async fn auto_scalar_preflight_skips_logical_destination_lookups() {
+        let base = metric_physical("phy", "narthex", false);
+        let colliding_companion = metric_physical("phy_metrics_native_histogram", "parquet", false);
+        let cpu = logical_float(51, "cpu", "phy");
+        let disk = logical_float(52, "disk", "phy");
+        let (original, _, _, catalog, _) =
+            make_ddl_test_harness(&[&base, &colliding_companion, &cpu, &disk], true).await;
+        let counting = Arc::new(CountingCatalog {
+            inner: catalog,
+            calls: Default::default(),
+        });
+        let inserter = Inserter::new(
+            counting.clone(),
+            original.partition_manager.clone(),
+            original.node_manager.clone(),
+            original.table_flownode_set_cache.clone(),
+            true,
+        );
+
+        let scalar_requests = RowInsertRequests {
+            inserts: vec![
+                prom_float_request("cpu", &[]),
+                prom_float_request("disk", &[]),
+                prom_float_request("ram", &[]),
+            ],
+        };
+        inserter
+            .ensure_narthex_metric_targets(&scalar_requests, &default_ctx(), "phy")
+            .await
+            .unwrap();
+        let calls = counting.calls.lock().unwrap().clone();
+        assert_eq!(Some(&1), calls.get("phy"));
+        assert!(!calls.contains_key("cpu"));
+        assert!(!calls.contains_key("disk"));
+        assert!(!calls.contains_key("ram"));
+
+        let direct_physical = RowInsertRequests {
+            inserts: vec![prom_float_request("phy", &[])],
+        };
+        let err = inserter
+            .ensure_narthex_metric_targets(&direct_physical, &default_ctx(), "phy")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("direct writes to a physical metric table"),
+            "{err}"
+        );
+
+        // A histogram in Auto mode still runs full companion validation and catches collisions.
+        let mixed_requests = RowInsertRequests {
+            inserts: vec![
+                prom_float_request("cpu", &[]),
+                prom_histogram_request("latency"),
+            ],
+        };
+        let err = inserter
+            .ensure_narthex_metric_targets(&mixed_requests, &default_ctx(), "phy")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("phy_metrics_native_histogram"), "{err}");
+    }
+
+    fn register_metric(catalog: &catalog::memory::MemoryCatalogManager, table: TableRef) {
+        let info = table.table_info();
+        catalog
+            .register_table_sync(catalog::RegisterTableRequest {
+                catalog: info.catalog_name.clone(),
+                schema: info.schema_name.clone(),
+                table_name: info.name.clone(),
+                table_id: info.table_id(),
+                table,
+            })
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn physical_create_invalidates_destination_observations() {
+        let cpu = logical_float(51, "cpu", "other");
+        let (inserter, executor, ddl, catalog, _) = make_ddl_test_harness(&[&cpu], true).await;
+        *ddl.on_create.lock().unwrap() = Some(Box::new(move || {
+            catalog
+                .deregister_table_sync(catalog::DeregisterTableRequest {
+                    catalog: DEFAULT_CATALOG_NAME.into(),
+                    schema: DEFAULT_SCHEMA_NAME.into(),
+                    table_name: "cpu".into(),
+                })
+                .unwrap();
+            register_metric(&catalog, metric_physical("phy", "narthex", false));
+        }));
+        let mut requests = RowInsertRequests {
+            inserts: vec![
+                prom_float_request("cpu", &[]),
+                prom_float_request("ram", &[]),
+            ],
+        };
+        let ctx = narthex_ctx();
+        let targets = inserter
+            .resolve_metric_targets(&requests, &ctx, "phy", None, Some(&executor))
+            .await
+            .unwrap();
+        assert!(targets.observations.is_empty());
+        for (id, name) in [(52, "cpu"), (53, "ram")] {
+            ddl.logical_winners
+                .lock()
+                .unwrap()
+                .insert(name.into(), logical_float(id, name, "phy"));
+        }
+        let result = inserter
+            .create_or_alter_tables_on_demand(
+                &mut requests,
+                &ctx,
+                AutoCreateTableType::Logical("phy".into()),
+                &executor,
+                true,
+                true,
+                Some(&targets),
+            )
+            .await
+            .unwrap();
+        assert!(result.table_infos.contains_key(&52));
+        assert!(!result.table_infos.contains_key(&51));
+    }
+
+    #[tokio::test]
+    async fn disabled_auto_create_rechecks_missing_destination() {
+        let base = metric_physical("phy", "narthex", false);
+        let (inserter, executor, ddl, catalog, _) = make_ddl_test_harness(&[&base], false).await;
+        let mut requests = RowInsertRequests {
+            inserts: vec![prom_float_request("cpu", &[])],
+        };
+        let ctx = default_ctx();
+        let targets = inserter
+            .resolve_metric_targets(&requests, &ctx, "phy", None, Some(&executor))
+            .await
+            .unwrap();
+        assert!(targets.observations["cpu"].is_none());
+        register_metric(&catalog, logical_float(51, "cpu", "phy"));
+        let result = inserter
+            .create_or_alter_tables_on_demand(
+                &mut requests,
+                &ctx,
+                AutoCreateTableType::Logical("phy".into()),
+                &executor,
+                true,
+                true,
+                Some(&targets),
+            )
+            .await
+            .unwrap();
+        assert!(result.table_infos.contains_key(&51));
+        assert!(ddl.requests.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn missing_metric_target_is_retryable() {
+        let targets = LogicalCreateTargets::default();
+        for kind in [MetricSampleKind::Float, MetricSampleKind::NativeHistogram] {
+            let Err(err) = targets.target_for(kind) else {
+                panic!("expected a missing target for {kind:?}");
+            };
+            assert_eq!(StatusCode::TableUnavailable, err.status_code());
+            assert_eq!(RetryHint::Retryable, err.retry_hint());
+        }
+    }
+
+    #[test]
+    fn metric_target_matrix() {
+        let companion = metrics_native_histogram_table_name("phy");
+        let existing = metric_physical(&companion, "narthex", true);
+        let reused = resolve_metric_physical_target(
+            &companion,
+            Some(&existing),
+            false,
+            MetricSampleKind::NativeHistogram,
+        )
+        .unwrap();
+        assert_eq!(reused.physical_table, companion);
+        for name in ["phy_a", "phy_b"] {
+            let base = metric_physical(name, "narthex", false);
+            let target = resolve_metric_physical_target(
+                name,
+                Some(&base),
+                false,
+                MetricSampleKind::NativeHistogram,
+            )
+            .unwrap();
+            assert_eq!(
+                format!("{name}_metrics_native_histogram"),
+                target.physical_table
+            );
+        }
+
+        let float = metric_physical("phy", "narthex", false);
+        let hist = metric_physical("phy", "narthex", true);
+        let renamed_hist = make_custom_table_ref_with_options(
+            50,
+            DEFAULT_SCHEMA_NAME,
+            "phy",
+            METRIC_ENGINE_NAME,
+            greptime_timestamp(),
+            TimeUnit::Microsecond,
+            &[("my_hist", native_histogram_value_type().clone())],
+            &["job"],
+            &[
+                (PHYSICAL_TABLE_METADATA_KEY, "true"),
+                (SST_FORMAT_KEY, "narthex"),
+            ],
+        );
+        let upper_narthex = metric_physical("phy", "Narthex", true);
+        let parquet = metric_physical("phy", "parquet", false);
+        let ordinary = make_cpu_table();
+        for (base, requested, sample, expected) in [
+            (
+                None,
+                false,
+                MetricSampleKind::NativeHistogram,
+                Some(("phy", MetricPhysicalSchemaKind::ParquetBoth)),
+            ),
+            (
+                None,
+                true,
+                MetricSampleKind::Float,
+                Some(("phy", MetricPhysicalSchemaKind::NarthexFloat)),
+            ),
+            (
+                None,
+                true,
+                MetricSampleKind::NativeHistogram,
+                Some((
+                    "phy_metrics_native_histogram",
+                    MetricPhysicalSchemaKind::NarthexHistogram,
+                )),
+            ),
+            (Some(&ordinary), false, MetricSampleKind::Float, None),
+            (
+                Some(&parquet),
+                true,
+                MetricSampleKind::NativeHistogram,
+                None,
+            ),
+            (
+                Some(&parquet),
+                false,
+                MetricSampleKind::NativeHistogram,
+                Some(("phy", MetricPhysicalSchemaKind::ParquetBoth)),
+            ),
+            (
+                Some(&upper_narthex),
+                true,
+                MetricSampleKind::NativeHistogram,
+                None,
+            ),
+            (
+                Some(&upper_narthex),
+                false,
+                MetricSampleKind::NativeHistogram,
+                Some(("phy", MetricPhysicalSchemaKind::ParquetBoth)),
+            ),
+            (
+                Some(&float),
+                false,
+                MetricSampleKind::NativeHistogram,
+                Some((
+                    "phy_metrics_native_histogram",
+                    MetricPhysicalSchemaKind::NarthexHistogram,
+                )),
+            ),
+            (
+                Some(&float),
+                true,
+                MetricSampleKind::Float,
+                Some(("phy", MetricPhysicalSchemaKind::NarthexFloat)),
+            ),
+            (Some(&hist), true, MetricSampleKind::Float, None),
+            (
+                Some(&hist),
+                false,
+                MetricSampleKind::NativeHistogram,
+                Some(("phy", MetricPhysicalSchemaKind::NarthexHistogram)),
+            ),
+            (Some(&renamed_hist), false, MetricSampleKind::Float, None),
+            (
+                Some(&renamed_hist),
+                false,
+                MetricSampleKind::NativeHistogram,
+                None,
+            ),
+        ] {
+            let result = resolve_metric_physical_target("phy", base, requested, sample);
+            assert_eq!(
+                expected,
+                result
+                    .as_ref()
+                    .ok()
+                    .map(|t| (t.physical_table.as_str(), t.kind))
+            );
+        }
+        for requested in [false, true] {
+            for sample in [MetricSampleKind::Float, MetricSampleKind::NativeHistogram] {
+                let err = resolve_metric_physical_target("", None, requested, sample)
+                    .err()
+                    .unwrap();
+                assert!(
+                    matches!(err, crate::error::Error::InvalidTableName { ref table_name, .. } if table_name.is_empty()),
+                    "requested={requested}, sample={sample:?}, err={err}"
+                );
+            }
+        }
+        for table in [ordinary, parquet, float, upper_narthex, renamed_hist] {
+            let err = validate_narthex_histogram_physical_table(&table.table_info()).unwrap_err();
+            assert!(err.to_string().contains("physical_table override"));
+        }
+    }
+
+    #[test]
+    fn companion_inherits_only_storage_options() {
+        use common_time::ttl::TimeToLive;
+        use store_api::mito_engine_options::TWCS_TIME_WINDOW;
+        let mut base = (*metric_physical("phy", "narthex", false).table_info()).clone();
+        let options = &mut base.meta.options;
+        options.ttl = Some(TimeToLive::Duration(Duration::from_secs(7200)));
+        options.skip_wal = true;
+        for (key, value) in [
+            (TWCS_TIME_WINDOW, "1h"),
+            (APPEND_MODE_KEY, "false"),
+            (MERGE_MODE_KEY, "last_row"),
+            ("write_buffer_size", "4MB"),
+            ("greptime.semantic.metric.type", "gauge"),
+            (LOGICAL_TABLE_METADATA_KEY, "other"),
+        ] {
+            options.extra_options.insert(key.into(), value.into());
+        }
+        let table = TableReference::full(
+            DEFAULT_CATALOG_NAME,
+            DEFAULT_SCHEMA_NAME,
+            "phy_metrics_native_histogram",
+        );
+        let build = |base: &TableInfo| {
+            build_companion_histogram_create_table_expr(
+                &table,
+                Some(base),
+                TimeUnit::Millisecond,
+                &default_ctx(),
+            )
+            .unwrap()
+        };
+        let expr = build(&base);
+        assert_eq!(2, expr.column_defs.len());
+        assert_eq!(
+            ColumnDataType::TimestampMicrosecond as i32,
+            expr.column_defs[0].data_type
+        );
+        assert_eq!(greptime_native_histogram(), expr.column_defs[1].name);
+        let opts = expr.table_options;
+        for (key, value) in [
+            (TTL_KEY, "2h"),
+            (SKIP_WAL_KEY, "true"),
+            (SST_FORMAT_KEY, "narthex"),
+            (PHYSICAL_TABLE_METADATA_KEY, "true"),
+            (TWCS_TIME_WINDOW, "1h"),
+            (APPEND_MODE_KEY, "false"),
+            (MERGE_MODE_KEY, "last_row"),
+        ] {
+            assert_eq!(opts[key], value);
+        }
+        for key in [
+            "write_buffer_size",
+            "greptime.semantic.metric.type",
+            LOGICAL_TABLE_METADATA_KEY,
+        ] {
+            assert!(!opts.contains_key(key));
+        }
+        base.meta.options.ttl = Some(TimeToLive::Instant);
+        assert!(!build(&base).table_options.contains_key(TTL_KEY));
+        let mut ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
+        ctx.set_extension(TTL_KEY, "7d");
+        let ctx = Arc::new(ctx);
+        for ttl in [None, Some(TimeToLive::Instant)] {
+            base.meta.options.ttl = ttl;
+            let expr = build_companion_histogram_create_table_expr(
+                &table,
+                Some(&base),
+                TimeUnit::Millisecond,
+                &ctx,
+            )
+            .unwrap();
+            assert_eq!("7d", expr.table_options[TTL_KEY]);
+        }
+    }
+
+    #[tokio::test]
+    async fn metric_conflicts_precede_physical_ddl() {
+        let (inserter, executor, ddl, _, _) = make_ddl_test_harness(&[], true).await;
+        for inserts in [
+            vec![prom_float_request("phy", &[])],
+            vec![prom_histogram_request("phy_metrics_native_histogram")],
+            vec![
+                prom_histogram_request("latency"),
+                prom_float_request("latency", &[]),
+            ],
+        ] {
+            let req = RowInsertRequests { inserts };
+            assert!(
+                inserter
+                    .resolve_metric_targets(&req, &narthex_ctx(), "phy", None, Some(&executor))
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(ddl.requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn companion_collision_precedes_scalar_create() {
+        let collision = metric_physical("phy_metrics_native_histogram", "narthex", false);
+        let (inserter, executor, ddl, _, _) = make_ddl_test_harness(&[&collision], true).await;
+        let req = RowInsertRequests {
+            inserts: vec![
+                prom_float_request("cpu", &[]),
+                prom_histogram_request("latency"),
+            ],
+        };
+        assert!(
+            inserter
+                .resolve_metric_targets(&req, &narthex_ctx(), "phy", None, Some(&executor))
+                .await
+                .is_err()
+        );
+        assert!(ddl.requests.lock().unwrap().is_empty());
+        let ordinary = make_cpu_table();
+        let (inserter, _, _, _, _) = make_ddl_test_harness(&[&ordinary], true).await;
+        for name in ["cpu", "latency"] {
+            inserter
+                .ensure_narthex_metric_targets(&req, &default_ctx(), name)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn histogram_create_checks_concurrent_catalog_winners() {
+        let req = RowInsertRequests {
+            inserts: vec![prom_histogram_request("latency")],
+        };
+        for (winner, expected) in [
+            ("narthex", true),
+            ("parquet", false),
+            ("collision", false),
+            ("absent", true),
+            ("auto", true),
+        ] {
+            let (inserter, executor, ddl, catalog, _) = make_ddl_test_harness(&[], true).await;
+            // Publish the competing DDL after the frontend lookup, before the procedure returns.
+            let weak = Arc::downgrade(&ddl);
+            *ddl.on_create.lock().unwrap() = Some(Box::new(move || {
+                let register = move |table: TableRef| {
+                    let info = table.table_info();
+                    catalog
+                        .register_table_sync(catalog::RegisterTableRequest {
+                            catalog: info.catalog_name.clone(),
+                            schema: info.schema_name.clone(),
+                            table_name: info.name.clone(),
+                            table_id: info.table_id(),
+                            table,
+                        })
+                        .unwrap();
+                };
+                if winner == "auto" {
+                    register(metric_physical("phy", "narthex", false));
+                    *weak.upgrade().unwrap().on_create.lock().unwrap() =
+                        Some(Box::new(move || {
+                            register(metric_physical(
+                                "phy_metrics_native_histogram",
+                                "narthex",
+                                true,
+                            ))
+                        }));
+                } else if winner == "collision" {
+                    register(make_custom_table_ref(
+                        50,
+                        DEFAULT_SCHEMA_NAME,
+                        "phy_metrics_native_histogram",
+                        default_engine(),
+                        "ts",
+                        TimeUnit::Millisecond,
+                        &[("val", ConcreteDataType::float64_datatype())],
+                        &[],
+                    ));
+                } else {
+                    register(metric_physical(
+                        "phy_metrics_native_histogram",
+                        "narthex",
+                        true,
+                    ));
+                    if winner != "absent" {
+                        register(metric_physical("phy", winner, false));
+                    }
+                }
+            }));
+            let ctx = if winner == "auto" {
+                default_ctx()
+            } else {
+                narthex_ctx()
+            };
+            let result = inserter
+                .resolve_metric_targets(&req, &ctx, "phy", None, Some(&executor))
+                .await;
+            assert_eq!(
+                expected,
+                result.is_ok(),
+                "{winner}: {:?}",
+                result.as_ref().err()
+            );
+            assert_eq!(
+                if winner == "auto" { 2 } else { 1 },
+                ddl.requests.lock().unwrap().len()
+            );
+            if let Ok(targets) = result {
+                assert_eq!(
+                    "phy_metrics_native_histogram",
+                    targets.histogram.as_ref().unwrap().physical_table
+                );
+                assert_eq!(
+                    Some(TimeUnit::Microsecond),
+                    targets.histogram.unwrap().time_index_unit
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn mixed_logical_ddl_groups_and_validates_winners() {
+        let base = metric_physical("phy", "narthex", false);
+        let companion = metric_physical("phy_metrics_native_histogram", "narthex", true);
+        for conflict in [false, true] {
+            let (inserter, executor, ddl, _, _) =
+                make_ddl_test_harness(&[&base, &companion], true).await;
+            for (id, name, histogram) in [(51, "cpu", false), (52, "latency", !conflict)] {
+                let physical = if histogram { &companion } else { &base };
+                let mut info = (*physical.table_info()).clone();
+                info.ident.table_id = id;
+                info.name = name.into();
+                let opts = &mut info.meta.options.extra_options;
+                opts.clear();
+                opts.insert(
+                    LOGICAL_TABLE_METADATA_KEY.into(),
+                    physical.table_info().name.clone(),
+                );
+                ddl.logical_winners.lock().unwrap().insert(
+                    name.into(),
+                    table::dist_table::DistTable::table(Arc::new(info)),
+                );
+            }
+            let mut req = RowInsertRequests {
+                inserts: vec![
+                    prom_float_request("cpu", &[]),
+                    prom_histogram_request("latency"),
+                ],
+            };
+            let ctx = default_ctx();
+            let targets = inserter
+                .resolve_metric_targets(&req, &ctx, "phy", None, Some(&executor))
+                .await
+                .unwrap();
+            let result = inserter
+                .create_or_alter_tables_on_demand(
+                    &mut req,
+                    &ctx,
+                    AutoCreateTableType::Logical("phy".into()),
+                    &executor,
+                    true,
+                    true,
+                    Some(&targets),
+                )
+                .await;
+            if conflict {
+                assert!(
+                    result
+                        .err()
+                        .unwrap()
+                        .to_string()
+                        .contains("cannot mix native histogram")
+                );
+            } else {
+                assert_eq!(2, result.unwrap().table_infos.len());
+            }
+            let mut groups = vec![];
+            for request in ddl.requests.lock().unwrap().iter() {
+                let common_meta::rpc::ddl::DdlTask::CreateLogicalTables(tasks) = &request.task
+                else {
+                    panic!("expected logical DDL")
+                };
+                assert_eq!(1, tasks.len());
+                groups
+                    .push(tasks[0].create_table.table_options[LOGICAL_TABLE_METADATA_KEY].clone());
+            }
+            groups.sort();
+            assert_eq!(groups, ["phy", "phy_metrics_native_histogram"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn otlp_companion_preflight_is_read_only() {
+        let base = metric_physical("phy", "narthex", false);
+        let collision = metric_physical("phy_metrics_native_histogram", "narthex", false);
+        let hist = metric_physical("phy_metrics_native_histogram", "narthex", true);
+        for (tables, selected, reject) in [
+            (vec![&base], "phy", false),
+            (vec![&base, &collision], "phy", true),
+            (vec![&hist], "phy_metrics_native_histogram", false),
+        ] {
+            let (inserter, _, ddl, _, _) = make_ddl_test_harness(&tables, true).await;
+            let mut batches = [prom_histogram_request("latency")];
+            let plan = inserter
+                .validate_and_normalize_otlp_metrics(&mut batches, &default_ctx(), true, selected)
+                .await
+                .unwrap();
+            assert_eq!(
+                reject,
+                plan.rejections[0][0].is_some(),
+                "{:?}",
+                plan.rejections
+            );
+            if !reject {
+                assert_eq!(
+                    "phy_metrics_native_histogram",
+                    plan.physical_tables["latency"]
+                );
+                assert_eq!(
+                    ColumnDataType::TimestampMicrosecond as i32,
+                    batches[0].rows.as_ref().unwrap().schema[0].datatype
+                );
+            }
+            assert!(ddl.requests.lock().unwrap().is_empty());
+        }
+    }
+
+    pub(crate) fn default_ctx() -> QueryContextRef {
         Arc::new(QueryContext::with(
             DEFAULT_CATALOG_NAME,
             DEFAULT_SCHEMA_NAME,
@@ -9094,6 +10550,119 @@ mod tests {
             exemplar("disk", &[("job", "api"), ("host", "h1")]),
         ])
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn exemplar_outputs_include_synchronous_and_confirmed_rows() {
+        let sync = Output::new(OutputData::AffectedRows(2), OutputMeta::new_with_cost(3));
+        let mut pending = Output::new(OutputData::AffectedRows(4), OutputMeta::new_with_cost(5));
+        pending
+            .meta
+            .write_completions
+            .push(common_query::WriteCompletion::with_progress(
+                std::future::ready(common_query::WriteProgress {
+                    affected_rows: 4,
+                    error: None,
+                }),
+            ));
+        let output = merge_exemplar_outputs(vec![sync, pending]).unwrap();
+        assert_eq!(output.extract_rows_and_cost(), (6, 8));
+        assert_eq!(output.write_progress().await.into_result().unwrap(), 6);
+    }
+
+    #[tokio::test]
+    async fn exemplar_partial_failure_preserves_confirmed_rows() {
+        let ctx = Arc::new(default_ctx().with_confirmed_writes());
+        let mut outputs = vec![Output::new_with_affected_rows(3)];
+        let error = TableNotFoundSnafu {
+            table_name: "phy_b_metrics_exemplar",
+        }
+        .build();
+        record_exemplar_failure(&mut outputs, error, &ctx)
+            .await
+            .unwrap();
+        let output = merge_exemplar_outputs(outputs).unwrap();
+        let progress = ExemplarDrops {
+            unresolved_source: 0,
+            missing_destination_tag: 0,
+        }
+        .record_on_success(output)
+        .write_progress()
+        .await;
+        assert_eq!(progress.affected_rows, 3);
+        assert!(
+            progress
+                .error
+                .unwrap()
+                .to_string()
+                .contains("phy_b_metrics_exemplar")
+        );
+    }
+
+    #[tokio::test]
+    async fn exemplar_destinations_follow_logical_backings() {
+        let cpu = logical_float(51, "cpu", "phy_a");
+        let disk = logical_float(52, "disk", "phy_b");
+        let latency = make_custom_table_ref_with_options(
+            53,
+            DEFAULT_SCHEMA_NAME,
+            "latency",
+            METRIC_ENGINE_NAME,
+            greptime_timestamp(),
+            TimeUnit::Microsecond,
+            &[(
+                greptime_native_histogram(),
+                native_histogram_value_type().clone(),
+            )],
+            &["job"],
+            &[(LOGICAL_TABLE_METADATA_KEY, "phy_a_metrics_native_histogram")],
+        );
+        let (inserter, executor, _, _, _) =
+            make_ddl_test_harness(&[&cpu, &disk, &latency], false).await;
+        let batch = ExemplarBatch::try_new(
+            ["cpu", "latency", "disk"]
+                .into_iter()
+                .map(|metric| Exemplar {
+                    metric: metric.into(),
+                    series_labels: BTreeMap::from([("job".into(), "api".into())]).into(),
+                    timestamp: 1_000,
+                    value: 1.5,
+                    labels: BTreeMap::new(),
+                })
+                .collect(),
+        )
+        .unwrap();
+        let resolved = inserter
+            .resolve_exemplar_sources(&batch, &default_ctx(), &[], &executor)
+            .await
+            .unwrap();
+        let groups = batch
+            .partition_by_destination(|name| &resolved[name].destination_table)
+            .unwrap();
+        assert_eq!(
+            groups["phy_a_metrics_exemplar"].sources(),
+            &BTreeSet::from(["cpu".into(), "latency".into()])
+        );
+        assert_eq!(groups["phy_b_metrics_exemplar"].len(), 1);
+    }
+
+    #[tokio::test]
+    async fn incompatible_exemplar_destination_precedes_source_alter() {
+        let disk = logical_float(52, "disk", "phy_b");
+        let collision = metric_physical("phy_b_metrics_exemplar", "narthex", false);
+        let (inserter, executor, ddl, _, _) =
+            make_ddl_test_harness(&[&disk, &collision], true).await;
+        let error = inserter
+            .handle_exemplar_inserts(exemplar_drop_count_batch(), default_ctx(), &executor, &[])
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("phy_b_metrics_exemplar requires Mito"),
+            "{error}"
+        );
+        assert!(ddl.requests.lock().unwrap().is_empty());
     }
 
     /// A request that fails because the destination is missing and automatic DDL is

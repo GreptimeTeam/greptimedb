@@ -44,6 +44,7 @@ use datafusion_expr::Expr;
 use datafusion_expr::simplify::SimplifyContext;
 use datafusion_expr::utils::expr_to_columns;
 use datatypes::arrow::array::{ArrayRef, BooleanArray, UInt64Array};
+use datatypes::arrow::datatypes::DataType as ArrowType;
 use datatypes::extension::json::is_json2_extension_type;
 use datatypes::prelude::ConcreteDataType;
 use datatypes::types::json_type::JsonNativeType;
@@ -498,9 +499,15 @@ impl ScanRegion {
                 .column_ids_iter()
                 .any(|id| id == input.region_metadata().time_index_column().column_id);
         // Each part reads a subset of the columns of `input`.
-        if let Some(ScanSplitPlan::TermRows(plan)) = &mut input.split {
-            plan.proven.skip_fixed_columns = input.skip_fixed_columns;
-            plan.residual.skip_fixed_columns = input.skip_fixed_columns;
+        let skip_fixed_columns = input.skip_fixed_columns;
+        let term_rows = match &mut input.split {
+            Some(ScanSplitPlan::TermRows(plan)) => Some(plan),
+            Some(ScanSplitPlan::Statistics(split)) => split.term_selection.as_mut(),
+            None => None,
+        };
+        if let Some(plan) = term_rows {
+            plan.proven.skip_fixed_columns = skip_fixed_columns;
+            plan.residual.skip_fixed_columns = skip_fixed_columns;
         }
         let query_start = input.query_start.unwrap_or_else(Instant::now);
         let ranges = RangeMeta::unordered_scan_ranges(&input).await;
@@ -612,8 +619,9 @@ impl ScanRegion {
         // Only SeqScan, and UnorderedScan for term counts, consume a split.
         // Other scanners can still use a full count when every source is
         // covered.
+        let series_scan = self.use_series_scan();
         let allow_partial =
-            (!self.use_unordered_scan() || self.may_split_term_count()) && !self.use_series_scan();
+            (!self.use_unordered_scan() || self.may_split_term_count()) && !series_scan;
         let time_range = self.build_time_range_predicate();
         #[cfg(feature = "enterprise")]
         let (extension_ranges, replace_memtables) = if !self.request.skip_sst_files
@@ -771,7 +779,8 @@ impl ScanRegion {
         self.cache_strategy = self
             .cache_strategy
             .with_read_policy(self.request.read_policy);
-        let (non_field_filters, field_filters) = self.partition_by_field_filters();
+        let (non_field_filters, field_filters) =
+            self.partition_by_field_filters(&self.request.filters);
         let inverted_index_appliers = [
             self.build_invereted_index_applier(&non_field_filters),
             self.build_invereted_index_applier(&field_filters),
@@ -875,6 +884,7 @@ impl ScanRegion {
         if input.allows_exact_row_count() && input.files.is_empty() && input.memtables.is_empty() {
             input.metadata_aggr_stats = Some(MetadataAggrStats::exact_rows(0));
         }
+        let mut uncounted = Vec::new();
         if self.experimental_metadata_aggr
             && let Some(hint) = self.request.metadata_aggr_hint.as_ref()
             && !hint.is_empty()
@@ -892,20 +902,57 @@ impl ScanRegion {
             {
                 Some(aggr::MetadataAggr::Exact(stats)) => input.metadata_aggr_stats = Some(stats),
                 Some(aggr::MetadataAggr::Split(plan)) => {
+                    uncounted.clone_from(&plan.uncounted_file_indices);
                     input.split = Some(ScanSplitPlan::Statistics(plan));
                 }
+                Some(aggr::MetadataAggr::Uncounted(files)) => uncounted = files,
                 None => {}
             }
         }
-        if input.can_narrow_file_rows() {
-            if let Some(plan) = proven_reader
-                .and_then(|reader| TermSelectionPlan::new(&input, &self.request, reader))
-            {
-                input.split = Some(ScanSplitPlan::TermRows(Box::new(plan)));
-            } else if self.experimental_metadata_aggr
-                && let Some(topk) = aggr::TimeTopKRows::new(&input, &self.request)
-            {
-                input.file_rows = Some(aggr::FileRows::TimeTopK(Arc::new(topk)));
+        // The term selection doesn't try again the files whose postings
+        // failed to count the same term filters.
+        let uncounted: HashSet<_> = uncounted
+            .into_iter()
+            .map(|index| input.files[index].file_id().file_id())
+            .collect();
+        if let Some(reader) = proven_reader
+            && !input.requires_narthex_preparation()
+        {
+            // Only the statistics split may be set here.
+            if let Some(ScanSplitPlan::Statistics(mut split)) = input.split.take() {
+                // Files counted from metadata are read by neither part.
+                let files = split
+                    .remaining_file_indices
+                    .iter()
+                    .map(|&index| input.files[index].clone())
+                    .collect();
+                split.term_selection = input
+                    .with_sources(files, input.memtables.clone())
+                    .and_then(|remaining| {
+                        let decision = aggr::TermDecision::new(&remaining, &self.request)?
+                            .without(&uncounted)?;
+                        TermSelectionPlan::new(&remaining, Arc::new(decision), reader)
+                    })
+                    .map(Box::new);
+                input.split = Some(ScanSplitPlan::Statistics(split));
+            } else {
+                input.split = aggr::TermDecision::new(&input, &self.request)
+                    .and_then(|decision| decision.without(&uncounted))
+                    .and_then(|decision| TermSelectionPlan::new(&input, Arc::new(decision), reader))
+                    .map(|plan| ScanSplitPlan::TermRows(Box::new(plan)));
+            }
+        }
+        if self.experimental_metadata_aggr
+            && input.can_narrow_file_rows()
+            && let Some(topk) = aggr::TimeTopKRows::new(&input, &self.request)
+        {
+            input.file_rows = Some(aggr::FileRows::TimeTopK(Arc::new(topk)));
+        }
+
+        // Apply hints only after planning has decided whether to split the scan.
+        if !series_scan {
+            for (name, ty) in &self.request.physical_type_hints {
+                input.try_apply_physical_type(name, ty);
             }
         }
         Ok(input)
@@ -938,10 +985,17 @@ impl ScanRegion {
         } else {
             mapper
         };
+        // Without the term filters, so the proven files' term postings aren't
+        // looked up again for pruning.
+        let (non_field_filters, field_filters) = self.partition_by_field_filters(&filters);
         Ok(Some(ProvenReader {
             predicate,
             read_cols,
             mapper: Arc::new(mapper),
+            fulltext_index_appliers: [
+                self.build_fulltext_index_applier(&non_field_filters),
+                self.build_fulltext_index_applier(&field_filters),
+            ],
         }))
     }
 
@@ -1096,7 +1150,7 @@ impl ScanRegion {
 
     /// Partitions filters into two groups: non-field filters and field filters.
     /// Returns `(non_field_filters, field_filters)`.
-    fn partition_by_field_filters(&self) -> (Vec<Expr>, Vec<Expr>) {
+    fn partition_by_field_filters(&self, filters: &[Expr]) -> (Vec<Expr>, Vec<Expr>) {
         let field_columns = self
             .version
             .metadata
@@ -1106,7 +1160,7 @@ impl ScanRegion {
 
         let mut columns = HashSet::new();
 
-        self.request.filters.iter().cloned().partition(|expr| {
+        filters.iter().cloned().partition(|expr| {
             columns.clear();
             // `expr_to_columns` won't return error.
             if expr_to_columns(expr, &mut columns).is_err() {
@@ -1258,16 +1312,21 @@ pub(crate) struct ProvenReader {
     predicate: PredicateGroup,
     read_cols: ReadColumns,
     mapper: Arc<FlatProjectionMapper>,
+    fulltext_index_appliers: [Option<FulltextIndexApplierRef>; 2],
 }
 
 impl TermSelectionPlan {
-    fn new(input: &ScanInput, request: &ScanRequest, reader: ProvenReader) -> Option<Self> {
-        let decision = Arc::new(aggr::TermDecision::new(input, request)?);
+    fn new(
+        input: &ScanInput,
+        decision: Arc<aggr::TermDecision>,
+        reader: ProvenReader,
+    ) -> Option<Self> {
         let mut proven = input.with_sources(decision.files().to_vec(), Vec::new())?;
         proven.region_partition_expr = reader.predicate.region_partition_expr().cloned();
         proven.predicate = reader.predicate;
         proven.read_cols = reader.read_cols;
         proven.mapper = reader.mapper;
+        proven.fulltext_index_appliers = reader.fulltext_index_appliers;
         proven.file_rows = Some(aggr::FileRows::Proven(decision.clone()));
         let mut residual = input.with_sources(input.files.clone(), input.memtables.clone())?;
         residual.file_rows = Some(aggr::FileRows::Residual(decision));
@@ -1328,7 +1387,8 @@ pub(crate) fn take_split(
                 .iter()
                 .map(|&index| input.files[index].clone())
                 .collect();
-            let residual = input.with_sources(files, input.memtables.clone())?;
+            let mut residual = input.with_sources(files, input.memtables.clone())?;
+            residual.split = plan.term_selection.map(ScanSplitPlan::TermRows);
             Some(ScanSplit::Statistics(StatisticsSplit {
                 stats: plan.stats,
                 residual: part(residual),
@@ -1453,6 +1513,35 @@ pub(crate) struct ScanInputBuilder {
 }
 
 impl ScanInput {
+    fn try_apply_physical_type(&mut self, root: &str, ty: &ArrowType) {
+        #[cfg(feature = "enterprise")]
+        if !self.extension_ranges.is_empty() {
+            return;
+        }
+        if !self.explain_flat_format
+            || self.compaction
+            || self.files.is_empty()
+            || !self.memtables.is_empty()
+            || self.split.is_some()
+            || self.predicate.predicate_without_region().is_some()
+        {
+            return;
+        }
+        // Partition predicates are evaluated against the logical schema.
+        if let Some(expr) = &self.region_partition_expr {
+            let mut columns = HashSet::new();
+            expr.collect_column_names(&mut columns);
+            if columns.contains(root) {
+                return;
+            }
+        }
+        if let Some(mapper) = Arc::get_mut(&mut self.mapper)
+            && mapper.try_apply_physical_type(root, ty).is_some()
+        {
+            self.read_cols = mapper.read_columns().clone();
+        }
+    }
+
     /// Returns this scan restricted to the given sources, sharing the read
     /// view and every query setting. Opens no SST data.
     pub(crate) fn with_sources(
@@ -3052,6 +3141,18 @@ impl StreamContext {
                     serde_json::to_string(&named_targets).map_err(|_| fmt::Error)?
                 )?;
             }
+            let overrides = &self.input.read_cols.physical_field_overrides;
+            if !overrides.is_empty() {
+                let fields: BTreeMap<_, _> = overrides
+                    .values()
+                    .map(|f| (f.name(), f.data_type().to_string()))
+                    .collect();
+                write!(
+                    f,
+                    ", \"physical_field_overrides\": {}",
+                    serde_json::to_string(&fields).map_err(|_| fmt::Error)?
+                )?;
+            }
             self.format_verbose_content(f)?;
         }
 
@@ -3993,7 +4094,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_build_scan_fingerprint_uses_json_target_types() {
+    async fn test_build_scan_fingerprint_uses_json_target_types()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
         let mut builder = RegionMetadataBuilder::new(RegionId::new(123, 456));
         builder
             .push_column_metadata(ColumnMetadata {
@@ -4051,17 +4153,22 @@ mod tests {
         };
 
         let int_target = JsonNativeType::i64();
-        let string_target = JsonNativeType::String;
+        let string_target =
+            JsonNativeType::Object([("collection".into(), JsonNativeType::String)].into());
         let int_input = make_input(int_target.clone()).await;
         let string_input = make_input(string_target).await;
-        let int_fingerprint = int_input.scan_fingerprint().unwrap();
-        let string_fingerprint = string_input.scan_fingerprint().unwrap();
-
-        assert_ne!(int_fingerprint, string_fingerprint);
+        let int_fingerprint = int_input
+            .scan_fingerprint()
+            .ok_or("expected integer scan fingerprint")?;
+        let string_fingerprint = string_input
+            .scan_fingerprint()
+            .ok_or("expected string scan fingerprint")?;
+        assert_ne!(string_fingerprint, int_fingerprint);
         assert_eq!(
             Some(&Some(ConcreteDataType::json2(int_target))),
             int_fingerprint.read_column_types().get(2)
         );
+        Ok(())
     }
 
     #[tokio::test]

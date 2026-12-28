@@ -24,14 +24,14 @@ use common_recordbatch::OrderOption;
 use common_recordbatch::filter::SimpleFilterEvaluator;
 use common_time::range::TimestampRange;
 use common_time::timestamp::TimeUnit as CommonTimeUnit;
-use datafusion::datasource::DefaultTableSource;
+use datafusion::datasource::{DefaultTableSource, provider_as_source};
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRewriter};
-use datafusion_common::{Column, Result};
+use datafusion_common::{Column, ExprSchema, Result};
 use datafusion_expr::expr::{NullTreatment, Sort};
-use datafusion_expr::{Expr, Filter, LogicalPlan, TableScan, utils};
+use datafusion_expr::{Aggregate, Expr, Filter, LogicalPlan, Operator, TableScan, utils};
 use datafusion_optimizer::{OptimizerConfig, OptimizerRule};
 use datatypes::arrow::datatypes::{DataType, TimeUnit as ArrowTimeUnit};
-use datatypes::schema::FulltextBackend;
+use datatypes::schema::{FulltextBackend, STRING_DICTIONARY_TYPE};
 use promql::extension_plan::{
     FusedSeries, InstantManipulate, RawSeriesSource, SeriesDivide, SeriesNormalize,
 };
@@ -46,6 +46,8 @@ use store_api::storage::{
 use table::predicate::{build_time_range_predicate, implied_time_range_from_exprs};
 
 use crate::dummy_catalog::DummyTableProvider;
+use crate::optimizer::apply_scan_type_hint;
+use crate::optimizer::json_type_concretize::json_dictionary_hint;
 
 /// This rule will traverse the plan to collect necessary hints for leaf
 /// table scan node and set them in [`ScanRequest`]. Hints include:
@@ -74,13 +76,24 @@ impl OptimizerRule for ScanHintRule {
     }
 }
 
-/// Returns the scan under `[empty projection] -> filter -> [projection]`
-/// when the filter is a conjunction of `[NOT] matches_term` calls with at
-/// least one positive call. The projection under the filter may only hold
-/// columns and `lower(column)`, which common subexpression elimination
-/// extracts from several calls on one column. The engine and the physical
-/// rule check the exact shape of each call.
-fn scan_under_term_filter(input: &LogicalPlan) -> Option<&TableScan> {
+/// A filter over a scan, `[empty projection] -> filter -> [projection] ->
+/// scan`, whose conjuncts include `matches_term` calls, negated calls, and
+/// disjunctions of calls, with at least one of them not negated. The
+/// projection under the filter may only hold columns and `lower(column)`,
+/// which common subexpression elimination extracts from several calls on one
+/// column. The engine and the physical rule check the exact shape of each
+/// call.
+struct TermFilter<'a> {
+    filter: &'a Filter,
+    scan: &'a TableScan,
+    /// Columns the calls read, with the aliases they read through.
+    term_columns: HashSet<String>,
+    /// Whether the filter has other conjuncts. They neither call
+    /// `matches_term` nor read a term column.
+    has_others: bool,
+}
+
+fn term_filter(input: &LogicalPlan) -> Option<TermFilter<'_>> {
     let input = match input {
         LogicalPlan::Projection(projection) if projection.expr.is_empty() => {
             projection.input.as_ref()
@@ -90,17 +103,7 @@ fn scan_under_term_filter(input: &LogicalPlan) -> Option<&TableScan> {
     let LogicalPlan::Filter(filter) = input else {
         return None;
     };
-    let is_term =
-        |expr: &Expr| matches!(expr, Expr::ScalarFunction(f) if f.name() == "matches_term");
-    let leaves = utils::split_conjunction(&filter.predicate);
-    if !leaves.iter().any(|leaf| is_term(leaf))
-        || !leaves.iter().all(|leaf| match leaf {
-            Expr::Not(inner) => is_term(inner),
-            leaf => is_term(leaf),
-        })
-    {
-        return None;
-    }
+    let mut aliases = HashMap::new();
     let input = match filter.input.as_ref() {
         LogicalPlan::Projection(projection)
             if projection.expr.iter().all(|expr| match expr {
@@ -113,14 +116,68 @@ fn scan_under_term_filter(input: &LogicalPlan) -> Option<&TableScan> {
                 _ => false,
             }) =>
         {
+            for expr in &projection.expr {
+                if let Expr::Alias(alias) = expr {
+                    aliases.insert(alias.name.as_str(), alias.expr.as_ref());
+                }
+            }
             projection.input.as_ref()
         }
         input => input,
     };
-    match input {
-        LogicalPlan::TableScan(scan) => Some(scan),
-        _ => None,
+    let LogicalPlan::TableScan(scan) = input else {
+        return None;
+    };
+    let is_term =
+        |expr: &Expr| matches!(expr, Expr::ScalarFunction(f) if f.name() == "matches_term");
+    let column_names = |expr: &Expr| -> Result<HashSet<String>> {
+        let mut columns = HashSet::default();
+        utils::expr_to_columns(expr, &mut columns)?;
+        let mut names = HashSet::default();
+        for column in columns {
+            if let Some(aliased) = aliases.get(column.name.as_str()) {
+                let mut inner = HashSet::default();
+                utils::expr_to_columns(aliased, &mut inner)?;
+                names.extend(inner.into_iter().map(|column: Column| column.name));
+            }
+            names.insert(column.name);
+        }
+        Ok(names)
+    };
+    let mut positive = false;
+    let mut term_columns = HashSet::default();
+    let mut others = Vec::new();
+    for expr in utils::split_conjunction(&filter.predicate) {
+        let (negated, inner) = match expr {
+            Expr::Not(inner) => (true, inner.as_ref()),
+            expr => (false, expr),
+        };
+        if utils::split_binary(inner, Operator::Or)
+            .into_iter()
+            .all(is_term)
+        {
+            positive |= !negated;
+            term_columns.extend(column_names(inner).ok()?);
+        } else {
+            others.push(expr);
+        }
     }
+    if !positive {
+        return None;
+    }
+    for expr in &others {
+        if expr.exists(|expr| Ok(is_term(expr))).ok()?
+            || !column_names(expr).ok()?.is_disjoint(&term_columns)
+        {
+            return None;
+        }
+    }
+    Some(TermFilter {
+        filter,
+        scan,
+        term_columns,
+        has_others: !others.is_empty(),
+    })
 }
 
 /// Replaces the table scan at the bottom of a single-input chain.
@@ -143,27 +200,88 @@ impl ScanHintRule {
         plan.rewrite_with_subqueries(&mut rewriter)
     }
 
-    /// Limits metadata preparation to ungrouped `COUNT(*)` / `COUNT(ts)` /
-    /// `MIN(ts)` / `MAX(ts)` aggregates directly over a scan, and `COUNT(*)`
-    /// over a `matches_term` conjunction on the scan (see
-    /// [`scan_under_term_filter`]). The cloned provider keeps the hint local
-    /// to this use-site. Other residual filters, joins, limits and computed
-    /// projections are deliberately excluded.
-    fn set_metadata_aggr_hint(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+    fn group_hint<'a>(
+        agg: &'a Aggregate,
+        scan: &TableScan,
+    ) -> Result<Option<(&'a Column, DataType)>> {
+        let [group] = agg.group_expr.as_slice() else {
+            return Ok(None);
+        };
+        let group = match group {
+            Expr::Alias(alias) => alias.expr.as_ref(),
+            expr => expr,
+        };
+        let Expr::ScalarFunction(marker) = group else {
+            return Ok(None);
+        };
+        if marker.name() != "to_low_cardinality" || !scan.filters.is_empty() || scan.fetch.is_some()
+        {
+            return Ok(None);
+        }
+        let [key] = marker.args.as_slice() else {
+            return Ok(None);
+        };
+        let (root, ty) = match key {
+            Expr::Column(root)
+                if scan
+                    .projected_schema
+                    .field_from_column(root)?
+                    .data_type()
+                    .is_string() =>
+            {
+                (root, STRING_DICTIONARY_TYPE.clone())
+            }
+            Expr::ScalarFunction(_) => {
+                let Some(hint) = json_dictionary_hint(key)? else {
+                    return Ok(None);
+                };
+                hint
+            }
+            _ => return Ok(None),
+        };
+        if agg
+            .aggr_expr
+            .iter()
+            .any(|expr| expr.column_refs().contains(root))
+        {
+            return Ok(None);
+        }
+        Ok(Some((root, ty)))
+    }
+
+    /// Request dictionary keys for grouping directly over a scan. Ungrouped
+    /// counts can also request metadata for a filter of only `matches_term` conditions.
+    fn set_aggregate_hint(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
         let LogicalPlan::Aggregate(mut aggregate) = plan else {
             return Ok(Transformed::no(plan));
         };
         let (scan, term_filtered) = match aggregate.input.as_ref() {
             LogicalPlan::TableScan(scan) => (scan, false),
-            input => match scan_under_term_filter(input) {
-                Some(scan) => (scan, true),
-                None => return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate))),
-            },
+            input if aggregate.group_expr.is_empty() => {
+                match term_filter(input).filter(|term| !term.has_others) {
+                    Some(term) => (term.scan, true),
+                    None => return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate))),
+                }
+            }
+            _ => return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate))),
         };
-        if !aggregate.group_expr.is_empty()
-            || aggregate.aggr_expr.is_empty()
-            || scan.fetch.is_some()
-        {
+        if !aggregate.group_expr.is_empty() {
+            let Some((root, ty)) = Self::group_hint(&aggregate, scan)? else {
+                return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
+            };
+            let mut scan = scan.clone();
+            let changed = apply_scan_type_hint(&mut scan, |p| {
+                p.with_physical_type_hint(root.name.clone(), ty)
+            })?;
+            if changed {
+                aggregate.input = Arc::new(LogicalPlan::TableScan(scan));
+            }
+            return Ok(Transformed::new_transformed(
+                LogicalPlan::Aggregate(aggregate),
+                changed,
+            ));
+        }
+        if aggregate.aggr_expr.is_empty() || scan.fetch.is_some() {
             return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
         }
         let Some(source) = scan.source.downcast_ref::<DefaultTableSource>() else {
@@ -230,10 +348,10 @@ impl ScanHintRule {
         if hint.is_empty() {
             return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
         }
-        let provider = provider.clone_for_scan();
+        let provider = provider.clone_for_scan()?;
         provider.with_metadata_aggr_hint(hint);
         let mut scan = scan.clone();
-        scan.source = Arc::new(DefaultTableSource::new(Arc::new(provider)));
+        scan.source = provider_as_source(Arc::new(provider));
         let scan = LogicalPlan::TableScan(scan);
         let input = if term_filtered {
             replace_scan(&aggregate.input, scan)?
@@ -245,22 +363,31 @@ impl ScanHintRule {
     }
 
     /// Asks the engine to read the rows of a `matches_term` filter from
-    /// postings when `plan` projects only plain columns the filter doesn't
-    /// read, such as the input of a grouped `COUNT(*)`.
+    /// postings when `plan` reads no column the calls read (see
+    /// [`TermFilter`]). An aggregate or a projection of other columns needs
+    /// no text values.
     fn set_select_term_rows_hint(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
-        let Some(input) = Self::plain_projection_input(&plan) else {
+        let input = match &plan {
+            LogicalPlan::Aggregate(aggregate) => Some(aggregate.input.as_ref()),
+            plan => Self::plain_projection_input(plan),
+        };
+        let Some(input) = input else {
             return Ok(Transformed::no(plan));
         };
-        let Some((filter, scan, provider)) = Self::term_filtered_scan(input) else {
+        let Some(term) = term_filter(input).filter(|term| term.scan.fetch.is_none()) else {
             return Ok(Transformed::no(plan));
         };
-        let filtered = Self::filtered_columns(filter)?;
-        if !Self::has_native_postings(&provider.region_metadata(), &filtered)
-            || !Self::output_avoids_columns(&plan, &filtered)?
+        let Some(provider) =
+            Self::dummy_provider(term.scan).filter(|provider| provider.needs_select_term_rows())
+        else {
+            return Ok(Transformed::no(plan));
+        };
+        if !Self::has_native_postings(&provider.region_metadata(), &term.term_columns)
+            || Self::output_reads_any(&plan, &term.term_columns)?
         {
             return Ok(Transformed::no(plan));
         }
-        Self::with_select_term_rows(&plan, input, scan, provider)
+        Self::with_select_term_rows(&plan, input, term.scan, provider)
     }
 
     /// The physical rule maps only plain column projections onto the proven
@@ -279,19 +406,6 @@ impl ScanHintRule {
         }
     }
 
-    /// Matches a term-only filter over a scan without a limit whose provider
-    /// still accepts the hint.
-    fn term_filtered_scan(
-        input: &LogicalPlan,
-    ) -> Option<(&Filter, &TableScan, &DummyTableProvider)> {
-        let LogicalPlan::Filter(filter) = input else {
-            return None;
-        };
-        let scan = scan_under_term_filter(input).filter(|scan| scan.fetch.is_none())?;
-        let provider = Self::dummy_provider(scan).filter(|p| p.needs_select_term_rows())?;
-        Some((filter, scan, provider))
-    }
-
     fn dummy_provider(scan: &TableScan) -> Option<&DummyTableProvider> {
         scan.source
             .downcast_ref::<DefaultTableSource>()?
@@ -299,27 +413,12 @@ impl ScanHintRule {
             .downcast_ref::<DummyTableProvider>()
     }
 
-    /// Returns the columns the term filters of `filter` read, including the
-    /// ones behind the aliases of a projection under it.
-    fn filtered_columns(filter: &Filter) -> Result<HashSet<Column>> {
-        let mut filtered = HashSet::default();
-        utils::expr_to_columns(&filter.predicate, &mut filtered)?;
-        if let LogicalPlan::Projection(projection) = filter.input.as_ref() {
-            for expr in &projection.expr {
-                if let Expr::Alias(alias) = expr {
-                    utils::expr_to_columns(&alias.expr, &mut filtered)?;
-                }
-            }
-        }
-        Ok(filtered)
-    }
-
     /// Whether one of `columns` has native postings of lowered terms, the only
     /// postings that select rows.
-    fn has_native_postings(metadata: &RegionMetadata, columns: &HashSet<Column>) -> bool {
-        columns.iter().any(|column| {
+    fn has_native_postings(metadata: &RegionMetadata, columns: &HashSet<String>) -> bool {
+        columns.iter().any(|name| {
             metadata
-                .column_by_name(&column.name)
+                .column_by_name(name)
                 .and_then(|column| column.column_schema.fulltext_options().ok().flatten())
                 .is_some_and(|options| {
                     options.enable
@@ -329,18 +428,15 @@ impl ScanHintRule {
         })
     }
 
-    /// Whether `plan` reads some columns, none of them in `columns`.
-    fn output_avoids_columns(plan: &LogicalPlan, columns: &HashSet<Column>) -> Result<bool> {
+    /// Whether `plan` reads one of `columns`.
+    fn output_reads_any(plan: &LogicalPlan, columns: &HashSet<String>) -> Result<bool> {
         let mut referenced = HashSet::default();
         for expr in plan.expressions() {
             utils::expr_to_columns(&expr, &mut referenced)?;
         }
-        Ok(!referenced.is_empty()
-            && !referenced.iter().any(|column: &Column| {
-                columns
-                    .iter()
-                    .any(|filtered: &Column| filtered.name == column.name)
-            }))
+        Ok(referenced
+            .iter()
+            .any(|column: &Column| columns.contains(&column.name)))
     }
 
     fn with_select_term_rows(
@@ -349,10 +445,10 @@ impl ScanHintRule {
         scan: &TableScan,
         provider: &DummyTableProvider,
     ) -> Result<Transformed<LogicalPlan>> {
-        let provider = provider.clone_for_scan();
+        let provider = provider.clone_for_scan()?;
         provider.with_select_term_rows();
         let mut scan = scan.clone();
-        scan.source = Arc::new(DefaultTableSource::new(Arc::new(provider)));
+        scan.source = provider_as_source(Arc::new(provider));
         let input = replace_scan(input, LogicalPlan::TableScan(scan))?;
         Ok(Transformed::yes(
             plan.with_new_exprs(plan.expressions(), vec![input])?,
@@ -360,7 +456,8 @@ impl ScanHintRule {
     }
 
     /// Tells the engine the first `fetch` rows by time index a sort keeps of
-    /// a `matches_term` filter over the scan (see [`scan_under_term_filter`]),
+    /// a filter of only `matches_term` conditions over the scan (see
+    /// [`TermFilter`]),
     /// so it can skip reading the other columns of rows that can't be among
     /// them. The engine takes the scan's filters as the whole predicate, so
     /// every conjunct of the filter must be one the scan received.
@@ -378,10 +475,9 @@ impl ScanHintRule {
         };
         // Plain columns keep their names, so the key names a scan column.
         let input = Self::plain_projection_input(&sort.input).unwrap_or(sort.input.as_ref());
-        let LogicalPlan::Filter(filter) = input else {
-            return Ok(Transformed::no(plan));
-        };
-        let Some(scan) = scan_under_term_filter(input).filter(|scan| scan.fetch.is_none()) else {
+        let Some(TermFilter { filter, scan, .. }) =
+            term_filter(input).filter(|term| !term.has_others && term.scan.fetch.is_none())
+        else {
             return Ok(Transformed::no(plan));
         };
         let Some(provider) = Self::dummy_provider(scan).filter(|p| p.needs_time_topk()) else {
@@ -433,13 +529,13 @@ impl ScanHintRule {
                 return Ok(Transformed::no(plan));
             }
         }
-        let provider = provider.clone_for_scan();
+        let provider = provider.clone_for_scan()?;
         provider.with_time_topk(TimeTopK {
             fetch,
             descending: !first.asc,
         });
         let mut scan = scan.clone();
-        scan.source = Arc::new(DefaultTableSource::new(Arc::new(provider)));
+        scan.source = provider_as_source(Arc::new(provider));
         Ok(Transformed::yes(replace_scan(
             &plan,
             LogicalPlan::TableScan(scan),
@@ -496,7 +592,7 @@ impl ScanHintRule {
         // for every hinted use-site before applying hints, rather than mutating
         // the shared catalog provider. This keeps order and aggregate hints
         // local as well as the new LastRow hint.
-        let adapter = original.clone_for_scan();
+        let adapter = original.clone_for_scan()?;
         Self::apply_hints(&adapter, rewriter);
         if fused_series_input.per_series {
             // The scan below a `FusedSeries` node reads packs of raw series, which a region only
@@ -514,7 +610,7 @@ impl ScanHintRule {
                 after_merge: true,
             });
         }
-        table_scan.source = Arc::new(DefaultTableSource::new(Arc::new(adapter)));
+        table_scan.source = provider_as_source(Arc::new(adapter));
         Ok(Transformed::yes(LogicalPlan::TableScan(table_scan)))
     }
 
@@ -820,7 +916,7 @@ impl TreeNodeRewriter for ScanHintRewriter {
         }
 
         let topk = ScanHintRule::set_time_topk_hint(node)?;
-        let counted = ScanHintRule::set_metadata_aggr_hint(topk.data)?;
+        let counted = ScanHintRule::set_aggregate_hint(topk.data)?;
         let selected = ScanHintRule::set_select_term_rows_hint(counted.data)?;
         let hinted = ScanHintRule::set_hints(selected.data, self, fused_series_input)?;
         Ok(Transformed::new(

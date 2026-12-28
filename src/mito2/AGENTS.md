@@ -48,7 +48,12 @@ writes SSTs via `access_layer.rs` and appends a `RegionEdit` to the manifest
 (`manifest/manager.rs`).
 
 The worker keeps a submitted batch in flight (`InFlightWrites` in `worker/handle_write.rs`) until
-its WAL append completes. A round applies the completed writes at the front of the queue: it answers
+its WAL append has completed and its conversion, if one started, has ended. With an object store WAL,
+up to four batches of a worker at a time convert their logged row writes to bulk parts while they
+are in flight (`RegionWriteCtx::start_conversion`), except in `last_non_null` regions and regions
+whose memtable takes no bulk parts. A batch whose append has completed when it is queued, which is
+every batch in the `enqueued` mode, starts no conversion. A conversion writes to no memtable.
+A round applies the ready batches at the front of the queue: it answers
 the waiters of the `RegionWriteCtx`s that failed, then merges the others of each region, including
 those that skip the WAL, into one. Each of its waiters gets the result of its own write after the
 memtable writes finish.
@@ -225,6 +230,12 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   dropped its `WalEntryReceiver`, so nothing before that call may wait for another of them.
 - Sequence numbers are strictly increasing per region; dedup and snapshot reads
   depend on this. Do not change assignment lightly.
+- Files imported by a repartition take a sequence reserved below the newer rows of the target,
+  so those rows win dedup. A new region reserves it at creation, a reused region each time it
+  enters staging, so rows it took in a staging that a restart ended are below it. Files the
+  region already has keep their sequence. A region with `preserve_row_sequence` gives imported
+  files its next sequence instead: an exact sequence scan that continues from a checkpoint
+  taken before the import must still read them.
 - Manifest version is monotonic — never reset or skip it. Staging takes no version:
   its actions stay in memory (`manifest/manager.rs`) and are committed once, as the
   next version, when staging ends (`MitoRegion::end_staging_locked`).

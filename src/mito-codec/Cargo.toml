@@ -45,3 +45,8 @@ required-features = ["testing"]
 name = "bench_primary_key_filter"
 harness = false
 required-features = ["testing"]
+
+[[bench]]
+name = "bench_json2_fields"
+harness = false
+required-features = ["testing"]
