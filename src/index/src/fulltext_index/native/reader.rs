@@ -239,8 +239,13 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
     /// Returns the rows that contain `term` as a token. A term that fails
     /// [`is_indexed_term`](super::is_indexed_term) is never found.
     pub async fn find(&self, term: impl AsRef<[u8]>) -> Result<RoaringBitmap> {
+        let term = term.as_ref();
         let mut rows = RoaringBitmap::new();
-        for posting in self.lookup(term.as_ref(), false).await? {
+        // Pair keys share the term FST and hold NUL, which no token does.
+        if term.contains(&0) {
+            return Ok(rows);
+        }
+        for posting in self.lookup(term, false).await? {
             rows |= posting.rows;
         }
         Ok(rows)
