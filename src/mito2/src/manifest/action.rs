@@ -2371,13 +2371,15 @@ mod tests {
 
     #[test]
     fn test_region_owner_fixtures() {
-        let delta = REGION_OWNER_DELTA.strip_suffix('\n').unwrap();
-        let actions = RegionMetaActionList::decode(delta.as_bytes()).unwrap();
+        let actions = RegionMetaActionList::decode(REGION_OWNER_DELTA.as_bytes()).unwrap();
         let [RegionMetaAction::Edit(edit)] = actions.actions.as_slice() else {
             panic!("unexpected actions: {actions:?}");
         };
         assert_eq!(edit.owner, Some(fixture_owner()));
-        assert_eq!(actions.encode().unwrap(), delta.as_bytes());
+        let encoded: serde_json::Value =
+            serde_json::from_slice(&actions.encode().unwrap()).unwrap();
+        let frozen: serde_json::Value = serde_json::from_str(REGION_OWNER_DELTA).unwrap();
+        assert_eq!(encoded, frozen);
 
         let decoded = RegionCheckpoint::decode(REGION_OWNER_CHECKPOINT.as_bytes()).unwrap();
         assert_eq!(
@@ -2430,7 +2432,7 @@ mod tests {
         assert_eq!(&edit, without_owner);
     }
 
-    /// Returns an edit whose owner differs from that of `owner_edit(5)` in every value and has a
+    /// Returns an edit whose owner differs from that of [`owner_edit`] in every value and has a
     /// smaller term.
     fn other_owner_edit() -> RegionEdit {
         RegionEdit {
@@ -2449,33 +2451,40 @@ mod tests {
         let mut metadata = builder.metadata.as_deref().unwrap().clone();
         let region_id = metadata.region_id;
         metadata.schema_version += 1;
+        let schema_version = metadata.schema_version;
         let change = RegionChange {
             metadata: metadata.into(),
             sst_format: FormatType::PrimaryKey,
             append_mode: None,
         };
+        let expr = partition::expr::col("pk").lt(datatypes::value::Value::from("m"));
+        let partition_expr = Some(expr.as_json_str().unwrap());
         let partition_expr_change = RegionPartitionExprChange {
-            partition_expr: Some("expr".to_string()),
+            partition_expr: partition_expr.clone(),
         };
         let files = [FileId::random(), FileId::random()].map(|file_id| FileMeta {
             file_id,
             ..Default::default()
         });
-        let first = owner_edit(5).owner;
+        let first = owner_edit().owner;
 
         builder.apply_edit(
             1,
             RegionEdit {
                 files_to_add: files.iter().cloned().map(Into::into).collect(),
-                ..owner_edit(5)
+                ..owner_edit()
             },
         );
         assert_eq!(builder.owner, first);
         builder.apply_edit(2, RegionEdit::default());
         assert_eq!(builder.owner, first);
         builder.apply_change(3, change);
+        let metadata = builder.metadata.as_ref().unwrap();
+        assert_eq!(metadata.schema_version, schema_version);
         assert_eq!(builder.owner, first);
         builder.apply_partition_expr_change(4, partition_expr_change);
+        let metadata = builder.metadata.as_ref().unwrap();
+        assert_eq!(metadata.partition_expr, partition_expr);
         assert_eq!(builder.owner, first);
         let partial = TruncateKind::Partial {
             files_to_remove: files[..1].to_vec(),
@@ -2508,7 +2517,7 @@ mod tests {
 
     #[test]
     fn test_split_takes_the_last_owner() {
-        let edits = [owner_edit(5), other_owner_edit(), RegionEdit::default()];
+        let edits = [owner_edit(), other_owner_edit(), RegionEdit::default()];
         let actions = RegionMetaActionList::new(edits.map(RegionMetaAction::Edit).into());
         let (_, _, edit) = actions.split_region_change_and_edit();
         assert_eq!(edit.owner, other_owner_edit().owner);

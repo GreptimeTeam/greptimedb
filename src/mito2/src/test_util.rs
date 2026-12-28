@@ -147,11 +147,11 @@ pub fn pending_tails_edit(pending_tails: Vec<PendingTail>) -> RegionEdit {
     }
 }
 
-/// Returns an edit that only sets the region owner, to one with term `owner_term`.
-pub(crate) fn owner_edit(owner_term: u64) -> RegionEdit {
+/// Returns an edit that only sets the region owner.
+pub(crate) fn owner_edit() -> RegionEdit {
     RegionEdit {
         owner: Some(RegionOwner {
-            owner_term,
+            owner_term: 5,
             node_id: 1,
             node_epoch: 100,
         }),

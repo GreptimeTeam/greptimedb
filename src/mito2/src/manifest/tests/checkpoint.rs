@@ -241,7 +241,7 @@ async fn wal_recovery_records_survive_reopen(#[case] checkpoint_distance: u64) {
 async fn owner_survives_checkpoint_on_reopen_and_follower_install() {
     let (env, mut manager) = build_manager(2, CompressionType::Uncompressed).await;
     let mut follower = reopen_manager(&env, 2, CompressionType::Uncompressed).await;
-    let owner_action = RegionMetaActionList::with_action(RegionMetaAction::Edit(owner_edit(5)));
+    let owner_action = RegionMetaActionList::with_action(RegionMetaAction::Edit(owner_edit()));
     manager.update(owner_action, false).await.unwrap();
     for _ in 0..4 {
         manager.update(nop_action(), false).await.unwrap();
@@ -261,11 +261,11 @@ async fn owner_survives_checkpoint_on_reopen_and_follower_install() {
     assert_eq!(follower.manifest().owner, None);
     // The follower loads the checkpoint, then applies the delta after it.
     assert_eq!(follower.install_manifest_to(5).await.unwrap(), 5);
-    assert_eq!(follower.manifest().owner, owner_edit(5).owner);
+    assert_eq!(follower.manifest().owner, owner_edit().owner);
     manager.stop().await;
 
     let manager = reopen_manager(&env, 2, CompressionType::Uncompressed).await;
-    assert_eq!(manager.manifest().owner, owner_edit(5).owner);
+    assert_eq!(manager.manifest().owner, owner_edit().owner);
 }
 
 #[tokio::test]
@@ -429,7 +429,7 @@ async fn manifest_install_manifest_to() {
     let (env, mut manager) = build_manager(0, CompressionType::Uncompressed).await;
     let (files, mut actions) = generate_action_lists(10);
     let last_actions = &mut actions.last_mut().unwrap().actions;
-    last_actions.push(RegionMetaAction::Edit(owner_edit(5)));
+    last_actions.push(RegionMetaAction::Edit(owner_edit()));
     for action in actions {
         manager.update(action, false).await.unwrap();
     }
@@ -462,7 +462,7 @@ async fn manifest_install_manifest_to() {
     for file_id in files.iter() {
         assert!(another_manager.manifest().files.contains_key(file_id));
     }
-    assert_eq!(another_manager.manifest().owner, owner_edit(5).owner);
+    assert_eq!(another_manager.manifest().owner, owner_edit().owner);
 }
 
 #[tokio::test]

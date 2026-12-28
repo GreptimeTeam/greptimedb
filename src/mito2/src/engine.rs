@@ -2826,7 +2826,7 @@ mod tests {
                 ..edit.clone()
             }));
             assert!(!is_valid_region_edit(&RegionEdit {
-                owner: crate::test_util::owner_edit(5).owner,
+                owner: crate::test_util::owner_edit().owner,
                 ..edit
             }));
         }

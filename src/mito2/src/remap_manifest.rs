@@ -1018,7 +1018,7 @@ mod tests {
         manifest.truncated_entry_id = Some(50);
         manifest.compaction_time_window = Some(Duration::from_secs(3600));
         manifest.committed_sequence = Some(205);
-        manifest.owner = crate::test_util::owner_edit(5).owner;
+        manifest.owner = crate::test_util::owner_edit().owner;
         manifest
             .removed_files
             .add_removed_files(vec![RemovedFile::Narthex(FileId::default())], 123);

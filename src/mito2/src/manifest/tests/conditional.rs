@@ -695,7 +695,7 @@ async fn test_staged_commit_retry_writes_same_content() {
     manager.update(import(imported), true).await.unwrap();
     let empty = RegionMetaActionList::with_action(RegionMetaAction::Edit(Default::default()));
     manager.update(empty, true).await.unwrap();
-    let owner = RegionMetaActionList::with_action(RegionMetaAction::Edit(owner_edit(5)));
+    let owner = RegionMetaActionList::with_action(RegionMetaAction::Edit(owner_edit()));
     for actions in [import(FileId::random()), owner] {
         let refused = manager.update(actions, true).await;
         assert!(

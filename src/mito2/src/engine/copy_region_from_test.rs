@@ -281,7 +281,7 @@ async fn test_engine_copy_region_from_with_format(flat_format: bool, with_index:
         )
         .await
         .unwrap();
-    commit_edit(&engine, source_region_id, owner_edit(5)).await;
+    commit_edit(&engine, source_region_id, owner_edit()).await;
 
     // Creates a target region and enters staging mode
     let target_region_id = RegionId::new(1, 2);

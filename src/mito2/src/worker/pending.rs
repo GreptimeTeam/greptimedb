@@ -454,11 +454,11 @@ mod tests {
         let mut pending = PendingRequests::default();
         pending.enqueue_edit(edit(region_id).0).unwrap();
         let mut request = edit(region_id).0;
-        request.edit = owner_edit(5);
+        request.edit = owner_edit();
         pending.enqueue_edit(request).unwrap();
 
         assert_eq!(pop_edit(&mut pending, region_id).edit.owner, None);
         let second = pop_edit(&mut pending, region_id);
-        assert_eq!(second.edit.owner, owner_edit(5).owner);
+        assert_eq!(second.edit.owner, owner_edit().owner);
     }
 }
