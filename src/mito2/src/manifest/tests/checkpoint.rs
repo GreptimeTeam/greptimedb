@@ -427,7 +427,9 @@ fn generate_action_lists(num: usize) -> (Vec<FileId>, Vec<RegionMetaActionList>)
 async fn manifest_install_manifest_to() {
     common_telemetry::init_default_ut_logging();
     let (env, mut manager) = build_manager(0, CompressionType::Uncompressed).await;
-    let (files, actions) = generate_action_lists(10);
+    let (files, mut actions) = generate_action_lists(10);
+    let last_actions = &mut actions.last_mut().unwrap().actions;
+    last_actions.push(RegionMetaAction::Edit(owner_edit(5)));
     for action in actions {
         manager.update(action, false).await.unwrap();
     }
@@ -450,6 +452,7 @@ async fn manifest_install_manifest_to() {
     for file_id in files[0..9].iter() {
         assert!(another_manager.manifest().files.contains_key(file_id));
     }
+    assert_eq!(another_manager.manifest().owner, None);
 
     let installed_version = another_manager
         .install_manifest_to(target_version)
@@ -459,6 +462,7 @@ async fn manifest_install_manifest_to() {
     for file_id in files.iter() {
         assert!(another_manager.manifest().files.contains_key(file_id));
     }
+    assert_eq!(another_manager.manifest().owner, owner_edit(5).owner);
 }
 
 #[tokio::test]

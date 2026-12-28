@@ -2430,8 +2430,8 @@ mod tests {
         assert_eq!(&edit, without_owner);
     }
 
-    /// Returns an edit whose owner differs from that of `owner_edit` in every value and has the
-    /// smallest term.
+    /// Returns an edit whose owner differs from that of `owner_edit(5)` in every value and has a
+    /// smaller term.
     fn other_owner_edit() -> RegionEdit {
         RegionEdit {
             owner: Some(RegionOwner {
@@ -2447,6 +2447,7 @@ mod tests {
     fn test_owner_changes_only_when_an_edit_carries_it() {
         let mut builder = manifest_builder();
         let mut metadata = builder.metadata.as_deref().unwrap().clone();
+        let region_id = metadata.region_id;
         metadata.schema_version += 1;
         let change = RegionChange {
             metadata: metadata.into(),
@@ -2476,21 +2477,21 @@ mod tests {
         assert_eq!(builder.owner, first);
         builder.apply_partition_expr_change(4, partition_expr_change);
         assert_eq!(builder.owner, first);
-        for kind in [
-            TruncateKind::Partial {
-                files_to_remove: files[..1].to_vec(),
-            },
-            TruncateKind::All {
-                truncated_entry_id: 1,
-                truncated_sequence: 1,
-            },
-        ] {
+        let partial = TruncateKind::Partial {
+            files_to_remove: files[..1].to_vec(),
+        };
+        let all = TruncateKind::All {
+            truncated_entry_id: 1,
+            truncated_sequence: 1,
+        };
+        for (kind, files_left) in [(partial, 1), (all, 0)] {
             let truncate = RegionTruncate {
-                region_id: RegionId::new(1, 1),
+                region_id,
                 kind,
                 timestamp_ms: None,
             };
             builder.apply_truncate(5, truncate);
+            assert_eq!(builder.files.len(), files_left);
             assert_eq!(builder.owner, first);
         }
 
