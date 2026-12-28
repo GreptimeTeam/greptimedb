@@ -20,12 +20,12 @@ use async_trait::async_trait;
 use common_telemetry::{info, warn};
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
-use snafu::ResultExt;
+use snafu::{ResultExt, ensure};
 
 use crate::data::export_v2::manifest::{ChunkMeta, ChunkStatus};
 use crate::data::import_v2::error::{
     Error, ImportStateDdlIncompleteSnafu, ImportStateIoSnafu, ImportStateMismatchSnafu,
-    LegacyCheckpointSnafu, Result,
+    LegacyCheckpointSnafu, Result, SnapshotChangedSnafu,
 };
 use crate::data::import_v2::state::{
     ImportState, ImportStateLockGuard, ImportTaskKey, ImportTaskStatus, canonical_schema_selection,
@@ -39,6 +39,11 @@ use crate::data::progress::{ProgressPhase, ProgressReporter};
 #[async_trait]
 pub(crate) trait ImportTaskExecutor {
     async fn import_task(&self, task: &ImportTaskKey) -> Result<()>;
+
+    /// Returns the chunks of `tasks` that the snapshot no longer lists.
+    async fn removed_chunks(&self, _tasks: &[ImportTaskKey]) -> Result<BTreeSet<u32>> {
+        Ok(BTreeSet::new())
+    }
 }
 
 pub(crate) struct ImportResumeConfig {
@@ -244,6 +249,17 @@ where
 
     // On failure, leave the state file in place so a later run can resume.
     result?;
+
+    // An export run deletes a replaced chunk only after the manifest drops its
+    // id. Its directory can then list as empty, so the import of it succeeds.
+    let removed = executor.removed_chunks(&config.tasks).await?;
+    ensure!(
+        removed.is_empty(),
+        SnapshotChangedSnafu {
+            chunks: removed.into_iter().collect::<Vec<_>>(),
+            state_path: config.state_path.display().to_string(),
+        }
+    );
 
     delete_import_state(&config.state_path).await?;
     info!("Data import finished in {:?}", import_start.elapsed());
@@ -730,6 +746,58 @@ mod tests {
             imported.lock().unwrap().clone(),
             vec![ImportTaskKey::new(2, "analytics")]
         );
+        assert!(load_import_state(&path).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_import_fails_when_the_snapshot_drops_an_imported_chunk() {
+        struct RemovedChunks {
+            imported: AtomicUsize,
+            removed: Mutex<BTreeSet<u32>>,
+        }
+
+        #[async_trait]
+        impl ImportTaskExecutor for RemovedChunks {
+            async fn import_task(&self, _task: &ImportTaskKey) -> Result<()> {
+                self.imported.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+
+            async fn removed_chunks(&self, _tasks: &[ImportTaskKey]) -> Result<BTreeSet<u32>> {
+                Ok(self.removed.lock().unwrap().clone())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("import_state.json");
+        let tasks = vec![
+            ImportTaskKey::new(1, "public"),
+            ImportTaskKey::new(2, "public"),
+        ];
+        let executor = RemovedChunks {
+            imported: AtomicUsize::new(0),
+            removed: Mutex::new(BTreeSet::from([2])),
+        };
+
+        let error = run_import_with_resume(config(path.clone(), tasks.clone()), &executor)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "The snapshot changed during the import and no longer lists chunks [2]. \
+                 The target may lack rows of these chunks. Discard the imported data, \
+                 delete the import state file at '{}', and import again.",
+                path.display()
+            )
+        );
+        assert!(load_import_state(&path).await.unwrap().is_some());
+
+        executor.removed.lock().unwrap().clear();
+        run_import_with_resume(config(path.clone(), tasks), &executor)
+            .await
+            .unwrap();
+        assert_eq!(executor.imported.load(Ordering::SeqCst), 2);
         assert!(load_import_state(&path).await.unwrap().is_none());
     }
 
