@@ -34,8 +34,13 @@ pub struct ServerMemoryLimiter {
 
 impl Default for ServerMemoryLimiter {
     /// Creates a limiter with unlimited memory (0 bytes) and default policy.
+    ///
+    /// Server builders use it as a placeholder, so it does not publish its limit.
     fn default() -> Self {
-        Self::new(0, OnExhaustedPolicy::default())
+        Self {
+            manager: Arc::default(),
+            policy: OnExhaustedPolicy::default(),
+        }
     }
 }
 
@@ -160,5 +165,23 @@ impl operator::batcher::ConversionMemoryLimiter for ServerMemoryLimiter {
             .map_err(common_error::ext::BoxedError::new)
             .context(operator::error::ExternalSnafu)?;
         Ok(Arc::new(guard))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metrics::{REQUEST_MEMORY_LIMIT, REQUEST_MEMORY_REJECTED};
+
+    #[tokio::test]
+    async fn test_wait_policy_metrics_with_placeholder_limiter() {
+        let limiter = ServerMemoryLimiter::new(64 * 1024, OnExhaustedPolicy::default());
+        let _placeholder = ServerMemoryLimiter::default();
+        assert_eq!(REQUEST_MEMORY_LIMIT.get(), 64 * 1024);
+
+        let rejected = REQUEST_MEMORY_REJECTED.with_label_values(&["limit_exceeded"]);
+        let before = rejected.get();
+        assert!(limiter.admit_stream(280 * 1024).await.is_err());
+        assert_eq!(rejected.get() - before, 1);
     }
 }

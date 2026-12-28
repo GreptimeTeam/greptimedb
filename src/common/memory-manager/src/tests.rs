@@ -12,12 +12,37 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+
 use tokio::time::{Duration, sleep};
 
-use crate::{MemoryManager, NoOpMetrics, PermitGranularity};
+use crate::{MemoryManager, MemoryMetrics, NoOpMetrics, OnExhaustedPolicy, PermitGranularity};
 
 // Helper constant for tests - use default Megabyte granularity
 const PERMIT_GRANULARITY_BYTES: u64 = PermitGranularity::Megabyte.bytes();
+
+const SHORT_WAIT: OnExhaustedPolicy = OnExhaustedPolicy::Wait {
+    timeout: Duration::from_millis(10),
+};
+
+/// Records the reason of every rejection.
+#[derive(Clone, Default)]
+struct RejectionReasons(Arc<Mutex<Vec<String>>>);
+
+impl RejectionReasons {
+    fn take(&self) -> Vec<String> {
+        std::mem::take(&mut self.0.lock().unwrap())
+    }
+}
+
+impl MemoryMetrics for RejectionReasons {
+    fn set_limit(&self, _: i64) {}
+    fn set_in_use(&self, _: i64) {}
+    fn inc_exhausted(&self, reason: &str) {
+        self.0.lock().unwrap().push(reason.to_string());
+    }
+}
 
 #[test]
 fn test_try_acquire_unlimited() {
@@ -520,4 +545,122 @@ fn test_split_off_unlimited_tracks_exact_bytes() {
     assert_eq!(manager.used_bytes(), 28);
     drop(grant);
     assert_eq!(manager.used_bytes(), 0);
+}
+
+#[tokio::test]
+async fn test_acquire_with_policy_records_rejections() {
+    let unit = PERMIT_GRANULARITY_BYTES;
+    let reasons = RejectionReasons::default();
+    let manager = MemoryManager::new(2 * unit, reasons.clone());
+
+    assert!(
+        manager
+            .acquire_with_policy(3 * unit, SHORT_WAIT)
+            .await
+            .is_err()
+    );
+    assert_eq!(reasons.take(), ["limit_exceeded"]);
+
+    let held = manager.try_acquire(2 * unit).unwrap();
+    assert!(manager.acquire_with_policy(unit, SHORT_WAIT).await.is_err());
+    assert_eq!(reasons.take(), ["acquire_timeout"]);
+
+    assert!(
+        manager
+            .acquire_with_policy(unit, OnExhaustedPolicy::Fail)
+            .await
+            .is_err()
+    );
+    assert_eq!(reasons.take(), ["try_acquire"]);
+
+    // A wait that ends in a grant is not a rejection.
+    let (granted, _) = tokio::join!(
+        manager.acquire_with_policy(unit, OnExhaustedPolicy::default()),
+        async { drop(held) }
+    );
+    assert!(granted.is_ok());
+    assert!(reasons.take().is_empty());
+}
+
+#[tokio::test]
+async fn test_unqueued_admission_records_rejections() {
+    let unit = PERMIT_GRANULARITY_BYTES;
+    let reasons = RejectionReasons::default();
+    let manager = MemoryManager::new(2 * unit, reasons.clone());
+
+    assert!(
+        manager
+            .acquire_unqueued_with_policy(3 * unit, SHORT_WAIT)
+            .await
+            .is_err()
+    );
+    assert_eq!(reasons.take(), ["limit_exceeded"]);
+
+    let _held = manager.try_acquire(2 * unit).unwrap();
+    assert!(
+        manager
+            .acquire_unqueued_with_policy(unit, SHORT_WAIT)
+            .await
+            .is_err()
+    );
+    assert_eq!(reasons.take(), ["acquire_timeout"]);
+}
+
+#[tokio::test]
+async fn test_acquire_additional_with_policy_records_rejections() {
+    let unit = PERMIT_GRANULARITY_BYTES;
+    let reasons = RejectionReasons::default();
+    let manager = MemoryManager::new(2 * unit, reasons.clone());
+    let mut guard = manager.try_acquire(unit).unwrap();
+
+    assert!(
+        guard
+            .acquire_additional_with_policy(2 * unit, SHORT_WAIT)
+            .await
+            .is_err()
+    );
+    assert_eq!(reasons.take(), ["limit_exceeded"]);
+
+    let held = manager.try_acquire(unit).unwrap();
+    assert!(
+        guard
+            .acquire_additional_with_policy(unit, SHORT_WAIT)
+            .await
+            .is_err()
+    );
+    assert_eq!(reasons.take(), ["acquire_timeout"]);
+
+    // A wait that ends in a grant is not a rejection.
+    let (granted, _) = tokio::join!(
+        guard.acquire_additional_with_policy(unit, OnExhaustedPolicy::default()),
+        async { drop(held) }
+    );
+    assert!(granted.is_ok());
+    assert!(reasons.take().is_empty());
+}
+
+#[test]
+fn test_default_manager_does_not_publish_limit() {
+    static LIMIT: AtomicI64 = AtomicI64::new(-1);
+
+    #[derive(Clone, Default)]
+    struct SharedLimit;
+
+    impl MemoryMetrics for SharedLimit {
+        fn set_limit(&self, bytes: i64) {
+            LIMIT.store(bytes, Ordering::Relaxed);
+        }
+        fn set_in_use(&self, _: i64) {}
+        fn inc_exhausted(&self, _: &str) {}
+    }
+
+    let limit = PERMIT_GRANULARITY_BYTES;
+    let _configured = MemoryManager::new(limit, SharedLimit);
+    let placeholder = MemoryManager::<SharedLimit>::default();
+    assert_eq!(placeholder.limit_bytes(), 0);
+    assert_eq!(LIMIT.load(Ordering::Relaxed), limit as i64);
+
+    // An explicit zero limit is still published.
+    let _unlimited = MemoryManager::new(0, SharedLimit);
+    assert_eq!(LIMIT.load(Ordering::Relaxed), 0);
 }
