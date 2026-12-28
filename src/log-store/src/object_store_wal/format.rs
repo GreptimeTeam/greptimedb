@@ -135,12 +135,15 @@ pub(crate) struct FooterEntry {
     pub(crate) segment_len: u64,
     /// CRC32 of the segment as stored.
     pub(crate) segment_crc32: u32,
-    /// The segment before compression, `None` in an object of version 1.
+    /// The segment before compression. `None` in an object of version 1 and
+    /// `Some` in every entry of version 2, also for a segment that is stored
+    /// without compression: [`RawSegment`] says how to tell the two apart.
     pub(crate) raw: Option<RawSegment>,
 }
 
-/// Describes the raw bytes of a segment of version 2. The segment is
-/// compressed when they are longer than the stored ones.
+/// Describes the raw bytes of a segment of version 2, which every footer entry
+/// of that version has. The segment is compressed when `len` is larger than
+/// the `segment_len` of the entry, and stored as it is when they are equal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RawSegment {
     pub(crate) len: u64,
@@ -278,10 +281,10 @@ pub(crate) fn encode_object(header: Header, records: &[Record]) -> Result<Encode
     })
 }
 
-/// Replaces the raw segment that starts at `start` and ends `output` with its
-/// LZ4 block, unless its length is out of bounds or the block is longer than
-/// 85% of it. The footer entry has the same length either way, so only the
-/// block counts. Returns whether it did.
+/// Replaces the raw segment, the slice from `start` to the end of `output`,
+/// with its LZ4 block, unless the length of the segment is out of bounds or
+/// the block is longer than 85% of it. Only the block length is compared, as
+/// the footer entry has the same length either way. Returns whether it did.
 fn compress_segment(output: &mut BytesMut, start: usize) -> bool {
     let segment = &output[start..];
     if !(MIN_COMPRESSED_SEGMENT_LEN..=MAX_COMPRESSED_SEGMENT_LEN).contains(&segment.len()) {
@@ -1536,9 +1539,10 @@ mod tests {
         );
     }
 
-    /// Returns the only segment of `encoded` and what its footer entry says
-    /// about the raw segment in an object of their own after `edit`, with
-    /// offsets, lengths and checksums that match the stored bytes.
+    /// Returns an encoded object that holds the only segment of `encoded`
+    /// after `edit`, which changes the stored bytes and what the footer entry
+    /// says about the raw segment. The footer entry, offsets, lengths and
+    /// checksums of the object match the edited segment.
     fn with_segment(
         encoded: &EncodedObject,
         edit: impl FnOnce(&mut Vec<u8>, &mut RawSegment),

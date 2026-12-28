@@ -101,12 +101,12 @@ pub struct ObjectStoreWalConfig {
     pub durable_batch_wait_adaptive: bool,
     /// The max size of a single batch object, defaults to 8MiB.
     pub max_batch_bytes: ReadableSize,
-    /// Whether objects are written in format version 2, in which segments are
-    /// compressed with LZ4 where that pays. Otherwise every object is written in
-    /// format version 1, the only one that versions without this option read:
-    /// they do not open a prefix that holds an object of version 2, not even
-    /// the one that an open writes. Both are read whatever this says. Defaults
-    /// to true.
+    /// Whether objects are written in format version 2, which compresses each
+    /// segment of 8 KiB to 16 MiB with LZ4 when the block is at most 85% of its
+    /// length, or in format version 1 when false. Older builds that know only
+    /// format version 1 do not open a prefix once it contains a version 2
+    /// object, including the start object written by an open. Both versions are
+    /// read whatever this says. Defaults to true.
     pub compress_segments: bool,
     /// When an append returns, defaults to `durable`.
     pub ack_mode: AckMode,
