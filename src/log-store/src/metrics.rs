@@ -195,6 +195,17 @@ object_store_wal_metrics! {
     )
     .unwrap();
 
+    /// Estimated bytes charged for the pending `durable` appends of the object
+    /// store logstore, from when an append takes them until it is answered and
+    /// no create holds them. The pending entries of a store hold at most 128
+    /// MiB, or one append when that append alone is larger, which is charged,
+    /// and shown, as 128 MiB.
+    pub static ref METRIC_OBJECT_STORE_WAL_PENDING_APPEND_BYTES: IntGauge = register_int_gauge!(
+        "greptime_logstore_object_store_wal_pending_append_bytes",
+        "object store logstore estimated bytes charged for pending durable appends, at most 128 MiB per store, which is also the charge of one larger append",
+    )
+    .unwrap();
+
     /// Bytes of the object store logstore in the `enqueued` mode that are not
     /// durable and indexed yet, the open batch included. Appends of a store
     /// stall once its backlog reaches `max_unpersisted_bytes`.
@@ -205,13 +216,17 @@ object_store_wal_metrics! {
     .unwrap();
 
     /// How long the object store logstore takes to acknowledge an append in
-    /// the `durable` mode: from just before the append is queued until the
-    /// store answers it, whenever the caller polls its ticket. The store skips
-    /// the sample if it finds the ticket dropped just before it answers.
+    /// the `durable` mode: from just before the append takes its bytes from
+    /// the budget, which it may wait for, until the store answers it, whenever
+    /// the caller polls its ticket. The store skips the sample if it finds the
+    /// ticket dropped just before it answers.
     ///
-    /// The wait is one seal plus every earlier object plus one create, so with
-    /// the default 100ms flush interval it sits in the tens of milliseconds;
-    /// the buckets straddle that and leave room for a stalled uploader.
+    /// Without admission pressure the wait is one seal plus every earlier
+    /// object plus one create, so with the default 100ms flush interval it sits
+    /// in the tens of milliseconds; the buckets straddle that and leave room
+    /// for a stalled uploader. An append that waits for the budget adds that
+    /// wait, which can take the seal and the create of the batches that hold
+    /// the bytes, before the wait for its own seal starts.
     pub static ref METRIC_OBJECT_STORE_WAL_APPEND_ACK_SECONDS: Histogram = register_histogram!(
         "greptime_logstore_object_store_wal_append_ack_seconds",
         "object store logstore seconds an append waits for its acknowledgement in the durable mode",
@@ -339,27 +354,28 @@ object_store_wal_metrics! {
     )
     .unwrap();
 
-    /// Counter of appends the object store logstore held back until an upload
-    /// completed: in either mode because the sealed batches waiting to become
-    /// durable left no room for another, and in the `enqueued` mode also
-    /// because the unpersisted backlog reached a threshold. Either says the
-    /// write rate is above what the uploads sustain.
+    /// Counter of appends the object store logstore held back: in either mode
+    /// because the sealed batches waiting to become durable left no room for
+    /// another, in the `durable` mode also because the pending appends left too
+    /// little of their 128 MiB, and in the `enqueued` mode also because the
+    /// unpersisted backlog reached a threshold. A `durable` append held back for
+    /// both reasons counts twice.
     pub static ref METRIC_OBJECT_STORE_WAL_STALLED_APPENDS_TOTAL: IntCounter = register_int_counter!(
         "greptime_logstore_object_store_wal_stalled_appends_total",
-        "object store logstore appends stalled by full sealed batches or the backlog thresholds total",
+        "object store logstore appends stalled by full sealed batches, the byte limit of pending durable appends or the backlog thresholds total",
     )
     .unwrap();
 
-    /// How long such an append stays held back, until it is admitted or until
-    /// it is refused, a stop, a terminal error or the teardown of the store
-    /// releasing it included, which is the latency the `enqueued` mode pays
-    /// once the backlog is at a threshold.
+    /// How long such an append stays held back, until it is admitted or has
+    /// its bytes, or until it is refused, a stop, a terminal error, a lost I/O
+    /// permission or the teardown of the store releasing it included, which is
+    /// the latency the `enqueued` mode pays once the backlog is at a threshold.
     ///
-    /// A stalled append waits for one upload to complete, so the buckets run
-    /// from 5ms to half a minute of a struggling object store.
+    /// A stalled append mostly waits for one upload to complete, so the buckets
+    /// run from 5ms to half a minute of a struggling object store.
     pub static ref METRIC_OBJECT_STORE_WAL_STALLED_APPEND_SECONDS: Histogram = register_histogram!(
         "greptime_logstore_object_store_wal_stalled_append_seconds",
-        "object store logstore seconds a stalled append is held back before it is admitted or refused",
+        "object store logstore seconds a stalled append is held back before it is admitted, gets its bytes or is refused",
         exponential_buckets(0.005, 3.0, 9).unwrap(),
     )
     .unwrap();

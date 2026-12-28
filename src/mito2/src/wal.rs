@@ -388,6 +388,9 @@ impl<S: LogStore> Wal<S> {
     /// Marks all WAL entries of a region as obsolete and removes its dedicated namespace when
     /// supported by the backend.
     pub async fn obsolete_all(&self, region_id: RegionId, provider: &Provider) -> Result<()> {
+        if let Provider::Noop = provider {
+            return Ok(());
+        }
         self.store
             .obsolete_all(provider, region_id)
             .await

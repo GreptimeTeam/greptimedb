@@ -365,11 +365,11 @@ parallelism = 0
 ## Memory pool size for query execution operators (aggregation, sorting, join,
 ## and internal series merges during table scans).
 ## Supports absolute size (e.g., "2GB", "4GB") or percentage of system memory (e.g., "20%").
-## Setting it to 0 disables the limit. Defaults to 0 (unlimited); this example sets it to `50%`.
+## Setting it to 0 disables the limit, which is the default.
 ## When this limit is reached, queries will fail with ResourceExhausted error.
 ## Projected Parquet row groups and streamed scan batches use scan_memory_limit separately.
 ## @toml2docs:none-default="0"
-memory_pool_size = "50%"
+#+ memory_pool_size = "50%"
 
 ## Experimental memory pool allocation policy:
 ## - "greedy" (default): first-come-first-served allocation; preserves current behavior.
@@ -383,6 +383,8 @@ memory_pool_size = "50%"
 ## - "custom": explicitly configure spill path, quota, and compression.
 ## - "disabled": explicitly disable disk spilling.
 ## Set this to "custom" before using the path/quota/compression keys below.
+## Operators that can spill do so when the memory pool refuses a reservation, other queries fail.
+## Without a memory limit nothing spills.
 #+ experimental_spill_mode = "default"
 ## Spill directory path. Ignored unless mode is "custom".
 ## @toml2docs:none-default
