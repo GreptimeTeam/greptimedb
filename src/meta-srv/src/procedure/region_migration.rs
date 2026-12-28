@@ -1088,9 +1088,9 @@ mod tests {
 
     use common_meta::distributed_time_constants::default_distributed_time_constants;
     use common_meta::instruction::Instruction;
-    use common_meta::key::MetadataKey;
-    use common_meta::key::table_route::TableRouteKey;
+    use common_meta::key::table_route::{TableRouteKey, TableRouteValue};
     use common_meta::key::test_utils::{new_test_table_info, new_test_table_info_with_name};
+    use common_meta::key::{MetadataKey, MetadataValue};
     use common_meta::rpc::router::{LeaderState, Region, RegionOwnership, RegionRoute};
     use common_meta::rpc::store::PutRequest;
 
@@ -1111,6 +1111,22 @@ mod tests {
 
     #[tokio::test]
     async fn test_rollback_broadcasts_cleared_marks_before_a_later_table_fails() {
+        // The route of the later table cannot be read, or is not physical.
+        rollback_with_failing_route(b"x".to_vec()).await;
+        let logical_route = TableRouteValue::logical(1024).try_as_raw_value().unwrap();
+        let err = rollback_with_failing_route(logical_route).await;
+        assert_matches!(
+            err,
+            error::Error::TableMetadataManager {
+                source: common_meta::error::Error::UnexpectedLogicalRouteTable { .. },
+                ..
+            }
+        );
+    }
+
+    /// Rolls back a batch in which `failing_route` is the route of the later table, and returns
+    /// the error after checking the broadcast.
+    async fn rollback_with_failing_route(failing_route: Vec<u8>) -> error::Error {
         // The rollback visits the tables of a batch in the order of a `HashMap` with a random
         // hasher, so the attempt is repeated until the table that fails comes after the one
         // whose mark is cleared; all 64 attempts miss with probability 2^-64.
@@ -1131,14 +1147,13 @@ mod tests {
                 env.create_physical_table_metadata(table_info, region_routes)
                     .await;
             }
-            // The route of the second table cannot be read.
             let route_key = TableRouteKey::new(failing.table_id()).to_bytes();
             let kv_backend = env.table_metadata_manager().kv_backend().clone();
             kv_backend
                 .put(
                     PutRequest::new()
                         .with_key(route_key.clone())
-                        .with_value(b"x".to_vec()),
+                        .with_value(failing_route.clone()),
                 )
                 .await
                 .unwrap();
@@ -1148,7 +1163,7 @@ mod tests {
                 RegionMigrationProcedure::new(persistent_ctx, env.context_factory(), vec![]);
             let mut rx = env.frontend_receiver().await;
 
-            procedure
+            let err = procedure
                 .rollback_inner(&new_procedure_context())
                 .await
                 .unwrap_err();
@@ -1177,7 +1192,7 @@ mod tests {
                 .await
                 .unwrap();
             assert!(rx.try_recv().is_err());
-            return;
+            return err;
         }
         panic!("In 64 attempts the failing table never came after the cleared one");
     }

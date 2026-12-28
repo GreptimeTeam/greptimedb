@@ -186,8 +186,8 @@ pub struct RegionRoute {
     #[builder(setter(into, strip_option), default)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub write_route_policy: Option<WriteRoutePolicy>,
-    /// `None` means the term is unknown, not that it is 0: no term was issued, or a version that
-    /// does not know this field rewrote the route without it.
+    /// `None` means the term is unknown, not that it is 0: no term was issued, or the route was
+    /// written without it, by a version that does not know this field or by the metadata CLI.
     #[builder(setter(into, strip_option), default)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ownership: Option<RegionOwnership>,
@@ -713,7 +713,8 @@ mod tests {
         // The clock is in milliseconds.
         route.ownership = None;
         route.issue_owner_term();
-        assert!(route.ownership.unwrap().owner_term > 1_700_000_000_000);
+        let owner_term = route.ownership.unwrap().owner_term;
+        assert!((1_700_000_000_000..100_000_000_000_000).contains(&owner_term));
     }
 
     #[test]
