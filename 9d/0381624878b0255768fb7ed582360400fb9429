@@ -1,0 +1,25 @@
+src/catalog/Cargo.toml
+  s_c5160b4117de7e::t_919302ceda50ad 9
+src/catalog/src/system_schema/information_schema/key_column_usage.rs
+  s_c5160b4117de7e::t_49dab77a571a1b 77-88
+src/catalog/src/system_schema/information_schema/statistics.rs
+  s_c5160b4117de7e::t_e105e8dafc728b 42-43,55-58,75-80,363-365,369-371,375-377
+src/store-api/src/sst_entry.rs
+  s_c5160b4117de7e::t_bcfc807340cc68 74-82
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "9d0381624878b0255768fb7ed582360400fb9429",
+  "prompts": {},
+  "sessions": {
+    "s_c5160b4117de7e": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2bc90-c7c0-7fd2-8ae1-03b9840a17a7",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
