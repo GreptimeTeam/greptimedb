@@ -151,8 +151,9 @@ pending. DDL cancellation retains its existing scheduling fence and priority.
   follower replay. `FileMeta::indexes` identifies whole columns and JSON paths.
   A missing `json_path` denotes a whole-column index. Keep it backward compatible.
   Compaction task state does not belong in the manifest. Compatibility fixtures:
-  `tests/compatibility/manifest/region_edit/` and
-  `tests/compatibility/manifest/pending_tails/`.
+  `tests/compatibility/manifest/region_edit/`,
+  `tests/compatibility/manifest/pending_tails/` and
+  `tests/compatibility/manifest/region_owner/`.
 - **SST layout** (`sst/`): readers must stay compatible with existing files.
 - **Narthex metadata**: the [samples](../../docs/formats/mito-samples.md) and
   [series](../../docs/formats/mito-series.md) descriptors live in part tails.

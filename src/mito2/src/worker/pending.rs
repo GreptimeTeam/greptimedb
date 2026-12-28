@@ -216,6 +216,7 @@ impl RegionQueue {
                 && edit.flushed_entry_id.is_none()
                 && edit.flushed_sequence.is_none()
                 && edit.committed_sequence.is_none()
+                && edit.owner.is_none()
                 && edit.wal_recovery == WalRecoveryEdit::default())
             .then_some((request.kind, paired))
         }

@@ -45,7 +45,7 @@ use crate::manifest::storage::{
 use crate::manifest::tests::utils::{basic_region_metadata, fail_manifest_reads_layer};
 use crate::sst::FormatType;
 use crate::sst::file::{FileMeta, FileMetaRef};
-use crate::test_util::{DeltaFaults, encode_delta, nop_action};
+use crate::test_util::{DeltaFaults, encode_delta, nop_action, owner_edit};
 
 fn temp_store() -> (TempDir, ObjectStore) {
     let dir = create_temp_dir("");
@@ -695,11 +695,14 @@ async fn test_staged_commit_retry_writes_same_content() {
     manager.update(import(imported), true).await.unwrap();
     let empty = RegionMetaActionList::with_action(RegionMetaAction::Edit(Default::default()));
     manager.update(empty, true).await.unwrap();
-    let refused = manager.update(import(FileId::random()), true).await;
-    assert!(
-        matches!(refused, Err(Error::EndStagingPending { .. })),
-        "{refused:?}"
-    );
+    let owner = RegionMetaActionList::with_action(RegionMetaAction::Edit(owner_edit(5)));
+    for actions in [import(FileId::random()), owner] {
+        let refused = manager.update(actions, true).await;
+        assert!(
+            matches!(refused, Err(Error::EndStagingPending { .. })),
+            "{refused:?}"
+        );
+    }
 
     // The retry writes the same content, so it recognizes its own landed write.
     assert_eq!(1, manager.commit_staged(|| false).await.unwrap().0);

@@ -41,7 +41,7 @@ use crate::manifest::tests::utils::{
     basic_region_metadata, fail_manifest_reads_layer, manifest_dir_usage, manifest_recovery_usage,
 };
 use crate::sst::file::FileMeta;
-use crate::test_util::{CheckpointTaskBlocker, TestEnv, nop_action};
+use crate::test_util::{CheckpointTaskBlocker, TestEnv, nop_action, owner_edit};
 
 async fn build_manager(
     checkpoint_distance: u64,
@@ -235,6 +235,29 @@ async fn wal_recovery_records_survive_reopen(#[case] checkpoint_distance: u64) {
     assert_eq!(manifest.pending_tails, pending_tails);
     assert_eq!(manifest.handoff_floors, [(1, 30)].into());
     assert_eq!(manifest.committed_sequence, Some(1 << 40));
+}
+
+#[tokio::test]
+async fn owner_survives_checkpoint_and_reopen() {
+    let (env, mut manager) = build_manager(1, CompressionType::Uncompressed).await;
+    let owner_action = RegionMetaActionList::with_action(RegionMetaAction::Edit(owner_edit(5)));
+    for actions in [owner_action, nop_action(), nop_action()] {
+        manager.update(actions, false).await.unwrap();
+        wait_for_manifest_checkpoint(&manager).await;
+    }
+
+    // The checkpoint removed the delta that carries the owner.
+    let paths = manager
+        .store()
+        .delta_storage()
+        .get_paths(None, |e| Some(e.name().to_string()))
+        .await
+        .unwrap();
+    assert!(!paths.contains(&delta_file(1)), "{paths:?}");
+    manager.stop().await;
+
+    let manager = reopen_manager(&env, 1, CompressionType::Uncompressed).await;
+    assert_eq!(manager.manifest().owner, owner_edit(5).owner);
 }
 
 #[tokio::test]

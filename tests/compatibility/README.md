@@ -174,6 +174,9 @@ the current version.
 Frozen region manifests that carry pending WAL tails are checked by the manifest tests of `mito2`.
 No SQL statement records a pending tail. See the [fixture notes](manifest/pending_tails/README.md).
 
+Frozen region manifests that carry the owner of the region are checked by the manifest tests of
+`mito2`. No SQL statement records an owner. See the [fixture notes](manifest/region_owner/README.md).
+
 ## Quick Start
 
 ```shell

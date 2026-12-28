@@ -117,6 +117,21 @@ pub struct RegionEdit {
     pub committed_sequence: Option<SequenceNumber>,
     #[serde(flatten)]
     pub wal_recovery: WalRecoveryEdit,
+    /// Replaces [RegionManifest::owner]. `None` keeps it unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<RegionOwner>,
+}
+
+/// The ownership term a leader of the region wrote, and the datanode process that wrote it.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegionOwner {
+    /// Grows whenever the leader of the region changes. It orders the leaders of one region
+    /// only, so a manifest or edit built for another region must not carry it.
+    pub owner_term: u64,
+    /// Id of the datanode that wrote the term.
+    pub node_id: u64,
+    /// Epoch of the datanode process that wrote the term, which grows when the node restarts.
+    pub node_epoch: u64,
 }
 
 /// Changes an edit makes to the WAL ranges the region still has to recover.
@@ -272,6 +287,12 @@ pub struct RegionManifest {
     /// The [HandoffFloor] of each node, removed once the flushed entry id reaches it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub handoff_floors: BTreeMap<u64, EntryId>,
+    /// The last [RegionOwner] written to the manifest.
+    ///
+    /// `None` means the owner is unknown, not that its term is 0: no leader wrote one, or a
+    /// version that does not know this field wrote a checkpoint without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<RegionOwner>,
 }
 
 impl RegionManifest {
@@ -319,6 +340,7 @@ impl PartialEq for RegionManifest {
             && self.committed_sequence == other.committed_sequence
             && self.pending_tails == other.pending_tails
             && self.handoff_floors == other.handoff_floors
+            && self.owner == other.owner
     }
 }
 
@@ -478,6 +500,7 @@ pub struct RegionManifestBuilder {
     append_mode: Option<bool>,
     pending_tails: Vec<PendingTail>,
     handoff_floors: BTreeMap<u64, EntryId>,
+    owner: Option<RegionOwner>,
 }
 
 impl RegionManifestBuilder {
@@ -545,6 +568,7 @@ impl RegionManifestBuilder {
                 append_mode: s.append_mode,
                 pending_tails: s.pending_tails,
                 handoff_floors: s.handoff_floors,
+                owner: s.owner,
             }
         } else {
             Self::new(file_metadata_interner)
@@ -643,6 +667,9 @@ impl RegionManifestBuilder {
         if let Some(floor) = edit.wal_recovery.handoff_floor {
             self.handoff_floors.insert(floor.node_id, floor.entry_id);
         }
+        if let Some(owner) = edit.owner {
+            self.owner = Some(owner);
+        }
     }
 
     pub fn apply_truncate(&mut self, manifest_version: ManifestVersion, truncate: RegionTruncate) {
@@ -719,6 +746,7 @@ impl RegionManifestBuilder {
             append_mode: self.append_mode,
             pending_tails: self.pending_tails,
             handoff_floors: self.handoff_floors,
+            owner: self.owner,
         })
     }
 }
@@ -959,6 +987,7 @@ impl RegionMetaActionList {
                     if region_edit.compaction_time_window.is_some() {
                         edit.compaction_time_window = region_edit.compaction_time_window;
                     }
+                    edit.owner = region_edit.owner.or(edit.owner);
                 }
                 _ => {}
             }
@@ -987,7 +1016,7 @@ mod tests {
     use common_time::Timestamp;
 
     use crate::sst::file_metadata::MetadataRef;
-    use crate::test_util::tail;
+    use crate::test_util::{owner_edit, tail};
 
     use super::*;
 
@@ -1370,6 +1399,7 @@ mod tests {
             pending_tails: Default::default(),
             series_indexes: Default::default(),
             handoff_floors: Default::default(),
+            owner: None,
         };
 
         let json = serde_json::to_string(&manifest).unwrap();
@@ -1556,6 +1586,7 @@ mod tests {
                 pending_tails: Default::default(),
                 series_indexes: Default::default(),
                 handoff_floors: Default::default(),
+                owner: None,
             }
         );
 
@@ -1574,6 +1605,7 @@ mod tests {
             pending_tails: Default::default(),
             series_indexes: Default::default(),
             handoff_floors: Default::default(),
+            owner: None,
         };
         let json = serde_json::to_string(&new_manifest).unwrap();
         let old_from_new: RegionManifestV1 = serde_json::from_str(&json).unwrap();
@@ -2258,57 +2290,166 @@ mod tests {
         }
     }
 
-    /// Checks the fixtures against the shapes before pending tails were added.
-    #[test]
-    fn test_pending_tails_old_shape_compat() {
-        #[derive(Serialize, Deserialize)]
-        struct OldRegionEdit {
-            files_to_add: Vec<FileMeta>,
-            files_to_remove: Vec<FileMeta>,
-            #[serde(default)]
-            timestamp_ms: Option<i64>,
-            #[serde(with = "humantime_serde")]
-            compaction_time_window: Option<Duration>,
-            flushed_entry_id: Option<EntryId>,
-            flushed_sequence: Option<SequenceNumber>,
-            committed_sequence: Option<SequenceNumber>,
-        }
+    /// The shape of [RegionEdit] before it had series indexes, pending tails or an owner.
+    #[derive(Serialize, Deserialize)]
+    struct OldRegionEdit {
+        files_to_add: Vec<FileMeta>,
+        files_to_remove: Vec<FileMeta>,
+        #[serde(default)]
+        timestamp_ms: Option<i64>,
+        #[serde(with = "humantime_serde")]
+        compaction_time_window: Option<Duration>,
+        flushed_entry_id: Option<EntryId>,
+        flushed_sequence: Option<SequenceNumber>,
+        committed_sequence: Option<SequenceNumber>,
+    }
 
-        #[derive(Serialize, Deserialize)]
-        struct OldRegionManifest {
-            metadata: RegionMetadataRef,
-            files: HashMap<FileId, FileMeta>,
-            #[serde(default)]
-            removed_files: RemovedFilesRecord,
-            flushed_entry_id: EntryId,
-            flushed_sequence: SequenceNumber,
-            committed_sequence: Option<SequenceNumber>,
-            manifest_version: ManifestVersion,
-            truncated_entry_id: Option<EntryId>,
-            #[serde(with = "humantime_serde")]
-            compaction_time_window: Option<Duration>,
-            #[serde(default)]
-            sst_format: FormatType,
-            #[serde(default)]
-            append_mode: Option<bool>,
-        }
+    /// The shape of [RegionManifest] before it had series indexes, pending tails or an owner.
+    #[derive(Serialize, Deserialize)]
+    struct OldRegionManifest {
+        metadata: RegionMetadataRef,
+        files: HashMap<FileId, FileMeta>,
+        #[serde(default)]
+        removed_files: RemovedFilesRecord,
+        flushed_entry_id: EntryId,
+        flushed_sequence: SequenceNumber,
+        committed_sequence: Option<SequenceNumber>,
+        manifest_version: ManifestVersion,
+        truncated_entry_id: Option<EntryId>,
+        #[serde(with = "humantime_serde")]
+        compaction_time_window: Option<Duration>,
+        #[serde(default)]
+        sst_format: FormatType,
+        #[serde(default)]
+        append_mode: Option<bool>,
+    }
 
-        let delta: serde_json::Value = serde_json::from_str(PENDING_TAILS_DELTA).unwrap();
+    /// Decodes a delta and a checkpoint with the old shapes, and returns the edit and manifest
+    /// decoded from what those shapes write back, which must encode exactly as they do.
+    fn rewrite_with_old_shapes(delta: &str, checkpoint: &str) -> (RegionEdit, RegionManifest) {
+        let delta: serde_json::Value = serde_json::from_str(delta).unwrap();
         let old_edit: OldRegionEdit =
             serde_json::from_value(delta["actions"][0]["Edit"].clone()).unwrap();
         assert_eq!(old_edit.committed_sequence, Some((1 << 40) + 5));
         let old_json = serde_json::to_string(&old_edit).unwrap();
         let edit: RegionEdit = serde_json::from_str(&old_json).unwrap();
-        assert_eq!(edit.wal_recovery, WalRecoveryEdit::default());
         assert_eq!(serde_json::to_string(&edit).unwrap(), old_json);
 
-        let checkpoint: serde_json::Value = serde_json::from_str(PENDING_TAILS_CHECKPOINT).unwrap();
+        let checkpoint: serde_json::Value = serde_json::from_str(checkpoint).unwrap();
         let old_manifest: OldRegionManifest =
             serde_json::from_value(checkpoint["checkpoint"].clone()).unwrap();
         assert_eq!(old_manifest.flushed_entry_id, 1 << 32);
         let old_json = serde_json::to_string(&old_manifest).unwrap();
         let manifest: RegionManifest = serde_json::from_str(&old_json).unwrap();
-        assert!(manifest.pending_tails.is_empty() && manifest.handoff_floors.is_empty());
         assert_eq!(serde_json::to_string(&manifest).unwrap(), old_json);
+        (edit, manifest)
+    }
+
+    /// Checks the fixtures against the shapes before pending tails were added.
+    #[test]
+    fn test_pending_tails_old_shape_compat() {
+        let (edit, manifest) =
+            rewrite_with_old_shapes(PENDING_TAILS_DELTA, PENDING_TAILS_CHECKPOINT);
+        assert_eq!(edit.wal_recovery, WalRecoveryEdit::default());
+        assert!(manifest.pending_tails.is_empty() && manifest.handoff_floors.is_empty());
+    }
+
+    const REGION_OWNER_DELTA: &str =
+        include_str!("../../../../tests/compatibility/manifest/region_owner/delta.json");
+    const REGION_OWNER_CHECKPOINT: &str =
+        include_str!("../../../../tests/compatibility/manifest/region_owner/checkpoint.json");
+
+    fn fixture_owner() -> RegionOwner {
+        RegionOwner {
+            owner_term: (1 << 32) + 5,
+            node_id: 2,
+            node_epoch: 1762732800000,
+        }
+    }
+
+    #[test]
+    fn test_region_owner_fixtures() {
+        let delta = REGION_OWNER_DELTA.trim_end();
+        let actions = RegionMetaActionList::decode(delta.as_bytes()).unwrap();
+        let [RegionMetaAction::Edit(edit)] = actions.actions.as_slice() else {
+            panic!("unexpected actions: {actions:?}");
+        };
+        assert_eq!(edit.owner, Some(fixture_owner()));
+        assert_eq!(actions.encode().unwrap(), delta.as_bytes());
+
+        let checkpoint = REGION_OWNER_CHECKPOINT.trim_end();
+        let decoded = RegionCheckpoint::decode(checkpoint.as_bytes()).unwrap();
+        assert_eq!(
+            decoded.checkpoint.as_ref().unwrap().owner,
+            Some(fixture_owner())
+        );
+        let encoded: serde_json::Value =
+            serde_json::from_slice(&decoded.encode().unwrap()).unwrap();
+        let frozen: serde_json::Value = serde_json::from_str(checkpoint).unwrap();
+        assert_eq!(
+            encoded["checkpoint"]["owner"],
+            frozen["checkpoint"]["owner"]
+        );
+    }
+
+    /// Checks the fixtures against shapes that do not know the owner. The fixtures have no series
+    /// indexes or pending tails, the other fields those shapes lack.
+    #[test]
+    fn test_region_owner_old_shape_compat() {
+        let (edit, manifest) = rewrite_with_old_shapes(REGION_OWNER_DELTA, REGION_OWNER_CHECKPOINT);
+        assert_eq!(edit.owner, None);
+        assert_eq!(manifest.owner, None);
+    }
+
+    #[test]
+    fn test_owner_changes_only_when_an_edit_carries_it() {
+        let mut builder = manifest_builder();
+        let change = RegionChange {
+            metadata: builder.metadata.clone().unwrap(),
+            sst_format: FormatType::PrimaryKey,
+            append_mode: None,
+        };
+        let partition_expr_change = RegionPartitionExprChange {
+            partition_expr: None,
+        };
+        let first = owner_edit(5).owner;
+
+        builder.apply_edit(1, owner_edit(5));
+        assert_eq!(builder.owner, first);
+        builder.apply_edit(2, RegionEdit::default());
+        assert_eq!(builder.owner, first);
+        builder.apply_change(3, change);
+        assert_eq!(builder.owner, first);
+        builder.apply_partition_expr_change(4, partition_expr_change);
+        assert_eq!(builder.owner, first);
+        for kind in [
+            TruncateKind::All {
+                truncated_entry_id: 1,
+                truncated_sequence: 1,
+            },
+            TruncateKind::Partial {
+                files_to_remove: vec![],
+            },
+        ] {
+            let truncate = RegionTruncate {
+                region_id: RegionId::new(1, 1),
+                kind,
+                timestamp_ms: None,
+            };
+            builder.apply_truncate(5, truncate);
+            assert_eq!(builder.owner, first);
+        }
+
+        // The last edit wins, even with a smaller term.
+        builder.apply_edit(6, owner_edit(4));
+        assert_eq!(builder.try_build().unwrap().owner, owner_edit(4).owner);
+    }
+
+    #[test]
+    fn test_split_takes_the_last_owner() {
+        let edits = [owner_edit(5), owner_edit(4), RegionEdit::default()];
+        let actions = RegionMetaActionList::new(edits.map(RegionMetaAction::Edit).into());
+        let (_, _, edit) = actions.split_region_change_and_edit();
+        assert_eq!(edit.owner, owner_edit(4).owner);
     }
 }

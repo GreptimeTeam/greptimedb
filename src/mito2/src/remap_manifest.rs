@@ -167,6 +167,7 @@ fn empty_manifest(metadata: RegionMetadataRef, sst_format: FormatType) -> Region
         pending_tails: Default::default(),
         series_indexes: Default::default(),
         handoff_floors: Default::default(),
+        owner: None,
     }
 }
 
@@ -813,6 +814,7 @@ mod tests {
             pending_tails: Default::default(),
             series_indexes: Default::default(),
             handoff_floors: Default::default(),
+            owner: None,
         }
     }
 
@@ -1016,6 +1018,7 @@ mod tests {
         manifest.truncated_entry_id = Some(50);
         manifest.compaction_time_window = Some(Duration::from_secs(3600));
         manifest.committed_sequence = Some(205);
+        manifest.owner = crate::test_util::owner_edit(5).owner;
         manifest
             .removed_files
             .add_removed_files(vec![RemovedFile::Narthex(FileId::default())], 123);
@@ -1100,6 +1103,7 @@ mod tests {
             let actual = RegionManifest::decode(&blob.to_vec()).unwrap();
             let expected = &expected[&id];
             assert_eq!(expected, &actual);
+            assert_eq!(actual.owner, None);
             // RegionManifest's PartialEq ignores these fields.
             assert_eq!(expected.sst_format, actual.sst_format);
             assert_eq!(expected.append_mode, actual.append_mode);

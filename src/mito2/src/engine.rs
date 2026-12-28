@@ -1373,6 +1373,7 @@ fn is_valid_region_edit(edit: &RegionEdit) -> bool {
                 compaction_time_window: None,
                 flushed_entry_id: None,
                 flushed_sequence: None,
+                owner: None,
                 ..
             }
         )
@@ -2822,6 +2823,10 @@ mod tests {
             assert!(is_valid_region_edit(&edit));
             assert!(!is_valid_region_edit(&RegionEdit {
                 flushed_entry_id: Some(1),
+                ..edit.clone()
+            }));
+            assert!(!is_valid_region_edit(&RegionEdit {
+                owner: crate::test_util::owner_edit(5).owner,
                 ..edit
             }));
         }
