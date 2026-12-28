@@ -206,10 +206,16 @@ fn expected(records: &[Record]) -> Vec<Entry> {
 #[tokio::test]
 async fn test_reader_reads_existing_store_without_modifying_it() {
     let store = ObjectStore::new(Memory::default()).unwrap();
-    let writer =
-        ObjectStoreLogStore::try_new(store.clone(), &ObjectStoreWalConfig::default(), 1, 0)
-            .await
-            .unwrap();
+    // Early sealing is off, so the writer does not change the process-wide gauge
+    // that the store tests compare.
+    let default = ObjectStoreWalConfig::default();
+    let config = ObjectStoreWalConfig {
+        durable_batch_wait: default.flush_interval,
+        ..default
+    };
+    let writer = ObjectStoreLogStore::try_new(store.clone(), &config, 1, 0)
+        .await
+        .unwrap();
     let provider = Provider::object_store_provider(region(), PREFIX.to_string());
     let entry = writer
         .entry(b"durable".to_vec(), 0, region(), &provider)
