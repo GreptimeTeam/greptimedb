@@ -167,9 +167,9 @@ impl TryFrom<Vec<(String, Vec<Predicate>)>> for PredicatesIndexApplier {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::VecDeque;
     use std::sync::Arc;
 
+    use bytes::Bytes;
     use greptime_proto::v1::index::{BitmapType, InvertedIndexMeta};
 
     use super::*;
@@ -213,6 +213,15 @@ mod tests {
         bytemuck::cast::<_, u64>([offset, size])
     }
 
+    fn roaring_bitmap_bytes(bits: u8) -> Bytes {
+        let bitmap = Bitmap::from_lsb0_bytes(&[bits], BitmapType::Roaring);
+        let mut bytes = Vec::new();
+        bitmap
+            .serialize_into(BitmapType::Roaring, &mut bytes)
+            .unwrap();
+        bytes.into()
+    }
+
     #[tokio::test]
     async fn test_index_applier_apply_get_key() {
         // An index applier that point-gets "tag-0_value-0" on tag "tag-0"
@@ -225,25 +234,20 @@ mod tests {
         mock_reader
             .expect_metadata()
             .returning(|_| Ok(mock_metas([("tag-0", 0)])));
-        mock_reader.expect_fst_vec().returning(|_ranges, _metrics| {
-            Ok(vec![
-                FstMap::from_iter([(b"tag-0_value-0", fst_value(2, 1))]).unwrap(),
-            ])
-        });
-
+        let bytes = roaring_bitmap_bytes(0b10101010);
+        let size = bytes.len() as u32;
         mock_reader
-            .expect_bitmap_deque()
-            .returning(|arg, _metrics| {
-                assert_eq!(arg.len(), 1);
-                let range = &arg[0].0;
-                let bitmap_type = arg[0].1;
-                assert_eq!(*range, 2..3);
-                assert_eq!(bitmap_type, BitmapType::Roaring);
-                Ok(VecDeque::from([Bitmap::from_lsb0_bytes(
-                    &[0b10101010],
-                    bitmap_type,
-                )]))
+            .expect_fst_vec()
+            .returning(move |_ranges, _metrics| {
+                Ok(vec![
+                    FstMap::from_iter([(b"tag-0_value-0", fst_value(2, size))]).unwrap(),
+                ])
             });
+        mock_reader.expect_read_vec().return_once(move |ranges, _| {
+            assert_eq!(ranges.len(), 1);
+            assert_eq!(ranges[0], 2..2 + size as u64);
+            Ok(vec![bytes])
+        });
         let output = applier
             .apply(SearchContext::default(), &mut mock_reader, None)
             .await
@@ -285,39 +289,37 @@ mod tests {
         mock_reader
             .expect_metadata()
             .returning(|_| Ok(mock_metas([("tag-0", 0), ("tag-1", 1)])));
-        mock_reader.expect_fst_vec().returning(|ranges, _metrics| {
-            let mut output = vec![];
-            for range in ranges {
-                match range.start {
-                    0 => output
-                        .push(FstMap::from_iter([(b"tag-0_value-0", fst_value(1, 1))]).unwrap()),
-                    1 => output
-                        .push(FstMap::from_iter([(b"tag-1_value-a", fst_value(2, 1))]).unwrap()),
-                    _ => unreachable!(),
-                }
-            }
-            Ok(output)
-        });
+        let first = roaring_bitmap_bytes(0b10101010);
+        let second = roaring_bitmap_bytes(0b11011011);
+        let first_size = first.len() as u32;
+        let second_size = second.len() as u32;
         mock_reader
-            .expect_bitmap_deque()
-            .returning(|ranges, _metrics| {
-                let mut output = VecDeque::new();
-                for (range, bitmap_type) in ranges {
-                    let offset = range.start;
-                    let size = range.end - range.start;
-                    match (offset, size, bitmap_type) {
-                        (1, 1, BitmapType::Roaring) => {
-                            output.push_back(Bitmap::from_lsb0_bytes(&[0b10101010], *bitmap_type))
-                        }
-                        (2, 1, BitmapType::Roaring) => {
-                            output.push_back(Bitmap::from_lsb0_bytes(&[0b11011011], *bitmap_type))
-                        }
+            .expect_fst_vec()
+            .returning(move |ranges, _metrics| {
+                let mut output = vec![];
+                for range in ranges {
+                    match range.start {
+                        0 => output.push(
+                            FstMap::from_iter([(b"tag-0_value-0", fst_value(0, first_size))])
+                                .unwrap(),
+                        ),
+                        1 => output.push(
+                            FstMap::from_iter([(
+                                b"tag-1_value-a",
+                                fst_value(first_size, second_size),
+                            )])
+                            .unwrap(),
+                        ),
                         _ => unreachable!(),
                     }
                 }
-
                 Ok(output)
             });
+        mock_reader.expect_read_vec().return_once(move |ranges, _| {
+            let split = first_size as u64;
+            assert_eq!(ranges, &[0..split, split..split + second_size as u64]);
+            Ok(vec![first, second])
+        });
 
         let output = applier
             .apply(SearchContext::default(), &mut mock_reader, None)
