@@ -66,9 +66,9 @@ pub(crate) struct FirstRoundEntry {
     error: Option<Arc<Error>>,
     /// Transport evidence about whether the attempt was submitted.
     ///
-    /// An applied attempt was submitted, so it carries
-    /// [`SubmissionDisposition::PotentiallySubmitted`]; `NotSubmitted` is only
-    /// produced from typed transport evidence.
+    /// Applied attempts carry [`SubmissionDisposition::PotentiallySubmitted`].
+    /// Only typed transport evidence establishes [`SubmissionDisposition::NotSubmitted`].
+    /// Such attempts remain [`FirstRoundOutcome::Unknown`] even with a non-retryable hint.
     disposition: SubmissionDisposition,
     /// Row ownership retained for replay acknowledgement.
     attribution: WriteAttribution,
@@ -142,12 +142,8 @@ pub(crate) enum FirstRoundOutcome {
         /// The retry hint observed during the first round.
         hint: RetryHint,
     },
-    /// The first round did not confirm a per-entry applied or terminal result
-    /// for this attempt. This includes whole-peer-RPC failures and single-entry
-    /// failures collapsed by the transport, including failures whose typed
-    /// transport evidence reports the attempt as not submitted; a
-    /// [`SubmissionDisposition::NotSubmitted`] entry still retains its request
-    /// and records that evidence in its disposition.
+    /// A whole-peer RPC failure or a collapsed single-entry failure left no
+    /// per-entry result. The attempt remains a replay candidate.
     Unknown {
         /// The retry hint observed during the first round.
         hint: RetryHint,

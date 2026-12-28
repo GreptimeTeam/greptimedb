@@ -4334,7 +4334,10 @@ async fn test_capture_not_submitted_stays_a_candidate_while_transport_holds_requ
         RetryHint::NonRetryable
     );
     let held = transport.0.lock().unwrap();
-    assert_eq!(second.request().unwrap(), held.as_deref().unwrap());
+    assert!(std::ptr::eq(
+        second.request().unwrap(),
+        held.as_deref().unwrap()
+    ));
 }
 
 #[tokio::test]
