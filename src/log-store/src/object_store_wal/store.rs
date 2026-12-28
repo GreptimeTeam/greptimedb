@@ -103,8 +103,8 @@ const MAX_PENDING_APPEND_BYTES: usize = 128 * 1024 * 1024;
 /// append small against [`MAX_PENDING_APPEND_BYTES`], so that several can be
 /// pending at a time.
 const MAX_APPEND_BYTES: usize = 8 * 1024 * 1024;
-const MAX_IN_FLIGHT_CREATES: usize = 4;
-const MAX_IN_FLIGHT_DELETES: usize = 4;
+const MAX_IN_FLIGHT_CREATES: usize = 16;
+const MAX_IN_FLIGHT_DELETES: usize = MAX_IN_FLIGHT_CREATES;
 /// Delay before retrying a transiently failed enqueued create, and the initial
 /// delay for retained releases after a durable rollback.
 const CREATE_RETRY_DELAY: Duration = Duration::from_millis(100);
@@ -7065,6 +7065,18 @@ mod tests {
             .collect()
     }
 
+    /// The entries of `count` appends of [`spawn_appends`], one per object.
+    fn expected_appends(region_id: RegionId, count: u64) -> Vec<Entry> {
+        let payloads = (1..=count)
+            .map(|index| (id(index, 1), format!("a{index}")))
+            .collect::<Vec<_>>();
+        let entries = payloads
+            .iter()
+            .map(|(entry_id, data)| (*entry_id, data.as_str()))
+            .collect::<Vec<_>>();
+        expected_entries(region_id, &entries)
+    }
+
     #[tokio::test]
     async fn test_store_reads_only_region_segments_in_entry_order() {
         let _serialized = SERIALIZED.lock().await;
@@ -8350,7 +8362,8 @@ mod tests {
 
         // Objects 3 and 2 become durable before object 1 and free a slot
         // each, but nothing is acknowledged ahead of object 1.
-        for (released, expected_next) in [(3, 5), (2, 6)] {
+        let last = MAX_IN_FLIGHT_CREATES as u64 + 2;
+        for (released, expected_next) in [(3, last - 1), (2, last)] {
             releases.remove(&released).unwrap().send(true).unwrap();
             let (object_seq, release) = next_parked_operation(&mut parked).await;
             assert_eq!(expected_next, object_seq);
@@ -8377,9 +8390,11 @@ mod tests {
         }
         assert_eq!(id(3, 1), latest(&store, region_id));
 
-        // Object 6 before object 5: the append of object 6 waits for it.
+        // The later objects before object 5: their appends wait for it.
         releases.remove(&4).unwrap().send(true).unwrap();
-        releases.remove(&6).unwrap().send(true).unwrap();
+        for object_seq in 6..=last {
+            releases.remove(&object_seq).unwrap().send(true).unwrap();
+        }
         let fourth = timeout(WAIT, appends.next().unwrap())
             .await
             .unwrap()
@@ -8404,10 +8419,13 @@ mod tests {
             MAX_IN_FLIGHT_CREATES,
             io.max_in_flight.load(Ordering::SeqCst)
         );
-        assert_eq!(vec![1, 2, 3, 4, 5, 6], collected_object_seqs(&store).await);
+        assert_eq!(
+            (1..=last).collect::<Vec<_>>(),
+            collected_object_seqs(&store).await
+        );
         // Every batch extends the batch sealed before it, whichever was
         // durable first.
-        for object_seq in 1..=6 {
+        for object_seq in 1..=last {
             let header = decode_header(&io.get(object_seq).await.unwrap()).unwrap();
             assert_eq!(
                 Some(object_seq - 1),
@@ -8415,17 +8433,7 @@ mod tests {
             );
         }
         assert_eq!(
-            expected_entries(
-                region_id,
-                &[
-                    (id(1, 1), "a1"),
-                    (id(2, 1), "a2"),
-                    (id(3, 1), "a3"),
-                    (id(4, 1), "a4"),
-                    (id(5, 1), "a5"),
-                    (id(6, 1), "a6")
-                ]
-            ),
+            expected_appends(region_id, last),
             read_entries(&store, region_id, 1).await
         );
     }
@@ -8441,8 +8449,8 @@ mod tests {
         round_trip_actor(&store).await;
         assert!(parked.try_recv().is_err());
 
-        // Object 1 fails while objects 2 to 4 are in flight and object 5 waits
-        // for a slot: every batch fails at once.
+        // Object 1 fails while the others are in flight and the last waits for
+        // a slot: every batch fails at once.
         releases.remove(&1).unwrap().send(false).unwrap();
         for append in appends {
             let error = timeout(WAIT, append).await.unwrap().unwrap().unwrap_err();
@@ -8458,28 +8466,37 @@ mod tests {
         // The creates of the failed batches still hold their slots, so only
         // one retry starts until they complete; what they store is off the
         // chain.
+        let retried = MAX_IN_FLIGHT_CREATES as u64 + 2;
         let retries = spawn_appends(&store, region_id, 2).await;
         let (object_seq, first) = next_parked_operation(&mut parked).await;
-        assert_eq!(6, object_seq);
+        assert_eq!(retried, object_seq);
         round_trip_actor(&store).await;
         assert!(parked.try_recv().is_err());
         for release in releases.into_values() {
             release.send(true).unwrap();
         }
         let (object_seq, second) = next_parked_operation(&mut parked).await;
-        assert_eq!(7, object_seq);
+        assert_eq!(retried + 1, object_seq);
         first.send(true).unwrap();
         second.send(true).unwrap();
-        for (retry, object_seq) in retries.into_iter().zip(6..) {
+        for (retry, object_seq) in retries.into_iter().zip(retried..) {
             let response = timeout(WAIT, retry).await.unwrap().unwrap().unwrap();
             assert_eq!(
                 HashMap::from([(region_id, id(object_seq, 1))]),
                 response.last_entry_ids
             );
         }
-        assert_eq!(vec![2, 3, 4, 6, 7], collected_object_seqs(&store).await);
         assert_eq!(
-            expected_entries(region_id, &[(id(6, 1), "a1"), (id(7, 1), "a2")]),
+            (2..retried - 1)
+                .chain([retried, retried + 1])
+                .collect::<Vec<_>>(),
+            collected_object_seqs(&store).await
+        );
+        assert_eq!(
+            expected_entries(
+                region_id,
+                &[(id(retried, 1), "a1"), (id(retried + 1, 1), "a2")]
+            ),
             read_entries(&store, region_id, 1).await
         );
     }
@@ -11212,7 +11229,7 @@ mod tests {
         let _serialized = SERIALIZED.lock().await;
         let (store, io, mut parked) = open_parking_creates(memory_store(), &eager()).await;
         let region_id = region(1);
-        // Four creates are in flight, the fifth batch waits for a slot.
+        // Every slot is taken; the last batch waits for one.
         let appends = spawn_appends(&store, region_id, MAX_IN_FLIGHT_CREATES + 1).await;
         let mut releases = parked_operations(&mut parked, MAX_IN_FLIGHT_CREATES).await;
         assert!(parked.try_recv().is_err());
@@ -11232,9 +11249,13 @@ mod tests {
         for object_seq in [3, 1, 4, 2] {
             releases.remove(&object_seq).unwrap().send(true).unwrap();
         }
+        for release in releases.into_values() {
+            release.send(true).unwrap();
+        }
         timeout(WAIT, stop).await.unwrap().unwrap().unwrap();
         let mut appends = appends.into_iter();
-        for object_seq in 1..=MAX_IN_FLIGHT_CREATES as u64 {
+        let last = MAX_IN_FLIGHT_CREATES as u64;
+        for object_seq in 1..=last {
             let response = timeout(WAIT, appends.next().unwrap())
                 .await
                 .unwrap()
@@ -11253,8 +11274,11 @@ mod tests {
         assert_stopped(&error);
         // No create was started after stop began.
         assert!(parked.try_recv().is_err());
-        assert_eq!(vec![0, 1, 2, 3, 4], object_seqs(io.as_ref()).await);
-        assert_eq!(id(4, 1), latest(&store, region_id));
+        assert_eq!(
+            (0..=last).collect::<Vec<_>>(),
+            object_seqs(io.as_ref()).await
+        );
+        assert_eq!(id(last, 1), latest(&store, region_id));
         timeout(WAIT, store.command_tx.closed()).await.unwrap();
     }
 
@@ -13258,25 +13282,26 @@ mod tests {
             let store = open_over(io.clone(), &eager()).await;
             io.deletes_parked.store(true, Ordering::SeqCst);
             let region_id = region(1);
-            for index in 1..=5 {
+            let deleted = MAX_IN_FLIGHT_DELETES as u64;
+            for index in 1..=deleted + 1 {
                 append(&store, region_id, &format!("a{index}"))
                     .await
                     .unwrap();
             }
             store
-                .obsolete(&provider(region_id), region_id, id(5, 1))
+                .obsolete(&provider(region_id), region_id, id(deleted + 1, 1))
                 .await
                 .unwrap();
-            append(&store, region_id, "a6").await.unwrap();
-            // Objects 0 to 5 are below the durable boundary; four are deleted
-            // at a time.
+            append(&store, region_id, "last").await.unwrap();
+            // Two objects more than the limit of deletes are below the durable
+            // boundary.
             let releases = parked_operations(&mut parked, MAX_IN_FLIGHT_DELETES).await;
             assert!(parked.try_recv().is_err());
 
             let mut stop = None;
             if poison {
-                put_foreign(&object_store, 7, 100).await;
-                append(&store, region_id, "a7").await.unwrap_err();
+                put_foreign(&object_store, deleted + 3, 100).await;
+                append(&store, region_id, "refused").await.unwrap_err();
             } else {
                 // The first poll queues the stop command; the actor refuses
                 // the release of `obsolete_all` queued after it only once it
@@ -13308,11 +13333,11 @@ mod tests {
                 MAX_IN_FLIGHT_DELETES,
                 io.max_in_flight.load(Ordering::SeqCst)
             );
-            let mut expected = vec![4, 5, 6];
-            if poison {
-                expected.push(7);
-            }
-            assert_eq!(expected, object_seqs(io.as_ref()).await);
+            let last = deleted + 2 + u64::from(poison);
+            assert_eq!(
+                (deleted..=last).collect::<Vec<_>>(),
+                object_seqs(io.as_ref()).await
+            );
         }
     }
 
@@ -16029,6 +16054,13 @@ mod tests {
             object_bytes_of(&[(region(1), "a1")])
         }
 
+        /// The length of the objects of `count` appends of [`spawn_appends`].
+        fn appended_object_bytes(count: u64) -> u64 {
+            (1..=count)
+                .map(|index| object_bytes_of(&[(region(1), &format!("a{index}"))]))
+                .sum()
+        }
+
         /// The length of an object that holds one release record alone.
         fn release_object() -> u64 {
             let releases = BTreeMap::from([(region(1), 0)]);
@@ -18125,10 +18157,10 @@ mod tests {
             );
         }
 
-        /// Four creates are in flight and a fifth batch waits for a slot when
-        /// `stop` begins: the fifth is dropped; objects 4 to 2 complete while
+        /// Every slot is taken and one more batch waits for a slot when `stop`
+        /// begins: that batch is dropped; the later objects complete while
         /// object 1 stays parked and nothing is acknowledged or indexed; then
-        /// object 1 releases the four acknowledgements in order.
+        /// object 1 releases the acknowledgements in order.
         async fn creates_succeed_after_stop_began() {
             let (store, io, mut parked) = open_parking_creates(memory_store(), &eager()).await;
             let before = Counters::sample();
@@ -18164,30 +18196,24 @@ mod tests {
             timeout(WAIT, stop).await.unwrap().unwrap().unwrap();
 
             // Nothing is collected once stop began.
-            assert_eq!(vec![0, 1, 2, 3, 4], object_seqs(io.as_ref()).await);
-            assert_indexed(io.as_ref(), &[0, 1, 2, 3, 4]).await;
+            let created = MAX_IN_FLIGHT_CREATES as u64;
+            let object_seqs_kept = (0..=created).collect::<Vec<_>>();
+            assert_eq!(object_seqs_kept, object_seqs(io.as_ref()).await);
+            assert_indexed(io.as_ref(), &object_seqs_kept).await;
             assert!(terminal(&store.terminal_error).is_none());
             assert_eq!(
-                expected_entries(
-                    region_id,
-                    &[
-                        (id(1, 1), "a1"),
-                        (id(2, 1), "a2"),
-                        (id(3, 1), "a3"),
-                        (id(4, 1), "a4")
-                    ]
-                ),
+                expected_appends(region_id, created),
                 read_entries(&store, region_id, 1).await
             );
             assert_eq!(
                 Counters {
-                    created_objects: 4,
-                    seal_to_durable: 4,
+                    created_objects: created,
+                    seal_to_durable: created,
                     // The dropped batch was sealed but never encoded.
-                    sealed_objects: 4,
-                    object_bytes: 4 * one_entry_object(),
-                    object_entries: 4,
-                    acknowledged_appends: 4,
+                    sealed_objects: created,
+                    object_bytes: appended_object_bytes(created),
+                    object_entries: created,
+                    acknowledged_appends: created,
                     reads: 1,
                     ..Counters::default()
                 },
@@ -18297,8 +18323,8 @@ mod tests {
             );
         }
 
-        /// Seven sealed batches leave no room for the two an admission can
-        /// seal: the next append is held back and counted as stalled, and it
+        /// One batch short of the limit leaves no room for the two an admission
+        /// can seal: the next append is held back and counted as stalled, and it
         /// is admitted once object 1 is durable, which records its wait.
         async fn append_held_back_by_full_sealed_batches() {
             let (store, io, mut parked) = open_parking_creates(memory_store(), &eager()).await;
@@ -18341,7 +18367,7 @@ mod tests {
                     created_objects: sealed,
                     seal_to_durable: sealed,
                     sealed_objects: sealed,
-                    object_bytes: sealed * one_entry_object(),
+                    object_bytes: appended_object_bytes(sealed - 1) + one_entry_object(),
                     object_entries: sealed,
                     acknowledged_appends: sealed,
                     deleted_objects: 1,
