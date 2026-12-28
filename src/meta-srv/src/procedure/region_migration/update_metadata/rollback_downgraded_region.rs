@@ -29,7 +29,7 @@ impl UpdateMetadata {
     /// - TableRoute is not found.
     ///
     /// Retry:
-    /// - Failed to update [TableRouteValue](common_meta::key::table_region::TableRegionValue).
+    /// - Failed to update [TableRouteValue](common_meta::key::table_route::TableRouteValue).
     /// - Failed to retrieve the metadata of table.
     pub async fn rollback_downgraded_region(
         &self,

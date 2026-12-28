@@ -148,7 +148,7 @@ impl UpdateMetadata {
     ///   Typically, it's impossible, there is no other DDL procedure executed concurrently for the current table.
     ///
     /// Retry:
-    /// - Failed to update [TableRouteValue](common_meta::key::table_region::TableRegionValue).
+    /// - Failed to update [TableRouteValue](common_meta::key::table_route::TableRouteValue).
     /// - Failed to retrieve the metadata of table.
     pub async fn upgrade_candidate_region(
         &self,

@@ -30,10 +30,10 @@ impl UpdateMetadata {
     /// - TableRoute is not found.
     ///
     /// Retry:
-    /// - Failed to update [TableRouteValue](common_meta::key::table_region::TableRegionValue).
+    /// - Failed to update [TableRouteValue](common_meta::key::table_route::TableRouteValue).
     /// - Failed to retrieve the metadata of table.
     ///
-    /// About the failure of updating the [TableRouteValue](common_meta::key::table_region::TableRegionValue):
+    /// About the failure of updating the [TableRouteValue](common_meta::key::table_route::TableRouteValue):
     ///
     /// - There may be another [RegionMigrationProcedure](crate::procedure::region_migration::RegionMigrationProcedure)
     ///   that is executed concurrently for **other region**.

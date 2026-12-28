@@ -909,7 +909,16 @@ impl RegionMigrationProcedure {
                     break;
                 }
             };
-            let region_routes = table_route.region_routes().unwrap();
+            let region_routes = match table_route
+                .region_routes()
+                .context(error::TableMetadataManagerSnafu)
+            {
+                Ok(region_routes) => region_routes,
+                Err(err) => {
+                    failure = Some(err);
+                    break;
+                }
+            };
             switched_regions.extend(
                 region_routes
                     .iter()

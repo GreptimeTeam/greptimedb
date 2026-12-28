@@ -347,7 +347,10 @@ impl RegionRoute {
     /// The term is at least the current time in milliseconds, so it also exceeds the earlier
     /// terms if the stored one was lost, provided that the clock is past the last issued term.
     pub(crate) fn issue_owner_term(&mut self) {
-        let now = current_time_millis().max(0) as u64;
+        self.issue_owner_term_at(current_time_millis().max(0) as u64);
+    }
+
+    fn issue_owner_term_at(&mut self, now: u64) {
         self.ownership = Some(match self.ownership {
             Some(ownership) => RegionOwnership {
                 owner_term: now.max(ownership.owner_term.saturating_add(1)),
@@ -695,34 +698,22 @@ mod tests {
     #[test]
     fn test_issue_owner_term() {
         let mut route = new_test_region_route(RegionId::new(1, 1));
-        let start = current_time_millis() as u64;
-        route.issue_owner_term();
-        let first = route.ownership.unwrap();
-        assert!((start..=current_time_millis() as u64).contains(&first.owner_term));
-        assert_eq!(first.leader_start_term, first.owner_term);
+        // The first term, then the stored term behind the clock, equal to it and ahead of it.
+        for (now, owner_term) in [(100, 100), (200, 200), (200, 201), (150, 202)] {
+            route.issue_owner_term_at(now);
+            assert_eq!(
+                route.ownership,
+                Some(RegionOwnership {
+                    owner_term,
+                    leader_start_term: 100,
+                })
+            );
+        }
 
-        // The stored term is behind the clock, then ahead of it.
-        route.ownership = Some(RegionOwnership {
-            owner_term: 6,
-            leader_start_term: 5,
-        });
+        // The clock is in milliseconds.
+        route.ownership = None;
         route.issue_owner_term();
-        let second = route.ownership.unwrap();
-        assert!((start..=current_time_millis() as u64).contains(&second.owner_term));
-        assert_eq!(second.leader_start_term, 5);
-
-        route.ownership = Some(RegionOwnership {
-            owner_term: 1 << 60,
-            leader_start_term: 5,
-        });
-        route.issue_owner_term();
-        assert_eq!(
-            route.ownership,
-            Some(RegionOwnership {
-                owner_term: (1 << 60) + 1,
-                leader_start_term: 5,
-            })
-        );
+        assert!(route.ownership.unwrap().owner_term > 1_700_000_000_000);
     }
 
     #[test]
