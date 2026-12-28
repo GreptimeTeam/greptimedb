@@ -94,9 +94,29 @@ impl From<Error> for DataFusionError {
     }
 }
 
-pub(crate) fn ensure(
-    predicate: bool,
-    error: DataFusionError,
-) -> std::result::Result<(), DataFusionError> {
-    if predicate { Ok(()) } else { Err(error) }
+/// Range functions check each window. Only a failed check needs the formatted error.
+macro_rules! ensure {
+    ($predicate:expr, $error:expr $(,)?) => {
+        if $predicate { Ok(()) } else { Err($error) }
+    };
+}
+
+pub(crate) use ensure;
+
+#[cfg(test)]
+mod tests {
+    use super::DataFusionError;
+
+    #[test]
+    fn validation_builds_the_error_only_on_failure() {
+        let mut errors = 0;
+        for valid in [true, false] {
+            let result = super::ensure!(valid, {
+                errors += 1;
+                DataFusionError::Execution(String::new())
+            });
+            assert_eq!(result.is_ok(), valid);
+        }
+        assert_eq!(errors, 1);
+    }
 }

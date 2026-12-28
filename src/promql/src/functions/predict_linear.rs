@@ -59,7 +59,7 @@ impl PredictLinear {
     }
 
     fn predict_linear(input: &[ColumnarValue]) -> Result<ColumnarValue, DataFusionError> {
-        error::ensure(
+        error::ensure!(
             input.len() == 4,
             DataFusionError::Plan("prom_predict_linear function should have 4 inputs".to_string()),
         )?;
@@ -69,7 +69,7 @@ impl PredictLinear {
 
         let ts_range = extract_range_array(&input[0])?;
         let value_range = extract_range_array(&input[1])?;
-        error::ensure(
+        error::ensure!(
             ts_range.len() == value_range.len(),
             DataFusionError::Execution(format!(
                 "{}: input arrays should have the same length, found {} and {}",
@@ -78,7 +78,7 @@ impl PredictLinear {
                 value_range.len()
             )),
         )?;
-        error::ensure(
+        error::ensure!(
             ts_range.value_type() == DataType::Timestamp(TimeUnit::Millisecond, None),
             DataFusionError::Execution(format!(
                 "{}: expect TimestampMillisecond as time index array's type, found {}",
@@ -86,7 +86,7 @@ impl PredictLinear {
                 ts_range.value_type()
             )),
         )?;
-        error::ensure(
+        error::ensure!(
             value_range.value_type() == DataType::Float64,
             DataFusionError::Execution(format!(
                 "{}: expect Float64 as value array's type, found {}",
@@ -118,7 +118,7 @@ impl PredictLinear {
                             t_array.data_type()
                         ))
                     })?;
-                error::ensure(
+                error::ensure!(
                     t_array.len() == ts_range.len(),
                     DataFusionError::Execution(format!(
                         "{}: t array should have the same length as other columns, found {} and {}",
@@ -149,7 +149,7 @@ impl PredictLinear {
                 Box::new((0..ts_range.len()).map(move |_| Some(eval_ts)))
             }
             ColumnarValue::Array(eval_ts_array) => {
-                error::ensure(
+                error::ensure!(
                     eval_ts_array.len() == ts_range.len(),
                     DataFusionError::Execution(format!(
                         "{}: evaluation timestamp array should have the same length as other columns, found {} and {}",
@@ -224,7 +224,7 @@ fn predict_linear_impl(
 ) -> Result<Option<f64>, DataFusionError> {
     let (ts_offset, ts_len) = ts_range.get_offset_length(index).unwrap();
     let (value_offset, value_len) = value_range.get_offset_length(index).unwrap();
-    error::ensure(
+    error::ensure!(
         ts_len == value_len,
         DataFusionError::Execution(format!(
             "{}: time and value arrays in a group should have the same length, found {} and {}",
