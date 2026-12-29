@@ -27,7 +27,9 @@ use moka::future::Cache;
 use moka::ops::compute::Op;
 use snafu::{OptionExt, ResultExt};
 
-use self::cross_request::{CrossRequestBatchInitializer, CrossRequestBatchLoader};
+use crate::cache::container::cross_request::{
+    CrossRequestBatchInitializer, CrossRequestBatchLoader,
+};
 use crate::cache_invalidator::{CacheInvalidator, Context};
 use crate::error::{self, Error, Result};
 use crate::instruction::CacheIdent;

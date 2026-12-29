@@ -16,12 +16,10 @@ use std::num::NonZeroU16;
 use std::sync::Arc;
 
 use moka::future::Cache;
-use snafu::OptionExt;
 use table::metadata::TableId;
 use table::table_name::TableName;
 
 use crate::cache::{CacheContainer, Initializer};
-use crate::error;
 use crate::instruction::CacheIdent;
 use crate::key::table_name::{TableNameKey, TableNameManager, TableNameManagerRef};
 use crate::kv_backend::KvBackendRef;
@@ -57,16 +55,7 @@ pub fn new_table_name_cache_with_concurrency(
             Arc::new(move |names| {
                 let manager = table_name_manager.clone();
                 Box::pin(async move {
-                    let keys = names
-                        .iter()
-                        .map(|name| {
-                            TableNameKey::new(
-                                &name.catalog_name,
-                                &name.schema_name,
-                                &name.table_name,
-                            )
-                        })
-                        .collect();
+                    let keys = names.iter().map(TableNameKey::from).collect();
                     Ok(manager
                         .batch_get_results(keys)
                         .await?
@@ -79,28 +68,15 @@ pub fn new_table_name_cache_with_concurrency(
 }
 
 fn init_factory(table_name_manager: TableNameManagerRef) -> Initializer<TableName, TableId> {
-    Arc::new(
-        move |TableName {
-                  catalog_name,
-                  schema_name,
-                  table_name,
-              }| {
-            let table_name_manager = table_name_manager.clone();
-            Box::pin(async move {
-                Ok(Some(
-                    table_name_manager
-                        .get(TableNameKey {
-                            catalog: catalog_name,
-                            schema: schema_name,
-                            table: table_name,
-                        })
-                        .await?
-                        .context(error::ValueNotExistSnafu {})?
-                        .table_id(),
-                ))
-            })
-        },
-    )
+    Arc::new(move |name| {
+        let manager = table_name_manager.clone();
+        Box::pin(async move {
+            Ok(manager
+                .get(TableNameKey::from(name))
+                .await?
+                .map(|value| value.table_id()))
+        })
+    })
 }
 
 #[cfg(test)]
@@ -111,6 +87,7 @@ mod tests {
     use moka::future::CacheBuilder;
 
     use super::*;
+    use crate::error;
     use crate::kv_backend::memory::MemoryKvBackend;
     use crate::kv_backend::txn::TxnService;
 

@@ -290,7 +290,6 @@ impl KvBackendCatalogManager {
     ) -> Result<Vec<ResolvedTableName>> {
         let mut results = vec![ResolvedTableName::Missing; names.len()];
         let mut missing = Vec::new();
-        let mut positions = Vec::new();
         for (index, name) in names.into_iter().enumerate() {
             if let Some(table) = self.system_catalog.table(
                 &name.catalog_name,
@@ -301,7 +300,6 @@ impl KvBackendCatalogManager {
                 results[index] = ResolvedTableName::System(table);
             } else {
                 missing.push(name);
-                positions.push(index);
             }
         }
         if missing.is_empty() {
@@ -310,12 +308,13 @@ impl KvBackendCatalogManager {
         let cache: TableNameCacheRef = self.cache_registry.get().context(CacheNotFoundSnafu {
             name: "table_name_cache",
         })?;
-        for (index, value) in positions
-            .into_iter()
-            .zip(cache.get_many(&missing).await.context(GetTableCacheSnafu)?)
-        {
-            if let Some(id) = value {
-                results[index] = ResolvedTableName::User(id);
+        let ids = cache.get_many(&missing).await.context(GetTableCacheSnafu)?;
+        let pending = results
+            .iter_mut()
+            .filter(|entry| matches!(entry, ResolvedTableName::Missing));
+        for (entry, id) in pending.zip(ids) {
+            if let Some(id) = id {
+                *entry = ResolvedTableName::User(id);
             }
         }
         Ok(results)

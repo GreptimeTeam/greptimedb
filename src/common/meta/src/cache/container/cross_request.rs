@@ -42,7 +42,7 @@ struct State<K, V> {
 }
 
 /// Only Moka's active initializers enqueue reads. Workers never access the cache.
-pub(super) struct CrossRequestBatchLoader<K, V> {
+pub(crate) struct CrossRequestBatchLoader<K, V> {
     point: Initializer<K, V>,
     batch: CrossRequestBatchInitializer<K, V>,
     state: Mutex<State<K, V>>,
@@ -68,7 +68,8 @@ impl<K: Send + 'static, V: Send + 'static> Drop for InlineReadGuard<'_, K, V> {
 }
 
 impl<K: Send + 'static, V: Send + 'static> CrossRequestBatchLoader<K, V> {
-    pub(super) fn new(
+    /// Bounds backend concurrency and queued keys for this cache.
+    pub(crate) fn new(
         point: Initializer<K, V>,
         batch: CrossRequestBatchInitializer<K, V>,
         concurrency: NonZeroU16,
@@ -99,7 +100,8 @@ impl<K: Send + 'static, V: Send + 'static> CrossRequestBatchLoader<K, V> {
         Some(InlineReadGuard(self))
     }
 
-    pub(super) async fn load(self: &Arc<Self>, key: &K) -> Result<Option<V>>
+    /// Loads one key inline when idle or joins the shared queue.
+    pub(crate) async fn load(self: &Arc<Self>, key: &K) -> Result<Option<V>>
     where
         K: Clone + Sync,
     {
@@ -113,7 +115,8 @@ impl<K: Send + 'static, V: Send + 'static> CrossRequestBatchLoader<K, V> {
         })?
     }
 
-    pub(super) fn queued_initializer(
+    /// Forwards misses elected by Moka to the caller's batch.
+    pub(crate) fn queued_initializer(
         requests: BatchSender<K, Result<Option<V>>>,
     ) -> Initializer<K, V>
     where
@@ -132,7 +135,8 @@ impl<K: Send + 'static, V: Send + 'static> CrossRequestBatchLoader<K, V> {
         })
     }
 
-    pub(super) async fn submit(self: &Arc<Self>, keys: Vec<K>, replies: Vec<BatchReply<V>>) {
+    /// Dispatches one caller's ready misses and replies in key order.
+    pub(crate) async fn submit(self: &Arc<Self>, keys: Vec<K>, replies: Vec<BatchReply<V>>) {
         if keys.len() <= BATCH_SIZE
             && let Some(_read) = self.try_start_inline_read()
         {

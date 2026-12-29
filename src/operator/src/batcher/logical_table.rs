@@ -55,6 +55,28 @@ const MAX_BATCH_TABLES: usize = 128;
 const MAX_BATCH_BYTES: usize = 1024 * 1024;
 
 impl SchemaChange {
+    fn validate(&self) -> Result<(), Error> {
+        match self {
+            Self::Create(tables) => {
+                validate_create_table_names(tables.iter().map(|table| table.name.as_str()))?;
+                for table in tables {
+                    let tags = table
+                        .columns
+                        .iter()
+                        .filter(|column| column.semantic_type == SemanticType::Tag as i32)
+                        .map(|column| column.column_name.as_str());
+                    validate_tag_names(&table.name, tags)?;
+                }
+            }
+            Self::Alter(tables) => {
+                for table in tables {
+                    validate_tag_names(&table.name, table.columns.iter().map(String::as_str))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn size(&self) -> (usize, usize) {
         match self {
             Self::Create(tables) => (
@@ -118,7 +140,7 @@ impl<E> DdlRequest<E> {
         }
     }
 
-    /// Completes just this submission when its catalog recheck fails.
+    /// Completes just this submission when validation or its catalog recheck fails.
     pub fn reject(self, error: Arc<E>) {
         let _ = self.response.send(Err(error));
     }
@@ -126,7 +148,7 @@ impl<E> DdlRequest<E> {
 
 /// Splits only between submissions. CREATEs precede ALTER rechecks, including
 /// when a context group spans several backend requests.
-pub fn ddl_batches<E>(requests: Vec<DdlRequest<E>>) -> Vec<Vec<DdlRequest<E>>> {
+pub fn split_ddl_batches<E>(requests: Vec<DdlRequest<E>>) -> Vec<Vec<DdlRequest<E>>> {
     if requests.is_empty() {
         return Vec::new();
     }
@@ -172,14 +194,15 @@ where
     let mut alters = HashMap::<(String, TableId), Vec<String>>::new();
     let mut create_waiters = Vec::new();
     let mut alter_waiters = Vec::new();
-    for DdlRequest { change, response } in requests {
+    for request in requests {
+        // Reject the whole submission before any of its tables join another request.
+        if let Err(err) = request.change.validate() {
+            request.reject(Arc::new(err.into()));
+            continue;
+        }
+        let DdlRequest { change, response } = request;
         match change {
             SchemaChange::Create(tables) => {
-                // Reject the whole submission before any of its tables join another request.
-                if let Err(err) = validate_create_submission(&tables) {
-                    let _ = response.send(Err(Arc::new(err.into())));
-                    continue;
-                }
                 if tables.iter().any(|table| {
                     creates.get(&table.name).is_some_and(|schema| {
                         schema.semantic_options != table.semantic_options
@@ -222,8 +245,10 @@ where
     }
     if !alter_waiters.is_empty() {
         for columns in alters.values_mut() {
-            let mut seen = HashSet::new();
-            columns.retain(|name| seen.insert(name.clone()));
+            if columns.len() > 1 {
+                let mut seen = HashSet::new();
+                columns.retain(|name| seen.insert(name.clone()));
+            }
         }
         notify(
             alter_waiters,
@@ -242,21 +267,17 @@ where
     }
 }
 
-fn validate_create_submission(tables: &[LogicalTableCreate]) -> Result<(), Error> {
-    validate_create_table_names(tables.iter().map(|table| table.name.as_str()))?;
-    for table in tables {
-        if let Some(column) = table.columns.iter().find(|column| {
-            column.semantic_type == SemanticType::Tag as i32
-                && is_metric_engine_internal_column(&column.column_name)
-        }) {
-            return InvalidInsertRequestSnafu {
-                reason: format!(
-                    "Tag '{}' in table '{}' conflicts with a reserved metric engine column",
-                    column.column_name, table.name
-                ),
-            }
-            .fail();
+fn validate_tag_names<'a>(
+    table: &str,
+    mut tags: impl Iterator<Item = &'a str>,
+) -> Result<(), Error> {
+    if let Some(tag) = tags.find(|name| is_metric_engine_internal_column(name)) {
+        return InvalidInsertRequestSnafu {
+            reason: format!(
+                "Tag '{tag}' in table '{table}' conflicts with a reserved metric engine column"
+            ),
         }
+        .fail();
     }
     Ok(())
 }
@@ -382,12 +403,12 @@ mod tests {
                 .collect();
             DdlRequest::<Error>::new(SchemaChange::Alter(tables)).0
         };
-        assert!(ddl_batches::<Error>(vec![]).is_empty());
-        let single = ddl_batches(vec![request(MAX_BATCH_TABLES + 1, 1)]);
+        assert!(split_ddl_batches::<Error>(vec![]).is_empty());
+        let single = split_ddl_batches(vec![request(MAX_BATCH_TABLES + 1, 1)]);
         assert_eq!(single.len(), 1);
         assert_eq!(single[0][0].alters().len(), MAX_BATCH_TABLES + 1);
 
-        let batches = ddl_batches(vec![
+        let batches = split_ddl_batches(vec![
             request(MAX_BATCH_TABLES - 1, 1),
             request(1, 1),
             request(2, 1),
@@ -417,7 +438,7 @@ mod tests {
                 .insert("unit".into(), "x".repeat(bytes));
             DdlRequest::<Error>::new(SchemaChange::Create(vec![table])).0
         };
-        let batches = ddl_batches(vec![request(1, 1), create(MAX_BATCH_BYTES), create(1)]);
+        let batches = split_ddl_batches(vec![request(1, 1), create(MAX_BATCH_BYTES), create(1)]);
         assert_eq!(batches.len(), 3);
         assert!(batches[0][0].alters().is_empty());
         assert_eq!(batches[2][0].alters().len(), 1);

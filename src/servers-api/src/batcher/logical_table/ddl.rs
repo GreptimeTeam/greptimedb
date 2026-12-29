@@ -21,7 +21,7 @@ use async_trait::async_trait;
 use catalog::CatalogManagerRef;
 use operator::batcher::DdlBatchHandler;
 use operator::batcher::logical_table::{
-    LogicalTableAlter, LogicalTableCreate, SchemaChange, ddl_batches, execute_ddl_batch,
+    LogicalTableAlter, LogicalTableCreate, SchemaChange, execute_ddl_batch, split_ddl_batches,
 };
 use operator::insert::is_bulk_logical_table;
 use session::context::QueryContextRef;
@@ -165,7 +165,7 @@ impl DdlBatchHandler for LogicalTableDdlHandler {
     type Request = DdlRequest;
 
     async fn execute(&self, ctx: QueryContextRef, requests: Vec<DdlRequest>) {
-        for batch in ddl_batches(requests) {
+        for batch in split_ddl_batches(requests) {
             let resolved = match self.resolve_alters(&ctx, &batch).await {
                 Ok(tables) => tables,
                 Err(error) => {

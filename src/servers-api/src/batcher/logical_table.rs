@@ -235,7 +235,7 @@ impl LogicalTablePendingRowsBatcher {
         // For missing tables, one request must not select two different
         // physical tables: the batcher would create the table through one
         // selection and flush its rows through the other's regions.
-        let mut missing_selections: HashMap<(String, String), String> = HashMap::new();
+        let mut missing_selections: HashMap<(String, String), &str> = HashMap::new();
         for (ctx, requests) in batches {
             if !self.schema_alterer.auto_create_enabled(ctx)
                 || ctx.extension(TTL_KEY).is_some_and(|ttl| {
@@ -244,17 +244,13 @@ impl LogicalTablePendingRowsBatcher {
             {
                 return false;
             }
-            let physical_table = batch_key_from_ctx(ctx).physical_table;
+            let physical_table = physical_table_name(ctx);
             let schema = ctx.current_schema();
             let names = requests
                 .inserts
                 .iter()
                 .filter(|request| {
-                    checked.insert((
-                        schema.clone(),
-                        request.table_name.clone(),
-                        physical_table.clone(),
-                    ))
+                    checked.insert((schema.clone(), request.table_name.clone(), physical_table))
                 })
                 .map(|request| TableName::new(ctx.current_catalog(), &schema, &request.table_name))
                 .collect::<Vec<_>>();
@@ -268,7 +264,7 @@ impl LogicalTablePendingRowsBatcher {
                     // a conflicting selection within the same request cannot
                     // be batched.
                     if missing_selections
-                        .insert((name.schema_name, name.table_name), physical_table.clone())
+                        .insert((name.schema_name, name.table_name), physical_table)
                         .is_some_and(|previous| previous != physical_table)
                     {
                         return false;
@@ -276,7 +272,7 @@ impl LogicalTablePendingRowsBatcher {
                     continue;
                 };
                 let info = table.table_info();
-                if !is_bulk_logical_table(&info, &physical_table) {
+                if !is_bulk_logical_table(&info, physical_table) {
                     return false;
                 }
             }

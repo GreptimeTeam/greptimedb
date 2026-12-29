@@ -62,6 +62,10 @@ impl RecordingAlterer {
         })
     }
 
+    fn handler(self: &Arc<Self>) -> LogicalTableDdlHandler {
+        LogicalTableDdlHandler::new(self.catalog.clone(), self.clone())
+    }
+
     fn record(
         &self,
         calls: &Mutex<Vec<Changes>>,
@@ -210,8 +214,8 @@ fn alter_table(name: &str, table_id: u32, tag: &str) -> LogicalTableAlter {
     }
 }
 
-fn request(name: &str, tag: &str) -> RowInsertRequests {
-    let schema = [
+fn columns(tag: &str) -> Vec<ColumnSchema> {
+    [
         (
             "greptime_timestamp",
             ColumnDataType::TimestampMillisecond,
@@ -231,7 +235,11 @@ fn request(name: &str, tag: &str) -> RowInsertRequests {
         semantic_type: semantic_type as i32,
         ..Default::default()
     })
-    .collect();
+    .collect()
+}
+
+fn request(name: &str, tag: &str) -> RowInsertRequests {
+    let schema = columns(tag);
     let values = [
         ValueData::TimestampMillisecondValue(1),
         ValueData::F64Value(2.0),
@@ -260,7 +268,7 @@ async fn recording_batcher(
     let batcher = Arc::get_mut(&mut shared).unwrap();
     batcher.catalog_manager = recorder.catalog.clone();
     batcher.ddl_batcher = DdlBatcher::try_new(
-        LogicalTableDdlHandler::new(recorder.catalog.clone(), recorder.clone()),
+        recorder.handler(),
         16,
         Duration::from_secs(1),
         batcher.shutdown.clone(),
@@ -402,12 +410,11 @@ impl DdlBatchHandler for AblationHandler {
 
 #[tokio::test]
 async fn test_ddl_batching_ablation() {
-    common_telemetry::init_default_ut_logging();
     const TABLES: usize = 32;
     for merge in [false, true] {
         let recorder = RecordingAlterer::new();
         let handler = AblationHandler {
-            handler: LogicalTableDdlHandler::new(recorder.catalog.clone(), recorder.clone()),
+            handler: recorder.handler(),
             merge,
         };
         let batcher = DdlBatcher::try_new(
@@ -420,19 +427,14 @@ async fn test_ddl_batching_ablation() {
         let mut changes = vec![SchemaChange::Create(vec![create_table("first", vec![])])];
         for i in 0..TABLES {
             let name = format!("new_{i}");
-            let schema = request(&name, "host")
-                .inserts
-                .pop()
-                .unwrap()
-                .rows
-                .unwrap()
-                .schema;
-            changes.push(SchemaChange::Create(vec![create_table(&name, schema)]));
+            changes.push(SchemaChange::Create(vec![create_table(
+                &name,
+                columns("host"),
+            )]));
             let name = format!("existing_{i}");
             recorder.install(&name, &[]);
             changes.push(SchemaChange::Alter(vec![alter_table(&name, 3, "zone")]));
         }
-        let start = std::time::Instant::now();
         tokio::time::timeout(Duration::from_secs(5), async {
             let mut receivers = Vec::new();
             for (idx, change) in changes.into_iter().enumerate() {
@@ -452,15 +454,8 @@ async fn test_ddl_batching_ablation() {
         })
         .await
         .unwrap();
-        let elapsed = start.elapsed();
         let creates = recorder.creates.lock().unwrap();
         let alters = recorder.alters.lock().unwrap();
-        common_telemetry::info!(
-            "merge={merge} requests={} creates={} alters={} elapsed={elapsed:?}",
-            2 * TABLES + 1,
-            creates.len(),
-            alters.len()
-        );
         assert_eq!(if merge { 2 } else { TABLES + 1 }, creates.len());
         assert_eq!(if merge { 1 } else { TABLES }, alters.len());
         assert_eq!(TABLES + 1, creates.iter().map(Changes::len).sum::<usize>());
@@ -468,21 +463,11 @@ async fn test_ddl_batching_ablation() {
     }
 }
 
-fn columns(tag: &str) -> Vec<ColumnSchema> {
-    request("cpu", tag)
-        .inserts
-        .pop()
-        .unwrap()
-        .rows
-        .unwrap()
-        .schema
-}
-
 #[tokio::test]
 async fn test_execute_separates_conflicting_creates_and_notifies_each_batch() {
     let recorder = RecordingAlterer::new();
     recorder.install("disk", &[]);
-    let handler = LogicalTableDdlHandler::new(recorder.catalog.clone(), recorder.clone());
+    let handler = recorder.handler();
     let create = |columns| SchemaChange::Create(vec![create_table("cpu", columns)]);
     let alter = |tag: &str| SchemaChange::Alter(vec![alter_table("disk", 2, tag)]);
     let mut conflicting = columns("zone");
@@ -535,11 +520,33 @@ async fn test_execute_separates_conflicting_creates_and_notifies_each_batch() {
     }
 }
 
-#[tokio::test]
-async fn test_invalid_create_only_rejects_its_submission() {
-    use common_error::ext::ErrorExt;
+async fn assert_invalid_submission_isolated(
+    recorder: &Arc<RecordingAlterer>,
+    valid: SchemaChange,
+    invalid: SchemaChange,
+    invalid_name: &str,
+    invalid_first: bool,
+) {
     use common_error::status_code::StatusCode;
 
+    let (valid, valid_result) = DdlRequest::new(valid);
+    let (invalid, invalid_result) = DdlRequest::new(invalid);
+    let mut requests = vec![valid, invalid];
+    if invalid_first {
+        requests.reverse();
+    }
+    recorder
+        .handler()
+        .execute(QueryContext::arc(), requests)
+        .await;
+    valid_result.await.unwrap().unwrap();
+    let err = invalid_result.await.unwrap().unwrap_err();
+    assert_eq!(StatusCode::InvalidArguments, err.status_code());
+    assert!(err.to_string().contains(invalid_name));
+}
+
+#[tokio::test]
+async fn test_invalid_create_only_rejects_its_submission() {
     for (first_table, table, tag, invalid_name) in [
         ("cpu", "bad/name", "host", "bad/name"),
         ("disk", "cpu", "__tsid", "__tsid"),
@@ -547,27 +554,43 @@ async fn test_invalid_create_only_rejects_its_submission() {
     ] {
         for invalid_first in [false, true] {
             let recorder = RecordingAlterer::new();
-            let handler = LogicalTableDdlHandler::new(recorder.catalog.clone(), recorder.clone());
-            let (valid, valid_result) = DdlRequest::new(SchemaChange::Create(vec![create_table(
-                "cpu",
-                columns("host"),
-            )]));
-            let (invalid, invalid_result) = DdlRequest::new(SchemaChange::Create(vec![
+            let valid = SchemaChange::Create(vec![create_table("cpu", columns("host"))]);
+            let invalid = SchemaChange::Create(vec![
                 create_table(first_table, columns("zone")),
                 create_table(table, columns(tag)),
-            ]));
-            let mut requests = vec![valid, invalid];
-            if invalid_first {
-                requests.reverse();
-            }
-            handler.execute(QueryContext::arc(), requests).await;
-            valid_result.await.unwrap().unwrap();
-            let err = invalid_result.await.unwrap().unwrap_err();
-            assert_eq!(StatusCode::InvalidArguments, err.status_code());
-            assert!(err.to_string().contains(invalid_name));
+            ]);
+            assert_invalid_submission_isolated(
+                &recorder,
+                valid,
+                invalid,
+                invalid_name,
+                invalid_first,
+            )
+            .await;
             assert_eq!(
-                vec![Changes::from([("cpu".into(), vec!["host".into()])])],
-                *recorder.creates.lock().unwrap()
+                *recorder.creates.lock().unwrap(),
+                [Changes::from([("cpu".into(), vec!["host".into()])])]
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_reserved_tag_only_rejects_its_alter_submission() {
+    for tag in ["__tsid", "__table_id"] {
+        for invalid_first in [false, true] {
+            let recorder = RecordingAlterer::new();
+            recorder.install("cpu", &[]);
+            recorder.install("disk", &[]);
+            let valid = SchemaChange::Alter(vec![alter_table("cpu", 1, "zone")]);
+            let invalid = SchemaChange::Alter(vec![
+                alter_table("disk", 2, "host"),
+                alter_table("cpu", 1, tag),
+            ]);
+            assert_invalid_submission_isolated(&recorder, valid, invalid, tag, invalid_first).await;
+            assert_eq!(
+                *recorder.alters.lock().unwrap(),
+                [Changes::from([("cpu".into(), vec!["zone".into()])])]
             );
         }
     }
@@ -579,7 +602,7 @@ async fn test_stale_alter_rejects_only_its_submission() {
     recorder.install("disk", &[]);
     recorder.install("cpu", &[]);
     recorder.install_on("other", &[], "another_physical_table");
-    let handler = LogicalTableDdlHandler::new(recorder.catalog.clone(), recorder.clone());
+    let handler = recorder.handler();
     let (valid, result) =
         DdlRequest::new(SchemaChange::Alter(vec![alter_table("disk", 2, "host")]));
     let mut requests = vec![valid];
@@ -607,7 +630,7 @@ async fn test_stale_alter_rejects_only_its_submission() {
 #[tokio::test]
 async fn test_same_table_conflicting_semantics_split_creates() {
     let recorder = RecordingAlterer::new();
-    let handler = LogicalTableDdlHandler::new(recorder.catalog.clone(), recorder.clone());
+    let handler = recorder.handler();
     let mut submissions = Vec::new();
     let mut replies = Vec::new();
     for kind in ["counter", "counter", "gauge"] {
