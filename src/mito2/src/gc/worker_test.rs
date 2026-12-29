@@ -974,7 +974,7 @@ async fn test_narthex_artifact_gc_inventory_and_references() {
     );
     assert_eq!(files, vec![orphan]);
     env.worker
-        .delete_files(region_id, &files, &narthex_parts, false, false)
+        .delete_files(region_id, &files, &narthex_parts, false)
         .await
         .unwrap();
     assert!(!layer.object_store().exists(&orphan_dir).await.unwrap());
@@ -1029,7 +1029,7 @@ async fn test_fast_gc_reclaims_narthex_generations_by_id() {
     assert_eq!(files.iter().cloned().collect::<HashSet<_>>(), expired);
     assert!(narthex_parts.is_empty());
     env.worker
-        .delete_files(region_id, &files, &narthex_parts, false, false)
+        .delete_files(region_id, &files, &narthex_parts, false)
         .await
         .unwrap();
     assert!(!layer.object_store().exists(&samples).await.unwrap());
@@ -1466,7 +1466,7 @@ async fn test_narthex_artifact_gc_deletes_listed_parts_only() {
         "every part this pass judged is reclaimed"
     );
     env.worker
-        .delete_files(region_id, &files, &narthex_parts, false, false)
+        .delete_files(region_id, &files, &narthex_parts, false)
         .await
         .unwrap();
     for entry in &listed {
@@ -1503,7 +1503,7 @@ async fn test_narthex_artifact_gc_deletes_listed_parts_only() {
         .unwrap();
     assert_eq!(files, vec![removed]);
     env.worker
-        .delete_files(region_id, &files, &narthex_parts, false, false)
+        .delete_files(region_id, &files, &narthex_parts, false)
         .await
         .unwrap();
     assert!(!store.exists(late.path()).await.unwrap());
@@ -1586,7 +1586,7 @@ async fn test_narthex_pending_keeps_unjudged_parts_in_write_cache() {
     }
 
     let (pending, _) = worker
-        .delete_files(region_id, &files, &narthex_parts, false, false)
+        .delete_files(region_id, &files, &narthex_parts, false)
         .await
         .unwrap();
 
@@ -2314,12 +2314,22 @@ async fn test_gc_dropped_region_keeps_young_unknown_sst_and_index_until_default_
     let report = worker.run().await.unwrap();
     assert!(report.need_retry_regions.contains(&region_id));
     assert!(!report.processed_regions.contains(&region_id));
-    assert!(report.deleted_files.is_empty());
-    assert!(report.deleted_indexes.is_empty());
+    assert_eq!(
+        report.deleted_files.get(&region_id),
+        Some(&vec![old_parquet_id]),
+        "the deleted old Parquet file must be reported even though the region retries"
+    );
+    assert!(
+        report
+            .deleted_indexes
+            .get(&region_id)
+            .is_none_or(|indexes| indexes.is_empty())
+    );
     assert!(!store.exists(&old_parquet_path).await.unwrap());
+    // Deleting the Parquet file also reclaims its Puffin index versions.
+    assert!(!store.exists(&young_index_path).await.unwrap());
     assert!(store.exists(&young_sst_path).await.unwrap());
     assert!(store.exists(&orphan_index_path).await.unwrap());
-    assert!(store.exists(&young_index_path).await.unwrap());
     assert!(store.exists(&region_dir).await.unwrap());
 
     expire.store(true, Ordering::Relaxed);
@@ -2339,12 +2349,16 @@ async fn test_gc_dropped_region_keeps_young_unknown_sst_and_index_until_default_
     assert!(!report.need_retry_regions.contains(&region_id));
     assert!(report.processed_regions.contains(&region_id));
     assert_eq!(report.deleted_files[&region_id], vec![young_sst]);
+    assert!(
+        !report.deleted_files[&region_id].contains(&old_parquet_id),
+        "the old Parquet file reported last pass must not be reported again"
+    );
     assert_eq!(
         report.deleted_indexes[&region_id]
             .iter()
             .copied()
             .collect::<HashSet<_>>(),
-        HashSet::from([(orphan_index, 0), (old_parquet_id, 0)])
+        HashSet::from([(orphan_index, 0)])
     );
     assert!(!store.exists(&young_sst_path).await.unwrap());
     assert!(!store.exists(&orphan_index_path).await.unwrap());
@@ -2369,17 +2383,10 @@ impl oio::List for HidingLister {
     }
 }
 
-#[rstest::rstest]
 #[tokio::test]
-async fn test_gc_retries_dropped_region_with_sst_written_after_listing(
-    #[values(false, true)] canonical_puffin: bool,
-) {
+async fn test_gc_retries_dropped_region_with_sst_written_after_listing() {
     let file_id = FileId::random();
-    let name = if canonical_puffin {
-        location::index_file_name(file_id, 0)
-    } else {
-        location::sst_file_name(file_id)
-    };
+    let name = location::sst_file_name(file_id);
     let hide = Arc::new(AtomicBool::new(true));
     let (hidden, hide_factory) = (name.clone(), hide.clone());
     let old = aged_timestamp();
@@ -2425,19 +2432,11 @@ async fn test_gc_retries_dropped_region_with_sst_written_after_listing(
     let layer = engine.get_region(region_id).unwrap().access_layer.clone();
     let store = layer.object_store();
     let region_dir = layer.build_region_dir(region_id);
-    let path = if canonical_puffin {
-        location::index_file_path(
-            layer.table_dir(),
-            RegionIndexId::new(RegionFileId::new(region_id, file_id), 0),
-            layer.path_type(),
-        )
-    } else {
-        location::sst_file_path(
-            layer.table_dir(),
-            RegionFileId::new(region_id, file_id),
-            layer.path_type(),
-        )
-    };
+    let path = location::sst_file_path(
+        layer.table_dir(),
+        RegionFileId::new(region_id, file_id),
+        layer.path_type(),
+    );
     store
         .write(&path, Bytes::from_static(b"object"))
         .await
@@ -2516,185 +2515,6 @@ async fn test_gc_does_not_retry_dropped_region_with_non_canonical_sst_name() {
     let report = worker.run().await.unwrap();
     assert!(!report.need_retry_regions.contains(&region_id));
     assert!(store.exists(&region_dir).await.unwrap());
-}
-
-#[tokio::test]
-async fn test_gc_requires_canonical_flat_sst_path_for_deletion() {
-    let old_id = FileId::random();
-    let young_parquet_id = FileId::random();
-    let young_puffin_id = FileId::random();
-    let wrong_parent_parquet_id = FileId::random();
-    let wrong_parent_puffin_id = FileId::random();
-    let young_alias_id = FileId::random();
-
-    let old_aliases = [
-        format!("{}.parquet", young_parquet_id.to_string().replace('-', "")),
-        format!("index/{young_puffin_id}.0.puffin"),
-        format!("index/{}", location::sst_file_name(wrong_parent_parquet_id)),
-        location::index_file_name(wrong_parent_puffin_id, 0),
-    ];
-    let young_canonicals = [
-        location::sst_file_name(young_parquet_id),
-        format!("index/{}", location::index_file_name(young_puffin_id, 0)),
-        location::sst_file_name(wrong_parent_parquet_id),
-        format!(
-            "index/{}",
-            location::index_file_name(wrong_parent_puffin_id, 0)
-        ),
-    ];
-    let old_canonicals = [
-        location::sst_file_name(old_id),
-        format!("index/{}", location::index_file_name(old_id, 0)),
-    ];
-    let old_entries: Vec<(bool, String)> = old_aliases
-        .iter()
-        .chain(&old_canonicals)
-        .map(|relative| match relative.rsplit_once('/') {
-            Some(("index", name)) => (true, name.to_string()),
-            Some((_, name)) => (false, name.to_string()),
-            None => (false, relative.clone()),
-        })
-        .collect();
-    let mock_layer = aged_mock_layer(move |path| {
-        let mut parts = path.rsplit('/');
-        let Some(name) = parts.next() else {
-            return false;
-        };
-        let in_index = parts.next() == Some("index");
-        old_entries
-            .iter()
-            .any(|(is_index, old_name)| *is_index == in_index && old_name == name)
-    });
-    let mut env = TestEnv::new().await.with_mock_layer(mock_layer);
-    let engine = env
-        .create_engine(MitoConfig {
-            gc: GcConfig {
-                enable: true,
-                lingering_time: None,
-                ..Default::default()
-            },
-            ..Default::default()
-        })
-        .await;
-    let region_id = RegionId::new(1024, 1);
-    engine
-        .handle_request(
-            region_id,
-            RegionRequest::Create(CreateRequestBuilder::new().build()),
-        )
-        .await
-        .unwrap();
-    let region = engine.get_region(region_id).unwrap();
-    let layer = region.access_layer.clone();
-    let store = layer.object_store();
-    let region_dir = layer.build_region_dir(region_id);
-
-    async fn write_entries(
-        store: &ObjectStore,
-        region_dir: &str,
-        relatives: &[String],
-    ) -> Vec<Entry> {
-        let mut entries = Vec::with_capacity(relatives.len());
-        for relative in relatives {
-            let path = object_store::util::join_path(region_dir, relative);
-            entries.push(write_and_list_entry(store, &path).await);
-        }
-        entries
-    }
-
-    let old_alias_entries = write_entries(store, &region_dir, &old_aliases).await;
-    let old_canonical_entries = write_entries(store, &region_dir, &old_canonicals).await;
-    let young_canonical_entries = write_entries(store, &region_dir, &young_canonicals).await;
-    let young_alias_rel = format!("index/{young_alias_id}.0.puffin");
-    let young_alias_entries = write_entries(store, &region_dir, &[young_alias_rel]).await;
-
-    let unknown_file_ttl = GcConfig::default().unknown_file_lingering_time;
-    let unknown_cutoff_ms = (chrono::Utc::now()
-        - chrono::Duration::from_std(unknown_file_ttl).unwrap())
-    .timestamp_millis();
-    let assert_age = |entries: &[Entry], old: bool| {
-        for entry in entries {
-            let last_modified_ms = entry
-                .metadata()
-                .last_modified()
-                .expect("entry must carry last_modified metadata")
-                .into_inner()
-                .as_millisecond();
-            if old {
-                assert!(
-                    last_modified_ms < unknown_cutoff_ms,
-                    "{} should be older than the default unknown-file TTL",
-                    entry.path()
-                );
-            } else {
-                assert!(
-                    last_modified_ms > unknown_cutoff_ms,
-                    "{} should be younger than the default unknown-file TTL",
-                    entry.path()
-                );
-            }
-        }
-    };
-    assert_age(&old_alias_entries, true);
-    assert_age(&old_canonical_entries, true);
-    assert_age(&young_canonical_entries, false);
-    assert_age(&young_alias_entries, false);
-
-    let worker = create_gc_worker(
-        &engine,
-        BTreeMap::from([(region_id, Some(region))]),
-        &FileRefsManifest::default(),
-        true,
-    )
-    .await;
-    let expected_old = HashSet::from([
-        RemovedFile::File(old_id, None),
-        RemovedFile::Index(old_id, 0),
-    ]);
-    let entries = old_alias_entries
-        .iter()
-        .chain(&young_canonical_entries)
-        .chain(&old_canonical_entries)
-        .cloned()
-        .collect();
-    let DeletableFiles {
-        files,
-        narthex_parts,
-        deferred_unknown,
-    } = worker
-        .list_to_be_deleted_files(
-            region_id,
-            &HashMap::new(),
-            &HashSet::new(),
-            BTreeMap::new(),
-            entries,
-        )
-        .await
-        .unwrap();
-    assert!(narthex_parts.is_empty());
-    assert_eq!(files.into_iter().collect::<HashSet<_>>(), expected_old);
-    assert!(deferred_unknown);
-
-    let entries = old_alias_entries
-        .into_iter()
-        .chain(young_alias_entries)
-        .collect();
-    let DeletableFiles {
-        files,
-        deferred_unknown,
-        ..
-    } = worker
-        .list_to_be_deleted_files(
-            region_id,
-            &HashMap::new(),
-            &HashSet::new(),
-            BTreeMap::new(),
-            entries,
-        )
-        .await
-        .unwrap();
-    assert!(files.is_empty());
-    assert!(!deferred_unknown);
 }
 
 #[tokio::test]

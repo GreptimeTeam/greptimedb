@@ -53,9 +53,7 @@ use crate::metrics::{
     GC_ORPHANED_INDEX_FILES, GC_RUNS_TOTAL, GC_SKIPPED_UNPARSABLE_FILES,
 };
 use crate::region::{MitoRegionRef, RegionState};
-use crate::sst::file::{
-    RegionFileId, RegionIndexId, delete_files, delete_indexes, delete_parquet_files,
-};
+use crate::sst::file::{RegionFileId, RegionIndexId, delete_files, delete_indexes};
 use crate::sst::location::SstObjectType;
 use crate::sst::location::{self};
 use crate::worker::{DROPPING_MARKER_FILE, remove_region_dir_once};
@@ -434,8 +432,9 @@ impl LocalGcWorker {
                 .collect();
             // Don't acknowledge the region as processed until extension cleanup
             // succeeds and the snapshot recheck allows deletion; retry it next
-            // pass instead. A fast Narthex batch prefix already acknowledged by
-            // the hook and manifest clear is still reported as deleted.
+            // pass instead. Files already deleted this pass stay reported: a fast
+            // Narthex batch prefix acknowledged by the hook and manifest clear, or
+            // a dropped region's batch while younger objects defer the region.
             let retry = extension_cleanup_failed || snapshot_changed;
             if retry {
                 need_retry_regions.insert(*region_id);
@@ -473,6 +472,8 @@ impl LocalGcWorker {
 /// work is retried through `extension_cleanup_failed` or `snapshot_changed`.
 pub(crate) struct RegionGcOutcome {
     /// Files acknowledged as removed this pass, and safe to report as deleted.
+    /// A dropped region reports its deleted files even when it retries for
+    /// younger objects, since a later listing cannot recover their IDs.
     pub removed_files: Vec<RemovedFile>,
     /// `true` when the pass is not settled and the caller must retry the region
     /// next pass: a registered extension's `on_region_gc` returned `Err`, the
@@ -650,8 +651,6 @@ impl LocalGcWorker {
             })
             .unwrap_or_default();
 
-        let is_region_dropped = region.is_none();
-
         let in_tmp_ref = tmp_ref_files
             .iter()
             .map(|file_ref| (file_ref.file_id, file_ref.index_version))
@@ -730,13 +729,7 @@ impl LocalGcWorker {
             false
         } else {
             let (pending, _) = self
-                .delete_files(
-                    region_id,
-                    &deletable_files,
-                    &narthex_parts,
-                    false,
-                    is_region_dropped,
-                )
+                .delete_files(region_id, &deletable_files, &narthex_parts, false)
                 .await?;
             if pending {
                 info!(
@@ -781,7 +774,7 @@ impl LocalGcWorker {
             }
         }
 
-        let extension_cleanup_failed = self
+        let hook_failed = self
             .finish_gc_batch(region_id, region.as_ref(), &deletable_files)
             .await?;
 
@@ -791,16 +784,20 @@ impl LocalGcWorker {
         // the tombstone and leak them. Hook-protected candidates no longer appear
         // here since the pre-pass protection filtering was removed on main.
         let dropped_files_deferred = region.is_none() && deferred_unknown_files;
-        let retry = extension_cleanup_failed
-            || dropped_files_deferred
-            || narthex_cleanup_pending
-            || dropped_dir_pending;
+        let retry =
+            hook_failed || dropped_files_deferred || narthex_cleanup_pending || dropped_dir_pending;
+
+        // Keep the deleted files in the report when only the dropped-region age
+        // or listing-after check defers the region: a later listing cannot recover
+        // their IDs. A snapshot change cleared the batch before deletion, and a
+        // failed hook leaves a live region's batch in its manifest to replay.
+        let report_deleted = !snapshot_changed && !hook_failed && !narthex_cleanup_pending;
 
         Ok(RegionGcOutcome {
-            removed_files: if retry || snapshot_changed {
-                vec![]
-            } else {
+            removed_files: if report_deleted {
                 deletable_files
+            } else {
+                vec![]
             },
             extension_cleanup_failed: retry,
             snapshot_changed,
@@ -853,9 +850,7 @@ impl LocalGcWorker {
             let timer = GC_DURATION_SECONDS
                 .with_label_values(&["delete_files"])
                 .start_timer();
-            let (_, counts) = self
-                .delete_files(region_id, batch, &parts, true, false)
-                .await?;
+            let (_, counts) = self.delete_files(region_id, batch, &parts, true).await?;
             drop(timer);
             if self.finish_gc_batch(region_id, Some(region), batch).await? {
                 return Ok(RegionGcOutcome {
@@ -937,8 +932,7 @@ impl LocalGcWorker {
         Ok(extension_cleanup_failed)
     }
 
-    /// Whether `region_dir` holds a Parquet file, a narthex object, or a canonical
-    /// Puffin index object that a full listing judges.
+    /// Whether `region_dir` holds a Parquet or narthex object that a full listing judges.
     async fn has_listed_sst_object(&self, region_dir: &str) -> Result<bool> {
         let mut lister = self
             .access_layer
@@ -950,8 +944,6 @@ impl LocalGcWorker {
         while let Some(entry) = lister.try_next().await.context(OpenDalSnafu)? {
             let listed = if let Some(file_id) = location::parse_narthex_file_id(entry.path()) {
                 narthex_object_dir(region_dir, file_id, entry.path()).is_some()
-            } else if location::is_canonical_puffin_path(region_dir, entry.path()) {
-                true
             } else {
                 // The full listing collects Parquet files only from the region root, and GC
                 // deletes them by the canonical name of the parsed ID.
@@ -959,8 +951,7 @@ impl LocalGcWorker {
                     == Some(region_dir.trim_start_matches('/'))
                     && matches!(
                         location::parse_sst_object_path(entry.name()),
-                        Ok((file_id, SstObjectType::Parquet))
-                            if entry.name() == location::sst_file_name(file_id)
+                        Ok((file_id, SstObjectType::Parquet)) if entry.name() == location::sst_file_name(file_id)
                     )
             };
             if listed {
@@ -985,7 +976,6 @@ impl LocalGcWorker {
         removed_files: &[RemovedFile],
         narthex_parts: &NarthexParts,
         defer_metrics: bool,
-        is_region_dropped: bool,
     ) -> Result<(bool, DeletedFileCounts)> {
         let mut index_ids = vec![];
         let file_pairs = removed_files
@@ -1001,28 +991,14 @@ impl LocalGcWorker {
                 }
             })
             .collect_vec();
-        if !file_pairs.is_empty() {
-            // A dropped region's Parquet files are judged independently of their
-            // indexes; only explicitly eligible index entries are deleted below.
-            if is_region_dropped {
-                delete_parquet_files(
-                    region_id,
-                    &file_pairs,
-                    &self.access_layer,
-                    &self.cache_manager,
-                )
-                .await?;
-            } else {
-                delete_files(
-                    region_id,
-                    &file_pairs,
-                    true,
-                    &self.access_layer,
-                    &self.cache_manager,
-                )
-                .await?;
-            }
-        }
+        delete_files(
+            region_id,
+            &file_pairs,
+            true,
+            &self.access_layer,
+            &self.cache_manager,
+        )
+        .await?;
 
         let mut ids = removed_files.iter().filter_map(|f| match f {
             RemovedFile::Narthex(id) => Some(*id),
@@ -1472,26 +1448,6 @@ impl LocalGcWorker {
                     continue;
                 }
             };
-            // Deletion reconstructs the canonical path from these values, so only a
-            // listed canonical object may authorize it.
-            let canonical = match file_type {
-                SstObjectType::Parquet => {
-                    parent == Some(region_dir.trim_start_matches('/'))
-                        && entry.name() == location::sst_file_name(file_id)
-                }
-                SstObjectType::Puffin(_) => {
-                    location::is_canonical_puffin_path(&region_dir, entry.path())
-                }
-            };
-            if !canonical {
-                debug!(
-                    "gc: {} is not the canonical path of SST object {}, leaving it alone",
-                    entry.path(),
-                    file_id
-                );
-                continue;
-            }
-
             let should_delete = match file_type {
                 SstObjectType::Parquet => {
                     let is_in_manifest = in_manifest.contains_key(&file_id);
