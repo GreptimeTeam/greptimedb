@@ -321,9 +321,9 @@ mod test {
     use datatypes::data_type::ConcreteDataType;
     use datatypes::schema::{ColumnSchema, Schema, SchemaBuilder};
     use datatypes::vectors::{Int64Vector, TimestampMillisecondVector, VectorRef};
+    use table::TableRef;
     use table::metadata::{TableInfoBuilder, TableMetaBuilder, TableType};
     use table::table::numbers::NumbersTable;
-    use table::TableRef;
     use table::test_util::{EmptyTable, MemTable};
 
     use super::*;
@@ -352,85 +352,45 @@ mod test {
     }
 
     #[test]
-    fn bare_table_name_time_index() {
-        let table_ref = TableReference::bare("multi_partitioned_test_1");
-        let table =
-            build_time_index_table("multi_partitioned_test_1", "public", DEFAULT_CATALOG_NAME);
-        let table_source = Arc::new(DefaultTableSource::new(Arc::new(
-            DfTableProviderAdapter::new(table),
-        )));
+    fn qualified_table_names_time_index() {
+        let table_refs = [
+            TableReference::bare("multi_partitioned_test_1"),
+            TableReference::partial("telemetry_events", "multi_partitioned_test_1"),
+            TableReference::full(
+                "telemetry_catalog",
+                "telemetry_events",
+                "multi_partitioned_test_1",
+            ),
+        ];
+        for table_ref in table_refs {
+            let table = build_time_index_table(
+                table_ref.table(),
+                table_ref.schema().unwrap_or("public"),
+                table_ref.catalog().unwrap_or(DEFAULT_CATALOG_NAME),
+            );
+            let table_source = Arc::new(DefaultTableSource::new(Arc::new(
+                DfTableProviderAdapter::new(table),
+            )));
 
-        let plan =
-            LogicalPlanBuilder::scan_with_filters(table_ref.clone(), table_source, None, vec![])
-                .unwrap()
-                .aggregate(Vec::<Expr>::new(), vec![count_all()])
-                .unwrap()
-                .build()
-                .unwrap();
+            let plan = LogicalPlanBuilder::scan_with_filters(
+                table_ref.clone(),
+                table_source,
+                None,
+                vec![],
+            )
+            .unwrap()
+            .aggregate(Vec::<Expr>::new(), vec![count_all()])
+            .unwrap()
+            .build()
+            .unwrap();
 
-        let (time_index, _) = CountWildcardToTimeIndexRule::try_find_time_index_col(&plan);
-        assert_eq!(
-            time_index,
-            Some(Column::new(Some(table_ref), "greptime_timestamp"))
-        );
-    }
-
-    #[test]
-    fn schema_qualified_table_name_time_index() {
-        let table_ref = TableReference::partial("telemetry_events", "multi_partitioned_test_1");
-        let table = build_time_index_table(
-            "multi_partitioned_test_1",
-            "telemetry_events",
-            DEFAULT_CATALOG_NAME,
-        );
-        let table_source = Arc::new(DefaultTableSource::new(Arc::new(
-            DfTableProviderAdapter::new(table),
-        )));
-
-        let plan =
-            LogicalPlanBuilder::scan_with_filters(table_ref.clone(), table_source, None, vec![])
-                .unwrap()
-                .aggregate(Vec::<Expr>::new(), vec![count_all()])
-                .unwrap()
-                .build()
-                .unwrap();
-
-        let (time_index, _) = CountWildcardToTimeIndexRule::try_find_time_index_col(&plan);
-        assert_eq!(
-            time_index,
-            Some(Column::new(Some(table_ref), "greptime_timestamp"))
-        );
-    }
-
-    #[test]
-    fn fully_qualified_table_name_time_index() {
-        let table_ref = TableReference::full(
-            "telemetry_catalog",
-            "telemetry_events",
-            "multi_partitioned_test_1",
-        );
-        let table = build_time_index_table(
-            "multi_partitioned_test_1",
-            "telemetry_events",
-            "telemetry_catalog",
-        );
-        let table_source = Arc::new(DefaultTableSource::new(Arc::new(
-            DfTableProviderAdapter::new(table),
-        )));
-
-        let plan =
-            LogicalPlanBuilder::scan_with_filters(table_ref.clone(), table_source, None, vec![])
-                .unwrap()
-                .aggregate(Vec::<Expr>::new(), vec![count_all()])
-                .unwrap()
-                .build()
-                .unwrap();
-
-        let (time_index, _) = CountWildcardToTimeIndexRule::try_find_time_index_col(&plan);
-        assert_eq!(
-            time_index,
-            Some(Column::new(Some(table_ref), "greptime_timestamp"))
-        );
+            let (time_index, _) = CountWildcardToTimeIndexRule::try_find_time_index_col(&plan);
+            assert_eq!(
+                time_index,
+                Some(Column::new(Some(table_ref.clone()), "greptime_timestamp")),
+                "{table_ref}"
+            );
+        }
     }
 
     #[test]
