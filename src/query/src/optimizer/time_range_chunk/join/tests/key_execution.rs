@@ -19,6 +19,7 @@
 //! row: the buckets emit one group each, the joins under them match four rows,
 //! and only a run that reaches the last bucket proves its regions.
 
+use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -31,6 +32,7 @@ use common_recordbatch::{OrderOption, RecordBatch, RecordBatchStream, SendableRe
 use datafusion::functions_aggregate::sum::sum_udaf;
 use datafusion::physical_expr::aggregate::{AggregateExprBuilder, AggregateFunctionExpr};
 use datafusion::physical_expr::create_physical_expr;
+use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
 use datatypes::arrow::array::{Array, BooleanArray, Int64Array, TimestampMillisecondArray};
 use datatypes::arrow::compute::filter_record_batch;
@@ -41,6 +43,7 @@ use session::ReadPreference;
 
 use super::*;
 use crate::optimizer::slice_agg_cache::slicing_range;
+use crate::optimizer::time_range_chunk::TimeRangeJoinChunk;
 use crate::options::TimeRangeChunkOptions;
 use crate::region_query::{RegionQueryHandler, RegionQueryHandlerRef, RegionQueryTarget};
 
@@ -64,6 +67,9 @@ const FIXTURE: [(i64, i64, i64); 4] = [
 struct FixtureRegionQueryHandler {
     /// One entry per served row: its stage, its six-hour window and its key.
     served: Mutex<Vec<(String, i64, i64)>>,
+    requests: Mutex<Vec<(RegionId, LogicalPlan, api::v1::SnapshotSequences)>>,
+    regions_per_stage: u32,
+    include_bucket_inputs: bool,
 }
 
 impl FixtureRegionQueryHandler {
@@ -73,9 +79,13 @@ impl FixtureRegionQueryHandler {
         served
     }
 
-    fn serve(&self, plan: &LogicalPlan) -> SendableRecordBatchStream {
+    fn serve(&self, plan: &LogicalPlan, region_id: RegionId) -> SendableRecordBatchStream {
         let (scan, filters) = remote_scan(plan);
-        let batch = filtered(plan, &filters);
+        let mut batch = filtered(plan, &filters);
+        // Region 1 has no fixture rows; it is still read to check partial snapshot maps.
+        if region_id.region_number() != 0 {
+            batch = batch.slice(0, 0);
+        }
         let window = slicing_range(&scan.filters, "ts", TimeUnit::Millisecond)
             .map(|(lower, _, _)| lower)
             .expect("a remote plan narrows the time range");
@@ -90,7 +100,7 @@ impl FixtureRegionQueryHandler {
         Box::pin(FixtureStageStream {
             schema: Arc::clone(&schema),
             batches: vec![RecordBatch::from_df_record_batch(schema, batch)].into_iter(),
-            metrics: stage_metrics(),
+            metrics: stage_metrics(region_id),
         })
     }
 }
@@ -113,7 +123,17 @@ impl RegionQueryHandler for FixtureRegionQueryHandler {
         _target: &RegionQueryTarget,
         request: QueryRequest,
     ) -> crate::error::Result<SendableRecordBatchStream> {
-        Ok(self.serve(&request.plan))
+        let sequences = request
+            .header
+            .as_ref()
+            .and_then(|header| header.query_context.as_ref())
+            .and_then(|ctx| ctx.snapshot_seqs.clone())
+            .expect("MergeScan sends its query context");
+        self.requests
+            .lock()
+            .unwrap()
+            .push((request.region_id, request.plan.clone(), sequences));
+        Ok(self.serve(&request.plan, request.region_id))
     }
 
     async fn handle_remote_dyn_filter_update(
@@ -164,10 +184,10 @@ impl RecordBatchStream for FixtureStageStream {
     }
 }
 
-fn stage_metrics() -> RecordBatchMetrics {
+fn stage_metrics(region_id: RegionId) -> RecordBatchMetrics {
     RecordBatchMetrics {
         region_watermarks: vec![RegionWatermarkEntry {
-            region_id: RegionId::new(REGION_ID, 0).as_u64(),
+            region_id: region_id.as_u64(),
             watermark: Some(REGION_SEQ),
         }],
         ..Default::default()
@@ -251,21 +271,37 @@ fn remote_stage(
 ) -> Arc<dyn ExecutionPlan> {
     let plan = group_key_remote_plan(provider, alias);
     let schema = plan.schema().as_arrow().clone();
-    Arc::new(
-        MergeScanExec::new(
-            &SessionStateBuilder::new().build(),
-            TableName::new("greptime", "public", "t"),
-            vec![RegionId::new(REGION_ID, 0)],
-            plan,
-            &schema,
-            Arc::clone(handler) as RegionQueryHandlerRef,
-            Arc::clone(query_ctx),
-            1,
-            None,
-            false,
-        )
-        .unwrap(),
+    let stage = MergeScanExec::new(
+        &SessionStateBuilder::new().build(),
+        TableName::new("greptime", "public", "t"),
+        (0..handler.regions_per_stage.max(1))
+            .map(|n| RegionId::new(REGION_ID, n))
+            .collect(),
+        plan,
+        &schema,
+        Arc::clone(handler) as RegionQueryHandlerRef,
+        Arc::clone(query_ctx),
+        1,
+        None,
+        false,
     )
+    .unwrap();
+    let stage = if handler.include_bucket_inputs {
+        stage.with_test_bucket_plan_input(
+            store_api::region_engine::RegionScanBounds {
+                max_rows: 4,
+                scan_cost_bytes: 192,
+            },
+            1,
+            store_api::region_engine::FirstKeyRange::new(
+                ScalarValue::Int64(Some(1)),
+                ScalarValue::Int64(Some(2)),
+            ),
+        )
+    } else {
+        stage
+    };
+    Arc::new(stage)
 }
 
 /// Sums the joined values per host, partially away and finally once each host is gathered.
@@ -770,6 +806,99 @@ async fn single_collect_left_buckets_preserve_results_watermarks_and_metrics() {
                 .iter()
                 .all(|entry| entry.watermark.is_none())
         );
+    }
+}
+
+#[tokio::test]
+async fn budgeted_key_buckets_preserve_partial_snapshot_sequences_on_every_region_read() {
+    let provider = group_key_table_provider();
+    let region0 = RegionId::new(REGION_ID, 0);
+    let region1 = RegionId::new(REGION_ID, 1);
+    let unrelated = RegionId::new(REGION_ID + 1, 0);
+    let expected = HashMap::from([(region0.as_u64(), 7), (unrelated.as_u64(), 19)]);
+    let mut config = ConfigOptions::default();
+    config.extensions.insert(TimeRangeChunkOptions {
+        join: false,
+        group_key_bucket: true,
+        bucket_budget_bytes: Some(128),
+    });
+
+    // A partial explicit map, a terminal watermark plus that map, and an ordinary read.
+    for (snapshot, watermark) in [(true, false), (true, true), (false, false)] {
+        let mut ctx = QueryContext::arc().as_ref().clone();
+        if snapshot {
+            for (&region, &sequence) in &expected {
+                ctx.set_snapshot(region, sequence);
+            }
+        }
+        if watermark {
+            ctx.set_extension(FLOW_RETURN_REGION_SEQ, "true");
+        }
+        let ctx = Arc::new(ctx);
+        let handler = Arc::new(FixtureRegionQueryHandler {
+            regions_per_stage: 2,
+            include_bucket_inputs: true,
+            ..Default::default()
+        });
+        let plan = grouped_join_plan(&provider, &handler, &ctx);
+        let wrapped = TimeRangeJoinChunk.optimize(plan, &config).unwrap();
+        assert!(
+            wrapped.is::<key_bucket::KeyBucketSourceExec>(),
+            "the finite budget admits key bucketing"
+        );
+        assert_eq!(collect_rows(wrapped).await, vec![(1, 4), (2, 40)]);
+
+        let expected_seqs = if snapshot {
+            expected.clone()
+        } else {
+            HashMap::new()
+        };
+        let requests = handler.requests.lock().unwrap();
+        assert_eq!(requests.len(), 8, "two stages, buckets, and regions");
+        let mut seen = HashMap::new();
+        for (region, plan, sequences) in requests.iter() {
+            assert_eq!(sequences.snapshot_seqs, expected_seqs);
+            assert!(sequences.sst_min_sequences.is_empty());
+            let (scan, _) = remote_scan(plan);
+            let mut bucket_filters = Vec::new();
+            plan.apply(|node| {
+                if let LogicalPlan::Filter(filter) = node {
+                    bucket_filters.push(filter.predicate.clone());
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+            .unwrap();
+            assert_eq!(bucket_filters.len(), 1);
+            let (qualifier, field) = scan.projected_schema.qualified_field(GROUP_KEY_HOST_INDEX);
+            let key = Expr::Column(match qualifier {
+                Some(qualifier) => Column::new(Some(qualifier.clone()), field.name().as_str()),
+                None => Column::new_unqualified(field.name().as_str()),
+            });
+            let cut = Expr::Literal(ScalarValue::Int64(Some(2)), None);
+            let first = binary_expr(
+                key.clone().is_null(),
+                Operator::Or,
+                binary_expr(key.clone(), Operator::Lt, cut.clone()),
+            );
+            let second = binary_expr(key, Operator::GtEq, cut);
+            let side = scan.table_name.to_string();
+            let predicate = bucket_filters.pop().unwrap();
+            let bucket = if predicate == first {
+                0
+            } else {
+                assert_eq!(predicate, second);
+                1
+            };
+            *seen.entry((side, *region, bucket)).or_insert(0) += 1;
+        }
+        for side in ["l", "r"] {
+            for region in [region0, region1] {
+                for bucket in [0, 1] {
+                    assert_eq!(seen.get(&(side.to_string(), region, bucket)), Some(&1));
+                }
+            }
+        }
+        assert_eq!(ctx.snapshots(), expected_seqs);
     }
 }
 

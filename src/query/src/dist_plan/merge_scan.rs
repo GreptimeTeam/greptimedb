@@ -883,6 +883,20 @@ impl MergeScanExec {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_test_bucket_plan_input(
+        self,
+        bounds: RegionScanBounds,
+        column_id: ColumnId,
+        range: Option<FirstKeyRange>,
+    ) -> Self {
+        self.with_bucket_plan_input(Some(MergeScanBucketPlanInput {
+            scan_bounds: bounds,
+            first_key_column_id: column_id,
+            first_key_range: range,
+        }))
+    }
+
     /// Returns the planning-time bucket inputs resolved for this occurrence.
     pub fn bucket_plan_input(&self) -> Option<&MergeScanBucketPlanInput> {
         self.bucket_plan_input.as_ref()

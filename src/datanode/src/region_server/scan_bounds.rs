@@ -388,10 +388,9 @@ mod tests {
         }
     }
 
-    /// Flow's full-snapshot rounds send `flow.return_region_seq=true` and ask for bucket hints,
-    /// so only a request binding a first key column may pass that terminal watermark.
+    /// Terminal watermarks and explicit snapshots only admit requests binding a first key column.
     #[tokio::test]
-    async fn test_flight_scan_bounds_admits_flow_terminal_watermark_only_with_a_bound_first_key() {
+    async fn test_flight_scan_bounds_admits_terminal_and_snapshot_with_bound_first_key() {
         let mut env = TestEnv::new().await;
         let mito = env.create_engine(MitoConfig::default()).await;
 
@@ -484,33 +483,31 @@ mod tests {
             FirstKeyRange::new(utf8("a"), utf8("b"))
         );
 
-        // Flow's terminal region-watermark read is not a read fence for that request.
-        let terminal = fetch(&hint_request(
-            header(&[(FLOW_RETURN_REGION_SEQ, "true")]),
-            Some(TAG_COLUMN_ID),
-        ))
-        .await;
-        assert_eq!(terminal.regions[0].bounds, plain.regions[0].bounds);
-        assert_eq!(
-            terminal.regions[0].first_key_range,
-            plain.regions[0].first_key_range
-        );
+        let snap_ctx = QueryContext::arc().as_ref().clone();
+        snap_ctx.set_snapshot(region_id.as_u64(), 1);
+        for (name, fenced_header) in [
+            ("terminal", header(&[(FLOW_RETURN_REGION_SEQ, "true")])),
+            ("snapshot", scan_bounds_header(&snap_ctx)),
+        ] {
+            let hinted = fetch(&hint_request(fenced_header.clone(), Some(TAG_COLUMN_ID))).await;
+            assert_eq!(hinted.regions[0].bounds, plain.regions[0].bounds, "{name}");
+            assert_eq!(
+                hinted.regions[0].first_key_range, plain.regions[0].first_key_range,
+                "{name}"
+            );
 
-        // Without a valid first key column the terminal watermark keeps the old rejection.
-        for first_key_column_id in [None, Some(TAG_COLUMN_ID + 1)] {
-            let rejected = fetch(&hint_request(
-                header(&[(FLOW_RETURN_REGION_SEQ, "true")]),
-                first_key_column_id,
-            ))
-            .await;
-            assert_eq!(
-                rejected.regions[0].bounds, None::<RegionScanBounds>,
-                "{first_key_column_id:?}"
-            );
-            assert_eq!(
-                rejected.regions[0].first_key_range, None,
-                "{first_key_column_id:?}"
-            );
+            for first_key_column_id in [None, Some(TAG_COLUMN_ID + 1)] {
+                let rejected =
+                    fetch(&hint_request(fenced_header.clone(), first_key_column_id)).await;
+                assert_eq!(
+                    rejected.regions[0].bounds, None::<RegionScanBounds>,
+                    "{name}, {first_key_column_id:?}"
+                );
+                assert_eq!(
+                    rejected.regions[0].first_key_range, None,
+                    "{name}, {first_key_column_id:?}"
+                );
+            }
         }
 
         // Every other Flow context blocks even with a valid first key.
@@ -537,17 +534,6 @@ mod tests {
             );
             assert_eq!(rejected.regions[0].first_key_range, None, "{extensions:?}");
         }
-
-        // A snapshot fence stays a read fence even with a valid first key.
-        let snap_ctx = QueryContext::arc().as_ref().clone();
-        snap_ctx.set_snapshot(region_id.as_u64(), 1);
-        let snapshotted = fetch(&hint_request(
-            scan_bounds_header(&snap_ctx),
-            Some(TAG_COLUMN_ID),
-        ))
-        .await;
-        assert_eq!(snapshotted.regions[0].bounds, None::<RegionScanBounds>);
-        assert_eq!(snapshotted.regions[0].first_key_range, None);
 
         server.stop().await.unwrap();
     }
