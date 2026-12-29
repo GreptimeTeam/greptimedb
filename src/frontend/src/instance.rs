@@ -861,18 +861,21 @@ impl Instance {
         let (tables, exprs) = extract_tables_from_statement(stmt);
         let req = PermissionReq::SqlStatement(stmt);
         let mut query_ctx = query_ctx.clone();
-        if !exprs.is_empty() {
-            self.prepare_metric_discovery_scope_with(&exprs, req.clone(), &mut query_ctx)
+        let discovery = if exprs.is_empty() {
+            MetricDiscoveryVisitor::default()
+        } else {
+            let visitor = MetricDiscoveryVisitor::walk(&exprs, query_ctx.current_schema());
+            self.prepare_metric_discovery_scope_with(&visitor, req.clone(), &mut query_ctx)
                 .await?;
-        }
+            visitor
+        };
         let targets = match tables {
             StatementTables::Complete(names) => {
                 PermissionTableTargets::resolved(full_names(names, &query_ctx)?)
             }
             StatementTables::NeedsMetricDiscovery(names) => {
                 if let Some(discovered) =
-                    MetricDiscoveryVisitor::walk(&exprs, query_ctx.current_schema())
-                        .discovery_targets(query_ctx.metric_discovery_scope())
+                    discovery.discovery_targets(query_ctx.metric_discovery_scope())
                 {
                     let mut resolved = full_names(names, &query_ctx)?;
                     resolved.extend(discovered);
@@ -1765,7 +1768,7 @@ impl Instance {
 }
 
 /// What one PromQL expression needs in order to be answered by discovering metrics.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct MetricDiscoveryVisitor {
     needs_discovery: bool,
     /// True only while every selector that names no exact table is one discovery can answer. If
@@ -1906,9 +1909,11 @@ impl Instance {
         &self,
         expr: &promql_parser::parser::Expr,
         query_ctx: &mut QueryContextRef,
-    ) -> server_error::Result<()> {
+    ) -> server_error::Result<MetricDiscoveryVisitor> {
+        let visitor =
+            MetricDiscoveryVisitor::walk(std::slice::from_ref(expr), query_ctx.current_schema());
         self.prepare_metric_discovery_scope_with(
-            std::slice::from_ref(expr),
+            &visitor,
             PermissionReq::Action(PROMQL_QUERY),
             query_ctx,
         )
@@ -1916,14 +1921,15 @@ impl Instance {
         .or_else(|error| match error {
             Error::Permission { source, .. } => Err(source).context(AuthSnafu),
             error => Err(BoxedError::new(error)).context(ExecuteQuerySnafu),
-        })
+        })?;
+        Ok(visitor)
     }
 
     /// [`Self::prepare_metric_discovery_scope`] for the expressions one request evaluates, keeping
     /// each discovered table that `req` may read.
     async fn prepare_metric_discovery_scope_with(
         &self,
-        exprs: &[promql_parser::parser::Expr],
+        visitor: &MetricDiscoveryVisitor,
         req: PermissionReq<'_>,
         query_ctx: &mut QueryContextRef,
     ) -> Result<()> {
@@ -1942,15 +1948,14 @@ impl Instance {
             Arc::make_mut(query_ctx).set_metric_discovery_scope(MetricDiscoveryScope::Unrestricted);
             return Ok(());
         }
-        let visitor = MetricDiscoveryVisitor::walk(exprs, query_ctx.current_schema());
         if !visitor.needs_discovery {
             return Ok(());
         }
         let mut allowed = HashSet::new();
-        for (schema, name_matcher_sets) in visitor.name_matchers {
+        for (schema, name_matcher_sets) in &visitor.name_matchers {
             let mut tables = self
                 .catalog_manager
-                .tables(query_ctx.current_catalog(), &schema, Some(query_ctx))
+                .tables(query_ctx.current_catalog(), schema, Some(query_ctx))
                 .try_collect::<Vec<_>>()
                 .await
                 .context(CatalogSnafu)?;
@@ -1962,7 +1967,7 @@ impl Instance {
                 {
                     continue;
                 }
-                if info.catalog_name != query_ctx.current_catalog() || info.schema_name != schema {
+                if info.catalog_name != query_ctx.current_catalog() || info.schema_name != *schema {
                     continue;
                 }
                 if !name_matcher_sets.iter().any(|matchers| {
@@ -1974,7 +1979,7 @@ impl Instance {
                 }
                 let target = PermissionTableTarget::new(
                     query_ctx.current_catalog(),
-                    &schema,
+                    schema.as_str(),
                     info.name.as_str(),
                 );
                 match checker.as_ref().check_permission_with_table_targets(
@@ -2001,11 +2006,9 @@ impl Instance {
     /// Fails closed: a path that must have set the scope and did not is an internal error, not a
     /// silent return to an unfiltered discovery.
     fn validate_metric_discovery_scope(
-        expr: &promql_parser::parser::Expr,
+        visitor: &MetricDiscoveryVisitor,
         scope: &MetricDiscoveryScope,
     ) -> server_error::Result<()> {
-        let mut visitor = MetricDiscoveryVisitor::new(String::new());
-        let _ = walk_prom_expr(&mut visitor, expr);
         if visitor.needs_discovery && matches!(scope, MetricDiscoveryScope::Unavailable) {
             return Err(server_error::Error::Internal {
                 err_msg: "Metric discovery reached without an authorization scope".to_string(),
@@ -2073,18 +2076,15 @@ impl PrometheusHandler for Instance {
         };
         // Resolve discovery and static targets before handing the expression to the planner.
         let mut scoped_ctx = query_ctx.clone();
-        self.prepare_metric_discovery_scope(parsed_expr, &mut scoped_ctx)
+        let visitor = self
+            .prepare_metric_discovery_scope(parsed_expr, &mut scoped_ctx)
             .await?;
         let query_ctx = scoped_ctx;
-        Self::validate_metric_discovery_scope(parsed_expr, query_ctx.metric_discovery_scope())?;
+        Self::validate_metric_discovery_scope(&visitor, query_ctx.metric_discovery_scope())?;
         let mut targets =
             self.prom_queries_permission_targets(std::slice::from_ref(&query), &query_ctx)?;
         if matches!(targets, PermissionTableTargets::Unresolved)
-            && let Some(discovered) = MetricDiscoveryVisitor::walk(
-                std::slice::from_ref(parsed_expr),
-                query_ctx.current_schema(),
-            )
-            .discovery_targets(query_ctx.metric_discovery_scope())
+            && let Some(discovered) = visitor.discovery_targets(query_ctx.metric_discovery_scope())
         {
             let mut resolved =
                 self.prom_expr_permission_targets_partial(parsed_expr, &query_ctx)?;
@@ -8788,7 +8788,7 @@ mod tests {
         .unwrap();
         let mut ctx = test_query_ctx(1);
 
-        instance
+        let visitor = instance
             .prepare_metric_discovery_scope(&expr, &mut ctx)
             .await
             .unwrap();
@@ -8797,8 +8797,6 @@ mod tests {
             vec!["target".to_string()],
             allowed_tables(ctx.metric_discovery_scope())
         );
-        let visitor =
-            MetricDiscoveryVisitor::walk(std::slice::from_ref(&expr), ctx.current_schema());
         let discovered = visitor
             .discovery_targets(ctx.metric_discovery_scope())
             .unwrap();
@@ -8902,13 +8900,11 @@ mod tests {
                 }
                 let expr = promql_parser::parser::parse(&format!(r#"{{__name__=~"{selector}"}}"#))
                     .unwrap();
-                instance
+                let visitor = instance
                     .prepare_metric_discovery_scope(&expr, &mut ctx)
                     .await
                     .unwrap();
                 assert_eq!(expected, allowed_tables(ctx.metric_discovery_scope()));
-                let visitor =
-                    MetricDiscoveryVisitor::walk(std::slice::from_ref(&expr), ctx.current_schema());
                 let discovered = visitor
                     .discovery_targets(ctx.metric_discovery_scope())
                     .unwrap();
@@ -9357,7 +9353,7 @@ mod tests {
         ] {
             let expr = promql_parser::parser::parse(promql).unwrap();
             let mut expression_ctx = ctx.clone();
-            instance
+            let visitor = instance
                 .prepare_metric_discovery_scope(&expr, &mut expression_ctx)
                 .await
                 .unwrap();
@@ -9368,7 +9364,7 @@ mod tests {
             );
             assert!(
                 Instance::validate_metric_discovery_scope(
-                    &expr,
+                    &visitor,
                     &MetricDiscoveryScope::Unavailable
                 )
                 .is_err(),
@@ -9376,7 +9372,7 @@ mod tests {
             );
             assert!(
                 Instance::validate_metric_discovery_scope(
-                    &expr,
+                    &visitor,
                     expression_ctx.metric_discovery_scope()
                 )
                 .is_ok(),
