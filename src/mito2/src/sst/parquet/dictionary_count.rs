@@ -33,6 +33,43 @@ use store_api::region_engine::DictionaryCounts;
 const MAX_KEYS: usize = 256;
 const MAX_DICTIONARY_BYTES: usize = 256 * 1024;
 
+/// Count an entire scalar string chunk when exact statistics prove a single
+/// non-null value. NULL rows form a separate group, even in a constant chunk.
+pub(super) fn constant_counts(column: &ColumnChunkMetaData, rows: i64) -> Option<DictionaryCounts> {
+    let desc = column.column_descr();
+    if rows <= 0
+        || column.num_values() != rows
+        || column.column_type() != Type::BYTE_ARRAY
+        || desc.max_rep_level() != 0
+        || desc.max_def_level() > 1
+    {
+        return None;
+    }
+    let stats = column.statistics()?;
+    let nulls = i64::try_from(stats.null_count_opt()?).ok()?;
+    if nulls > rows || (desc.max_def_level() == 0 && nulls != 0) {
+        return None;
+    }
+    if nulls == rows {
+        return Some(vec![(None, rows)]);
+    }
+    if !stats.min_is_exact() || !stats.max_is_exact() {
+        return None;
+    }
+    let min = stats.min_bytes_opt()?;
+    if min.len() > MAX_DICTIONARY_BYTES || min != stats.max_bytes_opt()? {
+        return None;
+    }
+    let mut counts = vec![(
+        Some(std::str::from_utf8(min).ok()?.to_owned()),
+        rows - nulls,
+    )];
+    if nulls != 0 {
+        counts.push((None, nulls));
+    }
+    Some(counts)
+}
+
 /// Reject known incompatible chunks before requesting bytes. Older writers may
 /// omit the encoding mask, so the decoder must still check every data page.
 pub(super) fn chunk_range(column: &ColumnChunkMetaData, rows: i64) -> Option<Range<u64>> {
@@ -332,6 +369,43 @@ mod tests {
             column,
             Bytes::from(data).slice(start as usize..(start + len) as usize),
         )
+    }
+
+    #[test]
+    fn constant_counts_require_exact_statistics() {
+        let (all_null, _) = encode(vec![None; 3], 4096);
+        assert_eq!(constant_counts(&all_null, 3), Some(vec![(None, 3)]));
+        let (constant, _) = encode(vec![Some("λ"), None, Some("λ")], 4096);
+        assert_eq!(
+            constant_counts(&constant, 3),
+            Some(vec![(Some("λ".to_owned()), 2), (None, 1)])
+        );
+        assert!(constant_counts(&constant, 2).is_none());
+        let (mixed, _) = encode(vec![Some("a"), Some("b")], 4096);
+        assert!(constant_counts(&mixed, 2).is_none());
+        let (empty, _) = encode(vec![Some(""); 3], 4096);
+        assert_eq!(
+            constant_counts(&empty, 3),
+            Some(vec![(Some(String::new()), 3)])
+        );
+        use parquet::file::statistics::Statistics;
+        let Statistics::ByteArray(stats) = constant.statistics().unwrap() else {
+            panic!("expected byte array statistics");
+        };
+        for stats in [
+            stats.clone().with_min_is_exact(false),
+            stats.clone().with_max_is_exact(false),
+        ] {
+            let truncated = constant
+                .clone()
+                .into_builder()
+                .set_statistics(Statistics::ByteArray(stats))
+                .build()
+                .unwrap();
+            assert!(constant_counts(&truncated, 3).is_none());
+        }
+        let missing = constant.into_builder().clear_statistics().build().unwrap();
+        assert!(constant_counts(&missing, 3).is_none());
     }
 
     #[test]

@@ -510,6 +510,32 @@ impl RegionScanExec {
         &self.request
     }
 
+    fn can_count_path(&self, name: &str) -> bool {
+        self.arrow_schema.fields().len() == 1
+            && self.arrow_schema.field(0).name() == name
+            && self.request.filters.is_empty()
+            && self.request.limit.is_none()
+            && !self.has_pushed_dyn_filters()
+    }
+
+    /// Restrict automatic tag counting to exact scans of one string tag.
+    pub fn can_count_tag(&self, name: &str) -> bool {
+        if !self.append_mode || !self.can_count_path(name) || self.reads_metric_region() {
+            return false;
+        }
+        let scanner = self.scanner.lock().unwrap();
+        scanner.properties().total_rows_is_exact()
+            && scanner.properties().num_sst_files() > 0
+            && !scanner.has_predicate_without_region()
+            && scanner
+                .metadata()
+                .column_by_name(name)
+                .is_some_and(|column| {
+                    column.semantic_type == SemanticType::Tag
+                        && column.column_schema.data_type.is_string()
+                })
+    }
+
     /// Count one projected string path only when every source row contributes.
     /// A residual dynamic filter must still see the original rows.
     pub fn scan_dictionary_counts(
@@ -518,12 +544,7 @@ impl RegionScanExec {
         partition: usize,
         context: &TaskContext,
     ) -> Option<DictionaryCountStream> {
-        if !self.pushed_dyn_filters.lock().unwrap().is_empty()
-            || self.arrow_schema.fields().len() != 1
-            || path.first()? != self.arrow_schema.field(0).name()
-            || !self.request.filters.is_empty()
-            || self.request.limit.is_some()
-        {
+        if !self.can_count_path(path.first()?) {
             return None;
         }
         let span = region_scan_span(context, partition);

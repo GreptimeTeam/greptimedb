@@ -39,7 +39,7 @@ use datafusion::physical_plan::{
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Result, ScalarValue, internal_datafusion_err, internal_err};
-use datafusion_physical_expr::expressions::{Column as PhysicalColumn, Literal};
+use datafusion_physical_expr::expressions::{CastExpr, Column as PhysicalColumn, Literal};
 use datafusion_physical_expr::{EquivalenceProperties, PhysicalExpr, ScalarFunctionExpr};
 use datatypes::extension::json::is_json2_extension_type;
 use datatypes::schema::STRING_DICTIONARY_TYPE;
@@ -75,6 +75,10 @@ fn specialize_dictionary_aggregate(
     let Some(agg) = plan.downcast_ref::<AggregateExec>() else {
         return Ok(Transformed::no(plan));
     };
+    if let Some(key) = tag_count_key(agg)? {
+        let exec = PositionCountExec::new(agg.input().clone(), key, agg.schema());
+        return Ok(Transformed::yes(Arc::new(exec)));
+    }
     let Some((function, name)) = string_group(agg) else {
         return Ok(Transformed::no(plan));
     };
@@ -103,6 +107,46 @@ fn specialize_dictionary_aggregate(
         &agg.schema(),
         function,
     )?)))
+}
+
+fn tag_count_key(agg: &AggregateExec) -> Result<Option<DictionaryKey>> {
+    let Some(scan) = agg.input().downcast_ref::<RegionScanExec>() else {
+        return Ok(None);
+    };
+    if agg.mode() != &AggregateMode::Partial
+        || agg.input().boundedness().is_unbounded()
+        || !agg.group_expr().is_single()
+        || agg.limit_options().is_some()
+    {
+        return Ok(None);
+    }
+    let [(expr, _)] = agg.group_expr().expr() else {
+        return Ok(None);
+    };
+    let Some(column) = expr.downcast_ref::<PhysicalColumn>() else {
+        return Ok(None);
+    };
+    let schema = agg.input().schema();
+    let Some(field) = schema.fields().get(column.index()) else {
+        return Ok(None);
+    };
+    if !matches!(field.data_type(), DataType::Dictionary(key, value)
+        if **key == DataType::UInt32 && **value == DataType::Utf8)
+        || !scan.can_count_tag(field.name())
+        || !can_count_rows(agg)?
+    {
+        return Ok(None);
+    }
+    Ok(Some(DictionaryKey {
+        // Only fallback batches evaluate this expression. The partial output
+        // retains the original unsigned dictionary type.
+        expr: Arc::new(CastExpr::new(
+            expr.clone(),
+            STRING_DICTIONARY_TYPE.clone(),
+            None,
+        )),
+        path: Arc::from([field.name().clone()]),
+    }))
 }
 
 fn string_group(agg: &AggregateExec) -> Option<(&ScalarFunctionExpr, &str)> {

@@ -399,13 +399,17 @@ impl RegionScanner for UnorderedScan {
     ) -> Option<DictionaryCountStream> {
         let ctx = self.stream_ctx.clone();
         let input = &ctx.input;
-        // An explicit dictionary projection identifies a physical field. A tag
-        // dictionary can instead be synthesized from the encoded primary key.
-        let column = input.region_metadata().column_by_name(path.first()?)?;
-        input
-            .read_cols
-            .physical_field_overrides
-            .get(&column.column_id)?;
+        let metadata = input.region_metadata();
+        let column = metadata.column_by_name(path.first()?)?;
+        // For a tag the file reader must still find a projected physical leaf.
+        if metadata.primary_key_index(column.column_id).is_none() {
+            input
+                .read_cols
+                .physical_field_overrides
+                .get(&column.column_id)?;
+        } else if path.len() != 1 || !column.column_schema.data_type.is_string() {
+            return None;
+        }
         // Only whole, visible SST rows can be counted before building Arrow arrays.
         if !self.properties.total_rows_is_exact()
             || self.properties.distinguish_partition_range
