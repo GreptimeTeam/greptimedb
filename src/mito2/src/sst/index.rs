@@ -450,9 +450,29 @@ impl Indexer {
 
     /// Updates creators that require rows using the borrowed flat batch.
     pub async fn update_flat(&mut self, batch: &RecordBatch) {
-        self.do_update_flat(batch).await;
+        self.do_update_flat(batch, batch).await;
         self.enforce_memory_limits().await;
         self.flush_mem_metrics();
+    }
+
+    /// Updates creators with a flat batch and the same batch without the writer-internal
+    /// JSON2 remainder shapes.
+    ///
+    /// Only creators that index a JSON2 path set read `batch`.
+    pub async fn update_flat_with_shapes(&mut self, batch: &RecordBatch, clean: &RecordBatch) {
+        self.do_update_flat(batch, clean).await;
+        self.enforce_memory_limits().await;
+        self.flush_mem_metrics();
+    }
+
+    /// JSON2 path-term counters of all creators, for tests.
+    #[cfg(test)]
+    pub(crate) fn json_path_term_stats(&self) -> json_path::PathTermsStats {
+        let mut stats = json_path::PathTermsStats::default();
+        for active in &self.creators {
+            stats += active.creator.json_path_term_stats();
+        }
+        stats
     }
 
     /// Finalizes the index creation.

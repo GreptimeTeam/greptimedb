@@ -32,6 +32,7 @@ use crate::sst::index::handler::builtin::{
 use crate::sst::index::handler::{
     BuildContext, IndexCreator, PlanContext, PlanEntry, PlannedIndex,
 };
+use crate::sst::index::json_path::PathTermsStats;
 use crate::sst::index::kind::IndexKind;
 use crate::sst::index::puffin_manager::SstPuffinWriter;
 use crate::sst::index::{CompletedEntry, IndexBuildType};
@@ -137,6 +138,16 @@ impl IndexCreator for BloomFilterIndexer {
             .map_err(BoxedError::new)
     }
 
+    async fn update_flat_with_shapes(
+        &mut self,
+        batch: &RecordBatch,
+        clean: &RecordBatch,
+    ) -> Result<(), BoxedError> {
+        Self::update_flat_with_shapes(self, batch, clean)
+            .await
+            .map_err(BoxedError::new)
+    }
+
     async fn finish(
         &mut self,
         writer: &mut SstPuffinWriter,
@@ -170,6 +181,10 @@ impl IndexCreator for BloomFilterIndexer {
 
     fn memory_usage(&self) -> usize {
         Self::memory_usage(self)
+    }
+
+    fn json_path_term_stats(&self) -> PathTermsStats {
+        Self::json_path_term_stats(self)
     }
 
     fn indexed_targets(&self) -> Vec<IndexTarget> {

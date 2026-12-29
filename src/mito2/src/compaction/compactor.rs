@@ -1127,7 +1127,7 @@ impl DefaultSstMerger {
         let (source, row_group_size) = tokio::select! {
             biased;
             _ = cancellation.cancelled() => return error::CompactionCancelledSnafu.fail(),
-            source = builder.build_flat_sst_reader_and_row_group_size(write_opts.row_group_size) => source?,
+            source = builder.build_flat_sst_reader_and_row_group_size(write_opts.row_group_size, flat_format) => source?,
         };
         let write_opts = WriteOptions {
             row_group_size,

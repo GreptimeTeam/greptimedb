@@ -986,6 +986,7 @@ pub(crate) struct ValueBuilder {
     op_type: Vec<u8>,
     fields: Vec<Option<FieldBuilder>>,
     field_schemas: Vec<ColumnSchema>,
+    capture_json2_remainder_shapes: Option<Vec<bool>>,
 }
 
 impl ValueBuilder {
@@ -1010,7 +1011,34 @@ impl ValueBuilder {
             op_type,
             fields,
             field_schemas,
+            capture_json2_remainder_shapes: None,
         }
+    }
+
+    pub(crate) fn enable_json2_remainder_shape_capture(&mut self) {
+        debug_assert_eq!(self.len(), 0);
+        self.capture_json2_remainder_shapes = None;
+        let num_fields = self.field_schemas.len();
+        for (index, schema) in self.field_schemas.iter().enumerate() {
+            if schema.data_type.is_json2() && matches!(schema.path_index_options(), Ok(Some(_))) {
+                let fields = self
+                    .capture_json2_remainder_shapes
+                    .get_or_insert_with(|| vec![false; num_fields]);
+                fields[index] = true;
+            }
+        }
+    }
+
+    // Used by shape-safety tests which deliberately construct marked input without an index.
+    #[cfg(test)]
+    pub(crate) fn enable_json2_remainder_shape_capture_for_all_fields(&mut self) {
+        debug_assert_eq!(self.len(), 0);
+        self.capture_json2_remainder_shapes = Some(
+            self.field_schemas
+                .iter()
+                .map(|schema| schema.data_type.is_json2())
+                .collect(),
+        );
     }
 
     /// Returns number of field builders.
@@ -1051,10 +1079,20 @@ impl ValueBuilder {
                         .push(field_value)
                         .unwrap_or_else(|e| panic!("Failed to push field value: {e:?}"));
                 } else {
-                    let mut mutable_vector = FieldBuilder::create(
-                        &self.field_schemas[idx],
-                        num_rows.max(INITIAL_BUILDER_CAPACITY),
-                    );
+                    let capacity = num_rows.max(INITIAL_BUILDER_CAPACITY);
+                    let mut mutable_vector =
+                        FieldBuilder::create(&self.field_schemas[idx], capacity);
+                    if self
+                        .capture_json2_remainder_shapes
+                        .as_ref()
+                        .is_some_and(|fields| fields[idx])
+                        && let FieldBuilder::Other(builder) = &mut mutable_vector
+                    {
+                        datatypes::vectors::json::enable_json2_remainder_shape_capture(
+                            builder.as_mut(),
+                            capacity,
+                        );
+                    }
                     mutable_vector.push_nulls(num_rows - 1);
                     mutable_vector
                         .push(field_value)

@@ -34,6 +34,7 @@ use datatypes::arrow::compute::{max, min};
 use datatypes::arrow::datatypes::{DataType, SchemaRef, TimeUnit};
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::extension::json::is_json2_extension_type;
+use datatypes::vectors::json::{strip_remainder_shape_schema, stripped_remainder_shapes};
 use futures::future::BoxFuture;
 use object_store::{ObjectStore, Writer};
 use parquet::arrow::AsyncArrowWriter;
@@ -55,8 +56,8 @@ use crate::cache::remote_cache::RemoteWriteContext;
 use crate::cache::remote_write::RemoteSstBypass;
 use crate::config::{IndexBuildMode, IndexConfig};
 use crate::error::{
-    Error, InvalidMetadataSnafu, InvalidRecordBatchSnafu, OpenDalSnafu, Result, UnexpectedSnafu,
-    WriteParquetSnafu,
+    ComputeArrowSnafu, Error, InvalidMetadataSnafu, InvalidRecordBatchSnafu, OpenDalSnafu, Result,
+    UnexpectedSnafu, WriteParquetSnafu,
 };
 use crate::read::FlatSource;
 use crate::region::options::MergeMode;
@@ -234,6 +235,12 @@ pub struct ParquetWriter<'a, F: WriterFactory, I: IndexerBuilder, P: FilePathPro
     indexer_builder: I,
     /// Current active indexer.
     current_indexer: Option<Indexer>,
+    /// JSON2 path-term counters of the last finished indexer, for tests.
+    ///
+    /// Finishing the indexer drops the creators that hold the counters, so they are recorded
+    /// here first.
+    #[cfg(test)]
+    json_path_term_stats: crate::sst::index::json_path::PathTermsStats,
     bytes_written: Arc<AtomicUsize>,
     /// Cleaner to remove temp files on failure.
     file_cleaner: Option<TempFileCleaner>,
@@ -453,6 +460,8 @@ where
             indexer_builder,
             // Build lazily with the actual row-group size, after the write guard.
             current_indexer: None,
+            #[cfg(test)]
+            json_path_term_stats: Default::default(),
             bytes_written: Arc::new(AtomicUsize::new(0)),
             file_cleaner: None,
             metrics,
@@ -524,6 +533,14 @@ where
 
             // Finish indexer and writer.
             // safety: writer and index can only be both present or not.
+            #[cfg(test)]
+            {
+                self.json_path_term_stats = self
+                    .current_indexer
+                    .as_ref()
+                    .unwrap()
+                    .json_path_term_stats();
+            }
             let index_output = self.current_indexer.as_mut().unwrap().finish().await;
             self.check_cancelled()?;
             self.writer
@@ -620,10 +637,11 @@ where
         opts: &WriteOptions,
     ) -> Result<SstInfoArray> {
         let mut options = FlatSchemaOptions::from_encoding(self.metadata.primary_key_encoding);
+        // A source may carry the writer-internal JSON2 remainder shapes; the file schema never does.
+        let schema = strip_remainder_shape_schema(source.schema());
 
-        if source.schema().fields().iter().any(is_json2_extension_type) {
-            options.concretized_json_types = source
-                .schema()
+        if schema.fields().iter().any(is_json2_extension_type) {
+            options.concretized_json_types = schema
                 .fields()
                 .iter()
                 .filter(|&field| is_json2_extension_type(field))
@@ -759,7 +777,11 @@ where
     ) -> Result<()> {
         let result = async {
             self.check_cancelled()?;
-            let arrow_batch = converter.convert_batch(batch)?;
+            // A batch may carry the writer-internal JSON2 remainder shapes that only the path terms
+            // layer reads; the file, the statistics and the other indexes never see them.
+            let stripped = stripped_remainder_shapes(batch).context(ComputeArrowSnafu)?;
+            let clean = stripped.as_ref().unwrap_or(batch);
+            let arrow_batch = converter.convert_batch(clean)?;
             self.check_cancelled()?;
             let start = Instant::now();
             if self.writer.is_none() {
@@ -780,14 +802,14 @@ where
             self.metrics.write_batch += start.elapsed();
 
             self.check_cancelled()?;
-            stats.update_flat(batch)?;
+            stats.update_flat(clean)?;
             let start = Instant::now();
             // The indexer exists once the first batch has been written. Outputs
             // with extensions build all indexes together, including in async mode.
             self.current_indexer
                 .as_mut()
                 .unwrap()
-                .update_flat(batch)
+                .update_flat_with_shapes(batch, clean)
                 .await;
             self.metrics.update_index += start.elapsed();
             Ok(())
@@ -1111,6 +1133,7 @@ mod tests {
     use object_store::{Buffer, Error as ObjectStoreError, ErrorKind, Result as ObjectStoreResult};
     use parquet::arrow::ArrowWriter;
     use parquet::errors::ParquetError;
+    use store_api::metadata::RegionMetadata;
     use store_api::region_request::PathType;
     use tokio::sync::oneshot;
     use tokio::time::timeout;
@@ -2155,5 +2178,297 @@ mod tests {
         assert!(memory.try_acquire(memory.limit_bytes()).is_some());
         assert!(writer.writer.is_none());
         assert_eq!(0, writer.bytes_written.load(Ordering::Relaxed));
+    }
+
+    /// JSON settings that keep every path in the Variant remainder, so the writer captures
+    /// a remainder shape for each row.
+    fn json2_path_settings() -> datatypes::json::JsonSettings {
+        datatypes::json::JsonSettings::try_new(Vec::new(), Some(0)).unwrap()
+    }
+
+    fn json2_path_metadata() -> std::result::Result<RegionMetadataRef, Box<dyn std::error::Error>> {
+        use api::v1::SemanticType;
+        use datatypes::data_type::ConcreteDataType;
+        use datatypes::extension::json::{Json2ExtensionType, JsonMetadata};
+        use datatypes::schema::{ColumnSchema, SkippingIndexOptions};
+        use datatypes::types::json_type::JsonNativeType;
+        use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder};
+        use store_api::storage::RegionId;
+
+        let mut json_column =
+            ColumnSchema::new("j", ConcreteDataType::json2(JsonNativeType::object()), true);
+        json_column.with_extension_type(&Json2ExtensionType::new(Arc::new(JsonMetadata::new(
+            json2_path_settings(),
+        ))));
+        json_column.set_path_index_options(&SkippingIndexOptions::new(
+            2,
+            0.01,
+            Default::default(),
+        )?)?;
+        let mut builder = RegionMetadataBuilder::new(RegionId::new(1024, 0));
+        builder
+            .push_column_metadata(ColumnMetadata {
+                column_schema: json_column,
+                semantic_type: SemanticType::Field,
+                column_id: 0,
+            })
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                ),
+                semantic_type: SemanticType::Timestamp,
+                column_id: 1,
+            });
+        Ok(Arc::new(builder.build()?))
+    }
+
+    /// Builds the flat batch of `documents` with the real JSON2 vector builder. When `shaped`
+    /// is set, the builder captures the writer-internal remainder shape of every row.
+    fn json2_path_batch(
+        metadata: &RegionMetadata,
+        documents: &[serde_json::Value],
+        shaped: bool,
+    ) -> std::result::Result<RecordBatch, Box<dyn std::error::Error>> {
+        use api::v1::OpType;
+        use datatypes::arrow::array::{
+            BinaryDictionaryBuilder, TimestampMillisecondArray, UInt8Array, UInt64Array,
+        };
+        use datatypes::arrow::datatypes::UInt32Type;
+        use datatypes::vectors::json::enable_json2_remainder_shape_capture;
+
+        use crate::sst::to_flat_sst_arrow_schema;
+
+        let settings = json2_path_settings();
+        let mut builder = metadata.column_metadatas[0]
+            .column_schema
+            .create_mutable_vector_for_write(documents.len());
+        if shaped {
+            enable_json2_remainder_shape_capture(builder.as_mut(), documents.len());
+        }
+        for document in documents {
+            let value = settings.encode(document.clone())?;
+            builder.try_push_value_ref(&value.as_value_ref())?;
+        }
+        let json = builder.to_vector().to_arrow_array();
+
+        let mut options = FlatSchemaOptions::default();
+        options
+            .concretized_json_types
+            .insert("j".to_string(), json.data_type().clone());
+        let schema = to_flat_sst_arrow_schema(metadata, &options);
+        let mut keys = BinaryDictionaryBuilder::<UInt32Type>::new();
+        for _ in documents {
+            keys.append(b"series")?;
+        }
+        Ok(RecordBatch::try_new(
+            schema,
+            vec![
+                json,
+                Arc::new(TimestampMillisecondArray::from_iter_values(
+                    0..documents.len() as i64,
+                )),
+                Arc::new(keys.finish()),
+                Arc::new(UInt64Array::from_value(1, documents.len())),
+                Arc::new(UInt8Array::from_value(OpType::Put as u8, documents.len())),
+            ],
+        )?)
+    }
+
+    /// Writes one flat SST with the real indexer builder and returns its index counters.
+    async fn write_json2_path_sst(
+        env: &TestEnv,
+        store: ObjectStore,
+        metadata: RegionMetadataRef,
+        batch: RecordBatch,
+        dir: &str,
+    ) -> (SstInfo, crate::sst::index::json_path::PathTermsStats) {
+        use crate::region::options::IndexOptions;
+        use crate::sst::index::registry::IndexRegistry;
+        use crate::sst::index::{IndexBuildType, IndexerBuilderImpl};
+        use crate::test_util::sst_util::new_flat_source_from_record_batches;
+
+        let path_provider = RegionFilePathFactory::new(dir.to_string(), PathType::Bare);
+        let puffin_manager = env
+            .get_puffin_manager()
+            .build(store.clone(), path_provider.clone());
+        let builder = IndexerBuilderImpl {
+            index_build_inputs: None,
+            build_type: IndexBuildType::Flush,
+            metadata: metadata.clone(),
+            puffin_manager,
+            write_cache_enabled: false,
+            intermediate_manager: env.get_intermediate_manager(),
+            index_options: IndexOptions::default(),
+            registry: Arc::new(IndexRegistry::new(
+                Default::default(),
+                Default::default(),
+                Default::default(),
+            )),
+        };
+        let mut metrics = Metrics::new(WriteType::Flush);
+        let mut writer = ParquetWriter::new_with_object_store(
+            store,
+            metadata,
+            IndexConfig::default(),
+            builder,
+            path_provider,
+            &mut metrics,
+        )
+        .await;
+        let source = new_flat_source_from_record_batches(vec![batch]);
+        let info = writer
+            .write_all_flat(source, None, &WriteOptions::default())
+            .await
+            .unwrap()
+            .remove(0);
+        // Finishing the file drops the indexer's creators, so read their counters from the writer.
+        (info, writer.json_path_term_stats)
+    }
+
+    async fn open_json2_path_index(
+        env: &TestEnv,
+        store: ObjectStore,
+        metadata: &RegionMetadataRef,
+        info: &SstInfo,
+        dir: &str,
+    ) -> Vec<u8> {
+        use common_base::range_read::RangeReader;
+        use puffin::puffin_manager::{PuffinManager, PuffinReader};
+
+        use crate::sst::file::{RegionFileId, RegionIndexId};
+
+        let path_provider = RegionFilePathFactory::new(dir.to_string(), PathType::Bare);
+        let manager = env.get_puffin_manager().build(store, path_provider);
+        let index_id = RegionIndexId::new(RegionFileId::new(metadata.region_id, info.file_id), 0);
+        let reader = manager.reader(&index_id).await.unwrap();
+        let blob = reader.blob(&index::json_path::blob_name(0)).await.unwrap();
+        let length = blob.metadata().length as u64;
+        blob.reader()
+            .await
+            .unwrap()
+            .read(0..length)
+            .await
+            .unwrap()
+            .to_vec()
+    }
+
+    #[tokio::test]
+    async fn test_json2_path_index_reads_writer_remainder_shapes() {
+        use datatypes::arrow::array::StructArray;
+        use datatypes::extension::json::JSON2_REMAINDER_FIELD_NAME;
+        use datatypes::vectors::json::remainder_shape;
+        use index::json_path::{Directory, Edge};
+        use serde_json::json;
+
+        use crate::access_layer::FilePathProvider;
+        use crate::sst::file::RegionFileId;
+
+        let mut env = TestEnv::new().await;
+        let store = env.init_object_store_manager();
+        let metadata = json2_path_metadata().unwrap();
+        let documents = vec![
+            json!({"a": {"x": 1}, "b": {"c": [1, 2]}}),
+            json!({"a": {"y": 2}, "b": {"c": [3]}}),
+            json!({"a": {"x": 3}, "b": {"c": [4]}}),
+            json!({"a": {"y": 4}, "b": {"c": [5]}}),
+        ];
+
+        let plain = json2_path_batch(&metadata, &documents, false).unwrap();
+        let shaped = json2_path_batch(&metadata, &documents, true).unwrap();
+        let plain_schema = plain.schema();
+        let plain_root = plain
+            .column(0)
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .unwrap();
+        assert!(remainder_shape(plain_root).is_none());
+        let shaped_root = shaped
+            .column(0)
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .unwrap();
+        assert!(remainder_shape(shaped_root).is_some());
+        let (shaped_info, shaped_stats) =
+            write_json2_path_sst(&env, store.clone(), metadata.clone(), shaped, "json2-shape")
+                .await;
+        assert_eq!(shaped_info.num_rows, documents.len());
+        assert_eq!(shaped_stats.rows, documents.len());
+        assert_eq!(shaped_stats.shaped_rows, documents.len());
+        assert_eq!(shaped_stats.fallback_rows, 0);
+        assert_eq!(shaped_stats.unknown_rows, 0);
+        assert_eq!(shaped_stats.registered_shapes, 4);
+        assert_eq!(shaped_stats.skipped_registrations, 0);
+
+        let (plain_info, plain_stats) =
+            write_json2_path_sst(&env, store.clone(), metadata.clone(), plain, "json2-plain").await;
+        assert_eq!(plain_info.num_rows, documents.len());
+        assert_eq!(plain_stats.rows, documents.len());
+        assert_eq!(plain_stats.shaped_rows, 0);
+        assert_eq!(plain_stats.fallback_rows, documents.len());
+
+        let shaped_blob =
+            open_json2_path_index(&env, store.clone(), &metadata, &shaped_info, "json2-shape")
+                .await;
+        let plain_blob =
+            open_json2_path_index(&env, store.clone(), &metadata, &plain_info, "json2-plain").await;
+        let shaped_directory = Directory::parse(&shaped_blob, 0, documents.len() as u64).unwrap();
+        let plain_directory = Directory::parse(&plain_blob, 0, documents.len() as u64).unwrap();
+        for path in [
+            vec![Edge::Field("a")],
+            vec![Edge::Field("b"), Edge::Field("c"), Edge::ArrayElement],
+            vec![Edge::Field("a"), Edge::Field("x")],
+            vec![Edge::Field("a"), Edge::Field("y")],
+            vec![Edge::Field("missing")],
+        ] {
+            assert_eq!(
+                shaped_directory.lookup(&path),
+                plain_directory.lookup(&path)
+            );
+        }
+        assert_eq!(
+            shaped_directory.lookup(&[Edge::Field("a")]),
+            Some(vec![0..4])
+        );
+        assert_eq!(
+            shaped_directory.lookup(&[Edge::Field("a"), Edge::Field("x")]),
+            Some(vec![0..4])
+        );
+        assert_eq!(
+            shaped_directory.lookup(&[Edge::Field("a"), Edge::Field("y")]),
+            Some(vec![0..4])
+        );
+        assert_eq!(
+            shaped_directory.lookup(&[Edge::Field("missing")]),
+            Some(vec![])
+        );
+
+        let path = RegionFilePathFactory::new("json2-shape".to_string(), PathType::Bare)
+            .build_sst_file_path(RegionFileId::new(metadata.region_id, shaped_info.file_id));
+        let bytes = store.read(&path).await.unwrap().to_bytes();
+        let file_schema =
+            parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes)
+                .unwrap()
+                .schema()
+                .clone();
+        assert_eq!(file_schema.fields().len(), plain_schema.fields().len());
+        let DataType::Struct(children) = file_schema.field(0).data_type() else {
+            panic!("expected a JSON2 struct column");
+        };
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].name().as_str(), JSON2_REMAINDER_FIELD_NAME);
+        let parquet_schema = shaped_info
+            .file_metadata
+            .as_ref()
+            .unwrap()
+            .file_metadata()
+            .schema_descr();
+        assert!(
+            parquet_schema
+                .columns()
+                .iter()
+                .all(|column| column.name() != "__remainder_shape")
+        );
     }
 }

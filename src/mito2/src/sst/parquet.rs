@@ -80,6 +80,11 @@ pub(crate) struct Json2TargetLayout {
     pub(crate) extension_metadata: String,
     /// Settings used to build the fixed physical layout.
     pub(crate) target_layout: JsonSettings,
+    /// Whether the compaction captures the remainder shape of the rows it re-encodes.
+    ///
+    /// The compaction entry decides this once for the whole read; every layer that builds a
+    /// schema or rewrites a batch reads the flag from here instead of deciding again.
+    pub(crate) capture_shape: bool,
 }
 
 /// Default row group size for parquet files.
