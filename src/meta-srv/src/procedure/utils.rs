@@ -74,28 +74,31 @@ pub(crate) fn instruction_error_result<T>(error: &InstructionError, reason: Stri
     Err(instruction_to_error(error, reason))
 }
 
-/// A follower cannot compact, but cannot serve as the source of a repartition sync.
+/// Only a confirmed pause grants a lease that can be released early.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum MetadataCompactionPause {
-    Paused(RegionId),
+    Paused(MetadataCompactionLease),
     Follower(RegionId),
 }
 
+/// Identifies a confirmed pause. Dropping the lease leaves the source pause to expire.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct MetadataCompactionLease(RegionId);
+
 impl MetadataCompactionPause {
-    /// Requests a pause for `remaining`, with a separate bound on waiting for the acknowledgement.
+    /// Uses the remaining operation budget for both the pause and its acknowledgement.
     pub(crate) async fn acquire(
         mailbox: &MailboxRef,
         server_addr: &str,
         source: &Peer,
         region_id: RegionId,
         remaining: Duration,
-        timeout: Duration,
     ) -> Result<Self> {
         let pause = Instruction::MetadataCompaction(MetadataCompaction::Pause {
             region_id,
             remaining,
         });
-        let reply = request_datanode(mailbox, server_addr, source, pause, timeout).await?;
+        let reply = request_datanode(mailbox, server_addr, source, pause, remaining).await?;
         let InstructionReply::MetadataCompaction(reply) = reply else {
             return error::UnexpectedInstructionReplySnafu {
                 mailbox_message: reply.to_string(),
@@ -125,20 +128,11 @@ impl MetadataCompactionPause {
             }
         );
 
-        Ok(Self::Paused(region_id))
+        Ok(Self::Paused(MetadataCompactionLease(region_id)))
     }
+}
 
-    /// A follower on a normal route can regain leadership on the next heartbeat.
-    pub(crate) fn require_paused(&self) -> Result<()> {
-        if let Self::Follower(region_id) = self {
-            return error::RetryLaterSnafu {
-                reason: format!("Source {region_id} is a follower"),
-            }
-            .fail();
-        }
-        Ok(())
-    }
-
+impl MetadataCompactionLease {
     /// Releases the source guard early. A lost release leaves the lease to expire.
     pub(crate) async fn release(
         self,
@@ -147,9 +141,7 @@ impl MetadataCompactionPause {
         source: &Peer,
         timeout: Duration,
     ) {
-        let Self::Paused(region_id) = self else {
-            return;
-        };
+        let Self(region_id) = self;
         let release = Instruction::MetadataCompaction(MetadataCompaction::Release { region_id });
         let send = async {
             let msg = instruction_message(server_addr, source, &release)?;

@@ -101,23 +101,27 @@ impl SyncRegion {
             .context(error::ExceededDeadlineSnafu {
                 operation: "Pause source metadata compaction",
             })?;
-        let pause = MetadataCompactionPause::acquire(
+        let MetadataCompactionPause::Paused(lease) = MetadataCompactionPause::acquire(
             &ctx.mailbox,
             &ctx.server_addr,
             &source,
             region_id,
             remaining,
-            remaining,
         )
-        .await?;
-        pause.require_paused()?;
+        .await?
+        else {
+            return error::RetryLaterSnafu {
+                reason: format!("Source {region_id} is a follower"),
+            }
+            .fail();
+        };
 
         // A lost reply may leave a target copying. The source releases its guard
         // at the deadline if we cannot confirm that every target finished.
         let mut all_replied = true;
         let result = self.sync_regions(ctx, &mut all_replied).await;
         if all_replied {
-            pause
+            lease
                 .release(
                     &ctx.mailbox,
                     &ctx.server_addr,
