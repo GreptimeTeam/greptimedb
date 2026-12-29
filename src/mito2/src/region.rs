@@ -994,11 +994,11 @@ impl MitoRegion {
             }
         };
 
-        // The checkpoint task is taken under the lock after the state change, so every commit
+        // The state change fences new checkpoints under the lock, so every commit
         // that could start a checkpoint has registered it: a follower's commit starts none, and a
         // commit of a downgrading leader starts no checkpoint. The wait holds no lock, so the
         // worker and other users of the manifest are not blocked while the checkpoint finishes.
-        if wait_for_checkpoint {
+        if wait_for_checkpoint && !manager.try_cancel_pending_checkpoint() {
             let checkpoint_done = manager.pending_checkpoint_completion();
             drop(manager);
             checkpoint_done.await;
