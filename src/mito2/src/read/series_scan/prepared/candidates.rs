@@ -59,13 +59,6 @@ pub(super) struct CandidateSet {
     _account: MemoryAccount,
 }
 
-impl CandidateSet {
-    #[cfg(test)]
-    pub(super) fn account(&self) -> MemoryAccount {
-        self._account.clone()
-    }
-}
-
 impl Deref for CandidateSet {
     type Target = TrackVec<Candidate>;
 

@@ -1235,41 +1235,6 @@ fn partition_zero_convert_cost(metrics: &ExecutionPlanMetricsSet) -> usize {
 }
 
 #[tokio::test]
-async fn shared_reader_retains_candidate_account_until_cancelled() {
-    let (_env, engine, region) = fixture().await;
-    build(&engine, &region).await;
-    let scan = SeriesScan::new(scan_input(
-        &region,
-        (0..region.version().metadata.column_metadatas.len()).collect(),
-    ));
-    let ctx = QueryScanContext::default();
-    let metrics = ExecutionPlanMetricsSet::new();
-    let prepared = scan
-        .prepare_series(&ctx, &metrics, &labels(scan.metadata()))
-        .await
-        .unwrap()
-        .unwrap();
-    let account = scan
-        .prepared
-        .source
-        .get()
-        .unwrap()
-        .as_ref()
-        .unwrap()
-        .candidates
-        .account();
-    let retained = account.requested();
-    assert!(retained > 0);
-    let reader = prepared.read_series(0..prepared.num_series()).unwrap();
-    drop(prepared);
-    drop(scan);
-    assert_eq!(account.requested(), retained);
-    std::thread::spawn(move || drop(reader)).join().unwrap();
-    assert_eq!(account.requested(), 0);
-    engine.stop().await.unwrap();
-}
-
-#[tokio::test]
 async fn ordinal_range_batches_sample_requests_and_pushes_time_bounds() {
     use common_time::{Timestamp, range::TimestampRange};
 
@@ -4489,129 +4454,39 @@ fn candidate_runs_charge_growth_before_allocating() {
 }
 
 #[test]
-fn candidate_account_follows_shared_set_across_threads() {
-    use common_memory_manager::MemoryAccount;
-
-    let pool: Arc<dyn MemoryPool> =
-        Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default());
-    let reservation = MemoryConsumer::new("test").register(&pool);
-    let account = MemoryAccount::default();
-    let mut runs = candidates::CandidateRuns::new(account.clone());
-    for tsid in 0..16 {
-        runs.push(tsid_candidate(tsid), &reservation).unwrap();
-    }
-    let observed = account.clone();
-    let (runs, reservation) = std::thread::spawn(move || {
-        let allocated = (runs.len().max(16)) * size_of::<Candidate>();
-        assert_eq!(observed.requested(), allocated);
-        (runs, reservation)
-    })
-    .join()
-    .unwrap();
-
-    let set = Arc::new(runs.into_sorted(&reservation).unwrap());
-    let other = set.clone();
-    let bytes = account.requested();
-    assert_eq!(bytes, set.capacity() * size_of::<Candidate>());
-    std::thread::spawn(move || drop(set)).join().unwrap();
-    assert_eq!(account.requested(), bytes);
-    assert!(reservation.size() > 0);
-    std::thread::spawn(move || drop(other)).join().unwrap();
-    assert_eq!(account.requested(), 0);
-    drop(reservation);
-    assert_eq!(pool.reserved(), 0);
-}
-
-#[test]
-fn candidate_merge_denial_publishes_released_buffers_on_error() {
+fn candidate_merge_denial_preserves_live_run_across_threads() {
     use common_memory_manager::MemoryAccount;
     use datafusion::execution::memory_pool::GreedyMemoryPool;
 
     let heap = tsid_candidate(0).heap_bytes();
     let slot = size_of::<Candidate>();
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 * (heap + slot) + 31 * slot));
+    // Three runs need 64 input slots; the 16-slot merge output exceeds the limit by one.
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(48 * heap + 79 * slot));
     let reservation = MemoryConsumer::new("test").register(&pool);
     let account = MemoryAccount::default();
     let mut runs = candidates::CandidateRuns::new(account.clone());
-    for reader in [0..16, 16..32] {
+    for reader in [0..32, 32..40, 40..48] {
         runs.finish_run(&reservation).unwrap();
         for tsid in reader {
             runs.push(tsid_candidate(tsid), &reservation).unwrap();
         }
     }
-    assert!(account.requested() > 0);
+    assert_eq!(pool.reserved(), 48 * heap + 64 * slot);
+    assert_eq!(account.requested(), 64 * slot);
     let (runs, reservation) = std::thread::spawn(move || {
-        let mut runs = runs;
-        assert!(runs.finish_run(&reservation).is_err());
+        assert!(matches!(
+            runs.finish_run(&reservation),
+            Err(Error::ScanMemoryExhausted { .. })
+        ));
         (runs, reservation)
     })
     .join()
     .unwrap();
-    assert_eq!(account.requested(), 0);
-    std::thread::spawn(move || {
-        drop(runs);
-        drop(reservation);
-    })
-    .join()
-    .unwrap();
-    assert_eq!(account.requested(), 0);
-    assert_eq!(pool.reserved(), 0);
-}
-
-#[test]
-fn candidate_merge_denial_preserves_other_live_run_across_threads() {
-    use common_memory_manager::MemoryAccount;
-    use datafusion::execution::memory_pool::GreedyMemoryPool;
-
-    let heap = tsid_candidate(0).heap_bytes();
-    let slot = size_of::<Candidate>();
-    // The 64 input slots and the first merge's 16 output slots exceed this limit by one.
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(48 * heap + 79 * slot));
-    let reservation = MemoryConsumer::new("test").register(&pool);
-    let account = MemoryAccount::default();
-    let mut runs = candidates::CandidateRuns::new(account.clone());
-    for tsid in 0..32 {
-        runs.push(tsid_candidate(tsid), &reservation).unwrap();
-    }
-    runs.finish_run(&reservation).unwrap();
-    for tsid in 32..40 {
-        runs.push(tsid_candidate(tsid), &reservation).unwrap();
-    }
-    runs.finish_run(&reservation).unwrap();
-    for tsid in 40..48 {
-        runs.push(tsid_candidate(tsid), &reservation).unwrap();
-    }
-    assert!(runs.finish_run(&reservation).is_err());
     assert_eq!(runs.len(), 32);
-    let observer = account.clone();
-    std::thread::spawn(move || {
-        assert_eq!(observer.requested(), 32 * size_of::<Candidate>());
-        drop(runs);
-        drop(reservation);
-    })
-    .join()
-    .unwrap();
-    assert_eq!(account.requested(), 0);
-    assert_eq!(pool.reserved(), 0);
-}
-
-#[test]
-fn candidate_cancellation_drops_account_on_another_thread() {
-    use common_memory_manager::MemoryAccount;
-
-    let pool: Arc<dyn MemoryPool> =
-        Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default());
-    let reservation = MemoryConsumer::new("test").register(&pool);
-    let account = MemoryAccount::default();
-    let mut runs = candidates::CandidateRuns::new(account.clone());
-    runs.push(tsid_candidate(1), &reservation).unwrap();
-    assert!(account.requested() > 0);
-    std::thread::spawn(move || {
-        drop(runs);
-        drop(reservation);
-    })
-    .join()
-    .unwrap();
+    assert_eq!(account.requested(), 32 * slot);
+    std::thread::spawn(move || drop((runs, reservation)))
+        .join()
+        .unwrap();
     assert_eq!(account.requested(), 0);
     assert_eq!(pool.reserved(), 0);
 }

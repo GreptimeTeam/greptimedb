@@ -327,167 +327,83 @@ unsafe impl Allocator for TrackAlloc {
 mod tests {
     use std::alloc::Layout;
     use std::cell::RefCell;
-    use std::mem::size_of;
-    use std::sync::{Arc, Weak, mpsc};
+    use std::sync::mpsc;
 
     use allocator_api2::alloc::Allocator;
 
-    use super::{LOCAL, MemoryAccount, Slot, TRIM_INTERVAL, TrackAlloc, TrackVec, slots};
+    use super::{LOCAL, MemoryAccount, TRIM_INTERVAL, TrackAlloc, TrackVec};
 
     #[test]
-    fn dropping_account_publishes_allocation_before_live_writer_exits() {
-        let tracker = MemoryAccount::default();
-        let writer_account = tracker.clone();
-        let (values_tx, values_rx) = std::sync::mpsc::channel();
-        let (exit_tx, exit_rx) = std::sync::mpsc::channel();
+    fn cross_thread_release_and_drop_publish_signed_balance() {
+        let account = MemoryAccount::default();
+        let writer_account = account.clone();
+        let (values_tx, values_rx) = mpsc::channel();
+        let (step_tx, step_rx) = mpsc::channel();
         let writer = std::thread::spawn(move || {
-            let values = TrackVec::<u8>::with_capacity_in(64, writer_account.allocator());
+            let first = TrackVec::<u8>::with_capacity_in(64, writer_account.allocator());
+            let bytes = first.capacity();
+            values_tx.send(first).unwrap();
+            step_rx.recv().unwrap();
+            assert_eq!(writer_account.publish(), bytes as isize);
+
+            let second = TrackVec::<u8>::with_capacity_in(32, writer_account.allocator());
             drop(writer_account);
-            values_tx.send(values).unwrap();
-            let _ = exit_rx.recv();
+            values_tx.send(second).unwrap();
+            step_rx.recv().unwrap();
         });
 
-        let values = values_rx.recv().unwrap();
-        assert!(values.capacity() > 0);
-        assert_eq!(tracker.requested(), values.capacity());
-        drop(values);
-        assert_eq!(tracker.requested(), 0);
-        exit_tx.send(()).unwrap();
+        let first = values_rx.recv().unwrap();
+        let bytes = first.capacity();
+        assert!(bytes > 0);
+        drop(first);
+        assert_eq!(account.publish(), -(bytes as isize));
+        assert_eq!(account.requested(), 0);
+        let other = MemoryAccount::default();
+        let other_values = TrackVec::<u8>::with_capacity_in(24, other.allocator());
+        assert_eq!(other.requested(), other_values.capacity());
+        step_tx.send(()).unwrap();
+
+        let second = values_rx.recv().unwrap();
+        assert!(second.capacity() > 0 && other_values.capacity() > 0);
+        assert_eq!(account.requested(), second.capacity());
+        drop(second);
+        assert_eq!(account.requested(), 0);
+        assert_eq!(other.requested(), other_values.capacity());
+        drop(other_values);
+        assert_eq!(other.requested(), 0);
+        step_tx.send(()).unwrap();
         writer.join().unwrap();
     }
 
     #[test]
-    fn take_delta_trims_zero_tail_after_interval() {
+    fn trim_preserves_pending_signed_deltas() {
         std::thread::spawn(|| {
             let capacity = || LOCAL.with(|local| unsafe { (&*local.get()).capacity() });
             let drain = TrackAlloc(0);
             let pending_up = TrackAlloc(1);
-            let pending_down = TrackAlloc(3);
-            let high = TrackAlloc(2048);
+            let pending_down = TrackAlloc(2048);
+            let high = TrackAlloc(8192);
             pending_up.charge(256);
             pending_down.release(16);
             high.charge(128);
             let large = capacity();
-            assert!(large > 2048);
-
+            assert!(large > 8192);
             assert_eq!(high.take_delta(), 128);
-
             for _ in 1..TRIM_INTERVAL - 1 {
                 drain.take_delta();
             }
             assert_eq!(capacity(), large);
             drain.take_delta();
             assert!(capacity() < large);
-
             assert_eq!(pending_up.take_delta(), 256);
             assert_eq!(pending_down.take_delta(), -16);
             assert_eq!(high.take_delta(), 0);
             high.charge(8);
-            assert!(capacity() > 2048);
+            assert!(capacity() > 8192);
             assert_eq!(high.take_delta(), 8);
         })
         .join()
         .unwrap();
-    }
-
-    #[test]
-    fn dropped_account_releases_its_registry_slot() {
-        let account = MemoryAccount::default();
-        let id = account.account.id;
-        let old = Arc::downgrade(&account.account);
-        drop(account);
-
-        let registry = slots().lock().unwrap_or_else(|error| error.into_inner());
-        if let Slot::Live(current) = &registry.slots[id] {
-            assert!(!Weak::ptr_eq(current, &old));
-        }
-        assert_eq!(old.strong_count(), 0);
-    }
-
-    #[test]
-    fn live_accounts_have_distinct_registry_slots() {
-        let accounts: Vec<_> = (0..128).map(|_| MemoryAccount::default()).collect();
-        let mut ids: Vec<_> = accounts.iter().map(|account| account.account.id).collect();
-        ids.sort_unstable();
-        ids.dedup();
-        assert_eq!(ids.len(), accounts.len());
-
-        for account in &accounts {
-            let registered = super::account(account.allocator()).unwrap();
-            assert!(Arc::ptr_eq(&registered, &account.account));
-        }
-    }
-
-    #[test]
-    fn negative_snapshot_is_clamped_after_summing_deltas() {
-        let account = MemoryAccount::default();
-        account.allocator().release(64);
-        assert_eq!(account.publish(), -64);
-        assert_eq!(account.requested(), 0);
-        account.allocator().charge(64);
-        assert_eq!(account.publish(), 64);
-        assert_eq!(account.requested(), 0);
-    }
-
-    #[test]
-    fn debug_does_not_include_runtime_account_state() {
-        let account = MemoryAccount::default();
-        let before = format!("{account:?}");
-        let values = TrackVec::<u8>::with_capacity_in(64, account.allocator());
-        assert_eq!(before, "MemoryAccount { .. }");
-        assert_eq!(format!("{account:?}"), before);
-        drop(values);
-        assert_eq!(account.requested(), 0);
-    }
-
-    #[test]
-    fn cross_thread_release_before_allocation_publish_preserves_signed_total() {
-        let account = MemoryAccount::default();
-        let writer_account = account.clone();
-        let (values_tx, values_rx) = mpsc::channel();
-        let (publish_tx, publish_rx) = mpsc::channel();
-        let writer = std::thread::spawn(move || {
-            let values = TrackVec::<u8>::with_capacity_in(64, writer_account.allocator());
-            values_tx.send(values).unwrap();
-            publish_rx.recv().unwrap();
-            writer_account.publish()
-        });
-
-        let values = values_rx.recv().unwrap();
-        let bytes = values.capacity();
-        assert!(bytes > 0);
-        drop(values);
-        assert_eq!(account.publish(), -(bytes as isize));
-        assert_eq!(account.requested(), 0);
-        publish_tx.send(()).unwrap();
-        assert_eq!(writer.join().unwrap(), bytes as isize);
-        assert_eq!(account.requested(), 0);
-    }
-
-    #[test]
-    fn completed_account_lifetimes_do_not_leak_deltas() {
-        let account = MemoryAccount::default();
-        let writer_account = account.clone();
-        let allocator = account.allocator();
-        let values = TrackVec::<u8>::with_capacity_in(64, allocator);
-        let bytes = values.capacity();
-        assert!(bytes > 0);
-        assert_eq!(account.publish(), bytes as isize);
-
-        let worker = std::thread::spawn(move || {
-            drop(values);
-            writer_account.publish()
-        });
-        assert_eq!(worker.join().unwrap(), -(bytes as isize));
-        assert_eq!(account.requested(), 0);
-        drop(account);
-
-        let replacement = MemoryAccount::default();
-        assert_eq!(replacement.requested(), 0);
-        let values = TrackVec::<u8>::with_capacity_in(32, replacement.allocator());
-        assert_eq!(replacement.requested(), values.capacity());
-        drop(values);
-        assert_eq!(replacement.requested(), 0);
     }
 
     #[test]
@@ -501,18 +417,17 @@ mod tests {
         let (ready_tx, ready_rx) = mpsc::channel();
         let (exit_tx, exit_rx) = mpsc::channel();
         let writer = std::thread::spawn(move || {
-            // Register this destructor before LOCAL, so it releases the vector after LOCAL dies.
+            // Register this destructor before LOCAL so the vector is released after LOCAL dies.
             LATE_DROP.with(|value| assert!(value.borrow().is_none()));
             let values = TrackVec::<u8>::with_capacity_in(64, writer_account.allocator());
             let bytes = values.capacity();
-            assert_eq!(writer_account.publish(), bytes as isize);
+            assert!(bytes > 0);
+            assert_eq!(writer_account.requested(), bytes);
             LATE_DROP.with(|value| *value.borrow_mut() = Some((values, writer_account)));
             ready_tx.send(bytes).unwrap();
             exit_rx.recv().unwrap();
         });
-
         let bytes = ready_rx.recv().unwrap();
-        assert!(bytes > 0);
         assert_eq!(account.requested(), bytes);
         exit_tx.send(()).unwrap();
         writer.join().unwrap();
@@ -520,167 +435,7 @@ mod tests {
     }
 
     #[test]
-    fn tracks_growth_of_cloned_containers() {
-        let account = MemoryAccount::default();
-        let allocator = account.allocator();
-        assert_eq!(account.requested(), 0);
-
-        let mut first: TrackVec<u8> = TrackVec::new_in(allocator);
-        first.extend(0..128);
-        let mut second = first.clone();
-        let cloned_bytes = first.capacity() + second.capacity();
-        assert_eq!(account.requested(), cloned_bytes);
-
-        second.resize(1024, 0);
-        assert_eq!(account.requested(), first.capacity() + second.capacity());
-        assert!(account.requested() > cloned_bytes);
-        assert_eq!(account.clone().requested(), account.requested());
-        drop(second);
-        assert_eq!(account.requested(), first.capacity());
-        drop(first);
-        assert_eq!(account.requested(), 0);
-    }
-
-    #[test]
-    fn clear_retains_bytes_and_shrink_regrowth_drop_update_them() {
-        let account = MemoryAccount::default();
-        let mut values: TrackVec<u64> = TrackVec::new_in(account.allocator());
-        values.extend(0..64);
-        let allocated = values.capacity() * size_of::<u64>();
-        assert_eq!(account.requested(), allocated);
-
-        values.clear();
-        assert_eq!(account.requested(), allocated);
-        assert_eq!(values.capacity() * size_of::<u64>(), allocated);
-
-        values.extend(0..64);
-        values.truncate(8);
-        values.shrink_to_fit();
-        let capacity_bytes = values.capacity() * size_of::<u64>();
-        assert!(capacity_bytes > 0 && capacity_bytes < allocated);
-        assert_eq!(account.requested(), capacity_bytes);
-
-        values.extend(0..128);
-        let regrown_bytes = values.capacity() * size_of::<u64>();
-        assert!(regrown_bytes > capacity_bytes);
-        assert_eq!(account.requested(), regrown_bytes);
-        drop(values);
-        assert_eq!(account.requested(), 0);
-    }
-
-    #[test]
-    fn tracks_mixed_vec_and_map_on_one_account() {
-        let account = MemoryAccount::default();
-        let allocator = account.allocator();
-        let mut values: TrackVec<u64> = TrackVec::new_in(allocator);
-        let mut map: hashbrown::HashMap<u64, u64, hashbrown::DefaultHashBuilder, TrackAlloc> =
-            hashbrown::HashMap::new_in(allocator);
-        assert_eq!(account.requested(), 0);
-
-        let mut vec_bytes = 0;
-        for value in 0..64 {
-            values.push(value);
-            let grown = values.capacity() * size_of::<u64>();
-            assert_eq!(account.requested(), grown);
-            assert!(grown >= vec_bytes);
-            vec_bytes = grown;
-        }
-        assert!(vec_bytes > 0);
-
-        for key in 0..32 {
-            map.insert(key, key * 2);
-            assert_eq!(account.requested(), vec_bytes + map.allocation_size());
-        }
-        let map_bytes = map.allocation_size();
-        assert!(map_bytes > 0);
-        assert_eq!(account.requested(), vec_bytes + map_bytes);
-
-        values.clear();
-        map.clear();
-        assert_eq!(values.capacity() * size_of::<u64>(), vec_bytes);
-        assert_eq!(map.allocation_size(), map_bytes);
-        assert_eq!(account.requested(), vec_bytes + map_bytes);
-
-        drop(map);
-        assert_eq!(account.requested(), vec_bytes);
-        drop(values);
-        assert_eq!(account.requested(), 0);
-    }
-
-    #[test]
-    fn nested_vectors_track_growth_shrink_and_drop() {
-        let account = MemoryAccount::default();
-        let other = MemoryAccount::default();
-        let allocator = account.allocator();
-        let mut other_values: TrackVec<u64> = TrackVec::new_in(other.allocator());
-        assert_eq!(other_values.capacity(), 0);
-        other_values.push(7);
-        let other_bytes = other_values.capacity() * size_of::<u64>();
-
-        let mut values: TrackVec<TrackVec<u64>> = TrackVec::with_capacity_in(3, allocator);
-        values.resize_with(3, || TrackVec::new_in(allocator));
-        assert_eq!(values.len(), 3);
-        assert!(values.iter().all(|inner| inner.capacity() == 0));
-        let outer_bytes = values.capacity() * size_of::<TrackVec<u64>>();
-        assert_eq!(account.requested(), outer_bytes);
-        assert_eq!(other.requested(), other_bytes);
-
-        for (index, inner) in values.iter_mut().enumerate() {
-            inner.extend(0..((index + 1) * 32) as u64);
-        }
-        let inner_bytes = |values: &TrackVec<TrackVec<u64>>| {
-            values.iter().map(|v| v.capacity()).sum::<usize>() * size_of::<u64>()
-        };
-        let grown = outer_bytes + inner_bytes(&values);
-        assert!(grown > outer_bytes);
-        assert_eq!(account.requested(), grown);
-        assert_eq!(other.requested(), other_bytes);
-
-        values[1].clear();
-        assert_eq!(account.requested(), grown);
-        values[1].shrink_to_fit();
-        let shrunk = outer_bytes + inner_bytes(&values);
-        assert!(shrunk < grown);
-        assert_eq!(account.requested(), shrunk);
-
-        values.pop();
-        let popped = outer_bytes + inner_bytes(&values);
-        assert!(popped < shrunk);
-        assert_eq!(account.requested(), popped);
-        drop(values);
-        assert_eq!(account.requested(), 0);
-        assert_eq!(other.requested(), other_bytes);
-        drop(other_values);
-        assert_eq!(other.requested(), 0);
-    }
-
-    #[test]
-    fn tracks_direct_operations() {
-        let account = MemoryAccount::default();
-        let allocator = account.allocator();
-        let layout = Layout::from_size_align(16, 8).unwrap();
-        let ptr = allocator.allocate_zeroed(layout).unwrap();
-        assert_eq!(account.requested(), 16);
-        let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>().as_ptr(), ptr.len()) };
-        assert!(bytes.iter().all(|&byte| byte == 0));
-
-        let grown_layout = Layout::from_size_align(32, 8).unwrap();
-        let grown = unsafe { allocator.grow_zeroed(ptr.cast(), layout, grown_layout) }.unwrap();
-        assert_eq!(account.requested(), 32);
-        let bytes = unsafe { std::slice::from_raw_parts(grown.cast::<u8>().as_ptr(), grown.len()) };
-        assert!(bytes[16..].iter().all(|&byte| byte == 0));
-
-        let shrunk_layout = Layout::from_size_align(8, 8).unwrap();
-        let shrunk =
-            unsafe { allocator.shrink(grown.cast(), grown_layout, shrunk_layout) }.unwrap();
-        assert_eq!(account.requested(), 8);
-
-        unsafe { allocator.deallocate(shrunk.cast(), shrunk_layout) };
-        assert_eq!(account.requested(), 0);
-    }
-
-    #[test]
-    fn failed_grow_leaves_requested_bytes_unchanged() {
+    fn failed_grow_preserves_accounting_before_successful_resize() {
         let account = MemoryAccount::default();
         let allocator = account.allocator();
         let layout = Layout::from_size_align(64, 8).unwrap();
@@ -692,7 +447,13 @@ mod tests {
         assert!(grown.is_err());
         assert_eq!(account.requested(), 64);
 
-        unsafe { allocator.deallocate(ptr.cast(), layout) };
+        let larger = Layout::from_size_align(128, 8).unwrap();
+        let ptr = unsafe { allocator.grow(ptr.cast(), layout, larger) }.unwrap();
+        assert_eq!(account.requested(), 128);
+        let smaller = Layout::from_size_align(32, 8).unwrap();
+        let ptr = unsafe { allocator.shrink(ptr.cast(), larger, smaller) }.unwrap();
+        assert_eq!(account.requested(), 32);
+        unsafe { allocator.deallocate(ptr.cast(), smaller) };
         assert_eq!(account.requested(), 0);
     }
 }

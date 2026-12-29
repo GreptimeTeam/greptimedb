@@ -18,8 +18,9 @@
 use std::cell::Cell;
 use std::ops::Range;
 use std::sync::Arc;
+use std::vec::Vec as StdVec;
 
-use common_memory_manager::{MemoryAccount, TrackAlloc, TrackVec};
+use common_memory_manager::{MemoryAccount, TrackAlloc, TrackVec as Vec};
 use common_query::prelude::{GREPTIME_TEMPORALITY_DELTA, OTLP_AGGREGATION_TEMPORALITY_LABEL};
 use common_query::prometheus::is_prometheus_stale_nan;
 use common_query::promql_annotations::PromqlAnnotationCollector;
@@ -143,7 +144,7 @@ pub(crate) struct FloatWindows<'a> {
 }
 
 /// Computes a batch of one field's windows at once, appending one result per window to `out`.
-pub(crate) type BatchKernel = Box<dyn FnMut(&FloatWindows<'_>, &mut TrackVec<Option<f64>>) + Send>;
+pub(crate) type BatchKernel = Box<dyn FnMut(&FloatWindows<'_>, &mut Vec<Option<f64>>) + Send>;
 
 /// Grid points accumulated before a batch kernel call. Sized to keep the per-field span and
 /// column buffers in cache while staying large enough to amortise the call.
@@ -175,11 +176,11 @@ pub struct RangeEvaluator {
     /// raw input.
     input_grid: Option<GridSpec>,
     series: Option<SeriesState>,
-    fields: TrackVec<FieldSamples>,
+    fields: Vec<FieldSamples>,
     /// Heap payload of all retained histograms, including those before each field's head.
     /// Histograms are not modified between admission and drain.
     histogram_bytes: usize,
-    row: TrackVec<Option<GridSample>>,
+    row: Vec<Option<GridSample>>,
     drops_metric_name: bool,
     /// Raised by the first non-empty window, where Prometheus validates function arguments.
     window_error: Option<String>,
@@ -197,13 +198,13 @@ pub struct RangeEvaluator {
     /// The unit of raw input timestamps; evaluated input is always on a millisecond grid.
     raw_time_unit: RawTimeUnit,
     /// The payloads and window times a raw chunk in another unit is converted into.
-    converted: (Vec<i64>, Vec<i64>),
+    converted: (StdVec<i64>, StdVec<i64>),
     /// Whether the fold reads a parameter per output grid point, so [`Self::point_parameters`]
     /// has to be installed before the first push.
     parameterized: bool,
     /// The parameter of each output grid point, indexed like the grid; `None` until installed, and
     /// `Some` of no parameters on a grid of no points, which reads none.
-    point_parameters: Option<Vec<Option<f64>>>,
+    point_parameters: Option<StdVec<Option<f64>>>,
     #[cfg(test)]
     batch_calls: usize,
     account: MemoryAccount,
@@ -212,17 +213,17 @@ pub struct RangeEvaluator {
 /// The buffers the bulk ingest needs for a chunk whose samples are not retained as they arrive:
 /// the timestamps shifted by the selector offset, and one compacted column per field.
 struct BulkScratch {
-    timestamps: TrackVec<i64>,
-    windows: TrackVec<i64>,
-    columns: TrackVec<TrackVec<f64>>,
+    timestamps: Vec<i64>,
+    windows: Vec<i64>,
+    columns: Vec<Vec<f64>>,
 }
 
 impl BulkScratch {
     fn new(allocator: TrackAlloc) -> Self {
         Self {
-            timestamps: TrackVec::new_in(allocator),
-            windows: TrackVec::new_in(allocator),
-            columns: TrackVec::new_in(allocator),
+            timestamps: Vec::new_in(allocator),
+            windows: Vec::new_in(allocator),
+            columns: Vec::new_in(allocator),
         }
     }
 }
@@ -234,41 +235,35 @@ struct PendingBatch {
     /// Not assumed contiguous: `evaluate` skips the grid points whose window ends before the
     /// series has a sample, so a batch can span such a gap and must write each point to its own
     /// row.
-    indices: TrackVec<usize>,
+    indices: Vec<usize>,
     /// Evaluation timestamp of each accumulated point.
-    eval_ts: TrackVec<i64>,
+    eval_ts: Vec<i64>,
     /// The retained-sample range of each point's window, one list per field.
     ///
     /// A span is relative to the retained arrays at the time it was recorded, not an absolute
     /// index, so [`FieldSamples::advance`] invalidates it: that is why `evaluate` flushes the
     /// batch before advancing.
-    spans: TrackVec<TrackVec<Range<usize>>>,
+    spans: Vec<Vec<Range<usize>>>,
     /// One output column per field, written by the batch kernel.
-    columns: TrackVec<TrackVec<Option<f64>>>,
+    columns: Vec<Vec<Option<f64>>>,
     /// Cursor into each field's retained timestamps; valid across batch flushes, but invalidated
     /// when `FieldSamples::advance` drains the retained arrays.
-    ends: TrackVec<usize>,
+    ends: Vec<usize>,
     /// Whether each cursor has been positioned by binary search since the last drain.
-    positioned: TrackVec<bool>,
+    positioned: Vec<bool>,
 }
 
 impl PendingBatch {
     fn with_fields(fields: usize, allocator: TrackAlloc) -> Self {
-        let mut ends = TrackVec::with_capacity_in(fields, allocator);
-        ends.resize(fields, 0);
-        let mut positioned = TrackVec::with_capacity_in(fields, allocator);
-        positioned.resize(fields, false);
-        let mut spans = TrackVec::with_capacity_in(fields, allocator);
-        spans.resize_with(fields, || TrackVec::new_in(allocator));
-        let mut columns = TrackVec::with_capacity_in(fields, allocator);
-        columns.resize_with(fields, || TrackVec::new_in(allocator));
+        use common_memory_manager::track_vec as vec;
+
         Self {
-            indices: TrackVec::new_in(allocator),
-            eval_ts: TrackVec::new_in(allocator),
-            spans,
-            columns,
-            ends,
-            positioned,
+            indices: Vec::new_in(allocator),
+            eval_ts: Vec::new_in(allocator),
+            spans: vec![in allocator; Vec::new_in(allocator); fields],
+            columns: vec![in allocator; Vec::new_in(allocator); fields],
+            ends: vec![in allocator; 0; fields],
+            positioned: vec![in allocator; false; fields],
         }
     }
 
@@ -432,7 +427,7 @@ fn flush_batch(
     pending: &mut PendingBatch,
     fields: &[FieldSamples],
     range_ms: i64,
-    row: &mut TrackVec<Option<GridSample>>,
+    row: &mut Vec<Option<GridSample>>,
     output: &mut GridSeriesBuilder,
     #[cfg(test)] batch_calls: &mut usize,
 ) -> Result<()> {
@@ -525,15 +520,15 @@ enum Replay {
 
 struct FieldSamples {
     /// The sample times a kernel reads, shifted by the offset.
-    timestamps: TrackVec<i64>,
+    timestamps: Vec<i64>,
     /// The times window membership is decided on, aligned with `timestamps`, when they differ
     /// from them: for raw input finer than a millisecond ([`crate::raw_time`]).
-    windows: Option<TrackVec<i64>>,
-    values: TrackVec<f64>,
+    windows: Option<Vec<i64>>,
+    values: Vec<f64>,
     /// Samples before `head` are behind every remaining window.
     head: usize,
     /// Native histogram samples, kept apart from the floats as Prometheus does.
-    histograms: TrackVec<(i64, FloatHistogram)>,
+    histograms: Vec<(i64, FloatHistogram)>,
     /// Histograms before `histogram_head` are behind every remaining window; their payloads are
     /// released by [`advance_histograms`](Self::advance_histograms).
     histogram_head: usize,
@@ -542,7 +537,7 @@ struct FieldSamples {
     base: u64,
     /// Resets between consecutive retained samples, ascending by position. Maintained only when
     /// `index_resets` is set.
-    resets: TrackVec<CounterReset>,
+    resets: Vec<CounterReset>,
     index_resets: bool,
 }
 
@@ -570,14 +565,14 @@ fn resets_between(resets: &[CounterReset], start: u64, end: u64) -> &[CounterRes
 impl FieldSamples {
     fn new(index_resets: bool, allocator: TrackAlloc) -> Self {
         Self {
-            timestamps: TrackVec::new_in(allocator),
+            timestamps: Vec::new_in(allocator),
             windows: None,
-            values: TrackVec::new_in(allocator),
+            values: Vec::new_in(allocator),
             head: 0,
-            histograms: TrackVec::new_in(allocator),
+            histograms: Vec::new_in(allocator),
             histogram_head: 0,
             base: 0,
-            resets: TrackVec::new_in(allocator),
+            resets: Vec::new_in(allocator),
             index_resets,
         }
     }
@@ -793,12 +788,12 @@ impl RangeEvaluator {
         let account = MemoryAccount::default();
         let allocator = account.allocator();
         let output = GridSeriesBuilder::try_new(output_schema.clone())?;
-        let mut fields = TrackVec::with_capacity_in(input.fields.len(), allocator);
+        let mut fields = Vec::with_capacity_in(input.fields.len(), allocator);
         fields.resize_with(input.fields.len(), || {
             FieldSamples::new(index_resets, allocator)
         });
         let pending = PendingBatch::with_fields(fields.len(), allocator);
-        let row = TrackVec::with_capacity_in(input.fields.len(), allocator);
+        let row = Vec::with_capacity_in(input.fields.len(), allocator);
         account.publish();
         Ok(Self {
             grid,
@@ -823,7 +818,7 @@ impl RangeEvaluator {
             pending,
             bulk_scratch: None,
             raw_time_unit: RawTimeUnit::Millisecond,
-            converted: (Vec::new(), Vec::new()),
+            converted: (StdVec::new(), StdVec::new()),
             parameterized: false,
             point_parameters: None,
             #[cfg(test)]
@@ -837,7 +832,7 @@ impl RangeEvaluator {
         self.raw_time_unit = unit;
         for field in &mut self.fields {
             field.windows =
-                (!unit.is_whole_millis()).then(|| TrackVec::new_in(*field.timestamps.allocator()));
+                (!unit.is_whole_millis()).then(|| Vec::new_in(*field.timestamps.allocator()));
         }
         self.account.publish();
         self
@@ -870,7 +865,7 @@ impl RangeEvaluator {
     /// Installs the parameter of each output grid point for a fold built by
     /// [`Self::try_new_parameterized`]; `values` is indexed like the grid, a `None` point folding
     /// with a NaN parameter as Prometheus reads a scalar that answers nothing.
-    pub fn set_point_parameters(&mut self, values: Vec<Option<f64>>) -> Result<()> {
+    pub fn set_point_parameters(&mut self, values: StdVec<Option<f64>>) -> Result<()> {
         if !self.parameterized {
             return Err(DataFusionError::Internal(
                 "a fold that reads no per-point parameter was given one".to_string(),
@@ -996,15 +991,15 @@ impl RangeEvaluator {
     /// A series always closes exactly once: on the chunk holding its last rows, or on an empty
     /// chunk after it when nothing is left. The evaluator must not be reused after an error.
     pub fn push(&mut self, chunk: &RawSeriesChunk) -> Result<Option<EvaluatedChunk>> {
+        if self.input_grid.is_some() {
+            return Err(DataFusionError::Execution(
+                "raw series chunk pushed to an evaluator of evaluated series".into(),
+            ));
+        }
+        self.check_parameters()?;
+        self.check_chunk(chunk)?;
+        let ticks = chunk.time.as_buffer();
         self.publish_after(|evaluator| {
-            if evaluator.input_grid.is_some() {
-                return Err(DataFusionError::Execution(
-                    "raw series chunk pushed to an evaluator of evaluated series".into(),
-                ));
-            }
-            evaluator.check_parameters()?;
-            evaluator.check_chunk(chunk)?;
-            let ticks = chunk.time.as_buffer();
             let read_through = if evaluator.raw_time_unit == RawTimeUnit::Millisecond {
                 evaluator.ingest(ticks, None, evaluator.window.offset_ms, &chunk.fields, true)?;
                 i128::from(ticks[ticks.len() - 1]) + i128::from(evaluator.window.offset_ms)
@@ -1045,76 +1040,75 @@ impl RangeEvaluator {
     /// A series may arrive in several deliveries; retained samples carry across them and only the
     /// `last` one closes it. An empty delivery is legal only when it is `last`.
     pub fn push_series(&mut self, series: &Series, last: bool) -> Result<Option<EvaluatedChunk>> {
+        self.check_parameters()?;
+        let time = &series.time;
+        let Some(grid) = time.grid() else {
+            return Err(DataFusionError::Execution(
+                "evaluated range input must be a grid series".into(),
+            ));
+        };
+        if self.input_grid != Some(grid.spec())
+            || series.fields.len() != self.fields.len()
+            || series.fields.iter().any(|field| field.len() != time.len())
+        {
+            return Err(DataFusionError::Execution(
+                "evaluated series does not match the input schema".into(),
+            ));
+        }
+        let timestamps = time.timestamps().map_err(external)?;
+        let last_ts = timestamps.last().copied();
+        if !last && last_ts.is_none() {
+            return Err(DataFusionError::Execution(
+                "evaluated range input holds no position before its last run".into(),
+            ));
+        }
+        match &mut self.series {
+            None => {
+                self.output.begin_series();
+                // The existing plan reads the marker off whatever series reaches the window, so
+                // an evaluated series that kept it - a float derived from a delta histogram,
+                // say - is summed too.
+                let delta = self.delta_kernel.is_some() && is_delta_temporality(&series.metric);
+                self.series = Some(SeriesState {
+                    primary_key: None,
+                    metric: series.metric.clone(),
+                    last_ts,
+                    cursor: 0,
+                    closing: false,
+                    emitted_end: 0,
+                    delta,
+                });
+            }
+            Some(state) => {
+                if state.primary_key.is_some() {
+                    return Err(DataFusionError::Execution(
+                        "evaluated series pushed inside a raw series".into(),
+                    ));
+                }
+                if state.closing {
+                    return Err(DataFusionError::Execution(
+                        "evaluated series pushed after it closed".into(),
+                    ));
+                }
+                if state.metric != series.metric {
+                    return Err(DataFusionError::Execution(
+                        "evaluated series changed identity before its last run".into(),
+                    ));
+                }
+                if let Some(last_ts) = last_ts {
+                    if let Some(previous) = state.last_ts
+                        && timestamps[0] <= previous
+                    {
+                        return Err(DataFusionError::Execution(format!(
+                            "evaluated series runs are not increasing: {} after {previous}",
+                            timestamps[0]
+                        )));
+                    }
+                    state.last_ts = Some(last_ts);
+                }
+            }
+        }
         self.publish_after(|evaluator| {
-            evaluator.check_parameters()?;
-            let time = &series.time;
-            let Some(grid) = time.grid() else {
-                return Err(DataFusionError::Execution(
-                    "evaluated range input must be a grid series".into(),
-                ));
-            };
-            if evaluator.input_grid != Some(grid.spec())
-                || series.fields.len() != evaluator.fields.len()
-                || series.fields.iter().any(|field| field.len() != time.len())
-            {
-                return Err(DataFusionError::Execution(
-                    "evaluated series does not match the input schema".into(),
-                ));
-            }
-            let timestamps = time.timestamps().map_err(external)?;
-            let last_ts = timestamps.last().copied();
-            if !last && last_ts.is_none() {
-                return Err(DataFusionError::Execution(
-                    "evaluated range input holds no position before its last run".into(),
-                ));
-            }
-            match &mut evaluator.series {
-                None => {
-                    evaluator.output.begin_series();
-                    // The existing plan reads the marker off whatever series reaches the window, so
-                    // an evaluated series that kept it - a float derived from a delta histogram,
-                    // say - is summed too.
-                    let delta =
-                        evaluator.delta_kernel.is_some() && is_delta_temporality(&series.metric);
-                    evaluator.series = Some(SeriesState {
-                        primary_key: None,
-                        metric: series.metric.clone(),
-                        last_ts,
-                        cursor: 0,
-                        closing: false,
-                        emitted_end: 0,
-                        delta,
-                    });
-                }
-                Some(state) => {
-                    if state.primary_key.is_some() {
-                        return Err(DataFusionError::Execution(
-                            "evaluated series pushed inside a raw series".into(),
-                        ));
-                    }
-                    if state.closing {
-                        return Err(DataFusionError::Execution(
-                            "evaluated series pushed after it closed".into(),
-                        ));
-                    }
-                    if state.metric != series.metric {
-                        return Err(DataFusionError::Execution(
-                            "evaluated series changed identity before its last run".into(),
-                        ));
-                    }
-                    if let Some(last_ts) = last_ts {
-                        if let Some(previous) = state.last_ts
-                            && timestamps[0] <= previous
-                        {
-                            return Err(DataFusionError::Execution(format!(
-                                "evaluated series runs are not increasing: {} after {previous}",
-                                timestamps[0]
-                            )));
-                        }
-                        state.last_ts = Some(last_ts);
-                    }
-                }
-            }
             if let Some(last_ts) = last_ts {
                 evaluator.ingest(
                     &timestamps,
@@ -1192,7 +1186,7 @@ impl RangeEvaluator {
         if self.drops_metric_name {
             metric.remove_all(&METADATA_LABELS);
         }
-        let empty = Samples::from_float(Float64Array::from(Vec::<f64>::new()));
+        let empty = Samples::from_float(Float64Array::from(StdVec::<f64>::new()));
         let fields = SeriesFields::try_from_vec(vec![empty; self.output_schema.fields.len()])
             .map_err(external)?;
         let time = GridRange::try_new(self.grid.clone(), at, 0).map_err(external)?;
@@ -1287,7 +1281,7 @@ impl RangeEvaluator {
             single = [values];
             single.as_slice()
         } else {
-            multiple = Vec::with_capacity(fields.len());
+            multiple = StdVec::with_capacity(fields.len());
             for field in fields.iter() {
                 let Some(values) = present_float_values(field) else {
                     return Ok(false);
@@ -1388,7 +1382,7 @@ impl RangeEvaluator {
             }
             Some(stale) => {
                 if compacted.len() != columns.len() {
-                    compacted.resize_with(columns.len(), || TrackVec::new_in(*shifted.allocator()));
+                    compacted.resize_with(columns.len(), || Vec::new_in(*shifted.allocator()));
                 }
                 for (retained, values) in compacted.iter_mut().zip(columns) {
                     retained.clear();
@@ -1424,8 +1418,8 @@ impl RangeEvaluator {
         if self.ingest_in_bulk(timestamps, windows, offset_ms, fields, raw)? {
             return Ok(());
         }
-        let mut samples: Vec<_> = fields.iter().map(|field| field.iter()).collect();
-        let mut row = Vec::with_capacity(samples.len());
+        let mut samples: StdVec<_> = fields.iter().map(|field| field.iter()).collect();
+        let mut row = StdVec::with_capacity(samples.len());
         for (index, &timestamp) in timestamps.iter().enumerate() {
             row.clear();
             let mut stale = false;
@@ -1790,7 +1784,7 @@ impl RowEvaluator<'_> {
         window_end: i64,
         eval_ts: i64,
         point: usize,
-        row: &mut TrackVec<Option<GridSample>>,
+        row: &mut Vec<Option<GridSample>>,
     ) -> Result<()> {
         row.clear();
         // A smoothed window also reads the samples after its end.

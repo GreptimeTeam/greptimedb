@@ -43,7 +43,7 @@ fn is_resources_exhausted(error: &DataFusionError) -> bool {
 }
 
 use super::{
-    BinaryRuntime, HeldInput, InputId, InputSlot, InstantRuntime, NativeChunk,
+    BinaryRuntime, HeldChunk, HeldInput, InputId, InputSlot, InstantRuntime, NativeChunk,
     NativeExecutionState, NativeExecutor, NodeBuffer, NodeState, PairKernel, Reader, RetainedInput,
     RuntimeNode, RuntimeOp, Side, SourceFacts, TreeBuilder, buffered_fields, buffered_time,
     evaluated_bytes, grid_chunk_bytes, grid_end_ms, grid_position, map_chunk, map_workspace_bytes,
@@ -12165,24 +12165,17 @@ fn draining_a_held_input_keeps_the_allocation_map_until_the_last_chunk() {
         held.bytes,
         "the node's reservation is not what the held queue still bills"
     );
-    let allocations = std::mem::take(&mut held.allocations);
-    let without_map = held.container_bytes();
-    held.allocations = allocations;
-    let container = held.container_bytes();
-    assert_eq!(
-        container - without_map,
-        map_allocation,
-        "the container does not bill the map storage"
-    );
     let owed = held.bytes;
+    let container = held.chunks.capacity() * std::mem::size_of::<HeldChunk>() + map_allocation;
+    assert_eq!(held.container_bytes(), container);
     let (_, charge, released) = held.pop().expect("the queue holds one more chunk");
     assert_eq!(
         released, owed,
         "the last drain did not release everything the queue held"
     );
     assert_eq!(
-        released - charge,
-        container,
+        charge,
+        owed - container,
         "the last chunk was charged the container its drain released"
     );
     assert!(
@@ -15666,6 +15659,10 @@ fn a_node_waiting_for_a_dynamic_scalar_bills_its_input_allocation_once() {
     let values = Float64Array::from_iter_values((0..POINTS).map(|at| at as f64));
     let allocation = POINTS * std::mem::size_of::<f64>();
     for (root, expected) in cases {
+        let folds = matches!(
+            &root.expr,
+            NativeExpr::Binary { .. } | NativeExpr::ParameterizedMap { .. }
+        );
         let tree = NativeTree::try_new(root).unwrap();
         let pool = bounded_pool(64 << 20);
         let mut execution = executor(&tree, Arc::clone(&pool));
@@ -15704,6 +15701,58 @@ fn a_node_waiting_for_a_dynamic_scalar_bills_its_input_allocation_once() {
         }
         drop(execution);
         assert_eq!(pool.reserved(), 0);
+
+        if folds {
+            // A slice retains the entire allocation during the fold, not just its visible values.
+            let allocation = 8 << 20;
+            let values = Float64Array::from_iter_values(
+                (0..allocation / std::mem::size_of::<f64>()).map(|at| at as f64),
+            );
+            let input = || {
+                evaluated_array_chunk_of(
+                    &schema,
+                    named_metric("x", "a"),
+                    0,
+                    values.slice(0, LEN),
+                    true,
+                )
+            };
+            let pool = bounded_pool(allocation + allocation / 2);
+            let mut execution = executor(&tree, Arc::clone(&pool));
+            let x = execution.state().input_ids(0).next().unwrap();
+            let y = execution.state().input_ids(1).next().unwrap();
+            execution.push_evaluated(x, input()).unwrap();
+            assert!(execution.next_chunk().unwrap().is_none());
+            execution
+                .push_evaluated(
+                    y,
+                    evaluated_chunk_of(
+                        &schema,
+                        named_metric("y", "b"),
+                        0,
+                        vec![Some(2.0); POINTS],
+                        true,
+                    ),
+                )
+                .unwrap();
+            let constrained: Vec<_> = execution
+                .finish()
+                .unwrap()
+                .iter()
+                .flat_map(sample_values)
+                .collect();
+            assert_eq!(constrained, answered[..LEN]);
+            drop(execution);
+            assert_eq!(pool.reserved(), 0);
+
+            let pool = bounded_pool(allocation / 2);
+            let mut execution = executor(&tree, Arc::clone(&pool));
+            let x = execution.state().input_ids(0).next().unwrap();
+            let error = execution.push_evaluated(x, input()).unwrap_err();
+            assert!(is_resources_exhausted(&error), "{error}");
+            drop(execution);
+            assert_eq!(pool.reserved(), 0);
+        }
     }
 }
 
@@ -15757,103 +15806,4 @@ fn a_held_chunk_is_released_as_the_broadcast_hands_it_on() {
     assert_eq!(chunks.len(), SERIES);
     drop(execution);
     assert_eq!(pool.reserved(), 0);
-}
-
-/// Runs `build` over one slice of an 8 MiB allocation that the node holds while `scalar(y)` is
-/// pending: within `ALLOCATION + ALLOCATION / 2` the fold bills that allocation once and answers
-/// `answer`, and below the allocation the slice keeps resident the input is still refused.
-fn assert_held_slice_is_folded_once(
-    build: fn(&Arc<EvalGrid>) -> NativeNode,
-    answer: fn(f64) -> f64,
-) {
-    const POINTS: usize = 8;
-    const ALLOCATION: usize = 8 << 20;
-    let grid = grid(0, 1_000, POINTS as u64);
-    let schema = evaluated_schema(Arc::clone(&grid));
-    // Small slices of one 8 MiB allocation, each slice keeping the whole allocation resident.
-    let values = Float64Array::from_iter_values(
-        (0..ALLOCATION / std::mem::size_of::<f64>()).map(|at| at as f64),
-    );
-    let expected: Vec<Option<f64>> = (0..POINTS).map(|at| Some(answer(at as f64))).collect();
-    let vector_chunk = || {
-        evaluated_array_chunk_of(
-            &schema,
-            named_metric("x", "a"),
-            0,
-            values.slice(0, POINTS),
-            true,
-        )
-    };
-    let scalar_chunk = || {
-        evaluated_chunk_of(
-            &schema,
-            named_metric("y", "b"),
-            0,
-            vec![Some(2.0); POINTS],
-            true,
-        )
-    };
-    let tree = NativeTree::try_new(build(&grid)).unwrap();
-    let pool = bounded_pool(ALLOCATION + ALLOCATION / 2);
-    let mut execution = executor(&tree, Arc::clone(&pool));
-    let x = execution.state().input_ids(0).next().unwrap();
-    let y = execution.state().input_ids(1).next().unwrap();
-    execution.push_evaluated(x, vector_chunk()).unwrap();
-    assert!(
-        execution.next_chunk().unwrap().is_none(),
-        "the vector slice waits for the scalar"
-    );
-    execution.push_evaluated(y, scalar_chunk()).unwrap();
-    let chunks = execution.finish().unwrap();
-    assert_eq!(chunks.len(), 1);
-    let answered: Vec<Option<f64>> = chunks.iter().flat_map(sample_values).collect();
-    assert_eq!(answered, expected);
-    drop(execution);
-    assert_eq!(
-        pool.reserved(),
-        0,
-        "the held slice and its answer are released"
-    );
-
-    // Below the allocation the slice keeps resident: refused, and nothing stays reserved.
-    let pool = bounded_pool(ALLOCATION / 2);
-    let mut execution = executor(&tree, Arc::clone(&pool));
-    let x = execution.state().input_ids(0).next().unwrap();
-    let error = execution.push_evaluated(x, vector_chunk()).unwrap_err();
-    assert!(is_resources_exhausted(&error), "{error}");
-    drop(execution);
-    assert_eq!(pool.reserved(), 0);
-}
-
-/// `clamp_min(x, scalar(y))`, `y` = 2, over a slice held while the scalar is pending.
-#[test]
-fn a_parameterized_map_folds_a_held_slice_with_one_billing_of_its_allocation() {
-    assert_held_slice_is_folded_once(
-        |grid| {
-            parameterized(
-                evaluated_input(Arc::clone(grid)),
-                ParameterizedOp::ClampMin,
-                vec![scalar_of(evaluated_input_with_source_index(
-                    Arc::clone(grid),
-                    1,
-                ))],
-            )
-        },
-        |x| x.max(2.0),
-    );
-}
-
-/// `x * scalar(y)`, `y` = 2, over a slice held while the scalar is pending.
-#[test]
-fn a_broadcast_folds_a_held_slice_with_one_billing_of_its_allocation() {
-    assert_held_slice_is_folded_once(
-        |grid| {
-            scalar_binary(
-                evaluated_input(Arc::clone(grid)),
-                scalar_of(evaluated_input_with_source_index(Arc::clone(grid), 1)),
-                binary_matching(BinaryOp::Mul),
-            )
-        },
-        |x| x * 2.0,
-    );
 }

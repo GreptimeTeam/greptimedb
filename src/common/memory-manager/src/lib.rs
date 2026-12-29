@@ -28,6 +28,7 @@ mod policy;
 #[cfg(test)]
 mod tests;
 
+pub use allocator_api2::vec as track_vec;
 pub use error::{Error, Result};
 pub use granularity::PermitGranularity;
 pub use guard::MemoryGuard;
