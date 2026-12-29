@@ -34,7 +34,7 @@ use crate::native::plan::{
 };
 use crate::range_eval::RangeFunction;
 use crate::select::{MatchOp, SortOrder};
-use crate::vector_match::{BinaryOp, Cardinality, FillValues, MatchingLabels, SetOp};
+use crate::vector_match::{Cardinality, FillValues, MatchingLabels, SetOp};
 
 /// The path the runtime registers a tree's root node under; descendants append the segments of
 /// [`child_segments`].
@@ -213,7 +213,7 @@ fn describe(node: &NativeNode) -> String {
         ),
         NativeExpr::Binary { matching, .. } => format!(
             "{}{} {} {}{}",
-            binary_op(matching.op),
+            matching.op,
             if matching.return_bool { " bool" } else { "" },
             matching_labels(&matching.labels),
             match &matching.cardinality {
@@ -397,25 +397,6 @@ fn math_op(op: &MathOp) -> String {
         MathOp::ClampMin { min } => format!("clamp_min {min}"),
         MathOp::ClampMax { max } => format!("clamp_max {max}"),
         MathOp::Date(function) => function.name().to_string(),
-    }
-}
-
-/// The PromQL symbol of a binary operator.
-fn binary_op(op: BinaryOp) -> &'static str {
-    match op {
-        BinaryOp::Add => "+",
-        BinaryOp::Sub => "-",
-        BinaryOp::Mul => "*",
-        BinaryOp::Div => "/",
-        BinaryOp::Mod => "%",
-        BinaryOp::Pow => "^",
-        BinaryOp::Atan2 => "atan2",
-        BinaryOp::Eq => "==",
-        BinaryOp::Ne => "!=",
-        BinaryOp::Gt => ">",
-        BinaryOp::Lt => "<",
-        BinaryOp::Ge => ">=",
-        BinaryOp::Le => "<=",
     }
 }
 

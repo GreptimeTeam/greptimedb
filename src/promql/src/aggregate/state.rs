@@ -39,10 +39,11 @@ use datatypes::series::samples::{Series, SeriesSchema};
 use datatypes::series::time::{GridSpan, TimeAxis};
 
 use crate::aggregate::{
-    AggregateOp, BLOCK_POINTS, FloatAggregator, FloatState, Group, HistogramAccumulator,
+    AggregateOp, BLOCK_POINTS, FloatAggregator, FloatState, Group, Grouping, HistogramAccumulator,
     HistogramEvidence, LabelKey, accumulator_bytes, block_bytes, btree_backing_bytes,
-    evidence_summary, finish_groups, finish_groups_budgeted, hash_map_backing_bytes,
-    histogram_backing_bytes, label_key, metric_bytes, next_hash_capacity, state_seen,
+    evidence_summary, finish_groups, finish_groups_budgeted, grouping_labels,
+    grouping_labels_budgeted, hash_map_backing_bytes, histogram_backing_bytes, label_key,
+    metric_bytes, next_hash_capacity, state_seen,
 };
 use crate::functions::kahan_inc;
 
@@ -378,17 +379,23 @@ fn key_workspace_bytes(metric: &SeriesLabels) -> usize {
 }
 
 /// Merges the partial states of one aggregation into its result. Groups are keyed by their full
-/// label set and keep their first-arrival order.
+/// label set, the group key a `Partial` exports, and keep their first-arrival order.
 pub struct FloatMerger {
     schema: Arc<SeriesSchema>,
     op: AggregateOp,
+    /// A `without` grouping, whose result labels drop what its key keeps ([`grouping_labels`]).
+    without: bool,
     group_index: HashMap<LabelKey, usize>,
     groups: Vec<Group>,
     retained: usize,
 }
 
 impl FloatMerger {
-    pub fn try_new(schema: &Arc<SeriesSchema>, op: AggregateOp) -> Result<Self> {
+    pub fn try_new(
+        schema: &Arc<SeriesSchema>,
+        op: AggregateOp,
+        grouping: Grouping<'_>,
+    ) -> Result<Self> {
         if schema.eval_grid.is_none() {
             return Err(DataFusionError::Execution(
                 "Aggregate requires an evaluated grid".into(),
@@ -397,6 +404,7 @@ impl FloatMerger {
         Ok(Self {
             schema: schema.clone(),
             op,
+            without: matches!(grouping, Grouping::Without(_)),
             group_index: HashMap::new(),
             groups: Vec::new(),
             retained: 0,
@@ -816,15 +824,21 @@ impl FloatMerger {
 
     /// The result of every group, in the order the groups first arrived.
     pub fn finish(self) -> Result<Vec<Series>> {
-        finish_groups(self.schema, self.op, self.groups)
+        let schema = Arc::clone(&self.schema);
+        let output = finish_groups(self.schema, self.op, self.groups)?;
+        grouping_labels(self.without, &schema, output)
     }
 
     /// [`Self::finish`], admitting the result on top of what the merge still holds.
     pub(crate) fn finish_budgeted(
         self,
-        budget: impl FnMut(usize) -> Result<()>,
+        mut budget: impl FnMut(usize) -> Result<()>,
     ) -> Result<Vec<Series>> {
-        finish_groups_budgeted(self.schema, self.op, self.groups, self.retained, budget)
+        let schema = Arc::clone(&self.schema);
+        let retained = self.retained;
+        let output =
+            finish_groups_budgeted(self.schema, self.op, self.groups, retained, &mut budget)?;
+        grouping_labels_budgeted(self.without, &schema, output, retained, budget)
     }
 }
 
@@ -1302,8 +1316,8 @@ mod tests {
         ] {
             let wire = AggregateStateSchema::try_new(kind, vec![StateComponent::Value]).unwrap();
             let metric = SeriesLabels::try_new(Some("m".into()), vec![]).unwrap();
-            let mut scalar = FloatMerger::try_new(&schema, op).unwrap();
-            let mut candidate = FloatMerger::try_new(&schema, op).unwrap();
+            let mut scalar = FloatMerger::try_new(&schema, op, Grouping::By(&[])).unwrap();
+            let mut candidate = FloatMerger::try_new(&schema, op, Grouping::By(&[])).unwrap();
             let mut budget = |_| Ok(());
             for (spans, values) in &inputs {
                 let time = TimeAxis::from_grid_spans(grid.clone(), spans.clone()).unwrap();
@@ -1379,7 +1393,8 @@ mod tests {
             fields: fields_batch(),
             kind: AggregateStateKind::Sum,
         };
-        let mut merger = FloatMerger::try_new(&schema, AggregateOp::Sum).unwrap();
+        let mut merger =
+            FloatMerger::try_new(&schema, AggregateOp::Sum, Grouping::By(&[])).unwrap();
         merger.merge_row(&row, |_| Ok(())).unwrap();
         let merged = merger.finish().unwrap();
         assert_eq!(merged.len(), 1, "one group, one series");

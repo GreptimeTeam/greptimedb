@@ -278,11 +278,11 @@ pub fn extract_primary_key_range(
     min.zip(max)
 }
 
-/// Returns exact time-index bounds with the unit stored in this SST.
-pub fn extract_time_range(
+/// Resolves the physical leaf index and stored [`TimeUnit`] of `time_index` in `parquet_meta`.
+pub(crate) fn time_index_leaf_and_unit(
     parquet_meta: &ParquetMetaData,
     time_index: &ColumnMetadata,
-) -> Option<FileTimeRange> {
+) -> Option<(usize, TimeUnit)> {
     let name = &time_index.column_schema.name;
     let file = parquet_meta.file_metadata();
     let index = top_level_leaf_index(file.schema_descr(), name, Type::INT64)?;
@@ -308,6 +308,15 @@ pub fn extract_time_range(
         }
         _ => return None,
     };
+    Some((index, unit))
+}
+
+/// Returns exact time-index bounds with the unit stored in this SST.
+pub fn extract_time_range(
+    parquet_meta: &ParquetMetaData,
+    time_index: &ColumnMetadata,
+) -> Option<FileTimeRange> {
+    let (index, unit) = time_index_leaf_and_unit(parquet_meta, time_index)?;
     if time_index.column_schema.data_type.as_timestamp()?.unit() != unit {
         return None;
     }

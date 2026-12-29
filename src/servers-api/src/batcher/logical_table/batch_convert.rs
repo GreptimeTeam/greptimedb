@@ -16,16 +16,18 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use arrow::array::UInt32Array;
+use arrow::array::{UInt32Array, UInt64Array};
 use arrow::compute::concat_batches;
 use arrow::datatypes::{DataType as ArrowDataType, Field, Schema as ArrowSchema};
 use arrow::record_batch::RecordBatch;
 use common_query::prelude::{greptime_timestamp, greptime_value};
-use mito_codec::batch_modifier::{TagColumnInfo, modify_batch_sparse};
+use mito_codec::batch_modifier::{TagColumnInfo, modify_batch_sparse_with_tsids};
 use mito_codec::tsid::TsidHash;
 use smallvec::SmallVec;
 use snafu::{OptionExt, ResultExt, ensure};
-use store_api::metric_engine_consts::DATA_SCHEMA_TABLE_ID_COLUMN_NAME;
+use store_api::metric_engine_consts::{
+    DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME,
+};
 use table::metadata::TableId;
 
 use crate::error;
@@ -97,7 +99,8 @@ pub struct TableBatch {
 ///   TSID and sparse primary-key encoding.
 /// - `SmallVec<[usize; 3]>`: indices of columns copied into the physical batch
 ///   after `__primary_key`, ordered as `[greptime_timestamp, greptime_value,
-///   partition_tag_columns...]`.
+///   partition_tag_columns...]`. Partition tags stay in the payload so routing
+///   can be rebuilt after a repartition.
 pub(in crate::batcher::logical_table) fn columns_taxonomy(
     batch_schema: &Arc<ArrowSchema>,
     table_name: &str,
@@ -200,6 +203,8 @@ pub(in crate::batcher::logical_table) fn columns_taxonomy(
 /// and applies sparse primary key modification. On success, each input batch has
 /// one corresponding output batch, preserving table/batch order and each batch's
 /// row count and row order.
+/// If the partition rule references `__tsid`, the second result contains one TSID
+/// per row in the concatenated output, in table, batch and row order. Otherwise it is `None`.
 ///
 /// `tsid_hash` must be the hash the target data region stores its `__tsid` with.
 pub(in crate::batcher::logical_table) fn transform_logical_batches_to_physical(
@@ -207,9 +212,12 @@ pub(in crate::batcher::logical_table) fn transform_logical_batches_to_physical(
     name_to_ids: &HashMap<String, u32>,
     partition_columns_set: &HashSet<&str>,
     tsid_hash: TsidHash,
-) -> Result<Vec<RecordBatch>> {
+) -> Result<(Vec<RecordBatch>, Option<UInt64Array>)> {
     let mut modified_batches: Vec<RecordBatch> =
         Vec::with_capacity(table_batches.iter().map(|b| b.batches.len()).sum());
+    let mut routing_tsids = partition_columns_set
+        .contains(DATA_SCHEMA_TSID_COLUMN_NAME)
+        .then(|| Vec::with_capacity(table_batches.iter().map(|table| table.row_count).sum()));
 
     let mut modify_elapsed = Duration::ZERO;
     let mut columns_taxonomy_elapsed = Duration::ZERO;
@@ -229,10 +237,10 @@ pub(in crate::batcher::logical_table) fn transform_logical_batches_to_physical(
             )?;
 
             columns_taxonomy_elapsed += start.elapsed();
-            let modified = {
+            let (modified, tsids, _) = {
                 let start = Instant::now();
                 // The schema of modified batch is: __primary_key, timestamp, value, other partition columns...
-                let batch = modify_batch_sparse(
+                let batch = modify_batch_sparse_with_tsids(
                     batch.clone(),
                     table_id,
                     &tag_columns,
@@ -243,6 +251,9 @@ pub(in crate::batcher::logical_table) fn transform_logical_batches_to_physical(
                 batch
             };
 
+            if let Some(values) = &mut routing_tsids {
+                values.extend_from_slice(tsids.values());
+            }
             modified_batches.push(modified);
         }
     }
@@ -260,7 +271,7 @@ pub(in crate::batcher::logical_table) fn transform_logical_batches_to_physical(
             err_msg: "No batches can be transformed during pending flush",
         }
     );
-    Ok(modified_batches)
+    Ok((modified_batches, routing_tsids.map(UInt64Array::from)))
 }
 
 /// Concatenates all modified batches into a single large batch.
@@ -552,7 +563,7 @@ mod tests {
 
         let name_to_ids = HashMap::from([("tag1".to_string(), 1)]);
         let partition_columns = HashSet::new();
-        let modified = transform_logical_batches_to_physical(
+        let (modified, _) = transform_logical_batches_to_physical(
             &table_batches,
             &name_to_ids,
             &partition_columns,
@@ -617,7 +628,7 @@ mod tests {
 
         let name_to_ids = HashMap::from([("tag1".to_string(), 1), ("tag2".to_string(), 2)]);
         let partition_columns = HashSet::new();
-        let modified = transform_logical_batches_to_physical(
+        let (modified, _) = transform_logical_batches_to_physical(
             &table_batches,
             &name_to_ids,
             &partition_columns,

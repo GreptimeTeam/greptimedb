@@ -15,7 +15,9 @@
 use std::sync::{Arc, Weak};
 
 use arrow_schema::SchemaRef as ArrowSchemaRef;
-use common_catalog::consts::INFORMATION_SCHEMA_KEY_COLUMN_USAGE_TABLE_ID;
+use common_catalog::consts::{
+    INFORMATION_SCHEMA_KEY_COLUMN_USAGE_TABLE_ID, INFORMATION_SCHEMA_NAME,
+};
 use common_error::ext::BoxedError;
 use common_recordbatch::adapter::RecordBatchStreamAdapter;
 use common_recordbatch::{RecordBatch, SendableRecordBatchStream};
@@ -28,6 +30,7 @@ use datatypes::schema::{ColumnSchema, Schema, SchemaRef};
 use datatypes::value::Value;
 use datatypes::vectors::{StringVector, StringVectorBuilder, UInt32VectorBuilder};
 use futures_util::TryStreamExt;
+use session::context::QueryContextRef;
 use snafu::{OptionExt, ResultExt};
 use store_api::storage::{ScanRequest, TableId};
 
@@ -40,6 +43,7 @@ use crate::system_schema::information_schema::{
     InformationSchemaTableScope, InformationTable, KEY_COLUMN_USAGE, Predicates,
     primary_key_encoding_index_type,
 };
+use crate::system_schema::visibility::{MetadataObject, RowVisibility};
 
 pub const CONSTRAINT_SCHEMA: &str = "constraint_schema";
 pub const CONSTRAINT_NAME: &str = "constraint_name";
@@ -70,6 +74,18 @@ pub(crate) const CONSTRAINT_NAME_FULLTEXT_INDEX: &str = "FULLTEXT INDEX";
 /// Skipping index name
 pub(crate) const CONSTRAINT_NAME_SKIPPING_INDEX: &str = "SKIPPING INDEX";
 
+/// HLL index name.
+#[cfg(feature = "enterprise")]
+pub(crate) const CONSTRAINT_NAME_HLL_INDEX: &str = "HLL INDEX";
+
+/// KLL index name.
+#[cfg(feature = "enterprise")]
+pub(crate) const CONSTRAINT_NAME_KLL_INDEX: &str = "KLL INDEX";
+
+/// MG index name.
+#[cfg(feature = "enterprise")]
+pub(crate) const CONSTRAINT_NAME_MG_INDEX: &str = "MG INDEX";
+
 /// The virtual table implementation for `information_schema.KEY_COLUMN_USAGE`.
 ///
 /// Provides an extra column `greptime_index_type` for the index type of the key column.
@@ -78,14 +94,20 @@ pub(super) struct InformationSchemaKeyColumnUsage {
     schema: SchemaRef,
     catalog_name: String,
     catalog_manager: Weak<dyn CatalogManager>,
+    query_ctx: Option<QueryContextRef>,
 }
 
 impl InformationSchemaKeyColumnUsage {
-    pub(super) fn new(catalog_name: String, catalog_manager: Weak<dyn CatalogManager>) -> Self {
+    pub(super) fn with_query_ctx(
+        catalog_name: String,
+        catalog_manager: Weak<dyn CatalogManager>,
+        query_ctx: Option<QueryContextRef>,
+    ) -> Self {
         Self {
             schema: Self::schema(),
             catalog_name,
             catalog_manager,
+            query_ctx,
         }
     }
 
@@ -145,6 +167,7 @@ impl InformationSchemaKeyColumnUsage {
             self.schema.clone(),
             self.catalog_name.clone(),
             self.catalog_manager.clone(),
+            self.query_ctx.clone(),
         )
     }
 }
@@ -196,6 +219,7 @@ struct InformationSchemaKeyColumnUsageBuilder {
     schema: SchemaRef,
     catalog_name: String,
     catalog_manager: Weak<dyn CatalogManager>,
+    query_ctx: Option<QueryContextRef>,
 
     constraint_catalog: StringVectorBuilder,
     constraint_schema: StringVectorBuilder,
@@ -215,11 +239,13 @@ impl InformationSchemaKeyColumnUsageBuilder {
         schema: SchemaRef,
         catalog_name: String,
         catalog_manager: Weak<dyn CatalogManager>,
+        query_ctx: Option<QueryContextRef>,
     ) -> Self {
         Self {
             schema,
             catalog_name,
             catalog_manager,
+            query_ctx,
             constraint_catalog: StringVectorBuilder::with_capacity(INIT_CAPACITY),
             constraint_schema: StringVectorBuilder::with_capacity(INIT_CAPACITY),
             constraint_name: StringVectorBuilder::with_capacity(INIT_CAPACITY),
@@ -241,6 +267,12 @@ impl InformationSchemaKeyColumnUsageBuilder {
             .catalog_manager
             .upgrade()
             .context(UpgradeWeakCatalogManagerRefSnafu)?;
+        let visibility = RowVisibility::for_scan(
+            catalog_manager.as_ref(),
+            self.query_ctx.as_ref(),
+            &catalog_name,
+            INFORMATION_SCHEMA_NAME,
+        )?;
         let predicates = Predicates::from_scan_request(&request);
 
         for schema_name in catalog_manager.schema_names(&catalog_name, None).await? {
@@ -248,6 +280,13 @@ impl InformationSchemaKeyColumnUsageBuilder {
 
             while let Some(table) = stream.try_next().await? {
                 let table_info = table.table_info();
+                if !visibility.is_visible(MetadataObject::table(
+                    &catalog_name,
+                    &schema_name,
+                    &table_info,
+                ))? {
+                    continue;
+                }
                 let table_name = &table_info.name;
                 let keys = &table_info.meta.primary_key_indices;
                 let schema = table.schema();

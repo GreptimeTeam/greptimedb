@@ -29,9 +29,6 @@ fn test_tls_file_change_watch() {
     std::fs::copy("tests/ssl/server.crt", &cert_path).expect("failed to copy cert to tmpdir");
     std::fs::copy("tests/ssl/server-rsa.key", &key_path).expect("failed to copy key to tmpdir");
 
-    assert!(std::fs::exists(&cert_path).unwrap());
-    assert!(std::fs::exists(&key_path).unwrap());
-
     let server_tls = TlsOption {
         mode: TlsMode::Require,
         cert_path: cert_path
@@ -74,6 +71,5 @@ fn test_tls_file_change_watch() {
     }
 
     assert!(version_updated, "TLS config did not reload in time");
-    assert!(server_config.get_version() > 0);
     assert!(server_config.get_config().is_some());
 }

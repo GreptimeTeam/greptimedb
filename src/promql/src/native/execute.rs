@@ -1690,23 +1690,14 @@ struct VectorRuntime {
 impl VectorRuntime {
     /// Validates the operation's grouping against `schema`.
     fn try_new(op: BoundVectorOp, schema: Arc<SeriesSchema>) -> Result<Self> {
-        // These operations group by labels only; a `by` naming a value field would wrongly merge
-        // groups.
-        let bound_grouping = match &op {
-            BoundVectorOp::TopK { group, .. }
-            | BoundVectorOp::LimitK { group, .. }
-            | BoundVectorOp::CountValues { group, .. } => Some(group),
-            _ => None,
-        };
-        if let Some(group) = bound_grouping {
-            let names = group.names();
-            let grouping = group.kernel(&names);
-            match &op {
-                BoundVectorOp::CountValues { label, .. } => {
-                    aggregate::validate_count_values(&schema, label, grouping)?
-                }
-                _ => aggregate::validate_vector_grouping(&schema, grouping)?,
+        match &op {
+            BoundVectorOp::CountValues { label, .. } => {
+                aggregate::validate_count_values(&schema, label)?
             }
+            BoundVectorOp::TopK { .. } | BoundVectorOp::LimitK { .. } => {
+                aggregate::validate_vector_grouping(&schema)?
+            }
+            _ => {}
         }
         Ok(Self {
             op,
@@ -1972,20 +1963,32 @@ fn vector_workspace_bytes(op: &BoundVectorOp, schema: &SeriesSchema, series: &[S
                 },
             );
         }
-        BoundVectorOp::CountValues { .. } => {
+        BoundVectorOp::CountValues { group, .. } => {
             let label = std::mem::size_of::<(Arc<str>, Arc<str>)>();
             // A 17-digit value with sign, point and exponent. Large magnitudes formatted in full
             // can be longer.
             let value = 24;
-            let group = std::mem::size_of::<Vec<f64>>()
+            let group_bytes = std::mem::size_of::<Vec<f64>>()
                 + fields * std::mem::size_of::<f64>()
                 + std::mem::size_of::<Series>()
                 + fields * std::mem::size_of::<Samples>();
-            return series.iter().fold(0usize, |total, item| {
+            let groups = series.iter().fold(0usize, |total, item| {
                 let labels = 2 * (item.metric.tags().len() + 2) * label + value;
                 let samples = item.time.len().saturating_mul(fields);
-                total.saturating_add(samples.saturating_mul(group + labels))
+                total.saturating_add(samples.saturating_mul(group_bytes + labels))
             });
+            // `without` results apart only by `__type__`/`__unit__` merge after counting. Each
+            // sample is one row of one result, so samples bound both the results and their rows.
+            let merge = match group {
+                Grouping::Without(_) => {
+                    let samples = series.iter().fold(0usize, |samples, item| {
+                        samples.saturating_add(item.time.len().saturating_mul(fields))
+                    });
+                    merge_workspace_bytes(samples, samples, fields)
+                }
+                Grouping::By(_) => 0,
+            };
+            return groups.saturating_add(merge);
         }
         BoundVectorOp::TopK { .. }
         | BoundVectorOp::LimitK { .. }
@@ -2304,7 +2307,9 @@ fn histogram_output_bytes(series: &Series) -> usize {
 const HISTOGRAM_ROW_HEADER_BYTES: usize =
     7 * std::mem::size_of::<i64>() + 7 * std::mem::size_of::<u32>();
 
-/// The last (inclusive) timestamp of `spec`. [`GridSpec::try_new`] guarantees it fits `i64`.
+/// The last (inclusive) timestamp of `spec`, which must name at least one point.
+///
+/// A grid of no points has no last timestamp; callers never pass one here.
 fn grid_end_ms(spec: GridSpec) -> i64 {
     (i128::from(spec.start_ms) + i128::from(spec.step_ms) * (i128::from(spec.len) - 1)) as i64
 }
@@ -5860,9 +5865,7 @@ fn map_chunk(
                     admit(rewrite.written_bytes(&metric))?;
                     rewrite.apply(&mut metric)?;
                 }
-                MapOp::Math(_) => metric = drop_metric_name(&metric)?,
-                // `simpleHistogramFunc` drops only the name, not the type and unit.
-                MapOp::Histogram(_) => metric.remove("__name__"),
+                MapOp::Math(_) | MapOp::Histogram(_) => metric = drop_metric_name(&metric)?,
             }
         }
         let empty = no_row_series(schema, &series, metric)?;

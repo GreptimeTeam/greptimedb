@@ -482,3 +482,42 @@ async fn test_acquire_additional_unlimited() {
     assert_eq!(guard.granted_bytes(), 1000 * PERMIT_GRANULARITY_BYTES);
     assert_eq!(manager.used_bytes(), 1000 * PERMIT_GRANULARITY_BYTES);
 }
+
+#[test]
+fn test_split_off_preserves_permits_until_each_guard_is_dropped() {
+    let unit = PERMIT_GRANULARITY_BYTES;
+    let manager = MemoryManager::new(3 * unit, NoOpMetrics);
+    let mut guard = manager.try_acquire(3 * unit).unwrap();
+    assert!(guard.split_off(3 * unit + 1).is_none());
+    assert_eq!(guard.granted_bytes(), 3 * unit);
+
+    let mut part = guard.split_off(unit + 1).unwrap();
+    assert_eq!(guard.granted_bytes(), unit);
+    assert_eq!(part.granted_bytes(), 2 * unit);
+    assert_eq!(manager.used_bytes(), 3 * unit);
+    assert!(manager.try_acquire(1).is_none());
+    drop(guard);
+    assert_eq!(manager.available_bytes(), unit);
+
+    let all = part.split_off(2 * unit).unwrap();
+    assert_eq!(part.granted_bytes(), 0);
+    drop(part);
+    assert_eq!(manager.used_bytes(), 2 * unit);
+    drop(all);
+    assert_eq!(manager.available_bytes(), 3 * unit);
+}
+
+#[test]
+fn test_split_off_unlimited_tracks_exact_bytes() {
+    let manager = MemoryManager::new(0, NoOpMetrics);
+    let mut grant = manager.try_acquire(37).unwrap();
+    assert_eq!(grant.split_off(0).unwrap().granted_bytes(), 0);
+    let part = grant.split_off(9).unwrap();
+    assert_eq!(part.granted_bytes(), 9);
+    assert!(grant.split_off(29).is_none());
+    assert_eq!(manager.used_bytes(), 37);
+    drop(part);
+    assert_eq!(manager.used_bytes(), 28);
+    drop(grant);
+    assert_eq!(manager.used_bytes(), 0);
+}

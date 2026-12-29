@@ -19,7 +19,6 @@ mod dyn_filter_bridge;
 mod filter_id;
 mod materialize_broadcast_join;
 mod materialize_exec;
-mod materialized_input;
 mod merge_scan;
 mod merge_sort;
 mod planner;
@@ -27,8 +26,12 @@ mod predicate_extractor;
 mod region_pruner;
 mod remote_dyn_filter_receiver;
 mod remote_dyn_filter_registry;
+mod scan_bounds;
 
 pub use analyzer::{DistPlannerAnalyzer, DistPlannerOptions};
+pub use common_query::logical_plan::MergeScanLogicalPlan;
+pub(crate) use common_query::logical_plan::{MaterializedInput, RemoteDynFilterProducerId};
+pub(crate) use commutativity::requires_single_region_route;
 #[cfg(test)]
 pub(crate) use commutativity::{Categorizer, Commutativity};
 #[cfg(test)]
@@ -39,14 +42,13 @@ pub(crate) use dist_join_planner::{
 };
 #[cfg(test)]
 pub(crate) use filter_id::FilterFingerprint;
-pub(crate) use filter_id::{FilterId, RemoteDynFilterProducerId};
+pub(crate) use filter_id::FilterId;
 pub(crate) use materialize_broadcast_join::MaterializeBroadcastJoin;
 pub(crate) use materialize_exec::{BroadcastMaterializeError, MaterializeExec};
-pub(crate) use materialized_input::MaterializedInput;
-pub use merge_scan::{MergeScanExec, MergeScanLogicalPlan};
+pub use merge_scan::MergeScanExec;
 pub(crate) use merge_sort::{MergeSortExec, MergeSortLogicalPlan};
-pub(crate) use planner::table_series_disjoint;
 pub use planner::{DistExtensionPlanner, MergeSortExtensionPlanner};
+pub(crate) use planner::{physical_route_single_region, table_series_disjoint};
 pub(crate) use predicate_extractor::PredicateExtractor;
 pub use region_pruner::ConstraintPruner;
 pub use remote_dyn_filter_receiver::{
@@ -56,4 +58,12 @@ pub use remote_dyn_filter_receiver::{
 pub use remote_dyn_filter_registry::{
     DynFilterEntry, DynFilterRegistryManager, EntryRegistration, QueryDynFilterRegistry,
     RemoteDynFilterRegistryLease, Subscriber, SubscriberRegistration,
+};
+pub(crate) use scan_bounds::build_join_scan_bounds_query_scope;
+pub use scan_bounds::{
+    DEFAULT_JOIN_SCAN_BOUNDS_MAX_CONCURRENT_PEERS, DEFAULT_JOIN_SCAN_BOUNDS_MAX_WORK_UNITS,
+    DEFAULT_JOIN_SCAN_BOUNDS_TIMEOUT, ExtractedScanBoundsPlan, JoinScanBoundsOptions,
+    extract_scan_bounds_subplan, group_regions_by_peer_single_route,
+    merge_all_or_nothing_region_bounds, query_context_has_read_fences,
+    remote_plan_preserves_scan_upper_bound,
 };

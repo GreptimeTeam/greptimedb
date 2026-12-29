@@ -22,7 +22,7 @@ use bytes::Bytes;
 use snafu::ResultExt;
 use tokio::sync::mpsc;
 
-use crate::cache::columnar::ObjectReader;
+use crate::cache::columnar::{ObjectReader, SliceKind};
 use crate::error::{JoinSnafu, OpenDalSnafu, Result, SerdeJsonSnafu};
 use crate::series_index::artifact_writer::Outputs;
 use crate::series_index::columnar::codec::{self, Compression, Cursor, put_u64, put_varint};
@@ -179,7 +179,10 @@ impl CatalogReader<'_> {
             )?;
             data.slice(offset as usize..(offset + len) as usize)
         } else {
-            self.reader.read(range).await.context(OpenDalSnafu)?
+            self.reader
+                .read(SliceKind::Metadata, range)
+                .await
+                .context(OpenDalSnafu)?
         };
         require(bytes.len() as u64 == len, "truncated series catalog")?;
         Ok(bytes)

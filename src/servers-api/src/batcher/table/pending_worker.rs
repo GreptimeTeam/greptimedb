@@ -73,14 +73,16 @@ pub(in crate::batcher::table) fn start_worker(
     notifier: FlowNotifier,
     idle_timeout: Duration,
 ) {
+    // Subscribe before spawning so a shutdown sent before the worker's first poll is not missed.
+    let mut shutdown_rx = shutdown.subscribe();
     spawn_global(async move {
         let mut pending = PendingCore::new(flush_policy);
         let mut identity: Option<BatchIdentity> = None;
         // Handles are retained only for the table identity and schema transition barrier. Dropping
         // them on shutdown detaches writes, matching the Prom worker contract.
         let mut flushes: Vec<JoinHandle<()>> = Vec::new();
-        let mut shutdown_rx = shutdown.subscribe();
         let mut closing = false;
+        let mut shutting_down = false;
         let idle_timer = sleep_until(Instant::now() + idle_timeout);
         tokio::pin!(idle_timer);
         loop {
@@ -92,7 +94,7 @@ pub(in crate::batcher::table) fn start_worker(
                             let next_identity = BatchIdentity::new(&batch);
                             if identity.as_ref().is_some_and(|identity| *identity != next_identity) {
                                 if let Some(old) = drain_batch(&mut pending, None)
-                                    && let Some(task) = spawn_flush(old, &flush_limiter, inserter.clone(), notifier.clone()).await {
+                                    && let Some(task) = dispatch_flush(old, &mut shutting_down, &mut shutdown_rx, &mut rx, &flush_limiter, inserter.clone(), notifier.clone()).await {
                                     flushes.push(task);
                                 }
                                 // Finish writes from the previous table definition before switching.
@@ -126,17 +128,27 @@ pub(in crate::batcher::table) fn start_worker(
                     idle_timer.as_mut().reset(Instant::now() + idle_timeout);
                     None
                 }
-                _ = shutdown_rx.recv() => {
-                    if let Some(batch) = drain_batch(&mut pending, None) {
-                        flush_batch(batch, inserter.clone(), notifier.clone()).await;
-                    }
-                    break;
+                _ = shutdown_rx.recv(), if !shutting_down => {
+                    // Queued submissions were already admitted, and some may be
+                    // acknowledged. Drain them; `None` flushes the remainder.
+                    rx.close();
+                    closing = true;
+                    shutting_down = true;
+                    None
                 }
             };
             if let Some(batch) = batch {
                 flushes.retain(|task| !task.is_finished());
-                if let Some(task) =
-                    spawn_flush(batch, &flush_limiter, inserter.clone(), notifier.clone()).await
+                if let Some(task) = dispatch_flush(
+                    batch,
+                    &mut shutting_down,
+                    &mut shutdown_rx,
+                    &mut rx,
+                    &flush_limiter,
+                    inserter.clone(),
+                    notifier.clone(),
+                )
+                .await
                 {
                     flushes.push(task);
                 }
@@ -165,13 +177,32 @@ fn drain_batch(
     })
 }
 
-async fn spawn_flush(
+/// Flushes inline during shutdown instead of waiting behind in-flight flushes for a permit,
+/// including when shutdown arrives while waiting.
+async fn dispatch_flush(
     batch: Batch,
+    shutting_down: &mut bool,
+    shutdown_rx: &mut broadcast::Receiver<()>,
+    rx: &mut mpsc::Receiver<WorkerCommand>,
     limiter: &FlushLimiter,
     inserter: Arc<Inserter>,
     notifier: FlowNotifier,
 ) -> Option<JoinHandle<()>> {
-    match limiter.acquire().await {
+    if *shutting_down {
+        flush_batch(batch, inserter, notifier).await;
+        return None;
+    }
+    let permit = tokio::select! {
+        biased;
+        _ = shutdown_rx.recv() => {
+            rx.close();
+            *shutting_down = true;
+            flush_batch(batch, inserter, notifier).await;
+            return None;
+        }
+        permit = limiter.acquire() => permit,
+    };
+    match permit {
         Ok(permit) => Some(spawn_global(async move {
             let _permit = permit;
             flush_batch(batch, inserter, notifier).await;

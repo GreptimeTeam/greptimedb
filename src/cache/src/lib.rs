@@ -12,6 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! Metadata cache capacities are read at registry construction from
+//! `GREPTIMEDB_<UPPERCASE_CACHE_NAME>_MAX_ENTRIES` (for example,
+//! `GREPTIMEDB_TABLE_INFO_CACHE_MAX_ENTRIES`). Missing, invalid or zero
+//! values keep the default of 65,536 entries per cache.
+
 pub mod error;
 
 use std::hash::Hash;
@@ -35,14 +40,6 @@ const DEFAULT_CACHE_MAX_CAPACITY: u64 = 65536;
 const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 const DEFAULT_CACHE_TTI: Duration = Duration::from_secs(5 * 60);
 
-fn default_cache<K: Send + Sync + Hash + Eq + 'static, V: Send + Sync + Clone + 'static>()
--> Cache<K, V> {
-    CacheBuilder::new(DEFAULT_CACHE_MAX_CAPACITY)
-        .time_to_live(DEFAULT_CACHE_TTL)
-        .time_to_idle(DEFAULT_CACHE_TTI)
-        .build()
-}
-
 pub const FLOW_INFO_CACHE_NAME: &str = "flow_info_cache";
 pub const TABLE_INFO_CACHE_NAME: &str = "table_info_cache";
 pub const VIEW_INFO_CACHE_NAME: &str = "view_info_cache";
@@ -59,42 +56,42 @@ pub const PARTITION_INFO_CACHE_NAME: &str = "partition_info_cache";
 /// Invalidating the base layer first prevents a concurrent query from refilling a derived cache
 /// from stale metadata after that derived cache has been invalidated.
 pub fn build_datanode_layered_cache_registry(kv_backend: KvBackendRef) -> LayeredCacheRegistry {
-    let cache = CacheBuilder::new(DEFAULT_CACHE_MAX_CAPACITY).build();
+    let cache = CacheBuilder::new(cache_capacity(TABLE_SCHEMA_NAME_CACHE_NAME)).build();
     let table_id_schema_cache = Arc::new(new_table_schema_cache(
         TABLE_SCHEMA_NAME_CACHE_NAME.to_string(),
         cache,
         kv_backend.clone(),
     ));
 
-    let cache = default_cache();
+    let cache = default_cache(SCHEMA_CACHE_NAME);
     let schema_cache = Arc::new(new_schema_cache(
         SCHEMA_CACHE_NAME.to_string(),
         cache,
         kv_backend.clone(),
     ));
 
-    let cache = default_cache();
+    let cache = default_cache(TABLE_INFO_CACHE_NAME);
     let table_info_cache = Arc::new(new_table_info_cache(
         TABLE_INFO_CACHE_NAME.to_string(),
         cache,
         kv_backend.clone(),
     ));
 
-    let cache = default_cache();
+    let cache = default_cache(TABLE_NAME_CACHE_NAME);
     let table_name_cache = Arc::new(new_table_name_cache(
         TABLE_NAME_CACHE_NAME.to_string(),
         cache,
         kv_backend.clone(),
     ));
 
-    let cache = default_cache();
+    let cache = default_cache(TABLE_ROUTE_CACHE_NAME);
     let table_route_cache = Arc::new(new_table_route_cache(
         TABLE_ROUTE_CACHE_NAME.to_string(),
         cache,
         kv_backend.clone(),
     ));
 
-    let cache = default_cache();
+    let cache = default_cache(TABLE_CACHE_NAME);
     let table_cache = Arc::new(new_table_cache(
         TABLE_CACHE_NAME.to_string(),
         cache,
@@ -102,7 +99,7 @@ pub fn build_datanode_layered_cache_registry(kv_backend: KvBackendRef) -> Layere
         table_name_cache.clone(),
     ));
 
-    let cache = default_cache();
+    let cache = default_cache(PARTITION_INFO_CACHE_NAME);
     let partition_info_cache = Arc::new(new_partition_info_cache(
         PARTITION_INFO_CACHE_NAME.to_string(),
         cache,
@@ -127,16 +124,10 @@ pub fn build_datanode_layered_cache_registry(kv_backend: KvBackendRef) -> Layere
         .build()
 }
 
-/// Builds cache registry for frontend and datanode, including:
-/// - Table info cache
-/// - Table name cache
-/// - Table route cache
-/// - Table flow node cache
-/// - View cache
-/// - Schema cache
+/// Builds the base metadata caches for frontend, flownode and standalone.
 pub fn build_fundamental_cache_registry(kv_backend: KvBackendRef) -> CacheRegistry {
     // Builds table info cache
-    let cache = default_cache();
+    let cache = default_cache(TABLE_INFO_CACHE_NAME);
     let table_info_cache = Arc::new(new_table_info_cache(
         TABLE_INFO_CACHE_NAME.to_string(),
         cache,
@@ -144,7 +135,7 @@ pub fn build_fundamental_cache_registry(kv_backend: KvBackendRef) -> CacheRegist
     ));
 
     // Builds table name cache
-    let cache = default_cache();
+    let cache = default_cache(TABLE_NAME_CACHE_NAME);
     let table_name_cache = Arc::new(new_table_name_cache(
         TABLE_NAME_CACHE_NAME.to_string(),
         cache,
@@ -152,7 +143,7 @@ pub fn build_fundamental_cache_registry(kv_backend: KvBackendRef) -> CacheRegist
     ));
 
     // Builds table route cache
-    let cache = default_cache();
+    let cache = default_cache(TABLE_ROUTE_CACHE_NAME);
     let table_route_cache = Arc::new(new_table_route_cache(
         TABLE_ROUTE_CACHE_NAME.to_string(),
         cache,
@@ -160,7 +151,7 @@ pub fn build_fundamental_cache_registry(kv_backend: KvBackendRef) -> CacheRegist
     ));
 
     // Builds table flownode set cache
-    let cache = default_cache();
+    let cache = default_cache(TABLE_FLOWNODE_SET_CACHE_NAME);
     let table_flownode_set_cache = Arc::new(new_table_flownode_set_cache(
         TABLE_FLOWNODE_SET_CACHE_NAME.to_string(),
         cache,
@@ -168,11 +159,11 @@ pub fn build_fundamental_cache_registry(kv_backend: KvBackendRef) -> CacheRegist
     ));
     let flow_info_cache = Arc::new(new_flow_info_cache(
         FLOW_INFO_CACHE_NAME.to_string(),
-        default_cache(),
+        default_cache(FLOW_INFO_CACHE_NAME),
         kv_backend.clone(),
     ));
     // Builds the view info cache
-    let cache = default_cache();
+    let cache = default_cache(VIEW_INFO_CACHE_NAME);
     let view_info_cache = Arc::new(new_view_info_cache(
         VIEW_INFO_CACHE_NAME.to_string(),
         cache,
@@ -180,7 +171,7 @@ pub fn build_fundamental_cache_registry(kv_backend: KvBackendRef) -> CacheRegist
     ));
 
     // Builds schema cache
-    let cache = default_cache();
+    let cache = default_cache(SCHEMA_CACHE_NAME);
     let schema_cache = Arc::new(new_schema_cache(
         SCHEMA_CACHE_NAME.to_string(),
         cache,
@@ -189,7 +180,7 @@ pub fn build_fundamental_cache_registry(kv_backend: KvBackendRef) -> CacheRegist
 
     let table_id_schema_cache = Arc::new(new_table_schema_cache(
         TABLE_SCHEMA_NAME_CACHE_NAME.to_string(),
-        CacheBuilder::new(DEFAULT_CACHE_MAX_CAPACITY).build(),
+        CacheBuilder::new(cache_capacity(TABLE_SCHEMA_NAME_CACHE_NAME)).build(),
         kv_backend,
     ));
     CacheRegistryBuilder::default()
@@ -204,7 +195,7 @@ pub fn build_fundamental_cache_registry(kv_backend: KvBackendRef) -> CacheRegist
         .build()
 }
 
-// TODO(weny): Make the cache configurable.
+/// Adds the table and partition caches after the base caches they depend on.
 pub fn with_default_composite_cache_registry(
     builder: LayeredCacheRegistryBuilder,
 ) -> Result<LayeredCacheRegistryBuilder> {
@@ -219,7 +210,7 @@ pub fn with_default_composite_cache_registry(
     })?;
 
     // Builds table cache
-    let cache = default_cache();
+    let cache = default_cache(TABLE_CACHE_NAME);
     let table_cache = Arc::new(new_table_cache(
         TABLE_CACHE_NAME.to_string(),
         cache,
@@ -227,7 +218,7 @@ pub fn with_default_composite_cache_registry(
         table_name_cache,
     ));
 
-    let cache = default_cache();
+    let cache = default_cache(PARTITION_INFO_CACHE_NAME);
     let partition_info_cache = Arc::new(new_partition_info_cache(
         PARTITION_INFO_CACHE_NAME.to_string(),
         cache,
@@ -240,4 +231,53 @@ pub fn with_default_composite_cache_registry(
         .build();
 
     Ok(builder.add_cache_registry(registry))
+}
+
+fn default_cache<K: Send + Sync + Hash + Eq + 'static, V: Send + Sync + Clone + 'static>(
+    name: &str,
+) -> Cache<K, V> {
+    CacheBuilder::new(cache_capacity(name))
+        .time_to_live(DEFAULT_CACHE_TTL)
+        .time_to_idle(DEFAULT_CACHE_TTI)
+        .build()
+}
+
+fn cache_capacity(name: &str) -> u64 {
+    let key = format!("GREPTIMEDB_{}_MAX_ENTRIES", name.to_ascii_uppercase());
+    parse_cache_capacity(std::env::var(key).ok().as_deref())
+}
+
+fn parse_cache_capacity(value: Option<&str>) -> u64 {
+    value
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|capacity| *capacity > 0)
+        .unwrap_or(DEFAULT_CACHE_MAX_CAPACITY)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_cache_capacity() {
+        for value in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("-1"),
+            Some("1MiB"),
+            Some("18446744073709551616"),
+        ] {
+            assert_eq!(parse_cache_capacity(value), DEFAULT_CACHE_MAX_CAPACITY);
+        }
+        assert_eq!(parse_cache_capacity(Some("1")), 1);
+        assert_eq!(parse_cache_capacity(Some("262144")), 262144);
+    }
+
+    #[test]
+    fn test_default_cache_expiry() {
+        let policy = default_cache::<u64, u64>(TABLE_INFO_CACHE_NAME).policy();
+        assert_eq!(policy.time_to_live(), Some(DEFAULT_CACHE_TTL));
+        assert_eq!(policy.time_to_idle(), Some(DEFAULT_CACHE_TTI));
+    }
 }

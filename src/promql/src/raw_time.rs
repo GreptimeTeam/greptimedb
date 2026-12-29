@@ -26,15 +26,29 @@
 //! The ceiling is the sample's *window* time: comparing it reproduces the stored-tick decision.
 //! The truncated time is its *payload*, the time a kernel reads. They differ only for a positive
 //! sample that does not fall on a whole millisecond.
+//!
+//! Two sources read in different units are read in the finest of them: a coarser tick is a whole
+//! number of the finer one, so widening moves no sample and truncates nothing.
 
 use datafusion::arrow::datatypes::TimeUnit;
 use datafusion::error::{DataFusionError, Result};
 
 const NANOS_PER_MILLI: i128 = 1_000_000;
 
-/// The unit of a raw input's timestamps: its time index's own.
+/// The unit of a raw input's timestamps: its time index's own, ordered from the coarsest to the
+/// finest.
 #[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    serde::Serialize,
+    serde::Deserialize,
 )]
 pub enum RawTimeUnit {
     Second,
@@ -56,6 +70,35 @@ impl From<TimeUnit> for RawTimeUnit {
 }
 
 impl RawTimeUnit {
+    /// This unit's name, as a plan and an error message state it.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Second => "second",
+            Self::Millisecond => "millisecond",
+            Self::Microsecond => "microsecond",
+            Self::Nanosecond => "nanosecond",
+        }
+    }
+
+    /// The finest of `units`: the unit samples read in all of them are placed on, since a coarser
+    /// tick is a whole number of the finer one. `None` when `units` is empty.
+    pub fn finest(units: impl IntoIterator<Item = Self>) -> Option<Self> {
+        units.into_iter().max()
+    }
+
+    /// The factor a tick of `self` is multiplied by to be written in `target`, which is `self` or
+    /// finer: a tick only ever widens, so no sample moves and none is cut short.
+    pub fn widen_factor(self, target: Self) -> Result<i64> {
+        if target < self {
+            return Err(DataFusionError::Plan(format!(
+                "timestamps stored in {} cannot be published in the coarser {}",
+                self.as_str(),
+                target.as_str()
+            )));
+        }
+        Ok((self.nanos_per_tick() / target.nanos_per_tick()) as i64)
+    }
+
     fn nanos_per_tick(self) -> i128 {
         match self {
             Self::Second => 1_000_000_000,
@@ -155,5 +198,26 @@ mod tests {
         assert_eq!(s.window_ms(-3, 500).unwrap(), -2500);
         assert_eq!(s.payload_ms(-3, 500).unwrap(), -2500);
         assert!(s.payload_ms(i64::MAX, 0).is_err());
+    }
+
+    #[test]
+    fn units_widen_into_the_finest_without_truncation() {
+        assert_eq!(
+            Some(RawTimeUnit::Nanosecond),
+            RawTimeUnit::finest([
+                RawTimeUnit::Millisecond,
+                RawTimeUnit::Nanosecond,
+                RawTimeUnit::Second,
+            ])
+        );
+        assert_eq!(None, RawTimeUnit::finest(None));
+
+        let (second, milli) = (RawTimeUnit::Second, RawTimeUnit::Millisecond);
+        let us = RawTimeUnit::Microsecond;
+        assert_eq!(1, us.widen_factor(us).unwrap());
+        assert_eq!(1_000, milli.widen_factor(us).unwrap());
+        assert_eq!(1_000_000, second.widen_factor(us).unwrap());
+        // A tick only widens: cutting one short would move the sample it belongs to.
+        assert!(us.widen_factor(milli).is_err());
     }
 }

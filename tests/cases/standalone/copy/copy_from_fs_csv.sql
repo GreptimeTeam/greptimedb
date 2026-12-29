@@ -73,6 +73,14 @@ Copy csv_null_prefix_import FROM '${SQLNESS_HOME}/demo/export/csv_null_prefix.cs
 
 select * from csv_null_prefix_import;
 
+Copy demo TO '${SQLNESS_HOME}/demo/export/csv_options/demo.csv' with (format='csv', delimiter='59', headers='false');
+
+CREATE TABLE with_csv_options(host string, cpu double, memory double, jsons JSON, ts timestamp time index);
+
+Copy with_csv_options FROM '${SQLNESS_HOME}/demo/export/csv_options/demo.csv' with (format='csv', delimiter='59', headers='false');
+
+select host, cpu, memory, json_to_string(jsons), ts from with_csv_options order by ts;
+
 drop table demo;
 
 drop table with_filename;
@@ -90,3 +98,5 @@ drop table demo_with_less_columns;
 drop table csv_null_prefix;
 
 drop table csv_null_prefix_import;
+
+drop table with_csv_options;

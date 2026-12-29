@@ -650,6 +650,13 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("DoPut client has {pending} unread responses"))]
+    UnreadPutResponses {
+        pending: usize,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(transparent)]
     Operator {
         source: operator::error::Error,
@@ -810,7 +817,9 @@ impl ErrorExt for Error {
 
             Suspended { .. } => StatusCode::Suspended,
 
-            MemoryLimitExceeded { .. } | WriteRejected { .. } => StatusCode::RateLimited,
+            MemoryLimitExceeded { .. } | WriteRejected { .. } | UnreadPutResponses { .. } => {
+                StatusCode::RateLimited
+            }
 
             GreptimeProto { source, .. } => source.status_code(),
             Partition { source, .. } => source.status_code(),
@@ -908,11 +917,9 @@ pub fn status_code_to_http_status(status_code: &StatusCode) -> HttpStatusCode {
         | StatusCode::InvalidArguments
         | StatusCode::SchemaTypeMismatch
         | StatusCode::InvalidSyntax
-        | StatusCode::RequestOutdated
         | StatusCode::RegionAlreadyExists
         | StatusCode::TableColumnExists
         | StatusCode::TableAlreadyExists
-        | StatusCode::RegionNotFound
         | StatusCode::DatabaseNotFound
         | StatusCode::TableNotFound
         | StatusCode::TableColumnNotFound
@@ -927,14 +934,19 @@ pub fn status_code_to_http_status(status_code: &StatusCode) -> HttpStatusCode {
         | StatusCode::InvalidAuthHeader
         | StatusCode::UserNotFound
         | StatusCode::UnsupportedPasswordType
-        | StatusCode::UserPasswordMismatch
-        | StatusCode::RegionReadonly => HttpStatusCode::UNAUTHORIZED,
+        | StatusCode::UserPasswordMismatch => HttpStatusCode::UNAUTHORIZED,
 
         StatusCode::PermissionDenied | StatusCode::AccessDenied => HttpStatusCode::FORBIDDEN,
 
         StatusCode::RateLimited => HttpStatusCode::TOO_MANY_REQUESTS,
 
-        StatusCode::RegionNotReady
+        // Users address tables, not regions: a region that is missing, read-only or
+        // has moved is a transient state of a restart, migration or repartition,
+        // and the client should retry.
+        StatusCode::RegionNotFound
+        | StatusCode::RegionReadonly
+        | StatusCode::RequestOutdated
+        | StatusCode::RegionNotReady
         | StatusCode::NotLeader
         | StatusCode::TableUnavailable
         | StatusCode::RegionBusy
@@ -969,11 +981,19 @@ mod tests {
     }
 
     #[test]
-    fn test_not_leader_maps_to_service_unavailable() {
-        assert_eq!(
-            HttpStatusCode::SERVICE_UNAVAILABLE,
-            status_code_to_http_status(&StatusCode::NotLeader)
-        );
+    fn test_transient_states_map_to_service_unavailable() {
+        for code in [
+            StatusCode::NotLeader,
+            StatusCode::RegionNotFound,
+            StatusCode::RegionReadonly,
+            StatusCode::RequestOutdated,
+        ] {
+            assert_eq!(
+                HttpStatusCode::SERVICE_UNAVAILABLE,
+                status_code_to_http_status(&code),
+                "{code}"
+            );
+        }
     }
 
     #[test]

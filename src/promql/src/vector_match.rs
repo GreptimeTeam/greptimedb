@@ -35,7 +35,9 @@ use datatypes::series::time::{EvalGrid, GridRunPair, GridSpan, TimeAxis};
 use datatypes::series::{Label, SeriesLabels};
 
 use crate::functions::{NativeHistogramAdd, NativeHistogramSub};
-use crate::grid_series::{GridSample, GridSeriesBuilder, METADATA_LABELS, external, owned};
+use crate::grid_series::{
+    GridSample, GridSeriesBuilder, METADATA_LABELS, external, owned, render_label_set,
+};
 use crate::histogram_eval::float_histogram::FloatHistogram;
 use crate::map::{ArithmeticOp, ComparisonOp};
 
@@ -84,6 +86,16 @@ pub enum BinaryOp {
 pub enum BinaryKind {
     Arithmetic(ArithmeticOp),
     Comparison(ComparisonOp),
+}
+
+impl std::fmt::Display for BinaryOp {
+    /// The operator as written in the query.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.kind() {
+            BinaryKind::Arithmetic(op) => op.fmt(f),
+            BinaryKind::Comparison(op) => op.fmt(f),
+        }
+    }
 }
 
 impl BinaryOp {
@@ -151,6 +163,13 @@ pub struct BinaryMatching {
     pub labels: MatchingLabels,
     pub cardinality: Cardinality,
     pub fill: FillValues,
+}
+
+impl BinaryMatching {
+    /// Whether the result drops the metric name: every operation but a filtering comparison does.
+    pub(crate) fn drops_metric_name(&self) -> bool {
+        !self.op.is_comparison() || self.return_bool
+    }
 }
 
 /// The values of `fill`, `fill_left` and `fill_right`, which stand in for a sample that has no
@@ -749,7 +768,7 @@ fn binary_field(
         }
     }
 
-    let drop_name = !matching.op.is_comparison() || matching.return_bool;
+    let drop_name = matching.drops_metric_name();
     let mut results = Results::default();
     let mut pairs = Pairs {
         matching,
@@ -944,7 +963,7 @@ fn binary_field(
             format!(
                 "multiple matches for labels {} at {} ms: many-to-one matching must be explicit \
                  (group_left/group_right)",
-                render(key),
+                render_label_set(key),
                 timestamp_at(point)
             ),
         ));
@@ -958,7 +977,7 @@ fn binary_field(
                 format!(
                     "multiple matches for labels {} at {} ms: grouping labels must ensure \
                      unique matches",
-                    render(&duplicate.key),
+                    render_label_set(&duplicate.key),
                     timestamp_at(duplicate.point)
                 ),
             )
@@ -1463,7 +1482,7 @@ fn duplicate_message(key: &GroupKey, side: &str, timestamp: i64) -> String {
         "found duplicate series for the match group {} on the {side} hand-side of the \
          operation at {timestamp} ms; many-to-many matching not allowed: matching labels must be \
          unique on one side",
-        render(key),
+        render_label_set(key),
     )
 }
 
@@ -1779,14 +1798,6 @@ fn key_of(metric: &SeriesLabels) -> GroupKey {
     key
 }
 
-fn render(key: &GroupKey) -> String {
-    let labels: Vec<_> = key
-        .iter()
-        .map(|(name, value)| format!("{name}=\"{value}\""))
-        .collect();
-    format!("{{{}}}", labels.join(", "))
-}
-
 /// Groups the series of `operand` by their match group.
 fn group(operand: &Operand<'_>, labels: &MatchingLabels) -> HashMap<GroupKey, Vec<usize>> {
     let mut groups: HashMap<GroupKey, Vec<usize>> = HashMap::new();
@@ -1997,24 +2008,17 @@ impl<'a> Operand<'a> {
     }
 }
 
-/// The operator symbol when `op` has no histogram form for these operand types, for the legacy
+/// `op` when it is arithmetic without a histogram form for these operand types, for the legacy
 /// dropped-sample info. Supported operations declined for other reasons (incompatible bucket
 /// layouts) return `None`.
 fn unsupported_histogram_arithmetic(
     op: BinaryOp,
     lhs: &SampleRef<'_>,
     rhs: &SampleRef<'_>,
-) -> Option<&'static str> {
-    let symbol = match op {
-        BinaryOp::Add => "+",
-        BinaryOp::Sub => "-",
-        BinaryOp::Mul => "*",
-        BinaryOp::Div => "/",
-        BinaryOp::Mod => "%",
-        BinaryOp::Pow => "^",
-        BinaryOp::Atan2 => "atan2",
-        _ => return None,
-    };
+) -> Option<BinaryOp> {
+    if op.is_comparison() {
+        return None;
+    }
     let unsupported = match (lhs, rhs) {
         (SampleRef::Histogram(_), SampleRef::Histogram(_)) => {
             !matches!(op, BinaryOp::Add | BinaryOp::Sub)
@@ -2025,7 +2029,7 @@ fn unsupported_histogram_arithmetic(
         (SampleRef::Float(_), SampleRef::Histogram(_)) => op != BinaryOp::Mul,
         _ => false,
     };
-    unsupported.then_some(symbol)
+    unsupported.then_some(op)
 }
 
 /// Prometheus `vectorElemBinop` over present samples: the value and whether to keep it, or
@@ -2161,7 +2165,7 @@ struct Duplicate {
 fn same_labelset(key: &GroupKey, timestamp: i64) -> String {
     format!(
         "vector cannot contain metrics with the same labelset {} at {timestamp} ms",
-        render(key)
+        render_label_set(key)
     )
 }
 

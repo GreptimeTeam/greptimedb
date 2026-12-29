@@ -32,7 +32,7 @@ use store_api::region_engine::PartitionRange;
 use table::table::scan::RegionScanExec;
 
 use crate::part_sort::PartSortExec;
-use crate::window_sort::WindowedSortExec;
+use crate::window_sort::{WindowedSortExec, check_partition_range_monotonicity};
 
 /// Optimize rule for windowed sort.
 ///
@@ -105,6 +105,21 @@ impl WindowedSortPhysicalRule {
                         return Ok(Transformed::no(plan));
                     }
 
+                    // `ParallelizeScan` runs before `EnforceSorting`, so a descending sort
+                    // introduced later (e.g. for an ordered aggregate) or a key-ordered scan may
+                    // leave a partition's ranges incompatible with `first_sort_expr`'s direction.
+                    // Retain the ordinary `SortExec` instead of failing `PartSortExec`/`WindowedSortExec`.
+                    if check_partition_range_monotonicity(
+                        &scanner_info.partition_ranges,
+                        first_sort_expr.options.descending,
+                    )
+                    .is_err()
+                    {
+                        return Ok(Transformed::no(plan));
+                    }
+
+                    scanner_info.scan.with_distinguish_partition_range(true);
+
                     // PartSortExec is unnecessary if:
                     // - there is no tag column, and
                     // - the sort is ascending on the time index column
@@ -126,7 +141,13 @@ impl WindowedSortPhysicalRule {
                         new_input,
                     )?;
 
-                    if !preserve_partitioning {
+                    if !preserve_partitioning
+                        && windowed_sort_exec
+                            .properties()
+                            .output_partitioning()
+                            .partition_count()
+                            > 1
+                    {
                         let order_preserving_merge = SortPreservingMergeExec::new(
                             sort_exec.expr().clone(),
                             Arc::new(windowed_sort_exec),
@@ -155,11 +176,13 @@ impl WindowedSortPhysicalRule {
 
 #[derive(Debug)]
 struct ScannerInfo {
+    scan: RegionScanExec,
     partition_ranges: Vec<Vec<PartitionRange>>,
     tag_columns: Vec<String>,
 }
 
 fn fetch_partition_range(input: Arc<dyn ExecutionPlan>) -> DataFusionResult<Option<ScannerInfo>> {
+    let mut scan = None;
     let mut partition_ranges = None;
     let mut tag_columns = None;
 
@@ -171,6 +194,7 @@ fn fetch_partition_range(input: Arc<dyn ExecutionPlan>) -> DataFusionResult<Opti
         // only a very limited set of plans can exist between region scan and sort exec
         // other plans might make this optimize wrong, so be safe here by limiting it
         if !(plan.is::<ProjectionExec>() || plan.is::<FilterExec>()) {
+            scan = None;
             partition_ranges = None;
         }
 
@@ -181,14 +205,14 @@ fn fetch_partition_range(input: Arc<dyn ExecutionPlan>) -> DataFusionResult<Opti
                 == Some(store_api::storage::TimeSeriesDistribution::PerSeries)
                 || region_scan_exec.scanner_type() == "SeriesScan"
             {
+                scan = None;
                 partition_ranges = None;
                 return Ok(Transformed::no(plan));
             }
 
+            scan = Some(region_scan_exec.clone());
             partition_ranges = Some(region_scan_exec.get_uncollapsed_partition_ranges());
             tag_columns = Some(region_scan_exec.tag_columns());
-
-            region_scan_exec.with_distinguish_partition_range(true);
         }
 
         Ok(Transformed::no(plan))
@@ -196,6 +220,7 @@ fn fetch_partition_range(input: Arc<dyn ExecutionPlan>) -> DataFusionResult<Opti
 
     let result = (|| {
         Some(ScannerInfo {
+            scan: scan?,
             partition_ranges: partition_ranges?,
             tag_columns: tag_columns?,
         })
@@ -849,5 +874,284 @@ mod test {
             None,
         ));
         Arc::new(RegionScanExec::new(scanner, ScanRequest::default(), None).unwrap())
+    }
+
+    #[test]
+    fn test_keep_ordinary_sort_when_assigned_ranges_mismatch_sort_direction() {
+        use common_time::Timestamp;
+        use datafusion_physical_expr::{LexOrdering, PhysicalSortExpr};
+        use datatypes::compute::SortOptions;
+
+        let scan = new_region_scan_with_unit(TimeUnit::Millisecond);
+        let region_scan = scan.downcast_ref::<RegionScanExec>().unwrap();
+        let ascending_ranges = vec![vec![
+            PartitionRange {
+                start: Timestamp::new_millisecond(1),
+                end: Timestamp::new_millisecond(3),
+                num_rows: 2,
+                identifier: 0,
+                num_rows_unknown: false,
+            },
+            PartitionRange {
+                start: Timestamp::new_millisecond(3),
+                end: Timestamp::new_millisecond(5),
+                num_rows: 2,
+                identifier: 1,
+                num_rows_unknown: false,
+            },
+        ]];
+        let assigned_scan = Arc::new(
+            region_scan
+                .with_adaptive_partitions(ascending_ranges, 1)
+                .unwrap(),
+        );
+        let desc_ordering = LexOrdering::new([PhysicalSortExpr {
+            expr: Arc::new(PhysicalColumn::new("ts", 1)),
+            options: SortOptions {
+                descending: true,
+                nulls_first: false,
+            },
+        }])
+        .unwrap();
+        let sort = Arc::new(SortExec::new(desc_ordering, assigned_scan));
+        let optimized =
+            WindowedSortPhysicalRule::do_optimize(sort, &ConfigOptions::default()).unwrap();
+        assert!(
+            optimized.is::<SortExec>(),
+            "incompatible ascending ranges must retain ordinary SortExec"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ordered_desc_aggregate_over_adaptive_multi_range_scan_succeeds() {
+        use common_error::ext::BoxedError;
+        use common_recordbatch::{RecordBatch, SendableRecordBatchStream};
+        use common_time::Timestamp;
+        use datafusion::functions_aggregate::array_agg::array_agg_udaf;
+        use datafusion::physical_plan::aggregates::{
+            AggregateExec, AggregateMode, PhysicalGroupBy,
+        };
+        use datafusion::physical_plan::display::{DisplayAs, DisplayFormatType};
+        use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
+        use datafusion_physical_expr::PhysicalSortExpr;
+        use datafusion_physical_expr::aggregate::AggregateExprBuilder;
+        use datatypes::compute::SortOptions;
+        use datatypes::schema::SchemaRef;
+        use datatypes::vectors::{Int32Vector, TimestampMillisecondVector, VectorRef};
+        use store_api::metadata::RegionMetadataRef;
+        use store_api::region_engine::{
+            PrepareRequest, QueryScanContext, RegionScanner, ScannerProperties,
+        };
+
+        use crate::options::QueryOptions;
+        use crate::query_engine::QueryEngineState;
+
+        #[derive(Debug)]
+        struct MultiRangeScanner {
+            metadata: RegionMetadataRef,
+            properties: ScannerProperties,
+            batches_by_range: Vec<RecordBatch>,
+        }
+
+        impl DisplayAs for MultiRangeScanner {
+            fn fmt_as(
+                &self,
+                _t: DisplayFormatType,
+                f: &mut std::fmt::Formatter<'_>,
+            ) -> std::fmt::Result {
+                write!(f, "SeqScan")
+            }
+        }
+
+        impl RegionScanner for MultiRangeScanner {
+            fn name(&self) -> &str {
+                "SeqScan"
+            }
+
+            fn properties(&self) -> &ScannerProperties {
+                &self.properties
+            }
+
+            fn schema(&self) -> SchemaRef {
+                self.metadata.schema.clone()
+            }
+
+            fn metadata(&self) -> RegionMetadataRef {
+                self.metadata.clone()
+            }
+
+            fn prepare(&mut self, request: PrepareRequest) -> std::result::Result<(), BoxedError> {
+                self.properties.prepare(request);
+                Ok(())
+            }
+
+            fn scan_partition(
+                &self,
+                _ctx: &QueryScanContext,
+                _metrics_set: &ExecutionPlanMetricsSet,
+                partition: usize,
+            ) -> std::result::Result<SendableRecordBatchStream, BoxedError> {
+                let batches: Vec<_> = self.properties.partitions[partition]
+                    .iter()
+                    .map(|r| self.batches_by_range[r.identifier].clone())
+                    .collect();
+                Ok(RecordBatches::try_new(self.schema(), batches)
+                    .unwrap()
+                    .as_stream())
+            }
+
+            fn has_predicate_without_region(&self) -> bool {
+                false
+            }
+
+            fn add_dyn_filter_to_predicate(
+                &mut self,
+                filter_exprs: Vec<Arc<dyn PhysicalExpr>>,
+            ) -> Vec<bool> {
+                vec![false; filter_exprs.len()]
+            }
+
+            fn set_logical_region(&mut self, _logical_region: bool) {}
+
+            fn set_query_load_region_id(&mut self, _region_id: RegionId) {}
+        }
+
+        let mut builder = RegionMetadataBuilder::new(RegionId::new(1, 1));
+        builder
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "value",
+                    ConcreteDataType::int32_datatype(),
+                    false,
+                ),
+                semantic_type: SemanticType::Field,
+                column_id: 1,
+            })
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                ),
+                semantic_type: SemanticType::Timestamp,
+                column_id: 2,
+            });
+        let metadata = Arc::new(builder.build().unwrap());
+        let make_batch = |vals: Vec<i32>, ts: Vec<i64>| {
+            let cols: Vec<VectorRef> = vec![
+                Arc::new(Int32Vector::from_vec(vals)),
+                Arc::new(TimestampMillisecondVector::from_vec(ts)),
+            ];
+            RecordBatch::new(metadata.schema.clone(), cols).unwrap()
+        };
+        let ranges = vec![
+            PartitionRange {
+                start: Timestamp::new_millisecond(1),
+                end: Timestamp::new_millisecond(3),
+                num_rows: 2,
+                identifier: 0,
+                num_rows_unknown: false,
+            },
+            PartitionRange {
+                start: Timestamp::new_millisecond(3),
+                end: Timestamp::new_millisecond(5),
+                num_rows: 2,
+                identifier: 1,
+                num_rows_unknown: false,
+            },
+        ];
+        let scanner = Box::new(MultiRangeScanner {
+            metadata: metadata.clone(),
+            properties: ScannerProperties::new(vec![ranges], false, 4).with_num_sst_files(1),
+            batches_by_range: vec![
+                make_batch(vec![10, 20], vec![1, 2]),
+                make_batch(vec![30, 40], vec![3, 4]),
+            ],
+        });
+        let scan = Arc::new(RegionScanExec::new(scanner, ScanRequest::default(), None).unwrap())
+            as Arc<dyn ExecutionPlan>;
+        let input_schema = scan.schema();
+        let aggr_expr = AggregateExprBuilder::new(
+            array_agg_udaf(),
+            vec![Arc::new(PhysicalColumn::new("value", 0))],
+        )
+        .schema(input_schema.clone())
+        .alias("array_agg(value)")
+        .order_by(vec![PhysicalSortExpr {
+            expr: Arc::new(PhysicalColumn::new("ts", 1)),
+            options: SortOptions {
+                descending: true,
+                nulls_first: false,
+            },
+        }])
+        .build()
+        .unwrap();
+        let mut plan = Arc::new(
+            AggregateExec::try_new(
+                AggregateMode::Single,
+                PhysicalGroupBy::new_single(vec![]),
+                vec![Arc::new(aggr_expr)],
+                vec![None],
+                scan,
+                input_schema,
+            )
+            .unwrap(),
+        ) as Arc<dyn ExecutionPlan>;
+
+        // Run the full QueryEngineState physical optimizer pipeline with target_partitions = 4:
+        // ParallelizeScan groups both small ranges into partition 0 in ascending order,
+        // EnforceSorting inserts SortExec(ts DESC), and WindowedSortPhysicalRule must retain it
+        // cleanly instead of failing with a range-order error.
+        let engine_state = QueryEngineState::new(
+            catalog::memory::new_memory_catalog_manager().unwrap(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            common_base::Plugins::default(),
+            QueryOptions::default(),
+        );
+        let mut session = engine_state.session_state();
+        *session.config_mut() = session.config().clone().with_target_partitions(4);
+        let config = session.config().options().clone();
+        for rule in session.physical_optimizers() {
+            plan = rule.optimize(plan, &config).unwrap();
+        }
+
+        let mut saw_sort = false;
+        let mut saw_windowed_sort = false;
+        plan.apply(|node| {
+            if node.is::<SortExec>() {
+                saw_sort = true;
+            }
+            if node.is::<WindowedSortExec>() {
+                saw_windowed_sort = true;
+            }
+            Ok(datafusion_common::tree_node::TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        assert!(saw_sort && !saw_windowed_sort);
+
+        let batches = datafusion::physical_plan::common::collect(
+            plan.execute(0, session.task_ctx()).unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(batches.len(), 1);
+        let list_arr = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<datatypes::arrow::array::ListArray>()
+            .unwrap();
+        let vals = list_arr
+            .value(0)
+            .as_any()
+            .downcast_ref::<datatypes::arrow::array::Int32Array>()
+            .unwrap()
+            .values()
+            .to_vec();
+        assert_eq!(vals, vec![40, 30, 20, 10]);
     }
 }

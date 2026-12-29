@@ -22,10 +22,11 @@ use common_runtime::runtime::RuntimeTrait;
 use common_telemetry::tracing::info_span;
 use common_telemetry::tracing_context::{FutureExt, TracingContext};
 use common_telemetry::warn;
-use snafu::{OptionExt, ResultExt};
+use snafu::OptionExt;
 use tonic::{Request, Response, Status};
 
-use crate::error::{InvalidQuerySnafu, JoinTaskSnafu, Result};
+use crate::error::{InvalidQuerySnafu, Result};
+use crate::grpc::cancellation::{TaskDropPolicy, await_request_task};
 use crate::grpc::{TonicResult, cancellation};
 
 #[async_trait]
@@ -65,14 +66,13 @@ impl RegionServerRequestHandler {
         );
         let handler = self.handler.clone();
 
-        // Executes requests in another runtime to
-        // 1. prevent the execution from being cancelled unexpected by Tonic runtime;
-        //   - Refer to our blog for the rational behind it:
-        //     https://www.greptime.com/blogs/2023-01-12-hidden-control-flow.html
-        //   - Obtaining a `JoinHandle` to get the panic message (if there's any).
-        //     From its docs, `JoinHandle` is cancel safe. The task keeps running even it's handle been dropped.
-        // 2. avoid the handler blocks the gRPC runtime incidentally.
-        //
+        let policy = match &request.body {
+            // Cancelling a sketch query stops further blob fetches.
+            Some(region_request::Body::SketchQuery(_)) => TaskDropPolicy::Abort,
+            _ => TaskDropPolicy::Detach,
+        };
+
+        // Region work runs off the gRPC runtime. Awaiting the task propagates panics.
         // The gRPC response path logs the errors it receives during `tonic::Status`
         // conversion. Standalone calls `RegionServerHandler` directly.
         let handle = self.runtime.spawn(async move {
@@ -82,7 +82,7 @@ impl RegionServerRequestHandler {
                 .await
         });
 
-        handle.await.context(JoinTaskSnafu)?
+        await_request_task(handle, policy).await
     }
 }
 
@@ -114,6 +114,7 @@ impl RegionServer for RegionServerRequestHandler {
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
     use api::v1::region::region_client::RegionClient;
@@ -122,7 +123,9 @@ mod tests {
     use api::v1::{ResponseHeader, Status as ResponseStatus};
     use common_error::status_code::StatusCode;
     use tokio::net::TcpListener;
+    use tokio::sync::Notify;
     use tokio_stream::wrappers::TcpListenerStream;
+    use tokio_util::sync::CancellationToken;
 
     use super::*;
 
@@ -145,6 +148,57 @@ mod tests {
                 affected_rows: 1,
                 ..Default::default()
             })
+        }
+    }
+
+    #[derive(Default)]
+    struct BlockingHandler {
+        started: Notify,
+        resume: Notify,
+        finished: CancellationToken,
+        completed: AtomicBool,
+    }
+
+    #[async_trait]
+    impl RegionServerHandler for BlockingHandler {
+        async fn handle(&self, _: region_request::Body) -> Result<RegionResponse> {
+            let _guard = self.finished.clone().drop_guard();
+            self.started.notify_one();
+            self.resume.notified().await;
+            self.completed.store(true, Ordering::SeqCst);
+            Ok(RegionResponse::default())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_dropping_region_request_cancels_sketch_but_preserves_writes() {
+        use region_request::Body;
+
+        for (body, is_write) in [
+            (Body::SketchQuery(Default::default()), false),
+            (Body::Inserts(Default::default()), true),
+        ] {
+            let handler = Arc::new(BlockingHandler::default());
+            let bridge =
+                RegionServerRequestHandler::new(handler.clone(), common_runtime::global_runtime());
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let mut request = Box::pin(bridge.handle(RegionRequest {
+                    header: Some(RegionRequestHeader::default()),
+                    body: Some(body),
+                }));
+                tokio::select! {
+                    _ = handler.started.notified() => {}
+                    _ = &mut request => panic!("handler should be blocked"),
+                }
+                drop(request);
+                if is_write {
+                    handler.resume.notify_one();
+                }
+                handler.finished.cancelled().await;
+                assert_eq!(handler.completed.load(Ordering::SeqCst), is_write);
+            })
+            .await
+            .expect("region task did not exit");
         }
     }
 

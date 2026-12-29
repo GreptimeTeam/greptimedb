@@ -710,13 +710,9 @@ fn merge_field(
             let (segment, offset) = readers[member].locate(row)?;
             if !matches!(segment.sample(offset), SampleRef::Missing) {
                 if value.is_some() {
-                    let labels: Vec<_> = labels
-                        .iter()
-                        .map(|(name, value)| format!("{name}=\"{value}\""))
-                        .collect();
                     return Err(DataFusionError::Execution(format!(
-                        "vector cannot contain metrics with the same labelset {{{}}}",
-                        labels.join(", ")
+                        "vector cannot contain metrics with the same labelset {}",
+                        render_label_set(labels)
                     )));
                 }
                 value = Some((member, segment, offset));

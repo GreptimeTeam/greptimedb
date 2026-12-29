@@ -479,6 +479,7 @@ async fn test_expiration_only_work_does_not_charge_removed_sst_bytes() {
 
     let file = new_file_handle_with_size_and_sequence(FileId::random(), 0, 1, 1, 0, 1 << 40);
     let expiration = CompactionUnit::from_picker(PickerOutput {
+        cache_window_start: None,
         expired_ssts: vec![file],
         ..Default::default()
     })

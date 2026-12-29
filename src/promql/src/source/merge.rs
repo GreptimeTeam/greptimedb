@@ -15,7 +15,6 @@
 #[cfg(test)]
 mod tests;
 
-use common_query::prometheus::is_prometheus_stale_nan;
 use datafusion::arrow::buffer::ScalarBuffer;
 use datafusion_common::DataFusionError;
 use datatypes::error::InvalidSeriesSnafu;
@@ -26,6 +25,7 @@ use datatypes::series::raw::{RawSeriesChunk, RawTimestamps};
 use datatypes::series::samples::{SampleRef, Samples, SeriesFields, SeriesSchema};
 
 use crate::grid_series::{label_set, render_label_set};
+use crate::source::is_stale_sample;
 
 /// Rebuilds one raw series from every piece of one complete physical identity. Calls `reserve`
 /// before each allocation, since the sizes depend on how the pieces interleave, and `shrink` once
@@ -312,12 +312,7 @@ fn row_is_stale(
     field_count: usize,
 ) -> std::result::Result<bool, DataFusionError> {
     for field_index in 0..field_count {
-        let stale = match field_sample(chunks, row, field_index)? {
-            SampleRef::Float(value) => is_prometheus_stale_nan(value),
-            SampleRef::Histogram(histogram) => is_prometheus_stale_nan(histogram.sum),
-            SampleRef::Missing => false,
-        };
-        if stale {
+        if is_stale_sample(&field_sample(chunks, row, field_index)?) {
             return Ok(true);
         }
     }

@@ -762,6 +762,8 @@ impl CompactionScheduler {
         let region_id = region.region_id;
         let execution = CompactionExecution::new(plan_id, files.clone());
         let job = CompactionJob {
+            // Strict-window compaction keeps its inputs on the object store.
+            cache_window_start: None,
             compaction_region: region.clone(),
             picker_output: prepared.picker_output.clone(),
             start_time: prepared.start_time,
@@ -854,5 +856,7 @@ fn refresh_picker_output(output: PickerOutput, current: &SstVersion) -> Option<P
         expired_ssts,
         time_window_size: output.time_window_size,
         max_file_size: output.max_file_size,
+        // Re-resolving handles keeps the window the picker authorized.
+        cache_window_start: output.cache_window_start,
     })
 }

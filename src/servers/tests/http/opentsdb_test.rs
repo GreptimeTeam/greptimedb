@@ -17,7 +17,6 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use axum::Router;
 use common_query::Output;
-use common_test_util::ports;
 use datafusion_expr::LogicalPlan;
 use query::parser::PromQuery;
 use query::query_engine::DescribeResult;
@@ -43,19 +42,22 @@ impl OpentsdbProtocolHandler for DummyInstance {
     }
 
     async fn exec(&self, data_points: Vec<DataPoint>, _ctx: QueryContextRef) -> Result<usize> {
-        let data_point = data_points.first().unwrap();
-        if data_point.metric() == "rate_limited" {
-            return Err(error::WriteRejectedSnafu.into_error(
-                meter_core::collect::WriteRejected::new("database row quota exhausted"),
-            ));
-        }
-        if data_point.metric() == "should_failed" {
-            return error::InternalSnafu {
-                err_msg: "expected",
+        for data_point in &data_points {
+            if data_point.metric() == "rate_limited" {
+                return Err(error::WriteRejectedSnafu.into_error(
+                    meter_core::collect::WriteRejected::new("database row quota exhausted"),
+                ));
             }
-            .fail();
+            if data_point.metric() == "should_failed" {
+                return error::InternalSnafu {
+                    err_msg: "expected",
+                }
+                .fail();
+            }
         }
-        let _ = self.tx.send(data_point.metric().to_string()).await;
+        for data_point in &data_points {
+            let _ = self.tx.send(data_point.metric().to_string()).await;
+        }
         Ok(data_points.len())
     }
 }
@@ -97,10 +99,7 @@ impl SqlQueryHandler for DummyInstance {
 }
 
 fn make_test_app(tx: mpsc::Sender<String>) -> Router {
-    let http_opts = HttpOptions {
-        addr: format!("127.0.0.1:{}", ports::get_port()),
-        ..Default::default()
-    };
+    let http_opts = HttpOptions::default();
 
     let instance = Arc::new(DummyInstance { tx });
     let server = HttpServerBuilder::new(http_opts)
@@ -174,7 +173,7 @@ async fn test_opentsdb_put() {
     while let Ok(s) = rx.try_recv() {
         metrics.push(s);
     }
-    assert_eq!(metrics, vec!["m1".to_string(), "m2".to_string()]);
+    assert_eq!(metrics, vec!["m1", "m2", "m3"]);
 }
 
 #[tokio::test]
