@@ -154,14 +154,15 @@ object_store_wal_metrics! {
     /// How long an object of the object store logstore takes to become durable
     /// once its batch is sealed, sampled for every conditional create that
     /// succeeds, an identical retry included. The time runs from the seal, so
-    /// it includes any wait for a create slot and, in the `enqueued` mode,
-    /// every repeated attempt and the delay before it.
+    /// it includes any wait for a create slot, the encoding of the object and
+    /// its wait for a blocking thread, and, in the `enqueued` mode, every
+    /// repeated attempt and the delay before it.
     ///
     /// A create is a few milliseconds on a local object store and tens of
     /// milliseconds on a cloud one, so the buckets start at 1ms and reach 8s.
     pub static ref METRIC_OBJECT_STORE_WAL_SEAL_TO_DURABLE_SECONDS: Histogram = register_histogram!(
         "greptime_logstore_object_store_wal_seal_to_durable_seconds",
-        "object store logstore seconds from sealing a batch to the success of its conditional create, slot waits and retries included",
+        "object store logstore seconds from sealing a batch to the success of its conditional create, slot waits, encoding and retries included",
         exponential_buckets(0.001, 2.0, 14).unwrap(),
     )
     .unwrap();
@@ -206,12 +207,13 @@ object_store_wal_metrics! {
     )
     .unwrap();
 
-    /// Bytes of the object store logstore in the `enqueued` mode that are not
-    /// durable and indexed yet, the open batch included. Appends of a store
-    /// stall once its backlog reaches `max_unpersisted_bytes`.
+    /// Estimated bytes of the object store logstore in the `enqueued` mode
+    /// that are not durable and indexed yet, the open batch included: the size
+    /// of the entries and release records before compression. Appends of a
+    /// store stall once its backlog reaches `max_unpersisted_bytes`.
     pub static ref METRIC_OBJECT_STORE_WAL_UNPERSISTED_BYTES: IntGauge = register_int_gauge!(
         "greptime_logstore_object_store_wal_unpersisted_bytes",
-        "object store logstore bytes of the enqueued backlog not durable and indexed yet",
+        "object store logstore estimated bytes of the enqueued backlog not durable and indexed yet",
     )
     .unwrap();
 
@@ -243,7 +245,7 @@ object_store_wal_metrics! {
     /// which is a threshold rather than an upper bound.
     pub static ref METRIC_OBJECT_STORE_WAL_OBJECT_BYTES: Histogram = register_histogram!(
         "greptime_logstore_object_store_wal_object_bytes",
-        "object store logstore bytes of each object sealed",
+        "object store logstore bytes of each object encoded",
         exponential_buckets(1024.0, 2.0, 15).unwrap(),
     )
     .unwrap();
@@ -256,7 +258,7 @@ object_store_wal_metrics! {
     /// can pass that; such an object falls in the overflow bucket.
     pub static ref METRIC_OBJECT_STORE_WAL_OBJECT_ENTRIES: Histogram = register_histogram!(
         "greptime_logstore_object_store_wal_object_entries",
-        "object store logstore entries of each object sealed",
+        "object store logstore entries of each object encoded",
         exponential_buckets(1.0, 4.0, 11).unwrap(),
     )
     .unwrap();

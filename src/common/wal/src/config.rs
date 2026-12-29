@@ -336,6 +336,7 @@ max_batch_bytes = "4MB"
         assert_eq!(config.durable_batch_wait, Duration::from_micros(6250));
         assert!(config.durable_batch_wait_adaptive);
         assert_eq!(config.max_batch_bytes, ReadableSize::mb(8));
+        assert_eq!(config.max_in_flight_creates, 16);
         assert!(config.compress_segments);
         assert_eq!(config.ack_mode, AckMode::Durable);
         assert_eq!(config.max_unpersisted_bytes, ReadableSize::mb(64));
@@ -356,6 +357,7 @@ max_batch_bytes = "4MB"
             durable_batch_wait = "12500us"
             durable_batch_wait_adaptive = false
             max_batch_bytes = "4MB"
+            max_in_flight_creates = 4
             compress_segments = false
             ack_mode = "enqueued"
             max_unpersisted_bytes = "32MB"
@@ -371,6 +373,7 @@ max_batch_bytes = "4MB"
             durable_batch_wait: Duration::from_micros(12500),
             durable_batch_wait_adaptive: false,
             max_batch_bytes: ReadableSize::mb(4),
+            max_in_flight_creates: 4,
             compress_segments: false,
             ack_mode: AckMode::Enqueued,
             max_unpersisted_bytes: ReadableSize::mb(32),
