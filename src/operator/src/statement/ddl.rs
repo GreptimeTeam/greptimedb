@@ -421,6 +421,20 @@ impl StatementExecutor {
         .await
     }
 
+    pub(crate) async fn get_schema_options(
+        &self,
+        catalog: &str,
+        schema: &str,
+    ) -> Result<Option<common_meta::key::schema_name::SchemaNameValue>> {
+        Ok(self
+            .table_metadata_manager
+            .schema_manager()
+            .get(SchemaNameKey::new(catalog, schema))
+            .await
+            .context(TableMetadataManagerSnafu)?
+            .map(|v| v.into_inner()))
+    }
+
     async fn prepare_create_table(
         &self,
         stmt: &CreateTable,
@@ -430,34 +444,11 @@ impl StatementExecutor {
             .map_err(BoxedError::new)
             .context(error::ExternalSnafu)?;
 
-        let schema_options = self
-            .table_metadata_manager
-            .schema_manager()
-            .get(SchemaNameKey {
-                catalog: &catalog,
-                schema: &schema,
-            })
-            .await
-            .context(TableMetadataManagerSnafu)?
-            .map(|v| v.into_inner());
+        let schema_options = self.get_schema_options(&catalog, &schema).await?;
 
         let mut create_expr = expr_helper::create_to_expr(stmt, ctx)?;
-        // TTL and compaction options are handled separately; ingestion quota is database-only.
-        // Mixed-case storage keys in persisted schema extra_options came from pre-upgrade
-        // gRPC database creation where they were unrecognized and inert.
         if let Some(schema_options) = schema_options {
-            for (key, value) in schema_options.extra_options.iter() {
-                if key == INGEST_ROWS_RATE_LIMIT_KEY
-                    || key.starts_with("compaction.")
-                    || canonical_storage_key(key).is_some()
-                {
-                    continue;
-                }
-                create_expr
-                    .table_options
-                    .entry(key.clone())
-                    .or_insert(value.clone());
-            }
+            Self::inherit_schema_table_options(&mut create_expr.table_options, &schema_options);
         }
 
         Ok(create_expr)
@@ -664,6 +655,27 @@ impl StatementExecutor {
         }
     }
 
+    /// Copies database options onto a new table unless explicitly overridden.
+    /// TTL and compaction options are handled separately; ingestion quota is database-only.
+    /// Mixed-case storage keys in persisted schema extra_options came from pre-upgrade
+    /// gRPC database creation where they were unrecognized and inert.
+    pub(crate) fn inherit_schema_table_options(
+        table_options: &mut HashMap<String, String>,
+        schema_options: &common_meta::key::schema_name::SchemaNameValue,
+    ) {
+        for (key, value) in schema_options.extra_options.iter() {
+            if key == INGEST_ROWS_RATE_LIMIT_KEY
+                || key.starts_with("compaction.")
+                || canonical_storage_key(key).is_some()
+            {
+                continue;
+            }
+            table_options
+                .entry(key.clone())
+                .or_insert_with(|| value.clone());
+        }
+    }
+
     #[tracing::instrument(skip_all)]
     pub async fn create_non_logic_table(
         &self,
@@ -718,6 +730,13 @@ impl StatementExecutor {
         }
 
         validate_create_table_names([create_table.table_name.as_str()])?;
+
+        if let Some(schema_options) = schema {
+            Self::inherit_schema_table_options(
+                &mut create_table.table_options,
+                &schema_options.into_inner(),
+            );
+        }
 
         let table_name = TableName::new(
             &create_table.catalog_name,
