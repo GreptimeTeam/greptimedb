@@ -21,8 +21,12 @@
 //! file counts beside them still show whether small files are piling up. A
 //! window therefore stays below 1 while any level-0 data is visible, even when
 //! the scheduler has no runnable work.
+//!
+//! Layout readiness is `min(1, expected_files / (l0_files + l1_files))`.
+//! A higher score means less fragmentation relative to the expected output
+//! count, not a prediction of query latency or compaction eligibility.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use common_recordbatch::DfRecordBatch;
 use common_recordbatch::filter::MetadataFilter;
@@ -56,6 +60,9 @@ pub const COMPACTION_PROGRESS: &str = "compaction_progress";
 pub const IS_COMPACTING: &str = "is_compacting";
 pub const REGION_ROLE: &str = "region_role";
 pub const WINDOW_START_SECONDS: &str = "window_start_seconds";
+pub const EXPECTED_FILES: &str = "expected_files";
+pub const LAYOUT_READINESS: &str = "layout_readiness";
+pub const EXCESS_FILES: &str = "excess_files";
 
 /// Layout progress of one time window.
 ///
@@ -87,12 +94,33 @@ pub struct CompactionProgressEntry {
     pub is_compacting: bool,
     /// Region role sampled together with the layout.
     pub region_role: Arc<str>,
+    /// Reference file count for the window, at least one. The output size
+    /// threshold is soft, so this can exceed the actual number of files.
+    pub expected_files: u64,
 }
 
 impl CompactionProgressEntry {
     /// Share of the window's bytes already at level 1, in `[0.0, 1.0]`.
     pub fn compaction_progress(&self) -> f64 {
         l1_byte_ratio(self.l0_bytes, self.l1_bytes)
+    }
+
+    /// File-count readiness in `(0.0, 1.0]`. A window with no excess files
+    /// scores one, irrespective of the level holding the bytes.
+    pub fn layout_readiness(&self) -> f64 {
+        let actual = self.l0_files as f64 + self.l1_files as f64;
+        if actual <= self.expected_files as f64 {
+            1.0
+        } else {
+            self.expected_files as f64 / actual
+        }
+    }
+
+    /// Number of sample files above the reference count.
+    pub fn excess_files(&self) -> u64 {
+        self.l0_files
+            .saturating_add(self.l1_files)
+            .saturating_sub(self.expected_files)
     }
 
     /// Exclusive end of the window, or `None` when the sum overflows.
@@ -112,6 +140,11 @@ impl CompactionProgressEntry {
 
     /// Returns the public inspection schema.
     pub fn schema() -> SchemaRef {
+        static SCHEMA: LazyLock<SchemaRef> = LazyLock::new(CompactionProgressEntry::build_schema);
+        Arc::clone(&SCHEMA)
+    }
+
+    fn build_schema() -> SchemaRef {
         use datatypes::prelude::ConcreteDataType as Ty;
         Arc::new(Schema::new(vec![
             ColumnSchema::new(REGION_ID, Ty::uint64_datatype(), false),
@@ -128,6 +161,9 @@ impl CompactionProgressEntry {
             ColumnSchema::new(IS_COMPACTING, Ty::boolean_datatype(), false),
             ColumnSchema::new(REGION_ROLE, Ty::string_datatype(), false),
             ColumnSchema::new(WINDOW_START_SECONDS, Ty::int64_datatype(), false),
+            ColumnSchema::new(EXPECTED_FILES, Ty::uint64_datatype(), false),
+            ColumnSchema::new(LAYOUT_READINESS, Ty::float64_datatype(), false),
+            ColumnSchema::new(EXCESS_FILES, Ty::uint64_datatype(), false),
         ]))
     }
 
@@ -149,6 +185,9 @@ impl CompactionProgressEntry {
                 IS_COMPACTING => ScalarValue::Boolean(Some(self.is_compacting)),
                 REGION_ROLE => ScalarValue::Utf8(Some(self.region_role.to_string())),
                 WINDOW_START_SECONDS => ScalarValue::Int64(Some(self.window_start_seconds)),
+                EXPECTED_FILES => ScalarValue::UInt64(Some(self.expected_files)),
+                LAYOUT_READINESS => ScalarValue::Float64(Some(self.layout_readiness())),
+                EXCESS_FILES => ScalarValue::UInt64(Some(self.excess_files())),
                 _ => return None,
             })
         })
@@ -257,6 +296,15 @@ impl CompactionProgressBatchBuilder {
                 WINDOW_START_SECONDS => Arc::new(Int64Array::from_iter_values(
                     entries.iter().map(|e| e.window_start_seconds),
                 )),
+                EXPECTED_FILES => Arc::new(UInt64Array::from_iter_values(
+                    entries.iter().map(|e| e.expected_files),
+                )),
+                LAYOUT_READINESS => Arc::new(Float64Array::from_iter_values(
+                    entries.iter().map(|e| e.layout_readiness()),
+                )),
+                EXCESS_FILES => Arc::new(UInt64Array::from_iter_values(
+                    entries.iter().map(|e| e.excess_files()),
+                )),
                 _ => {
                     return Err(ArrowError::SchemaError(format!(
                         "Unknown compaction progress column: {name}"
@@ -287,6 +335,7 @@ mod tests {
             l1_bytes: 70,
             is_compacting: false,
             region_role: "Leader".into(),
+            expected_files: 3,
         }
     }
 
@@ -328,6 +377,44 @@ mod tests {
             ..entry
         };
         assert_eq!(1.0, empty.compaction_progress());
+        assert_eq!(1.0, empty.layout_readiness());
+    }
+
+    #[test]
+    fn test_layout_readiness_is_independent_of_level() {
+        let mut window = entry();
+        assert_eq!(0.75, window.layout_readiness());
+        assert_eq!(1, window.excess_files());
+
+        window.l0_files = 0;
+        window.l1_files = 4;
+        window.l0_bytes = 0;
+        window.l1_bytes = 100;
+        assert_eq!(1.0, window.compaction_progress());
+        assert_eq!(0.75, window.layout_readiness());
+        assert_eq!(1, window.excess_files());
+
+        // An oversized file need not split at the soft output threshold.
+        window.l1_files = 1;
+        assert_eq!(1.0, window.layout_readiness());
+        assert_eq!(0, window.excess_files());
+    }
+
+    #[test]
+    fn test_layout_readiness_decreases_with_excess_files() {
+        let mut window = CompactionProgressEntry {
+            expected_files: 1,
+            l0_files: 0,
+            ..entry()
+        };
+        for (files, score) in [(1, 1.0), (2, 0.5), (4, 0.25), (8, 0.125)] {
+            window.l1_files = files;
+            assert_eq!(score, window.layout_readiness());
+        }
+        window.l0_files = u64::MAX;
+        window.l1_files = u64::MAX;
+        let score = window.layout_readiness();
+        assert!(score > 0.0 && score < 0.125);
     }
 
     #[test]
@@ -350,7 +437,7 @@ mod tests {
     fn test_schema_projection_and_pruning() {
         let entry = entry();
         let batch = CompactionProgressEntry::to_record_batch(std::slice::from_ref(&entry)).unwrap();
-        assert_eq!(14, batch.num_columns());
+        assert_eq!(17, batch.num_columns());
 
         let plan = CompactionProgressEntry::build_plan(ScanRequest {
             projection: Some(vec![0, 5, 9]),
@@ -367,10 +454,13 @@ mod tests {
         // Repeated projections share one array in the batch builder.
         let schema = CompactionProgressEntry::schema();
         let names = schema.column_schemas();
-        assert_eq!(14, names.len());
+        assert_eq!(17, names.len());
         assert_eq!(REGION_ID, names[0].name);
         assert_eq!(COMPACTION_PROGRESS, names[10].name);
         assert_eq!(WINDOW_START_SECONDS, names[13].name);
+        assert_eq!(EXPECTED_FILES, names[14].name);
+        assert_eq!(LAYOUT_READINESS, names[15].name);
+        assert_eq!(EXCESS_FILES, names[16].name);
         let l1_index = names
             .iter()
             .position(|column| column.name == L1_FILES)
@@ -396,6 +486,13 @@ mod tests {
         assert!(!entry.matches(&filter));
         let filter = MetadataFilter::new(&[col(WINDOW_START_SECONDS).gt(lit(1i64))]);
         assert!(entry.matches(&filter));
+        for predicate in [
+            col(EXPECTED_FILES).eq(lit(1u64)),
+            col(LAYOUT_READINESS).lt(lit(0.5)),
+            col(EXCESS_FILES).eq(lit(0u64)),
+        ] {
+            assert!(!entry.matches(&MetadataFilter::new(&[predicate])));
+        }
         let filter = MetadataFilter::new(&[col(IS_COMPACTING).eq(lit(false))]);
         assert!(entry.matches(&filter));
     }

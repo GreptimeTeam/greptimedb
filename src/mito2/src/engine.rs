@@ -1222,6 +1222,32 @@ impl MitoEngine {
         filters: &[Expr],
         batch_size: usize,
     ) -> futures::stream::BoxStream<'static, Result<Vec<CompactionProgressEntry>>> {
+        self.scan_compaction_progress_projected(filters, batch_size, None)
+    }
+
+    /// Like [`Self::scan_compaction_progress`], but skips resolving the output
+    /// split size when neither the projection nor a predicate needs it.
+    pub fn scan_compaction_progress_projected(
+        &self,
+        filters: &[Expr],
+        batch_size: usize,
+        projection: Option<&[usize]>,
+    ) -> futures::stream::BoxStream<'static, Result<Vec<CompactionProgressEntry>>> {
+        use compaction_progress::{EXCESS_FILES, EXPECTED_FILES, LAYOUT_READINESS};
+
+        let is_estimate =
+            |name: &str| matches!(name, EXPECTED_FILES | LAYOUT_READINESS | EXCESS_FILES);
+        let needs_file_estimate = projection.is_none_or(|indices| {
+            let schema = CompactionProgressEntry::schema();
+            indices.iter().any(|&i| {
+                schema
+                    .column_schemas()
+                    .get(i)
+                    .is_some_and(|c| is_estimate(&c.name))
+            })
+        }) || filters
+            .iter()
+            .any(|expr| expr.column_refs().iter().any(|c| is_estimate(&c.name)));
         let engine = self.clone();
         let filters = MetadataFilter::new(filters);
         Box::pin(async_stream::stream! {
@@ -1257,7 +1283,7 @@ impl MitoEngine {
                     continue;
                 }
                 let entries = match region
-                    .compaction_progress_entries(node_id, &schema_metadata_manager)
+                    .compaction_progress_entries(node_id, &schema_metadata_manager, needs_file_estimate)
                     .await
                 {
                     Ok(entries) => entries,

@@ -34,7 +34,7 @@ use store_api::compaction_progress::{CompactionProgressEntry, l1_byte_ratio};
 use store_api::storage::RegionId;
 
 use crate::compaction::buckets::infer_time_bucket;
-use crate::compaction::twcs::time_window_start;
+use crate::compaction::twcs::{predicted_output_files, time_window_start};
 use crate::sst::file::FileHandle;
 use crate::sst::version::{LevelMeta, SstVersion};
 
@@ -76,6 +76,7 @@ pub(crate) fn window_entries(
     ssts: &SstVersion,
     node_id: Option<u64>,
     window_seconds: i64,
+    split_size: Option<u64>,
     region_role: &Arc<str>,
 ) -> Vec<CompactionProgressEntry> {
     let mut windows: BTreeMap<i64, CompactionProgressEntry> = BTreeMap::new();
@@ -102,6 +103,7 @@ pub(crate) fn window_entries(
                         l1_bytes: 0,
                         is_compacting: false,
                         region_role: Arc::clone(region_role),
+                        expected_files: 1,
                     });
             let size = file.size();
             if level_number == 0 {
@@ -114,7 +116,19 @@ pub(crate) fn window_entries(
             entry.is_compacting |= file.compacting();
         }
     }
-    windows.into_values().collect()
+    // Without output splitting (including scans of only the original columns),
+    // the initial estimate of one is already correct.
+    if split_size.is_none() {
+        return windows.into_values().collect();
+    }
+    windows
+        .into_values()
+        .map(|mut entry| {
+            let bytes = entry.l0_bytes.saturating_add(entry.l1_bytes);
+            entry.expected_files = predicted_output_files(bytes, split_size);
+            entry
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -217,7 +231,7 @@ mod tests {
         ]);
         let role: Arc<str> = "Leader".into();
         let region_id = RegionId::new(1, 2);
-        let entries = window_entries(region_id, &ssts, Some(3), 3600, &role);
+        let entries = window_entries(region_id, &ssts, Some(3), 3600, Some(999), &role);
 
         assert_eq!(2, entries.len());
         let first = &entries[0];
@@ -233,10 +247,15 @@ mod tests {
         assert_eq!(998, first.l1_bytes);
         // Bytes decide the window share, so one small level-0 file barely counts.
         assert_eq!(0.998, first.compaction_progress());
+        // The two levels together cross the split threshold by one byte.
+        assert_eq!(2, first.expected_files);
+        assert_eq!(1.0, first.layout_readiness());
+        assert_eq!(0, first.excess_files());
         assert!(!first.is_compacting);
 
         assert_eq!(3600, entries[1].window_start_seconds);
         assert_eq!(1, entries[1].l0_files);
+        assert_eq!(1, entries[1].expected_files);
         assert_eq!(0.0, entries[1].compaction_progress());
 
         // Per-window counts add up to the region totals.
@@ -247,12 +266,27 @@ mod tests {
     }
 
     #[test]
+    fn test_window_layout_readiness() {
+        let ssts = sst_version(vec![file(1, 1, 100), file(1, 2, 100), file(1, 3, 0)]);
+        let role: Arc<str> = "Leader".into();
+        for (split_size, expected) in [(Some(100), 2), (Some(0), 1), (None, 1)] {
+            let entries = window_entries(RegionId::new(1, 2), &ssts, None, 3600, split_size, &role);
+            let window = &entries[0];
+            // A fully L1 window can still contain excess files, including empty SSTs.
+            assert_eq!(1.0, window.compaction_progress());
+            assert_eq!(expected, window.expected_files);
+            assert_eq!(expected as f64 / 3.0, window.layout_readiness());
+            assert_eq!(3 - expected, window.excess_files());
+        }
+    }
+
+    #[test]
     fn test_window_entries_report_reservations() {
         let ssts = sst_version(vec![file(0, 1, 10)]);
         let handle = ssts.levels()[0].files.values().next().unwrap().clone();
         handle.set_compacting(true);
         let role: Arc<str> = "Leader".into();
-        let entries = window_entries(RegionId::new(1, 2), &ssts, None, 3600, &role);
+        let entries = window_entries(RegionId::new(1, 2), &ssts, None, 3600, None, &role);
         assert_eq!(1, entries.len());
         assert!(entries[0].is_compacting);
     }

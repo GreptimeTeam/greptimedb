@@ -79,7 +79,7 @@ use crate::manifest::manager::{ManifestTarget, RegionManifestManager};
 use crate::memtable::MemtableId;
 use crate::memtable::version::MemtableVersion;
 use crate::metrics::manifest_size::RegionManifestSizeMetric;
-use crate::region::options::RegionOptions;
+use crate::region::options::{CompactionOptions, RegionOptions};
 use crate::region::state::{AtomicRegionState, RoleTransition};
 use crate::region::version::{NEW_REGION_IMPORT_SEQUENCE, VersionControlRef, VersionRef};
 use crate::request::{OnFailure, OptionOutputTx};
@@ -388,13 +388,13 @@ impl MitoRegion {
     ///
     /// The scan reads the installed version only, so it changes neither the
     /// heartbeat value nor the gauge. The window width follows the picker: the
-    /// installed width, the effective options, the inferred level-0 span. Only
-    /// a region whose installed version carries no usable width asks the
-    /// metadata for the options it inherits from its database.
+    /// installed width, the effective options, the inferred level-0 span.
+    /// Only look up inherited options if the width or split size is needed.
     pub(crate) async fn compaction_progress_entries(
         self: &Arc<Self>,
         node_id: Option<u64>,
         schema_metadata_manager: &SchemaMetadataManagerRef,
+        needs_file_estimate: bool,
     ) -> Result<Vec<CompactionProgressEntry>> {
         if !self.compaction_progress_enabled() {
             return Ok(Vec::new());
@@ -410,37 +410,54 @@ impl MitoRegion {
             return Ok(Vec::new());
         }
 
-        let window_seconds = match progress::window_seconds(persisted_window) {
-            Some(window_seconds) => window_seconds,
-            None => {
-                let configured = self
-                    .effective_window_seconds(&options, schema_metadata_manager)
+        let installed = progress::window_seconds(persisted_window);
+        // Narthex always writes one sample SST per merge, regardless of the size limit.
+        let needs_split_size =
+            needs_file_estimate && options.sst_format != Some(crate::sst::FormatType::Narthex);
+        let (window_seconds, split_size) = match installed {
+            Some(seconds) if !needs_split_size => (seconds, None),
+            _ => {
+                let CompactionOptions::Twcs(twcs) = self
+                    .effective_compaction_options(&options, schema_metadata_manager)
                     .await?;
-                configured.unwrap_or_else(|| progress::inferred_window_seconds(&ssts))
+                let seconds = installed
+                    .or_else(|| twcs.time_window_seconds())
+                    .unwrap_or_else(|| progress::inferred_window_seconds(&ssts));
+                let split_size = twcs
+                    .max_output_file_size
+                    .filter(|_| needs_split_size)
+                    .map(|s| s.as_bytes());
+                (seconds, split_size)
             }
         };
 
         let region_id = self.region_id;
         common_runtime::spawn_blocking_compact(move || {
-            progress::window_entries(region_id, &ssts, node_id, window_seconds, &region_role)
+            progress::window_entries(
+                region_id,
+                &ssts,
+                node_id,
+                window_seconds,
+                split_size,
+                &region_role,
+            )
         })
         .await
         .context(JoinSnafu)
     }
 
-    /// Returns the window width of the effective compaction options.
+    /// Returns the effective compaction options for window inspection.
     ///
     /// A region that inherits its compaction options from its database resolves
     /// them as the compaction scheduler does. A table the metadata does not
     /// know keeps its own options; any other failure is reported.
-    async fn effective_window_seconds(
+    async fn effective_compaction_options(
         &self,
         options: &RegionOptions,
         schema_metadata_manager: &SchemaMetadataManagerRef,
-    ) -> Result<Option<i64>> {
-        let local = progress::window_seconds(options.compaction.time_window());
+    ) -> Result<CompactionOptions> {
         if options.compaction_override {
-            return Ok(local);
+            return Ok(options.compaction.clone());
         }
         match crate::compaction::find_dynamic_options(
             self.region_id,
@@ -449,11 +466,11 @@ impl MitoRegion {
         )
         .await
         {
-            Ok((compaction, _)) => Ok(progress::window_seconds(compaction.time_window())),
+            Ok((compaction, _)) => Ok(compaction),
             Err(Error::GetSchemaMetadata {
                 source: common_meta::error::Error::TableInfoNotFound { .. },
                 ..
-            }) => Ok(local),
+            }) => Ok(options.compaction.clone()),
             Err(error) => Err(error),
         }
     }
