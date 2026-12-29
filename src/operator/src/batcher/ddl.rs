@@ -193,6 +193,59 @@ mod tests {
         assert_eq!(vec![2], groups[1].1);
     }
 
+    #[test]
+    fn test_group_by_context_preserves_identity_and_session_settings() {
+        use common_time::Timezone;
+        use session::context::Channel;
+
+        #[derive(Debug)]
+        struct User(&'static str, bool);
+
+        impl auth::UserInfo for User {
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn username(&self) -> &str {
+                self.0
+            }
+            fn is_admin(&self) -> bool {
+                self.1
+            }
+        }
+
+        let context = |user, admin, channel, zone, reverse| {
+            let mut ctx = QueryContext::with_channel("greptime", "public", channel);
+            ctx.set_current_user(Arc::new(User(user, admin)));
+            ctx.set_timezone(Timezone::from_tz_string(zone).unwrap());
+            let mut extensions = [("ttl", "1d"), ("protocol", "test")];
+            if reverse {
+                extensions.reverse();
+            }
+            for (key, value) in extensions {
+                ctx.set_extension(key, value);
+            }
+            Arc::new(ctx)
+        };
+        let groups = group_by_context(vec![
+            (context("alice", false, Channel::Otlp, "UTC", false), 1),
+            (context("bob", false, Channel::Otlp, "UTC", false), 2),
+            (context("alice", true, Channel::Otlp, "UTC", false), 3),
+            (context("alice", false, Channel::Mysql, "UTC", false), 4),
+            (
+                context("alice", false, Channel::Otlp, "Asia/Shanghai", false),
+                5,
+            ),
+            (context("alice", false, Channel::Otlp, "UTC", true), 6),
+        ]);
+        assert_eq!(
+            groups
+                .into_iter()
+                .map(|(_, items)| items)
+                .collect::<Vec<_>>(),
+            [vec![1, 6], vec![2], vec![3], vec![4], vec![5]]
+        );
+    }
+
     struct RecordingHandler {
         started: mpsc::UnboundedSender<Vec<usize>>,
         release: Arc<Notify>,

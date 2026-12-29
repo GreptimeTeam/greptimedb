@@ -19,7 +19,10 @@ use api::v1::{ColumnSchema, RowInsertRequests, Rows, SemanticType};
 use arrow::datatypes::Schema as ArrowSchema;
 use async_trait::async_trait;
 use common_time::timestamp::TimeUnit;
-use operator::batcher::logical_table::SchemaChange;
+use operator::batcher::logical_table::{LogicalTableAlter, LogicalTableCreate, SchemaChange};
+use operator::insert::{
+    apply_per_table_semantic_options, is_bulk_logical_table, parse_per_table_semantic_index,
+};
 use session::context::QueryContextRef;
 use snafu::OptionExt;
 use table::table_name::TableName;
@@ -28,6 +31,7 @@ use crate::batcher::logical_table::LogicalTablePendingRowsBatcher;
 use crate::batcher::logical_table::batch_convert::RecordBatchWithTsIdx;
 use crate::error;
 use crate::error::Result;
+use crate::http::prom_store::physical_table_name;
 use crate::metrics::PENDING_ROWS_BATCH_INGEST_STAGE_ELAPSED;
 use crate::prom_row_builder::{
     build_prom_create_table_schema_from_proto, identify_missing_columns_from_proto,
@@ -42,22 +46,20 @@ pub trait PendingRowsSchemaAlterer: Send + Sync {
     fn auto_create_enabled(&self, ctx: &QueryContextRef) -> bool;
 
     /// Batch-create multiple logical tables that are missing.
-    /// Each entry is `(table_name, request_schema)`.
     async fn create_tables_if_missing_batch(
         &self,
         catalog: &str,
         schema: &str,
-        tables: &[(&str, &[ColumnSchema])],
+        tables: &[LogicalTableCreate],
         ctx: QueryContextRef,
     ) -> Result<()>;
 
     /// Batch-alter multiple logical tables to add missing tag columns.
-    /// Each entry is `(table_name, missing_column_names)`.
     async fn add_missing_prom_tag_columns_batch(
         &self,
         catalog: &str,
         schema: &str,
-        tables: &[(&str, &[String])],
+        tables: &[LogicalTableAlter],
         ctx: QueryContextRef,
     ) -> Result<()>;
 }
@@ -223,6 +225,12 @@ impl LogicalTablePendingRowsBatcher {
         for ((table_name, rows_schema), table) in unique_tables.iter().zip(resolved_tables) {
             if let Some(table) = table {
                 let table_info = table.table_info();
+                if !is_bulk_logical_table(&table_info, physical_table_name(ctx)) {
+                    return error::LogicalTableChangedSnafu {
+                        reason: format!("incompatible destination for {table_name}"),
+                    }
+                    .fail();
+                }
                 let table_id = table_info.ident.table_id;
                 let region_schema = table_info.meta.schema.arrow_schema().clone();
 
@@ -269,10 +277,24 @@ impl LogicalTablePendingRowsBatcher {
             return Ok(());
         }
 
+        let index = parse_per_table_semantic_index(ctx);
         let changes = plan
             .tables_to_create
             .iter_mut()
-            .map(|(name, columns)| (name.clone(), std::mem::take(columns)))
+            .map(|(name, columns)| {
+                let mut semantic_options = HashMap::new();
+                apply_per_table_semantic_options(
+                    &mut semantic_options,
+                    index.as_ref(),
+                    schema,
+                    name,
+                );
+                LogicalTableCreate {
+                    name: name.clone(),
+                    columns: std::mem::take(columns),
+                    semantic_options,
+                }
+            })
             .collect();
         self.submit_ddl(ctx, SchemaChange::Create(changes)).await?;
 
@@ -353,8 +375,19 @@ impl LogicalTablePendingRowsBatcher {
         let changes = plan
             .tables_to_alter
             .iter_mut()
-            .map(|(name, columns)| (name.clone(), std::mem::take(columns)))
-            .collect();
+            .map(|(name, columns)| {
+                let (_, table_id) = plan.region_schemas.get(name).with_context(|| {
+                    error::UnexpectedResultSnafu {
+                        reason: format!("Missing table ID for {name}"),
+                    }
+                })?;
+                Ok(LogicalTableAlter {
+                    name: name.clone(),
+                    table_id: *table_id,
+                    columns: std::mem::take(columns),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
         self.submit_ddl(ctx, SchemaChange::Alter(changes)).await?;
 
         let names = plan
@@ -389,13 +422,24 @@ impl LogicalTablePendingRowsBatcher {
                 .await?
         };
         for (name, table) in names.into_iter().zip(tables) {
-            let table = table.with_context(|| error::UnexpectedResultSnafu {
+            let table = table.with_context(|| error::LogicalTableChangedSnafu {
                 reason: format!(
                     "Table not found after pending batch {operation} attempt: {}",
                     name.table_name
                 ),
             })?;
             let info = table.table_info();
+            if !is_bulk_logical_table(&info, physical_table_name(ctx))
+                || plan
+                    .region_schemas
+                    .get(&name.table_name)
+                    .is_some_and(|(_, id)| *id != info.table_id())
+            {
+                return error::LogicalTableChangedSnafu {
+                    reason: format!("destination changed for {name} after {operation}"),
+                }
+                .fail();
+            }
             plan.region_schemas.insert(
                 name.table_name,
                 (info.meta.schema.arrow_schema().clone(), info.table_id()),

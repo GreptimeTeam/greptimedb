@@ -269,15 +269,7 @@ impl Inserter {
             .context(CatalogSnafu)?;
         for table in tables.into_iter().flatten() {
             let info = table.table_info();
-            if info.meta.engine != METRIC_ENGINE_NAME
-                || info.is_ttl_instant_table()
-                || info
-                    .meta
-                    .options
-                    .extra_options
-                    .get(LOGICAL_TABLE_METADATA_KEY)
-                    .map(String::as_str)
-                    != Some(physical_table)
+            if !is_bulk_logical_table(&info, physical_table)
                 || info
                     .meta
                     .schema
@@ -3707,6 +3699,19 @@ pub fn fill_table_options_for_create(
             table_options.insert(APPEND_MODE_KEY.to_string(), "true".to_string());
         }
     }
+}
+
+/// Checks the binding required to encode a logical table directly into physical regions.
+pub fn is_bulk_logical_table(info: &TableInfo, physical_table: &str) -> bool {
+    info.meta.engine == METRIC_ENGINE_NAME
+        && !info.is_ttl_instant_table()
+        && info
+            .meta
+            .options
+            .extra_options
+            .get(LOGICAL_TABLE_METADATA_KEY)
+            .map(String::as_str)
+            == Some(physical_table)
 }
 
 /// The parsed per-table semantic index: `{schema -> {table -> {key -> value}}}`,

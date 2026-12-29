@@ -17,13 +17,19 @@
 #[cfg(test)]
 mod tests;
 
-use api::v1::ColumnSchema;
 use async_trait::async_trait;
 use catalog::CatalogManagerRef;
 use operator::batcher::DdlBatchHandler;
-use operator::batcher::logical_table::{SchemaChange, execute_ddl_batch};
+use operator::batcher::logical_table::{
+    LogicalTableAlter, LogicalTableCreate, SchemaChange, ddl_batches, execute_ddl_batch,
+};
+use operator::insert::is_bulk_logical_table;
 use session::context::QueryContextRef;
 use snafu::ResultExt;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use table::metadata::TableInfoRef;
+use table::requests::SEMANTIC_PER_TABLE_INDEX_KEY;
 use table::table_name::TableName;
 
 use crate::batcher::logical_table::{
@@ -43,8 +49,14 @@ impl LogicalTablePendingRowsBatcher {
         change: SchemaChange,
     ) -> Result<()> {
         let (request, rx) = DdlRequest::new(change);
+        // Per-table options already travel with CREATE. They must not split
+        // otherwise compatible contexts or leak from one submission to another.
+        let mut ddl_ctx = ctx.clone();
+        if ctx.extension(SEMANTIC_PER_TABLE_INDEX_KEY).is_some() {
+            Arc::make_mut(&mut ddl_ctx).remove_extension(SEMANTIC_PER_TABLE_INDEX_KEY);
+        }
         self.ddl_batcher
-            .submit(physical_table_name(ctx), ctx.clone(), request)
+            .submit(physical_table_name(ctx), ddl_ctx, request)
             .await;
         rx.await
             .map_err(|_| error::BatcherChannelClosedSnafu.build())?
@@ -73,62 +85,77 @@ impl LogicalTableDdlHandler {
     async fn create_tables(
         &self,
         ctx: &QueryContextRef,
-        tables: Vec<(String, Vec<ColumnSchema>)>,
+        tables: Vec<LogicalTableCreate>,
     ) -> Result<()> {
         let _timer = PENDING_ROWS_BATCH_INGEST_STAGE_ELAPSED
             .with_label_values(&["align_batch_create_tables"])
             .start_timer();
-        let creates = tables
-            .iter()
-            .map(|(name, schema)| (name.as_str(), schema.as_slice()))
-            .collect::<Vec<_>>();
         // The frontend rechecks existence before CREATE. Each caller reads the
         // winner back and submits any tags still missing from its own rows.
         self.schema_alterer
             .create_tables_if_missing_batch(
                 ctx.current_catalog(),
                 &ctx.current_schema(),
-                &creates,
+                &tables,
                 ctx.clone(),
             )
             .await
     }
 
-    async fn alter_tables(
+    async fn resolve_alters(
         &self,
         ctx: &QueryContextRef,
-        mut tables: Vec<(String, Vec<String>)>,
-    ) -> Result<()> {
-        let _timer = PENDING_ROWS_BATCH_INGEST_STAGE_ELAPSED
-            .with_label_values(&["align_batch_add_missing_columns"])
-            .start_timer();
-        let catalog = ctx.current_catalog();
+        requests: &[DdlRequest],
+    ) -> Result<HashMap<String, TableInfoRef>> {
+        let mut seen = HashSet::new();
         let schema = ctx.current_schema();
-        // A preceding batch may already have added some or all requested tags.
-        let names = tables
+        let names = requests
             .iter()
-            .map(|(name, _)| TableName::new(catalog, &schema, name))
+            .flat_map(DdlRequest::alters)
+            .filter(|table| seen.insert(&table.name))
+            .map(|table| TableName::new(ctx.current_catalog(), &schema, &table.name))
             .collect::<Vec<_>>();
+        if names.is_empty() {
+            return Ok(HashMap::new());
+        }
         let resolved = self
             .catalog_manager
             .tables_by_names(&names, Some(ctx))
             .await?;
-        for ((_, columns), table) in tables.iter_mut().zip(resolved) {
-            if let Some(table) = table {
-                let info = table.table_info();
-                columns.retain(|column| info.meta.schema.column_schema_by_name(column).is_none());
+        Ok(names
+            .into_iter()
+            .zip(resolved)
+            .filter_map(|(name, table)| table.map(|table| (name.table_name, table.table_info())))
+            .collect())
+    }
+
+    async fn alter_tables(
+        &self,
+        ctx: &QueryContextRef,
+        mut tables: Vec<LogicalTableAlter>,
+        resolved: &HashMap<String, TableInfoRef>,
+    ) -> Result<()> {
+        let _timer = PENDING_ROWS_BATCH_INGEST_STAGE_ELAPSED
+            .with_label_values(&["align_batch_add_missing_columns"])
+            .start_timer();
+        for table in &mut tables {
+            if let Some(info) = resolved.get(&table.name) {
+                table
+                    .columns
+                    .retain(|column| info.meta.schema.column_schema_by_name(column).is_none());
             }
         }
-        let alters = tables
-            .iter()
-            .filter(|(_, columns)| !columns.is_empty())
-            .map(|(name, columns)| (name.as_str(), columns.as_slice()))
-            .collect::<Vec<_>>();
-        if alters.is_empty() {
+        tables.retain(|table| !table.columns.is_empty());
+        if tables.is_empty() {
             return Ok(());
         }
         self.schema_alterer
-            .add_missing_prom_tag_columns_batch(catalog, &schema, &alters, ctx.clone())
+            .add_missing_prom_tag_columns_batch(
+                ctx.current_catalog(),
+                &ctx.current_schema(),
+                &tables,
+                ctx.clone(),
+            )
             .await
     }
 }
@@ -138,15 +165,46 @@ impl DdlBatchHandler for LogicalTableDdlHandler {
     type Request = DdlRequest;
 
     async fn execute(&self, ctx: QueryContextRef, requests: Vec<DdlRequest>) {
-        execute_ddl_batch(requests, |change| {
-            let ctx = &ctx;
-            async move {
-                match change {
-                    SchemaChange::Create(tables) => self.create_tables(ctx, tables).await,
-                    SchemaChange::Alter(tables) => self.alter_tables(ctx, tables).await,
+        for batch in ddl_batches(requests) {
+            let resolved = match self.resolve_alters(&ctx, &batch).await {
+                Ok(tables) => tables,
+                Err(error) => {
+                    let error = Arc::new(error);
+                    for request in batch {
+                        request.reject(error.clone());
+                    }
+                    continue;
                 }
-            }
-        })
-        .await;
+            };
+            // Reject a stale submission before merging any of its columns.
+            let requests = batch
+                .into_iter()
+                .filter_map(|request| {
+                    let stale = request.alters().iter().find(|table| {
+                        resolved.get(&table.name).is_none_or(|info| {
+                            info.table_id() != table.table_id
+                                || !is_bulk_logical_table(info, physical_table_name(&ctx))
+                        })
+                    });
+                    if let Some(table) = stale {
+                        let error = error::LogicalTableChangedSnafu {
+                            reason: format!("ALTER target '{}' changed", table.name),
+                        }
+                        .build();
+                        request.reject(Arc::new(error));
+                        None
+                    } else {
+                        Some(request)
+                    }
+                })
+                .collect();
+            execute_ddl_batch(requests, |change| async {
+                match change {
+                    SchemaChange::Create(tables) => self.create_tables(&ctx, tables).await,
+                    SchemaChange::Alter(tables) => self.alter_tables(&ctx, tables, &resolved).await,
+                }
+            })
+            .await;
+        }
     }
 }

@@ -58,6 +58,9 @@ pub enum Error {
     #[snafu(display("Internal error: {}", err_msg))]
     Internal { err_msg: String },
 
+    #[snafu(display("Logical table metadata changed during write preparation: {reason}"))]
+    LogicalTableChanged { reason: String },
+
     #[snafu(display("Pending rows batcher channel closed"))]
     BatcherChannelClosed,
 
@@ -725,6 +728,7 @@ impl ErrorExt for Error {
             #[cfg(not(windows))]
             UpdateJemallocMetrics { .. } => StatusCode::Internal,
 
+            LogicalTableChanged { .. } => StatusCode::RequestOutdated,
             LogicalTableDdl { source, .. } => source.status_code(),
             CollectRecordbatch { source, .. } => source.status_code(),
 
@@ -872,7 +876,7 @@ impl ErrorExt for Error {
             MemoryLimitExceeded { source, .. } => source.retry_hint(),
             CollectRecordbatch { source, .. } => source.retry_hint(),
 
-            WriteRejected { .. } => RetryHint::Retryable,
+            WriteRejected { .. } | LogicalTableChanged { .. } => RetryHint::Retryable,
 
             _ => RetryHint::NonRetryable,
         }

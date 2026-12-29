@@ -107,7 +107,7 @@ pub(crate) fn rows_to_aligned_record_batch(
         );
     }
 
-    let (target_ts_name, target_field_name, _target_tags) =
+    let (target_ts_name, target_field_name, target_tags) =
         unzip_logical_region_schema(target_schema)?;
     let timestamp_index = target_schema
         .column_with_name(&target_ts_name)
@@ -136,6 +136,13 @@ pub(crate) fn rows_to_aligned_record_batch(
                 source_map.insert(&target_ts_name, (src_idx, src_arrow_type));
             }
             ArrowDataType::Utf8 => {
+                // The final lookup may still see a schema predating a concurrent ALTER.
+                ensure!(
+                    target_tags.contains(&col.column_name),
+                    error::LogicalTableChangedSnafu {
+                        reason: format!("target schema is missing tag '{}'", col.column_name),
+                    }
+                );
                 source_map.insert(&col.column_name, (src_idx, src_arrow_type));
             }
             other => {
@@ -652,7 +659,7 @@ mod tests {
             }],
         };
 
-        // Target schema has "host" but not "instance"; also has "region" which is missing from source.
+        // A stale target must not silently discard the source tag "instance".
         let target = ArrowSchema::new(vec![
             Field::new(
                 "my_ts",
@@ -664,12 +671,20 @@ mod tests {
             Field::new("my_value", DataType::Float64, true),
         ]);
 
+        assert!(matches!(
+            rows_to_aligned_record_batch(&rows, &target),
+            Err(crate::error::Error::LogicalTableChanged { .. })
+        ));
+
+        let mut fields = target.fields.to_vec();
+        fields.push(Field::new("instance", DataType::Utf8, true).into());
+        let target = ArrowSchema::new(fields);
         let aligned_batch = rows_to_aligned_record_batch(&rows, &target).unwrap();
         let (batch, timestamp_index) = aligned_batch.into_parts();
         assert_eq!(0, timestamp_index);
         assert_eq!(batch.schema().as_ref(), &target);
         assert_eq!(1, batch.num_rows());
-        assert_eq!(4, batch.num_columns());
+        assert_eq!(5, batch.num_columns());
 
         // "region" column should be null-filled.
         let region = batch

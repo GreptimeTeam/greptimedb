@@ -1656,7 +1656,7 @@ impl StatementExecutor {
     }
 
     /// Alters the captured table generations, rejecting concurrent drop/recreate under DDL locks.
-    pub(crate) async fn alter_logical_tables_with_ids(
+    pub async fn alter_logical_tables_with_ids(
         &self,
         tables: Vec<(TableId, AlterTableExpr)>,
         query_context: QueryContextRef,

@@ -18,15 +18,20 @@ use std::time::Duration;
 
 use api::v1::value::ValueData;
 use api::v1::{
-    ColumnDataType, Row, RowInsertRequest, RowInsertRequests, Rows, SemanticType, Value,
+    ColumnDataType, ColumnSchema, Row, RowInsertRequest, RowInsertRequests, Rows, SemanticType,
+    Value,
 };
 use catalog::memory::MemoryCatalogManager;
-use catalog::{DeregisterTableRequest, RegisterTableRequest};
+use catalog::{CatalogManager, DeregisterTableRequest, RegisterTableRequest};
+use common_error::ext::{ErrorExt, RetryHint};
+use common_query::prelude::GREPTIME_PHYSICAL_TABLE;
 use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::{ColumnSchema as TableColumn, Schema};
 use operator::batcher::DdlBatcher;
 use session::context::QueryContext;
+use store_api::metric_engine_consts::{LOGICAL_TABLE_METADATA_KEY, METRIC_ENGINE_NAME};
 use table::dist_table::DistTable;
+use table::requests::SEMANTIC_METRIC_TYPE;
 use table::test_util::table_info::test_table_info;
 use tokio::sync::{Notify, broadcast};
 
@@ -40,6 +45,7 @@ struct RecordingAlterer {
     catalog: Arc<MemoryCatalogManager>,
     started: Notify,
     release: Notify,
+    semantics: Mutex<BTreeMap<String, String>>,
     creates: Mutex<Vec<Changes>>,
     alters: Mutex<Vec<Changes>>,
 }
@@ -50,6 +56,7 @@ impl RecordingAlterer {
             catalog: MemoryCatalogManager::with_default_setup(),
             started: Notify::new(),
             release: Notify::new(),
+            semantics: Mutex::default(),
             creates: Mutex::default(),
             alters: Mutex::default(),
         })
@@ -75,6 +82,10 @@ impl RecordingAlterer {
     }
 
     fn install(&self, name: &str, tags: &[String]) {
+        self.install_on(name, tags, GREPTIME_PHYSICAL_TABLE);
+    }
+
+    fn install_on(&self, name: &str, tags: &[String], physical: &str) {
         let mut columns = vec![
             TableColumn::new(
                 "greptime_timestamp",
@@ -94,7 +105,12 @@ impl RecordingAlterer {
             _ => 3,
         };
         let schema = Arc::new(Schema::try_new(columns).unwrap());
-        let info = test_table_info(id, name, "public", "greptime", schema);
+        let mut info = test_table_info(id, name, "public", "greptime", schema);
+        info.meta.engine = METRIC_ENGINE_NAME.into();
+        info.meta
+            .options
+            .extra_options
+            .insert(LOGICAL_TABLE_METADATA_KEY.into(), physical.into());
         self.catalog
             .deregister_table_sync(DeregisterTableRequest {
                 catalog: "greptime".into(),
@@ -124,14 +140,31 @@ impl PendingRowsSchemaAlterer for RecordingAlterer {
         &self,
         _: &str,
         _: &str,
-        tables: &[(&str, &[ColumnSchema])],
-        _: QueryContextRef,
+        tables: &[LogicalTableCreate],
+        ctx: QueryContextRef,
     ) -> Result<()> {
+        assert!(ctx.extension(SEMANTIC_PER_TABLE_INDEX_KEY).is_none());
         let mut changes = Changes::new();
-        for &(name, columns) in tables {
+        for table in tables {
+            let name = table.name.as_str();
+            let columns = &table.columns;
             if name == "first" {
                 self.started.notify_one();
                 self.release.notified().await;
+                if self
+                    .catalog
+                    .table("greptime", "public", name, None)
+                    .await?
+                    .is_some()
+                {
+                    continue;
+                }
+            }
+            if let Some(kind) = table.semantic_options.get(SEMANTIC_METRIC_TYPE) {
+                self.semantics
+                    .lock()
+                    .unwrap()
+                    .insert(name.into(), kind.clone());
             }
             let tags = columns
                 .iter()
@@ -147,14 +180,33 @@ impl PendingRowsSchemaAlterer for RecordingAlterer {
         &self,
         _: &str,
         _: &str,
-        tables: &[(&str, &[String])],
-        _: QueryContextRef,
+        tables: &[LogicalTableAlter],
+        ctx: QueryContextRef,
     ) -> Result<()> {
+        assert!(ctx.extension(SEMANTIC_PER_TABLE_INDEX_KEY).is_none());
         let mut changes = Changes::new();
-        for &(name, columns) in tables {
-            assert!(changes.insert(name.into(), columns.to_vec()).is_none());
+        for table in tables {
+            let name = table.name.as_str();
+            let columns = &table.columns;
+            assert!(changes.insert(name.into(), columns.clone()).is_none());
         }
         self.record(&self.alters, changes, "ALTER failed")
+    }
+}
+
+fn create_table(name: &str, columns: Vec<ColumnSchema>) -> LogicalTableCreate {
+    LogicalTableCreate {
+        name: name.into(),
+        columns,
+        ..Default::default()
+    }
+}
+
+fn alter_table(name: &str, table_id: u32, tag: &str) -> LogicalTableAlter {
+    LogicalTableAlter {
+        name: name.into(),
+        table_id,
+        columns: vec![tag.into()],
     }
 }
 
@@ -201,12 +253,11 @@ fn request(name: &str, tag: &str) -> RowInsertRequests {
     }
 }
 
-#[tokio::test]
-async fn test_cross_request_create_and_alter() {
-    let recorder = RecordingAlterer::new();
-    recorder.install("disk", &[]);
-    let (mut batcher, _rx) = submission_batcher(true).await;
-    let batcher = Arc::get_mut(&mut batcher).unwrap();
+async fn recording_batcher(
+    recorder: &Arc<RecordingAlterer>,
+) -> Arc<LogicalTablePendingRowsBatcher> {
+    let (mut shared, _rx) = submission_batcher(true).await;
+    let batcher = Arc::get_mut(&mut shared).unwrap();
     batcher.catalog_manager = recorder.catalog.clone();
     batcher.ddl_batcher = DdlBatcher::try_new(
         LogicalTableDdlHandler::new(recorder.catalog.clone(), recorder.clone()),
@@ -216,6 +267,36 @@ async fn test_cross_request_create_and_alter() {
     )
     .unwrap();
 
+    shared
+}
+
+#[tokio::test]
+async fn test_create_race_with_another_physical_table() {
+    let recorder = RecordingAlterer::new();
+    let batcher = recording_batcher(&recorder).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let input = request("first", "zone");
+        let ctx = QueryContext::arc();
+        let mut submit = Box::pin(batcher.build_and_align_table_batches(&input, &ctx));
+        assert!(futures::poll!(&mut submit).is_pending());
+        recorder.started.notified().await;
+        recorder.install_on("first", &["zone".into()], "other");
+        recorder.release.notify_one();
+        assert_eq!(
+            submit.await.err().unwrap().retry_hint(),
+            RetryHint::Retryable
+        );
+        assert!(recorder.alters.lock().unwrap().is_empty());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn test_cross_request_create_and_alter() {
+    let recorder = RecordingAlterer::new();
+    recorder.install("disk", &[]);
+    let batcher = recording_batcher(&recorder).await;
     tokio::time::timeout(Duration::from_secs(5), async {
         // Poll through admission and drop the first caller while its DDL is blocked.
         {
@@ -234,7 +315,15 @@ async fn test_cross_request_create_and_alter() {
             ("disk", "zone"),
             ("disk", "env"),
         ];
-        let pending = inputs.map(|(name, tag)| (request(name, tag), QueryContext::arc()));
+        let pending = inputs.map(|(name, tag)| {
+            let kind = if name == "cpu" { "counter" } else { "gauge" };
+            let mut ctx = QueryContext::with("greptime", "public");
+            ctx.set_extension(
+                SEMANTIC_PER_TABLE_INDEX_KEY,
+                format!(r#"{{"public":{{"{name}":{{"{SEMANTIC_METRIC_TYPE}":"{kind}"}}}}}}"#),
+            );
+            (request(name, tag), Arc::new(ctx))
+        });
         let mut submissions = pending
             .iter()
             .map(|(req, ctx)| Box::pin(batcher.build_and_align_table_batches(req, ctx)))
@@ -256,13 +345,20 @@ async fn test_cross_request_create_and_alter() {
         batcher
             .submit_ddl(
                 &QueryContext::arc(),
-                SchemaChange::Alter(vec![("disk".into(), vec!["env".into()])]),
+                SchemaChange::Alter(vec![alter_table("disk", 2, "env")]),
             )
             .await
             .unwrap();
     })
     .await
     .unwrap();
+    assert_eq!(
+        *recorder.semantics.lock().unwrap(),
+        BTreeMap::from([
+            ("cpu".into(), "counter".into()),
+            ("mem".into(), "gauge".into())
+        ])
+    );
     assert_eq!(
         vec![
             Changes::from([("first".into(), vec!["host".into()])]),
@@ -321,7 +417,7 @@ async fn test_ddl_batching_ablation() {
             broadcast::Sender::new(1),
         )
         .unwrap();
-        let mut changes = vec![SchemaChange::Create(vec![("first".into(), vec![])])];
+        let mut changes = vec![SchemaChange::Create(vec![create_table("first", vec![])])];
         for i in 0..TABLES {
             let name = format!("new_{i}");
             let schema = request(&name, "host")
@@ -331,10 +427,10 @@ async fn test_ddl_batching_ablation() {
                 .rows
                 .unwrap()
                 .schema;
-            changes.push(SchemaChange::Create(vec![(name, schema)]));
+            changes.push(SchemaChange::Create(vec![create_table(&name, schema)]));
             let name = format!("existing_{i}");
             recorder.install(&name, &[]);
-            changes.push(SchemaChange::Alter(vec![(name, vec!["zone".into()])]));
+            changes.push(SchemaChange::Alter(vec![alter_table(&name, 3, "zone")]));
         }
         let start = std::time::Instant::now();
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -384,13 +480,11 @@ fn columns(tag: &str) -> Vec<ColumnSchema> {
 
 #[tokio::test]
 async fn test_execute_separates_conflicting_creates_and_notifies_each_batch() {
-    use common_error::ext::ErrorExt;
-
     let recorder = RecordingAlterer::new();
     recorder.install("disk", &[]);
     let handler = LogicalTableDdlHandler::new(recorder.catalog.clone(), recorder.clone());
-    let create = |columns| SchemaChange::Create(vec![("cpu".into(), columns)]);
-    let alter = |tag: &str| SchemaChange::Alter(vec![("disk".into(), vec![tag.into()])]);
+    let create = |columns| SchemaChange::Create(vec![create_table("cpu", columns)]);
+    let alter = |tag: &str| SchemaChange::Alter(vec![alter_table("disk", 2, tag)]);
     let mut conflicting = columns("zone");
     conflicting[1].column_name = "other_value".into();
 
@@ -449,11 +543,13 @@ async fn test_invalid_create_name_only_rejects_its_submission() {
     for invalid_first in [false, true] {
         let recorder = RecordingAlterer::new();
         let handler = LogicalTableDdlHandler::new(recorder.catalog.clone(), recorder.clone());
-        let (valid, valid_result) =
-            DdlRequest::new(SchemaChange::Create(vec![("cpu".into(), columns("host"))]));
+        let (valid, valid_result) = DdlRequest::new(SchemaChange::Create(vec![create_table(
+            "cpu",
+            columns("host"),
+        )]));
         let (invalid, invalid_result) = DdlRequest::new(SchemaChange::Create(vec![
-            ("cpu".into(), columns("zone")),
-            ("bad/name".into(), columns("host")),
+            create_table("cpu", columns("zone")),
+            create_table("bad/name", columns("host")),
         ]));
         let mut requests = vec![valid, invalid];
         if invalid_first {
@@ -469,4 +565,86 @@ async fn test_invalid_create_name_only_rejects_its_submission() {
             *recorder.creates.lock().unwrap()
         );
     }
+}
+
+#[tokio::test]
+async fn test_stale_alter_rejects_only_its_submission() {
+    let recorder = RecordingAlterer::new();
+    recorder.install("disk", &[]);
+    recorder.install("cpu", &[]);
+    recorder.install_on("other", &[], "another_physical_table");
+    let handler = LogicalTableDdlHandler::new(recorder.catalog.clone(), recorder.clone());
+    let (valid, result) =
+        DdlRequest::new(SchemaChange::Alter(vec![alter_table("disk", 2, "host")]));
+    let mut requests = vec![valid];
+    let mut rejected = Vec::new();
+    for (name, id) in [("missing", 3), ("cpu", 42), ("other", 3)] {
+        let (request, rx) = DdlRequest::new(SchemaChange::Alter(vec![
+            alter_table("disk", 2, "unrelated"),
+            alter_table(name, id, "zone"),
+        ]));
+        requests.push(request);
+        rejected.push(rx);
+    }
+    handler.execute(QueryContext::arc(), requests).await;
+    result.await.unwrap().unwrap();
+    for rx in rejected {
+        let err = rx.await.unwrap().unwrap_err();
+        assert_eq!(err.retry_hint(), RetryHint::Retryable);
+    }
+    assert_eq!(
+        *recorder.alters.lock().unwrap(),
+        [Changes::from([("disk".into(), vec!["host".into()])])]
+    );
+}
+
+#[tokio::test]
+async fn test_same_table_conflicting_semantics_split_creates() {
+    let recorder = RecordingAlterer::new();
+    let handler = LogicalTableDdlHandler::new(recorder.catalog.clone(), recorder.clone());
+    let mut submissions = Vec::new();
+    let mut replies = Vec::new();
+    for kind in ["counter", "counter", "gauge"] {
+        let mut table = create_table("cpu", columns("host"));
+        table
+            .semantic_options
+            .insert(SEMANTIC_METRIC_TYPE.into(), kind.into());
+        let (request, rx) = DdlRequest::new(SchemaChange::Create(vec![table]));
+        submissions.push(request);
+        replies.push(rx);
+    }
+    handler.execute(QueryContext::arc(), submissions).await;
+    for rx in replies {
+        rx.await.unwrap().unwrap();
+    }
+    assert_eq!(recorder.creates.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn test_alignment_rejects_stale_schema_and_wrong_physical_table() {
+    let recorder = RecordingAlterer::new();
+    recorder.install("cpu", &[]);
+    let table = recorder
+        .catalog
+        .table("greptime", "public", "cpu", None)
+        .await
+        .unwrap()
+        .unwrap();
+    let schemas = HashMap::from([(
+        "cpu".into(),
+        (table.table_info().meta.schema.arrow_schema().clone(), 1),
+    )]);
+    let input = request("cpu", "zone");
+    let rows = input.inserts[0].rows.as_ref().unwrap();
+    let result = LogicalTablePendingRowsBatcher::build_aligned_batches(&[("cpu", rows)], &schemas);
+    assert_eq!(result.err().unwrap().retry_hint(), RetryHint::Retryable);
+
+    let (mut batcher, _rx) = submission_batcher(true).await;
+    let batcher = Arc::get_mut(&mut batcher).unwrap();
+    batcher.catalog_manager = recorder.catalog.clone();
+    recorder.install_on("cpu", &["zone".into()], "other");
+    let result = batcher
+        .build_and_align_table_batches(&input, &QueryContext::arc())
+        .await;
+    assert_eq!(result.err().unwrap().retry_hint(), RetryHint::Retryable);
 }

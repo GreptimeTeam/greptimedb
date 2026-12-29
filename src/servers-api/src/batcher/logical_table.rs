@@ -45,14 +45,14 @@ use common_time::timestamp::TimeUnit;
 use meter_core::data::MeterRecord;
 use meter_macros::write_meter;
 use operator::batcher::DdlBatcher;
+use operator::insert::is_bulk_logical_table;
 use operator::write_dispatcher::WriteDispatcherRef;
 use partition::manager::PartitionRuleManagerRef;
 use session::context::QueryContextRef;
 use snafu::ResultExt;
-use store_api::metric_engine_consts::{LOGICAL_TABLE_METADATA_KEY, METRIC_ENGINE_NAME};
 use store_api::mito_engine_options::TTL_KEY;
 use table::table_name::TableName;
-use tokio::sync::{Semaphore, broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::batcher::flow_notifier::{FlowNotifier, start_flow_notification_worker};
 pub use crate::batcher::logical_table::batch::flush_batch_physical;
@@ -136,10 +136,13 @@ impl LogicalTablePendingRowsBatcher {
         max_inflight_requests: usize,
         flow_notification_queue_capacity: NonZeroUsize,
     ) -> Option<Arc<Self>> {
-        if worker_channel_capacity == 0 || worker_channel_capacity > Semaphore::MAX_PERMITS {
-            return None;
-        }
-
+        let (shutdown, _) = broadcast::channel(1);
+        let ddl_batcher = DdlBatcher::try_new(
+            LogicalTableDdlHandler::new(catalog_manager.clone(), schema_alterer.clone()),
+            worker_channel_capacity,
+            worker_idle_timeout(flush_interval),
+            shutdown.clone(),
+        )?;
         let flush_policy = TimingFlushPolicy::try_new(flush_interval, max_batch_rows)?;
         let flush_limiter = FlushLimiter::try_new(max_concurrent_flushes)?;
 
@@ -149,15 +152,8 @@ impl LogicalTablePendingRowsBatcher {
             FLOW_NOTIFICATION_DROPPED.clone(),
         )?;
 
-        let (shutdown, _) = broadcast::channel(1);
         let pending_rows_batch_sync = pending_rows_batch_sync_enabled();
         let workers = Arc::new(WorkerRegistry::new());
-        let ddl_batcher = DdlBatcher::try_new(
-            LogicalTableDdlHandler::new(catalog_manager.clone(), schema_alterer.clone()),
-            worker_channel_capacity,
-            worker_idle_timeout(flush_interval),
-            shutdown.clone(),
-        )?;
         PENDING_WORKERS.set(0);
         start_flow_notification_worker(
             flow_notification_rx,
@@ -280,16 +276,7 @@ impl LogicalTablePendingRowsBatcher {
                     continue;
                 };
                 let info = table.table_info();
-                if info.meta.engine != METRIC_ENGINE_NAME
-                    || info.is_ttl_instant_table()
-                    || info
-                        .meta
-                        .options
-                        .extra_options
-                        .get(LOGICAL_TABLE_METADATA_KEY)
-                        .map(String::as_str)
-                        != Some(physical_table.as_str())
-                {
+                if !is_bulk_logical_table(&info, &physical_table) {
                     return false;
                 }
             }

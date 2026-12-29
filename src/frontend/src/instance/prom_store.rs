@@ -38,10 +38,10 @@ use common_recordbatch::RecordBatches;
 use common_telemetry::{debug, tracing};
 use datatypes::data_type::ConcreteDataType;
 use datatypes::schema::Schema;
+use operator::batcher::logical_table::{LogicalTableAlter, LogicalTableCreate};
 use operator::insert::{
-    AutoCreateTableType, ExemplarBatch, InserterRef, PerTableSemanticIndex,
-    apply_per_table_semantic_options, build_create_table_expr, fill_table_options_for_create,
-    parse_per_table_semantic_index,
+    AutoCreateTableType, ExemplarBatch, InserterRef, build_create_table_expr,
+    fill_table_options_for_create,
 };
 use operator::statement::StatementExecutor;
 use prost::Message;
@@ -303,7 +303,7 @@ impl PendingRowsSchemaAlterer for Instance {
         &self,
         catalog: &str,
         schema: &str,
-        tables: &[(&str, &[api::v1::ColumnSchema])],
+        tables: &[LogicalTableCreate],
         ctx: QueryContextRef,
     ) -> ServerResult<()> {
         if tables.is_empty() {
@@ -321,10 +321,9 @@ impl PendingRowsSchemaAlterer for Instance {
         // Check which tables actually still need to be created (may have been
         // concurrently created by another request).
         let mut create_exprs: Vec<CreateTableExpr> = Vec::with_capacity(tables.len());
-        let mut per_table_semantics: Option<Option<PerTableSemanticIndex>> = None;
         let names = tables
             .iter()
-            .map(|(name, _)| TableName::new(catalog, schema, *name))
+            .map(|table| TableName::new(catalog, schema, &table.name))
             .collect::<Vec<_>>();
         let ids = self
             .catalog_manager()
@@ -332,30 +331,20 @@ impl PendingRowsSchemaAlterer for Instance {
             .await
             .map_err(BoxedError::new)
             .context(error::ExecuteGrpcQuerySnafu)?;
-        for (&(table_name, request_schema), existing) in tables.iter().zip(ids) {
+        for (table, existing) in tables.iter().zip(ids) {
             if existing.is_some() {
                 continue;
             }
 
-            let table_ref = TableReference::full(catalog, schema, table_name);
+            let table_ref = TableReference::full(catalog, schema, table.name.as_str());
             let mut create_table_expr =
-                build_create_table_expr(&table_ref, request_schema, METRIC_ENGINE_NAME)
+                build_create_table_expr(&table_ref, &table.columns, METRIC_ENGINE_NAME)
                     .map_err(BoxedError::new)
                     .context(error::ExecuteGrpcQuerySnafu)?;
 
             let mut table_options = std::collections::HashMap::with_capacity(4);
             fill_table_options_for_create(&mut table_options, &create_type, &ctx);
-            // The batched create path bypasses the operator's auto-create, so
-            // fold the per-table semantic index in here too.
-            let semantic_index = per_table_semantics
-                .get_or_insert_with(|| parse_per_table_semantic_index(&ctx))
-                .as_ref();
-            apply_per_table_semantic_options(
-                &mut table_options,
-                semantic_index,
-                schema,
-                table_name,
-            );
+            table_options.extend(table.semantic_options.clone());
             create_table_expr.table_options.extend(table_options);
             create_exprs.push(create_table_expr);
         }
@@ -377,19 +366,20 @@ impl PendingRowsSchemaAlterer for Instance {
         &self,
         catalog: &str,
         schema: &str,
-        tables: &[(&str, &[String])],
+        tables: &[LogicalTableAlter],
         ctx: QueryContextRef,
     ) -> ServerResult<()> {
         if tables.is_empty() {
             return Ok(());
         }
 
-        let alter_exprs: Vec<AlterTableExpr> = tables
+        let alter_exprs: Vec<_> = tables
             .iter()
-            .filter(|(_, columns)| !columns.is_empty())
-            .map(|&(table_name, columns)| {
+            .filter(|table| !table.columns.is_empty())
+            .map(|table| {
                 let add_columns = AddColumns {
-                    add_columns: columns
+                    add_columns: table
+                        .columns
                         .iter()
                         .map(|column_name| AddColumn {
                             column_def: Some(ColumnDef {
@@ -406,12 +396,15 @@ impl PendingRowsSchemaAlterer for Instance {
                         .collect(),
                 };
 
-                AlterTableExpr {
-                    catalog_name: catalog.to_string(),
-                    schema_name: schema.to_string(),
-                    table_name: table_name.to_string(),
-                    kind: Some(Kind::AddColumns(add_columns)),
-                }
+                (
+                    table.table_id,
+                    AlterTableExpr {
+                        catalog_name: catalog.to_string(),
+                        schema_name: schema.to_string(),
+                        table_name: table.name.clone(),
+                        kind: Some(Kind::AddColumns(add_columns)),
+                    },
+                )
             })
             .collect();
 
@@ -420,7 +413,7 @@ impl PendingRowsSchemaAlterer for Instance {
         }
 
         self.statement_executor
-            .alter_logical_tables(alter_exprs, ctx, TriggerReason::AutoAlter)
+            .alter_logical_tables_with_ids(alter_exprs, ctx, TriggerReason::AutoAlter)
             .await
             .map_err(BoxedError::new)
             .context(error::ExecuteGrpcQuerySnafu)?;
