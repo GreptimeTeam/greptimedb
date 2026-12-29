@@ -203,7 +203,7 @@ DROP TABLE test_alt_format;
 
 Affected Rows: 0
 
-CREATE TABLE alt_format_phy (ts timestamp time index, val double) engine=metric with ("physical_metric_table" = "", "sst_format" = "primary_key");
+CREATE TABLE alt_format_phy (ts timestamp time index, val double) engine=metric with ("physical_metric_table" = "", "metric_table_partitions" = "1", "sst_format" = "primary_key");
 
 Affected Rows: 0
 
@@ -257,9 +257,9 @@ SHOW CREATE TABLE alt_format_phy;
 |                |   TIME INDEX ("ts"),                          |
 |                |   PRIMARY KEY ("host", "k")                   |
 |                | )                                             |
-|                |                                               |
 |                | ENGINE=metric                                 |
 |                | WITH(                                         |
+|                |   metric_table_partitions = '1',              |
 |                |   physical_metric_table = '',                 |
 |                |   sst_format = 'flat'                         |
 |                | )                                             |
@@ -318,9 +318,9 @@ SHOW CREATE TABLE alt_format_phy;
 |                |   TIME INDEX ("ts"),                          |
 |                |   PRIMARY KEY ("host", "k")                   |
 |                | )                                             |
-|                |                                               |
 |                | ENGINE=metric                                 |
 |                | WITH(                                         |
+|                |   metric_table_partitions = '1',              |
 |                |   physical_metric_table = '',                 |
 |                |   sst_format = 'primary_key'                  |
 |                | )                                             |

@@ -106,7 +106,7 @@ SHOW CREATE TABLE write_buffer_size_options;
 
 DROP TABLE write_buffer_size_options;
 
-CREATE TABLE phy (ts timestamp time index, val double) engine=metric with ("physical_metric_table" = "");
+CREATE TABLE phy (ts timestamp time index, val double) engine=metric with ("physical_metric_table" = "", "metric_table_partitions" = "1");
 
 ALTER TABLE phy set ttl='2years';
 

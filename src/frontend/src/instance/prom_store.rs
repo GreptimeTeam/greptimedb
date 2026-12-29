@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use api::prom_store::remote::read_request::ResponseType;
@@ -28,7 +28,7 @@ use auth::{
     PermissionTableTarget, PermissionTableTargets,
 };
 use client::OutputData;
-use common_catalog::consts::METRICS_EXEMPLARS_TABLE;
+use common_catalog::consts::metrics_exemplar_table_name;
 use common_catalog::{format_full_table_name, parse_optional_catalog_and_schema_from_db_string};
 use common_error::ext::BoxedError;
 use common_meta::rpc::ddl::TriggerReason;
@@ -58,6 +58,7 @@ use servers_api::query_handler::{
     PromStoreProtocolHandler, PromStoreProtocolHandlerRef, PromStoreResponse,
 };
 use session::context::QueryContextRef;
+use session::protocol_ctx::{PromStoreCtx, ProtocolCtx};
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::metric_engine_consts::METRIC_ENGINE_NAME;
 use table::TableRef;
@@ -431,7 +432,22 @@ impl Instance {
         &self,
         request: RowInsertRequests,
         ctx: QueryContextRef,
+        with_metric_engine: bool,
     ) -> ServerResult<(RowInsertRequests, QueryContextRef)> {
+        let ctx =
+            if ctx
+                .protocol_ctx()
+                .get_prom_store_ctx()
+                .is_some_and(|prom_ctx: &PromStoreCtx| {
+                    prom_ctx.with_metric_engine == with_metric_engine
+                })
+            {
+                ctx
+            } else {
+                let mut ctx = Arc::unwrap_or_clone(ctx);
+                ctx.set_protocol_ctx(ProtocolCtx::PromStore(PromStoreCtx { with_metric_engine }));
+                Arc::new(ctx)
+            };
         PromStoreProtocolHandler::pre_write(self, &request, ctx.clone()).await?;
         Ok((request, Arc::new(ctx.fork())))
     }
@@ -530,21 +546,57 @@ impl PromStoreProtocolHandler for Instance {
         if exemplars.is_empty() {
             return Ok(());
         }
+        let catalog = ctx.current_catalog();
+        let schema = ctx.current_schema();
+        let with_metric_engine = ctx
+            .protocol_ctx()
+            .get_prom_store_ctx()
+            .is_none_or(|prom_ctx| prom_ctx.with_metric_engine);
         let mut targets = Vec::with_capacity(1 + exemplars.sources().len());
-        targets.push(PermissionTableTarget::new(
-            ctx.current_catalog(),
-            ctx.current_schema(),
-            METRICS_EXEMPLARS_TABLE,
-        ));
-        targets.extend(exemplars.sources().iter().map(|name| {
-            PermissionTableTarget::new(ctx.current_catalog(), ctx.current_schema(), name)
-        }));
+        let mut destinations = BTreeSet::new();
+        let mut empty_physical = false;
+        for name in exemplars.sources() {
+            targets.push(PermissionTableTarget::new(catalog, &schema, name));
+            let destination = match self
+                .catalog_manager
+                .table(catalog, &schema, name, Some(&ctx))
+                .await
+                .map_err(BoxedError::new)
+                .context(servers_api::error::ExecuteQuerySnafu)?
+            {
+                Some(table) => super::exemplar::logical_exemplar_destination(&table.table_info()),
+                None if !with_metric_engine => None,
+                None => {
+                    let phy = ctx
+                        .extension(PHYSICAL_TABLE_PARAM)
+                        .unwrap_or(GREPTIME_PHYSICAL_TABLE);
+                    if phy.is_empty() {
+                        empty_physical = true;
+                        None
+                    } else {
+                        Some(metrics_exemplar_table_name(phy))
+                    }
+                }
+            };
+            destinations.extend(destination);
+        }
+        targets.extend(
+            destinations
+                .into_iter()
+                .map(|name| PermissionTableTarget::new(catalog, &schema, name)),
+        );
         self.check_table_permission(
             &ctx,
             PermissionReq::Action(PROM_STORE_WRITE),
             PermissionTableTargets::resolved(targets),
         )
         .context(AuthSnafu)?;
+        if empty_physical {
+            return operator::error::InvalidTableNameSnafu { table_name: "" }
+                .fail()
+                .map_err(BoxedError::new)
+                .context(servers_api::error::ExecuteGrpcQuerySnafu);
+        }
         Ok(())
     }
 
@@ -564,15 +616,21 @@ impl PromStoreProtocolHandler for Instance {
         interceptor_ref.pre_write(request, ctx.clone())?;
         self.check_row_insert_permission(request, &ctx, PermissionReq::Action(PROM_STORE_WRITE))
             .context(AuthSnafu)?;
-        // After the interceptor, which may redirect the context's schema.
-        let physical_table = ctx
-            .extension(PHYSICAL_TABLE_PARAM)
-            .unwrap_or(GREPTIME_PHYSICAL_TABLE);
-        self.inserter
-            .ensure_narthex_metric_targets(request, &ctx, physical_table)
-            .await
-            .map_err(BoxedError::new)
-            .context(error::ExecuteGrpcQuerySnafu)?;
+        if ctx
+            .protocol_ctx()
+            .get_prom_store_ctx()
+            .is_none_or(|prom_ctx| prom_ctx.with_metric_engine)
+        {
+            // After the interceptor, which may redirect the context's schema.
+            let physical_table = ctx
+                .extension(PHYSICAL_TABLE_PARAM)
+                .unwrap_or(GREPTIME_PHYSICAL_TABLE);
+            self.inserter
+                .ensure_narthex_metric_targets(request, &ctx, physical_table)
+                .await
+                .map_err(BoxedError::new)
+                .context(error::ExecuteGrpcQuerySnafu)?;
+        }
         Ok(())
     }
 
@@ -592,7 +650,9 @@ impl PromStoreProtocolHandler for Instance {
         ctx: QueryContextRef,
         with_metric_engine: bool,
     ) -> ServerResult<Output> {
-        let (request, ctx) = self.prepare_prom_store_write(request, ctx).await?;
+        let (request, ctx) = self
+            .prepare_prom_store_write(request, ctx, with_metric_engine)
+            .await?;
         self.write_prepared(request, ctx, with_metric_engine).await
     }
 
@@ -603,7 +663,9 @@ impl PromStoreProtocolHandler for Instance {
     ) -> ServerResult<Vec<ServerResult<Output>>> {
         let mut prepared = Vec::with_capacity(requests.len());
         for (ctx, request) in requests {
-            let (request, ctx) = self.prepare_prom_store_write(request, ctx).await?;
+            let (request, ctx) = self
+                .prepare_prom_store_write(request, ctx, with_metric_engine)
+                .await?;
             prepared.push((ctx, request));
         }
         operator::insert::admit_row_insert_batches(&mut prepared)

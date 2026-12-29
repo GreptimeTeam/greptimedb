@@ -474,7 +474,7 @@ DROP TABLE write_buffer_size_options;
 
 Affected Rows: 0
 
-CREATE TABLE phy (ts timestamp time index, val double) engine=metric with ("physical_metric_table" = "");
+CREATE TABLE phy (ts timestamp time index, val double) engine=metric with ("physical_metric_table" = "", "metric_table_partitions" = "1");
 
 Affected Rows: 0
 
@@ -492,9 +492,9 @@ SHOW CREATE TABLE phy;
 |       |   "val" DOUBLE NULL,               |
 |       |   TIME INDEX ("ts")                |
 |       | )                                  |
-|       |                                    |
 |       | ENGINE=metric                      |
 |       | WITH(                              |
+|       |   metric_table_partitions = '1',   |
 |       |   physical_metric_table = '',      |
 |       |   ttl = '2years'                   |
 |       | )                                  |
@@ -514,9 +514,9 @@ SHOW CREATE TABLE phy;
 |       |   "val" DOUBLE NULL,               |
 |       |   TIME INDEX ("ts")                |
 |       | )                                  |
-|       |                                    |
 |       | ENGINE=metric                      |
 |       | WITH(                              |
+|       |   metric_table_partitions = '1',   |
 |       |   physical_metric_table = ''       |
 |       | )                                  |
 +-------+------------------------------------+

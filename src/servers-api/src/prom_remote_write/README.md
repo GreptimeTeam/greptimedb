@@ -20,7 +20,7 @@ flowchart TD
     F -->|Yes| H["exemplar::write"]
     G --> I["sample / native histogram writes"]
     H --> I
-    H --> J["exemplar writes: greptime_metrics_exemplars"]
+    H --> J["exemplar writes: &lt;phy&gt;_metrics_exemplar"]
     I --> K["written headers and counters"]
     J --> K
 ```
@@ -35,8 +35,8 @@ The conversion step produces sample and histogram `ContextReq`s plus validated
 - samples keep the existing sample table name and can use the metric-engine
   physical table path and pending rows batcher;
 - native histograms keep the existing metric table name;
-- exemplars are grouped by database and written through `exemplar::write`, which
-  prepares their source metric tables and tracks progress for each kind of write.
+- `exemplar::write` groups exemplars by database and requested physical table for
+  authorization, prepares source tables, and tracks progress for each kind of write.
 
 Accompanying source sample and histogram writes must succeed before exemplars
 are written. A source write failure skips the request's exemplars while unrelated
@@ -49,11 +49,12 @@ Exemplar persistence is disabled by default and requires both
 tables. When storage is disabled, v1 and v2 check each exemplar field's wire
 type and length, then skip its contents without parsing the embedded message.
 Both count skipped exemplars in `greptime_servers_exemplars_dropped_total`.
-Previously stored exemplars remain queryable via `query_exemplars`.
+Disabling writes leaves existing suffixed tables queryable via `query_exemplars`.
 
-Exemplars are stored in the target database's `greptime_metrics_exemplars` table using
-ordinary Mito storage with sparse primary keys and append mode. Remote Write v1
-uses the same exemplar write path.
+Each physical metric table `<phy>` and its Narthex histogram companion
+`<phy>_metrics_native_histogram` share `<phy>_metrics_exemplar` in the same database.
+The exemplar table uses Mito storage with sparse primary keys and append mode.
+Remote Write v1 uses the same exemplar write path.
 
 Exemplar-owned labels are stored in a JSON2 field named
 `<default_column_prefix>_exemplar_labels`. The default name is

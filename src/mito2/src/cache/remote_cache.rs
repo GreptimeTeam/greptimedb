@@ -226,28 +226,35 @@ impl fmt::Debug for RemoteReadTarget {
     }
 }
 
-/// Authorization of one compaction output bypass.
-///
-/// The window comes from the TWCS picker of the region that planned the merge;
-/// an output whose actual window differs is not shared.
+/// Authorizes output copies for the window selected by the TWCS picker for a
+/// remote merge, or the natural window at flush start. The file's final inclusive
+/// end must align to that same window before its copy can be published.
 #[derive(Clone)]
 pub struct RemoteWriteContext {
     /// Shared cache.
     pub cache: RemoteCacheRef,
     /// Object store alias of the region. `None` is the default store.
     pub storage_name: Option<String>,
-    /// Region that planned the merge.
+    /// Region that initiated the write.
     pub logical_region_id: RegionId,
-    /// Window start the picker approved, in seconds.
+    /// Authorized window start, in seconds.
     pub cache_window_start: i64,
     /// Window width, in seconds.
     pub time_window_size: i64,
-    /// Maximum queued bytes per output (4 MiB by default). A single encoded
-    /// write over this limit disables caching for the whole SST, even with an
-    /// empty queue. The object store upload continues.
+    /// Maximum queued bytes per output (4 MiB for compaction, 16 MiB for flush).
+    /// A single encoded write over this limit disables caching for the whole SST,
+    /// even with an empty queue. The object store upload continues.
     pub max_pending_bytes: usize,
     /// Queued frames allowed per output before the bypass is dropped.
     pub queue_capacity: usize,
+}
+
+impl RemoteWriteContext {
+    /// An unrepresentable file end never matches an authorized window.
+    pub(crate) fn matches_window(&self, end: Timestamp) -> bool {
+        crate::cache::window::align_window_start(end, self.time_window_size)
+            == Some(self.cache_window_start)
+    }
 }
 
 impl fmt::Debug for RemoteWriteContext {

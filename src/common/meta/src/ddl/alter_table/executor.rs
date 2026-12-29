@@ -142,6 +142,10 @@ impl AlterTableExecutor {
             .check_sparse_mito_alter_tag_defaults(&request.alter_kind)
             .context(error::TableSnafu)?;
 
+        table_info
+            .check_alter_rename(&request.alter_kind)
+            .context(error::TableSnafu)?;
+
         build_new_table_info_from_request(table_info, request)
     }
 

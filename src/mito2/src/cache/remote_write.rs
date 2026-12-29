@@ -55,7 +55,7 @@ pub(crate) struct RemoteSstBypass {
 impl RemoteSstBypass {
     /// Opens a bypass for the output at `path`.
     ///
-    /// The object is registered under the window the picker approved; a file
+    /// The object is registered under the authorized window; a file
     /// that ends elsewhere is discarded by [Self::finish].
     pub(crate) fn open(
         ctx: &RemoteWriteContext,

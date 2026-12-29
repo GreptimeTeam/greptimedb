@@ -123,6 +123,7 @@ use crate::promql::error::{
     ZeroSubqueryStepSnafu,
 };
 use crate::promql::label_values::signed_millis_since_epoch;
+use crate::promql::planner::native::{AlternativeFilters, alternative_conjuncts};
 use crate::query_engine::QueryEngineState;
 
 /// Step of a subquery without an explicit one (`x[5m:]`). Prometheus uses the global
@@ -584,13 +585,8 @@ impl PromPlanner {
         selector: &MatrixSelector,
     ) -> Result<LogicalPlan> {
         let MatrixSelector { vs, range } = selector;
-        let VectorSelector {
-            name,
-            offset,
-            matchers,
-            at,
-        } = vs;
-        let matchers = self.preprocess_label_matchers(matchers, name)?;
+        let VectorSelector { offset, at, .. } = vs;
+        let matchers = self.preprocess_selector(vs)?;
         ensure!(!range.is_zero(), ZeroRangeSelectorSnafu);
         self.ctx.range = Some(range.as_millis() as _);
         let offset_ms = match self.at_modifier_offset(at, offset)? {
@@ -2136,13 +2132,8 @@ impl PromPlanner {
         vector_selector: &VectorSelector,
         timestamp_fn: bool,
     ) -> Result<LogicalPlan> {
-        let VectorSelector {
-            name,
-            offset,
-            matchers,
-            at,
-        } = vector_selector;
-        let matchers = self.preprocess_label_matchers(matchers, name)?;
+        let VectorSelector { offset, at, .. } = vector_selector;
+        let matchers = self.preprocess_selector(vector_selector)?;
         if let Some(empty_plan) = self.setup_context().await? {
             return Ok(empty_plan);
         }
@@ -2320,13 +2311,8 @@ impl PromPlanner {
         matrix_selector: &MatrixSelector,
     ) -> Result<LogicalPlan> {
         let MatrixSelector { vs, range } = matrix_selector;
-        let VectorSelector {
-            name,
-            offset,
-            matchers,
-            at,
-        } = vs;
-        let matchers = self.preprocess_label_matchers(matchers, name)?;
+        let VectorSelector { offset, at, .. } = vs;
+        let matchers = self.preprocess_selector(vs)?;
         ensure!(!range.is_zero(), ZeroRangeSelectorSnafu);
         let range_ms = range.as_millis() as _;
         self.ctx.range = Some(range_ms);
@@ -2667,6 +2653,23 @@ impl PromPlanner {
         }
     }
 
+    /// Only shared matchers contribute labels to `absent()`. The alternatives
+    /// restrict the rows of the same scan, including for bare range selectors.
+    fn preprocess_selector(&mut self, selector: &VectorSelector) -> Result<AlternativeFilters> {
+        let mut filters =
+            AlternativeFilters::of_selector(selector).context(UnsupportedExprSnafu {
+                name: "selector alternatives naming different tables",
+            })?;
+        ensure!(
+            filters.merge_refusal().is_none(),
+            UnsupportedExprSnafu {
+                name: "selector alternatives specifying a table, schema, database or different fields",
+            }
+        );
+        filters.shared = self.preprocess_label_matchers(&filters.shared, &selector.name)?;
+        Ok(filters)
+    }
+
     /// Extract metric name from `__name__` matcher and set it into [PromPlannerContext].
     /// Returns a new [Matchers] that doesn't contain metric name matcher.
     ///
@@ -2807,7 +2810,7 @@ impl PromPlanner {
     async fn selector_to_series_normalize_plan(
         &mut self,
         offset_duration: Millisecond,
-        label_matchers: Matchers,
+        filters: AlternativeFilters,
         is_range_selector: bool,
     ) -> Result<LogicalPlan> {
         // make table scan plan
@@ -2816,7 +2819,8 @@ impl PromPlanner {
         let table_schema = table_scan.schema();
 
         // make filter exprs
-        let mut scan_filters = Self::matchers_to_expr(label_matchers.clone(), table_schema)?;
+        let mut scan_filters = Self::matchers_to_expr(filters.shared, table_schema)?;
+        scan_filters.extend(alternative_conjuncts(&filters.groups, table_schema)?);
         if let Some(time_index_filter) =
             self.build_time_index_filter(offset_duration, table_schema)?
         {
@@ -6015,6 +6019,30 @@ impl PromPlanner {
         Ok((left_tag_columns, right_tag_columns, force_empty_join))
     }
 
+    /// DataFusion pairs join keys by position. Keep the left-side ordering even when
+    /// the two time column names sort on opposite sides of a label.
+    fn paired_binary_join_keys(
+        left_tags: BTreeSet<String>,
+        right_tags: BTreeSet<String>,
+        time_columns: Option<(&str, &str)>,
+        aliases: Option<(&TableReference, &TableReference)>,
+    ) -> (Vec<Column>, Vec<Column>) {
+        let (left_alias, right_alias) = aliases.unzip();
+        let columns = |tags: BTreeSet<String>, alias: Option<&TableReference>| {
+            tags.into_iter()
+                .map(|tag| Column::new(alias.cloned(), tag))
+                .collect::<Vec<_>>()
+        };
+        let mut left = columns(left_tags, left_alias);
+        let mut right = columns(right_tags, right_alias);
+        if let Some((left_time, right_time)) = time_columns {
+            let index = left.partition_point(|key| key.name.as_str() < left_time);
+            left.insert(index, Column::new(left_alias.cloned(), left_time));
+            right.insert(index, Column::new(right_alias.cloned(), right_time));
+        }
+        (left, right)
+    }
+
     /// Result labels of a vector-vector binary operation, following Prometheus `resultMetric`:
     /// `on(...)` keeps only the matching labels, `ignoring(...)` drops them, and a group modifier
     /// keeps the "many" side's labels plus the `group_x(...)` labels taken from the "one" side.
@@ -6377,14 +6405,14 @@ impl PromPlanner {
             )
         };
 
-        // push time index column if it exists
-        if let (Some(left_time_index_column), Some(right_time_index_column)) = (
-            left_time_index_column.clone(),
-            right_time_index_column.clone(),
-        ) {
-            left_tag_columns.insert(left_time_index_column);
-            right_tag_columns.insert(right_time_index_column);
-        }
+        let join_keys = Self::paired_binary_join_keys(
+            left_tag_columns,
+            right_tag_columns,
+            left_time_index_column
+                .as_deref()
+                .zip(right_time_index_column.as_deref()),
+            None,
+        );
 
         let right = LogicalPlanBuilder::from(right)
             .alias(right_table_ref.clone())
@@ -6399,16 +6427,7 @@ impl PromPlanner {
             .join_detailed(
                 right,
                 JoinType::Inner,
-                (
-                    left_tag_columns
-                        .into_iter()
-                        .map(Column::from_name)
-                        .collect::<Vec<_>>(),
-                    right_tag_columns
-                        .into_iter()
-                        .map(Column::from_name)
-                        .collect::<Vec<_>>(),
-                ),
+                join_keys,
                 force_empty_join.then_some(lit(false)),
                 NullEquality::NullEqualsNull,
             )
