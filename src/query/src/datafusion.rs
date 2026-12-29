@@ -248,21 +248,21 @@ fn has_json2_boundary_schema(schema: &DFSchemaRef) -> bool {
     schema.fields().iter().any(is_json2_extension_type)
 }
 
-#[derive(Clone)]
-pub struct DatafusionQueryEngine {
-    state: Arc<QueryEngineState>,
-    plugins: Plugins,
-}
-
 /// The table a statement writes, carried into the planning of the input it reads.
 #[derive(Debug, Clone, Copy)]
 enum WriteTarget {
-    /// An `INSERT` into a plain Mito base table, the only target whose identity proves that a read
-    /// of another table cannot touch the rows being written.
+    /// An `INSERT` into a plain Mito base table, the only target whose identity proves that a
+    /// read of another table cannot touch the rows being written.
     Insert(TableId),
     /// A `DELETE`, whose input reads the rows it deletes, or an `INSERT` into a table whose engine
     /// or type cannot be confirmed: no read of the input is proven to leave the target alone.
     SelfRead,
+}
+
+#[derive(Clone)]
+pub struct DatafusionQueryEngine {
+    state: Arc<QueryEngineState>,
+    plugins: Plugins,
 }
 
 impl DatafusionQueryEngine {
@@ -980,8 +980,8 @@ impl DatafusionQueryEngine {
     /// and `DELETE` included: `exec_dml_statement` writes nothing before it reads the first batch,
     /// and the retry only happens before one.
     ///
-    /// `write_target` is the table of the statement whose input `plan` is, for an `INSERT` that
-    /// reads the rows it writes.
+    /// `write_target` describes a statement that writes the rows produced by `plan`, or is `None`
+    /// for a plain query.
     #[tracing::instrument(skip_all)]
     async fn exec_query_plan(
         &self,
@@ -5112,8 +5112,12 @@ mod tests {
         );
         assert_eq!(Some((false, false, false)), chunk_options(&ctx));
 
-        // Time-range chunking alone still keeps a write over another table chunked ...
+        // Time-range chunking alone leaves a plain query untouched ...
         enable(&mut ctx, true, false);
+        DatafusionQueryEngine::restrict_bucket_source_planning(&mut ctx, None, &self_read);
+        assert_eq!(Some((true, false, false)), chunk_options(&ctx));
+
+        // ... and keeps a write over another table chunked ...
         DatafusionQueryEngine::restrict_bucket_source_planning(&mut ctx, insert_into_probe, &other);
         assert_eq!(Some((true, false, false)), chunk_options(&ctx));
 
@@ -5122,6 +5126,15 @@ mod tests {
             &mut ctx,
             insert_into_probe,
             &self_read,
+        );
+        assert_eq!(Some((false, false, false)), chunk_options(&ctx));
+
+        // A statement whose target is unconfirmed also loses time-range chunking.
+        enable(&mut ctx, true, false);
+        DatafusionQueryEngine::restrict_bucket_source_planning(
+            &mut ctx,
+            Some(WriteTarget::SelfRead),
+            &other,
         );
         assert_eq!(Some((false, false, false)), chunk_options(&ctx));
 
@@ -5149,6 +5162,10 @@ mod tests {
             Some(WriteTarget::SelfRead),
             &other,
         );
+        assert_eq!(Some((false, false, false)), chunk_options(&ctx));
+
+        // A statement with both switches off keeps them off, including for another table.
+        DatafusionQueryEngine::restrict_bucket_source_planning(&mut ctx, insert_into_probe, &other);
         assert_eq!(Some((false, false, false)), chunk_options(&ctx));
     }
 
