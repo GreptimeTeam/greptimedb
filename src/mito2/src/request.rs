@@ -253,12 +253,25 @@ impl WriteRequest {
         Ok(())
     }
 
-    /// Rejects rows whose encoded sparse primary key is malformed, see [check_sparse_rows].
+    /// Rejects sparse rows whose first column isn't the encoded primary key, or whose encoded key
+    /// is malformed, see [check_sparse_rows].
     pub(crate) fn check_sparse_keys(&self) -> Result<()> {
-        if self.primary_key_encoding() == PrimaryKeyEncoding::Sparse {
-            check_sparse_rows(&self.rows)?;
+        if self.primary_key_encoding() != PrimaryKeyEncoding::Sparse || self.rows.rows.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        ensure!(
+            self.rows
+                .schema
+                .first()
+                .is_some_and(|column| column.column_name == PRIMARY_KEY_COLUMN_NAME),
+            InvalidRequestSnafu {
+                region_id: self.region_id,
+                reason: format!(
+                    "sparse rows require column {PRIMARY_KEY_COLUMN_NAME} in the first column"
+                ),
+            }
+        );
+        check_sparse_rows(&self.rows)
     }
 
     /// Rejects rows with a timestamp that no memtable time partition holds. The memtable would
@@ -768,25 +781,26 @@ pub(crate) fn time_index_out_of_range(metadata: &RegionMetadata, value: i64) -> 
     .build()
 }
 
-/// Checks the encoded primary keys of sparse rows, each distinct key once. Rows without an
-/// encoded primary key column are left to the schema checks.
+/// Checks the encoded primary keys of sparse rows, each distinct key once. The memtable reads
+/// the key from the first column whatever its name, so this checks that column. Replayed rows
+/// from older releases may name it differently.
 pub fn check_sparse_rows(rows: &Rows) -> Result<()> {
-    let Some(index) = rows
-        .schema
-        .iter()
-        .position(|column| column.column_name == PRIMARY_KEY_COLUMN_NAME)
-    else {
-        return Ok(());
-    };
-    let mut validator = DistinctSparseKeyValidator::default();
+    let mut validated = hashbrown::HashSet::new();
+    let mut validator = SparsePrimaryKeyValidator::default();
     for row in &rows.rows {
-        let Some(ValueData::BinaryValue(key)) = &row.values[index].value_data else {
+        let Some(ValueData::BinaryValue(key)) = row
+            .values
+            .first()
+            .and_then(|value| value.value_data.as_ref())
+        else {
             return InvalidRecordBatchSnafu {
                 reason: "encoded primary key must be binary and not null",
             }
             .fail();
         };
-        validator.validate(key)?;
+        if validated.insert(key.as_slice()) {
+            validator.validate(key).context(EncodeSnafu)?;
+        }
     }
     Ok(())
 }
@@ -860,22 +874,6 @@ fn validate_sparse_dictionary(keys: &dyn Array) -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// Validates sparse primary keys, skipping keys it has already validated.
-#[derive(Default)]
-struct DistinctSparseKeyValidator<'a> {
-    validated: hashbrown::HashSet<&'a [u8]>,
-    validator: SparsePrimaryKeyValidator,
-}
-
-impl<'a> DistinctSparseKeyValidator<'a> {
-    fn validate(&mut self, key: &'a [u8]) -> Result<()> {
-        if self.validated.insert(key) {
-            self.validator.validate(key).context(EncodeSnafu)?;
-        }
-        Ok(())
-    }
 }
 
 fn oversized_sparse_key_reason() -> String {
@@ -2155,6 +2153,8 @@ mod tests {
                 });
                 request.check_primary_key_encoding(&metadata).unwrap();
                 request.check_sparse_time_index(&metadata).unwrap();
+            }
+        }
         let dense = crate::test_util::sst_util::sst_region_metadata_with_encoding(
             PrimaryKeyEncoding::Dense,
         );
@@ -2168,8 +2168,6 @@ mod tests {
             request.check_primary_key_encoding(&dense),
             Err(Error::InvalidRequest { .. })
         ));
-            }
-        }
         let empty = RecordBatch::new_empty(Arc::new(datatypes::arrow::datatypes::Schema::empty()));
         assert!(matches!(
             check_bulk_insert_batch(&metadata, &empty),
@@ -2268,6 +2266,26 @@ mod tests {
             let err = check_sparse_rows(&rows(keys)).unwrap_err();
             assert_eq!(StatusCode::InvalidArguments, err.status_code(), "{err:?}");
         }
+
+        // The key is read from the first column whatever its name. A new write must name it
+        // `__primary_key`; a replayed one is checked as it is.
+        let mut renamed = rows(vec![binary(&key)]);
+        renamed.schema[0].column_name = "key".to_string();
+        check_sparse_rows(&renamed).unwrap();
+        let mut request =
+            WriteRequest::new(RegionId::new(1, 1), OpType::Put, renamed.clone(), None)
+                .unwrap()
+                .with_hint(Some(WriteHint {
+                    primary_key_encoding: api::v1::PrimaryKeyEncoding::Sparse.into(),
+                }));
+        let err = request.check_sparse_keys().unwrap_err();
+        assert_eq!(StatusCode::InvalidArguments, err.status_code(), "{err:?}");
+        request.rows.rows.clear();
+        request.check_sparse_keys().unwrap();
+        renamed.rows[0].values[0] = Value {
+            value_data: binary(b"truncated"),
+        };
+        check_sparse_rows(&renamed).unwrap_err();
     }
 
     #[tokio::test]

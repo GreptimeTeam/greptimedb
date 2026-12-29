@@ -873,15 +873,16 @@ async fn test_sparse_delete_rejects_invalid_time_index() {
     let RegionRequest::Put(put) = sparse_metric_put(key, 0, None) else {
         unreachable!()
     };
+    // The encoded primary key stays first, as a sparse write must have it there.
+    let mut misplaced_ts = put.rows.clone();
+    misplaced_ts.schema.swap(1, 2);
+    misplaced_ts.rows[0].values.swap(1, 2);
     let mut rows = put.rows;
     rows.schema.truncate(2);
     rows.rows[0].values.truncate(2);
 
-    let mut null_ts = rows.clone();
+    let mut null_ts = rows;
     null_ts.rows[0].values[1].value_data = None;
-    let mut misplaced_ts = rows;
-    misplaced_ts.schema.swap(0, 1);
-    misplaced_ts.rows[0].values.swap(0, 1);
     for (rows, reason) in [
         (null_ts, "column ts is not null but input has null"),
         (misplaced_ts, "time index column ts in the second column"),
