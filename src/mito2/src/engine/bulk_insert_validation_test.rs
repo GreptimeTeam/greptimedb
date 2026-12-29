@@ -29,8 +29,8 @@ use datatypes::arrow::datatypes::{Field, Int64Type, Schema};
 use datatypes::prelude::ConcreteDataType;
 use store_api::region_engine::RegionEngine;
 use store_api::region_request::{
-    AlterKind, ModifyColumnType, RegionAlterRequest, RegionBulkInsertsRequest, RegionPutRequest,
-    RegionRequest,
+    AlterKind, ModifyColumnType, RegionAlterRequest, RegionBulkInsertsRequest, RegionDeleteRequest,
+    RegionPutRequest, RegionRequest,
 };
 use store_api::storage::{RegionId, ScanRequest};
 
@@ -187,6 +187,25 @@ async fn test_encoded_sparse_keys_reject_whole_batch_and_replay() {
             last_entry_id(&engine, region_id),
             "bulk: {bulk}, the malformed batch reached the WAL"
         );
+        if let RegionRequest::Put(put) = request(&malformed) {
+            let error = engine
+                .handle_request(
+                    region_id,
+                    RegionRequest::Delete(RegionDeleteRequest {
+                        rows: put.rows,
+                        hint: put.hint,
+                        partition_expr_version: None,
+                    }),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(StatusCode::InvalidArguments, error.status_code());
+            assert_eq!(
+                entry_id_before_refused,
+                last_entry_id(&engine, region_id),
+                "the malformed delete reached the WAL"
+            );
+        }
 
         // A release that checked the keys after the WAL append left such writes in the WAL. The
         // replay doesn't apply them, but publishes their sequences.
