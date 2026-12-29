@@ -7751,29 +7751,51 @@ mod tests {
     async fn assert_nonfinite_matches_residual(
         sst: &WrittenJsonLeafSst,
         read_cols: ReadColumns,
+        path: &str,
         expr: Expr,
         narrow: bool,
         has_stats: bool,
     ) {
         let predicate = Predicate::new(vec![expr.clone()]);
         let original = read_json_leaf_batches(sst, None, read_cols.clone()).await;
-        if !narrow {
-            let json = JsonArray::from(original[0].column_by_name("j").unwrap());
-            assert_eq!(json.try_get_value(0).unwrap()["note"], "row");
-        } else {
-            let mut root = original[0].column_by_name("j").unwrap().as_struct();
-            if root.column_by_name("a").is_some() {
-                root = root.column_by_name("a").unwrap().as_struct();
-            }
-            let values = root
-                .column_by_name("f")
+        let mut rows = Vec::new();
+        let mut values = Vec::new();
+        for batch in &original {
+            let extracted = Predicate::to_physical_expr(&json_leaf_f(path), &batch.schema())
                 .unwrap()
-                .as_any()
-                .downcast_ref::<Float64Array>()
+                .evaluate(batch)
+                .unwrap()
+                .to_array(batch.num_rows())
                 .unwrap();
-            assert!(values.value(0).is_nan());
-            assert_eq!(values.value(1), f64::INFINITY);
+            values.extend(
+                extracted
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .unwrap()
+                    .iter(),
+            );
+            rows.extend(json_leaf_row_timestamps(std::slice::from_ref(batch)));
+            if !narrow {
+                let note = Predicate::to_physical_expr(&json_leaf_s("note"), &batch.schema())
+                    .unwrap()
+                    .evaluate(batch)
+                    .unwrap()
+                    .to_array(batch.num_rows())
+                    .unwrap();
+                for i in 0..batch.num_rows() {
+                    assert_eq!(
+                        ScalarValue::try_from_array(note.as_ref(), i).unwrap(),
+                        ScalarValue::Utf8View(Some("row".to_string()))
+                    );
+                }
+            }
         }
+        assert_eq!(rows, (0_i64..8).collect::<Vec<_>>());
+        assert_eq!(values.len(), 8);
+        assert!(values[0].unwrap().is_nan());
+        assert_eq!(values[1], Some(f64::INFINITY));
+        assert_eq!(values[2], Some(f64::NEG_INFINITY));
+        assert_eq!(values[3..], [Some(1.25), None, Some(-1.5), None, Some(0.0)]);
         let residual = Predicate::to_physical_expr(&expr, &original[0].schema()).unwrap();
         let filter = |batches: &[RecordBatch]| {
             let filtered = batches
@@ -7783,14 +7805,7 @@ mod tests {
             json_leaf_row_timestamps(&filtered)
         };
         let expected = filter(&original);
-        assert_eq!(
-            expected,
-            if narrow {
-                vec![4, 6]
-            } else {
-                vec![0, 1, 2, 4, 6]
-            }
-        );
+        assert_eq!(expected, vec![4, 6]);
         for prefilter_enabled in [false, true] {
             let mut metrics = ReaderMetrics::default();
             let (context, selection) = json_leaf_builder(sst, predicate.clone(), read_cols.clone())
@@ -7898,6 +7913,7 @@ mod tests {
                     assert_nonfinite_matches_residual(
                         &sst,
                         read_cols,
+                        path,
                         json_leaf_f(path).is_null(),
                         narrow,
                         has_stats,
@@ -7931,6 +7947,7 @@ mod tests {
                 assert_nonfinite_matches_residual(
                     &sst,
                     json_leaf_projection(&sst, JsonNativeType::Variant),
+                    path,
                     json_leaf_get(path, Some(ScalarValue::Float32(None))).is_null(),
                     false,
                     matches!(statistics, EnabledStatistics::Chunk),

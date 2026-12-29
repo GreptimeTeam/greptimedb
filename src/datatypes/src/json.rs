@@ -31,7 +31,10 @@ use snafu::ResultExt;
 
 use crate::data_type::ConcreteDataType;
 use crate::error::{self, InvalidJson2SettingsSnafu, Result, UnsupportedJsonTypeSnafu};
-use crate::json::value::{JsonValue, JsonVariant, encode_serde_json_as_jsonb};
+use crate::json::value::{
+    JsonNumber, JsonValue, JsonVariant, decode_json2_variant, encode_json2_projected_variant,
+    encode_json2_variant, encode_serde_json_as_jsonb,
+};
 use crate::prelude::DataType as _;
 use crate::schema::{FulltextOptions, SkippingIndexOptions};
 use crate::types::json_type::{JsonNativeType, JsonObjectType};
@@ -225,6 +228,41 @@ impl JsonSettings {
         };
         encode_json_with_context(json, &mut context, policy).map(|v| Value::Json(Box::new(v)))
     }
+
+    /// Encodes a JSON2 value without converting native non-finite floats to JSON text.
+    pub(crate) fn encode_variant_with_type_hint_mismatch_policy(
+        &self,
+        value: JsonVariant,
+        policy: TypeHintMismatchPolicy,
+    ) -> Result<Value> {
+        let value = unpack_json2_variant(value)?;
+        if let JsonVariant::Object(object) = &value
+            && object.contains_key(JSON2_REMAINDER_FIELD_NAME)
+        {
+            return error::InvalidJsonSnafu {
+                value: format!(
+                    "root object cannot contain reserved field '{JSON2_REMAINDER_FIELD_NAME}'"
+                ),
+            }
+            .fail();
+        }
+        if !matches!(value, JsonVariant::Object(_)) {
+            return UnsupportedJsonTypeSnafu.fail();
+        }
+        let mut context = JsonContext {
+            path: Vec::new(),
+            settings: self,
+        };
+        encode_json2_variant_with_context(value, &mut context, policy)
+            .map(|v| Value::Json(Box::new(v)))
+    }
+}
+
+fn unpack_json2_variant(value: JsonVariant) -> Result<JsonVariant> {
+    match value {
+        JsonVariant::Variant(bytes) => decode_json2_variant(&bytes),
+        value => Ok(value),
+    }
 }
 
 fn validate_type_hints(type_hints: &[JsonTypeHint]) -> Result<()> {
@@ -369,6 +407,106 @@ fn encode_json_with_context(
     }
 }
 
+fn encode_json2_variant_with_context(
+    value: JsonVariant,
+    context: &mut JsonContext,
+    policy: TypeHintMismatchPolicy,
+) -> Result<JsonValue> {
+    let value = unpack_json2_variant(value)?;
+    if context.path.len() >= JSON2_MAX_STRUCTURED_DEPTH
+        && matches!(&value, JsonVariant::Object(_) | JsonVariant::Array(_))
+    {
+        return Ok(JsonValue::new(JsonVariant::Variant(encode_json2_variant(
+            value,
+        )?)));
+    }
+
+    match value {
+        JsonVariant::Object(values) => {
+            let mut object = BTreeMap::new();
+            for (key, value) in values {
+                let value = with_key_context(context, &key, |context| {
+                    if let Some(hint) = context.type_hint() {
+                        encode_json2_variant_with_hint(value, hint, context, policy)
+                    } else {
+                        encode_json2_variant_with_context(value, context, policy)
+                    }
+                })?;
+                object.insert(key, value.into_variant());
+            }
+            fill_missing_type_hints(&mut object, context, policy)?;
+            Ok(JsonValue::new(JsonVariant::Object(object)))
+        }
+        JsonVariant::Array(values) => {
+            let mut items = Vec::with_capacity(values.len());
+            for (index, value) in values.into_iter().enumerate() {
+                items.push(with_key_context(context, &index.to_string(), |context| {
+                    encode_json2_variant_with_context(value, context, policy)
+                })?);
+            }
+            align_json_array(items, true)
+        }
+        JsonVariant::Number(JsonNumber::Float(value)) if !value.0.is_finite() => Ok(
+            JsonValue::new(JsonVariant::Number(JsonNumber::Float(value))),
+        ),
+        value => {
+            let json = json2_scalar_to_json(value)?;
+            encode_json_value_with_context(json, context, policy)
+        }
+    }
+}
+
+fn json2_scalar_to_json(value: JsonVariant) -> Result<Json> {
+    Json::try_from(JsonValue::new(value)).map_err(|error| {
+        error::InvalidJsonSnafu {
+            value: error.to_string(),
+        }
+        .build()
+    })
+}
+
+fn encode_json2_variant_with_hint(
+    value: JsonVariant,
+    hint: &JsonTypeHint,
+    context: &mut JsonContext,
+    policy: TypeHintMismatchPolicy,
+) -> Result<JsonValue> {
+    let value = unpack_json2_variant(value)?;
+    match &value {
+        JsonVariant::Number(JsonNumber::Float(number)) if !number.0.is_finite() => {
+            if matches!(
+                &hint.data_type,
+                ConcreteDataType::Float32(_) | ConcreteDataType::Float64(_)
+            ) {
+                return Ok(JsonValue::new(value));
+            }
+        }
+        JsonVariant::Object(_) | JsonVariant::Array(_) => {}
+        _ => {
+            return encode_json_value_with_hint(
+                json2_scalar_to_json(value)?,
+                hint,
+                context,
+                policy,
+            );
+        }
+    }
+
+    match policy {
+        TypeHintMismatchPolicy::Reject => type_hint_mismatch(hint, context),
+        TypeHintMismatchPolicy::CoerceOrNull => {
+            let value = coerce_json2_variant_to_type(value, &hint.data_type)?;
+            let json = Json::try_from(value).map_err(|error| {
+                error::InvalidJsonSnafu {
+                    value: error.to_string(),
+                }
+                .build()
+            })?;
+            Ok(JsonValue::new(json.into()))
+        }
+    }
+}
+
 fn encode_json_object_with_context<'a>(
     json_object: Map<String, Json>,
     context: &mut JsonContext<'a>,
@@ -504,14 +642,7 @@ fn encode_json_value_with_hint(
     };
 
     match policy {
-        TypeHintMismatchPolicy::Reject => error::InvalidJsonSnafu {
-            value: format!(
-                "JSON value at {} does not match JSON2 type hint {}",
-                context.path.join("."),
-                hint.data_type
-            ),
-        }
-        .fail(),
+        TypeHintMismatchPolicy::Reject => type_hint_mismatch(hint, context),
         TypeHintMismatchPolicy::CoerceOrNull => {
             let value = coerce_json_value_to_type(json, &hint.data_type);
             let value = Json::try_from(value).map_err(|error| {
@@ -523,6 +654,17 @@ fn encode_json_value_with_hint(
             Ok(JsonValue::new(value.into()))
         }
     }
+}
+
+fn type_hint_mismatch(hint: &JsonTypeHint, context: &JsonContext) -> Result<JsonValue> {
+    error::InvalidJsonSnafu {
+        value: format!(
+            "JSON value at {} does not match JSON2 type hint {}",
+            context.path.join("."),
+            hint.data_type
+        ),
+    }
+    .fail()
 }
 
 /// Coerces a JSON value using the same semantics as JSON2 query projection.
@@ -592,6 +734,121 @@ pub(crate) fn coerce_json_value_to_type(value: Json, to_type: &ConcreteDataType)
     to_type.try_cast(value).unwrap_or(Value::Null)
 }
 
+pub(crate) fn coerce_json2_variant_to_type(
+    value: JsonVariant,
+    to_type: &ConcreteDataType,
+) -> Result<Value> {
+    let value = match value {
+        JsonVariant::Null => return Ok(Value::Null),
+        JsonVariant::Variant(bytes) => decode_json2_variant(&bytes)?,
+        value => value,
+    };
+    if matches!(value, JsonVariant::Null) {
+        return Ok(Value::Null);
+    }
+    if to_type.is_string() {
+        return match value {
+            JsonVariant::String(value) => Ok(Value::String(value.into())),
+            value => {
+                let mut text = String::new();
+                write_json2_text(&value, &mut text)?;
+                Ok(Value::String(text.into()))
+            }
+        };
+    }
+    if matches!(to_type, ConcreteDataType::Binary(_)) {
+        return Ok(Value::Binary(encode_json2_projected_variant(value)?.into()));
+    }
+    if let Some(struct_type) = to_type.as_struct() {
+        let JsonVariant::Object(mut object) = value else {
+            return Ok(Value::Null);
+        };
+        let values = struct_type
+            .fields()
+            .iter()
+            .map(|field| {
+                coerce_json2_variant_to_type(
+                    object.remove(field.name()).unwrap_or(JsonVariant::Null),
+                    field.data_type(),
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        return Ok(Value::Struct(StructValue::new(values, struct_type.clone())));
+    }
+    if let Some(list_type) = to_type.as_list() {
+        let JsonVariant::Array(values) = value else {
+            return Ok(Value::Null);
+        };
+        let item_type = list_type.item_type().clone();
+        let values = values
+            .into_iter()
+            .map(|value| coerce_json2_variant_to_type(value, &item_type))
+            .collect::<Result<Vec<_>>>()?;
+        return Ok(Value::List(ListValue::new(values, Arc::new(item_type))));
+    }
+    let value = match value {
+        JsonVariant::Bool(value) => Value::Boolean(value),
+        JsonVariant::Number(JsonNumber::NegInt(value)) => Value::Int64(value),
+        JsonVariant::Number(JsonNumber::PosInt(value)) => match i64::try_from(value) {
+            Ok(value) => Value::Int64(value),
+            Err(_) => Value::UInt64(value),
+        },
+        JsonVariant::Number(JsonNumber::Float(value)) => Value::Float64(value),
+        JsonVariant::String(value) => Value::String(value.into()),
+        _ => Value::Null,
+    };
+    Ok(to_type.try_cast(value).unwrap_or(Value::Null))
+}
+
+// String projection intentionally renders JSON, but never parses that text back into a value.
+fn write_json2_text(value: &JsonVariant, out: &mut String) -> Result<()> {
+    match value {
+        JsonVariant::Null => out.push_str("null"),
+        JsonVariant::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
+        JsonVariant::Number(JsonNumber::PosInt(value)) => out.push_str(&value.to_string()),
+        JsonVariant::Number(JsonNumber::NegInt(value)) => out.push_str(&value.to_string()),
+        JsonVariant::Number(JsonNumber::Float(value)) => {
+            if let Some(value) = serde_json::Number::from_f64(value.0) {
+                out.push_str(&value.to_string());
+            } else {
+                out.push_str(&value.0.to_string());
+            }
+        }
+        JsonVariant::String(value) => {
+            out.push_str(&serde_json::to_string(value).map_err(|error| {
+                error::InvalidJsonSnafu {
+                    value: error.to_string(),
+                }
+                .build()
+            })?)
+        }
+        JsonVariant::Array(values) => {
+            out.push('[');
+            for (i, value) in values.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_json2_text(value, out)?;
+            }
+            out.push(']');
+        }
+        JsonVariant::Object(values) => {
+            out.push('{');
+            for (i, (key, value)) in values.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_json2_text(&JsonVariant::String(key.clone()), out)?;
+                out.push(':');
+                write_json2_text(value, out)?;
+            }
+            out.push('}');
+        }
+        JsonVariant::Variant(bytes) => write_json2_text(&decode_json2_variant(bytes)?, out)?,
+    }
+    Ok(())
+}
+
 fn encode_json_array_with_context<'a>(
     json_array: Vec<Json>,
     context: &mut JsonContext<'a>,
@@ -607,6 +864,10 @@ fn encode_json_array_with_context<'a>(
         items.push(item_value);
     }
 
+    align_json_array(items, false)
+}
+
+fn align_json_array(mut items: Vec<JsonValue>, json2: bool) -> Result<JsonValue> {
     // In specification, it's valid for a JSON array to have different types of items, for example,
     // ["a string", 1]. However, in implementation, the `JsonValue` will be converted to Arrow list
     // array, which requires all items have exactly the same type. So we merge out the maybe
@@ -626,7 +887,11 @@ fn encode_json_array_with_context<'a>(
     };
     if let Some(unified_item_type) = merged_item_type {
         for item in &mut items {
-            item.try_align(&unified_item_type)?;
+            if json2 {
+                item.try_align_json2(&unified_item_type)?;
+            } else {
+                item.try_align(&unified_item_type)?;
+            }
         }
     }
     let items = items
@@ -778,6 +1043,208 @@ mod tests {
             .position(|field| field.name() == field_name)
             .expect("field exists");
         &struct_value.items()[index]
+    }
+
+    fn json2_object(value: Value) -> BTreeMap<String, JsonVariant> {
+        let Value::Json(value) = value else {
+            panic!("expected a JSON2 value");
+        };
+        let JsonVariant::Object(object) = value.into_variant() else {
+            panic!("expected an object");
+        };
+        object
+    }
+
+    fn json2_hint(path: &[&str], data_type: ConcreteDataType) -> JsonTypeHint {
+        JsonTypeHint {
+            path: path.iter().map(|part| part.to_string()).collect(),
+            data_type,
+            inverted_index: false,
+            skipping_index: None,
+            fulltext_index: None,
+        }
+    }
+
+    #[test]
+    fn test_encode_json2_variant_preserves_nonfinite_and_alignment() -> Result<()> {
+        let settings = JsonSettings::try_new(
+            vec![
+                json2_hint(&["typed"], ConcreteDataType::float64_datatype()),
+                json2_hint(&["missing", "nested"], ConcreteDataType::int64_datatype()),
+            ],
+            None,
+        )?;
+        for number in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let payload: JsonVariant = [("value", number)].into();
+            let value = JsonVariant::Object(BTreeMap::from([
+                ("typed".to_string(), number.into()),
+                (
+                    "items".to_string(),
+                    JsonVariant::Array(vec![number.into(), "text".into()]),
+                ),
+                (
+                    "nested".to_string(),
+                    JsonVariant::Variant(encode_json2_variant(payload.clone())?),
+                ),
+                ("text".to_string(), "NaN".into()),
+            ]));
+            let actual = json2_object(settings.encode_variant_with_type_hint_mismatch_policy(
+                value,
+                TypeHintMismatchPolicy::Reject,
+            )?);
+            assert_eq!(actual["typed"], JsonVariant::from(number));
+            assert_eq!(actual["text"], JsonVariant::from("NaN"));
+            assert_eq!(actual["nested"], payload);
+            assert_eq!(
+                actual["missing"],
+                JsonVariant::from([("nested", JsonVariant::Null)])
+            );
+            let JsonVariant::Array(items) = &actual["items"] else {
+                panic!("expected aligned array");
+            };
+            let JsonVariant::Variant(first) = &items[0] else {
+                panic!("expected variant item");
+            };
+            assert_eq!(decode_json2_variant(first)?, number.into());
+            let JsonVariant::Variant(second) = &items[1] else {
+                panic!("expected variant item");
+            };
+            assert_eq!(decode_json2_variant(second)?, "text".into());
+        }
+        let mut deep = JsonVariant::from([("number", f64::NAN)]);
+        for _ in 0..JSON2_MAX_STRUCTURED_DEPTH {
+            deep = JsonVariant::from([("a", deep)]);
+        }
+        let encoded = json2_object(
+            JsonSettings::default().encode_variant_with_type_hint_mismatch_policy(
+                deep,
+                TypeHintMismatchPolicy::Reject,
+            )?,
+        );
+        let mut current = &encoded["a"];
+        for _ in 1..JSON2_MAX_STRUCTURED_DEPTH {
+            let JsonVariant::Object(object) = current else {
+                panic!("expected object before depth limit");
+            };
+            current = &object["a"];
+        }
+        let JsonVariant::Variant(bytes) = current else {
+            panic!("expected JSON2 payload at depth limit");
+        };
+        assert_eq!(
+            decode_json2_variant(bytes)?,
+            JsonVariant::from([("number", f64::NAN)])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_encode_json2_variant_hint_mismatch_and_reserved_field() -> Result<()> {
+        let settings = JsonSettings::try_new(
+            vec![
+                json2_hint(&["value"], ConcreteDataType::int64_datatype()),
+                json2_hint(&["missing", "leaf"], ConcreteDataType::int64_datatype()),
+            ],
+            None,
+        )?;
+        let value = || JsonVariant::from([("value", f64::NAN)]);
+        assert!(
+            settings
+                .encode_variant_with_type_hint_mismatch_policy(
+                    value(),
+                    TypeHintMismatchPolicy::Reject
+                )
+                .is_err()
+        );
+        let actual = json2_object(settings.encode_variant_with_type_hint_mismatch_policy(
+            value(),
+            TypeHintMismatchPolicy::CoerceOrNull,
+        )?);
+        assert_eq!(actual["value"], JsonVariant::Null);
+        assert_eq!(
+            actual["missing"],
+            JsonVariant::from([("leaf", JsonVariant::Null)])
+        );
+        let conflict = JsonVariant::from([("missing", f64::INFINITY)]);
+        assert!(
+            settings
+                .encode_variant_with_type_hint_mismatch_policy(
+                    conflict.clone(),
+                    TypeHintMismatchPolicy::Reject,
+                )
+                .is_err()
+        );
+        let actual = json2_object(settings.encode_variant_with_type_hint_mismatch_policy(
+            conflict,
+            TypeHintMismatchPolicy::CoerceOrNull,
+        )?);
+        assert_eq!(actual["missing"], JsonVariant::Null);
+        let string_settings = JsonSettings::try_new(
+            vec![json2_hint(&["value"], ConcreteDataType::string_datatype())],
+            None,
+        )?;
+        let object = JsonVariant::from([("number", f64::NAN)]);
+        let input = JsonVariant::from([("value", object)]);
+        assert!(
+            string_settings
+                .encode_variant_with_type_hint_mismatch_policy(
+                    input.clone(),
+                    TypeHintMismatchPolicy::Reject,
+                )
+                .is_err()
+        );
+        let actual = json2_object(
+            string_settings.encode_variant_with_type_hint_mismatch_policy(
+                input,
+                TypeHintMismatchPolicy::CoerceOrNull,
+            )?,
+        );
+        assert_eq!(actual["value"], JsonVariant::from(r#"{"number":NaN}"#));
+
+        let reserved = JsonVariant::from([(JSON2_REMAINDER_FIELD_NAME, f64::NAN)]);
+        assert!(
+            settings
+                .encode_variant_with_type_hint_mismatch_policy(
+                    reserved,
+                    TypeHintMismatchPolicy::Reject
+                )
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_encode_json2_variant_matches_regular_json() -> Result<()> {
+        let settings = JsonSettings::try_new(
+            vec![
+                json2_hint(&["value"], ConcreteDataType::int64_datatype()),
+                json2_hint(&["missing", "leaf"], ConcreteDataType::string_datatype()),
+            ],
+            None,
+        )?;
+        for policy in [
+            TypeHintMismatchPolicy::Reject,
+            TypeHintMismatchPolicy::CoerceOrNull,
+        ] {
+            for value in [
+                json!({"value": 1, "items": [2, "x", null], "empty": {}}),
+                json!({"value": "invalid", "nested": {"a": [1.5, 2.5]}}),
+                json!({"value": {"k": "v"}}),
+            ] {
+                let expected =
+                    settings.encode_with_type_hint_mismatch_policy(value.clone(), policy);
+                let actual =
+                    settings.encode_variant_with_type_hint_mismatch_policy(value.into(), policy);
+                match (expected, actual) {
+                    (Ok(expected), Ok(actual)) => assert_eq!(actual, expected),
+                    (Err(expected), Err(actual)) => {
+                        assert_eq!(actual.to_string(), expected.to_string());
+                    }
+                    (expected, actual) => panic!("expected {expected:?}, got {actual:?}"),
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

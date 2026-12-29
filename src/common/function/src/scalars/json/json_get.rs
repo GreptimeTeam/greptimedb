@@ -269,7 +269,22 @@ fn jsonb_get(
     Ok(())
 }
 
-fn json_struct_get(array: &ArrayRef, path: &str, with_type: &DataType) -> Result<ArrayRef> {
+fn project_json(array: &ArrayRef, target: &DataType, is_json2: bool) -> Result<ArrayRef> {
+    let json = JsonArray::from(array);
+    let result = if is_json2 {
+        json.project_to_json2(target)
+    } else {
+        json.project_to(target)
+    };
+    result.map_err(|e| exec_datafusion_err!("{e}"))
+}
+
+fn json_struct_get(
+    array: &ArrayRef,
+    path: &str,
+    with_type: &DataType,
+    is_json2: bool,
+) -> Result<ArrayRef> {
     let Some(segments) = json_object_path(path)? else {
         return exec_err!("JSONPath {path:?} is not supported for Struct input");
     };
@@ -281,9 +296,7 @@ fn json_struct_get(array: &ArrayRef, path: &str, with_type: &DataType) -> Result
         if curr.data_type().is_binary() {
             curr = apply_parent_nulls(curr, parent_nulls.take())?;
             let target = nested_projection_type(&segments[idx..], with_type);
-            curr = JsonArray::from(&curr)
-                .project_to(&target)
-                .map_err(|e| exec_datafusion_err!("{e}"))?;
+            curr = project_json(&curr, &target, is_json2)?;
         }
 
         let Some(json) = curr.as_struct_opt() else {
@@ -302,9 +315,7 @@ fn json_struct_get(array: &ArrayRef, path: &str, with_type: &DataType) -> Result
     if curr.data_type() == with_type {
         Ok(curr)
     } else {
-        JsonArray::from(&curr)
-            .project_to(with_type)
-            .map_err(|e| exec_datafusion_err!("{e}"))
+        project_json(&curr, with_type, is_json2)
     }
 }
 
@@ -439,25 +450,23 @@ impl Function for JsonGetWithType {
         };
 
         let with_type = args.return_field.data_type();
+        let is_json2 = args.arg_fields.first().is_some_and(is_json2_extension_type);
         let result = match arg0.data_type() {
             DataType::Binary | DataType::LargeBinary | DataType::BinaryView => {
                 let arg0 = compute::cast(&arg0, &DataType::BinaryView)?;
-                let is_json2 = args.arg_fields.first().is_some_and(is_json2_extension_type);
 
-                // Share integer conversion with JSON2: truncate floats and reject decimal strings.
+                // The legacy Int64 path also uses JSON-aware conversion.
                 if is_json2 || with_type == &DataType::Int64 {
                     let mut builder = BinaryViewBuilder::with_capacity(len);
                     jsonb_get(arg0.as_binary_view(), path, &mut builder)?;
-                    JsonArray::from(&builder.build())
-                        .project_to(with_type)
-                        .map_err(|e| exec_datafusion_err!("{e}"))?
+                    project_json(&builder.build(), with_type, is_json2)?
                 } else {
                     let mut builder = result_builder(len, with_type)?;
                     jsonb_get(arg0.as_binary_view(), path, builder.as_mut())?;
                     builder.build()
                 }
             }
-            DataType::Struct(_) => json_struct_get(&arg0, path, with_type)?,
+            DataType::Struct(_) => json_struct_get(&arg0, path, with_type, is_json2)?,
             _ => {
                 return exec_err!("JSON_GET not supported argument type {}", arg0.data_type());
             }
@@ -590,13 +599,13 @@ mod tests {
             let is_dictionary = child.data_type() == leaf.data_type();
             let event = wrap("kind", child, vec![true, true, false, true])?;
             let payload = wrap("event", event, vec![true, false, true, true])?;
-            let plain = json_struct_get(&payload, "$.event.kind", &DataType::Utf8View)?;
+            let plain = json_struct_get(&payload, "$.event.kind", &DataType::Utf8View, false)?;
             assert_eq!(
                 plain.as_string_view().iter().collect::<Vec<_>>(),
                 [Some("post"), None, None, None]
             );
             if is_dictionary {
-                let result = json_struct_get(&payload, "$.event.kind", leaf.data_type())?;
+                let result = json_struct_get(&payload, "$.event.kind", leaf.data_type(), false)?;
                 let dictionary = result.as_dictionary::<UInt16Type>();
                 assert_eq!(
                     dictionary.keys().iter().collect::<Vec<_>>(),
@@ -663,13 +672,141 @@ mod tests {
     }
 
     #[test]
+    fn test_json_get_json2_binary_nonfinite() -> Result<()> {
+        let values = [
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            Some(f64::NEG_INFINITY),
+            Some(-0.0),
+            None,
+        ];
+        let number = |value| jsonb::Value::Number(jsonb::Number::Float64(value));
+        let scalars = values.map(|value| value.map(|value| number(value).to_vec()));
+        let objects = values.map(|value| {
+            value.map(|value| {
+                jsonb::Value::Object([("value".to_string(), number(value))].into_iter().collect())
+                    .to_vec()
+            })
+        });
+
+        for (encoded, path) in [(&scalars, "$"), (&objects, "$.value")] {
+            let array: ArrayRef = Arc::new(BinaryArray::from_iter(
+                encoded.iter().map(|value| value.as_deref()),
+            ));
+            let result = JsonGetFloat::default()
+                .invoke_with_args(ScalarFunctionArgs {
+                    args: vec![
+                        ColumnarValue::Array(array.clone()),
+                        ColumnarValue::Scalar(path.into()),
+                    ],
+                    arg_fields: vec![test_json_field(&array, true)],
+                    number_rows: array.len(),
+                    return_field: Arc::new(Field::new("x", DataType::Float64, true)),
+                    config_options: Arc::new(Default::default()),
+                })?
+                .into_array(array.len())?;
+            let actual = result.as_primitive::<Float64Type>();
+            for (i, expected) in values.iter().enumerate() {
+                match expected {
+                    Some(expected) => {
+                        assert!(actual.is_valid(i), "{path}, row {i}");
+                        let actual = actual.value(i);
+                        if expected.is_nan() {
+                            assert!(actual.is_nan(), "{path}, row {i}: {actual}");
+                        } else {
+                            assert_eq!(actual.to_bits(), expected.to_bits(), "{path}, row {i}");
+                        }
+                    }
+                    None => assert!(actual.is_null(i), "{path}, row {i}"),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_json_get_struct_json2_binary_nonfinite() -> Result<()> {
+        let values = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1.5, 2.5];
+        let number = |value| jsonb::Value::Number(jsonb::Number::Float64(value));
+        let scalars = values.map(|value| number(value).to_vec());
+        let objects = values.map(|value| {
+            jsonb::Value::Object([("value".to_string(), number(value))].into_iter().collect())
+                .to_vec()
+        });
+
+        for (encoded, path) in [(&scalars, "$.payload"), (&objects, "$.payload.value")] {
+            let binary: ArrayRef = Arc::new(BinaryArray::from_iter_values(encoded));
+            let array: ArrayRef = Arc::new(StructArray::try_new(
+                vec![Field::new("payload", DataType::Binary, true)].into(),
+                vec![binary],
+                Some(NullBuffer::from(vec![true, true, true, true, false])),
+            )?);
+            for is_json2 in [false, true] {
+                let result = JsonGetFloat::default()
+                    .invoke_with_args(ScalarFunctionArgs {
+                        args: vec![
+                            ColumnarValue::Array(array.clone()),
+                            ColumnarValue::Scalar(path.into()),
+                        ],
+                        arg_fields: vec![test_json_field(&array, is_json2)],
+                        number_rows: array.len(),
+                        return_field: Arc::new(Field::new("x", DataType::Float64, true)),
+                        config_options: Arc::new(Default::default()),
+                    })?
+                    .into_array(array.len())?;
+                let actual = result.as_primitive::<Float64Type>();
+                for (i, expected) in values.iter().enumerate() {
+                    if i == values.len() - 1 || (!is_json2 && !expected.is_finite()) {
+                        assert!(actual.is_null(i), "{path}, is_json2={is_json2}, row {i}");
+                    } else {
+                        assert!(actual.is_valid(i), "{path}, row {i}");
+                        let actual = actual.value(i);
+                        if expected.is_nan() {
+                            assert!(actual.is_nan(), "{path}, row {i}: {actual}");
+                        } else {
+                            assert_eq!(actual, *expected, "{path}, row {i}");
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_json_get_struct_same_type_zero_copy() -> Result<()> {
+        let leaf: ArrayRef = Arc::new(Int64Array::from(vec![Some(42), None]));
+        let array: ArrayRef = Arc::new(StructArray::try_new(
+            vec![Field::new("value", DataType::Int64, true)].into(),
+            vec![leaf.clone()],
+            None,
+        )?);
+        for is_json2 in [false, true] {
+            let result = JsonGetInt::default()
+                .invoke_with_args(ScalarFunctionArgs {
+                    args: vec![
+                        ColumnarValue::Array(array.clone()),
+                        ColumnarValue::Scalar("$.value".into()),
+                    ],
+                    arg_fields: vec![test_json_field(&array, is_json2)],
+                    number_rows: array.len(),
+                    return_field: Arc::new(Field::new("x", DataType::Int64, true)),
+                    config_options: Arc::new(Default::default()),
+                })?
+                .into_array(array.len())?;
+            assert!(Arc::ptr_eq(&result, &leaf), "is_json2={is_json2}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_json_struct_get_object_paths() -> std::result::Result<(), Box<dyn std::error::Error>> {
         for path in [
             "payload.code",
             r#"$."payload"."code""#,
             r#"["payload"]["code"]"#,
         ] {
-            let result = json_struct_get(&test_json_struct(), path, &DataType::Int64)?;
+            let result = json_struct_get(&test_json_struct(), path, &DataType::Int64, false)?;
             assert_eq!(result.as_primitive::<Int64Type>().value(0), 404);
         }
         let nested: ArrayRef = Arc::new(StructArray::from(vec![(
@@ -679,7 +816,7 @@ mod tests {
             )?])) as ArrayRef,
         )]));
         for path in [r#"$."a.b"."c.d""#, r#"$["a.b"]["c.d"]"#] {
-            let result = json_struct_get(&nested, path, &DataType::Int64)?;
+            let result = json_struct_get(&nested, path, &DataType::Int64, false)?;
             assert!(!result.is_null(0), "{path}");
             assert_eq!(result.as_primitive::<Int64Type>().value(0), 7, "{path}");
         }

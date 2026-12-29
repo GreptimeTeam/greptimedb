@@ -1968,6 +1968,304 @@ async fn test_grpc_json2_row_inserts(distributed: bool) {
     env.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn test_grpc_json2_nonfinite_roundtrip() {
+    use api::v1::{JsonObject, JsonValue, json_object, json_value};
+    use datatypes::arrow::array::BinaryArray;
+
+    async fn query(database: &Database, sql: &str) -> RecordBatches {
+        match database.sql(sql).await.unwrap().data {
+            OutputData::RecordBatches(batches) => batches,
+            OutputData::Stream(stream) => RecordBatches::try_collect(stream).await.unwrap(),
+            OutputData::AffectedRows(_) => panic!("expected query results: {sql}"),
+        }
+    }
+
+    fn float_rows(batches: &RecordBatches, column: usize) -> Vec<(i64, Option<f64>)> {
+        batches
+            .iter()
+            .flat_map(|batch| {
+                let timestamps = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<TimestampMillisecondArray>()
+                    .unwrap();
+                let values = batch
+                    .column(column)
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .unwrap();
+                timestamps
+                    .iter()
+                    .zip(values.iter())
+                    .map(|(ts, value)| (ts.expect("timestamp is not null"), value))
+            })
+            .collect()
+    }
+
+    fn assert_float(actual: Option<f64>, expected: Option<f64>, context: &str) {
+        match expected {
+            Some(expected) if expected.is_nan() => {
+                assert!(actual.is_some_and(f64::is_nan), "{context}: {actual:?}");
+            }
+            Some(expected) => {
+                let actual = actual.unwrap_or_else(|| panic!("{context}: expected {expected:?}"));
+                assert_eq!(actual, expected, "{context}");
+                assert_eq!(
+                    actual.is_sign_negative(),
+                    expected.is_sign_negative(),
+                    "{context}"
+                );
+            }
+            None => assert_eq!(actual, None, "{context}"),
+        }
+        assert_eq!(
+            actual.map(f64::to_bits),
+            expected.map(f64::to_bits),
+            "{context}: actual={actual:?}, expected={expected:?}"
+        );
+    }
+
+    let mut env = MockInstanceImpl::new("grpc_json2_nonfinite", false).await;
+    let server = setup_grpc_server_for_frontend_instance(env.frontend(), None).await;
+    let addr = server.bind_addr().unwrap().to_string();
+    let database = Database::new_with_dbname("greptime-public", Client::with_urls(vec![addr]));
+    database
+        .sql(
+            "CREATE TABLE grpc_json2_nonfinite (\
+                ts TIMESTAMP(3) TIME INDEX, \
+                j JSON2(max_auto_expanded_paths=0, temperature DOUBLE)\
+             ) WITH ('append_mode'='true', 'memtable.type'='bulk', 'sst_format'='flat')",
+        )
+        .await
+        .unwrap();
+
+    let (datatype, extension) =
+        api::helper::ColumnDataTypeWrapper::try_from(datatypes::prelude::ConcreteDataType::json2(
+            datatypes::types::json_type::JsonNativeType::Null,
+        ))
+        .unwrap()
+        .into_parts();
+    // Some(None) is a JSON object with null fields; None is a SQL NULL object.
+    let samples = [
+        (1000, Some(Some(f64::NAN))),
+        (2000, Some(Some(f64::INFINITY))),
+        (3000, Some(Some(f64::NEG_INFINITY))),
+        (4000, Some(Some(-17.5))),
+        (5000, Some(Some(42.25))),
+        (6000, Some(None)),
+        (7000, None),
+        (8000, Some(Some(f64::from_bits(0xfff8_0000_0000_5678)))),
+    ];
+    let rows = samples
+        .iter()
+        .copied()
+        .map(|(ts, reading)| Row {
+            values: vec![
+                Value {
+                    value_data: Some(ValueData::TimestampMillisecondValue(ts)),
+                },
+                Value {
+                    value_data: reading.map(|reading| {
+                        ValueData::JsonValue(JsonValue {
+                            value: Some(json_value::Value::Object(JsonObject {
+                                entries: ["temperature", "mirror"]
+                                    .into_iter()
+                                    .map(|key| json_object::Entry {
+                                        key: key.into(),
+                                        value: Some(JsonValue {
+                                            value: reading.map(json_value::Value::Float),
+                                        }),
+                                    })
+                                    .collect(),
+                            })),
+                        })
+                    }),
+                },
+            ],
+        })
+        .collect();
+    let inserted = database
+        .row_inserts(RowInsertRequests {
+            inserts: vec![RowInsertRequest {
+                table_name: "grpc_json2_nonfinite".into(),
+                rows: Some(Rows {
+                    schema: vec![
+                        ColumnSchema {
+                            column_name: "ts".into(),
+                            datatype: ColumnDataType::TimestampMillisecond as i32,
+                            semantic_type: SemanticType::Timestamp as i32,
+                            ..Default::default()
+                        },
+                        ColumnSchema {
+                            column_name: "j".into(),
+                            datatype: datatype as i32,
+                            datatype_extension: extension,
+                            semantic_type: SemanticType::Field as i32,
+                            ..Default::default()
+                        },
+                    ],
+                    rows,
+                }),
+            }],
+        })
+        .await
+        .unwrap();
+    assert_eq!(inserted as usize, samples.len());
+
+    for flush in [false, true] {
+        if flush {
+            let output = database
+                .sql("ADMIN flush_table('grpc_json2_nonfinite')")
+                .await
+                .unwrap();
+            if let OutputData::Stream(stream) = output.data {
+                RecordBatches::try_collect(stream).await.unwrap();
+            }
+        }
+
+        let wide = query(
+            &database,
+            "SELECT ts, j, json_get(j, '$.temperature', NULL::DOUBLE) \
+             FROM grpc_json2_nonfinite ORDER BY ts",
+        )
+        .await;
+        let wide_values = float_rows(&wide, 2);
+        assert_eq!(wide_values.len(), samples.len(), "flush={flush}");
+        for ((ts, actual), (expected_ts, reading)) in wide_values.iter().zip(samples) {
+            assert_eq!(*ts, expected_ts, "flush={flush}");
+            assert_float(
+                *actual,
+                reading.flatten(),
+                &format!("wide query: flush={flush}, ts={ts}"),
+            );
+        }
+
+        let mut row = 0;
+        for batch in wide.iter() {
+            let json = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<BinaryArray>()
+                .unwrap();
+            for i in 0..batch.num_rows() {
+                let (ts, reading) = samples[row];
+                row += 1;
+                let Some(reading) = reading else {
+                    assert!(json.is_null(i), "flush={flush}, ts={ts}");
+                    continue;
+                };
+                assert!(json.is_valid(i), "flush={flush}, ts={ts}");
+                let bytes = json.value(i);
+                assert!(jsonb::RawJsonb::new(bytes).is_object().unwrap());
+                let value = jsonb::from_slice(bytes).unwrap();
+                let jsonb::Value::Object(object) = value else {
+                    panic!("expected JSON object: flush={flush}, ts={ts}, value={value:?}");
+                };
+                assert_eq!(object.len(), 2, "flush={flush}, ts={ts}");
+                for field in ["temperature", "mirror"] {
+                    let actual = match object.get(field) {
+                        Some(jsonb::Value::Number(jsonb::Number::Float64(value))) => Some(*value),
+                        Some(jsonb::Value::Null) => None,
+                        value => panic!(
+                            "expected native float or JSON null: flush={flush}, ts={ts}, \
+                             field={field}, value={value:?}"
+                        ),
+                    };
+                    assert_float(
+                        actual,
+                        reading,
+                        &format!("full JSON: flush={flush}, field={field}, ts={ts}"),
+                    );
+                }
+            }
+        }
+        assert_eq!(row, samples.len(), "flush={flush}");
+
+        for field in ["temperature", "mirror"] {
+            let path = format!("$.{field}");
+            let narrow = query(
+                &database,
+                &format!(
+                    "SELECT ts, json_get(j, '{path}', NULL::DOUBLE) \
+                     FROM grpc_json2_nonfinite ORDER BY ts"
+                ),
+            )
+            .await;
+            let narrow_values = float_rows(&narrow, 1);
+            assert_eq!(
+                narrow_values.len(),
+                samples.len(),
+                "flush={flush}, field={field}"
+            );
+            for ((ts, actual), (wide_ts, expected)) in narrow_values.iter().zip(&wide_values) {
+                assert_eq!(ts, wide_ts, "flush={flush}, field={field}");
+                assert_float(
+                    *actual,
+                    *expected,
+                    &format!("narrow query: flush={flush}, field={field}, ts={ts}"),
+                );
+            }
+
+            let nulls = query(
+                &database,
+                &format!(
+                    "SELECT ts FROM grpc_json2_nonfinite \
+                     WHERE json_get(j, '{path}', NULL::DOUBLE) IS NULL ORDER BY ts"
+                ),
+            )
+            .await;
+            let timestamps: Vec<_> = nulls
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<TimestampMillisecondArray>()
+                        .unwrap()
+                        .iter()
+                })
+                .collect();
+            assert_eq!(
+                timestamps,
+                [Some(6000), Some(7000)],
+                "flush={flush}, field={field}"
+            );
+
+            for select in ["ts, j", "ts"] {
+                let filtered = query(
+                    &database,
+                    &format!(
+                        "SELECT {select} FROM grpc_json2_nonfinite \
+                         WHERE json_get(j, '{path}', NULL::DOUBLE) > 2.0 ORDER BY ts"
+                    ),
+                )
+                .await;
+                let timestamps: Vec<_> = filtered
+                    .iter()
+                    .flat_map(|batch| {
+                        batch
+                            .column(0)
+                            .as_any()
+                            .downcast_ref::<TimestampMillisecondArray>()
+                            .unwrap()
+                            .iter()
+                    })
+                    .collect();
+                // Arrow's total order places positive NaN above 2.0 and negative NaN below it.
+                assert_eq!(
+                    timestamps,
+                    [Some(1000), Some(2000), Some(5000)],
+                    "flush={flush}, field={field}, select={select}"
+                );
+            }
+        }
+    }
+
+    server.shutdown().await.unwrap();
+    env.shutdown().await;
+}
+
 #[cfg(not(feature = "enterprise"))]
 #[tokio::test]
 async fn test_grpc_sketch_options_in_default_build() {

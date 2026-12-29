@@ -437,11 +437,27 @@ impl JsonValue {
     /// Returns an error if the value cannot be aligned without losing existing object fields or
     /// when a scalar type conversion is incompatible.
     pub(crate) fn try_align(&mut self, expected: &JsonNativeType) -> Result<()> {
+        self.try_align_with_encoder(expected, encode_json_variant)
+    }
+
+    pub(crate) fn try_align_json2(&mut self, expected: &JsonNativeType) -> Result<()> {
+        self.try_align_with_encoder(expected, encode_json2_variant)
+    }
+
+    fn try_align_with_encoder(
+        &mut self,
+        expected: &JsonNativeType,
+        encode: fn(JsonVariant) -> Result<Vec<u8>>,
+    ) -> Result<()> {
         if is_include(expected, self.json_type()) && !self.json_variant.contains_empty_object() {
             return Ok(());
         }
 
-        fn helper(value: JsonVariant, expected: &JsonNativeType) -> Result<JsonVariant> {
+        fn helper(
+            value: JsonVariant,
+            expected: &JsonNativeType,
+            encode: fn(JsonVariant) -> Result<Vec<u8>>,
+        ) -> Result<JsonVariant> {
             Ok(match (value, expected) {
                 (JsonVariant::Null, _) | (_, JsonNativeType::Null) => JsonVariant::Null,
                 (JsonVariant::Bool(v), JsonNativeType::Bool) => JsonVariant::Bool(v),
@@ -466,7 +482,7 @@ impl JsonValue {
                 (JsonVariant::Array(items), JsonNativeType::Array(expected)) => JsonVariant::Array(
                     items
                         .into_iter()
-                        .map(|item| helper(item, expected.as_ref()))
+                        .map(|item| helper(item, expected.as_ref(), encode))
                         .collect::<Result<_>>()?,
                 ),
 
@@ -485,13 +501,13 @@ impl JsonValue {
 
                     for (field, field_type) in expected {
                         if let Some((k, v)) = kvs.remove_entry(field) {
-                            kvs.insert(k, helper(v, field_type)?);
+                            kvs.insert(k, helper(v, field_type, encode)?);
                         }
                     }
                     JsonVariant::Object(kvs)
                 }
 
-                (v, JsonNativeType::Variant) => JsonVariant::Variant(encode_json_variant(v)?),
+                (v, JsonNativeType::Variant) => JsonVariant::Variant(encode(v)?),
 
                 (value, expected) => {
                     return AlignJsonValueSnafu {
@@ -509,7 +525,7 @@ impl JsonValue {
 
         let x = std::mem::take(&mut self.json_variant);
 
-        self.json_variant = helper(x, expected)?;
+        self.json_variant = helper(x, expected, encode)?;
         self.json_type = OnceLock::new();
         Ok(())
     }
@@ -576,6 +592,119 @@ pub(crate) fn encode_json_variant(value: JsonVariant) -> Result<Vec<u8>> {
     }
 }
 
+pub(crate) fn encode_json2_variant(value: JsonVariant) -> Result<Vec<u8>> {
+    encode_json2_variant_impl(value, false)
+}
+
+/// Encodes a reconstructed JSON2 value with the integer semantics of the old serde projection.
+pub(crate) fn encode_json2_projected_variant(value: JsonVariant) -> Result<Vec<u8>> {
+    encode_json2_variant_impl(value, true)
+}
+
+fn encode_json2_variant_impl(value: JsonVariant, unsigned_non_negative: bool) -> Result<Vec<u8>> {
+    fn is_non_canonical_nan(value: f64) -> bool {
+        value.is_nan() && value.to_bits() != f64::NAN.to_bits()
+    }
+
+    fn needs_builder(value: &JsonVariant) -> bool {
+        match value {
+            JsonVariant::Variant(_) => true,
+            JsonVariant::Number(JsonNumber::Float(value)) => is_non_canonical_nan(value.0),
+            JsonVariant::Array(values) => values.iter().any(needs_builder),
+            JsonVariant::Object(values) => values.values().any(needs_builder),
+            _ => false,
+        }
+    }
+
+    match value {
+        JsonVariant::Variant(bytes) => Ok(bytes),
+        JsonVariant::Number(JsonNumber::Float(value)) if is_non_canonical_nan(value.0) => {
+            // JSONB canonicalizes NaNs; reuse its normal Float64 encoding as a template.
+            let template = 1.5_f64;
+            let mut bytes = jsonb::Value::Number(jsonb::Number::Float64(template)).to_vec();
+            ensure!(
+                bytes.len() >= std::mem::size_of::<f64>()
+                    && bytes.ends_with(&template.to_be_bytes()),
+                InvalidJsonSnafu {
+                    value: "unexpected JSONB Float64 template"
+                }
+            );
+            let start = bytes.len() - std::mem::size_of::<f64>();
+            bytes[start..].copy_from_slice(&value.0.to_be_bytes());
+            let decoded =
+                jsonb::from_slice(&bytes).map_err(|error| InvalidJsonbSnafu { error }.build())?;
+            ensure!(
+                matches!(decoded, jsonb::Value::Number(jsonb::Number::Float64(decoded))
+                    if decoded.to_bits() == value.0.to_bits()),
+                InvalidJsonSnafu {
+                    value: "JSONB Float64 did not preserve NaN bits"
+                }
+            );
+            Ok(bytes)
+        }
+        value if !needs_builder(&value) => {
+            json_variant_to_jsonb(value, true, unsigned_non_negative).map(|value| value.to_vec())
+        }
+        // Use JSONB's builders for opaque values and non-canonical NaNs in containers.
+        JsonVariant::Array(values) => {
+            let values = values
+                .into_iter()
+                .map(|value| encode_json2_variant_impl(value, unsigned_non_negative))
+                .collect::<Result<Vec<_>>>()?;
+            jsonb::OwnedJsonb::build_array(values.iter().map(|value| jsonb::RawJsonb::new(value)))
+                .map(|value| value.to_vec())
+                .map_err(|error| InvalidJsonbSnafu { error }.build())
+        }
+        JsonVariant::Object(values) => {
+            let values = values
+                .into_iter()
+                .map(|(key, value)| {
+                    encode_json2_variant_impl(value, unsigned_non_negative)
+                        .map(|value| (key, value))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            jsonb::OwnedJsonb::build_object(
+                values
+                    .iter()
+                    .map(|(key, value)| (key, jsonb::RawJsonb::new(value))),
+            )
+            .map(|value| value.to_vec())
+            .map_err(|error| InvalidJsonbSnafu { error }.build())
+        }
+        value => {
+            json_variant_to_jsonb(value, true, unsigned_non_negative).map(|value| value.to_vec())
+        }
+    }
+}
+
+pub(crate) fn decode_json2_variant(bytes: &[u8]) -> Result<JsonVariant> {
+    fn convert(value: jsonb::Value<'_>) -> JsonVariant {
+        match value {
+            jsonb::Value::Null => JsonVariant::Null,
+            jsonb::Value::Bool(value) => JsonVariant::Bool(value),
+            jsonb::Value::Number(jsonb::Number::Int64(value)) => value.into(),
+            jsonb::Value::Number(jsonb::Number::UInt64(value)) => value.into(),
+            jsonb::Value::Number(jsonb::Number::Float64(value)) => value.into(),
+            jsonb::Value::String(value) => JsonVariant::String(value.into_owned()),
+            jsonb::Value::Array(values) => {
+                JsonVariant::Array(values.into_iter().map(convert).collect())
+            }
+            jsonb::Value::Object(values) => JsonVariant::Object(
+                values
+                    .into_iter()
+                    .map(|(key, value)| (key, convert(value)))
+                    .collect(),
+            ),
+            // Preserve the existing JSONB compatibility semantics for extended scalars.
+            value => JsonVariant::from(serde_json::Value::from(value)),
+        }
+    }
+
+    jsonb::from_slice(bytes)
+        .map(convert)
+        .map_err(|error| InvalidJsonbSnafu { error }.build())
+}
+
 pub(crate) fn decode_json_variant(
     bytes: &[u8],
 ) -> std::result::Result<serde_json::Value, jsonb::Error> {
@@ -590,30 +719,47 @@ impl TryFrom<JsonVariant> for jsonb::Value<'static> {
     type Error = crate::Error;
 
     fn try_from(value: JsonVariant) -> Result<Self> {
-        Ok(match value {
-            JsonVariant::Null => jsonb::Value::Null,
-            JsonVariant::Bool(value) => jsonb::Value::Bool(value),
-            JsonVariant::Number(value) => jsonb::Value::Number(value.try_into()?),
-            JsonVariant::String(value) => jsonb::Value::String(value.into()),
-            JsonVariant::Array(values) => jsonb::Value::Array(
-                values
-                    .into_iter()
-                    .map(jsonb::Value::try_from)
-                    .collect::<Result<_>>()?,
-            ),
-            JsonVariant::Object(values) => jsonb::Value::Object(
-                values
-                    .into_iter()
-                    .map(|(key, value)| jsonb::Value::try_from(value).map(|value| (key, value)))
-                    .collect::<Result<_>>()?,
-            ),
-            JsonVariant::Variant(value) => {
-                let value = decode_json_variant(&value)
-                    .map_err(|error| InvalidJsonbSnafu { error }.build())?;
-                jsonb::Value::from(value)
-            }
-        })
+        json_variant_to_jsonb(value, false, false)
     }
+}
+
+fn json_variant_to_jsonb(
+    value: JsonVariant,
+    json2: bool,
+    unsigned_non_negative: bool,
+) -> Result<jsonb::Value<'static>> {
+    Ok(match value {
+        JsonVariant::Null => jsonb::Value::Null,
+        JsonVariant::Bool(value) => jsonb::Value::Bool(value),
+        JsonVariant::Number(JsonNumber::Float(value)) if json2 => {
+            jsonb::Value::Number(jsonb::Number::Float64(value.0))
+        }
+        JsonVariant::Number(JsonNumber::NegInt(value)) if unsigned_non_negative && value >= 0 => {
+            jsonb::Value::Number(jsonb::Number::UInt64(value as u64))
+        }
+        JsonVariant::Number(value) => jsonb::Value::Number(value.try_into()?),
+        JsonVariant::String(value) => jsonb::Value::String(value.into()),
+        JsonVariant::Array(values) => jsonb::Value::Array(
+            values
+                .into_iter()
+                .map(|value| json_variant_to_jsonb(value, json2, unsigned_non_negative))
+                .collect::<Result<_>>()?,
+        ),
+        JsonVariant::Object(values) => jsonb::Value::Object(
+            values
+                .into_iter()
+                .map(|(key, value)| {
+                    json_variant_to_jsonb(value, json2, unsigned_non_negative)
+                        .map(|value| (key, value))
+                })
+                .collect::<Result<_>>()?,
+        ),
+        JsonVariant::Variant(value) => {
+            let value =
+                decode_json_variant(&value).map_err(|error| InvalidJsonbSnafu { error }.build())?;
+            jsonb::Value::from(value)
+        }
+    })
 }
 
 impl TryFrom<JsonNumber> for jsonb::Number {
@@ -960,6 +1106,185 @@ mod tests {
             1,
             strings
         )));
+    }
+
+    #[test]
+    fn test_json2_variant_preserves_nan_bits() {
+        fn assert_bits(value: &jsonb::Value<'_>, bits: u64) {
+            let jsonb::Value::Number(jsonb::Number::Float64(value)) = value else {
+                panic!("expected Float64, got {value:?}");
+            };
+            assert_eq!(value.to_bits(), bits);
+        }
+
+        for bits in [
+            0x7ff8_0000_0000_0001,
+            0x7ff0_0000_0000_0001,
+            0xfff8_0000_0000_0000,
+            0xfff8_0000_0000_0042,
+            0xfff0_0000_0000_0001,
+        ] {
+            let value = JsonVariant::from(f64::from_bits(bits));
+            let encoded = encode_json2_variant(value.clone()).unwrap();
+            assert_bits(&jsonb::from_slice(&encoded).unwrap(), bits);
+
+            let nested = JsonVariant::Object(BTreeMap::from([(
+                "items".to_string(),
+                JsonVariant::Array(vec![
+                    value.clone(),
+                    JsonVariant::Object(BTreeMap::from([("value".to_string(), value.clone())])),
+                    JsonVariant::Array(vec![value]),
+                ]),
+            )]));
+            let encoded = encode_json2_variant(nested).unwrap();
+            let jsonb::Value::Object(object) = jsonb::from_slice(&encoded).unwrap() else {
+                panic!("expected object");
+            };
+            let jsonb::Value::Array(items) = &object["items"] else {
+                panic!("expected array");
+            };
+            assert_bits(&items[0], bits);
+            let jsonb::Value::Object(object) = &items[1] else {
+                panic!("expected nested object");
+            };
+            assert_bits(&object["value"], bits);
+            let jsonb::Value::Array(array) = &items[2] else {
+                panic!("expected nested array");
+            };
+            assert_bits(&array[0], bits);
+        }
+    }
+
+    #[test]
+    fn test_json2_variant_with_opaque_value_and_legacy_encoding() {
+        let bits = 0xfff8_0000_0000_0042;
+        let binary = [0, 1, 255];
+        let opaque = jsonb::Value::Binary(&binary).to_vec();
+        let nested = JsonVariant::Array(vec![
+            JsonVariant::Variant(opaque),
+            JsonVariant::Object(BTreeMap::from([(
+                "nan".to_string(),
+                JsonVariant::from(f64::from_bits(bits)),
+            )])),
+        ]);
+        let encoded = encode_json2_variant(nested).unwrap();
+        let jsonb::Value::Array(items) = jsonb::from_slice(&encoded).unwrap() else {
+            panic!("expected array");
+        };
+        assert!(matches!(&items[0], jsonb::Value::Binary(bytes) if *bytes == binary));
+        let jsonb::Value::Object(object) = &items[1] else {
+            panic!("expected object");
+        };
+        let jsonb::Value::Number(jsonb::Number::Float64(value)) = &object["nan"] else {
+            panic!("expected Float64");
+        };
+        assert_eq!(value.to_bits(), bits);
+
+        let canonical = JsonVariant::from(f64::NAN);
+        assert_eq!(
+            encode_json2_variant(canonical.clone()).unwrap(),
+            jsonb::Value::Number(jsonb::Number::Float64(f64::NAN)).to_vec()
+        );
+        let canonical_array = JsonVariant::Array(vec![canonical.clone()]);
+        assert_eq!(
+            encode_json2_variant(canonical_array.clone()).unwrap(),
+            json_variant_to_jsonb(canonical_array.clone(), true, false)
+                .unwrap()
+                .to_vec()
+        );
+        assert!(encode_json_variant(canonical).is_err());
+        assert!(encode_json_variant(canonical_array).is_err());
+        assert!(encode_json_variant(JsonVariant::from(f64::from_bits(bits))).is_err());
+        assert!(
+            encode_json_variant(JsonVariant::Array(vec![JsonVariant::from(f64::from_bits(
+                bits
+            ))]))
+            .is_err()
+        );
+        for value in [
+            JsonVariant::from(1.5_f64),
+            JsonVariant::from(-0.0_f64),
+            JsonVariant::from(f64::INFINITY),
+            JsonVariant::Array(vec![JsonVariant::from(1.5_f64), JsonVariant::from(true)]),
+        ] {
+            assert_eq!(
+                encode_json2_variant(value.clone()).unwrap(),
+                encode_json_variant(value).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn test_json2_projected_integer_encoding() {
+        let parse = crate::types::parse_string_to_jsonb;
+        let value = JsonVariant::Object(BTreeMap::from([
+            ("a".to_string(), JsonVariant::from(1i64)),
+            (
+                "items".to_string(),
+                JsonVariant::Array(vec![
+                    JsonVariant::from(0i64),
+                    JsonVariant::from(-1i64),
+                    JsonVariant::from(i64::MAX),
+                    JsonVariant::from(u64::MAX),
+                ]),
+            ),
+        ]));
+        assert_eq!(
+            encode_json2_projected_variant(value.clone()).unwrap(),
+            parse(r#"{"a":1,"items":[0,-1,9223372036854775807,18446744073709551615]}"#).unwrap()
+        );
+        assert_eq!(
+            encode_json2_variant(value.clone()).unwrap(),
+            encode_json_variant(value).unwrap()
+        );
+        assert_ne!(
+            encode_json2_variant(JsonVariant::from(1i64)).unwrap(),
+            encode_json2_projected_variant(JsonVariant::from(1i64)).unwrap()
+        );
+
+        let bits = 0xfff8_0000_0000_0042;
+        let nan_and_integer = JsonVariant::Array(vec![
+            JsonVariant::from(1i64),
+            JsonVariant::from(f64::from_bits(bits)),
+        ]);
+        let encoded = encode_json2_projected_variant(nan_and_integer).unwrap();
+        let jsonb::Value::Array(items) = jsonb::from_slice(&encoded).unwrap() else {
+            panic!("expected array");
+        };
+        assert!(matches!(
+            &items[0],
+            jsonb::Value::Number(jsonb::Number::UInt64(1))
+        ));
+        assert!(matches!(
+            &items[1],
+            jsonb::Value::Number(jsonb::Number::Float64(value)) if value.to_bits() == bits
+        ));
+
+        let binary = [0, 1, 255];
+        let opaque = jsonb::Value::Binary(&binary).to_vec();
+        let value = JsonVariant::Object(BTreeMap::from([
+            ("a".to_string(), JsonVariant::from(1i64)),
+            ("negative".to_string(), JsonVariant::from(-1i64)),
+            ("nan".to_string(), JsonVariant::from(f64::from_bits(bits))),
+            ("opaque".to_string(), JsonVariant::Variant(opaque)),
+        ]));
+        let encoded = encode_json2_projected_variant(value).unwrap();
+        let jsonb::Value::Object(object) = jsonb::from_slice(&encoded).unwrap() else {
+            panic!("expected object");
+        };
+        assert!(matches!(
+            &object["a"],
+            jsonb::Value::Number(jsonb::Number::UInt64(1))
+        ));
+        assert!(matches!(
+            &object["negative"],
+            jsonb::Value::Number(jsonb::Number::Int64(-1))
+        ));
+        assert!(matches!(
+            &object["nan"],
+            jsonb::Value::Number(jsonb::Number::Float64(value)) if value.to_bits() == bits
+        ));
+        assert!(matches!(&object["opaque"], jsonb::Value::Binary(bytes) if *bytes == binary));
     }
 
     #[test]
