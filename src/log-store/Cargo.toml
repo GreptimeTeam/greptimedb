@@ -35,11 +35,13 @@ derive_builder.workspace = true
 futures.workspace = true
 futures-util.workspace = true
 lazy_static.workspace = true
+lz4_flex.workspace = true
 object-store.workspace = true
 pin-project.workspace = true
 prometheus.workspace = true
 prost.workspace = true
 raft-engine.workspace = true
+rand.workspace = true
 rskafka.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -55,5 +57,4 @@ common-meta = { workspace = true, features = ["testing"] }
 common-test-util.workspace = true
 common-wal = { workspace = true, features = ["testing"] }
 object-store = { workspace = true, features = ["testing"] }
-rand.workspace = true
 rskafka = { workspace = true, features = ["unstable-fuzzing"] }

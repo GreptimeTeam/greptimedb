@@ -30,7 +30,8 @@ pub use self::descriptors::*;
 pub use self::file::{FileId, FileRef, FileRefsManifest, GcReport, IndexVersion, ParseIdError};
 pub use self::projection::NestedPath;
 pub use self::requests::{
-    ColumnStatFlags, MetadataAggrHint, MetadataTagScan, PkSample, ScanReadPolicy, ScanRequest,
-    SeriesSample, StatAggrKind, TimeSeriesDistribution, TimeSeriesRowSelector,
+    ColumnStatFlags, MetadataAggrHint, MetadataTagScan, PkSample, ReplicaRequirement,
+    ScanReadPolicy, ScanRequest, SeriesSample, StatAggrKind, TimeSeriesDistribution,
+    TimeSeriesRowSelector, TimeTopK,
 };
 pub use self::types::{SequenceNumber, SequenceRange};

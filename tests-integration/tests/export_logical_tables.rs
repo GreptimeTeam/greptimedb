@@ -87,21 +87,16 @@ async fn create_metric_export_source_tables(
         table(instance, &names[1]).await,
         table(instance, &names[2]).await,
     ];
-    let renamed = format!("renamed_{physical}");
-    sql(
-        instance,
-        &format!("ALTER TABLE {physical} RENAME {renamed}"),
-    )
-    .await;
-    (names, tables, renamed)
+    (names, tables, physical.to_string())
 }
 
 async fn roundtrip(instance: &Arc<Instance>) {
     let destination = tempfile::tempdir_in(common_test_util::find_workspace_path(".")).unwrap();
     for (physical, encoding) in [("phy", "dense"), ("other_phy", "sparse")] {
-        let (names, tables, renamed) =
+        let (names, tables, physical_name) =
             create_metric_export_source_tables(instance, physical, encoding).await;
-        let unit = LogicalTableExport::try_new(table(instance, &renamed).await, &tables).unwrap();
+        let unit =
+            LogicalTableExport::try_new(table(instance, &physical_name).await, &tables).unwrap();
         let range =
             TimestampRange::new(Timestamp::new_millisecond(2), Timestamp::new_millisecond(4))
                 .unwrap();
@@ -632,7 +627,7 @@ fn database_export_request(directory: &std::path::Path) -> table::requests::Copy
 
 async fn database_export_roundtrip(instance: &Arc<Instance>, parallelism: usize) {
     let destination = tempfile::tempdir_in(common_test_util::find_workspace_path(".")).unwrap();
-    let (first_logical_table_names, _, renamed_physical_table) =
+    let (first_logical_table_names, _, first_physical_table) =
         create_metric_export_source_tables(instance, "db_a", "dense").await;
     let (second_logical_table_names, _, _) =
         create_metric_export_source_tables(instance, "db_b", "sparse").await;
@@ -654,7 +649,7 @@ async fn database_export_roundtrip(instance: &Arc<Instance>, parallelism: usize)
         "audit".into(),
     ];
     let mut names = selected.clone();
-    names.extend([renamed_physical_table, "dashboard".into()]);
+    names.extend([first_physical_table, "dashboard".into()]);
     let mut req = database_export_request(&destination.path().join("data"));
     req.with
         .insert("parallelism".into(), parallelism.to_string());
@@ -2313,13 +2308,7 @@ async fn metric_export_v2_cli_roundtrip(s3: bool, packed: bool, older: bool) {
     let instance = source.fe_instance();
     let mut names = Vec::new();
     for physical in ["v2_a", "v2_b"] {
-        let (logical, _, renamed) =
-            create_metric_export_source_tables(instance, physical, "dense").await;
-        sql(
-            instance,
-            &format!("ALTER TABLE {renamed} RENAME {physical}"),
-        )
-        .await;
+        let (logical, _, _) = create_metric_export_source_tables(instance, physical, "dense").await;
         names.extend(logical);
         names.push(format!("{physical}_excluded"));
     }

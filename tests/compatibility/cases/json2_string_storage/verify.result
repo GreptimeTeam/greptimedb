@@ -1,0 +1,33 @@
+SELECT j.nested.message AS message FROM json2_strings ORDER BY ts;
+
++--------------------------+
+| message                  |
++--------------------------+
+| external string from SST |
+| external string from WAL |
++--------------------------+
+
+ADMIN FLUSH_TABLE('json2_strings');
+
++------------------------------------+
+| ADMIN FLUSH_TABLE('json2_strings') |
++------------------------------------+
+| 0                                  |
++------------------------------------+
+
+ADMIN COMPACT_TABLE('json2_strings');
+
++--------------------------------------+
+| ADMIN COMPACT_TABLE('json2_strings') |
++--------------------------------------+
+| 0                                    |
++--------------------------------------+
+
+SELECT j.nested.message AS message FROM json2_strings ORDER BY ts;
+
++--------------------------+
+| message                  |
++--------------------------+
+| external string from SST |
+| external string from WAL |
++--------------------------+

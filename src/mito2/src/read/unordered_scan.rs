@@ -30,7 +30,8 @@ use futures::{Stream, StreamExt};
 use snafu::ensure;
 use store_api::metadata::RegionMetadataRef;
 use store_api::region_engine::{
-    PrepareRequest, QueryScanContext, RegionScanner, ScannerProperties,
+    MetadataAggrStats, PrepareRequest, QueryScanContext, RegionScanner, RegionScannerRef,
+    ScanSplit, ScanSplitKind, ScannerProperties,
 };
 
 use crate::error::{PartitionOutOfRangeSnafu, Result};
@@ -38,7 +39,9 @@ use crate::read::pruner::{PartitionPruner, Pruner};
 use crate::read::read_ahead::read_ahead_enabled;
 #[cfg(test)]
 use crate::read::scan_region::ScanInput;
-use crate::read::scan_region::StreamContext;
+use crate::read::scan_region::{
+    ScanSplitPlan, StreamContext, residual_properties, split_stats, take_split,
+};
 use crate::read::scan_util::{
     PartitionMetrics, PartitionMetricsList, prepare_flat_mem_stream, scan_flat_file_ranges,
     scan_flat_mem_ranges,
@@ -62,6 +65,8 @@ use crate::read::{ScannerMetrics, scan_util};
 /// by position. `MitoEngine::scan_batch` keeps the full layout through
 /// `ScanRegion::keep_fixed_columns`.
 pub struct UnorderedScan {
+    /// Sources split off for an optimizer rule, if any.
+    split: Option<ScanSplitPlan>,
     /// Whether `prepare` replaced the ranges with ones that are not a regrouping of the
     /// ranges the scanner was built with. Once set it stays set.
     ranges_narrowed: bool,
@@ -77,7 +82,8 @@ pub struct UnorderedScan {
 
 impl UnorderedScan {
     /// Creates a new [UnorderedScan].
-    pub(crate) fn new(stream_ctx: StreamContext) -> Self {
+    pub(crate) fn new(mut stream_ctx: StreamContext) -> Self {
+        let split = stream_ctx.input.split.take();
         let input = &stream_ctx.input;
         let mut properties = input.scanner_properties();
         let stream_ctx = Arc::new(stream_ctx);
@@ -88,6 +94,7 @@ impl UnorderedScan {
         let pruner = Arc::new(Pruner::new(stream_ctx.clone(), num_workers));
 
         Self {
+            split,
             ranges_narrowed: false,
             properties,
             stream_ctx,
@@ -251,12 +258,7 @@ impl UnorderedScan {
 
         let batch_stream = self.scan_flat_batch_in_partition(partition, metrics.clone())?;
 
-        let record_batch_stream = ConvertBatchStream::new(
-            batch_stream,
-            input.mapper.clone(),
-            input.cache_strategy.clone(),
-            metrics,
-        );
+        let record_batch_stream = ConvertBatchStream::new(batch_stream, input, metrics);
 
         Ok(Box::pin(RecordBatchStreamWrapper::new(
             input.mapper.output_schema(),
@@ -357,8 +359,31 @@ impl RegionScanner for UnorderedScan {
         self.stream_ctx.input.mapper.metadata().clone()
     }
 
+    fn statistics_split_stats(&self) -> Option<&MetadataAggrStats> {
+        split_stats(&self.split, &self.properties)
+    }
+
+    fn take_split(&mut self, kind: ScanSplitKind) -> Option<ScanSplit> {
+        // Parts read a subset of the sources of this scan, so they reuse its
+        // ranges instead of building their own.
+        take_split(
+            &mut self.split,
+            kind,
+            &self.properties,
+            &self.stream_ctx.input,
+            |input| -> RegionScannerRef {
+                let mut part = Self::new(self.stream_ctx.with_part(input));
+                part.properties = residual_properties(part.properties, &self.properties);
+                Box::new(part)
+            },
+        )
+    }
+
     fn prepare(&mut self, request: PrepareRequest) -> Result<(), BoxedError> {
-        self.ranges_narrowed |= !self.properties.prepare(request);
+        if !self.properties.prepare(request) {
+            self.split = None;
+            self.ranges_narrowed = true;
+        }
 
         Ok(())
     }
@@ -400,6 +425,8 @@ impl RegionScanner for UnorderedScan {
         let matched = self.stream_ctx.add_dyn_filter_to_predicate(filter_exprs);
         if matched.iter().copied().any(std::convert::identity) {
             self.properties.mask_for_dyn_filters();
+            // Prepared counts did not see the dynamic predicate.
+            self.split = None;
         }
         matched
     }

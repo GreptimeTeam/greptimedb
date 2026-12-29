@@ -17,20 +17,42 @@ use lazy_static::lazy_static;
 use once_cell::sync::Lazy;
 use prometheus::*;
 use snafu::ResultExt;
-use tikv_jemalloc_ctl::stats::{allocated_mib, resident_mib};
+use tikv_jemalloc_ctl::stats::{
+    active_mib, allocated_mib, mapped_mib, metadata_mib, resident_mib, retained_mib,
+};
 use tikv_jemalloc_ctl::{epoch, epoch_mib, stats};
 
 use crate::error::UpdateJemallocMetricsSnafu;
 
 lazy_static! {
-    pub static ref SYS_JEMALLOC_RESIDEN: IntGauge = register_int_gauge!(
-        "sys_jemalloc_resident",
+    pub static ref SYS_JEMALLOC_ALLOCATED: IntGauge = register_int_gauge!(
+        "sys_jemalloc_allocated",
         "Total number of bytes allocated by the application."
     )
     .unwrap();
-    pub static ref SYS_JEMALLOC_ALLOCATED: IntGauge = register_int_gauge!(
-        "sys_jemalloc_allocated",
-        "Total number of bytes in physically resident data pages mapped by the allocator."
+    pub static ref SYS_JEMALLOC_ACTIVE: IntGauge = register_int_gauge!(
+        "sys_jemalloc_active",
+        "Total number of bytes in active pages allocated by the application."
+    )
+    .unwrap();
+    pub static ref SYS_JEMALLOC_METADATA: IntGauge = register_int_gauge!(
+        "sys_jemalloc_metadata",
+        "Total number of bytes dedicated to jemalloc metadata."
+    )
+    .unwrap();
+    pub static ref SYS_JEMALLOC_RESIDEN: IntGauge = register_int_gauge!(
+        "sys_jemalloc_resident",
+        "Maximum number of bytes in physically resident data pages mapped by the allocator. An upper bound: untouched demand-zeroed pages are counted."
+    )
+    .unwrap();
+    pub static ref SYS_JEMALLOC_MAPPED: IntGauge = register_int_gauge!(
+        "sys_jemalloc_mapped",
+        "Total number of bytes in active extents mapped by the allocator."
+    )
+    .unwrap();
+    pub static ref SYS_JEMALLOC_RETAINED: IntGauge = register_int_gauge!(
+        "sys_jemalloc_retained",
+        "Total number of bytes in virtual memory mappings retained rather than returned to the operating system."
     )
     .unwrap();
 }
@@ -52,27 +74,40 @@ pub static JEMALLOC_COLLECTOR: Lazy<Option<JemallocCollector>> = Lazy::new(|| {
 pub struct JemallocCollector {
     epoch: epoch_mib,
     allocated: allocated_mib,
+    active: active_mib,
+    metadata: metadata_mib,
     resident: resident_mib,
+    mapped: mapped_mib,
+    retained: retained_mib,
 }
 
 impl JemallocCollector {
     pub(crate) fn try_new() -> crate::error::Result<Self> {
-        let e = epoch::mib().context(UpdateJemallocMetricsSnafu)?;
-        let allocated = stats::allocated::mib().context(UpdateJemallocMetricsSnafu)?;
-        let resident = stats::resident::mib().context(UpdateJemallocMetricsSnafu)?;
         Ok(Self {
-            epoch: e,
-            allocated,
-            resident,
+            epoch: epoch::mib().context(UpdateJemallocMetricsSnafu)?,
+            allocated: stats::allocated::mib().context(UpdateJemallocMetricsSnafu)?,
+            active: stats::active::mib().context(UpdateJemallocMetricsSnafu)?,
+            metadata: stats::metadata::mib().context(UpdateJemallocMetricsSnafu)?,
+            resident: stats::resident::mib().context(UpdateJemallocMetricsSnafu)?,
+            mapped: stats::mapped::mib().context(UpdateJemallocMetricsSnafu)?,
+            retained: stats::retained::mib().context(UpdateJemallocMetricsSnafu)?,
         })
     }
 
     pub fn update(&self) -> crate::error::Result<()> {
         let _ = self.epoch.advance().context(UpdateJemallocMetricsSnafu)?;
         let allocated = self.allocated.read().context(UpdateJemallocMetricsSnafu)?;
+        let active = self.active.read().context(UpdateJemallocMetricsSnafu)?;
+        let metadata = self.metadata.read().context(UpdateJemallocMetricsSnafu)?;
         let resident = self.resident.read().context(UpdateJemallocMetricsSnafu)?;
+        let mapped = self.mapped.read().context(UpdateJemallocMetricsSnafu)?;
+        let retained = self.retained.read().context(UpdateJemallocMetricsSnafu)?;
         SYS_JEMALLOC_ALLOCATED.set(allocated as i64);
+        SYS_JEMALLOC_ACTIVE.set(active as i64);
+        SYS_JEMALLOC_METADATA.set(metadata as i64);
         SYS_JEMALLOC_RESIDEN.set(resident as i64);
+        SYS_JEMALLOC_MAPPED.set(mapped as i64);
+        SYS_JEMALLOC_RETAINED.set(retained as i64);
         Ok(())
     }
 }

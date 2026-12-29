@@ -261,7 +261,7 @@ impl SeriesSampleScanRule {
 
         // A provider can be shared by several scans, so the request is forked for
         // this use-site instead of mutating the catalog provider.
-        let adapter = provider.clone_for_scan();
+        let adapter = provider.clone_for_scan()?;
         adapter.with_sample(method);
         scan.source = Arc::new(DefaultTableSource::new(Arc::new(adapter)));
         Ok(Transformed::yes(LogicalPlan::TableScan(scan)))
@@ -322,7 +322,7 @@ mod tests {
     use datafusion_optimizer::optimizer::{Optimizer, OptimizerContext};
     use datatypes::arrow::datatypes::{DataType, Field, Schema};
     use store_api::storage::{
-        PkSample, RegionId, ScanRequest, SeriesSample, TimeSeriesDistribution,
+        PkSample, RegionId, ScanRequest, SeriesSample, TimeSeriesDistribution, TimeTopK,
     };
 
     use super::*;
@@ -445,6 +445,45 @@ mod tests {
         assert_eq!(request.sample, None);
         // Primary-key sampling prunes rows of a key range, not series.
         assert_eq!(request.distribution, None);
+    }
+
+    #[test]
+    fn test_lowering_preserves_scan_hints_and_isolates_samples() {
+        let provider = Arc::new(mock_table_provider(RegionId::new(1024, 1)));
+        let topk = TimeTopK {
+            fetch: 5,
+            descending: true,
+        };
+        provider.with_time_topk(topk);
+        provider.with_sequence(42);
+        let scan = region_plan(provider.clone());
+
+        let series = lower(sampled_plan(scan.clone(), FRACTION)).unwrap();
+        let primary_key = lower(sampled_plan(
+            scan.clone(),
+            SampleMethod::PrimaryKey { num: 1, den: 4 },
+        ))
+        .unwrap();
+
+        let original_request = scan_request(&scan);
+        let series_request = scan_request(&series);
+        let primary_key_request = scan_request(&primary_key);
+        for request in [&original_request, &series_request, &primary_key_request] {
+            assert_eq!(request.time_topk, Some(topk));
+            assert_eq!(request.memtable_max_sequence, Some(42));
+        }
+        assert_eq!(original_request.sample, None);
+        assert_eq!(original_request.pk_sample, None);
+        assert_eq!(
+            series_request.sample,
+            Some(SeriesSample { num: 1, den: 16 })
+        );
+        assert_eq!(series_request.pk_sample, None);
+        assert_eq!(primary_key_request.sample, None);
+        assert_eq!(
+            primary_key_request.pk_sample,
+            Some(PkSample { num: 1, den: 4 })
+        );
     }
 
     #[test]

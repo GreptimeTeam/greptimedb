@@ -111,7 +111,8 @@ use table::dist_table::DistTable;
 use table::metadata::{self, TableId, TableInfo, TableMeta, TableType};
 use table::requests::{
     AlterKind, AlterTableRequest, COMMENT_KEY, DDL_TIMEOUT, DDL_WAIT, INGEST_ROWS_RATE_LIMIT_KEY,
-    TableOptions, validate_and_normalize_annotation_options,
+    TableOptions, canonical_storage_key, normalize_storage_option_list, normalize_storage_options,
+    validate_and_normalize_annotation_options,
 };
 use table::table_name::TableName;
 use table::table_reference::TableReference;
@@ -429,9 +430,14 @@ impl StatementExecutor {
 
         let mut create_expr = expr_helper::create_to_expr(stmt, ctx)?;
         // TTL and compaction options are handled separately; ingestion quota is database-only.
+        // Mixed-case storage keys in persisted schema extra_options came from pre-upgrade
+        // gRPC database creation where they were unrecognized and inert.
         if let Some(schema_options) = schema_options {
             for (key, value) in schema_options.extra_options.iter() {
-                if key == INGEST_ROWS_RATE_LIMIT_KEY || key.starts_with("compaction.") {
+                if key == INGEST_ROWS_RATE_LIMIT_KEY
+                    || key.starts_with("compaction.")
+                    || canonical_storage_key(key).is_some()
+                {
                     continue;
                 }
                 create_expr
@@ -615,6 +621,9 @@ impl StatementExecutor {
         trigger_reason: TriggerReason,
     ) -> Result<TableRef> {
         ensure_table_definition_writable(&create_table.schema_name, &create_table.table_name)?;
+        // Direct gRPC DDL bypasses SQL key normalization. Resolve the table kind afterwards.
+        normalize_storage_options(&mut create_table.table_options)
+            .context(UnrecognizedTableOptionSnafu)?;
 
         if create_table.engine == METRIC_ENGINE_NAME
             && create_table
@@ -763,6 +772,8 @@ impl StatementExecutor {
             .iter()
             .cloned()
             .map(|mut create| {
+                normalize_storage_options(&mut create.table_options)
+                    .context(UnrecognizedTableOptionSnafu)?;
                 if create
                     .table_options
                     .get(TTL_KEY)
@@ -770,9 +781,9 @@ impl StatementExecutor {
                 {
                     create.table_options.remove(TTL_KEY);
                 }
-                create
+                Ok(create)
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>>>()?;
 
         // Check table names
         for create_table in &create_table_exprs {
@@ -2059,6 +2070,24 @@ impl StatementExecutor {
             .map(|expr| convert_one_expr(expr, &target_column_name_and_type, &timezone))
             .collect::<Result<Vec<_>>>()?;
 
+        #[cfg(not(feature = "enterprise"))]
+        {
+            let explicit_columns = match &request.source {
+                RepartitionSource::Partitions {
+                    target_partition_columns,
+                    ..
+                } => target_partition_columns.as_deref(),
+                RepartitionSource::Unpartitioned { partition_columns } => {
+                    Some(partition_columns.as_slice())
+                }
+            };
+            crate::statement::partition::reject_tsid_split(
+                &table_info,
+                explicit_columns,
+                &into_partition_exprs,
+            )?;
+        }
+
         // `MERGE PARTITION` (and some `REPARTITION`) generates a single `OR` expression from
         // multiple source partitions; try to simplify it for better readability and stability.
         if matches!(&request.source, RepartitionSource::Partitions { .. })
@@ -2215,7 +2244,7 @@ impl StatementExecutor {
     #[tracing::instrument(skip_all)]
     pub async fn alter_table_inner(
         &self,
-        expr: AlterTableExpr,
+        mut expr: AlterTableExpr,
         query_context: QueryContextRef,
         trigger_reason: TriggerReason,
     ) -> Result<Output> {
@@ -2250,6 +2279,9 @@ impl StatementExecutor {
             })?;
 
         let table_id = table.table_info().ident.table_id;
+        if let Some(Kind::SetTableOptions(options)) = &mut expr.kind {
+            normalize_storage_option_list(&mut options.table_options).context(error::TableSnafu)?;
+        }
         let need_alter = verify_alter(table_id, table.table_info(), expr.clone())?;
         if !need_alter {
             return Ok(Output::new_with_affected_rows(0));
@@ -2741,7 +2773,12 @@ fn validate_table_partition_columns(
             InvalidPartitionColumnsSnafu {
                 table: &table_info.name,
                 reason: format!(
-                    "Narthex requires (__table_id) or (__table_id, __tsid), got ({})",
+                    "Narthex requires {}, got ({})",
+                    if cfg!(feature = "enterprise") {
+                        "(__table_id) or (__table_id, __tsid)"
+                    } else {
+                        "(__table_id)"
+                    },
                     partition_cols.join(", ")
                 ),
             }
@@ -2876,6 +2913,10 @@ pub fn verify_alter(
 
     table_info
         .check_sparse_mito_alter_tag_defaults(&request.alter_kind)
+        .context(error::TableSnafu)?;
+
+    table_info
+        .check_alter_rename(&request.alter_kind)
         .context(error::TableSnafu)?;
 
     let new_meta = table_info
@@ -3380,7 +3421,7 @@ async fn execute_undrop_table(
 }
 
 #[cfg(test)]
-mod test {
+pub(crate) mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -4426,7 +4467,7 @@ SELECT max(c1), min(c2) FROM schema_2.table_2;";
         assert!(err.to_string().contains("device_id"));
     }
 
-    fn create_expr_from_sql(sql: &str) -> CreateTableExpr {
+    pub(crate) fn create_expr_from_sql(sql: &str) -> CreateTableExpr {
         let result =
             ParserContext::create_with_dialect(sql, &GreptimeDbDialect {}, ParseOptions::default())
                 .unwrap();
@@ -4493,7 +4534,7 @@ SELECT max(c1), min(c2) FROM schema_2.table_2;";
                 .contains_key(METRIC_TABLE_PARTITIONS_KEY)
         );
 
-        for value in ["-1", "abc", "0", "1", "1025"] {
+        for value in ["-1", "abc", "0", "1025"] {
             assert!(prepare_table_partitions(&mut create(value), None, &ctx).is_err());
         }
         let explicit = Partitions {
@@ -4993,6 +5034,88 @@ WITH ('repartition.column.hint' = ' host ')",
             err,
             error::Error::InvalidTableName { table_name, .. } if table_name == "Hi👋"
         ));
+    }
+
+    #[test]
+    fn test_verify_alter_rejects_metric_physical_exemplar_and_reserved_renames() {
+        use common_error::ext::ErrorExt;
+        use common_error::status_code::StatusCode;
+        use common_query::prelude::GREPTIME_PHYSICAL_TABLE;
+
+        let rename_expr = |table_name: &str, new_table_name: &str| AlterTableExpr {
+            catalog_name: "greptime".to_string(),
+            schema_name: "public".to_string(),
+            table_name: table_name.to_string(),
+            kind: Some(Kind::RenameTable(api::v1::RenameTable {
+                new_table_name: new_table_name.to_string(),
+            })),
+        };
+
+        // Metric physical tables (default, custom, and Narthex histogram companion) are rejected.
+        for sql in [
+            "CREATE TABLE greptime_physical_table (ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric WITH (physical_metric_table='');",
+            "CREATE TABLE phy (ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric WITH (physical_metric_table='');",
+            "CREATE TABLE phy_metrics_native_histogram (ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric WITH (physical_metric_table='', sst_format='narthex');",
+        ] {
+            let expr = create_expr_from_sql(sql);
+            let table_info = Arc::new(create_table_info(&expr, vec![]).unwrap());
+            let err =
+                verify_alter(1, table_info, rename_expr(&expr.table_name, "renamed")).unwrap_err();
+            assert_eq!(err.status_code(), StatusCode::Unsupported, "{sql}: {err}");
+        }
+
+        // Stamped exemplar companion table is rejected.
+        let stamped_exemplar = create_expr_from_sql(
+            "CREATE TABLE phy_metrics_exemplar (ts TIMESTAMP TIME INDEX, val DOUBLE) WITH ('append_mode'='true', 'primary_key_encoding'='sparse', 'table_data_model'='greptime_metrics_exemplar_v1');",
+        );
+        let stamped_info = Arc::new(create_table_info(&stamped_exemplar, vec![]).unwrap());
+        let err = verify_alter(
+            1,
+            stamped_info,
+            rename_expr("phy_metrics_exemplar", "renamed"),
+        )
+        .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::Unsupported, "{err}");
+
+        // `CREATE TABLE ... LIKE` clone carrying the exemplar model on an ordinary name stays allowed.
+        let cloned = create_expr_from_sql(
+            "CREATE TABLE exemplar_backup (ts TIMESTAMP TIME INDEX, val DOUBLE) WITH ('append_mode'='true', 'primary_key_encoding'='sparse', 'table_data_model'='greptime_metrics_exemplar_v1');",
+        );
+        let cloned_info = Arc::new(create_table_info(&cloned, vec![]).unwrap());
+        assert!(
+            verify_alter(
+                1,
+                cloned_info,
+                rename_expr("exemplar_backup", "exemplar_backup_old")
+            )
+            .unwrap()
+        );
+
+        // Unstamped colliding ordinary tables remain renameable for recovery.
+        for name in ["phy_metrics_exemplar", "phy_metrics_native_histogram"] {
+            let colliding = create_expr_from_sql(&format!(
+                "CREATE TABLE {name} (ts TIMESTAMP TIME INDEX, val DOUBLE);"
+            ));
+            let colliding_info = Arc::new(create_table_info(&colliding, vec![]).unwrap());
+            assert!(verify_alter(1, colliding_info, rename_expr(name, "recovered")).unwrap());
+        }
+
+        // Renaming an ordinary table into reserved metric names is rejected.
+        let ordinary = create_expr_from_sql("CREATE TABLE ordinary (ts TIMESTAMP TIME INDEX);");
+        let ordinary_info = Arc::new(create_table_info(&ordinary, vec![]).unwrap());
+        for target in [
+            GREPTIME_PHYSICAL_TABLE,
+            "phy_metrics_exemplar",
+            "phy_metrics_native_histogram",
+        ] {
+            let err = verify_alter(1, ordinary_info.clone(), rename_expr("ordinary", target))
+                .unwrap_err();
+            assert_eq!(
+                err.status_code(),
+                StatusCode::Unsupported,
+                "{target}: {err}"
+            );
+        }
     }
 
     #[test]

@@ -43,13 +43,13 @@ impl PageLayout {
         validate_range(&request)?;
         let start = request.start.min(self.file_size);
         let end = request.end.min(self.file_size);
-        let first = start / self.page_size.get();
+        let first = start / self.page_size;
         if start == end {
             return Ok(first..first);
         }
         // end > 0 here. Unlike (end + page_size - 1) / page_size,
         // this expression cannot overflow at the end of a large file.
-        let last = (end - 1) / self.page_size.get();
+        let last = (end - 1) / self.page_size;
         Ok(first..last + 1)
     }
 

@@ -64,9 +64,9 @@ use crate::manifest::action::{PendingTail, RegionEdit, TruncateKind};
 use crate::memtable::MemtableId;
 use crate::memtable::bulk::part::BulkPart;
 use crate::metrics::COMPACTION_ELAPSED_TOTAL;
-use crate::region::MitoRegionRef;
 use crate::region::catchup::TakeoverPrepared;
 use crate::region::options::RegionOptions;
+use crate::region::{LeaderState, MitoRegionRef};
 use crate::sst::file::{FileMeta, FileMetaRef};
 use crate::sst::index::{IndexBuildType, ResultMpscSender};
 use crate::wal::EntryId;
@@ -211,6 +211,33 @@ impl WriteRequest {
                 }
             );
         }
+        Ok(())
+    }
+
+    /// Rejects a sparse write whose rows do not carry a non-null time index in the second
+    /// column, where the sparse row codec reads it. [`Self::check_schema`] validates dense writes;
+    /// sparse writes skip that check.
+    pub(crate) fn check_sparse_time_index(&self, metadata: &RegionMetadata) -> Result<()> {
+        if self.primary_key_encoding() != PrimaryKeyEncoding::Sparse || self.rows.rows.is_empty() {
+            return Ok(());
+        }
+        let name = &metadata.time_index_column().column_schema.name;
+        ensure!(
+            self.column_index_by_name(name) == Some(1),
+            InvalidRequestSnafu {
+                region_id: self.region_id,
+                reason: format!(
+                    "sparse rows require time index column {name} in the second column"
+                ),
+            }
+        );
+        ensure!(
+            !self.has_null[1],
+            InvalidRequestSnafu {
+                region_id: self.region_id,
+                reason: format!("column {name} is not null but input has null"),
+            }
+        );
         Ok(())
     }
 
@@ -1304,7 +1331,7 @@ pub(crate) enum BackgroundNotify {
     RegionEdit(RegionEditResult),
     /// Enter staging result.
     EnterStaging(EnterStagingResult),
-    /// The region left [RegionLeaderState::EndingStaging](crate::region::RegionLeaderState::EndingStaging),
+    /// The region left [LeaderState::ENDING_STAGING](crate::region::LeaderState::ENDING_STAGING),
     /// so writes stalled meanwhile can be handled. The sender is notified once they are.
     StagingEnded(oneshot::Sender<()>),
     /// Copy region result.
@@ -1426,6 +1453,8 @@ pub(crate) struct FlushFinished {
     pub(crate) _timer: HistogramTimer,
     /// Region edit to apply.
     pub(crate) edit: RegionEdit,
+    /// Rows the published series indexes claim, applied after the edit is visible.
+    pub(crate) deltas: Vec<Arc<crate::series_index::cache::WrittenSeriesDelta>>,
     /// Memtables to remove.
     pub(crate) memtables_to_remove: SmallVec<[MemtableId; 2]>,
 }
@@ -1716,10 +1745,9 @@ pub(crate) struct RegionEditResult {
     pub(crate) result: std::result::Result<RegionEditOutcome, Arc<Error>>,
     /// Whether to preload files added by the edit into the write cache after applying it.
     pub(crate) preload_sst_cache: bool,
-    /// Whether region state need to be set to Writable after handling this request.
-    pub(crate) update_region_state: bool,
-    /// The region is in staging mode before handling this request.
-    pub(crate) is_staging: bool,
+    /// State acquired by the worker. Series-index publication runs without
+    /// acquiring an edit and must not finish another operation or drain its writes.
+    pub(crate) editing: Option<LeaderState>,
 }
 
 #[derive(Debug)]
@@ -1854,6 +1882,7 @@ mod tests {
                     primary_key_encoding: api::v1::PrimaryKeyEncoding::Sparse.into(),
                 });
                 request.check_primary_key_encoding(&metadata).unwrap();
+                request.check_sparse_time_index(&metadata).unwrap();
             }
         }
         let empty = RecordBatch::new_empty(Arc::new(datatypes::arrow::datatypes::Schema::empty()));

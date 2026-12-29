@@ -25,16 +25,22 @@ use arrow_schema::{DataType, Field};
 use serde_json::Value;
 use snafu::{OptionExt, ResultExt};
 
-use crate::arrow_array::{binary_array_value, string_array_value};
+use crate::arrow_array::{
+    binary_array_value, cast_string_array, is_string_dictionary, string_array_value,
+    string_array_value_at_index,
+};
 use crate::data_type::{ConcreteDataType, DataType as _};
 use crate::error::{
     AlignJsonArraySnafu, ArrowComputeSnafu, InvalidJsonSnafu, InvalidJsonbSnafu, Result,
 };
-use crate::extension::json::{JSON2_REMAINDER_FIELD_NAME, json2_remainder_field};
+use crate::extension::json::{
+    JSON2_REMAINDER_FIELD_NAME, json2_remainder_field, json2_string_type,
+};
 use crate::json::value::decode_json_variant;
 use crate::json::{JsonSettings, TypeHintMismatchPolicy, coerce_json_value_to_type};
+use crate::types::json_type::JsonStringEncoding;
 use crate::vectors::MutableVector;
-use crate::vectors::json::builder::{JsonVectorBuilder, json2_physical_data_type};
+use crate::vectors::json::builder::{JsonVectorBuilder, json2_physical_data_type_with_strings};
 use crate::vectors::json::variant::variant_to_json_values;
 
 pub struct JsonArray<'a> {
@@ -93,6 +99,7 @@ impl JsonArray<'_> {
                 }
                 Value::Array(values)
             }
+            ty if is_string_dictionary(ty) => Value::from(string_array_value_at_index(array, i)),
             t => {
                 return InvalidJsonSnafu {
                     value: format!("unknown JSON type {t}"),
@@ -139,32 +146,73 @@ impl JsonArray<'_> {
         target_layout: &JsonSettings,
         policy: TypeHintMismatchPolicy,
     ) -> Result<ArrayRef> {
+        self.rewrite_with_string_encoding(
+            field,
+            logical_settings,
+            target_layout,
+            policy,
+            JsonStringEncoding::Utf8View,
+        )
+    }
+
+    /// Rewrites the layout using the requested Arrow encoding for explicit strings.
+    pub fn rewrite_with_string_encoding(
+        &self,
+        field: &Field,
+        logical_settings: &JsonSettings,
+        target_layout: &JsonSettings,
+        policy: TypeHintMismatchPolicy,
+        strings: JsonStringEncoding,
+    ) -> Result<ArrayRef> {
         let is_v2 = json2_remainder_field(field)?.is_some();
-        if is_v2 && self.inner.data_type() == &json2_physical_data_type(target_layout) {
-            return Ok(self.inner.clone());
+        let target = json2_physical_data_type_with_strings(target_layout, strings);
+        let source = self.inner.data_type();
+        if source == &DataType::Null {
+            return Ok(new_null_array(&target, self.inner.len()));
+        }
+        if is_v2 {
+            if source == &target {
+                return Ok(self.inner.clone());
+            }
+            if strings == JsonStringEncoding::Utf8View
+                && json2_string_type(source, &DataType::Utf8View).as_ref() == Some(&target)
+            {
+                return cast(self.inner.as_ref(), &target).context(ArrowComputeSnafu);
+            }
         }
 
-        let values = if is_v2 {
-            self.json2_values()?
-        } else {
-            (0..self.inner.len())
-                .map(|i| self.try_get_value(i))
-                .collect::<Result<Vec<_>>>()?
-        };
-        let mut builder = JsonVectorBuilder::with_settings(target_layout, values.len());
-        for value in values {
+        let mut builder =
+            JsonVectorBuilder::with_settings(target_layout, self.inner.len(), strings);
+        let mut append = |value: Value| {
             if value.is_null() {
                 builder.push_null();
+                Ok(())
             } else {
                 let value =
                     logical_settings.encode_with_type_hint_mismatch_policy(value, policy)?;
-                builder.try_push_value_ref(&value.as_value_ref())?;
+                builder.try_push_value_ref(&value.as_value_ref())
+            }
+        };
+        if is_v2 {
+            self.visit_json2_rows(append)?;
+        } else {
+            for i in 0..self.inner.len() {
+                append(self.try_get_value(i)?)?;
             }
         }
-        Ok(builder.to_vector().to_arrow_array())
+        Ok(builder.try_build()?.to_arrow_array())
     }
 
     fn json2_values(&self) -> Result<Vec<Value>> {
+        let mut values = Vec::with_capacity(self.inner.len());
+        self.visit_json2_rows(|value| {
+            values.push(value);
+            Ok(())
+        })?;
+        Ok(values)
+    }
+
+    fn visit_json2_rows(&self, mut visit: impl FnMut(Value) -> Result<()>) -> Result<()> {
         let structs = self.inner.as_struct_opt().context(AlignJsonArraySnafu {
             reason: "JSON2 layout v2 root array must be a struct",
         })?;
@@ -174,12 +222,11 @@ impl JsonArray<'_> {
         } else {
             vec![None; structs.len()]
         };
-        let mut values = Vec::with_capacity(structs.len());
         let mut path = Vec::new();
 
         for (i, remainder) in remainders.iter_mut().enumerate() {
             if structs.is_null(i) {
-                values.push(Value::Null);
+                visit(Value::Null)?;
                 continue;
             }
 
@@ -208,10 +255,10 @@ impl JsonArray<'_> {
                 }
                 merge_explicit_value(&mut object, child.name().clone(), value, &mut path)?;
             }
-            values.push(Value::Object(object));
+            visit(Value::Object(object))?;
         }
 
-        Ok(values)
+        Ok(())
     }
 
     /// Projects this JSON array to `target` for query evaluation.
@@ -272,6 +319,9 @@ impl JsonArray<'_> {
 
     fn project_values_to(&self, to_type: &DataType) -> Result<ArrayRef> {
         let from_type = self.inner.data_type();
+        if to_type.is_string() && is_string_dictionary(from_type) {
+            return cast_string_array(self.inner.as_ref(), to_type).context(ArrowComputeSnafu);
+        }
         if can_fast_cast_types(from_type, to_type) {
             return cast(self.inner.as_ref(), to_type).context(ArrowComputeSnafu);
         }
@@ -353,8 +403,9 @@ mod test {
 
     use arrow_array::types::Int64Type;
     use arrow_array::{
-        BinaryArray, BooleanArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array,
-        Int64Array, ListArray, StringArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+        BinaryArray, BooleanArray, DictionaryArray, Float32Array, Float64Array, Int8Array,
+        Int16Array, Int32Array, Int64Array, ListArray, StringArray, UInt8Array, UInt16Array,
+        UInt32Array, UInt64Array,
     };
     use arrow_schema::{Field, Fields};
     use serde_json::json;
@@ -362,7 +413,44 @@ mod test {
     use super::*;
     use crate::extension::json::{Json2ExtensionType, JsonMetadata};
     use crate::json::{JsonSettings, JsonTypeHint};
+    use crate::types::json_type::JsonNativeType;
     use crate::vectors::json::variant::{json_values_to_variant, variant_field};
+
+    #[test]
+    fn dictionary_view_preserves_null_values_and_keys() -> Result<()> {
+        let values = StringArray::from(vec![Some("post"), None, Some("")]);
+        let keys = Int32Array::from(vec![Some(0), Some(1), Some(2), None]);
+        let encoded: ArrayRef =
+            Arc::new(DictionaryArray::try_new(keys, Arc::new(values)).context(ArrowComputeSnafu)?);
+        let decoded = JsonArray::from(&encoded).project_to(&DataType::Utf8View)?;
+        assert_eq!(
+            decoded.as_string_view().iter().collect::<Vec<_>>(),
+            [Some("post"), None, Some(""), None]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn string_dictionary_layouts() -> Result<()> {
+        let strings: ArrayRef = Arc::new(StringArray::from(vec![Some("post"), None]));
+        for value in [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View] {
+            let ty = DataType::Dictionary(Box::new(DataType::UInt16), Box::new(value));
+            assert_eq!(JsonNativeType::try_from(&ty)?, JsonNativeType::String);
+            let encoded = cast(&strings, &ty).context(ArrowComputeSnafu)?;
+            let json = JsonArray::from(&encoded);
+            assert!(Arc::ptr_eq(&encoded, &json.project_to(&ty)?));
+            assert_eq!(json.try_get_value(0)?, json!("post"));
+            assert_eq!(json.try_get_value(1)?, Value::Null);
+            let decoded = json.project_to(&DataType::Utf8View)?;
+            assert_eq!(
+                decoded.as_string_view().iter().collect::<Vec<_>>(),
+                [Some("post"), None]
+            );
+        }
+        let numbers = DataType::Dictionary(Box::new(DataType::UInt16), Box::new(DataType::Int64));
+        assert!(!is_string_dictionary(&numbers));
+        Ok(())
+    }
 
     #[test]
     fn test_try_get_value() -> Result<()> {
@@ -649,7 +737,8 @@ mod test {
             Some(0),
         )?;
         let value = settings.encode(json!({"kind": "access", "cold": 1}))?;
-        let mut builder = JsonVectorBuilder::with_settings(&settings, 1);
+        let mut builder =
+            JsonVectorBuilder::with_settings(&settings, 1, JsonStringEncoding::Utf8View);
         builder.try_push_value_ref(&value.as_value_ref())?;
         let array = builder.to_vector().to_arrow_array();
         let structs = array.as_struct();
@@ -665,6 +754,17 @@ mod test {
         let rewritten = JsonArray::from(&array).rewrite_to_v2(&field, &settings, &settings)?;
 
         assert!(Arc::ptr_eq(&array, &rewritten));
+        let dynamic = JsonArray::from(&array).rewrite_with_string_encoding(
+            &field,
+            &settings,
+            &JsonSettings::default(),
+            TypeHintMismatchPolicy::Reject,
+            JsonStringEncoding::Utf8,
+        )?;
+        assert_eq!(
+            dynamic.as_struct()["kind"].as_string::<i32>().value(0),
+            "access"
+        );
         Ok(())
     }
 

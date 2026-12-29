@@ -43,6 +43,13 @@ as before the field existed:
 cargo nextest run -p store-api -E 'test(test_legacy_granted_region_wire)'
 ```
 
+The [legacy sketch rank fixture](wire/sketch_rank/README.md) checks that a query
+without a transform decodes as the identity transform and re-encodes to the same bytes.
+
+```shell
+cargo nextest run -p store-api -E 'test(test_rank_transform_wire)'
+```
+
 The [pending tails discard fixture](wire/discard_pending_tails/README.md) checks that
 a region request discarding pending WAL tails stays at body field 24:
 
@@ -72,6 +79,14 @@ and that a watermark only adds its own key:
 
 ```shell
 cargo nextest run -p common-recordbatch -E 'test(test_table_watermark_wire)'
+```
+
+The [Flight `GetFlightInfo` batch scan-bounds fixtures](wire/flight_scan_bounds/README.md) check
+the versioned Protobuf envelope, the Arrow IPC schema and DataFusion predicates in
+`FlightDescriptor::cmd`, and required work accounting in `FlightInfo::app_metadata`.
+
+```shell
+cargo nextest run -p common-query -E 'test(scan_bounds)'
 ```
 
 ### Schema mismatch status metadata
@@ -131,6 +146,14 @@ these descriptors through an OSS writer.
 
 The [Narthex descriptor fixtures](manifest/narthex/) pin the inline samples and
 series JSON written by mito2. The samples tests also verify descriptor ownership.
+`frozen_shuffled_float_byte_planes`, `frozen_decimal_float_bytes` and
+`frozen_decimal_planes_bytes` pin the bytes of Float64 encodings 9, 10 and 12, and
+`frozen_grid_time_bytes` those of timestamp encoding 11. Binaries that predate
+encodings 10 to 12 cannot read blocks that use them or shared timestamp chunks, so
+downgrading below them is not supported.
+`frozen_timestamps_first_part_is_readable` opens a complete samples part written by
+`0a2b405d2a`, before these encodings, with the timestamps in front of each block. It
+reads all rows and a time range, with and without cached metadata pages.
 `narthex_id_layout_and_legacy_selection` checks the dense and IPC ID-only descriptors,
 verifies that neither layout writes key frames, and reads legacy samples after
 corrupting only their key frames.

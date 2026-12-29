@@ -220,6 +220,7 @@ impl WriteCache {
         index_build_params: Option<EncodedSstIndexBuildParams>,
         preserve_existing: bool,
         metrics: &mut Metrics,
+        #[cfg(feature = "enterprise")] bypass: Option<&crate::cache::remote_write::RemoteSstBypass>,
     ) -> Result<()> {
         let file_id = sst_info.file_id;
         let region_file_id = RegionFileId::new(region_id, file_id);
@@ -264,7 +265,7 @@ impl WriteCache {
             .dest_path_provider
             .build_sst_file_path(region_file_id);
         let mut result = self
-            .upload(
+            .upload_with_cancellation(
                 parquet_key,
                 &remote_path,
                 remote_store,
@@ -273,6 +274,9 @@ impl WriteCache {
                     op_type: OperationType::Flush,
                     write_buffer_size,
                 },
+                None,
+                #[cfg(feature = "enterprise")]
+                bypass,
             )
             .await;
         metrics.upload_parquet = upload_start.elapsed();
@@ -409,6 +413,20 @@ impl WriteCache {
             let parquet_path = upload_request
                 .dest_path_provider
                 .build_sst_file_path(RegionFileId::new(region_id, sst.file_id));
+            // Mirror the existing upload stream under its authoritative name, one
+            // rolled SST at a time. A local close alone never publishes a copy.
+            #[cfg(feature = "enterprise")]
+            let bypass = context
+                .remote_write
+                .as_ref()
+                .filter(|ctx| ctx.matches_window(sst.time_range.1))
+                .map(|ctx| {
+                    crate::cache::remote_write::RemoteSstBypass::open(
+                        ctx,
+                        parquet_path.clone(),
+                        region_id,
+                    )
+                });
             let start = Instant::now();
             if let Err(e) = self
                 .upload_with_cancellation(
@@ -420,11 +438,22 @@ impl WriteCache {
                         write_buffer_size: write_opts.write_buffer_size,
                     },
                     context.cancellation.as_ref(),
+                    #[cfg(feature = "enterprise")]
+                    bypass.as_deref(),
                 )
                 .await
             {
                 err = Some(e);
                 break;
+            }
+            #[cfg(feature = "enterprise")]
+            if let Some(bypass) = bypass
+                && !context
+                    .cancellation
+                    .as_ref()
+                    .is_some_and(CancellationToken::is_cancelled)
+            {
+                bypass.finish(sst.file_size, sst.time_range.1);
             }
             metrics.upload_parquet += start.elapsed();
             upload_tracker.push_uploaded_file(parquet_path);
@@ -445,6 +474,8 @@ impl WriteCache {
                             write_buffer_size: DEFAULT_WRITE_BUFFER_SIZE,
                         },
                         context.cancellation.as_ref(),
+                        #[cfg(feature = "enterprise")]
+                        None,
                     )
                     .await
                 {
@@ -487,8 +518,16 @@ impl WriteCache {
         remote_store: &ObjectStore,
         options: UploadOptions,
     ) -> Result<()> {
-        self.upload_with_cancellation(index_key, upload_path, remote_store, options, None)
-            .await
+        self.upload_with_cancellation(
+            index_key,
+            upload_path,
+            remote_store,
+            options,
+            None,
+            #[cfg(feature = "enterprise")]
+            None,
+        )
+        .await
     }
 
     async fn upload_with_cancellation(
@@ -498,6 +537,7 @@ impl WriteCache {
         remote_store: &ObjectStore,
         options: UploadOptions,
         cancellation: Option<&CancellationToken>,
+        #[cfg(feature = "enterprise")] bypass: Option<&crate::cache::remote_write::RemoteSstBypass>,
     ) -> Result<()> {
         let region_id = index_key.region_id;
         let file_id = index_key.file_id;
@@ -532,6 +572,17 @@ impl WriteCache {
             .await
             .context(error::OpenDalSnafu)?;
 
+        #[cfg(feature = "enterprise")]
+        let mut reader = {
+            use futures::TryStreamExt;
+            (&mut reader).inspect_ok(|buffer| {
+                if let Some(bypass) = bypass {
+                    for chunk in buffer.clone() {
+                        bypass.write(&chunk);
+                    }
+                }
+            })
+        };
         let result = async {
             let bytes_written = upload::copy(
                 &mut reader,
@@ -585,9 +636,7 @@ impl WriteCache {
             start.elapsed(),
         );
 
-        let index_value = IndexValue {
-            file_size: bytes_written,
-        };
+        let index_value = IndexValue::new(bytes_written);
         // Register to file cache
         self.file_cache.put(index_key, index_value).await;
 
@@ -652,6 +701,8 @@ impl NarthexUpload {
                     write_buffer_size: DEFAULT_WRITE_BUFFER_SIZE,
                 },
                 self.cancellation.as_ref(),
+                #[cfg(feature = "enterprise")]
+                None,
             )
             .await
     }
@@ -862,6 +913,8 @@ mod tests {
                     write_buffer_size: ReadableSize::kb(1),
                 },
                 Some(&cancellation),
+                #[cfg(feature = "enterprise")]
+                None,
             )
             .await;
         assert!(matches!(
@@ -1545,10 +1598,7 @@ mod tests {
         let region_id = RegionId::new(1024, 1);
         let file_id = FileId::random();
         let key = IndexKey::new(region_id, file_id, FileType::Parquet);
-        write_cache
-            .file_cache()
-            .put(key, IndexValue { file_size: 1 })
-            .await;
+        write_cache.file_cache().put(key, IndexValue::new(1)).await;
 
         let downloaded =
             download_if_absent(&write_cache, key, "missing/path.parquet", &remote_store, 1)

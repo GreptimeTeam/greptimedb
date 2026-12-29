@@ -206,6 +206,7 @@ mod tests {
                 min_timestamp: None,
                 max_timestamp: None,
                 has_pending_tails: false,
+                compaction_progress: None,
             }],
             ..Default::default()
         }
@@ -242,6 +243,7 @@ mod tests {
                 min_timestamp: None,
                 max_timestamp: None,
                 has_pending_tails: false,
+                compaction_progress: None,
             }],
             ..Default::default()
         }
@@ -278,6 +280,7 @@ mod tests {
                 min_timestamp: None,
                 max_timestamp: None,
                 has_pending_tails: false,
+                compaction_progress: None,
             }],
             ..Default::default()
         }

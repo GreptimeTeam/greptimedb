@@ -55,7 +55,7 @@ impl MetaPeerClient {
         utils::alive_datanode_infos(
             &DefaultSystemTimer,
             self,
-            default_distributed_time_constants().datanode_lease,
+            default_distributed_time_constants().node_lease,
             filter,
         )
         .await
@@ -71,7 +71,7 @@ impl MetaPeerClient {
         utils::alive_flownode_infos(
             &DefaultSystemTimer,
             self,
-            default_distributed_time_constants().flownode_lease,
+            default_distributed_time_constants().node_lease,
             filter,
         )
         .await
