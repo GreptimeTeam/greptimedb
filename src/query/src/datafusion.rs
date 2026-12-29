@@ -872,18 +872,23 @@ impl DatafusionQueryEngine {
             && let Some(planner) = &self.state.dist_planner
             && let Some(selected) = planner.selected_join_regions(logical_plan, &routes).await
         {
-            // A missing, ambiguous, or zero-SST leader report invalidates the pair (a region
-            // created by `SPLIT PARTITION` can report `sst_num == 0` while its SSTs still belong
-            // to the source region). Never mix the selected price of one side with a fallback for
+            // A missing or ambiguous leader report invalidates the pair, and any pruned side
+            // requires `sst_num > 0` on its selected leaders (a region created by
+            // `SPLIT PARTITION` can report `sst_num == 0` while its SSTs still belong to the
+            // source region). An unpruned side already sums every region in its route, just like
+            // whole-table pricing. Never mix the selected price of one side with a fallback for
             // the other.
             let prices = selected
                 .iter()
                 .map(|(&id, selection)| {
                     let reports = reports_by_table.get(&id)?;
-                    Some((
-                        id,
-                        aggregate_selected_region_stats(&selection.regions, reports)?,
-                    ))
+                    let route = routes.get(&id)?;
+                    let table_stats = if selection.regions.len() < route.region_routes.len() {
+                        aggregate_selected_region_stats(&selection.regions, reports)?
+                    } else {
+                        aggregate_region_stats(&selection.regions, reports)?
+                    };
+                    Some((id, table_stats))
                 })
                 .collect::<Option<BTreeMap<_, _>>>();
             if let Some(tables) = prices {
@@ -3635,6 +3640,8 @@ mod tests {
         let mut selected_zero_sst = selected.clone();
         selected_zero_sst.sst_num = 0;
         let build_r1 = all_reports[2].clone();
+        let mut build_zero_sst = build_r1.clone();
+        build_zero_sst.sst_num = 0;
         for (reports, expected_selected, expected_probe) in [
             (
                 vec![selected.clone(), build_r1.clone()],
@@ -3644,13 +3651,24 @@ mod tests {
                     region_count: 1,
                 }),
             ),
-            // A selected region with `sst_num == 0` falls back to whole-table pricing.
+            // A pruned side whose selected region reports `sst_num == 0` falls back to
+            // whole-table pricing.
             (
                 vec![probe_r1.clone(), selected_zero_sst, build_r1.clone()],
                 false,
                 Some(DistJoinTableStats {
                     total_bytes: 10_000,
                     region_count: 2,
+                }),
+            ),
+            // An unpruned partner side with `sst_num == 0` already sums every region in its route,
+            // so it must not disable selected-region pricing for the pruned probe side.
+            (
+                vec![probe_r1.clone(), selected.clone(), build_zero_sst],
+                true,
+                Some(DistJoinTableStats {
+                    total_bytes: 6_000,
+                    region_count: 1,
                 }),
             ),
             (vec![build_r1.clone()], false, None),
@@ -4481,6 +4499,37 @@ mod tests {
         // Whole-table pricing sees the 70+ MiB build table (> 64 MiB) and refuses broadcast.
         let physical = df.create_physical_plan(&mut ctx, &plan).await.unwrap();
         assert!(!MaterializeExec::is_in_plan(&physical));
+
+        // Conversely, an unpruned partner table with a zero-SST region (e.g. a split child whose
+        // source region is also included in the unpruned scan) still allows selected-region
+        // pricing on the pruned side and preserves broadcast.
+        let mut unpruned_build_zero_sst = dist_join_reports();
+        unpruned_build_zero_sst[2].approximate_bytes = 5_500;
+        unpruned_build_zero_sst[2].sst_num = 0;
+        let engine =
+            skewed_join_engine(unpruned_build_zero_sst, Arc::new(AtomicUsize::new(0))).await;
+        let df = engine
+            .as_any()
+            .downcast_ref::<DatafusionQueryEngine>()
+            .unwrap();
+        let mut ctx = df.engine_context(dist_join_query_ctx(true)).unwrap();
+        let plan = skewed_join_plan(col("probe.host").eq(lit("z")));
+        let analyzed = ctx
+            .state()
+            .analyzer()
+            .execute_and_check(plan.clone(), ctx.state().config_options(), |_, _| {})
+            .unwrap();
+        let stats = df.dist_join_stats(&ctx, &analyzed).await.unwrap();
+        assert!(stats.selected.is_some());
+        assert_eq!(
+            stats.tables.get(&PROBE_TABLE_ID).copied(),
+            Some(DistJoinTableStats {
+                total_bytes: 6_000,
+                region_count: 1,
+            })
+        );
+        let physical = df.create_physical_plan(&mut ctx, &plan).await.unwrap();
+        assert!(MaterializeExec::is_in_plan(&physical));
     }
 
     #[tokio::test]
@@ -4511,19 +4560,6 @@ mod tests {
             region_stat(RegionId::new(fact_id, 2), 4_000, RegionRole::Leader),
             region_stat(RegionId::new(dim_id, 1), 1_000, RegionRole::Leader),
         ];
-
-        let kv_backend = Arc::new(MemoryKvBackend::default());
-        let table_route_manager = TableRouteManager::new(kv_backend.clone());
-        for (table_id, table_route) in [
-            (fact_id, TableRouteValue::physical(fact_routes)),
-            dist_join_physical_route(dim_id, &[1]),
-        ] {
-            let (txn, _) = table_route_manager
-                .table_route_storage()
-                .build_create_txn(table_id, &table_route)
-                .unwrap();
-            assert!(kv_backend.txn(txn).await.unwrap().succeeded);
-        }
 
         let fact_schema = Arc::new(
             SchemaBuilder::try_from_columns(vec![
@@ -4559,71 +4595,16 @@ mod tests {
             DEFAULT_CATALOG_NAME,
             dim_schema,
         );
-        for info in [fact_info, dim_info] {
-            let table_id = info.ident.table_id;
-            let name = info.name.clone();
-            let key = TableInfoKey::new(table_id).to_bytes();
-            let value = TableInfoValue::new(info).try_as_raw_value().unwrap();
-            kv_backend
-                .put(PutRequest::new().with_key(key).with_value(value))
-                .await
-                .unwrap();
-            let key =
-                TableNameKey::new(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, &name).to_bytes();
-            let value = TableNameValue::new(table_id).try_as_raw_value().unwrap();
-            kv_backend
-                .put(PutRequest::new().with_key(key).with_value(value))
-                .await
-                .unwrap();
-        }
-
-        let table_route_cache = Arc::new(new_table_route_cache(
-            "test_table_route".to_string(),
-            moka::future::Cache::new(16),
-            kv_backend.clone(),
-        ));
-        let partition_info_cache = Arc::new(new_partition_info_cache(
-            "test_partition_info".to_string(),
-            moka::future::Cache::new(16),
-            table_route_cache.clone(),
-        ));
-        let table_info_cache = Arc::new(new_table_info_cache(
-            "test_table_info".to_string(),
-            moka::future::Cache::new(16),
-            kv_backend.clone(),
-        ));
-        let table_name_cache = Arc::new(new_table_name_cache(
-            "test_table_name".to_string(),
-            moka::future::Cache::new(16),
-            kv_backend.clone(),
-        ));
-        let table_cache = Arc::new(catalog::kvbackend::new_table_cache(
-            "test_table_cache".to_string(),
-            moka::future::Cache::new(16),
-            table_info_cache.clone(),
-            table_name_cache.clone(),
-        ));
-        let cache_registry = LayeredCacheRegistryBuilder::default()
-            .add_cache_registry(
-                CacheRegistryBuilder::default()
-                    .add_cache(table_route_cache)
-                    .add_cache(partition_info_cache)
-                    .add_cache(table_info_cache)
-                    .add_cache(table_name_cache)
-                    .add_cache(table_cache)
-                    .build(),
-            )
-            .build();
-        let information_extension: InformationExtensionRef = Arc::new(TestInformationExtension {
+        let (catalog, ..) = dist_join_catalog_manager_with_tables(
+            vec![
+                (fact_id, TableRouteValue::physical(fact_routes)),
+                dist_join_physical_route(dim_id, &[1]),
+            ],
+            vec![fact_info, dim_info],
             reports,
-            calls: Arc::new(AtomicUsize::new(0)),
-        });
-        let catalog = KvBackendCatalogManagerBuilder::new(
-            information_extension,
-            kv_backend,
-            Arc::new(cache_registry),
+            Arc::new(AtomicUsize::new(0)),
         )
-        .build();
+        .await;
         let engine = QueryEngineFactory::new_with_plugins(
             catalog.clone(),
             Some(catalog.partition_manager()),
@@ -4731,6 +4712,32 @@ mod tests {
         common_meta::cache::TableRouteCacheRef,
         partition::cache::PartitionInfoCacheRef,
     ) {
+        let tables = [(PROBE_TABLE_ID, "probe"), (BUILD_TABLE_ID, "build")]
+            .into_iter()
+            .map(|(table_id, name)| {
+                test_table_info(
+                    table_id,
+                    name,
+                    DEFAULT_SCHEMA_NAME,
+                    DEFAULT_CATALOG_NAME,
+                    dist_join_test_schema(),
+                )
+            })
+            .collect();
+        dist_join_catalog_manager_with_tables(routes, tables, reports, calls).await
+    }
+
+    async fn dist_join_catalog_manager_with_tables(
+        routes: Vec<(TableId, TableRouteValue)>,
+        tables: Vec<table::metadata::TableInfo>,
+        reports: Vec<RegionStat>,
+        calls: Arc<AtomicUsize>,
+    ) -> (
+        Arc<KvBackendCatalogManager>,
+        common_meta::kv_backend::KvBackendRef,
+        common_meta::cache::TableRouteCacheRef,
+        partition::cache::PartitionInfoCacheRef,
+    ) {
         let kv_backend = Arc::new(MemoryKvBackend::default());
         let table_route_manager = TableRouteManager::new(kv_backend.clone());
         for (table_id, table_route) in routes {
@@ -4743,15 +4750,10 @@ mod tests {
 
         // A region decodes the remote plan of a broadcast stage and resolves the probe table it
         // reads by name, and the round trip of the rewrite decodes the template the same way: the
-        // two tables of the join of the tests have to be in the catalog of the manager.
-        for (table_id, name) in [(PROBE_TABLE_ID, "probe"), (BUILD_TABLE_ID, "build")] {
-            let info = test_table_info(
-                table_id,
-                name,
-                DEFAULT_SCHEMA_NAME,
-                DEFAULT_CATALOG_NAME,
-                dist_join_test_schema(),
-            );
+        // tables of the join of the tests have to be in the catalog of the manager.
+        for info in tables {
+            let table_id = info.ident.table_id;
+            let name = info.name.clone();
             let key = TableInfoKey::new(table_id).to_bytes();
             let value = TableInfoValue::new(info).try_as_raw_value().unwrap();
             kv_backend
@@ -4759,7 +4761,8 @@ mod tests {
                 .await
                 .unwrap();
 
-            let key = TableNameKey::new(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, name).to_bytes();
+            let key =
+                TableNameKey::new(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, &name).to_bytes();
             let value = TableNameValue::new(table_id).try_as_raw_value().unwrap();
             kv_backend
                 .put(PutRequest::new().with_key(key).with_value(value))

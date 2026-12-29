@@ -20,6 +20,7 @@ use std::collections::HashSet;
 
 use common_telemetry::debug;
 use datafusion_common::Result as DfResult;
+use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_expr::utils::{expr_to_columns, split_conjunction};
 use datafusion_expr::{Expr, LogicalPlan, Operator};
 use datatypes::value::Value;
@@ -35,9 +36,26 @@ impl PredicateExtractor {
     /// Pricing needs every conjunct to concern partition columns. Ordinary pruning
     /// can salvage one useful conjunct from a mixed predicate and ignore the rest.
     pub(crate) fn is_partition_predicate(expr: &Expr, columns: &HashSet<String>) -> bool {
-        !columns.is_empty()
-            && DataFusionExprConverter::convert(expr)
-                .is_ok_and(|e| ExpressionChecker::expr_only_involves_partition_columns(&e, columns))
+        if columns.is_empty() {
+            return false;
+        }
+        // Reject expressions referencing non-partition columns before `convert` allocates
+        // or expands a large `IN` list.
+        let mut only_partition_columns = true;
+        let _ = expr.apply(|node| {
+            if let Expr::Column(col) = node
+                && !columns.contains(&col.name)
+            {
+                only_partition_columns = false;
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        });
+        if !only_partition_columns {
+            return false;
+        }
+        DataFusionExprConverter::convert(expr)
+            .is_ok_and(|e| ExpressionChecker::expr_only_involves_partition_columns(&e, columns))
     }
 
     /// Extracts partition constraints that apply to the underlying table scan.
@@ -1764,6 +1782,11 @@ mod tests {
         for negated in [false, true] {
             let expr = col("user_id").in_list(oversized_list.clone(), negated);
             assert!(!PredicateExtractor::is_partition_predicate(&expr, &columns));
+            let non_partition_expr = col("value").in_list(oversized_list.clone(), negated);
+            assert!(!PredicateExtractor::is_partition_predicate(
+                &non_partition_expr,
+                &columns,
+            ));
         }
 
         let unsupported_cast = Expr::Cast(datafusion_expr::Cast::new(
@@ -1779,6 +1802,7 @@ mod tests {
             DataType::Int64,
         ));
         let cases = [
+            (lit(1i64).eq(lit(1i64)), true),
             (col("user_id").in_list(vec![], false), false),
             (
                 col("user_id").in_list(vec![lit(1i64), col("value")], false),
@@ -1813,6 +1837,10 @@ mod tests {
         }
         assert!(!PredicateExtractor::is_partition_predicate(
             &col("user_id").eq(lit(1i64)),
+            &HashSet::new(),
+        ));
+        assert!(!PredicateExtractor::is_partition_predicate(
+            &lit(1i64).eq(lit(1i64)),
             &HashSet::new(),
         ));
     }
