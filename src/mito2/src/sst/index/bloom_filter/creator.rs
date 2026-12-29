@@ -180,6 +180,41 @@ impl BloomFilterIndexer {
         Ok(Some(indexer))
     }
 
+    pub(crate) async fn reuse_path_prefix(
+        &mut self,
+        context: &crate::sst::index::handler::BuildContext<'_>,
+        targets: &[(IndexTarget, datatypes::schema::SkippingIndexOptions)],
+        budget: Option<usize>,
+    ) {
+        if context.ordered_path_inputs.is_empty() {
+            return;
+        }
+        for (target, options) in targets {
+            let IndexTarget::JsonPathSet(column_id) = target else {
+                continue;
+            };
+            let Some(builder) = self.path_builders.get_mut(target) else {
+                continue;
+            };
+            if builder
+                .import_prefix(
+                    *column_id,
+                    options.granularity,
+                    context.ordered_path_inputs,
+                    context.input_puffin_manager,
+                )
+                .await
+                .is_none()
+            {
+                // No rows have been consumed yet, so even a partially imported
+                // directory can be discarded without losing coverage.
+                *builder =
+                    json_path::PathIndexBuilder::new(*column_id, options.granularity, budget)
+                        .expect("the same configuration already created this builder");
+            }
+        }
+    }
+
     /// Resolves all targets of one column without creating index state.
     pub(crate) fn targets(
         column: &store_api::metadata::ColumnMetadata,
@@ -527,7 +562,8 @@ impl BloomFilterIndexer {
         if root.len() != row_count {
             return false;
         }
-        (0..row_count).all(|row| builder.push_row(root, row).is_some())
+        let start = builder.consume_prefix(row_count);
+        (start..row_count).all(|row| builder.push_row(root, row).is_some())
     }
 
     /// Gives up one path-set column: dropping the builder leaves no blob to publish for it.
@@ -961,7 +997,7 @@ pub(crate) mod tests {
                         .iter()
                         .any(|entry| entry.target == IndexTarget::ColumnId(1))
                 );
-                writer.finish().await.unwrap();
+                let index_file_size = writer.finish().await.unwrap();
                 let puffin = manager.reader(&index_id).await.unwrap();
                 // The ordinary Bloom blob of the tag survives; the path-set target has no
                 // Bloom blob beside its own, so no term is ever written twice.
@@ -1008,6 +1044,26 @@ pub(crate) mod tests {
                 let absent = [Edge::Field("absent")];
                 assert!(hits(&absent).is_empty());
                 assert!(!covered(&[Edge::Field("a")], 4));
+
+                // Reuse the persisted Puffin, not the in-memory source builder.
+                let input = crate::sst::file::FileHandle::new(
+                    crate::sst::file::FileMeta {
+                        region_id: metadata.region_id,
+                        file_id,
+                        index_file_size,
+                        json_path_set_bloom_columns: vec![3],
+                        num_rows: 7,
+                        ..Default::default()
+                    },
+                    Arc::new(crate::sst::file_purger::NoopFilePurger),
+                );
+                let mut reused = json_path::PathIndexBuilder::new(3, 2, None).unwrap();
+                reused
+                    .import_prefix(3, 2, &[input], &manager)
+                    .await
+                    .unwrap();
+                assert_eq!(reused.consume_prefix(7), 7);
+                assert_eq!(reused.finish().unwrap().as_slice(), bytes.as_ref());
 
                 // Another column or another row count is not this index.
                 assert!(Directory::parse(&bytes, 4, 7).is_none());

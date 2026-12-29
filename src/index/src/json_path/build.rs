@@ -17,9 +17,11 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use super::Edge;
-use super::encode::{OutBlob, OutNode, estimate_peak, serialize};
-use super::format::{NODE_ARRAY, NODE_FIELD, NODE_ROOT};
+use crate::json_path::Directory;
+use crate::json_path::Edge;
+use crate::json_path::encode::{OutBlob, OutNode, estimate_peak, serialize};
+use crate::json_path::format::{self, NODE_ARRAY, NODE_FIELD, NODE_ROOT};
+use crate::json_path::read::{MAX_DECODE_SEGMENTS, Posting};
 
 /// Approximation of the bookkeeping bytes a hash map entry costs on top of its
 /// key and value.
@@ -176,22 +178,9 @@ impl Builder {
             },
             Edge::ArrayElement => (NODE_ARRAY, 0),
         };
-        let edge_key = EdgeKey { parent, kind, key };
-        let node = match self.edges.get(&edge_key) {
-            Some(node) => *node,
-            None => {
-                let Ok(node) = u32::try_from(self.nodes.len()) else {
-                    return self.abandon(AbandonReason::BlobTooLarge);
-                };
-                self.nodes.push(BuildNode {
-                    kind,
-                    key,
-                    segments: Vec::new(),
-                    last_segment: u32::MAX,
-                });
-                self.edges.insert(edge_key, node);
-                node
-            }
+        let node = match self.edge_node(parent, kind, key) {
+            Ok(node) => node,
+            Err(reason) => return self.abandon(reason),
         };
         let Ok(segment) = u32::try_from(self.rows / self.granularity as u64) else {
             return self.abandon(AbandonReason::RowOverflow);
@@ -223,11 +212,130 @@ impl Builder {
                 return false;
             }
         };
-        if super::format::segment_count(self.rows, self.granularity).is_none() {
+        if format::segment_count(self.rows, self.granularity).is_none() {
             self.set_abandoned(AbandonReason::RowOverflow);
             return false;
         }
         self.charge()
+    }
+
+    /// Appends every path and segment of `directory` after the rows already built.
+    ///
+    /// The directory and the builder must index the same column with the same
+    /// granularity, and the builder must sit on a segment boundary. The
+    /// directory may end in a partial segment: its rows are added so later rows
+    /// continue in that segment. Returns `false` and abandons the build when the
+    /// inputs do not match, the directory has no complete postings, a posting or
+    /// parent-child relation is invalid, the format limits overflow, or the
+    /// budget is exceeded. An abandoned build never emits a blob.
+    pub fn append_directory(&mut self, directory: &Directory<'_>) -> bool {
+        if self.abandoned.is_some() {
+            return false;
+        }
+        match self.append_directory_inner(directory) {
+            Ok(()) => true,
+            Err(reason) => {
+                self.set_abandoned(reason);
+                false
+            }
+        }
+    }
+
+    fn append_directory_inner(&mut self, directory: &Directory<'_>) -> Result<(), AbandonReason> {
+        if directory.column_id() != self.column_id || directory.granularity() != self.granularity {
+            return Err(AbandonReason::BlobTooLarge);
+        }
+        let granularity = u64::from(self.granularity);
+        if !self.rows.is_multiple_of(granularity) || !directory.has_postings() {
+            return Err(AbandonReason::BlobTooLarge);
+        }
+        let base =
+            u32::try_from(self.rows / granularity).map_err(|_| AbandonReason::RowOverflow)?;
+        let rows = self
+            .rows
+            .checked_add(directory.total_rows())
+            .ok_or(AbandonReason::RowOverflow)?;
+        let new_segment_count =
+            format::segment_count(rows, self.granularity).ok_or(AbandonReason::RowOverflow)?;
+        let segment_count = directory.segment_count();
+        if base.checked_add(segment_count) != Some(new_segment_count) {
+            return Err(AbandonReason::RowOverflow);
+        }
+
+        let mut pending = vec![(0u32, 0u32)];
+        while let Some((dir_node, build_node)) = pending.pop() {
+            let record = directory
+                .node(dir_node)
+                .ok_or(AbandonReason::BlobTooLarge)?;
+            if record.child_count == 0 {
+                continue;
+            }
+            let parent = if dir_node == 0 {
+                Posting::All
+            } else {
+                directory
+                    .posting(&record)
+                    .ok_or(AbandonReason::BlobTooLarge)?
+            };
+            for child in record.first_child..record.first_child + record.child_count {
+                let child_record = directory.node(child).ok_or(AbandonReason::BlobTooLarge)?;
+                let (kind, key) = match child_record.kind {
+                    NODE_FIELD => {
+                        let name = directory
+                            .field_key(child_record.key)
+                            .ok_or(AbandonReason::BlobTooLarge)?;
+                        let name =
+                            std::str::from_utf8(name).map_err(|_| AbandonReason::BlobTooLarge)?;
+                        (NODE_FIELD, self.field_id(name)?)
+                    }
+                    NODE_ARRAY => (NODE_ARRAY, 0),
+                    _ => return Err(AbandonReason::BlobTooLarge),
+                };
+                let posting = directory
+                    .posting(&child_record)
+                    .ok_or(AbandonReason::BlobTooLarge)?;
+                if !posting.is_subset_of(&parent, segment_count) {
+                    return Err(AbandonReason::BlobTooLarge);
+                }
+                let build_child = self.edge_node(build_node, kind, key)?;
+                self.append_posting(build_child, &posting, segment_count, base)?;
+                pending.push((child, build_child));
+            }
+        }
+        self.ensure_budget(0)?;
+        self.rows = rows;
+        Ok(())
+    }
+
+    /// Shifts the segments of `posting` and appends them to `node`.
+    fn append_posting(
+        &mut self,
+        node: u32,
+        posting: &Posting<'_>,
+        segment_count: u32,
+        base: u32,
+    ) -> Result<(), AbandonReason> {
+        let count = usize::try_from(posting.cardinality(segment_count))
+            .map_err(|_| AbandonReason::BlobTooLarge)?;
+        if count == 0 || count > MAX_DECODE_SEGMENTS {
+            return Err(AbandonReason::BlobTooLarge);
+        }
+        let entry = &self.nodes[node as usize];
+        let extra = entry
+            .segments
+            .len()
+            .saturating_add(count)
+            .saturating_sub(entry.segments.capacity())
+            .saturating_mul(std::mem::size_of::<u32>());
+        self.ensure_budget(extra)?;
+        posting
+            .for_each_segment(segment_count, |segment| {
+                let shifted = segment.checked_add(base)?;
+                self.touch(node, shifted);
+                Some(())
+            })
+            .ok_or(AbandonReason::BlobTooLarge)?;
+        self.ensure_budget(0)
     }
 
     /// Estimated bytes held by the build: the trie, the edge and field maps and
@@ -266,6 +374,27 @@ impl Builder {
         self.finish_inner()
     }
 
+    /// Emits a blob covering only the first `rows` rows of the build.
+    ///
+    /// `rows` must be in `1..=self.rows`; otherwise this returns `None`.
+    /// Segments starting after the prefix are dropped and nodes whose postings
+    /// become empty are not emitted. The segment holding the last row is kept
+    /// whole, so a partial last segment stays conservative.
+    pub fn finish_prefix(mut self, rows: u64) -> Option<Vec<u8>> {
+        if self.abandoned.is_some() || rows == 0 || rows > self.rows {
+            return None;
+        }
+        let segment_count = format::segment_count(rows, self.granularity)?;
+        for node in self.nodes.iter_mut().skip(1) {
+            let kept = node
+                .segments
+                .partition_point(|segment| *segment < segment_count);
+            node.segments.truncate(kept);
+        }
+        self.rows = rows;
+        self.finish_inner()
+    }
+
     fn finish_inner(&mut self) -> Option<Vec<u8>> {
         if self.abandoned.is_some() {
             None
@@ -297,7 +426,7 @@ impl Builder {
     /// Serializes the trie, charging the whole serialization to the budget
     /// before anything is allocated.
     fn build_blob(&mut self) -> Option<Vec<u8>> {
-        let Some(segment_count) = super::format::segment_count(self.rows, self.granularity) else {
+        let Some(segment_count) = format::segment_count(self.rows, self.granularity) else {
             self.set_abandoned(AbandonReason::RowOverflow);
             return None;
         };
@@ -328,9 +457,15 @@ impl Builder {
         }
         let dict_keys: Vec<&[u8]> = fields.iter().map(|(name, _)| name.as_bytes()).collect();
 
+        let expected_nodes = 1 + self.nodes[1..]
+            .iter()
+            .filter(|node| !node.segments.is_empty())
+            .count();
         let mut children: Vec<Vec<u32>> = vec![Vec::new(); self.nodes.len()];
         for (edge, node) in &self.edges {
-            children[edge.parent as usize].push(*node);
+            if !self.nodes[*node as usize].segments.is_empty() {
+                children[edge.parent as usize].push(*node);
+            }
         }
         for list in &mut children {
             list.sort_unstable_by_key(|node| {
@@ -364,7 +499,7 @@ impl Builder {
                 segments: std::mem::take(&mut build.segments),
             });
         }
-        if nodes.len() != self.nodes.len() {
+        if nodes.len() != expected_nodes {
             return None;
         }
 
@@ -408,6 +543,24 @@ impl Builder {
         Ok(id)
     }
 
+    /// Returns the node reached from `parent` through edge `(kind, key)`,
+    /// creating it when needed.
+    fn edge_node(&mut self, parent: u32, kind: u8, key: u32) -> Result<u32, AbandonReason> {
+        let edge_key = EdgeKey { parent, kind, key };
+        if let Some(node) = self.edges.get(&edge_key) {
+            return Ok(*node);
+        }
+        let node = u32::try_from(self.nodes.len()).map_err(|_| AbandonReason::BlobTooLarge)?;
+        self.nodes.push(BuildNode {
+            kind,
+            key,
+            segments: Vec::new(),
+            last_segment: u32::MAX,
+        });
+        self.edges.insert(edge_key, node);
+        Ok(node)
+    }
+
     /// Records `segment` in the posting of `node`, at most once per segment.
     fn touch(&mut self, node: u32, segment: u32) {
         let (pushed, capacity) = {
@@ -438,18 +591,28 @@ impl Builder {
         None
     }
 
-    /// Stops the build when the current usage exceeds the budget.
-    fn charge(&mut self) -> bool {
-        let usage = self.memory_usage();
+    /// Checks that the current usage plus `extra` fits the budget.
+    fn ensure_budget(&mut self, extra: usize) -> Result<(), AbandonReason> {
+        let usage = self.memory_usage().saturating_add(extra);
         #[cfg(test)]
         {
             self.peak_memory = self.peak_memory.max(usage);
         }
         if usage > self.budget {
-            self.set_abandoned(AbandonReason::BudgetExceeded);
-            return false;
+            return Err(AbandonReason::BudgetExceeded);
         }
-        true
+        Ok(())
+    }
+
+    /// Stops the build when the current usage exceeds the budget.
+    fn charge(&mut self) -> bool {
+        match self.ensure_budget(0) {
+            Ok(()) => true,
+            Err(reason) => {
+                self.set_abandoned(reason);
+                false
+            }
+        }
     }
 }
 

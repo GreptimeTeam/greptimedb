@@ -49,6 +49,18 @@ fn one_range(r: Range<u64>) -> Option<Vec<Range<u64>>> {
     Some(std::iter::once(r).collect())
 }
 
+fn push_rows(builder: &mut Builder, rows: &[Vec<Path>]) {
+    for paths in rows {
+        for path in paths {
+            let mut node = 0;
+            for edge in edges(path) {
+                node = builder.child(node, edge).expect("child");
+            }
+        }
+        assert!(builder.finish_row());
+    }
+}
+
 /// Reference model of the presence answers: which paths each row holds.
 struct Corpus {
     granularity: u32,
@@ -254,6 +266,17 @@ fn node_record(blob: &[u8], node: u32) -> format::NodeRecord {
     let start = header.postings_offset as usize - header.node_table_len as usize;
     let table = &blob[start..start + header.node_table_len as usize];
     format::read_node(table, &header.widths, record_len, node).expect("record")
+}
+
+fn write_node_record(blob: &mut [u8], node: u32, target: &format::NodeRecord) {
+    let header = format::parse_header(blob).expect("header");
+    let record_len = format::node_record_len(&header.widths);
+    let start = header.postings_offset as usize - header.node_table_len as usize;
+    let mut bytes = Vec::new();
+    format::write_node(&mut bytes, &header.widths, target).expect("node");
+    assert_eq!(bytes.len(), record_len);
+    let at = start + node as usize * record_len;
+    blob[at..at + record_len].copy_from_slice(&bytes);
 }
 
 /// Node id of the top level field `name`.
@@ -868,4 +891,373 @@ fn serializer_rejects_a_broken_description() {
         ],
     };
     assert!(serialize(&out).is_none());
+}
+
+#[test]
+fn append_directory_merges_postings_and_continues_a_partial_segment() {
+    let granularity = 2;
+    let prefix = vec![
+        vec![
+            field("a"),
+            vec![Step::Field("a".to_owned()), Step::Field("b".to_owned())],
+        ],
+        Vec::new(),
+        vec![field("c")],
+        Vec::new(),
+    ];
+    let suffix = vec![
+        vec![field("a"), field("b")],
+        Vec::new(),
+        vec![
+            field("a"),
+            vec![Step::Field("a".to_owned()), Step::Field("b".to_owned())],
+            field("c"),
+        ],
+    ];
+    let suffix_blob = Corpus::new(granularity, suffix.clone()).blob();
+    let suffix_directory =
+        Directory::parse(&suffix_blob, COLUMN, suffix.len() as u64).expect("suffix directory");
+    let mut builder = Builder::new(COLUMN, granularity, BUDGET).expect("builder");
+    push_rows(&mut builder, &prefix);
+    assert!(builder.append_directory(&suffix_directory));
+    assert_eq!(builder.current_segment(), Some(3));
+
+    // Finish the partial tail segment, which realigns the builder at a segment
+    // boundary and lets another directory follow.
+    assert!(builder.child(0, Edge::Field("a")).is_some());
+    assert!(builder.child(0, Edge::Field("d")).is_some());
+    assert!(builder.finish_row());
+    let tail = vec![vec![field("b")], vec![field("d")]];
+    let tail_blob = Corpus::new(granularity, tail.clone()).blob();
+    let tail_directory =
+        Directory::parse(&tail_blob, COLUMN, tail.len() as u64).expect("tail directory");
+    assert!(builder.append_directory(&tail_directory));
+    let blob = builder.finish().expect("blob");
+
+    let mut combined = prefix;
+    combined.extend(suffix);
+    combined.push(vec![field("a"), field("d")]);
+    combined.extend(tail);
+    let corpus = Corpus::new(granularity, combined);
+    corpus.check(&blob);
+    let directory = Directory::parse(&blob, COLUMN, corpus.total_rows()).expect("parse");
+    assert_eq!(directory.segment_count(), 5);
+    assert_eq!(
+        directory.lookup(&[Edge::Field("a"), Edge::Field("b")]),
+        Some(vec![0..2, 6..8])
+    );
+}
+
+#[test]
+fn append_directory_preserves_sparse_segments_without_walking_empty_segments() {
+    // Three billion segments with two sparse postings: an implementation that
+    // walks the segment range or empty segments would not finish promptly.
+    let rows = 3_000_000_000u64;
+    let out = OutBlob {
+        column_id: COLUMN,
+        granularity: 1,
+        total_rows: rows,
+        dict_keys: vec![b"a"],
+        nodes: vec![
+            OutNode {
+                kind: format::NODE_ROOT,
+                key: 0,
+                first_child: 1,
+                child_count: 1,
+                segments: Vec::new(),
+            },
+            OutNode {
+                kind: format::NODE_FIELD,
+                key: 0,
+                first_child: 2,
+                child_count: 0,
+                segments: vec![7, rows as u32 - 1],
+            },
+        ],
+    };
+    let blob = serialize(&out).expect("blob");
+    let directory = Directory::parse(&blob, COLUMN, rows).expect("parse");
+    let mut builder = Builder::new(COLUMN, 1, BUDGET).expect("builder");
+    assert!(builder.append_directory(&directory));
+    let blob = builder.finish().expect("blob");
+    let directory = Directory::parse(&blob, COLUMN, rows).expect("parse");
+    assert_eq!(directory.segment_count(), rows as u32);
+    assert_eq!(
+        directory.lookup(&[Edge::Field("a")]),
+        Some(vec![7..8, (rows - 1)..rows])
+    );
+}
+
+#[test]
+fn append_directory_is_abandoned_when_the_budget_cannot_hold_its_postings() {
+    let rows = vec![vec![field("a")]; 1_000];
+    let blob = Corpus::new(1, rows).blob();
+    let directory = Directory::parse(&blob, COLUMN, 1_000).expect("parse");
+    let mut builder = Builder::new(COLUMN, 1, 1024).expect("builder");
+    assert!(!builder.append_directory(&directory));
+    let outcome = builder.into_outcome();
+    assert_eq!(outcome.stats.abandoned, Some(AbandonReason::BudgetExceeded));
+    assert!(outcome.stats.peak_memory > outcome.stats.budget);
+    assert!(outcome.blob.is_none());
+}
+
+#[test]
+fn append_directory_rejects_a_different_identity_or_an_unaligned_builder() {
+    let granularity = 2;
+    let directory_blob = Corpus::new(granularity, vec![vec![field("a")]; 2]).blob();
+    let directory =
+        Directory::parse(&directory_blob, COLUMN, 2).expect("directory of the same column");
+
+    let other_column_blob = {
+        let mut builder = Builder::new(COLUMN + 1, granularity, BUDGET).expect("builder");
+        assert!(builder.child(0, Edge::Field("a")).is_some());
+        assert!(builder.finish_row());
+        builder.finish().expect("blob")
+    };
+    let other_column = Directory::parse(&other_column_blob, COLUMN + 1, 1).expect("other column");
+    let mut builder = Builder::new(COLUMN, granularity, BUDGET).expect("builder");
+    assert!(!builder.append_directory(&other_column));
+    assert_eq!(builder.abandoned(), Some(AbandonReason::BlobTooLarge));
+    assert!(builder.finish().is_none());
+
+    let other_granularity_blob = {
+        let mut builder = Builder::new(COLUMN, 3, BUDGET).expect("builder");
+        assert!(builder.child(0, Edge::Field("a")).is_some());
+        assert!(builder.finish_row());
+        builder.finish().expect("blob")
+    };
+    let other_granularity =
+        Directory::parse(&other_granularity_blob, COLUMN, 1).expect("other granularity");
+    let mut builder = Builder::new(COLUMN, granularity, BUDGET).expect("builder");
+    assert!(!builder.append_directory(&other_granularity));
+    assert_eq!(builder.abandoned(), Some(AbandonReason::BlobTooLarge));
+    assert!(builder.finish().is_none());
+
+    let mut builder = Builder::new(COLUMN, granularity, BUDGET).expect("builder");
+    assert!(builder.finish_row());
+    assert!(!builder.append_directory(&directory));
+    assert_eq!(builder.abandoned(), Some(AbandonReason::BlobTooLarge));
+    assert!(builder.finish().is_none());
+}
+
+#[test]
+fn append_directory_rejects_corrupt_and_incomplete_postings() {
+    let mut rows = vec![Vec::new(); 12];
+    for row in rows.iter_mut().take(6) {
+        row.push(field("dense"));
+    }
+    rows[3].push(field("one"));
+    rows[7].push(field("sparse"));
+    rows[11].push(field("sparse"));
+    let corpus = Corpus::new(1, rows);
+    let blob = corpus.blob();
+    let directory = Directory::parse(&blob, COLUMN, 12).expect("parse");
+    let dense = node_record(&blob, node_for(&blob, &directory, "dense"));
+    assert_eq!(dense.posting, format::POSTING_BITSET);
+    let header = format::parse_header(&blob).expect("header");
+    let postings_at = header.postings_offset as usize;
+
+    let mut broken = blob.clone();
+    *broken.last_mut().expect("byte") ^= 0xFF;
+    let incomplete = Directory::parse(&broken, COLUMN, 12).expect("parse incomplete");
+    assert!(!incomplete.has_postings());
+    let mut builder = Builder::new(COLUMN, 1, BUDGET).expect("builder");
+    assert!(!builder.append_directory(&incomplete));
+    assert_eq!(builder.abandoned(), Some(AbandonReason::BlobTooLarge));
+    assert!(builder.finish().is_none());
+
+    let mut broken = blob.clone();
+    let last_payload_byte = postings_at + (dense.post_offset + dense.post_len) as usize - 1;
+    broken[last_payload_byte] ^= 0xFF;
+    assert!(format::reseal(&mut broken).is_some());
+    let bad_checksum = Directory::parse(&broken, COLUMN, 12).expect("parse bad checksum");
+    assert!(bad_checksum.has_postings());
+    let mut builder = Builder::new(COLUMN, 1, BUDGET).expect("builder");
+    assert!(!builder.append_directory(&bad_checksum));
+    assert_eq!(builder.abandoned(), Some(AbandonReason::BlobTooLarge));
+    assert!(builder.finish().is_none());
+
+    let mut empty = blob.clone();
+    let body = postings_at + dense.post_offset as usize;
+    let payload = body + format::POSTING_CRC_LEN as usize;
+    let payload_len = dense.post_len as usize - format::POSTING_CRC_LEN as usize;
+    empty[payload..payload + payload_len].fill(0);
+    let crc = crc32fast::hash(&empty[payload..payload + payload_len]);
+    empty[body..payload].copy_from_slice(&crc.to_le_bytes());
+    assert!(format::reseal(&mut empty).is_some());
+    let empty_bitset = Directory::parse(&empty, COLUMN, 12).expect("parse empty bitset");
+    assert!(empty_bitset.has_postings());
+    let mut builder = Builder::new(COLUMN, 1, BUDGET).expect("builder");
+    assert!(!builder.append_directory(&empty_bitset));
+    assert_eq!(builder.abandoned(), Some(AbandonReason::BlobTooLarge));
+    assert!(builder.finish().is_none());
+}
+
+#[test]
+fn append_directory_rejects_a_child_posting_outside_its_parent() {
+    let rows = vec![
+        vec![
+            field("a"),
+            vec![Step::Field("a".to_owned()), Step::Field("b".to_owned())],
+        ],
+        vec![field("z")],
+    ];
+    let blob = Corpus::new(1, rows).blob();
+    let directory = Directory::parse(&blob, COLUMN, 2).expect("parse");
+    let child = node_for(&blob, &directory, "b");
+    let mut record = node_record(&blob, child);
+    assert_eq!(record.kind, format::NODE_FIELD);
+    record.posting = format::POSTING_SINGLE;
+    record.post_offset = 1;
+    record.post_len = 0;
+    let mut broken = blob.clone();
+    write_node_record(&mut broken, child, &record);
+    assert!(format::reseal(&mut broken).is_some());
+    let directory = Directory::parse(&broken, COLUMN, 2).expect("parse contradictory");
+    assert_eq!(
+        directory.lookup(&[Edge::Field("a"), Edge::Field("b")]),
+        None
+    );
+    let mut builder = Builder::new(COLUMN, 1, BUDGET).expect("builder");
+    assert!(!builder.append_directory(&directory));
+    assert_eq!(builder.abandoned(), Some(AbandonReason::BlobTooLarge));
+    assert!(builder.finish().is_none());
+}
+
+#[test]
+fn append_directory_rejects_row_and_segment_overflow() {
+    let rows = u64::from(u32::MAX);
+    let out = OutBlob {
+        column_id: COLUMN,
+        granularity: 1,
+        total_rows: rows,
+        dict_keys: Vec::new(),
+        nodes: vec![OutNode {
+            kind: format::NODE_ROOT,
+            key: 0,
+            first_child: 1,
+            child_count: 0,
+            segments: Vec::new(),
+        }],
+    };
+    let blob = serialize(&out).expect("blob");
+    let directory = Directory::parse(&blob, COLUMN, rows).expect("parse");
+    let mut builder = Builder::new(COLUMN, 1, BUDGET).expect("builder");
+    assert!(builder.append_directory(&directory));
+
+    let one_blob = Corpus::new(1, vec![vec![field("a")]]).blob();
+    let one = Directory::parse(&one_blob, COLUMN, 1).expect("parse one row");
+    assert!(!builder.append_directory(&one));
+    assert_eq!(builder.abandoned(), Some(AbandonReason::RowOverflow));
+    assert!(builder.finish().is_none());
+}
+
+#[test]
+fn finish_prefix_drops_truncated_segments_and_empty_nodes() {
+    let granularity = 4;
+    let rows = vec![
+        vec![
+            field("keep"),
+            vec![
+                Step::Field("keep".to_owned()),
+                Step::Field("child".to_owned()),
+            ],
+        ],
+        vec![field("keep")],
+        vec![field("keep")],
+        vec![field("keep")],
+        vec![
+            field("drop"),
+            vec![
+                Step::Field("drop".to_owned()),
+                Step::Field("child".to_owned()),
+            ],
+            vec![
+                Step::Field("drop".to_owned()),
+                Step::Field("child".to_owned()),
+                Step::Field("only".to_owned()),
+            ],
+        ],
+        vec![field("drop")],
+        Vec::new(),
+        Vec::new(),
+    ];
+    let mut builder = Builder::new(COLUMN, granularity, BUDGET).expect("builder");
+    push_rows(&mut builder, &rows);
+    let blob = builder.finish_prefix(4).expect("prefix blob");
+    let directory = Directory::parse(&blob, COLUMN, 4).expect("parse prefix");
+    assert_eq!(directory.total_rows(), 4);
+    assert_eq!(directory.segment_count(), 1);
+    assert_eq!(directory.lookup(&[Edge::Field("keep")]), one_range(0..4));
+    assert_eq!(
+        directory.lookup(&[Edge::Field("keep"), Edge::Field("child")]),
+        one_range(0..4)
+    );
+    assert_eq!(directory.lookup(&[Edge::Field("drop")]), Some(Vec::new()));
+    assert_eq!(
+        directory.lookup(&[Edge::Field("drop"), Edge::Field("child")]),
+        Some(Vec::new())
+    );
+    let stats = inspect(&blob).expect("inspect");
+    assert_eq!(stats.node_count, 3);
+}
+
+#[test]
+fn finish_prefix_truncates_an_appended_directory() {
+    let granularity = 4;
+    let prefix = vec![vec![field("before")]; 4];
+    let suffix = vec![vec![field("after")], Vec::new(), Vec::new(), Vec::new()];
+    let suffix_blob = Corpus::new(granularity, suffix).blob();
+    let suffix_directory =
+        Directory::parse(&suffix_blob, COLUMN, 4).expect("parse suffix directory");
+    let mut builder = Builder::new(COLUMN, granularity, BUDGET).expect("builder");
+    push_rows(&mut builder, &prefix);
+    assert!(builder.append_directory(&suffix_directory));
+    let blob = builder.finish_prefix(4).expect("rollover prefix");
+    let directory = Directory::parse(&blob, COLUMN, 4).expect("parse prefix");
+    assert_eq!(directory.lookup(&[Edge::Field("before")]), one_range(0..4));
+    assert_eq!(directory.lookup(&[Edge::Field("after")]), Some(Vec::new()));
+    let stats = inspect(&blob).expect("inspect");
+    assert_eq!(stats.node_count, 2);
+}
+
+#[test]
+fn finish_prefix_keeps_a_partial_last_segment() {
+    let granularity = 4;
+    let mut rows = vec![Vec::new(); 10];
+    rows[0] = vec![field("early")];
+    rows[9] = vec![field("tail")];
+    let build = || {
+        let mut builder = Builder::new(COLUMN, granularity, BUDGET).expect("builder");
+        push_rows(&mut builder, &rows);
+        builder
+    };
+
+    let blob = build().finish_prefix(9).expect("prefix of nine rows");
+    let directory = Directory::parse(&blob, COLUMN, 9).expect("parse prefix");
+    assert_eq!(directory.segment_count(), 3);
+    assert_eq!(directory.lookup(&[Edge::Field("early")]), one_range(0..4));
+    assert_eq!(directory.lookup(&[Edge::Field("tail")]), one_range(8..9));
+
+    let blob = build().finish_prefix(8).expect("prefix of eight rows");
+    let directory = Directory::parse(&blob, COLUMN, 8).expect("parse prefix");
+    assert_eq!(directory.segment_count(), 2);
+    assert_eq!(directory.lookup(&[Edge::Field("tail")]), Some(Vec::new()));
+}
+
+#[test]
+fn finish_prefix_rejects_out_of_range_rows() {
+    let rows = vec![vec![field("a")]; 2];
+    let build = || {
+        let mut builder = Builder::new(COLUMN, 4, BUDGET).expect("builder");
+        push_rows(&mut builder, &rows);
+        builder
+    };
+    assert!(build().finish_prefix(0).is_none());
+    assert!(build().finish_prefix(3).is_none());
+    assert!(build().finish_prefix(2).is_some());
+
+    let mut builder = Builder::new(COLUMN, 4, BUDGET).expect("builder");
+    assert!(builder.child(1, Edge::Field("a")).is_none());
+    assert!(builder.finish_prefix(1).is_none());
 }

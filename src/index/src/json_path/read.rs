@@ -19,14 +19,14 @@ use std::ops::Range;
 
 use roaring::RoaringBitmap;
 
-use super::Edge;
-use super::format;
-use super::format::{Header, NodeRecord, POSTING_CRC_LEN};
+use crate::json_path::Edge;
+use crate::json_path::format;
+use crate::json_path::format::{Header, NodeRecord, POSTING_CRC_LEN};
 
 // Bound decoded segment vectors, output range vectors, and roaring scratch.
 // A lookup can hold two roaring postings or one posting and an output at once.
 const MAX_DECODE_BYTES: usize = 8 * 1024 * 1024;
-const MAX_DECODE_SEGMENTS: usize = MAX_DECODE_BYTES / std::mem::size_of::<u32>();
+pub(crate) const MAX_DECODE_SEGMENTS: usize = MAX_DECODE_BYTES / std::mem::size_of::<u32>();
 const MAX_RANGES: usize = MAX_DECODE_BYTES / std::mem::size_of::<Range<u64>>();
 
 #[cfg(test)]
@@ -94,9 +94,8 @@ enum Segments {
     Set(Vec<u32>),
 }
 
-/// A posting used for checking a parent-child relation without expanding ALL
-/// or allocating a segment vector for a dense ancestor.
-enum Posting<'a> {
+/// A validated posting of one node.
+pub(crate) enum Posting<'a> {
     All,
     Single(u32),
     Bitset(&'a [u8]),
@@ -113,7 +112,8 @@ impl Posting<'_> {
         }
     }
 
-    fn cardinality(&self, segment_count: u32) -> u64 {
+    /// Number of segments the posting holds.
+    pub(crate) fn cardinality(&self, segment_count: u32) -> u64 {
         match self {
             Self::All => u64::from(segment_count),
             Self::Single(_) => 1,
@@ -122,7 +122,32 @@ impl Posting<'_> {
         }
     }
 
-    fn is_subset_of(&self, parent: &Self, segment_count: u32) -> bool {
+    /// Calls `visit` for every segment of the posting in ascending order.
+    pub(crate) fn for_each_segment(
+        &self,
+        segment_count: u32,
+        mut visit: impl FnMut(u32) -> Option<()>,
+    ) -> Option<()> {
+        match self {
+            Self::All => {
+                for segment in 0..segment_count {
+                    visit(segment)?;
+                }
+                Some(())
+            }
+            Self::Single(segment) => visit(*segment),
+            Self::Bitset(bits) => bitset_segments_try(bits, segment_count, visit),
+            Self::Roaring(bitmap) => {
+                for segment in bitmap {
+                    visit(segment)?;
+                }
+                Some(())
+            }
+        }
+    }
+
+    /// Whether every segment of this posting is also in `parent`.
+    pub(crate) fn is_subset_of(&self, parent: &Self, segment_count: u32) -> bool {
         match (self, parent) {
             (_, Self::All) => true,
             (Self::All, _) => parent.cardinality(segment_count) == u64::from(segment_count),
@@ -360,7 +385,7 @@ impl<'a> Directory<'a> {
     }
 
     /// Field name of dictionary key `key`.
-    pub(super) fn field_key(&self, key: u32) -> Option<&'a [u8]> {
+    pub(crate) fn field_key(&self, key: u32) -> Option<&'a [u8]> {
         let start = usize::try_from(
             self.header
                 .widths
@@ -378,7 +403,8 @@ impl<'a> Directory<'a> {
         self.field_keys.get(start..end)
     }
 
-    fn node(&self, node: u32) -> Option<NodeRecord> {
+    /// Record of `node`.
+    pub(crate) fn node(&self, node: u32) -> Option<NodeRecord> {
         if node >= self.header.node_count {
             return None;
         }
@@ -421,7 +447,8 @@ impl<'a> Directory<'a> {
         Some(child.is_subset_of(&parent, self.header.segment_count))
     }
 
-    fn posting(&self, record: &NodeRecord) -> Option<Posting<'a>> {
+    /// Validates the posting of `record` and returns its decoded form.
+    pub(crate) fn posting(&self, record: &NodeRecord) -> Option<Posting<'a>> {
         match record.posting {
             format::POSTING_ALL => {
                 inline_all(record, self.header.segment_count)?;
@@ -491,6 +518,31 @@ impl<'a> Directory<'a> {
         }
         Some(payload)
     }
+
+    /// Column this directory indexes.
+    pub(crate) fn column_id(&self) -> u32 {
+        self.header.column_id
+    }
+
+    /// Rows covered by this index.
+    pub(crate) fn total_rows(&self) -> u64 {
+        self.header.total_rows
+    }
+
+    /// Rows per segment.
+    pub(crate) fn granularity(&self) -> u32 {
+        self.header.granularity
+    }
+
+    /// Number of segments needed to cover the rows.
+    pub(crate) fn segment_count(&self) -> u32 {
+        self.header.segment_count
+    }
+
+    /// Whether the posting bodies are present and verified.
+    pub(crate) fn has_postings(&self) -> bool {
+        self.postings_usable
+    }
 }
 
 /// Checks that `record` inlines a `POSTING_ALL`, which needs no body.
@@ -532,6 +584,19 @@ fn compare_edge(kind: u8, key: &[u8], edge: Edge<'_>) -> Ordering {
 /// Calls `visit` for every segment of a bitset payload, which must be a
 /// non-empty subset of `segment_count` segments.
 fn bitset_segments(payload: &[u8], segment_count: u32, mut visit: impl FnMut(u32)) -> Option<()> {
+    bitset_segments_try(payload, segment_count, |segment| {
+        visit(segment);
+        Some(())
+    })
+}
+
+/// Calls `visit` for every segment of a bitset payload, stopping when `visit`
+/// returns `None`.
+fn bitset_segments_try(
+    payload: &[u8],
+    segment_count: u32,
+    mut visit: impl FnMut(u32) -> Option<()>,
+) -> Option<()> {
     if payload.len() != (segment_count as usize).div_ceil(8) || payload.len() > MAX_DECODE_BYTES {
         return None;
     }
@@ -549,7 +614,7 @@ fn bitset_segments(payload: &[u8], segment_count: u32, mut visit: impl FnMut(u32
                 return None;
             }
             seen = true;
-            visit(segment as u32);
+            visit(segment as u32)?;
         }
     }
     seen.then_some(())
@@ -798,14 +863,6 @@ impl<'a> Directory<'a> {
         true
     }
 
-    /// Whether the posting bodies are present and verified.
-    ///
-    /// A lookup needs them for dense encodings and for consistency checks on
-    /// dense ancestors of a path.
-    pub(super) fn has_postings(&self) -> bool {
-        self.postings_usable
-    }
-
     /// Byte ranges of the sections of the blob this directory describes.
     pub(super) fn layout(&self) -> BlobLayout {
         let header = &self.header;
@@ -814,21 +871,6 @@ impl<'a> Directory<'a> {
             header: 0..format::HEADER_LEN,
             postings: node_end..node_end + header.postings_len as usize,
         }
-    }
-
-    /// Rows covered by this index.
-    pub(super) fn total_rows(&self) -> u64 {
-        self.header.total_rows
-    }
-
-    /// Rows per segment.
-    pub(super) fn granularity(&self) -> u32 {
-        self.header.granularity
-    }
-
-    /// Number of segments needed to cover the rows.
-    pub(super) fn segment_count(&self) -> u32 {
-        self.header.segment_count
     }
 
     /// Number of trie nodes, including the root.

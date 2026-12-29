@@ -116,15 +116,22 @@ impl PlannedIndex for BloomPlan {
             .filter(|(target, _)| !context.should_skip(IndexKind::Bloom, target))
             .cloned()
             .collect();
-        BloomFilterIndexer::new_with_targets(
+        let budget = self.config.mem_threshold_on_create();
+        let Some(mut creator) = BloomFilterIndexer::new_with_targets(
             context.output.file_id(),
             context.metadata,
             context.intermediate_manager.clone(),
-            self.config.mem_threshold_on_create(),
+            budget,
             targets,
         )
-        .map(|creator| creator.map(|c| Box::new(c) as Box<dyn IndexCreator>))
-        .map_err(BoxedError::new)
+        .map_err(BoxedError::new)?
+        else {
+            return Ok(None);
+        };
+        creator
+            .reuse_path_prefix(context, &self.targets, budget)
+            .await;
+        Ok(Some(Box::new(creator)))
     }
 
     fn is_current(&self, file: &FileMeta, context: &PlanContext<'_>) -> bool {

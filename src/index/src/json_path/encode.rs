@@ -22,8 +22,8 @@ use std::collections::HashMap;
 
 use roaring::RoaringBitmap;
 
-use super::format;
-use super::format::{Width, Widths};
+use crate::json_path::format;
+use crate::json_path::format::{Width, Widths};
 
 /// One node of the trie to emit, in breadth-first order.
 pub(crate) struct OutNode {

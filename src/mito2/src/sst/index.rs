@@ -560,6 +560,9 @@ impl Drop for IndexMemoryUsage {
 
 #[async_trait::async_trait]
 pub trait IndexerBuilder {
+    /// A subsequent SST no longer starts at input row zero.
+    fn on_rollover(&mut self) {}
+
     /// Builds an indexer for the physical SST file.
     async fn build(
         &self,
@@ -596,6 +599,12 @@ impl IndexerBuilderImpl {
 
 #[async_trait::async_trait]
 impl IndexerBuilder for IndexerBuilderImpl {
+    fn on_rollover(&mut self) {
+        if let Some(inputs) = &mut self.index_build_inputs {
+            inputs.ordered_path_inputs = Arc::default();
+        }
+    }
+
     /// Sanity check for arguments and create a new [Indexer] if arguments are valid.
     async fn build(
         &self,
@@ -646,6 +655,10 @@ impl IndexerBuilderImpl {
                 .index_build_inputs
                 .as_ref()
                 .map_or(&self.puffin_manager, |inputs| &inputs.input_puffin_manager),
+            ordered_path_inputs: self
+                .index_build_inputs
+                .as_ref()
+                .map_or(&[], |inputs| &inputs.ordered_path_inputs),
             can_merge_inputs: self
                 .index_build_inputs
                 .as_ref()
@@ -1156,6 +1169,7 @@ impl IndexBuildTask {
         let builder = Arc::make_mut(&mut self.indexer_builder);
         let output_rows = (current_file_meta.num_rows != 0).then_some(current_file_meta.num_rows);
         if let Some(inputs) = &mut builder.index_build_inputs {
+            inputs.ordered_path_inputs = Arc::default();
             inputs.plan = plan;
             inputs.inputs = vec![current_file.clone()].into();
             inputs.output_rows = output_rows;
@@ -1164,6 +1178,7 @@ impl IndexBuildTask {
                 plan,
                 inputs: vec![current_file.clone()].into(),
                 input_puffin_manager: self.access_layer.build_puffin_manager(),
+                ordered_path_inputs: Default::default(),
                 can_merge_inputs: self
                     .target_region_metadata
                     .partition_expr
@@ -3084,6 +3099,7 @@ mod tests {
             plan: Arc::new(plan),
             inputs: Arc::from([]),
             input_puffin_manager: builder.puffin_manager.clone(),
+            ordered_path_inputs: Default::default(),
             can_merge_inputs: false,
             memory_limit: Some(16),
         });
@@ -3157,6 +3173,7 @@ mod tests {
                 plan: Arc::new(plan),
                 inputs: Arc::from([]),
                 input_puffin_manager: builder.puffin_manager.clone(),
+                ordered_path_inputs: Default::default(),
                 can_merge_inputs: false,
                 memory_limit: operation_limit,
             });
@@ -5546,6 +5563,7 @@ mod tests {
                 plan: Arc::new(plan),
                 inputs: vec![file.clone()].into(),
                 input_puffin_manager: builder.puffin_manager.clone(),
+                ordered_path_inputs: Default::default(),
                 can_merge_inputs: false,
                 memory_limit: None,
             });

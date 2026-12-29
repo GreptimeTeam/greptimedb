@@ -18,7 +18,9 @@ use std::sync::Arc;
 use arrow_schema::extension::ExtensionType;
 use datatypes::arrow::datatypes::{DataType as ArrowDataType, Field, Schema, SchemaRef};
 use datatypes::arrow::record_batch::RecordBatch;
-use datatypes::extension::json::{JSON2_REMAINDER_FIELD_NAME, Json2ExtensionType, JsonMetadata};
+use datatypes::extension::json::{
+    JSON2_REMAINDER_FIELD_NAME, Json2ExtensionType, Json2PhysicalLayout, JsonMetadata,
+};
 use datatypes::json::{
     JSON2_DEFAULT_MAX_AUTO_EXPANDED_PATHS, JsonSettings, JsonTypeHint, TypeHintMismatchPolicy,
 };
@@ -350,6 +352,88 @@ fn select_dynamic_hints(
         .collect()
 }
 
+/// Whether the footer proves every JSON2 field has the exact output id and physical layout.
+pub(super) fn json2_footer_matches_output_layout(
+    metadata: &RegionMetadataRef,
+    plans: &Json2RewritePlans,
+    parquet_metadata: &ParquetMetaData,
+) -> bool {
+    use crate::sst::PARQUET_FIELD_ID_KEY;
+
+    let file = parquet_metadata.file_metadata();
+    let Ok(schema) = parquet_to_arrow_schema(file.schema_descr(), file.key_value_metadata()) else {
+        return false;
+    };
+    let parquet_fields = file.schema_descr().root_schema().get_fields();
+    for column in metadata
+        .column_metadatas
+        .iter()
+        .filter(|column| column.column_schema.data_type.is_json2())
+    {
+        let name = &column.column_schema.name;
+        let Some(plan) = plans.get(name) else {
+            return false;
+        };
+        let expected_type =
+            json2_physical_data_type_with_strings(&plan.target_layout, plan.strings);
+
+        let mut parquet_matches = parquet_fields.iter().filter(|field| field.name() == name);
+        let Some(parquet_field) = parquet_matches.next() else {
+            return false;
+        };
+        if parquet_matches.next().is_some() {
+            return false;
+        }
+        let basic_info = parquet_field.get_basic_info();
+        if !basic_info.has_id() || u32::try_from(basic_info.id()).ok() != Some(column.column_id) {
+            return false;
+        }
+
+        let mut arrow_matches = schema.fields().iter().filter(|field| field.name() == name);
+        let Some(field) = arrow_matches.next() else {
+            return false;
+        };
+        if arrow_matches.next().is_some()
+            || !Json2PhysicalLayout::try_from_root(field).is_ok_and(|layout| layout.is_version_2())
+        {
+            return false;
+        }
+        if field
+            .metadata()
+            .get(PARQUET_FIELD_ID_KEY)
+            .and_then(|id| id.parse::<u32>().ok())
+            != Some(column.column_id)
+        {
+            return false;
+        }
+        if !same_json2_physical_layout(field.data_type(), &expected_type) {
+            return false;
+        }
+    }
+    true
+}
+
+fn same_json2_physical_layout(actual: &ArrowDataType, expected: &ArrowDataType) -> bool {
+    let same_field = |actual: &Field, expected: &Field| {
+        actual.name() == expected.name()
+            && actual.is_nullable() == expected.is_nullable()
+            && same_json2_physical_layout(actual.data_type(), expected.data_type())
+    };
+    match (actual, expected) {
+        (ArrowDataType::Struct(actual), ArrowDataType::Struct(expected)) => {
+            actual.len() == expected.len()
+                && actual
+                    .iter()
+                    .zip(expected.iter())
+                    .all(|(actual, expected)| same_field(actual.as_ref(), expected.as_ref()))
+        }
+        (ArrowDataType::List(actual), ArrowDataType::List(expected)) => {
+            same_field(actual.as_ref(), expected.as_ref())
+        }
+        _ => actual == expected,
+    }
+}
+
 /// Replaces JSON2 physical field types according to the computed rewrite plans.
 pub(crate) fn rewrite_json2_schema(schema: &SchemaRef, plans: &Json2RewritePlans) -> SchemaRef {
     if plans.is_empty() {
@@ -426,9 +510,7 @@ pub(crate) fn rewrite_json2_batch(
 
 #[cfg(test)]
 mod tests {
-    use datatypes::extension::json::{
-        JSON2_REMAINDER_FIELD_NAME, Json2PhysicalLayout, JsonMetadata,
-    };
+    use datatypes::extension::json::{JSON2_REMAINDER_FIELD_NAME, JsonMetadata};
     use datatypes::json::JsonTypeHint;
     use datatypes::prelude::{ConcreteDataType, DataType};
     use datatypes::schema::ColumnSchema;
