@@ -21,7 +21,7 @@ ADMIN FLUSH_TABLE('bound_dim');
 SET query.parallelism = 4;
 
 -- SQLNESS PROTOCOL MYSQL
-SHOW VARIABLES query.enable_join_scan_bounds;
+SHOW VARIABLES query.experimental_enable_join_scan_bounds;
 
 -- The default plan keeps the original build input.
 -- SQLNESS PROTOCOL MYSQL
@@ -35,10 +35,10 @@ SELECT f.v, d.weight FROM bound_fact f JOIN bound_dim d
 ON f.fact_key = d.dim_key WHERE d.ts >= 9000 ORDER BY f.v;
 
 -- SQLNESS PROTOCOL MYSQL
-SET query.enable_join_scan_bounds = true;
+SET query.experimental_enable_join_scan_bounds = true;
 
 -- SQLNESS PROTOCOL MYSQL
-SHOW VARIABLES query.enable_join_scan_bounds;
+SHOW VARIABLES query.experimental_enable_join_scan_bounds;
 
 -- SQLNESS PROTOCOL MYSQL
 -- SQLNESS REPLACE (peers=.*) peers=REDACTED
@@ -49,21 +49,6 @@ ON f.fact_key = d.dim_key WHERE d.ts >= 9000;
 -- SQLNESS PROTOCOL MYSQL
 SELECT f.v, d.weight FROM bound_fact f JOIN bound_dim d
 ON f.fact_key = d.dim_key WHERE d.ts >= 9000 ORDER BY f.v;
-
--- SQLNESS PROTOCOL MYSQL
-SET datafusion.optimizer.join_reordering = false;
-
--- SQLNESS PROTOCOL MYSQL
-SHOW VARIABLES datafusion.optimizer.join_reordering;
-
--- SQLNESS PROTOCOL MYSQL
--- SQLNESS REPLACE (peers=.*) peers=REDACTED
--- SQLNESS REPLACE (partitioning=.*) partitioning=REDACTED
-EXPLAIN SELECT f.v, d.weight FROM bound_fact f JOIN bound_dim d
-ON f.fact_key = d.dim_key WHERE d.ts >= 9000;
-
--- SQLNESS PROTOCOL MYSQL
-SET datafusion.optimizer.join_reordering = true;
 
 -- Altering the smaller right table changes its schema version metadata (`greptime:version`).
 -- Swapping an unprojected `SELECT *` join must preserve the original join schema metadata.
@@ -98,7 +83,7 @@ SELECT * FROM bound_ver_l JOIN bound_ver_r
 ON lk = rk WHERE rts >= 9000 ORDER BY lv;
 
 -- SQLNESS PROTOCOL MYSQL
-SET query.enable_join_scan_bounds = false;
+SET query.experimental_enable_join_scan_bounds = false;
 
 DROP TABLE bound_ver_l;
 

@@ -429,7 +429,7 @@ fn is_candidate_hash_join(join_type: JoinType, has_equijoin_keys: bool, null_awa
 }
 
 /// Locates a single [`MergeScanLogicalPlan`] occurrence under local Frontend unary wrappers
-/// (`Projection`, `Filter`, `SubqueryAlias`, `Sort`, `Limit`, `Repartition`).
+/// (`Projection`, `SubqueryAlias`, `Sort`, `Limit`, `Repartition`, `MergeSort`).
 fn find_side_merge_scan(
     mut plan: &LogicalPlan,
     deadline: Instant,
@@ -442,7 +442,6 @@ fn find_side_merge_scan(
             LogicalPlan::Projection(proj) if !proj.expr.iter().any(expr_contains_unnest) => {
                 plan = &proj.input;
             }
-            LogicalPlan::Filter(filter) => plan = &filter.input,
             LogicalPlan::SubqueryAlias(alias) => plan = &alias.input,
             LogicalPlan::Sort(sort) => plan = &sort.input,
             LogicalPlan::Limit(limit)
@@ -1346,7 +1345,28 @@ mod tests {
         )
         .with_remote_dyn_filter_producer_id(RemoteDynFilterProducerId::new(2))
         .into_logical_plan();
-        let self_join = LogicalPlanBuilder::from(left_scan)
+        let self_join = LogicalPlanBuilder::from(left_scan.clone())
+            .alias("e1")
+            .unwrap()
+            .join(
+                LogicalPlanBuilder::from(right_scan.clone())
+                    .alias("e2")
+                    .unwrap()
+                    .build()
+                    .unwrap(),
+                JoinType::Inner,
+                (vec!["e1.host"], vec!["e2.host"]),
+                None,
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+
+        // A local Filter above a MergeScan becomes FilterExec, which blocks ReorderPartitionedJoin,
+        // so scan bounds must skip collection instead of issuing unused RPCs.
+        let locally_filtered_join = LogicalPlanBuilder::from(left_scan)
+            .filter(col("host").is_not_null())
+            .unwrap()
             .alias("e1")
             .unwrap()
             .join(
@@ -1362,6 +1382,7 @@ mod tests {
             .unwrap()
             .build()
             .unwrap();
+        assert!(build_join_scan_bounds_query_scope(&locally_filtered_join, &state).is_none());
 
         // Both an absent extension and the default options must skip planning RPCs.
         let unset = SessionStateBuilder::new().with_config(cfg.clone()).build();

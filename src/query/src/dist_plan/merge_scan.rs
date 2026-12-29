@@ -6199,8 +6199,9 @@ mod tests {
         assert_eq!(stats.num_rows, Precision::Absent);
         assert_eq!(stats.total_byte_size, Precision::Absent);
 
-        // 2. With `LIMIT 20` across 3 regions (structural bound = 60), `min(120, 60) == 60`,
-        // and missing bounds (`None`, e.g. partial region failure or read fence) falls back to `60`.
+        // 2. With `LIMIT 20` across 3 regions (structural bound = 60), `join_row_bound()`
+        // tightens `120` to `min(120, 60) == 60`. When bounds are missing (`None`), the
+        // statistics keep `Inexact(60)` while `join_row_bound()` returns `None`.
         let limited_scan = LogicalPlanBuilder::from(base_scan.clone())
             .limit(0, Some(20))
             .unwrap()

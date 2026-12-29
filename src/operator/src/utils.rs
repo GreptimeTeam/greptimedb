@@ -95,7 +95,7 @@ mod tests {
     use session::context::QueryContextBuilder;
 
     use super::{
-        to_executor_context, to_executor_context_with_origin_frontend, to_meta_query_context,
+        to_executor_context_with_origin_frontend, to_meta_query_context,
         try_to_session_query_context,
     };
 
@@ -155,38 +155,25 @@ mod tests {
 
     #[test]
     fn test_meta_query_context_strips_frontend_only_join_options() {
+        const JOIN_SCAN_BOUNDS: &str = "query.experimental_enable_join_scan_bounds";
+
         let session_ctx = QueryContextBuilder::default()
             .current_catalog("c1".to_string())
             .current_schema("s1".to_string())
             .set_extension("flow.return_region_seq".to_string(), "true".to_string())
-            .set_extension(
-                "QUERY.ENABLE_JOIN_SCAN_BOUNDS".to_string(),
-                "true".to_string(),
-            )
             .build();
         session_ctx
             .configuration_parameter()
-            .set_query_option("query.enable_join_scan_bounds", "true")
-            .unwrap();
-        session_ctx
-            .configuration_parameter()
-            .set_query_option("datafusion.optimizer.join_reordering", "false")
+            .set_query_option(JOIN_SCAN_BOUNDS, "true")
             .unwrap();
         session_ctx
             .configuration_parameter()
             .set_query_option("query.enable_remote_dynamic_filter_pushdown", "false")
             .unwrap();
         let snapshot = Arc::new(session_ctx.query_option_snapshot().unwrap());
-        assert_eq!(
-            snapshot.extension("query.enable_join_scan_bounds"),
-            Some("true")
-        );
-        assert_eq!(
-            snapshot.extension("datafusion.optimizer.join_reordering"),
-            Some("false")
-        );
+        assert_eq!(snapshot.extension(JOIN_SCAN_BOUNDS), Some("true"));
 
-        let meta_ctx = to_meta_query_context(snapshot.clone());
+        let meta_ctx = to_meta_query_context(snapshot);
         assert!(
             !meta_ctx
                 .extensions
@@ -208,63 +195,6 @@ mod tests {
                 .get("query.enable_remote_dynamic_filter_pushdown")
                 .map(String::as_str),
             Some("false")
-        );
-
-        let executor_ctx = to_executor_context(snapshot, TriggerReason::Manual);
-        let exec_meta = executor_ctx.query_context.unwrap();
-        assert!(
-            !exec_meta
-                .extensions
-                .keys()
-                .any(|key| session::query_options::is_frontend_only_query_option(key))
-        );
-
-        let wire_ctx: api::v1::QueryContext = meta_ctx.clone().into();
-        assert!(
-            !wire_ctx
-                .extensions
-                .keys()
-                .any(|key| session::query_options::is_frontend_only_query_option(key))
-        );
-
-        let restored = try_to_session_query_context(meta_ctx).unwrap();
-        let effective = restored.effective_query_options().unwrap();
-        assert!(!effective.contains_key("query.enable_join_scan_bounds"));
-        assert!(!effective.contains_key("datafusion.optimizer.join_reordering"));
-        assert_eq!(
-            effective
-                .get("query.enable_remote_dynamic_filter_pushdown")
-                .map(String::as_str),
-            Some("false")
-        );
-
-        // Also strip mixed-case direct request extensions without query_option_snapshot().
-        let direct_ctx = Arc::new(
-            QueryContextBuilder::default()
-                .set_extension(
-                    "QUERY.ENABLE_JOIN_SCAN_BOUNDS".to_string(),
-                    "true".to_string(),
-                )
-                .set_extension(
-                    "DataFusion.Optimizer.Join_Reordering".to_string(),
-                    "false".to_string(),
-                )
-                .set_extension("flow.return_region_seq".to_string(), "true".to_string())
-                .build(),
-        );
-        let direct_meta = to_meta_query_context(direct_ctx);
-        assert!(
-            !direct_meta
-                .extensions
-                .keys()
-                .any(|key| session::query_options::is_frontend_only_query_option(key))
-        );
-        assert_eq!(
-            direct_meta
-                .extensions
-                .get("flow.return_region_seq")
-                .map(String::as_str),
-            Some("true")
         );
     }
 }

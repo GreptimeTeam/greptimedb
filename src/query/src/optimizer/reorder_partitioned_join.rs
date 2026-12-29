@@ -17,7 +17,6 @@ use std::sync::Arc;
 use arrow_schema::SchemaRef;
 use datafusion::config::ConfigOptions;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
-use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::expressions::Column;
 use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
 use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
@@ -72,9 +71,7 @@ fn reorder_join(plan: Arc<dyn ExecutionPlan>) -> Result<Transformed<Arc<dyn Exec
     {
         let original_schema = join.schema();
         let swapped = join.swap_inputs(PartitionMode::Partitioned)?;
-        let Some(preserved) = preserve_join_schema(swapped, &original_schema)? else {
-            return Ok(Transformed::no(plan));
-        };
+        let preserved = preserve_join_schema(swapped, &original_schema)?;
         return Ok(Transformed::yes(preserved));
     }
     Ok(Transformed::no(plan))
@@ -90,13 +87,9 @@ fn reorder_join(plan: Arc<dyn ExecutionPlan>) -> Result<Transformed<Arc<dyn Exec
 fn preserve_join_schema(
     swapped: Arc<dyn ExecutionPlan>,
     expected_schema: &SchemaRef,
-) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-    let swapped_schema = swapped.schema();
-    if swapped_schema.as_ref() == expected_schema.as_ref() {
-        return Ok(Some(swapped));
-    }
-    if swapped_schema.fields() != expected_schema.fields() {
-        return Ok(None);
+) -> Result<Arc<dyn ExecutionPlan>> {
+    if swapped.schema().as_ref() == expected_schema.as_ref() {
+        return Ok(swapped);
     }
 
     let projection = if let Some(proj) = swapped.downcast_ref::<ProjectionExec>() {
@@ -118,21 +111,12 @@ fn preserve_join_schema(
         ProjectionExec::try_new_with_schema_metadata(exprs, swapped, expected_schema.as_ref())?
     };
 
-    if projection.schema().as_ref() != expected_schema.as_ref() {
-        return Ok(None);
-    }
-    Ok(Some(Arc::new(projection)))
+    Ok(Arc::new(projection))
 }
 
 /// Only follow operators that preserve rows or impose an explicit cap.
 /// In particular, a residual FilterExec makes the scan sizes incomparable.
-#[expect(
-    deprecated,
-    reason = "older plans can still contain CoalesceBatchesExec"
-)]
 fn row_bound(mut plan: &Arc<dyn ExecutionPlan>) -> Option<usize> {
-    use datafusion::physical_plan::coalesce_batches::CoalesceBatchesExec;
-
     let mut cap = usize::MAX;
     loop {
         if let Some(scan) = plan.downcast_ref::<MergeScanExec>() {
@@ -145,15 +129,11 @@ fn row_bound(mut plan: &Arc<dyn ExecutionPlan>) -> Option<usize> {
             if let Some(fetch) = limit.fetch() {
                 cap = cap.min(fetch);
             }
-        } else if plan.is::<LocalLimitExec>()
-            || plan.is::<SortExec>()
-            || plan.is::<CoalescePartitionsExec>()
-            || plan.is::<CoalesceBatchesExec>()
-            || plan.is::<MergeSortExec>()
+        } else if plan.is::<LocalLimitExec>() || plan.is::<SortExec>() || plan.is::<MergeSortExec>()
         {
             // Local limits and partition-preserving TopK apply fetch independently;
-            // single-partition merges (CoalescePartitionsExec, MergeSortExec) have
-            // partition_count() == 1 so their fetch is a global cap.
+            // MergeSortExec merges into a single partition (partition_count() == 1),
+            // so its fetch is a global cap.
             if let Some(fetch) = plan.fetch()
                 && let Some(total) = fetch.checked_mul(plan.output_partitioning().partition_count())
             {

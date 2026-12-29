@@ -36,7 +36,7 @@ const QUERY_OPTIONS: &[(&str, &[&str])] = &[
     // TODO(narthex-merge): drop the public alias once the native route is GA.
     ("query.experimental_native_promql", &[]),
     ("query.experimental_slice_agg_cache", &[]),
-    ("query.enable_join_scan_bounds", &[]),
+    ("query.experimental_enable_join_scan_bounds", &[]),
 ];
 
 /// DataFusion optimizer options accepted as query options. Each one is part of the public
@@ -47,7 +47,6 @@ const DATAFUSION_OPTIMIZER_OPTIONS: &[&str] = &[
     "datafusion.optimizer.enable_topk_dynamic_filter_pushdown",
     "datafusion.optimizer.enable_aggregate_dynamic_filter_pushdown",
     "datafusion.optimizer.filter_null_join_keys",
-    "datafusion.optimizer.join_reordering",
 ];
 
 /// Returns a canonical query option alias or a supported DataFusion optimizer option name.
@@ -72,10 +71,7 @@ pub fn reported_query_options() -> impl Iterator<Item = &'static str> {
 /// stripped from outgoing wire [`api::v1::QueryContext::extensions`] so mixed-version
 /// Datanodes never reject unknown Frontend-only options.
 pub fn is_frontend_only_query_option(key: &str) -> bool {
-    matches!(
-        key.to_ascii_lowercase().as_str(),
-        "query.enable_join_scan_bounds" | "datafusion.optimizer.join_reordering"
-    )
+    key.eq_ignore_ascii_case("query.experimental_enable_join_scan_bounds")
 }
 
 /// Maximum query parallelism accepted through public query-option inputs.
@@ -185,6 +181,14 @@ mod tests {
             parse_query_option(
                 "datafusion.optimizer.max_passes",
                 "7",
+                MAX_PUBLIC_PARALLELISM
+            )
+            .is_err()
+        );
+        assert!(
+            parse_query_option(
+                "datafusion.optimizer.join_reordering",
+                "false",
                 MAX_PUBLIC_PARALLELISM
             )
             .is_err()

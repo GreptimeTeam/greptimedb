@@ -533,7 +533,9 @@ impl QueryEngineState {
                     enabled: enabled == "true",
                 });
         }
-        if let Some(enabled) = options.get(crate::options::QUERY_ENABLE_JOIN_SCAN_BOUNDS) {
+        if let Some(enabled) =
+            options.get(crate::options::QUERY_EXPERIMENTAL_ENABLE_JOIN_SCAN_BOUNDS)
+        {
             let extensions = &mut state.config_mut().options_mut().extensions;
             let mut bounds = extensions
                 .get::<crate::dist_plan::JoinScanBoundsOptions>()

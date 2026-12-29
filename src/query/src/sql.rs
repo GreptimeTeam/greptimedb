@@ -936,7 +936,7 @@ fn query_option_value(context: &crate::QueryEngineContext, canonical: &str) -> R
             .get::<crate::options::SliceAggCacheExtension>()
             .is_some_and(|options| options.enabled)
             .to_string(),
-        "query.enable_join_scan_bounds" => context
+        "query.experimental_enable_join_scan_bounds" => context
             .state()
             .config_options()
             .extensions
@@ -2094,8 +2094,8 @@ mod test {
     }
 
     #[test]
-    fn test_show_enable_join_scan_bounds() {
-        const JOIN_SCAN_BOUNDS: &str = "query.enable_join_scan_bounds";
+    fn test_show_experimental_enable_join_scan_bounds() {
+        const JOIN_SCAN_BOUNDS: &str = "query.experimental_enable_join_scan_bounds";
         let engine = native_promql_engine(false);
         let query_ctx = Arc::new(QueryContextBuilder::default().build());
         assert_eq!(

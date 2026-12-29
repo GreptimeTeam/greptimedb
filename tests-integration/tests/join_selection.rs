@@ -22,11 +22,12 @@ use common_recordbatch::{RecordBatch, util};
 use datafusion::common::JoinType;
 use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
 use datafusion::physical_plan::{ExecutionPlan, StatisticsArgs, StatisticsContext};
+use datatypes::arrow::array::{Array, Int64Array};
 use datatypes::arrow::util::pretty::pretty_format_batches;
 use frontend::instance::Instance;
 use mito2::config::MitoConfig;
 use query::dist_plan::MergeScanExec;
-use query::options::QUERY_ENABLE_JOIN_SCAN_BOUNDS as BOUNDS;
+use query::options::QUERY_EXPERIMENTAL_ENABLE_JOIN_SCAN_BOUNDS as BOUNDS;
 use query::parser::QueryLanguageParser;
 use query::physical_wrapper::{PhysicalPlanWrapper, PhysicalPlanWrapperRef};
 use servers::query_handler::sql::SqlQueryHandler;
@@ -56,20 +57,27 @@ async fn exec_sql(instance: &Arc<Instance>, sql: &str) {
     let _ = exec_sql_with_ctx(instance, sql, QueryContext::arc()).await;
 }
 
-async fn query_pretty_rows(instance: &Arc<Instance>, sql: &str, ctx: QueryContextRef) -> String {
+async fn query_batches(
+    instance: &Arc<Instance>,
+    sql: &str,
+    ctx: QueryContextRef,
+) -> Vec<RecordBatch> {
     let output = exec_sql_with_ctx(instance, sql, ctx).await;
-    let batches = match output.data {
+    match output.data {
         OutputData::RecordBatches(batches) => batches.take(),
         OutputData::Stream(stream) => util::collect(stream).await.unwrap(),
         other => panic!("unexpected output for {sql}: {other:?}"),
-    };
-    pretty_rows(batches)
+    }
 }
 
-fn pretty_rows(batches: Vec<RecordBatch>) -> String {
+async fn query_pretty_rows(instance: &Arc<Instance>, sql: &str, ctx: QueryContextRef) -> String {
+    pretty_rows(&query_batches(instance, sql, ctx).await)
+}
+
+fn pretty_rows(batches: &[RecordBatch]) -> String {
     let df_batches: Vec<_> = batches
-        .into_iter()
-        .map(|b| b.into_df_record_batch())
+        .iter()
+        .map(|b| b.df_record_batch().clone())
         .collect();
     pretty_format_batches(&df_batches).unwrap().to_string()
 }
@@ -286,7 +294,7 @@ async fn test_distributed_join_selection_heterogeneous_and_self_join_flip() {
         (
             &[
                 (BOUNDS, "true"),
-                ("datafusion.optimizer.join_reordering", "false"),
+                ("datafusion.optimizer.filter_null_join_keys", "true"),
             ],
             PartitionMode::Partitioned,
         ),
@@ -436,6 +444,15 @@ async fn test_distributed_join_selection_heterogeneous_and_self_join_flip() {
     // `ReorderPartitionedJoin` must traverse `MergeSortExec` so the smaller sorted
     // right side flips to the build input (`RIGHT JOIN` -> `LEFT JOIN`) instead of
     // paying for scan-bound RPCs without reordering.
+    // Add an unmatched `dim_narrow` key so the result check catches a swapped join
+    // dropping unmatched outer rows.
+    exec_sql(
+        fe,
+        "INSERT INTO dim_narrow (host, ts, weight) VALUES ('u99', 50002, 50)",
+    )
+    .await;
+    exec_sql(fe, "ADMIN FLUSH_TABLE('dim_narrow')").await;
+
     let merge_sort_sql = "SELECT f.host, f.val, d.weight
         FROM fact_wide f
         RIGHT JOIN (
@@ -479,16 +496,38 @@ async fn test_distributed_join_selection_heterogeneous_and_self_join_flip() {
     assert_eq!(ms_left[0].table().table_name, "dim_narrow");
     assert_eq!(
         ms_left[0].resolved_scan_bounds().map(|b| b.max_rows),
-        Some(4)
+        Some(5)
     );
     assert_eq!(ms_right[0].table().table_name, "fact_wide");
     assert_eq!(
         ms_right[0].resolved_scan_bounds().map(|b| b.max_rows),
         Some(402)
     );
+    let ms_on_batches = query_batches(fe, merge_sort_sql, ms_on_ctx).await;
+    let ms_off_batches = query_batches(fe, merge_sort_sql, ms_off_ctx).await;
+    let ms_on_pretty = pretty_rows(&ms_on_batches);
+    assert_eq!(ms_on_pretty, pretty_rows(&ms_off_batches));
+    let mut unmatched_rows = 0;
+    for batch in &ms_on_batches {
+        let df_batch = batch.df_record_batch();
+        let hosts = df_batch.column(0);
+        let vals = df_batch.column(1);
+        let weights = df_batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("expected Int64 weight column");
+        for row in 0..df_batch.num_rows() {
+            if !weights.is_null(row) && weights.value(row) == 50 {
+                assert!(hosts.is_null(row), "expected NULL f.host:\n{ms_on_pretty}");
+                assert!(vals.is_null(row), "expected NULL f.val:\n{ms_on_pretty}");
+                unmatched_rows += 1;
+            }
+        }
+    }
     assert_eq!(
-        query_pretty_rows(fe, merge_sort_sql, ms_on_ctx).await,
-        query_pretty_rows(fe, merge_sort_sql, ms_off_ctx).await,
+        unmatched_rows, 1,
+        "expected unmatched dim_narrow row (weight=50) with NULL f.host and f.val:\n{ms_on_pretty}"
     );
 }
 
@@ -579,7 +618,7 @@ async fn benchmark_join_scan_bounds() {
                 }
                 assert_eq!(rows, expected_build[usize::from(on)]);
                 assert_eq!(calls > 0, on);
-                results.push(pretty_rows(batches));
+                results.push(pretty_rows(&batches));
                 if round >= 6 {
                     println!(
                         "join_bounds,{case},{round},{on},{calls},{rows},{},{},{}",
@@ -600,6 +639,8 @@ async fn test_distributed_join_selection_asof_limit_alias_and_read_fence_safety(
     let cluster = GreptimeDbClusterBuilder::new("dist_join_selection_safety")
         .await
         .with_datanodes(2)
+        .with_real_datanode_grpc_addr(true)
+        .with_frontend_real_datanode_grpc(true)
         .with_mito_config(MitoConfig {
             schedule_compaction_after_edit: false,
             ..Default::default()
@@ -661,7 +702,9 @@ async fn test_distributed_join_selection_asof_limit_alias_and_read_fence_safety(
         GROUP BY t.sym
         ORDER BY t.sym";
     let ctx = join_context(&[(BOUNDS, "true")]);
+    let before = flight_info_calls(&cluster);
     let plan = build_physical_plan(fe, asof_like_sql, ctx.clone()).await;
+    assert!(flight_info_calls(&cluster) > before);
     let mut scans = Vec::new();
     collect_merge_scans(&plan, &mut scans);
     let quotes_scan = scans
@@ -678,8 +721,9 @@ async fn test_distributed_join_selection_asof_limit_alias_and_read_fence_safety(
     assert!(asof_rows.contains("222"), "{asof_rows}");
 
     // 2. `Filter -> Limit -> Projection(alias)` safety:
-    // Outer `WHERE sub.aliased_ts >= 9000` sits ABOVE `LIMIT 1` on `quotes`, so `quotes`'s
-    // scan_bounds must NOT push `ts >= 9000` below `LIMIT 1`.
+    // Outer `WHERE sub.aliased_ts >= 9000` sits ABOVE `LIMIT 1` on `quotes`, leaving a local
+    // `FilterExec` above `MergeScanExec`. `find_side_merge_scan` does not walk through local
+    // `Filter` nodes, so this join skips scan_bounds RPCs completely (`resolved_scan_bounds == None`).
     let limit_alias_sql = "SELECT sub.sym, sub.price, t.qty
         FROM (
             SELECT sym, ts AS aliased_ts, price
@@ -690,18 +734,25 @@ async fn test_distributed_join_selection_asof_limit_alias_and_read_fence_safety(
         JOIN trades t ON sub.sym = t.sym
         WHERE sub.aliased_ts >= 9000";
     let limit_ctx = join_context(&[(BOUNDS, "true")]);
-    let limit_plan = build_physical_plan(fe, limit_alias_sql, limit_ctx.clone()).await;
+    let before = flight_info_calls(&cluster);
+    let limit_plan = build_physical_plan(fe, limit_alias_sql, limit_ctx).await;
+    assert_eq!(
+        flight_info_calls(&cluster),
+        before,
+        "local Filter above LIMIT 1 must skip scan_bounds RPCs"
+    );
     let mut limit_scans = Vec::new();
     collect_merge_scans(&limit_plan, &mut limit_scans);
+    assert!(
+        limit_scans
+            .iter()
+            .all(|s| s.resolved_scan_bounds().is_none()),
+        "local Filter above LIMIT 1 must leave resolved_scan_bounds unset"
+    );
     let quotes_limit_scan = limit_scans
         .iter()
         .find(|s| s.table().table_name == "quotes")
         .expect("expected quotes MergeScanExec");
-    assert_eq!(
-        quotes_limit_scan.resolved_scan_bounds().map(|b| b.max_rows),
-        Some(4),
-        "outer filter above LIMIT 1 must not prune SST 1 below LIMIT"
-    );
     // And MergeScanExec's published statistics remain capped by structural `LIMIT 1 * 2 regions = 2`!
     assert_eq!(
         StatisticsContext::new()
@@ -711,18 +762,49 @@ async fn test_distributed_join_selection_asof_limit_alias_and_read_fence_safety(
         datafusion::common::stats::Precision::Inexact(2)
     );
 
-    // 3. Read-fence guard on real 2-Datanode cluster: attaching `snapshot_seqs` skips scan_bounds
-    // completely (`resolved_scan_bounds == None`) while preserving structural `LIMIT` bounds!
+    // 3. Read-fence guard on real 2-Datanode TCP cluster: first confirm an unfenced `LIMIT 1`
+    // join issues `GetFlightInfo` RPCs and populates bounds, then verify attaching `snapshot_seqs`
+    // sends zero RPCs (`flight_info_calls` unchanged, `resolved_scan_bounds == None`) while
+    // preserving structural `LIMIT` bounds.
+    let limit_sql = "SELECT sub.sym, sub.price, t.qty
+        FROM (
+            SELECT sym, ts, price
+            FROM quotes
+            ORDER BY ts ASC
+            LIMIT 1
+        ) sub
+        LEFT JOIN trades t ON sub.sym = t.sym";
+    let unfenced_ctx = join_context(&[(BOUNDS, "true")]);
+    let before = flight_info_calls(&cluster);
+    let unfenced_plan = build_physical_plan(fe, limit_sql, unfenced_ctx).await;
+    assert!(flight_info_calls(&cluster) > before);
+    let mut unfenced_scans = Vec::new();
+    collect_merge_scans(&unfenced_plan, &mut unfenced_scans);
+    let unfenced_quotes = unfenced_scans
+        .iter()
+        .find(|s| s.table().table_name == "quotes")
+        .expect("expected quotes MergeScanExec");
+    assert_eq!(
+        unfenced_quotes.resolved_scan_bounds().map(|b| b.max_rows),
+        Some(4)
+    );
+
     let fenced_ctx = join_context(&[(BOUNDS, "true")]);
-    fenced_ctx.set_snapshot(quotes_limit_scan.regions()[0].as_u64(), u64::MAX);
-    let fenced_plan = build_physical_plan(fe, limit_alias_sql, fenced_ctx).await;
+    fenced_ctx.set_snapshot(unfenced_quotes.regions()[0].as_u64(), u64::MAX);
+    let before = flight_info_calls(&cluster);
+    let fenced_plan = build_physical_plan(fe, limit_sql, fenced_ctx).await;
+    assert_eq!(
+        flight_info_calls(&cluster),
+        before,
+        "read-fenced query must issue zero GetFlightInfo RPCs"
+    );
     let mut fenced_scans = Vec::new();
     collect_merge_scans(&fenced_plan, &mut fenced_scans);
     for s in &fenced_scans {
         assert_eq!(
             s.resolved_scan_bounds(),
             None,
-            "read-fenced query must issue zero scan_bounds RPCs"
+            "read-fenced query must leave resolved_scan_bounds unset"
         );
     }
     let fenced_quotes = fenced_scans

@@ -1556,27 +1556,20 @@ mod test {
 
     #[test]
     fn test_frontend_join_options_stay_off_the_wire() {
+        const JOIN_SCAN_BOUNDS: &str = "query.experimental_enable_join_scan_bounds";
+
         let ctx = QueryContext::with(DEFAULT_CATALOG_NAME, "public");
-        let names = [
-            "query.enable_join_scan_bounds",
-            "datafusion.optimizer.join_reordering",
-        ];
-        for name in names {
-            ctx.configuration_parameter()
-                .set_query_option(name, "false")
-                .unwrap();
-        }
+        ctx.configuration_parameter()
+            .set_query_option(JOIN_SCAN_BOUNDS, "false")
+            .unwrap();
         ctx.configuration_parameter()
             .set_query_option("query.enable_remote_dynamic_filter_pushdown", "false")
             .unwrap();
         let snapshot = ctx.query_option_snapshot().unwrap();
-        for name in names {
-            assert_eq!(snapshot.extension(name), Some("false"));
-        }
+        assert_eq!(snapshot.extension(JOIN_SCAN_BOUNDS), Some("false"));
+
         let remote = snapshot.remote_extensions();
-        for name in names {
-            assert!(!remote.contains_key(name));
-        }
+        assert!(!remote.contains_key(JOIN_SCAN_BOUNDS));
         assert_eq!(
             remote
                 .get("query.enable_remote_dynamic_filter_pushdown")
@@ -1585,9 +1578,7 @@ mod test {
         );
 
         let wire: api::v1::QueryContext = snapshot.into();
-        for name in names {
-            assert!(!wire.extensions.contains_key(name));
-        }
+        assert!(!wire.extensions.contains_key(JOIN_SCAN_BOUNDS));
         assert_eq!(
             wire.extensions
                 .get("query.enable_remote_dynamic_filter_pushdown")
@@ -1598,12 +1589,8 @@ mod test {
         // Mixed-case direct request extensions must also be stripped.
         let direct = QueryContextBuilder::default()
             .set_extension(
-                "QUERY.ENABLE_JOIN_SCAN_BOUNDS".to_string(),
+                "QUERY.EXPERIMENTAL_ENABLE_JOIN_SCAN_BOUNDS".to_string(),
                 "true".to_string(),
-            )
-            .set_extension(
-                "DataFusion.Optimizer.Join_Reordering".to_string(),
-                "false".to_string(),
             )
             .set_extension("flow.return_region_seq".to_string(), "true".to_string())
             .build();
