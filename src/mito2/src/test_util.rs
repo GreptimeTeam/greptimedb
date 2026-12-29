@@ -84,7 +84,8 @@ use crate::engine::{MITO_ENGINE_NAME, MitoEngine};
 use crate::error::Result;
 use crate::flush::{WriteBufferManager, WriteBufferManagerRef};
 use crate::manifest::action::{
-    PendingTail, RegionEdit, RegionMetaAction, RegionMetaActionList, UptoKind, WalRecoveryEdit,
+    PendingTail, RegionEdit, RegionMetaAction, RegionMetaActionList, RegionOwner, UptoKind,
+    WalRecoveryEdit,
 };
 use crate::manifest::manager::{RegionManifestManager, RegionManifestOptions};
 use crate::manifest::storage::{
@@ -142,6 +143,18 @@ pub fn pending_tails_edit(pending_tails: Vec<PendingTail>) -> RegionEdit {
             pending_tails: Some(pending_tails),
             handoff_floor: None,
         },
+        ..Default::default()
+    }
+}
+
+/// Returns an edit that only sets the region owner.
+pub(crate) fn owner_edit() -> RegionEdit {
+    RegionEdit {
+        owner: Some(RegionOwner {
+            owner_term: 5,
+            node_id: 1,
+            node_epoch: 100,
+        }),
         ..Default::default()
     }
 }
