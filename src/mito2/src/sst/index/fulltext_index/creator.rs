@@ -37,8 +37,8 @@ use store_api::storage::{ConcreteDataType, FileId};
 
 use crate::error::{
     CastVectorSnafu, ComputeArrowSnafu, DataTypeMismatchSnafu, FulltextFinishSnafu,
-    FulltextPushTextSnafu, IndexOptionsSnafu, InvalidRecordBatchSnafu, OperateAbortedIndexSnafu,
-    PuffinAddBlobSnafu, Result, SerdeJsonSnafu,
+    FulltextPushTextSnafu, IndexOptionsSnafu, InvalidConfigSnafu, InvalidRecordBatchSnafu,
+    OperateAbortedIndexSnafu, PuffinAddBlobSnafu, Result, SerdeJsonSnafu,
 };
 use crate::read::Batch;
 use crate::sst::index::TYPE_FULLTEXT_INDEX;
@@ -110,6 +110,15 @@ impl FulltextIndexer {
         mem_limit: usize,
         targets: Vec<FulltextTarget>,
     ) -> Result<Option<Self>> {
+        if targets
+            .iter()
+            .any(|(_, _, target, _)| matches!(target, IndexTarget::JsonPathSet(_)))
+        {
+            return InvalidConfigSnafu {
+                reason: "JSON path set targets are not supported for fulltext indexes".to_string(),
+            }
+            .fail();
+        }
         let mut creators = HashMap::new();
         let global_memory_usage = Arc::new(AtomicUsize::new(0));
         // The file's threshold is split into per-target term budgets. With many
@@ -409,6 +418,12 @@ impl SingleCreator {
                 let values = extract_json_type_hint_values(&root, path.path())?;
                 return self.push_json_values(values).await;
             }
+            IndexTarget::JsonPathSet(id) => {
+                return InvalidRecordBatchSnafu {
+                    reason: format!("JSON path set target {id} is not a fulltext index target"),
+                }
+                .fail();
+            }
         };
         let text_column = batch.fields().iter().find(|c| c.column_id == column_id);
         match text_column {
@@ -444,14 +459,23 @@ impl SingleCreator {
     }
 
     async fn update_flat(&mut self, batch: &RecordBatch) -> Result<()> {
-        if let IndexTarget::JsonPath(path) = &self.target {
-            let root = batch.column_by_name(&self.column_name).with_context(|| {
-                InvalidRecordBatchSnafu {
-                    reason: format!("Missing JSON fulltext column {}", self.column_name),
+        match &self.target {
+            IndexTarget::JsonPath(path) => {
+                let root = batch.column_by_name(&self.column_name).with_context(|| {
+                    InvalidRecordBatchSnafu {
+                        reason: format!("Missing JSON fulltext column {}", self.column_name),
+                    }
+                })?;
+                let values = extract_json_type_hint_values(root, path.path())?;
+                return self.push_json_values(values).await;
+            }
+            IndexTarget::JsonPathSet(id) => {
+                return InvalidRecordBatchSnafu {
+                    reason: format!("JSON path set target {id} is not a fulltext index target"),
                 }
-            })?;
-            let values = extract_json_type_hint_values(root, path.path())?;
-            return self.push_json_values(values).await;
+                .fail();
+            }
+            IndexTarget::ColumnId(_) => {}
         }
         // Find the column in the RecordBatch by name
         if let Some(column_array) = batch.column_by_name(&self.column_name) {
@@ -673,6 +697,63 @@ mod tests {
     use crate::sst::index::fulltext_index::applier::FulltextIndexApplier;
     use crate::sst::index::fulltext_index::applier::builder::{FulltextRequest, FulltextTerm};
     use crate::sst::index::puffin_manager::PuffinManagerFactory;
+
+    #[tokio::test]
+    async fn test_path_set_rejected_by_fulltext_creator() {
+        let (dir, _) = PuffinManagerFactory::new_for_test_async("fulltext_path_set").await;
+        let metadata = mock_region_metadata(FulltextBackend::Bloom);
+        let result = FulltextIndexer::new_with_targets(
+            &FileId::random(),
+            &new_intm_mgr(dir.path().to_string_lossy()).await,
+            &metadata,
+            false,
+            1024,
+            vec![(
+                1,
+                "text_english_case_sensitive".to_string(),
+                IndexTarget::JsonPathSet(1),
+                FulltextOptions::default(),
+            )],
+        )
+        .await;
+        assert!(result.is_err());
+
+        for flat in [false, true] {
+            let file_id = FileId::random();
+            let mut indexer = FulltextIndexer::new(
+                &file_id,
+                &new_intm_mgr(dir.path().to_string_lossy()).await,
+                &metadata,
+                false,
+                1024,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let target = IndexTarget::ColumnId(1);
+            let mut creator = indexer.creators.remove(&target).unwrap();
+            creator.target = IndexTarget::JsonPathSet(1);
+            let error = if flat {
+                let array: ArrayRef = Arc::new(StringArray::from(vec![Some("text")]));
+                let batch = RecordBatch::try_new(
+                    Arc::new(Schema::new(vec![Field::new(
+                        &creator.column_name,
+                        array.data_type().clone(),
+                        true,
+                    )])),
+                    vec![array],
+                )
+                .unwrap();
+                creator.update_flat(&batch).await.unwrap_err()
+            } else {
+                let mut batch = new_batch(&[(Some("text"), None, None)]);
+                creator.update(&mut batch).await.unwrap_err()
+            };
+            assert!(error.to_string().contains("not a fulltext index target"));
+            creator.abort().await.unwrap();
+            indexer.abort().await.unwrap();
+        }
+    }
 
     #[tokio::test]
     async fn test_json_fulltext_build_and_prune_both_formats() {

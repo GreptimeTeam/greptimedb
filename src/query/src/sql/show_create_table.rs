@@ -205,6 +205,8 @@ fn create_column(column_schema: &ColumnSchema, quote_style: char) -> Result<Colu
         extensions.skipping_index_options = Some(map.into());
     }
 
+    extensions.path_index_options = column_schema.path_index_options()?;
+
     #[cfg(feature = "enterprise")]
     {
         extensions.hll_precision = column_schema
@@ -359,7 +361,12 @@ mod tests {
     use common_time::timestamp::TimeUnit;
     use datatypes::extension::json::JsonExtensionType;
     use datatypes::prelude::ConcreteDataType;
-    use datatypes::schema::{FulltextOptions, Schema, SchemaRef, SkippingIndexOptions};
+    use datatypes::schema::{
+        FulltextOptions, PATH_INDEX_KEY, Schema, SchemaRef, SkippingIndexOptions,
+    };
+    use sql::parser::ParseOptions;
+    use sql::statements::column_to_schema;
+    use sql::statements::statement::Statement;
     use table::metadata::*;
     use table::requests::{
         FILE_TABLE_FORMAT_KEY, FILE_TABLE_LOCATION_KEY, FILE_TABLE_META_KEY,
@@ -500,6 +507,139 @@ WITH(
         assert_eq!(
             Some("false"),
             create_sql_options(&table_meta, Some(schema_options)).get(SKIP_WAL_KEY)
+        );
+    }
+
+    #[test]
+    fn test_show_create_json2_path_index_roundtrip() {
+        let sql = "CREATE TABLE logs (payload JSON2(max_auto_expanded_paths = 0, service.name STRING SKIPPING INDEX WITH (granularity = '8', false_positive_rate = '0.05'), PATHS INDEX WITH (granularity = '64')) SKIPPING INDEX WITH (granularity = '16', false_positive_rate = '0.04'), plain_json JSON2, implicit_path JSON2(PATHS INDEX), plain_skip STRING SKIPPING INDEX WITH (granularity = '32', false_positive_rate = '0.03'), ts TIMESTAMP TIME INDEX)";
+        let Statement::CreateTable(original) =
+            ParserContext::create_with_dialect(sql, &GreptimeDbDialect {}, ParseOptions::default())
+                .unwrap()
+                .pop()
+                .unwrap()
+        else {
+            unreachable!()
+        };
+        let mut columns: Vec<_> = original
+            .columns
+            .iter()
+            .map(|column| column_to_schema(column, "ts", None).unwrap())
+            .collect();
+        let path_options = original.columns[0]
+            .extensions
+            .path_index_options
+            .clone()
+            .unwrap();
+        assert_ne!(path_options, SkippingIndexOptions::default());
+        let json_settings = original.columns[0]
+            .extensions
+            .build_json_settings()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            Some(path_options.clone()),
+            columns[0].path_index_options().unwrap()
+        );
+        let payload_skipping = SkippingIndexOptions::new(16, 0.04, Default::default()).unwrap();
+        assert_eq!(
+            Some(payload_skipping.clone()),
+            columns[0].skipping_index_options().unwrap()
+        );
+        assert_eq!(None, columns[1].path_index_options().unwrap());
+        assert_eq!(
+            Some(SkippingIndexOptions::default()),
+            columns[2].path_index_options().unwrap()
+        );
+        let skipping_options = columns[3].skipping_index_options().unwrap().unwrap();
+        assert_eq!(None, columns[3].path_index_options().unwrap());
+        assert_eq!(1, json_settings.type_hints().len());
+        assert_eq!(
+            Some(SkippingIndexOptions::new(8, 0.05, Default::default()).unwrap()),
+            json_settings.type_hints()[0].skipping_index
+        );
+        assert_eq!(
+            &json_settings,
+            columns[0]
+                .extension_type::<Json2ExtensionType>()
+                .unwrap()
+                .unwrap()
+                .metadata()
+                .json_settings()
+        );
+
+        columns[0]
+            .mut_metadata()
+            .insert(PATH_INDEX_KEY.to_string(), "invalid".to_string());
+        assert!(create_column(&columns[0], '"').is_err());
+        columns[0] = columns[0]
+            .clone()
+            .with_path_index_options(path_options.clone())
+            .unwrap();
+
+        let meta = TableMetaBuilder::empty()
+            .schema(SchemaRef::new(Schema::new(columns)))
+            .primary_key_indices(vec![])
+            .engine("mito".to_string())
+            .next_column_id(5)
+            .options(Default::default())
+            .created_on(Default::default())
+            .build()
+            .unwrap();
+        let info = Arc::new(
+            TableInfoBuilder::default()
+                .table_id(1024)
+                .name("logs")
+                .catalog_name("greptime")
+                .schema_name("public")
+                .table_version(0)
+                .table_type(TableType::Base)
+                .meta(meta)
+                .build()
+                .unwrap(),
+        );
+        let shown = create_table_stmt(&info, None, '"').unwrap().to_string();
+        assert!(
+            shown.contains("PATHS INDEX WITH (granularity = '64')"),
+            "{shown}"
+        );
+        let Statement::CreateTable(reparsed) = ParserContext::create_with_dialect(
+            &shown,
+            &GreptimeDbDialect {},
+            ParseOptions::default(),
+        )
+        .unwrap()
+        .pop()
+        .unwrap() else {
+            unreachable!()
+        };
+        let payload = column_to_schema(&reparsed.columns[0], "ts", None).unwrap();
+        let plain = column_to_schema(&reparsed.columns[1], "ts", None).unwrap();
+        let implicit_path = column_to_schema(&reparsed.columns[2], "ts", None).unwrap();
+        let plain_skip = column_to_schema(&reparsed.columns[3], "ts", None).unwrap();
+        assert_eq!(Some(path_options), payload.path_index_options().unwrap());
+        assert_eq!(
+            Some(payload_skipping),
+            payload.skipping_index_options().unwrap()
+        );
+        assert_eq!(None, plain.path_index_options().unwrap());
+        assert_eq!(
+            Some(SkippingIndexOptions::default()),
+            implicit_path.path_index_options().unwrap()
+        );
+        assert_eq!(None, plain_skip.path_index_options().unwrap());
+        assert_eq!(
+            Some(skipping_options),
+            plain_skip.skipping_index_options().unwrap()
+        );
+        assert_eq!(
+            &json_settings,
+            payload
+                .extension_type::<Json2ExtensionType>()
+                .unwrap()
+                .unwrap()
+                .metadata()
+                .json_settings()
         );
     }
 

@@ -339,6 +339,11 @@ pub struct FileMeta {
     /// Therefore, defaulting this `indexes` field to an empty list during deserialization is a
     /// reasonable and necessary step to ensure column information consistency.
     pub indexes: Vec<ColumnIndexMetadata>,
+    /// Columns with a successfully created JSON remainder path-set index.
+    /// The name reflects its registered Bloom index kind; the dedicated index stores postings,
+    /// not Bloom filters.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub json_path_set_bloom_columns: Vec<ColumnId>,
     /// JSON path indexes known to be unsupported by this SST.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub json_path_index_skips: Vec<JsonPathIndexSkip>,
@@ -488,6 +493,10 @@ impl Debug for FileMeta {
             debug_struct
                 .field("available_indexes", &self.available_indexes)
                 .field("indexes", &self.indexes)
+                .field(
+                    "json_path_set_bloom_columns",
+                    &self.json_path_set_bloom_columns,
+                )
                 .field("index_file_size", &ReadableSize(self.index_file_size));
         }
         debug_struct
@@ -603,6 +612,7 @@ impl FileMeta {
         for meta in [&mut picked, &mut current] {
             meta.available_indexes = Default::default();
             meta.indexes = Default::default();
+            meta.json_path_set_bloom_columns.clear();
             meta.json_path_index_skips.clear();
             meta.index_file_size = 0;
             meta.index_version = 0;
@@ -741,6 +751,7 @@ impl FileMeta {
 
     pub fn exists_index(&self) -> bool {
         !self.available_indexes.is_empty()
+            || !self.json_path_set_bloom_columns.is_empty()
             || self
                 .indexes
                 .iter()
@@ -795,6 +806,7 @@ impl FileMeta {
     ///   postings for other backends, even if the SST also records a skip for that target.
     ///   Native postings of a target configured with positions must record them.
     /// - A whole-column skip satisfies only a native full-text index.
+    /// - A configured JSON remainder path-set index must be present; an unconfigured one is obsolete.
     /// - A built JSON path index whose configuration was removed makes the SST inconsistent.
     ///   A skip left over from a removed configuration is harmless.
     pub fn is_index_consistent_with_region(
@@ -804,6 +816,7 @@ impl FileMeta {
     ) -> bool {
         let mut columns = HashMap::new();
         let mut paths: HashMap<_, HashMap<&[String], &ColumnIndexMetadata>> = HashMap::new();
+        let mut path_sets: HashSet<_> = self.json_path_set_bloom_columns.iter().copied().collect();
         for index in &self.indexes {
             if let Some(path) = &index.json_path {
                 for &kind in &index.created_indexes {
@@ -904,6 +917,13 @@ impl FileMeta {
             if !schema.data_type.is_json2() {
                 continue;
             }
+            if column.semantic_type == api::v1::SemanticType::Field {
+                match schema.path_index_options() {
+                    Ok(Some(_)) if !path_sets.remove(&id) => return false,
+                    Ok(_) => {}
+                    Err(_) => return false,
+                }
+            }
             let extension = match schema.extension_type::<Json2ExtensionType>() {
                 Ok(Some(extension)) => extension,
                 Ok(None) => continue,
@@ -923,7 +943,7 @@ impl FileMeta {
             }
         }
         // Each configured path index was removed above. Any remaining one is obsolete.
-        paths.values().all(HashMap::is_empty)
+        paths.values().all(HashMap::is_empty) && path_sets.is_empty()
     }
 
     /// Returns the cross-region file id.
@@ -2193,6 +2213,13 @@ mod tests {
         .unwrap();
         assert!(legacy.indexes[0].json_path.is_none());
         assert!(legacy.json_path_index_skips.is_empty());
+        assert!(legacy.json_path_set_bloom_columns.is_empty());
+        assert!(
+            serde_json::to_value(&legacy)
+                .unwrap()
+                .get("json_path_set_bloom_columns")
+                .is_none()
+        );
 
         let fixture: serde_json::Value = serde_json::from_str(include_str!(
             "../../../../tests/compatibility/manifest/json_path_indexes/file-meta.json"
@@ -2213,6 +2240,47 @@ mod tests {
         for key in ["indexes", "json_path_index_skips"] {
             assert_eq!(encoded[key], fixture[key]);
         }
+    }
+
+    #[test]
+    fn test_path_set_manifest_is_independent_of_legacy_column_indexes() {
+        #[derive(Deserialize)]
+        struct OldFileMeta {
+            available_indexes: IndexTypes,
+            indexes: Vec<ColumnIndexMetadata>,
+        }
+
+        let file = FileMeta {
+            available_indexes: smallvec::smallvec![IndexType::BloomFilterIndex],
+            indexes: vec![ColumnIndexMetadata {
+                column_id: 7,
+                created_indexes: smallvec::smallvec![IndexType::BloomFilterIndex],
+                ..Default::default()
+            }],
+            json_path_set_bloom_columns: vec![3, 7],
+            ..Default::default()
+        };
+        let encoded = serde_json::to_value(&file).unwrap();
+        assert_eq!(
+            encoded["json_path_set_bloom_columns"],
+            serde_json::json!([3, 7])
+        );
+        let old: OldFileMeta = serde_json::from_value(encoded.clone()).unwrap();
+        assert_eq!(old.available_indexes, file.available_indexes);
+        assert_eq!(old.indexes, file.indexes);
+        assert_eq!(serde_json::from_value::<FileMeta>(encoded).unwrap(), file);
+        let older_generation = FileMeta {
+            json_path_set_bloom_columns: Vec::new(),
+            ..file.clone()
+        };
+        assert!(file.same_compaction_data(&older_generation));
+        assert!(
+            FileMeta {
+                json_path_set_bloom_columns: vec![7],
+                ..Default::default()
+            }
+            .exists_index()
+        );
     }
 
     #[test]

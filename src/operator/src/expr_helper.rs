@@ -32,6 +32,7 @@ use api::v1::{
     UnsetDatabaseOptions, UnsetFulltext, UnsetHll, UnsetIndex, UnsetIndexes, UnsetInverted,
     UnsetKll, UnsetMg, UnsetSkipping, UnsetTableOptions, set_index, unset_index,
 };
+use arrow_schema::extension::ExtensionType;
 use common_catalog::consts::RELATIONAL_ENGINE;
 use common_datasource::object_store::{LocalFileAccess, RemoteStorageAccess};
 use common_error::ext::BoxedError;
@@ -39,6 +40,7 @@ use common_grpc_expr::util::ColumnExpr;
 use common_query::prelude::greptime_timestamp;
 use common_time::Timezone;
 use datafusion::sql::planner::object_name_to_table_reference;
+use datatypes::extension::json::{Json2ExtensionType, parse_legacy_json2_settings};
 use datatypes::json::JsonSettings;
 use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::{
@@ -58,7 +60,7 @@ use session::context::QueryContextRef;
 use session::table_name::table_idents_to_full_name;
 use snafu::{OptionExt, ResultExt, ensure};
 use sql::ast::{
-    ColumnDef, ColumnOption, ColumnOptionDef, Expr, Ident, ObjectName, ObjectNamePartExt,
+    ColumnDef, ColumnOption, ColumnOptionDef, DataType, Expr, Ident, ObjectName, ObjectNamePartExt,
 };
 use sql::dialect::GreptimeDbDialect;
 use sql::parser::ParserContext;
@@ -615,6 +617,11 @@ pub fn expr_to_create(expr: &CreateTableExpr, quote_style: Option<char>) -> Resu
             extensions.skipping_index_options = Some(map.into());
         }
 
+        extensions.path_index_options = column_schema
+            .path_index_options()
+            .map_err(BoxedError::new)
+            .context(ExternalSnafu)?;
+
         // Add inverted index options if present
         if column_schema.is_inverted_indexed() {
             extensions.inverted_index_options = Some(HashMap::new().into());
@@ -628,11 +635,33 @@ pub fn expr_to_create(expr: &CreateTableExpr, quote_style: Option<char>) -> Resu
             extensions.compression_options = Some(opt.to_options_map().into());
         }
 
+        let mut data_type =
+            concrete_data_type_to_sql_data_type(&column_schema.data_type).context(ParseSqlSnafu)?;
+        if column_schema.data_type.is_json2() {
+            data_type = DataType::Custom(ObjectName::from(vec![Ident::new("JSON2")]), vec![]);
+        }
+
+        let settings = if let Some(extension) = column_schema
+            .extension_type::<Json2ExtensionType>()
+            .map_err(BoxedError::new)
+            .context(ExternalSnafu)?
+        {
+            Some(extension.metadata().json_settings().clone())
+        } else {
+            parse_legacy_json2_settings(column_schema.metadata())
+                .map_err(BoxedError::new)
+                .context(ExternalSnafu)?
+        };
+        if let Some(settings) = settings {
+            extensions
+                .set_json_settings(settings)
+                .context(ParseSqlSnafu)?;
+        }
+
         let sql_column = SqlColumn {
             column_def: ColumnDef {
                 name: Ident::with_quote(quote_style, &column_def.name),
-                data_type: concrete_data_type_to_sql_data_type(&column_schema.data_type)
-                    .context(ParseSqlSnafu)?,
+                data_type,
                 options,
             },
             extensions,
@@ -2670,6 +2699,110 @@ WITH(
         let create_table = expr_to_create(&expr, Some('`')).unwrap();
         let new_sql = format!("{:#}", create_table);
         assert_eq!(sql, new_sql);
+    }
+
+    #[test]
+    fn test_expr_to_create_json2_path_index_roundtrip() {
+        let sql = "CREATE TABLE logs (payload JSON2(max_auto_expanded_paths = 0, service.name STRING SKIPPING INDEX WITH (granularity = '8', false_positive_rate = '0.05'), PATHS INDEX WITH (granularity = '64')) SKIPPING INDEX WITH (granularity = '16', false_positive_rate = '0.04'), plain_json JSON2, implicit_path JSON2(PATHS INDEX), plain_skip STRING SKIPPING INDEX WITH (granularity = '32', false_positive_rate = '0.03'), ts TIMESTAMP TIME INDEX)";
+        let Statement::CreateTable(original) =
+            ParserContext::create_with_dialect(sql, &GreptimeDbDialect {}, ParseOptions::default())
+                .unwrap()
+                .pop()
+                .unwrap()
+        else {
+            unreachable!()
+        };
+        let path_options = original.columns[0]
+            .extensions
+            .path_index_options
+            .clone()
+            .unwrap();
+        assert_ne!(path_options, SkippingIndexOptions::default());
+        let json_settings = original.columns[0]
+            .extensions
+            .build_json_settings()
+            .unwrap()
+            .unwrap();
+        assert_eq!(1, json_settings.type_hints().len());
+        assert_eq!(
+            Some(SkippingIndexOptions::new(8, 0.05, Default::default()).unwrap()),
+            json_settings.type_hints()[0].skipping_index
+        );
+        let expr = create_to_expr(&original, &QueryContext::arc()).unwrap();
+        let payload = try_as_column_schema(&expr.column_defs[0]).unwrap();
+        let plain = try_as_column_schema(&expr.column_defs[1]).unwrap();
+        let implicit_path = try_as_column_schema(&expr.column_defs[2]).unwrap();
+        let plain_skip = try_as_column_schema(&expr.column_defs[3]).unwrap();
+        assert_eq!(
+            Some(path_options.clone()),
+            payload.path_index_options().unwrap()
+        );
+        let payload_skipping = SkippingIndexOptions::new(16, 0.04, Default::default()).unwrap();
+        assert_eq!(
+            Some(payload_skipping.clone()),
+            payload.skipping_index_options().unwrap()
+        );
+        assert_eq!(None, plain.path_index_options().unwrap());
+        assert_eq!(
+            Some(SkippingIndexOptions::default()),
+            implicit_path.path_index_options().unwrap()
+        );
+        assert_eq!(None, plain_skip.path_index_options().unwrap());
+        let skipping_options = plain_skip.skipping_index_options().unwrap().unwrap();
+        assert_eq!(
+            &json_settings,
+            payload
+                .extension_type::<Json2ExtensionType>()
+                .unwrap()
+                .unwrap()
+                .metadata()
+                .json_settings()
+        );
+
+        let shown = expr_to_create(&expr, Some('`')).unwrap().to_string();
+        assert!(
+            shown.contains("PATHS INDEX WITH (granularity = '64')"),
+            "{shown}"
+        );
+        let Statement::CreateTable(reparsed) = ParserContext::create_with_dialect(
+            &shown,
+            &GreptimeDbDialect {},
+            ParseOptions::default(),
+        )
+        .unwrap()
+        .pop()
+        .unwrap() else {
+            unreachable!()
+        };
+        let reexpr = create_to_expr(&reparsed, &QueryContext::arc()).unwrap();
+        let payload = try_as_column_schema(&reexpr.column_defs[0]).unwrap();
+        let plain = try_as_column_schema(&reexpr.column_defs[1]).unwrap();
+        let implicit_path = try_as_column_schema(&reexpr.column_defs[2]).unwrap();
+        let plain_skip = try_as_column_schema(&reexpr.column_defs[3]).unwrap();
+        assert_eq!(Some(path_options), payload.path_index_options().unwrap());
+        assert_eq!(
+            Some(payload_skipping),
+            payload.skipping_index_options().unwrap()
+        );
+        assert_eq!(None, plain.path_index_options().unwrap());
+        assert_eq!(
+            Some(SkippingIndexOptions::default()),
+            implicit_path.path_index_options().unwrap()
+        );
+        assert_eq!(None, plain_skip.path_index_options().unwrap());
+        assert_eq!(
+            Some(skipping_options),
+            plain_skip.skipping_index_options().unwrap()
+        );
+        assert_eq!(
+            &json_settings,
+            payload
+                .extension_type::<Json2ExtensionType>()
+                .unwrap()
+                .unwrap()
+                .metadata()
+                .json_settings()
+        );
     }
 
     fn build_relational_expr_from_sql(

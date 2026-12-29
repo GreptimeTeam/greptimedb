@@ -189,6 +189,7 @@ pub(crate) fn skipping_target_data_type(
                 .map(|col| col.column_schema.data_type.clone());
         }
         IndexTarget::JsonPath(path) => path,
+        IndexTarget::JsonPathSet(_) => return None,
     };
     let column = metadata.column_by_id(path.column_id())?;
     let extension = column
@@ -226,6 +227,7 @@ pub(crate) fn fulltext_target_options(
                 .map(|options| options.filter(|options| options.enable));
         }
         IndexTarget::JsonPath(path) => path,
+        IndexTarget::JsonPathSet(_) => return Ok(None),
     };
     let Some(column) = metadata.column_by_id(path.column_id()) else {
         return Ok(None);
@@ -299,6 +301,9 @@ mod tests {
                 fulltext_target_options(&metadata, &IndexTarget::ColumnId(1)).unwrap(),
                 expected
             );
+            let path_set = IndexTarget::JsonPathSet(1);
+            assert_eq!(skipping_target_data_type(&metadata, &path_set), None);
+            assert_eq!(fulltext_target_options(&metadata, &path_set).unwrap(), None);
         }
     }
 

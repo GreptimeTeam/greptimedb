@@ -418,6 +418,7 @@ impl ParserContext<'_> {
         ensure!(
             column.extensions.fulltext_index_options.is_none()
                 && column.extensions.skipping_index_options.is_none()
+                && column.extensions.path_index_options.is_none()
                 && column.extensions.inverted_index_options.is_none()
                 && !column
                     .options()
@@ -525,12 +526,17 @@ impl ParserContext<'_> {
                         .context(error::SyntaxSnafu)?;
                     self.parse_alter_table_drop_default(column_name)
                 } else {
-                    if let Some((_, json2_options)) =
-                        parse_json2_type_and_options(&mut self.parser)?
-                    {
+                    if let Some((_, extensions)) = parse_json2_type_and_options(&mut self.parser)? {
+                        ensure!(
+                            extensions.path_index_options.is_none(),
+                            InvalidColumnOptionSnafu {
+                                name: column_name.to_string(),
+                                msg: "MODIFY COLUMN does not support PATHS INDEX",
+                            }
+                        );
                         return Ok(AlterTableOperation::SetJsonSettings {
                             column_name,
-                            json2_options,
+                            json2_options: extensions.json2_options,
                         });
                     }
 
@@ -978,6 +984,8 @@ mod tests {
             "payload STRING FULLTEXT INDEX",
             "payload STRING SKIPPING INDEX",
             "payload STRING INVERTED INDEX",
+            "payload JSON2(PATHS INDEX)",
+            "payload JSON2(path STRING, PATHS INDEX WITH (granularity = '2'))",
             "ts TIMESTAMP TIME INDEX",
         ] {
             let err = ParserContext::create_with_dialect(
@@ -1816,6 +1824,28 @@ ALTER TABLE metrics REPARTITION
                 }
             }
             _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn test_alter_rejects_path_index_operations() {
+        for operation in [
+            "ADD COLUMN payload JSON2(PATHS INDEX)",
+            "MODIFY COLUMN payload JSON2(PATHS INDEX)",
+            "MODIFY COLUMN payload JSON2(x STRING, PATHS INDEX)",
+            "MODIFY COLUMN payload SET PATHS INDEX",
+            "MODIFY COLUMN payload UNSET PATHS INDEX",
+        ] {
+            let sql = format!("ALTER TABLE t {operation}");
+            assert!(
+                ParserContext::create_with_dialect(
+                    &sql,
+                    &GreptimeDbDialect {},
+                    ParseOptions::default(),
+                )
+                .is_err(),
+                "accepted: {sql}"
+            );
         }
     }
 

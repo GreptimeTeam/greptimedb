@@ -1,0 +1,324 @@
+-- PATHS INDEX is a JSON2 option, independent of the service.name hint.
+CREATE TABLE json2_paths_shape (
+    ts TIMESTAMP TIME INDEX,
+    attrs JSON2 (max_auto_expanded_paths = 0, service.name STRING, PATHS INDEX WITH (granularity = '2'))
+) WITH ('append_mode' = 'true', 'sst_format' = 'flat');
+
+Affected Rows: 0
+
+SHOW CREATE TABLE json2_paths_shape;
+
++-------------------+--------------------------------------------------+
+| Table             | Create Table                                     |
++-------------------+--------------------------------------------------+
+| json2_paths_shape | CREATE TABLE IF NOT EXISTS "json2_paths_shape" ( |
+|                   |   "ts" TIMESTAMP(3) NOT NULL,                    |
+|                   |   "attrs" JSON2(                                 |
+|                   |     max_auto_expanded_paths = 0,                 |
+|                   |     "service"."name" STRING,                     |
+|                   |     PATHS INDEX WITH (granularity = '2')         |
+|                   |   ) NULL,                                        |
+|                   |   TIME INDEX ("ts")                              |
+|                   | )                                                |
+|                   |                                                  |
+|                   | ENGINE=mito                                      |
+|                   | WITH(                                            |
+|                   |   append_mode = 'true',                          |
+|                   |   sst_format = 'flat'                            |
+|                   | )                                                |
++-------------------+--------------------------------------------------+
+
+-- Match the column declaration rendered by SHOW CREATE.
+CREATE TABLE json2_paths_shape_roundtrip (
+    "ts" TIMESTAMP(3) NOT NULL,
+    "attrs" JSON2 (max_auto_expanded_paths = 0, "service"."name" STRING, PATHS INDEX WITH (granularity = '2')) NULL,
+    TIME INDEX ("ts")
+) ENGINE=mito WITH ('append_mode' = 'true', 'sst_format' = 'flat');
+
+Affected Rows: 0
+
+SHOW CREATE TABLE json2_paths_shape_roundtrip;
+
++-----------------------------+------------------------------------------------------------+
+| Table                       | Create Table                                               |
++-----------------------------+------------------------------------------------------------+
+| json2_paths_shape_roundtrip | CREATE TABLE IF NOT EXISTS "json2_paths_shape_roundtrip" ( |
+|                             |   "ts" TIMESTAMP(3) NOT NULL,                              |
+|                             |   "attrs" JSON2(                                           |
+|                             |     max_auto_expanded_paths = 0,                           |
+|                             |     "service"."name" STRING,                               |
+|                             |     PATHS INDEX WITH (granularity = '2')                   |
+|                             |   ) NULL,                                                  |
+|                             |   TIME INDEX ("ts")                                        |
+|                             | )                                                          |
+|                             |                                                            |
+|                             | ENGINE=mito                                                |
+|                             | WITH(                                                      |
+|                             |   append_mode = 'true',                                    |
+|                             |   sst_format = 'flat'                                      |
+|                             | )                                                          |
++-----------------------------+------------------------------------------------------------+
+
+CREATE TABLE json2_paths_shape_like LIKE json2_paths_shape;
+
+Affected Rows: 0
+
+SHOW CREATE TABLE json2_paths_shape_like;
+
++------------------------+-------------------------------------------------------+
+| Table                  | Create Table                                          |
++------------------------+-------------------------------------------------------+
+| json2_paths_shape_like | CREATE TABLE IF NOT EXISTS "json2_paths_shape_like" ( |
+|                        |   "ts" TIMESTAMP(3) NOT NULL,                         |
+|                        |   "attrs" JSON2(                                      |
+|                        |     max_auto_expanded_paths = 0,                      |
+|                        |     "service"."name" STRING,                          |
+|                        |     PATHS INDEX WITH (granularity = '2')              |
+|                        |   ) NULL,                                             |
+|                        |   TIME INDEX ("ts")                                   |
+|                        | )                                                     |
+|                        |                                                       |
+|                        | ENGINE=mito                                           |
+|                        | WITH(                                                 |
+|                        |   append_mode = 'true',                               |
+|                        |   sst_format = 'flat'                                 |
+|                        | )                                                     |
++------------------------+-------------------------------------------------------+
+
+CREATE TABLE json2_paths_plain (
+    ts TIMESTAMP TIME INDEX,
+    attrs JSON2 (max_auto_expanded_paths = 0, service.name STRING)
+) WITH ('append_mode' = 'true', 'sst_format' = 'flat');
+
+Affected Rows: 0
+
+SHOW CREATE TABLE json2_paths_plain;
+
++-------------------+--------------------------------------------------+
+| Table             | Create Table                                     |
++-------------------+--------------------------------------------------+
+| json2_paths_plain | CREATE TABLE IF NOT EXISTS "json2_paths_plain" ( |
+|                   |   "ts" TIMESTAMP(3) NOT NULL,                    |
+|                   |   "attrs" JSON2(                                 |
+|                   |     max_auto_expanded_paths = 0,                 |
+|                   |     "service"."name" STRING                      |
+|                   |   ) NULL,                                        |
+|                   |   TIME INDEX ("ts")                              |
+|                   | )                                                |
+|                   |                                                  |
+|                   | ENGINE=mito                                      |
+|                   | WITH(                                            |
+|                   |   append_mode = 'true',                          |
+|                   |   sst_format = 'flat'                            |
+|                   | )                                                |
++-------------------+--------------------------------------------------+
+
+-- Each indexed table has its own JSON_PATH row; the control has none.
+SELECT table_name, column_name, index_name, index_type, greptime_index_type
+FROM information_schema.statistics
+WHERE table_schema = 'public' AND column_name = 'attrs'
+  AND table_name IN ('json2_paths_shape', 'json2_paths_shape_roundtrip', 'json2_paths_shape_like', 'json2_paths_plain')
+ORDER BY table_name, index_name;
+
++-----------------------------+-------------+-------------------+------------+---------------------+
+| table_name                  | column_name | index_name        | index_type | greptime_index_type |
++-----------------------------+-------------+-------------------+------------+---------------------+
+| json2_paths_shape           | attrs       | PATHS_INDEX_attrs | JSON_PATH  | JSON_PATH           |
+| json2_paths_shape_like      | attrs       | PATHS_INDEX_attrs | JSON_PATH  | JSON_PATH           |
+| json2_paths_shape_roundtrip | attrs       | PATHS_INDEX_attrs | JSON_PATH  | JSON_PATH           |
++-----------------------------+-------------+-------------------+------------+---------------------+
+
+-- The old experimental backend spelling must not be accepted.
+CREATE TABLE json2_paths_old_syntax (
+    ts TIMESTAMP TIME INDEX,
+    attrs JSON2 (max_auto_expanded_paths = 0, service.name STRING) PATH INDEX USING BLOOM
+) WITH ('append_mode' = 'true', 'sst_format' = 'flat');
+
+Error: 2000(InvalidSyntax), Invalid SQL syntax: sql parser error: Expected ',' or ')' after column definition, found: PATH
+
+-- With two rows per segment, rows 3-4 are missing site.name entirely.
+-- Row 4 contains JSON null, row 5 is SQL NULL, and row 8 has site.name JSON null.
+INSERT INTO json2_paths_shape VALUES
+    (1, '{"service":{"name":"api"},"site":{"name":"east"}}'),
+    (2, '{"service":{"name":"worker"},"site":{"name":"west"}}'),
+    (3, '{"service":{"name":"api"},"other":"absent"}'),
+    (4, '{"service":{"name":null},"other":"null"}'),
+    (5, NULL),
+    (6, '{"service":{"name":"worker"},"site":{"name":"east"}}'),
+    (7, '{"service":{"name":"api"},"site":{"name":"east"}}'),
+    (8, '{"site":{"name":null}}');
+
+Affected Rows: 8
+
+-- Probe both hinted and unhinted paths from memtable and SST.
+SELECT ts, attrs, json_get(attrs, '$.service.name', NULL::STRING) AS service,
+       json_get(attrs, '$.site.name', NULL::STRING) AS site
+FROM json2_paths_shape ORDER BY ts;
+
++-------------------------+------------------------------------------------------+---------+------+
+| ts                      | attrs                                                | service | site |
++-------------------------+------------------------------------------------------+---------+------+
+| 1970-01-01T00:00:00.001 | {"service":{"name":"api"},"site":{"name":"east"}}    | api     | east |
+| 1970-01-01T00:00:00.002 | {"service":{"name":"worker"},"site":{"name":"west"}} | worker  | west |
+| 1970-01-01T00:00:00.003 | {"other":"absent","service":{"name":"api"}}          | api     |      |
+| 1970-01-01T00:00:00.004 | {"other":"null","service":{"name":null}}             |         |      |
+| 1970-01-01T00:00:00.005 |                                                      |         |      |
+| 1970-01-01T00:00:00.006 | {"service":{"name":"worker"},"site":{"name":"east"}} | worker  | east |
+| 1970-01-01T00:00:00.007 | {"service":{"name":"api"},"site":{"name":"east"}}    | api     | east |
+| 1970-01-01T00:00:00.008 | {"service":{"name":null},"site":{"name":null}}       |         |      |
++-------------------------+------------------------------------------------------+---------+------+
+
+SELECT ts FROM json2_paths_shape WHERE json_get(attrs, '$.site.name', NULL::STRING) = 'east' ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.006 |
+| 1970-01-01T00:00:00.007 |
++-------------------------+
+
+SELECT ts FROM json2_paths_shape WHERE ts >= TIMESTAMP '1970-01-01 00:00:00.003' AND ts <= TIMESTAMP '1970-01-01 00:00:00.006' AND json_get(attrs, '$.site.name', NULL::STRING) = 'east' ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.006 |
++-------------------------+
+
+SELECT ts FROM json2_paths_shape WHERE json_get(attrs, '$.service.name', NULL::STRING) = 'api' ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.007 |
++-------------------------+
+
+ADMIN FLUSH_TABLE('json2_paths_shape');
+
++----------------------------------------+
+| ADMIN FLUSH_TABLE('json2_paths_shape') |
++----------------------------------------+
+| 0                                      |
++----------------------------------------+
+
+SELECT ts, attrs, json_get(attrs, '$.service.name', NULL::STRING) AS service,
+       json_get(attrs, '$.site.name', NULL::STRING) AS site
+FROM json2_paths_shape ORDER BY ts;
+
++-------------------------+------------------------------------------------------+---------+------+
+| ts                      | attrs                                                | service | site |
++-------------------------+------------------------------------------------------+---------+------+
+| 1970-01-01T00:00:00.001 | {"service":{"name":"api"},"site":{"name":"east"}}    | api     | east |
+| 1970-01-01T00:00:00.002 | {"service":{"name":"worker"},"site":{"name":"west"}} | worker  | west |
+| 1970-01-01T00:00:00.003 | {"other":"absent","service":{"name":"api"}}          | api     |      |
+| 1970-01-01T00:00:00.004 | {"other":"null","service":{"name":null}}             |         |      |
+| 1970-01-01T00:00:00.005 |                                                      |         |      |
+| 1970-01-01T00:00:00.006 | {"service":{"name":"worker"},"site":{"name":"east"}} | worker  | east |
+| 1970-01-01T00:00:00.007 | {"service":{"name":"api"},"site":{"name":"east"}}    | api     | east |
+| 1970-01-01T00:00:00.008 | {"service":{"name":null},"site":{"name":null}}       |         |      |
++-------------------------+------------------------------------------------------+---------+------+
+
+SELECT ts FROM json2_paths_shape WHERE json_get(attrs, '$.site.name', NULL::STRING) = 'east' ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.006 |
+| 1970-01-01T00:00:00.007 |
++-------------------------+
+
+SELECT ts FROM json2_paths_shape WHERE ts >= TIMESTAMP '1970-01-01 00:00:00.003' AND ts <= TIMESTAMP '1970-01-01 00:00:00.006' AND json_get(attrs, '$.site.name', NULL::STRING) = 'east' ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.006 |
++-------------------------+
+
+SELECT ts FROM json2_paths_shape WHERE json_get(attrs, '$.service.name', NULL::STRING) = 'api' ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.007 |
++-------------------------+
+
+-- Verify the dedicated blob and its header, not just the presence of an index file.
+SELECT index_type, target_type, blob_size > 0 AS nonempty, meta_json
+FROM information_schema.ssts_index_meta
+WHERE table_id = (SELECT table_id FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'json2_paths_shape')
+  AND index_type = 'json_path';
+
++------------+---------------+----------+-------------------------------------------------------------------------------------+
+| index_type | target_type   | nonempty | meta_json                                                                           |
++------------+---------------+----------+-------------------------------------------------------------------------------------+
+| json_path  | json_path_set | true     | {"json_path":{"format_version":1,"granularity":2,"segment_count":4,"total_rows":8}} |
++------------+---------------+----------+-------------------------------------------------------------------------------------+
+
+-- Insert the same rows independently into the no-index control.
+INSERT INTO json2_paths_plain VALUES
+    (1, '{"service":{"name":"api"},"site":{"name":"east"}}'), (2, '{"service":{"name":"worker"},"site":{"name":"west"}}'),
+    (3, '{"service":{"name":"api"},"other":"absent"}'), (4, '{"service":{"name":null},"other":"null"}'),
+    (5, NULL), (6, '{"service":{"name":"worker"},"site":{"name":"east"}}'),
+    (7, '{"service":{"name":"api"},"site":{"name":"east"}}'), (8, '{"site":{"name":null}}');
+
+Affected Rows: 8
+
+ADMIN FLUSH_TABLE('json2_paths_plain');
+
++----------------------------------------+
+| ADMIN FLUSH_TABLE('json2_paths_plain') |
++----------------------------------------+
+| 0                                      |
++----------------------------------------+
+
+SELECT ts FROM json2_paths_plain WHERE json_get(attrs, '$.site.name', NULL::STRING) = 'east' ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.006 |
+| 1970-01-01T00:00:00.007 |
++-------------------------+
+
+SELECT ts FROM json2_paths_plain WHERE ts >= TIMESTAMP '1970-01-01 00:00:00.003' AND ts <= TIMESTAMP '1970-01-01 00:00:00.006' AND json_get(attrs, '$.site.name', NULL::STRING) = 'east' ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.006 |
++-------------------------+
+
+SELECT ts FROM json2_paths_plain WHERE json_get(attrs, '$.service.name', NULL::STRING) = 'api' ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.007 |
++-------------------------+
+
+DROP TABLE json2_paths_plain;
+
+Affected Rows: 0
+
+DROP TABLE json2_paths_shape_like;
+
+Affected Rows: 0
+
+DROP TABLE json2_paths_shape_roundtrip;
+
+Affected Rows: 0
+
+DROP TABLE json2_paths_shape;
+
+Affected Rows: 0
+

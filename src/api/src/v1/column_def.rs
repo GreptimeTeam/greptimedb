@@ -16,12 +16,12 @@ use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_K
 use datatypes::schema::{
     COMMENT_KEY, COMPRESSION_KEY, ColumnDefaultConstraint, ColumnSchema, CompressionOptions,
     FULLTEXT_KEY, FulltextAnalyzer, FulltextBackend, FulltextOptions, INVERTED_INDEX_KEY, Metadata,
-    SKIPPING_INDEX_KEY, SkippingIndexOptions, SkippingIndexType,
+    PATH_INDEX_KEY, SKIPPING_INDEX_KEY, SkippingIndexOptions, SkippingIndexType,
 };
 use greptime_proto::v1::{
     Analyzer, FulltextBackend as PbFulltextBackend, SkippingIndexType as PbSkippingIndexType,
 };
-use snafu::ResultExt;
+use snafu::{IntoError, ResultExt};
 
 use crate::error::{self, ConvertColumnDefaultConstraintSnafu, Result};
 use crate::helper::ColumnDataTypeWrapper;
@@ -33,6 +33,7 @@ const FULLTEXT_GRPC_KEY: &str = "fulltext";
 const INVERTED_INDEX_GRPC_KEY: &str = "inverted_index";
 /// Key used to store skip index options in gRPC column options.
 const SKIPPING_INDEX_GRPC_KEY: &str = "skipping_index";
+const PATH_INDEX_GRPC_KEY: &str = "path_index";
 /// Key used to store SST compression options in gRPC column options.
 const COMPRESSION_GRPC_KEY: &str = "compression";
 
@@ -49,6 +50,7 @@ const COLUMN_OPTION_MAPPINGS: &[(&str, &str)] = &[
     (FULLTEXT_GRPC_KEY, FULLTEXT_KEY),
     (INVERTED_INDEX_GRPC_KEY, INVERTED_INDEX_KEY),
     (SKIPPING_INDEX_GRPC_KEY, SKIPPING_INDEX_KEY),
+    (PATH_INDEX_GRPC_KEY, PATH_INDEX_KEY),
     (COMPRESSION_GRPC_KEY, COMPRESSION_KEY),
     (EXTENSION_TYPE_NAME_KEY, EXTENSION_TYPE_NAME_KEY),
     (EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_METADATA_KEY),
@@ -98,6 +100,7 @@ pub fn try_as_column_schema(column_def: &ColumnDef) -> Result<ColumnSchema> {
                 column: &column_def.name,
             })?;
     }
+    validate_path_index(&schema, column_def.semantic_type)?;
     schema
         .with_time_index(column_def.semantic_type() == SemanticType::Timestamp)
         .with_default_constraint(constraint)
@@ -106,9 +109,26 @@ pub fn try_as_column_schema(column_def: &ColumnDef) -> Result<ColumnSchema> {
         })
 }
 
+fn validate_path_index(schema: &ColumnSchema, semantic_type: i32) -> Result<()> {
+    let path_index = schema
+        .path_index_options()
+        .context(error::InvalidColumnPathIndexSnafu {
+            column: &schema.name,
+        })?;
+    if path_index.is_some() && semantic_type != SemanticType::Field as i32 {
+        let source = datatypes::error::InvalidSkippingIndexOptionSnafu {
+            msg: "path index requires a field column".to_string(),
+        }
+        .build();
+        return Err(error::InvalidColumnPathIndexSnafu {
+            column: &schema.name,
+        }
+        .into_error(source));
+    }
+    Ok(())
+}
+
 /// Tries to construct a `ColumnDef` from the given `ColumnSchema`.
-///
-/// TODO(weny): Add tests for this function.
 pub fn try_as_column_def(column_schema: &ColumnSchema, is_primary_key: bool) -> Result<ColumnDef> {
     let column_datatype =
         ColumnDataTypeWrapper::try_from(column_schema.data_type.clone()).map(|w| w.to_parts())?;
@@ -120,6 +140,7 @@ pub fn try_as_column_def(column_schema: &ColumnSchema, is_primary_key: bool) -> 
     } else {
         SemanticType::Field
     } as i32;
+    validate_path_index(column_schema, semantic_type)?;
     let comment = column_schema
         .metadata()
         .get(COMMENT_KEY)
@@ -320,9 +341,13 @@ pub fn json_skipping_options_from_proto(
 mod tests {
     use common_base::readable_size::ReadableSize;
     use datatypes::data_type::ConcreteDataType;
+    use datatypes::extension::json::{Json2ExtensionType, JsonMetadata};
+    use datatypes::json::{JsonSettings, JsonTypeHint};
     use datatypes::schema::{CompressionOptions, FulltextAnalyzer, FulltextBackend};
+    use datatypes::types::json_type::JsonNativeType;
 
     use std::collections::HashMap;
+    use std::sync::Arc;
 
     use super::*;
     use crate::v1::ColumnDataType;
@@ -416,6 +441,153 @@ mod tests {
             }
         );
         assert!(schema.is_inverted_indexed());
+    }
+
+    #[test]
+    fn test_path_index_column_def_roundtrip() {
+        let path = SkippingIndexOptions::new(64, 0.01, SkippingIndexType::BloomFilter).unwrap();
+        let skipping =
+            SkippingIndexOptions::new(128, 0.02, SkippingIndexType::BloomFilter).unwrap();
+        let hint = SkippingIndexOptions::new(256, 0.01, SkippingIndexType::BloomFilter).unwrap();
+        let settings = JsonSettings::try_new(
+            vec![JsonTypeHint {
+                path: vec!["message".to_string()],
+                data_type: ConcreteDataType::string_datatype(),
+                inverted_index: true,
+                skipping_index: Some(hint),
+                fulltext_index: None,
+            }],
+            Some(7),
+        )
+        .unwrap();
+        for native_type in [JsonNativeType::Null, JsonNativeType::object()] {
+            let mut schema =
+                ColumnSchema::new("payload", ConcreteDataType::json2(native_type), true);
+            schema.with_extension_type(&Json2ExtensionType::new(Arc::new(JsonMetadata::new(
+                settings.clone(),
+            ))));
+            let absent = try_as_column_def(&schema, false).unwrap();
+            assert!(
+                !absent
+                    .options
+                    .as_ref()
+                    .unwrap()
+                    .options
+                    .contains_key(PATH_INDEX_GRPC_KEY)
+            );
+            assert_eq!(schema, try_as_column_schema(&absent).unwrap());
+            let schema = schema
+                .with_path_index_options(path.clone())
+                .unwrap()
+                .with_skipping_options(skipping.clone())
+                .unwrap();
+            let def = try_as_column_def(&schema, false).unwrap();
+            let options = &def.options.as_ref().unwrap().options;
+            assert_eq!(r#"{"granularity":64}"#, options[PATH_INDEX_GRPC_KEY]);
+            assert_eq!(
+                options[PATH_INDEX_GRPC_KEY],
+                schema.metadata()[PATH_INDEX_KEY]
+            );
+            assert_eq!(
+                options[SKIPPING_INDEX_GRPC_KEY],
+                schema.metadata()[SKIPPING_INDEX_KEY]
+            );
+            assert_eq!(
+                options[EXTENSION_TYPE_METADATA_KEY],
+                schema.metadata()[EXTENSION_TYPE_METADATA_KEY]
+            );
+            let decoded = try_as_column_schema(&def).unwrap();
+            assert_eq!(schema, decoded);
+            assert_eq!(Some(path.clone()), decoded.path_index_options().unwrap());
+            assert_eq!(
+                Some(skipping.clone()),
+                decoded.skipping_index_options().unwrap()
+            );
+            let reencoded = try_as_column_def(&decoded, false).unwrap();
+            assert_eq!(def, reencoded);
+        }
+    }
+
+    #[test]
+    fn test_reject_invalid_path_index_column_defs() {
+        use common_error::ext::ErrorExt;
+        use common_error::status_code::StatusCode;
+
+        let options = SkippingIndexOptions::default();
+        let mut schema = ColumnSchema::new(
+            "payload",
+            ConcreteDataType::json2(JsonNativeType::object()),
+            true,
+        );
+        schema.with_extension_type(&Json2ExtensionType::default());
+        let valid = try_as_column_def(
+            &schema.with_path_index_options(options.clone()).unwrap(),
+            false,
+        )
+        .unwrap();
+        for invalid in [
+            "not json",
+            "{}",
+            "[1]",
+            r#"{"granularity":0}"#,
+            r#"{"granularity":1,"false-positive-rate-in-10000":100}"#,
+            r#"{"granularity":1,"false-positive-rate-in-10000":200}"#,
+            r#"{"granularity":1,"false-positive-rate-in-10000":10001}"#,
+            r#"{"granularity":1,"false_positive_rate":0.01}"#,
+            r#"{"granularity":1,"index-type":"BloomFilter"}"#,
+            r#"{"granularity":1,"backend":"BloomFilter"}"#,
+            r#"{"granularity":1,"unknown":true}"#,
+        ] {
+            let mut def = valid.clone();
+            def.options
+                .as_mut()
+                .unwrap()
+                .options
+                .insert(PATH_INDEX_GRPC_KEY.to_string(), invalid.to_string());
+            let err = try_as_column_schema(&def).unwrap_err();
+            assert!(matches!(err, error::Error::InvalidColumnPathIndex { .. }));
+            assert_eq!(StatusCode::InvalidArguments, err.status_code(), "{invalid}");
+        }
+        for semantic_type in [SemanticType::Tag as i32, SemanticType::Timestamp as i32, 99] {
+            let mut def = valid.clone();
+            def.semantic_type = semantic_type;
+            let err = try_as_column_schema(&def).unwrap_err();
+            assert!(matches!(err, error::Error::InvalidColumnPathIndex { .. }));
+            assert_eq!(StatusCode::InvalidArguments, err.status_code());
+        }
+        for data_type in [
+            ConcreteDataType::string_datatype(),
+            ConcreteDataType::json_datatype(),
+        ] {
+            let schema = ColumnSchema::new("payload", data_type, true);
+            let mut def = try_as_column_def(&schema, false).unwrap();
+            def.options
+                .get_or_insert_with(ColumnOptions::default)
+                .options
+                .insert(
+                    PATH_INDEX_GRPC_KEY.to_string(),
+                    r#"{"granularity":10240}"#.to_string(),
+                );
+            let err = try_as_column_schema(&def).unwrap_err();
+            assert!(matches!(err, error::Error::InvalidColumnPathIndex { .. }));
+            assert_eq!(StatusCode::InvalidArguments, err.status_code());
+        }
+
+        let schema = try_as_column_schema(&valid).unwrap();
+        assert!(try_as_column_def(&schema, true).is_err());
+        assert!(try_as_column_def(&schema.with_time_index(true), false).is_err());
+        let malformed = ColumnSchema::new(
+            "payload",
+            ConcreteDataType::json2(JsonNativeType::object()),
+            true,
+        )
+        .with_metadata(HashMap::from([(
+            PATH_INDEX_KEY.to_string(),
+            "not json".to_string(),
+        )]));
+        let err = try_as_column_def(&malformed, false).unwrap_err();
+        assert!(matches!(err, error::Error::InvalidColumnPathIndex { .. }));
+        assert_eq!(StatusCode::InvalidArguments, err.status_code());
     }
 
     #[test]

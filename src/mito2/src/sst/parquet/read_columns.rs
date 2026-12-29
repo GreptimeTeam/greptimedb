@@ -15,11 +15,12 @@
 use std::collections::HashSet;
 use std::ops::Range;
 
+use common_query::json_get::JsonPathSegment;
 use datatypes::arrow::datatypes::Schema as ArrowSchema;
 use datatypes::extension::json::{JSON2_REMAINDER_FIELD_NAME, is_json2_extension_type};
 use parquet::arrow::ProjectionMask;
-use parquet::basic::{ConvertedType, Type as PhysicalType};
-use parquet::schema::types::{ColumnDescriptor, SchemaDescriptor};
+use parquet::basic::{ConvertedType, LogicalType, Repetition, Type as PhysicalType};
+use parquet::schema::types::{ColumnDescriptor, SchemaDescriptor, Type as SchemaType};
 
 use crate::error::Result as MitoResult;
 
@@ -432,6 +433,101 @@ fn find_remainder_leaves(parquet_schema_desc: &SchemaDescriptor, root_idx: usize
         .collect::<Vec<_>>()
 }
 
+fn json2_struct_can_continue(field: &SchemaType) -> bool {
+    if !field.is_group() {
+        return false;
+    }
+    let info = field.get_basic_info();
+    info.logical_type_ref().is_none()
+        && info.converted_type() == ConvertedType::NONE
+        && info.has_repetition()
+        && info.repetition() != Repetition::REPEATED
+        && !matches!(field.get_fields(), [child] if child.get_basic_info().has_repetition()
+            && child.get_basic_info().repetition() == Repetition::REPEATED)
+        && !matches!(field.get_fields(), [metadata, value]
+            if metadata.name() == "metadata" && value.name() == "value")
+}
+
+/// Returns whether a path can only be stored in a JSON2 v2 remainder.
+///
+/// `schema` must describe the complete physical file, not a projected schema. The caller
+/// must also establish that the root uses the supported JSON2 v2 layout.
+pub(crate) fn json_path_in_remainder_only(
+    schema: &SchemaDescriptor,
+    column: &str,
+    path: &[JsonPathSegment],
+) -> bool {
+    if path.is_empty()
+        || path.iter().any(|segment| {
+            matches!(segment, JsonPathSegment::Key(key) if key == JSON2_REMAINDER_FIELD_NAME)
+        })
+    {
+        return false;
+    }
+    let mut roots = schema
+        .root_schema()
+        .get_fields()
+        .iter()
+        .filter(|field| field.name() == column);
+    let (Some(mut field), None) = (roots.next(), roots.next()) else {
+        return false;
+    };
+    if !json2_struct_can_continue(field) {
+        return false;
+    }
+    let mut remainders = field
+        .get_fields()
+        .iter()
+        .filter(|field| field.name() == JSON2_REMAINDER_FIELD_NAME);
+    let (Some(remainder), None) = (remainders.next(), remainders.next()) else {
+        return false;
+    };
+    let info = remainder.get_basic_info();
+    if !remainder.is_group()
+        || !matches!(
+            info.logical_type_ref(),
+            Some(LogicalType::Variant(variant)) if variant.specification_version.is_none()
+        )
+        || info.converted_type() != ConvertedType::NONE
+        || !info.has_repetition()
+        || info.repetition() != Repetition::OPTIONAL
+        || remainder.get_fields().len() != 2
+    {
+        return false;
+    }
+    for (field, name) in remainder.get_fields().iter().zip(["metadata", "value"]) {
+        let info = field.get_basic_info();
+        if field.name() != name
+            || !field.is_primitive()
+            || field.get_physical_type() != PhysicalType::BYTE_ARRAY
+            || info.logical_type_ref().is_some()
+            || info.converted_type() != ConvertedType::NONE
+            || !info.has_repetition()
+            || info.repetition() != Repetition::REQUIRED
+        {
+            return false;
+        }
+    }
+    for segment in path {
+        if !json2_struct_can_continue(field) {
+            return false;
+        }
+        let JsonPathSegment::Key(name) = segment else {
+            return false;
+        };
+        let mut children = field
+            .get_fields()
+            .iter()
+            .filter(|field| field.name() == name);
+        match (children.next(), children.next()) {
+            (None, _) => return true,
+            (Some(child), None) => field = child,
+            _ => return false,
+        }
+    }
+    false
+}
+
 fn find_nearest_variant_parent(
     parquet_schema_desc: &SchemaDescriptor,
     root_idx: usize,
@@ -779,6 +875,227 @@ mod tests {
         assert_eq!(projected.num_columns(), 1);
         assert_eq!(projected.fields()[0].as_ref(), &tagged);
         Ok(())
+    }
+
+    #[test]
+    fn test_json_path_in_remainder_only() -> Result<(), ParquetError> {
+        let schema = build_test_v2_schema()?;
+        let keys = |path: &[&str]| {
+            path.iter()
+                .map(|key| JsonPathSegment::Key((*key).to_string()))
+                .collect::<Vec<_>>()
+        };
+        for path in [&["missing"][..], &["commit", "nope"][..]] {
+            assert!(
+                json_path_in_remainder_only(&schema, "j", &keys(path)),
+                "{path:?}"
+            );
+        }
+        for path in [
+            &[][..],
+            &["hot"][..],
+            &["hot", "leaf"][..],
+            &["commit"][..],
+            &["commit", "operation"][..],
+            &[JSON2_REMAINDER_FIELD_NAME][..],
+            &["missing", JSON2_REMAINDER_FIELD_NAME][..],
+        ] {
+            assert!(
+                !json_path_in_remainder_only(&schema, "j", &keys(path)),
+                "{path:?}"
+            );
+        }
+        assert!(json_path_in_remainder_only(
+            &schema,
+            "j",
+            &keys(&["opaque", "leaf"]),
+        ));
+        let variant_schema = test_schema_with_v2_root("optional binary opaque;")?;
+        assert!(!json_path_in_remainder_only(
+            &variant_schema,
+            "j",
+            &keys(&["opaque", "leaf"]),
+        ));
+        assert!(!json_path_in_remainder_only(
+            &schema,
+            "missing",
+            &keys(&["missing"])
+        ));
+        for path in [
+            vec![
+                JsonPathSegment::Key("missing".into()),
+                JsonPathSegment::Array,
+            ],
+            vec![
+                JsonPathSegment::Key("commit".into()),
+                JsonPathSegment::Key("missing".into()),
+                JsonPathSegment::Array,
+                JsonPathSegment::Key("name".into()),
+            ],
+        ] {
+            assert!(json_path_in_remainder_only(&schema, "j", &path), "{path:?}");
+        }
+        assert!(!json_path_in_remainder_only(
+            &schema,
+            "j",
+            &[
+                JsonPathSegment::Key("commit".into()),
+                JsonPathSegment::Array
+            ],
+        ));
+        assert!(!json_path_in_remainder_only(
+            &schema,
+            "j",
+            &[JsonPathSegment::Array]
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_json_path_in_remainder_only_with_json2_writer_schema() -> Result<(), ParquetError> {
+        let settings = JsonSettings::default();
+        let json_field = Field::new(
+            "j",
+            datatypes::vectors::json::json2_physical_data_type(&settings),
+            true,
+        )
+        .with_extension_type(Json2ExtensionType::new(Arc::new(JsonMetadata::new(
+            settings,
+        ))));
+        let arrow = ArrowSchema::new(vec![json_field]);
+        let schema = parquet::arrow::ArrowSchemaConverter::new().convert(&arrow)?;
+        assert!(json_path_in_remainder_only(
+            &schema,
+            "j",
+            &[JsonPathSegment::Key("missing".into())],
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_json_path_in_remainder_only_rejects_unsafe_ancestors() -> Result<(), ParquetError> {
+        let parquet = test_schema_with_v2_root(
+            "optional group events (LIST) { repeated group list { optional int64 element; } }\n\
+             optional group old_list (LIST) { repeated int64 item; }\n\
+             optional group implicit_list { repeated int64 item; }\n\
+             repeated group repeated_object { optional int64 x; }\n\
+             optional group variant (VARIANT) { required binary metadata; required binary value; }\n\
+             optional group unannotated_variant { required binary metadata; required binary value; }\n\
+             optional group mapping (MAP) { repeated group key_value { required binary key (UTF8); optional int64 value; } }\n\
+             optional group duplicate { optional int64 a; }\n\
+             optional group duplicate { optional int64 b; }\n\
+             optional group nested_duplicate { optional int64 child; optional int64 child; }",
+        )?;
+        for prefix in [
+            "events",
+            "old_list",
+            "implicit_list",
+            "repeated_object",
+            "variant",
+            "unannotated_variant",
+            "mapping",
+            "duplicate",
+        ] {
+            assert!(!json_path_in_remainder_only(
+                &parquet,
+                "j",
+                &[JsonPathSegment::Key(prefix.into())]
+            ));
+            assert!(
+                !json_path_in_remainder_only(
+                    &parquet,
+                    "j",
+                    &[
+                        JsonPathSegment::Key(prefix.into()),
+                        JsonPathSegment::Key("missing".into()),
+                    ]
+                ),
+                "{prefix}"
+            );
+        }
+        for prefix in ["events", "old_list", "implicit_list", "repeated_object"] {
+            assert!(
+                !json_path_in_remainder_only(
+                    &parquet,
+                    "j",
+                    &[JsonPathSegment::Key(prefix.into()), JsonPathSegment::Array]
+                ),
+                "{prefix}"
+            );
+        }
+        assert!(!json_path_in_remainder_only(
+            &parquet,
+            "j",
+            &[
+                JsonPathSegment::Key("unannotated_variant".into()),
+                JsonPathSegment::Key("metadata".into()),
+                JsonPathSegment::Key("missing".into()),
+            ],
+        ));
+        assert!(!json_path_in_remainder_only(
+            &parquet,
+            "j",
+            &[
+                JsonPathSegment::Key("nested_duplicate".into()),
+                JsonPathSegment::Key("child".into()),
+                JsonPathSegment::Key("missing".into()),
+            ],
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_json_path_in_remainder_only_rejects_unsupported_layouts() -> Result<(), ParquetError> {
+        let schema = |fields: &str| {
+            parquet::schema::parser::parse_message_type(&format!("message schema {{ {fields} }}"))
+                .map(|schema| SchemaDescriptor::new(Arc::new(schema)))
+        };
+        let root = |fields: &str| format!("optional group j {{ {fields} }}");
+        let remainder = format!(
+            "optional group {JSON2_REMAINDER_FIELD_NAME} (VARIANT) {{ required binary metadata; required binary value; }}"
+        );
+        let path = [JsonPathSegment::Key("missing".into())];
+        for fields in [
+            root("optional int64 legacy;"),
+            "optional binary j;".into(),
+            format!("repeated group j {{ {remainder} }}"),
+            root(&format!("{remainder} {remainder}")),
+            root(&format!("optional binary {JSON2_REMAINDER_FIELD_NAME};")),
+            root(&format!(
+                "optional group {JSON2_REMAINDER_FIELD_NAME} {{ required binary metadata; required binary value; }}"
+            )),
+            root(&format!(
+                "optional group {JSON2_REMAINDER_FIELD_NAME} (VARIANT) {{ required binary metadata; required binary value; optional int64 typed_value; }}"
+            )),
+            root(&format!(
+                "optional group {JSON2_REMAINDER_FIELD_NAME} (VARIANT) {{ required int64 metadata; required binary value; }}"
+            )),
+            root(&format!(
+                "optional group {JSON2_REMAINDER_FIELD_NAME} (VARIANT) {{ required binary value; required binary metadata; }}"
+            )),
+            root(&format!(
+                "optional group {JSON2_REMAINDER_FIELD_NAME} (VARIANT) {{ optional binary metadata; required binary value; }}"
+            )),
+            root(&format!(
+                "required group {JSON2_REMAINDER_FIELD_NAME} (VARIANT) {{ required binary metadata; required binary value; }}"
+            )),
+            format!("{} {}", root(&remainder), root(&remainder)),
+        ] {
+            assert!(
+                !json_path_in_remainder_only(&schema(&fields)?, "j", &path),
+                "{fields}"
+            );
+        }
+        Ok(())
+    }
+
+    fn test_schema_with_v2_root(fields: &str) -> Result<SchemaDescriptor, ParquetError> {
+        let schema = parquet::schema::parser::parse_message_type(&format!(
+            "message schema {{ optional group j {{\n\
+             optional group {JSON2_REMAINDER_FIELD_NAME} (VARIANT) {{ required binary metadata; required binary value; }}\n\
+             {fields} }} }}"
+        ))?;
+        Ok(SchemaDescriptor::new(Arc::new(schema)))
     }
 
     #[test]

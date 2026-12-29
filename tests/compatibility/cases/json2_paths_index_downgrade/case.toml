@@ -1,0 +1,8 @@
+name = "json2_paths_index_downgrade"
+reason = "Read ordinary JSON2 rows on v1.2.0 and v1.2.1 after a current binary wrote a table with an explicit paths index."
+introduced_by = "JSON2 PATHS INDEX"
+topologies = ["distributed", "standalone"]
+from_range = [">=v1.4.0"]
+to_range = ["=v1.2.0", "=v1.2.1"]
+features = ["json2", "table", "metadata", "index", "read", "downgrade"]
+owner = "storage"
