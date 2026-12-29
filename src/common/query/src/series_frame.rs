@@ -315,51 +315,18 @@ pub fn pack_evaluated_series(
     Ok(packed)
 }
 
-/// A packed evaluated frame stream reporting whether a cursor is installed or builder rows are buffered.
-pub struct EvaluatedFrameStream {
-    inner: PackChunkStream<EvaluatedChunks>,
-}
-
-impl EvaluatedFrameStream {
-    /// Whether a cursor is installed or the builder has buffered rows.
-    pub fn has_buffered_rows(&self) -> bool {
-        self.inner.has_buffered_rows()
-    }
-}
-
-impl BufferedFrameStream for EvaluatedFrameStream {
-    fn has_buffered_rows(&self) -> bool {
-        EvaluatedFrameStream::has_buffered_rows(self)
-    }
-}
-
-impl Stream for EvaluatedFrameStream {
-    type Item = datafusion_common::Result<DfRecordBatch>;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.get_mut();
-        Pin::new(&mut this.inner).poll_next(cx)
-    }
-}
-
-impl RecordBatchStream for EvaluatedFrameStream {
-    fn schema(&self) -> ArrowSchemaRef {
-        self.inner.schema()
-    }
-}
-
 /// Packs evaluated chunks with the pending batching its poller can support.
 ///
 /// [`PendingBatching::Immediate`] behaves exactly like [`pack_evaluated_series`]. Only
 /// [`PendingBatching::Deadline`] holds buffered rows across pending periods; the row, byte and
 /// deadline bounds, immediate first pending, prompt EOF and error handling, and timer ownership are
-/// the raw path's. The returned [`EvaluatedFrameStream`] reports whether it still retains buffered
+/// the raw path's. The returned [`BufferedFrameStream`] reports whether it still retains buffered
 /// rows or an installed cursor.
 pub fn pack_evaluated_series_with(
     source: SendableEvaluatedSeriesStream,
     schema: Arc<SeriesSchema>,
     batching: PendingBatching,
-) -> datafusion_common::Result<EvaluatedFrameStream> {
+) -> datafusion_common::Result<impl BufferedFrameStream> {
     if schema.eval_grid.is_none() {
         return Err(invalid(
             "an evaluated frame needs a schema with an evaluation grid",
@@ -379,16 +346,14 @@ pub fn pack_evaluated_series_with(
         SeriesFrameBuilder::DEFAULT_MAX_BYTES,
     )
     .map_err(codec_error)?;
-    Ok(EvaluatedFrameStream {
-        inner: PackChunkStream {
-            source: Some(source),
-            chunks: EvaluatedChunks {
-                schema,
-                validator: EvaluatedSequenceValidator::new(),
-            },
-            batches: PackBatches::new(builder, frame_schema),
-            pending: PendingFlush::new(batching),
+    Ok(PackChunkStream {
+        source: Some(source),
+        chunks: EvaluatedChunks {
+            schema,
+            validator: EvaluatedSequenceValidator::new(),
         },
+        batches: PackBatches::new(builder, frame_schema),
+        pending: PendingFlush::new(batching),
     })
 }
 
@@ -1377,17 +1342,18 @@ struct PackChunkStream<C: PackChunks> {
 }
 
 impl<C: PackChunks> PackChunkStream<C> {
-    /// Whether an installed cursor or buffered builder rows still retain payload.
-    fn has_buffered_rows(&self) -> bool {
-        self.batches.has_buffered_rows()
-    }
-
     /// Releases the source and drops every buffered owner, leaving the stream terminal.
     fn finish(&mut self) {
         self.source = None;
         self.batches.release();
         self.chunks.release();
         self.pending.disarm();
+    }
+}
+
+impl<C: PackChunks> BufferedFrameStream for PackChunkStream<C> {
+    fn has_buffered_rows(&self) -> bool {
+        self.batches.has_buffered_rows()
     }
 }
 
