@@ -4442,7 +4442,18 @@ mod tests {
         );
 
         drop(busy);
-        task.try_schedule_ready(None);
+        // The pinned waiter can already own the released slot. Handle its grant as
+        // the event loop does instead of racing it for a second acquisition.
+        let slot = tokio::time::timeout(
+            Duration::from_secs(10),
+            recv_local_slot(&mut task.local_waiter),
+        )
+        .await
+        .expect("the waiter receives the released slot")
+        .expect("the local semaphore is open");
+        task.local_waiter = None;
+        let permit = task.reserved_dispatch.take();
+        task.schedule_ready(permit, Some(slot));
         assert!(
             !task.drivers.is_empty(),
             "a free local slot must dispatch a queued region"
