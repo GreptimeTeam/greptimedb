@@ -4813,6 +4813,9 @@ mod tests {
     async fn test_node_lease_stopped_probe_does_not_mark_io_blocked() {
         let _serialized = SERIALIZED.lock().await;
         let store = open(memory_store(), &enqueued(manual())).await;
+        store
+            .set_io_permit(Arc::new(TestIoPermit::default()))
+            .unwrap();
         inspect_actor(&store, |actor| {
             actor.enter_failing(ObjectStoreWalStoppedSnafu.build());
             actor.stopped.store(true, Ordering::Release);
