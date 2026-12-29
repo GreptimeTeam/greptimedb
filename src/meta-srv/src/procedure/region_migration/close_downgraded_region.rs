@@ -71,7 +71,6 @@ impl CloseDowngradedRegion {
             .send(
                 &ctx.mailbox,
                 default_distributed_time_constants().region_lease,
-                std::convert::identity,
             )
             .await?;
         if result {

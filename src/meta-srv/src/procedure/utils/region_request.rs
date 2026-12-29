@@ -27,7 +27,7 @@ use store_api::region_request::RegionRequirements;
 use store_api::storage::RegionId;
 use tokio::time::Instant;
 
-use crate::error::{self, Error, Result};
+use crate::error::{self, Result};
 use crate::handler::HeartbeatMailbox;
 use crate::procedure::utils;
 use crate::service::mailbox::{Channel, MailboxRef};
@@ -40,6 +40,24 @@ pub struct RegionRequest<'a> {
 }
 
 impl<'a> RegionRequest<'a> {
+    /// Serializes the batch before the pause step consumes it.
+    pub(crate) fn open_candidate(
+        server_addr: &str,
+        peer: &Peer,
+        ids: &'a [RegionId],
+        regions: Vec<OpenRegion>,
+    ) -> Result<(Self, Vec<OpenRegion>)> {
+        let instruction = Instruction::OpenRegions(regions);
+        let request = Self::new(
+            server_addr,
+            peer,
+            RequestKind::OpenCandidate(ids),
+            &instruction,
+            Some(TracingContext::from_current_span()),
+        )?;
+        Ok((request, instruction.into_open_regions().unwrap_or_default()))
+    }
+
     /// Builds a request to open a follower without replaying the WAL.
     #[cfg(feature = "enterprise")]
     pub fn open_follower(
@@ -95,19 +113,11 @@ impl<'a> RegionRequest<'a> {
         )
     }
 
-    /// Sends the request and applies `on_timeout` only when waiting for the reply times out.
-    pub async fn send(
-        self,
-        mailbox: &MailboxRef,
-        timeout: Duration,
-        on_timeout: impl FnOnce(Error) -> Error,
-    ) -> Result<SimpleReply> {
+    /// Sends the request and checks that the reply matches the operation.
+    pub async fn send(self, mailbox: &MailboxRef, timeout: Duration) -> Result<SimpleReply> {
         let start = Instant::now();
         let receiver = mailbox.send(&self.channel, self.message, timeout).await?;
-        let msg = match receiver.await {
-            Err(err @ Error::MailboxTimeout { .. }) => return Err(on_timeout(err)),
-            result => result?,
-        };
+        let msg = receiver.await?;
         let reply = HeartbeatMailbox::json_reply(&msg)?;
         let elapsed = start.elapsed();
         let reason = match self.kind {
@@ -175,50 +185,6 @@ impl<'a> RegionRequest<'a> {
     }
 }
 
-/// A batch of regions to open on a migration candidate without replaying the WAL.
-#[derive(Debug)]
-pub(crate) struct RegionOpener {
-    datanode_id: DatanodeId,
-    regions: Vec<OpenRegion>,
-}
-
-impl RegionOpener {
-    pub(crate) fn new(datanode_id: DatanodeId, capacity: usize) -> Self {
-        Self {
-            datanode_id,
-            regions: Vec::with_capacity(capacity),
-        }
-    }
-
-    pub(crate) fn add_region(&mut self, id: RegionId, info: &RegionInfo, reason: OpenRegionReason) {
-        self.regions
-            .push(open_region(self.datanode_id, id, info, reason));
-    }
-
-    /// Serializes the batch before the pause step consumes it.
-    pub(crate) fn prepare<'a>(
-        self,
-        server_addr: &str,
-        peer: &Peer,
-        ids: &'a [RegionId],
-    ) -> Result<(RegionRequest<'a>, Vec<OpenRegion>)> {
-        let instruction = Instruction::OpenRegions(self.regions);
-        let request = RegionRequest::new(
-            server_addr,
-            peer,
-            RequestKind::OpenCandidate(ids),
-            &instruction,
-            Some(TracingContext::from_current_span()),
-        )?;
-        Ok((request, instruction.into_open_regions().unwrap_or_default()))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn regions(&self) -> &[OpenRegion] {
-        &self.regions
-    }
-}
-
 enum RequestKind<'a> {
     OpenCandidate(&'a [RegionId]),
     CloseDowngraded(&'a [RegionId]),
@@ -228,7 +194,7 @@ enum RequestKind<'a> {
     CloseFollower(RegionId),
 }
 
-fn open_region(
+pub(crate) fn open_region(
     datanode_id: DatanodeId,
     id: RegionId,
     info: &RegionInfo,
@@ -284,9 +250,14 @@ mod tests {
                 region_options: [("ttl".to_string(), "7d".to_string())].into(),
                 region_wal_options: test_util::test_region_wal_options(&[1]),
             };
-            let mut opener = RegionOpener::new(peer.id, ids.len());
-            opener.add_region(ids[0], &info, OpenRegionReason::RegionMigration);
-            let (open, regions) = opener.prepare("meta", &peer, &ids).unwrap();
+            let batch = vec![open_region(
+                peer.id,
+                ids[0],
+                &info,
+                OpenRegionReason::RegionMigration,
+            )];
+            let (open, regions) =
+                RegionRequest::open_candidate("meta", &peer, &ids, batch).unwrap();
             let close = RegionRequest::close_downgraded("meta", &peer, &ids).unwrap();
             let expected = OpenRegion {
                 region_ident: RegionIdent {

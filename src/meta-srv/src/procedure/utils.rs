@@ -27,8 +27,8 @@ use common_telemetry::tracing_context::TracingContext;
 pub use deadline::Deadline;
 pub(crate) use metadata_compaction::{MetadataCompactionLease, MetadataCompactionPause};
 pub(crate) use region_flusher::{ErrorStrategy, flush_region};
-pub(crate) use region_request::RegionOpener;
 pub use region_request::RegionRequest;
+pub(crate) use region_request::open_region;
 use snafu::ResultExt;
 pub use table_metadata::{get_datanode_table_value, get_table_route_value};
 
