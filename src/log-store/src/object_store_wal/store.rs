@@ -6652,47 +6652,18 @@ mod tests {
         assert_stopped(&store.append_batch(Vec::new()).await.unwrap_err());
     }
 
-    /// Builds a store whose commands the test receives instead of an actor.
-    fn store_without_actor() -> (ObjectStoreLogStore, mpsc::Receiver<Command>) {
+    /// Opens a store whose commands the test receives instead of the actor.
+    async fn open_intercepting_commands() -> (Arc<ObjectStoreLogStore>, mpsc::Receiver<Command>) {
         let (command_tx, command_rx) = mpsc::channel(COMMAND_BUFFER);
-        let (append_tx, _) = mpsc::channel(APPEND_BUFFER);
-        let store = ObjectStoreLogStore {
-            prefix: PREFIX.to_string(),
-            config: eager(),
-            generation: 0,
-            node_readers: ObjectStoreWalReaders::new(memory_store()),
-            storage: String::new(),
-            ack_mode: AckMode::Durable,
-            found_empty: false,
-            history_end: 0,
-            started_regions: StartedRegions::default(),
-            io: Arc::new(ObjectStoreIo::new(memory_store(), PREFIX).unwrap()),
-            catalog: Arc::default(),
-            wal_holes: WalHoles::default(),
-            deleting: Arc::default(),
-            read_prefetch_budget: Arc::new(Semaphore::new(READ_PREFETCH_BYTES)),
-            terminal_error: Arc::default(),
-            stopped: Arc::new(AtomicBool::new(false)),
-            io_permit: Arc::default(),
-            command_tx,
-            append_budget: Arc::new(Semaphore::new(MAX_PENDING_APPEND_BYTES)),
-            lease_expirations: Arc::default(),
-            append_tx,
-            max_payload_len: MAX_PAYLOAD_LEN,
-            admitted_appends: watch::channel(0).1,
-            creates_held: watch::channel(false).0,
-            creates_fail: Arc::default(),
-            next_create_fails_after_write: Arc::default(),
-            parked_creates: watch::channel(0).1,
-            durability_waits: watch::channel(0).1,
-        };
+        let mut store = open(memory_store(), &eager()).await;
+        Arc::get_mut(&mut store).unwrap().command_tx = command_tx;
         (store, command_rx)
     }
 
     #[tokio::test]
     async fn test_store_stop_with_actor_gone() {
         let _serialized = SERIALIZED.lock().await;
-        let (store, command_rx) = store_without_actor();
+        let (store, command_rx) = open_intercepting_commands().await;
         drop(command_rx);
         store.stop().await.unwrap();
         store.stop().await.unwrap();
@@ -8875,7 +8846,7 @@ mod tests {
     #[tokio::test]
     async fn test_store_obsolete_queued_behind_stop_records_the_watermark() {
         let _serialized = SERIALIZED.lock().await;
-        let (store, mut command_rx) = store_without_actor();
+        let (store, mut command_rx) = open_intercepting_commands().await;
         let region_id = region(1);
         let provider_one = provider(region_id);
 
