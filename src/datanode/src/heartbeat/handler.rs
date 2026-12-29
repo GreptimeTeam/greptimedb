@@ -233,7 +233,11 @@ macro_rules! dispatch_instr {
                         (
                             InstructionHandlers::$handler_variant(handler),
                             Instruction::$instr_variant(instr),
-                        ) => Box::pin(handler.handle(ctx, instr)).await,
+                        ) => {
+                            let fut: futures::future::BoxFuture<'_, Option<InstructionReply>> =
+                                Box::pin(handler.handle(ctx, instr));
+                            fut.await
+                        }
                     )*
                     // Safety: must be used in pairs with `build_handler`.
                     _ => unreachable!(),

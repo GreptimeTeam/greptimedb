@@ -15,14 +15,15 @@
 //! implement `::common_error::ext::StackError`
 
 use proc_macro2::{Literal, Span, TokenStream as TokenStream2, TokenTree};
-use quote::{quote, quote_spanned};
+use quote::{format_ident, quote, quote_spanned};
 use syn::spanned::Spanned;
-use syn::{Attribute, Ident, ItemEnum, Variant, parenthesized};
+use syn::{Attribute, Fields, Ident, ItemEnum, Variant, parenthesized};
 
 pub fn stack_trace_style_impl(args: TokenStream2, input: TokenStream2) -> TokenStream2 {
     let input_cloned: TokenStream2 = input.clone();
 
     let error_enum_definition: ItemEnum = syn::parse2(input_cloned).unwrap();
+    let send_sync_impl = build_send_sync_impl(&error_enum_definition);
     let enum_name = error_enum_definition.ident;
 
     let mut variants = vec![];
@@ -48,6 +49,79 @@ pub fn stack_trace_style_impl(args: TokenStream2, input: TokenStream2) -> TokenS
         }
 
         #debug_impl
+        #send_sync_impl
+    }
+}
+
+/// Emit an explicit `Send + Sync` impl backed by an exhaustive compile-time check of
+/// every variant field.
+///
+/// Without explicit impls, rustc re-traverses every nested error variant and AST type
+/// (e.g., `DataFusionError` -> `LogicalPlan`/`Expr`) structurally on every `async fn`
+/// coroutine obligation check across the workspace.
+fn build_send_sync_impl(item_enum: &ItemEnum) -> TokenStream2 {
+    if !item_enum.generics.params.is_empty() {
+        return quote! {};
+    }
+
+    let enum_name = &item_enum.ident;
+    let arms = item_enum.variants.iter().map(|variant| {
+        let v_ident = &variant.ident;
+        let cfgs: Vec<&Attribute> = variant
+            .attrs
+            .iter()
+            .filter(|attr| attr.path().is_ident("cfg"))
+            .collect();
+
+        match &variant.fields {
+            Fields::Named(fields) => {
+                let idents: Vec<&Ident> = fields
+                    .named
+                    .iter()
+                    .filter_map(|f| f.ident.as_ref())
+                    .collect();
+                quote_spanned! {
+                    variant.span() =>
+                    #(#cfgs)*
+                    #enum_name::#v_ident { #(#idents),* } => {
+                        #(__assert_send_sync(#idents);)*
+                    }
+                }
+            }
+            Fields::Unnamed(fields) => {
+                let idents: Vec<Ident> = (0..fields.unnamed.len())
+                    .map(|i| format_ident!("__field_{i}", span = variant.span()))
+                    .collect();
+                quote_spanned! {
+                    variant.span() =>
+                    #(#cfgs)*
+                    #enum_name::#v_ident(#(#idents),*) => {
+                        #(__assert_send_sync(#idents);)*
+                    }
+                }
+            }
+            Fields::Unit => quote_spanned! {
+                variant.span() =>
+                #(#cfgs)*
+                #enum_name::#v_ident => {}
+            },
+        }
+    });
+
+    quote! {
+        const _: fn(&#enum_name) = |__err| {
+            #[inline]
+            fn __assert_send_sync<T: ::core::marker::Send + ::core::marker::Sync>(_: &T) {}
+            #[allow(unreachable_code, unused_variables)]
+            match __err {
+                #(#arms)*
+            }
+        };
+
+        // SAFETY: The exhaustive match above verifies at compile time that every field of
+        // every variant implements `Send + Sync`.
+        unsafe impl ::core::marker::Send for #enum_name {}
+        unsafe impl ::core::marker::Sync for #enum_name {}
     }
 }
 

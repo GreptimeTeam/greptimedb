@@ -335,6 +335,18 @@ pub struct MitoEngine {
     inner: Arc<EngineInner>,
 }
 
+const _: fn(&MitoEngine) = |this| {
+    fn assert_send_sync<T: Send + Sync>(_: &T) {}
+    let MitoEngine { inner } = this;
+    assert_send_sync(inner);
+};
+
+// SAFETY: The exhaustive destructuring above verifies at compile time that all fields of
+// `MitoEngine` are `Send + Sync`. Explicit impls avoid repeatedly traversing `EngineInner`
+// and `WorkerRequest` structurally during downstream `async fn` obligation checks.
+unsafe impl Send for MitoEngine {}
+unsafe impl Sync for MitoEngine {}
+
 impl MitoEngine {
     fn build_index_snapshot(&self, region_id: RegionId) -> Result<MitoIndexSnapshot, BoxedError> {
         let region = self.inner.find_region(region_id).map_err(BoxedError::new)?;

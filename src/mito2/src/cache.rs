@@ -1330,6 +1330,63 @@ pub struct CacheManager {
 
 pub type CacheManagerRef = Arc<CacheManager>;
 
+const _: fn(&CacheManager) = |this| {
+    fn assert_send_sync<T: Send + Sync>(_: &T) {}
+    let CacheManager {
+        sst_meta_cache,
+        _sst_meta_size_registration,
+        sst_meta_preload_lock,
+        disable_sst_meta_cache_on_write,
+        sst_decoded_meta_cache,
+        decoded_meta_usage,
+        _decoded_meta_usage_registrations,
+        narthex_load_pool,
+        columnar_load_metrics,
+        vector_cache,
+        page_cache,
+        write_cache,
+        inverted_index_cache,
+        bloom_filter_index_cache,
+        puffin_metadata_cache,
+        selector_result_cache,
+        range_result_cache,
+        #[cfg(test)]
+        range_result_cache_size,
+        index_result_cache,
+        prefilter_result_cache,
+        #[cfg(feature = "enterprise")]
+        remote_cache,
+    } = this;
+    assert_send_sync(sst_meta_cache);
+    assert_send_sync(_sst_meta_size_registration);
+    assert_send_sync(sst_meta_preload_lock);
+    assert_send_sync(disable_sst_meta_cache_on_write);
+    assert_send_sync(sst_decoded_meta_cache);
+    assert_send_sync(decoded_meta_usage);
+    assert_send_sync(_decoded_meta_usage_registrations);
+    assert_send_sync(narthex_load_pool);
+    assert_send_sync(columnar_load_metrics);
+    assert_send_sync(vector_cache);
+    assert_send_sync(page_cache);
+    assert_send_sync(write_cache);
+    assert_send_sync(inverted_index_cache);
+    assert_send_sync(bloom_filter_index_cache);
+    assert_send_sync(puffin_metadata_cache);
+    assert_send_sync(selector_result_cache);
+    assert_send_sync(range_result_cache);
+    #[cfg(test)]
+    assert_send_sync(range_result_cache_size);
+    assert_send_sync(index_result_cache);
+    assert_send_sync(prefilter_result_cache);
+    #[cfg(feature = "enterprise")]
+    assert_send_sync(remote_cache);
+};
+
+// SAFETY: Every field of `CacheManager` is verified `Send + Sync` by the exhaustive
+// destructuring above.
+unsafe impl Send for CacheManager {}
+unsafe impl Sync for CacheManager {}
+
 /// Default number of Narthex cache loads that run at once.
 const DEFAULT_NARTHEX_LOAD_WORKERS: NonZeroUsize = NonZeroUsize::new(384).unwrap();
 

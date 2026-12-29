@@ -150,6 +150,37 @@ pub struct Inserter {
 
 pub type InserterRef = Arc<Inserter>;
 
+const _: fn(&Inserter) = |this| {
+    fn assert_send_sync<T: Send + Sync>(_: &T) {}
+    let Inserter {
+        catalog_manager,
+        partition_manager,
+        node_manager,
+        write_dispatcher,
+        table_flownode_set_cache,
+        auto_create_table,
+        auto_create_physical_table_timestamp_unit,
+        pending_rows_batcher,
+        conversion_memory_limiter,
+        notification_pending_timestamps,
+    } = this;
+    assert_send_sync(catalog_manager);
+    assert_send_sync(partition_manager);
+    assert_send_sync(node_manager);
+    assert_send_sync(write_dispatcher);
+    assert_send_sync(table_flownode_set_cache);
+    assert_send_sync(auto_create_table);
+    assert_send_sync(auto_create_physical_table_timestamp_unit);
+    assert_send_sync(pending_rows_batcher);
+    assert_send_sync(conversion_memory_limiter);
+    assert_send_sync(notification_pending_timestamps);
+};
+
+// SAFETY: Every field of `Inserter` is verified `Send + Sync` by the exhaustive
+// destructuring above.
+unsafe impl Send for Inserter {}
+unsafe impl Sync for Inserter {}
+
 /// Hint for the table type to create automatically.
 #[derive(Clone)]
 pub enum AutoCreateTableType {
@@ -419,15 +450,16 @@ impl Inserter {
         is_single_value: bool,
     ) -> Result<Output> {
         preprocess_row_insert_requests(&mut requests.inserts)?;
-        self.handle_row_inserts_with_create_type(
-            requests,
-            ctx,
-            statement_executor,
-            AutoCreateTableType::Physical,
-            accommodate_existing_schema,
-            is_single_value,
-        )
-        .await
+        let fut: futures::future::BoxFuture<'_, Result<Output>> =
+            Box::pin(self.handle_row_inserts_with_create_type(
+                requests,
+                ctx,
+                statement_executor,
+                AutoCreateTableType::Physical,
+                accommodate_existing_schema,
+                is_single_value,
+            ));
+        fut.await
     }
 
     /// Inserts exemplars using sparse bulk ingestion, Flow dirty-window notification, and
