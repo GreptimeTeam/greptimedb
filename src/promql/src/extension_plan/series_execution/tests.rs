@@ -38,9 +38,8 @@ use super::series_execution_plan;
 use crate::extension_plan::raw_series_source::tests::{per_series_scan, raw_source};
 use crate::extension_plan::{RawSeriesSourceExec, SeriesRepartitionExec};
 
-/// The answer is the operator itself: a caller upcasts it to `dyn Any` and names the operator it
-/// wants back, so a consumer holding the answer can still ask whether it was handed a source or a
-/// router.
+/// The answer is the operator itself: a consumer holding it can downcast it back to the raw source
+/// it asked about.
 #[test]
 fn the_answer_is_the_operator_that_was_asked() {
     let source = raw_source(per_series_scan(1));
