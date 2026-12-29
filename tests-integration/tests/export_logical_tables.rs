@@ -35,7 +35,10 @@ async fn table(instance: &Arc<Instance>, name: &str) -> table::TableRef {
         .unwrap()
 }
 
-async fn values(instance: &Arc<Instance>, query: &str) -> Vec<Vec<datatypes::value::Value>> {
+pub(crate) async fn values(
+    instance: &Arc<Instance>,
+    query: &str,
+) -> Vec<Vec<datatypes::value::Value>> {
     let output = sql(instance, query).await;
     let batches = match output.data {
         OutputData::Stream(stream) => common_recordbatch::util::collect_batches(stream)
@@ -1880,7 +1883,7 @@ struct ExportDataCli {
     command: cli::DataCommand,
 }
 
-async fn run_data_cli(args: &[&str]) -> Result<(), common_error::ext::BoxedError> {
+pub(crate) async fn run_data_cli(args: &[&str]) -> Result<(), common_error::ext::BoxedError> {
     use clap::Parser;
     ExportDataCli::try_parse_from(std::iter::once("greptime-data").chain(args.iter().copied()))
         .unwrap()
@@ -1891,7 +1894,7 @@ async fn run_data_cli(args: &[&str]) -> Result<(), common_error::ext::BoxedError
         .await
 }
 
-async fn export_http(instance: Arc<Instance>) -> (String, tokio::task::JoinHandle<()>) {
+pub(crate) async fn export_http(instance: Arc<Instance>) -> (String, tokio::task::JoinHandle<()>) {
     let server = servers::http::HttpServerBuilder::new(servers::http::HttpOptions::default())
         .with_sql_handler(instance)
         .build();

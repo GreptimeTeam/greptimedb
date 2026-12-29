@@ -169,6 +169,22 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("Cannot query information_schema.{table} on the source"))]
+    QuerySystemTable {
+        table: &'static str,
+        #[snafu(source)]
+        error: crate::error::Error,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Cannot detect changed data, try again later: {reason}"))]
+    Detection {
+        reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Snapshot not found at '{}'", uri))]
     SnapshotNotFound {
         uri: String,
@@ -213,6 +229,46 @@ pub enum Error {
     },
 
     #[snafu(display(
+        "The snapshot is incremental. Use --incremental to extend it, or --force to recreate it."
+    ))]
+    IncrementalFlagMissing {
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
+        "Cannot use --incremental on a snapshot that was created without it. Use --force to recreate it."
+    ))]
+    NotIncremental {
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Cannot use --incremental: {reason}"))]
+    IncrementalUnsupported {
+        reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Cannot read the table definitions of schema '{schema}'"))]
+    ParseDdl {
+        schema: String,
+        #[snafu(source)]
+        error: crate::error::Error,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Chunk {chunk_id} lacks the file '{path}' that was just written"))]
+    ChunkFileMissing {
+        chunk_id: u32,
+        path: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
         "Snapshot verification failed: {} error(s), {} warning(s)",
         errors,
         warnings
@@ -237,6 +293,9 @@ impl ErrorExt for Error {
             | Error::SchemaOnlyModeMismatch { .. }
             | Error::ResumeConfigMismatch { .. }
             | Error::ManifestVersionMismatch { .. }
+            | Error::IncrementalFlagMissing { .. }
+            | Error::NotIncremental { .. }
+            | Error::IncrementalUnsupported { .. }
             | Error::SchemaOnlyArgsNotAllowed { .. }
             | Error::SnapshotVerifyFailed { .. } => StatusCode::InvalidArguments,
             Error::TimeParseInvalidFormat { .. }
@@ -250,12 +309,18 @@ impl ErrorExt for Error {
             | Error::BuildObjectStore { .. } => StatusCode::StorageUnavailable,
 
             Error::EmptyResult { .. }
+            | Error::ChunkFileMissing { .. }
+            | Error::ParseDdl { .. }
             | Error::UnexpectedValueType { .. }
             | Error::UrlParse { .. } => StatusCode::Internal,
 
             Error::Io { .. } => StatusCode::External,
 
-            Error::Database { error, .. } => error.status_code(),
+            Error::Database { error, .. } | Error::QuerySystemTable { error, .. } => {
+                error.status_code()
+            }
+
+            Error::Detection { .. } => StatusCode::RegionNotReady,
 
             Error::SnapshotNotFound { .. } => StatusCode::InvalidArguments,
             Error::SchemaNotFound { .. } => StatusCode::DatabaseNotFound,
@@ -271,7 +336,9 @@ impl ErrorExt for Error {
             Error::StorageOperation { error, .. } | Error::BuildObjectStore { error, .. } => {
                 retry_hint_from_opendal_error(error)
             }
-            Error::Database { error, .. } => error.retry_hint(),
+            Error::Database { error, .. } | Error::QuerySystemTable { error, .. } => {
+                error.retry_hint()
+            }
             _ => RetryHint::NonRetryable,
         }
     }

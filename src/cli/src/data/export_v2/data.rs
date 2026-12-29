@@ -30,16 +30,16 @@ use crate::data::snapshot_storage::StorageScheme;
 use crate::data::sql::{escape_sql_identifier, escape_sql_literal};
 use crate::database::DatabaseClient;
 
-pub(super) struct CopyOptions {
-    pub(super) format: DataFormat,
-    pub(super) time_range: TimeRange,
-    pub(super) parallelism: usize,
-    pub(super) packed: bool,
+pub(crate) struct CopyOptions {
+    pub(crate) format: DataFormat,
+    pub(crate) time_range: TimeRange,
+    pub(crate) parallelism: usize,
+    pub(crate) packed: bool,
 }
 
-pub(super) struct CopyTarget {
-    pub(super) location: String,
-    pub(super) connection: String,
+pub(crate) struct CopyTarget {
+    pub(crate) location: String,
+    pub(crate) connection: String,
     secrets: Vec<Option<String>>,
 }
 
@@ -61,7 +61,7 @@ impl CopySource {
     }
 }
 
-pub(super) fn build_copy_target(
+pub(crate) fn build_copy_target(
     snapshot_uri: &str,
     storage: &ObjectStoreConfig,
     schema: &str,
@@ -164,7 +164,7 @@ fn build_copy_location(
     }
 }
 
-/// What one `COPY DATABASE ... TO` request reported.
+/// What one `COPY ... TO` request reported.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct CopyDatabaseOutput {
     pub(crate) rows: u64,
@@ -189,10 +189,64 @@ pub(super) async fn execute_copy_database(
         with_options,
         target.connection
     );
-    let safe_sql = target.mask_sql(&sql);
+    execute_copy_to(database_client, target, &sql).await
+}
+
+/// Exports one table into the file that `COPY DATABASE` writes for it.
+pub(crate) async fn execute_copy_table(
+    database_client: &DatabaseClient,
+    catalog: &str,
+    schema: &str,
+    table: &str,
+    file_name: &str,
+    target: &CopyTarget,
+    options: &CopyOptions,
+) -> Result<CopyDatabaseOutput> {
+    let sql = format!(
+        r#"COPY "{}"."{}"."{}" TO '{}{}' WITH ({}){};"#,
+        escape_sql_identifier(catalog),
+        escape_sql_identifier(schema),
+        escape_sql_identifier(table),
+        escape_sql_literal(&target.location),
+        escape_sql_literal(file_name),
+        build_with_options(options),
+        target.connection
+    );
+    execute_copy_to(database_client, target, &sql).await
+}
+
+/// Returns the name of the file that `COPY DATABASE` writes for a table.
+pub(crate) fn table_file_name(
+    snapshot_uri: &str,
+    table: &str,
+    format: DataFormat,
+) -> Result<String> {
+    let file_name = format!("{table}.{format}");
+    if StorageScheme::from_uri(snapshot_uri)? == StorageScheme::File {
+        return Ok(file_name);
+    }
+    // The server uses the encoded path of the URL as the object key.
+    let mut url = Url::parse(snapshot_uri).context(UrlParseSnafu)?;
+    if let Ok(mut segments) = url.path_segments_mut() {
+        segments.push(&file_name);
+    }
+    Ok(url
+        .path()
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .to_string())
+}
+
+async fn execute_copy_to(
+    database_client: &DatabaseClient,
+    target: &CopyTarget,
+    sql: &str,
+) -> Result<CopyDatabaseOutput> {
+    let safe_sql = target.mask_sql(sql);
     info!("Executing sql: {}", safe_sql);
     let response = database_client
-        .sql_response(&sql, DEFAULT_SCHEMA_NAME)
+        .sql_response(sql, DEFAULT_SCHEMA_NAME)
         .await
         .context(DatabaseSnafu)?;
     // Row counts are only reported, so an output without one counts as zero
@@ -494,6 +548,57 @@ mod tests {
         assert!(requests[0].contains("COPY+DATABASE"));
         server.abort();
         let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn test_execute_copy_table_names_the_table_and_its_file() {
+        let (client, requests, server) = crate::database::tests::test_server(
+            200,
+            r#"{"output":[{"affectedrows":1}],"execution_time_ms":1}"#,
+        )
+        .await;
+        let target = CopyTarget {
+            location: "/tmp/it's/data/public/1/".to_string(),
+            connection: String::new(),
+            secrets: Vec::new(),
+        };
+        let options = CopyOptions {
+            format: DataFormat::Csv,
+            time_range: TimeRange::unbounded(),
+            parallelism: 1,
+            packed: false,
+        };
+        execute_copy_table(
+            &client,
+            "greptime",
+            "public",
+            r#"c"pu"#,
+            r#"c"pu.csv"#,
+            &target,
+            &options,
+        )
+        .await
+        .unwrap();
+
+        let request = requests.lock().unwrap()[0].clone();
+        let sql = url::form_urlencoded::parse(request.rsplit("\r\n").next().unwrap().as_bytes())
+            .find(|(key, _)| key == "sql")
+            .unwrap()
+            .1
+            .into_owned();
+        assert_eq!(
+            sql,
+            r#"COPY "greptime"."public"."c""pu" TO '/tmp/it''s/data/public/1/c"pu.csv' WITH (FORMAT='csv', PARALLELISM=1);"#
+        );
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[test]
+    fn test_table_file_name_is_the_one_of_copy_database() {
+        let name = |uri: &str| table_file_name(uri, "a b/c?%", DataFormat::Parquet).unwrap();
+        assert_eq!(name("file:///tmp/snapshot"), "a b/c?%.parquet");
+        assert_eq!(name("s3://bucket/snapshot"), "a%20b%2Fc%3F%25.parquet");
     }
 
     #[test]

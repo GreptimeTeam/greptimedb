@@ -28,6 +28,7 @@ mod grpc;
 mod http;
 mod flow_ddl_event;
 mod gc_event;
+mod import_v2_incremental;
 mod json2;
 mod jsonbench;
 mod metadata_aggr;
@@ -43,6 +44,8 @@ mod repartition_event;
 #[macro_use]
 mod repartition_expr_version;
 mod export_logical_tables;
+mod export_v2_detection;
+mod export_v2_incremental;
 mod mysql;
 mod native_prefix;
 mod object_store_authority;
