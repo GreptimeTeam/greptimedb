@@ -17,9 +17,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::{env, fs, io};
 
-use cargo_manifest::Manifest;
-use git2::{ErrorCode, Repository, RepositoryOpenFlags, StatusOptions};
-
 const SHADOW_FILE_NAME: &str = "shadow.rs";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -57,14 +54,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let product_name = load_product_name();
     println!("cargo:rustc-env=GREPTIME_PRODUCT_NAME={product_name}");
 
-    let repository = open_repository(&workspace_root);
+    let has_git_repo = workspace_root.join(".git").exists();
 
-    if refresh {
-        emit_workspace_watch_list(&workspace_root, repository.as_ref())?;
-        emit_git_watch_list(repository.as_ref());
+    if refresh && has_git_repo {
+        emit_workspace_watch_list(&workspace_root);
+        emit_git_watch_list(&workspace_root);
     }
 
-    let version_state = VersionState::collect(repository.as_ref());
+    let version_state = VersionState::collect(&workspace_root, has_git_repo);
 
     let out_dir = PathBuf::from(env::var("OUT_DIR")?);
     let shadow_file = out_dir.join(SHADOW_FILE_NAME);
@@ -84,66 +81,124 @@ struct VersionState {
 }
 
 impl VersionState {
-    fn collect(repository: Option<&Repository>) -> Self {
+    fn collect(workspace_root: &Path, has_git_repo: bool) -> Self {
         Self {
-            branch: git_branch(repository),
-            commit_hash: git_commit_hash(repository),
-            short_commit: git_short_commit(repository),
-            git_clean: git_clean(repository),
+            branch: if has_git_repo {
+                git_branch(workspace_root)
+            } else {
+                String::new()
+            },
+            commit_hash: if has_git_repo {
+                git_commit_hash(workspace_root)
+            } else {
+                String::new()
+            },
+            short_commit: if has_git_repo {
+                git_short_commit(workspace_root)
+            } else {
+                String::new()
+            },
+            git_clean: has_git_repo && git_clean(workspace_root),
             rust_version: rustc_version(),
             build_target: env::var("TARGET").unwrap_or_default(),
         }
     }
 }
 
+/// Reads `[workspace.metadata.greptime] product_version = "..."` from the root `Cargo.toml`
+/// without pulling TOML parser crates into build-dependencies.
 fn load_product_version(workspace_root: &Path) -> String {
-    let manifest =
-        Manifest::from_path(workspace_root.join("Cargo.toml")).expect("Failed to parse Cargo.toml");
+    let manifest_path = workspace_root.join("Cargo.toml");
+    let content = fs::read_to_string(&manifest_path)
+        .unwrap_or_else(|err| panic!("Failed to read {}: {err}", manifest_path.display()));
 
-    manifest
-        .workspace
-        .as_ref()
-        .and_then(|w| {
-            w.metadata.as_ref().and_then(|m| {
-                m.get("greptime")
-                    .and_then(|g| g.get("product_version").and_then(|v| v.as_str()))
-            })
-        })
+    parse_product_version(&content).unwrap_or_else(|| env::var("CARGO_PKG_VERSION").unwrap())
+}
+
+fn parse_product_version(content: &str) -> Option<String> {
+    let mut in_greptime_metadata = false;
+    for raw_line in content.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let header = line[1..line.len() - 1].trim();
+            in_greptime_metadata = header == "workspace.metadata.greptime";
+            continue;
+        }
+        if in_greptime_metadata
+            && let Some((key, value)) = line.split_once('=')
+            && key.trim() == "product_version"
+        {
+            return parse_toml_string(value.trim());
+        }
+    }
+    None
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '#' => return &line[..idx],
+                _ => {}
+            }
+        }
+    }
+    line
+}
+
+fn parse_toml_string(value: &str) -> Option<String> {
+    value
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| value.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
         .map(str::to_string)
-        .unwrap_or_else(|| env::var("CARGO_PKG_VERSION").unwrap())
 }
 
 fn load_product_name() -> String {
     env::var("GREPTIME_PRODUCT_NAME").unwrap_or_else(|_| "GreptimeDB".to_string())
 }
 
-fn emit_workspace_watch_list(
-    workspace_root: &Path,
-    repository: Option<&Repository>,
-) -> Result<(), Box<dyn std::error::Error>> {
+fn emit_workspace_watch_list(workspace_root: &Path) {
     let mut watch_roots = BTreeSet::new();
 
-    if let Some(paths) = git_tracked_files(workspace_root, repository) {
+    if let Some(paths) = git_tracked_files(workspace_root) {
         watch_roots.extend(tracked_watch_roots(workspace_root, &paths));
     }
 
-    if let Some(paths) = git_status_paths(workspace_root, repository) {
+    if let Some(paths) = git_status_paths(workspace_root) {
         watch_roots.extend(tracked_watch_roots(workspace_root, &paths));
     }
 
     for path in watch_roots {
         println!("cargo:rerun-if-changed={}", path.display());
     }
-
-    Ok(())
 }
 
-fn tracked_watch_roots(workspace_root: &Path, tracked_files: &[PathBuf]) -> BTreeSet<PathBuf> {
-    tracked_files
+fn tracked_watch_roots(workspace_root: &Path, relative_paths: &[String]) -> BTreeSet<PathBuf> {
+    relative_paths
         .iter()
-        .filter_map(|path| path.strip_prefix(workspace_root).ok())
         .filter_map(|relative| {
-            relative
+            Path::new(relative)
                 .components()
                 .next()
                 .map(|first| workspace_root.join(first))
@@ -151,77 +206,61 @@ fn tracked_watch_roots(workspace_root: &Path, tracked_files: &[PathBuf]) -> BTre
         .collect()
 }
 
-fn git_tracked_files(
-    workspace_root: &Path,
-    repository: Option<&Repository>,
-) -> Option<Vec<PathBuf>> {
-    let repository = repository?;
-    let index = match repository.index() {
-        Ok(index) => index,
-        Err(err) => {
-            cargo_warning(format!(
-                "Failed to read git index for build watch list: {err}. Git-derived build info may become stale."
-            ));
-            return None;
-        }
-    };
-
+fn git_tracked_files(workspace_root: &Path) -> Option<Vec<String>> {
+    let bytes = git_stdout_bytes(workspace_root, &["ls-files", "-z"])?;
     Some(
-        index
-            .iter()
-            .filter_map(|entry| {
-                std::str::from_utf8(entry.path.as_ref())
-                    .ok()
-                    .map(|path| workspace_root.join(path))
-            })
+        bytes
+            .split(|&b| b == 0)
+            .filter(|entry| !entry.is_empty())
+            .filter_map(|entry| std::str::from_utf8(entry).ok().map(str::to_string))
             .collect(),
     )
 }
 
-fn git_status_paths(
-    workspace_root: &Path,
-    repository: Option<&Repository>,
-) -> Option<Vec<PathBuf>> {
-    let repository = repository?;
-    let mut options = status_options();
-
-    match repository.statuses(Some(&mut options)) {
-        Ok(statuses) => Some(
-            statuses
-                .iter()
-                .filter_map(|entry| entry.path().map(|path| workspace_root.join(path)))
-                .collect(),
-        ),
-        Err(err) => {
-            cargo_warning(format!(
-                "Failed to read git status for build watch list: {err}. Git-derived build info may become stale."
-            ));
-            None
+fn git_status_paths(workspace_root: &Path) -> Option<Vec<String>> {
+    let bytes = git_stdout_bytes(
+        workspace_root,
+        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+    )?;
+    let mut paths = Vec::new();
+    let mut iter = bytes.split(|&b| b == 0);
+    while let Some(entry) = iter.next() {
+        if entry.len() <= 3 {
+            continue;
+        }
+        let status = &entry[..2];
+        if let Ok(path) = std::str::from_utf8(&entry[3..]) {
+            paths.push(path.to_string());
+        }
+        // Renames/copies emit an extra NUL-terminated original path entry.
+        if (status[0] == b'R' || status[0] == b'C' || status[1] == b'R' || status[1] == b'C')
+            && let Some(orig) = iter.next()
+            && let Ok(path) = std::str::from_utf8(orig)
+        {
+            paths.push(path.to_string());
         }
     }
+    Some(paths)
 }
 
-fn emit_git_watch_list(repository: Option<&Repository>) {
-    let Some(repository) = repository else {
+fn emit_git_watch_list(workspace_root: &Path) {
+    let Some(git_dir) = git_resolve_path(workspace_root, &["rev-parse", "--git-dir"]) else {
         return;
     };
-    let git_dir = repository.path();
+    let common_dir = git_resolve_path(workspace_root, &["rev-parse", "--git-common-dir"])
+        .unwrap_or_else(|| git_dir.clone());
 
     for path in [git_dir.join("HEAD"), git_dir.join("index")] {
         println!("cargo:rerun-if-changed={}", path.display());
     }
 
     // Linked worktrees share branch references and packed refs.
-    let common_dir = repository.commondir();
     let packed_refs = common_dir.join("packed-refs");
     if packed_refs.exists() {
         println!("cargo:rerun-if-changed={}", packed_refs.display());
     }
 
-    if let Some(head_ref) = repository
-        .head()
-        .ok()
-        .and_then(|head| head.name().map(str::to_string))
+    if let Some(head_ref) = git_stdout(workspace_root, &["symbolic-ref", "--quiet", "HEAD"])
         .filter(|head_ref| head_ref.starts_with("refs/heads/"))
     {
         let path = common_dir.join(head_ref);
@@ -231,6 +270,16 @@ fn emit_git_watch_list(repository: Option<&Repository>) {
         } else if let Some(parent) = path.ancestors().find(|dir| dir.is_dir()) {
             println!("cargo:rerun-if-changed={}", parent.display());
         }
+    }
+}
+
+fn git_resolve_path(workspace_root: &Path, args: &[&str]) -> Option<PathBuf> {
+    let raw = git_stdout(workspace_root, args)?;
+    let path = PathBuf::from(raw);
+    if path.is_absolute() {
+        Some(path)
+    } else {
+        Some(workspace_root.join(path))
     }
 }
 
@@ -260,63 +309,61 @@ fn write_if_changed(path: &Path, content: String) -> io::Result<()> {
     fs::write(path, content)
 }
 
-fn open_repository(workspace_root: &Path) -> Option<Repository> {
-    match Repository::open_ext(
+fn git_branch(workspace_root: &Path) -> String {
+    git_stdout(
         workspace_root,
-        RepositoryOpenFlags::NO_SEARCH,
-        std::iter::empty::<&Path>(),
-    ) {
-        Ok(repository) => Some(repository),
-        Err(err) if err.code() == ErrorCode::NotFound => None,
+        &["symbolic-ref", "--quiet", "--short", "HEAD"],
+    )
+    .unwrap_or_default()
+}
+
+fn git_commit_hash(workspace_root: &Path) -> String {
+    git_stdout(workspace_root, &["rev-parse", "--verify", "HEAD"]).unwrap_or_default()
+}
+
+fn git_short_commit(workspace_root: &Path) -> String {
+    git_stdout(
+        workspace_root,
+        &["rev-parse", "--short", "--verify", "HEAD"],
+    )
+    .unwrap_or_default()
+}
+
+fn git_clean(workspace_root: &Path) -> bool {
+    git_stdout_bytes(
+        workspace_root,
+        &["status", "--porcelain=v1", "--untracked-files=all"],
+    )
+    .map(|output| output.is_empty())
+    .unwrap_or(false)
+}
+
+fn git_stdout(workspace_root: &Path, args: &[&str]) -> Option<String> {
+    let bytes = git_stdout_bytes(workspace_root, args)?;
+    String::from_utf8(bytes)
+        .ok()
+        .map(|stdout| stdout.trim().to_string())
+}
+
+fn git_stdout_bytes(workspace_root: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    match Command::new("git")
+        .arg("-C")
+        .arg(workspace_root)
+        .args(args)
+        .output()
+    {
+        Ok(output) if output.status.success() => Some(output.stdout),
+        Ok(_) => None,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
         Err(err) => {
             cargo_warning(format!(
-                "Failed to open git repository at {}: {err}. Git-derived build info may be unavailable.",
+                "Failed to run git {:?} at {}: {err}. Git-derived build info may be unavailable.",
+                args,
                 workspace_root.display()
             ));
             None
         }
     }
-}
-
-fn git_branch(repository: Option<&Repository>) -> String {
-    repository
-        .and_then(|repo| repo.head().ok())
-        .filter(|head| head.is_branch())
-        .and_then(|head| head.shorthand().map(str::to_string))
-        .unwrap_or_default()
-}
-
-fn git_commit_hash(repository: Option<&Repository>) -> String {
-    repository
-        .and_then(|repo| head_target(Some(repo)))
-        .map(|oid| oid.to_string())
-        .unwrap_or_default()
-}
-
-fn git_short_commit(repository: Option<&Repository>) -> String {
-    repository
-        .and_then(|repo| {
-            let object = repo.find_object(head_target(Some(repo))?, None).ok()?;
-            object.short_id().ok()?.as_str().map(str::to_string)
-        })
-        .unwrap_or_default()
-}
-
-fn git_clean(repository: Option<&Repository>) -> bool {
-    let Some(repository) = repository else {
-        return false;
-    };
-
-    let mut options = status_options();
-
-    repository
-        .statuses(Some(&mut options))
-        .map(|statuses| statuses.is_empty())
-        .unwrap_or(false)
-}
-
-fn head_target(repository: Option<&Repository>) -> Option<git2::Oid> {
-    repository?.head().ok()?.target()
 }
 
 fn rustc_version() -> String {
@@ -329,15 +376,6 @@ fn rustc_version() -> String {
         .and_then(|output| String::from_utf8(output.stdout).ok())
         .map(|stdout| stdout.trim().to_string())
         .unwrap_or_default()
-}
-
-fn status_options() -> StatusOptions {
-    let mut options = StatusOptions::new();
-    options
-        .include_untracked(true)
-        .recurse_untracked_dirs(true)
-        .renames_head_to_index(true);
-    options
 }
 
 fn cargo_warning(message: impl AsRef<str>) {
