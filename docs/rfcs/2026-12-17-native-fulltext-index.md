@@ -33,7 +33,7 @@ An index that stores exact row ids per term answers a count directly and limits 
 
 - Changing the default backend. Bloom remains the default because it is much smaller.
 - Relevance scoring, ranking, or language-specific analyzers such as stemming or dictionary-based Chinese segmentation.
-- Exact phrases in Han or other non-ASCII text. See [Open Questions](#open-questions).
+- Exact single Han characters, Han phrases that start or end with a single Han character, and exact phrases in other non-ASCII text such as kana or Hangul. See [Open Questions](#open-questions).
 - Persisted pre-aggregation or term statistics. Counts come from the postings.
 
 # Proposal
@@ -65,7 +65,7 @@ Case-insensitive search is written `matches_term(lower(column), term)`. The inde
 A predicate is exact for a file only when all of these hold:
 
 - The index and the predicate use the same case rule. A lowercased index serves `matches_term(lower(column), ...)`, not the case-sensitive form.
-- Every term is a whole token: lowercase ASCII alphanumerics, or exactly two Han characters. On a file with positions, a term can also be an ASCII phrase whose ends are alphanumeric.
+- Every term is a whole token: lowercase ASCII alphanumerics, or exactly two Han characters. On a file with positions, a term can also be an ASCII phrase whose ends are alphanumeric, or a phrase that starts and ends with two Han characters.
 - Every row of the file is visible: the table has no deduplication or deletes.
 
 A phrase matches where its words appear as consecutive tokens separated by the same text that `matches_term` sees. If the check would decode too many positions, or the file didn't record a separator of the phrase, the index leaves the phrase to the recheck instead of reporting it absent.
@@ -165,7 +165,7 @@ Drawbacks:
 - Postings are much larger than a Bloom filter. On 64 million rows of a ten-column application log with a random request ID in each message, the native index was 46% of the Parquet size, and Bloom was 2.5%. Bloom therefore remains the default, and the native index is configured per column.
 - Build memory has no total upper bound. The term budget is soft and per column, the segment directories grow with the number of segments, and concurrent builds are not bounded together. In one undisturbed run, the streaming prototype reached 3.05 GB peak process RSS while compacting the 64-million-row table.
 - Index-only `COUNT` helps only files that lie inside the time range. How many files a query over the last few minutes covers depends on the flush and compaction layout. Files the range cuts, and counts with conditions on other columns, read the matching rows.
-- Only whole tokens, and ASCII phrases on columns with positions, are exact. Substrings, single Han characters, and other phrases are evaluated again, and users need to write `matches_term(lower(col), ...)` to get the exact path.
+- Only whole tokens, and on columns with positions ASCII phrases and phrases with two Han characters at each end, are exact. Substrings, single Han characters, and other phrases are evaluated again, and users need to write `matches_term(lower(col), ...)` to get the exact path.
 - Positions grew the index by 15% to 31% and build time by 19% in a prototype, so they are off by default.
 - `matches` results change where the old rule disagreed with term semantics. Queries that rely on substring matching need `LIKE`.
 - After a rollback to v1.2, queries on native-indexed columns scan the column until the files are rewritten.
@@ -193,7 +193,7 @@ Store positions by default. With positions, phrase queries can skip the recheck.
 
 # Open Questions
 
-- With positions, should Han terms of other lengths, and Han phrases, become exact?
+- Should single Han characters, and phrases in kana or Hangul, become exact? A single Han character needs the union of the postings of every token that contains it. A kana or Hangul phrase matches as a substring, but the index records each kana or Hangul run as one token, so a phrase edge can be part of a longer token.
 
 # Future Work
 
