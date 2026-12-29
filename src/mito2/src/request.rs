@@ -190,7 +190,8 @@ impl WriteRequest {
         infer_primary_key_encoding_from_hint(self.hint.as_ref())
     }
 
-    /// Rejects raw row keys for sparse destinations before WAL admission.
+    /// Rejects raw row keys for sparse destinations, and pre-encoded keys for dense destinations,
+    /// before WAL admission.
     pub(crate) fn check_primary_key_encoding(&self, metadata: &RegionMetadata) -> Result<()> {
         ensure!(
             metadata.primary_key_encoding != PrimaryKeyEncoding::Sparse
@@ -198,6 +199,14 @@ impl WriteRequest {
             InvalidRequestSnafu {
                 region_id: self.region_id,
                 reason: "sparse regions require pre-encoded primary keys",
+            }
+        );
+        ensure!(
+            metadata.primary_key_encoding == PrimaryKeyEncoding::Sparse
+                || self.primary_key_encoding() != PrimaryKeyEncoding::Sparse,
+            InvalidRequestSnafu {
+                region_id: self.region_id,
+                reason: "pre-encoded primary keys require a sparse region",
             }
         );
         if self.primary_key_encoding() == PrimaryKeyEncoding::Sparse
@@ -2146,6 +2155,19 @@ mod tests {
                 });
                 request.check_primary_key_encoding(&metadata).unwrap();
                 request.check_sparse_time_index(&metadata).unwrap();
+        let dense = crate::test_util::sst_util::sst_region_metadata_with_encoding(
+            PrimaryKeyEncoding::Dense,
+        );
+        let mut request =
+            WriteRequest::new(dense.region_id, OpType::Put, Rows::default(), None).unwrap();
+        request.check_primary_key_encoding(&dense).unwrap();
+        request.hint = Some(WriteHint {
+            primary_key_encoding: api::v1::PrimaryKeyEncoding::Sparse.into(),
+        });
+        assert!(matches!(
+            request.check_primary_key_encoding(&dense),
+            Err(Error::InvalidRequest { .. })
+        ));
             }
         }
         let empty = RecordBatch::new_empty(Arc::new(datatypes::arrow::datatypes::Schema::empty()));
