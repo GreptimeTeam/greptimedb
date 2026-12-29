@@ -39,7 +39,6 @@ use common_batcher::worker_registry::WorkerRegistry;
 use common_error::ext::BoxedError;
 use common_meta::cache::TableFlownodeSetCacheRef;
 use common_meta::node_manager::NodeManagerRef;
-use common_query::prelude::GREPTIME_PHYSICAL_TABLE;
 use common_query::{Output, WriteCompletion, WriteProgress};
 use common_time::TimeToLive;
 use common_time::timestamp::TimeUnit;
@@ -72,11 +71,10 @@ pub use crate::batcher::logical_table::tables::{
 use crate::batcher::pending_rows_batch_sync_enabled;
 use crate::error;
 use crate::error::{Error, Result};
+use crate::http::prom_store::physical_table_name;
 use crate::metrics::{
     FLOW_NOTIFICATION_DROPPED, PENDING_ROWS_BATCH_INGEST_STAGE_ELAPSED, PENDING_WORKERS,
 };
-
-const PHYSICAL_TABLE_KEY: &str = "physical_table";
 
 const WORKER_IDLE_TIMEOUT_MULTIPLIER: u32 = 3;
 
@@ -96,11 +94,6 @@ pub(crate) fn batch_key_from_ctx(ctx: &QueryContextRef) -> BatchKey {
         physical_table: physical_table_name(ctx).to_string(),
         skip_wal: ctx.skip_wal(),
     }
-}
-
-fn physical_table_name(ctx: &QueryContextRef) -> &str {
-    ctx.extension(PHYSICAL_TABLE_KEY)
-        .unwrap_or(GREPTIME_PHYSICAL_TABLE)
 }
 
 /// Shared pending rows batcher for Prometheus and OTLP logical tables.
@@ -269,28 +262,9 @@ impl LogicalTablePendingRowsBatcher {
                 })
                 .map(|request| TableName::new(ctx.current_catalog(), &schema, &request.table_name))
                 .collect::<Vec<_>>();
-            let tables = match self.catalog_manager.tables_by_names(&names, None).await {
-                Ok(tables) => tables,
-                Err(_) => {
-                    // Keep the per-destination fallback on lookup errors. A failed
-                    // batch must not hide another table's physical binding.
-                    let mut tables = Vec::with_capacity(names.len());
-                    for name in &names {
-                        tables.push(
-                            self.catalog_manager
-                                .table(
-                                    &name.catalog_name,
-                                    &name.schema_name,
-                                    &name.table_name,
-                                    None,
-                                )
-                                .await
-                                .ok()
-                                .flatten(),
-                        );
-                    }
-                    tables
-                }
+            let Ok(tables) = self.catalog_manager.tables_by_names(&names, None).await else {
+                // An unknown binding must use ordinary insertion, which routes each destination.
+                return false;
             };
             for (name, table) in names.into_iter().zip(tables) {
                 let Some(table) = table else {
@@ -761,6 +735,75 @@ mod tests {
         let key = batch_key_from_ctx(&wal_ctx);
         assert_eq!(key, batch_key_from_ctx(&QueryContext::arc()));
         assert_ne!(key, batch_key_from_ctx(&skip_wal_ctx));
+    }
+
+    #[test]
+    fn test_batch_key_uses_selected_physical_table() {
+        use common_query::prelude::GREPTIME_PHYSICAL_TABLE;
+
+        use super::batch_key_from_ctx;
+        use crate::http::prom_store::PHYSICAL_TABLE_PARAM;
+
+        let mut ctx = QueryContext::with("greptime", "public");
+        assert_eq!(
+            batch_key_from_ctx(&Arc::new(ctx.clone())).physical_table,
+            GREPTIME_PHYSICAL_TABLE
+        );
+        ctx.set_extension(PHYSICAL_TABLE_PARAM, "custom_metrics");
+        assert_eq!(
+            batch_key_from_ctx(&Arc::new(ctx)).physical_table,
+            "custom_metrics"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_bulk_lookup_failure_falls_back_without_single_table_retries() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use catalog::information_schema::NoopInformationExtension;
+        use catalog::kvbackend::KvBackendCatalogManagerBuilder;
+        use common_meta::error::UnsupportedSnafu;
+        use common_meta::kv_backend::test_util::MockKvBackendBuilder;
+
+        let reads = Arc::new(AtomicUsize::new(0));
+        let single = reads.clone();
+        let batch = reads.clone();
+        let backend = MockKvBackendBuilder::default()
+            .range_fn(Arc::new(move |_| {
+                single.fetch_add(1, Ordering::Relaxed);
+                UnsupportedSnafu { operation: "range" }.fail()
+            }))
+            .batch_get_fn(Arc::new(move |_| {
+                batch.fetch_add(1, Ordering::Relaxed);
+                UnsupportedSnafu {
+                    operation: "batch_get",
+                }
+                .fail()
+            }))
+            .max_txn_ops(128)
+            .build()
+            .unwrap();
+        let backend = Arc::new(backend);
+        let registry = cache::build_datanode_layered_cache_registry(backend.clone());
+        let (mut batcher, _rx) = submission_batcher(false).await;
+        Arc::get_mut(&mut batcher).unwrap().catalog_manager = KvBackendCatalogManagerBuilder::new(
+            Arc::new(NoopInformationExtension),
+            backend,
+            Arc::new(registry),
+        )
+        .build();
+        let requests = RowInsertRequests {
+            inserts: (0..32)
+                .map(|i| RowInsertRequest {
+                    table_name: format!("cpu_{i}"),
+                    rows: None,
+                })
+                .collect(),
+        };
+        let accepted = batcher
+            .accepts_bulk_destinations(std::iter::once((&QueryContext::arc(), &requests)))
+            .await;
+        assert_eq!((false, 1), (accepted, reads.load(Ordering::Relaxed)));
     }
 
     #[tokio::test]

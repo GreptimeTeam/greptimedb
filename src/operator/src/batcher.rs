@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod ddl;
+pub mod logical_table;
 
 use std::sync::Arc;
 

@@ -51,7 +51,7 @@ use servers_api::error::{self, AuthSnafu, Result as ServerResult};
 use servers_api::http::header::{
     CONTENT_ENCODING_SNAPPY, CONTENT_TYPE_PROTOBUF, collect_plan_metrics,
 };
-use servers_api::http::prom_store::PHYSICAL_TABLE_PARAM;
+use servers_api::http::prom_store::physical_table_name;
 use servers_api::interceptor::{PromStoreProtocolInterceptor, PromStoreProtocolInterceptorRef};
 use servers_api::prom_store;
 use servers_api::query_handler::{
@@ -310,10 +310,7 @@ impl PendingRowsSchemaAlterer for Instance {
             return Ok(());
         }
 
-        let physical_table = ctx
-            .extension(PHYSICAL_TABLE_PARAM)
-            .unwrap_or(GREPTIME_PHYSICAL_TABLE)
-            .to_string();
+        let physical_table = physical_table_name(&ctx).to_string();
         self.inserter
             .create_physical_table_on_demand(&ctx, physical_table.clone(), &self.statement_executor)
             .await
@@ -464,10 +461,7 @@ impl Instance {
         with_metric_engine: bool,
     ) -> ServerResult<Output> {
         let output = if with_metric_engine {
-            let physical_table = ctx
-                .extension(PHYSICAL_TABLE_PARAM)
-                .unwrap_or(GREPTIME_PHYSICAL_TABLE)
-                .to_string();
+            let physical_table = physical_table_name(&ctx).to_string();
             self.handle_metric_row_inserts(request, ctx.clone(), physical_table.clone())
                 .await
                 .map_err(BoxedError::new)
@@ -490,10 +484,7 @@ impl PromStoreProtocolHandler for Instance {
         request: RowInsertRequests,
         ctx: QueryContextRef,
     ) -> ServerResult<operator::insert::PreparedMetricInserts> {
-        let physical_table = ctx
-            .extension(PHYSICAL_TABLE_PARAM)
-            .unwrap_or(GREPTIME_PHYSICAL_TABLE)
-            .to_string();
+        let physical_table = physical_table_name(&ctx).to_string();
         self.inserter
             .prepare_metric_row_inserts(request, ctx, &self.statement_executor, physical_table)
             .await
@@ -572,9 +563,7 @@ impl PromStoreProtocolHandler for Instance {
                 Some(table) => super::exemplar::logical_exemplar_destination(&table.table_info()),
                 None if !with_metric_engine => None,
                 None => {
-                    let phy = ctx
-                        .extension(PHYSICAL_TABLE_PARAM)
-                        .unwrap_or(GREPTIME_PHYSICAL_TABLE);
+                    let phy = physical_table_name(&ctx);
                     if phy.is_empty() {
                         empty_physical = true;
                         None
@@ -627,9 +616,7 @@ impl PromStoreProtocolHandler for Instance {
             .is_none_or(|prom_ctx| prom_ctx.with_metric_engine)
         {
             // After the interceptor, which may redirect the context's schema.
-            let physical_table = ctx
-                .extension(PHYSICAL_TABLE_PARAM)
-                .unwrap_or(GREPTIME_PHYSICAL_TABLE);
+            let physical_table = physical_table_name(&ctx);
             self.inserter
                 .ensure_narthex_metric_targets(request, &ctx, physical_table)
                 .await

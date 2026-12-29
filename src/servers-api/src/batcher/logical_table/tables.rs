@@ -19,13 +19,13 @@ use api::v1::{ColumnSchema, RowInsertRequests, Rows, SemanticType};
 use arrow::datatypes::Schema as ArrowSchema;
 use async_trait::async_trait;
 use common_time::timestamp::TimeUnit;
+use operator::batcher::logical_table::SchemaChange;
 use session::context::QueryContextRef;
 use snafu::OptionExt;
 use table::table_name::TableName;
 
 use crate::batcher::logical_table::LogicalTablePendingRowsBatcher;
 use crate::batcher::logical_table::batch_convert::RecordBatchWithTsIdx;
-use crate::batcher::logical_table::ddl::SchemaChange;
 use crate::error;
 use crate::error::Result;
 use crate::metrics::PENDING_ROWS_BATCH_INGEST_STAGE_ELAPSED;

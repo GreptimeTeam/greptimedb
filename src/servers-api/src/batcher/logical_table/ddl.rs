@@ -17,19 +17,14 @@
 #[cfg(test)]
 mod tests;
 
-use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
-
-use api::v1::{ColumnSchema, SemanticType};
+use api::v1::ColumnSchema;
 use async_trait::async_trait;
 use catalog::CatalogManagerRef;
 use operator::batcher::DdlBatchHandler;
-use operator::statement::ddl::validate_table_name;
+use operator::batcher::logical_table::{SchemaChange, execute_ddl_batch};
 use session::context::QueryContextRef;
 use snafu::ResultExt;
 use table::table_name::TableName;
-use tokio::sync::oneshot;
 
 use crate::batcher::logical_table::{
     LogicalTablePendingRowsBatcher, PendingRowsSchemaAltererRef, physical_table_name,
@@ -37,19 +32,7 @@ use crate::batcher::logical_table::{
 use crate::error::{self, Error, Result};
 use crate::metrics::PENDING_ROWS_BATCH_INGEST_STAGE_ELAPSED;
 
-/// One request's missing logical tables or tag columns for a physical table.
-pub(crate) enum SchemaChange {
-    Create(Vec<(String, Vec<ColumnSchema>)>),
-    Alter(Vec<(String, Vec<String>)>),
-}
-
-type ResponseSender = oneshot::Sender<Result<(), Arc<Error>>>;
-
-/// A schema change and the completion channel for its originating request.
-pub(crate) struct DdlRequest {
-    change: SchemaChange,
-    response: ResponseSender,
-}
+type DdlRequest = operator::batcher::logical_table::DdlRequest<Error>;
 
 impl LogicalTablePendingRowsBatcher {
     /// Waits for the shared DDL result before the caller refreshes its schemas.
@@ -59,13 +42,9 @@ impl LogicalTablePendingRowsBatcher {
         ctx: &QueryContextRef,
         change: SchemaChange,
     ) -> Result<()> {
-        let (response, rx) = oneshot::channel();
+        let (request, rx) = DdlRequest::new(change);
         self.ddl_batcher
-            .submit(
-                physical_table_name(ctx),
-                ctx.clone(),
-                DdlRequest { change, response },
-            )
+            .submit(physical_table_name(ctx), ctx.clone(), request)
             .await;
         rx.await
             .map_err(|_| error::BatcherChannelClosedSnafu.build())?
@@ -73,8 +52,7 @@ impl LogicalTablePendingRowsBatcher {
     }
 }
 
-/// Merges compatible CREATE schemas and deduplicates ALTER tags per table.
-/// Conflicting CREATE definitions execute separately, each with its own waiters.
+/// Executes merged schema changes through the frontend schema adapter.
 pub(crate) struct LogicalTableDdlHandler {
     catalog_manager: CatalogManagerRef,
     schema_alterer: PendingRowsSchemaAltererRef,
@@ -95,14 +73,14 @@ impl LogicalTableDdlHandler {
     async fn create_tables(
         &self,
         ctx: &QueryContextRef,
-        tables: &HashMap<String, LogicalTableSchema>,
+        tables: Vec<(String, Vec<ColumnSchema>)>,
     ) -> Result<()> {
         let _timer = PENDING_ROWS_BATCH_INGEST_STAGE_ELAPSED
             .with_label_values(&["align_batch_create_tables"])
             .start_timer();
         let creates = tables
             .iter()
-            .map(|(name, schema)| (name.as_str(), schema.columns.as_slice()))
+            .map(|(name, schema)| (name.as_str(), schema.as_slice()))
             .collect::<Vec<_>>();
         // The frontend rechecks existence before CREATE. Each caller reads the
         // winner back and submits any tags still missing from its own rows.
@@ -119,7 +97,7 @@ impl LogicalTableDdlHandler {
     async fn alter_tables(
         &self,
         ctx: &QueryContextRef,
-        tables: HashMap<String, Vec<String>>,
+        mut tables: Vec<(String, Vec<String>)>,
     ) -> Result<()> {
         let _timer = PENDING_ROWS_BATCH_INGEST_STAGE_ELAPSED
             .with_label_values(&["align_batch_add_missing_columns"])
@@ -127,7 +105,6 @@ impl LogicalTableDdlHandler {
         let catalog = ctx.current_catalog();
         let schema = ctx.current_schema();
         // A preceding batch may already have added some or all requested tags.
-        let mut tables = tables.into_iter().collect::<Vec<_>>();
         let names = tables
             .iter()
             .map(|(name, _)| TableName::new(catalog, &schema, name))
@@ -161,117 +138,15 @@ impl DdlBatchHandler for LogicalTableDdlHandler {
     type Request = DdlRequest;
 
     async fn execute(&self, ctx: QueryContextRef, requests: Vec<DdlRequest>) {
-        let mut creates = HashMap::<String, LogicalTableSchema>::new();
-        let mut alters = HashMap::<String, Vec<String>>::new();
-        let mut create_waiters = Vec::new();
-        let mut alter_waiters = Vec::new();
-        for DdlRequest { change, response } in requests {
-            match change {
-                SchemaChange::Create(tables) => {
-                    // Reject the whole submission before any of its tables join another request.
-                    if let Err(err) = tables
-                        .iter()
-                        .try_for_each(|(name, _)| validate_table_name(name))
-                    {
-                        let _ = response.send(Err(Arc::new(err.into())));
-                        continue;
-                    }
-                    if tables.iter().any(|(name, columns)| {
-                        creates
-                            .get(name)
-                            .is_some_and(|schema| !schema.compatible(columns))
-                    }) {
-                        notify(
-                            std::mem::take(&mut create_waiters),
-                            self.create_tables(&ctx, &creates).await,
-                        );
-                        creates.clear();
-                    }
-                    for (name, columns) in tables {
-                        match creates.entry(name) {
-                            Entry::Vacant(entry) => {
-                                entry.insert(LogicalTableSchema::new(columns));
-                            }
-                            Entry::Occupied(mut entry) => entry.get_mut().merge(columns),
-                        }
-                    }
-                    create_waiters.push(response);
-                }
-                SchemaChange::Alter(tables) => {
-                    for (name, columns) in tables {
-                        alters.entry(name).or_default().extend(columns);
-                    }
-                    alter_waiters.push(response);
+        execute_ddl_batch(requests, |change| {
+            let ctx = &ctx;
+            async move {
+                match change {
+                    SchemaChange::Create(tables) => self.create_tables(ctx, tables).await,
+                    SchemaChange::Alter(tables) => self.alter_tables(ctx, tables).await,
                 }
             }
-        }
-        if !create_waiters.is_empty() {
-            notify(create_waiters, self.create_tables(&ctx, &creates).await);
-        }
-        if !alter_waiters.is_empty() {
-            for columns in alters.values_mut() {
-                let mut seen = HashSet::new();
-                columns.retain(|name| seen.insert(name.clone()));
-            }
-            notify(alter_waiters, self.alter_tables(&ctx, alters).await);
-        }
-    }
-}
-
-/// Keeps the first request's column order and appends new tags in arrival order.
-struct LogicalTableSchema {
-    columns: Vec<ColumnSchema>,
-    positions: HashMap<String, usize>,
-    non_tags: Vec<usize>,
-}
-
-impl LogicalTableSchema {
-    fn new(columns: Vec<ColumnSchema>) -> Self {
-        let mut positions = HashMap::with_capacity(columns.len());
-        let mut non_tags = Vec::new();
-        for (idx, column) in columns.iter().enumerate() {
-            positions.insert(column.column_name.clone(), idx);
-            if column.semantic_type != SemanticType::Tag as i32 {
-                non_tags.push(idx);
-            }
-        }
-        Self {
-            columns,
-            positions,
-            non_tags,
-        }
-    }
-
-    // Keep conflicting column definitions in separate executions. The caller
-    // reconciles with the actual catalog schema after CREATE IF NOT EXISTS.
-    fn compatible(&self, columns: &[ColumnSchema]) -> bool {
-        self.non_tags
-            .iter()
-            .map(|&idx| &self.columns[idx])
-            .eq(columns
-                .iter()
-                .filter(|col| col.semantic_type != SemanticType::Tag as i32))
-            && columns.iter().all(|column| {
-                self.positions
-                    .get(&column.column_name)
-                    .is_none_or(|&idx| self.columns[idx] == *column)
-            })
-    }
-
-    fn merge(&mut self, columns: Vec<ColumnSchema>) {
-        for column in columns {
-            if !self.positions.contains_key(&column.column_name) {
-                self.positions
-                    .insert(column.column_name.clone(), self.columns.len());
-                self.columns.push(column);
-            }
-        }
-    }
-}
-
-fn notify(waiters: Vec<ResponseSender>, result: Result<()>) {
-    let result = result.map_err(Arc::new);
-    for waiter in waiters {
-        let _ = waiter.send(result.clone());
+        })
+        .await;
     }
 }

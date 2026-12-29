@@ -391,12 +391,16 @@ const INSTANT_TTL_FLOW_QUERY_ERROR: &str = "instant-TTL source tables are no lon
 
 const DISTINCT_ON_FLOW_QUERY_ERROR: &str = "DISTINCT ON is not supported in flow queries";
 
-/// Checks a CREATE target before it can affect other requests in a DDL batch.
-pub fn validate_table_name(table_name: &str) -> Result<()> {
-    ensure!(
-        NAME_PATTERN_REG.is_match(table_name),
-        InvalidTableNameSnafu { table_name }
-    );
+/// Checks all CREATE targets before submitting or merging a request.
+pub(crate) fn validate_create_table_names<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+) -> Result<()> {
+    for table_name in names {
+        ensure!(
+            NAME_PATTERN_REG.is_match(table_name),
+            InvalidTableNameSnafu { table_name }
+        );
+    }
     Ok(())
 }
 
@@ -713,7 +717,7 @@ impl StatementExecutor {
             };
         }
 
-        validate_table_name(&create_table.table_name)?;
+        validate_create_table_names([create_table.table_name.as_str()])?;
 
         let table_name = TableName::new(
             &create_table.catalog_name,
@@ -789,10 +793,11 @@ impl StatementExecutor {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        // Check table names
-        for create_table in &create_table_exprs {
-            validate_table_name(&create_table.table_name)?;
-        }
+        validate_create_table_names(
+            create_table_exprs
+                .iter()
+                .map(|expr| expr.table_name.as_str()),
+        )?;
 
         let raw_tables_info = create_table_exprs
             .iter()

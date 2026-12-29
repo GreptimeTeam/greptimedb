@@ -13,11 +13,13 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use api::v1::value::ValueData;
-use api::v1::{ColumnDataType, Row, RowInsertRequest, RowInsertRequests, Rows, Value};
+use api::v1::{
+    ColumnDataType, Row, RowInsertRequest, RowInsertRequests, Rows, SemanticType, Value,
+};
 use catalog::memory::MemoryCatalogManager;
 use catalog::{DeregisterTableRequest, RegisterTableRequest};
 use datatypes::prelude::ConcreteDataType;
@@ -338,13 +340,9 @@ async fn test_ddl_batching_ablation() {
         tokio::time::timeout(Duration::from_secs(5), async {
             let mut receivers = Vec::new();
             for (idx, change) in changes.into_iter().enumerate() {
-                let (response, rx) = oneshot::channel();
+                let (request, rx) = DdlRequest::new(change);
                 batcher
-                    .submit(
-                        "metrics",
-                        QueryContext::arc(),
-                        DdlRequest { change, response },
-                    )
+                    .submit("metrics", QueryContext::arc(), request)
                     .await;
                 receivers.push(rx);
                 if idx == 0 {
@@ -384,23 +382,6 @@ fn columns(tag: &str) -> Vec<ColumnSchema> {
         .schema
 }
 
-#[test]
-fn test_merge_only_compatible_tags() {
-    let mut schema = LogicalTableSchema::new(columns("host"));
-    let zone = columns("zone");
-    assert!(schema.compatible(&zone));
-    schema.merge(zone);
-    schema.merge(columns("host"));
-    let mut expected = columns("host");
-    expected.push(columns("zone").pop().unwrap());
-    assert_eq!(expected, schema.columns);
-
-    let mut different_field = columns("host");
-    different_field[1].column_name = "other_value".into();
-    assert!(!schema.compatible(&different_field));
-    assert!(!schema.compatible(&columns("greptime_value")));
-}
-
 #[tokio::test]
 async fn test_execute_separates_conflicting_creates_and_notifies_each_batch() {
     use common_error::ext::ErrorExt;
@@ -415,8 +396,8 @@ async fn test_execute_separates_conflicting_creates_and_notifies_each_batch() {
 
     let mut requests = Vec::new();
     let mut enqueue = |change| {
-        let (response, rx) = oneshot::channel();
-        requests.push(DdlRequest { change, response });
+        let (request, rx) = DdlRequest::new(change);
+        requests.push(request);
         rx
     };
     drop(enqueue(create(columns("host"))));
@@ -468,21 +449,13 @@ async fn test_invalid_create_name_only_rejects_its_submission() {
     for invalid_first in [false, true] {
         let recorder = RecordingAlterer::new();
         let handler = LogicalTableDdlHandler::new(recorder.catalog.clone(), recorder.clone());
-        let (valid, valid_result) = oneshot::channel();
-        let (invalid, invalid_result) = oneshot::channel();
-        let mut requests = vec![
-            DdlRequest {
-                change: SchemaChange::Create(vec![("cpu".into(), columns("host"))]),
-                response: valid,
-            },
-            DdlRequest {
-                change: SchemaChange::Create(vec![
-                    ("cpu".into(), columns("zone")),
-                    ("bad/name".into(), columns("host")),
-                ]),
-                response: invalid,
-            },
-        ];
+        let (valid, valid_result) =
+            DdlRequest::new(SchemaChange::Create(vec![("cpu".into(), columns("host"))]));
+        let (invalid, invalid_result) = DdlRequest::new(SchemaChange::Create(vec![
+            ("cpu".into(), columns("zone")),
+            ("bad/name".into(), columns("host")),
+        ]));
+        let mut requests = vec![valid, invalid];
         if invalid_first {
             requests.reverse();
         }
