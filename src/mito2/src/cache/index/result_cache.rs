@@ -37,6 +37,7 @@ use crate::sst::parquet::json_leaf::JsonLeafBinding;
 use crate::sst::parquet::row_selection::RowGroupSelection;
 
 const INDEX_RESULT_TYPE: &str = "index_result";
+const UNDECIDED_TERMS_TYPE: &str = "index_result_undecided_terms";
 const SERIES_COLUMN_TYPE: &str = "index_result_series_column";
 const SERIES_BLOCK_TYPE: &str = "index_result_series_block";
 
@@ -60,7 +61,8 @@ enum IndexResultKey {
 impl IndexResultKey {
     fn metric_type(&self) -> &'static str {
         match self {
-            Self::Parquet(..) | Self::UndecidedTerms(..) => INDEX_RESULT_TYPE,
+            Self::Parquet(..) => INDEX_RESULT_TYPE,
+            Self::UndecidedTerms(..) => UNDECIDED_TERMS_TYPE,
             Self::SeriesColumn(_) => SERIES_COLUMN_TYPE,
             Self::SeriesBlock(_) => SERIES_BLOCK_TYPE,
         }
