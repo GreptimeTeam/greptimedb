@@ -1,0 +1,68 @@
+src/servers-api/src/batcher/logical_table/ddl/tests.rs
+  s_efb9a45ae717cb::t_8fb3b6999461d4 21-22,27,32,34,59,85-88,108-109,144,146,148-150,162-163,184,186,188-190,197-212,318-319,325-326,348,420,430,433,486-487,546-549,551-552,569-575,579-580,582,585-594,599-603,605-606,612-616,621-625,638,641-644,650
+  s_efb9a45ae717cb::t_71c7d747037a0f 48,110-113,164-167,320-324,355-361,576-578,581,583-584,595-598,604,607-611,617-620,626-637,639-640,645-649
+  s_efb9a45ae717cb::t_94af3adf187333 143,183
+  s_efb9a45ae717cb::t_0964ef8bbd3a11 25-26,154-161,256-260,270-299
+  s_efb9a45ae717cb::t_870159d51a7b02 191
+src/servers-api/src/batcher/logical_table/submission.rs
+  s_efb9a45ae717cb::t_94af3adf187333 54,64
+  s_efb9a45ae717cb::t_c01b818eb88dc6 26
+src/servers-api/src/prom_row_builder.rs
+  s_efb9a45ae717cb::t_352db1cdf845c4 676,680
+  s_efb9a45ae717cb::t_94af3adf187333 110,139
+  s_efb9a45ae717cb::t_f766a5b35584a9 140-145,662,674-675,677-679,681,687
+src/frontend/src/instance/prom_store.rs
+  s_efb9a45ae717cb::t_94af3adf187333 43-44,306,326,334,339,341,347,369,376,378-379,381-382,399-402
+  s_efb9a45ae717cb::t_3e9cf325d99069 41,403-407,416
+src/servers-api/src/batcher/logical_table/tables.rs
+  s_efb9a45ae717cb::t_f766a5b35584a9 22,34
+  s_efb9a45ae717cb::t_94af3adf187333 25,53,62,228-229,231-233,280,284-289,291-294,296-297,378,380-386,388-390,425,432-438,440-442
+  s_efb9a45ae717cb::t_15e9178ae2c996 23-24,230,290,295,379,387,439
+src/operator/src/batcher/ddl.rs
+  s_efb9a45ae717cb::t_8fb3b6999461d4 196-204,214-217,219-220,227-229,239,247-248
+  s_efb9a45ae717cb::t_71c7d747037a0f 205-213,218,221-226,230-238,240-246
+src/operator/src/statement/ddl.rs
+  s_efb9a45ae717cb::t_ad6cf95967f7fe 1659
+src/operator/src/batcher/logical_table.rs
+  s_efb9a45ae717cb::t_71c7d747037a0f 351-357,361-367,369-382,385-387,390-391,393
+  s_efb9a45ae717cb::t_8fb3b6999461d4 59-92,129-130,138-140,164,178-181,188-193,205-208,224-234,243-247,254,261,347-350,358-360,368,383-384,388-389,392
+  s_efb9a45ae717cb::t_ad6cf95967f7fe 22-23,29-43,46-58,93-94,111-128,131-137,141-152,172,177,196,204,271,333,394
+src/servers/src/http/prom_store.rs
+  s_efb9a45ae717cb::t_94af3adf187333 1525-1526,1539,1549
+tests-integration/src/prom_store.rs
+  s_efb9a45ae717cb::t_71c7d747037a0f 802-806
+  s_efb9a45ae717cb::t_e0cd5a0f932f76 743
+src/operator/src/insert.rs
+  s_efb9a45ae717cb::t_ad6cf95967f7fe 272,3704-3708
+  s_efb9a45ae717cb::t_38de1916aed3f5 3709-3716
+src/frontend/src/instance/logical_batcher.rs
+  s_efb9a45ae717cb::t_94af3adf187333 18,90,104
+src/servers-api/src/batcher/logical_table.rs
+  s_efb9a45ae717cb::t_94af3adf187333 48,55,139-145,279
+src/servers-api/src/error.rs
+  s_efb9a45ae717cb::t_94af3adf187333 61-63,731,879
+Cargo.lock
+  s_efb9a45ae717cb::t_86a816bb95aaa0 10084,10137
+src/operator/Cargo.toml
+  s_efb9a45ae717cb::t_87b52efb8d3a5b 78,99
+src/servers-api/src/batcher/logical_table/ddl.rs
+  s_efb9a45ae717cb::t_5b15310772e3f4 23-26,29-32,52-57,59,88,99,105,108-110,112,114-116,118-120,125-145,148-149,153-158,168-201,203-204,206-208
+src/session/src/context.rs
+  s_efb9a45ae717cb::t_2b1ca1a95d306e 684-688
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "70aaf7403a0b10cb6b5ae32b22a16d051f769145",
+  "prompts": {},
+  "sessions": {
+    "s_efb9a45ae717cb": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2bcca-dcb4-7cb2-9dc3-96c7c830cf6a",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
