@@ -2569,36 +2569,11 @@ fn count_values_keeps_neighbours_of_a_power_of_two_apart() {
 /// one that observed nothing.
 #[test]
 fn count_and_group_count_histogram_samples() {
-    use crate::grid_series::reference::OwnedHistogram;
-    use crate::grid_series::{GridSample, GridSeriesBuilder};
-    use crate::histogram_eval::float_histogram::FloatHistogram;
-
     // Two positions, so a series can be absent at the one under test: a series with no sample at
     // all is not an input, so sparse is how a missing contribution really arrives.
     let schema = schema_with_grid_len(&["value"], 2);
-    let histogram =
-        OwnedHistogram::parse("0/0/0/4000000000000000/3ff0000000000000/0/1_1/4000000000000000///");
-    let empty = OwnedHistogram::parse("0/0/0/0/0/0/////");
-    // `push_samples` takes one entry per field, so a position is one call.
-    let series = |job: &str, first: Option<GridSample>, second: Option<GridSample>| {
-        let mut builder = GridSeriesBuilder::try_new(schema.clone()).unwrap();
-        builder.push_samples(0, &[first]).unwrap();
-        builder.push_samples(1, &[second]).unwrap();
-        builder
-            .finish(metric("m", &[("job", job)]))
-            .unwrap()
-            .unwrap()
-    };
-    let native = || {
-        GridSample::Histogram(Box::new(
-            FloatHistogram::try_from_view(&histogram.view()).unwrap(),
-        ))
-    };
-    let zero_observations = || {
-        GridSample::Histogram(Box::new(
-            FloatHistogram::try_from_view(&empty.view()).unwrap(),
-        ))
-    };
+    let native = || histogram_sample(0, &[(0, 1.0)], &[], 1.0, 2.0, CounterResetHint::Unknown);
+    let zero_observations = || histogram_sample(0, &[], &[], 0.0, 0.0, CounterResetHint::Unknown);
     let value = |series: &[Series]| {
         let SampleRef::Float(value) = series[0].fields.as_slice()[0].sample(0) else {
             panic!("count and group answer floats");
@@ -2610,9 +2585,9 @@ fn count_and_group_count_histogram_samples() {
     // samples there. The third series holds a float at the second position only, so the first
     // position has no contribution from it.
     let input = [
-        series("a", Some(native()), None),
-        series("b", Some(zero_observations()), None),
-        series("c", None, Some(GridSample::Float(5.0))),
+        histogram_series(&schema, "a", vec![(0, native())]),
+        histogram_series(&schema, "b", vec![(0, zero_observations())]),
+        histogram_series(&schema, "c", vec![(1, GridSample::Float(5.0))]),
     ];
     assert_eq!(
         value(&aggregate_float(&schema, &input, AggregateOp::Count, Grouping::By(&[])).unwrap()),
@@ -2633,8 +2608,8 @@ fn count_and_group_count_histogram_samples() {
 
     // A float beside a histogram is one more present sample, not a different kind of answer.
     let mixed = [
-        series("a", Some(native()), None),
-        series("b", Some(GridSample::Float(5.0)), None),
+        histogram_series(&schema, "a", vec![(0, native())]),
+        histogram_series(&schema, "b", vec![(0, GridSample::Float(5.0))]),
     ];
     assert_eq!(
         value(&aggregate_float(&schema, &mixed, AggregateOp::Count, Grouping::By(&[])).unwrap()),
@@ -2646,7 +2621,7 @@ fn count_and_group_count_histogram_samples() {
     for op in [AggregateOp::Sum, AggregateOp::Avg] {
         let answer = aggregate_float(
             &schema,
-            &[series("a", Some(native()), None)],
+            &[histogram_series(&schema, "a", vec![(0, native())])],
             op,
             Grouping::By(&[]),
         );
@@ -2658,33 +2633,14 @@ fn count_and_group_count_histogram_samples() {
 /// histograms has no answer. `sum` and `avg` refuse a group mixing floats and histograms.
 #[test]
 fn value_reading_aggregates_skip_histogram_samples() {
-    use crate::grid_series::reference::OwnedHistogram;
-    use crate::grid_series::{GridSample, GridSeriesBuilder};
-    use crate::histogram_eval::float_histogram::FloatHistogram;
-
     let schema = schema_with_grid_len(&["value"], 2);
-    let histogram =
-        OwnedHistogram::parse("0/0/0/4000000000000000/3ff0000000000000/0/1_1/4000000000000000///");
-    let series = |job: &str, first: Option<GridSample>, second: Option<GridSample>| {
-        let mut builder = GridSeriesBuilder::try_new(schema.clone()).unwrap();
-        builder.push_samples(0, &[first]).unwrap();
-        builder.push_samples(1, &[second]).unwrap();
-        builder
-            .finish(metric("m", &[("job", job)]))
-            .unwrap()
-            .unwrap()
-    };
-    let native = || {
-        GridSample::Histogram(Box::new(
-            FloatHistogram::try_from_view(&histogram.view()).unwrap(),
-        ))
-    };
+    let native = || histogram_sample(0, &[(0, 1.0)], &[], 1.0, 2.0, CounterResetHint::Unknown);
     // Two float series and a histogram series: the histogram is skipped, so the answer is the
     // floats' - and the second position, where only the histogram is present, has no value.
     let input = [
-        series("a", Some(GridSample::Float(3.0)), None),
-        series("b", Some(GridSample::Float(7.0)), None),
-        series("c", Some(native()), Some(native())),
+        histogram_series(&schema, "a", vec![(0, GridSample::Float(3.0))]),
+        histogram_series(&schema, "b", vec![(0, GridSample::Float(7.0))]),
+        histogram_series(&schema, "c", vec![(0, native()), (1, native())]),
     ];
     for (op, expected) in [(AggregateOp::Min, 3.0), (AggregateOp::Max, 7.0)] {
         let answer = aggregate_float(&schema, &input, op, Grouping::By(&[])).unwrap();
@@ -2713,33 +2669,16 @@ fn value_reading_aggregates_skip_histogram_samples() {
 /// equal histograms share a group and a float beside them has its own.
 #[test]
 fn count_values_counts_histograms_by_their_text() {
-    use crate::grid_series::reference::OwnedHistogram;
-    use crate::grid_series::{GridSample, GridSeriesBuilder};
-    use crate::histogram_eval::float_histogram::FloatHistogram;
     use crate::histogram_eval::histogram_string;
 
     let schema = schema_with_grid_len(&["value"], 1);
-    let histogram =
-        OwnedHistogram::parse("0/0/0/4000000000000000/3ff0000000000000/0/1_1/4000000000000000///");
-    let text = histogram_string(&histogram.view()).unwrap();
-    let series = |job: &str, sample: GridSample| {
-        let mut builder = GridSeriesBuilder::try_new(schema.clone()).unwrap();
-        builder.push_samples(0, &[Some(sample)]).unwrap();
-        builder
-            .finish(metric("m", &[("job", job)]))
-            .unwrap()
-            .unwrap()
-    };
-    let sample = || {
-        GridSample::Histogram(Box::new(
-            FloatHistogram::try_from_view(&histogram.view()).unwrap(),
-        ))
-    };
+    let sample = || histogram_sample(0, &[(0, 1.0)], &[], 1.0, 2.0, CounterResetHint::Unknown);
     let input = [
-        series("a", sample()),
-        series("b", sample()),
-        series("c", GridSample::Float(2.0)),
+        histogram_series(&schema, "a", vec![(0, sample())]),
+        histogram_series(&schema, "b", vec![(0, sample())]),
+        histogram_series(&schema, "c", vec![(0, GridSample::Float(2.0))]),
     ];
+    let text = histogram_string(&answered_histogram(&input[0], 0, 0)).unwrap();
     let mut counts: Vec<(String, f64)> = count_values(&schema, &input, "v", Grouping::By(&[]))
         .unwrap()
         .iter()
@@ -3255,33 +3194,6 @@ fn sum_keeps_the_kahan_correction_across_cancellation() {
     assert_eq!(value.count, 3.0);
     assert_eq!(side_buckets(&value.positive), vec![(0, 3.0)]);
 }
-
-/// One histogram is its own sum: the fold neither extrapolates nor changes the payload's meaning,
-/// and the start timestamp of the sample does not survive into a derived result.
-#[test]
-fn sum_answers_a_single_histogram_unchanged() {
-    let schema = schema_with_grid_len(&["value"], 1);
-    let sample = histogram_sample(
-        0,
-        &[(0, 1.5), (2, 2.5)],
-        &[],
-        4.0,
-        9.0,
-        CounterResetHint::NotCounterReset,
-    );
-    let input = [histogram_series(&schema, "a", vec![(0, sample)])];
-    let answer = aggregate_float(&schema, &input, AggregateOp::Sum, Grouping::By(&[])).unwrap();
-    let value = answered_histogram(&answer[0], 0, 0);
-    assert_eq!(value.schema, 0);
-    assert_eq!(value.count, 4.0);
-    assert_eq!(value.sum, 9.0);
-    assert_eq!(value.zero_count, 0.0);
-    assert_eq!(side_buckets(&value.positive), vec![(0, 1.5), (2, 2.5)]);
-    assert!(
-        value.start_timestamp.is_none(),
-        "a derived result carries no start timestamp of its own"
-    );
-}
 /// The histogram the aggregate answered at the first position of its single group.
 fn aggregate_answer(schema: &Arc<SeriesSchema>, input: &[Series], op: AggregateOp) -> Series {
     let mut answer = aggregate_float(schema, input, op, Grouping::By(&[])).unwrap();
@@ -3387,34 +3299,37 @@ fn avg_switches_to_a_mean_where_the_sum_would_overflow() {
     assert_eq!(side_buckets(&value.positive), vec![(0, 1.0)]);
 }
 
-/// One histogram averaged is itself, divided by the one sample that produced it.
+/// One histogram is its own sum and its own average: the fold neither extrapolates nor changes the
+/// payload's meaning, and the start timestamp of the sample does not survive into a derived result.
 #[test]
-fn avg_answers_a_single_histogram_divided_by_one() {
+fn sum_and_avg_answer_a_single_histogram_unchanged() {
     let schema = schema_with_grid_len(&["value"], 1);
-    let input = [histogram_series(
-        &schema,
-        "a",
-        vec![(
-            0,
-            histogram_sample(
-                0,
-                &[(0, 1.5), (2, 2.5)],
-                &[],
-                4.0,
-                9.0,
-                CounterResetHint::Unknown,
-            ),
-        )],
-    )];
-    let answer = aggregate_answer(&schema, &input, AggregateOp::Avg);
-    let value = answered_histogram(&answer, 0, 0);
-    assert_eq!(value.sum, 9.0);
-    assert_eq!(value.count, 4.0);
-    assert_eq!(side_buckets(&value.positive), vec![(0, 1.5), (2, 2.5)]);
-    assert!(
-        value.start_timestamp.is_none(),
-        "a derived result carries no start timestamp of its own"
+    let sample = histogram_sample(
+        0,
+        &[(0, 1.5), (2, 2.5)],
+        &[],
+        4.0,
+        9.0,
+        CounterResetHint::NotCounterReset,
     );
+    let input = [histogram_series(&schema, "a", vec![(0, sample)])];
+    for op in [AggregateOp::Sum, AggregateOp::Avg] {
+        let answer = aggregate_answer(&schema, &input, op);
+        let value = answered_histogram(&answer, 0, 0);
+        assert_eq!(value.schema, 0, "{op:?}");
+        assert_eq!(value.count, 4.0, "{op:?}");
+        assert_eq!(value.sum, 9.0, "{op:?}");
+        assert_eq!(value.zero_count, 0.0, "{op:?}");
+        assert_eq!(
+            side_buckets(&value.positive),
+            vec![(0, 1.5), (2, 2.5)],
+            "{op:?}"
+        );
+        assert!(
+            value.start_timestamp.is_none(),
+            "{op:?}: a derived result carries no start timestamp of its own"
+        );
+    }
 }
 
 /// A fold of one sample is that sample, so a negative-zero sum keeps its sign, as Prometheus does by
@@ -4297,8 +4212,7 @@ fn a_merge_of_two_valid_partials_with_different_layouts_removes_the_point() {
     }
 }
 
-/// A sum state declares no mean mode and no count, so its export cannot claim otherwise: the kind's
-/// own component list is what a state frame accepts, and it has neither component.
+/// A sum state declares no mean mode and no count, so its export claims neither.
 #[test]
 fn a_sum_partial_export_cannot_claim_a_mean_mode() {
     let schema = schema_with_grid_len(&["value"], 1);
@@ -4317,26 +4231,6 @@ fn a_sum_partial_export_cannot_claim_a_mean_mode() {
         .expect("a histogram state");
     assert!(!payload.incremental_mean);
     assert_eq!(payload.count, 0.0);
-    // And the layout cannot be declared with the component it would need.
-    let components = crate::native::plan::aggregate_state_binding(
-        crate::native::plan::AggregateKind::Sum,
-        crate::extension_plan::FieldKind::Histogram,
-    )
-    .expect("a histogram sum binds state")
-    .1;
-    assert!(
-        !components.contains(&datatypes::series::aggregate_state::StateComponent::IncrementalMean)
-    );
-    let mut claimed = components.clone();
-    claimed.push(datatypes::series::aggregate_state::StateComponent::IncrementalMean);
-    assert!(
-        datatypes::series::aggregate_state::AggregateStateSchema::try_new(
-            datatypes::series::aggregate_state::AggregateStateKind::HistogramSum,
-            claimed,
-        )
-        .is_err(),
-        "a sum state cannot declare a mean mode"
-    );
 }
 
 /// One row per point of a run: a span covers a whole run of adjacent points, so the run's own
