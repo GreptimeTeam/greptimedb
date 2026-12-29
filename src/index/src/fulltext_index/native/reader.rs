@@ -32,11 +32,10 @@ use crate::fulltext_index::native::{
     read_u64, read_varint, take,
 };
 
-/// Rows of the words of a phrase that positions are checked against per
-/// candidate row at most. Checking walks every occurrence of the words, so
-/// with rarer candidates scanning their text is cheaper. 64 is a rough bound,
-/// not tuned.
-const MAX_WALK_ROWS_PER_CANDIDATE: u64 = 64;
+/// Occurrences of the words of a phrase that checking its positions decodes
+/// per candidate row at most. With more, scanning the text of the candidates
+/// is cheaper. 64 is a rough bound, not tuned.
+const MAX_WALK_PER_CANDIDATE: u64 = 64;
 
 /// Looks up terms in a native postings blob.
 pub struct NativeIndexReader<'a, R> {
@@ -55,9 +54,10 @@ pub struct NativeIndexReader<'a, R> {
     pub(super) directories: Vec<Map<Bytes>>,
     /// `None` for blobs written without positions.
     pub(super) positions: Option<PositionIndex>,
-    /// Phrase checks give up beyond this many word rows walked per candidate
-    /// row; see [`MAX_WALK_ROWS_PER_CANDIDATE`]. A field so tests can change it.
-    pub(super) max_walk_rows_per_candidate: u64,
+    /// Phrase checks give up beyond this many occurrences decoded per
+    /// candidate row; see [`MAX_WALK_PER_CANDIDATE`]. A field so tests can
+    /// change it.
+    pub(super) max_walk_per_candidate: u64,
 }
 
 pub(super) struct PositionIndex {
@@ -202,11 +202,18 @@ impl<'p> Phrase<'p> {
 struct SegmentSplit {
     /// Rows that pair terms prove to have the phrase.
     found: RoaringBitmap,
-    /// Candidate rows of the segments without the pair, which positions check.
-    unchecked: RoaringBitmap,
-    unchecked_segments: Vec<usize>,
-    /// The word rows that checking `unchecked` walks.
+    /// Candidate rows of each segment without the pair, which positions check.
+    unchecked: Vec<(usize, RoaringBitmap)>,
+    /// The word rows of those segments. Each has at least one occurrence.
     walk_rows: u64,
+}
+
+/// What checking the positions of a phrase may still do before it gives up.
+struct Budget {
+    /// Occurrences to decode.
+    walk_left: u64,
+    /// Searches for the occurrences of the words after the first.
+    searches_left: usize,
 }
 
 /// Rows of a term in one segment, and their positions if the blob has them.
@@ -306,7 +313,7 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
             regular,
             directories,
             positions,
-            max_walk_rows_per_candidate: MAX_WALK_ROWS_PER_CANDIDATE,
+            max_walk_per_candidate: MAX_WALK_PER_CANDIDATE,
         })
     }
 
@@ -372,18 +379,25 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
             return Ok(Some(candidates));
         }
         let split = self.split_by_pairs(index, &phrase, &word_rows).await?;
-        if split.unchecked.is_empty() {
-            return Ok(Some(split.found));
-        }
-        let walk_budget = self
-            .max_walk_rows_per_candidate
-            .saturating_mul(split.unchecked.len());
-        if split.walk_rows > walk_budget {
+        let candidates: u64 = split.unchecked.iter().map(|(_, rows)| rows.len()).sum();
+        let mut budget = Budget {
+            walk_left: self.max_walk_per_candidate.saturating_mul(candidates),
+            searches_left: 0,
+        };
+        if split.walk_rows > budget.walk_left {
             return Ok(None);
         }
-        let occurrences = self.read_occurrences(index, &phrase, &split).await?;
-        let matched = match_positions(&phrase.slots, separators, &occurrences, &split.unchecked);
-        Ok(matched.map(|rows| split.found | rows))
+        let mut found = split.found;
+        for (segment, rows) in &split.unchecked {
+            let matched = self
+                .match_positions(index, &phrase, separators, *segment, rows, &mut budget)
+                .await?;
+            let Some(matched) = matched else {
+                return Ok(None);
+            };
+            found |= matched;
+        }
+        Ok(Some(found))
     }
 
     /// Returns the rows of each distinct word of `phrase` in each segment, and
@@ -437,8 +451,7 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
                 split.found |= &pair_rows.as_ref().unwrap()[segment];
                 continue;
             }
-            split.unchecked |= rows;
-            split.unchecked_segments.push(segment);
+            split.unchecked.push((segment, rows));
             split.walk_rows += word_rows
                 .iter()
                 .map(|rows| rows[segment].len())
@@ -468,25 +481,59 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
         Ok(rows)
     }
 
-    /// Reads the occurrences of each distinct word of `phrase` in the
-    /// unchecked rows of `split`.
-    async fn read_occurrences(
+    /// Returns the rows of `rows` of `segment` that have the words of
+    /// `phrase` at consecutive ordinals, each but the last followed by its
+    /// separator. The words' positions are decoded together, a row at a time.
+    /// Returns `None` once `budget` runs out.
+    async fn match_positions(
         &self,
         index: &PositionIndex,
         phrase: &Phrase<'_>,
-        split: &SegmentSplit,
-    ) -> Result<Vec<Occurrences>> {
+        separators: &[u32],
+        segment: usize,
+        rows: &RoaringBitmap,
+        budget: &mut Budget,
+    ) -> Result<Option<RoaringBitmap>> {
         let separator_end = SEPARATOR_FIRST_ID + index.separator_count;
-        let mut occurrences_of = Vec::with_capacity(phrase.distinct.len());
+        let mut postings = Vec::with_capacity(phrase.distinct.len());
         for word in &phrase.distinct {
-            let postings = self
-                .lookup_in(word.as_bytes(), true, |segment| {
-                    split.unchecked_segments.contains(&segment)
-                })
-                .await?;
-            occurrences_of.push(occurrences(&postings, &split.unchecked, separator_end)?);
+            let posting = self
+                .lookup_in(word.as_bytes(), true, |s| s == segment)
+                .await?
+                .pop()
+                .ok_or_else(|| invalid("candidate row without positions"))?;
+            postings.push(posting);
         }
-        Ok(occurrences_of)
+        let mut cursors = postings
+            .iter()
+            .map(|posting| OccurrenceCursor::new(posting, separator_end))
+            .collect::<Result<Vec<_>>>()?;
+        let mut found = RoaringBitmap::new();
+        for row in rows {
+            for cursor in &mut cursors {
+                if !cursor.advance_to(row, &mut budget.walk_left)? {
+                    return Ok(None);
+                }
+            }
+            // With distinct words, a start's searches find occurrences of
+            // later words that no other start finds, plus at most one miss, so
+            // they never exceed the occurrences of the row. Twice that only
+            // stops repeated words, whose searches per start grow with the
+            // phrase length.
+            budget.searches_left += 2 * cursors
+                .iter()
+                .map(|cursor| cursor.occurrences.len())
+                .sum::<usize>();
+            let at = |word: usize| cursors[phrase.slots[word]].occurrences.as_slice();
+            match row_matches(at, separators, &mut budget.searches_left) {
+                Some(true) => {
+                    found.insert(row);
+                }
+                Some(false) => {}
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(found))
     }
 
     /// Returns the rows of `term` in each segment, empty where it is absent.
@@ -660,114 +707,113 @@ fn advance(start: &mut usize, len: u32) -> Result<Range<usize>> {
     Ok(range)
 }
 
-/// The `(ordinal, separator id)` occurrences of a term in each candidate row,
-/// in ordinal order.
-pub(super) struct Occurrences {
-    ends: Vec<usize>,
-    entries: Vec<(u32, u32)>,
-}
-
-impl Occurrences {
-    /// Returns the occurrences in the `k`-th candidate row.
-    pub(super) fn row(&self, k: usize) -> &[(u32, u32)] {
-        let start = k.checked_sub(1).map_or(0, |prev| self.ends[prev]);
-        &self.entries[start..self.ends[k]]
-    }
-}
-
-/// Decodes the occurrences of a term in each row of `rows`, which must all be
-/// rows of `postings`. Other rows are walked without being kept.
-pub(super) fn occurrences(
-    postings: &[SegmentPosting],
-    rows: &RoaringBitmap,
+/// Decodes the `(ordinal, separator id)` occurrences of a term in one
+/// segment, a row at a time in row order.
+pub(super) struct OccurrenceCursor<'a> {
+    positions: &'a [u8],
+    rows: roaring::bitmap::Iter<'a>,
     separator_end: u32,
-) -> Result<Occurrences> {
-    let mut found = Occurrences {
-        ends: Vec::with_capacity(rows.len() as usize),
-        entries: Vec::new(),
-    };
-    // Both the candidates and the posting rows ascend, segment after segment.
-    let mut wanted = rows.iter().peekable();
-    for posting in postings {
-        let mut positions = posting
-            .positions
-            .as_deref()
-            .ok_or_else(|| invalid("missing positions"))?;
-        let mut posting_rows = posting.rows.iter();
-        let mut in_row = false;
-        let mut keep = false;
-        let mut ordinal = 0u32;
-        while !positions.is_empty() {
-            let entry = read_varint(&mut positions)?;
-            let separator = read_varint(&mut positions)?;
-            if entry & 1 == 1 {
-                if keep {
-                    found.ends.push(found.entries.len());
-                }
-                let row = posting_rows
-                    .next()
-                    .ok_or_else(|| invalid("positions past the posting"))?;
-                keep = wanted.next_if_eq(&row).is_some();
-                in_row = true;
-                ordinal = entry >> 1;
-            } else {
-                if !in_row {
-                    return Err(invalid("positions without a row"));
-                }
-                ordinal = ordinal
-                    .checked_add(entry >> 1)
-                    .filter(|_| entry >> 1 > 0)
-                    .ok_or_else(|| invalid("positions out of order"))?;
+    /// The entry read past the end of the last decoded row: the first of the
+    /// next row.
+    pending: Option<(u32, u32)>,
+    /// The occurrences of the last row passed to [`Self::advance_to`], in
+    /// ordinal order.
+    pub(super) occurrences: Vec<(u32, u32)>,
+}
+
+impl<'a> OccurrenceCursor<'a> {
+    pub(super) fn new(posting: &'a SegmentPosting, separator_end: u32) -> Result<Self> {
+        Ok(Self {
+            positions: posting
+                .positions
+                .as_deref()
+                .ok_or_else(|| invalid("missing positions"))?,
+            rows: posting.rows.iter(),
+            separator_end,
+            pending: None,
+            occurrences: Vec::new(),
+        })
+    }
+
+    /// Decodes the occurrences of `row`, a row of the posting after the
+    /// previous one, walking past the rows before it. Returns `false` once that
+    /// decodes more than `walk_left` occurrences.
+    pub(super) fn advance_to(&mut self, row: u32, walk_left: &mut u64) -> Result<bool> {
+        loop {
+            let (entry, mut separator) = self
+                .next_entry()?
+                .ok_or_else(|| invalid("candidate row without positions"))?;
+            if entry & 1 == 0 {
+                return Err(invalid("positions without a row"));
             }
-            if separator >= separator_end {
-                return Err(invalid("separator id out of range"));
+            let current = self
+                .rows
+                .next()
+                .ok_or_else(|| invalid("positions past the posting"))?;
+            if current > row {
+                return Err(invalid("candidate row without positions"));
+            }
+            let keep = current == row;
+            self.occurrences.clear();
+            let mut ordinal = entry >> 1;
+            loop {
+                let Some(left) = walk_left.checked_sub(1) else {
+                    return Ok(false);
+                };
+                *walk_left = left;
+                if keep {
+                    self.occurrences.push((ordinal, separator));
+                }
+                match self.next_entry()? {
+                    Some((entry, next_separator)) if entry & 1 == 0 => {
+                        ordinal = ordinal
+                            .checked_add(entry >> 1)
+                            .filter(|_| entry >> 1 > 0)
+                            .ok_or_else(|| invalid("positions out of order"))?;
+                        separator = next_separator;
+                    }
+                    next => {
+                        self.pending = next;
+                        break;
+                    }
+                }
             }
             if keep {
-                found.entries.push((ordinal, separator));
+                return Ok(true);
             }
         }
-        if keep {
-            found.ends.push(found.entries.len());
-        }
-        if posting_rows.next().is_some() {
-            return Err(invalid("posting rows without positions"));
-        }
     }
-    if wanted.next().is_some() {
-        return Err(invalid("candidate row without positions"));
+
+    fn next_entry(&mut self) -> Result<Option<(u32, u32)>> {
+        if let Some(entry) = self.pending.take() {
+            return Ok(Some(entry));
+        }
+        if self.positions.is_empty() {
+            return Ok(None);
+        }
+        let entry = read_varint(&mut self.positions)?;
+        let separator = read_varint(&mut self.positions)?;
+        if separator >= self.separator_end {
+            return Err(invalid("separator id out of range"));
+        }
+        Ok(Some((entry, separator)))
     }
-    Ok(found)
 }
 
-/// Returns the rows of `rows` that have the words of a phrase at consecutive
-/// ordinals, each but the last followed by its separator in `separators`.
-/// `slots` maps each word to its entry in `occurrences`, which are read for
-/// `rows`. Returns `None` if that takes too many searches.
-fn match_positions(
-    slots: &[usize],
+/// Whether a row with the occurrences `at` of each word of a phrase has the
+/// words at consecutive ordinals, each but the last followed by its separator.
+/// Returns `None` once `searches_left` runs out.
+fn row_matches<'a>(
+    at: impl Fn(usize) -> &'a [(u32, u32)],
     separators: &[u32],
-    occurrences: &[Occurrences],
-    rows: &RoaringBitmap,
-) -> Option<RoaringBitmap> {
-    // With distinct words, a start's searches find occurrences of later words
-    // that no other start finds, plus at most one miss, so they never exceed
-    // the occurrences read. Twice that only stops repeated words, whose
-    // searches per start grow with the phrase length.
-    let mut searches_left = 2 * occurrences
-        .iter()
-        .map(|occurrences| occurrences.entries.len())
-        .sum::<usize>();
-    let mut found = RoaringBitmap::new();
-    for (k, row) in rows.iter().enumerate() {
-        let at = |word: usize| occurrences[slots[word]].row(k);
-        for &(start, separator) in at(0) {
-            if separator == separators[0] && follows(start, at, separators, &mut searches_left)? {
-                found.insert(row);
-                break;
-            }
+    searches_left: &mut usize,
+) -> Option<bool> {
+    for &(start, separator) in at(0) {
+        if separator == separators[0] && follows(start, &at, separators, searches_left)? {
+            return Some(true);
         }
     }
-    Some(found)
+    Some(false)
 }
 
 /// Whether the `i`-th word of a phrase occurs `i` ordinals after `start` for
