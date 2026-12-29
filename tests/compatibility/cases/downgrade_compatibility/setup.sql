@@ -114,3 +114,17 @@ INSERT INTO t_inverted_segment_downgrade VALUES
     (15, 'miss'), (16, 'miss'), (17, 'miss'), (18, 'miss'), (19, 'miss');
 
 ADMIN FLUSH_TABLE('t_inverted_segment_downgrade');
+
+-- Compaction stays off so the native-only file outlives the older binary's manifest
+-- checkpoint, which drops the fulltext fields it doesn't know.
+CREATE TABLE t_fulltext_rollback (
+    ts TIMESTAMP TIME INDEX,
+    msg STRING FULLTEXT INDEX WITH(backend = 'inverted', positions = 'true')
+) WITH ('compaction.type' = 'twcs', 'compaction.twcs.trigger_file_num' = '64');
+
+INSERT INTO t_fulltext_rollback VALUES
+    (1, 'could not connect'),
+    (2, 'not could'),
+    (3, 'Error: timeout');
+
+ADMIN FLUSH_TABLE('t_fulltext_rollback');

@@ -1,0 +1,105 @@
+-- The current binary reopens files written by both binaries, and a manifest that the
+-- older binary may have checkpointed without the native index fields.
+SELECT ts FROM t_fulltext_rollback WHERE matches_term(lower(msg), 'could not') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.010 |
+| 1970-01-01T00:00:00.012 |
+| 1970-01-01T00:00:00.014 |
+| 1970-01-01T00:00:00.016 |
+| 1970-01-01T00:00:00.018 |
++-------------------------+
+
+SELECT ts FROM t_fulltext_rollback WHERE matches_term(lower(msg), 'error') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.011 |
+| 1970-01-01T00:00:00.013 |
+| 1970-01-01T00:00:00.015 |
+| 1970-01-01T00:00:00.017 |
+| 1970-01-01T00:00:00.019 |
++-------------------------+
+
+SELECT count(*) FROM t_fulltext_rollback WHERE matches_term(lower(msg), 'could');
+
++----------+
+| count(*) |
++----------+
+| 7        |
++----------+
+
+SELECT ts, msg FROM t_fulltext_native_downgrade WHERE matches_term(lower(msg), 'error') ORDER BY ts;
+
++-------------------------+------------------+
+| ts                      | msg              |
++-------------------------+------------------+
+| 1970-01-01T00:00:00.001 | disk full error  |
+| 1970-01-01T00:00:00.003 | Error: timeout   |
+| 1970-01-01T00:00:00.004 | error: disk full |
++-------------------------+------------------+
+
+INSERT INTO t_fulltext_rollback VALUES (30, 'could not resolve');
+
+Affected Rows: 1
+
+ADMIN FLUSH_TABLE('t_fulltext_rollback');
+
++------------------------------------------+
+| ADMIN FLUSH_TABLE('t_fulltext_rollback') |
++------------------------------------------+
+| 0                                        |
++------------------------------------------+
+
+-- No compaction merged the native-only file: one file from setup, ten from the
+-- older binary, one from this flush.
+SELECT count(*) FROM information_schema.ssts_manifest WHERE table_id = (SELECT table_id FROM information_schema.tables WHERE table_name = 't_fulltext_rollback');
+
++----------+
+| count(*) |
++----------+
+| 12       |
++----------+
+
+ADMIN BUILD_INDEX('t_fulltext_rollback');
+
++------------------------------------------+
+| ADMIN BUILD_INDEX('t_fulltext_rollback') |
++------------------------------------------+
+| 0                                        |
++------------------------------------------+
+
+SELECT DISTINCT index_type FROM information_schema.ssts_index_meta WHERE table_id = (SELECT table_id FROM information_schema.tables WHERE table_name = 't_fulltext_rollback');
+
++-------------------+
+| index_type        |
++-------------------+
+| fulltext_inverted |
++-------------------+
+
+SELECT ts FROM t_fulltext_rollback WHERE matches_term(lower(msg), 'could not') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.010 |
+| 1970-01-01T00:00:00.012 |
+| 1970-01-01T00:00:00.014 |
+| 1970-01-01T00:00:00.016 |
+| 1970-01-01T00:00:00.018 |
+| 1970-01-01T00:00:00.030 |
++-------------------------+
+
+SELECT count(*) FROM t_fulltext_rollback WHERE matches_term(lower(msg), 'could');
+
++----------+
+| count(*) |
++----------+
+| 8        |
++----------+
