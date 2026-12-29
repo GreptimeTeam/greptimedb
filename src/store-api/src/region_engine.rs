@@ -1864,14 +1864,14 @@ pub fn every_target_has_a_single_source(mapping: &HashMap<RegionId, Vec<RegionId
 /// the current export, even while its base runs. The `Delta` of the replaced one then fails.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SplitPhase {
-    /// Export every file while the source keeps serving writes and flushes.
+    /// Exports every file while the source keeps serving writes and flushes.
     ///
     /// Once admitted, the source starts no compaction and publishes no new checkpoint; the export
     /// waits for one that is past cancellation. Both pauses and the export end when the request
     /// fails, when the region instance goes away, or with a Leader lease from a heartbeat sent at or
     /// after the admission. The route must therefore already grant only StagingLeader.
     Base,
-    /// Export the files that the source added after the base, and the base files whose index was
+    /// Exports the files that the source added after the base, and the base files whose index was
     /// rebuilt since.
     Delta,
 }

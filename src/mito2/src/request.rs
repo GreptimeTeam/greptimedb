@@ -1820,7 +1820,7 @@ pub(crate) struct RemapManifestsRequest {
     /// Only verify the ownership rule of [`Self::region_id`] instead of remapping.
     pub(crate) validate_only: bool,
     pub(crate) use_remap_staging_blob: bool,
-    /// Export the region to new regions only, one phase at a time.
+    /// Exports the region to new regions only, one phase at a time.
     pub(crate) split_phase: Option<store_api::region_engine::SplitPhase>,
     /// Sender for the result of the remap operation.
     ///

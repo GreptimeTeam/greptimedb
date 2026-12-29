@@ -11,5 +11,9 @@ cargo nextest run -p common-meta -E 'test(test_remap_manifest_split_phase_wire)'
 ```
 
 The test checks that each request decodes to its phase, encodes back to the same JSON, and still
-decodes in the layout without the field. A datanode of that layout treats a split request as an
-ordinary remap, so the caller must check the path prefixes in the reply.
+decodes in the layout without the field. A datanode of that layout takes a split request for an
+ordinary remap, which needs a staging region:
+
+- It rejects `Base`, because the source is not staging yet.
+- It answers `Delta` with the paths of an ordinary remap. They lack the prefix `split-delta-`, so the
+  caller must check the prefix of every path in a `Delta` reply.

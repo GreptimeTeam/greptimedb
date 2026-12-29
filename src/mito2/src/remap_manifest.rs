@@ -38,7 +38,7 @@ pub(crate) enum StagingManifests {
 
 /// Returns whether `targets` are at least two distinct regions, exactly the keys of
 /// `partition_exprs`.
-pub(crate) fn are_split_targets(
+pub(crate) fn is_split_target_set(
     targets: &[RegionId],
     partition_exprs: &HashMap<RegionId, PartitionExpr>,
 ) -> bool {
@@ -262,7 +262,7 @@ impl RemapManifest {
         }
         let &source = self.old_manifests.keys().next()?;
         let targets = self.region_mapping.get(&source)?;
-        are_split_targets(targets, &self.new_partition_exprs).then_some(source)
+        is_split_target_set(targets, &self.new_partition_exprs).then_some(source)
     }
 
     /// Rejects a merge while a participant holds a file another region produced.

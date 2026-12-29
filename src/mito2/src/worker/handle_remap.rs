@@ -38,7 +38,7 @@ use crate::manifest::storage::staging::{StagingBlobStorage, staging_blob_path};
 use crate::manifest::storage::utils::CHUNK_SIZE;
 use crate::region::{MitoRegionRef, RegionMetadataLoader, SplitBase, SplitExport};
 use crate::remap_manifest::{
-    RemapManifest, StagingManifests, are_split_targets, ensure_split_source, split_delta,
+    RemapManifest, StagingManifests, ensure_split_source, is_split_target_set, split_delta,
     split_targets,
 };
 use crate::request::RemapManifestsRequest;
@@ -69,7 +69,7 @@ fn ensure_split_request(request: &RemapManifestsRequest) -> Result<()> {
     } else if !request.region_mapping.keys().eq([&source]) {
         let mapping = &request.region_mapping;
         format!("A split export maps only its source, got mapping: {mapping:?}")
-    } else if !are_split_targets(targets, &request.new_partition_exprs) {
+    } else if !is_split_target_set(targets, &request.new_partition_exprs) {
         let exprs = request.new_partition_exprs.keys();
         format!(
             "A split export requires at least two distinct new regions with one partition \

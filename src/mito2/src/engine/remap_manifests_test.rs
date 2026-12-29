@@ -1268,12 +1268,14 @@ async fn test_split_exports_rows_of_lost_flush_once(
     engine.handle_request(SPLIT_SOURCE, create).await.unwrap();
     let region = engine.get_region(SPLIT_SOURCE).unwrap();
     let lose_flush = async || {
-        put_rows(&engine, SPLIT_SOURCE, rows.clone()).await;
-        faults.lose_next_response();
-        let flush = RegionRequest::Flush(Default::default());
-        let lost = engine.handle_request(SPLIT_SOURCE, flush);
-        let lost = tokio::time::timeout(Duration::from_secs(5), lost).await;
-        lost.expect("the flush waited for the base").unwrap_err();
+        let lost = tokio::time::timeout(Duration::from_secs(5), async {
+            put_rows(&engine, SPLIT_SOURCE, rows.clone()).await;
+            faults.lose_next_response();
+            let flush = RegionRequest::Flush(Default::default());
+            engine.handle_request(SPLIT_SOURCE, flush).await
+        });
+        let lost = lost.await.expect("the write and flush did not finish");
+        lost.unwrap_err();
         faults.fail_lists(base_cannot_read_storage);
     };
 
