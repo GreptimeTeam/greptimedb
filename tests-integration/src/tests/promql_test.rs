@@ -17758,35 +17758,36 @@ async fn native_answer(output: Output) -> Answer {
         OutputData::RecordBatches(batches) => batches,
         _ => unreachable!("TQL EVAL returns record batches"),
     };
-    let mut value_types: Option<Vec<DataType>> = None;
+    let declared = batches.schema();
+    let schema = declared.arrow_schema();
+    let mut time = None;
+    let mut labels = Vec::new();
+    let mut values = Vec::new();
+    for (index, field) in schema.fields().iter().enumerate() {
+        match field.data_type() {
+            DataType::Timestamp(..) => time = Some(index),
+            DataType::Utf8 | DataType::Dictionary(_, _) => {
+                if !datatypes::schema::is_metric_name_field(field) {
+                    labels.push((index, field.name().clone()));
+                }
+            }
+            _ => values.push(index),
+        }
+    }
+    let time = time.expect("the answer reports a time index");
+    assert!(!values.is_empty(), "the answer reports a value column");
+    let value_types = values
+        .iter()
+        .map(|index| schema.field(*index).data_type().clone())
+        .collect();
     let mut rows = Vec::new();
     for batch in batches.iter() {
         let batch = batch.df_record_batch();
-        let schema = batch.schema();
-        let mut time = None;
-        let mut labels = Vec::new();
-        let mut values = Vec::new();
-        for (index, (field, _)) in schema.fields().iter().zip(batch.columns()).enumerate() {
-            match field.data_type() {
-                DataType::Timestamp(..) => time = Some(index),
-                DataType::Utf8 | DataType::Dictionary(_, _) => {
-                    if !datatypes::schema::is_metric_name_field(field) {
-                        labels.push((index, field.name().clone()));
-                    }
-                }
-                _ => values.push(index),
-            }
-        }
-        let time = time.expect("the answer reports a time index");
-        assert!(!values.is_empty(), "the answer reports a value column");
-        let types = values
-            .iter()
-            .map(|index| schema.field(*index).data_type().clone())
-            .collect::<Vec<_>>();
-        match &value_types {
-            Some(seen) => assert_eq!(seen, &types, "every batch declares the same values"),
-            None => value_types = Some(types),
-        }
+        assert_eq!(
+            schema.fields(),
+            batch.schema().fields(),
+            "every batch declares the same fields"
+        );
         let timestamps = cast(batch.column(time).as_ref(), &DataType::Int64)
             .expect("the time index is a timestamp")
             .as_any()
@@ -17813,10 +17814,7 @@ async fn native_answer(output: Output) -> Answer {
         }
     }
     rows.sort();
-    Answer {
-        value_types: value_types.expect("the answer reports a value column"),
-        rows,
-    }
+    Answer { value_types, rows }
 }
 
 /// A numeric field is answered as `Float64` under every shape, with the existing plan's values.
@@ -18170,20 +18168,11 @@ async fn native_promql_answers_an_aliased_statement_in_the_existing_layout() {
         let (legacy_columns, legacy) =
             native_columns_and_answer(native_tql_output(&instance, &sql, false).await).await;
         assert_eq!(native_columns, legacy_columns, "`{query}`: the columns");
-        let values = |answer: &Answer| {
-            answer
-                .rows
-                .iter()
-                .map(|(time, labels, values)| {
-                    let values = values
-                        .iter()
-                        .map(|value| value.parse::<f64>().unwrap())
-                        .collect::<Vec<_>>();
-                    (*time, labels.clone(), values)
-                })
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(values(&native), values(&legacy), "`{query}`: the rows");
+        assert_eq!(
+            numeric_rows(&native),
+            numeric_rows(&legacy),
+            "`{query}`: the rows"
+        );
     }
 
     // Equality matchers supply absent's labels; regex matchers do not.
@@ -18193,42 +18182,36 @@ async fn native_promql_answers_an_aliased_statement_in_the_existing_layout() {
             (
                 time,
                 BTreeMap::from([("k".to_string(), "missing".to_string())]),
-                1.0,
+                vec![1.0],
             )
         })
         .collect::<Vec<_>>();
     for (query, expected) in [
         (
             r#"absent(alias_metric{k="missing",l=~".+"}) AS v"#,
-            missing_rows.clone(),
+            missing_rows.as_slice(),
         ),
         (
             r#"absent_over_time(alias_metric{k="missing",l=~".+"}[5s]) AS v"#,
-            missing_rows,
+            missing_rows.as_slice(),
         ),
-        (r#"absent(alias_metric{k="a",l=~".+"}) AS v"#, vec![]),
+        (r#"absent(alias_metric{k="a",l=~".+"}) AS v"#, &[]),
         (
             r#"absent_over_time(alias_metric{k="a",l=~".+"}[5s]) AS v"#,
-            vec![],
+            &[],
         ),
     ] {
         let sql = format!("TQL EVAL (0, 5, '5s') {query}");
         observer.clear();
-        let batches = rows_batches(native_tql_output(&instance, &sql, true).await).await;
-        let columns = batches
-            .schema()
-            .column_schemas()
-            .iter()
-            .map(|column| column.name.clone())
-            .collect::<Vec<_>>();
-        let (_, rows) = native_labelled_rows(Output::new_with_record_batches(batches)).await;
+        let (columns, answer) =
+            native_columns_and_answer(native_tql_output(&instance, &sql, true).await).await;
         assert_eq!(
             observer.answering_node().as_deref(),
             Some("FusedSeriesExec"),
             "`{query}` must answer from the fused node"
         );
         assert_eq!(columns, ["v", "k", "ts"], "`{query}`: the columns");
-        assert_eq!(rows, expected, "`{query}`: the rows");
+        assert_eq!(numeric_rows(&answer), expected, "`{query}`: the rows");
     }
 }
 
