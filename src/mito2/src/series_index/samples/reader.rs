@@ -478,7 +478,6 @@ impl SamplesReader {
             )?;
             let started = Instant::now();
             let (directory, descriptor) = metadata::decode_part_tail(&tail)?;
-            let directory_len = directory.len();
             let descriptor: PartDescriptor<SamplesSchema> = serde_json::from_slice(descriptor)
                 .map_err(|error| invalid(format!("invalid sample tail descriptor: {error}")))?;
             // Copies retain the immutable file ID and may change the owning region.
@@ -492,8 +491,12 @@ impl SamplesReader {
                 part.part_id == part_id && part.min_timestamp <= part.max_timestamp,
                 "sample tail part inventory mismatch",
             )?;
-            let directory =
-                metadata::PartTailIndex::new(tail.slice(..directory_len), start, &part)?;
+            // Detach from `tail` so cached descriptors never retain a larger backing buffer.
+            let directory = metadata::PartTailIndex::new(
+                bytes::Bytes::copy_from_slice(directory),
+                start,
+                &part,
+            )?;
             if let Some(manifest) = &mut manifest {
                 require(
                     manifest.schema == descriptor.schema
@@ -687,7 +690,10 @@ impl SamplesFormatReader for SamplesReader {
                                     && reserve_scan(window_reservation.as_ref(), (end - start) as usize).is_ok()
                                 {
                                     let started = Instant::now();
-                                    let bytes = area.read(start..end).await.context(OpenDalSnafu)?;
+                                    let bytes = area
+                                        .read_reserved(start..end, window_reservation.as_ref())
+                                        .await
+                                        .context(OpenDalSnafu)?;
                                     require(bytes.len() as u64 == end - start, "truncated IPC group window")?;
                                     ipc_pages::record_group_io(metrics, 1, bytes.len(), started);
                                     metrics.payload_reads += 1;

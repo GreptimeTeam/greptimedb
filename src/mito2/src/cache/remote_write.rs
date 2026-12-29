@@ -30,9 +30,9 @@ use store_api::storage::RegionId;
 use tokio::sync::{Semaphore, SemaphorePermit, mpsc};
 use tokio_util::sync::CancellationToken;
 
-use crate::cache::remote_cache::{
-    ObjectKind, RemoteCacheRef, RemoteObjectInfo, RemoteWriteContext, WriteFrame,
-};
+#[cfg(test)]
+use crate::cache::remote_cache::RemoteCacheRef;
+use crate::cache::remote_cache::{ObjectKind, RemoteObjectInfo, RemoteWriteContext, WriteFrame};
 use crate::cache::window::align_window_start;
 
 /// One queue slot per producer write, even for a segmented columnar buffer.
@@ -44,17 +44,17 @@ enum PendingFrame {
     Finish(u64),
 }
 
-/// Bytes the shared cache may hold for one encoded bulk part.
+/// Bytes charged to a process-wide semaphore until their last reference drops.
 ///
 /// Reserving the budget here ties the admission charge to the buffer: every clone and
 /// slice of the bytes keeps it, and the charge ends with the last of them - which may be
-/// after the plugin finished the stream. The part's own reference stays independent.
-struct ResidentSamples {
+/// after the plugin finished the stream. Any caller's own reference stays independent.
+struct ChargedBytes {
     bytes: Bytes,
     _permit: SemaphorePermit<'static>,
 }
 
-impl ResidentSamples {
+impl ChargedBytes {
     /// Returns `bytes` as a shared buffer charged to `budget`, or `None` when the budget
     /// cannot take them.
     fn reserve(budget: &'static Semaphore, bytes: &Bytes) -> Option<Bytes> {
@@ -68,10 +68,23 @@ impl ResidentSamples {
     }
 }
 
-impl AsRef<[u8]> for ResidentSamples {
+impl AsRef<[u8]> for ChargedBytes {
     fn as_ref(&self) -> &[u8] {
         &self.bytes
     }
+}
+
+/// Charges each non-empty segment of `buffer` to `budget`, releasing earlier
+/// segments immediately if any segment cannot be admitted.
+fn charge_buffer(budget: &'static Semaphore, buffer: Buffer) -> Option<Buffer> {
+    let mut charged = Vec::new();
+    for segment in buffer {
+        if segment.is_empty() {
+            continue;
+        }
+        charged.push(ChargedBytes::reserve(budget, &segment)?);
+    }
+    Some(Buffer::from(charged))
 }
 
 struct BypassState {
@@ -87,11 +100,13 @@ struct BypassState {
 ///
 /// The task owns it from before it is first polled until it ends, so a normal end,
 /// an upstream error, a cancellation and a panic all report exactly one close.
+#[cfg(test)]
 struct StreamSettled {
     cache: RemoteCacheRef,
     object: RemoteObjectInfo,
 }
 
+#[cfg(test)]
 impl Drop for StreamSettled {
     fn drop(&mut self) {
         self.cache.note_write_stream_closed(&self.object.object());
@@ -102,6 +117,10 @@ impl Drop for StreamSettled {
 /// across every concurrent flush.
 static RESIDENT_SAMPLES: Semaphore = Semaphore::const_new(512 * 1024 * 1024);
 
+/// Bytes streamed bypass writes may leave retained by the shared cache at once,
+/// across every concurrent flush and compaction.
+static STREAMED_WRITES: Semaphore = Semaphore::const_new(512 * 1024 * 1024);
+
 /// One bypass stream of one physical SST.
 pub(crate) struct RemoteSstBypass {
     state: Mutex<BypassState>,
@@ -109,6 +128,7 @@ pub(crate) struct RemoteSstBypass {
     pending: Arc<AtomicUsize>,
     /// Stops the forwarding task, which drops the stream and every queued frame.
     cancel: CancellationToken,
+    stream_budget: &'static Semaphore,
     max_pending_bytes: usize,
     cache_window_start: i64,
     time_window_size: i64,
@@ -134,6 +154,16 @@ impl RemoteSstBypass {
         physical_region_id: RegionId,
         object_kind: ObjectKind,
     ) -> Arc<Self> {
+        Self::open_object_charged(&STREAMED_WRITES, ctx, path, physical_region_id, object_kind)
+    }
+
+    fn open_object_charged(
+        stream_budget: &'static Semaphore,
+        ctx: &RemoteWriteContext,
+        path: String,
+        physical_region_id: RegionId,
+        object_kind: ObjectKind,
+    ) -> Arc<Self> {
         let object = RemoteObjectInfo {
             storage_name: ctx.storage_name.as_deref().map(str::to_lowercase),
             path,
@@ -148,20 +178,24 @@ impl RemoteSstBypass {
         let cancel = CancellationToken::new();
         let (sender, mut receiver) = mpsc::channel(ctx.queue_capacity.max(1));
         let cache = ctx.cache.clone();
-        // Reported here, on the writer's thread: a caller can then tell that this
-        // path opened a stream without waiting for the forwarding task to run.
-        ctx.cache.note_write_stream_opened(&object.object());
-        // Owned by the task, so every way it can end reports the same single close,
-        // including a future that is dropped before it is ever polled.
-        let settled = StreamSettled {
-            cache: cache.clone(),
-            object: object.clone(),
+        #[cfg(test)]
+        let settled = {
+            // Reported here, on the writer's thread: a caller can then tell that this
+            // path opened a stream without waiting for the forwarding task to run.
+            ctx.cache.note_write_stream_opened(&object.object());
+            // Owned by the task, so every way it can end reports the same single close,
+            // including a future that is dropped before it is ever polled.
+            StreamSettled {
+                cache: cache.clone(),
+                object: object.clone(),
+            }
         };
         let consumer_pending = pending.clone();
         let consumer_cancel = cancel.clone();
         common_runtime::spawn_global(async move {
             // Moved in only so the close is reported when this task ends, not when its
             // future is built.
+            #[cfg(test)]
             let _settled = settled;
             let object = object.object();
             let frames = async_stream::stream! {
@@ -202,6 +236,7 @@ impl RemoteSstBypass {
             }),
             pending,
             cancel,
+            stream_budget,
             max_pending_bytes: ctx.max_pending_bytes.max(1),
             cache_window_start: ctx.cache_window_start,
             time_window_size: ctx.time_window_size,
@@ -229,16 +264,19 @@ impl RemoteSstBypass {
         owner: RegionId,
         bytes: &Bytes,
     ) -> Option<Arc<Self>> {
-        let resident = ResidentSamples::reserve(budget, bytes)?;
+        let resident = ChargedBytes::reserve(budget, bytes)?;
         let stream = Self::open_object(ctx, path, owner, ObjectKind::NarthexSamples);
         {
-            let mut state = stream.state.lock().unwrap();
+            let Ok(mut state) = stream.state.lock() else {
+                stream.cancel.cancel();
+                return None;
+            };
             // A frame that is never taken releases its charge with its own ownership.
-            state
-                .sender
-                .as_ref()?
-                .try_send(PendingFrame::Resident(resident))
-                .ok()?;
+            let sender = state.sender.as_ref()?;
+            if sender.try_send(PendingFrame::Resident(resident)).is_err() {
+                stream.abandon_locked(&mut state);
+                return None;
+            }
             state.sent_bytes = bytes.len() as u64;
         }
         Some(stream)
@@ -258,7 +296,10 @@ impl RemoteSstBypass {
             return;
         }
         let len = bytes.len();
-        let mut state = self.state.lock().unwrap();
+        let Ok(mut state) = self.state.lock() else {
+            self.cancel.cancel();
+            return;
+        };
         let Some(sender) = state.sender.clone() else {
             return;
         };
@@ -271,6 +312,11 @@ impl RemoteSstBypass {
             self.abandon_locked(&mut state);
             return;
         }
+        let Some(bytes) = charge_buffer(self.stream_budget, bytes) else {
+            self.pending.fetch_sub(len, Ordering::Relaxed);
+            self.abandon_locked(&mut state);
+            return;
+        };
         if sender.try_send(PendingFrame::Chunk(bytes)).is_err() {
             self.pending.fetch_sub(len, Ordering::Relaxed);
             self.abandon_locked(&mut state);
@@ -283,7 +329,10 @@ impl RemoteSstBypass {
     /// the approved window. Every other case closes the stream without a
     /// [WriteFrame::Finish].
     pub(crate) fn finish(&self, file_size: u64, file_time_end: Timestamp) {
-        let mut state = self.state.lock().unwrap();
+        let Ok(mut state) = self.state.lock() else {
+            self.cancel.cancel();
+            return;
+        };
         let Some(sender) = state.sender.take() else {
             return;
         };
@@ -311,7 +360,10 @@ impl RemoteSstBypass {
 
     /// Closes the stream without completing it and stops the forwarding task.
     pub(crate) fn abandon(&self) {
-        let mut state = self.state.lock().unwrap();
+        let Ok(mut state) = self.state.lock() else {
+            self.cancel.cancel();
+            return;
+        };
         self.abandon_locked(&mut state);
     }
 
@@ -830,6 +882,98 @@ mod tests {
         cancelled.assert_nothing_published().await;
         cancelled.clear_streams();
         assert_eq!(8, BUDGET.available_permits());
+    }
+
+    /// Streamed chunks keep their shared retention charge past `finish()` until the last
+    /// byte reference drops, and over-budget or partially-admitted writes abandon cleanly.
+    #[tokio::test]
+    async fn streamed_writes_hold_charge_until_retained_bytes_drop() {
+        static BUDGET: Semaphore = Semaphore::const_new(10);
+        let end = Timestamp::new_second(125);
+        let open = |cache: &Arc<InMemoryRemoteCache>, path: &str| {
+            RemoteSstBypass::open_object_charged(
+                &BUDGET,
+                &context(cache.clone()),
+                path.to_string(),
+                cache_owner(),
+                ObjectKind::NarthexSamples,
+            )
+        };
+
+        // A multi-segment buffer consumes all 10 permits and keeps them past `finish()`
+        // and forwarding-task completion while the consumer retains the chunk frames.
+        let cache = Arc::new(InMemoryRemoteCache::default());
+        let first = open(&cache, "stream-0.samples");
+        let segmented = Buffer::from(vec![
+            Bytes::from_static(b"abcd"),
+            Bytes::new(),
+            Bytes::from_static(b"efghij"),
+        ]);
+        first.write_buffer(segmented);
+        assert_eq!(0, BUDGET.available_permits());
+        first.finish(10, end);
+        let streams = cache.wait_streams(1).await;
+        cache.wait_idle().await;
+        assert_eq!(finished_size(&streams[0]), Some(10));
+        assert_eq!(
+            cache.object(&object("stream-0.samples")).as_deref(),
+            Some(&b"abcdefghij"[..])
+        );
+        assert_eq!(
+            0,
+            BUDGET.available_permits(),
+            "finished stream retains its budget while the consumer holds chunk bytes"
+        );
+
+        // While BUDGET is exhausted, a second stream abandons on write and publishes nothing.
+        let blocked_cache = Arc::new(InMemoryRemoteCache::default());
+        let second = open(&blocked_cache, "stream-1.samples");
+        second.write(&Bytes::from_static(b"xy"));
+        second.finish(2, end);
+        blocked_cache.assert_nothing_published().await;
+        assert!(blocked_cache.object(&object("stream-1.samples")).is_none());
+        assert_eq!(0, BUDGET.available_permits());
+
+        // Slices of the yielded chunks keep each segment's permits alive after the cache
+        // drops its recorded frames.
+        let held_first = match &streams[0][0] {
+            WriteFrame::Chunk(bytes) => bytes.slice(1..3),
+            other => panic!("unexpected first frame: {other:?}"),
+        };
+        let held_second = match &streams[0][1] {
+            WriteFrame::Chunk(bytes) => bytes.slice(2..4),
+            other => panic!("unexpected second frame: {other:?}"),
+        };
+        drop(streams);
+        cache.clear_streams();
+        assert_eq!(
+            0,
+            BUDGET.available_permits(),
+            "slices of streamed chunks retain their full segment charges"
+        );
+        drop(held_first);
+        assert_eq!(4, BUDGET.available_permits());
+
+        // A multi-segment buffer whose later segment exceeds remaining permits releases
+        // earlier segments' permits immediately and abandons cleanly.
+        let partial_cache = Arc::new(InMemoryRemoteCache::default());
+        let partial = open(&partial_cache, "stream-2.samples");
+        partial.write_buffer(Buffer::from(vec![
+            Bytes::from_static(b"123"),
+            Bytes::from_static(b"45678"),
+        ]));
+        assert_eq!(
+            4,
+            BUDGET.available_permits(),
+            "earlier segments must release their permits when a later segment does not fit"
+        );
+        partial.finish(8, end);
+        partial_cache.assert_nothing_published().await;
+        assert!(partial_cache.object(&object("stream-2.samples")).is_none());
+
+        // Dropping the last retained slice restores full capacity.
+        drop(held_second);
+        assert_eq!(10, BUDGET.available_permits());
     }
 
     fn cache_owner() -> RegionId {

@@ -637,6 +637,9 @@ impl ObjectReader {
         kind: SliceKind,
         ranges: Vec<std::ops::Range<u64>>,
     ) -> object_store::Result<Vec<bytes::Bytes>> {
+        if ranges.iter().all(Range::is_empty) {
+            return Ok(vec![bytes::Bytes::new(); ranges.len()]);
+        }
         if !self.has_shared_cache() {
             return self.fetch_direct(ranges).await;
         }
@@ -652,8 +655,22 @@ impl ObjectReader {
         &self,
         ranges: Vec<std::ops::Range<u64>>,
     ) -> object_store::Result<Vec<bytes::Bytes>> {
+        if ranges.iter().all(Range::is_empty) {
+            return Ok(vec![bytes::Bytes::new(); ranges.len()]);
+        }
         if let Some(bytes) = self.fetch_local(&ranges).await {
             return Ok(bytes);
+        }
+        self.fetch_origin(ranges).await
+    }
+
+    /// Reads the original ranges from the object store after a local cache miss.
+    async fn fetch_origin(
+        &self,
+        ranges: Vec<std::ops::Range<u64>>,
+    ) -> object_store::Result<Vec<bytes::Bytes>> {
+        if ranges.iter().all(Range::is_empty) {
+            return Ok(vec![bytes::Bytes::new(); ranges.len()]);
         }
         self.queue_refill();
         byte_range::fetch_from_reader(&self.remote, ranges).await
@@ -665,6 +682,9 @@ impl ObjectReader {
         &self,
         pieces: &[(SliceKind, std::ops::Range<u64>)],
     ) -> object_store::Result<Vec<bytes::Bytes>> {
+        if pieces.iter().all(|(_, range)| range.is_empty()) {
+            return Ok(vec![bytes::Bytes::new(); pieces.len()]);
+        }
         let ranges = pieces
             .iter()
             .map(|(_, range)| range.clone())
@@ -672,9 +692,23 @@ impl ObjectReader {
         if let Some(bytes) = self.fetch_local(&ranges).await {
             return Ok(bytes);
         }
+        self.fetch_remote_pieces(pieces).await
+    }
+
+    /// Fetches one buffer per piece from the shared cache and object store after a local miss.
+    async fn fetch_remote_pieces(
+        &self,
+        pieces: &[(SliceKind, std::ops::Range<u64>)],
+    ) -> object_store::Result<Vec<bytes::Bytes>> {
+        if pieces.iter().all(|(_, range)| range.is_empty()) {
+            return Ok(vec![bytes::Bytes::new(); pieces.len()]);
+        }
+        let ranges = pieces
+            .iter()
+            .map(|(_, range)| range.clone())
+            .collect::<Vec<_>>();
         let Some(mut slots) = self.shared_slices(pieces).await else {
-            self.queue_refill();
-            return byte_range::fetch_from_reader(&self.remote, ranges).await;
+            return self.fetch_origin(ranges).await;
         };
         let mut cached = false;
         let mut missing = Vec::new();
@@ -735,26 +769,27 @@ impl ObjectReader {
         kind: SliceKind,
         range: Range<u64>,
     ) -> object_store::Result<bytes::Bytes> {
-        self.read_kind(Some(kind), range).await
+        if range.is_empty() {
+            return Ok(bytes::Bytes::new());
+        }
+        if let Some(bytes) = self.read_local(&range).await {
+            return Ok(bytes);
+        }
+        self.read_remote(Some(kind), range).await
     }
 
-    /// Reads one range the way a reader without a shared route does: the local file
-    /// first, then the object store.
+    /// Reads one range from the shared cache (when `kind` is `Some`) or object store
+    /// after a local cache miss.
     ///
     /// A shared-cache classification is only an optimization, so a request it cannot
-    /// describe takes this path instead of a guessed slice kind.
-    async fn read_direct(&self, range: Range<u64>) -> object_store::Result<bytes::Bytes> {
-        self.read_kind(None, range).await
-    }
-
-    /// Reads one range, consulting the shared cache for `kind` when it is `Some`.
-    async fn read_kind(
+    /// describe passes `None` instead of a guessed slice kind.
+    async fn read_remote(
         &self,
         kind: Option<SliceKind>,
         range: Range<u64>,
     ) -> object_store::Result<bytes::Bytes> {
-        if let Some(bytes) = self.read_local(&range).await {
-            return Ok(bytes);
+        if range.is_empty() {
+            return Ok(bytes::Bytes::new());
         }
         if let Some(kind) = kind
             && let Some(bytes) = self
@@ -846,26 +881,60 @@ impl PartArea {
     /// Reads one range of this area, splitting the request where the purpose changes
     /// and rejoining the pieces into one buffer.
     pub(crate) async fn read(&self, range: Range<u64>) -> object_store::Result<bytes::Bytes> {
+        self.read_reserved(range, None).await
+    }
+
+    /// Reads one range of this area, accounting temporary split-piece reassembly
+    /// against `reservation` when provided.
+    pub(crate) async fn read_reserved(
+        &self,
+        range: Range<u64>,
+        reservation: Option<&datafusion::execution::memory_pool::MemoryReservation>,
+    ) -> object_store::Result<bytes::Bytes> {
         if range.is_empty() {
             return Ok(bytes::Bytes::new());
         }
+        // Check the local file cache before classifying spans so local hits pay
+        // neither directory lookup nor split-piece reassembly.
+        if let Some(bytes) = self.reader.read_local(&range).await {
+            return Ok(bytes);
+        }
+        if !self.reader.has_shared_cache() {
+            return self.reader.read_remote(None, range).await;
+        }
         if let SliceSpans::Uniform(kind) = self.spans {
-            return self.reader.read(kind, range).await;
+            return self.reader.read_remote(Some(kind), range).await;
         }
         let mut pieces = Vec::new();
         // A directory entry this read never selected may not decode. Classification is only
         // a remote optimization, so the request is served like a reader without a route.
         if self.spans.split_into(&range, &mut pieces).is_err() {
-            return self.reader.read_direct(range).await;
+            return self.reader.read_remote(None, range).await;
         }
         if let [(kind, piece)] = pieces.as_slice() {
-            return self.reader.read(*kind, piece.clone()).await;
+            return self.reader.read_remote(Some(*kind), piece.clone()).await;
         }
-        let buffers = self.reader.fetch_pieces(&pieces).await?;
-        let mut joined = bytes::BytesMut::with_capacity((range.end - range.start) as usize);
-        for buffer in buffers {
-            joined.extend_from_slice(&buffer);
+        let Ok(len) = usize::try_from(range.end - range.start) else {
+            return self.reader.read_remote(None, range).await;
+        };
+        // Rejoining split pieces temporarily holds both the piece buffers and the
+        // contiguous copy; fall back to a direct unsplit read if the pool cannot cover it.
+        let join_charge = match reservation {
+            Some(res) => {
+                if res.try_grow(len).is_err() {
+                    return self.reader.read_remote(None, range).await;
+                }
+                Some(res.split(len))
+            }
+            None => None,
+        };
+        let buffers = self.reader.fetch_remote_pieces(&pieces).await?;
+        let mut joined = bytes::BytesMut::with_capacity(len);
+        for buffer in &buffers {
+            joined.extend_from_slice(buffer);
         }
+        drop(buffers);
+        drop(join_charge);
         Ok(joined.freeze())
     }
 
@@ -875,45 +944,61 @@ impl PartArea {
         &self,
         ranges: Vec<Range<u64>>,
     ) -> object_store::Result<Vec<bytes::Bytes>> {
-        let SliceSpans::Uniform(kind) = self.spans else {
-            let mut pieces = Vec::with_capacity(ranges.len());
-            let mut counts = Vec::with_capacity(ranges.len());
-            for range in &ranges {
-                let before = pieces.len();
-                if self.spans.split_into(range, &mut pieces).is_err() {
-                    // As for [Self::read]: a damaged entry costs only the classification.
-                    return self.reader.fetch_direct(ranges).await;
-                }
-                counts.push(pieces.len() - before);
+        if ranges.iter().all(Range::is_empty) {
+            return Ok(vec![bytes::Bytes::new(); ranges.len()]);
+        }
+        if let Some(bytes) = self.reader.fetch_local(&ranges).await {
+            return Ok(bytes);
+        }
+        if !self.reader.has_shared_cache() {
+            return self.reader.fetch_origin(ranges).await;
+        }
+        if let SliceSpans::Uniform(kind) = self.spans {
+            let pieces = ranges
+                .into_iter()
+                .map(|range| (kind, range))
+                .collect::<Vec<_>>();
+            return self.reader.fetch_remote_pieces(&pieces).await;
+        }
+        let mut pieces = Vec::with_capacity(ranges.len());
+        let mut counts = Vec::with_capacity(ranges.len());
+        for range in &ranges {
+            let before = pieces.len();
+            if self.spans.split_into(range, &mut pieces).is_err() {
+                // As for [Self::read_reserved]: a damaged entry costs only the classification.
+                return self.reader.fetch_origin(ranges).await;
             }
-            let mut buffers = self.reader.fetch_pieces(&pieces).await?.into_iter();
-            let mut joined = Vec::with_capacity(ranges.len());
-            for (count, range) in counts.into_iter().zip(ranges) {
-                if count == 1 {
-                    joined.push(buffers.next().ok_or_else(|| {
-                        object_store::Error::new(
-                            object_store::ErrorKind::Unexpected,
-                            "missing range response",
-                        )
-                    })?);
-                    continue;
+            counts.push(pieces.len() - before);
+        }
+        let mut buffers = self.reader.fetch_remote_pieces(&pieces).await?.into_iter();
+        let mut joined = Vec::with_capacity(ranges.len());
+        for (count, range) in counts.into_iter().zip(ranges) {
+            match count {
+                0 => joined.push(bytes::Bytes::new()),
+                1 => joined.push(buffers.next().ok_or_else(|| {
+                    object_store::Error::new(
+                        object_store::ErrorKind::Unexpected,
+                        "missing range response",
+                    )
+                })?),
+                _ => {
+                    let mut range_bytes = bytes::BytesMut::with_capacity(
+                        range.end.saturating_sub(range.start) as usize,
+                    );
+                    for _ in 0..count {
+                        let Some(piece) = buffers.next() else {
+                            return Err(object_store::Error::new(
+                                object_store::ErrorKind::Unexpected,
+                                "missing split read result",
+                            ));
+                        };
+                        range_bytes.extend_from_slice(&piece);
+                    }
+                    joined.push(range_bytes.freeze());
                 }
-                let mut range_bytes =
-                    bytes::BytesMut::with_capacity(range.end.saturating_sub(range.start) as usize);
-                for _ in 0..count {
-                    let Some(piece) = buffers.next() else {
-                        return Err(object_store::Error::new(
-                            object_store::ErrorKind::Unexpected,
-                            "missing split read result",
-                        ));
-                    };
-                    range_bytes.extend_from_slice(&piece);
-                }
-                joined.push(range_bytes.freeze());
             }
-            return Ok(joined);
-        };
-        self.reader.fetch(kind, ranges).await
+        }
+        Ok(joined)
     }
 
     pub(crate) fn prefilter(
@@ -1632,6 +1717,158 @@ mod tests {
         drain_file_cache(&disk).await;
         assert!(disk.contains_key(&key));
         assert!(disk.local_store().exists(&cache_path).await.unwrap());
+    }
+
+    /// A locally resident part is read directly without classifying slices, consulting
+    /// the shared cache, or splitting the local read, and a local miss records one miss.
+    #[cfg(feature = "enterprise")]
+    #[tokio::test]
+    async fn local_hit_skips_slice_classification_and_miss_checks_local_once() {
+        const SIZE: u64 = 128;
+        let path = "region/part-local-fast.samples";
+        let data = (0..SIZE).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        let remote_data = vec![0xffu8; SIZE as usize];
+        let origin_store = memory_store();
+        origin_store
+            .write(path, bytes::Bytes::copy_from_slice(&data))
+            .await
+            .unwrap();
+        let (origin_store, origin_reads) = record_reads(origin_store);
+        let (local_store, local_reads) = record_reads(memory_store());
+        let env = crate::test_util::TestEnv::new().await;
+        let write_cache = env
+            .create_write_cache(local_store, common_base::readable_size::ReadableSize::mb(8))
+            .await;
+        let remote = Arc::new(InMemoryRemoteCache::default());
+        let object = test_narthex_object(path, SIZE, ObjectKind::NarthexSamples);
+        remote.insert(&object, bytes::Bytes::from(remote_data.clone()));
+        let strategy = CacheStrategy::EnableAll(Arc::new(
+            CacheManager::builder()
+                .write_cache(Some(write_cache.clone()))
+                .build(),
+        ));
+        let cache = NarthexCache::with_remote(
+            strategy.narthex_cache(),
+            Some(remote.clone()),
+            RemoteReadContext {
+                storage_name: None,
+                time_window_size: Some(60),
+                logical_region_id: None,
+            },
+        );
+        let handle = part_handle(RegionId::new(1024, 1), 120);
+        let reader = ObjectReader::open(
+            cache.as_ref(),
+            Some(&handle),
+            FileType::Samples(0),
+            &origin_store,
+            path,
+            SIZE,
+        )
+        .await
+        .unwrap();
+        // Empty groups still split `0..SIZE` at the header boundary (`0..16`, `16..128`).
+        let spans = SliceSpans::Groups(Arc::new(Vec::new()));
+        let mut pieces = Vec::new();
+        spans.split_into(&(0..SIZE), &mut pieces).unwrap();
+        assert_eq!(pieces.len(), 2);
+        let area = PartArea::with_spans(
+            reader,
+            cache,
+            NarthexPartKey {
+                samples_location: None,
+                generation: handle.file_id().file_id(),
+                part_id: 0,
+            },
+            0..SIZE,
+            spans,
+        );
+
+        let disk = write_cache.file_cache();
+        let key = IndexKey::new(
+            handle.region_id(),
+            handle.file_id().file_id(),
+            FileType::Samples(0),
+        );
+        disk.queue_download(
+            key,
+            path.to_string(),
+            origin_store.clone(),
+            SIZE,
+            Some(handle.clone()),
+        );
+        drain_file_cache(&disk).await;
+        assert!(disk.contains_key(&key));
+        origin_reads.take();
+        local_reads.take();
+
+        // A resident part serves `read` with one unsplit local read and zero remote/origin I/O.
+        let got = area.read(0..SIZE).await.unwrap();
+        assert_eq!(&got[..], &data[..]);
+        let reads = local_reads.take();
+        assert_eq!(reads.len(), 1, "local hit must issue one unsplit read");
+        assert_eq!((reads[0].1.offset(), reads[0].1.size().unwrap()), (0, SIZE));
+        assert!(remote.queries().is_empty());
+        assert!(origin_reads.take().is_empty());
+
+        // `fetch` takes the same unsplit local fast path.
+        let got = area
+            .fetch(std::iter::once(0..SIZE).collect())
+            .await
+            .unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(&got[0][..], &data[..]);
+        let reads = local_reads.take();
+        assert_eq!(reads.len(), 1, "local hit must issue one unsplit fetch");
+        assert_eq!((reads[0].1.offset(), reads[0].1.size().unwrap()), (0, SIZE));
+        assert!(remote.queries().is_empty());
+        assert!(origin_reads.take().is_empty());
+
+        // Empty inputs touch neither the local file cache nor remote/origin stores.
+        let misses = CACHE_MISS.with_label_values(&[crate::cache::FILE_TYPE]);
+        let before = misses.get();
+        assert!(area.read(0..0).await.unwrap().is_empty());
+        assert!(area.fetch(Vec::new()).await.unwrap().is_empty());
+        assert_eq!(
+            area.fetch(std::iter::once(0..0).collect()).await.unwrap(),
+            vec![bytes::Bytes::new()]
+        );
+        assert_eq!(misses.get(), before);
+        assert!(local_reads.take().is_empty());
+        assert!(remote.queries().is_empty());
+        assert!(origin_reads.take().is_empty());
+
+        // After eviction, both `read` and `fetch` check the local cache at most once.
+        disk.remove(key).await;
+        assert!(!disk.contains_key(&key));
+
+        let before = misses.get();
+        let got = area.read(0..SIZE).await.unwrap();
+        assert_eq!(&got[..], &remote_data[..]);
+        assert_eq!(
+            misses.get() - before,
+            1,
+            "local miss on read must increment CACHE_MISS once"
+        );
+        assert_eq!(remote.reads().len(), 1);
+        assert_eq!(remote.reads()[0].slices.len(), 2);
+        assert!(origin_reads.take().is_empty());
+
+        let before = misses.get();
+        let got = area
+            .fetch(std::iter::once(0..SIZE).collect())
+            .await
+            .unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(&got[0][..], &remote_data[..]);
+        assert_eq!(
+            misses.get() - before,
+            1,
+            "local miss on fetch must increment CACHE_MISS once"
+        );
+        assert_eq!(remote.reads().len(), 2);
+        assert_eq!(remote.reads()[1].slices.len(), 2);
+        assert!(origin_reads.take().is_empty());
     }
 
     #[test]

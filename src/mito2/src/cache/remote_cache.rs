@@ -141,6 +141,7 @@ pub trait RemoteCache: Send + Sync + 'static {
     /// waiting for any task to run. [`Self::note_write_stream_closed`] reports the
     /// matching end. Production caches ignore both; a test double pairs them to know
     /// that no opened stream can still publish.
+    #[cfg(test)]
     fn note_write_stream_opened(&self, _object: &CacheObject<'_>) {}
 
     /// Notes that the forwarding task of `object` ended, whatever ended it.
@@ -149,6 +150,7 @@ pub trait RemoteCache: Send + Sync + 'static {
     /// upstream error, a cancellation, or a panic while unwinding. Together with the
     /// [`Self::note_write_stream_opened`] call that preceded the spawn, the pair tells
     /// an observer that no stream of this object can publish anymore.
+    #[cfg(test)]
     fn note_write_stream_closed(&self, _object: &CacheObject<'_>) {}
 }
 
@@ -260,8 +262,9 @@ pub struct RemoteWriteContext {
     pub cache_window_start: i64,
     /// Window width, in seconds.
     pub time_window_size: i64,
-    /// Maximum queued bytes per streamed object. Already-encoded bulk parts
-    /// use a separate shared limit on retained buffers.
+    /// Maximum queued bytes per streamed object. Streamed chunks are also bounded
+    /// by a process-wide retention budget, and already-encoded bulk parts use a
+    /// separate shared limit on retained buffers.
     pub max_pending_bytes: usize,
     /// Queued frames allowed per output before the bypass is dropped.
     pub queue_capacity: usize,

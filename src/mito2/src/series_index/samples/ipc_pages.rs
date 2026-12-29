@@ -414,7 +414,10 @@ async fn read_range(
             .ok_or_else(|| invalid("missing cached IPC range"))?;
         return Ok((bytes, stats));
     }
-    let bytes = area.read(range.clone()).await.context(OpenDalSnafu)?;
+    let bytes = area
+        .read_reserved(range.clone(), reservation)
+        .await
+        .context(OpenDalSnafu)?;
     let stats = PageFetchStats {
         loaded_ranges: vec![range],
         ..Default::default()

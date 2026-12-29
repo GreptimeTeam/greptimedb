@@ -5476,6 +5476,318 @@ async fn unreadable_directory_falls_back_to_direct_reads(#[case] damage: Damaged
     );
 }
 
+/// Cached `SamplesDescriptor` metadata must not retain the backing buffer of a
+/// zero-copy tail slice returned by a shared cache.
+#[cfg(feature = "enterprise")]
+#[tokio::test]
+async fn cached_tail_descriptor_detaches_remote_buffer_owner() {
+    use std::sync::Mutex;
+
+    use crate::cache::columnar::NarthexCache;
+    use crate::cache::remote_cache::{
+        BoxBytesStream, BoxWriteFrameStream, CacheObject, RemoteCache, RemoteCacheRef,
+        RemoteReadContext,
+    };
+    use crate::cache::{CacheManager, CacheStrategy};
+
+    struct OwnedPart {
+        bytes: Vec<u8>,
+        _token: Arc<()>,
+    }
+
+    impl AsRef<[u8]> for OwnedPart {
+        fn as_ref(&self) -> &[u8] {
+            &self.bytes
+        }
+    }
+
+    struct OwnedRemoteCache {
+        part: Mutex<Option<bytes::Bytes>>,
+        batch_calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl RemoteCache for OwnedRemoteCache {
+        async fn get(&self, _obj: &CacheObject<'_>, _slice: &CacheSlice) -> Option<bytes::Bytes> {
+            None
+        }
+
+        async fn get_batch(
+            &self,
+            _obj: &CacheObject<'_>,
+            slices: &[CacheSlice],
+            _prefetch: &[CacheSlice],
+        ) -> Vec<Option<bytes::Bytes>> {
+            self.batch_calls.fetch_add(1, Ordering::Relaxed);
+            let Some(part) = self.part.lock().unwrap().clone() else {
+                return vec![None; slices.len()];
+            };
+            slices
+                .iter()
+                .map(|slice| {
+                    let range = match slice {
+                        CacheSlice::Metadata(Some(range)) | CacheSlice::Data(Some(range)) => {
+                            range.clone()
+                        }
+                        CacheSlice::Index(range) => range.clone(),
+                        CacheSlice::Metadata(None) | CacheSlice::Data(None) => 0..part.len() as u64,
+                    };
+                    (range.end <= part.len() as u64)
+                        .then(|| part.slice(range.start as usize..range.end as usize))
+                })
+                .collect()
+        }
+
+        async fn get_stream(
+            &self,
+            _obj: &CacheObject<'_>,
+            _slice: &CacheSlice,
+        ) -> Option<BoxBytesStream> {
+            None
+        }
+
+        async fn put(&self, _obj: &CacheObject<'_>, _slice: &CacheSlice, _value: bytes::Bytes) {}
+
+        async fn put_object(&self, _obj: &CacheObject<'_>, _frames: BoxWriteFrameStream) {}
+    }
+
+    let store = store();
+    let (m, handle, bytes, _, target, expected) = ipc_point_fixture(&store).await;
+    let token = Arc::new(());
+    let owned = bytes::Bytes::from_owner(OwnedPart {
+        bytes: bytes.to_vec(),
+        _token: token.clone(),
+    });
+    let remote = Arc::new(OwnedRemoteCache {
+        part: Mutex::new(Some(owned)),
+        batch_calls: AtomicUsize::new(0),
+    });
+    let remote_ref: RemoteCacheRef = remote.clone();
+    let manager = Arc::new(
+        CacheManager::builder()
+            .sst_meta_cache_size(1024 * 1024)
+            .build(),
+    );
+    let cache = NarthexCache::with_remote(
+        CacheStrategy::EnableAll(manager.clone()).narthex_cache(),
+        Some(remote_ref),
+        RemoteReadContext {
+            storage_name: None,
+            time_window_size: Some(60),
+            logical_region_id: Some(m.region_id),
+        },
+    );
+
+    let first = reader::SamplesReader::open_cached(
+        store.clone(),
+        handle.clone(),
+        REGION_DIR,
+        cache.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(remote.batch_calls.load(Ordering::Relaxed), 1);
+
+    // Drop the remote cache's copy of the whole part while the metadata cache and
+    // opened reader stay alive.
+    *remote.part.lock().unwrap() = None;
+    assert_eq!(
+        Arc::strong_count(&token),
+        1,
+        "cached PartTailIndex must not retain the remote tail buffer owner"
+    );
+
+    // A second open hits the cached descriptor and still reads rows accurately.
+    let second = reader::SamplesReader::open_cached(store, handle, REGION_DIR, cache)
+        .await
+        .unwrap();
+    assert_eq!(
+        remote.batch_calls.load(Ordering::Relaxed),
+        1,
+        "second open must reuse the cached descriptor"
+    );
+    let mut request = full_request();
+    request.selection = select_ids(target.table_id, [target.tsid]);
+    let batches = second
+        .read(request)
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(collect_rows(&batches), expected);
+    drop(first);
+    drop(manager);
+}
+
+/// Multi-group IPC read-ahead accounts for temporary split-piece reassembly when
+/// routing through a shared cache, and falls back to a direct contiguous read
+/// when a tight pool only fits a single copy.
+#[cfg(feature = "enterprise")]
+#[tokio::test]
+async fn ipc_mixed_range_join_accounts_for_reassembly_and_falls_back_on_tight_pool() {
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool, MemoryReservation};
+
+    use crate::cache::columnar::NarthexCache;
+    use crate::cache::remote_cache::{ObjectKind, RemoteReadContext};
+    use crate::cache::test_util::{InMemoryRemoteCache, test_narthex_object};
+
+    #[derive(Debug)]
+    struct PeakPool {
+        inner: GreedyMemoryPool,
+        peak: AtomicUsize,
+    }
+    impl std::fmt::Display for PeakPool {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "peak")
+        }
+    }
+    impl MemoryPool for PeakPool {
+        fn name(&self) -> &str {
+            "peak"
+        }
+        fn grow(&self, reservation: &MemoryReservation, additional: usize) {
+            self.inner.grow(reservation, additional);
+            self.peak
+                .fetch_max(self.inner.reserved(), Ordering::Relaxed);
+        }
+        fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
+            self.inner.shrink(reservation, shrink);
+        }
+        fn try_grow(
+            &self,
+            reservation: &MemoryReservation,
+            additional: usize,
+        ) -> datafusion::common::Result<()> {
+            self.inner.try_grow(reservation, additional)?;
+            self.peak
+                .fetch_max(self.inner.reserved(), Ordering::Relaxed);
+            Ok(())
+        }
+        fn reserved(&self) -> usize {
+            self.inner.reserved()
+        }
+    }
+
+    let store = store();
+    let (meta, handle, expected) = ipc_point_part(&store, 16).await;
+    let path = sample_part_path(&handle, 0);
+    let bytes = store.read(&path).await.unwrap().to_bytes();
+    let groups = part_groups(&bytes);
+    assert_eq!(groups.len(), 16);
+    let window_start = groups[0].start;
+    let window_end = groups.last().unwrap().root.payload.end().unwrap();
+    let coalesced_window_len = (window_end - window_start) as usize;
+    assert!(
+        window_end - window_start <= ipc_pages::MAX_COALESCED_GROUP,
+        "all groups must fit in one read-ahead window"
+    );
+
+    // Measure the single-copy peak reservation on an unrouted scan of the same part.
+    let unrouted_peak = Arc::new(PeakPool {
+        inner: GreedyMemoryPool::new(usize::MAX),
+        peak: AtomicUsize::new(0),
+    });
+    let unrouted_reader = reader::SamplesReader::open(store.clone(), handle.clone(), REGION_DIR)
+        .await
+        .unwrap();
+    let mut unrouted_req = full_request();
+    unrouted_req.memory_pool = Some(unrouted_peak.clone());
+    let unrouted_batches = unrouted_reader
+        .read(unrouted_req)
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(collect_rows(&unrouted_batches), expected);
+    drop(unrouted_batches);
+    assert_eq!(unrouted_peak.reserved(), 0);
+    let single_copy_peak = unrouted_peak.peak.load(Ordering::Relaxed);
+    assert!(
+        single_copy_peak < 2 * coalesced_window_len,
+        "single-copy peak ({single_copy_peak}) must leave room below 2x window ({})",
+        2 * coalesced_window_len
+    );
+
+    // Route through the shared cache with no page cache or local write cache.
+    let remote = Arc::new(InMemoryRemoteCache::default());
+    let object = test_narthex_object(&path, bytes.len() as u64, ObjectKind::NarthexSamples);
+    remote.insert(&object, bytes);
+    let cache = NarthexCache::with_remote(
+        None,
+        Some(remote),
+        RemoteReadContext {
+            storage_name: None,
+            time_window_size: Some(60),
+            logical_region_id: Some(meta.region_id),
+        },
+    );
+    let (origin_store, origin_reads) = record_reads(store);
+    let routed_reader = reader::SamplesReader::open_cached(origin_store, handle, REGION_DIR, cache)
+        .await
+        .unwrap();
+    assert!(
+        origin_reads.take().is_empty(),
+        "opening the tail must hit the shared cache"
+    );
+
+    // (a) With an unbounded peak-tracking pool, the routed scan hits the shared cache,
+    // accounts for temporary 2x reassembly scratch, and returns to 0 reserved at completion.
+    let routed_peak = Arc::new(PeakPool {
+        inner: GreedyMemoryPool::new(usize::MAX),
+        peak: AtomicUsize::new(0),
+    });
+    let mut routed_req = full_request();
+    routed_req.memory_pool = Some(routed_peak.clone());
+    let routed_batches = routed_reader
+        .read(routed_req)
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(collect_rows(&routed_batches), expected);
+    assert!(
+        origin_reads.take().is_empty(),
+        "shared cache must serve the full scan without reading origin"
+    );
+    assert!(
+        routed_peak.peak.load(Ordering::Relaxed) >= 2 * coalesced_window_len,
+        "routed peak ({}) must account for 2x coalesced window ({})",
+        routed_peak.peak.load(Ordering::Relaxed),
+        2 * coalesced_window_len
+    );
+    drop(routed_batches);
+    assert_eq!(routed_peak.reserved(), 0);
+
+    // (b) With a tight pool sized for the single-copy peak (< 2x coalesced window),
+    // split-piece reassembly falls back to a direct contiguous origin read instead of
+    // failing with ScanMemoryExhausted.
+    let tight_pool = Arc::new(GreedyMemoryPool::new(single_copy_peak));
+    let mut tight_req = full_request();
+    tight_req.memory_pool = Some(tight_pool.clone());
+    let tight_batches = routed_reader
+        .read(tight_req)
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(collect_rows(&tight_batches), expected);
+    let fallback_reads = origin_reads.take();
+    assert_eq!(
+        fallback_reads.len(),
+        1,
+        "tight pool must fall back to one direct contiguous origin read"
+    );
+    assert_eq!(
+        (
+            fallback_reads[0].1.offset(),
+            fallback_reads[0].1.size().unwrap()
+        ),
+        (window_start, window_end - window_start)
+    );
+    drop(tight_batches);
+    assert_eq!(tight_pool.reserved(), 0);
+}
+
 /// Narthex readers pin the samples SST until the stream is dropped.
 #[tokio::test]
 async fn narthex_file_reader_pins_sst_lifetime() {

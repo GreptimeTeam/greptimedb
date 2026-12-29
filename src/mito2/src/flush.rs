@@ -4111,6 +4111,11 @@ mod tests {
                     .await
                     .unwrap();
             }
+            if encode {
+                for memtable in region.version().memtables.list_memtables() {
+                    memtable.compact(false).unwrap();
+                }
+            }
             region.version_control.freeze_mutable().unwrap();
 
             let memory = Arc::new(InMemoryRemoteCache::default());
@@ -4152,6 +4157,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
+            assert_eq!(written.encoded_part_count > 0, encode);
             Self {
                 engine,
                 region,
@@ -4282,11 +4288,12 @@ mod tests {
 
     /// A file that ends in another window than the current one is not shared.
     #[cfg(feature = "enterprise")]
+    #[rstest::rstest]
     #[tokio::test]
-    async fn test_narthex_flush_skips_a_historical_window() {
+    async fn test_narthex_flush_skips_a_historical_window(#[values(false, true)] encoded: bool) {
         let now = common_time::util::current_time_millis();
         let flush =
-            CachedNarthexFlush::flush(true, false, Some("1d"), now - 10 * 24 * 3_600_000).await;
+            CachedNarthexFlush::flush(encoded, false, Some("1d"), now - 10 * 24 * 3_600_000).await;
         assert!(!flush.store_parts().await.is_empty());
         flush.memory.assert_nothing_published().await;
         flush.finish().await;
@@ -4294,10 +4301,13 @@ mod tests {
 
     /// A region without a window writes nothing through.
     #[cfg(feature = "enterprise")]
+    #[rstest::rstest]
     #[tokio::test]
-    async fn test_narthex_flush_without_a_window_publishes_nothing() {
+    async fn test_narthex_flush_without_a_window_publishes_nothing(
+        #[values(false, true)] encoded: bool,
+    ) {
         let now = common_time::util::current_time_millis();
-        let flush = CachedNarthexFlush::flush(true, false, None, now).await;
+        let flush = CachedNarthexFlush::flush(encoded, false, None, now).await;
         assert!(!flush.store_parts().await.is_empty());
         flush.memory.assert_nothing_published().await;
         flush.finish().await;

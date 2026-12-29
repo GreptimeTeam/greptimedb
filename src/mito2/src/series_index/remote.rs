@@ -492,10 +492,23 @@ mod tests {
         assert_eq!(context.time_window_size, 3600);
     }
 
-    #[test]
-    fn test_merge_read_cache_keeps_local_files_without_a_shared_cache() {
+    #[tokio::test]
+    async fn test_merge_read_cache_keeps_local_files_without_a_shared_cache() {
         // Nothing local and nothing shared leaves the merge on the object store.
         assert!(merge_read_cache(None, &Plugins::new(), None, Some(3600), region_id()).is_none());
+
+        // With a local write cache and no shared cache plugin, local files stay enabled.
+        let env = crate::test_util::TestEnv::new().await;
+        let local_store =
+            object_store::ObjectStore::new(object_store::services::Memory::default()).unwrap();
+        let write_cache = env
+            .create_write_cache(local_store, common_base::readable_size::ReadableSize::mb(8))
+            .await;
+        let local = NarthexCache::maintenance(Some(&write_cache));
+        assert!(local.is_some());
+        let resolved = merge_read_cache(local, &Plugins::new(), None, Some(3600), region_id())
+            .expect("a local write cache must be preserved without a shared cache");
+        assert!(resolved.write_cache().is_some());
     }
 
     #[test]
