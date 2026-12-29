@@ -213,14 +213,11 @@ impl<'p> Phrase<'p> {
     }
 }
 
-/// Whether the tokens at the edges of `phrase` are whole tokens of every text
-/// that `matches_term` finds it in, so the phrase is the run of tokens it
-/// splits into. An ASCII phrase only matches between word boundaries, so its
-/// edges must be alphanumeric. A phrase with Han characters matches as a plain
-/// substring, so it must start and end with two Han characters: its edge
-/// bigrams are then tokens of the text, while a single edge character may be
-/// part of a longer run there.
-fn has_whole_edge_tokens(phrase: &str) -> bool {
+/// Whether the edges of `phrase` are whole tokens of every text `matches_term`
+/// finds it in. An ASCII phrase matches between word boundaries, so its edges
+/// must be alphanumeric. A phrase with Han characters matches as a substring,
+/// so it must start and end with two Han characters, whose bigrams are tokens.
+pub fn has_whole_edge_tokens(phrase: &str) -> bool {
     if phrase.is_ascii() {
         let alphanumeric = |c: Option<u8>| c.is_some_and(|c| c.is_ascii_alphanumeric());
         return alphanumeric(phrase.bytes().next()) && alphanumeric(phrase.bytes().last());
@@ -384,9 +381,9 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
     /// more positions than scanning those rows would take.
     ///
     /// `phrase` is matched the way `matches_term` matches it against the indexed
-    /// text, so it must be lowercased if the terms were. Only ASCII phrases that
-    /// start and end with an alphanumeric are decided; for others the caller has
-    /// to check the rows of [`Self::find`] itself.
+    /// text, so it must be lowercased if the terms were. Only phrases that pass
+    /// [`has_whole_edge_tokens`] are decided; for others the caller has to check
+    /// the rows of [`Self::find`] itself.
     pub async fn phrase(&self, phrase: &str) -> Result<Option<RoaringBitmap>> {
         let Some(index) = &self.positions else {
             return Ok(None);

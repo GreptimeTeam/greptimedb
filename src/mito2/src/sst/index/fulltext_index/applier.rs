@@ -458,7 +458,7 @@ impl FulltextIndexApplier {
 
     /// Returns the rows of the file whose lowered text holds a term of every
     /// clause and no negative term. Each term is a lowercase native token or
-    /// an ASCII phrase. Returns `None` when the file's postings can't prove
+    /// a phrase. Returns `None` when the file's postings can't prove
     /// them, including a phrase in a file without positions.
     pub async fn exact_term_rows(
         &self,

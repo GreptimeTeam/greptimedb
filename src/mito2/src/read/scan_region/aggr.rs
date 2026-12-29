@@ -56,6 +56,7 @@ use crate::sst::parquet::metadata::{
     extract_primary_key_range, extract_time_range, has_deduped_sst_marker, has_only_puts,
 };
 use crate::sst::parquet::reader::{ProvenRows, TermFileMetrics, TimeTopKSelection};
+use index::fulltext_index::native::has_whole_edge_tokens;
 
 /// Maximum SST footers missing from the decoded and compact memory caches
 /// that one metadata aggregation pass can fetch during planning.
@@ -1336,12 +1337,11 @@ fn term_clause(expr: &Expr) -> Option<TermClause<'_>> {
     })
 }
 
-/// Parses `matches_term(lower(column), 'term')` where the term is ASCII
-/// without uppercase letters and starts and ends with a letter or digit,
-/// returning the column and the term. Such a term made of letters and digits
-/// only matches where the lowercased text has it as a whole token, so its
-/// native posting holds exactly the matching rows; any other is a phrase that
-/// native positions decide.
+/// Parses `matches_term(lower(column), 'term')` where the term has no
+/// uppercase letters and its edges are whole tokens of every matching text
+/// (see [`has_whole_edge_tokens`]), returning the column and the term. A term
+/// that is one native token has exactly the matching rows in its posting; any
+/// other is a phrase that native positions decide.
 fn term_call(expr: &Expr) -> Option<(&str, &str)> {
     let Expr::ScalarFunction(func) = expr else {
         return None;
@@ -1361,15 +1361,12 @@ fn term_call(expr: &Expr) -> Option<(&str, &str)> {
     let [Expr::Column(column)] = lower.args.as_slice() else {
         return None;
     };
-    let bytes = term.as_bytes();
     // `TermFormula` reads an empty column name as no term clause at all.
     (func.name() == "matches_term"
         && lower.name() == "lower"
         && !column.name.is_empty()
-        && term.is_ascii()
-        && !bytes.iter().any(u8::is_ascii_uppercase)
-        && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
-        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+        && !term.chars().any(char::is_uppercase)
+        && has_whole_edge_tokens(term)
         // Also limits a whole phrase, which the scan then answers instead.
         && index::fulltext_index::native::is_indexed_term(term))
     .then_some((column.name.as_str(), term.as_str()))
@@ -2397,6 +2394,7 @@ mod tests {
             ]),
             terms(&[&["a", "b", "c"]], &["d", "e"])
         );
+        assert_eq!(parse(vec![term("k0", "中文")]), terms(&[&["中文"]], &[]));
         assert_eq!(parse(vec![col("k0").eq(lit("x"))]), Some(None));
         for filters in [
             // The complement of a posting also holds NULL text.
@@ -2411,6 +2409,10 @@ mod tests {
             vec![term("k0", "a b-")],
             vec![term("k0", "-a")],
             vec![term("k0", "naïve x")],
+            // A term with Han characters matches as a substring, so an edge
+            // may be part of a longer token.
+            vec![term("k0", "中")],
+            vec![term("k0", "a中文")],
             // A phrase needs positions.
             vec![term("k0", "a"), term("k0", "a b")],
             vec![term("k0", "a"), not(term("k0", "a_b"))],
