@@ -680,67 +680,48 @@ mod tests {
         Arc::new(Schema::new(columns))
     }
 
-    /// Registers table under `greptime`, with `message`, `timestamp`, `host`, and `is_active` columns.
-    async fn build_test_table_provider(
-        table_name_tuples: &[(String, String)],
-    ) -> DfTableSourceProvider {
-        build_test_table_provider_with_schema(table_name_tuples, mock_schema()).await
+    /// A planner over `greptime.public.<table>` with the columns of [`mock_schema`].
+    fn test_planner(table: &str) -> LogQueryPlanner {
+        test_planner_with_schema(table, mock_schema())
     }
 
-    /// Registers table under `greptime`, with typed columns for type inference tests.
-    async fn build_test_table_provider_with_typed_columns(
-        table_name_tuples: &[(String, String)],
-    ) -> DfTableSourceProvider {
-        build_test_table_provider_with_schema(table_name_tuples, mock_schema_with_typed_columns())
-            .await
-    }
-
-    async fn build_test_table_provider_with_schema(
-        table_name_tuples: &[(String, String)],
-        schema: SchemaRef,
-    ) -> DfTableSourceProvider {
+    fn test_planner_with_schema(table: &str, schema: SchemaRef) -> LogQueryPlanner {
+        let table_meta = TableMetaBuilder::empty()
+            .schema(schema)
+            .primary_key_indices(vec![2])
+            .value_indices(vec![0])
+            .next_column_id(1024)
+            .build()
+            .unwrap();
+        let table_info = TableInfoBuilder::default()
+            .name(table)
+            .meta(table_meta)
+            .build()
+            .unwrap();
         let catalog_list = MemoryCatalogManager::with_default_setup();
-        for (schema_name, table_name) in table_name_tuples {
-            let table_meta = TableMetaBuilder::empty()
-                .schema(schema.clone())
-                .primary_key_indices(vec![2])
-                .value_indices(vec![0])
-                .next_column_id(1024)
-                .build()
-                .unwrap();
-            let table_info = TableInfoBuilder::default()
-                .name(table_name.clone())
-                .meta(table_meta)
-                .build()
-                .unwrap();
-            let table = EmptyTable::from_table_info(&table_info);
-
-            catalog_list
-                .register_table_sync(RegisterTableRequest {
-                    catalog: DEFAULT_CATALOG_NAME.to_string(),
-                    schema: schema_name.clone(),
-                    table_name: table_name.clone(),
-                    table_id: 1024,
-                    table,
-                })
-                .unwrap();
-        }
-
-        DfTableSourceProvider::new(
+        catalog_list
+            .register_table_sync(RegisterTableRequest {
+                catalog: DEFAULT_CATALOG_NAME.to_string(),
+                schema: "public".to_string(),
+                table_name: table.to_string(),
+                table_id: 1024,
+                table: EmptyTable::from_table_info(&table_info),
+            })
+            .unwrap();
+        let table_provider = DfTableSourceProvider::new(
             catalog_list,
             false,
             QueryContext::arc(),
             DummyDecoder::arc(),
             false,
-        )
+        );
+        let session_state = SessionStateBuilder::new().with_default_features().build();
+        LogQueryPlanner::new(table_provider, session_state)
     }
 
     #[tokio::test]
     async fn test_query_to_plan() {
-        let table_provider =
-            build_test_table_provider(&[("public".to_string(), "test_table".to_string())]).await;
-        let session_state = SessionStateBuilder::new().with_default_features().build();
-        let mut planner = LogQueryPlanner::new(table_provider, session_state);
+        let mut planner = test_planner("test_table");
 
         let log_query = LogQuery {
             table: TableName::new(DEFAULT_CATALOG_NAME, "public", "test_table"),
@@ -772,10 +753,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_build_time_filter() {
-        let table_provider =
-            build_test_table_provider(&[("public".to_string(), "test_table".to_string())]).await;
-        let session_state = SessionStateBuilder::new().with_default_features().build();
-        let planner = LogQueryPlanner::new(table_provider, session_state);
+        let planner = test_planner("test_table");
 
         let time_filter = TimeFilter {
             start: Some("2021-01-01T00:00:00Z".to_string()),
@@ -800,10 +778,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_build_time_filter_without_end() {
-        let table_provider =
-            build_test_table_provider(&[("public".to_string(), "test_table".to_string())]).await;
-        let session_state = SessionStateBuilder::new().with_default_features().build();
-        let planner = LogQueryPlanner::new(table_provider, session_state);
+        let planner = test_planner("test_table");
 
         let time_filter = TimeFilter {
             start: Some("2021-01-01T00:00:00Z".to_string()),
@@ -830,10 +805,7 @@ mod tests {
     /// re-parse it as identifier text and bind the lowercase sibling.
     #[tokio::test]
     async fn test_build_time_filter_keeps_a_mixed_case_time_index() {
-        let table_provider =
-            build_test_table_provider(&[("public".to_string(), "test_table".to_string())]).await;
-        let session_state = SessionStateBuilder::new().with_default_features().build();
-        let planner = LogQueryPlanner::new(table_provider, session_state);
+        let planner = test_planner("test_table");
         let schema = Arc::new(Schema::new(vec![
             ColumnSchema::new(
                 "timestamp".to_string(),
@@ -874,8 +846,8 @@ mod tests {
     /// are three different columns, and a dot in the name is part of it, not a qualifier.
     #[tokio::test]
     async fn test_named_column_binds_the_stored_name() {
-        let table_provider = build_test_table_provider_with_schema(
-            &[("public".to_string(), "test_table".to_string())],
+        let mut planner = test_planner_with_schema(
+            "test_table",
             Arc::new(Schema::new(vec![
                 ColumnSchema::new(
                     "timestamp".to_string(),
@@ -891,10 +863,7 @@ mod tests {
                     true,
                 ),
             ])),
-        )
-        .await;
-        let session_state = SessionStateBuilder::new().with_default_features().build();
-        let mut planner = LogQueryPlanner::new(table_provider, session_state);
+        );
 
         for request in ["Tag", "Tag.X"] {
             let mut log_query = log_query_selecting("test_table", &[request]);
@@ -1034,13 +1003,7 @@ mod tests {
     /// that stored column.
     #[tokio::test]
     async fn test_quoted_request_binds_the_stored_column() {
-        let table_provider = build_test_table_provider_with_schema(
-            &[("public".to_string(), "test_table".to_string())],
-            mock_schema_with_dotted_column(),
-        )
-        .await;
-        let session_state = SessionStateBuilder::new().with_default_features().build();
-        let mut planner = LogQueryPlanner::new(table_provider, session_state);
+        let mut planner = test_planner_with_schema("test_table", mock_schema_with_dotted_column());
 
         let log_query = log_query_selecting("test_table", &[r#""Tag.X""#]);
 
@@ -1057,10 +1020,7 @@ mod tests {
     /// `message` column of the table named `logs`.
     #[tokio::test]
     async fn test_qualified_request_binds_the_plain_column() {
-        let table_provider =
-            build_test_table_provider(&[("public".to_string(), "logs".to_string())]).await;
-        let session_state = SessionStateBuilder::new().with_default_features().build();
-        let mut planner = LogQueryPlanner::new(table_provider, session_state);
+        let mut planner = test_planner("logs");
 
         let log_query = log_query_selecting("logs", &["logs.message"]);
 
@@ -1076,13 +1036,8 @@ mod tests {
     /// column instead.
     #[tokio::test]
     async fn test_qualified_request_beside_the_stored_dotted_name() {
-        let table_provider = build_test_table_provider_with_schema(
-            &[("public".to_string(), "logs".to_string())],
-            mock_schema_with_dotted_name_beside_its_column(),
-        )
-        .await;
-        let session_state = SessionStateBuilder::new().with_default_features().build();
-        let mut planner = LogQueryPlanner::new(table_provider, session_state);
+        let mut planner =
+            test_planner_with_schema("logs", mock_schema_with_dotted_name_beside_its_column());
 
         let batch = RecordBatch::try_new(
             Arc::new(ArrowSchema::new(vec![
@@ -1159,10 +1114,7 @@ mod tests {
     /// A request that names no stored column still fails to plan instead of selecting nothing.
     #[tokio::test]
     async fn test_unknown_request_fails_to_plan() {
-        let table_provider =
-            build_test_table_provider(&[("public".to_string(), "test_table".to_string())]).await;
-        let session_state = SessionStateBuilder::new().with_default_features().build();
-        let mut planner = LogQueryPlanner::new(table_provider, session_state);
+        let mut planner = test_planner("test_table");
 
         let log_query = log_query_selecting("test_table", &["no_such_column"]);
 
@@ -1181,10 +1133,7 @@ mod tests {
     /// an identifier: `Tag` and `tag` are different columns carrying different values.
     #[tokio::test]
     async fn test_positional_filter_binds_the_field_at_that_position() {
-        let table_provider =
-            build_test_table_provider(&[("public".to_string(), "test_table".to_string())]).await;
-        let session_state = SessionStateBuilder::new().with_default_features().build();
-        let planner = LogQueryPlanner::new(table_provider, session_state);
+        let planner = test_planner("test_table");
 
         let schema = Arc::new(ArrowSchema::new(vec![
             arrow_schema::Field::new("tag", DataType::Utf8, true),
@@ -1229,10 +1178,7 @@ mod tests {
         use common_error::ext::ErrorExt;
         use common_error::status_code::StatusCode;
 
-        let table_provider =
-            build_test_table_provider(&[("public".to_string(), "test_table".to_string())]).await;
-        let session_state = SessionStateBuilder::new().with_default_features().build();
-        let planner = LogQueryPlanner::new(table_provider, session_state);
+        let planner = test_planner("test_table");
 
         let schema = ArrowSchema::new(vec![arrow_schema::Field::new("tag", DataType::Utf8, true)]);
         let df_schema = DFSchema::try_from(schema).unwrap();
@@ -1249,10 +1195,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_build_content_filter() {
-        let table_provider =
-            build_test_table_provider(&[("public".to_string(), "test_table".to_string())]).await;
-        let session_state = SessionStateBuilder::new().with_default_features().build();
-        let planner = LogQueryPlanner::new(table_provider, session_state);
+        let planner = test_planner("test_table");
         let schema = mock_schema();
 
         let column_filter = ColumnFilters {
@@ -1279,10 +1222,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_query_to_plan_with_only_skip() {
-        let table_provider =
-            build_test_table_provider(&[("public".to_string(), "test_table".to_string())]).await;
-        let session_state = SessionStateBuilder::new().with_default_features().build();
-        let mut planner = LogQueryPlanner::new(table_provider, session_state);
+        let mut planner = test_planner("test_table");
 
         let log_query = LogQuery {
             table: TableName::new(DEFAULT_CATALOG_NAME, "public", "test_table"),
@@ -1314,10 +1254,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_query_to_plan_without_limit() {
-        let table_provider =
-            build_test_table_provider(&[("public".to_string(), "test_table".to_string())]).await;
-        let session_state = SessionStateBuilder::new().with_default_features().build();
-        let mut planner = LogQueryPlanner::new(table_provider, session_state);
+        let mut planner = test_planner("test_table");
 
         let log_query = LogQuery {
             table: TableName::new(DEFAULT_CATALOG_NAME, "public", "test_table"),
@@ -1356,10 +1293,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_query_to_plan_with_aggr_func() {
-        let table_provider =
-            build_test_table_provider(&[("public".to_string(), "test_table".to_string())]).await;
-        let session_state = SessionStateBuilder::new().with_default_features().build();
-        let mut planner = LogQueryPlanner::new(table_provider, session_state);
+        let mut planner = test_planner("test_table");
 
         let log_query = LogQuery {
             table: TableName::new(DEFAULT_CATALOG_NAME, "public", "test_table"),
@@ -1396,10 +1330,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_query_to_plan_with_scalar_func() {
-        let table_provider =
-            build_test_table_provider(&[("public".to_string(), "test_table".to_string())]).await;
-        let session_state = SessionStateBuilder::new().with_default_features().build();
-        let mut planner = LogQueryPlanner::new(table_provider, session_state);
+        let mut planner = test_planner("test_table");
 
         let log_query = LogQuery {
             table: TableName::new(DEFAULT_CATALOG_NAME, "public", "test_table"),
@@ -1436,10 +1367,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_build_content_filter_between() {
-        let table_provider =
-            build_test_table_provider(&[("public".to_string(), "test_table".to_string())]).await;
-        let session_state = SessionStateBuilder::new().with_default_features().build();
-        let planner = LogQueryPlanner::new(table_provider, session_state);
+        let planner = test_planner("test_table");
         let schema = mock_schema();
 
         let column_filter = ColumnFilters {
@@ -1467,10 +1395,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_query_to_plan_with_date_histogram() {
-        let table_provider =
-            build_test_table_provider(&[("public".to_string(), "test_table".to_string())]).await;
-        let session_state = SessionStateBuilder::new().with_default_features().build();
-        let mut planner = LogQueryPlanner::new(table_provider, session_state);
+        let mut planner = test_planner("test_table");
 
         let log_query = LogQuery {
             table: TableName::new(DEFAULT_CATALOG_NAME, "public", "test_table"),
@@ -1520,10 +1445,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_build_compound_filter() {
-        let table_provider =
-            build_test_table_provider(&[("public".to_string(), "test_table".to_string())]).await;
-        let session_state = SessionStateBuilder::new().with_default_features().build();
-        let planner = LogQueryPlanner::new(table_provider, session_state);
+        let planner = test_planner("test_table");
         let schema = mock_schema();
 
         // Test AND compound
@@ -1601,10 +1523,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_build_great_than_filter() {
-        let table_provider =
-            build_test_table_provider(&[("public".to_string(), "test_table".to_string())]).await;
-        let session_state = SessionStateBuilder::new().with_default_features().build();
-        let planner = LogQueryPlanner::new(table_provider, session_state);
+        let planner = test_planner("test_table");
         let schema = mock_schema();
 
         // Test GreatThan with inclusive=true
@@ -1648,10 +1567,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_build_less_than_filter() {
-        let table_provider =
-            build_test_table_provider(&[("public".to_string(), "test_table".to_string())]).await;
-        let session_state = SessionStateBuilder::new().with_default_features().build();
-        let planner = LogQueryPlanner::new(table_provider, session_state);
+        let planner = test_planner("test_table");
         let schema = mock_schema();
 
         // Test LessThan with inclusive=true
@@ -1695,10 +1611,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_build_in_filter() {
-        let table_provider =
-            build_test_table_provider(&[("public".to_string(), "test_table".to_string())]).await;
-        let session_state = SessionStateBuilder::new().with_default_features().build();
-        let planner = LogQueryPlanner::new(table_provider, session_state);
+        let planner = test_planner("test_table");
         let schema = mock_schema();
 
         // Test In filter with multiple values
@@ -1731,10 +1644,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_build_is_true_filter() {
-        let table_provider =
-            build_test_table_provider(&[("public".to_string(), "test_table".to_string())]).await;
-        let session_state = SessionStateBuilder::new().with_default_features().build();
-        let planner = LogQueryPlanner::new(table_provider, session_state);
+        let planner = test_planner("test_table");
         let schema = mock_schema();
 
         // Test IsTrue filter
@@ -1757,10 +1667,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_build_filter_with_scalar_fn() {
-        let table_provider =
-            build_test_table_provider(&[("public".to_string(), "test_table".to_string())]).await;
-        let session_state = SessionStateBuilder::new().with_default_features().build();
-        let planner = LogQueryPlanner::new(table_provider, session_state);
+        let planner = test_planner("test_table");
         let schema = mock_schema();
 
         let column_filter = ColumnFilters {
@@ -1789,13 +1696,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_type_inference_float_comparison() {
-        let table_provider = build_test_table_provider_with_typed_columns(&[(
-            "public".to_string(),
-            "test_table".to_string(),
-        )])
-        .await;
-        let session_state = SessionStateBuilder::new().with_default_features().build();
-        let planner = LogQueryPlanner::new(table_provider, session_state);
+        let planner = test_planner_with_schema("test_table", mock_schema_with_typed_columns());
         let schema = mock_schema_with_typed_columns();
 
         // Test Between with float column and string literals
@@ -1825,13 +1726,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_type_inference_boolean_comparison() {
-        let table_provider = build_test_table_provider_with_typed_columns(&[(
-            "public".to_string(),
-            "test_table".to_string(),
-        )])
-        .await;
-        let session_state = SessionStateBuilder::new().with_default_features().build();
-        let planner = LogQueryPlanner::new(table_provider, session_state);
+        let planner = test_planner_with_schema("test_table", mock_schema_with_typed_columns());
         let schema = mock_schema_with_typed_columns();
 
         // Test In filter with boolean column and string literals
@@ -1865,13 +1760,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_fallback_to_utf8_on_parse_failure() {
-        let table_provider = build_test_table_provider_with_typed_columns(&[(
-            "public".to_string(),
-            "test_table".to_string(),
-        )])
-        .await;
-        let session_state = SessionStateBuilder::new().with_default_features().build();
-        let planner = LogQueryPlanner::new(table_provider, session_state);
+        let planner = test_planner_with_schema("test_table", mock_schema_with_typed_columns());
         let schema = mock_schema_with_typed_columns();
 
         // Test with invalid number format - should fallback to UTF8
@@ -1897,13 +1786,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_string_column_remains_utf8() {
-        let table_provider = build_test_table_provider_with_typed_columns(&[(
-            "public".to_string(),
-            "test_table".to_string(),
-        )])
-        .await;
-        let session_state = SessionStateBuilder::new().with_default_features().build();
-        let planner = LogQueryPlanner::new(table_provider, session_state);
+        let planner = test_planner_with_schema("test_table", mock_schema_with_typed_columns());
         let schema = mock_schema_with_typed_columns();
 
         // Test with string column - should remain UTF8 even if value looks like a number
@@ -1929,13 +1812,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_all_binary_operators() {
-        let table_provider = build_test_table_provider_with_typed_columns(&[(
-            "public".to_string(),
-            "test_table".to_string(),
-        )])
-        .await;
-        let session_state = SessionStateBuilder::new().with_default_features().build();
-        let planner = LogQueryPlanner::new(table_provider, session_state);
+        let planner = test_planner_with_schema("test_table", mock_schema_with_typed_columns());
         let schema = mock_schema_with_typed_columns();
 
         let df_schema = DFSchema::try_from(schema.arrow_schema().clone()).unwrap();
@@ -1980,13 +1857,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_nested_binary_operations() {
-        let table_provider = build_test_table_provider_with_typed_columns(&[(
-            "public".to_string(),
-            "test_table".to_string(),
-        )])
-        .await;
-        let session_state = SessionStateBuilder::new().with_default_features().build();
-        let planner = LogQueryPlanner::new(table_provider, session_state);
+        let planner = test_planner_with_schema("test_table", mock_schema_with_typed_columns());
         let schema = mock_schema_with_typed_columns();
 
         let df_schema = DFSchema::try_from(schema.arrow_schema().clone()).unwrap();
