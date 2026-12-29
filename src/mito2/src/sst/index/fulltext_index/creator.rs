@@ -646,6 +646,8 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Arc;
 
+    use crate::sst::file::FileMeta;
+
     use api::v1::SemanticType;
     use common_base::BitVec;
     use datatypes::arrow::array::{ArrayRef, StructArray};
@@ -837,7 +839,9 @@ mod tests {
                     &metadata,
                 )
                 .with_bloom_filter_cache(Some(cache.clone()));
-                let requests = applier.compatible_requests_for_sst(&metadata).unwrap();
+                let requests = applier
+                    .compatible_requests_for_sst(&metadata, &FileMeta::default())
+                    .unwrap();
                 assert_eq!(requests.len(), 1);
                 // A rebuild doesn't update the flush-time options in the Parquet
                 // metadata, so changed options keep the SST compatible.
@@ -868,13 +872,16 @@ mod tests {
                             ),
                         )));
                     assert_eq!(
-                        applier.compatible_requests_for_sst(&changed),
+                        applier.compatible_requests_for_sst(&changed, &FileMeta::default()),
                         Some(requests.clone())
                     );
                 }
                 assert!(
                     applier
-                        .compatible_requests_for_sst(&mock_region_metadata(FulltextBackend::Bloom))
+                        .compatible_requests_for_sst(
+                            &mock_region_metadata(FulltextBackend::Bloom),
+                            &FileMeta::default()
+                        )
                         .is_none()
                 );
                 for _ in 0..2 {
@@ -1112,7 +1119,7 @@ mod tests {
             );
 
             let requests = applier
-                .compatible_requests_for_sst(&region_metadata)
+                .compatible_requests_for_sst(&region_metadata, &FileMeta::default())
                 .unwrap();
             async move {
                 let coarse_mask = coarse_mask.unwrap_or_default();

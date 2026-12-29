@@ -1107,7 +1107,11 @@ impl ParquetReaderBuilder {
         cache_metrics.num_reads += loader_metrics.num_reads;
         cache_metrics.bytes_read += loader_metrics.bytes_read;
         cache_metrics.metadata_load_cost += start.elapsed();
-        if let Ok((_, true)) = &result {
+        // Index builds read with caches disabled, so their misses say nothing
+        // about the metadata cache.
+        if let Ok((_, true)) = &result
+            && !matches!(self.cache_strategy, CacheStrategy::Disabled)
+        {
             self.file_handle.mark_metadata_miss();
         }
         result
@@ -1508,7 +1512,9 @@ impl ParquetReaderBuilder {
         };
         for index_applier in appliers.iter().flatten() {
             // Filter out index requests incompatible with this SST.
-            let Some(requests) = index_applier.compatible_requests_for_sst(sst_metadata) else {
+            let Some(requests) = index_applier
+                .compatible_requests_for_sst(sst_metadata, self.file_handle.meta_ref())
+            else {
                 continue;
             };
             let predicate_key = PredicateKey::new_fulltext(requests.clone());
