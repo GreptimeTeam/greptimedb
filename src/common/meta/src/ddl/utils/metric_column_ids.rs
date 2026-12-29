@@ -25,9 +25,7 @@ use futures::future::join_all;
 use serde::{Deserialize, Serialize};
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::metadata::{ColumnMetadata, RegionMetadata};
-use store_api::metric_engine_consts::{
-    ALTER_PHYSICAL_EXTENSION_KEY, is_metric_engine_internal_column,
-};
+use store_api::metric_engine_consts::ALTER_PHYSICAL_EXTENSION_KEY;
 use store_api::storage::consts::ReservedColumnId;
 use store_api::storage::{ColumnId, RegionId, TableId};
 
@@ -343,6 +341,7 @@ impl MetricColumnIds {
             .map(|c| (c.column_schema.name, c.column_id))
             .collect::<HashMap<_, _>>();
         let schema = &table.meta.schema;
+        let catalog = table.name_to_ids();
         ensure!(
             schema
                 .column_schemas()
@@ -350,13 +349,12 @@ impl MetricColumnIds {
                 .all(|c| actual.contains_key(&c.name))
                 && match mode {
                     CalibrationMode::Prepare => true,
-                    CalibrationMode::VerifyRejection(Some(before)) => before == &actual,
-                    CalibrationMode::VerifyRejection(None) => actual
-                        .keys()
-                        .all(|n| schema.contains_column(n) || is_metric_engine_internal_column(n)),
+                    // A cache hit allocates from the catalog under the physical table lock.
+                    CalibrationMode::VerifyRejection(before) => {
+                        before.or(catalog.as_ref()) == Some(&actual)
+                    }
                 }
-                && table
-                    .name_to_ids()
+                && catalog
                     .as_ref()
                     .is_none_or(|ids| ids.iter().all(|(name, id)| actual.get(name) == Some(id))),
             MetadataCorruptionSnafu {

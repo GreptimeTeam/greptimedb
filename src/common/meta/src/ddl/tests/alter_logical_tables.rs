@@ -281,6 +281,25 @@ async fn test_on_prepare() {
     );
 }
 
+#[test]
+fn test_legacy_logical_alter_checkpoint() {
+    let ddl = new_ddl_context(Arc::new(MockDatanodeManager::new(())));
+    // Captured at UpdateMetadata before the batch timestamp was checkpointed.
+    let json = include_str!(
+        "../../../../../../tests/compatibility/meta/metric_column_ids/alter_logical_tables.json"
+    );
+    let procedure = AlterLogicalTablesProcedure::from_json(json, ddl.clone()).unwrap();
+    let restored = AlterLogicalTablesProcedure::from_json(&procedure.dump().unwrap(), ddl).unwrap();
+    let updates = |p: &AlterLogicalTablesProcedure| {
+        p.build_update_metadata()
+            .unwrap()
+            .into_iter()
+            .map(|(_, table)| table)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(updates(&procedure), updates(&restored));
+}
+
 #[tokio::test]
 async fn test_on_update_metadata() {
     common_telemetry::init_default_ut_logging();
@@ -327,15 +346,22 @@ async fn test_on_update_metadata() {
             clean_poisons: false
         }
     );
-    // on_update_metadata
-    status = procedure.execute(&ctx).await.unwrap();
-    assert_matches!(
-        status,
-        Status::Executing {
-            persist: true,
-            clean_poisons: true
-        }
-    );
+    // Replay a committed batch before the next checkpoint, both live and after recovery.
+    let checkpoint = procedure.dump().unwrap();
+    procedure.update_physical_table_metadata().await.unwrap();
+    procedure.update_logical_tables_metadata().await.unwrap();
+    let recovered =
+        AlterLogicalTablesProcedure::from_json(&checkpoint, ddl_context.clone()).unwrap();
+    for mut replay in [recovered, procedure] {
+        status = replay.execute(&ctx).await.unwrap();
+        assert_matches!(
+            status,
+            Status::Executing {
+                persist: true,
+                clean_poisons: true
+            }
+        );
+    }
     let (peer, request) = rx.try_recv().unwrap();
     rx.try_recv().unwrap_err();
     assert_alters_request(

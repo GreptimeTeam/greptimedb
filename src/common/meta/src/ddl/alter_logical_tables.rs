@@ -17,6 +17,7 @@ mod update_metadata;
 mod validator;
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use common_procedure::error::{FromJsonSnafu, Result as ProcedureResult, ToJsonSnafu};
 use common_procedure::{Context, EventContext, EventTrigger, LockKey, Procedure, Status};
 use common_telemetry::{debug, info};
@@ -96,6 +97,7 @@ impl AlterLogicalTablesProcedure {
             context,
             data: AlterTablesData {
                 state: AlterTablesState::Prepare,
+                updated_on: DateTime::default(),
                 tasks,
                 table_info_values: vec![],
                 physical_table_id,
@@ -181,6 +183,7 @@ impl AlterLogicalTablesProcedure {
         self.data.table_info_values = table_info_values;
         debug_assert_eq!(self.data.tasks.len(), self.data.table_info_values.len());
         // A concurrent ALTER may have installed only part of this batch.
+        self.data.updated_on = Utc::now();
         self.pending_updates = Some(self.build_update_metadata()?);
         self.physical_table_route = Some(physical_table_route);
         self.data.state = AlterTablesState::SubmitAlterRegionRequests;
@@ -403,6 +406,9 @@ impl Procedure for AlterLogicalTablesProcedure {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct AlterTablesData {
     state: AlterTablesState,
+    /// Rebuild the same metadata on retry, including the timestamp checked by CAS.
+    #[serde(default = "Utc::now")]
+    updated_on: DateTime<Utc>,
     tasks: Vec<AlterTableTask>,
     /// Table info values before the alter operation.
     /// Corresponding one-to-one with the AlterTableTask in tasks.

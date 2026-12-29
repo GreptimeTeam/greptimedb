@@ -92,6 +92,7 @@ impl AlterLogicalTablesProcedure {
             .meta
             .builder_with_alter_kind(table_ref.table, &request.alter_kind)
             .context(error::TableSnafu)?
+            .updated_on(self.data.updated_on)
             .build()
             .with_context(|_| error::BuildTableMetaSnafu {
                 table_name: table_ref.table,
