@@ -632,7 +632,7 @@ async fn test_on_part_duplicate_alter_request() {
 }
 
 #[tokio::test]
-async fn test_retry_partial_skip_before_dispatch() {
+async fn test_prepare_retry_with_partial_skip_does_not_poison_on_missing_leader() {
     let (tx, mut rx) = mpsc::channel(4);
     let handler = DatanodeWatcher::new(tx).with_handler(|_, req| {
         let Some(region_request::Body::ListMetadata(list)) = req.body else {

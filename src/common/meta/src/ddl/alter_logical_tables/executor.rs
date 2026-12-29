@@ -69,7 +69,7 @@ impl<'a> AlterLogicalTablesExecutor<'a> {
             }
         }
 
-        Ok(make_request(AlterRequests { requests }))
+        Ok(wrap_alter_requests(AlterRequests { requests }))
     }
 
     /// Updates table metadata for alter table operation.
@@ -141,7 +141,7 @@ impl<'a> AlterLogicalTablesExecutor<'a> {
     }
 }
 
-fn make_request(alter_requests: AlterRequests) -> RegionRequest {
+fn wrap_alter_requests(alter_requests: AlterRequests) -> RegionRequest {
     RegionRequest {
         header: Some(RegionRequestHeader {
             tracing_context: TracingContext::from_current_span().to_w3c(),

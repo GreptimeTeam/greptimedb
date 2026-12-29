@@ -331,7 +331,7 @@ async fn test_on_prepare_part_logical_tables_exist() {
 }
 
 #[tokio::test]
-async fn test_cache_failure_after_logical_create() {
+async fn test_physical_cache_invalidation_after_logical_create_attempt() {
     for conflict in [false, true] {
         let (tx, _rx) = mpsc::channel(8);
         let handler = DatanodeWatcher::new(tx).with_handler(make_creates_request_handler(

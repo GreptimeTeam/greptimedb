@@ -162,7 +162,7 @@ impl MetricColumnIds {
         routes: &[RegionRoute],
         requests: Vec<(Peer, RegionRequest)>,
     ) -> Result<Vec<ColumnMetadata>> {
-        self.check_leaders(&ddl.node_manager, table_id, routes)
+        self.check_leader_compatibility(&ddl.node_manager, table_id, routes)
             .await?;
         ctx.provider
             .try_put_poison(&table_poison_key(table_id), ctx.procedure_id)
@@ -380,7 +380,7 @@ impl MetricColumnIds {
     }
 
     /// Recheck gaps on every dispatch: even an unchanged leader ID can now run older code.
-    async fn check_leaders(
+    async fn check_leader_compatibility(
         &self,
         nodes: &NodeManagerRef,
         table_id: TableId,
@@ -639,7 +639,7 @@ mod tests {
                 .is_err()
         );
         saved
-            .check_leaders(&nodes(true, false), table_id, &routes)
+            .check_leader_compatibility(&nodes(true, false), table_id, &routes)
             .await
             .unwrap();
         // A leader can restart on an older version after preparation, even
@@ -649,7 +649,7 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&plan).unwrap()).unwrap();
         for pending in [&plan, &gap] {
             let err = pending
-                .check_leaders(&nodes(true, false), table_id, &routes)
+                .check_leader_compatibility(&nodes(true, false), table_id, &routes)
                 .await
                 .unwrap_err();
             assert!(matches!(err, Error::MetadataCorruption { .. }));
@@ -661,21 +661,21 @@ mod tests {
                 .await
                 .unwrap();
         consecutive
-            .check_leaders(&nodes(false, false), table_id, &routes)
+            .check_leader_compatibility(&nodes(false, false), table_id, &routes)
             .await
             .unwrap();
         assert!(rx.is_empty());
         let mut changed = routes;
         changed[1].leader_peer = Some(Peer::empty(2));
         consecutive
-            .check_leaders(&nodes(false, false), table_id, &changed)
+            .check_leader_compatibility(&nodes(false, false), table_id, &changed)
             .await
             .unwrap();
         assert_eq!(rx.len(), 2);
         changed[1].leader_peer = None;
         assert!(
             saved
-                .check_leaders(&nodes(false, false), table_id, &changed)
+                .check_leader_compatibility(&nodes(false, false), table_id, &changed)
                 .await
                 .is_err()
         );
