@@ -1539,50 +1539,25 @@ mod test {
         }
     }
 
-    fn assert_millisecond_overflow(result: DFResult<i64>, source_expr: &Expr) {
-        let error = result.unwrap_err();
-        let DataFusionError::Plan(message) = error else {
-            panic!("expected a plan error");
-        };
-        assert!(message.contains("overflow"));
-        let source_expr_name = source_expr.schema_name().to_string();
-        assert!(message.contains(&source_expr_name));
-    }
-
     #[test]
-    fn qbs_second_to_millisecond_timestamp_positive_overflow_is_error() {
-        let args = vec![ScalarValue::TimestampSecond(Some(i64::MAX / 1_000 + 1), None).lit()];
-        assert_millisecond_overflow(
-            evaluate_expr_to_millisecond(&args, 0, false, None),
-            &args[0],
-        );
-    }
-
-    #[test]
-    fn qbs_second_to_millisecond_timestamp_negative_overflow_is_error() {
-        let args = vec![ScalarValue::TimestampSecond(Some(i64::MIN / 1_000 - 1), None).lit()];
-        assert_millisecond_overflow(
-            evaluate_expr_to_millisecond(&args, 0, false, None),
-            &args[0],
-        );
-    }
-
-    #[test]
-    fn qbs_second_to_millisecond_duration_positive_overflow_is_error() {
-        let args = vec![ScalarValue::DurationSecond(Some(i64::MAX / 1_000 + 1)).lit()];
-        assert_millisecond_overflow(
-            evaluate_expr_to_millisecond(&args, 0, false, None),
-            &args[0],
-        );
-    }
-
-    #[test]
-    fn qbs_second_to_millisecond_duration_negative_overflow_is_error() {
-        let args = vec![ScalarValue::DurationSecond(Some(i64::MIN / 1_000 - 1)).lit()];
-        assert_millisecond_overflow(
-            evaluate_expr_to_millisecond(&args, 0, false, None),
-            &args[0],
-        );
+    fn qbs_second_to_millisecond_overflow_is_error() {
+        for value in [
+            ScalarValue::TimestampSecond(Some(i64::MAX / 1_000 + 1), None),
+            ScalarValue::TimestampSecond(Some(i64::MIN / 1_000 - 1), None),
+            ScalarValue::DurationSecond(Some(i64::MAX / 1_000 + 1)),
+            ScalarValue::DurationSecond(Some(i64::MIN / 1_000 - 1)),
+        ] {
+            let args = vec![value.lit()];
+            let error = evaluate_expr_to_millisecond(&args, 0, false, None).unwrap_err();
+            let DataFusionError::Plan(message) = error else {
+                panic!("expected a plan error for {}", args[0]);
+            };
+            assert!(message.contains("overflow"), "{message}");
+            assert!(
+                message.contains(&args[0].schema_name().to_string()),
+                "{message}"
+            );
+        }
     }
 
     #[test]
