@@ -174,7 +174,8 @@ impl UploadLimits {
 /// acknowledgement mode an append returns once its object is durable and
 /// indexed, so an acknowledged entry never has a missing predecessor; in the
 /// `enqueued` mode it returns on admission and the object is created in the
-/// background. While twice as many batches as `max_in_flight_creates`
+/// background. While twice as many batches as
+/// [`max_in_flight_creates`](ObjectStoreWalConfig::max_in_flight_creates)
 /// wait to become durable no append is admitted, in the `durable` mode an
 /// append waits while the pending ones leave it too little of 128 MiB, and in
 /// the `enqueued` mode appends are rejected while the object store refuses the
