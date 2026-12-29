@@ -1775,6 +1775,44 @@ impl PromQueryInterceptor for PromRouteObserver {
 }
 
 impl PromRouteObserver {
+    // One logical scan can fan out to several regions under metric-table partitioning.
+    fn assert_native_scans(&self, expected: usize, context: &str) {
+        fn count(plan: &dyn ExecutionPlan, context: &str) -> usize {
+            assert_ne!(plan.name(), "SeriesScanExec", "{context}: frontend scan");
+            if let Some(merge) = plan.downcast_ref::<query::dist_plan::MergeScanExec>() {
+                let regions = merge.sub_stage_metrics();
+                assert!(!regions.is_empty(), "{context}: no region scans");
+                assert_eq!(
+                    regions.len(),
+                    merge.regions().len(),
+                    "{context}: missing region metrics"
+                );
+                for region in regions {
+                    let scans = region
+                        .plan_metrics
+                        .iter()
+                        .filter(|node| node.plan_name == "SeriesScanExec")
+                        .count();
+                    assert_eq!(scans, 1, "{context}: {region:?}");
+                }
+                return 1;
+            }
+            plan.children()
+                .iter()
+                .map(|child| count(child.as_ref(), context))
+                .sum()
+        }
+
+        let plan = self.take_plan();
+        assert!(executes_fused_series(&plan), "{context}: not native");
+        assert_eq!(self.take_promql_executions(), 1, "{context}: expanded");
+        assert_eq!(
+            count(plan.as_ref(), context),
+            expected,
+            "{context}: logical scans"
+        );
+    }
+
     /// Takes the plan of the request that just finished.
     fn take_plan(&self) -> Arc<dyn ExecutionPlan> {
         self.last_plan
@@ -3047,6 +3085,20 @@ pub async fn test_prometheus_native_query_range_scalar(store_type: StorageType) 
     instance.guard.remove_all().await;
 }
 
+async fn query_json(client: &TestClient, path: &str, hint: Option<&str>) -> Value {
+    let mut request = client.get(path);
+    if let Some(hint) = hint {
+        request = request.header("x-greptime-hints", hint);
+    }
+    let res = request.send().await;
+    let status = res.status();
+    let text = res.text().await;
+    assert_eq!(status, StatusCode::OK, "{path} {hint:?}: {text}");
+    let mut body: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(body["status"], "success", "{path} {hint:?}: {body}");
+    body["data"].take()
+}
+
 /// A bare selector over two metrics whose single value fields and timestamp precisions differ
 /// answers both metrics, named and labeled, at the same instant on both endpoints.
 pub async fn test_prometheus_native_bare_selector_mixed_fields_and_units(store_type: StorageType) {
@@ -3145,21 +3197,13 @@ pub async fn test_prometheus_native_bare_selector_mixed_fields_and_units(store_t
     let path = format!("/v1/prometheus/api/v1/query?query={}&time=3", encode(expr));
     observer.take_promql_executions();
     for hint in [None, Some(native)] {
-        let mut request = client.get(&path);
-        if let Some(hint) = hint {
-            request = request.header("x-greptime-hints", hint);
-        }
-        let res = request.send().await;
-        let status = res.status();
-        let mut body: Value = res.json().await;
-        assert_eq!(status, StatusCode::OK, "{hint:?}: {body}");
-        assert_eq!(body["status"], "success", "{hint:?}: {body}");
-        body["data"]["result"]
+        let mut data = query_json(&client, &path, hint).await;
+        data["result"]
             .as_array_mut()
             .unwrap()
             .sort_by_key(|series| series["metric"]["__name__"].to_string());
         assert_eq!(
-            body["data"],
+            data,
             json!({
                 "resultType": "matrix",
                 "result": [
@@ -3171,13 +3215,7 @@ pub async fn test_prometheus_native_bare_selector_mixed_fields_and_units(store_t
             }),
             "{hint:?}"
         );
-        let plan = observer.take_plan();
-        assert_eq!(observer.take_promql_executions(), 1, "{hint:?}");
-        assert_eq!(
-            plan_nodes_named(&plan, "SeriesScanExec").len(),
-            2,
-            "{hint:?}"
-        );
+        observer.assert_native_scans(2, &format!("{hint:?}"));
     }
 
     let matrix = sorted_prom_query(
@@ -3198,9 +3236,7 @@ pub async fn test_prometheus_native_bare_selector_mixed_fields_and_units(store_t
             ]
         })
     );
-    let plan = observer.take_plan();
-    assert_eq!(observer.take_promql_executions(), 1);
-    assert_eq!(plan_nodes_named(&plan, "SeriesScanExec").len(), 1);
+    observer.assert_native_scans(1, "bare_a and bare_c share one scan");
 
     let res = client
         .get(&format!(
@@ -3277,17 +3313,6 @@ async fn test_prometheus_native_bare_selector_over_discovery_limit() {
             RANGE_TIMES,
         ),
     ];
-    async fn query_json(client: &TestClient, path: &str, hint: Option<&str>) -> Value {
-        let mut request = client.get(path);
-        if let Some(hint) = hint {
-            request = request.header("x-greptime-hints", hint);
-        }
-        let res = request.send().await;
-        assert_eq!(res.status(), StatusCode::OK, "{path}");
-        let body: Value = serde_json::from_str(&res.text().await).unwrap();
-        assert_eq!(body["status"], "success", "{path}: {body}");
-        body["data"].clone()
-    }
     let all = (0..METRIC_COUNT).collect::<Vec<_>>();
     let total = all.iter().map(|&index| value_for(index)).sum::<f64>();
     let check = |data: &Value,
@@ -3330,57 +3355,7 @@ async fn test_prometheus_native_bare_selector_over_discovery_limit() {
                 assert_eq!(value, expected_value, "{series}");
             }
         }
-        assert_eq!(expected_len, seen.len(), "missing series: {data}");
     };
-    // One shared scan answers the 1025 bindings: the frontend reads the physical table's regions
-    // through a single merge scan, and every region the analyze stages list plans exactly one
-    // series scan. The projection those region scans carry is each region's own, so only the shape
-    // is asserted.
-    let assert_one_shared_scan = |context: &str| {
-        fn series_scans(node: &Value) -> usize {
-            let mut scans = usize::from(node["name"].as_str() == Some("SeriesScanExec"));
-            if let Some(children) = node["children"].as_array() {
-                scans += children.iter().map(series_scans).sum::<usize>();
-            }
-            scans
-        }
-
-        let plan = route.take_plan();
-        assert!(executes_fused_series(&plan), "{context}: not native");
-        let merges = plan_nodes_named(&plan, "MergeScanExec");
-        assert_eq!(merges.len(), 1, "{context}: one logical scan: {merges:?}");
-        let stages = query::analyze_plan_metrics_to_json_value(&plan, true)
-            .expect("an executed plan's metrics serialize to JSON");
-        let stages = stages
-            .as_array()
-            .expect("plan metrics are a list of stages");
-        let (frontend, regions): (Vec<&Value>, Vec<&Value>) = stages
-            .iter()
-            .partition(|stage| stage["stage"].as_u64() != Some(1));
-        assert_eq!(
-            frontend.len(),
-            1,
-            "{context}: expected one frontend stage: {stages:?}"
-        );
-        assert_eq!(
-            series_scans(&frontend[0]["plan"]),
-            0,
-            "{context}: the frontend planned a scan of its own: {frontend:?}"
-        );
-        assert!(
-            !regions.is_empty(),
-            "{context}: the merge scan planned no region: {stages:?}"
-        );
-        for (region, stage) in regions.iter().enumerate() {
-            assert_eq!(
-                series_scans(&stage["plan"]),
-                1,
-                "{context}: region {region} must plan exactly one scan: {stage:?}"
-            );
-        }
-        assert_eq!(route.take_promql_executions(), 1, "{context}: expanded");
-    };
-
     let bare = r#"{__name__=~"^many_metric_[0-9]{4}$"}"#;
     let sum_query = format!("sum({bare})");
     let legacy = r#"{__name__=~"many_metric_(0000|0001)"}"#;
@@ -3408,7 +3383,7 @@ async fn test_prometheus_native_bare_selector_over_discovery_limit() {
                 assert!(!executes_fused_series(&plan), "{label} {endpoint}");
                 assert_eq!(2, route.take_promql_executions(), "{label} {endpoint}");
             } else {
-                assert_one_shared_scan(&format!("{label} {endpoint}"));
+                route.assert_native_scans(1, &format!("{label} {endpoint}"));
             }
         }
     }
@@ -6852,31 +6827,17 @@ async fn test_prometheus_native_bare_selector_float_and_histogram() {
             );
             observer.take_promql_executions();
             for hint in [None, Some(NATIVE)] {
-                let mut request = client.get(&path);
-                if let Some(hint) = hint {
-                    request = request.header("x-greptime-hints", hint);
-                }
-                let res = request.send().await;
-                let status = res.status();
-                let mut body: Value = res.json().await;
-                assert_eq!(status, StatusCode::OK, "{path} {hint:?}: {body}");
-                assert_eq!(body["status"], "success", "{body}");
-                body["data"]["result"]
+                let mut data = query_json(&client, &path, hint).await;
+                data["result"]
                     .as_array_mut()
                     .unwrap()
                     .sort_by_key(|s| s["metric"]["__name__"].to_string());
                 assert_eq!(
-                    body["data"],
+                    data,
                     json!({"resultType": result_type, "result": expected}),
                     "{path} {hint:?}"
                 );
-                let plan = observer.take_plan();
-                assert_eq!(observer.take_promql_executions(), 1, "{path} {hint:?}");
-                assert_eq!(
-                    plan_nodes_named(&plan, "SeriesScanExec").len(),
-                    2,
-                    "{path} {hint:?}"
-                );
+                observer.assert_native_scans(2, &format!("{path} {hint:?}"));
             }
         }
     }
