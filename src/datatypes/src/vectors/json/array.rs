@@ -725,6 +725,46 @@ mod test {
     }
 
     #[test]
+    fn test_rewrite_preserves_missing_hinted_paths() -> Result<()> {
+        let source = JsonSettings::try_new(vec![], Some(0))?;
+        let target = JsonSettings::try_new(
+            vec![JsonTypeHint {
+                path: vec!["a".into(), "b".into()],
+                data_type: ConcreteDataType::int64_datatype(),
+                inverted_index: false,
+                skipping_index: None,
+                fulltext_index: None,
+            }],
+            Some(0),
+        )?;
+        let rows = [
+            json!({}),
+            json!({"a": null}),
+            json!({"a": {}}),
+            json!({"a": {"b": null}}),
+            json!({"a": {"b": 1}}),
+        ];
+        let mut builder =
+            JsonVectorBuilder::with_settings(&source, rows.len(), JsonStringEncoding::Utf8);
+        for row in &rows {
+            let value = source.encode(row.clone())?;
+            builder.try_push_value_ref(&value.as_value_ref())?;
+        }
+        let array = builder.to_vector().to_arrow_array();
+        let field = Field::new("data", array.data_type().clone(), true)
+            .with_extension_type(Json2ExtensionType::new(Arc::new(JsonMetadata::new(source))));
+
+        let rewritten = JsonArray::from(&array).rewrite_to_v2_with_type_hint_mismatch_policy(
+            &field,
+            &target,
+            &target,
+            TypeHintMismatchPolicy::CoerceOrNull,
+        )?;
+        assert_eq!(JsonArray::from(&rewritten).json2_values()?, rows);
+        Ok(())
+    }
+
+    #[test]
     fn test_rewrite_to_v2_reuses_matching_layout() -> Result<()> {
         let settings = JsonSettings::try_new(
             vec![JsonTypeHint {
