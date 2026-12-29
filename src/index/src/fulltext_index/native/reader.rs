@@ -117,6 +117,98 @@ impl PairBounds {
     }
 }
 
+/// A phrase split into the words and separators the index records.
+struct Phrase<'p> {
+    words: Vec<&'p str>,
+    /// The text between each two adjacent words.
+    gaps: Vec<&'p str>,
+    /// The separator id of each of `gaps`, or `None` if one is missing from
+    /// the dictionary but may still occur in a row.
+    separators: Option<Vec<u32>>,
+    /// The words without repeats, which share their postings and occurrences.
+    distinct: Vec<&'p str>,
+    /// The index into `distinct` of each word.
+    slots: Vec<usize>,
+}
+
+enum Parsed<'p> {
+    Phrase(Phrase<'p>),
+    /// No row has one of the separators.
+    NoRows,
+    /// The index can't decide the phrase.
+    Undecided,
+}
+
+impl<'p> Phrase<'p> {
+    fn parse(phrase: &'p str, index: &PositionIndex) -> Result<Parsed<'p>> {
+        let alphanumeric = |c: Option<u8>| c.is_some_and(|c| c.is_ascii_alphanumeric());
+        if !phrase.is_ascii()
+            || !alphanumeric(phrase.bytes().next())
+            || !alphanumeric(phrase.bytes().last())
+        {
+            return Ok(Parsed::Undecided);
+        }
+        let words = tokenize(phrase);
+        // No position or separator is recorded for an unindexed word, so even
+        // an absent separator next to it proves nothing.
+        if !words.iter().all(is_indexed_term) {
+            return Ok(Parsed::Undecided);
+        }
+        let offset = |word: &str| word.as_ptr() as usize - phrase.as_ptr() as usize;
+        let gaps: Vec<&str> = words
+            .windows(2)
+            .map(|pair| &phrase[offset(pair[0]) + pair[0].len()..offset(pair[1])])
+            .collect();
+        let separator_ids = index
+            .separator_ids()
+            .ok_or_else(|| invalid("duplicate separator"))?;
+        let mut separators = Some(Vec::with_capacity(gaps.len()));
+        for gap in &gaps {
+            match separator_ids.get(gap.as_bytes()) {
+                Some(&id) => {
+                    if let Some(separators) = &mut separators {
+                        separators.push(id);
+                    }
+                }
+                // A separator that was dropped may be one missing from the
+                // dictionary.
+                None if index.has_unknown => separators = None,
+                None => return Ok(Parsed::NoRows),
+            }
+        }
+        let mut distinct = Vec::with_capacity(words.len());
+        let mut slot_of = HashMap::with_capacity(words.len());
+        let slots = words
+            .iter()
+            .map(|&word| {
+                *slot_of.entry(word).or_insert_with(|| {
+                    distinct.push(word);
+                    distinct.len() - 1
+                })
+            })
+            .collect();
+        Ok(Parsed::Phrase(Phrase {
+            words,
+            gaps,
+            separators,
+            distinct,
+            slots,
+        }))
+    }
+}
+
+/// The candidate rows of a phrase, by how they are decided.
+#[derive(Default)]
+struct SegmentSplit {
+    /// Rows that pair terms prove to have the phrase.
+    found: RoaringBitmap,
+    /// Candidate rows of the segments without the pair, which positions check.
+    unchecked: RoaringBitmap,
+    unchecked_segments: Vec<usize>,
+    /// The word rows that checking `unchecked` walks.
+    walk_rows: u64,
+}
+
 /// Rows of a term in one segment, and their positions if the blob has them.
 pub(super) struct SegmentPosting {
     segment: usize,
@@ -263,82 +355,71 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
         let Some(index) = &self.positions else {
             return Ok(None);
         };
-        let alphanumeric = |c: Option<u8>| c.is_some_and(|c| c.is_ascii_alphanumeric());
-        if !phrase.is_ascii()
-            || !alphanumeric(phrase.bytes().next())
-            || !alphanumeric(phrase.bytes().last())
-        {
+        let phrase = match Phrase::parse(phrase, index)? {
+            Parsed::Phrase(phrase) => phrase,
+            Parsed::NoRows => return Ok(Some(RoaringBitmap::new())),
+            Parsed::Undecided => return Ok(None),
+        };
+        let (word_rows, candidates) = self.word_rows(&phrase).await?;
+        // An absent word decides the phrase even next to an unknown separator.
+        if candidates.is_empty() {
+            return Ok(Some(candidates));
+        }
+        let Some(separators) = &phrase.separators else {
+            return Ok(None);
+        };
+        if phrase.words.len() == 1 {
+            return Ok(Some(candidates));
+        }
+        let split = self.split_by_pairs(index, &phrase, &word_rows).await?;
+        if split.unchecked.is_empty() {
+            return Ok(Some(split.found));
+        }
+        let walk_budget = self
+            .max_walk_rows_per_candidate
+            .saturating_mul(split.unchecked.len());
+        if split.walk_rows > walk_budget {
             return Ok(None);
         }
-        let words = tokenize(phrase);
-        // No position or separator is recorded for an unindexed word, so even
-        // an absent separator next to it proves nothing.
-        if !words.iter().all(is_indexed_term) {
-            return Ok(None);
-        }
-        let separator_ids = index
-            .separator_ids()
-            .ok_or_else(|| invalid("duplicate separator"))?;
-        let mut separators = Vec::with_capacity(words.len() - 1);
-        // A separator that was dropped may be one missing from the dictionary,
-        // which leaves the phrase undecided unless a word is absent.
-        let mut unknown_separator = false;
-        for pair in words.windows(2) {
-            let start = pair[0].as_ptr() as usize - phrase.as_ptr() as usize + pair[0].len();
-            let end = pair[1].as_ptr() as usize - phrase.as_ptr() as usize;
-            match separator_ids.get(&phrase.as_bytes()[start..end]) {
-                Some(&id) => separators.push(id),
-                None if index.has_unknown => unknown_separator = true,
-                // No row has this separator.
-                None => return Ok(Some(RoaringBitmap::new())),
-            }
-        }
+        let occurrences = self.read_occurrences(index, &phrase, &split).await?;
+        let matched = match_positions(&phrase.slots, separators, &occurrences, &split.unchecked);
+        Ok(matched.map(|rows| split.found | rows))
+    }
 
-        // Repeated words share their postings and occurrences.
-        let mut distinct = Vec::with_capacity(words.len());
-        let mut slot_of = HashMap::with_capacity(words.len());
-        let slots: Vec<usize> = words
-            .iter()
-            .map(|&word| {
-                *slot_of.entry(word).or_insert_with(|| {
-                    distinct.push(word);
-                    distinct.len() - 1
-                })
-            })
-            .collect();
-        let mut word_rows = Vec::with_capacity(distinct.len());
+    /// Returns the rows of each distinct word of `phrase` in each segment, and
+    /// the rows that have all of them. Stops at the first word that leaves no
+    /// such row.
+    async fn word_rows(
+        &self,
+        phrase: &Phrase<'_>,
+    ) -> Result<(Vec<Vec<RoaringBitmap>>, RoaringBitmap)> {
+        let mut word_rows = Vec::with_capacity(phrase.distinct.len());
         let mut candidates = RoaringBitmap::new();
-        for (i, word) in distinct.iter().enumerate() {
+        for (i, word) in phrase.distinct.iter().enumerate() {
             let rows = self.rows_by_segment(word.as_bytes()).await?;
             let all = rows
                 .iter()
                 .fold(RoaringBitmap::new(), |all, rows| all | rows);
             candidates = if i == 0 { all } else { candidates & all };
             if candidates.is_empty() {
-                return Ok(Some(candidates));
+                break;
             }
             word_rows.push(rows);
         }
-        if unknown_separator {
-            return Ok(None);
-        }
-        if words.len() == 1 {
-            return Ok(Some(candidates));
-        }
+        Ok((word_rows, candidates))
+    }
 
-        // A segment that has the pair of a two-word phrase decides it. Other
-        // segments are checked by positions unless that walks more than
-        // `max_walk_rows_per_candidate` word rows per row with all the words.
-        let pair = (words.len() == 2).then(|| {
-            let start = words[0].as_ptr() as usize - phrase.as_ptr() as usize + words[0].len();
-            let end = words[1].as_ptr() as usize - phrase.as_ptr() as usize;
-            (words[0], &phrase[start..end], words[1])
-        });
-        let mut pair_rows: Option<Vec<RoaringBitmap>> = None;
-        let mut found = RoaringBitmap::new();
-        let mut unchecked = RoaringBitmap::new();
-        let mut unchecked_segments = Vec::new();
-        let mut walk_rows = 0;
+    /// Decides the rows of the segments that have the pair of a two-word
+    /// phrase, and collects the candidate rows of the other segments, which
+    /// positions have to check.
+    async fn split_by_pairs(
+        &self,
+        index: &PositionIndex,
+        phrase: &Phrase<'_>,
+        word_rows: &[Vec<RoaringBitmap>],
+    ) -> Result<SegmentSplit> {
+        let mut split = SegmentSplit::default();
+        let mut pair_rows = None;
         for (segment, bounds) in index.pairs.iter().enumerate() {
             let mut rows = word_rows[0][segment].clone();
             for other in &word_rows[1..] {
@@ -347,93 +428,65 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
             if rows.is_empty() {
                 continue;
             }
-            if let Some((first, separator, second)) = pair {
-                let (first_rows, second_rows) = (&word_rows[slots[0]], &word_rows[slots[1]]);
-                if bounds.has(&first_rows[segment], &second_rows[segment]) {
-                    if pair_rows.is_none() {
-                        let key = pair_key(first, separator, second, false);
-                        let mut rows = self.rows_by_segment(key.as_bytes()).await?;
-                        let key = pair_key(first, separator, second, true);
-                        for posting in self.lookup(key.as_bytes(), false).await? {
-                            let s = posting.segment;
-                            rows[s] = (&first_rows[s] & &second_rows[s]) - posting.rows;
-                        }
-                        pair_rows = Some(rows);
-                    }
-                    found |= &pair_rows.as_ref().unwrap()[segment];
-                    continue;
+            if let [first, second] = phrase.slots[..]
+                && bounds.has(&word_rows[first][segment], &word_rows[second][segment])
+            {
+                if pair_rows.is_none() {
+                    pair_rows = Some(self.pair_rows(phrase, word_rows).await?);
                 }
+                split.found |= &pair_rows.as_ref().unwrap()[segment];
+                continue;
             }
-            unchecked |= rows;
-            unchecked_segments.push(segment);
-            walk_rows += word_rows
+            split.unchecked |= rows;
+            split.unchecked_segments.push(segment);
+            split.walk_rows += word_rows
                 .iter()
                 .map(|rows| rows[segment].len())
                 .sum::<u64>();
         }
-        if unchecked.is_empty() {
-            return Ok(Some(found));
-        }
-        if walk_rows
-            > self
-                .max_walk_rows_per_candidate
-                .saturating_mul(unchecked.len())
-        {
-            return Ok(None);
-        }
+        Ok(split)
+    }
 
+    /// Returns the rows of each segment that have the two words of `phrase`
+    /// next to each other, from their pair term or its complement. Only valid
+    /// in the segments whose [`PairBounds`] have the words.
+    async fn pair_rows(
+        &self,
+        phrase: &Phrase<'_>,
+        word_rows: &[Vec<RoaringBitmap>],
+    ) -> Result<Vec<RoaringBitmap>> {
+        let (first, separator, second) = (phrase.words[0], phrase.gaps[0], phrase.words[1]);
+        let first_rows = &word_rows[phrase.slots[0]];
+        let second_rows = &word_rows[phrase.slots[1]];
+        let key = pair_key(first, separator, second, false);
+        let mut rows = self.rows_by_segment(key.as_bytes()).await?;
+        let key = pair_key(first, separator, second, true);
+        for posting in self.lookup(key.as_bytes(), false).await? {
+            let s = posting.segment;
+            rows[s] = (&first_rows[s] & &second_rows[s]) - posting.rows;
+        }
+        Ok(rows)
+    }
+
+    /// Reads the occurrences of each distinct word of `phrase` in the
+    /// unchecked rows of `split`.
+    async fn read_occurrences(
+        &self,
+        index: &PositionIndex,
+        phrase: &Phrase<'_>,
+        split: &SegmentSplit,
+    ) -> Result<Vec<Occurrences>> {
         let separator_end = SEPARATOR_FIRST_ID + index.separator_count;
-        let mut occurrences_of = Vec::with_capacity(distinct.len());
-        for word in &distinct {
+        let mut occurrences_of = Vec::with_capacity(phrase.distinct.len());
+        for word in &phrase.distinct {
             let postings = self
                 .lookup_in(word.as_bytes(), true, |segment| {
-                    unchecked_segments.contains(&segment)
+                    split.unchecked_segments.contains(&segment)
                 })
                 .await?;
-            occurrences_of.push(occurrences(&postings, &unchecked, separator_end)?);
+            occurrences_of.push(occurrences(&postings, &split.unchecked, separator_end)?);
         }
-        // With distinct words, a start's searches find occurrences of later
-        // words that no other start finds, plus at most one miss, so they
-        // never exceed the occurrences read. Twice that only stops repeated
-        // words, whose searches per start grow with the phrase length.
-        let mut searches_left = 2 * occurrences_of
-            .iter()
-            .map(|occurrences| occurrences.entries.len())
-            .sum::<usize>();
-        for (k, row) in unchecked.iter().enumerate() {
-            let at = |word: usize| occurrences_of[slots[word]].row(k);
-            let mut matched = false;
-            for &(start, separator) in at(0) {
-                if separator != separators[0] {
-                    continue;
-                }
-                matched = true;
-                for i in 1..words.len() {
-                    if searches_left == 0 {
-                        return Ok(None);
-                    }
-                    searches_left -= 1;
-                    let next = start.checked_add(i as u32).and_then(|ordinal| {
-                        at(i)
-                            .binary_search_by_key(&ordinal, |&(ordinal, _)| ordinal)
-                            .ok()
-                    });
-                    if !next.is_some_and(|found| {
-                        i + 1 == words.len() || separators.get(i) == Some(&at(i)[found].1)
-                    }) {
-                        matched = false;
-                        break;
-                    }
-                }
-                if matched {
-                    break;
-                }
-            }
-            if matched {
-                found.insert(row);
-            }
-        }
-        Ok(Some(found))
+        Ok(occurrences_of)
     }
 
     /// Returns the rows of `term` in each segment, empty where it is absent.
@@ -684,6 +737,63 @@ pub(super) fn occurrences(
         return Err(invalid("candidate row without positions"));
     }
     Ok(found)
+}
+
+/// Returns the rows of `rows` that have the words of a phrase at consecutive
+/// ordinals, each but the last followed by its separator in `separators`.
+/// `slots` maps each word to its entry in `occurrences`, which are read for
+/// `rows`. Returns `None` if that takes too many searches.
+fn match_positions(
+    slots: &[usize],
+    separators: &[u32],
+    occurrences: &[Occurrences],
+    rows: &RoaringBitmap,
+) -> Option<RoaringBitmap> {
+    // With distinct words, a start's searches find occurrences of later words
+    // that no other start finds, plus at most one miss, so they never exceed
+    // the occurrences read. Twice that only stops repeated words, whose
+    // searches per start grow with the phrase length.
+    let mut searches_left = 2 * occurrences
+        .iter()
+        .map(|occurrences| occurrences.entries.len())
+        .sum::<usize>();
+    let mut found = RoaringBitmap::new();
+    for (k, row) in rows.iter().enumerate() {
+        let at = |word: usize| occurrences[slots[word]].row(k);
+        for &(start, separator) in at(0) {
+            if separator == separators[0] && follows(start, at, separators, &mut searches_left)? {
+                found.insert(row);
+                break;
+            }
+        }
+    }
+    Some(found)
+}
+
+/// Whether the `i`-th word of a phrase occurs `i` ordinals after `start` for
+/// each word after the first, all but the last followed by its separator.
+/// Returns `None` once `searches_left` runs out.
+fn follows<'a>(
+    start: u32,
+    at: impl Fn(usize) -> &'a [(u32, u32)],
+    separators: &[u32],
+    searches_left: &mut usize,
+) -> Option<bool> {
+    let after = separators[1..].iter().map(Some).chain([None]);
+    for (i, separator) in (1u32..).zip(after) {
+        *searches_left = searches_left.checked_sub(1)?;
+        let Some(ordinal) = start.checked_add(i) else {
+            return Some(false);
+        };
+        let occurrences = at(i as usize);
+        let Ok(found) = occurrences.binary_search_by_key(&ordinal, |&(ordinal, _)| ordinal) else {
+            return Some(false);
+        };
+        if separator.is_some_and(|&separator| occurrences[found].1 != separator) {
+            return Some(false);
+        }
+    }
+    Some(true)
 }
 
 fn decompress(mut frame: &[u8]) -> Result<Vec<u8>> {
