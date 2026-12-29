@@ -249,7 +249,7 @@ fn exact_row_selection(rows: &RoaringBitmap, parquet_meta: &ParquetMetaData) -> 
 /// Rows of a file the reader narrows its read to.
 #[derive(Clone)]
 pub(crate) enum ProvenRows {
-    /// Rows known to match filters the predicate no longer carries.
+    /// Rows known to match the term filters.
     Exact(Arc<RoaringBitmap>),
     /// Rows of which each row group reads only the ones a time-index Top-K
     /// may keep.
@@ -1245,8 +1245,7 @@ impl ParquetReaderBuilder {
         }
 
         // The proven rows answer the term filters; the other indexes narrow
-        // them further. The fulltext appliers of a proven read hold only the
-        // other filters. Empty proven rows rule the file out at once; other
+        // them further. Empty proven rows rule the file out at once; other
         // proven rows wait for the inverted index, which may rule it out
         // before the selection, up to one range per row, is built.
         if let Some(rows) = self.exact_rows()

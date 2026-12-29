@@ -63,7 +63,7 @@ use crate::read::scan_region::aggr::{FileRows, FileSelection, TimeTopKRows};
 use crate::read::scan_region::{ScanInput, ScanRegion, ScanSplitPlan, StreamContext};
 use crate::sst::file::{FileHandle, RegionFileId};
 use crate::sst::parquet::file_range::PreFilterMode;
-use crate::sst::parquet::reader::ReaderMetrics;
+use crate::sst::parquet::reader::{ProvenRows, ReaderMetrics};
 use crate::test_util::{self, CreateRequestBuilder, TestEnv};
 
 /// Takes the statistics split of a scanner under test.
@@ -4162,6 +4162,26 @@ async fn test_metadata_aggr_counts_term_postings() {
             .await,
         FileSelection::Skip
     ));
+    // Pruning ignores NOT, so a Top-K reads just the proven rows of a negated
+    // word, even fewer than it keeps.
+    let negated = ScanRequest {
+        filters: vec![term("error"), Expr::Not(Box::new(term("disk")))],
+        time_topk: Some(TimeTopK {
+            fetch: 10,
+            descending: true,
+        }),
+        ..topk_request.clone()
+    };
+    let topk = TimeTopKRows::new(&input, &negated).unwrap();
+    assert!(matches!(
+        FileRows::TimeTopK(Arc::new(topk))
+            .select(&file, &mut Default::default())
+            .await,
+        FileSelection::Read {
+            rows: Some(ProvenRows::Exact(_)),
+            ..
+        }
+    ));
     let stale_keys = FileHandle::new_with_primary_key_range(
         file.meta_ref().clone(),
         file.file_purger(),
@@ -4466,7 +4486,7 @@ async fn test_metadata_aggr_phrase_in_mixed_files() {
             .select(file, &mut Default::default())
             .await,
         FileSelection::Read {
-            rows: Some(crate::sst::parquet::reader::ProvenRows::Exact(_)),
+            rows: Some(ProvenRows::Exact(_)),
             ..
         }
     ));

@@ -532,11 +532,13 @@ impl TimeTopKRows {
                     descending: self.descending,
                 }))
             }
-            // Pruning keeps the rows that have the words of a phrase apart.
-            Some(rows) if self.decision.terms.has_phrase() => Some(ProvenRows::Exact(rows.clone())),
-            // A file with at most `fetch` proven rows of single words has
-            // nothing to narrow, so it keeps read-ahead and the lazy page
-            // index.
+            // Pruning ignores NOT and keeps the rows that have the words of a
+            // phrase apart.
+            Some(rows) if self.decision.terms.pruning_overreads() => {
+                Some(ProvenRows::Exact(rows.clone()))
+            }
+            // Pruning reads no more than the proven rows of a formula of
+            // single words, and keeps read-ahead and the lazy page index.
             _ => None,
         };
         FileSelection::Read {
@@ -1283,6 +1285,11 @@ impl TermFormula {
             && !options.case_sensitive
             && (options.positions || !self.has_phrase()))
         .then_some(self)
+    }
+
+    /// Whether fulltext pruning keeps rows the postings rule out.
+    fn pruning_overreads(&self) -> bool {
+        !self.negatives.is_empty() || self.has_phrase()
     }
 
     /// Whether a term is a phrase, which only postings with positions decide.
