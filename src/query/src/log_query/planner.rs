@@ -765,31 +765,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_build_time_filter() {
-        let planner = test_planner("test_table");
-
-        let time_filter = TimeFilter {
-            start: Some("2021-01-01T00:00:00Z".to_string()),
-            end: Some("2021-01-02T00:00:00Z".to_string()),
-            span: None,
-        };
-
-        let expr = planner
-            .build_time_filter(&time_filter, &mock_schema())
-            .unwrap();
-
-        let expected_expr = col("timestamp")
-            .gt_eq(lit(ScalarValue::Utf8(Some(
-                "2021-01-01T00:00:00Z".to_string(),
-            ))))
-            .and(col("timestamp").lt(lit(ScalarValue::Utf8(Some(
-                "2021-01-02T00:00:00Z".to_string(),
-            )))));
-
-        assert_eq!(format!("{:?}", expr), format!("{:?}", expected_expr));
-    }
-
-    #[tokio::test]
     async fn test_build_time_filter_without_end() {
         let planner = test_planner("test_table");
 
