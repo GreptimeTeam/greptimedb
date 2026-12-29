@@ -50,6 +50,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use snafu::{OptionExt, ResultExt, ensure};
 use strum::{AsRefStr, IntoStaticStr};
 
+use crate::codec::PrimaryKeyEncoding;
 use crate::logstore::entry;
 use crate::metadata::{
     ColumnMetadata, ConvertTimeRangesSnafu, DecodeProtoSnafu, FlightCodecSnafu,
@@ -1249,8 +1250,21 @@ impl AlterKind {
                     .try_for_each(|col| Self::validate_column_existence(&col.name, metadata))?;
             }
             AlterKind::SyncColumns {
-                column_metadatas, ..
+                column_metadatas,
+                primary_key,
             } => {
+                // Dense keys in existing SSTs must remain a prefix of the new encoding.
+                if metadata.primary_key_encoding == PrimaryKeyEncoding::Dense
+                    && !primary_key.is_empty()
+                {
+                    ensure!(
+                        primary_key.starts_with(&metadata.primary_key),
+                        InvalidRegionRequestSnafu {
+                            region_id: metadata.region_id,
+                            err: "SyncColumns must preserve the existing dense primary key prefix",
+                        }
+                    );
+                }
                 let new_primary_keys = column_metadatas
                     .iter()
                     .filter(|c| c.semantic_type == SemanticType::Tag)
@@ -2587,14 +2601,19 @@ mod tests {
         use api::v1::region::{SyncColumns, alter_request};
         use prost::Message;
 
-        let bytes = include_bytes!("../../../tests/compatibility/wire/sync_columns/legacy.pb");
-        let mut request = SyncColumns::decode(bytes.as_slice()).unwrap();
-        assert_eq!(request.encode_to_vec(), bytes);
-        assert!(request.primary_key.is_empty());
-        for expected in [vec![], vec![2]] {
-            request.primary_key = expected.clone();
-            let kind =
-                AlterKind::try_from(alter_request::Kind::SyncColumns(request.clone())).unwrap();
+        let legacy = include_bytes!("../../../tests/compatibility/wire/sync_columns/legacy.pb");
+        let explicit = include_bytes!("../../../tests/compatibility/wire/sync_columns/explicit.pb");
+        for (bytes, columns, key) in [
+            (legacy.as_slice(), vec![("host", 2)], vec![]),
+            (
+                explicit.as_slice(),
+                vec![("host", 2), ("rack", 3)],
+                vec![3, 2],
+            ),
+        ] {
+            let request = SyncColumns::decode(bytes).unwrap();
+            assert_eq!(request.encode_to_vec(), bytes);
+            let kind = AlterKind::try_from(alter_request::Kind::SyncColumns(request)).unwrap();
             let AlterKind::SyncColumns {
                 column_metadatas,
                 primary_key,
@@ -2602,11 +2621,13 @@ mod tests {
             else {
                 panic!("expected SyncColumns")
             };
-            assert_eq!(primary_key, expected);
-            assert_eq!(column_metadatas.len(), 1);
-            assert_eq!(column_metadatas[0].column_id, 2);
-            assert_eq!(column_metadatas[0].column_schema.name, "host");
-            assert_eq!(column_metadatas[0].semantic_type, SemanticType::Tag);
+            assert_eq!(primary_key, key);
+            assert_eq!(column_metadatas.len(), columns.len());
+            for (column, (name, id)) in column_metadatas.iter().zip(columns) {
+                assert_eq!(column.column_schema.name, name);
+                assert_eq!(column.column_id, id);
+                assert_eq!(column.semantic_type, SemanticType::Tag);
+            }
         }
     }
 
@@ -3777,6 +3798,23 @@ mod tests {
         let mut metadata = new_metadata();
         metadata.schema_version = 1;
         request.validate(&metadata).unwrap();
+    }
+
+    #[test]
+    fn test_sync_columns_dense_key_prefix() {
+        let metadata = new_metadata();
+        let mut columns = metadata.column_metadatas.clone();
+        let mut tag = metadata.column_by_name("tag_0").unwrap().clone();
+        tag.column_id = 5;
+        tag.column_schema.name = "tag_1".into();
+        columns.push(tag);
+        for (primary_key, valid) in [(vec![], true), (vec![2, 5], true), (vec![5, 2], false)] {
+            let kind = AlterKind::SyncColumns {
+                column_metadatas: columns.clone(),
+                primary_key,
+            };
+            assert_eq!(kind.validate(&metadata).is_ok(), valid);
+        }
     }
 
     #[test]

@@ -493,6 +493,21 @@ async fn check_sync_columns_primary_key_order(flat_format: bool, explicit_primar
         column_id: 4,
     });
     let primary_key = if explicit_primary_key {
+        let err = engine
+            .handle_request(
+                region_id,
+                RegionRequest::Alter(RegionAlterRequest {
+                    kind: AlterKind::SyncColumns {
+                        column_metadatas: metadata.column_metadatas.clone(),
+                        primary_key: vec![3, 0],
+                    },
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(StatusCode::InvalidArguments, err.status_code());
+        assert_sync_columns_readable(&engine, region_id, &metadata, &before).await;
+
         let first = metadata.column_index_by_id(0).unwrap();
         let second = metadata.column_index_by_id(3).unwrap();
         if first < second {

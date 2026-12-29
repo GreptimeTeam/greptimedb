@@ -9,3 +9,15 @@ echo 'column_defs { column_def { name: "host" data_type: STRING semantic_type: T
   protoc -I "$PROTO_ROOT" --encode=greptime.v1.region.SyncColumns greptime/v1/region/server.proto > legacy.pb
 cargo nextest run -p store-api -E 'test(test_sync_columns_wire)'
 ```
+
+The explicit fixture uses greptime-proto revision
+`dac8ca8ef427d579150fa6168a3e0abd1f0ef289`. Its key order differs from schema
+order. Set `PROTO_ROOT` to that revision's proto directory.
+
+```sh
+protoc -I "$PROTO_ROOT" --encode=greptime.v1.region.SyncColumns greptime/v1/region/server.proto > explicit.pb <<'PROTO'
+column_defs { column_def { name: "host" data_type: STRING semantic_type: TAG } column_id: 2 }
+column_defs { column_def { name: "rack" data_type: STRING semantic_type: TAG } column_id: 3 }
+primary_key: [3, 2]
+PROTO
+```
