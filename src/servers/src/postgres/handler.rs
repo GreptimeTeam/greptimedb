@@ -126,10 +126,11 @@ impl SimpleQueryHandler for PostgresServerHandlerInner {
                 // Resolve every COPY OUT format before anything runs: an
                 // unsupported one must fail the whole batch here, not only
                 // its own statement after the rest of the batch executed.
+                let sole_statement_sql = (statements.len() == 1).then_some(query);
                 let mut queries = Vec::with_capacity(statements.len());
                 for statement in statements {
                     queries.push((
-                        statement_to_query(statement),
+                        statement_to_query(statement, sole_statement_sql),
                         copy_to_stdout_format(statement)?,
                     ));
                 }
@@ -197,7 +198,8 @@ impl PostgresServerHandlerInner {
     }
 }
 
-fn statement_to_query(statement: &SqlParserStatement) -> String {
+/// `sole_statement_sql` is the original SQL when it holds only `statement`.
+fn statement_to_query(statement: &SqlParserStatement, sole_statement_sql: Option<&str>) -> String {
     // `copy_to_stdout_format` has resolved the options. GreptimeDB's parser
     // only skips `[WITH] (...)` after STDOUT, and sqlparser does not round-trip
     // every option value, so the reparsed query carries none of them.
@@ -220,6 +222,12 @@ fn statement_to_query(statement: &SqlParserStatement) -> String {
             legacy_options.clear();
         }
         return statement.to_string();
+    }
+    // sqlparser keeps only the words of a SHOW it does not know, e.g. `SHOW FLOWS LIKE 'f%'` loses the pattern.
+    if let SqlParserStatement::ShowVariable { .. } = statement
+        && let Some(sql) = sole_statement_sql
+    {
+        return sql.to_string();
     }
     if let SqlParserStatement::ShowVariable { variable } = statement
         && variable.len() > 1
@@ -529,7 +537,7 @@ impl QueryParser for DefaultQueryParser {
             }
             let first_stmt = statements.remove(0);
             let format = copy_to_stdout_format(&first_stmt)?;
-            (statement_to_query(&first_stmt), format)
+            (statement_to_query(&first_stmt, Some(sql)), format)
         } else {
             // bypass the error: it can run into error because of different
             // versions of sqlparser
@@ -991,6 +999,7 @@ fn copy_to_stdout_format(statement: &SqlParserStatement) -> PgWireResult<Option<
 #[cfg(test)]
 mod tests {
     use datafusion_pg_catalog::sql::PostgresCompatibilityParser;
+    use sql::statements::show::ShowKind;
 
     use super::*;
     use crate::postgres::copy_out::DelimitedOptions;
@@ -1211,7 +1220,7 @@ mod tests {
                 copy_to_stdout_format(&statement).unwrap().is_some(),
                 "{sql}"
             );
-            let query = statement_to_query(&statement);
+            let query = statement_to_query(&statement, None);
             let statements = ParserContext::create_with_dialect(
                 &query,
                 &PostgreSqlDialect {},
@@ -1222,6 +1231,32 @@ mod tests {
             assert!(
                 matches!(statements[0], Statement::Query(_)),
                 "{sql} -> {query}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_show_flows_like_keeps_its_pattern() {
+        for sql in ["SHOW FLOWS LIKE 'f%'", "SHOW FLOW STATUS LIKE 'f%'"] {
+            let statement = PostgresCompatibilityParser::new()
+                .parse(sql)
+                .unwrap()
+                .remove(0);
+            let query = statement_to_query(&statement, Some(sql));
+            let statements = ParserContext::create_with_dialect(
+                &query,
+                &PostgreSqlDialect {},
+                ParseOptions::default(),
+            )
+            .unwrap_or_else(|e| panic!("{sql} -> {query}: {e}"));
+            let kind = match &statements[..] {
+                [Statement::ShowFlows(show)] => &show.kind,
+                [Statement::ShowFlowStatus(show)] => &show.kind,
+                other => panic!("{sql} -> {query}: {other:?}"),
+            };
+            assert!(
+                matches!(kind, ShowKind::Like(pattern) if pattern.value == "f%"),
+                "{sql} -> {query}: {kind:?}"
             );
         }
     }
