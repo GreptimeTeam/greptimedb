@@ -865,7 +865,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         }
         // A retry that the region refuses again keeps itself.
         for request in work.retries {
-            self.handle_rebuild_index_inner(request, OptionOutputTx::new(None), true)
+            self.admit_index(request, OptionOutputTx::new(None), true)
                 .await;
         }
         if work.backfill {

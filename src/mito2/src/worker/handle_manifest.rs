@@ -42,9 +42,7 @@ use crate::metrics::{EDIT_STAGE_ELAPSED, NARTHEX_INGEST_PAIRS};
 use crate::region::opener::{sanitize_region_options, version_builder_from_manifest_fields};
 use crate::region::options::RegionOptions;
 use crate::region::version::VersionControlRef;
-use crate::region::{
-    Admission, LeaderMode, LeaderState, MitoRegionRef, RegionState, parse_partition_expr,
-};
+use crate::region::{LeaderMode, LeaderState, MitoRegionRef, RegionState, parse_partition_expr};
 use crate::request::{
     BackgroundNotify, BuildIndexRequest, DiscardUnflushedResult, OptionOutputTx,
     RegionChangeResult, RegionEditKind, RegionEditOutcome, RegionEditRequest, RegionEditResult,
@@ -224,36 +222,28 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 }
 
 impl<S: LogStore> RegionWorkerLoop<S> {
-    fn is_edit_without_staging_binding(request: &RegionEditRequest) -> bool {
-        request.staging_partition_expr.is_none()
-    }
-
-    /// Handles an incoming or previously admitted edit and reports whether the queue can continue draining.
-    pub(crate) fn handle_region_edit(
-        &mut self,
+    /// Rechecks the staging binding before admission and again when the edit resumes.
+    pub(crate) fn validate_region_edit(
+        &self,
+        region: &MitoRegionRef,
         request: RegionEditRequest,
-        already_admitted: bool,
-    ) -> RegionEditDispatch {
+    ) -> Option<(RegionEditRequest, Option<SequenceNumber>)> {
         let region_id = request.region_id;
-        let Some(region) = self.regions.get_region(region_id) else {
-            request
-                .waiters
-                .reply_with(|| RegionNotFoundSnafu { region_id }.fail());
-            return RegionEditDispatch::Rejected;
-        };
-
         // Unbound imports and direct ingestion cannot publish into a discardable staging manifest.
-        if Self::is_edit_without_staging_binding(&request) && region.in_staging_session() {
+        if request.staging_partition_expr.is_none() && region.in_staging_session() {
             request
                 .waiters
                 .reply_with(|| RejectWriteInStagingSnafu { region_id }.fail());
-            return RegionEditDispatch::Rejected;
+            return None;
         }
 
         // A close-time flush ends with the region removed. A close that left staging keeps the
         // region writable until then, so an edit meant for staging would run as a normal edit.
         if self.flush_scheduler.has_close_time_flush(region_id) {
-            return reject_busy_edit(request);
+            request
+                .waiters
+                .reply_with(|| RegionBusySnafu { region_id }.fail());
+            return None;
         }
 
         // A close may have abandoned the staging this edit belongs to, even if its flush failed.
@@ -270,7 +260,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     }
                     .fail()
                 });
-                return RegionEditDispatch::Rejected;
+                return None;
             }
             import_sequence = info.and_then(|info| info.import_sequence);
         }
@@ -278,28 +268,17 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         #[cfg(test)]
         super::staging_binding_pause::pause_before_writability_check(region_id);
 
-        match self.edit_admission(&region, already_admitted) {
-            Admission::Proceed => {}
-            Admission::Enqueue => {
-                return match self.request_queue.enqueue_edit(request) {
-                    Ok(()) => RegionEditDispatch::Queued,
-                    Err(request) => reject_busy_edit(request),
-                };
-            }
-            Admission::Reject(err) => {
-                let source = Arc::new(err);
-                request
-                    .waiters
-                    .reply_with(|| Err(source.clone()).context(EditRegionSnafu { region_id }));
-                return RegionEditDispatch::Rejected;
-            }
-        }
+        Some((request, import_sequence))
+    }
 
-        if !already_admitted {
-            EDIT_STAGE_ELAPSED
-                .with_label_values(&["region_queue"])
-                .observe(0.0);
-        }
+    /// Starts a validated edit or completes it synchronously.
+    pub(crate) fn handle_region_edit(
+        &mut self,
+        region: MitoRegionRef,
+        request: RegionEditRequest,
+        import_sequence: Option<SequenceNumber>,
+    ) -> RegionEditDispatch {
+        let region_id = request.region_id;
         let prepare = EDIT_STAGE_ELAPSED
             .with_label_values(&["prepare"])
             .start_timer();
@@ -734,14 +713,6 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             region_id, version.metadata, version.options, options_changed,
         );
     }
-}
-
-fn reject_busy_edit(request: RegionEditRequest) -> RegionEditDispatch {
-    let region_id = request.region_id;
-    request
-        .waiters
-        .reply_with(|| RegionBusySnafu { region_id }.fail());
-    RegionEditDispatch::Rejected
 }
 
 /// Prepares the edit and returns the newly ingested Parquet bytes to count after publication.

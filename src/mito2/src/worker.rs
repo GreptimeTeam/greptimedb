@@ -1934,8 +1934,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 self.handle_index_build_stopped(region_id, req).await
             }
             BackgroundNotify::IndexBuildRetry(req) => {
-                self.handle_rebuild_index_inner(req, OptionOutputTx::new(None), true)
-                    .await;
+                self.admit_index(req, OptionOutputTx::new(None), true).await;
             }
             BackgroundNotify::CompactionFinished(req) => {
                 self.handle_compaction_finished(region_id, req).await
@@ -1967,7 +1966,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     return;
                 }
                 // The parent already owns its turn. Its child cannot queue behind it.
-                self.handle_region_edit(request, true);
+                self.resume_edit(request);
             }
             BackgroundNotify::ApplyStagingFinished(origin) => {
                 if stale(&origin.manifest_ctx) {

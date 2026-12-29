@@ -18,13 +18,15 @@
 //! request. Stalled writes have their own retry triggers and memory accounting.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 use common_telemetry::debug;
+use snafu::ResultExt;
 use store_api::logstore::LogStore;
 use store_api::storage::RegionId;
 use tokio::sync::oneshot;
 
-use crate::error::{RegionBusySnafu, RegionNotFoundSnafu};
+use crate::error::{EditRegionSnafu, RegionBusySnafu, RegionNotFoundSnafu};
 use crate::manifest::action::WalRecoveryEdit;
 use crate::metrics::EDIT_STAGE_ELAPSED;
 use crate::region::{Admission, MitoRegionRef, RegionAction};
@@ -33,6 +35,7 @@ use crate::request::{
     SenderDdlRequest,
 };
 use crate::sst::file;
+use crate::sst::index::IndexBuildType;
 use crate::worker::handle_manifest::RegionEditDispatch;
 use crate::worker::{RegionWorkerLoop, handle_close};
 
@@ -104,7 +107,7 @@ impl RegionRequestQueue {
 
     /// A schema change may finish after the build has already read its input.
     /// Keeps the original reason and waiters until the worker can reselect the files.
-    pub(crate) fn enqueue_index(&mut self, request: BuildIndexRequest, is_retry: bool) {
+    fn enqueue_index(&mut self, request: BuildIndexRequest, is_retry: bool) {
         self.regions
             .entry(request.region_id)
             .or_default()
@@ -112,7 +115,7 @@ impl RegionRequestQueue {
     }
 
     /// Keeps the original operation ahead of later arrivals while its task runs.
-    pub(crate) fn wait_for_task(&mut self, ddl: SenderDdlRequest) -> DdlWaiter {
+    fn wait_for_task(&mut self, ddl: SenderDdlRequest) -> DdlWaiter {
         let queue = self.regions.entry(ddl.region_id).or_default();
         let (waiter, request, ready) = DdlWaiter::split(ddl);
         queue.push_front(PendingRequest::Waiting(request, ready));
@@ -157,10 +160,7 @@ impl RegionRequestQueue {
     }
 
     /// Queues an edit against its own per-region limit before batching.
-    pub(crate) fn enqueue_edit(
-        &mut self,
-        edit: RegionEditRequest,
-    ) -> Result<(), RegionEditRequest> {
+    fn enqueue_edit(&mut self, edit: RegionEditRequest) -> Result<(), RegionEditRequest> {
         let queue = self.regions.entry(edit.region_id).or_default();
         if queue
             .iter()
@@ -407,6 +407,57 @@ impl<S> RegionWorkerLoop<S> {
             Admission::Enqueue => RegionBusySnafu { region_id: id }.fail(),
         }
     }
+
+    /// Handles an index build request that is not a retry. Returns true if the state of the
+    /// registered region stopped it before it scheduled every build.
+    pub(crate) async fn handle_rebuild_index(
+        &mut self,
+        request: BuildIndexRequest,
+        sender: OptionOutputTx,
+    ) -> bool {
+        self.admit_index(request, sender, false).await
+    }
+
+    /// Handles an index build request, a retry if `is_retry`. Returns true if the state of the
+    /// registered region stopped it before it scheduled every build.
+    pub(crate) async fn admit_index(
+        &mut self,
+        request: BuildIndexRequest,
+        mut sender: OptionOutputTx,
+        is_retry: bool,
+    ) -> bool {
+        let region_id = request.region_id;
+        // A retry has no caller to try again, so each check of the region's state below that
+        // refuses one keeps it until the region is a writable leader with its Leader lease.
+        let Some(region) = self.regions.get_region_or(region_id, &mut sender) else {
+            return false;
+        };
+        let action = match request.build_type {
+            IndexBuildType::Flush | IndexBuildType::Compact => RegionAction::BackgroundIndex,
+            _ => RegionAction::BuildIndex,
+        };
+        match region.state().admission(region_id, action) {
+            Admission::Proceed => {}
+            Admission::Enqueue if is_retry || action == RegionAction::BackgroundIndex => {
+                self.request_queue.enqueue_index(request, is_retry);
+                return false;
+            }
+            Admission::Enqueue => {
+                sender.send(RegionBusySnafu { region_id }.fail());
+                return true;
+            }
+            Admission::Reject(err) => {
+                if is_retry {
+                    self.keep_index_build_retry(request);
+                } else {
+                    sender.send(Err(err));
+                }
+                return true;
+            }
+        }
+        self.execute_index_build(region, request, sender, is_retry)
+            .await
+    }
 }
 
 impl<S: LogStore> RegionWorkerLoop<S> {
@@ -446,16 +497,60 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             || (request.staging_partition_expr.is_none()
                 && self.request_queue.has_enter_staging(id))
         {
-            request
-                .waiters
-                .reply_with(|| RegionBusySnafu { region_id: id }.fail());
+            reject_busy_edit(request);
             return;
         }
-        self.handle_region_edit(request, false);
+        self.dispatch_edit(request, false);
     }
 
-    /// A resumed edit and a staging child already own their turn.
-    pub(crate) fn edit_admission(&self, region: &MitoRegionRef, admitted: bool) -> Admission {
+    /// A queued edit or a staging child already owns its turn.
+    pub(crate) fn resume_edit(&mut self, request: RegionEditRequest) -> RegionEditDispatch {
+        self.dispatch_edit(request, true)
+    }
+
+    fn dispatch_edit(
+        &mut self,
+        request: RegionEditRequest,
+        already_admitted: bool,
+    ) -> RegionEditDispatch {
+        let region_id = request.region_id;
+        let Some(region) = self.regions.get_region(region_id) else {
+            request
+                .waiters
+                .reply_with(|| RegionNotFoundSnafu { region_id }.fail());
+            return RegionEditDispatch::Rejected;
+        };
+
+        let Some((request, import_sequence)) = self.validate_region_edit(&region, request) else {
+            return RegionEditDispatch::Rejected;
+        };
+
+        match self.edit_admission(&region, already_admitted) {
+            Admission::Proceed => {}
+            Admission::Enqueue => {
+                return match self.request_queue.enqueue_edit(request) {
+                    Ok(()) => RegionEditDispatch::Queued,
+                    Err(request) => reject_busy_edit(request),
+                };
+            }
+            Admission::Reject(err) => {
+                let source = Arc::new(err);
+                request
+                    .waiters
+                    .reply_with(|| Err(source.clone()).context(EditRegionSnafu { region_id }));
+                return RegionEditDispatch::Rejected;
+            }
+        }
+
+        if !already_admitted {
+            EDIT_STAGE_ELAPSED
+                .with_label_values(&["region_queue"])
+                .observe(0.0);
+        }
+        self.handle_region_edit(region, request, import_sequence)
+    }
+
+    fn edit_admission(&self, region: &MitoRegionRef, admitted: bool) -> Admission {
         let id = region.region_id;
         match region.state().admission(id, RegionAction::Edit) {
             Admission::Proceed if !admitted && self.has_pending_work(id) => Admission::Enqueue,
@@ -612,7 +707,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             }
             match self.request_queue.pop_next(region_id) {
                 Some(PendingRequest::Index { request, is_retry }) => {
-                    self.handle_rebuild_index_inner(request, OptionOutputTx::none(), is_retry)
+                    self.admit_index(request, OptionOutputTx::none(), is_retry)
                         .await;
                 }
                 Some(PendingRequest::Ddl(ddl)) => {
@@ -623,7 +718,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 }
                 Some(PendingRequest::Edit(request)) => {
                     // Synchronous completions and rejections have no notification to resume the queue.
-                    match self.handle_region_edit(request, true) {
+                    match self.resume_edit(request) {
                         RegionEditDispatch::Started | RegionEditDispatch::Queued => return,
                         RegionEditDispatch::Completed | RegionEditDispatch::Rejected => continue,
                     }
@@ -633,6 +728,14 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             }
         }
     }
+}
+
+fn reject_busy_edit(request: RegionEditRequest) -> RegionEditDispatch {
+    let region_id = request.region_id;
+    request
+        .waiters
+        .reply_with(|| RegionBusySnafu { region_id }.fail());
+    RegionEditDispatch::Rejected
 }
 
 #[cfg(test)]
