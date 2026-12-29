@@ -2409,7 +2409,7 @@ mod tests {
     #[test]
     fn test_flattened_old_edit_ignores_owner() {
         #[derive(Serialize, Deserialize)]
-        struct OldWalRecoveryEdit {
+        struct OldRegionEditWithWalRecovery {
             #[serde(flatten)]
             edit: OldRegionEdit,
             #[serde(flatten)]
@@ -2425,7 +2425,7 @@ mod tests {
             ..without_owner.clone()
         };
         let json = serde_json::to_string(&with_owner).unwrap();
-        let old_edit: OldWalRecoveryEdit = serde_json::from_str(&json).unwrap();
+        let old_edit: OldRegionEditWithWalRecovery = serde_json::from_str(&json).unwrap();
         assert_eq!(old_edit.wal_recovery, without_owner.wal_recovery);
         let old_json = serde_json::to_string(&old_edit).unwrap();
         let edit: RegionEdit = serde_json::from_str(&old_json).unwrap();
