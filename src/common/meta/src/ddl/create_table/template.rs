@@ -21,6 +21,7 @@ use api::v1::{ColumnDataType, ColumnDef, CreateTableExpr, SemanticType};
 use common_catalog::consts::{MITO_ENGINE, MITO2_ENGINE};
 use common_telemetry::warn;
 use snafu::{OptionExt, ResultExt};
+use store_api::metadata::ColumnMetadata;
 use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME, LOGICAL_TABLE_METADATA_KEY,
     METRIC_ASSIGNED_COLUMN_IDS_KEY, PRIMARY_KEY_ENCODING,
@@ -101,23 +102,7 @@ pub fn build_template_from_raw_table_info_for_physical_table(
         &table_info.meta.primary_key_indices,
         &name_to_ids,
     )?;
-    let column_defs = column_metadatas
-        .iter()
-        .map(|c| {
-            let column_def =
-                try_as_column_def(&c.column_schema, c.semantic_type == SemanticType::Tag).context(
-                    error::ConvertColumnDefSnafu {
-                        column: &c.column_schema.name,
-                    },
-                )?;
-            let region_column_def = RegionColumnDef {
-                column_def: Some(column_def),
-                column_id: c.column_id,
-            };
-
-            Ok(region_column_def)
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let column_defs = build_region_column_defs(&column_metadatas)?;
     // Preserve the order of primary key indices as defined in the original table info.
     let primary_key = table_info
         .meta
@@ -139,6 +124,27 @@ pub fn build_template_from_raw_table_info_for_physical_table(
     };
 
     Ok(template)
+}
+
+/// Converts physical columns to region definitions in the supplied order.
+pub(crate) fn build_region_column_defs<'a>(
+    column_metadatas: impl IntoIterator<Item = &'a ColumnMetadata>,
+) -> Result<Vec<RegionColumnDef>> {
+    column_metadatas
+        .into_iter()
+        .map(|c| {
+            let column_def =
+                try_as_column_def(&c.column_schema, c.semantic_type == SemanticType::Tag).context(
+                    error::ConvertColumnDefSnafu {
+                        column: &c.column_schema.name,
+                    },
+                )?;
+            Ok(RegionColumnDef {
+                column_def: Some(column_def),
+                column_id: c.column_id,
+            })
+        })
+        .collect()
 }
 
 pub(crate) fn build_template(create_table_expr: &CreateTableExpr) -> Result<CreateRequest> {
