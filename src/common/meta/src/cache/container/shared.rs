@@ -14,55 +14,68 @@
 
 //! Batches ready cache misses across callers without a collection timer.
 
-use std::collections::{HashMap, VecDeque};
-use std::hash::Hash;
+use std::collections::VecDeque;
 use std::num::NonZeroU16;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use common_cache::batch::BatchSender;
 use futures::FutureExt;
-use futures::future::try_join_all;
-use snafu::{OptionExt, ResultExt};
-use tokio::sync::{Semaphore, watch};
+use futures::channel::oneshot;
+use futures::future::BoxFuture;
+use snafu::OptionExt;
+use tokio::sync::Semaphore;
 
-use crate::cache::container::{BatchInitializer, CacheLoader};
+use super::Initializer;
 use crate::error::{self, Error, Result};
 
 const BATCH_SIZE: usize = 128;
 
-type Reply<V> = Option<std::result::Result<Option<V>, Arc<Error>>>;
+/// Returns one result per key in input order, or an error for the whole RPC.
+pub(crate) type SharedBatchInitializer<K, V> =
+    Arc<dyn Fn(Vec<K>) -> BoxFuture<'static, Result<Vec<Result<Option<V>>>>> + Send + Sync>;
+
+type BatchReply<V> = oneshot::Sender<Result<Option<V>>>;
 
 struct State<K, V> {
-    pending: HashMap<K, watch::Sender<Reply<V>>>,
-    queue: VecDeque<(K, watch::Sender<Reply<V>>)>,
+    queue: VecDeque<(K, BatchReply<V>)>,
     workers: usize,
 }
 
-/// The map holds only unfinished work. Moka owns all values and serializes
-/// publication with invalidation, including for keys that hit while queued.
+/// Only Moka's active initializers enqueue reads. Workers never access the cache.
 pub(super) struct SharedBatchLoader<K, V> {
-    loader: Arc<CacheLoader<K, V>>,
-    init: BatchInitializer<K, V>,
+    point: Initializer<K, V>,
+    batch: SharedBatchInitializer<K, V>,
     state: Mutex<State<K, V>>,
     slots: Semaphore,
     concurrency: usize,
 }
 
-impl<K, V> SharedBatchLoader<K, V>
-where
-    K: Clone + Eq + Hash + Send + Sync + 'static,
-    V: Clone + Send + Sync + 'static,
-{
+// Reserve one worker slot for an uncontended read. If it is
+// cancelled, queued reads must still make progress even at concurrency one.
+struct InlineReadGuard<'a, K: Send + 'static, V: Send + 'static>(&'a Arc<SharedBatchLoader<K, V>>);
+
+impl<K: Send + 'static, V: Send + 'static> Drop for InlineReadGuard<'_, K, V> {
+    fn drop(&mut self) {
+        let mut state = self.0.state();
+        if state.queue.is_empty() {
+            state.workers -= 1;
+        } else {
+            common_runtime::spawn_global(self.0.clone().drain());
+        }
+    }
+}
+
+impl<K: Send + 'static, V: Send + 'static> SharedBatchLoader<K, V> {
     pub(super) fn new(
-        loader: Arc<CacheLoader<K, V>>,
-        init: BatchInitializer<K, V>,
+        point: Initializer<K, V>,
+        batch: SharedBatchInitializer<K, V>,
         concurrency: NonZeroU16,
     ) -> Arc<Self> {
         let concurrency = usize::from(concurrency.get());
         Arc::new(Self {
-            loader,
-            init,
+            point,
+            batch,
             state: Mutex::new(State {
-                pending: HashMap::new(),
                 queue: VecDeque::new(),
                 workers: 0,
             }),
@@ -75,91 +88,81 @@ where
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(super) fn clear(&self) {
-        self.state().pending.clear();
+    fn try_start_inline_read(self: &Arc<Self>) -> Option<InlineReadGuard<'_, K, V>> {
+        let mut state = self.state();
+        if state.workers != 0 {
+            return None;
+        }
+        state.workers = 1;
+        Some(InlineReadGuard(self))
     }
 
-    pub(super) fn invalidate(&self, key: &K) {
-        self.state().pending.remove(key);
+    pub(super) async fn load(self: &Arc<Self>, key: &K) -> Result<Option<V>>
+    where
+        K: Clone + Sync,
+    {
+        if let Some(_read) = self.try_start_inline_read() {
+            return (self.point)(key).await;
+        }
+        let (reply, receiver) = oneshot::channel();
+        self.enqueue(std::iter::once((key.clone(), reply))).await;
+        receiver.await.ok().context(error::UnexpectedSnafu {
+            err_msg: "Cache batch reply dropped",
+        })?
     }
 
-    pub(super) async fn load(
+    pub(super) fn queued_initializer(
+        requests: BatchSender<K, Result<Option<V>>>,
+    ) -> Initializer<K, V>
+    where
+        K: Clone + Sync,
+    {
+        Arc::new(move |key| {
+            let requests = requests.clone();
+            Box::pin(async move {
+                requests
+                    .request(key.clone())
+                    .await
+                    .context(error::UnexpectedSnafu {
+                        err_msg: "Cache batch reply dropped",
+                    })?
+            })
+        })
+    }
+
+    pub(super) async fn submit(self: &Arc<Self>, keys: Vec<K>, replies: Vec<BatchReply<V>>) {
+        if keys.len() <= BATCH_SIZE
+            && let Some(_read) = self.try_start_inline_read()
+        {
+            self.load_batch(keys, replies).await;
+        } else {
+            self.enqueue(keys.into_iter().zip(replies)).await;
+        }
+    }
+
+    async fn enqueue(
         self: &Arc<Self>,
-        keys: &[K],
-        indices: &[usize],
-        values: &mut [Option<V>],
-    ) -> Result<()> {
-        let mut replies = Vec::with_capacity(indices.len());
-        for chunk in indices.chunks(BATCH_SIZE) {
-            let mut misses = Vec::new();
-            {
-                let state = self.state();
-                for &index in chunk {
-                    let key = &keys[index];
-                    if let Some(tx) = state.pending.get(key) {
-                        replies.push((index, tx.subscribe()));
-                    } else {
-                        misses.push((index, key));
-                    }
-                }
-            }
-            if misses.is_empty() {
-                continue;
-            }
-            let mut permits = self
-                .slots
-                .acquire_many(misses.len() as u32)
-                .await
-                .ok()
-                .context(error::UnexpectedSnafu {
-                    err_msg: "Cache batch queue closed",
-                })?;
+        mut requests: impl ExactSizeIterator<Item = (K, BatchReply<V>)>,
+    ) {
+        while requests.len() > 0 {
+            let count = requests.len().min(BATCH_SIZE);
+            // The semaphore is private and never closed.
+            let Ok(permits) = self.slots.acquire_many(count as u32).await else {
+                return;
+            };
             let mut state = self.state();
-            let mut added = 0;
-            for (index, key) in misses {
-                let receiver = if let Some(tx) = state.pending.get(key) {
-                    tx.subscribe()
-                } else {
-                    let (tx, rx) = watch::channel(None);
-                    state.pending.insert(key.clone(), tx.clone());
-                    state.queue.push_back((key.clone(), tx));
-                    added += 1;
-                    rx
-                };
-                replies.push((index, receiver));
-            }
-            // Only new keys occupy slots, until a worker takes them.
-            if let Some(queued) = permits.split(added) {
-                queued.forget();
-            }
-            if added > 0 && state.workers < self.concurrency {
+            state.queue.extend(requests.by_ref().take(count));
+            permits.forget();
+            if state.workers < self.concurrency {
                 state.workers += 1;
                 common_runtime::spawn_global(self.clone().drain());
             }
         }
-        for (index, value) in try_join_all(replies.into_iter().map(|(index, mut rx)| async move {
-            rx.changed().await.ok().context(error::UnexpectedSnafu {
-                err_msg: "Cache batch reply dropped",
-            })?;
-            let value = rx
-                .borrow()
-                .clone()
-                .context(error::UnexpectedSnafu {
-                    err_msg: "Cache batch reply missing",
-                })?
-                .context(error::GetCacheSnafu)?;
-            Ok::<_, Error>((index, value))
-        }))
-        .await?
-        {
-            values[index] = value;
-        }
-        Ok(())
     }
 
     async fn drain(self: Arc<Self>) {
         loop {
-            let (keys, senders): (Vec<_>, Vec<_>) = {
+            let (keys, replies): (Vec<_>, Vec<_>) = {
                 let mut state = self.state();
                 let count = state.queue.len().min(BATCH_SIZE);
                 if count == 0 {
@@ -167,44 +170,49 @@ where
                     return;
                 }
                 self.slots.add_permits(count);
-                state.queue.drain(..count).unzip()
+                state
+                    .queue
+                    .drain(..count)
+                    .filter(|(_, reply)| !reply.is_canceled())
+                    .unzip()
             };
-            let mut values = vec![None; keys.len()];
-            let load = async {
-                if let [key] = keys.as_slice() {
-                    values[0] = self
-                        .loader
-                        .get_by_ref_with(key, self.loader.initializer.clone())
-                        .await?;
-                    Ok(())
-                } else {
-                    self.loader
-                        .load_batch(&keys, 0..keys.len(), &self.init, &mut values)
-                        .await
+            if !keys.is_empty() {
+                self.load_batch(keys, replies).await;
+            }
+        }
+    }
+
+    async fn load_batch(&self, keys: Vec<K>, replies: Vec<BatchReply<V>>) {
+        let load = async {
+            if let [key] = keys.as_slice() {
+                Ok(vec![(self.point)(key).await])
+            } else {
+                (self.batch)(keys).await
+            }
+        };
+        // A panicking initializer must not strand the worker slot or its waiters.
+        let result = std::panic::AssertUnwindSafe(load)
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|_| {
+                error::UnexpectedSnafu {
+                    err_msg: "Cache batch initializer panicked",
                 }
-            };
-            // A panicking initializer must not strand the worker slot or its waiters.
-            let result = std::panic::AssertUnwindSafe(load)
-                .catch_unwind()
-                .await
-                .unwrap_or_else(|_| {
-                    error::UnexpectedSnafu {
-                        err_msg: "Cache batch initializer panicked",
-                    }
-                    .fail()
-                })
-                .map_err(Arc::new);
-            let mut state = self.state();
-            for ((key, tx), value) in keys.into_iter().zip(senders).zip(values) {
-                // A post-invalidation reader may already own a new load.
-                if state
-                    .pending
-                    .get(&key)
-                    .is_some_and(|current| current.same_channel(&tx))
-                {
-                    state.pending.remove(&key);
+                .fail()
+            });
+        match result {
+            Ok(values) => {
+                for (reply, value) in replies.into_iter().zip(values) {
+                    let _ = reply.send(value);
                 }
-                let _ = tx.send(Some(result.clone().map(|()| value)));
+            }
+            Err(err) => {
+                let source = Arc::new(err);
+                for reply in replies {
+                    let _ = reply.send(Err(Error::GetCache {
+                        source: source.clone(),
+                    }));
+                }
             }
         }
     }

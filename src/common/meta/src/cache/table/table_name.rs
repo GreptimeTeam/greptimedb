@@ -67,11 +67,10 @@ pub fn new_table_name_cache_with_concurrency(
                             )
                         })
                         .collect();
-                    let ids = manager.batch_get(keys).await?;
-                    Ok(names
-                        .into_iter()
-                        .zip(ids)
-                        .filter_map(|(name, id)| id.map(|id| (name, id.table_id())))
+                    Ok(manager
+                        .batch_get_results(keys)
+                        .await?
+                        .map(|result| result.map(|id| id.map(|id| id.table_id())))
                         .collect())
                 })
             }),
@@ -114,6 +113,97 @@ mod tests {
     use super::*;
     use crate::kv_backend::memory::MemoryKvBackend;
     use crate::kv_backend::txn::TxnService;
+
+    #[tokio::test]
+    async fn test_shared_table_name_lookups_isolate_misses_and_decode_errors() {
+        use futures::future::BoxFuture;
+        use tokio::sync::mpsc;
+
+        use crate::key::table_name::TableNameValue;
+        use crate::key::{MetadataKey, MetadataValue};
+        use crate::kv_backend::test_util::MockKvBackendBuilder;
+        use crate::rpc::KeyValue;
+        use crate::rpc::store::{BatchGetRequest, BatchGetResponse, RangeRequest, RangeResponse};
+
+        let (send, mut points) = mpsc::unbounded_channel();
+        let (observed, mut batches) = mpsc::unbounded_channel();
+        let bad = TableNameKey::new("greptime", "public", "bad").to_bytes();
+        let backend = MockKvBackendBuilder::default()
+            .range_async_fn(Arc::new(
+                move |req: RangeRequest| -> BoxFuture<'static, error::Result<RangeResponse>> {
+                    let (release, gate) = tokio::sync::oneshot::channel();
+                    send.send((req.key, release)).unwrap();
+                    Box::pin(async move { Ok(gate.await.unwrap()) })
+                },
+            ))
+            .batch_get_fn(Arc::new(move |req: BatchGetRequest| {
+                observed.send(req.keys.clone()).unwrap();
+                let kvs = req
+                    .keys
+                    .into_iter()
+                    .map(|key| {
+                        let value = if key == bad {
+                            vec![0xff]
+                        } else {
+                            TableNameValue::new(42).try_as_raw_value().unwrap()
+                        };
+                        KeyValue { key, value }
+                    })
+                    .collect();
+                Ok(BatchGetResponse { kvs })
+            }))
+            .build()
+            .unwrap();
+        let cache = new_table_name_cache_with_concurrency(
+            "names".into(),
+            Cache::new(128),
+            Arc::new(backend),
+            Some(NonZeroU16::MIN),
+        );
+        let name = |table| TableName::new("greptime", "public", table);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut first = Box::pin(cache.get(name("cpu")));
+            assert!(futures::poll!(&mut first).is_pending());
+            let (key, release) = points.recv().await.unwrap();
+            // The first read saw no table. CREATE commits before the next lookup.
+            let mut waiter = Box::pin(cache.get(name("cpu")));
+            let mut bad = Box::pin(cache.get(name("bad")));
+            let mut healthy = Box::pin(cache.get(name("mem")));
+            assert!(futures::poll!(&mut waiter).is_pending());
+            assert!(futures::poll!(&mut bad).is_pending());
+            assert!(futures::poll!(&mut healthy).is_pending());
+            release
+                .send(RangeResponse {
+                    kvs: vec![],
+                    more: false,
+                })
+                .unwrap();
+            assert_eq!(first.await.unwrap(), None);
+            assert!(bad.await.is_err());
+            assert_eq!(healthy.await.unwrap(), Some(42));
+            assert_eq!(batches.recv().await.unwrap().len(), 2);
+            assert!(cache.contains_key(&name("mem")));
+            assert!(!cache.contains_key(&name("bad")));
+
+            // Let the independent batch finish before driving the retry, so the
+            // retry uses a point read even if the worker has not started yet.
+            assert!(futures::poll!(&mut waiter).is_pending());
+            let (retry, release) = points.recv().await.unwrap();
+            assert_eq!(key, retry);
+            release
+                .send(RangeResponse {
+                    kvs: vec![KeyValue {
+                        key,
+                        value: TableNameValue::new(43).try_as_raw_value().unwrap(),
+                    }],
+                    more: false,
+                })
+                .unwrap();
+            assert_eq!(waiter.await.unwrap(), Some(43));
+        })
+        .await
+        .unwrap();
+    }
 
     #[tokio::test]
     async fn test_cache_get() {
