@@ -18136,8 +18136,10 @@ async fn native_promql_answers_an_aliased_statement_in_the_existing_layout() {
         let _ = native_output_text(native_tql_output(&instance, sql, false).await).await;
     }
 
+    let ordered_absent = r#"(absent(sensor_readings{loc="A",sensor="missing"})) AS v"#;
     for query in [
         r#"{__name__="alias_metric"} AS test_series"#,
+        ordered_absent,
         "count by (k) (alias_metric) AS c",
         // `by` reports its labels in the order it names them.
         "sum by (l, k) (alias_metric) AS s",
@@ -18162,6 +18164,9 @@ async fn native_promql_answers_an_aliased_statement_in_the_existing_layout() {
             observer.answering_node(),
             "`{query}` must answer from the fused node, not the existing plan"
         );
+        if query == ordered_absent {
+            assert_eq!(native_columns, ["v", "sensor", "loc", "ts"], "`{query}`");
+        }
         let (legacy_columns, legacy) =
             native_columns_and_answer(native_tql_output(&instance, &sql, false).await).await;
         assert_eq!(native_columns, legacy_columns, "`{query}`: the columns");
@@ -18179,6 +18184,51 @@ async fn native_promql_answers_an_aliased_statement_in_the_existing_layout() {
                 .collect::<Vec<_>>()
         };
         assert_eq!(values(&native), values(&legacy), "`{query}`: the rows");
+    }
+
+    // Equality matchers supply absent's labels; regex matchers do not.
+    let missing_rows = [0, 5000]
+        .into_iter()
+        .map(|time| {
+            (
+                time,
+                BTreeMap::from([("k".to_string(), "missing".to_string())]),
+                1.0,
+            )
+        })
+        .collect::<Vec<_>>();
+    for (query, expected) in [
+        (
+            r#"absent(alias_metric{k="missing",l=~".+"}) AS v"#,
+            missing_rows.clone(),
+        ),
+        (
+            r#"absent_over_time(alias_metric{k="missing",l=~".+"}[5s]) AS v"#,
+            missing_rows,
+        ),
+        (r#"absent(alias_metric{k="a",l=~".+"}) AS v"#, vec![]),
+        (
+            r#"absent_over_time(alias_metric{k="a",l=~".+"}[5s]) AS v"#,
+            vec![],
+        ),
+    ] {
+        let sql = format!("TQL EVAL (0, 5, '5s') {query}");
+        observer.clear();
+        let batches = rows_batches(native_tql_output(&instance, &sql, true).await).await;
+        let columns = batches
+            .schema()
+            .column_schemas()
+            .iter()
+            .map(|column| column.name.clone())
+            .collect::<Vec<_>>();
+        let (_, rows) = native_labelled_rows(Output::new_with_record_batches(batches)).await;
+        assert_eq!(
+            observer.answering_node().as_deref(),
+            Some("FusedSeriesExec"),
+            "`{query}` must answer from the fused node"
+        );
+        assert_eq!(columns, ["v", "k", "ts"], "`{query}`: the columns");
+        assert_eq!(rows, expected, "`{query}`: the rows");
     }
 }
 
