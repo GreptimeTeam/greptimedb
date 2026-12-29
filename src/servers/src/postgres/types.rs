@@ -1601,6 +1601,9 @@ mod test {
             DataRowEncoder::new(pg_schema.clone()),
         )
         .unwrap();
+        for row in &rows {
+            assert_eq!(row.field_count, pg_schema.len() as i16);
+        }
         let rows = rows.iter().map(text_fields).collect::<Vec<_>>();
 
         // The PostgreSQL text form of each column, one entry per row. The
