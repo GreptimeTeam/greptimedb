@@ -631,16 +631,6 @@ impl ObjectStoreLogStore {
         }))
     }
 
-    /// Returns the largest entry id of the provider's region whose object is
-    /// durable and indexed, or zero for a region without such entries. In the
-    /// `enqueued` acknowledgement mode an entry id that an append returned
-    /// stays above this value until the object holding it is created.
-    pub(crate) fn durable_entry_id(&self, provider: &Provider) -> Result<EntryId> {
-        self.check_terminal()?;
-        let region_id = self.region_of(provider)?;
-        Ok(self.durable_entry_id_of(region_id))
-    }
-
     fn durable_entry_id_of(&self, region_id: RegionId) -> EntryId {
         let catalog = self.catalog.read().unwrap_or_else(PoisonError::into_inner);
         catalog.region_max_entry_id(region_id).unwrap_or(0)
@@ -1540,8 +1530,14 @@ impl LogStore for ObjectStoreLogStore {
         }))
     }
 
+    /// Returns the largest entry id of the provider's region whose object is
+    /// durable and indexed, or zero for a region without such entries. In the
+    /// `enqueued` acknowledgement mode an entry id that an append returned
+    /// stays above this value until the object holding it is created.
     fn latest_entry_id(&self, provider: &Provider) -> Result<EntryId> {
-        self.durable_entry_id(provider)
+        self.check_terminal()?;
+        let region_id = self.region_of(provider)?;
+        Ok(self.durable_entry_id_of(region_id))
     }
 
     /// Waits until every entry of the provider's region with an id at or
@@ -11859,7 +11855,6 @@ mod tests {
         );
         assert_eq!(vec![0], object_seqs(store.io.as_ref()).await);
         assert_eq!(0, latest(&store, region_id));
-        assert_eq!(0, store.durable_entry_id(&provider(region_id)).unwrap());
         assert!(read_entries(&store, region_id, 1).await.is_empty());
         let response = append(&store, region_id, "a2").await.unwrap();
         assert_eq!(
@@ -11870,10 +11865,6 @@ mod tests {
         store.seal_open_batch().await.unwrap();
         assert_eq!(vec![1], collected_object_seqs(&store).await);
         assert_eq!(id(1, 2), latest(&store, region_id));
-        assert_eq!(
-            id(1, 2),
-            store.durable_entry_id(&provider(region_id)).unwrap()
-        );
         assert_eq!(
             expected_entries(region_id, &[(id(1, 1), "a1"), (id(1, 2), "a2")]),
             read_entries(&store, region_id, 1).await
@@ -11897,7 +11888,7 @@ mod tests {
         );
         let (object_seq, release) = next_parked_operation(&mut parked).await;
         assert_eq!(1, object_seq);
-        assert_eq!(0, store.durable_entry_id(&provider(region_one)).unwrap());
+        assert_eq!(0, latest(&store, region_one));
         let wait = |entry_id| {
             let store = store.clone();
             tokio::spawn(async move { store.wait_durable(&provider(region_one), entry_id).await })
@@ -11919,11 +11910,8 @@ mod tests {
         for wait in waits {
             timeout(WAIT, wait).await.unwrap().unwrap().unwrap();
         }
-        assert_eq!(
-            id(1, 1),
-            store.durable_entry_id(&provider(region_one)).unwrap()
-        );
-        assert_eq!(0, store.durable_entry_id(&provider(region_two)).unwrap());
+        assert_eq!(id(1, 1), latest(&store, region_one));
+        assert_eq!(0, latest(&store, region_two));
         assert_eq!(vec![1], collected_object_seqs(&store).await);
     }
 
@@ -17013,7 +17001,7 @@ mod tests {
             let (object_seq, repeat) = next_parked_operation(&mut parked).await;
             assert_eq!(1, object_seq);
             assert_eq!(vec![0], object_seqs(io.as_ref()).await);
-            assert_eq!(0, store.durable_entry_id(&provider(region_id)).unwrap());
+            assert_eq!(0, latest(&store, region_id));
             assert!(read_entries(&store, region_id, 1).await.is_empty());
             assert_indexed(io.as_ref(), &[0]).await;
             assert_eq!(
@@ -17113,7 +17101,7 @@ mod tests {
             assert_eq!(1, failing_stores());
             let error = append(&store, region_id, "a4").await.unwrap_err();
             assert_rejected(&error, ErrorKind::PermissionDenied);
-            assert_eq!(0, store.durable_entry_id(&provider(region_id)).unwrap());
+            assert_eq!(0, latest(&store, region_id));
             assert!(read_entries(&store, region_id, 1).await.is_empty());
             assert!(terminal(&store.terminal_error).is_none());
             assert_indexed(io.as_ref(), &[0]).await;
