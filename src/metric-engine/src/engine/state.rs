@@ -41,6 +41,8 @@ pub struct PhysicalRegionState {
     /// row batch. The time index is fixed at region creation and never
     /// changes, so this stays in sync with `physical_columns`.
     time_index_column_name: String,
+    /// Only fields need default filling. Keep them separate from potentially thousands of tags.
+    physical_fields: Arc<Vec<ColumnMetadata>>,
     primary_key_encoding: PrimaryKeyEncoding,
     options: PhysicalRegionOptions,
     time_index_unit: TimeUnit,
@@ -70,10 +72,16 @@ impl PhysicalRegionState {
             .find(|(_, meta)| meta.semantic_type == SemanticType::Timestamp)
             .map(|(name, _)| name.clone())
             .unwrap_or_default();
+        let physical_fields = physical_columns
+            .values()
+            .filter(|meta| meta.semantic_type == SemanticType::Field)
+            .cloned()
+            .collect();
         Self {
             logical_regions: HashSet::new(),
             physical_columns: Arc::new(physical_columns),
             time_index_column_name,
+            physical_fields: Arc::new(physical_fields),
             primary_key_encoding,
             options,
             time_index_unit,
@@ -100,6 +108,11 @@ impl PhysicalRegionState {
     /// after releasing the state lock.
     pub fn physical_columns_snapshot(&self) -> Arc<HashMap<String, ColumnMetadata>> {
         self.physical_columns.clone()
+    }
+
+    /// Returns the physical fields from the same state snapshot as the column map.
+    pub fn physical_fields_snapshot(&self) -> Arc<Vec<ColumnMetadata>> {
+        self.physical_fields.clone()
     }
 
     /// Returns the cached name of the time index column.
@@ -175,7 +188,16 @@ impl MetricEngineState {
                 SemanticType::Timestamp,
                 "unexpected time index column {col} added to an existing physical region"
             );
-            Arc::make_mut(&mut state.physical_columns).insert(col, meta);
+            let field = (meta.semantic_type == SemanticType::Field).then(|| meta.clone());
+            if let Some(old) = Arc::make_mut(&mut state.physical_columns).insert(col, meta)
+                && old.semantic_type == SemanticType::Field
+            {
+                Arc::make_mut(&mut state.physical_fields)
+                    .retain(|f| f.column_schema.name != old.column_schema.name);
+            }
+            if let Some(field) = field {
+                Arc::make_mut(&mut state.physical_fields).push(field);
+            }
         }
     }
 
