@@ -39,8 +39,8 @@ use crate::data::export_v2::error::{
 };
 use crate::data::export_v2::manifest::{MANIFEST_FILE, Manifest};
 #[cfg(test)]
-use crate::data::export_v2::schema::SchemaDefinition;
-use crate::data::export_v2::schema::{SCHEMA_DIR, SCHEMAS_FILE, SchemaSnapshot};
+use crate::data::export_v2::schema::{SCHEMA_DIR, SchemaDefinition};
+use crate::data::export_v2::schema::{SCHEMAS_FILE, SchemaSnapshot};
 use crate::data::path::data_dir_for_schema_chunk;
 
 /// Temporary file that replaces the manifest on the local file system.
@@ -223,10 +223,6 @@ fn has_explicit_dot_segment(uri: &str) -> bool {
         .any(|segment| segment == "." || segment == "..")
 }
 
-fn schema_index_path() -> String {
-    format!("{}/{}", SCHEMA_DIR, SCHEMAS_FILE)
-}
-
 /// Extracts the absolute filesystem path from a file:// URI.
 fn extract_file_path_from_uri(uri: &str) -> Result<String> {
     let url = Url::parse(uri).context(UrlParseSnafu)?;
@@ -278,8 +274,8 @@ pub trait SnapshotStorage: Send + Sync {
     /// Writes the manifest file.
     async fn write_manifest(&self, manifest: &Manifest) -> Result<()>;
 
-    /// Writes the schema index to schema/schemas.json.
-    async fn write_schema(&self, schema: &SchemaSnapshot) -> Result<()>;
+    /// Writes the schema index into the given schema directory.
+    async fn write_schema(&self, schema_dir: &str, schema: &SchemaSnapshot) -> Result<()>;
 
     /// Writes a text file to a relative path under the snapshot root.
     async fn write_text(&self, path: &str, content: &str) -> Result<()>;
@@ -296,6 +292,15 @@ pub trait SnapshotStorage: Send + Sync {
     /// Lists files recursively under a relative prefix with the lengths the
     /// listing reports, without a request per file.
     async fn list_file_sizes_recursive(&self, prefix: &str) -> Result<Vec<(String, u64)>>;
+
+    /// Lists the ids of the directories `<prefix><id>/`, in ascending order.
+    async fn list_id_dirs(&self, prefix: &str) -> Result<Vec<u32>>;
+
+    /// Copies a file to another path under the snapshot root.
+    async fn copy_file(&self, from: &str, to: &str) -> Result<()>;
+
+    /// Deletes a directory with everything in it, if it exists.
+    async fn delete_dir(&self, path: &str) -> Result<()>;
 
     /// Checks fresh output directories or removes a terminated, unfinished chunk's files.
     async fn prepare_export_chunk(
@@ -677,7 +682,7 @@ impl OpenDalStorage {
 
     #[cfg(test)]
     pub async fn read_schema(&self) -> Result<SchemaSnapshot> {
-        let schemas_path = schema_index_path();
+        let schemas_path = format!("{SCHEMA_DIR}/{SCHEMAS_FILE}");
         let schemas: Vec<SchemaDefinition> = if self.file_exists(&schemas_path).await? {
             let data = self.read_file(&schemas_path).await?;
             serde_json::from_slice(&data).context(ManifestParseSnafu)?
@@ -729,8 +734,8 @@ impl SnapshotStorage for OpenDalStorage {
             })
     }
 
-    async fn write_schema(&self, schema: &SchemaSnapshot) -> Result<()> {
-        let schemas_path = schema_index_path();
+    async fn write_schema(&self, schema_dir: &str, schema: &SchemaSnapshot) -> Result<()> {
+        let schemas_path = format!("{schema_dir}/{SCHEMAS_FILE}");
         let schemas_data =
             serde_json::to_vec_pretty(&schema.schemas).context(ManifestSerializeSnafu)?;
         self.write_file(&schemas_path, schemas_data).await
@@ -772,6 +777,44 @@ impl SnapshotStorage for OpenDalStorage {
         })
         .await?;
         Ok(files)
+    }
+
+    async fn list_id_dirs(&self, prefix: &str) -> Result<Vec<u32>> {
+        let entries = match self.object_store.list(prefix).await {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => {
+                return Err(error).with_context(|_| StorageOperationSnafu {
+                    operation: format!("list {prefix}"),
+                });
+            }
+        };
+        let ids: BTreeSet<_> = entries
+            .iter()
+            .filter(|entry| entry.metadata().is_dir())
+            .filter_map(|entry| parse_id(entry.path().strip_prefix(prefix)?.trim_end_matches('/')))
+            .collect();
+        Ok(ids.into_iter().collect())
+    }
+
+    async fn copy_file(&self, from: &str, to: &str) -> Result<()> {
+        self.object_store
+            .copy(from, to)
+            .await
+            .map(|_| ())
+            .with_context(|_| StorageOperationSnafu {
+                operation: format!("copy {from} to {to}"),
+            })
+    }
+
+    async fn delete_dir(&self, path: &str) -> Result<()> {
+        match self.object_store.delete_with(path).recursive(true).await {
+            Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
+        .with_context(|_| StorageOperationSnafu {
+            operation: format!("delete {path}"),
+        })
     }
 
     async fn prepare_export_chunk(
@@ -843,6 +886,13 @@ impl SnapshotStorage for OpenDalStorage {
     }
 }
 
+/// Parses the name of a chunk or schema directory. Other spellings of a number,
+/// such as `01`, are not directories that an export writes.
+pub(crate) fn parse_id(name: &str) -> Option<u32> {
+    let id = name.parse::<u32>().ok()?;
+    (id > 0 && id.to_string() == name).then_some(id)
+}
+
 fn valid_packed_chunk_filename(name: &str) -> bool {
     name == common_datasource::packed_snapshot::PACK_INDEX_FILE
         || [("pack-", ".bin"), ("table-", ".parquet")]
@@ -868,7 +918,7 @@ mod tests {
 
     use object_store::ObjectStore;
     use object_store::layers::mock::MockLayerBuilder;
-    use object_store::services::Fs;
+    use object_store::services::{Fs, Memory};
     use tempfile::tempdir;
     use url::Url;
 
@@ -876,6 +926,66 @@ mod tests {
     use crate::data::export_v2::error::Error;
     use crate::data::export_v2::manifest::{DataFormat, TimeRange};
     use crate::data::export_v2::schema::SchemaDefinition;
+
+    fn make_memory_storage() -> OpenDalStorage {
+        let object_store = ObjectStore::new(Memory::default()).unwrap();
+        OpenDalStorage::new_operator_rooted(object_store, "memory://test")
+    }
+
+    async fn assert_id_dirs(storage: &OpenDalStorage) {
+        assert!(storage.list_id_dirs("data/a/").await.unwrap().is_empty());
+        storage.delete_dir("data/a/2/").await.unwrap();
+
+        for path in [
+            "data/a/10/cpu.parquet",
+            "data/a/2/cpu.parquet",
+            "data/a/2/nested/disk.parquet",
+            "data/a/1/cpu.parquet",
+            "data/a/0/cpu.parquet",
+            "data/a/01/cpu.parquet",
+            "data/a/+3/cpu.parquet",
+            "data/a/other/cpu.parquet",
+            "data/a/5",
+            "data/b/2/cpu.parquet",
+        ] {
+            storage.write_text(path, path).await.unwrap();
+        }
+        assert_eq!(storage.list_id_dirs("data/a/").await.unwrap(), [1, 2, 10]);
+
+        storage.delete_dir("data/a/2/").await.unwrap();
+        assert_eq!(storage.list_id_dirs("data/a/").await.unwrap(), [1, 10]);
+        for path in ["data/a/1/cpu.parquet", "data/b/2/cpu.parquet"] {
+            assert_eq!(storage.read_text(path).await.unwrap(), path);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_list_and_delete_id_dirs() {
+        let dir = tempdir().unwrap();
+        assert_id_dirs(&make_storage_with_rooted_fs(dir.path())).await;
+        assert!(!dir.path().join("data/a/2").exists());
+        assert_id_dirs(&make_memory_storage()).await;
+    }
+
+    #[tokio::test]
+    async fn test_copy_file() {
+        let dir = tempdir().unwrap();
+        let storage = make_storage_with_rooted_fs(dir.path());
+        storage.write_text("data/a/1/cpu.csv", "1").await.unwrap();
+        storage
+            .copy_file("data/a/1/cpu.csv", "data/a/2/cpu.csv")
+            .await
+            .unwrap();
+        for path in ["data/a/1/cpu.csv", "data/a/2/cpu.csv"] {
+            assert_eq!(storage.read_text(path).await.unwrap(), "1");
+        }
+        assert!(
+            storage
+                .copy_file("data/a/3/cpu.csv", "data/a/4/cpu.csv")
+                .await
+                .is_err()
+        );
+    }
 
     fn make_storage_with_rooted_fs(dir: &std::path::Path) -> OpenDalStorage {
         let object_store = ObjectStore::new(Fs::default().root(dir.to_str().unwrap())).unwrap();
@@ -1190,7 +1300,7 @@ mod tests {
             options: HashMap::from([("ttl".to_string(), "7d".to_string())]),
         });
 
-        storage.write_schema(&snapshot).await.unwrap();
+        storage.write_schema(SCHEMA_DIR, &snapshot).await.unwrap();
         let loaded = storage.read_schema().await.unwrap();
 
         assert_eq!(loaded, snapshot);

@@ -34,12 +34,12 @@
 //!   --from s3://bucket/snapshots/prod-20250101
 //! ```
 
-mod command;
+pub(crate) mod command;
 pub(crate) mod coordinator;
 pub mod error;
 pub mod executor;
 pub(crate) mod packed;
-mod preflight;
+pub(crate) mod preflight;
 pub(crate) mod state;
 
 pub use command::ImportV2Command;
