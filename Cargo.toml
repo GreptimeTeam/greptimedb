@@ -458,6 +458,16 @@ pprof = { git = "https://github.com/tikv/pprof-rs", rev = "01cff82dbe6fe110a707b
 # includes the fix. See GreptimeTeam/jemalloc#1.
 tikv-jemalloc-sys = { git = "https://github.com/GreptimeTeam/jemallocator", rev = "e254a7eaf13a9ede04953ddefd173b5303018530" }
 
+[profile.dev]
+# Keep file and line numbers in backtraces while cutting DWARF size, disk usage,
+# and debug link times substantially. Override with CARGO_PROFILE_DEV_DEBUG=2 when
+# full variable-level DWARF is needed for gdb/lldb.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+# Omit debug info for third-party dependencies in dev builds.
+debug = 0
+
 [profile.release]
 debug = 1
 
