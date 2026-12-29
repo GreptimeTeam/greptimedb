@@ -234,6 +234,21 @@ struct DescriptorScratch {
 }
 
 /// Key columns of the pending block, which holds rows of the series in `SamplesWriter::last`.
+#[inline]
+fn run_time_bounds(times: &[i64], sorted: bool) -> (i64, i64) {
+    if sorted {
+        let first = times[0];
+        let last = times[times.len() - 1];
+        debug_assert!(times.windows(2).all(|w| w[0] <= w[1]));
+        return (first, last);
+    }
+    times[1..]
+        .iter()
+        .fold((times[0], times[0]), |(lower, upper), &time| {
+            (lower.min(time), upper.max(time))
+        })
+}
+
 #[derive(Default)]
 struct PendingRows {
     timestamps: Vec<i64>,
@@ -650,6 +665,17 @@ impl SamplesWriter {
             return Ok(());
         }
         let (samples, key) = ipc_pages::input_columns(batch, &self.manifest)?;
+        let index_cols = if index.is_some() {
+            Some((
+                super::SampleIds::new(batch.column(key).as_ref())?,
+                timestamp_values(samples.column(0))?,
+            ))
+        } else {
+            None
+        };
+        let sorted_runs = self.manifest.schema.layout.by_id();
+        let mut run_items = Vec::new();
+        let mut run_decisions = Vec::new();
         let page_rows = ipc_pages::Encoder::page_rows(&samples);
         let mut offset = 0;
         while offset < samples.num_rows() {
@@ -676,25 +702,80 @@ impl SamplesWriter {
                 require(rows > 1, "single IPC sample exceeds page byte limit")?;
                 rows /= 2;
             };
-            if let Some(index) = index.as_deref_mut() {
+            if let (Some(index), Some((ids, (times, unit)))) = (index.as_deref_mut(), &index_cols) {
                 let _timer = self.outputs.series_timer();
-                let ids = super::SampleIds::new(batch.column(key).as_ref())?;
-                let (times, unit) = timestamp_values(samples.column(0))?;
-                let mut first = offset;
-                for run in &page.runs {
-                    let end = offset + usize::from(run.end);
-                    let values = &times.values()[first..end];
-                    Self::append_index_run(
-                        &mut self.selection,
-                        &mut self.index_rows,
-                        index,
-                        run.id,
-                        ids.bytes(first)?,
-                        values,
-                        unit,
-                    )
-                    .await?;
-                    first = end;
+                let time_values = times.values();
+                let unit = *unit;
+                if let Some(bounds) = self.selection.bounds() {
+                    run_items.clear();
+                    run_items.reserve(page.runs.len());
+                    let mut first = offset;
+                    for run in &page.runs {
+                        let end = offset + usize::from(run.end);
+                        let (lower, upper) = run_time_bounds(&time_values[first..end], sorted_runs);
+                        run_items.push((
+                            run.id,
+                            (
+                                common_time::Timestamp::new(lower, unit),
+                                common_time::Timestamp::new(upper, unit),
+                            ),
+                        ));
+                        first = end;
+                    }
+                    self.selection.decide_batch(&run_items, &mut run_decisions);
+                    let mut first = offset;
+                    for ((run, &(_, (min_ts, max_ts))), &decision) in page
+                        .runs
+                        .iter()
+                        .zip(run_items.iter())
+                        .zip(run_decisions.iter())
+                    {
+                        let end = offset + usize::from(run.end);
+                        match decision {
+                            SeriesWriteDecision::Skip => {}
+                            SeriesWriteDecision::WriteTight => {
+                                index
+                                    .append_samples_with_bounds(
+                                        run.id,
+                                        ids.bytes(first)?,
+                                        (end - first) as u64,
+                                        min_ts,
+                                        max_ts,
+                                    )
+                                    .await?;
+                                self.index_rows += 1;
+                            }
+                            SeriesWriteDecision::WriteCover => {
+                                index
+                                    .append_covering_samples(
+                                        run.id,
+                                        ids.bytes(first)?,
+                                        (end - first) as u64,
+                                        bounds,
+                                    )
+                                    .await?;
+                                self.index_rows += 1;
+                            }
+                        }
+                        first = end;
+                    }
+                } else {
+                    let mut first = offset;
+                    for run in &page.runs {
+                        let end = offset + usize::from(run.end);
+                        let (lower, upper) = run_time_bounds(&time_values[first..end], sorted_runs);
+                        index
+                            .append_samples_with_bounds(
+                                run.id,
+                                ids.bytes(first)?,
+                                (end - first) as u64,
+                                common_time::Timestamp::new(lower, unit),
+                                common_time::Timestamp::new(upper, unit),
+                            )
+                            .await?;
+                        self.index_rows += 1;
+                        first = end;
+                    }
                 }
             }
             let end = page.group.root.payload.end()?;
@@ -751,20 +832,16 @@ impl SamplesWriter {
             *index_rows += 1;
             return Ok(());
         }
-        // The bounds of a run only need the two extrema, and the input is already sorted.
-        let (lower, upper) = times[1..]
-            .iter()
-            .fold((times[0], times[0]), |(lower, upper), &time| {
-                (lower.min(time), upper.max(time))
-            });
-        let range = (
-            common_time::Timestamp::new(lower, unit),
-            common_time::Timestamp::new(upper, unit),
-        );
+        let (lower, upper) = run_time_bounds(times, false);
+        let min_ts = common_time::Timestamp::new(lower, unit);
+        let max_ts = common_time::Timestamp::new(upper, unit);
+        let range = (min_ts, max_ts);
         match selection.decide(id, range) {
             SeriesWriteDecision::Skip => {}
             SeriesWriteDecision::WriteTight => {
-                index.append_samples(id, key, times, unit).await?;
+                index
+                    .append_samples_with_bounds(id, key, times.len() as u64, min_ts, max_ts)
+                    .await?;
                 *index_rows += 1;
             }
             SeriesWriteDecision::WriteCover => {

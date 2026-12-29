@@ -21,6 +21,7 @@ use std::sync::Arc;
 use datatypes::arrow::array::{Array, NullBufferBuilder, StringArray, StringBuilder, UInt32Array};
 use datatypes::arrow::buffer::{NullBuffer, ScalarBuffer};
 use hashbrown::{DefaultHashBuilder, HashTable};
+use smallvec::SmallVec;
 
 use crate::error::Result;
 use crate::series_index::columnar::{invalid, require, unsupported};
@@ -388,26 +389,92 @@ impl Dictionary {
     }
 }
 
+/// Distinct values kept inline before spilling to a hash table.
+/// Micro-blocks (1–8 series per table) avoid hash table allocations and hashing entirely.
+const SMALL_DICT_LIMIT: usize = 8;
+
 /// A tag dictionary for one series block. Codes are emitted in row order.
 /// Missing values consume a single zero byte and need no per-row lookup.
 #[derive(Default)]
 pub(super) struct DictionaryBuilder {
+    small: SmallVec<[DictionaryEntry; SMALL_DICT_LIMIT]>,
     lookup: HashTable<DictionaryEntry>,
     hasher: DefaultHashBuilder,
     entries: Vec<u8>,
     codes: Vec<u8>,
     rows: usize,
     present: usize,
+    distinct: u32,
+    min_entry: Option<(usize, usize)>,
+    max_entry: Option<(usize, usize)>,
 }
 
 impl DictionaryBuilder {
+    #[inline]
+    fn update_bounds(&mut self, start: usize, end: usize) {
+        let value = &self.entries[start..end];
+        match self.min_entry {
+            None => {
+                self.min_entry = Some((start, end));
+                self.max_entry = Some((start, end));
+            }
+            Some((min_s, min_e)) => {
+                if value < &self.entries[min_s..min_e] {
+                    self.min_entry = Some((start, end));
+                }
+                if let Some((max_s, max_e)) = self.max_entry
+                    && value > &self.entries[max_s..max_e]
+                {
+                    self.max_entry = Some((start, end));
+                }
+            }
+        }
+    }
+
+    fn spill_small_to_lookup(&mut self) {
+        let entries = &self.entries;
+        let hasher = &self.hasher;
+        self.lookup.reserve(self.small.len() * 2, |entry| {
+            hasher.hash_one(entry.bytes(entries))
+        });
+        for entry in self.small.drain(..) {
+            let hash = hasher.hash_one(entry.bytes(entries));
+            self.lookup
+                .insert_unique(hash, entry, |e| hasher.hash_one(e.bytes(entries)));
+        }
+    }
+
     /// The writer visits each tag at most once per row. The block row limit
     /// bounds both the number of dictionary entries and the code width.
     pub(super) fn append(&mut self, row: usize, value: &str) -> u32 {
+        let bytes = value.as_bytes();
+        if self.lookup.is_empty() {
+            for entry in &self.small {
+                if entry.bytes(&self.entries) == bytes {
+                    let code = entry.code;
+                    self.append_code(row, code);
+                    return code;
+                }
+            }
+            if self.small.len() < SMALL_DICT_LIMIT {
+                self.distinct += 1;
+                let code = self.distinct;
+                self.entries.push(1);
+                put_string(&mut self.entries, value);
+                let start = self.entries.len() - value.len();
+                let end = self.entries.len();
+                self.small.push(DictionaryEntry { start, end, code });
+                self.update_bounds(start, end);
+                self.append_code(row, code);
+                return code;
+            }
+            self.spill_small_to_lookup();
+        }
+
         let entries = &mut self.entries;
         let hasher = &self.hasher;
-        let hash = hasher.hash_one(value.as_bytes());
-        let matches = |entry: &DictionaryEntry| entry.bytes(entries) == value.as_bytes();
+        let hash = hasher.hash_one(bytes);
+        let matches = |entry: &DictionaryEntry| entry.bytes(entries) == bytes;
         // HashTable::entry reserves before probing. A hit in a full table
         // should not grow the allocation retained across blocks.
         if self.lookup.len() == self.lookup.capacity()
@@ -417,21 +484,29 @@ impl DictionaryBuilder {
             self.append_code(row, code);
             return code;
         }
-        let next = self.lookup.len() as u32 + 1;
+        let next = self.distinct + 1;
+        let mut inserted = None;
         let code = self
             .lookup
             .entry(hash, matches, |entry| hasher.hash_one(entry.bytes(entries)))
             .or_insert_with(|| {
                 entries.push(1);
                 put_string(entries, value);
+                let start = entries.len() - value.len();
+                let end = entries.len();
+                inserted = Some((start, end));
                 DictionaryEntry {
-                    start: entries.len() - value.len(),
-                    end: entries.len(),
+                    start,
+                    end,
                     code: next,
                 }
             })
             .get()
             .code;
+        if let Some((start, end)) = inserted {
+            self.distinct = next;
+            self.update_bounds(start, end);
+        }
         self.append_code(row, code);
         code
     }
@@ -439,7 +514,7 @@ impl DictionaryBuilder {
     /// Appends a non-null code returned by `append` since the last `clear`.
     pub(crate) fn append_code(&mut self, row: usize, code: u32) {
         debug_assert!(row >= self.rows);
-        debug_assert!(code > 0 && code as usize <= self.lookup.len());
+        debug_assert!(code > 0 && code <= self.distinct);
         self.codes.resize(self.codes.len() + row - self.rows, 0);
         put_varint(&mut self.codes, u64::from(code));
         self.rows = row + 1;
@@ -451,16 +526,14 @@ impl DictionaryBuilder {
     }
 
     pub(super) fn bounds(&self) -> Result<Option<(&str, &str)>> {
-        let mut values = self.lookup.iter().map(|entry| entry.bytes(&self.entries));
-        let Some(first) = values.next() else {
+        let (Some((min_s, min_e)), Some((max_s, max_e))) = (self.min_entry, self.max_entry) else {
             return Ok(None);
         };
-        let (min, max) = values.fold((first, first), |(min, max), value| {
-            (min.min(value), max.max(value))
-        });
         Ok(Some((
-            std::str::from_utf8(min).map_err(|_| invalid("invalid series UTF-8"))?,
-            std::str::from_utf8(max).map_err(|_| invalid("invalid series UTF-8"))?,
+            std::str::from_utf8(&self.entries[min_s..min_e])
+                .map_err(|_| invalid("invalid series UTF-8"))?,
+            std::str::from_utf8(&self.entries[max_s..max_e])
+                .map_err(|_| invalid("invalid series UTF-8"))?,
         )))
     }
 
@@ -474,7 +547,7 @@ impl DictionaryBuilder {
         )?;
         out.clear();
         put_varint(out, len as u64);
-        put_u64(out, self.lookup.len() as u64 + 1);
+        put_u64(out, u64::from(self.distinct) + 1);
         out.push(0);
         out.extend_from_slice(&self.entries);
         out.extend_from_slice(&self.codes);
@@ -483,11 +556,15 @@ impl DictionaryBuilder {
     }
 
     pub(super) fn clear(&mut self) {
+        self.small.clear();
         self.lookup.clear();
         self.entries.clear();
         self.codes.clear();
         self.rows = 0;
         self.present = 0;
+        self.distinct = 0;
+        self.min_entry = None;
+        self.max_entry = None;
     }
 
     pub(super) fn capacity_bytes(&self) -> usize {
@@ -497,6 +574,7 @@ impl DictionaryBuilder {
 
 /// A string in the append-only dictionary. Offsets stay valid when the byte
 /// buffer reallocates, and the lookup is cleared before the bytes are reused.
+#[derive(Clone, Copy)]
 struct DictionaryEntry {
     start: usize,
     end: usize,
@@ -602,8 +680,17 @@ mod tests {
     fn repeated_value_does_not_grow_full_dictionary() {
         let mut builder = DictionaryBuilder::default();
         builder.append(0, "first");
+        // Small micro-blocks stay inline without allocating a hash table.
+        assert_eq!(builder.lookup.capacity(), 0);
+        for row in 1..SMALL_DICT_LIMIT {
+            builder.append(row, &row.to_string());
+        }
+        assert_eq!(builder.lookup.capacity(), 0);
+        // Inserting one more distinct value spills into the hash table.
+        builder.append(SMALL_DICT_LIMIT, "spill");
         let capacity = builder.lookup.capacity();
-        for row in 1..capacity {
+        assert!(capacity > SMALL_DICT_LIMIT);
+        for row in (SMALL_DICT_LIMIT + 1)..capacity {
             builder.append(row, &row.to_string());
         }
         assert_eq!(builder.lookup.len(), capacity);

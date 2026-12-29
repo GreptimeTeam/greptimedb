@@ -3503,6 +3503,85 @@ fn assert_reads_tile(
     assert_eq!(cursor, area.end, "incomplete coverage: {ranges:?}");
 }
 
+#[tokio::test]
+async fn small_multi_table_blocks_use_uncompressed_columns_and_round_trip() {
+    let meta = metadata();
+    let store = store();
+    let format = ColumnarSeriesFormat::default();
+    let file = entry();
+    let dir = "region/";
+    let ts = Timestamp::new_millisecond(1_000);
+    let mut writer = format
+        .narthex_writer(meta.clone(), store.clone(), file.file_id, dir)
+        .unwrap();
+
+    // 40 tiny per-table micro-blocks (3 series each -> inline DictionaryBuilder + Compression::None)
+    // followed by 1 larger table block (200 series -> spills DictionaryBuilder + uses Compression::Zstd).
+    let mut expected_rows = Vec::new();
+    for table_id in 1..=40u32 {
+        for tsid in 1..=3u64 {
+            let tag0 = format!("h{tsid}");
+            let tag1 = format!("e{}", table_id % 5);
+            let key = new_sparse_primary_key(&[&tag0, &tag1], &meta, table_id, tsid);
+            writer.append_key(&key, 2, ts, ts).await.unwrap();
+            expected_rows.push((table_id, tsid, tag0, tag1));
+        }
+    }
+    for tsid in 1..=200u64 {
+        let tag0 = format!("host-large-{tsid:04}");
+        let tag1 = format!("env-large-{:02}", tsid % 16);
+        let key = new_sparse_primary_key(&[&tag0, &tag1], &meta, 100, tsid);
+        writer.append_key(&key, 5, ts, ts).await.unwrap();
+        expected_rows.push((100, tsid, tag0, tag1));
+    }
+
+    let handle = handle_of(file, writer).await;
+    let reader = super::reader::ColumnarReader::open(store.clone(), handle.clone(), dir)
+        .await
+        .unwrap();
+
+    let mut actual_rows = Vec::new();
+    let mut stream = reader
+        .read(request(&[
+            crate::series_index::TABLE_ID_COLUMN,
+            TSID_COLUMN,
+            "tag_0",
+            "tag_1",
+        ]))
+        .unwrap();
+    while let Some(batch) = stream.try_next().await.unwrap() {
+        let table_ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<datatypes::arrow::array::UInt32Array>()
+            .unwrap();
+        let tsids = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<datatypes::arrow::array::UInt64Array>()
+            .unwrap();
+        let tag0 = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<datatypes::arrow::array::StringArray>()
+            .unwrap();
+        let tag1 = batch
+            .column(3)
+            .as_any()
+            .downcast_ref::<datatypes::arrow::array::StringArray>()
+            .unwrap();
+        for row in 0..batch.num_rows() {
+            actual_rows.push((
+                table_ids.value(row),
+                tsids.value(row),
+                tag0.value(row).to_string(),
+                tag1.value(row).to_string(),
+            ));
+        }
+    }
+    assert_eq!(actual_rows, expected_rows);
+}
+
 /// Synthetic tag-decode benchmark: four overlapping inputs with high-cardinality
 /// tags and 1% churn each. Run explicitly with --ignored --nocapture.
 #[tokio::test]

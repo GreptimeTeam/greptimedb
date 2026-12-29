@@ -911,25 +911,76 @@ async fn write_samples_inner(
     let series = writer.num_series();
     let index_rows = writer.index_rows();
     let selection = writer.take_selection();
-    let finished = {
-        let _timer = options.pair_metrics.as_ref().map(|m| m.samples());
-        writer.finish().await
-    };
-    let (file_size, meta) = match finished {
-        Ok(result) => result,
-        Err(error) => {
-            sample_indexes.abort().await;
-            if let Some(index) = index {
-                let _ = index.writer.abort().await;
-            }
-            return Err(error);
-        }
-    };
     let unit = metadata.time_index_type().unit();
     let time_range = (
         common_time::Timestamp::new(lower, unit),
         common_time::Timestamp::new(upper, unit),
     );
+    let selection_role = selection.role();
+    let pair_metrics = options.pair_metrics.as_ref();
+
+    // Overlap sample and series finalization/multipart close so object store RTTs
+    // run concurrently while preserving full abort/cleanup semantics if either fails.
+    let (finished, series_result) = match index {
+        Some(index) if index_rows > 0 => {
+            // A covering row stands for the whole bucket, so the file has to span it too; the
+            // rows written with their actual range still bound the file from both sides.
+            let series_range = if selection.covers_bucket() {
+                selection
+                    .bounds()
+                    .map_or(time_range, |bounds| bounds.union(time_range))
+            } else {
+                time_range
+            };
+            let samples_fut = async {
+                let _timer = pair_metrics.map(|m| m.samples());
+                writer.finish().await
+            };
+            let series_fut = async {
+                let _timer = pair_metrics.map(|m| m.series());
+                index.finish(series_range).await
+            };
+            let (samples_res, series_res) = futures::join!(samples_fut, series_fut);
+            (samples_res, Some(series_res))
+        }
+        Some(index) => {
+            // Every row of the file is already covered by a published index.
+            let samples_fut = async {
+                let _timer = pair_metrics.map(|m| m.samples());
+                writer.finish().await
+            };
+            let (samples_res, abort_res) = futures::join!(samples_fut, index.writer.abort());
+            if let Err(err) = abort_res {
+                common_telemetry::warn!(err; "Failed to abort empty Narthex series writer");
+            }
+            (samples_res, None)
+        }
+        None => {
+            let samples_res = {
+                let _timer = pair_metrics.map(|m| m.samples());
+                writer.finish().await
+            };
+            (samples_res, None)
+        }
+    };
+
+    let (file_size, meta) = match finished {
+        Ok(result) => result,
+        Err(error) => {
+            sample_indexes.abort().await;
+            if let Some(Ok(series_file)) = series_result {
+                let series_dir =
+                    location::narthex_series_index_dir(target.region_dir, series_file.file_id);
+                if let Err(cleanup) = delete_narthex_dir(target.store, &series_dir).await {
+                    common_telemetry::warn!(
+                        cleanup;
+                        "Failed to clean unpublished Narthex series directory {series_dir}"
+                    );
+                }
+            }
+            return Err(error);
+        }
+    };
     let mut info = SstInfo {
         file_id: id,
         time_range,
@@ -949,7 +1000,14 @@ async fn write_samples_inner(
     if let Some(guard) = guard {
         guard.narthex_samples_written(&info);
     }
-    let selection_role = selection.role();
+    let (series_index, delta) = match series_result {
+        Some(Ok(file)) => (Some(file), selection.into_delta()),
+        Some(Err(err)) => {
+            sample_indexes.abort().await;
+            return Err(err);
+        }
+        None => (None, None),
+    };
     // The samples file owns its sidecar, so the descriptors are published with the data and no
     // longer depend on the series writer that may accompany this write.
     if let Some(layer) = index_layer {
@@ -957,30 +1015,6 @@ async fn write_samples_inner(
             finalize_sample_index(layer, RegionFileId::new(region_id, id), &mut sample_indexes)
                 .await;
     }
-    let (series_index, delta) = match index {
-        Some(index) if index_rows > 0 => {
-            // A covering row stands for the whole bucket, so the file has to span it too; the
-            // rows written with their actual range still bound the file from both sides.
-            let range = if selection.covers_bucket() {
-                selection
-                    .bounds()
-                    .map_or(time_range, |bounds| bounds.union(time_range))
-            } else {
-                time_range
-            };
-            let file = {
-                let _timer = options.pair_metrics.as_ref().map(|m| m.series());
-                index.finish(range).await?
-            };
-            (Some(file), selection.into_delta())
-        }
-        Some(index) => {
-            // Every row of the file is already covered by a published index.
-            index.writer.abort().await?;
-            (None, None)
-        }
-        None => (None, None),
-    };
     // One terminal action per index file: written, or omitted because a published row covers it.
     // A file the cache could not admit at all counts as bypassed.
     if let Some(role) = cache.as_ref().map(|wiring| wiring.cache.role()) {
