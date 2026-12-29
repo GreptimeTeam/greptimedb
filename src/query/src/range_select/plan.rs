@@ -946,7 +946,8 @@ struct WindowRows {
 ///
 /// Returns a list of row indices, and the windows that have rows, ordered by group and time. Each
 /// window sees its rows in input order, since an aggregate can depend on it. A window that starts
-/// or ends outside the range of [`Millisecond`] is left out. Group IDs must fit in 32 bits.
+/// or ends outside the range of [`Millisecond`] is left out. Row indices and group IDs must fit in
+/// 32 bits, see [`check_sort_key_limit`].
 ///
 /// Sorted by group and time, the rows of a window are contiguous, so windows share the sorted rows.
 /// Only a window whose sorted rows are not in input order gets its own copy of them. The list is
@@ -967,7 +968,7 @@ fn assign_windows(
     let (range, align) = (range as u64, align as u64);
     let last_window = (Millisecond::MAX.abs_diff(origin) - range) / align * align;
 
-    // Orders by group, time and row. Sorting one integer is faster than sorting a tuple.
+    // Orders by group, time and row: 32 bits of the group ID, 64 of the time, 32 of the row index.
     let sort_key = |group_id: usize, time: u64, row: usize| {
         (group_id as u128) << 96 | (time as u128) << 32 | row as u128
     };
@@ -1009,7 +1010,7 @@ fn assign_windows(
     // only within a window and `start` only grows, so the rows of the current window are out of
     // order exactly if this is after `start`.
     let mut unordered = 0;
-    // Where the previous window ends in `keys` if it shares its rows, otherwise 0.
+    // Where the last window that shares its rows ends in `keys`.
     let mut shared_end = 0;
     while start < keys.len() {
         let group_id = group_of(keys[start]);
@@ -1036,10 +1037,10 @@ fn assign_windows(
             let copy = rows.len();
             rows.extend(keys[start..end].iter().map(|&key| row_of(key)));
             rows[copy..].sort_unstable();
-            shared_end = 0;
         } else {
             // If the previous window shares its rows, they are at the end of `rows`, so only the
-            // rows after them are added.
+            // rows after them are added. After a window with its own copy all rows are added:
+            // `start` is then not before `unordered`, which is not before `shared_end`.
             let unshared = &keys[start.max(shared_end)..end];
             rows.extend(unshared.iter().map(|&key| row_of(key)));
             shared_end = end;
@@ -1057,6 +1058,18 @@ fn assign_windows(
         }
     }
     (rows, windows)
+}
+
+/// Returns an error if `count` row indices or group IDs do not fit in the 32 bits that
+/// [`assign_windows`] keeps of each.
+fn check_sort_key_limit(count: usize, counted: &str) -> DfResult<()> {
+    if count > u32::MAX as usize {
+        return Err(DataFusionError::Execution(format!(
+            "RANGE query has more than {} {counted}",
+            u32::MAX
+        )));
+    }
+    Ok(())
 }
 
 fn cast_scalar_values(values: &mut [ScalarValue], data_type: &DataType) -> DfResult<()> {
@@ -1117,12 +1130,8 @@ impl RangeSelectStream {
         let by_arrays = self.evaluate_many(&batch, &self.by)?;
         let mut group_ids = Vec::new();
         self.group_values.intern(&by_arrays, &mut group_ids)?;
-        // `assign_windows` keeps 32 bits of a group ID.
-        if self.group_values.len() > u32::MAX as usize {
-            return Err(DataFusionError::Execution(
-                "RANGE query has more than 4294967295 groups".into(),
-            ));
-        }
+        check_sort_key_limit(batch.num_rows(), "rows in a batch")?;
+        check_sort_key_limit(self.group_values.len(), "groups")?;
         self.series
             .resize_with(self.group_values.len(), SeriesState::default);
 
@@ -1370,11 +1379,11 @@ mod test {
     }
 
     use std::collections::BTreeSet;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use arrow_schema::SortOptions;
     use datafusion::arrow::datatypes::{
-        ArrowPrimitiveType, DataType, Field, Schema, TimestampMillisecondType,
+        ArrowPrimitiveType, DataType, Field, Int64Type, Schema, TimestampMillisecondType,
     };
     use datafusion::datasource::memory::MemorySourceConfig;
     use datafusion::datasource::source::DataSourceExec;
@@ -1801,7 +1810,7 @@ mod test {
                     0 => batch.sort_unstable_by_key(|&(_, ts)| ts),
                     // Group after group, each in time order.
                     1 => batch.sort_unstable(),
-                    // In time order except for two rows, so shared and copied windows alternate.
+                    // In time order, then two rows picked at random are swapped.
                     2 if num_rows > 0 => {
                         batch.sort_unstable_by_key(|&(_, ts)| ts);
                         batch.swap(rng.usize(0..num_rows), rng.usize(0..num_rows));
@@ -1899,10 +1908,107 @@ mod test {
 
     #[test]
     fn assign_windows_keeps_largest_group_id() {
-        let (ts_column, group_ids) = ([10, 10], [0, u32::MAX as usize]);
+        let (ts_column, group_ids) = ([10, 10], [0, u32::MAX as usize - 1]);
         let expected = windows_by_definition(0, 10, 5, &ts_column, &group_ids);
         let (_, windows) = assigned_windows(0, 10, 5, &ts_column, &group_ids);
         assert_eq!(expected, windows);
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn sort_key_limit_is_u32_max() {
+        let limit = u32::MAX as usize;
+        check_sort_key_limit(limit, "groups").unwrap();
+        let error = check_sort_key_limit(limit + 1, "groups").unwrap_err();
+        assert_eq!(
+            "Execution error: RANGE query has more than 4294967295 groups",
+            error.strip_backtrace()
+        );
+    }
+
+    /// Records the argument of every `update_batch` call.
+    #[derive(Debug)]
+    struct RecordingAccumulator(Arc<Mutex<Vec<Vec<i64>>>>);
+
+    impl Accumulator for RecordingAccumulator {
+        fn update_batch(&mut self, values: &[ArrayRef]) -> DfResult<()> {
+            let values = values[0].as_primitive::<Int64Type>().values().to_vec();
+            self.0.lock().unwrap().push(values);
+            Ok(())
+        }
+
+        fn evaluate(&mut self) -> DfResult<ScalarValue> {
+            Ok(ScalarValue::Int64(None))
+        }
+
+        fn size(&self) -> usize {
+            0
+        }
+
+        fn state(&mut self) -> DfResult<Vec<ScalarValue>> {
+            Ok(vec![])
+        }
+
+        fn merge_batch(&mut self, _states: &[ArrayRef]) -> DfResult<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn range_updates_each_window_once_per_batch() {
+        use datafusion::prelude::create_udaf;
+        use datafusion_expr::{Volatility, col};
+
+        let updates = Arc::new(Mutex::new(Vec::new()));
+        let recorded = updates.clone();
+        let record = create_udaf(
+            "record",
+            vec![DataType::Int64],
+            Arc::new(DataType::Int64),
+            Volatility::Immutable,
+            Arc::new(move |_| Ok(Box::new(RecordingAccumulator(recorded.clone())))),
+            Arc::new(vec![DataType::Int64]),
+        );
+        let batch = |seconds: &[i64], values: &[i64]| {
+            let ts = seconds.iter().map(|second| second * 1000);
+            RecordBatch::try_from_iter([
+                (
+                    "ts",
+                    Arc::new(TimestampMillisecondArray::from_iter_values(ts)) as ArrayRef,
+                ),
+                (
+                    "host",
+                    Arc::new(StringArray::from(vec!["a"; values.len()])) as _,
+                ),
+                ("v", Arc::new(Int64Array::from(values.to_vec())) as _),
+            ])
+            .unwrap()
+        };
+        let range_fn = RangeFn {
+            name: "recorded".to_string(),
+            data_type: DataType::Int64,
+            expr: record.call(vec![col("v")]),
+            range: Duration::from_secs(120),
+            fill: None,
+            need_cast: false,
+        };
+        // Windows start every 60 seconds. The one at 0 has both rows of the first batch, in input
+        // order, and the row of the second.
+        collect_range(
+            vec![batch(&[70, 10], &[1, 2]), batch(&[80], &[3])],
+            vec![range_fn],
+            vec![col("host")],
+            &[col("host"), col("ts"), col("recorded")],
+        )
+        .await
+        .unwrap();
+
+        let mut updates = updates.lock().unwrap().clone();
+        updates.sort_unstable();
+        assert_eq!(
+            vec![vec![1], vec![1, 2], vec![2], vec![3], vec![3]],
+            updates
+        );
     }
 
     /// Several ranges in one query over rows that are not in time order, some before 1970, some with
