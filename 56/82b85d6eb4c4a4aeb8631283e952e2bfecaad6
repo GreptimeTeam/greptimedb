@@ -1,0 +1,50 @@
+src/common/meta/src/key/table_route.rs
+  s_efb9a45ae717cb::t_db818409798a34 153-159,425-441,443,1147-1152,1163
+  s_efb9a45ae717cb::t_050c0d6762096e 1153-1162,1164
+src/operator/src/insert.rs
+  s_efb9a45ae717cb::t_736892b438a6fb 104,235-236,259-261,263-270
+  s_efb9a45ae717cb::t_4c26dcaa67e18b 262
+src/servers-api/src/batcher/logical_table.rs
+  s_efb9a45ae717cb::t_94a9b42fa2d86b 55,260-282,288
+  s_efb9a45ae717cb::t_fa18903e453c9b 283-287,289-292,294-296,301
+src/frontend/src/instance/prom_store.rs
+  s_efb9a45ae717cb::t_94a9b42fa2d86b 65,328-330
+  s_efb9a45ae717cb::t_90513aba4372f3 331-338
+src/catalog/src/kvbackend/manager.rs
+  s_efb9a45ae717cb::t_035ae6c3b1c961 1188,1193,1589,1609,1703
+  s_efb9a45ae717cb::t_736892b438a6fb 73-80,290-291,301,317-319,644-647,651-655,666-674,676-695,697-703,1044-1055,1189-1192,1602,1604,1699
+  s_efb9a45ae717cb::t_8d679bae9dc952 286-289,292-300,302-316,320-323,648-650,657-665,696,704-707,1610
+  s_efb9a45ae717cb::t_92da0232a62afe 1590-1601,1603,1605-1608,1611,1638-1639,1693-1698,1700-1702,1704-1705
+src/servers-api/src/batcher/logical_table/ddl.rs
+  s_efb9a45ae717cb::t_94a9b42fa2d86b 28,31,130-137
+  s_efb9a45ae717cb::t_b6309fde1ac578 139-144,171-178
+src/operator/src/statement/ddl.rs
+  s_efb9a45ae717cb::t_db818409798a34 396-399,828-840,851,1621-1641,1644-1646,1668-1672
+  s_efb9a45ae717cb::t_8d679bae9dc952 394-395,400-402,716,794,1643,1647
+  s_efb9a45ae717cb::t_41e9459b5af83c 1673-1675
+src/catalog-api/src/lib.rs
+  s_efb9a45ae717cb::t_8d679bae9dc952 116-127,130
+  s_efb9a45ae717cb::t_38eb861d683a20 128-129,131-132
+src/servers-api/src/batcher/logical_table/tables.rs
+  s_efb9a45ae717cb::t_94a9b42fa2d86b 24,223,387-389
+  s_efb9a45ae717cb::t_736892b438a6fb 214-220,279-288,290-291,360-369,371-383,385,391-392,394-395,398-400,402
+  s_efb9a45ae717cb::t_45b1730c2fa996 289,370,401
+src/servers-api/src/batcher/logical_table/ddl/tests.rs
+  s_efb9a45ae717cb::t_8885e0cd50104d 462-499
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "5682b85d6eb4c4a4aeb8631283e952e2bfecaad6",
+  "prompts": {},
+  "sessions": {
+    "s_efb9a45ae717cb": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2bcca-dcb4-7cb2-9dc3-96c7c830cf6a",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
