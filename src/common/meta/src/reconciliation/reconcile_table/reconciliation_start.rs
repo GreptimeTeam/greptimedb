@@ -76,7 +76,7 @@ impl State for ReconciliationStart {
                 .start_timer();
             // Always list region metadatas for the physical table.
             region_metadata_lister
-                .list_with_sync_columns_capability(
+                .list_with_sync_columns_primary_key_support(
                     physical_table_id,
                     &physical_table_route.region_routes,
                 )

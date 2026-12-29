@@ -46,13 +46,13 @@ impl RegionMetadataLister {
         region_routes: &[RegionRoute],
     ) -> Result<Vec<Option<RegionMetadata>>> {
         Ok(self
-            .list_with_sync_columns_capability(table_id, region_routes)
+            .list_with_sync_columns_primary_key_support(table_id, region_routes)
             .await?
             .0)
     }
 
-    /// Returns whether every leader supports an explicit SyncColumns primary key.
-    pub(crate) async fn list_with_sync_columns_capability(
+    /// Lists region metadata and reports whether every leader supports an explicit `SyncColumns` key.
+    pub(crate) async fn list_with_sync_columns_primary_key_support(
         &self,
         table_id: TableId,
         region_routes: &[RegionRoute],
@@ -238,7 +238,7 @@ mod tests {
             },
         ];
         let (region_metadatas, supports_sync_columns_primary_key) = lister
-            .list_with_sync_columns_capability(1024, &region_routes)
+            .list_with_sync_columns_primary_key_support(1024, &region_routes)
             .await
             .unwrap();
         assert!(!supports_sync_columns_primary_key);

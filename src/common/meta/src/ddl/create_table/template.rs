@@ -127,11 +127,11 @@ pub fn build_template_from_raw_table_info_for_physical_table(
 }
 
 /// Converts physical columns in schema order for region creation and reconciliation.
-pub(crate) fn build_region_column_defs(
-    column_metadatas: &[ColumnMetadata],
+pub(crate) fn build_region_column_defs<'a>(
+    column_metadatas: impl IntoIterator<Item = &'a ColumnMetadata>,
 ) -> Result<Vec<RegionColumnDef>> {
     column_metadatas
-        .iter()
+        .into_iter()
         .map(|c| {
             let column_def =
                 try_as_column_def(&c.column_schema, c.semantic_type == SemanticType::Tag).context(

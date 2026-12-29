@@ -973,27 +973,46 @@ async fn test_repartition_append_count_memtable_file() {
     assert!(home_guard.path().is_dir());
 }
 
+#[rstest::rstest]
+#[case::metric(true)]
+#[case::mito(false)]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_metric_reconcile_split_preserves_column_order() {
+async fn test_reconcile_split_preserves_column_order(#[case] metric: bool) {
     use common_meta::reconciliation::ResolveStrategy;
-    use store_api::region_engine::RegionEngine;
     use store_api::region_request::{AddColumn, AlterKind, RegionAlterRequest, RegionRequest};
 
-    let (cluster, _guard) = repartition_cluster("metric_reconcile_split").await;
+    let (cluster, _guard) = repartition_cluster("reconcile_split").await;
     let fe = cluster.fe_instance();
-    execute_sql(
-        fe,
-        "CREATE TABLE phy (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING PRIMARY KEY)
-        PARTITION ON COLUMNS (host) (host < 'm', host >= 'm')
-        ENGINE=metric WITH (physical_metric_table='true')",
-    )
-    .await;
-    execute_sql(
-        fe,
-        "CREATE TABLE cpu (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING PRIMARY KEY)
-        ENGINE=metric WITH (on_physical_table='phy')",
-    )
-    .await;
+    let (source, new_id, next_alter) = if metric {
+        execute_sql(
+            fe,
+            "CREATE TABLE phy (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING PRIMARY KEY)
+            PARTITION ON COLUMNS (host) (host < 'm', host >= 'm')
+            ENGINE=metric WITH (physical_metric_table='true')",
+        )
+        .await;
+        execute_sql(
+            fe,
+            "CREATE TABLE cpu (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING PRIMARY KEY)
+            ENGINE=metric WITH (on_physical_table='phy')",
+        )
+        .await;
+        (
+            "host",
+            3,
+            "ALTER TABLE cpu ADD COLUMN dc STRING PRIMARY KEY",
+        )
+    } else {
+        execute_sql(fe, "CREATE TABLE phy (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING, rack STRING, PRIMARY KEY (rack, host))
+            PARTITION ON COLUMNS (host) (host < 'm', host >= 'm')
+            ENGINE=mito").await;
+        execute_sql(
+            fe,
+            "INSERT INTO phy VALUES (1,1,'a','west'), (2,2,'d','north'), (3,3,'z','east')",
+        )
+        .await;
+        ("val", 4, "ALTER TABLE phy ADD COLUMN dc DOUBLE")
+    };
 
     let id = get_table_id(&cluster.metasrv, "phy").await;
     let manager = cluster.metasrv.table_metadata_manager();
@@ -1013,21 +1032,21 @@ async fn test_metric_reconcile_split_preserves_column_order() {
             .unwrap()
     };
     let initial = routes().await;
-    let region = &initial[0];
+    let region = &initial[1];
     let leader = engine(region.leader_peer.as_ref().unwrap().id);
     let metadata = leader.get_metadata(region.region.id).await.unwrap();
 
     // Simulates an ALTER that reached only one physical region.
-    let mut tag = metadata.column_by_name("host").unwrap().clone();
-    tag.column_schema.name = "az".into();
-    tag.column_id = 3;
+    let mut column = metadata.column_by_name(source).unwrap().clone();
+    column.column_schema.name = "az".into();
+    column.column_id = new_id;
     leader
         .handle_request(
             region.region.id,
             RegionRequest::Alter(RegionAlterRequest {
                 kind: AlterKind::AddColumns {
                     columns: vec![AddColumn {
-                        column_metadata: tag,
+                        column_metadata: column,
                         location: None,
                     }],
                 },
@@ -1053,18 +1072,27 @@ async fn test_metric_reconcile_split_preserves_column_order() {
     .await
     .unwrap();
 
-    execute_sql(fe, "ALTER TABLE phy SPLIT PARTITION (host < 'm') INTO (host < 'b', host >= 'b' AND host < 'm')").await;
-    let after_split = routes().await;
-    assert_eq!(after_split.len(), 3);
-    for route in after_split {
-        let actual = engine(route.leader_peer.unwrap().id)
-            .get_metadata(route.region.id)
-            .await
-            .unwrap();
-        assert_eq!(actual.primary_key, expected.primary_key);
-        assert_eq!(actual.column_metadatas, expected.column_metadatas);
+    // Check the existing regions before Split can replace either of them.
+    for split in [false, true] {
+        if split {
+            execute_sql(fe, "ALTER TABLE phy SPLIT PARTITION (host < 'm') INTO (host < 'b', host >= 'b' AND host < 'm')").await;
+        }
+        let current = routes().await;
+        assert_eq!(current.len(), if split { 3 } else { 2 });
+        for route in current {
+            let actual = engine(route.leader_peer.unwrap().id)
+                .get_metadata(route.region.id)
+                .await
+                .unwrap();
+            assert_eq!(actual.primary_key, expected.primary_key);
+            assert_eq!(actual.column_metadatas, expected.column_metadatas);
+        }
     }
-    execute_sql(fe, "ALTER TABLE cpu ADD COLUMN dc STRING PRIMARY KEY").await;
+    execute_sql(fe, next_alter).await;
+    if !metric {
+        let output = execute_sql(fe, "SELECT host, rack, val FROM phy ORDER BY host").await;
+        check_output_stream(output.data, "+------+-------+-----+\n| host | rack  | val |\n+------+-------+-----+\n| a    | west  | 1.0 |\n| d    | north | 2.0 |\n| z    | east  | 3.0 |\n+------+-------+-----+").await;
+    }
 }
 
 async fn repartition_cluster(name: &str) -> (GreptimeDbCluster, Arc<TempDir>) {

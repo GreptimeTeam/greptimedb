@@ -20,6 +20,7 @@ pub(crate) mod update_table_info;
 
 use std::fmt::Debug;
 
+use common_catalog::consts::{MITO_ENGINE, MITO2_ENGINE};
 use common_error::ext::ErrorExt;
 use common_procedure::error::{FromJsonSnafu, ToJsonSnafu};
 use common_procedure::{
@@ -29,6 +30,7 @@ use common_procedure::{
 use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
 use store_api::metadata::ColumnMetadata;
+use store_api::metric_engine_consts::is_metric_engine;
 use store_api::storage::TableId;
 use table::metadata::TableMeta;
 use table::table_name::TableName;
@@ -178,6 +180,18 @@ impl ReconcileTableContext {
     /// Returns the physical table id.
     pub(crate) fn table_id(&self) -> TableId {
         self.persistent_ctx.table_id
+    }
+
+    /// Returns the negotiated support for an explicit key, or `None` after recovery.
+    pub(crate) fn supports_sync_columns_primary_key(&self) -> Option<bool> {
+        // Safety: column resolution loads the table info before dispatch.
+        let info = self.persistent_ctx.table_info_value.as_ref().unwrap();
+        let engine = info.table_info.meta.engine.as_str();
+        if matches!(engine, MITO_ENGINE | MITO2_ENGINE) || is_metric_engine(engine) {
+            self.volatile_ctx.supports_sync_columns_primary_key
+        } else {
+            Some(false)
+        }
     }
 
     /// Builds a [`TableMeta`] from the provided [`ColumnMetadata`]s.
@@ -707,34 +721,49 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn restored_metric_reconciliation_refreshes_leader_capabilities() {
-        let mut procedure = test_procedure(false);
-        let mut info = new_test_table_info_with_name(42, "metrics");
-        info.meta.engine = store_api::metric_engine_consts::METRIC_ENGINE_NAME.to_string();
-        info.meta.column_ids = vec![0, 1, 2];
-        let columns = build_column_metadata_from_table_info(
-            info.meta.schema.column_schemas(),
-            &info.meta.primary_key_indices,
-            &info.name_to_ids().unwrap(),
-        )
-        .unwrap();
-        procedure.context.persistent_ctx.table_info_value = Some(
-            DeserializedValueWithBytes::from_inner(TableInfoValue::new(info)),
-        );
-        procedure
-            .context
-            .volatile_ctx
-            .supports_sync_columns_primary_key = Some(true);
-        procedure.state = Box::new(ReconcileRegions::new(columns, vec![RegionId::new(42, 1)]));
-        let mut restored =
-            ReconcileTableProcedure::from_json(test_context(), &procedure.dump().unwrap()).unwrap();
-        let ctx = ProcedureContext {
-            procedure_id: ProcedureId::random(),
-            provider: Arc::new(MockContextProvider::default()),
-            event_context: None,
-        };
-        restored.execute(&ctx).await.unwrap();
-        assert_eq!(restored.state.name(), ReconciliationStart.name());
+    async fn restored_reconciliation_refreshes_leader_capabilities() {
+        for engine in [
+            MITO_ENGINE,
+            store_api::metric_engine_consts::METRIC_ENGINE_NAME,
+        ] {
+            let mut procedure = test_procedure(false);
+            let mut info = new_test_table_info_with_name(42, "metrics");
+            info.meta.engine = engine.to_string();
+            info.meta.column_ids = vec![0, 1, 2];
+            let columns = build_column_metadata_from_table_info(
+                info.meta.schema.column_schemas(),
+                &info.meta.primary_key_indices,
+                &info.name_to_ids().unwrap(),
+            )
+            .unwrap();
+            procedure.context.persistent_ctx.table_info_value = Some(
+                DeserializedValueWithBytes::from_inner(TableInfoValue::new(info)),
+            );
+            procedure
+                .context
+                .volatile_ctx
+                .supports_sync_columns_primary_key = Some(true);
+            let meta = procedure.context.build_table_meta(&columns).unwrap();
+            let mut region = store_api::metadata::RegionMetadataBuilder::new(RegionId::new(42, 1));
+            for column in &columns[..2] {
+                region.push_column_metadata(column.clone());
+            }
+            region.primary_key(vec![0]);
+            let state =
+                ReconcileRegions::from_table_meta(columns, &meta, &[region.build().unwrap()])
+                    .unwrap();
+            procedure.state = Box::new(state);
+            let mut restored =
+                ReconcileTableProcedure::from_json(test_context(), &procedure.dump().unwrap())
+                    .unwrap();
+            let ctx = ProcedureContext {
+                procedure_id: ProcedureId::random(),
+                provider: Arc::new(MockContextProvider::default()),
+                event_context: None,
+            };
+            restored.execute(&ctx).await.unwrap();
+            assert_eq!(restored.state.name(), ReconciliationStart.name());
+        }
     }
 
     #[tokio::test]

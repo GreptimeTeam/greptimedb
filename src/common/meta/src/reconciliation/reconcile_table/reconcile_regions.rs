@@ -24,9 +24,10 @@ use common_telemetry::tracing_context::TracingContext;
 use futures::future;
 use serde::{Deserialize, Serialize};
 use snafu::OptionExt;
-use store_api::metadata::ColumnMetadata;
-use store_api::metric_engine_consts::{TABLE_COLUMN_METADATA_EXTENSION_KEY, is_metric_engine};
-use store_api::storage::{ColumnId, RegionId};
+use store_api::metadata::{ColumnMetadata, RegionMetadata};
+use store_api::metric_engine_consts::TABLE_COLUMN_METADATA_EXTENSION_KEY;
+use store_api::storage::RegionId;
+use table::metadata::TableMeta;
 
 use crate::ddl::create_table::template::build_region_column_defs;
 use crate::ddl::utils::{add_peer_context_if_needed, extract_column_metadatas};
@@ -54,16 +55,61 @@ impl ReconcileRegions {
         }
     }
 
-    pub(super) fn with_sync_columns(
-        mut self,
-        columns: &[ColumnMetadata],
-        primary_key: Vec<ColumnId>,
+    /// Uses the same column order as Split while keeping the checkpoint in key order.
+    pub(crate) fn from_table_meta(
+        column_metadatas: Vec<ColumnMetadata>,
+        meta: &TableMeta,
+        regions: &[RegionMetadata],
     ) -> Result<Self> {
-        self.sync_columns = Some(SyncColumns {
-            column_defs: build_region_column_defs(columns)?,
-            primary_key,
-        });
-        Ok(self)
+        // Keep region comments intact. The catalog can have newer column comments.
+        let mut ordered = column_metadatas.iter().collect::<Vec<_>>();
+        for column in &column_metadatas {
+            // Safety: the table schema was built from these columns.
+            let index = meta
+                .schema
+                .column_index_by_name(&column.column_schema.name)
+                .unwrap();
+            ordered[index] = column;
+        }
+        let primary_key = meta
+            .primary_key_indices
+            .iter()
+            .map(|&i| meta.column_ids[i])
+            .collect::<Vec<_>>();
+        let region_ids = regions
+            .iter()
+            .filter(|region| {
+                region.primary_key != primary_key
+                    || !region.column_metadatas.iter().eq(ordered.iter().copied())
+            })
+            .map(|region| region.region_id)
+            .collect::<HashSet<_>>();
+        let sync_columns = if region_ids.is_empty() {
+            None
+        } else {
+            Some(SyncColumns {
+                column_defs: build_region_column_defs(ordered)?,
+                primary_key,
+            })
+        };
+        Ok(Self {
+            column_metadatas,
+            region_ids,
+            sync_columns,
+        })
+    }
+
+    /// Skips region dispatch when every region already has the target schema.
+    pub(crate) fn into_next_state(self, ctx: &ReconcileTableContext) -> (Box<dyn State>, Status) {
+        if self.region_ids.is_empty() {
+            // Safety: column resolution loaded the table info.
+            let info = ctx.persistent_ctx.table_info_value.as_ref().unwrap();
+            return (
+                Box::new(UpdateTableInfo::new(info.clone(), self.column_metadatas)),
+                Status::executing(false),
+            );
+        }
+        (Box::new(self), Status::executing(true))
     }
 }
 
@@ -75,15 +121,12 @@ impl State for ReconcileRegions {
         ctx: &mut ReconcileTableContext,
         _procedure_ctx: &ProcedureContext,
     ) -> Result<(Box<dyn State>, Status)> {
+        // A restored procedure must check the current leaders' capabilities again.
+        if ctx.supports_sync_columns_primary_key().is_none() {
+            return Ok((Box::new(ReconciliationStart), Status::executing(false)));
+        }
         if ctx.volatile_ctx.table_meta.is_none() {
-            let meta = ctx.build_table_meta(&self.column_metadatas)?;
-            // A restored procedure must check the current leaders' capabilities again.
-            if is_metric_engine(&meta.engine)
-                && ctx.volatile_ctx.supports_sync_columns_primary_key.is_none()
-            {
-                return Ok((Box::new(ReconciliationStart), Status::executing(false)));
-            }
-            ctx.volatile_ctx.table_meta = Some(meta);
+            ctx.volatile_ctx.table_meta = Some(ctx.build_table_meta(&self.column_metadatas)?);
         }
         let table_id = ctx.table_id();
         let sync_columns = match &self.sync_columns {
