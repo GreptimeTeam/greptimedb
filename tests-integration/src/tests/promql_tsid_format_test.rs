@@ -20,6 +20,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME};
+use common_error::ext::ErrorExt;
+use common_error::status_code::StatusCode;
 use common_query::OutputData;
 use common_recordbatch::util::collect_batches;
 use datatypes::arrow::array::{
@@ -37,7 +40,7 @@ use session::context::QueryContext;
 use tokio_postgres::NoTls;
 
 use crate::standalone::GreptimeDbStandaloneBuilder;
-use crate::test_util::{StorageType, setup_pg_server};
+use crate::test_util::{StorageType, setup_pg_server, try_execute_sql};
 
 async fn run_sql(instance: &Arc<Instance>, sql: &str) {
     for output in instance.do_query(sql, QueryContext::arc()).await {
@@ -209,15 +212,24 @@ async fn legacy_tql_over_a_narthex_metric_requires_native_promql() {
         .await;
     }
 
-    assert_guard_routes(instance, "before rename").await;
+    assert_guard_routes(instance, "before rejected rename").await;
 
-    run_sql(
+    let error = try_execute_sql(
         instance,
         "ALTER TABLE phy_narthex_guard RENAME phy_narthex_guard_renamed",
     )
-    .await;
+    .await
+    .unwrap_err();
+    assert_eq!(StatusCode::Unsupported, error.status_code());
+    assert_eq!(
+        format!(
+            "Unsupported operation: rename metric physical table \
+             `{DEFAULT_CATALOG_NAME}.{DEFAULT_SCHEMA_NAME}.phy_narthex_guard`"
+        ),
+        error.output_msg()
+    );
 
-    assert_guard_routes(instance, "after rename").await;
+    assert_guard_routes(instance, "after rejected rename").await;
 }
 
 /// Two label sets whose FxHash ids collide stay two series in a Narthex table, because its ids
