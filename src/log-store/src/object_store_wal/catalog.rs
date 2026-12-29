@@ -21,9 +21,7 @@ use snafu::{OptionExt, ensure};
 use store_api::logstore::EntryId;
 use store_api::storage::RegionId;
 
-use crate::error::{
-    CorruptedWalObjectSnafu, InvalidWalEntryRangeSnafu, Result, WalObjectSequenceExhaustedSnafu,
-};
+use crate::error::{CorruptedWalObjectSnafu, Result, WalObjectSequenceExhaustedSnafu};
 use crate::object_store_wal::batch::{OBJECT_SEQ_LIMIT, sequence_floor};
 use crate::object_store_wal::format::{FooterEntry, RELEASE_REGION_ID};
 
@@ -275,24 +273,15 @@ impl ObjectCatalog {
         region_id: RegionId,
         start_entry_id: u64,
         end_entry_id: u64,
-    ) -> Result<Vec<(u64, &FooterEntry)>> {
-        ensure!(
-            start_entry_id <= end_entry_id,
-            InvalidWalEntryRangeSnafu {
-                region_id,
-                start_entry_id,
-                end_entry_id,
-            }
-        );
-
+    ) -> Vec<(u64, &FooterEntry)> {
         let Some(objects) = self.regions.get(&region_id) else {
-            return Ok(Vec::new());
+            return Vec::new();
         };
-        Ok(objects
+        objects
             .range(start_entry_id..)
             .map(|(_, (object_seq, entry))| (*object_seq, entry))
             .take_while(|(_, entry)| entry.min_entry_id <= end_entry_id)
-            .collect())
+            .collect()
     }
 
     /// Returns the largest entry id ever indexed for `region_id`, which is
@@ -634,7 +623,7 @@ mod tests {
         assert_eq!(Some(9), catalog.region_max_entry_id(region_two));
         assert_eq!(None, catalog.region_max_entry_id(RegionId::new(3, 1)));
 
-        let objects = catalog.objects_for_entry_range(region_one, 3, 10).unwrap();
+        let objects = catalog.objects_for_entry_range(region_one, 3, 10);
         assert_eq!(vec![1, 2, 4], object_seqs(&objects));
         assert_eq!(
             vec![1, 2, 4],
@@ -807,11 +796,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             vec![2, 5, 8],
-            object_seqs(
-                &catalog
-                    .objects_for_entry_range(region_id, 0, EntryId::MAX)
-                    .unwrap()
-            )
+            object_seqs(&catalog.objects_for_entry_range(region_id, 0, EntryId::MAX))
         );
     }
 
@@ -831,14 +816,6 @@ mod tests {
         assert_corrupted(
             catalog.insert_object(1, vec![invalid]),
             "has invalid entry range 2..=1",
-        );
-
-        let error = catalog
-            .objects_for_entry_range(region_id, 2, 1)
-            .unwrap_err();
-        assert!(
-            matches!(error, Error::InvalidWalEntryRange { start_entry_id, end_entry_id, .. } if start_entry_id == 2 && end_entry_id == 1),
-            "unexpected error: {error:?}"
         );
     }
 
@@ -930,7 +907,6 @@ mod tests {
         assert!(
             catalog
                 .objects_for_entry_range(region_one, 0, EntryId::MAX)
-                .unwrap()
                 .is_empty()
         );
         assert_eq!(6, catalog.reclaim_boundary(0));
@@ -1106,11 +1082,7 @@ mod tests {
                         .collect::<Vec<_>>();
                     assert_eq!(
                         scanned,
-                        object_seqs(
-                            &catalog
-                                .objects_for_entry_range(*region_id, start, end)
-                                .unwrap()
-                        ),
+                        object_seqs(&catalog.objects_for_entry_range(*region_id, start, end)),
                         "seed {seed}, step {step}, region {region_id}, {start}..={end}"
                     );
                 }

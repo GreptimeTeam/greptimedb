@@ -715,7 +715,7 @@ impl ObjectStoreLogStore {
         &self,
         regions: Vec<(RegionId, EntryId)>,
         depth: usize,
-    ) -> Result<SendableRegionEntryStream<'static, Entry, Error>> {
+    ) -> SendableRegionEntryStream<'static, Entry, Error> {
         let mut region_starts = HashMap::with_capacity(regions.len());
         let mut objects: BTreeMap<u64, Vec<FooterEntry>> = BTreeMap::new();
         {
@@ -730,7 +730,7 @@ impl ObjectStoreLogStore {
                     && obsolete != Some(EntryId::MAX)
                 {
                     let segments =
-                        catalog.objects_for_entry_range(region_id, start_entry_id, max_entry_id)?;
+                        catalog.objects_for_entry_range(region_id, start_entry_id, max_entry_id);
                     for (object_seq, entry) in segments {
                         objects.entry(object_seq).or_default().push(entry.clone());
                     }
@@ -747,7 +747,7 @@ impl ObjectStoreLogStore {
         let on_corrupted_segment = self.config.on_corrupted_segment;
         let wal_holes = self.wal_holes.clone();
         let prefetch_budget = self.read_prefetch_budget.clone();
-        Ok(Box::pin(stream! {
+        Box::pin(stream! {
             let started_at = Instant::now();
             let mut segments = prefetch::ranges(io.clone(), ranges, depth, prefetch_budget);
             while let Some((object_seq, footer_entry, fetched)) = segments.next().await {
@@ -795,7 +795,7 @@ impl ObjectStoreLogStore {
                 }
             }
             METRIC_OBJECT_STORE_WAL_READ_SECONDS.observe(started_at.elapsed().as_secs_f64());
-        }))
+        })
     }
 
     fn check_region(&self, provider: &Provider, region_id: RegionId) -> Result<()> {
@@ -1221,7 +1221,7 @@ impl ObjectStoreLogStore {
         let region_id = self.region_of(provider)?;
         let catalog = self.catalog.read().unwrap_or_else(PoisonError::into_inner);
         Ok(catalog
-            .objects_for_entry_range(region_id, 0, EntryId::MAX)?
+            .objects_for_entry_range(region_id, 0, EntryId::MAX)
             .into_iter()
             .find(|(seq, _)| *seq == object_seq)
             .map(|(_, entry)| {
@@ -1348,7 +1348,7 @@ impl LogStore for ObjectStoreLogStore {
         self.check_terminal()?;
         let region_id = self.region_of(provider)?;
         let regions = vec![(region_id, entry_id)];
-        let mut entries = self.read_segments(regions, prefetch::READ_PREFETCH_DEPTH)?;
+        let mut entries = self.read_segments(regions, prefetch::READ_PREFETCH_DEPTH);
         Ok(Box::pin(try_stream! {
             while let Some((_, entries)) = entries.next().await {
                 yield entries?;
@@ -1375,7 +1375,7 @@ impl LogStore for ObjectStoreLogStore {
                 Err(error) => rejected_regions.push((region_id, Err(error))),
             }
         }
-        let entries = self.read_segments(checked_regions, prefetch::REGIONS_PREFETCH_DEPTH)?;
+        let entries = self.read_segments(checked_regions, prefetch::REGIONS_PREFETCH_DEPTH);
         Ok(futures::stream::iter(rejected_regions)
             .chain(entries)
             .boxed())
@@ -15812,9 +15812,7 @@ mod tests {
                 let started_at = Instant::now();
                 for _ in 0..100 {
                     let catalog = store.catalog.read().unwrap();
-                    let found = catalog
-                        .objects_for_entry_range(region_id, start, EntryId::MAX)
-                        .unwrap();
+                    let found = catalog.objects_for_entry_range(region_id, start, EntryId::MAX);
                     assert_eq!(10, found.len());
                 }
                 let lookups = started_at.elapsed();

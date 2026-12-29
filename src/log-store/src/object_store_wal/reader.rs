@@ -245,7 +245,7 @@ impl ObjectStoreWalReader {
         );
         let catalog = self.prepare(region_id, after, upper).await?;
         let objects = catalog
-            .objects_for_entry_range(region_id, after + 1, upto)?
+            .objects_for_entry_range(region_id, after + 1, upto)
             .into_iter()
             .map(|(seq, entry)| (seq, entry.clone()))
             .collect();
