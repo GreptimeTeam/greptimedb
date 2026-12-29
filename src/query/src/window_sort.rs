@@ -1279,16 +1279,13 @@ fn get_timestamp_from_idx(
 
 #[cfg(test)]
 mod test {
-    use std::io::Write;
     use std::sync::Arc;
 
     use arrow::array::{ArrayRef, TimestampMillisecondArray};
     use arrow::compute::concat_batches;
-    use arrow::json::ArrayWriter;
     use arrow_schema::{Field, Schema, TimeUnit};
     use futures::StreamExt;
     use pretty_assertions::assert_eq;
-    use serde_json::json;
 
     use super::*;
     use crate::test_util::{MockInputExec, new_ts_array};
@@ -2918,56 +2915,6 @@ mod test {
             let expected = test_stream.output;
             let expected_concat = concat_batches(&test_stream.schema, &expected).unwrap();
 
-            if res_concat != expected_concat {
-                {
-                    let mut f_input = std::io::stderr();
-                    f_input.write_all(b"[").unwrap();
-                    for (input_range, input_arr) in test_stream.input {
-                        let range_json = json!({
-                            "start": input_range.start.to_chrono_datetime().unwrap().to_string(),
-                            "end": input_range.end.to_chrono_datetime().unwrap().to_string(),
-                            "num_rows": input_range.num_rows,
-                            "identifier": input_range.identifier,
-                        });
-                        let buf = Vec::new();
-                        let mut input_writer = ArrayWriter::new(buf);
-                        input_writer.write(&input_arr).unwrap();
-                        input_writer.finish().unwrap();
-                        let res_str =
-                            String::from_utf8_lossy(&input_writer.into_inner()).to_string();
-                        let whole_json =
-                            format!(r#"{{"range": {}, "data": {}}},"#, range_json, res_str);
-                        f_input.write_all(whole_json.as_bytes()).unwrap();
-                    }
-                    f_input.write_all(b"]").unwrap();
-                }
-                {
-                    let mut f_res = std::io::stderr();
-                    f_res.write_all(b"[").unwrap();
-                    for batch in &res {
-                        let mut res_writer = ArrayWriter::new(f_res);
-                        res_writer.write(batch).unwrap();
-                        res_writer.finish().unwrap();
-                        f_res = res_writer.into_inner();
-                        f_res.write_all(b",").unwrap();
-                    }
-                    f_res.write_all(b"]").unwrap();
-
-                    let f_res_concat = std::io::stderr();
-                    let mut res_writer = ArrayWriter::new(f_res_concat);
-                    res_writer.write(&res_concat).unwrap();
-                    res_writer.finish().unwrap();
-
-                    let f_expected = std::io::stderr();
-                    let mut expected_writer = ArrayWriter::new(f_expected);
-                    expected_writer.write(&expected_concat).unwrap();
-                    expected_writer.finish().unwrap();
-                }
-                panic!(
-                    "case failed, case id: {0}, output and expected output to stderr",
-                    case_id
-                );
-            }
             assert_eq!(
                 res_concat, expected_concat,
                 "case failed, case id: {}, rng seed: {}",
