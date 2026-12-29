@@ -46,7 +46,9 @@ use crate::error::InvalidSchedulerStateSnafu;
 use crate::manifest::manager::{RegionManifestManager, RegionManifestOptions};
 use crate::metrics::COMPACTION_MEMORY_REJECTED;
 use crate::region::{LeaderState, ManifestContext, RegionState};
-use crate::request::{BackgroundNotify, CompactionUnitNotification, OutputTx, WorkerRequest};
+use crate::request::{
+    BackgroundNotify, CompactionUnitNotification, DdlWaitKind, OutputTx, WorkerRequest,
+};
 use crate::schedule::CancellableTaskState;
 use crate::schedule::scheduler::{Job, Scheduler};
 use crate::sst::FormatType;
@@ -1344,7 +1346,7 @@ async fn test_cancelled_queued_unit_releases_fenced_ddl(
     assert_eq!(1, ddls.len());
     let ddl = ddls.pop().unwrap();
     assert_eq!(region_id, ddl.region_id);
-    assert_eq!(expected_ddl, ddl.kind);
+    assert_eq!(expected_ddl, ddl.kind());
     assert_matches!(ddl_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty));
     ddl.sender.send(Ok(0));
     assert_eq!(

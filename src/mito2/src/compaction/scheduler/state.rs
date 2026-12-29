@@ -435,7 +435,7 @@ impl CompactionStatus {
     pub(crate) fn cancel_for_pause(&mut self) {
         if self.is_compacting() {
             self.cancel_pending();
-            self.cancel_for_staging();
+            self.cancel_uncommitted_units();
         }
     }
 
@@ -607,7 +607,7 @@ impl CompactionStatus {
     /// keep computing, but RemotePublication::claim shares the task's commit
     /// boundary. A late result cannot publish, and a claimed edit still drains.
     /// Strict-window jobs have no per-unit permit and must finish normally.
-    pub(super) fn cancel_for_staging(&mut self) {
+    pub(super) fn cancel_uncommitted_units(&mut self) {
         if let CompactionPhase::Units(units) = &mut self.active.phase {
             units.request_cancel();
             self.publish_state();

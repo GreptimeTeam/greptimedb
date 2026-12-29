@@ -66,9 +66,8 @@ use crate::region::options::{IndexOptions, MergeMode, RegionOptions};
 use crate::region::version::{VersionControlData, VersionControlRef, VersionRef};
 use crate::region::{ManifestContextRef, MitoRegion, parse_partition_expr};
 use crate::request::{
-    BackgroundNotify, DdlWaitKind, DdlWaiter, FlushFailed, FlushFinished, OnFailure,
-    OptionOutputTx, OutputTx, SenderBulkRequest, SenderWriteRequest, WorkerRequest,
-    WorkerRequestWithTime,
+    BackgroundNotify, DdlWaiter, FlushFailed, FlushFinished, OnFailure, OptionOutputTx, OutputTx,
+    SenderBulkRequest, SenderWriteRequest, WorkerRequest, WorkerRequestWithTime,
 };
 use crate::schedule::CancellableTaskState;
 use crate::schedule::scheduler::{Job, SchedulerRef};
@@ -2250,7 +2249,7 @@ impl FlushScheduler {
             waiter.resume();
             return;
         };
-        if waiter.kind == DdlWaitKind::Truncate {
+        if waiter.cancels_flush() {
             status.state.request_cancel();
         }
         status.ddl_waiters.push(waiter);
@@ -2357,9 +2356,7 @@ impl FlushStatus {
     }
 
     fn has_pending_lifecycle_ddl(&self) -> bool {
-        self.ddl_waiters
-            .iter()
-            .any(|ddl| matches!(ddl.kind, DdlWaitKind::Truncate))
+        self.ddl_waiters.iter().any(DdlWaiter::cancels_flush)
     }
 
     /// A drop cancelling the flush must not fail earlier operations before the marker is written.
@@ -2367,11 +2364,11 @@ impl FlushStatus {
         if let Some(mut task) = self.pending_task {
             task.on_failure(err.clone());
         }
+        let cancelled_by_drop =
+            self.drop_pending && matches!(err.as_ref(), Error::FlushCancelled { .. });
         let mut lifecycle_ddls = Vec::new();
         for ddl in self.ddl_waiters {
-            if matches!(ddl.kind, DdlWaitKind::Truncate)
-                || (self.drop_pending && matches!(err.as_ref(), Error::FlushCancelled { .. }))
-            {
+            if ddl.resume_after_flush_failure(cancelled_by_drop) {
                 lifecycle_ddls.push(ddl);
             } else {
                 ddl.sender.send(Err(err.clone()).context(FlushRegionSnafu {
@@ -2411,7 +2408,7 @@ impl FlushStatus {
         }
 
         for ddl in self.ddl_waiters {
-            if matches!(ddl.kind, DdlWaitKind::Close) {
+            if ddl.succeeds_on_close() {
                 ddl.sender.send(Ok(0));
             } else {
                 ddl.sender.send(Err(err.clone()).context(FlushRegionSnafu {
@@ -2467,7 +2464,7 @@ mod tests {
     use crate::memtable::{
         IterBuilder, Memtable, MemtableRange, MemtableRangeContext, MemtableStats, RangesOptions,
     };
-    use crate::request::WriteRequest;
+    use crate::request::{DdlWaitKind, WriteRequest};
     use crate::schedule::scheduler::Scheduler;
     use crate::sst::{FlatSchemaOptions, to_flat_sst_arrow_schema};
     use crate::test_util::memtable_util::{build_key_values_with_ts_seq_values, metadata_for_test};
@@ -2960,7 +2957,7 @@ mod tests {
 
         let ddls = status.on_failure(Arc::new(RegionBusySnafu { region_id }.build()));
         assert_eq!(1, ddls.len());
-        assert!(matches!(ddls[0].kind, DdlWaitKind::Truncate));
+        assert!(matches!(ddls[0].kind(), DdlWaitKind::Truncate));
 
         let write_err = write_rx
             .await

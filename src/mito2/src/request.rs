@@ -1307,7 +1307,7 @@ pub(crate) enum DdlWaitKind {
 #[derive(Debug)]
 pub(crate) struct DdlWaiter {
     pub(crate) region_id: RegionId,
-    pub(crate) kind: DdlWaitKind,
+    kind: DdlWaitKind,
     pub(crate) sender: OptionOutputTx,
     ready: Sender<OptionOutputTx>,
 }
@@ -1338,6 +1338,29 @@ impl DdlWaiter {
             request,
             rx,
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn kind(&self) -> DdlWaitKind {
+        self.kind
+    }
+
+    pub(crate) fn cancels_flush(&self) -> bool {
+        self.kind == DdlWaitKind::Truncate
+    }
+
+    /// Truncate does not need a successful flush. A Drop cancellation must
+    /// also preserve earlier waiters until the drop marker commits.
+    pub(crate) fn resume_after_flush_failure(&self, cancelled_by_drop: bool) -> bool {
+        self.kind == DdlWaitKind::Truncate || cancelled_by_drop
+    }
+
+    pub(crate) fn succeeds_on_close(&self) -> bool {
+        self.kind == DdlWaitKind::Close
+    }
+
+    pub(crate) fn cancels_uncommitted_units(&self) -> bool {
+        self.kind == DdlWaitKind::EnterStaging
     }
 
     /// Returns the reply handle unless the region has already been retired.

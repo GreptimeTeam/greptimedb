@@ -58,9 +58,7 @@ use crate::region::ManifestContextRef;
 use crate::region::version::VersionControlRef;
 #[cfg(test)]
 use crate::request::{DdlRequest, SenderDdlRequest};
-use crate::request::{
-    DdlWaitKind, DdlWaiter, OptionOutputTx, PauseCompactionResponse, WorkerRequestWithTime,
-};
+use crate::request::{DdlWaiter, OptionOutputTx, PauseCompactionResponse, WorkerRequestWithTime};
 use crate::schedule::RequestCancelResult;
 use crate::worker::WorkerListener;
 
@@ -514,8 +512,8 @@ impl CompactionScheduler {
             waiter.resume();
             return;
         };
-        if waiter.kind == DdlWaitKind::EnterStaging {
-            status.cancel_for_staging();
+        if waiter.cancels_uncommitted_units() {
+            status.cancel_uncommitted_units();
         } else {
             status.request_cancel();
         }
