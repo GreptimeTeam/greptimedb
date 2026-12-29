@@ -232,7 +232,7 @@ impl AlterLogicalTablesProcedure {
         self.data.clear_metadata_fields();
 
         self.data.state = AlterTablesState::InvalidateTableCache;
-        Ok(Status::executing(true))
+        Ok(Status::executing_with_clean_poisons(true))
     }
 
     pub(crate) async fn on_invalidate_table_cache(&mut self) -> Result<Status> {

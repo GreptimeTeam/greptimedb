@@ -330,6 +330,30 @@ async fn test_on_prepare_part_logical_tables_exist() {
 }
 
 #[tokio::test]
+async fn test_cache_failure_after_logical_create() {
+    let (tx, _rx) = mpsc::channel(8);
+    let handler = DatanodeWatcher::new(tx).with_handler(make_creates_request_handler(
+        test_column_metadatas(&["cpu", "host"]),
+    ));
+    let mut ddl = new_ddl_context(Arc::new(MockDatanodeManager::new(handler)));
+    let id = crate::ddl::test_util::create_physical_table(&ddl, "phy").await;
+    ddl.cache_invalidator = Arc::new(crate::ddl::test_util::FailOnceInvalidator::default());
+    let mut procedure = CreateLogicalTablesProcedure::new(
+        vec![test_create_logical_table_task("foo")],
+        id,
+        ddl.clone(),
+    );
+    let ctx = new_test_procedure_context();
+    procedure.on_prepare().await.unwrap();
+    procedure.execute(&ctx).await.unwrap();
+    let err = procedure.execute(&ctx).await.unwrap_err();
+    assert!(err.need_clean_poisons());
+    assert!(!err.is_retry_later());
+    assert_eq!(get_raw_table_info(&ddl, 1025).await.name, "foo");
+    assert_eq!(get_raw_table_info(&ddl, id).await.meta.next_column_id, 4);
+}
+
+#[tokio::test]
 async fn test_on_create_metadata() {
     common_telemetry::init_default_ut_logging();
     let (tx, mut rx) = mpsc::channel(8);

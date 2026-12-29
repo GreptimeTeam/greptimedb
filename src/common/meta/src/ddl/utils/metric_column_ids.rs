@@ -17,14 +17,14 @@ use std::collections::{HashMap, HashSet};
 use api::v1::region::{RegionColumnDef, RegionRequest};
 use backon::{ExponentialBuilder, Retryable};
 use common_catalog::consts::METRIC_ENGINE;
-use common_error::ext::{BoxedError, ErrorExt};
+use common_error::ext::{ErrorExt, SubmissionDisposition};
 use common_error::status_code::StatusCode;
 use common_procedure::Context;
 use common_telemetry::{error, warn};
 use futures::future::join_all;
 use serde::{Deserialize, Serialize};
 use snafu::{OptionExt, ResultExt, ensure};
-use store_api::metadata::ColumnMetadata;
+use store_api::metadata::{ColumnMetadata, RegionMetadata};
 use store_api::metric_engine_consts::{
     ALTER_PHYSICAL_EXTENSION_KEY, is_metric_engine_internal_column,
 };
@@ -38,7 +38,7 @@ use crate::ddl::utils::{
     MultipleResults, add_peer_context_if_needed, extract_column_metadatas, handle_multiple_results,
     sync_follower_regions,
 };
-use crate::error::{MetadataCorruptionSnafu, NoLeaderSnafu, Result};
+use crate::error::{Error, MetadataCorruptionSnafu, NoLeaderSnafu, Result};
 use crate::key::table_info::TableInfoValue;
 use crate::node_manager::NodeManagerRef;
 use crate::peer::Peer;
@@ -83,7 +83,7 @@ impl MetricColumnIds {
             || meta.column_ids.len() != meta.schema.num_columns()
             || next > next_user_column_id(meta.column_ids.iter().copied())
         {
-            let Some(actual) = Self::calibrate(nodes, physical, routes).await? else {
+            let Some(actual) = Self::calibrate(nodes, physical, routes, true).await? else {
                 return Ok(Self {
                     first_dispatch: true,
                     ..Default::default()
@@ -154,28 +154,54 @@ impl MetricColumnIds {
             .await
             .context(crate::error::PutPoisonSnafu)?;
         let replies = join_all(requests.into_iter().map(|(peer, request)| async move {
-            ddl.node_manager
-                .datanode(&peer)
-                .await
-                .handle(request)
-                .await
-                .map_err(add_peer_context_if_needed(peer))
+            let result = ddl.node_manager.datanode(&peer).await.handle(request).await;
+            (peer, result)
         }))
         .await;
-        let rejected = std::mem::take(&mut self.first_dispatch)
-            && replies.iter().all(|r| {
-                r.as_ref().is_err_and(|e| {
-                    matches!(
-                        e.status_code(),
-                        StatusCode::InvalidArguments | StatusCode::SchemaTypeMismatch
-                    )
-                })
-            });
-        let mut results = match handle_multiple_results(replies) {
+
+        // A connection failure proves nothing about earlier attempts. Only a
+        // sequence of unsubmitted requests leaves the first dispatch pending.
+        let mut rejected = self.first_dispatch;
+        let mut unsubmitted = HashSet::new();
+        let results = replies
+            .into_iter()
+            .map(|(peer, result)| {
+                match &result {
+                    Err(e) if e.submission_disposition() == SubmissionDisposition::NotSubmitted => {
+                        unsubmitted.insert(peer.id);
+                    }
+                    Err(e)
+                        if matches!(
+                            e.status_code(),
+                            StatusCode::InvalidArguments | StatusCode::SchemaTypeMismatch
+                        ) => {}
+                    _ => rejected = false,
+                }
+                result.map_err(add_peer_context_if_needed(peer))
+            })
+            .collect::<Vec<_>>();
+        self.first_dispatch &= unsubmitted.len() == results.len();
+        let mut results = match handle_multiple_results(results) {
             MultipleResults::Ok(results) => results,
-            MultipleResults::AllNonRetryable(err) if rejected => {
-                // Retry only the read-only check. A failed check must never
-                // turn a rejected write into a retryable write.
+            MultipleResults::AllRetryable(err)
+            | MultipleResults::AllNonRetryable(err)
+            | MultipleResults::PartialNonRetryable(err)
+                if rejected =>
+            {
+                let submitted = routes
+                    .iter()
+                    .filter(|route| {
+                        route
+                            .leader_peer
+                            .as_ref()
+                            .is_none_or(|p| !unsubmitted.contains(&p.id))
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if submitted.is_empty() {
+                    return Err(err.with_clean_poisons());
+                }
+                // Only the reachable leaders could have applied a rejected write.
                 let check = || async {
                     let table = ddl
                         .table_metadata_manager
@@ -185,7 +211,7 @@ impl MetricColumnIds {
                         .with_context(|| crate::error::TableInfoNotFoundSnafu {
                             table: table_id.to_string(),
                         })?;
-                    Self::calibrate(&ddl.node_manager, &table, routes).await
+                    Self::calibrate(&ddl.node_manager, &table, &submitted, false).await
                 };
                 let verified = check
                     .retry(ExponentialBuilder::default())
@@ -195,9 +221,7 @@ impl MetricColumnIds {
                     warn!(e; "Failed to verify rejected logical DDL for table {table_id}");
                     return Err(err);
                 }
-                return Err(BoxedError::new(err)).context(crate::error::AbortProcedureSnafu {
-                    clean_poisons: true,
-                });
+                return Err(err.with_clean_poisons());
             }
             MultipleResults::AllNonRetryable(err)
             | MultipleResults::PartialNonRetryable(err)
@@ -217,16 +241,13 @@ impl MetricColumnIds {
         Ok(columns)
     }
 
-    /// Returns the verified physical mapping, or None for a mixed-version cluster.
-    async fn calibrate(
+    /// A null entry means the region has not registered yet. Duplicate or
+    /// unrelated region IDs indicate a malformed reply.
+    async fn list_regions(
         nodes: &NodeManagerRef,
-        physical: &TableInfoValue,
+        table_id: TableId,
         routes: &[RegionRoute],
-    ) -> Result<Option<HashMap<String, ColumnId>>> {
-        let table = &physical.table_info;
-        let table_id = table.ident.table_id;
-        // Older metric tables can have a complete but stale catalog even
-        // when no poison remains. Check every leader before switching.
+    ) -> Result<(Vec<RegionMetadata>, bool)> {
         let (regions, supported) = RegionMetadataLister::new(nodes.clone())
             .list_with_metric_column_id_support(table_id, routes)
             .await?;
@@ -234,22 +255,46 @@ impl MetricColumnIds {
             .iter()
             .map(|r| RegionId::new(table_id, r.region.id.region_number()))
             .collect::<HashSet<_>>();
-        let regions = regions.into_iter().flatten().collect::<Vec<_>>();
         ensure!(
             regions.len() == routes.len()
-                && regions.iter().all(|r| expected.remove(&r.region_id))
-                && expected.is_empty(),
+                && regions
+                    .iter()
+                    .flatten()
+                    .all(|r| expected.remove(&r.region_id)),
             MetadataCorruptionSnafu {
-                err_msg: format!("Incomplete region metadata for physical table {table_id}")
+                err_msg: format!("Invalid region metadata for physical table {table_id}")
             }
         );
-        let columns = check_column_metadatas_consistent(&regions).with_context(|| {
-                MetadataCorruptionSnafu {
-                    err_msg: format!(
-                        "Inconsistent physical regions for table {table_id}, reconcile before changing columns"
-                    ),
+        if let Some(id) = expected.into_iter().next() {
+            return Err(Error::retry_later(
+                crate::error::UnexpectedSnafu {
+                    err_msg: format!("Region {id} is not registered yet"),
                 }
-            })?;
+                .build(),
+            ));
+        }
+        Ok((regions.into_iter().flatten().collect(), supported))
+    }
+
+    /// Preparation can recover columns published on every leader. Verification
+    /// after rejection requires an unchanged catalog mapping.
+    async fn calibrate(
+        nodes: &NodeManagerRef,
+        physical: &TableInfoValue,
+        routes: &[RegionRoute],
+        allow_extra_columns: bool,
+    ) -> Result<Option<HashMap<String, ColumnId>>> {
+        let table = &physical.table_info;
+        let table_id = table.ident.table_id;
+        let (regions, supported) = Self::list_regions(nodes, table_id, routes).await?;
+        let columns = check_column_metadatas_consistent(&regions).with_context(|| {
+            MetadataCorruptionSnafu {
+                err_msg: format!(
+                    "Inconsistent physical regions for table {table_id}: {}",
+                    describe_mismatch(&regions)
+                ),
+            }
+        })?;
         let actual = columns
             .into_iter()
             .map(|c| (c.column_schema.name, c.column_id))
@@ -260,9 +305,10 @@ impl MetricColumnIds {
                 .column_schemas()
                 .iter()
                 .all(|c| actual.contains_key(&c.name))
-                && actual
-                    .keys()
-                    .all(|n| schema.contains_column(n) || is_metric_engine_internal_column(n))
+                && (allow_extra_columns
+                    || actual
+                        .keys()
+                        .all(|n| schema.contains_column(n) || is_metric_engine_internal_column(n)))
                 && table
                     .name_to_ids()
                     .as_ref()
@@ -305,11 +351,12 @@ impl MetricColumnIds {
                     .filter_map(|r| r.leader_peer.as_ref())
                     .any(|peer| self.leader_ids.binary_search(&peer.id).is_err()))
         {
-            let (_, supported) = RegionMetadataLister::new(nodes.clone())
-                .list_with_metric_column_id_support(table_id, routes)
-                .await?;
+            let (regions, supported) = Self::list_regions(nodes, table_id, routes).await?;
             ensure!(
-                supported,
+                supported
+                    || regions
+                        .iter()
+                        .all(|region| self.legacy_allocation_matches(region)),
                 MetadataCorruptionSnafu {
                     err_msg: format!(
                         "Upgrade datanodes before applying assigned column IDs for table {table_id}"
@@ -318,6 +365,22 @@ impl MetricColumnIds {
             );
         }
         Ok(())
+    }
+
+    /// Assigned IDs follow the order in which legacy nodes encounter new columns.
+    /// A replay can skip any prefix already installed on this region.
+    fn legacy_allocation_matches(&self, region: &RegionMetadata) -> bool {
+        let mut missing = Vec::new();
+        for (name, id) in &self.ids {
+            match region.column_by_name(name) {
+                Some(column) if column.column_id != *id => return false,
+                Some(_) => {}
+                None => missing.push(*id),
+            }
+        }
+        let next = next_user_column_id(region.column_metadatas.iter().map(|c| c.column_id));
+        missing.sort_unstable();
+        missing.iter().copied().eq((next..).take(missing.len()))
     }
 
     fn validate(&self, columns: &[ColumnMetadata]) -> Result<()> {
@@ -341,6 +404,26 @@ impl MetricColumnIds {
         }
         Ok(())
     }
+}
+
+fn describe_mismatch(regions: &[RegionMetadata]) -> String {
+    let first = &regions[0];
+    for other in &regions[1..] {
+        for (left, right) in [(first, other), (other, first)] {
+            for column in &left.column_metadatas {
+                let name = &column.column_schema.name;
+                let actual = right.column_by_name(name).map(|c| c.column_id);
+                if actual != Some(column.column_id) {
+                    let actual = actual.map_or_else(|| "missing".to_string(), |id| id.to_string());
+                    return format!(
+                        "column {name} has ID {} in region {} and {actual} in region {}",
+                        column.column_id, left.region_id, right.region_id
+                    );
+                }
+            }
+        }
+    }
+    "column definitions or primary key order differ".to_string()
 }
 
 fn check_routes(table_id: TableId, routes: &[RegionRoute]) -> Result<()> {
@@ -396,6 +479,16 @@ mod tests {
                 write_route_policy: None,
             })
             .collect::<Vec<_>>();
+        let missing: NodeManagerRef = Arc::new(MockDatanodeManager::new(
+            crate::ddl::test_util::datanode_handler::ListMetadataDatanodeHandler::new(
+                HashMap::new(),
+            ),
+        ));
+        let err = MetricColumnIds::prepare(&missing, &table, &routes, vec!["rack"])
+            .await
+            .unwrap_err();
+        assert!(err.retry_hint().is_retryable());
+
         let (tx, mut rx) = mpsc::channel(8);
         let nodes = |mixed: bool, conflict: bool| -> NodeManagerRef {
             let columns = columns.clone();
@@ -437,11 +530,18 @@ mod tests {
             .await
             .unwrap();
         assert!(legacy.ids.is_empty());
-        assert!(
-            MetricColumnIds::prepare(&nodes(false, true), &table, &routes, names.clone())
-                .await
-                .is_err()
-        );
+        let err = MetricColumnIds::prepare(&nodes(false, true), &table, &routes, names.clone())
+            .await
+            .unwrap_err();
+        let message = err.to_string();
+        let column = columns.last().unwrap();
+        for detail in [
+            column.column_schema.name.clone(),
+            format!("{} in region {}", column.column_id, routes[0].region.id),
+            format!("8 in region {}", routes[1].region.id),
+        ] {
+            assert!(message.contains(&detail), "{message}");
+        }
         table.table_info.meta.next_column_id = 8;
         assert!(
             MetricColumnIds::prepare(&nodes(true, false), &table, &routes, names.clone())
@@ -461,15 +561,24 @@ mod tests {
                 .await
                 .is_err()
         );
+        saved
+            .check_leaders(
+                &nodes(true, false),
+                table.table_info.ident.table_id,
+                &routes,
+            )
+            .await
+            .unwrap();
+        let mut gap = plan;
+        gap.first_dispatch = false;
         assert!(
-            saved
-                .check_leaders(
-                    &nodes(true, false),
-                    table.table_info.ident.table_id,
-                    &routes
-                )
-                .await
-                .is_err()
+            gap.check_leaders(
+                &nodes(true, false),
+                table.table_info.ident.table_id,
+                &routes
+            )
+            .await
+            .is_err()
         );
         while rx.try_recv().is_ok() {}
         table.table_info.meta.next_column_id = 4;
@@ -480,7 +589,7 @@ mod tests {
         let mut changed = routes;
         changed[1].leader_peer = Some(Peer::empty(2));
         assert!(
-            plan.check_leaders(
+            gap.check_leaders(
                 &nodes(true, false),
                 table.table_info.ident.table_id,
                 &changed

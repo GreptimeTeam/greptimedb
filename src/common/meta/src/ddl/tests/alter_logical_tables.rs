@@ -309,7 +309,7 @@ async fn test_on_update_metadata() {
         status,
         Status::Executing {
             persist: true,
-            clean_poisons: false
+            clean_poisons: true
         }
     );
     let (peer, request) = rx.try_recv().unwrap();
@@ -391,7 +391,7 @@ async fn test_on_part_duplicate_alter_request() {
         status,
         Status::Executing {
             persist: true,
-            clean_poisons: false
+            clean_poisons: true
         }
     );
     let (peer, request) = rx.try_recv().unwrap();
@@ -474,7 +474,7 @@ async fn test_on_part_duplicate_alter_request() {
         status,
         Status::Executing {
             persist: true,
-            clean_poisons: false
+            clean_poisons: true
         }
     );
 

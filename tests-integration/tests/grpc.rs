@@ -1968,6 +1968,22 @@ async fn test_grpc_json2_row_inserts(distributed: bool) {
     env.shutdown().await;
 }
 
+#[tokio::test]
+async fn test_grpc_rejects_metric_column_ids_marker() {
+    use store_api::metric_engine_consts::METRIC_ASSIGNED_COLUMN_IDS_KEY;
+
+    let (_instance, server) = setup_grpc_server(StorageType::File, "grpc_metric_column_ids").await;
+    let client = Client::with_urls(vec![server.bind_addr().unwrap().to_string()]);
+    let db = Database::new(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, client);
+    let mut create = testing_create_expr();
+    create
+        .table_options
+        .insert(METRIC_ASSIGNED_COLUMN_IDS_KEY.into(), "true".into());
+    let err = db.create(create).await.unwrap_err().to_string();
+    assert!(err.contains(METRIC_ASSIGNED_COLUMN_IDS_KEY), "{err}");
+    server.shutdown().await.unwrap();
+}
+
 #[cfg(not(feature = "enterprise"))]
 #[tokio::test]
 async fn test_grpc_sketch_options_in_default_build() {

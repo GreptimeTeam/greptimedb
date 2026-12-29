@@ -190,8 +190,14 @@ impl CreateLogicalTablesProcedure {
     /// Abort(not-retry):
     /// - Failed to create table metadata.
     pub async fn on_create_metadata(&mut self) -> Result<Status> {
-        self.update_physical_table_metadata().await?;
+        let physical = self.update_physical_table_metadata().await?;
         let table_ids = self.create_logical_tables_metadata().await?;
+        // Both catalogs are committed. Failed broadcasts must not block the table.
+        if let Some(name) = physical {
+            self.invalidate_physical_table_cache(name)
+                .await
+                .map_err(crate::error::Error::with_clean_poisons)?;
+        }
 
         Ok(Status::done_with_output(table_ids))
     }

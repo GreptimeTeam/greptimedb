@@ -18,6 +18,7 @@ use common_telemetry::{info, warn};
 use itertools::Itertools;
 use snafu::OptionExt;
 use table::metadata::TableId;
+use table::table_name::TableName;
 
 use crate::cache_invalidator::Context;
 use crate::ddl::create_logical_tables::CreateLogicalTablesProcedure;
@@ -26,12 +27,12 @@ use crate::error::{Result, TableInfoNotFoundSnafu};
 use crate::instruction::CacheIdent;
 
 impl CreateLogicalTablesProcedure {
-    pub(crate) async fn update_physical_table_metadata(&mut self) -> Result<()> {
+    pub(crate) async fn update_physical_table_metadata(&mut self) -> Result<Option<TableName>> {
         if self.data.physical_columns.is_empty() {
             warn!(
                 "No physical columns found, leaving the physical table's schema unchanged when creating logical tables"
             );
-            return Ok(());
+            return Ok(None);
         }
 
         // Fetches old physical table's info
@@ -64,7 +65,13 @@ impl CreateLogicalTablesProcedure {
             .update_table_info_value(&physical_table_info, None, value)
             .await?;
 
-        // Invalid physical table cache
+        Ok(Some(physical_table_name))
+    }
+
+    pub(crate) async fn invalidate_physical_table_cache(
+        &self,
+        physical_table_name: TableName,
+    ) -> Result<()> {
         self.context
             .cache_invalidator
             .invalidate(
@@ -74,9 +81,7 @@ impl CreateLogicalTablesProcedure {
                     CacheIdent::TableName(physical_table_name),
                 ],
             )
-            .await?;
-
-        Ok(())
+            .await
     }
 
     pub(crate) async fn create_logical_tables_metadata(&mut self) -> Result<Vec<TableId>> {

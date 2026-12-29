@@ -21,6 +21,8 @@ pub mod region_metadata;
 
 use std::assert_matches;
 use std::collections::HashMap;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use api::v1::meta::Partition;
 use api::v1::{ColumnDataType, SemanticType};
@@ -35,6 +37,8 @@ use store_api::metric_engine_consts::{
 use store_api::storage::consts::ReservedColumnId;
 use table::metadata::{TableId, TableInfo};
 
+#[cfg(test)]
+use crate::cache_invalidator::{CacheInvalidator, Context};
 use crate::ddl::create_logical_tables::CreateLogicalTablesProcedure;
 use crate::ddl::test_util::columns::TestColumnDefBuilder;
 use crate::ddl::test_util::create_table::{
@@ -48,6 +52,34 @@ use crate::key::{MetadataKey, MetadataValue};
 use crate::peer::Peer;
 use crate::rpc::ddl::CreateTableTask;
 use crate::rpc::store::PutRequest;
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct FailOnceInvalidator {
+    pub(crate) calls: AtomicUsize,
+}
+
+#[cfg(test)]
+#[async_trait::async_trait]
+impl CacheInvalidator for FailOnceInvalidator {
+    async fn invalidate(
+        &self,
+        _ctx: &Context,
+        _caches: &[crate::instruction::CacheIdent],
+    ) -> crate::error::Result<()> {
+        if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
+            return crate::error::UnexpectedSnafu {
+                err_msg: "injected cache invalidation failure",
+            }
+            .fail();
+        }
+        Ok(())
+    }
+
+    fn invalidate_all(&self) -> crate::error::Result<()> {
+        Ok(())
+    }
+}
 
 pub(crate) async fn create_default_schema(ddl_context: &DdlContext) {
     ddl_context

@@ -51,18 +51,9 @@ impl DataRegion {
         Self { mito }
     }
 
-    /// Submit an alter request to underlying physical region.
-    ///
-    /// This method will change the nullability of those given columns.
-    /// [SemanticType::Tag] will become nullable column as it's shared between
-    /// logical regions.
-    ///
-    /// Invoker don't need to set up or verify the column id. This method will adjust
-    /// it using underlying schema, and reuse the persisted id of a column that the
-    /// physical region already has.
-    ///
-    /// This method will also set the nullable marker to true. All of those change are applies
-    /// to `columns` in-place.
+    /// Adds nullable columns to the shared physical region. Zero IDs request
+    /// legacy allocation. Nonzero IDs must match existing columns or be free
+    /// for new columns. A batch cannot mix allocation modes for new columns.
     ///
     /// Callers must hold the column-add lock of the physical region, otherwise two
     /// concurrent requests could read the same metadata and assign one column id to
@@ -163,28 +154,22 @@ impl DataRegion {
             );
         }
 
-        let new_column_id_start = if legacy {
-            1 + region_metadata
+        if legacy {
+            let first = 1 + region_metadata
                 .column_metadatas
                 .iter()
-                .filter_map(|c| {
-                    if ReservedColumnId::is_reserved(c.column_id) {
-                        None
-                    } else {
-                        Some(c.column_id)
-                    }
-                })
+                .map(|c| c.column_id)
+                .filter(|id| !ReservedColumnId::is_reserved(*id))
                 .max()
-                .unwrap_or(0)
-        } else {
-            0
-        };
+                .unwrap_or(0);
+            for (offset, column) in columns_to_add.iter_mut().enumerate() {
+                column.column_id = first + offset as u32;
+            }
+        }
 
-        // overwrite semantic type
         let new_columns = columns_to_add
             .into_iter()
-            .enumerate()
-            .map(|(delta, mut c)| {
+            .map(|mut c| {
                 match c.semantic_type {
                     SemanticType::Tag => {
                         if !c.column_schema.data_type.is_string() {
@@ -209,9 +194,6 @@ impl DataRegion {
                     }
                 }
 
-                if legacy {
-                    c.column_id = new_column_id_start + delta as u32;
-                }
                 c.column_schema.set_nullable();
                 if c.semantic_type == SemanticType::Tag {
                     match index_options {
