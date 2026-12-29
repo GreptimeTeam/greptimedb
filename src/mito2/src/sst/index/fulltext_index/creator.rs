@@ -839,32 +839,21 @@ mod tests {
                 .with_bloom_filter_cache(Some(cache.clone()));
                 let requests = applier.compatible_requests_for_sst(&metadata).unwrap();
                 assert_eq!(requests.len(), 1);
-                for (changed_options, footer_compatible) in [
-                    (
-                        FulltextOptions {
-                            analyzer: FulltextAnalyzer::Chinese,
-                            ..options.clone()
+                // The blob's own config serves an SST whose Parquet metadata
+                // still holds the options it was flushed with.
+                for changed_options in [
+                    FulltextOptions {
+                        case_sensitive: true,
+                        ..options.clone()
+                    },
+                    FulltextOptions {
+                        backend: if backend == FulltextBackend::Bloom {
+                            FulltextBackend::Tantivy
+                        } else {
+                            FulltextBackend::Bloom
                         },
-                        true,
-                    ),
-                    (
-                        FulltextOptions {
-                            case_sensitive: true,
-                            ..options.clone()
-                        },
-                        false,
-                    ),
-                    (
-                        FulltextOptions {
-                            backend: if backend == FulltextBackend::Bloom {
-                                FulltextBackend::Tantivy
-                            } else {
-                                FulltextBackend::Bloom
-                            },
-                            ..options.clone()
-                        },
-                        false,
-                    ),
+                        ..options.clone()
+                    },
                 ] {
                     let mut changed_hints = hints.to_vec();
                     for hint in &mut changed_hints {
@@ -879,8 +868,8 @@ mod tests {
                             ),
                         )));
                     assert_eq!(
-                        applier.compatible_requests_for_sst(&changed).is_some(),
-                        footer_compatible,
+                        applier.compatible_requests_for_sst(&changed),
+                        Some(requests.clone())
                     );
                 }
                 assert!(

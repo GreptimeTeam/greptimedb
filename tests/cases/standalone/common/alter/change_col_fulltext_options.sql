@@ -69,6 +69,8 @@ SHOW CREATE TABLE test;
 
 SHOW INDEX FROM test;
 
+ADMIN FLUSH_TABLE('test');
+
 ALTER TABLE test MODIFY COLUMN message SET FULLTEXT INDEX WITH(analyzer = 'Chinese', case_sensitive = 'true', backend = 'tantivy');
 
 SHOW CREATE TABLE test;
@@ -76,6 +78,15 @@ SHOW CREATE TABLE test;
 SHOW INDEX FROM test;
 
 SELECT column_name, greptime_index_type FROM information_schema.statistics WHERE table_schema = 'public' AND table_name = 'test' AND index_name = 'FULLTEXT_INDEX_message';
+
+SELECT DISTINCT index_type FROM information_schema.ssts_index_meta WHERE table_id = (SELECT table_id FROM information_schema.tables WHERE table_name = 'test');
+
+-- A rebuild replaces the Bloom index of the flushed files with native postings.
+ADMIN BUILD_INDEX('test');
+
+SELECT DISTINCT index_type FROM information_schema.ssts_index_meta WHERE table_id = (SELECT table_id FROM information_schema.tables WHERE table_name = 'test');
+
+SELECT * FROM test WHERE matches_term(message, 'hello') ORDER BY time;
 
 -- Invalid options
 

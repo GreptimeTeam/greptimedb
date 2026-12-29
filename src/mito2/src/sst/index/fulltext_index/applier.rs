@@ -23,6 +23,7 @@ use bytes::Bytes;
 use common_base::range_read::{Metadata, RangeReader};
 use common_base::term_token::{extract_like_probes, extract_regex_probes, extract_term_probes};
 use common_telemetry::{tracing, warn};
+use datatypes::data_type::ConcreteDataType;
 use datatypes::schema::{FulltextBackend, FulltextOptions};
 use index::bloom_filter::applier::{BloomFilterApplier, InListPredicate};
 use index::bloom_filter::reader::{BloomFilterReadMetrics, BloomFilterReaderImpl};
@@ -186,7 +187,7 @@ impl FulltextIndexApplier {
         }
     }
 
-    /// Keeps ordinary string columns and JSON paths with compatible saved fulltext settings.
+    /// Keeps the targets whose column in this SST has the type the index needs.
     /// Returns `None` when no compatible request remains for this SST.
     pub fn compatible_requests_for_sst(
         &self,
@@ -242,26 +243,23 @@ impl FulltextIndexApplier {
     }
 
     fn is_target_compatible(&self, metadata: &RegionMetadata, target: &IndexTarget) -> bool {
-        let Some(expected) = self.expected_options.get(target) else {
+        if !self.expected_options.contains_key(target) {
             return false;
-        };
-        if let IndexTarget::ColumnId(id) = target {
-            // Rebuilding an ordinary column's index does not update Parquet metadata.
-            // Check only its type here; index readers use the actual blob's config.
-            return metadata
-                .column_by_id(*id)
-                .is_some_and(|column| column.column_schema.data_type.is_string());
         }
-        let Some(actual) = fulltext_target_options(metadata, target)
-            .inspect_err(|err| warn!(err; "Failed to resolve SST fulltext options for {target:?}"))
-            .ok()
-            .flatten()
-        else {
-            return false;
+        // A rebuild doesn't update the Parquet metadata, so check only the
+        // column type here. The expected backend picks the blob, and index
+        // readers use that blob's own config.
+        let data_type = |id| {
+            metadata
+                .column_by_id(id)
+                .map(|column| &column.column_schema.data_type)
         };
-        // JSON path hints can change backend and case sensitivity. Neither index
-        // depends on the analyzer.
-        expected.backend == actual.backend && expected.case_sensitive == actual.case_sensitive
+        match target {
+            IndexTarget::ColumnId(id) => data_type(*id).is_some_and(ConcreteDataType::is_string),
+            IndexTarget::JsonPath(path) => {
+                data_type(path.column_id()).is_some_and(ConcreteDataType::is_json2)
+            }
+        }
     }
 }
 
@@ -1020,7 +1018,6 @@ mod tests {
     use store_api::storage::RegionId;
 
     use super::*;
-    use crate::cache::index::result_cache::PredicateKey;
     use crate::sst::index::fulltext_index::applier::builder::{
         FulltextLike, FulltextRegex, FulltextTerm, OrBranch,
     };
@@ -1230,23 +1227,20 @@ mod tests {
                     "missing" => {}
                     _ => unreachable!(),
                 }
-                let compatible = matches!(name, "granularity" | "false_positive_rate" | "analyzer");
+                // A rebuild after the change leaves the SST's Parquet metadata
+                // as flushed, so its options don't decide which index applies.
                 let sst = json_metadata((name != "missing").then_some(changed));
                 let requests = applier.compatible_requests_for_sst(&sst).unwrap();
-                assert!(requests.contains_key(&ordinary));
-                assert!(requests.contains_key(&other));
-                assert_eq!(
-                    requests.contains_key(&path),
-                    compatible,
+                assert!(
+                    Arc::ptr_eq(&requests, &applier.requests),
                     "{backend:?}, {name}"
                 );
-                assert_eq!(Arc::ptr_eq(&requests, &applier.requests), compatible);
-                assert_eq!(
-                    PredicateKey::new_fulltext(requests)
-                        == PredicateKey::new_fulltext(applier.requests.clone()),
-                    compatible,
-                );
             }
+            let mut not_json = metadata.clone();
+            not_json.column_metadatas[2].column_schema.data_type =
+                ConcreteDataType::string_datatype();
+            let requests = applier.compatible_requests_for_sst(&not_json).unwrap();
+            assert_eq!(requests.keys().collect::<Vec<_>>(), [&ordinary]);
             // An unresolved query-side target must not become compatible merely
             // because the expected options map has no entry for it.
             let applier = FulltextIndexApplier::new(
