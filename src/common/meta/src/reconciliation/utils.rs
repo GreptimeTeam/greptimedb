@@ -378,7 +378,7 @@ pub(crate) fn columns_in_table_order<'a>(
 }
 
 /// Returns the ID after the largest non-reserved column ID, or zero if there is none.
-pub(crate) fn next_user_column_id(ids: impl Iterator<Item = ColumnId>) -> ColumnId {
+pub(crate) fn next_column_id(ids: impl Iterator<Item = ColumnId>) -> ColumnId {
     ids.filter(|id| !ReservedColumnId::is_reserved(*id))
         .max()
         .map_or(0, |id| id + 1)
@@ -482,7 +482,6 @@ pub(crate) fn build_table_meta_from_column_metadatas(
     let mut columns = Vec::with_capacity(ordered_column_metadatas.len());
     let mut column_name_to_index = HashMap::with_capacity(ordered_column_metadatas.len());
     let column_ids = &mut new_raw_table_meta.column_ids;
-    let next_column_id = &mut new_raw_table_meta.next_column_id;
 
     column_ids.clear();
     value_indices.clear();
@@ -552,7 +551,9 @@ pub(crate) fn build_table_meta_from_column_metadatas(
         partition_key_indices.push(new_idx);
     }
 
-    *next_column_id = (*next_column_id).max(next_user_column_id(column_ids.iter().copied()));
+    new_raw_table_meta.next_column_id = new_raw_table_meta
+        .next_column_id
+        .max(next_column_id(column_ids.iter().copied()));
 
     new_raw_table_meta.schema = Arc::new(Schema::new_with_version(
         columns,

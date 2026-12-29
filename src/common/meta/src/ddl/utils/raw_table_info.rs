@@ -23,7 +23,7 @@ use store_api::metadata::ColumnMetadata;
 use store_api::metric_engine_consts::is_metric_engine_internal_column;
 use table::metadata::TableInfo;
 
-use crate::reconciliation::utils::{columns_in_table_order, next_user_column_id};
+use crate::reconciliation::utils::{columns_in_table_order, next_column_id};
 
 /// Generate the new physical table info.
 pub(crate) fn build_new_physical_table_info(
@@ -68,7 +68,7 @@ pub(crate) fn build_new_physical_table_info(
     table_info.meta.next_column_id = table_info
         .meta
         .next_column_id
-        .max(next_user_column_id(column_ids.iter().copied()));
+        .max(next_column_id(column_ids.iter().copied()));
     table_info.meta.schema = Arc::new(Schema::new_with_version(
         columns,
         table_info.meta.schema.version(),

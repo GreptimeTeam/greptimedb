@@ -43,7 +43,7 @@ use crate::key::table_info::TableInfoValue;
 use crate::node_manager::NodeManagerRef;
 use crate::peer::Peer;
 use crate::poison_key::table_poison_key;
-use crate::reconciliation::utils::{check_column_metadatas_consistent, next_user_column_id};
+use crate::reconciliation::utils::{check_column_metadatas_consistent, next_column_id};
 use crate::rpc::router::{RegionRoute, find_leaders};
 
 enum CalibrationMode<'a> {
@@ -87,7 +87,7 @@ impl MetricColumnIds {
         leaders.sort_unstable();
         let meta = &table.meta;
         let mut mapping = None;
-        let mut legacy_next = next_user_column_id(meta.column_ids.iter().copied());
+        let mut legacy_next = next_column_id(meta.column_ids.iter().copied());
         // A restarted leader can keep its ID but run an older binary. Only
         // consecutive IDs agree with legacy allocation from the physical schema.
         if leaders != physical.metric_column_id_leaders
@@ -103,7 +103,7 @@ impl MetricColumnIds {
                     ..Default::default()
                 });
             };
-            legacy_next = next_user_column_id(actual.values().copied());
+            legacy_next = next_column_id(actual.values().copied());
             mapping = Some(actual);
         }
         let mut next = meta.next_column_id.max(legacy_next);
@@ -176,7 +176,8 @@ impl MetricColumnIds {
         }))
         .await;
 
-        // A connection failure proves nothing about earlier attempts.
+        // Even if every request failed this time, an earlier attempt could have
+        // changed a region. Only release the poison if the mapping is unchanged.
         let mut rejected = self.mapping_unchanged;
         let mut unsubmitted = HashSet::new();
         let results = replies
@@ -369,7 +370,7 @@ impl MetricColumnIds {
             // Old nodes assign consecutive IDs locally. They cannot honor
             // a gap reserved by a newer metasrv.
             ensure!(
-                table.meta.next_column_id <= next_user_column_id(actual.values().copied()),
+                table.meta.next_column_id <= next_column_id(actual.values().copied()),
                 MetadataCorruptionSnafu {
                     err_msg: format!(
                         "Upgrade datanodes before allocating columns for physical table {table_id}"
@@ -423,7 +424,7 @@ impl MetricColumnIds {
                 None => missing.push(*id),
             }
         }
-        let next = next_user_column_id(region.column_metadatas.iter().map(|c| c.column_id));
+        let next = next_column_id(region.column_metadatas.iter().map(|c| c.column_id));
         missing.sort_unstable();
         missing.iter().copied().eq((next..).take(missing.len()))
     }

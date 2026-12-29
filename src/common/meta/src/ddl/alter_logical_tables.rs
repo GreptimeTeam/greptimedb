@@ -238,6 +238,8 @@ impl AlterLogicalTablesProcedure {
         self.data.clear_metadata_fields();
 
         self.data.state = AlterTablesState::InvalidateTableCache;
+        // Keep the poison until both metadata updates commit. Otherwise a later
+        // batch could reuse an ID or observe a stale logical schema.
         Ok(Status::executing_with_clean_poisons(true))
     }
 
