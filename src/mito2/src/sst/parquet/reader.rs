@@ -5676,7 +5676,7 @@ mod tests {
                 vec![col("j"), lit("$.a")],
             ))
             .is_not_null();
-            let condition = required_paths(&[expr.clone()], &metadata).unwrap();
+            let condition = required_paths(std::slice::from_ref(&expr), &metadata).unwrap();
             let applier = BloomFilterIndexApplierBuilder::new(
                 table_dir.into(),
                 PathType::Bare,
