@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::num::NonZeroU16;
 use std::sync::Arc;
 
 use moka::future::Cache;
@@ -30,34 +31,52 @@ pub type TableNameCache = CacheContainer<TableName, TableId, CacheIdent>;
 
 pub type TableNameCacheRef = Arc<TableNameCache>;
 
-/// Constructs a [TableNameCache].
+/// Constructs a [TableNameCache] with the default limit of eight concurrent batches.
 pub fn new_table_name_cache(
     name: String,
     cache: Cache<(usize, TableName), TableId>,
     kv_backend: KvBackendRef,
 ) -> TableNameCache {
+    new_table_name_cache_with_concurrency(name, cache, kv_backend, None)
+}
+
+/// Constructs a [TableNameCache] with a shared limit on concurrent backend reads.
+pub fn new_table_name_cache_with_concurrency(
+    name: String,
+    cache: Cache<(usize, TableName), TableId>,
+    kv_backend: KvBackendRef,
+    concurrency: Option<NonZeroU16>,
+) -> TableNameCache {
+    let default_concurrency = NonZeroU16::new(8).unwrap_or(NonZeroU16::MIN);
+    let concurrency = concurrency.unwrap_or(default_concurrency);
     let table_name_manager = Arc::new(TableNameManager::new(kv_backend));
     let init = init_factory(table_name_manager.clone());
 
-    CacheContainer::new(name, cache, init, CacheIdent::table_name_key).with_batch_initializer(
-        Arc::new(move |names| {
-            let manager = table_name_manager.clone();
-            Box::pin(async move {
-                let keys = names
-                    .iter()
-                    .map(|name| {
-                        TableNameKey::new(&name.catalog_name, &name.schema_name, &name.table_name)
-                    })
-                    .collect();
-                let ids = manager.batch_get(keys).await?;
-                Ok(names
-                    .into_iter()
-                    .zip(ids)
-                    .filter_map(|(name, id)| id.map(|id| (name, id.table_id())))
-                    .collect())
-            })
-        }),
-    )
+    CacheContainer::new(name, cache, init, CacheIdent::table_name_key)
+        .with_shared_batch_initializer(
+            Arc::new(move |names| {
+                let manager = table_name_manager.clone();
+                Box::pin(async move {
+                    let keys = names
+                        .iter()
+                        .map(|name| {
+                            TableNameKey::new(
+                                &name.catalog_name,
+                                &name.schema_name,
+                                &name.table_name,
+                            )
+                        })
+                        .collect();
+                    let ids = manager.batch_get(keys).await?;
+                    Ok(names
+                        .into_iter()
+                        .zip(ids)
+                        .filter_map(|(name, id)| id.map(|id| (name, id.table_id())))
+                        .collect())
+                })
+            }),
+            concurrency,
+        )
 }
 
 fn init_factory(table_name_manager: TableNameManagerRef) -> Initializer<TableName, TableId> {

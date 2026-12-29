@@ -12,9 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod shared;
+
 use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::hash::Hash;
+use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -24,6 +27,7 @@ use moka::future::Cache;
 use moka::ops::compute::Op;
 use snafu::{OptionExt, ResultExt};
 
+use crate::cache::container::shared::SharedBatchLoader;
 use crate::cache_invalidator::{CacheInvalidator, Context};
 use crate::error::{self, Error, Result};
 use crate::instruction::CacheIdent;
@@ -78,11 +82,20 @@ where
 
 /// Caches metadata and coalesces backend reads for concurrent callers.
 pub struct CacheContainer<K, V, CacheToken> {
+    loader: Arc<CacheLoader<K, V>>,
+    invalidation: Invalidation<K, V, CacheToken>,
+    batches: Option<BatchLoader<K, V>>,
+}
+
+enum BatchLoader<K, V> {
+    Local(BatchInitializer<K, V>),
+    Shared(Arc<SharedBatchLoader<K, V>>),
+}
+
+struct CacheLoader<K, V> {
+    initializer: Initializer<K, V>,
     name: String,
     cache: Cache<(usize, K), V>,
-    invalidation: Invalidation<K, V, CacheToken>,
-    initializer: Initializer<K, V>,
-    batch_initializer: Option<BatchInitializer<K, V>>,
     epoch: AtomicUsize,
 }
 
@@ -112,24 +125,40 @@ where
         invalidation: Invalidation<K, V, CacheToken>,
     ) -> Self {
         Self {
-            name,
-            cache,
+            loader: Arc::new(CacheLoader {
+                name,
+                initializer,
+                cache,
+                epoch: AtomicUsize::default(),
+            }),
             invalidation,
-            initializer,
-            batch_initializer: None,
-            epoch: AtomicUsize::default(),
+            batches: None,
         }
     }
 
     /// Uses the supplied loader for [`get_many`](Self::get_many).
     pub fn with_batch_initializer(mut self, initializer: BatchInitializer<K, V>) -> Self {
-        self.batch_initializer = Some(initializer);
+        self.batches = Some(BatchLoader::Local(initializer));
+        self
+    }
+
+    /// Shares ready misses across callers of both single and multi-key reads.
+    pub(crate) fn with_shared_batch_initializer(
+        mut self,
+        initializer: BatchInitializer<K, V>,
+        concurrency: NonZeroU16,
+    ) -> Self {
+        self.batches = Some(BatchLoader::Shared(SharedBatchLoader::new(
+            self.loader.clone(),
+            initializer,
+            concurrency,
+        )));
         self
     }
 
     /// Returns the `name`.
     pub fn name(&self) -> &str {
-        &self.name
+        &self.loader.name
     }
 }
 
@@ -162,6 +191,9 @@ where
 
     fn invalidate_all(&self) -> Result<()> {
         self.entries().invalidate_all();
+        if let Some(BatchLoader::Shared(shared)) = &self.batches {
+            shared.clear();
+        }
         Ok(())
     }
 }
@@ -174,8 +206,8 @@ where
 {
     fn entries(&self) -> CacheEntries<'_, K, V> {
         CacheEntries {
-            cache: &self.cache,
-            epoch: &self.epoch,
+            cache: &self.loader.cache,
+            epoch: &self.loader.epoch,
         }
     }
 
@@ -186,6 +218,9 @@ where
             Invalidation::Key(key_of) => {
                 for key in tokens.iter().filter_map(key_of) {
                     entries.compute(key, |_| Op::Remove).await;
+                    if let Some(BatchLoader::Shared(shared)) = &self.batches {
+                        shared.invalidate(key);
+                    }
                 }
             }
             Invalidation::Events(handler) => handler(entries, tokens).await,
@@ -199,8 +234,9 @@ where
         K: Borrow<Q>,
         Q: ToOwned<Owned = K> + Hash + Eq + ?Sized,
     {
-        self.cache
-            .contains_key(&(self.epoch.load(Ordering::Acquire), key.to_owned()))
+        self.loader
+            .cache
+            .contains_key(&(self.loader.epoch.load(Ordering::Acquire), key.to_owned()))
     }
 
     /// Returns the cached value or initializes it.
@@ -214,9 +250,78 @@ where
         K: Borrow<Q>,
         Q: ToOwned<Owned = K> + Hash + Eq + ?Sized,
     {
-        self.get_by_ref_with(key, self.initializer.clone()).await
+        metrics::CACHE_CONTAINER_CACHE_GET
+            .with_label_values(&[self.name()])
+            .inc();
+        if let Some(BatchLoader::Shared(shared)) = &self.batches {
+            if let Some(value) = self.loader.cached(key).await {
+                return Ok(Some(value));
+            }
+            let mut values = [None];
+            shared.load(&[key.to_owned()], &[0], &mut values).await?;
+            let [value] = values;
+            return Ok(value);
+        }
+        self.loader
+            .get_by_ref_with(key, self.loader.initializer.clone())
+            .await
     }
 
+    /// Returns values in input order, preserving duplicates and missing keys.
+    ///
+    /// A key omitted by the loader returns `None` and is not cached, so a
+    /// subsequent lookup loads it again. Backend errors are propagated.
+    /// Cache hits do not reach the batch loader. Misses use the same Moka
+    /// initialization entries as single-key reads. Shared batches also coalesce
+    /// overlapping misses and errors without caching either. Results do not
+    /// form a multi-key snapshot.
+    pub async fn get_many(&self, keys: &[K]) -> Result<Vec<Option<V>>> {
+        let Some(batches) = &self.batches else {
+            return try_join_all(keys.iter().map(|key| self.get_by_ref(key))).await;
+        };
+        let mut values = Vec::with_capacity(keys.len());
+        let mut misses = HashMap::new();
+        let mut duplicates = Vec::new();
+        for (index, key) in keys.iter().enumerate() {
+            let value = self.loader.cached(key).await;
+            if value.is_none() {
+                let first = *misses.entry(key).or_insert(index);
+                if first != index {
+                    duplicates.push((index, first));
+                }
+            }
+            values.push(value);
+        }
+        metrics::CACHE_CONTAINER_CACHE_GET
+            .with_label_values(&[&self.loader.name])
+            .inc_by((keys.len() - duplicates.len()) as u64);
+        if misses.is_empty() {
+            return Ok(values);
+        }
+
+        match batches {
+            BatchLoader::Local(initializer) => {
+                self.loader
+                    .load_batch(keys, misses.into_values(), initializer, &mut values)
+                    .await?;
+            }
+            BatchLoader::Shared(shared) => {
+                let indices = misses.into_values().collect::<Vec<_>>();
+                shared.load(keys, &indices, &mut values).await?;
+            }
+        }
+        for (index, first) in duplicates {
+            values[index] = values[first].clone();
+        }
+        Ok(values)
+    }
+}
+
+impl<K, V> CacheLoader<K, V>
+where
+    K: Clone + Hash + Eq + Send + Sync + 'static,
+    V: Clone + Send + Sync + 'static,
+{
     async fn cached<Q>(&self, key: &Q) -> Option<V>
     where
         K: Borrow<Q>,
@@ -232,9 +337,6 @@ where
         K: Borrow<Q>,
         Q: ToOwned<Owned = K> + Hash + Eq + ?Sized,
     {
-        metrics::CACHE_CONTAINER_CACHE_GET
-            .with_label_values(&[&self.name])
-            .inc();
         let cache = &self.cache;
         let storage_key = (self.epoch.load(Ordering::Acquire), key.to_owned());
         if let Some(value) = cache.get(&storage_key).await {
@@ -263,41 +365,16 @@ where
         }
     }
 
-    /// Returns values in input order, preserving duplicates and missing keys.
-    ///
-    /// A key omitted by the loader returns `None` and is not cached, so a
-    /// subsequent lookup loads it again. Backend errors are propagated.
-    /// Cache hits do not reach the batch loader. Misses use the same Moka
-    /// initialization entries as single-key reads. Only the keys whose loaders
-    /// this call owns are submitted to its batch loader. Results do not form a multi-key
-    /// snapshot. A waiter may retry a failed or missing load.
-    pub async fn get_many(&self, keys: &[K]) -> Result<Vec<Option<V>>> {
-        let Some(batch_initializer) = &self.batch_initializer else {
-            return try_join_all(keys.iter().map(|key| self.get_by_ref(key))).await;
-        };
-        let mut values = Vec::with_capacity(keys.len());
-        let mut misses = HashMap::new();
-        let mut duplicates = Vec::new();
-        for (index, key) in keys.iter().enumerate() {
-            let value = self.cached(key).await;
-            if value.is_none() {
-                let first = *misses.entry(key).or_insert(index);
-                if first != index {
-                    duplicates.push((index, first));
-                }
-            }
-            values.push(value);
-        }
-        metrics::CACHE_CONTAINER_CACHE_GET
-            .with_label_values(&[&self.name])
-            .inc_by((keys.len() - misses.len() - duplicates.len()) as u64);
-        if misses.is_empty() {
-            return Ok(values);
-        }
-
+    async fn load_batch(
+        &self,
+        keys: &[K],
+        indices: impl ExactSizeIterator<Item = usize>,
+        batch_initializer: &BatchInitializer<K, V>,
+        values: &mut [Option<V>],
+    ) -> Result<()> {
         let loads = |requests| {
             let initializer = Self::queued_initializer(requests);
-            misses.into_values().map(move |index| {
+            indices.map(move |index| {
                 let read = self.get_by_ref_with(&keys[index], initializer.clone());
                 async move { read.await.map(|value| (index, value)) }
             })
@@ -315,11 +392,7 @@ where
             },
             |(index, value)| values[index] = value,
         )
-        .await?;
-        for (index, first) in duplicates {
-            values[index] = values[first].clone();
-        }
-        Ok(values)
+        .await
     }
 
     fn queued_initializer(requests: batch::BatchSender<K, BatchResult<K, V>>) -> Initializer<K, V> {
@@ -418,14 +491,12 @@ mod tests {
 
     type BatchGate = (Vec<u32>, tokio::sync::oneshot::Sender<Result<()>>);
 
-    fn gated_batch_cache() -> (
-        CacheContainer<u32, u32, CacheIdent>,
+    fn gated_batch_initializer() -> (
+        BatchInitializer<u32, u32>,
         tokio::sync::mpsc::UnboundedReceiver<BatchGate>,
     ) {
         let (observed, batches) = tokio::sync::mpsc::unbounded_channel();
-        let init: Initializer<u32, u32> =
-            Arc::new(|_| Box::pin(async { panic!("unexpected single load") }));
-        let cache = batch_test_cache(init).with_batch_initializer(Arc::new(move |mut keys| {
+        let batch: BatchInitializer<u32, u32> = Arc::new(move |mut keys| {
             let (resume, gate) = tokio::sync::oneshot::channel();
             keys.sort_unstable();
             observed.send((keys.clone(), resume)).unwrap();
@@ -433,8 +504,21 @@ mod tests {
                 gate.await.unwrap()?;
                 Ok(keys.into_iter().map(|key| (key, key)).collect())
             })
-        }));
-        (cache, batches)
+        });
+        (batch, batches)
+    }
+
+    fn gated_batch_cache() -> (
+        CacheContainer<u32, u32, CacheIdent>,
+        tokio::sync::mpsc::UnboundedReceiver<BatchGate>,
+    ) {
+        let (batch, batches) = gated_batch_initializer();
+        let init: Initializer<u32, u32> =
+            Arc::new(|_| Box::pin(async { panic!("unexpected single load") }));
+        (
+            batch_test_cache(init).with_batch_initializer(batch),
+            batches,
+        )
     }
 
     #[tokio::test]
@@ -834,5 +918,135 @@ mod tests {
         first.send(10).unwrap();
         assert_eq!(old.await.unwrap(), Some(10));
         assert_eq!(cache.get_many(&[1]).await.unwrap(), [Some(20)]);
+    }
+
+    fn shared_batch_cache(
+        concurrency: u16,
+    ) -> (
+        CacheContainer<u32, u32, CacheIdent>,
+        tokio::sync::mpsc::UnboundedReceiver<BatchGate>,
+    ) {
+        let (batch, batches) = gated_batch_initializer();
+        let point = batch.clone();
+        let cache = batch_test_cache(Arc::new(move |key| {
+            let key = *key;
+            let load = point(vec![key]);
+            Box::pin(async move { Ok(load.await?.remove(&key)) })
+        }))
+        .with_shared_batch_initializer(batch, NonZeroU16::new(concurrency).unwrap());
+        (cache, batches)
+    }
+
+    #[tokio::test]
+    async fn test_shared_batch_merges_waiters_and_limits_concurrency() {
+        let (cache, mut batches) = shared_batch_cache(1);
+        let mut first = Box::pin(cache.get(1));
+        assert!(futures::poll!(&mut first).is_pending());
+        let (keys, release) = batches.recv().await.unwrap();
+        assert_eq!(keys, [1]);
+        let mut second = Box::pin(cache.get_many(&[2, 1, 2]));
+        let mut third = Box::pin(cache.get(3));
+        assert!(futures::poll!(&mut second).is_pending());
+        assert!(futures::poll!(&mut third).is_pending());
+        assert!(batches.try_recv().is_err());
+        drop(first);
+        release.send(Ok(())).unwrap();
+        let (keys, release) = batches.recv().await.unwrap();
+        assert_eq!(keys, [2, 3]);
+        release.send(Ok(())).unwrap();
+        assert_eq!(second.await.unwrap(), [Some(2), Some(1), Some(2)]);
+        assert_eq!(third.await.unwrap(), Some(3));
+        assert_eq!(cache.get(1).await.unwrap(), Some(1));
+        cache.invalidate(&[CacheIdent::TableId(1)]).await.unwrap();
+        assert!(!cache.contains_key(&1));
+    }
+
+    #[tokio::test]
+    async fn test_shared_batch_backpressure() {
+        let (cache, mut batches) = shared_batch_cache(1);
+        let mut first = Box::pin(cache.get(0));
+        assert!(futures::poll!(&mut first).is_pending());
+        let (_, release) = batches.recv().await.unwrap();
+        let keys = (1..=256).collect::<Vec<_>>();
+        let mut queued = Box::pin(cache.get_many(&keys));
+        assert!(futures::poll!(&mut queued).is_pending());
+        let mut blocked = Box::pin(cache.get(257));
+        assert!(futures::poll!(&mut blocked).is_pending());
+        drop(blocked);
+        let mut duplicate = Box::pin(cache.get(0));
+        assert!(futures::poll!(&mut duplicate).is_pending());
+        release.send(Ok(())).unwrap();
+        assert_eq!(duplicate.await.unwrap(), Some(0));
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            let (batch, release) = batches.recv().await.unwrap();
+            assert_eq!(batch.len(), 128);
+            seen.extend(batch);
+            release.send(Ok(())).unwrap();
+        }
+        seen.sort_unstable();
+        assert_eq!(seen, keys);
+        assert_eq!(
+            queued.await.unwrap(),
+            keys.into_iter().map(Some).collect::<Vec<_>>()
+        );
+        assert_eq!(first.await.unwrap(), Some(0));
+        assert!(batches.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn test_shared_batch_error_and_epoch() {
+        let (cache, mut batches) = shared_batch_cache(2);
+        let mut old = Box::pin(cache.get(1));
+        assert!(futures::poll!(&mut old).is_pending());
+        let (_, release) = batches.recv().await.unwrap();
+        cache.invalidate_all().unwrap();
+        let mut new = Box::pin(cache.get_many(&[1]));
+        assert!(futures::poll!(&mut new).is_pending());
+        let (_, fail) = batches.recv().await.unwrap();
+        release.send(Ok(())).unwrap();
+        assert_eq!(old.await.unwrap(), Some(1));
+        let mut waiter = Box::pin(cache.get(1));
+        assert!(futures::poll!(&mut waiter).is_pending());
+        fail.send(
+            error::UnexpectedSnafu {
+                err_msg: "injected load failure",
+            }
+            .fail(),
+        )
+        .unwrap();
+        assert!(new.await.is_err());
+        assert!(waiter.await.is_err());
+        let mut retry = Box::pin(cache.get(1));
+        assert!(futures::poll!(&mut retry).is_pending());
+        let (_, release) = batches.recv().await.unwrap();
+        release.send(Ok(())).unwrap();
+        assert_eq!(retry.await.unwrap(), Some(1));
+    }
+
+    #[tokio::test]
+    async fn test_shared_missing_value_is_not_cached() {
+        let (batch, mut batches) = gated_batch_initializer();
+        let point = batch.clone();
+        let cache = batch_test_cache(Arc::new(move |key| {
+            let load = point(vec![*key]);
+            Box::pin(async move {
+                load.await?;
+                Ok(None)
+            })
+        }))
+        .with_shared_batch_initializer(batch, NonZeroU16::MIN);
+        for _ in 0..2 {
+            let mut first = Box::pin(cache.get(1));
+            assert!(futures::poll!(&mut first).is_pending());
+            let (keys, release) = batches.recv().await.unwrap();
+            assert_eq!(keys, [1]);
+            let mut second = Box::pin(cache.get_many(&[1, 1]));
+            assert!(futures::poll!(&mut second).is_pending());
+            release.send(Ok(())).unwrap();
+            assert_eq!(first.await.unwrap(), None);
+            assert_eq!(second.await.unwrap(), [None, None]);
+            assert!(!cache.contains_key(&1));
+        }
     }
 }
