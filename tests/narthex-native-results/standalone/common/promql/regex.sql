@@ -1,7 +1,6 @@
--- A copy of tests/cases/standalone/common/promql/regex.sql that differs only in the
--- `-- SQLNESS SORT_RESULT 3 1` lines. The native route returns the series a negative
--- matcher selects in no fixed order, and the mainline file sorts none of them. Keep this
--- file in step with the mainline one.
+-- A copy of tests/cases/standalone/common/promql/regex.sql with native directives.
+-- Sort unordered results and normalize the two time bounds that standalone joins
+-- with AND and distributed lists separately. Keep this file in step with mainline.
 CREATE TABLE test (
   ts timestamp(3) time index,
   host STRING,
@@ -30,6 +29,7 @@ TQL EVAL (0, 100, '15s') test{host=~"(10\\.0\\.160\\.237:8080|10\\.0\\.160\\.237
 -- SQLNESS REPLACE (\s\s+) _
 -- SQLNESS REPLACE (peers.*) REDACTED
 -- SQLNESS REPLACE region=\d+\(\d+,\s+\d+\) region=REDACTED
+-- SQLNESS REPLACE \)",\s"ts\s<= ) AND ts <=
 -- SQLNESS REPLACE (flat_format.*) REDACTED
 -- SQLNESS REPLACE \\?"(dyn_filters|time_range|file_summary|max_part_range)\\?":.* "$1":REDACTED
 TQL ANALYZE VERBOSE (0, 0, '1s') test{host=~".*"};
@@ -41,6 +41,7 @@ TQL ANALYZE VERBOSE (0, 0, '1s') test{host=~".*"};
 -- SQLNESS REPLACE (\s\s+) _
 -- SQLNESS REPLACE (peers.*) REDACTED
 -- SQLNESS REPLACE region=\d+\(\d+,\s+\d+\) region=REDACTED
+-- SQLNESS REPLACE \)",\s"ts\s<= ) AND ts <=
 -- SQLNESS REPLACE (flat_format.*) REDACTED
 -- SQLNESS REPLACE \\?"(dyn_filters|time_range|file_summary|max_part_range)\\?":.* "$1":REDACTED
 TQL ANALYZE VERBOSE (0, 0, '1s') test{host=~".+"};
@@ -52,6 +53,7 @@ TQL ANALYZE VERBOSE (0, 0, '1s') test{host=~".+"};
 -- SQLNESS REPLACE (\s\s+) _
 -- SQLNESS REPLACE (peers.*) REDACTED
 -- SQLNESS REPLACE region=\d+\(\d+,\s+\d+\) region=REDACTED
+-- SQLNESS REPLACE \)",\s"ts\s<= ) AND ts <=
 -- SQLNESS REPLACE (flat_format.*) REDACTED
 -- SQLNESS REPLACE \\?"(dyn_filters|time_range|file_summary|max_part_range)\\?":.* "$1":REDACTED
 TQL ANALYZE VERBOSE (0, 0, '1s') test{host!~".*"};
@@ -63,6 +65,7 @@ TQL ANALYZE VERBOSE (0, 0, '1s') test{host!~".*"};
 -- SQLNESS REPLACE (\s\s+) _
 -- SQLNESS REPLACE (peers.*) REDACTED
 -- SQLNESS REPLACE region=\d+\(\d+,\s+\d+\) region=REDACTED
+-- SQLNESS REPLACE \)",\s"ts\s<= ) AND ts <=
 -- SQLNESS REPLACE (flat_format.*) REDACTED
 -- SQLNESS REPLACE \\?"(dyn_filters|time_range|file_summary|max_part_range)\\?":.* "$1":REDACTED
 TQL ANALYZE VERBOSE (0, 0, '1s') test{host!~".+"};
