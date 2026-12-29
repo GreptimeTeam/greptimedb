@@ -309,6 +309,75 @@ async fn test_engine_close_region_flush_on_close_while_flushing() {
     assert_eq!(6, batches.iter().map(|b| b.num_rows()).sum::<usize>());
 }
 
+#[tokio::test]
+async fn test_close_time_flush_bounds_new_close_waiters() {
+    use super::edit_region_test::submit_control;
+    use crate::request::DdlRequest;
+    use crate::worker::MAX_PENDING_DDLS_PER_REGION;
+
+    let mut env = TestEnv::new().await;
+    let listener = Arc::new(AlterFlushListener::default());
+    let engine = env
+        .create_engine_with(MitoConfig::default(), None, Some(listener.clone()), None)
+        .await;
+    let id = RegionId::new(1, 1);
+    let create = CreateRequestBuilder::new().build();
+    let schema = rows_schema(&create);
+    engine
+        .handle_request(id, RegionRequest::Create(create))
+        .await
+        .unwrap();
+    let rows = |start| Rows {
+        schema: schema.clone(),
+        rows: build_rows(start, start + 1),
+    };
+    put_rows(&engine, id, rows(0)).await;
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let e = engine.clone();
+        let flush = tokio::spawn(async move { flush_region(&e, id, None).await });
+        listener.wait_flush_begin().await;
+        put_rows(&engine, id, rows(1)).await;
+
+        // Fill the queue behind the ordinary flush. The first Close needs a second flush.
+        let close = |flush_on_close| {
+            submit_control(
+                &engine,
+                id,
+                DdlRequest::Close(RegionCloseRequest { flush_on_close }),
+            )
+        };
+        let mut replies = Vec::new();
+        for i in 0..MAX_PENDING_DDLS_PER_REGION {
+            replies.push(close(i == 0).await);
+        }
+        listener.wake_flush();
+        flush.await.unwrap();
+        listener.wait_flush_begin().await;
+
+        // The initiating Close now owns the flush. Its slot is available to one new waiter.
+        replies.push(close(false).await);
+        for strict in [false, true] {
+            let overflow = close(strict).await;
+            let err = overflow.await.unwrap().unwrap_err();
+            assert_matches!(err, Error::RegionBusy { region_id, .. } if region_id == id);
+        }
+        for reply in &mut replies {
+            assert_matches!(
+                reply.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            );
+        }
+        listener.wake_flush();
+        for reply in replies {
+            assert_eq!(0, reply.await.unwrap().unwrap());
+        }
+    })
+    .await
+    .expect("close waiters did not finish");
+    assert!(!engine.is_region_exists(id));
+}
+
 #[rstest::rstest]
 #[case::queued_during_edit(false)]
 #[case::during_close_flush(true)]

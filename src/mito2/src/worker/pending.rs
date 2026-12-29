@@ -150,6 +150,12 @@ impl RegionRequestQueue {
         Ok(())
     }
 
+    fn is_ddl_queue_full(&self, region_id: RegionId) -> bool {
+        self.regions
+            .get(&region_id)
+            .is_some_and(Self::ddl_limit_reached)
+    }
+
     fn ddl_limit_reached(queue: &VecDeque<PendingRequest>) -> bool {
         queue
             .iter()
@@ -666,8 +672,14 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 if dropping {
                     return Admission::Enqueue;
                 }
+                // A new Close joins the running flush without going through enqueue_ddl.
+                if self.flush_scheduler.has_close_time_flush(id) {
+                    if self.request_queue.is_ddl_queue_full(id) {
+                        return Admission::Reject(RegionBusySnafu { region_id: id }.build());
+                    }
+                    return Admission::Proceed;
+                }
                 if !region.in_staging_session()
-                    && !self.flush_scheduler.has_close_time_flush(id)
                     && (handle_close::close_needs_flush(&region, request)
                         || self.request_queue.has_close(id))
                     && (state.blocks_ddl() || self.has_pending_work(id))
