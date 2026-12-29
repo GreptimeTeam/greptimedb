@@ -50,12 +50,12 @@ use crate::http::cors_allow_origin;
 use crate::install_default_crypto_provider;
 use crate::metrics::MetricsMiddlewareLayer;
 use crate::otel_arrow::{HeaderInterceptor, OtelArrowServiceHandler};
+use crate::query_handler::OpenTelemetryProtocolHandlerRef;
+use crate::server::{Server, drain_serve_task};
 
 /// Matches hyper's default limit (RUSTSEC-2024-0003). tonic 0.14.3+ passes its own
 /// default of `None` to hyper, which removes the limit unless it is set explicitly.
 pub const HTTP2_MAX_LOCAL_ERROR_RESET_STREAMS: usize = 1024;
-use crate::query_handler::OpenTelemetryProtocolHandlerRef;
-use crate::server::{Server, drain_serve_task};
 
 /// The wrapped OTLP Arrow service type used by [`GrpcServer`].
 type OtelArrowService = MemoryLimiterExtensionService<
