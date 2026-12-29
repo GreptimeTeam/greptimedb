@@ -45,7 +45,7 @@ use store_api::storage::ColumnId;
 use table::predicate::Predicate;
 
 use crate::sst::parquet::flat_format::FlatReadFormat;
-use crate::sst::parquet::read_columns::find_json_leaf_index;
+use crate::sst::parquet::read_columns::find_leaf_index;
 
 /// One proven JSON2 path access bound to one physical scalar leaf.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -304,7 +304,7 @@ impl BindingBuilder<'_> {
         let mut full_path = Vec::with_capacity(path.len() + 1);
         full_path.push(root_name.clone());
         full_path.extend(path.iter().cloned());
-        let leaf_index = find_json_leaf_index(self.parquet_schema, &full_path)?;
+        let leaf_index = find_leaf_index(self.parquet_schema, &full_path)?;
 
         let synthetic_name = loop {
             let candidate = format!("__json_leaf_{}", self.next_name);
@@ -373,7 +373,7 @@ fn normalize_json_string_type(data_type: &ArrowDataType) -> ArrowDataType {
     }
 }
 
-fn resolve_leaf_field<'a>(root_field: &'a Field, path: &[String]) -> Option<&'a Field> {
+pub(super) fn resolve_leaf_field<'a>(root_field: &'a Field, path: &[String]) -> Option<&'a Field> {
     let mut field = root_field;
     let mut data_type = root_field.data_type();
     for segment in path {

@@ -68,6 +68,27 @@ SET query.parallelism = 1;
 SELECT to_low_cardinality(payload.event.kind) AS event, count(*) AS n
 FROM json2_position_count GROUP BY event ORDER BY n DESC, event ASC NULLS LAST;
 
+-- Match the two flushed ranges so no repartition separates the scan and aggregate.
+-- SQLNESS PROTOCOL MYSQL
+SET query.parallelism = 2;
+
+-- SQLNESS PROTOCOL MYSQL
+-- SQLNESS REPLACE (?m)^\|.*dictionary_count_groups:\s*[1-9][0-9]*.*$ Dictionary page counts
+-- SQLNESS REPLACE (?m)^[+|].*\n?
+EXPLAIN ANALYZE VERBOSE SELECT to_low_cardinality(payload.event.kind) AS event, count(*) AS n
+FROM json2_position_count GROUP BY event;
+
+-- SQLNESS PROTOCOL MYSQL
+SELECT to_low_cardinality(payload.event.kind) AS event, count(*) AS n
+FROM json2_position_count GROUP BY event ORDER BY n DESC, event ASC NULLS LAST;
+
+-- A time predicate selects only part of each row group.
+-- SQLNESS PROTOCOL MYSQL
+SELECT to_low_cardinality(payload.event.kind) AS event, count(*) AS n
+FROM json2_position_count
+WHERE ts >= TIMESTAMP '1970-01-01 00:00:00.002' AND ts < TIMESTAMP '1970-01-01 00:00:00.006'
+GROUP BY event ORDER BY n DESC, event ASC NULLS LAST;
+
 -- SQLNESS PROTOCOL MYSQL
 SET query.parallelism = 4;
 
@@ -151,6 +172,20 @@ FROM low_cardinality_strings GROUP BY event ORDER BY latest DESC;
 
 -- SQLNESS PROTOCOL MYSQL
 SET query.parallelism = 1;
+
+-- SQLNESS PROTOCOL MYSQL
+SELECT to_low_cardinality(host) AS event, count(*) AS n
+FROM low_cardinality_strings GROUP BY event ORDER BY n DESC, event ASC NULLS LAST;
+
+-- A scalar string field uses the same page counts as a nested string leaf.
+-- SQLNESS PROTOCOL MYSQL
+SET query.parallelism = 2;
+
+-- SQLNESS PROTOCOL MYSQL
+-- SQLNESS REPLACE (?m)^\|.*dictionary_count_groups:\s*[1-9][0-9]*.*$ Dictionary page counts
+-- SQLNESS REPLACE (?m)^[+|].*\n?
+EXPLAIN ANALYZE VERBOSE SELECT to_low_cardinality(host) AS event, count(*) AS n
+FROM low_cardinality_strings GROUP BY event;
 
 -- SQLNESS PROTOCOL MYSQL
 SELECT to_low_cardinality(host) AS event, count(*) AS n

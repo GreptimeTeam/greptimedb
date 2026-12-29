@@ -76,9 +76,10 @@ use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME,
 };
 use store_api::region_engine::{
-    BoundTag, ExactValueStat, MetadataAggrStats, PartitionRange, PrepareRequest, QueryScanContext,
-    RawLabelSource, RawSeriesStream, RegionScannerRef, ScanSplit, ScanSplitKind,
-    SendableRawSeriesStream, TableScanProgress, TimeRangeRows,
+    BoundTag, DictionaryCountBatch, DictionaryCountStream, ExactValueStat, MetadataAggrStats,
+    PartitionRange, PrepareRequest, QueryScanContext, RawLabelSource, RawSeriesStream,
+    RegionScannerRef, ScanSplit, ScanSplitKind, SendableRawSeriesStream, TableScanProgress,
+    TimeRangeRows,
 };
 use store_api::storage::{ColumnId, ScanRequest, TimeSeriesDistribution};
 
@@ -507,6 +508,73 @@ impl RegionScanExec {
 
     pub fn request(&self) -> &ScanRequest {
         &self.request
+    }
+
+    /// Count one projected string path only when every source row contributes.
+    /// A residual dynamic filter must still see the original rows.
+    pub fn scan_dictionary_counts(
+        &self,
+        path: Arc<[String]>,
+        partition: usize,
+        context: &TaskContext,
+    ) -> Option<DictionaryCountStream> {
+        if !self.pushed_dyn_filters.lock().unwrap().is_empty()
+            || self.arrow_schema.fields().len() != 1
+            || path.first()? != self.arrow_schema.field(0).name()
+            || !self.request.filters.is_empty()
+            || self.request.limit.is_some()
+        {
+            return None;
+        }
+        let span = region_scan_span(context, partition);
+        let _enter = span.enter();
+        let scanner = self.scanner.lock().unwrap();
+        let schema = scanner.schema();
+        let mut stream =
+            scanner.scan_dictionary_counts(path, self.explain_verbose, &self.metric, partition)?;
+        drop(scanner);
+        drop(_enter);
+        let metrics = StreamMetrics::new(&self.metric, partition);
+        let mut tracker = self
+            .query_memory_tracker
+            .as_ref()
+            .map(QueryMemoryTracker::new_stream_tracker);
+        let mut start = None;
+        Some(Box::pin(futures::stream::poll_fn(move |cx| {
+            let _enter = span.enter();
+            start.get_or_insert_with(Instant::now);
+            let result = {
+                let _timer = metrics.poll_timer();
+                std::task::ready!(stream.poll_next_unpin(cx))
+            };
+            let Some(item) = result else {
+                return Poll::Ready(None);
+            };
+            let item = item?;
+            if let Some(start) = start.take() {
+                metrics.record_await_duration(start.elapsed());
+            }
+            let (rows, bytes) = match &item {
+                DictionaryCountBatch::Rows(batch) => {
+                    let batch = RecordBatch::from_df_record_batch(schema.clone(), batch.clone());
+                    (batch.num_rows(), batch.logical_slice_memory_size())
+                }
+                DictionaryCountBatch::Counts(counts) => {
+                    let strings = counts
+                        .iter()
+                        .filter_map(|(key, _)| key.as_ref())
+                        .map(String::len)
+                        .sum::<usize>();
+                    (counts.len(), size_of_val(counts.as_slice()) + strings)
+                }
+            };
+            if let Some(tracker) = &mut tracker {
+                tracker.track(bytes).map_err(BoxedError::new)?;
+            }
+            metrics.record_output(rows);
+            metrics.record_output_bytes(bytes);
+            Poll::Ready(Some(Ok(item)))
+        })))
     }
 
     pub fn scanner_metadata(&self) -> RegionMetadataRef {
@@ -1415,6 +1483,14 @@ impl ExecutionPlan for SeriesScanExec {
     }
 }
 
+fn region_scan_span(context: &TaskContext, partition: usize) -> Span {
+    let tracing_context = TracingContext::from_json(context.session_id().as_str());
+    tracing_context.attach(common_telemetry::tracing::info_span!(
+        "read_from_region",
+        partition = partition
+    ))
+}
+
 impl ExecutionPlan for RegionScanExec {
     fn schema(&self) -> ArrowSchemaRef {
         self.arrow_schema.clone()
@@ -1454,11 +1530,7 @@ impl ExecutionPlan for RegionScanExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> datafusion_common::Result<DfSendableRecordBatchStream> {
-        let tracing_context = TracingContext::from_json(context.session_id().as_str());
-        let span = tracing_context.attach(common_telemetry::tracing::info_span!(
-            "read_from_region",
-            partition = partition
-        ));
+        let span = region_scan_span(&context, partition);
         let enter = span.enter();
 
         let ctx = QueryScanContext {

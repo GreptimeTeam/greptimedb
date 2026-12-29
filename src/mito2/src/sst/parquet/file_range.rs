@@ -188,6 +188,25 @@ impl FileRange {
         )
     }
 
+    pub(crate) async fn dictionary_counts(
+        &self,
+        path: &[String],
+        metrics: Option<&ParquetFetchMetrics>,
+    ) -> Result<Option<store_api::region_engine::DictionaryCounts>> {
+        if !self.select_all()
+            || self.compat_batch().is_some()
+            || self.context.has_partition_filter()
+            || !self.context.filters().is_empty()
+            || !self.context.base.dyn_filters.is_empty()
+        {
+            return Ok(None);
+        }
+        self.context
+            .reader_builder
+            .dictionary_counts(self.row_group_idx, path, metrics, self.prefetched.clone())
+            .await
+    }
+
     /// Creates a flat reader that returns RecordBatch.
     pub async fn flat_reader(
         &self,

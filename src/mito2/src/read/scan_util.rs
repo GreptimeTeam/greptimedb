@@ -32,6 +32,7 @@ use futures::{Stream, StreamExt};
 use prometheus::IntGauge;
 use smallvec::SmallVec;
 use snafu::ResultExt;
+use store_api::region_engine::DictionaryCountBatch;
 use store_api::storage::{RegionId, SequenceRange, TimeSeriesRowSelector};
 
 use crate::cache::range_cache::RangeCacheMetricsReport;
@@ -1839,6 +1840,58 @@ impl FlatFileRanges {
     /// Returns whether any row group to read may contain deletes.
     pub(crate) fn may_contain_delete(&self) -> bool {
         self.ranges.iter().any(FileRange::may_contain_delete)
+    }
+
+    /// Count whole row groups first. Unordered grouping permits returning the
+    /// remaining ranges afterwards through the same reader as a regular scan.
+    pub(crate) fn into_dictionary_stream(
+        mut self,
+        ctx: &Arc<StreamContext>,
+        metrics: &PartitionMetrics,
+        path: &[String],
+    ) -> impl Stream<Item = Result<DictionaryCountBatch>> {
+        try_stream! {
+            let mut reader = ReaderMetrics {
+                fetch_metrics: metrics.explain_verbose().then(|| Arc::new(ParquetFetchMetrics::default())),
+                ..Default::default()
+            };
+            for range in std::mem::take(&mut self.ranges) {
+                let start = Instant::now();
+                let counts = range.dictionary_counts(path, reader.fetch_metrics.as_deref()).await?;
+                let elapsed = start.elapsed();
+                reader.scan_cost += elapsed;
+                let Some(counts) = counts else {
+                    self.ranges.push(range);
+                    continue;
+                };
+                let rows = counts.iter().map(|(_, n)| *n as usize).sum::<usize>();
+                reader.num_rows += rows;
+                reader.num_batches += 1;
+                if let Some(files) = &mut self.per_file_metrics {
+                    let file = files.entry(range.file_handle().file_id()).or_default();
+                    file.num_rows += rows;
+                    file.num_ranges += 1;
+                    file.scan_cost += elapsed;
+                }
+                yield DictionaryCountBatch::Counts(counts);
+            }
+            reader.observe_rows(self.read_type);
+            if self.ranges.is_empty() {
+                metrics.merge_reader_metrics(&reader, self.per_file_metrics.as_ref());
+                return;
+            }
+            // The ordinary reader will publish the combined per-file metrics.
+            metrics.merge_reader_metrics(&reader, None);
+            let stream = self.into_stream(ctx.clone(), metrics.clone(), ctx.input.append_mode);
+            for await batch in stream {
+                let batch = batch?;
+                let start = Instant::now();
+                let rows = ctx.input.mapper.convert(&batch, &ctx.input.cache_strategy)
+                    .context(crate::error::RecordBatchSnafu)?;
+                metrics.inc_convert_batch_cost(start.elapsed());
+                yield DictionaryCountBatch::Rows(rows.into_df_record_batch());
+            }
+        }
     }
 
     /// Reads the ranges. `pre_merge_last_row` allows a `LastRow { after_merge: false }`

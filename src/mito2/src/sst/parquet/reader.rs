@@ -2093,6 +2093,85 @@ pub(crate) struct RowGroupBuildContext<'a> {
 }
 
 impl RowGroupReaderBuilder {
+    /// The reader schema only contains a dictionary when the stored field ID,
+    /// path and physical string type match the requested leaf. In particular,
+    /// a cast or a lookup in the JSON remainder must use the normal reader.
+    fn dictionary_leaf(&self, path: &[String]) -> Option<usize> {
+        let (name, segments) = path.split_first()?;
+        let schema = self.arrow_metadata.schema();
+        let root = schema.field_with_name(name).ok()?;
+        let leaf = super::json_leaf::resolve_leaf_field(root, segments)?;
+        if leaf.data_type() != &*datatypes::schema::STRING_DICTIONARY_TYPE {
+            return None;
+        }
+        let schema = self.parquet_meta.file_metadata().schema_descr();
+        let index = super::read_columns::find_leaf_index(schema, path)?;
+        self.projection.mask.leaf_included(index).then_some(index)
+    }
+
+    pub(super) async fn dictionary_counts(
+        &self,
+        row_group: usize,
+        path: &[String],
+        metrics: Option<&ParquetFetchMetrics>,
+        prefetched: Option<PrefetchedRanges>,
+    ) -> Result<Option<store_api::region_engine::DictionaryCounts>> {
+        if self.prefilter_builder.is_some()
+            || self.time_topk.is_some()
+            || !self.json2_rewrite_targets.is_empty()
+        {
+            return Ok(None);
+        }
+        let Some(index) = self.dictionary_leaf(path) else {
+            return Ok(None);
+        };
+        let group = self.parquet_meta.row_group(row_group);
+        let column = group.column(index);
+        let Some(range) = super::dictionary_count::chunk_range(column, group.num_rows()) else {
+            return Ok(None);
+        };
+        let size = usize::try_from(column.uncompressed_size())
+            .ok()
+            .context(UnexpectedSnafu {
+                reason: "Invalid dictionary column size",
+            })?;
+        let _reservation = self
+            .memory_tracker
+            .as_ref()
+            .map(|tracker| tracker.reserve(size))
+            .transpose()
+            .context(crate::error::RecordBatchSnafu)?;
+        let bytes = self
+            .range_fetcher(metrics)
+            .with_prefetched(prefetched)
+            .fetch_ranges(std::slice::from_ref(&range))
+            .await?
+            .pop()
+            .context(UnexpectedSnafu {
+                reason: "Missing dictionary column bytes",
+            })?;
+        super::dictionary_count::count(column, bytes, group.num_rows() as usize).context(
+            crate::error::ReadParquetSnafu {
+                path: &self.file_path,
+            },
+        )
+    }
+
+    fn range_fetcher(&self, fetch_metrics: Option<&ParquetFetchMetrics>) -> SstParquetRangeFetcher {
+        let range_fetcher = SstParquetRangeFetcher::new(
+            self.file_handle.file_id(),
+            self.file_path.clone(),
+            self.object_store.clone(),
+            self.cache_strategy.clone(),
+            fetch_metrics.cloned(),
+        )
+        .with_file_size(self.file_handle.meta_ref().file_size);
+        #[cfg(feature = "enterprise")]
+        let range_fetcher =
+            range_fetcher.with_remote_read(self.remote_read_target(), self.local_refill.clone());
+        range_fetcher.with_memory_tracker(self.memory_tracker.clone())
+    }
+
     /// Path of the file to read.
     pub(crate) fn file_path(&self) -> &str {
         &self.file_path
@@ -2473,21 +2552,9 @@ impl RowGroupReaderBuilder {
         fetch_metrics: Option<&ParquetFetchMetrics>,
         prefetched: Option<PrefetchedRanges>,
     ) -> Result<ProjectedRecordBatchStream> {
-        let range_fetcher = SstParquetRangeFetcher::new(
-            self.file_handle.file_id(),
-            self.file_path.clone(),
-            self.object_store.clone(),
-            self.cache_strategy.clone(),
-            fetch_metrics.cloned(),
-        )
-        .with_file_size(self.file_handle.meta_ref().file_size);
-        #[cfg(feature = "enterprise")]
-        let range_fetcher =
-            range_fetcher.with_remote_read(self.remote_read_target(), self.local_refill.clone());
-        let range_fetcher = range_fetcher
-            .with_memory_tracker(self.memory_tracker.clone())
+        let range_fetcher = self
+            .range_fetcher(fetch_metrics)
             .with_prefetched(prefetched);
-
         build_sst_parquet_record_batch_stream(
             self.arrow_metadata.clone(),
             row_group_idx,
@@ -3316,7 +3383,7 @@ mod tests {
         execute_prefilter,
     };
     use crate::sst::parquet::read_columns::{
-        ParquetReadColumn, ParquetReadColumns, find_json_leaf_index,
+        ParquetReadColumn, ParquetReadColumns, find_leaf_index,
     };
     use crate::sst::parquet::row_group::ParquetFetchMetrics;
     use crate::test_util::sst_util::{
@@ -7115,7 +7182,7 @@ mod tests {
     }
 
     fn two_json_leaf_index(sst: &WrittenJsonLeafSst, path: &[&str]) -> usize {
-        find_json_leaf_index(
+        find_leaf_index(
             sst.parquet_meta.file_metadata().schema_descr(),
             &path
                 .iter()
@@ -8324,8 +8391,8 @@ mod tests {
         let prefilter = prefilter_builder.build(2);
         let parquet_schema = sst.parquet_meta.file_metadata().schema_descr();
         let projection = prefilter_read_projection(&prefilter, parquet_schema).unwrap();
-        let i_leaf = find_json_leaf_index(parquet_schema, &["j".into(), "i".into()]).unwrap();
-        let code_leaf = find_json_leaf_index(parquet_schema, &["j".into(), "code".into()]).unwrap();
+        let i_leaf = find_leaf_index(parquet_schema, &["j".into(), "i".into()]).unwrap();
+        let code_leaf = find_leaf_index(parquet_schema, &["j".into(), "code".into()]).unwrap();
         let remainder_leaf = (0..parquet_schema.num_columns())
             .find(|leaf| {
                 parquet_schema
@@ -8440,7 +8507,7 @@ mod tests {
         let prefilter = prefilter_builder.build(2);
         let parquet_schema = sst.parquet_meta.file_metadata().schema_descr();
         let projection = prefilter_read_projection(&prefilter, parquet_schema).unwrap();
-        let i_leaf = find_json_leaf_index(parquet_schema, &["j".into(), "i".into()]).unwrap();
+        let i_leaf = find_leaf_index(parquet_schema, &["j".into(), "i".into()]).unwrap();
         assert!(!projection.leaf_included(i_leaf));
 
         let mut reader = ParquetReader::new(Arc::new(context), selection)

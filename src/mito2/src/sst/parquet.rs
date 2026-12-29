@@ -43,6 +43,7 @@ use crate::sst::file::{FileFormat, FileTimeRange};
 use crate::sst::index::IndexOutput;
 use crate::sst::parquet::parallel_writer::EncodeRuntime;
 
+mod dictionary_count;
 pub mod file_range;
 pub mod flat_format;
 pub mod format;

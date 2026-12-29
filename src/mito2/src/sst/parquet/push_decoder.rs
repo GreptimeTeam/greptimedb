@@ -206,6 +206,18 @@ impl SstParquetRangeFetcher {
             .copied()
     }
 
+    /// Consume the first prefetched read only if it covers exactly these ranges.
+    pub(super) async fn fetch_ranges(&mut self, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
+        if let Some(prefetched) = self.prefetched.take()
+            && let Some(bytes) = prefetched
+                .bytes_of(ranges, self.fetch_metrics.as_ref())
+                .await
+        {
+            return Ok(bytes);
+        }
+        self.fetch_bytes_with_cache(ranges).await
+    }
+
     /// Fetches decoder ranges through fixed-size pages and the existing local/remote hierarchy.
     async fn fetch_bytes_with_cache(&self, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
         let start = self.fetch_metrics.as_ref().map(|_| Instant::now());
@@ -641,18 +653,7 @@ pub fn build_sst_parquet_record_batch_stream(
         loop {
             match decoder.try_decode().context(ReadParquetSnafu { path: &file_path })? {
                 DecodeResult::NeedsData(ranges) => {
-                    let prefetched = match fetcher.prefetched.take() {
-                        Some(prefetched) => {
-                            prefetched
-                                .bytes_of(&ranges, fetcher.fetch_metrics.as_ref())
-                                .await
-                        }
-                        None => None,
-                    };
-                    let data = match prefetched {
-                        Some(data) => data,
-                        None => fetcher.fetch_bytes_with_cache(&ranges).await?,
-                    };
+                    let data = fetcher.fetch_ranges(&ranges).await?;
                     decoder.push_ranges(ranges, data)
                         .context(ReadParquetSnafu { path: &file_path })?;
                 }
