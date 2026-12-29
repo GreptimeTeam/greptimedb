@@ -64,6 +64,8 @@ pub const FULLTEXT_KEY: &str = "greptime:fulltext";
 pub const INVERTED_INDEX_KEY: &str = "greptime:inverted_index";
 /// Key used to store skip options in arrow field's metadata.
 pub const SKIPPING_INDEX_KEY: &str = "greptime:skipping_index";
+/// Key used to store JSON2 path index options in arrow field's metadata.
+pub const PATH_INDEX_KEY: &str = "greptime:path_index";
 /// Key used to store SST compression options in arrow field's metadata.
 pub const COMPRESSION_KEY: &str = "greptime:compression";
 /// Key used to store HLL options in arrow field's metadata.
@@ -96,6 +98,12 @@ pub const COLUMN_COMPRESSION_OPT_KEY_ENCODING: &str = "encoding";
 pub const DEFAULT_GRANULARITY: u32 = 10240;
 
 pub const DEFAULT_FALSE_POSITIVE_RATE: f64 = 0.01;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PathIndexOptions {
+    granularity: u32,
+}
 
 /// Schema of a column, used as an immutable struct.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -544,6 +552,76 @@ impl ColumnSchema {
 
     pub fn unset_skipping_options(&mut self) -> Result<()> {
         self.metadata.remove(SKIPPING_INDEX_KEY);
+        Ok(())
+    }
+
+    /// Only granularity configures the path index; other returned fields are compatibility defaults.
+    pub fn path_index_options(&self) -> Result<Option<SkippingIndexOptions>> {
+        let Some(json) = self.metadata.get(PATH_INDEX_KEY) else {
+            return Ok(None);
+        };
+        ensure!(
+            json.trim_start().starts_with('{'),
+            error::InvalidSkippingIndexOptionSnafu {
+                msg: format!(
+                    "invalid path index metadata for column {}: expected an object",
+                    self.name
+                ),
+            }
+        );
+        let options: PathIndexOptions = serde_json::from_str(json).map_err(|e| {
+            error::InvalidSkippingIndexOptionSnafu {
+                msg: format!("invalid path index metadata for column {}: {e}", self.name),
+            }
+            .build()
+        })?;
+        self.validate_path_index_granularity(options.granularity)?;
+        Ok(Some(SkippingIndexOptions {
+            granularity: options.granularity,
+            ..Default::default()
+        }))
+    }
+
+    pub fn with_path_index_options(mut self, options: SkippingIndexOptions) -> Result<Self> {
+        self.set_path_index_options(&options)?;
+        Ok(self)
+    }
+
+    /// Sets path granularity; compatibility fields must retain their default values.
+    pub fn set_path_index_options(&mut self, options: &SkippingIndexOptions) -> Result<()> {
+        self.validate_path_index_granularity(options.granularity)?;
+        ensure!(
+            options.false_positive_rate_in_10000
+                == SkippingIndexOptions::default().false_positive_rate_in_10000
+                && options.index_type == SkippingIndexType::default(),
+            error::InvalidSkippingIndexOptionSnafu {
+                msg: "PATHS INDEX backend options are not configurable".to_string(),
+            }
+        );
+        let json = serde_json::to_string(&PathIndexOptions {
+            granularity: options.granularity,
+        })
+        .context(error::SerializeSnafu)?;
+        self.metadata.insert(PATH_INDEX_KEY.to_string(), json);
+        Ok(())
+    }
+
+    fn validate_path_index_granularity(&self, granularity: u32) -> Result<()> {
+        ensure!(
+            self.data_type.is_json2(),
+            error::InvalidSkippingIndexOptionSnafu {
+                msg: format!(
+                    "path index requires a JSON2 column, but column {} is {}",
+                    self.name, self.data_type
+                ),
+            }
+        );
+        ensure!(
+            granularity > 0,
+            error::InvalidSkippingIndexOptionSnafu {
+                msg: format!("Invalid granularity: {granularity}, expected: positive integer"),
+            }
+        );
         Ok(())
     }
 
@@ -1575,6 +1653,155 @@ mod tests {
                 .map(String::as_str)
         );
         assert!(!schema.metadata().contains_key(EXTENSION_TYPE_METADATA_KEY));
+    }
+
+    #[test]
+    fn test_path_index_options_roundtrip_and_independence() {
+        let path_options =
+            SkippingIndexOptions::new(64, 0.01, SkippingIndexType::BloomFilter).unwrap();
+        let skipping =
+            SkippingIndexOptions::new(128, 0.02, SkippingIndexType::BloomFilter).unwrap();
+        let hint_skipping =
+            SkippingIndexOptions::new(256, 0.01, SkippingIndexType::BloomFilter).unwrap();
+        let settings = JsonSettings::try_new(
+            vec![JsonTypeHint {
+                path: vec!["user".to_string(), "name".to_string()],
+                data_type: ConcreteDataType::string_datatype(),
+                inverted_index: true,
+                skipping_index: Some(hint_skipping),
+                fulltext_index: None,
+            }],
+            Some(7),
+        )
+        .unwrap();
+        let mut column = ColumnSchema::new(
+            "payload",
+            ConcreteDataType::json2(JsonNativeType::object()),
+            true,
+        );
+        column.with_extension_type(&Json2ExtensionType::new(Arc::new(JsonMetadata::new(
+            settings.clone(),
+        ))));
+        assert_eq!(None, column.path_index_options().unwrap());
+        assert!(!column.metadata().contains_key(PATH_INDEX_KEY));
+        let mut column = column
+            .with_skipping_options(skipping.clone())
+            .unwrap()
+            .with_path_index_options(path_options.clone())
+            .unwrap();
+        let extension_metadata = column.metadata()[EXTENSION_TYPE_METADATA_KEY].clone();
+        let skipping_metadata = column.metadata()[SKIPPING_INDEX_KEY].clone();
+        assert_eq!(r#"{"granularity":64}"#, column.metadata()[PATH_INDEX_KEY]);
+        assert_eq!(
+            Some(path_options.clone()),
+            column.path_index_options().unwrap()
+        );
+        assert_eq!(Some(skipping), column.skipping_index_options().unwrap());
+        assert_eq!(
+            &settings,
+            column
+                .extension_type::<Json2ExtensionType>()
+                .unwrap()
+                .unwrap()
+                .metadata()
+                .json_settings()
+        );
+        let encoded = serde_json::to_string(&column).unwrap();
+        let decoded: ColumnSchema = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(column, decoded);
+        assert_eq!(Some(path_options), decoded.path_index_options().unwrap());
+        let field = Field::try_from(&column).unwrap();
+        assert_eq!(
+            column.metadata()[PATH_INDEX_KEY],
+            field.metadata()[PATH_INDEX_KEY]
+        );
+
+        let replacement =
+            SkippingIndexOptions::new(512, 0.01, SkippingIndexType::BloomFilter).unwrap();
+        column.set_path_index_options(&replacement).unwrap();
+        assert_eq!(Some(replacement), column.path_index_options().unwrap());
+        assert_eq!(
+            extension_metadata,
+            column.metadata()[EXTENSION_TYPE_METADATA_KEY]
+        );
+        assert_eq!(skipping_metadata, column.metadata()[SKIPPING_INDEX_KEY]);
+    }
+
+    #[test]
+    fn test_path_index_rejects_invalid_type_and_options() {
+        let valid = SkippingIndexOptions::default();
+        for data_type in [
+            ConcreteDataType::string_datatype(),
+            ConcreteDataType::json_datatype(),
+        ] {
+            let mut column = ColumnSchema::new("payload", data_type, true);
+            column.with_extension_type(&Json2ExtensionType::default());
+            assert!(column.set_path_index_options(&valid).is_err());
+            assert!(!column.metadata().contains_key(PATH_INDEX_KEY));
+            assert!(
+                column
+                    .clone()
+                    .with_path_index_options(valid.clone())
+                    .is_err()
+            );
+            column.mut_metadata().insert(
+                PATH_INDEX_KEY.to_string(),
+                r#"{"granularity":10240}"#.to_string(),
+            );
+            assert!(column.path_index_options().is_err());
+        }
+
+        let mut column = ColumnSchema::new(
+            "payload",
+            ConcreteDataType::json2(JsonNativeType::object()),
+            true,
+        );
+        column.with_extension_type(&Json2ExtensionType::default());
+        column.set_path_index_options(&valid).unwrap();
+        let valid_metadata = column.metadata()[PATH_INDEX_KEY].clone();
+        for invalid in [
+            SkippingIndexOptions {
+                granularity: 0,
+                ..valid.clone()
+            },
+            SkippingIndexOptions {
+                false_positive_rate_in_10000: 0,
+                ..valid.clone()
+            },
+            SkippingIndexOptions {
+                false_positive_rate_in_10000: 10001,
+                ..valid.clone()
+            },
+            SkippingIndexOptions {
+                false_positive_rate_in_10000: 200,
+                ..valid.clone()
+            },
+        ] {
+            assert!(column.set_path_index_options(&invalid).is_err());
+            assert!(column.clone().with_path_index_options(invalid).is_err());
+            assert_eq!(valid_metadata, column.metadata()[PATH_INDEX_KEY]);
+        }
+        for invalid in [
+            "not json",
+            "{}",
+            "[1]",
+            "null",
+            r#"{"granularity":0}"#,
+            r#"{"granularity":-1}"#,
+            r#"{"granularity":4294967296}"#,
+            r#"{"granularity":1,"granularity":2}"#,
+            r#"{"granularity":1,"false-positive-rate-in-10000":100}"#,
+            r#"{"granularity":1,"false-positive-rate-in-10000":10001}"#,
+            r#"{"granularity":1,"false_positive_rate":0.01}"#,
+            r#"{"granularity":1,"index-type":"BloomFilter"}"#,
+            r#"{"granularity":1,"backend":"BloomFilter"}"#,
+            r#"{"granularity":1,"unknown":true}"#,
+        ] {
+            column
+                .mut_metadata()
+                .insert(PATH_INDEX_KEY.to_string(), invalid.to_string());
+            assert!(column.path_index_options().is_err(), "{invalid}");
+        }
     }
 
     #[test]

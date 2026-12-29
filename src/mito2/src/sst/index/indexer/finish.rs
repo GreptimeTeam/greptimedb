@@ -82,7 +82,7 @@ impl Indexer {
                     path: Vec::new(),
                     index_type: kind.index_type(),
                 }),
-                IndexTarget::JsonPath(_) => None,
+                IndexTarget::JsonPath(_) | IndexTarget::JsonPathSet(_) => None,
             })
             .collect();
         // Rebuilds compare skip lists in order, and creators report targets unordered.
@@ -159,5 +159,99 @@ impl Indexer {
         {
             warn!(e; "Failed to prune intermediate SST directory, region_id: {}, file_id: {}", self.region_id, self.file_id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use common_error::ext::BoxedError;
+    use datatypes::arrow::record_batch::RecordBatch;
+    use index::target::IndexTarget;
+    use object_store::ObjectStore;
+    use object_store::services::Memory;
+    use store_api::region_request::PathType;
+    use store_api::storage::{FileId, RegionId};
+
+    use super::*;
+    use crate::access_layer::RegionFilePathFactory;
+    use crate::read::Batch;
+    use crate::sst::index::handler::IndexCreator;
+    use crate::sst::index::kind::IndexKind;
+    use crate::sst::index::puffin_manager::PuffinManagerFactory;
+    use crate::sst::index::{CompletedEntry, TYPE_BLOOM_FILTER_INDEX};
+
+    struct SkippedCreator;
+
+    #[async_trait::async_trait]
+    impl IndexCreator for SkippedCreator {
+        async fn update(&mut self, _batch: &mut Batch) -> Result<(), BoxedError> {
+            Ok(())
+        }
+
+        async fn update_flat(&mut self, _batch: &RecordBatch) -> Result<(), BoxedError> {
+            Ok(())
+        }
+
+        async fn finish(
+            &mut self,
+            _writer: &mut SstPuffinWriter,
+        ) -> Result<Vec<CompletedEntry>, BoxedError> {
+            Ok(Vec::new())
+        }
+
+        async fn abort(&mut self) -> Result<(), BoxedError> {
+            Ok(())
+        }
+
+        fn memory_usage(&self) -> usize {
+            0
+        }
+
+        fn skipped_targets(&self) -> Vec<IndexTarget> {
+            vec![
+                IndexTarget::JsonPathSet(7),
+                IndexTarget::new_json_path(7, vec!["missing".into()]).unwrap(),
+                IndexTarget::ColumnId(8),
+            ]
+        }
+    }
+
+    #[tokio::test]
+    async fn test_skipped_path_set_is_not_persisted_as_a_column_skip() {
+        let (_dir, factory) = PuffinManagerFactory::new_for_test_async("finish_path_set").await;
+        let store = ObjectStore::new(Memory::default()).unwrap();
+        let manager = factory.build(
+            store,
+            RegionFilePathFactory::new("table0".into(), PathType::Bare),
+        );
+        let region_id = RegionId::new(1, 1);
+        let mut indexer = Indexer {
+            file_id: FileId::random(),
+            region_id,
+            physical_region_id: region_id,
+            puffin_manager: Some(manager),
+            ..Default::default()
+        };
+        indexer.push_creator(
+            vec![IndexKind::Bloom],
+            Box::new(SkippedCreator),
+            None,
+            TYPE_BLOOM_FILTER_INDEX,
+        );
+        let output = indexer.finish().await;
+        assert_eq!(indexer.skipped.len(), 3);
+        assert!(
+            indexer
+                .skipped
+                .contains(&(IndexKind::Bloom, IndexTarget::JsonPathSet(7)))
+        );
+        assert_eq!(
+            output.json_path_index_skips,
+            vec![JsonPathIndexSkip {
+                column_id: 8,
+                path: Vec::new(),
+                index_type: IndexKind::Bloom.index_type(),
+            }]
+        );
     }
 }
