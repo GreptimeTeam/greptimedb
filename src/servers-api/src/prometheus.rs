@@ -38,7 +38,6 @@ pub fn metric_name_matchers_to_plan(
     matchers: Vec<Matcher>,
     schema: &str,
     ctx: &QueryContextRef,
-    limit: Option<usize>,
 ) -> Result<LogicalPlan> {
     assert!(!matchers.is_empty());
 
@@ -91,12 +90,13 @@ pub fn metric_name_matchers_to_plan(
     // Safety: conditions MUST not be empty, reduce always return Some(expr).
     let conditions = conditions.into_iter().reduce(Expr::and).unwrap();
 
+    // Fetch one extra metric so the caller can reject overflow instead of silently truncating.
     let dataframe = dataframe
         .filter(conditions)
         .context(error::DataFrameSnafu)?
         .select(vec![col(TABLE_NAME)])
         .context(error::DataFrameSnafu)?
-        .limit(0, limit)
+        .limit(0, Some(MAX_METRICS_NUM + 1))
         .context(error::DataFrameSnafu)?;
 
     Ok(dataframe.into_parts().1)
@@ -160,7 +160,6 @@ mod tests {
             vec![Matcher::new(MatchOp::NotEqual, "__name__", "")],
             "private",
             &query_ctx,
-            Some(MAX_METRICS_NUM),
         )
         .unwrap();
         let batches = session

@@ -126,14 +126,9 @@ impl Instance {
                 table_name: "greptime.information_schema.tables",
             })?;
 
-        let logical_plan = prometheus::metric_name_matchers_to_plan(
-            dataframe,
-            matchers,
-            schema,
-            ctx,
-            Some(prometheus::MAX_METRICS_NUM + 1),
-        )
-        .context(PrometheusMetricNamesQueryPlanSnafu)?;
+        let logical_plan =
+            prometheus::metric_name_matchers_to_plan(dataframe, matchers, schema, ctx)
+                .context(PrometheusMetricNamesQueryPlanSnafu)?;
 
         let results = self
             .query_engine
