@@ -1107,7 +1107,8 @@ pub(crate) async fn replay_entry(
             .unwrap_or(0);
         rows_replayed += num_rows;
         if let Err(err) = sparse_keys {
-            region_write_ctx.push_rejected(mutation.sequence, num_rows, err);
+            log_rejected_replay(region_id, last_entry_id, &err);
+            region_write_ctx.skip_rejected(mutation.sequence, num_rows);
             continue;
         }
         region_write_ctx.push_mutation(
@@ -1136,7 +1137,8 @@ pub(crate) async fn replay_entry(
         match check_sparse_key_column(part.batch.clone()) {
             Ok(batch) => part.batch = batch,
             Err(err) => {
-                region_write_ctx.push_rejected(bulk_sequence_from_wal, part.num_rows(), err);
+                log_rejected_replay(region_id, last_entry_id, &err);
+                region_write_ctx.skip_rejected(bulk_sequence_from_wal, part.num_rows());
                 continue;
             }
         }
@@ -1160,6 +1162,13 @@ pub(crate) async fn replay_entry(
     // parts) are installed, matching the write path ordering.
     region_write_ctx.write_memtables().await;
     Ok(rows_replayed)
+}
+
+fn log_rejected_replay(region_id: RegionId, entry_id: EntryId, err: &error::Error) {
+    error!(
+        err; "Skipped a replayed write that fails its checks, region: {}, entry id: {}",
+        region_id, entry_id
+    );
 }
 
 /// Gives each column of a replayed mutation that `KeyValues` decodes the protobuf type of the
