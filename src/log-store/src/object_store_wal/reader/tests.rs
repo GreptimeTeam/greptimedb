@@ -132,10 +132,6 @@ impl WalObjectRead for ObservedIo {
     fn storage(&self) -> String {
         self.io.storage()
     }
-
-    fn prefix(&self) -> &str {
-        self.io.prefix()
-    }
 }
 
 fn observed(io: ObjectStoreIo, gate: Option<Arc<Semaphore>>) -> Arc<ObservedIo> {
@@ -152,6 +148,7 @@ fn observed(io: ObjectStoreIo, gate: Option<Arc<Semaphore>>) -> Arc<ObservedIo> 
 
 fn reader(io: Arc<dyn WalObjectRead>, budget: Arc<Semaphore>) -> Arc<ObjectStoreWalReader> {
     Arc::new(ObjectStoreWalReader {
+        prefix: NodeWalPrefix::try_new(PREFIX).unwrap(),
         io,
         indexes: CachedObject::cache(),
         footer_budget: budget,
