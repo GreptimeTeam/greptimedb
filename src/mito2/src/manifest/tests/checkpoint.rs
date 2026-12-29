@@ -512,6 +512,42 @@ async fn manifest_install_manifest_to_with_checkpoint() {
     );
 }
 
+/// A pause also covers an update whose save is in flight when it starts, and a checkpoint that is
+/// not published yet.
+#[tokio::test]
+async fn test_paused_checkpointer_starts_no_checkpoint() {
+    let (blocker, layer) = CheckpointTaskBlocker::block_delta_write(1);
+    let env = TestEnv::new().await.with_mock_layer(layer);
+    let mut manager =
+        build_manager_with_initial_metadata(&env, 1, CompressionType::Uncompressed).await;
+    let paused = manager.checkpointer().paused();
+    // A checkpoint that starts anyway stays at the gate.
+    let before_publish = manager.checkpointer().before_publish();
+    before_publish.arm();
+    let (updated, ()) = tokio::join!(manager.update(nop_action(), false), async {
+        tokio::time::timeout(Duration::from_secs(5), blocker.wait_until_blocked())
+            .await
+            .expect("the update saved no delta");
+        paused.store(true, Ordering::Release);
+        blocker.release();
+    });
+    assert_eq!(1, updated.unwrap());
+    assert!(!manager.checkpointer().is_doing_checkpoint());
+
+    paused.store(false, Ordering::Release);
+    manager.update(nop_action(), false).await.unwrap();
+    before_publish.wait_entered().await;
+    paused.store(true, Ordering::Release);
+    before_publish.release();
+    manager.wait_for_pending_checkpoint().await;
+    assert_eq!(0, manager.checkpointer().last_checkpoint_version());
+
+    paused.store(false, Ordering::Release);
+    manager.update(nop_action(), false).await.unwrap();
+    manager.wait_for_pending_checkpoint().await;
+    assert_eq!(3, manager.checkpointer().last_checkpoint_version());
+}
+
 #[tokio::test]
 async fn test_checkpoint_bypass_in_staging_mode() {
     common_telemetry::init_default_ut_logging();

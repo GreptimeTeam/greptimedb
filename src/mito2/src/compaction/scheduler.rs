@@ -37,6 +37,7 @@ pub(crate) use planning::CompactionPickFinished;
 pub use planning::CompactionRequest;
 #[cfg(test)]
 pub(crate) use planning::pick_automatic_for_test;
+use snafu::OptionExt;
 pub use state::CompactionGuard;
 pub(crate) use state::{CompactionExecution, CompactionState, CompactionStateRef};
 use state::{CompactionStatus, CompactionTrigger, DdlExecution, PendingCompaction};
@@ -232,15 +233,31 @@ impl CompactionScheduler {
         self.region_status.insert(region_id, status);
     }
 
+    /// Starts no compaction of the region until the guard in the response is dropped. The running
+    /// one goes on until [`Self::cancel_for_pause`].
+    pub(crate) fn pause_region(&mut self, region_id: RegionId) -> Result<PauseCompactionResponse> {
+        let status = self
+            .region_status
+            .get_mut(&region_id)
+            .context(crate::error::RegionNotFoundSnafu { region_id })?;
+        Ok(status.pause())
+    }
+
+    pub(crate) fn cancel_for_pause(&mut self, region_id: RegionId) {
+        if let Some(status) = self.region_status.get_mut(&region_id) {
+            status.cancel_for_pause();
+        }
+    }
+
+    /// Pauses the compaction of the region. Unless the caller is gone, also asks the running one to
+    /// cancel: what cannot be cancelled, such as an edit already being committed, runs to its end.
     pub(crate) fn pause_compaction(
         &mut self,
         region_id: RegionId,
         sender: tokio::sync::oneshot::Sender<Result<PauseCompactionResponse>>,
     ) {
-        if let Some(status) = self.region_status.get_mut(&region_id) {
-            status.pause(sender);
-        } else {
-            let _ = sender.send(crate::error::RegionNotFoundSnafu { region_id }.fail());
+        if sender.send(self.pause_region(region_id)).is_ok() {
+            self.cancel_for_pause(region_id);
         }
     }
 
