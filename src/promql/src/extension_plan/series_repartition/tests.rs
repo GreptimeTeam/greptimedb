@@ -1014,14 +1014,22 @@ async fn aggregate_state_router_slices_and_preserves_group_validity() {
         }
     }))
     .await;
-    let rows = outputs
-        .into_iter()
-        .flatten()
-        .map(|batch| batch.num_rows())
-        .sum::<usize>();
+    let wire = AggregateStateSchema::try_new(AggregateStateKind::Group, Vec::new()).unwrap();
+    let decoder =
+        SeriesFrameDecoder::try_new_aggregate_state(&wire, &schema(), FrameLabelMode::Explicit)
+            .unwrap();
+    let mut positions = Vec::new();
+    for batch in outputs.into_iter().flatten() {
+        for row in decoder.decode_aggregate_state(&batch).unwrap() {
+            assert_eq!(row.metric(), &labels("same"));
+            positions.extend(row.time().positions().map(|(point, _)| point));
+        }
+    }
+    positions.sort_unstable();
     assert_eq!(
-        rows, 4,
-        "both producers' rows are forwarded, including their overlapping point, without losing Group presence"
+        positions,
+        [0, 0, 1, 2],
+        "both producers' rows are forwarded, including their overlapping point"
     );
     assert_eq!(pool.reserved(), 0, "terminal output releases state slices");
 }
