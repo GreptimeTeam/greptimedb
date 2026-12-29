@@ -57,7 +57,7 @@ use crate::error::{
 use crate::sst::parquet::file_range::PreFilterMode;
 use crate::sst::parquet::flat_format::FlatReadFormat;
 use crate::sst::parquet::format::{FIXED_POS_COLUMN_NUM, PrimaryKeyArray, StatValues};
-use crate::sst::parquet::json_leaf::{JsonLeafBinding, JsonLeafBindings};
+use crate::sst::parquet::json_leaf::{JsonFilterBinding, JsonLeafBindings};
 use crate::sst::parquet::reader::{
     DynamicFilterSnapshot, MaybeFilter, PhysicalFilterContext, RowGroupBuildContext,
     RowGroupReaderBuilder, SimpleFilterContext, expr_has_timestamp_timezone_literal,
@@ -364,8 +364,9 @@ pub(crate) fn build_bulk_filter_plan(
 /// Their masks are never cached, because the producer may republish the expression
 /// between row groups.
 ///
-/// When a file-local JSON2 leaf binding rewrote a predicate subtree to an internal column,
-/// its filter is admitted so the pass reads only that leaf instead of the whole JSON2 root.
+/// When a file-local JSON2 binding rewrote a predicate subtree to an internal column, its
+/// filter is admitted so the pass reads only the columns of that path -- its materialized
+/// leaf, or the variant pair of the root remainder -- instead of the whole JSON2 root.
 /// A read that rewrites its JSON2 columns, or a compaction that must keep every row it reads,
 /// produces no bindings and keeps its other prefilters.
 #[allow(clippy::too_many_arguments)]
@@ -714,31 +715,39 @@ impl PrefilterContextBuilder {
             }
         }
 
-        let leaf_root_names = filters
+        let arrow_schema = read_format.arrow_schema();
+        // Each root counts once toward the budget, even when several of its leaves are
+        // projected. Add materialized roots before remainder roots so the remainder filters
+        // can be dropped first when the budget is exceeded.
+        let mut counted_column_names = prefilter_column_names;
+        let base_prefilter_count = compute_projection_count(&counted_column_names, arrow_schema);
+        for binding in filters
             .iter()
-            .filter_map(|filter_ctx| {
-                filter_ctx
-                    .leaf_binding()
-                    .map(|binding| binding.root_column_name().to_string())
-            })
-            .chain(physical_filters.iter().filter_map(|filter_ctx| {
-                filter_ctx
-                    .leaf_binding()
-                    .map(|binding| binding.root_column_name().to_string())
-            }))
-            .collect::<HashSet<_>>();
-
-        // A bound leaf reads part of its root, so it counts as reading that root.
-        let base_prefilter_count =
-            compute_projection_count(&prefilter_column_names, read_format.arrow_schema());
-        // Without a bound leaf the counted set is the base one, so it is not cloned.
-        let prefilter_count = if leaf_root_names.is_empty() {
-            base_prefilter_count
-        } else {
-            let mut counted_column_names = prefilter_column_names.clone();
-            counted_column_names.extend(leaf_root_names.iter().cloned());
-            compute_projection_count(&counted_column_names, read_format.arrow_schema())
-        };
+            .filter_map(|filter_ctx| filter_ctx.leaf_binding())
+            .chain(
+                physical_filters
+                    .iter()
+                    .filter_map(|filter_ctx| filter_ctx.leaf_binding()),
+            )
+            .filter(|binding| !binding.is_remainder())
+        {
+            counted_column_names.insert(binding.root_column_name().to_string());
+        }
+        let materialized_prefilter_count =
+            compute_projection_count(&counted_column_names, arrow_schema);
+        for binding in filters
+            .iter()
+            .filter_map(|filter_ctx| filter_ctx.leaf_binding())
+            .chain(
+                physical_filters
+                    .iter()
+                    .filter_map(|filter_ctx| filter_ctx.leaf_binding()),
+            )
+            .filter(|binding| binding.is_remainder())
+        {
+            counted_column_names.insert(binding.root_column_name().to_string());
+        }
+        let prefilter_count = compute_projection_count(&counted_column_names, arrow_schema);
 
         if prefilter_count == 0 {
             return None;
@@ -756,17 +765,37 @@ impl PrefilterContextBuilder {
             read_format.parquet_read_columns().root_indices().len() + skipped_fixed_columns;
 
         if !within_prefilter_budget(prefilter_count, total_count, pk_filters.is_some()) {
-            if leaf_root_names.is_empty()
-                || base_prefilter_count == 0
+            if materialized_prefilter_count != 0
+                && within_prefilter_budget(
+                    materialized_prefilter_count,
+                    total_count,
+                    pk_filters.is_some(),
+                )
+            {
+                // A remainder only narrows its root to the variant pair, so a pass that
+                // fits without the remainders keeps the materialized leaves that prune.
+                filters.retain(|filter_ctx| {
+                    !filter_ctx
+                        .leaf_binding()
+                        .is_some_and(JsonFilterBinding::is_remainder)
+                });
+                physical_filters.retain(|filter_ctx| {
+                    !filter_ctx
+                        .leaf_binding()
+                        .is_some_and(JsonFilterBinding::is_remainder)
+                });
+            } else if base_prefilter_count == 0
                 || !within_prefilter_budget(base_prefilter_count, total_count, pk_filters.is_some())
             {
                 return None;
+            } else {
+                // The bound leaf filters are the part of this plan added on top of the PK
+                // and column filters that already justify the pass, so they are what it
+                // gives up when they push it over the budget those filters meet on their
+                // own.
+                filters.retain(|filter_ctx| filter_ctx.leaf_binding().is_none());
+                physical_filters.retain(|filter_ctx| filter_ctx.leaf_binding().is_none());
             }
-            // The bound leaf filters are the part of this plan added on top of the PK and
-            // column filters that already justify the pass, so they are what it gives up
-            // when they push it over the budget those filters meet on their own.
-            filters.retain(|filter_ctx| filter_ctx.leaf_binding().is_none());
-            physical_filters.retain(|filter_ctx| filter_ctx.leaf_binding().is_none());
         }
 
         let proven_simple_filters =
@@ -963,9 +992,10 @@ pub(crate) fn prefilter_read_projection(
 
 /// Returns the columns the prefilter pass reads for `entries`.
 ///
-/// Whole roots are read for every filter that evaluates on a root column. A JSON2 leaf
-/// filter reads only the leaf it compares, never the remainder of its root. Every leaf of
-/// the pass shares one mask, so all of them cost a single union with the roots.
+/// Whole roots are read for every filter that evaluates on a root column. A JSON2 binding
+/// reads only the columns of its path: the materialized leaf it compares, or both leaves of
+/// its root remainder. Every leaf of the pass shares one mask, so all of them cost a single
+/// union with the roots.
 fn prefilter_projection(
     prefilter_ctx: &PrefilterContext,
     entries: &[PrefilterEntry],
@@ -976,22 +1006,23 @@ fn prefilter_projection(
         parquet_schema,
         projection_indices(&column_names, &prefilter_ctx.arrow_schema),
     );
-    let mut leaf_indices = entries
-        .iter()
-        .filter_map(|entry| match entry.kind {
+    let mut leaf_indices = Vec::new();
+    for entry in entries {
+        let binding = match entry.kind {
             PrefilterEntryKind::Simple(idx) => prefilter_ctx
                 .filters
                 .get(idx)
-                .and_then(|filter| filter.leaf_binding())
-                .map(JsonLeafBinding::leaf_index),
+                .and_then(|filter| filter.leaf_binding()),
             PrefilterEntryKind::Physical(idx) => prefilter_ctx
                 .physical_filters
                 .get(idx)
-                .and_then(|filter| filter.leaf_binding())
-                .map(JsonLeafBinding::leaf_index),
+                .and_then(|filter| filter.leaf_binding()),
             PrefilterEntryKind::PkGroup => None,
-        })
-        .collect::<Vec<_>>();
+        };
+        if let Some(binding) = binding {
+            binding.append_leaf_indices(&mut leaf_indices);
+        }
+    }
     leaf_indices.sort_unstable();
     leaf_indices.dedup();
     if !leaf_indices.is_empty() {
@@ -1266,11 +1297,13 @@ async fn build_prefilter_masks(
         }
         rows_before_filter += num_rows;
 
+        let mut remainder_reuse = RemainderArrayReuse::default();
         let mut batch_mask = BooleanBuffer::new_set(num_rows);
         for (idx, entry) in entries.iter().enumerate() {
             let mask = eval_entry_mask(
                 &batch,
                 prefilter_ctx,
+                &mut remainder_reuse,
                 entry.kind,
                 reader_builder.file_path(),
             )?;
@@ -1541,16 +1574,54 @@ fn refined_selection_from_mask(
     }
 }
 
+/// Reuses the array projected from a JSON2 root remainder across the filters of one
+/// prefilter batch.
+///
+/// Filters bound to the same path read the same parent value from the same batch, so the
+/// most recent successful projection is kept for the next filter. Only that one binding is
+/// reused: alternating bindings, such as `A B A`, project again on the third filter. A
+/// failed projection is not remembered, and each filter still evaluates its own mask from
+/// the shared array.
+#[derive(Default)]
+struct RemainderArrayReuse {
+    /// Binding and array of the most recent successful remainder projection in this batch.
+    last: Option<(JsonFilterBinding, ArrayRef)>,
+}
+
+impl RemainderArrayReuse {
+    fn array_in_batch(
+        &mut self,
+        binding: &JsonFilterBinding,
+        batch: &RecordBatch,
+    ) -> Option<ArrayRef> {
+        if !binding.is_remainder() {
+            return binding.array_in_batch(batch);
+        }
+        if let Some((cached, array)) = &self.last
+            && cached == binding
+        {
+            return Some(array.clone());
+        }
+        let array = binding.array_in_batch(batch)?;
+        self.last = Some((binding.clone(), array.clone()));
+        Some(array)
+    }
+}
+
 fn eval_entry_mask(
     batch: &RecordBatch,
     prefilter_ctx: &mut PrefilterContext,
+    remainder_reuse: &mut RemainderArrayReuse,
     kind: PrefilterEntryKind,
     file_path: &str,
 ) -> Result<BooleanBuffer> {
     match kind {
-        PrefilterEntryKind::Simple(idx) => {
-            eval_simple_filter_mask(batch, &prefilter_ctx.filters[idx], file_path)
-        }
+        PrefilterEntryKind::Simple(idx) => eval_simple_filter_mask_with_reuse(
+            batch,
+            &prefilter_ctx.filters[idx],
+            remainder_reuse,
+            file_path,
+        ),
         PrefilterEntryKind::Physical(idx) => {
             let filter_ctx = &prefilter_ctx.physical_filters[idx];
             let Some(snapshot) = prefilter_ctx
@@ -1563,12 +1634,24 @@ fn eval_entry_mask(
                 let Some(filter) = filter_ctx.filter() else {
                     return Ok(BooleanBuffer::new_set(batch.num_rows()));
                 };
-                return evaluate_physical_mask(batch, filter_ctx, filter, file_path);
+                return evaluate_physical_mask_with_reuse(
+                    batch,
+                    filter_ctx,
+                    filter,
+                    remainder_reuse,
+                    file_path,
+                );
             };
             // A producer-owned expression is only checked against the prefilter schema
             // when it is snapshotted. Keep every row if evaluating it fails, exactly like
             // any other unsupported prefilter candidate.
-            match evaluate_physical_mask(batch, filter_ctx, &snapshot.expr, file_path) {
+            match evaluate_physical_mask_with_reuse(
+                batch,
+                filter_ctx,
+                &snapshot.expr,
+                remainder_reuse,
+                file_path,
+            ) {
                 Ok(mask) => Ok(mask),
                 Err(error) => {
                     // The producer owns the expression, so a snapshot that cannot be
@@ -1617,12 +1700,16 @@ pub(crate) fn primary_key_filter_mask(
 fn filter_column_array(
     batch: &RecordBatch,
     column_name: &str,
-    leaf: Option<&JsonLeafBinding>,
+    leaf: Option<&JsonFilterBinding>,
+    remainder_reuse: &mut RemainderArrayReuse,
     file_path: &str,
 ) -> Result<Option<ArrayRef>> {
     if let Some(binding) = leaf {
-        return binding
-            .array_in_batch(batch)
+        let array = remainder_reuse.array_in_batch(binding, batch);
+        if array.is_none() && binding.is_remainder() {
+            return Ok(None);
+        }
+        return array
             .with_context(|| UnexpectedSnafu {
                 reason: format!(
                     "Bound JSON2 leaf for column '{}' (id {}) path {:?}, expected type {:?}, is missing or incompatible in prefilter batch for file {}",
@@ -1638,9 +1725,24 @@ fn filter_column_array(
     Ok(batch.column_by_name(column_name).cloned())
 }
 
+#[cfg(test)]
 pub(crate) fn eval_simple_filter_mask(
     batch: &RecordBatch,
     filter_ctx: &SimpleFilterContext,
+    file_path: &str,
+) -> Result<BooleanBuffer> {
+    eval_simple_filter_mask_with_reuse(
+        batch,
+        filter_ctx,
+        &mut RemainderArrayReuse::default(),
+        file_path,
+    )
+}
+
+fn eval_simple_filter_mask_with_reuse(
+    batch: &RecordBatch,
+    filter_ctx: &SimpleFilterContext,
+    remainder_reuse: &mut RemainderArrayReuse,
     file_path: &str,
 ) -> Result<BooleanBuffer> {
     let filter = match filter_ctx.filter() {
@@ -1649,13 +1751,20 @@ pub(crate) fn eval_simple_filter_mask(
         MaybeFilter::Pruned => return Ok(BooleanBuffer::new_unset(batch.num_rows())),
     };
 
+    let is_remainder = filter_ctx
+        .leaf_binding()
+        .is_some_and(JsonFilterBinding::is_remainder);
     let Some(column) = filter_column_array(
         batch,
         filter.column_name(),
         filter_ctx.leaf_binding(),
+        remainder_reuse,
         file_path,
     )?
     else {
+        if is_remainder {
+            return Ok(BooleanBuffer::new_set(batch.num_rows()));
+        }
         return UnexpectedSnafu {
             reason: format!(
                 "Prefilter column '{}' (id {}) not found in batch for file {}",
@@ -1666,7 +1775,11 @@ pub(crate) fn eval_simple_filter_mask(
         }
         .fail();
     };
-    filter.evaluate_array(&column).context(RecordBatchSnafu)
+    let result = filter.evaluate_array(&column).context(RecordBatchSnafu);
+    if result.is_err() && is_remainder {
+        return Ok(BooleanBuffer::new_set(batch.num_rows()));
+    }
+    result
 }
 
 /// Evaluates a physical prefilter expression against the single filter column of `batch`.
@@ -1675,19 +1788,43 @@ pub(crate) fn eval_simple_filter_mask(
 /// already a necessary condition for the enclosing operation; legacy consumer-side NULL
 /// guards may admit additional rows that the operation does not need. No `IS NULL` guard
 /// is added here because the producer owns the null semantics of its expression.
+#[cfg(test)]
 pub(crate) fn evaluate_physical_mask(
     batch: &RecordBatch,
     filter_ctx: &PhysicalFilterContext,
     filter: &Arc<dyn PhysicalExpr>,
     file_path: &str,
 ) -> Result<BooleanBuffer> {
+    evaluate_physical_mask_with_reuse(
+        batch,
+        filter_ctx,
+        filter,
+        &mut RemainderArrayReuse::default(),
+        file_path,
+    )
+}
+
+fn evaluate_physical_mask_with_reuse(
+    batch: &RecordBatch,
+    filter_ctx: &PhysicalFilterContext,
+    filter: &Arc<dyn PhysicalExpr>,
+    remainder_reuse: &mut RemainderArrayReuse,
+    file_path: &str,
+) -> Result<BooleanBuffer> {
+    let is_remainder = filter_ctx
+        .leaf_binding()
+        .is_some_and(JsonFilterBinding::is_remainder);
     let Some(column) = filter_column_array(
         batch,
         filter_ctx.column_name(),
         filter_ctx.leaf_binding(),
+        remainder_reuse,
         file_path,
     )?
     else {
+        if is_remainder {
+            return Ok(BooleanBuffer::new_set(batch.num_rows()));
+        }
         return UnexpectedSnafu {
             reason: format!(
                 "Prefilter physical column '{}' (id {}) not found in batch for file {}",
@@ -1703,10 +1840,14 @@ pub(crate) fn evaluate_physical_mask(
         .context(NewRecordBatchSnafu)?;
     let evaluated = filter
         .evaluate(&record_batch)
-        .context(EvalPartitionFilterSnafu)?;
-    let array = evaluated
-        .into_array(record_batch.num_rows())
-        .context(EvalPartitionFilterSnafu)?;
+        .and_then(|value| value.into_array(record_batch.num_rows()));
+    let array = match evaluated {
+        Ok(array) => array,
+        Err(_) if is_remainder => {
+            return Ok(BooleanBuffer::new_set(batch.num_rows()));
+        }
+        Err(error) => return Err(error).context(EvalPartitionFilterSnafu),
+    };
     let boolean_array = array
         .as_any()
         .downcast_ref::<BooleanArray>()
