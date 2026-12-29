@@ -59,7 +59,7 @@ pub use manager::{
     RegionMigrationProcedureTask, RegionMigrationProcedureTracker, RegionMigrationTriggerReason,
 };
 use serde::{Deserialize, Deserializer, Serialize};
-use snafu::{OptionExt, ResultExt};
+use snafu::ResultExt;
 use store_api::storage::{RegionId, TableId};
 use tokio::time::Instant;
 pub use utils::RegionMigrationTaskBatch;
@@ -560,19 +560,7 @@ impl Context {
         &self,
         table_id: TableId,
     ) -> Result<DeserializedValueWithBytes<TableRouteValue>> {
-        let table_route_value = self
-            .table_metadata_manager
-            .table_route_manager()
-            .table_route_storage()
-            .get_with_raw_bytes(table_id)
-            .await
-            .context(error::TableMetadataManagerSnafu)
-            .map_err(BoxedError::new)
-            .with_context(|_| error::RetryLaterWithSourceSnafu {
-                reason: format!("Failed to get table routes: {table_id:}"),
-            })?
-            .context(error::TableRouteNotFoundSnafu { table_id })?;
-        Ok(table_route_value)
+        crate::procedure::utils::get_table_route_value(&self.table_metadata_manager, table_id).await
     }
 
     /// Returns the `from_peer_datanode_table_values` of [VolatileContext] if any.
@@ -621,24 +609,12 @@ impl Context {
         &self,
         table_id: TableId,
     ) -> Result<DatanodeTableValue> {
-        let datanode_table_value = self
-            .table_metadata_manager
-            .datanode_table_manager()
-            .get(&DatanodeTableKey {
-                datanode_id: self.persistent_ctx.from_peer.id,
-                table_id,
-            })
-            .await
-            .context(error::TableMetadataManagerSnafu)
-            .map_err(BoxedError::new)
-            .with_context(|_| error::RetryLaterWithSourceSnafu {
-                reason: format!("Failed to get DatanodeTable: {table_id}"),
-            })?
-            .context(error::DatanodeTableNotFoundSnafu {
-                table_id,
-                datanode_id: self.persistent_ctx.from_peer.id,
-            })?;
-        Ok(datanode_table_value)
+        crate::procedure::utils::get_datanode_table_value(
+            &self.table_metadata_manager,
+            table_id,
+            self.persistent_ctx.from_peer.id,
+        )
+        .await
     }
 
     /// Notifies the RegionSupervisor to register failure detectors of the given regions on the

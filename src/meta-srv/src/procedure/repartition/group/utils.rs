@@ -17,7 +17,10 @@ use std::time::Instant;
 
 use api::v1::meta::MailboxMessage;
 use common_error::ext::ErrorExt;
-use common_meta::instruction::{Instruction, InstructionReply};
+use common_meta::instruction::{
+    ApplyStagingManifestReply, EnterStagingRegionReply, Instruction, InstructionReply,
+    SyncRegionReply,
+};
 use common_meta::peer::Peer;
 use common_meta::rpc::router::RegionRoute;
 use common_telemetry::tracing_context::TracingContext;
@@ -26,7 +29,7 @@ use common_time::util as time_util;
 use snafu::{OptionExt, ResultExt};
 use store_api::storage::RegionId;
 
-use crate::error::{self, Error, Result};
+use crate::error::{self, Result};
 use crate::handler::HeartbeatMailbox;
 use crate::procedure::repartition::group::Context;
 use crate::service::mailbox::{Channel, MailboxRef};
@@ -48,53 +51,106 @@ pub(crate) fn group_region_routes_by_peer(
     map
 }
 
-/// Returns `true` if all results are successful.
-fn all_successful<T>(results: &[Result<T>]) -> bool {
-    results.iter().all(Result::is_ok)
-}
-
-pub enum HandleMultipleResult<'a> {
-    AllSuccessful,
-    AllRetryable(Vec<(usize, &'a Error)>),
-    PartialRetryable {
-        retryable_errors: Vec<(usize, &'a Error)>,
-        non_retryable_errors: Vec<(usize, &'a Error)>,
-    },
-    AllNonRetryable(Vec<(usize, &'a Error)>),
-}
-
-/// Evaluates results from multiple operations and categorizes errors by retryability.
-///
-/// If all operations succeed, returns `AllSuccessful`.
-/// If all errors are retryable, returns `AllRetryable`.
-/// If all errors are non-retryable, returns `AllNonRetryable`.
-/// Otherwise, returns `PartialRetryable` with separate collections for retryable and non-retryable errors.
-pub(crate) fn handle_multiple_results<T>(results: &[Result<T>]) -> HandleMultipleResult<'_> {
-    if all_successful(results) {
-        return HandleMultipleResult::AllSuccessful;
-    }
-
-    let mut retryable_errors = Vec::new();
-    let mut non_retryable_errors = Vec::new();
-    for (index, result) in results.iter().enumerate() {
-        if let Err(error) = result {
-            if error.is_retryable() {
-                retryable_errors.push((index, error));
+/// Waiters drain all peers before reporting failures. A single permanent error
+/// makes the whole step non-retryable, including a mixed batch.
+pub(crate) fn check_peer_results<T>(
+    peers: &[&Peer],
+    results: &[Result<T>],
+    operation: &str,
+    context: std::fmt::Arguments<'_>,
+) -> Result<()> {
+    let mut retryable = Vec::new();
+    let mut permanent = Vec::new();
+    for (peer, result) in peers.iter().zip(results) {
+        if let Err(err) = result {
+            let message = format!("Failed to {operation} on datanode {peer:?}, error: {err:?}");
+            if err.is_retryable() {
+                retryable.push(message);
             } else {
-                non_retryable_errors.push((index, error));
+                permanent.push(message);
             }
         }
     }
+    match (retryable.is_empty(), permanent.is_empty()) {
+        (true, true) => Ok(()),
+        (false, true) => error::RetryLaterSnafu {
+            reason: format!(
+                "All retryable errors during {context}: {:?}",
+                retryable.join(",")
+            ),
+        }
+        .fail(),
+        (true, false) => error::UnexpectedSnafu {
+            violated: format!(
+                "All non retryable errors during {context}: {:?}",
+                permanent.join(",")
+            ),
+        }
+        .fail(),
+        (false, false) => error::UnexpectedSnafu {
+            violated: format!(
+                "Partial retryable errors during {context}: {:?}, non retryable errors: {:?}",
+                retryable.join(","),
+                permanent.join(",")
+            ),
+        }
+        .fail(),
+    }
+}
 
-    match (retryable_errors.is_empty(), non_retryable_errors.is_empty()) {
-        (true, false) => HandleMultipleResult::AllNonRetryable(non_retryable_errors),
-        (false, true) => HandleMultipleResult::AllRetryable(retryable_errors),
-        (false, false) => HandleMultipleResult::PartialRetryable {
-            retryable_errors,
-            non_retryable_errors,
-        },
-        // Should not happen, but include for completeness
-        (true, true) => HandleMultipleResult::AllSuccessful,
+/// The caller decides whether a batch must cover every requested region.
+pub(crate) enum RegionReply<'a> {
+    EnterStaging(&'a EnterStagingRegionReply),
+    ApplyStaging(&'a ApplyStagingManifestReply),
+    Sync(&'a SyncRegionReply),
+}
+
+impl RegionReply<'_> {
+    /// A missing region takes precedence over an instruction error or a pending operation.
+    pub(crate) fn check(self, peer: &Peer, start: &Instant) -> Result<()> {
+        let (region_id, exists, ready, error) = match self {
+            Self::EnterStaging(r) => (r.region_id, r.exists, r.ready, &r.error),
+            Self::ApplyStaging(r) => (r.region_id, r.exists, r.ready, &r.error),
+            Self::Sync(r) => (r.region_id, r.exists, r.ready, &r.error),
+        };
+        if !exists {
+            return error::UnexpectedSnafu {
+                violated: format!(
+                    "Region {region_id} doesn't exist on datanode {peer:?}, elapsed: {:?}",
+                    start.elapsed()
+                ),
+            }
+            .fail();
+        }
+        if let Some(err) = error {
+            let operation = match self {
+                Self::EnterStaging(_) => format!("enter staging region {region_id}"),
+                Self::ApplyStaging(_) => "apply staging manifest".to_string(),
+                Self::Sync(_) => format!("sync region {region_id}"),
+            };
+            return crate::procedure::utils::instruction_error_result(
+                err,
+                format!(
+                    "Failed to {operation} on datanode {peer:?}, error: {err:?}, elapsed: {:?}",
+                    start.elapsed()
+                ),
+            );
+        }
+        if !ready {
+            let state = match self {
+                Self::EnterStaging(_) => "is still entering staging state",
+                Self::ApplyStaging(_) => "is still applying staging manifest",
+                Self::Sync(_) => "failed to sync",
+            };
+            return error::RetryLaterSnafu {
+                reason: format!(
+                    "Region {region_id} {state} on datanode {peer:?}, elapsed: {:?}",
+                    start.elapsed()
+                ),
+            }
+            .fail();
+        }
+        Ok(())
     }
 }
 
@@ -329,9 +385,10 @@ mod tests {
     use common_time::util::current_time_millis;
     use store_api::storage::RegionId;
 
+    use crate::error::{self, Error};
     use crate::handler::HeartbeatMailbox;
     use crate::procedure::repartition::group::GroupPrepareResult;
-    use crate::procedure::repartition::group::utils::validate_merge_sources;
+    use crate::procedure::repartition::group::utils::{check_peer_results, validate_merge_sources};
     use crate::procedure::repartition::plan::{SourceRegionDescriptor, TargetRegionDescriptor};
     use crate::procedure::repartition::test_util::{
         TestingEnv, new_persistent_context, range_expr, test_region_route,
@@ -339,6 +396,38 @@ mod tests {
     use crate::service::mailbox::Channel;
 
     const TABLE_ID: u32 = 1024;
+
+    #[test]
+    fn test_check_peer_results() {
+        let peers = [&Peer::empty(1), &Peer::empty(2)];
+        let retry = || error::RetryLaterSnafu { reason: "pending" }.fail::<()>();
+        let permanent = || {
+            error::UnexpectedSnafu {
+                violated: "missing",
+            }
+            .fail::<()>()
+        };
+        let check = |results: [_; 2]| {
+            check_peer_results(&peers, &results, "sync", format_args!("sync regions"))
+        };
+
+        check([Ok(()), Ok(())]).unwrap();
+        assert!(matches!(
+            check([Ok(()), retry()]),
+            Err(Error::RetryLater { .. })
+        ));
+        assert!(matches!(
+            check([permanent(), Ok(())]),
+            Err(Error::Unexpected { .. })
+        ));
+        for results in [[retry(), permanent()], [permanent(), retry()]] {
+            let Err(Error::Unexpected { violated, .. }) = check(results) else {
+                panic!("a permanent error must take precedence");
+            };
+            assert!(violated.contains("pending"));
+            assert!(violated.contains("missing"));
+        }
+    }
 
     /// A merge of two source regions, each a leader on its own datanode, into one target.
     /// The `region_mapping` production builds from the plan's `transition_map`

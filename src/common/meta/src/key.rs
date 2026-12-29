@@ -1759,6 +1759,25 @@ impl TableMetadataManager {
         Ok(())
     }
 
+    /// Updates region routes while preserving the table's region and WAL options.
+    pub async fn update_region_routes(
+        &self,
+        table_id: TableId,
+        region_info: &RegionInfo,
+        current_table_route_value: &DeserializedValueWithBytes<TableRouteValue>,
+        new_region_routes: Vec<RegionRoute>,
+    ) -> Result<()> {
+        self.update_table_route(
+            table_id,
+            region_info.clone(),
+            current_table_route_value,
+            new_region_routes,
+            &region_info.region_options,
+            &region_info.region_wal_options,
+        )
+        .await
+    }
+
     pub async fn update_table_route(
         &self,
         table_id: TableId,

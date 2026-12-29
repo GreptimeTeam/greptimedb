@@ -266,9 +266,7 @@ impl Context {
 
     /// Returns the next operation's timeout.
     pub fn next_operation_timeout(&self) -> Option<Duration> {
-        self.persistent_ctx
-            .timeout
-            .checked_sub(self.start_time.elapsed())
+        utils::remaining_timeout(self.start_time, self.persistent_ctx.timeout)
     }
 
     /// Updates the elapsed time of building plan.
@@ -446,17 +444,11 @@ impl Context {
         memory_region_keeper: &MemoryRegionKeeperRef,
         region_routes: &[RegionRoute],
     ) -> Result<Vec<OperatingRegionGuard>> {
-        let mut operating_guards = Vec::with_capacity(region_routes.len());
-        for (region_id, datanode_id, role) in operating_leader_region_roles(region_routes) {
-            let guard = memory_region_keeper
-                .register_with_role(datanode_id, region_id, role)
-                .context(error::RegionOperatingRaceSnafu {
-                    peer_id: datanode_id,
-                    region_id,
-                })?;
-            operating_guards.push(guard);
-        }
-        Ok(operating_guards)
+        memory_region_keeper
+            .register_regions(operating_leader_region_roles(region_routes))
+            .map_err(|(peer_id, region_id)| {
+                error::RegionOperatingRaceSnafu { peer_id, region_id }.build()
+            })
     }
 }
 

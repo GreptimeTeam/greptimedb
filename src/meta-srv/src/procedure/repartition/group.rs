@@ -30,7 +30,7 @@ use common_error::ext::BoxedError;
 use common_meta::cache_invalidator::CacheInvalidatorRef;
 use common_meta::ddl::DdlContext;
 use common_meta::instruction::CacheIdent;
-use common_meta::key::datanode_table::{DatanodeTableValue, RegionInfo};
+use common_meta::key::datanode_table::DatanodeTableValue;
 use common_meta::key::table_route::TableRouteValue;
 use common_meta::key::{DeserializedValueWithBytes, TableMetadataManagerRef};
 use common_meta::lock_key::{CatalogLock, RegionLock, SchemaLock};
@@ -51,10 +51,9 @@ use uuid::Uuid;
 
 use crate::error::{self, Result};
 use crate::event::repartition::{REPARTITION_GROUP_EVENT_TYPE, RepartitionGroupEvent};
+use crate::procedure::repartition;
 use crate::procedure::repartition::group::repartition_start::RepartitionStart;
 use crate::procedure::repartition::plan::{SourceRegionDescriptor, TargetRegionDescriptor};
-use crate::procedure::repartition::utils::get_datanode_table_value;
-use crate::procedure::repartition::{self};
 use crate::service::mailbox::MailboxRef;
 
 #[derive(Debug, Clone, Default)]
@@ -476,7 +475,12 @@ impl Context {
         table_id: TableId,
         datanode_id: u64,
     ) -> Result<DatanodeTableValue> {
-        get_datanode_table_value(&self.table_metadata_manager, table_id, datanode_id).await
+        repartition::utils::get_datanode_table_value(
+            &self.table_metadata_manager,
+            table_id,
+            datanode_id,
+        )
+        .await
     }
 
     /// Broadcasts the invalidate table cache message.
@@ -517,24 +521,17 @@ impl Context {
         let central_region_datanode_table_value = self
             .get_datanode_table_value(table_id, prepare_result.central_region_datanode.id)
             .await?;
-        let RegionInfo {
-            region_options,
-            region_wal_options,
-            ..
-        } = &central_region_datanode_table_value.region_info;
 
         info!(
             "Updating table route for table: {}, group_id: {}, new region routes: {:?}",
             table_id, group_id, new_region_routes
         );
         self.table_metadata_manager
-            .update_table_route(
+            .update_region_routes(
                 table_id,
-                central_region_datanode_table_value.region_info.clone(),
+                &central_region_datanode_table_value.region_info,
                 current_table_route_value,
                 new_region_routes,
-                region_options,
-                region_wal_options,
             )
             .await
             .context(error::TableMetadataManagerSnafu)
@@ -563,9 +560,7 @@ impl Context {
     ///
     /// If the next operation timeout is not set, it will return `None`.
     pub fn next_operation_timeout(&self) -> Option<Duration> {
-        self.persistent_ctx
-            .timeout
-            .checked_sub(self.start_time.elapsed())
+        repartition::utils::remaining_timeout(self.start_time, self.persistent_ctx.timeout)
     }
 
     /// Updates the elapsed time of entering staging region.
