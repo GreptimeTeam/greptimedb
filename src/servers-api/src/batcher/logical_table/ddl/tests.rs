@@ -670,19 +670,28 @@ async fn test_alignment_rejects_stale_schema_and_wrong_physical_table() {
         .await
         .unwrap()
         .unwrap();
-    let schemas = HashMap::from([("cpu".into(), (table.table_info().meta.schema.clone(), 1))]);
     let input = request("cpu", "zone");
     let rows = input.inserts[0].rows.as_ref().unwrap();
+    let schemas = HashMap::from([("cpu".into(), table.table_info().into())]);
     let result = LogicalTablePendingRowsBatcher::build_aligned_batches(&[("cpu", rows)], &schemas);
     assert_eq!(result.err().unwrap().retry_hint(), RetryHint::Retryable);
 
     let (mut batcher, _rx) = submission_batcher(true).await;
     let batcher = Arc::get_mut(&mut batcher).unwrap();
     batcher.catalog_manager = recorder.catalog.clone();
+    let ctx = QueryContext::arc();
+    assert!(
+        batcher
+            .accepts_bulk_destinations(std::iter::once((&ctx, &input)))
+            .await
+    );
     recorder.install_on("cpu", &["zone".into()], "other");
-    let result = batcher
-        .build_and_align_table_batches(&input, &QueryContext::arc())
-        .await;
+    assert!(
+        !batcher
+            .accepts_bulk_destinations(std::iter::once((&ctx, &input)))
+            .await
+    );
+    let result = batcher.build_and_align_table_batches(&input, &ctx).await;
     assert_eq!(result.err().unwrap().retry_hint(), RetryHint::Retryable);
 }
 

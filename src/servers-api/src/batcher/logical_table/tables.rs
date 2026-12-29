@@ -18,17 +18,16 @@ use std::sync::Arc;
 use api::v1::{ColumnSchema, RowInsertRequests, Rows, SemanticType};
 use async_trait::async_trait;
 use common_time::timestamp::TimeUnit;
-use datatypes::schema::SchemaRef;
 use operator::batcher::logical_table::{
     LogicalTableAlter, LogicalTableChanges, LogicalTableCreate,
 };
+use operator::batcher::metadata;
 use operator::insert::{
     apply_per_table_semantic_options, is_bulk_logical_table, parse_per_table_semantic_index,
 };
 use session::context::QueryContextRef;
 use snafu::OptionExt;
-use table::metadata::TableId;
-use table::table_name::TableName;
+use table::metadata::TableInfoRef;
 
 use crate::batcher::logical_table::LogicalTablePendingRowsBatcher;
 use crate::batcher::logical_table::batch_convert::RecordBatchWithTsIdx;
@@ -37,7 +36,7 @@ use crate::error::Result;
 use crate::http::prom_store::physical_table_name;
 use crate::metrics::PENDING_ROWS_BATCH_INGEST_STAGE_ELAPSED;
 use crate::prom_row_builder::{
-    build_prom_create_table_schema_from_proto, identify_missing_columns_from_proto,
+    MetricColumns, build_prom_create_table_schema_from_proto, plan_metric_columns,
     rows_to_aligned_record_batch,
 };
 
@@ -69,11 +68,27 @@ pub trait PendingRowsSchemaAlterer: Send + Sync {
 
 pub type PendingRowsSchemaAltererRef = Arc<dyn PendingRowsSchemaAlterer>;
 
+pub(super) struct ResolvedTable {
+    info: TableInfoRef,
+    // DDL can replace the schema while retaining the ID. Recompute positions
+    // during alignment unless planning used this exact snapshot.
+    columns: Option<MetricColumns>,
+}
+
+impl From<TableInfoRef> for ResolvedTable {
+    fn from(info: TableInfoRef) -> Self {
+        Self {
+            info,
+            columns: None,
+        }
+    }
+}
+
 /// Intermediate planning state for resolving and preparing logical tables
 /// before row-to-batch alignment.
 struct TableResolutionPlan {
     /// Resolved table schema and table id by logical table name.
-    region_schemas: HashMap<String, (SchemaRef, TableId)>,
+    resolved: HashMap<String, ResolvedTable>,
     changes: LogicalTableChanges,
 }
 
@@ -119,14 +134,11 @@ impl LogicalTablePendingRowsBatcher {
         if !plan.changes.is_empty() {
             let resolved = self.submit_ddl(ctx, plan.changes).await?;
             for info in resolved {
-                plan.region_schemas.insert(
-                    info.name.clone(),
-                    (info.meta.schema.clone(), info.table_id()),
-                );
+                plan.resolved.insert(info.name.clone(), info.into());
             }
         }
 
-        let aligned_batches = Self::build_aligned_batches(&table_rows, &plan.region_schemas)?;
+        let aligned_batches = Self::build_aligned_batches(&table_rows, &plan.resolved)?;
 
         Ok((aligned_batches, total_rows))
     }
@@ -176,7 +188,7 @@ impl LogicalTablePendingRowsBatcher {
         table_rows: &[(&str, &Rows)],
     ) -> Result<TableResolutionPlan> {
         let mut plan = TableResolutionPlan {
-            region_schemas: HashMap::with_capacity(table_rows.len()),
+            resolved: HashMap::with_capacity(table_rows.len()),
             changes: LogicalTableChanges::default(),
         };
 
@@ -184,17 +196,7 @@ impl LogicalTablePendingRowsBatcher {
             let _timer = PENDING_ROWS_BATCH_INGEST_STAGE_ELAPSED
                 .with_label_values(&["align_resolve_table"])
                 .start_timer();
-            let catalog = ctx.current_catalog();
-            if let [(name, _)] = table_rows {
-                // Keep the common single-metric lookup borrowed. Building a
-                // qualified TableName here would copy all three components.
-                vec![
-                    self.catalog_manager
-                        .table(catalog, schema, name, Some(ctx))
-                        .await?,
-                ]
-            } else {
-                let mut names = Vec::with_capacity(table_rows.len());
+            if table_rows.len() > 1 {
                 let mut seen = HashSet::new();
                 for &(name, _) in table_rows {
                     if !seen.insert(name) {
@@ -203,18 +205,16 @@ impl LogicalTablePendingRowsBatcher {
                         }
                         .fail();
                     }
-                    names.push(TableName::new(catalog, schema, name));
                 }
-                self.catalog_manager
-                    .tables_by_names(&names, Some(ctx))
-                    .await?
             }
+            metadata::LogicalTableResolver::new(self.catalog_manager.as_ref(), ctx)
+                .resolve(schema, table_rows.iter().map(|(name, _)| *name))
+                .await?
         };
 
         for ((table_name, rows), table) in table_rows.iter().zip(resolved_tables) {
             let rows_schema = &rows.schema;
-            if let Some(table) = table {
-                let table_info = table.table_info();
+            if let Some(table_info) = table {
                 if !is_bulk_logical_table(&table_info, physical_table_name(ctx)) {
                     return error::LogicalTableChangedSnafu {
                         reason: format!("incompatible destination for {table_name}"),
@@ -224,15 +224,20 @@ impl LogicalTablePendingRowsBatcher {
                 let table_id = table_info.ident.table_id;
                 let region_schema = &table_info.meta.schema;
 
-                let missing_columns = {
+                let (columns, missing_columns) = {
                     let _timer = PENDING_ROWS_BATCH_INGEST_STAGE_ELAPSED
                         .with_label_values(&["align_identify_missing_columns"])
                         .start_timer();
-                    identify_missing_columns_from_proto(rows_schema, region_schema.as_ref())?
+                    plan_metric_columns(rows_schema, region_schema.as_ref())?
                 };
                 if missing_columns.is_empty() {
-                    plan.region_schemas
-                        .insert((*table_name).to_string(), (region_schema.clone(), table_id));
+                    plan.resolved.insert(
+                        (*table_name).to_string(),
+                        ResolvedTable {
+                            info: table_info,
+                            columns: Some(columns),
+                        },
+                    );
                 } else {
                     plan.changes.alters.push(LogicalTableAlter {
                         name: (*table_name).to_string(),
@@ -262,14 +267,14 @@ impl LogicalTablePendingRowsBatcher {
 impl LogicalTablePendingRowsBatcher {
     /// Converts proto rows to `RecordBatch` values aligned to resolved region
     /// schemas and returns `(table_name, table_id, batch)` tuples.
-    pub(in crate::batcher::logical_table) fn build_aligned_batches(
+    pub(super) fn build_aligned_batches(
         table_rows: &[(&str, &Rows)],
-        region_schemas: &HashMap<String, (SchemaRef, TableId)>,
+        resolved: &HashMap<String, ResolvedTable>,
     ) -> Result<Vec<(String, u32, RecordBatchWithTsIdx)>> {
         let mut aligned_batches = Vec::with_capacity(table_rows.len());
         for (table_name, rows) in table_rows {
-            let (region_schema, table_id) =
-                region_schemas
+            let table =
+                resolved
                     .get(*table_name)
                     .with_context(|| error::UnexpectedResultSnafu {
                         reason: format!("Region schema not resolved for table: {}", table_name),
@@ -279,9 +284,9 @@ impl LogicalTablePendingRowsBatcher {
                 let _timer = PENDING_ROWS_BATCH_INGEST_STAGE_ELAPSED
                     .with_label_values(&["align_rows_to_record_batch"])
                     .start_timer();
-                rows_to_aligned_record_batch(rows, region_schema)?
+                rows_to_aligned_record_batch(rows, &table.info.meta.schema, table.columns)?
             };
-            aligned_batches.push((table_name.to_string(), *table_id, record_batch));
+            aligned_batches.push((table_name.to_string(), table.info.table_id(), record_batch));
         }
 
         Ok(aligned_batches)
@@ -368,6 +373,7 @@ mod tests {
         let batch = rows_to_aligned_record_batch(
             &rows,
             &datatypes::schema::Schema::try_from(target_schema).unwrap(),
+            None,
         )
         .unwrap();
         assert_eq!(1, batch.timestamp_index);

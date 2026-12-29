@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use api::helper::ColumnDataTypeWrapper;
 use api::v1::value::ValueData;
-use api::v1::{ColumnSchema, Rows, SemanticType};
+use api::v1::{ColumnDataType, ColumnSchema, Rows, SemanticType};
 use arrow::array::{
     ArrayRef, ArrowPrimitiveType, Float64Builder, PrimitiveBuilder, StringBuilder, new_null_array,
 };
@@ -42,12 +42,21 @@ use crate::batcher::logical_table::RecordBatchWithTsIdx;
 use crate::error;
 use crate::error::Result;
 
+/// The first timestamp and value columns are reserved even when canonical
+/// names override them. Reuse these indices only with the schema that supplied them.
+#[derive(Clone, Copy)]
+pub(crate) struct MetricColumns {
+    timestamp: usize,
+    value: usize,
+}
+
 /// Directly converts proto `Rows` into a `RecordBatch` aligned to the given
 /// `target_schema`, handling Prometheus column renaming (timestamp/value),
 /// reordering, type casting, and null-filling in a single pass.
 pub(crate) fn rows_to_aligned_record_batch(
     rows: &Rows,
     target_schema: &Schema,
+    columns: Option<MetricColumns>,
 ) -> Result<RecordBatchWithTsIdx> {
     let row_count = rows.rows.len();
     let column_count = rows.schema.len();
@@ -66,7 +75,13 @@ pub(crate) fn rows_to_aligned_record_batch(
         );
     }
 
-    let (first_ts, first_value) = metric_column_indices(target_schema)?;
+    let MetricColumns {
+        timestamp: first_ts,
+        value: first_value,
+    } = match columns {
+        Some(columns) => columns,
+        None => metric_column_indices(target_schema)?,
+    };
     let timestamp_index = target_schema
         .column_index_by_name(greptime_timestamp())
         .unwrap_or(first_ts);
@@ -79,8 +94,7 @@ pub(crate) fn rows_to_aligned_record_batch(
     // source-name hash table is needed, even for very wide sparse metrics.
     let mut sources = vec![None; arrow_schema.fields().len()];
     for (src_idx, col) in rows.schema.iter().enumerate() {
-        let wrapper = ColumnDataTypeWrapper::try_new(col.datatype, col.datatype_extension.clone())?;
-        let src_type = ConcreteDataType::try_from(wrapper)?.as_arrow_type();
+        let src_type = column_type(col)?;
         let index = match src_type {
             ArrowDataType::Float64 => value_index,
             ArrowDataType::Timestamp(_, _) => timestamp_index,
@@ -145,20 +159,33 @@ pub(crate) fn identify_missing_columns_from_proto(
     rows_schema: &[ColumnSchema],
     target_schema: &Schema,
 ) -> Result<Vec<String>> {
-    // Preserve the timestamp/value validation before DDL, but use the catalog's
-    // existing column index instead of allocating a tag set for each write.
-    metric_column_indices(target_schema)?;
+    Ok(plan_metric_columns(rows_schema, target_schema)?.1)
+}
+
+/// Validate types before DDL and retain the column positions for ready tables.
+pub(crate) fn plan_metric_columns(
+    rows_schema: &[ColumnSchema],
+    target_schema: &Schema,
+) -> Result<(MetricColumns, Vec<String>)> {
+    let columns = metric_column_indices(target_schema)?;
     let mut missing = Vec::new();
     for col in rows_schema {
-        let wrapper = ColumnDataTypeWrapper::try_new(col.datatype, col.datatype_extension.clone())?;
-        let arrow_type = ConcreteDataType::try_from(wrapper)?.as_arrow_type();
-        if matches!(arrow_type, ArrowDataType::Utf8)
+        if matches!(column_type(col)?, ArrowDataType::Utf8)
             && !target_schema.contains_column(&col.column_name)
         {
             missing.push(col.column_name.clone());
         }
     }
-    Ok(missing)
+    Ok((columns, missing))
+}
+
+fn column_type(column: &ColumnSchema) -> Result<ArrowDataType> {
+    if column.datatype_extension.is_none() && column.datatype == ColumnDataType::String as i32 {
+        return Ok(ArrowDataType::Utf8);
+    }
+    let wrapper =
+        ColumnDataTypeWrapper::try_new(column.datatype, column.datatype_extension.clone())?;
+    Ok(ConcreteDataType::try_from(wrapper)?.as_arrow_type())
 }
 
 /// Builds a timestamp array of `T`'s unit from a proto column, appending
@@ -265,7 +292,7 @@ pub fn build_prom_create_table_schema_from_proto(
 
 /// The first matching fields are reserved even when canonical names later
 /// override them. This keeps custom metric columns out of the tag namespace.
-fn metric_column_indices(schema: &Schema) -> Result<(usize, usize)> {
+fn metric_column_indices(schema: &Schema) -> Result<MetricColumns> {
     let mut timestamp = None;
     let mut value = None;
     for (index, field) in schema.arrow_schema().fields().iter().enumerate() {
@@ -280,7 +307,10 @@ fn metric_column_indices(schema: &Schema) -> Result<(usize, usize)> {
             value = Some(index);
         }
         if let (Some(ts), Some(field)) = (timestamp, value) {
-            return Ok((ts, field));
+            return Ok(MetricColumns {
+                timestamp: ts,
+                value: field,
+            });
         }
     }
     error::UnexpectedResultSnafu {
@@ -451,7 +481,7 @@ mod tests {
         ]));
 
         let (batch, _) =
-            rows_to_aligned_record_batch(&rows, &Schema::try_from(target.clone()).unwrap())
+            rows_to_aligned_record_batch(&rows, &Schema::try_from(target.clone()).unwrap(), None)
                 .unwrap()
                 .into_parts();
         let ts = batch
@@ -488,7 +518,7 @@ mod tests {
         ]));
 
         let (batch, _) =
-            rows_to_aligned_record_batch(&rows, &Schema::try_from(target.clone()).unwrap())
+            rows_to_aligned_record_batch(&rows, &Schema::try_from(target.clone()).unwrap(), None)
                 .unwrap()
                 .into_parts();
         let ts = batch
@@ -564,7 +594,7 @@ mod tests {
         ]));
 
         let aligned_batch =
-            rows_to_aligned_record_batch(&rows, &Schema::try_from(target.clone()).unwrap())
+            rows_to_aligned_record_batch(&rows, &Schema::try_from(target.clone()).unwrap(), None)
                 .unwrap();
         let (batch, timestamp_index) = aligned_batch.into_parts();
         assert_eq!(0, timestamp_index);
@@ -630,7 +660,7 @@ mod tests {
                     .unwrap()
                     .is_empty()
             );
-            let err = rows_to_aligned_record_batch(&rows, &target).unwrap_err();
+            let err = rows_to_aligned_record_batch(&rows, &target, None).unwrap_err();
             assert_eq!(err.retry_hint(), RetryHint::NonRetryable);
             assert!(matches!(
                 err,
@@ -699,7 +729,7 @@ mod tests {
         ]));
 
         assert!(matches!(
-            rows_to_aligned_record_batch(&rows, &Schema::try_from(target.clone()).unwrap()),
+            rows_to_aligned_record_batch(&rows, &Schema::try_from(target.clone()).unwrap(), None),
             Err(crate::error::Error::LogicalTableChanged { .. })
         ));
 
@@ -707,7 +737,7 @@ mod tests {
         fields.push(Field::new("instance", DataType::Utf8, true).into());
         let target = Arc::new(ArrowSchema::new(fields));
         let aligned_batch =
-            rows_to_aligned_record_batch(&rows, &Schema::try_from(target.clone()).unwrap())
+            rows_to_aligned_record_batch(&rows, &Schema::try_from(target.clone()).unwrap(), None)
                 .unwrap();
         let (batch, timestamp_index) = aligned_batch.into_parts();
         assert_eq!(0, timestamp_index);
