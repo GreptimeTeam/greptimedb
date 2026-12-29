@@ -1022,6 +1022,11 @@ async fn aggregate_state_router_slices_and_preserves_group_validity() {
     for batch in outputs.into_iter().flatten() {
         for row in decoder.decode_aggregate_state(&batch).unwrap() {
             assert_eq!(row.metric(), &labels("same"));
+            assert_eq!(
+                row.time().len(),
+                1,
+                "each exported state row is forwarded unmerged"
+            );
             positions.extend(row.time().positions().map(|(point, _)| point));
         }
     }
