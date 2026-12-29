@@ -691,7 +691,7 @@ impl RangeSelect {
                 }?;
                 Ok(RangeFnExec {
                     expr: Arc::new(expr),
-                    range: range_fn.range.as_millis() as Millisecond,
+                    range: duration_to_millis(range_fn.range)?,
                     fill: range_fn.fill.clone(),
                     need_cast: if range_fn.need_cast {
                         Some(range_fn.data_type.clone())
@@ -718,7 +718,7 @@ impl RangeSelect {
         Ok(Arc::new(RangeSelectExec {
             input: exec_input,
             range_exec,
-            align: self.align.as_millis() as Millisecond,
+            align: duration_to_millis(self.align)?,
             align_to: self.align_to,
             by,
             time_index: self.time_index.clone(),
@@ -933,6 +933,18 @@ struct RangeSelectStream {
 
 /// Accumulators for a series, ordered by window start and then by range expression.
 type SeriesState = BTreeMap<Millisecond, Vec<Box<dyn Accumulator>>>;
+
+/// Converts a `RANGE` or `ALIGN` duration to the positive milliseconds the operator computes with.
+fn duration_to_millis(duration: Duration) -> DfResult<Millisecond> {
+    match Millisecond::try_from(duration.as_millis()) {
+        Ok(millis) if millis > 0 => Ok(millis),
+        _ => Err(DataFusionError::Plan(format!(
+            "RANGE and ALIGN must be between 1 and {} ms, got {} ms",
+            Millisecond::MAX,
+            duration.as_millis()
+        ))),
+    }
+}
 
 /// A window that has rows.
 struct WindowRows {
@@ -1925,6 +1937,26 @@ mod test {
         let expected = windows_by_definition(0, 10, 5, &ts_column, &group_ids);
         let (_, windows) = assigned_windows(0, 10, 5, &ts_column, &group_ids);
         assert_eq!(expected, windows);
+    }
+
+    #[test]
+    fn duration_to_millis_checks_i64_range() {
+        let largest = Duration::from_millis(Millisecond::MAX as u64);
+        assert_eq!(Millisecond::MAX, duration_to_millis(largest).unwrap());
+        assert_eq!(1, duration_to_millis(Duration::from_millis(1)).unwrap());
+        // The last one is 1 ms after wrapping around the 64 bits.
+        let wrapping = Duration::from_millis(u64::MAX) + Duration::from_millis(2);
+        for duration in [Duration::ZERO, largest + Duration::from_millis(1), wrapping] {
+            let error = duration_to_millis(duration).unwrap_err();
+            assert_eq!(
+                format!(
+                    "Error during planning: RANGE and ALIGN must be between 1 and \
+                     9223372036854775807 ms, got {} ms",
+                    duration.as_millis()
+                ),
+                error.strip_backtrace()
+            );
+        }
     }
 
     #[test]
