@@ -196,8 +196,6 @@ pub struct ObjectStoreLogStore {
     /// The storage the prefix is read from, as configured, for messages.
     storage: String,
     ack_mode: AckMode,
-    on_corrupted_segment: CorruptedSegmentAction,
-    accept_missing_history: bool,
     /// Whether the prefix held no object when the store opened.
     found_empty: bool,
     /// The sequence above the newest object holding entries that recovery
@@ -352,7 +350,7 @@ impl fmt::Debug for ObjectStoreLogStore {
         f.debug_struct("ObjectStoreLogStore")
             .field("prefix", &self.prefix)
             .field("ack_mode", &self.ack_mode)
-            .field("on_corrupted_segment", &self.on_corrupted_segment)
+            .field("on_corrupted_segment", &self.config.on_corrupted_segment)
             .finish_non_exhaustive()
     }
 }
@@ -602,8 +600,6 @@ impl ObjectStoreLogStore {
             node_readers,
             storage,
             ack_mode: config.ack_mode,
-            on_corrupted_segment: config.on_corrupted_segment,
-            accept_missing_history: config.accept_missing_history,
             found_empty,
             history_end,
             started_regions,
@@ -758,7 +754,7 @@ impl ObjectStoreLogStore {
         let io = self.io.clone();
         let catalog = self.catalog.clone();
         let deleting = self.deleting.clone();
-        let on_corrupted_segment = self.on_corrupted_segment;
+        let on_corrupted_segment = self.config.on_corrupted_segment;
         let wal_holes = self.wal_holes.clone();
         let prefetch_budget = self.read_prefetch_budget.clone();
         Ok(Box::pin(stream! {
@@ -1579,7 +1575,7 @@ impl LogStore for ObjectStoreLogStore {
         let Some(reason) = self.missing_history(region_id, entry_id) else {
             return self.check_terminal();
         };
-        if !self.accept_missing_history {
+        if !self.config.accept_missing_history {
             if self.found_empty {
                 self.withdraw_start().await;
             }
@@ -6667,8 +6663,6 @@ mod tests {
             node_readers: ObjectStoreWalReaders::new(memory_store()),
             storage: String::new(),
             ack_mode: AckMode::Durable,
-            on_corrupted_segment: CorruptedSegmentAction::Skip,
-            accept_missing_history: false,
             found_empty: false,
             history_end: 0,
             started_regions: StartedRegions::default(),
@@ -7578,7 +7572,10 @@ mod tests {
         let (path, footer) = write_corrupted_segment(&object_store).await;
         let (io, reads) = RecordingIo::over(object_store);
         let store = open_over(io, &eager()).await;
-        assert_eq!(CorruptedSegmentAction::Skip, store.on_corrupted_segment);
+        assert_eq!(
+            CorruptedSegmentAction::Skip,
+            store.config.on_corrupted_segment
+        );
         let skipped = METRIC_OBJECT_STORE_WAL_SKIPPED_SEGMENTS_TOTAL.get();
 
         // Recovery indexes the object; a read of the other region and one of
@@ -8027,7 +8024,10 @@ mod tests {
         })
         .await;
         let store = open(object_store.clone(), &eager()).await;
-        assert_eq!(CorruptedSegmentAction::Skip, store.on_corrupted_segment);
+        assert_eq!(
+            CorruptedSegmentAction::Skip,
+            store.config.on_corrupted_segment
+        );
         let skipped = METRIC_OBJECT_STORE_WAL_SKIPPED_SEGMENTS_TOTAL.get();
 
         // A collection removes object 9 after the read listed it.
