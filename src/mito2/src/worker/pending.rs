@@ -493,6 +493,20 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             .add_ddl_waiter(self.request_queue.wait_for_task(ddl));
     }
 
+    /// An ordinary flush must resume the initiating Close first so it can flush newer rows.
+    /// A close-time flush already owns the initiating Close's reply.
+    pub(super) fn attach_pending_closes_to_flush(
+        &mut self,
+        region_id: RegionId,
+        first: Option<SenderDdlRequest>,
+    ) {
+        let pending = self.request_queue.take_closes(region_id);
+        // Each wait goes to the front of the queue.
+        for ddl in first.into_iter().chain(pending).rev() {
+            self.wait_for_flush(ddl);
+        }
+    }
+
     /// A truncate keeps its turn while it cancels compaction and then a running flush.
     pub(crate) fn wait_for_compaction(&mut self, ddl: SenderDdlRequest) {
         let id = ddl.region_id;

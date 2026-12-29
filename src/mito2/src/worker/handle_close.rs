@@ -47,6 +47,16 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             return;
         }
 
+        // Once a close-time flush starts, even a default Close must wait for its result.
+        if self.flush_scheduler.has_close_time_flush(region_id) {
+            self.wait_for_flush(SenderDdlRequest {
+                region_id,
+                sender,
+                request: DdlRequest::Close(request),
+            });
+            return;
+        }
+
         if region.in_staging_session() {
             // A staging region cannot flush, so it leaves staging before the close-time flush
             // below. The manifest lock lets a successful end of staging in progress finish first,
@@ -82,12 +92,14 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             }
             info!("Region {} has pending data, waiting for flush", region_id);
             if self.flush_scheduler.is_flush_requested(region_id) {
-                self.wait_for_flush(SenderDdlRequest {
+                self.attach_pending_closes_to_flush(
                     region_id,
-                    sender,
-                    request: DdlRequest::Close(request),
-                });
-                self.attach_pending_closes_to_flush(region_id);
+                    Some(SenderDdlRequest {
+                        region_id,
+                        sender,
+                        request: DdlRequest::Close(request),
+                    }),
+                );
                 return;
             }
             self.handle_flush_request(
@@ -99,7 +111,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 sender,
             );
             if self.flush_scheduler.is_flush_requested(region_id) {
-                self.attach_pending_closes_to_flush(region_id);
+                self.attach_pending_closes_to_flush(region_id, None);
             }
             return;
         }
@@ -173,13 +185,6 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         if let Some(hook) = region.manifest_ctx.hook() {
             let metadata = region.metadata();
             hook.on_region_closed(region_id, &metadata).await;
-        }
-    }
-
-    /// Gives closes accepted during an edit the same terminal flush result.
-    fn attach_pending_closes_to_flush(&mut self, region_id: RegionId) {
-        for ddl in self.request_queue.take_closes(region_id) {
-            self.wait_for_flush(ddl);
         }
     }
 }

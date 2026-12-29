@@ -310,6 +310,126 @@ async fn test_engine_close_region_flush_on_close_while_flushing() {
 }
 
 #[rstest::rstest]
+#[case::queued_during_edit(false)]
+#[case::during_close_flush(true)]
+#[tokio::test]
+async fn test_default_close_waits_for_flush_on_close(#[case] late_close: bool) {
+    use super::edit_region_test::{submit_control, wait_until_region_is_in_editing};
+    use crate::manifest::action::RegionEdit;
+    use crate::request::DdlRequest;
+    use crate::sst::file::FileMeta;
+
+    let mut env = TestEnv::new().await;
+    let listener = Arc::new(AlterFlushListener::default());
+    let engine = env
+        .create_engine_with(
+            MitoConfig {
+                num_workers: 1,
+                schedule_compaction_after_edit: false,
+                ..Default::default()
+            },
+            None,
+            Some(listener.clone()),
+            None,
+        )
+        .await;
+    let id = RegionId::new(1, 1);
+    let create = CreateRequestBuilder::new().build();
+    let rows = |start, end| Rows {
+        schema: rows_schema(&create),
+        rows: build_rows(start, end),
+    };
+    engine
+        .handle_request(id, RegionRequest::Create(create.clone()))
+        .await
+        .unwrap();
+    put_rows(&engine, id, rows(0, 3)).await;
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let e = engine.clone();
+        let flush = tokio::spawn(async move { flush_region(&e, id, None).await });
+        listener.wait_flush_begin().await;
+        // Only the close-time flush can persist these rows.
+        put_rows(&engine, id, rows(3, 6)).await;
+
+        let region = engine.get_region(id).unwrap();
+        let guard = region.manifest_ctx.manifest_manager.write().await;
+        let e = engine.clone();
+        let edit = tokio::spawn(async move {
+            e.edit_region(
+                id,
+                RegionEdit {
+                    files_to_remove: vec![FileMeta {
+                        region_id: id,
+                        file_id: store_api::storage::FileId::random(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            )
+            .await
+        });
+        wait_until_region_is_in_editing(&region).await;
+        let close = |flush_on_close| {
+            submit_control(
+                &engine,
+                id,
+                DdlRequest::Close(RegionCloseRequest { flush_on_close }),
+            )
+        };
+        let mut closes = vec![close(true).await, close(late_close).await];
+        drop(guard);
+        edit.await.unwrap().unwrap();
+        listener.wake_flush();
+        flush.await.unwrap();
+        tokio::select! {
+            result = &mut closes[0] => panic!("close finished before the second flush: {result:?}"),
+            () = listener.wait_flush_begin() => {}
+        }
+        if late_close {
+            closes.push(close(false).await);
+            // Let the same worker process the last Close before checking its reply.
+            let other = RegionId::new(1, 2);
+            engine
+                .handle_request(other, RegionRequest::Create(create.clone()))
+                .await
+                .unwrap();
+        }
+        assert!(engine.is_region_exists(id));
+        for reply in &mut closes {
+            assert!(matches!(
+                reply.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ));
+        }
+        listener.wake_flush();
+        for reply in closes {
+            assert_eq!(0, reply.await.unwrap().unwrap());
+        }
+    })
+    .await
+    .expect("close did not finish");
+    assert!(!engine.is_region_exists(id));
+
+    crate::test_util::reopen_region_with(
+        &engine,
+        id,
+        create.table_dir,
+        PathType::Bare,
+        false,
+        create.options,
+        true,
+    )
+    .await;
+    let stream = engine
+        .scan_to_stream(id, ScanRequest::default())
+        .await
+        .unwrap();
+    let batches = RecordBatches::try_collect(stream).await.unwrap();
+    assert_eq!(6, batches.iter().map(|b| b.num_rows()).sum::<usize>());
+}
+
+#[rstest::rstest]
 #[case::skip_wal(true, [false, false])]
 #[case::flush_on_close(false, [true, false])]
 #[tokio::test]

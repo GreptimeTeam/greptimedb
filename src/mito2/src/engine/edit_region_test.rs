@@ -2047,7 +2047,7 @@ async fn test_drop_rejects_new_requests_while_waiting_for_flush_commit() {
 }
 
 /// Submits without awaiting the reply so a test can observe a deferred control request.
-async fn submit_control(
+pub(super) async fn submit_control(
     engine: &MitoEngine,
     region_id: RegionId,
     request: crate::request::DdlRequest,
