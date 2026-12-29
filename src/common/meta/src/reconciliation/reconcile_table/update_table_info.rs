@@ -25,7 +25,6 @@ use crate::key::DeserializedValueWithBytes;
 use crate::key::table_info::TableInfoValue;
 use crate::reconciliation::reconcile_table::reconciliation_end::ReconciliationEnd;
 use crate::reconciliation::reconcile_table::{ReconcileTableContext, State};
-use crate::rpc::router::region_distribution;
 
 /// Updates the table info with the new column metadatas.
 #[derive(Debug, Serialize, Deserialize)]
@@ -59,15 +58,8 @@ impl State for UpdateTableInfo {
             None => ctx.build_table_meta(&self.column_metadatas)?,
         };
 
-        let region_routes = &ctx
-            .persistent_ctx
-            .physical_table_route
-            .as_ref()
-            .unwrap()
-            .region_routes;
-        let region_distribution = region_distribution(region_routes);
         let current_table_info_value = ctx.persistent_ctx.table_info_value.as_ref().unwrap();
-        let new_table_info = {
+        let mut new_table_info = {
             let mut new_table_info = current_table_info_value.table_info.clone();
             new_table_info.meta = new_table_meta;
             new_table_info
@@ -92,12 +84,11 @@ impl State for UpdateTableInfo {
             new_table_info.meta,
             current_table_info_value.table_info.meta,
         );
+        new_table_info.ident.version = current_table_info_value.table_info.ident.version + 1;
+        // Reconciliation only changes columns. The route saved at the start may be stale after
+        // a region migration, so the datanode table values are left alone.
         ctx.table_metadata_manager
-            .update_table_info(
-                current_table_info_value,
-                Some(region_distribution),
-                new_table_info,
-            )
+            .update_table_info(current_table_info_value, None, new_table_info)
             .await?;
         ctx.volatile_ctx.result_summary.mark_table_info_updated();
 

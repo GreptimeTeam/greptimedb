@@ -21,6 +21,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::IntoResponse;
 use axum_extra::TypedHeader;
+use common_error::ext::ErrorExt;
 use common_telemetry::{debug, error};
 use headers::ContentType;
 use once_cell::sync::Lazy;
@@ -194,7 +195,7 @@ async fn do_handle_bulk_api(
                     start.elapsed().as_millis() as i64,
                     0,
                     StatusCode::BAD_REQUEST.as_u16() as u32,
-                    e.to_string().as_str(),
+                    e.output_msg().as_str(),
                 )),
             );
         }
@@ -207,19 +208,7 @@ async fn do_handle_bulk_api(
         Ok(pipeline) => pipeline,
         Err(e) => {
             error!(e; "Failed to ingest logs");
-            // Elasticsearch clients inspect `items[].create.status`, so report the
-            // HTTP status rather than GreptimeDB's internal status code.
-            let http_status = error_to_http_status(&e);
-            return (
-                http_status,
-                elasticsearch_headers(),
-                axum::Json(write_bulk_response(
-                    start.elapsed().as_millis() as i64,
-                    0,
-                    http_status.as_u16() as u32,
-                    e.to_string().as_str(),
-                )),
-            );
+            return bulk_error_response(start, &e);
         }
     };
     let pipeline_params =
@@ -234,17 +223,7 @@ async fn do_handle_bulk_api(
     .await
     {
         error!(e; "Failed to ingest logs");
-        let http_status = error_to_http_status(&e);
-        return (
-            http_status,
-            elasticsearch_headers(),
-            axum::Json(write_bulk_response(
-                start.elapsed().as_millis() as i64,
-                0,
-                http_status.as_u16() as u32,
-                e.to_string().as_str(),
-            )),
-        );
+        return bulk_error_response(start, &e);
     }
 
     // Record the number of documents ingested.
@@ -308,6 +287,26 @@ fn write_bulk_response(took_ms: i64, n: usize, status_code: u32, error_reason: &
             ]
         })
     }
+}
+
+/// Builds the response of a bulk request that failed as a whole.
+fn bulk_error_response(
+    start: Instant,
+    error: &impl ErrorExt,
+) -> (StatusCode, HeaderMap, axum::Json<Value>) {
+    // Elasticsearch clients inspect `items[].create.status`, so report the
+    // HTTP status rather than GreptimeDB's internal status code.
+    let http_status = error_to_http_status(error);
+    (
+        http_status,
+        elasticsearch_headers(),
+        axum::Json(write_bulk_response(
+            start.elapsed().as_millis() as i64,
+            0,
+            http_status.as_u16() as u32,
+            error.output_msg().as_str(),
+        )),
+    )
 }
 
 /// Returns the headers for every response of Elasticsearch API.
@@ -448,6 +447,23 @@ fn get_log_value_from_msg_field(v: VrlValue, msg_field: &str) -> VrlValue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_bulk_error_response_masks_internal_errors() {
+        let err = servers_api::error::InternalSnafu {
+            err_msg: "region worker crashed",
+        }
+        .build();
+        let (status, _, axum::Json(body)) = bulk_error_response(Instant::now(), &err);
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            body["items"][0]["create"],
+            json!({
+                "status": 500,
+                "error": {"type": "illegal_argument_exception", "reason": err.output_msg()}
+            })
+        );
+    }
 
     #[test]
     fn test_parse_bulk_request() {
