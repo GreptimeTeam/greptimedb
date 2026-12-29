@@ -31,21 +31,17 @@ use crate::data::export_v2::command::{
     schema_selection_matches,
 };
 use crate::data::export_v2::coordinator::ExportDataOptions;
-use crate::data::export_v2::data::table_file_name;
 use crate::data::export_v2::detect::{DirtyReason, DirtyRegion, detect};
 use crate::data::export_v2::error::{
     IncrementalUnsupportedSnafu, NotIncrementalSnafu, Result, ResumeConfigMismatchSnafu,
-    TableChangesUnsupportedSnafu,
 };
 use crate::data::export_v2::extractor::SchemaExtractor;
-use crate::data::export_v2::incremental::{
-    DroppedColumns, IncrementalState, PendingChunk, PendingRun, publish,
-};
+use crate::data::export_v2::incremental::{DroppedColumns, IncrementalState, PendingRun, publish};
 use crate::data::export_v2::manifest::{
     DataFormat, INCREMENTAL_MANIFEST_VERSION, Manifest, TimeRange,
 };
 use crate::data::export_v2::pending::export_pending_chunks;
-use crate::data::export_v2::plan::plan_run;
+use crate::data::export_v2::plan::{Replanned, TableChanges, plan_run};
 use crate::data::export_v2::schema::SCHEMA_DIR;
 use crate::data::export_v2::source_tables::{SourceSchemas, SourceTables, list_names};
 use crate::data::path::{data_dir_for_schema, data_dir_for_schema_chunk, schema_dir_for_run};
@@ -84,19 +80,23 @@ impl Tool for IncrementalExport {
 impl IncrementalExport {
     async fn run(&self) -> Result<()> {
         let exists = self.storage.exists().await?;
-        if !exists || self.config.force {
-            let mut manifest = self.new_manifest().await?;
-            return self.start_run(&mut manifest, exists).await;
-        }
-
-        let mut manifest = self.storage.read_manifest().await?;
-        validate_config(&manifest, &self.config)?;
-        if manifest.pending_run().is_some() {
-            self.resume_run(&mut manifest).await?;
+        let mut replace_snapshot = exists && self.config.force;
+        let mut manifest = if exists && !replace_snapshot {
+            let mut manifest = self.storage.read_manifest().await?;
+            validate_config(&manifest, &self.config)?;
+            if manifest.pending_run().is_some() {
+                self.resume_run(&mut manifest).await?;
+            } else {
+                self.delete_unused_dirs(&manifest).await?;
+            }
+            manifest
         } else {
-            self.delete_unused_dirs(&manifest).await?;
+            self.new_manifest().await?
+        };
+        while !self.start_run(&mut manifest, replace_snapshot).await? {
+            replace_snapshot = false;
         }
-        self.start_run(&mut manifest, false).await
+        Ok(())
     }
 
     /// Returns the manifest of a snapshot without any run.
@@ -137,24 +137,18 @@ impl IncrementalExport {
     }
 
     /// Plans a run, records the plan and executes it. Nothing is written before
-    /// the plan is complete.
-    async fn start_run(&self, manifest: &mut Manifest, replace_snapshot: bool) -> Result<()> {
+    /// the plan is complete. A pending run in the manifest is discarded.
+    ///
+    /// Returns whether the run was published. If not, it has to be planned again.
+    async fn start_run(&self, manifest: &mut Manifest, replace_snapshot: bool) -> Result<bool> {
         let range_end = self.range_end(manifest)?;
         let range = TimeRange::new(manifest.time_range.start, Some(range_end));
+        let published = self.published_tables(manifest).await?;
         let state = manifest.incremental.as_mut().context(NotIncrementalSnafu)?;
         // The definitions are read last, so they include every detected table.
         let detection = detect(&self.client, &manifest.schemas, &state.regions).await?;
         let source = SourceSchemas::read(&self.client, &manifest.schemas).await?;
-        if let Some(published) = manifest.schema_id {
-            SourceTables::load(
-                self.storage.as_ref(),
-                &manifest.catalog,
-                &manifest.schemas,
-                published,
-            )
-            .await?
-            .check_changes(&source.tables)?;
-        }
+        let merged = published.merge(&state.dropped_columns, &source.tables);
         let plan = plan_run(
             &range,
             Duration::from_secs(state.chunk_time_window_secs),
@@ -162,36 +156,45 @@ impl IncrementalExport {
             state.next_chunk_id,
             &detection.dirty,
         );
-        println!(
-            "{}",
-            describe_plan(range_end, &plan.chunks, &detection.dirty)
-        );
-
-        let schema_id = manifest.schema_id.unwrap_or(0) + 1;
-        state.next_chunk_id = plan.next_chunk_id;
-        state.pending = Some(PendingRun {
+        let discarded = state.pending.as_ref().map(|run| run.schema_id);
+        let schema_id = discarded.or(manifest.schema_id).unwrap_or(0) + 1;
+        let mut run = PendingRun {
             range_end,
             schema_id,
             regions: detection.regions,
-            dropped_columns: state.dropped_columns.clone(),
+            dropped_columns: merged.dropped_columns.clone(),
             chunks: plan.chunks,
-        });
+        };
+        state.next_chunk_id = plan.next_chunk_id;
+        let changed = TableChanges::new(
+            &manifest.chunks,
+            &manifest.schemas,
+            &merged,
+            &source.tables,
+            &self.config.snapshot_uri,
+            manifest.format,
+        )?
+        .replan(&mut run, &mut state.next_chunk_id);
+        println!("{}", describe_plan(&run, &detection.dirty, &changed));
+        state.pending = Some(run);
         manifest.touch();
 
         if replace_snapshot {
             info!("Deleting existing snapshot (--force)");
             self.storage.delete_snapshot().await?;
         }
-        source.write(self.storage.as_ref(), schema_id).await?;
-        self.storage.write_manifest(manifest).await?;
-        self.finish_run(manifest, &source.tables).await
+        let storage = self.storage.as_ref();
+        source.write(storage, schema_id, &merged.tables).await?;
+        storage.write_manifest(manifest).await?;
+        self.finish_run(manifest, merged.tables, source.tables)
+            .await
     }
 
-    /// Executes the rest of an interrupted run.
-    async fn resume_run(&self, manifest: &mut Manifest) -> Result<()> {
+    /// Executes the rest of an interrupted run. Returns whether it was published.
+    async fn resume_run(&self, manifest: &mut Manifest) -> Result<bool> {
         let state = manifest.incremental.as_mut().context(NotIncrementalSnafu)?;
         let Some(run) = &state.pending else {
-            return Ok(());
+            return Ok(false);
         };
         println!(
             "Resuming the interrupted run up to {}: {} of {} chunk(s) left",
@@ -199,64 +202,71 @@ impl IncrementalExport {
             run.chunks.len() - run.exported_count(),
             run.chunks.len()
         );
-        let staged = SourceTables::load(
+        let mut ddl = SourceTables::load(
             self.storage.as_ref(),
             &manifest.catalog,
             &manifest.schemas,
             run.schema_id,
         )
         .await?;
-        let source = SourceSchemas::read(&self.client, &manifest.schemas).await?;
-        staged.check_changes(&source.tables)?;
-
         state.renew_pending_ids();
-        manifest.touch();
-        self.storage.write_manifest(manifest).await?;
+        let source = SourceSchemas::read(&self.client, &manifest.schemas).await?;
+        if !self.update_run(manifest, &mut ddl, &source).await? {
+            return Ok(false);
+        }
         self.delete_unused_dirs(manifest).await?;
-        self.finish_run(manifest, &staged).await
+        self.finish_run(manifest, ddl, source.tables).await
     }
 
-    /// Exports the chunks of the pending run and publishes it. `staged` holds the
-    /// definitions that were written for the run.
-    async fn finish_run(&self, manifest: &mut Manifest, staged: &SourceTables) -> Result<()> {
-        export_pending_chunks(
-            self.storage.as_ref(),
-            &self.client,
-            manifest,
-            staged,
-            ExportDataOptions {
-                snapshot_uri: &self.config.snapshot_uri,
-                storage_config: &self.config.storage_config,
-                parallelism: self.config.parallelism,
-                chunk_parallelism: self.config.chunk_parallelism,
-                resume: false,
-            },
-            build_progress_reporter(self.config.progress).as_ref(),
-        )
-        .await?;
+    /// Exports the chunks of the pending run and publishes it. `ddl` holds the
+    /// definitions that were written for the run, and `source` those that were read
+    /// from the source before the export.
+    ///
+    /// Returns whether the run was published.
+    async fn finish_run(
+        &self,
+        manifest: &mut Manifest,
+        mut ddl: SourceTables,
+        mut source: SourceTables,
+    ) -> Result<bool> {
+        while manifest
+            .pending_run()
+            .is_some_and(PendingRun::is_unfinished)
+        {
+            export_pending_chunks(
+                self.storage.as_ref(),
+                &self.client,
+                manifest,
+                &ddl,
+                &source,
+                ExportDataOptions {
+                    snapshot_uri: &self.config.snapshot_uri,
+                    storage_config: &self.config.storage_config,
+                    parallelism: self.config.parallelism,
+                    chunk_parallelism: self.config.chunk_parallelism,
+                    resume: false,
+                },
+                build_progress_reporter(self.config.progress).as_ref(),
+            )
+            .await?;
+            // Tables can change while the chunks are exported.
+            let current = SourceSchemas::read(&self.client, &manifest.schemas).await?;
+            if !self.update_run(manifest, &mut ddl, &current).await? {
+                return Ok(false);
+            }
+            source = current.tables;
+        }
         let Some(run) = manifest.pending_run() else {
-            return Ok(());
+            return Ok(false);
         };
 
-        // Tables can be created or altered while the chunks are exported.
-        let source = SourceSchemas::read(&self.client, &manifest.schemas).await?;
-        staged.check_changes(&source.tables)?;
-        check_exported_tables(
-            &run.chunks,
-            &manifest.schemas,
-            &source.tables,
-            &self.config.snapshot_uri,
-            manifest.format,
-        )?;
-        if source.tables.ddl != staged.ddl {
-            source.write(self.storage.as_ref(), run.schema_id).await?;
-        }
-
-        let again = run.chunks.iter().filter(|c| c.tables.is_some()).count();
+        let covered = manifest.time_range.end;
+        let added = run.chunks.iter().filter(|c| c.time_range.end > covered);
+        let added = added.count();
         let summary = format!(
-            "Published the run up to {}: {} chunk(s) of the added range, {again} chunk(s) exported again",
+            "Published the run up to {}: {added} chunk(s) of the added range, {} chunk(s) exported again",
             format_time(run.range_end),
-            run.chunks.len() - again
+            run.chunks.len() - added
         );
         publish(manifest);
         self.storage.write_manifest(manifest).await?;
@@ -265,7 +275,75 @@ impl IncrementalExport {
         if let Err(error) = self.delete_unused_dirs(manifest).await {
             warn!(error; "Failed to delete replaced files, the next run deletes them");
         }
-        Ok(())
+        Ok(true)
+    }
+
+    /// Adapts the plan and the DDL of the pending run to the current definitions of
+    /// the source, and records both.
+    ///
+    /// Returns false if the run cannot be finished anymore.
+    async fn update_run(
+        &self,
+        manifest: &mut Manifest,
+        ddl: &mut SourceTables,
+        source: &SourceSchemas,
+    ) -> Result<bool> {
+        let published = self.published_tables(manifest).await?;
+        let state = manifest.incremental.as_mut().context(NotIncrementalSnafu)?;
+        let run = state.pending.as_mut().context(NotIncrementalSnafu)?;
+        let merged = ddl.merge(&run.dropped_columns, &source.tables);
+        let changes = TableChanges::new(
+            &manifest.chunks,
+            &manifest.schemas,
+            &merged,
+            &source.tables,
+            &self.config.snapshot_uri,
+            manifest.format,
+        )?;
+        let changed = changes.replan(run, &mut state.next_chunk_id);
+        if !changed.chunks.is_empty() {
+            println!(
+                "Tables changed during the run, {} more chunk(s) to export: {}",
+                changed.chunks.len(),
+                list_names(&changed.tables)
+            );
+        }
+        let published = published.merge(&state.dropped_columns, &merged.tables);
+        let dropped = changes.dropped_too_early(run, &published.outdated);
+        if !dropped.is_empty() {
+            println!(
+                "Planning the run again, because these tables changed and were then dropped: {}",
+                list_names(&dropped)
+            );
+            return Ok(false);
+        }
+
+        // An interruption between the two writes leaves the older DDL, so the next
+        // invocation finds the changes again.
+        run.dropped_columns = merged.dropped_columns;
+        let schema_id = run.schema_id;
+        manifest.touch();
+        self.storage.write_manifest(manifest).await?;
+        source
+            .write(self.storage.as_ref(), schema_id, &merged.tables)
+            .await?;
+        *ddl = merged.tables;
+        Ok(true)
+    }
+
+    /// Returns the DDL of the published snapshot, or an empty one before the first
+    /// run is published.
+    async fn published_tables(&self, manifest: &Manifest) -> Result<SourceTables> {
+        let Some(schema_id) = manifest.schema_id else {
+            return Ok(SourceTables::default());
+        };
+        SourceTables::load(
+            self.storage.as_ref(),
+            &manifest.catalog,
+            &manifest.schemas,
+            schema_id,
+        )
+        .await
     }
 
     /// Returns the end of the time range that a new run covers.
@@ -391,52 +469,13 @@ fn validate_config(manifest: &Manifest, config: &IncrementalConfig) -> Result<()
     Ok(())
 }
 
-/// Checks that every file of the chunks belongs to a table that import creates.
-fn check_exported_tables(
-    chunks: &[PendingChunk],
-    schemas: &[String],
-    tables: &SourceTables,
-    snapshot_uri: &str,
-    format: DataFormat,
-) -> Result<()> {
-    let mut unknown = BTreeSet::new();
-    for schema in schemas {
-        let known = tables
-            .exported(schema)
-            .into_iter()
-            .map(|table| table_file_name(snapshot_uri, table, format))
-            .collect::<Result<HashSet<_>>>()?;
-        for chunk in chunks {
-            let dir = data_dir_for_schema_chunk(schema, chunk.id);
-            let names = chunk.files.iter().flatten();
-            unknown.extend(
-                names
-                    .filter_map(|path| path.strip_prefix(&dir))
-                    .filter(|name| !known.contains(*name))
-                    .map(|name| format!("the table of {schema}/{name} was dropped or renamed")),
-            );
-        }
-    }
-    ensure!(
-        unknown.is_empty(),
-        TableChangesUnsupportedSnafu {
-            changes: list_names(&unknown),
-        }
-    );
-    Ok(())
-}
-
 /// Describes what a run is about to export and why.
-fn describe_plan(
-    range_end: DateTime<Utc>,
-    chunks: &[PendingChunk],
-    dirty: &[DirtyRegion],
-) -> String {
-    let again: Vec<_> = chunks.iter().filter(|c| c.tables.is_some()).collect();
+fn describe_plan(run: &PendingRun, dirty: &[DirtyRegion], changed: &Replanned) -> String {
+    let again: Vec<_> = run.chunks.iter().filter(|c| c.tables.is_some()).collect();
     let mut plan = format!(
         "Planned run up to {}:\n  {} chunk(s) of the added range\n  {} chunk(s) to export again",
-        format_time(range_end),
-        chunks.len() - again.len(),
+        format_time(run.range_end),
+        run.chunks.len() - again.len(),
         again.len()
     );
 
@@ -470,6 +509,13 @@ fn describe_plan(
             list_names(&tables)
         ));
     }
+    if !changed.chunks.is_empty() {
+        plan.push_str(&format!(
+            "\n    changed definition: {} chunk(s), {}",
+            changed.chunks.len(),
+            list_names(&changed.tables)
+        ));
+    }
     plan
 }
 
@@ -483,9 +529,8 @@ mod tests {
 
     use super::*;
     use crate::data::export_v2::detect::DirtyRange;
-    use crate::data::export_v2::incremental::TablesBySchema;
     use crate::data::export_v2::incremental::tests::{decode, sample_manifest};
-    use crate::data::export_v2::source_tables::tests::tables;
+    use crate::data::export_v2::incremental::{PendingChunk, TablesBySchema};
 
     fn at(hour: u32, minute: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 11, 1, hour, minute, 0).unwrap()
@@ -588,57 +633,42 @@ mod tests {
             }],
         };
         let tables = Some(TablesBySchema::new());
-        let plan = describe_plan(
-            at(4, 0),
-            &[
+        let run = PendingRun {
+            range_end: at(4, 0),
+            schema_id: 2,
+            regions: BTreeMap::new(),
+            dropped_columns: DroppedColumns::new(),
+            chunks: vec![
                 chunk(5, 0, tables.clone()),
-                chunk(6, 1, tables),
+                chunk(6, 1, tables.clone()),
                 chunk(7, 3, None),
+                chunk(8, 2, tables),
             ],
+        };
+        let changed = Replanned {
+            chunks: [6, 8].into(),
+            tables: ["public.mem".to_string()].into(),
+        };
+        let plan = describe_plan(
+            &run,
             &[
                 dirty("cpu", DirtyReason::Written, at(0, 10), at(1, 10)),
                 dirty("disk", DirtyReason::Written, at(1, 0), at(1, 0)),
                 dirty("cpu", DirtyReason::Written, at(0, 10), at(0, 20)),
-                dirty("log", DirtyReason::AppendModeChanged, at(0, 0), at(3, 0)),
+                dirty("log", DirtyReason::AppendModeChanged, at(0, 0), at(1, 30)),
                 // Only in the added range.
                 dirty("new", DirtyReason::Written, at(3, 0), at(3, 10)),
             ],
+            &changed,
         );
         assert_eq!(
             plan,
             "Planned run up to 2026-11-01T04:00:00Z:
   1 chunk(s) of the added range
-  2 chunk(s) to export again
+  3 chunk(s) to export again
     late writes: 2 chunk(s), public.cpu, public.disk
-    append_mode changed: 2 chunk(s), public.log"
+    append_mode changed: 2 chunk(s), public.log
+    changed definition: 2 chunk(s), public.mem"
         );
-    }
-
-    #[test]
-    fn exported_files_must_belong_to_a_table() {
-        let tables = tables("CREATE TABLE cpu (ts TIMESTAMP TIME INDEX);");
-        let check = |files: &[&str]| {
-            let chunk = PendingChunk {
-                id: 3,
-                time_range: TimeRange::unbounded(),
-                replaces: Vec::new(),
-                carry_over_from: None,
-                tables: None,
-                status: None,
-                files: Some(files.iter().map(ToString::to_string).collect()),
-            };
-            check_exported_tables(
-                &[chunk],
-                &["public".to_string()],
-                &tables,
-                "file:///tmp/snapshot",
-                DataFormat::Parquet,
-            )
-        };
-        check(&["data/public/3/cpu.parquet"]).unwrap();
-        let error = check(&["data/public/3/cpu.parquet", "data/public/3/gone.parquet"])
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("public/gone.parquet"), "{error}");
     }
 }

@@ -14,9 +14,9 @@
 
 //! Runs `export-v2 create --incremental` against a source that changes.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use common_base::Plugins;
 use common_datasource::object_store::LocalFileAccess;
@@ -30,6 +30,7 @@ use sql::statements::statement::Statement;
 use tests_integration::cluster::{GreptimeDbCluster, GreptimeDbClusterBuilder};
 use tests_integration::standalone::{GreptimeDbStandalone, GreptimeDbStandaloneBuilder};
 use tests_integration::test_util::execute_sql;
+use tokio::runtime::Handle;
 
 use crate::export_logical_tables::{export_http, run_data_cli, values};
 
@@ -40,6 +41,9 @@ struct Copies {
     received: Mutex<BTreeSet<String>>,
     /// An export that fails once.
     fail: Mutex<Option<String>>,
+    /// Statements that change the source right before an export.
+    before: Mutex<BTreeMap<String, Vec<&'static str>>>,
+    instance: OnceLock<Arc<Instance>>,
 }
 
 impl SqlQueryInterceptor for Copies {
@@ -75,6 +79,11 @@ impl SqlQueryInterceptor for Copies {
             }
             .fail()
             .map_err(Into::into);
+        }
+        let changes = self.before.lock().unwrap().remove(&export);
+        for sql in changes.into_iter().flatten() {
+            let change = execute_sql(self.instance.get().unwrap(), sql);
+            tokio::task::block_in_place(|| Handle::current().block_on(change));
         }
         assert!(self.received.lock().unwrap().insert(export));
         Ok(())
@@ -125,6 +134,8 @@ impl Source {
             dir: tempfile::tempdir_in(workspace).unwrap(),
         };
         source.addr = export_http(source.instance().clone()).await.0;
+        let instance = source.instance().clone();
+        assert!(source.copies.instance.set(instance).is_ok());
         source
     }
 
@@ -137,6 +148,22 @@ impl Source {
 
     async fn sql(&self, sql: &str) {
         execute_sql(self.instance(), sql).await;
+    }
+
+    async fn create(&self, tables: &[&str]) {
+        for table in tables {
+            self.sql(&format!(
+                "CREATE TABLE {table} (host STRING PRIMARY KEY, val DOUBLE, note STRING, \
+                 ts TIMESTAMP TIME INDEX)"
+            ))
+            .await;
+        }
+    }
+
+    /// Changes the source right before it runs an export.
+    fn change_before(&self, export: &str, statements: &[&'static str]) {
+        let mut before = self.copies.before.lock().unwrap();
+        before.insert(export.to_string(), statements.to_vec());
     }
 
     /// Writes a row at `<hour>:<minute>` and flushes it.
@@ -389,27 +416,12 @@ async fn test_incremental_export_follows_the_source(distributed: bool) {
         source.rows(&tables, "04:00").await
     );
 
-    // Changes that need the kept data to be exported again are not supported.
-    let manifest = source.manifest();
-    source.sql("DROP TABLE logs").await;
-    source.write("cpu", "00:30").await;
-    let error = source
-        .export("05:00", &["--incremental"])
-        .await
-        .unwrap_err();
-    assert!(
-        error.contains("public.logs was dropped or renamed"),
-        "{error}"
-    );
-    assert_eq!(source.manifest(), manifest);
-
     let copies = source
         .export("04:00", &[&NEW_SNAPSHOT[..6], &["2h", "--force"]].concat())
         .await
         .unwrap();
     assert_eq!(copies, ["public@1", "public@2"]);
     source.assert_dirs(&["1", "2"]);
-    tables.retain(|table| *table != "logs");
     assert_eq!(
         source.import(&tables).await,
         source.rows(&tables, "04:00").await
@@ -465,4 +477,156 @@ async fn test_incremental_export_finishes_its_first_run() {
         .await
         .unwrap_err();
     assert!(error.contains("created without it"), "{error}");
+}
+
+#[rstest_reuse::apply(crate::both_deployment_cases)]
+async fn test_incremental_export_follows_table_changes(distributed: bool) {
+    common_telemetry::init_default_ut_logging();
+    let source = Source::new(distributed).await;
+    source.create(&["cpu", "logs", "old", "gone"]).await;
+    for sql in [
+        "CREATE TABLE phy (ts TIMESTAMP TIME INDEX, val DOUBLE) \
+         ENGINE = metric WITH ('physical_metric_table' = '')",
+        "CREATE TABLE requests (host STRING PRIMARY KEY, val DOUBLE, ts TIMESTAMP TIME INDEX) \
+         ENGINE = metric WITH ('on_physical_table' = 'phy')",
+        "CREATE TABLE errors (host STRING PRIMARY KEY, val DOUBLE, ts TIMESTAMP TIME INDEX) \
+         ENGINE = metric WITH ('on_physical_table' = 'phy')",
+    ] {
+        source.sql(sql).await;
+    }
+    for table in ["cpu", "logs", "old", "gone", "requests", "errors"] {
+        source.write(table, "00:10").await;
+        source.write(table, "01:10").await;
+    }
+    source
+        .sql("INSERT INTO cpu (host, val, note, ts) VALUES ('a', 2, 'old', '2026-11-01 00:20:00')")
+        .await;
+    // Deduplication hides one of these rows.
+    source.write("logs", "00:10").await;
+    source.sql("ADMIN FLUSH_TABLE('cpu')").await;
+    let copies = source.export("02:00", &NEW_SNAPSHOT).await.unwrap();
+    assert_eq!(copies, ["public@1", "public@2"]);
+
+    // Kept data still fits after these changes, except that of a new name or mode.
+    let dropped = ["old", "gone", "errors"];
+    let dropped_rows = source.rows(&dropped, "02:00").await;
+    for sql in [
+        "ALTER TABLE old RENAME renamed",
+        "DROP TABLE gone",
+        "DROP TABLE errors",
+        "ALTER TABLE cpu ADD COLUMN dc STRING",
+        "ALTER TABLE cpu DROP COLUMN note",
+        "ALTER TABLE logs SET 'append_mode' = 'true'",
+    ] {
+        source.sql(sql).await;
+    }
+    let copies = source.export("02:00", &["--incremental"]).await.unwrap();
+    assert_eq!(copies, ["logs@3", "logs@4", "renamed@3", "renamed@4"]);
+    source.verify().await.unwrap();
+    let live = ["cpu", "logs", "renamed", "requests"];
+    let rows = source.rows(&live, "02:00").await;
+    assert_eq!(rows[1].len(), 3);
+    assert_eq!(source.import(&live).await, rows);
+    assert_eq!(source.import(&dropped).await, dropped_rows);
+
+    // Data that does not fit anymore is exported again or left out.
+    for sql in [
+        "ALTER TABLE cpu ADD COLUMN note STRING",
+        "CREATE VIEW gone AS SELECT * FROM cpu",
+        "DROP TABLE logs",
+        "CREATE TABLE logs (ts TIMESTAMP TIME INDEX, val DOUBLE) \
+         ENGINE = metric WITH ('physical_metric_table' = '')",
+    ] {
+        source.sql(sql).await;
+    }
+    let copies = source.export("02:00", &["--incremental"]).await.unwrap();
+    assert_eq!(copies, ["cpu@5", "cpu@6"]);
+    source.verify().await.unwrap();
+    source.assert_dirs(&["5", "6"]);
+    let manifest = source.manifest();
+    assert_eq!(
+        manifest["incremental"]["dropped_columns"],
+        serde_json::json!({})
+    );
+    let mut files: Vec<_> = std::fs::read_dir(source.path().join("data/public/5"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    files.sort();
+    assert_eq!(
+        files,
+        ["cpu", "errors", "old", "renamed", "requests"].map(|table| format!("{table}.parquet"))
+    );
+    let live = ["cpu", "gone", "renamed", "requests"];
+    assert_eq!(
+        source.import(&live).await,
+        source.rows(&live, "02:00").await
+    );
+    assert_eq!(
+        source.import(&["old", "errors"]).await,
+        [dropped_rows[0].clone(), dropped_rows[2].clone()]
+    );
+
+    // Nothing is left to do.
+    let copies = source.export("02:00", &["--incremental"]).await.unwrap();
+    assert!(copies.is_empty(), "{copies:?}");
+}
+
+#[rstest_reuse::apply(crate::both_deployment_cases)]
+async fn test_incremental_export_adapts_to_changes_during_a_run(distributed: bool) {
+    common_telemetry::init_default_ut_logging();
+    let source = Source::new(distributed).await;
+    source.create(&["cpu", "logs", "gone"]).await;
+    for table in ["cpu", "logs", "gone"] {
+        for time in ["00:10", "01:10", "02:10"] {
+            source.write(table, time).await;
+        }
+    }
+
+    // The type changes after two chunks were exported. The first one also holds a
+    // table that is dropped again.
+    source.change_before(
+        "public@1",
+        &["CREATE TABLE tmp (host STRING PRIMARY KEY, ts TIMESTAMP TIME INDEX)"],
+    );
+    source.change_before(
+        "public@3",
+        &["DROP TABLE tmp", "ALTER TABLE cpu MODIFY COLUMN val STRING"],
+    );
+    *source.copies.fail.lock().unwrap() = Some("cpu@5".to_string());
+    let error = source.export("02:30", &NEW_SNAPSHOT).await.unwrap_err();
+    assert!(error.contains("SQL request failed"), "{error}");
+    assert_eq!(*source.copies.fail.lock().unwrap(), None);
+    assert!(source.path().join("data/public/1/tmp.parquet").exists());
+
+    // The resumed run carries the other tables over from its own earlier exports.
+    // It finds that another column changed since.
+    source.sql("ALTER TABLE cpu DROP COLUMN note").await;
+    let copies = source.export("02:30", &["--incremental"]).await.unwrap();
+    assert_eq!(copies, ["cpu@7", "cpu@8"]);
+    source.assert_dirs(&["4", "7", "8"]);
+    source.verify().await.unwrap();
+    let tables = ["cpu", "logs", "gone"];
+    let rows = source.rows(&tables, "02:30").await;
+    assert_eq!(source.import(&tables).await, rows);
+
+    // COPY DATABASE skips the dropped table, so its chunk is exported again.
+    source.change_before("public@9", &["DROP TABLE gone"]);
+    let copies = source.export("03:00", &["--incremental"]).await.unwrap();
+    assert_eq!(copies, ["public@10", "public@9"]);
+    source.assert_dirs(&["4", "7", "10"]);
+    assert_eq!(source.import(&tables).await, rows);
+
+    // The data of cpu cannot be exported again, so the snapshot keeps the old data
+    // and the old definition.
+    source.sql("ALTER TABLE cpu MODIFY COLUMN val DOUBLE").await;
+    source.change_before("cpu@11", &["DROP TABLE cpu"]);
+    source
+        .export("03:00", &["--incremental"])
+        .await
+        .unwrap_err();
+    let copies = source.export("03:00", &["--incremental"]).await.unwrap();
+    assert!(copies.is_empty(), "{copies:?}");
+    source.verify().await.unwrap();
+    assert_eq!(source.import(&tables).await, rows);
 }

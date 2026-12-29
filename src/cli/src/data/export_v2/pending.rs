@@ -14,13 +14,13 @@
 
 //! Exports the chunks of a pending run.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use common_telemetry::{error, info};
 use futures::stream::FuturesUnordered;
 use futures::{StreamExt, TryStreamExt};
-use snafu::{OptionExt, ensure};
+use snafu::ensure;
 
 use crate::data::export_v2::coordinator::{
     ChunkStats, ExportContext, ExportDataOptions, SchemaCopy, copy_schema, list_chunk_files,
@@ -32,7 +32,7 @@ use crate::data::export_v2::data::{
 use crate::data::export_v2::error::{ChunkFileMissingSnafu, IncrementalUnsupportedSnafu, Result};
 use crate::data::export_v2::incremental::PendingChunk;
 use crate::data::export_v2::manifest::{ChunkStatus, DataFormat, Manifest};
-use crate::data::export_v2::source_tables::SourceTables;
+use crate::data::export_v2::source_tables::{SourceTables, file_names};
 use crate::data::path::data_dir_for_schema_chunk;
 use crate::data::progress::{ProgressPhase, ProgressReporter};
 use crate::data::snapshot_storage::{SnapshotStorage, StorageScheme};
@@ -44,13 +44,17 @@ const CARRY_OVER_CONCURRENCY: usize = 16;
 /// Exports the chunks of the pending run that are not exported yet, and records
 /// each of them in the manifest.
 ///
+/// `ddl` holds the tables that the run publishes, and `source` those that can be
+/// exported.
+///
 /// After the first failure no chunk is started anymore, but the running ones are
 /// finished and recorded.
 pub(crate) async fn export_pending_chunks(
     storage: &dyn SnapshotStorage,
     client: &DatabaseClient,
     manifest: &mut Manifest,
-    tables: &SourceTables,
+    ddl: &SourceTables,
+    source: &SourceTables,
     options: ExportDataOptions<'_>,
     progress: &dyn ProgressReporter,
 ) -> Result<()> {
@@ -84,12 +88,11 @@ pub(crate) async fn export_pending_chunks(
             && let Some((index, chunk)) = queue.next()
         {
             let context = &context;
-            let source_files = carry_over_files(manifest, &chunk);
+            let published = manifest.chunks.iter();
+            let published = published.filter(|c| Some(c.id) == chunk.carry_over_from);
+            let published_files = published.map(|chunk| chunk.files.clone()).next();
             running.push(async move {
-                let result = match source_files {
-                    Ok(files) => export_chunk(context, tables, &chunk, &files).await,
-                    Err(error) => Err(error),
-                };
+                let result = export_chunk(context, ddl, source, &chunk, published_files).await;
                 (index, result)
             });
         }
@@ -119,24 +122,6 @@ pub(crate) async fn export_pending_chunks(
     first_error.map_or(Ok(()), Err)
 }
 
-/// Returns the files of the chunk that provides the tables that are not exported.
-fn carry_over_files(manifest: &Manifest, chunk: &PendingChunk) -> Result<Vec<String>> {
-    let Some(source) = chunk.carry_over_from else {
-        return Ok(Vec::new());
-    };
-    manifest
-        .chunks
-        .iter()
-        .find(|published| published.id == source)
-        .map(|published| published.files.clone())
-        .with_context(|| IncrementalUnsupportedSnafu {
-            reason: format!(
-                "chunk {source}, which chunk {} needs, is not published",
-                chunk.id
-            ),
-        })
-}
-
 fn record_exported(manifest: &mut Manifest, index: usize, files: Vec<String>) {
     if let Some(run) = manifest.pending_run_mut() {
         let chunk = &mut run.chunks[index];
@@ -150,13 +135,40 @@ fn record_exported(manifest: &mut Manifest, index: usize, files: Vec<String>) {
     manifest.touch();
 }
 
+/// Returns the files that a chunk can carry over. The manifest does not list the
+/// files of an earlier export of the chunk by the same run.
+async fn carry_over_files(
+    context: &ExportContext<'_>,
+    chunk: &PendingChunk,
+    published_files: Option<Vec<String>>,
+) -> Result<Vec<String>> {
+    let Some(source) = chunk.carry_over_from else {
+        return Ok(Vec::new());
+    };
+    if let Some(files) = published_files {
+        return Ok(files);
+    }
+    let (files, _) = list_chunk_files(context.storage, &context.schemas, source).await?;
+    ensure!(
+        !files.is_empty(),
+        IncrementalUnsupportedSnafu {
+            reason: format!(
+                "chunk {source}, which chunk {} needs, has no files",
+                chunk.id
+            ),
+        }
+    );
+    Ok(files)
+}
+
 /// Fills the directories of a chunk with the data of the planned tables from the
-/// source and the data of all other tables from `source_files`.
+/// source and the data of all other tables in `ddl` from the replaced chunk.
 async fn export_chunk(
     context: &ExportContext<'_>,
-    tables: &SourceTables,
+    ddl: &SourceTables,
+    source: &SourceTables,
     chunk: &PendingChunk,
-    source_files: &[String],
+    published_files: Option<Vec<String>>,
 ) -> Result<(Vec<String>, ChunkStats)> {
     let started = Instant::now();
     let storage = context.storage;
@@ -171,6 +183,8 @@ async fn export_chunk(
         packed: false,
     };
 
+    let source_files = carry_over_files(context, chunk, published_files).await?;
+
     let mut copies = Vec::new();
     let mut written = Vec::new();
     for schema in &context.schemas {
@@ -178,9 +192,9 @@ async fn export_chunk(
         if is_local {
             storage.create_dir_all(&dir).await?;
         }
-        let all = tables.exported(schema);
+        let all = source.exported(schema);
         let planned = match &chunk.tables {
-            Some(plan) => tables.planned(schema, plan),
+            Some(plan) => source.planned(schema, plan),
             None => all.clone(),
         };
         if chunk.tables.is_none() || (planned == all && !all.is_empty()) {
@@ -192,16 +206,16 @@ async fn export_chunk(
             written.extend(files);
         }
 
-        let planned_files = planned
-            .iter()
-            .map(|table| table_file_name(context.snapshot_uri, table, context.format))
-            .collect::<Result<HashSet<_>>>()?;
-        if let Some(source) = chunk.carry_over_from {
-            let source_dir = data_dir_for_schema_chunk(schema, source);
+        if let Some(replaced) = chunk.carry_over_from {
+            // Data of a table that the DDL lacks could not be imported.
+            let kept = ddl.exported(schema);
+            let kept = kept.difference(&planned).copied();
+            let kept = file_names(kept, context.snapshot_uri, context.format)?;
+            let source_dir = data_dir_for_schema_chunk(schema, replaced);
             let carried: Vec<_> = source_files
                 .iter()
                 .filter_map(|path| Some((path, path.strip_prefix(&source_dir)?)))
-                .filter(|(_, name)| !planned_files.contains(*name))
+                .filter(|(_, name)| kept.contains_key(*name))
                 .map(|(path, name)| (path, format!("{dir}{name}")))
                 .collect();
             let copies: Vec<_> = carried

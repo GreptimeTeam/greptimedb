@@ -17,6 +17,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
+use datatypes::prelude::ConcreteDataType;
 use sql::ast::{ColumnOption, DataType, ObjectName};
 use sql::statements::create::{Column, CreateExternalTable, CreateTable, TableConstraint};
 use sql::statements::statement::Statement;
@@ -81,6 +82,7 @@ impl fmt::Display for Difference<'_> {
 }
 
 /// Table definitions returned by SHOW CREATE TABLE.
+#[derive(Clone)]
 pub(crate) enum TableDefinition {
     Table(CreateTable),
     External(CreateExternalTable),
@@ -116,6 +118,35 @@ impl TableDefinition {
             }
             _ => None,
         }
+    }
+
+    /// Returns whether a Metric logical table can be created on this table. That
+    /// adds missing labels and native histograms to a physical table, but not its
+    /// time index or value column.
+    pub(crate) fn can_hold(&self, logical: &Self) -> bool {
+        let (Self::Table(physical), Self::Table(logical)) = (self, logical) else {
+            return false;
+        };
+        role(physical) == TableRole::MetricPhysical
+            && logical.columns.iter().all(|column| {
+                let name = &column.name().value;
+                match physical.columns.iter().find(|c| c.name().value == *name) {
+                    Some(existing) => same_type(column.data_type(), existing.data_type()),
+                    None => !matches!(
+                        sql_data_type_to_concrete_data_type(column.data_type()),
+                        Ok(ConcreteDataType::Timestamp(_) | ConcreteDataType::Float64(_))
+                    ),
+                }
+            })
+    }
+
+    /// Returns the column names of a table, or nothing for an external table.
+    pub(crate) fn column_names(&self) -> impl Iterator<Item = &str> {
+        let columns = match self {
+            Self::Table(table) => table.columns.as_slice(),
+            Self::External(_) => &[],
+        };
+        columns.iter().map(|column| column.name().value.as_str())
     }
 
     /// External tables can infer their columns from the source. Only compare engines for them.
@@ -336,6 +367,33 @@ mod tests {
             compare(&snapshot, &logical("a, c")),
             vec![Difference::PrimaryKey(vec!["a", "b"], vec!["a", "c"])]
         );
+    }
+
+    #[test]
+    fn physical_table_takes_logical_tables_with_its_time_index_and_value() {
+        let physical = TableDefinition::Table(table(
+            "(ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING) ENGINE=metric WITH(physical_metric_table='')",
+        ));
+        let can_hold = |columns: &str| {
+            physical.can_hold(&TableDefinition::Table(table(&format!(
+                "({columns}) ENGINE=metric WITH(on_physical_table='t')"
+            ))))
+        };
+        assert!(can_hold(
+            "ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING, dc STRING, PRIMARY KEY (host, dc)"
+        ));
+        for columns in [
+            "ts2 TIMESTAMP TIME INDEX, val DOUBLE",
+            "ts TIMESTAMP(6) TIME INDEX, val DOUBLE",
+            "ts TIMESTAMP TIME INDEX, val2 DOUBLE",
+            "ts TIMESTAMP TIME INDEX, val STRING PRIMARY KEY",
+        ] {
+            assert!(!can_hold(columns), "{columns}");
+        }
+
+        let ordinary =
+            TableDefinition::Table(table("(ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=mito"));
+        assert!(!ordinary.can_hold(&ordinary));
     }
 
     #[test]

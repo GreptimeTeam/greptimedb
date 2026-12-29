@@ -251,16 +251,6 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display(
-        "Incremental runs do not support these table changes yet: {changes}. \
-         Export to a new location, or use --force to recreate the snapshot."
-    ))]
-    TableChangesUnsupported {
-        changes: String,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
     #[snafu(display("Cannot read the table definitions of schema '{schema}'"))]
     ParseDdl {
         schema: String,
@@ -306,7 +296,6 @@ impl ErrorExt for Error {
             | Error::IncrementalFlagMissing { .. }
             | Error::NotIncremental { .. }
             | Error::IncrementalUnsupported { .. }
-            | Error::TableChangesUnsupported { .. }
             | Error::SchemaOnlyArgsNotAllowed { .. }
             | Error::SnapshotVerifyFailed { .. } => StatusCode::InvalidArguments,
             Error::TimeParseInvalidFormat { .. }

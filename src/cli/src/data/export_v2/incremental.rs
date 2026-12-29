@@ -52,8 +52,7 @@ impl IncrementalState {
             return;
         };
         for chunk in run.chunks.iter_mut().filter(|c| c.status.is_none()) {
-            chunk.id = self.next_chunk_id;
-            self.next_chunk_id += 1;
+            chunk.restart(&mut self.next_chunk_id);
         }
     }
 }
@@ -96,6 +95,11 @@ impl PendingRun {
         self.chunks.iter().filter(|c| c.status.is_some()).count()
     }
 
+    /// Returns whether planned chunks are left to export.
+    pub(crate) fn is_unfinished(&self) -> bool {
+        self.exported_count() < self.chunks.len()
+    }
+
     /// Returns the ids of the chunks whose directories the run uses.
     pub(crate) fn chunk_ids(&self) -> impl Iterator<Item = u32> + '_ {
         self.chunks
@@ -125,6 +129,16 @@ pub struct PendingChunk {
     /// Present once the chunk is exported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files: Option<Vec<String>>,
+}
+
+impl PendingChunk {
+    /// Plans a new export of the chunk into a directory of its own.
+    pub(crate) fn restart(&mut self, next_chunk_id: &mut u32) {
+        self.id = *next_chunk_id;
+        self.status = None;
+        self.files = None;
+        *next_chunk_id += 1;
+    }
 }
 
 /// Switches the snapshot to the state of the pending run, whose chunks must all
