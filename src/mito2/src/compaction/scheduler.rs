@@ -56,9 +56,9 @@ use crate::error::{
 };
 use crate::region::ManifestContextRef;
 use crate::region::version::VersionControlRef;
-use crate::request::{
-    DdlRequest, OptionOutputTx, PauseCompactionResponse, SenderDdlRequest, WorkerRequestWithTime,
-};
+#[cfg(test)]
+use crate::request::{DdlRequest, SenderDdlRequest};
+use crate::request::{DdlWaiter, OptionOutputTx, PauseCompactionResponse, WorkerRequestWithTime};
 use crate::schedule::RequestCancelResult;
 use crate::worker::WorkerListener;
 
@@ -148,11 +148,11 @@ pub(crate) enum CompactionTransition {
     /// An automatic follow-up planning cycle was dispatched.
     AutomaticFollowupScheduled,
     /// DDL requests became ready after the compaction lifecycle terminated.
-    DdlReady(Vec<SenderDdlRequest>),
+    DdlReady(Vec<DdlWaiter>),
 }
 
 impl CompactionTransition {
-    fn from_pending_ddls(pending_ddls: Vec<SenderDdlRequest>) -> Self {
+    fn from_pending_ddls(pending_ddls: Vec<DdlWaiter>) -> Self {
         if pending_ddls.is_empty() {
             Self::NoAction
         } else {
@@ -274,8 +274,7 @@ impl CompactionScheduler {
     }
 
     /// Reports active work rather than the existence of a resident region record.
-    #[cfg(test)]
-    fn is_compacting(&self, region_id: RegionId) -> bool {
+    pub(crate) fn is_compacting(&self, region_id: RegionId) -> bool {
         self.region_status
             .get(&region_id)
             .is_some_and(CompactionStatus::is_compacting)
@@ -507,68 +506,47 @@ impl CompactionScheduler {
         );
     }
 
-    /// Cancels a running compaction and queues its dependent DDL atomically.
-    ///
-    /// # Effects
-    ///
-    /// Requests cancellation when the active phase can still stop, then queues
-    /// the DDL. The queued DDL forms a scheduling fence for subsequent
-    /// compaction triggers. If no compaction is running, returns the sender and
-    /// typed request unchanged.
-    ///
-    /// # Constraints
-    ///
-    /// Production callers use this only for [`DdlRequest::Truncate`] and
-    /// [`DdlRequest::EnterStaging`]. `Ok(())` means the caller must wait for a
-    /// terminal callback to receive and execute the queued DDL; `Err` means the
-    /// caller must execute the returned request directly.
-    pub(crate) fn try_cancel_and_add_ddl<T>(
+    /// The worker retains the operation. Only its completion fence lives here.
+    pub(crate) fn cancel_for_ddl(&mut self, waiter: DdlWaiter) {
+        let Some(status) = self.region_status.get_mut(&waiter.region_id) else {
+            waiter.resume();
+            return;
+        };
+        if waiter.cancels_uncommitted_units() {
+            status.cancel_uncommitted_units();
+        } else {
+            status.request_cancel();
+        }
+        status.ddl_waiters.push(waiter);
+    }
+
+    #[cfg(test)]
+    fn try_cancel_and_add_ddl<T>(
         &mut self,
         region_id: RegionId,
         sender: OptionOutputTx,
         request: T,
         into_ddl_request: impl FnOnce(T) -> DdlRequest,
     ) -> std::result::Result<(), (OptionOutputTx, T)> {
-        let Some(status) = self.region_status.get_mut(&region_id) else {
-            return Err((sender, request));
-        };
-        if !status.is_compacting() {
+        if !self.is_compacting(region_id) {
             return Err((sender, request));
         }
-        let request = into_ddl_request(request);
-        if matches!(request, DdlRequest::EnterStaging(_)) {
-            status.cancel_for_staging();
-        } else {
-            status.request_cancel();
-        }
-        let request = SenderDdlRequest {
-            region_id,
-            sender,
-            request,
-        };
-        debug!(
-            "Added pending DDL request for region: {}, ddl: {:?}",
-            request.region_id, request.request
+        self.cancel_for_ddl(
+            DdlWaiter::split(SenderDdlRequest {
+                region_id,
+                sender,
+                request: into_ddl_request(request),
+            })
+            .0,
         );
-        status.pending_ddl_requests.push(request);
         Ok(())
     }
 
-    /// Pending and handed-off DDLs retain their turn until the final reply.
-    pub(crate) fn blocks_region_edits(&self, region_id: RegionId) -> bool {
+    /// Returns whether a DDL has left compaction but its final reply is outstanding.
+    pub(crate) fn is_executing_ddl(&self, region_id: RegionId) -> bool {
         self.region_status
             .get(&region_id)
-            .is_some_and(|status| status.has_ddl())
-    }
-
-    /// Whether a staging request is still waiting for compaction cancellation.
-    pub(crate) fn has_pending_enter_staging(&self, region_id: RegionId) -> bool {
-        self.region_status.get(&region_id).is_some_and(|status| {
-            status
-                .pending_ddl_requests
-                .iter()
-                .any(|ddl| matches!(ddl.request, DdlRequest::EnterStaging(_)))
-        })
+            .is_some_and(|status| status.executing_ddl.is_some())
     }
 }
 
@@ -620,7 +598,7 @@ impl CompactionScheduler {
             info!(
                 "Region {} has pending DDL requests, ignoring compaction: queued={}, executing={}",
                 region_id,
-                status.pending_ddl_requests.len(),
+                status.ddl_waiters.len(),
                 status.executing_ddl.is_some(),
             );
             waiter.send(CompactionCancelledSnafu.fail());
@@ -865,7 +843,7 @@ impl CompactionScheduler {
 
     /// Notifies the scheduler that the compaction job is cancelled cooperatively.
     #[cfg(test)]
-    async fn on_compaction_cancelled(&mut self, region_id: RegionId) -> Vec<SenderDdlRequest> {
+    async fn on_compaction_cancelled(&mut self, region_id: RegionId) -> Vec<DdlWaiter> {
         self.finish_compaction_on_cancel(region_id)
     }
 
@@ -880,8 +858,8 @@ impl CompactionScheduler {
         self.region_status
             .get_mut(&request.region_id)
             .unwrap()
-            .pending_ddl_requests
-            .push(request);
+            .ddl_waiters
+            .push(DdlWaiter::split(request).0);
     }
 
     #[cfg(test)]
@@ -889,7 +867,7 @@ impl CompactionScheduler {
         let has_pending = self
             .region_status
             .get(&region_id)
-            .map(|status| !status.pending_ddl_requests.is_empty())
+            .map(|status| !status.ddl_waiters.is_empty())
             .unwrap_or(false);
         debug!(
             "Checked pending DDL requests for region: {}, has_pending: {}",
@@ -938,7 +916,7 @@ impl CompactionScheduler {
     }
 
     /// Returns the cycle to idle and records any DDL handoff in the same resident entry.
-    fn finish_compaction_on_cancel(&mut self, region_id: RegionId) -> Vec<SenderDdlRequest> {
+    fn finish_compaction_on_cancel(&mut self, region_id: RegionId) -> Vec<DdlWaiter> {
         let Some(status) = self.region_status.get_mut(&region_id) else {
             return Vec::new();
         };
@@ -948,13 +926,8 @@ impl CompactionScheduler {
     }
 
     /// Hands off pending DDLs after compaction ends and cancels remaining compaction waiters.
-    fn take_ready_ddls(&mut self, region_id: RegionId) -> Option<Vec<SenderDdlRequest>> {
-        if self
-            .region_status
-            .get(&region_id)?
-            .pending_ddl_requests
-            .is_empty()
-        {
+    fn take_ready_ddls(&mut self, region_id: RegionId) -> Option<Vec<DdlWaiter>> {
+        if self.region_status.get(&region_id)?.ddl_waiters.is_empty() {
             return None;
         }
         Some(self.finish_compaction_on_cancel(region_id))
@@ -971,8 +944,8 @@ impl CompactionScheduler {
     fn fence_ddl_replies(
         &mut self,
         region_id: RegionId,
-        mut ddls: Vec<SenderDdlRequest>,
-    ) -> Vec<SenderDdlRequest> {
+        mut ddls: Vec<DdlWaiter>,
+    ) -> Vec<DdlWaiter> {
         if ddls.is_empty() {
             return ddls;
         }

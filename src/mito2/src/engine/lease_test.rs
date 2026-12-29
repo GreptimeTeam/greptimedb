@@ -1795,7 +1795,9 @@ async fn test_lease_end_work_runs_after_change_in_same_batch() {
     listener.park_rebuild_admitted.release();
     build.await.unwrap().unwrap();
     listener.park_change_result.wait_entered().await;
-    worker_barrier(&engine).await;
+    // A BuildIndex on REGION_ID would wait for the ALTER held by this test.
+    // The other region shares the worker and can acknowledge the batch independently.
+    crate::test_util::flush_region(&engine, other, None).await;
     assert_eq!(listener.backfill_persists(), 0);
 
     listener.park_change_result.release();
@@ -2052,13 +2054,9 @@ async fn test_full_write_buffer_waits_for_leader_lease_to_flush(#[case] reason: 
             .unwrap()
             .unwrap();
     } else {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while manifest_files(&engine).await.is_empty() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
+        // The manifest can be visible before the worker removes the flushed memtables.
+        let region = engine.get_region(REGION_ID).unwrap();
+        wait_until(|| region.version().flushed_entry_id > 0).await;
         put(&engine, REGION_ID, &schema, 3).await.unwrap().unwrap();
     }
     // The released write may fill the buffer and start another flush.
