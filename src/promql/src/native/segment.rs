@@ -28,9 +28,9 @@ use common_query::native_histogram::native_histogram_value_type;
 use common_query::series_frame::frame_schema_with;
 use common_telemetry::warn;
 use datafusion::arrow::datatypes::{DataType as ArrowDataType, Field, TimeUnit as ArrowTimeUnit};
-use datafusion::common::{DFSchema, DFSchemaRef};
+use datafusion::common::{DFSchema, DFSchemaRef, TableReference};
 use datafusion::error::DataFusionError;
-use datafusion::logical_expr::{Extension, LogicalPlan, UserDefinedLogicalNodeCore};
+use datafusion::logical_expr::{Extension, LogicalPlan, Union};
 use datatypes::data_type::DataType as _;
 use datatypes::series::SeriesOrdering;
 use datatypes::series::frame::{FrameLabelMode, SeriesFrameDeclaration};
@@ -38,14 +38,16 @@ use datatypes::series::time::EvalGrid;
 
 use crate::extension_plan::{
     FieldKind, FusedOutputFormat, FusedSeries, FusedSeriesBinding, InputLocality, RawSeriesSource,
-    RowSeriesSource, input_locality, tree_source_fields,
+    RowSeriesSource, input_locality, matching_operands_drop_key, tree_source_fields,
 };
 use crate::native::plan::isolated_candidate_ranking;
 use crate::native::plan::native_tree_supported;
 use crate::native::plan::{
     BoundInput, InstantValue, METRIC_NAME, MapOp, NativeExpr, NativeNode, NativeTree, NativeType,
-    map_writes_only_fresh_ordinary_labels, pointwise_input, reads_across_series, samples_side,
+    fused_output_tags, map_writes_only_fresh_ordinary_labels, pointwise_input, reads_across_series,
+    samples_side,
 };
+use crate::vector_match::MatchingLabels;
 
 /// The planner's output tag columns for a node, given each source's tag columns.
 pub type OutputTags = fn(&NativeNode, &[Vec<String>]) -> Option<Vec<String>>;
@@ -80,15 +82,179 @@ pub fn pointwise_operand(node: &NativeNode) -> bool {
 pub struct RegionalPlacement {
     frontend: Option<NativeTree>,
     cuts: Vec<(usize, NativeNode)>,
+    regional_pair: bool,
 }
 
 /// What one selector occurrence proved for regional placement.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SelectorRoute {
     /// Every series of the scan stays complete inside one region.
     pub whole_series: bool,
     /// The logical tags keep series distinct after a metadata drop.
     pub keys_survive_metadata_drop: bool,
+    /// The scan's table and physical partition keys when the complete route keeps equal
+    /// partition keys in one region.
+    pub colocation: Option<ColocationRoute>,
+}
+
+/// The table and physical partition keys a proven complete route routes its rows by.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ColocationRoute {
+    pub table_id: u32,
+    pub partition_keys: Arc<[String]>,
+}
+
+/// A vector match whose matching key determines every routing key of its scans and whose
+/// operands and result keep them unchanged.
+#[derive(Clone, Debug)]
+pub struct RegionalBinaryPair {
+    preserved: Arc<[String]>,
+}
+
+impl RegionalBinaryPair {
+    /// Whether the match determines `label` and keeps it unchanged in both operands and its result.
+    pub fn preserves(&self, label: &str) -> bool {
+        self.preserved
+            .iter()
+            .any(|candidate| candidate.as_str() == label)
+    }
+}
+
+/// The regional match over `root`, when it pairs two vectors. `source_tags` gives each source
+/// index the labels its series carry. The result lists the labels that the matching signature
+/// determines, both operands and the result keep unchanged, and both operands' scans carry.
+pub fn build_regional_binary_pair(
+    root: &NativeNode,
+    source_tags: &[Vec<String>],
+) -> Option<RegionalBinaryPair> {
+    if root.output_field_kind(Some(FieldKind::Float)) != Some(FieldKind::Float) {
+        return None;
+    }
+    let node = regional_match_node(root, source_tags)?;
+    let NativeExpr::Binary {
+        left,
+        right,
+        matching,
+    } = &node.expr
+    else {
+        return None;
+    };
+    let left_tags = fused_output_tags(left, source_tags)?;
+    let right_tags = fused_output_tags(right, source_tags)?;
+    let output_tags = fused_output_tags(node, source_tags)?;
+    let root_tags = fused_output_tags(root, source_tags)?;
+    let left_inputs = left.inputs();
+    let right_inputs = right.inputs();
+    let source_carries = |label: &str| {
+        !left_inputs.is_empty()
+            && !right_inputs.is_empty()
+            && left_inputs.iter().chain(&right_inputs).all(|input| {
+                source_tags
+                    .get(input.source_index)
+                    .is_some_and(|tags| tags.iter().any(|tag| tag.as_str() == label))
+            })
+    };
+    let preserved = output_tags
+        .into_iter()
+        .filter(|label| {
+            matching_preserves_label(&matching.labels, label)
+                && left_tags.contains(label)
+                && right_tags.contains(label)
+                && root_tags.contains(label)
+                && source_carries(label)
+        })
+        .collect::<Vec<_>>();
+    Some(RegionalBinaryPair {
+        preserved: preserved.into(),
+    })
+}
+
+/// The vector child a pointwise wrapper passes through, judging only the wrapper shape.
+fn wrapper_input(expr: &NativeExpr) -> Option<&NativeNode> {
+    pointwise_input(expr, |_, child| child.is_data_free()).map(|(_, input)| input)
+}
+
+/// The vector child a pointwise wrapper passes through, when the wrapper is eligible to sit above
+/// a regional pair. `source_tags` gives the labels each source carries.
+fn regional_wrapper_input<'a>(
+    expr: &'a NativeExpr,
+    source_tags: &[Vec<String>],
+) -> Option<&'a NativeNode> {
+    match expr {
+        NativeExpr::Map { input, op } => {
+            let eligible = op.ops.iter().all(|op| matches!(op, MapOp::Math(_)))
+                || map_writes_only_fresh_ordinary_labels(input, op, source_tags);
+            eligible.then_some(input.as_ref())
+        }
+        _ => wrapper_input(expr),
+    }
+}
+
+/// The vector match `node` carries, looking through pointwise wrappers that keep existing labels.
+fn regional_match_node<'a>(
+    node: &'a NativeNode,
+    source_tags: &[Vec<String>],
+) -> Option<&'a NativeNode> {
+    match &node.expr {
+        NativeExpr::Binary { left, right, .. }
+            if left.output.samples().is_some() && right.output.samples().is_some() =>
+        {
+            Some(node)
+        }
+        expr => regional_match_node(regional_wrapper_input(expr, source_tags)?, source_tags),
+    }
+}
+
+fn matching_preserves_label(matching: &MatchingLabels, label: &str) -> bool {
+    match matching {
+        MatchingLabels::On(names) => names.iter().any(|name| name.as_ref() == label),
+        MatchingLabels::Ignoring(ignored) => {
+            label != METRIC_NAME && !ignored.iter().any(|name| name.as_ref() == label)
+        }
+    }
+}
+
+/// Whether both children are per-source prefixes of one proven route, and the match determines
+/// and keeps every physical partition key of that route. A match group then shares those key
+/// values and so one region.
+fn regional_binary_pair_placement(
+    node: &NativeNode,
+    children: &[(NativeNode, Placement)],
+    routes: &[SelectorRoute],
+    source_tags: &[Vec<String>],
+) -> Option<usize> {
+    let [left, right] = children else {
+        return None;
+    };
+    let (Placement::Evaluated(left_prefix), Placement::Evaluated(right_prefix)) = (left.1, right.1)
+    else {
+        return None;
+    };
+    if left_prefix.boundary != 0 || right_prefix.boundary != 0 || !independent_scan_pair(node) {
+        return None;
+    }
+    let (Some(left_route), Some(right_route)) = (
+        routes.get(left_prefix.source),
+        routes.get(right_prefix.source),
+    ) else {
+        return None;
+    };
+    let (Some(left_colocation), Some(right_colocation)) =
+        (&left_route.colocation, &right_route.colocation)
+    else {
+        return None;
+    };
+    // A match on labels dropped by either operand must route the evaluated frames, not the
+    // raw scans. Fusing that pair would gather both scans into one partition.
+    if left_colocation != right_colocation || matching_operands_drop_key(node) {
+        return None;
+    }
+    let pair = build_regional_binary_pair(node, source_tags)?;
+    left_colocation
+        .partition_keys
+        .iter()
+        .all(|key| pair.preserves(key))
+        .then_some(left_prefix.source)
 }
 
 /// A route-proven per-series prefix over one scan whose cut has not been placed yet: the prefix
@@ -121,6 +287,7 @@ enum Placement {
     DataFree,
     Raw(usize),
     Evaluated(EvaluatedPrefix),
+    RegionalBinaryPair(usize),
     NotRegionLocal,
 }
 
@@ -145,11 +312,31 @@ fn placed_prefix(node: &NativeNode, source: usize) -> Placement {
 
 /// Keeps a pointwise operation in a region prefix only while the scan's keys keep the output
 /// identities distinct. A value that reads no source has no stored identity to fold.
-fn identity_preserving_placement(placement: Placement, routes: &[SelectorRoute]) -> Placement {
+fn identity_preserving_placement(
+    placement: Placement,
+    node: &NativeNode,
+    routes: &[SelectorRoute],
+    source_tags: &[Vec<String>],
+) -> Placement {
     match placement {
         Placement::DataFree => Placement::DataFree,
         Placement::Evaluated(prefix) if keys_survive(routes, prefix.source) => {
             Placement::Evaluated(prefix.continued())
+        }
+        Placement::RegionalBinaryPair(source)
+            if routes
+                .get(source)
+                .and_then(|route| route.colocation.as_ref())
+                .is_some_and(|colocation| {
+                    fused_output_tags(node, source_tags).is_some_and(|tags| {
+                        colocation
+                            .partition_keys
+                            .iter()
+                            .all(|key| tags.contains(key))
+                    })
+                }) =>
+        {
+            placement
         }
         _ => Placement::NotRegionLocal,
     }
@@ -209,18 +396,20 @@ pub fn regional_placement(
 ) -> datafusion::common::Result<Option<RegionalPlacement>> {
     fn fold(
         node: &NativeNode,
+        pair_node: Option<&NativeNode>,
         routes: &[SelectorRoute],
         source_tags: &[Vec<String>],
         cuts: &mut Vec<(usize, NativeNode)>,
         allow_candidates: bool,
     ) -> (NativeNode, Placement) {
         stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
-            fold_within_stack(node, routes, source_tags, cuts, allow_candidates)
+            fold_within_stack(node, pair_node, routes, source_tags, cuts, allow_candidates)
         })
     }
 
     fn fold_within_stack(
         node: &NativeNode,
+        pair_node: Option<&NativeNode>,
         routes: &[SelectorRoute],
         source_tags: &[Vec<String>],
         cuts: &mut Vec<(usize, NativeNode)>,
@@ -236,7 +425,16 @@ pub fn regional_placement(
             .expr
             .children()
             .into_iter()
-            .map(|child| fold(child, routes, source_tags, cuts, child_candidates))
+            .map(|child| {
+                fold(
+                    child,
+                    pair_node,
+                    routes,
+                    source_tags,
+                    cuts,
+                    child_candidates,
+                )
+            })
             .collect::<Vec<_>>();
         if allow_candidates
             && routes.len() == 1
@@ -277,6 +475,13 @@ pub fn regional_placement(
             children
                 .get(index)
                 .map_or(Placement::NotRegionLocal, |(_, placement)| *placement)
+        };
+        let regional_pair = if matches!(&node.expr, NativeExpr::Binary { .. })
+            && pair_node.is_some_and(|pair| std::ptr::eq(pair, node))
+        {
+            regional_binary_pair_placement(node, &children, routes, source_tags)
+        } else {
+            None
         };
         let placement = match &node.expr {
             NativeExpr::Input(input)
@@ -343,16 +548,18 @@ pub fn regional_placement(
             NativeExpr::Map { input, op } => {
                 let child = child_placement(0);
                 if op.ops.iter().all(|op| matches!(op, MapOp::Math(_)))
-                    || (matches!(child, Placement::Evaluated(_))
-                        && map_writes_only_fresh_ordinary_labels(input, op, source_tags))
+                    || (matches!(
+                        child,
+                        Placement::Evaluated(_) | Placement::RegionalBinaryPair(_)
+                    ) && map_writes_only_fresh_ordinary_labels(input, op, source_tags))
                 {
-                    identity_preserving_placement(child, routes)
+                    identity_preserving_placement(child, node, routes, source_tags)
                 } else {
                     Placement::NotRegionLocal
                 }
             }
             NativeExpr::Timestamp { .. } => {
-                identity_preserving_placement(child_placement(0), routes)
+                identity_preserving_placement(child_placement(0), node, routes, source_tags)
             }
             NativeExpr::ParameterizedMap { parameters, .. }
                 if parameters
@@ -360,7 +567,10 @@ pub fn regional_placement(
                     .enumerate()
                     .all(|(index, _)| child_placement(index + 1) == Placement::DataFree) =>
             {
-                identity_preserving_placement(child_placement(0), routes)
+                identity_preserving_placement(child_placement(0), node, routes, source_tags)
+            }
+            NativeExpr::Binary { .. } if regional_pair.is_some() => {
+                Placement::RegionalBinaryPair(regional_pair.unwrap_or_default())
             }
             NativeExpr::Binary { matching, .. }
                 if !matching.op.is_comparison() || matching.return_bool =>
@@ -368,9 +578,12 @@ pub fn regional_placement(
                 match pointwise_input(&node.expr, |index, _| {
                     child_placement(index) == Placement::DataFree
                 }) {
-                    Some((index, _)) => {
-                        identity_preserving_placement(child_placement(index), routes)
-                    }
+                    Some((index, _)) => identity_preserving_placement(
+                        child_placement(index),
+                        node,
+                        routes,
+                        source_tags,
+                    ),
                     None => Placement::NotRegionLocal,
                 }
             }
@@ -408,8 +621,10 @@ pub fn regional_placement(
     }
 
     let mut cuts = Vec::new();
+    let pair_node = regional_match_node(tree.root(), source_tags);
     let (root, placement) = fold(
         tree.root(),
+        pair_node,
         routes,
         source_tags,
         &mut cuts,
@@ -420,6 +635,7 @@ pub fn regional_placement(
             return Ok(Some(RegionalPlacement {
                 frontend: None,
                 cuts,
+                regional_pair: false,
             }));
         }
         // A boundary inside the root keeps the nodes above it in the frontend.
@@ -427,6 +643,13 @@ pub fn regional_placement(
             let (frontend, cut) = split_boundary(root, prefix.boundary, prefix.source);
             cuts.push((prefix.source, cut));
             frontend
+        }
+        Placement::RegionalBinaryPair(_) => {
+            return Ok(Some(RegionalPlacement {
+                frontend: None,
+                cuts,
+                regional_pair: true,
+            }));
         }
         _ if cuts.is_empty() => return Ok(None),
         _ => root,
@@ -440,28 +663,21 @@ pub fn regional_placement(
     Ok(Some(RegionalPlacement {
         frontend: Some(frontend),
         cuts,
+        regional_pair: false,
     }))
 }
 
 pub fn independent_scan_pair(root: &NativeNode) -> bool {
-    let (left, right) = match &root.expr {
-        NativeExpr::Binary { left, right, .. } => match (&left.expr, &right.expr) {
-            (NativeExpr::Scalar(_), NativeExpr::Scalar(_)) => return false,
-            (NativeExpr::Scalar(_), _) => return independent_scan_pair(right),
-            (_, NativeExpr::Scalar(_)) => return independent_scan_pair(left),
-            _ => (left, right),
-        },
-        NativeExpr::Map { input, .. } => return independent_scan_pair(input),
-        NativeExpr::Set { left, right, .. } => {
-            return scan_operand(left) && scan_operand(right);
+    match &root.expr {
+        NativeExpr::Binary { left, right, .. }
+            if left.output.samples().is_some() && right.output.samples().is_some() =>
+        {
+            scan_operand(left) && scan_operand(right)
         }
-        NativeExpr::Info { base, info, .. } => {
-            return pointwise_operand(base) && pointwise_operand(info);
-        }
-        _ => return false,
-    };
-
-    scan_operand(left) && scan_operand(right)
+        NativeExpr::Set { left, right, .. } => scan_operand(left) && scan_operand(right),
+        NativeExpr::Info { base, info, .. } => pointwise_operand(base) && pointwise_operand(info),
+        expr => wrapper_input(expr).is_some_and(independent_scan_pair),
+    }
 }
 
 fn scan_operand(node: &NativeNode) -> bool {
@@ -1039,6 +1255,55 @@ fn is_row_series_source(plan: &LogicalPlan) -> bool {
     }
 }
 
+/// One input of a split native aggregate or one metric's raw source behind a discovered selector:
+/// the plan it reads and the metric and tag binding it is read under.
+pub struct DiscoveredRawSource {
+    /// The bare scan, or the plan a split folds when the routes did not prove the series whole.
+    pub input: LogicalPlan,
+    /// The bound metric; `None` for a split that folds an unnamed discovered union.
+    pub metric: Option<Arc<str>>,
+    pub tags: Vec<String>,
+}
+
+impl From<&RawSeriesSource> for DiscoveredRawSource {
+    fn from(source: &RawSeriesSource) -> Self {
+        Self {
+            input: source.input().clone(),
+            metric: Some(Arc::from(source.metric_name())),
+            tags: source.tags().to_vec(),
+        }
+    }
+}
+
+/// Borrows the [`RawSeriesSource`] nodes behind `plan` when it is one or the `Union` of them, all
+/// reading one physical table without merging label sets or restoring names. A frame
+/// redeclaration is not accepted as a raw source. Layouts are not compared here.
+pub fn discovered_raw_sources(plan: &LogicalPlan) -> Option<Vec<&RawSeriesSource>> {
+    let (sources, single): (&[Arc<LogicalPlan>], Option<&LogicalPlan>) = match plan {
+        LogicalPlan::Union(union) => (union.inputs.as_slice(), None),
+        single => (&[], Some(single)),
+    };
+    let mut table: Option<&TableReference> = None;
+    let mut scans = Vec::with_capacity(sources.len() + usize::from(single.is_some()));
+    for source in sources.iter().map(Arc::as_ref).chain(single) {
+        let LogicalPlan::Extension(extension) = source else {
+            return None;
+        };
+        let source = extension.node.as_any().downcast_ref::<RawSeriesSource>()?;
+        if source.merges_label_sets() || source.restores_bound_names() {
+            return None;
+        }
+        let LogicalPlan::TableScan(table_scan) = source.input() else {
+            return None;
+        };
+        if *table.get_or_insert(&table_scan.table_name) != &table_scan.table_name {
+            return None;
+        }
+        scans.push(source);
+    }
+    Some(scans)
+}
+
 fn find_input_node(node: &NativeNode, source_index: usize) -> Option<&BoundInput> {
     node.inputs()
         .into_iter()
@@ -1196,6 +1461,16 @@ impl RegionalPlacement {
         self.frontend.is_none()
     }
 
+    /// Whether the regional producer is a proven vector match rather than a per-series prefix.
+    pub fn is_regional_pair(&self) -> bool {
+        self.regional_pair
+    }
+
+    /// Whether the frontend consumes a regional producer for this source.
+    pub fn cuts_source(&self, index: usize) -> bool {
+        self.frontend.is_some() && self.cuts.iter().any(|(source, _)| *source == index)
+    }
+
     /// Replaces each cut by a frame in its original source slot. Returns `Ok(None)` when a cut
     /// is not a bare-scan source, so the caller keeps the unmodified tree and its unmarked raw
     /// inputs; construction failures are errors.
@@ -1227,20 +1502,9 @@ impl RegionalPlacement {
                     children.len()
                 )));
             };
-            let LogicalPlan::Extension(extension) = child else {
+            let Some(sources) = discovered_raw_sources(child) else {
                 return Ok(None);
             };
-            let Some(source) = extension.node.as_any().downcast_ref::<RawSeriesSource>() else {
-                return Ok(None);
-            };
-            let inputs = source.inputs();
-            let [scan] = inputs.as_slice() else {
-                return Ok(None);
-            };
-            if source.merges_label_sets() || !matches!(scan, LogicalPlan::TableScan(_)) {
-                return Ok(None);
-            }
-            let scan = (*scan).clone();
             let Some(tags) = output_tags_of(&node, source_tags) else {
                 return Ok(None);
             };
@@ -1255,26 +1519,45 @@ impl RegionalPlacement {
                     Box::new(error),
                 )
             })?;
-            let Some((metric, time_index, scan_tags)) = per_source.get(index) else {
+            let Some((_, time_index, _)) = per_source.get(index) else {
                 return Err(DataFusionError::Internal(format!(
                     "regional cut source {index} is out of range for {} prepared sources",
                     per_source.len()
                 )));
             };
-            let binding = FusedSeriesBinding {
-                grid: fused_publish_grid(local.root(), grid),
-                time_index: time_index.clone(),
-                tags: scan_tags.clone(),
-                metric_name: metric.clone(),
-            };
-            let Some(plan) = frame_segment(local, binding, vec![scan]).map_err(|error| {
-                DataFusionError::Context(
-                    format!("cannot build regional segment over source {index}"),
-                    Box::new(error),
-                )
-            })?
-            else {
-                return Ok(None);
+            let publish_grid = fused_publish_grid(local.root(), grid);
+            let mut plans = Vec::with_capacity(sources.len());
+            for source in sources {
+                let source = DiscoveredRawSource::from(source);
+                let binding = FusedSeriesBinding {
+                    grid: Arc::clone(&publish_grid),
+                    time_index: time_index.clone(),
+                    tags: source.tags,
+                    metric_name: source.metric,
+                };
+                let Some(plan) = frame_segment(local.clone(), binding, vec![source.input])
+                    .map_err(|error| {
+                        DataFusionError::Context(
+                            format!("cannot build regional segment over source {index}"),
+                            Box::new(error),
+                        )
+                    })?
+                else {
+                    return Ok(None);
+                };
+                plans.push(plan);
+            }
+            let plan = match plans.len() {
+                1 => plans.pop().expect("one regional producer"),
+                _ => LogicalPlan::Union(
+                    Union::try_new_with_loose_types(plans.into_iter().map(Arc::new).collect())
+                        .map_err(|error| {
+                            DataFusionError::Context(
+                                format!("cannot union regional segments over source {index}"),
+                                Box::new(error),
+                            )
+                        })?,
+                ),
             };
             producers.push((index, plan, tags));
         }
@@ -1728,6 +2011,7 @@ mod tests {
         SelectorRoute {
             whole_series: true,
             keys_survive_metadata_drop: true,
+            colocation: None,
         }
     }
 
@@ -1868,6 +2152,7 @@ mod tests {
         let mismatch = RegionalPlacement {
             frontend: Some(NativeTree::try_new(scalar_node(&grid)).unwrap()),
             cuts: Vec::new(),
+            regional_pair: false,
         };
         let error = mismatch
             .into_frontend(&mut children, &mut source_tags, &[], &grid, |_, tags| {
@@ -1880,6 +2165,7 @@ mod tests {
         let out_of_range = RegionalPlacement {
             frontend: Some(NativeTree::try_new(scalar_node(&grid)).unwrap()),
             cuts: vec![(1, selection(raw_input_node(1), evaluated(&grid)))],
+            regional_pair: false,
         };
         let error = out_of_range
             .into_frontend(
@@ -1921,6 +2207,7 @@ mod tests {
                 (0, selection(raw_input_node(0), evaluated(&grid))),
                 (1, scalar_node(&grid)),
             ],
+            regional_pair: false,
         };
         let error = placement
             .into_frontend(
@@ -1957,6 +2244,34 @@ mod tests {
         assert_eq!(segment_child_of(union.clone(), &grid), union);
     }
 
+    #[test]
+    fn discovered_raw_sources_rejects_a_union_over_two_tables() {
+        let same_table = LogicalPlan::Union(
+            Union::try_new(vec![
+                Arc::new(table_raw_source("a")),
+                Arc::new(table_raw_source("a")),
+            ])
+            .unwrap(),
+        );
+        assert_eq!(
+            2,
+            discovered_raw_sources(&same_table)
+                .expect("a union over one physical table yields one input per source")
+                .len()
+        );
+        let two_tables = LogicalPlan::Union(
+            Union::try_new(vec![
+                Arc::new(table_raw_source("a")),
+                Arc::new(table_raw_source("b")),
+            ])
+            .unwrap(),
+        );
+        assert!(
+            discovered_raw_sources(&two_tables).is_none(),
+            "a union over two physical tables is not one discovered selector's source"
+        );
+    }
+
     fn raw_input_node(source_index: usize) -> NativeNode {
         let raw = NativeType::Samples(Arc::new(SeriesSchema {
             fields: vec![FieldSpec {
@@ -1977,6 +2292,62 @@ mod tests {
     }
 
     #[test]
+    fn regional_placement_cuts_both_operands_when_the_match_key_is_computed() {
+        let grid = grid();
+        let binary = |left, op, labels, right| NativeNode {
+            expr: NativeExpr::Binary {
+                left: Box::new(left),
+                right: Box::new(right),
+                matching: BinaryMatching {
+                    op,
+                    return_bool: false,
+                    labels,
+                    cardinality: Cardinality::OneToOne,
+                    fill: FillValues::default(),
+                },
+            },
+            output: evaluated(&grid),
+        };
+        let product = |source| {
+            binary(
+                selection(raw_input_node(source), evaluated(&grid)),
+                BinaryOp::Mul,
+                MatchingLabels::Ignoring(vec![]),
+                NativeNode {
+                    expr: NativeExpr::Scalar(BoundScalar { value: 2.0 }),
+                    output: NativeType::Scalar(Arc::clone(&grid)),
+                },
+            )
+        };
+        let route = SelectorRoute {
+            colocation: Some(ColocationRoute {
+                table_id: 1,
+                partition_keys: vec!["host".to_string()].into(),
+            }),
+            ..proven_route()
+        };
+        let routes = [route.clone(), route];
+        let tags = vec![vec![METRIC_NAME.to_string(), "host".to_string()]; 2];
+        let place = |labels| {
+            let root = binary(
+                product(0),
+                BinaryOp::Add,
+                MatchingLabels::On(labels),
+                product(1),
+            );
+            regional_placement(&NativeTree::try_new(root).unwrap(), &routes, &tags, false)
+                .unwrap()
+                .unwrap()
+        };
+        let cut = place(vec![Arc::from(METRIC_NAME), Arc::from("host")]);
+        assert!(!cut.is_regional_pair());
+        assert!(
+            matches!(cut.cuts.as_slice(), [(0, left), (1, right)] if exportable(left) && exportable(right))
+        );
+        assert!(place(vec![Arc::from("host")]).is_regional_pair());
+    }
+
+    #[test]
     fn regional_placement_evaluates_an_instant_prefix_over_proven_raw_input() {
         let grid = grid();
         let instant = selection(raw_input_node(0), evaluated(&grid));
@@ -1986,6 +2357,7 @@ mod tests {
             &[SelectorRoute {
                 whole_series: true,
                 keys_survive_metadata_drop: true,
+                ..Default::default()
             }],
             &[],
             true,
@@ -2100,6 +2472,7 @@ mod tests {
         let routes = [SelectorRoute {
             whole_series: true,
             keys_survive_metadata_drop: false,
+            colocation: None,
         }];
         let window_tree = |function| {
             NativeTree::try_new(subquery_window(
@@ -2422,6 +2795,7 @@ mod tests {
             &[SelectorRoute {
                 whole_series: false,
                 keys_survive_metadata_drop: true,
+                colocation: None,
             }],
             &[],
             true,

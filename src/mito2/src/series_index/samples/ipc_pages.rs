@@ -47,7 +47,7 @@ use crate::series_index::samples::{
     Manifest, MetricSeriesId, codec, encode_metric_prefix, invalid, require, series_id,
 };
 
-pub(super) const PAGE_ROWS: usize = 1024;
+pub(crate) const PAGE_ROWS: usize = 1024;
 const KEY_BYTES: usize = 64 * 1024;
 const KEY_COUNT: usize = 128;
 pub(super) const TARGET_SAMPLE_BYTES: usize = 16 * 1024 * 1024;
@@ -338,6 +338,7 @@ impl Encoder {
                 payload_end,
                 key_end,
                 logical_key_end: key_end,
+                shared_bytes: 0,
             },
             runs,
         }))
@@ -415,8 +416,7 @@ async fn read_range(
         return Ok((bytes, stats));
     }
     let bytes = area
-        .reader
-        .read(range.clone())
+        .read_reserved(range.clone(), reservation)
         .await
         .context(OpenDalSnafu)?;
     let stats = PageFetchStats {

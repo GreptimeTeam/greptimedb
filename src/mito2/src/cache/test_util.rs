@@ -38,11 +38,14 @@ use parquet::file::properties::WriterProperties;
 use parquet::file::statistics::Statistics;
 use store_api::metadata::RegionMetadataRef;
 
+use crate::cache::columnar::{DecodedValue, MetadataIdentity};
 #[cfg(feature = "enterprise")]
 use crate::cache::remote_cache::{
     BoxBytesStream, BoxWriteFrameStream, CacheObject, CacheSlice, ObjectKind, RemoteCache,
     RemoteObjectInfo, WriteFrame,
 };
+use crate::cache::{CacheManager, DecodedMeta, SstDecodedMetaKey};
+use crate::sst::file::RegionFileId;
 use crate::sst::parquet::PARQUET_METADATA_KEY;
 use crate::test_util::sst_util::sst_region_metadata;
 
@@ -226,12 +229,26 @@ pub(crate) struct InMemoryRemoteCache {
     readable: Mutex<Option<Range<u64>>>,
     /// Identity of every object a read asked about.
     queries: Mutex<Vec<RemoteObjectInfo>>,
+    /// Every batch read, with the slices and their purposes.
+    reads: Mutex<Vec<RemoteRead>>,
     /// Slices the cache answered with bytes.
     hits: AtomicUsize,
     /// When set, the next write stream waits for it before taking any frame.
     hold: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     /// Write streams that have not returned yet.
     inflight: Arc<AtomicUsize>,
+    /// Write streams the writer opened, counted before any task was spawned.
+    opened_streams: AtomicUsize,
+    /// Opened write streams whose forwarding task has ended.
+    settled_streams: AtomicUsize,
+}
+
+/// One batch read the cache was asked to answer.
+#[cfg(feature = "enterprise")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RemoteRead {
+    pub(crate) object: RemoteObjectInfo,
+    pub(crate) slices: Vec<CacheSlice>,
 }
 
 #[cfg(feature = "enterprise")]
@@ -242,9 +259,12 @@ impl Default for InMemoryRemoteCache {
             streams: Mutex::new(Vec::new()),
             readable: Mutex::new(Some(0..u64::MAX)),
             queries: Mutex::new(Vec::new()),
+            reads: Mutex::new(Vec::new()),
             hits: AtomicUsize::new(0),
             hold: Mutex::new(None),
             inflight: Arc::new(AtomicUsize::new(0)),
+            opened_streams: AtomicUsize::new(0),
+            settled_streams: AtomicUsize::new(0),
         }
     }
 }
@@ -283,6 +303,11 @@ impl InMemoryRemoteCache {
         self.streams.lock().unwrap().clone()
     }
 
+    /// Drops the recorded frames, releasing the bytes they still hold.
+    pub(crate) fn clear_streams(&self) {
+        self.streams.lock().unwrap().clear();
+    }
+
     /// Holds the next write stream until the returned sender fires.
     ///
     /// A held stream takes no frame, so a test can fill the writer's queue
@@ -308,6 +333,11 @@ impl InMemoryRemoteCache {
         self.queries.lock().unwrap().clone()
     }
 
+    /// Returns every batch read with the slices it requested.
+    pub(crate) fn reads(&self) -> Vec<RemoteRead> {
+        self.reads.lock().unwrap().clone()
+    }
+
     /// Returns how many slices the cache answered with bytes.
     pub(crate) fn hits(&self) -> usize {
         self.hits.load(Ordering::Relaxed)
@@ -316,6 +346,16 @@ impl InMemoryRemoteCache {
     /// Returns how many write streams have not returned yet.
     pub(crate) fn inflight(&self) -> usize {
         self.inflight.load(Ordering::Relaxed)
+    }
+
+    /// Returns how many write streams the writer opened.
+    pub(crate) fn opened_streams(&self) -> usize {
+        self.opened_streams.load(Ordering::Relaxed)
+    }
+
+    /// Returns how many of the opened write streams have ended.
+    pub(crate) fn settled_streams(&self) -> usize {
+        self.settled_streams.load(Ordering::Relaxed)
     }
 
     /// Waits until at least `streams` write streams have completed.
@@ -342,11 +382,16 @@ impl InMemoryRemoteCache {
 
     /// Asserts that nothing was published.
     ///
-    /// Publication only follows a `Finish` frame, so waiting for every write
-    /// stream to return makes a later publication impossible instead of racing
-    /// a fixed delay.
+    /// `opened` is counted synchronously on the writer's thread before its task is
+    /// spawned, while `settled` is counted at the end of that task. A task that has
+    /// not been polled yet therefore keeps the two counts apart, so waiting for them
+    /// to meet cannot observe a stream that could still publish.
     pub(crate) async fn assert_nothing_published(&self) {
-        self.wait_idle().await;
+        self.wait_until(
+            || self.settled_streams() == self.opened_streams(),
+            "every opened write stream to end",
+        )
+        .await;
         assert!(self.published().is_empty(), "nothing may be published");
     }
 
@@ -364,10 +409,11 @@ impl InMemoryRemoteCache {
         let readable = self.readable.lock().unwrap().clone()?;
         let key = (obj.storage_name.map(str::to_string), obj.path.to_string());
         let bytes = self.objects.lock().unwrap().get(&key)?.clone();
-        let CacheSlice::Data(range) = slice else {
-            return None;
-        };
-        let range = range.clone().unwrap_or(0..bytes.len() as u64);
+        let range = match slice {
+            CacheSlice::Metadata(range) | CacheSlice::Data(range) => range.clone(),
+            CacheSlice::Index(range) => Some(range.clone()),
+        }
+        .unwrap_or(0..bytes.len() as u64);
         if range.start < readable.start
             || range.end > readable.end
             || range.end > bytes.len() as u64
@@ -416,7 +462,7 @@ impl RemoteCache for InMemoryRemoteCache {
         slices: &[CacheSlice],
         _prefetch: &[CacheSlice],
     ) -> Vec<Option<Bytes>> {
-        self.queries.lock().unwrap().push(RemoteObjectInfo {
+        let object = RemoteObjectInfo {
             storage_name: obj.storage_name.map(str::to_string),
             path: obj.path.to_string(),
             file_size: obj.file_size,
@@ -424,6 +470,11 @@ impl RemoteCache for InMemoryRemoteCache {
             time_window_start: obj.time_window_start,
             logical_region_id: obj.logical_region_id,
             object_kind: obj.object_kind,
+        };
+        self.queries.lock().unwrap().push(object.clone());
+        self.reads.lock().unwrap().push(RemoteRead {
+            object,
+            slices: slices.to_vec(),
         });
         slices
             .iter()
@@ -488,6 +539,14 @@ impl RemoteCache for InMemoryRemoteCache {
         // published object.
         self.streams.lock().unwrap().push(recorded);
     }
+
+    fn note_write_stream_opened(&self, _object: &CacheObject<'_>) {
+        self.opened_streams.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn note_write_stream_closed(&self, _object: &CacheObject<'_>) {
+        self.settled_streams.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Returns the size a stream finished with, if it queued a `Finish` frame.
@@ -520,4 +579,34 @@ pub(crate) fn test_remote_object(path: &str, file_size: u64) -> RemoteObjectInfo
         logical_region_id: Some(store_api::storage::RegionId::new(1024, 2)),
         object_kind: ObjectKind::Parquet,
     }
+}
+
+/// Returns the identity of one Narthex part for tests.
+#[cfg(feature = "enterprise")]
+pub(crate) fn test_narthex_object(
+    path: &str,
+    file_size: u64,
+    object_kind: ObjectKind,
+) -> RemoteObjectInfo {
+    RemoteObjectInfo {
+        object_kind,
+        ..test_remote_object(path, file_size)
+    }
+}
+
+fn samples_tails_key(file_id: RegionFileId) -> SstDecodedMetaKey {
+    SstDecodedMetaKey::Narthex(MetadataIdentity::SamplesTails(file_id))
+}
+
+/// Caches a decoded metadata entry of a Narthex file.
+pub(crate) async fn put_narthex_meta(manager: &CacheManager, file_id: RegionFileId) {
+    let value = DecodedMeta::Narthex(DecodedValue::empty_directory(10)).into();
+    let cache = manager.sst_decoded_meta_cache.as_ref().unwrap();
+    cache.insert(samples_tails_key(file_id), value).await;
+}
+
+/// Returns whether the entry of [`put_narthex_meta`] is still cached.
+pub(crate) async fn has_narthex_meta(manager: &CacheManager, file_id: RegionFileId) -> bool {
+    let cache = manager.sst_decoded_meta_cache.as_ref().unwrap();
+    cache.get(&samples_tails_key(file_id)).await.is_some()
 }

@@ -94,6 +94,7 @@ fn store_config(ack_mode: AckMode) -> ObjectStoreWalConfig {
         storage_provider: String::new(),
         prefix: ROOT.to_string(),
         flush_interval: Duration::from_secs(3600),
+        durable_batch_wait: Duration::from_secs(3600),
         max_batch_bytes: ReadableSize(u64::MAX),
         ack_mode,
         ..Default::default()
@@ -1012,6 +1013,7 @@ async fn test_catchups_that_hand_nothing_over() {
     let mut env = TestEnv::with_prefix("object-store-wal-no-handoff").await;
     let config = ObjectStoreWalConfig {
         flush_interval: Duration::from_millis(10),
+        durable_batch_wait: Duration::from_millis(10),
         ..store_config(AckMode::Durable)
     };
     let open_store = |object_store: ObjectStore| {
@@ -1103,6 +1105,7 @@ async fn test_catchup_with_reported_entry_id_hands_the_region_over() {
     // Seals on its own, as a datanode's store does.
     let config = ObjectStoreWalConfig {
         flush_interval: Duration::from_millis(10),
+        durable_batch_wait: Duration::from_millis(10),
         ..store_config(AckMode::Durable)
     };
     let open_store = |object_store: ObjectStore| {

@@ -15,18 +15,18 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use arrow_schema::DataType;
 use common_function::scalars::json::json_get::{JsonGetWithType, parse_json_get_path};
-use datafusion::datasource::{DefaultTableSource, TableProvider, provider_as_source};
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, Result, plan_datafusion_err, plan_err};
 use datafusion_expr::{Expr, LogicalPlan, TableScan};
 use datafusion_optimizer::{OptimizerConfig, OptimizerRule};
 use datatypes::extension::json::is_json2_extension_type;
+use datatypes::schema::{STRING_DICTIONARY_TYPE, replace_single_json_leaf};
 use datatypes::types::json_type::{JsonNativeType, JsonObjectType};
 use jsonb::jsonpath::Path;
-use table::table::adapter::DfTableProviderAdapter;
 
-use crate::dummy_catalog::DummyTableProvider;
+use crate::optimizer::apply_scan_type_hint;
 
 /// Concretize (deduce) the expected JSON type from query.
 ///
@@ -110,10 +110,7 @@ fn apply_json_type_hint(
     mut scan: TableScan,
     hints: HashMap<Column, JsonNativeType>,
 ) -> Result<Transformed<LogicalPlan>> {
-    let Some(source) = scan.source.downcast_ref::<DefaultTableSource>() else {
-        return Ok(Transformed::no(LogicalPlan::TableScan(scan)));
-    };
-    let schema = source.table_provider.schema();
+    let schema = scan.source.schema();
     let mut json_types = HashMap::<String, JsonNativeType>::new();
     for (column, hint) in hints {
         if schema
@@ -127,23 +124,11 @@ fn apply_json_type_hint(
         return Ok(Transformed::no(LogicalPlan::TableScan(scan)));
     }
 
-    let provider: Arc<dyn TableProvider> =
-        if let Some(adapter) = source.table_provider.downcast_ref::<DummyTableProvider>() {
-            let adapter = adapter.clone_for_scan();
-            adapter.with_json_type_hint(json_types);
-            Arc::new(adapter)
-        } else if let Some(adapter) = source
-            .table_provider
-            .downcast_ref::<DfTableProviderAdapter>()
-        {
-            let adapter = adapter.clone_for_scan()?;
-            adapter.with_json_type_hint(json_types);
-            Arc::new(adapter)
-        } else {
-            return Ok(Transformed::no(LogicalPlan::TableScan(scan)));
-        };
-    scan.source = provider_as_source(provider);
-    Ok(Transformed::yes(LogicalPlan::TableScan(scan)))
+    let changed = apply_scan_type_hint(&mut scan, |p| p.with_json_type_hint(json_types))?;
+    Ok(Transformed::new_transformed(
+        LogicalPlan::TableScan(scan),
+        changed,
+    ))
 }
 
 fn collect_expr_hints(
@@ -179,6 +164,19 @@ fn projected_column(expr: &Expr) -> Option<&Column> {
         Expr::Alias(alias) => projected_column(&alias.expr),
         _ => None,
     }
+}
+
+/// Preserve the projected object shape while changing only the string leaf.
+pub(super) fn json_dictionary_hint(expr: &Expr) -> Result<Option<(&Column, DataType)>> {
+    let Some((root, hint @ JsonNativeType::Object(_))) = deduce_json_type(expr)? else {
+        return Ok(None);
+    };
+    Ok(replace_single_json_leaf(
+        &hint.as_arrow_type(),
+        &DataType::Utf8View,
+        &STRING_DICTIONARY_TYPE,
+    )
+    .map(|ty| (root, ty)))
 }
 
 fn deduce_json_type(expr: &Expr) -> Result<Option<(&Column, JsonNativeType)>> {
@@ -267,7 +265,7 @@ mod tests {
 
     use api::v1::SemanticType;
     use arrow_schema::DataType;
-    use datafusion::datasource::provider_as_source;
+    use datafusion::datasource::{DefaultTableSource, provider_as_source};
     use datafusion::functions_aggregate::expr_fn::count;
     use datafusion_common::{Column, ScalarValue};
     use datafusion_expr::expr::ScalarFunction;
@@ -280,6 +278,7 @@ mod tests {
     use store_api::storage::{ConcreteDataType, RegionId};
 
     use super::*;
+    use crate::dummy_catalog::DummyTableProvider;
     use crate::optimizer::test_util::{MetaRegionEngine, mock_table_provider};
 
     fn json_get_expr(base: Expr, path: Expr, with_type: Option<DataType>) -> Result<Expr> {
@@ -364,6 +363,44 @@ mod tests {
             Ok(TreeNodeRecursion::Continue)
         })?;
         Ok(hints)
+    }
+
+    #[test]
+    fn test_json_hint_preserves_physical_hint_and_is_idempotent() -> Result<()> {
+        let (provider, scan) = build_json2_scan()?;
+        let LogicalPlan::TableScan(mut scan) = scan.build()? else {
+            return plan_err!("expected a table scan");
+        };
+        let expr = json_get_expr(col("j"), path_expr("kind"), None)?;
+        let (_, ty) = json_dictionary_hint(&expr)?
+            .ok_or_else(|| plan_datafusion_err!("expected a dictionary hint"))?;
+        let hint = |scan: &mut TableScan| {
+            apply_scan_type_hint(scan, |p| p.with_physical_type_hint("j".into(), ty.clone()))
+        };
+        assert!(hint(&mut scan)?);
+        assert!(!hint(&mut scan)?);
+
+        let plan = LogicalPlanBuilder::from(LogicalPlan::TableScan(scan))
+            .project(vec![expr])?
+            .build()?;
+        let ctx = OptimizerContext::default();
+        let first = JsonTypeConcretizeRule.rewrite(plan, &ctx)?;
+        assert!(first.transformed);
+        let second = JsonTypeConcretizeRule.rewrite(first.data, &ctx)?;
+        assert!(!second.transformed);
+        let LogicalPlan::TableScan(scan) = second.data.inputs()[0] else {
+            return plan_err!("expected a table scan under projection");
+        };
+        let request = scan
+            .source
+            .downcast_ref::<DefaultTableSource>()
+            .and_then(|s| s.table_provider.downcast_ref::<DummyTableProvider>())
+            .ok_or_else(|| plan_datafusion_err!("expected a dummy provider"))?
+            .scan_request();
+        assert_eq!(request.physical_type_hints.get("j"), Some(&ty));
+        assert!(request.json_type_hint.contains_key("j"));
+        assert!(provider.scan_request().physical_type_hints.is_empty());
+        Ok(())
     }
 
     #[test]

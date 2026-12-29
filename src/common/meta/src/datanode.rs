@@ -35,12 +35,8 @@ pub const REGION_STATISTIC_KEY: &str = "__region_statistic";
 pub const REGION_STATS_HISTORY_TABLE_NAME: &str = "region_statistics_history";
 
 lazy_static! {
-    pub(crate) static ref DATANODE_LEASE_KEY_PATTERN: Regex =
-        Regex::new("^__meta_datanode_lease-([0-9]+)-([0-9]+)$").unwrap();
     static ref DATANODE_STAT_KEY_PATTERN: Regex =
         Regex::new(&format!("^{DATANODE_STAT_PREFIX}-([0-9]+)-([0-9]+)$")).unwrap();
-    static ref INACTIVE_REGION_KEY_PATTERN: Regex =
-        Regex::new("^__meta_inactive_region-([0-9]+)-([0-9]+)-([0-9]+)$").unwrap();
 }
 
 /// The key of the datanode stat in the storage.

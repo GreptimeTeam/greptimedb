@@ -50,7 +50,8 @@ use rstest_reuse::{self, apply};
 use store_api::metadata::ColumnMetadata;
 use store_api::region_request::{
     PathType, RegionBulkInsertsRequest, RegionCompactRequest, RegionCreateRequest,
-    RegionFlushRequest, RegionOpenRequest, RegionPutRequest, RegionRequirements,
+    RegionDeleteRequest, RegionFlushRequest, RegionOpenRequest, RegionPutRequest,
+    RegionRequirements,
 };
 use store_api::storage::RegionId;
 use tokio::sync::Notify;
@@ -59,11 +60,13 @@ use super::*;
 use crate::engine::listener::{CompactionListener, EventListener};
 use crate::region::version::VersionControlData;
 use crate::region_write_ctx::test_hooks::arm_bulk_install_barrier;
+use crate::test_util::sst_util::new_sparse_primary_key;
 use crate::test_util::{
     CreateRequestBuilder, LogStoreFactory, TestEnv, build_delete_rows_for_key, build_rows,
     build_rows_for_key, delete_rows, delete_rows_schema, flush_region, kafka_log_store_factory,
     multiple_log_store_factories, prepare_test_for_kafka_log_store, put_rows,
-    raft_engine_log_store_factory, reopen_region, rows_schema,
+    raft_engine_log_store_factory, reopen_region, rows_schema, sparse_metric_create_request,
+    sparse_metric_put,
 };
 
 #[tokio::test]
@@ -98,7 +101,7 @@ async fn test_engine_new_stop_with_format(flat_format: bool) {
         .await
         .unwrap_err();
     assert!(
-        matches!(err.status_code(), StatusCode::Internal),
+        matches!(err.status_code(), StatusCode::StorageUnavailable),
         "unexpected err: {err}"
     );
 }
@@ -792,6 +795,114 @@ async fn test_absent_and_invalid_columns_with_format(flat_format: bool) {
 }
 
 #[tokio::test]
+async fn test_sparse_put_rejects_null_time_index() {
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1, 1);
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Create(sparse_metric_create_request("flat")),
+        )
+        .await
+        .unwrap();
+    let metadata = engine.get_region(region_id).unwrap().metadata();
+    let key = new_sparse_primary_key(&["a"], &metadata, 10, 3);
+
+    // A put with a null time index, in the second column or swapped with the field.
+    let null_ts_put = |swap: bool| {
+        let RegionRequest::Put(mut put) = sparse_metric_put(key.clone(), 0, Some(1.0)) else {
+            unreachable!()
+        };
+        put.rows.rows[0].values[1].value_data = None;
+        if swap {
+            put.rows.schema.swap(1, 2);
+            put.rows.rows[0].values.swap(1, 2);
+        }
+        put
+    };
+    for (swap, reason) in [
+        (false, "column ts is not null but input has null"),
+        (true, "time index column ts in the second column"),
+    ] {
+        let err = engine
+            .handle_request(region_id, RegionRequest::Put(null_ts_put(swap)))
+            .await
+            .unwrap_err();
+        assert_eq!(StatusCode::InvalidArguments, err.status_code());
+        assert!(err.to_string().contains(reason), "{err}");
+    }
+
+    // A rejected put does not fail a valid one in the same worker batch.
+    let RegionRequest::Put(valid) = sparse_metric_put(key.clone(), 0, Some(1.0)) else {
+        unreachable!()
+    };
+    let mut responses = Arc::new(engine.clone())
+        .handle_batch_put_requests(vec![(region_id, null_ts_put(false)), (region_id, valid)]);
+    let (_, valid) = responses.pop().unwrap();
+    let (_, rejected) = responses.pop().unwrap();
+    assert_eq!(
+        StatusCode::InvalidArguments,
+        rejected.await.unwrap_err().status_code()
+    );
+    assert_eq!(1, valid.await.unwrap().affected_rows);
+
+    // A null field is still accepted.
+    engine
+        .handle_request(region_id, sparse_metric_put(key, 0, None))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn test_sparse_delete_rejects_invalid_time_index() {
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1, 1);
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Create(sparse_metric_create_request("flat")),
+        )
+        .await
+        .unwrap();
+    let metadata = engine.get_region(region_id).unwrap().metadata();
+    let key = new_sparse_primary_key(&["a"], &metadata, 10, 3);
+
+    // A delete carries the encoded primary key and the time index.
+    let RegionRequest::Put(put) = sparse_metric_put(key, 0, None) else {
+        unreachable!()
+    };
+    let mut rows = put.rows;
+    rows.schema.truncate(2);
+    rows.rows[0].values.truncate(2);
+
+    let mut null_ts = rows.clone();
+    null_ts.rows[0].values[1].value_data = None;
+    let mut misplaced_ts = rows;
+    misplaced_ts.schema.swap(0, 1);
+    misplaced_ts.rows[0].values.swap(0, 1);
+    for (rows, reason) in [
+        (null_ts, "column ts is not null but input has null"),
+        (misplaced_ts, "time index column ts in the second column"),
+    ] {
+        let err = engine
+            .handle_request(
+                region_id,
+                RegionRequest::Delete(RegionDeleteRequest {
+                    rows,
+                    hint: put.hint,
+                    partition_expr_version: None,
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(StatusCode::InvalidArguments, err.status_code());
+        assert!(err.to_string().contains(reason), "{err}");
+    }
+}
+
+#[tokio::test]
 async fn test_region_usage() {
     test_region_usage_with_format(false).await;
     test_region_usage_with_format(true).await;
@@ -1380,13 +1491,13 @@ async fn test_all_index_metas_list_all_types() {
     test_all_index_metas_list_all_types_with_format(false, r#"
 PuffinIndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(2000), index_type: "bloom_filter", target_type: "column", target_key: "1", target_json: "{\"column\":1}", blob_size: 751, meta_json: Some("{\"bloom\":{\"bloom_filter_size\":640,\"row_count\":20,\"rows_per_segment\":2,\"segment_count\":10}}"), node_id: None }
 PuffinIndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(2000), index_type: "fulltext_bloom", target_type: "column", target_key: "4", target_json: "{\"column\":4}", blob_size: 89, meta_json: Some("{\"bloom\":{\"bloom_filter_size\":64,\"row_count\":20,\"rows_per_segment\":4,\"segment_count\":5},\"fulltext\":{\"analyzer\":\"English\",\"bloom_version\":2,\"case_sensitive\":false}}"), node_id: None }
-PuffinIndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(2000), index_type: "fulltext_native", target_type: "column", target_key: "5", target_json: "{\"column\":5}", blob_size: 120, meta_json: Some("{\"fulltext\":{\"analyzer\":\"Chinese\",\"case_sensitive\":true}}"), node_id: None }
+PuffinIndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(2000), index_type: "fulltext_inverted", target_type: "column", target_key: "5", target_json: "{\"column\":5}", blob_size: 120, meta_json: Some("{\"fulltext\":{\"analyzer\":\"Chinese\",\"case_sensitive\":true}}"), node_id: None }
 PuffinIndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(2000), index_type: "inverted", target_type: "column", target_key: "1", target_json: "{\"column\":1}", blob_size: 518, meta_json: Some("{\"inverted\":{\"base_offset\":0,\"bitmap_type\":\"Roaring\",\"fst_size\":150,\"inverted_index_size\":518,\"null_bitmap_size\":8,\"relative_fst_offset\":368,\"relative_null_bitmap_offset\":0,\"segment_row_count\":1024,\"total_row_count\":20}}"), node_id: None }
 PuffinIndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(2000), index_type: "inverted", target_type: "column", target_key: "2", target_json: "{\"column\":2}", blob_size: 515, meta_json: Some("{\"inverted\":{\"base_offset\":0,\"bitmap_type\":\"Roaring\",\"fst_size\":147,\"inverted_index_size\":515,\"null_bitmap_size\":8,\"relative_fst_offset\":368,\"relative_null_bitmap_offset\":0,\"segment_row_count\":1024,\"total_row_count\":20}}"), node_id: None }"#).await;
     test_all_index_metas_list_all_types_with_format(true, r#"
 PuffinIndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(2000), index_type: "bloom_filter", target_type: "column", target_key: "1", target_json: "{\"column\":1}", blob_size: 751, meta_json: Some("{\"bloom\":{\"bloom_filter_size\":640,\"row_count\":20,\"rows_per_segment\":2,\"segment_count\":10}}"), node_id: None }
 PuffinIndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(2000), index_type: "fulltext_bloom", target_type: "column", target_key: "4", target_json: "{\"column\":4}", blob_size: 89, meta_json: Some("{\"bloom\":{\"bloom_filter_size\":64,\"row_count\":20,\"rows_per_segment\":4,\"segment_count\":5},\"fulltext\":{\"analyzer\":\"English\",\"bloom_version\":2,\"case_sensitive\":false}}"), node_id: None }
-PuffinIndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(2000), index_type: "fulltext_native", target_type: "column", target_key: "5", target_json: "{\"column\":5}", blob_size: 120, meta_json: Some("{\"fulltext\":{\"analyzer\":\"Chinese\",\"case_sensitive\":true}}"), node_id: None }
+PuffinIndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(2000), index_type: "fulltext_inverted", target_type: "column", target_key: "5", target_json: "{\"column\":5}", blob_size: 120, meta_json: Some("{\"fulltext\":{\"analyzer\":\"Chinese\",\"case_sensitive\":true}}"), node_id: None }
 PuffinIndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(2000), index_type: "inverted", target_type: "column", target_key: "1", target_json: "{\"column\":1}", blob_size: 518, meta_json: Some("{\"inverted\":{\"base_offset\":0,\"bitmap_type\":\"Roaring\",\"fst_size\":150,\"inverted_index_size\":518,\"null_bitmap_size\":8,\"relative_fst_offset\":368,\"relative_null_bitmap_offset\":0,\"segment_row_count\":1024,\"total_row_count\":20}}"), node_id: None }
 PuffinIndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(2000), index_type: "inverted", target_type: "column", target_key: "2", target_json: "{\"column\":2}", blob_size: 515, meta_json: Some("{\"inverted\":{\"base_offset\":0,\"bitmap_type\":\"Roaring\",\"fst_size\":147,\"inverted_index_size\":515,\"null_bitmap_size\":8,\"relative_fst_offset\":368,\"relative_null_bitmap_offset\":0,\"segment_row_count\":1024,\"total_row_count\":20}}"), node_id: None }"#).await;
 }
@@ -1537,9 +1648,6 @@ async fn test_all_index_metas_list_all_types_with_format(flat_format: bool, expe
         entry.index_file_path = entry.index_file_path.replace(&entry.file_id, "<file_id>");
         entry.file_id = "<file_id>".to_string();
         entry.index_file_size = entry.index_file_size.map(bucket_size);
-        if entry.index_type == "fulltext_tantivy" {
-            entry.blob_size = bucket_size(entry.blob_size);
-        }
         if let Some(meta_json) = entry.meta_json.as_mut()
             && let Ok(mut value) = serde_json::from_str::<serde_json::Value>(meta_json)
         {

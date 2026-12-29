@@ -34,6 +34,8 @@ mod handle_tail_replay;
 mod handle_truncate;
 mod handle_write;
 mod pending;
+#[cfg(test)]
+pub(crate) mod staging_binding_pause;
 
 #[cfg(test)]
 pub(crate) use handle_catchup::persist_backfilled_metadata_and_notify_if_fenced;
@@ -1285,7 +1287,7 @@ struct RegionWorkerLoop<S> {
     sender: Sender<WorkerRequestWithTime>,
     /// Request receiver.
     receiver: Receiver<WorkerRequestWithTime>,
-    /// Writes whose WAL append is in flight.
+    /// Writes that were submitted and are not applied yet.
     inflight_writes: InFlightWrites,
     /// WAL of the engine.
     wal: Wal<S>,

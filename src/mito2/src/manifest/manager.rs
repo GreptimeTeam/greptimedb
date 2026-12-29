@@ -404,41 +404,32 @@ impl RegionManifestManager {
         );
 
         let version = MIN_VERSION;
-        let mut manifest_builder = RegionManifestBuilder::new(file_metadata_interner.clone());
-        // set the initial metadata.
-        manifest_builder.apply_change(
-            version,
-            RegionChange {
-                metadata: metadata.clone(),
-                sst_format,
-                append_mode: Some(append_mode),
-            },
-        );
-        let manifest = manifest_builder.try_build()?;
         let region_id = metadata.region_id;
+        let change = RegionChange {
+            metadata,
+            sst_format,
+            append_mode: Some(append_mode),
+        };
+        let initial_edit = (flushed_entry_id > 0).then(|| RegionEdit {
+            flushed_entry_id: Some(flushed_entry_id),
+            ..Default::default()
+        });
+        // The in-memory manifest must match the persisted v0: a checkpoint built from it
+        // replaces v0 once later deltas are compacted.
+        let mut manifest_builder = RegionManifestBuilder::new(file_metadata_interner.clone());
+        manifest_builder.apply_change(version, change.clone());
+        if let Some(edit) = &initial_edit {
+            manifest_builder.apply_edit(version, edit.clone());
+        }
+        let manifest = manifest_builder.try_build()?;
 
         debug!(
             "Build region manifest in {}, manifest: {:?}",
             options.manifest_dir, manifest
         );
 
-        let mut actions = vec![RegionMetaAction::Change(RegionChange {
-            metadata,
-            sst_format,
-            append_mode: Some(append_mode),
-        })];
-        if flushed_entry_id > 0 {
-            actions.push(RegionMetaAction::Edit(RegionEdit {
-                files_to_add: vec![],
-                files_to_remove: vec![],
-                timestamp_ms: None,
-                compaction_time_window: None,
-                flushed_entry_id: Some(flushed_entry_id),
-                flushed_sequence: None,
-                committed_sequence: None,
-                ..Default::default()
-            }));
-        }
+        let mut actions = vec![RegionMetaAction::Change(change)];
+        actions.extend(initial_edit.map(RegionMetaAction::Edit));
 
         // Persist region change.
         let action_list = RegionMetaActionList::new(actions);
@@ -709,7 +700,7 @@ impl RegionManifestManager {
             .with_label_values(&["install_manifest_to"])
             .start_timer();
 
-        let last_version = self.last_version();
+        let mut last_version = self.last_version();
         let mut loaded_checkpoint = false;
         // Case 1: If the target version is less than the current version, return the current version.
         if last_version >= target_version {
@@ -746,7 +737,7 @@ impl RegionManifestManager {
                 "Manifests are not strict from {}, region: {}, tries to install the last checkpoint",
                 last_version, self.manifest.metadata.region_id
             );
-            let last_version = self.install_last_checkpoint().await?;
+            last_version = self.install_last_checkpoint().await?;
             loaded_checkpoint = true;
             // Case 2.1: If the installed checkpoint version is greater than or equal to the target version, return the last version.
             if last_version >= target_version {
@@ -1086,11 +1077,14 @@ impl RegionManifestManager {
         self.staged = StagedActions::default();
     }
 
+    /// A cancelled checkpoint can finish encoding but can no longer publish or clean up files.
+    pub(crate) fn try_cancel_pending_checkpoint(&self) -> bool {
+        self.checkpointer.try_cancel_before_publication()
+    }
+
     /// Cancels a checkpoint still in preparation and waits out any publication and cleanup.
     pub(crate) async fn cancel_pending_checkpoint(&mut self) {
-        // A cancelled encoder can finish in the background. It can no longer write or
-        // delete any object, so remap does not need to wait for it.
-        if !self.checkpointer.try_cancel_before_publication() {
+        if !self.try_cancel_pending_checkpoint() {
             self.wait_for_pending_checkpoint().await;
         }
     }

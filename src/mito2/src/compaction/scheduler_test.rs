@@ -130,6 +130,7 @@ fn picker_output_with_files(
             filter_deleted: false,
             flushed_sequence: 0,
             output_time_range: None,
+            unselected_ranges: None,
         }],
         expired_ssts,
         ..Default::default()
@@ -4128,6 +4129,7 @@ async fn test_compaction_tasks_partial_memory_admission() {
             std::ops::Bound::Included(Timestamp::new_millisecond(start)),
             std::ops::Bound::Excluded(Timestamp::new_millisecond(end)),
         ))),
+        unselected_ranges: None,
     };
     prepared.picker_output.outputs = vec![
         output(rejected.clone(), 0, 2000),

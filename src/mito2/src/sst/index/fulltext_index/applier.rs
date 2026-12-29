@@ -18,7 +18,9 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
 
-use common_base::range_read::RangeReader;
+use async_trait::async_trait;
+use bytes::Bytes;
+use common_base::range_read::{Metadata, RangeReader};
 use common_base::term_token::{extract_like_probes, extract_regex_probes, extract_term_probes};
 use common_telemetry::{tracing, warn};
 use datatypes::schema::{FulltextBackend, FulltextOptions};
@@ -36,6 +38,7 @@ use roaring::RoaringBitmap;
 use snafu::ResultExt;
 use store_api::metadata::RegionMetadata;
 use store_api::region_request::PathType;
+use store_api::storage::ColumnId;
 
 use crate::access_layer::{RegionFilePathFactory, WriteCachePathProvider};
 use crate::cache::file_cache::{FileCacheRef, FileType, IndexKey};
@@ -128,6 +131,29 @@ pub struct FulltextIndexApplier {
 }
 
 pub type FulltextIndexApplierRef = Arc<FulltextIndexApplier>;
+
+/// A native blob read directly or through the page cache.
+enum NativeSource<R> {
+    Direct(R),
+    Cached(CachedFulltextNativeReader<R>),
+}
+
+#[async_trait]
+impl<R: RangeReader> RangeReader for NativeSource<R> {
+    async fn metadata(&self) -> std::io::Result<Metadata> {
+        match self {
+            Self::Direct(reader) => reader.metadata().await,
+            Self::Cached(reader) => reader.metadata().await,
+        }
+    }
+
+    async fn read(&self, range: Range<u64>) -> std::io::Result<Bytes> {
+        match self {
+            Self::Direct(reader) => reader.read(range).await,
+            Self::Cached(reader) => reader.read(range).await,
+        }
+    }
+}
 
 impl FulltextIndexApplier {
     /// Creates a new `FulltextIndexApplier`.
@@ -404,35 +430,15 @@ impl FulltextIndexApplier {
         output: &mut [(usize, Vec<Range<usize>>)],
         metrics: Option<&mut FulltextIndexApplyMetrics>,
     ) -> Result<bool> {
-        let blob_key = format!("{INDEX_BLOB_TYPE_NATIVE}-{}", target.encode());
         // Files written before the native index, or whose data did not fit it,
         // have no such blob; they are scanned without pruning.
-        let Some((file_key, blob)) = self
-            .index_source
-            .blob(file_id, &blob_key, file_size_hint, metrics)
+        let Some(source) = self
+            .native_source(file_id, file_size_hint, target, metrics)
             .await?
         else {
             return Ok(false);
         };
-        let source = blob.reader().await.context(PuffinBuildReaderSnafu)?;
-        let rows = match &self.bloom_filter_index_cache {
-            Some(cache) => {
-                let blob_size = source
-                    .metadata()
-                    .await
-                    .context(MetadataSnafu)?
-                    .content_length;
-                let source = CachedFulltextNativeReader::new(
-                    file_key,
-                    target.clone(),
-                    blob_size,
-                    source,
-                    cache.clone(),
-                );
-                Self::native_rows(&source, file_rows, request).await
-            }
-            None => Self::native_rows(&source, file_rows, request).await,
-        };
+        let rows = Self::native_rows(&source, file_rows, request).await;
         let rows = match rows {
             Ok(Some(rows)) => rows,
             Ok(None) => return Ok(false),
@@ -446,6 +452,118 @@ impl FulltextIndexApplier {
         };
         intersect_rows(&rows, output);
         Ok(true)
+    }
+
+    /// Returns the rows of the file whose lowered text holds a term of every
+    /// clause and no negative term, or `None` when the file's postings can't
+    /// prove them.
+    pub async fn exact_term_rows(
+        &self,
+        file_id: RegionIndexId,
+        file_size_hint: Option<u64>,
+        file_rows: usize,
+        column_id: ColumnId,
+        clauses: &[Vec<String>],
+        negatives: &[String],
+    ) -> Result<Option<RoaringBitmap>> {
+        let target = IndexTarget::ColumnId(column_id);
+        let Some(source) = self
+            .native_source(file_id, file_size_hint, &target, None)
+            .await?
+        else {
+            return Ok(None);
+        };
+        match Self::native_term_rows(&source, file_rows, clauses, negatives).await {
+            Ok(rows) => Ok(rows),
+            Err(err) if is_invalid_native_index(&err) => {
+                warn!(err; "Ignore the invalid native fulltext index of {target:?} in {file_id}");
+                Ok(None)
+            }
+            Err(err) => Err(err).context(ApplyFulltextIndexSnafu),
+        }
+    }
+
+    async fn native_term_rows(
+        source: &impl RangeReader,
+        file_rows: usize,
+        clauses: &[Vec<String>],
+        negatives: &[String],
+    ) -> IndexResult<Option<RoaringBitmap>> {
+        let reader = NativeIndexReader::open(source, file_rows).await?;
+        // A case-sensitive file holds the original tokens; `lower(column)`
+        // would need every case variant of each term.
+        if reader.case_sensitive() {
+            return Ok(None);
+        }
+        // An unindexed term may be in rows its lookup misses.
+        if !clauses
+            .iter()
+            .flatten()
+            .chain(negatives)
+            .all(is_indexed_term)
+        {
+            return Ok(None);
+        }
+        let mut rows: Option<RoaringBitmap> = None;
+        for clause in clauses {
+            let mut hits = RoaringBitmap::new();
+            for term in clause {
+                hits |= reader.find(term).await?;
+            }
+            let hits = match rows.take() {
+                Some(rows) => rows & hits,
+                None => hits,
+            };
+            if hits.is_empty() {
+                return Ok(Some(hits));
+            }
+            rows = Some(hits);
+        }
+        // Without a positive clause the complement would include NULL rows.
+        let Some(mut rows) = rows else {
+            return Ok(None);
+        };
+        for term in negatives {
+            rows -= reader.find(term).await?;
+            if rows.is_empty() {
+                break;
+            }
+        }
+        Ok(Some(rows))
+    }
+
+    /// Opens the target's native blob, through the page cache when one is set.
+    async fn native_source(
+        &self,
+        file_id: RegionIndexId,
+        file_size_hint: Option<u64>,
+        target: &IndexTarget,
+        metrics: Option<&mut FulltextIndexApplyMetrics>,
+    ) -> Result<Option<NativeSource<impl RangeReader + use<>>>> {
+        let blob_key = format!("{INDEX_BLOB_TYPE_NATIVE}-{}", target.encode());
+        let Some((file_key, blob)) = self
+            .index_source
+            .blob(file_id, &blob_key, file_size_hint, metrics)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let source = blob.reader().await.context(PuffinBuildReaderSnafu)?;
+        let Some(cache) = &self.bloom_filter_index_cache else {
+            return Ok(Some(NativeSource::Direct(source)));
+        };
+        let blob_size = source
+            .metadata()
+            .await
+            .context(MetadataSnafu)?
+            .content_length;
+        Ok(Some(NativeSource::Cached(CachedFulltextNativeReader::new(
+            file_key,
+            target.clone(),
+            blob_size,
+            source,
+            cache.clone(),
+        ))))
     }
 
     /// Returns the rows that can satisfy `request`, or `None` if no part of it
@@ -949,6 +1067,77 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(rows.iter().collect::<Vec<_>>(), vec![0]);
+    }
+
+    #[tokio::test]
+    async fn test_native_term_rows() {
+        let rows = [
+            "ERROR disk full",
+            "error: terror",
+            "error_code=7",
+            "",
+            "warn disk",
+            "Error retry disk",
+        ];
+        let blob = |case_sensitive| {
+            let mut writer = NativeIndexWriter::new(case_sensitive, MAX_TERM_BUDGET);
+            for text in rows {
+                writer.push(text).unwrap();
+            }
+            writer.finish().unwrap()
+        };
+        let lowered = blob(false);
+        let term_rows = async |clauses: &[&[&str]], negatives: &[&str]| {
+            let clauses: Vec<Vec<String>> = clauses
+                .iter()
+                .map(|clause| clause.iter().map(|term| term.to_string()).collect())
+                .collect();
+            let negatives: Vec<String> = negatives.iter().map(|term| term.to_string()).collect();
+            FulltextIndexApplier::native_term_rows(&lowered, rows.len(), &clauses, &negatives)
+                .await
+                .unwrap()
+                .map(|rows| rows.iter().collect::<Vec<_>>())
+        };
+        assert_eq!(term_rows(&[&["error"]], &[]).await, Some(vec![0, 1, 2, 5]));
+        assert_eq!(
+            term_rows(&[&["error"], &["disk"]], &[]).await,
+            Some(vec![0, 5])
+        );
+        assert_eq!(term_rows(&[&["error"]], &["disk"]).await, Some(vec![1, 2]));
+        assert_eq!(
+            term_rows(&[&["error"]], &["retry", "full"]).await,
+            Some(vec![1, 2])
+        );
+        assert_eq!(term_rows(&[&["error"], &["warn"]], &[]).await, Some(vec![]));
+        assert_eq!(term_rows(&[&["missing"]], &["error"]).await, Some(vec![]));
+        assert_eq!(
+            term_rows(&[&["error"]], &["missing"]).await,
+            Some(vec![0, 1, 2, 5])
+        );
+        assert_eq!(term_rows(&[&["missing", "warn"]], &[]).await, Some(vec![4]));
+        assert_eq!(
+            term_rows(&[&["warn", "retry"], &["disk"]], &["full"]).await,
+            Some(vec![4, 5])
+        );
+        // The complement of a posting would also hold rows without text.
+        assert_eq!(term_rows(&[], &["error"]).await, None);
+        let long = "x".repeat(MAX_TERM_BYTES + 1);
+        let long = long.as_str();
+        assert_eq!(term_rows(&[&[long]], &[]).await, None);
+        assert_eq!(term_rows(&[&["error"]], &[long]).await, None);
+
+        let sensitive = blob(true);
+        assert_eq!(
+            FulltextIndexApplier::native_term_rows(
+                &sensitive,
+                rows.len(),
+                &[vec!["error".to_string()]],
+                &[]
+            )
+            .await
+            .unwrap(),
+            None
+        );
     }
 
     #[tokio::test]

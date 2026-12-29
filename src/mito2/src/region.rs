@@ -82,7 +82,7 @@ use crate::memtable::version::MemtableVersion;
 use crate::metrics::manifest_size::RegionManifestSizeMetric;
 use crate::region::options::RegionOptions;
 use crate::region::state::{AtomicRegionState, RoleTransition};
-use crate::region::version::{VersionControlRef, VersionRef};
+use crate::region::version::{NEW_REGION_IMPORT_SEQUENCE, VersionControlRef, VersionRef};
 use crate::request::{OnFailure, OptionOutputTx};
 use crate::sst::file::{FileHandle, FileMeta, FileMetaRef, FileTimeRange, RegionFileId, overlaps};
 use crate::sst::file_metadata::FileMetadataInternerRef;
@@ -354,6 +354,13 @@ pub type MitoRegionRef = Arc<MitoRegion>;
 pub(crate) struct StagingPartitionInfo {
     pub(crate) partition_directive: StagingPartitionDirective,
     pub(crate) partition_rule_version: u64,
+    /// Sequence of the files this staging imports. It is below the rows the region takes from
+    /// this staging entry on, or from its creation if it was created with the staged expression,
+    /// because those rows are newer than the imported ones.
+    /// `None` leaves the import to take the region's next sequence. That is for a region that
+    /// preserves row sequences: an exact sequence scan of it finds the imported files by a
+    /// sequence above its checkpoint.
+    pub(crate) import_sequence: Option<SequenceNumber>,
 }
 
 impl StagingPartitionInfo {
@@ -373,6 +380,7 @@ impl StagingPartitionInfo {
         Self {
             partition_directive,
             partition_rule_version,
+            import_sequence: None,
         }
     }
 }
@@ -814,8 +822,9 @@ impl MitoRegion {
     }
 
     /// Captures the mode that selects the manifest for this edit.
-    pub(crate) fn begin_edit(&self) -> Result<LeaderState> {
-        let (expected, editing) = if self.is_staging() {
+    pub(crate) fn begin_edit(&self, require_staging: bool) -> Result<LeaderState> {
+        let staging = require_staging || self.is_staging();
+        let (expected, editing) = if staging {
             (LeaderState::STAGING, LeaderState::EDITING_IN_STAGING)
         } else {
             (LeaderState::NORMAL, LeaderState::EDITING)
@@ -1065,11 +1074,11 @@ impl MitoRegion {
             }
         };
 
-        // The checkpoint task is taken under the lock after the state change, so every commit
+        // The state change fences new checkpoints under the lock, so every commit
         // that could start a checkpoint has registered it: a follower's commit starts none, and a
         // commit of a downgrading leader starts no checkpoint. The wait holds no lock, so the
         // worker and other users of the manifest are not blocked while the checkpoint finishes.
-        if wait_for_checkpoint {
+        if wait_for_checkpoint && !manager.try_cancel_pending_checkpoint() {
             let checkpoint_done = manager.pending_checkpoint_completion();
             drop(manager);
             checkpoint_done.await;
@@ -1209,7 +1218,24 @@ impl MitoRegion {
     /// EnteringStaging to Staging. The info goes first, so a staging region always has it.
     /// A role change may have left EnteringStaging after it cleared the info; the info is then
     /// cleared again, so it does not outlive the staging entry.
-    pub(crate) fn finish_entering_staging(&self, info: StagingPartitionInfo) -> Result<()> {
+    pub(crate) fn finish_entering_staging(&self, mut info: StagingPartitionInfo) -> Result<()> {
+        let current = self.version_control.current();
+        if !current.version.options.preserve_row_sequence
+            && let Some(staged_expr) = info.partition_expr()
+        {
+            let committed_expr = current.version.metadata.partition_expr.as_deref();
+            // A region created with the staged expression may have taken rows already, and left
+            // room below them. Otherwise the imported files go above the rows the region has.
+            info.import_sequence = if committed_expr == Some(staged_expr) {
+                Some(NEW_REGION_IMPORT_SEQUENCE)
+            } else {
+                // The import reports the error if the sequence is exhausted.
+                current.last_sequence.checked_add(1)
+            };
+            if let Some(sequence) = info.import_sequence {
+                self.version_control.update_last_sequence(sequence);
+            }
+        }
         self.manifest_ctx.set_staging_partition_info(info);
         self.compare_exchange_state(
             LeaderState::ENTERING_STAGING,
@@ -3984,7 +4010,7 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::edit(MitoRegion::begin_edit, RegionOperation::Edit)]
+    #[case::edit(|region: &MitoRegion| region.begin_edit(false), RegionOperation::Edit)]
     #[case::drop(MitoRegion::begin_drop, RegionOperation::Drop)]
     #[tokio::test]
     async fn test_operation_completion_preserves_mode_and_demotion(
@@ -4582,7 +4608,7 @@ mod tests {
         let region = build_test_region(&env).await;
         let ctx = &region.manifest_ctx;
         ctx.store_state_for_test(RegionState::Leader(LeaderState::STAGING));
-        let editing = region.begin_edit().unwrap();
+        let editing = region.begin_edit(false).unwrap();
         let add_file = |file_id| {
             RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
                 files_to_add: vec![
@@ -4635,7 +4661,7 @@ mod tests {
         let region = build_test_region(&env).await;
         let ctx = &region.manifest_ctx;
         ctx.store_state_for_test(RegionState::Leader(source));
-        let stale = region.begin_edit().unwrap();
+        let stale = region.begin_edit(false).unwrap();
         let current = RegionState::Leader(current);
         ctx.store_state_for_test(current);
         let actions =
@@ -4656,7 +4682,7 @@ mod tests {
     async fn test_compaction_update_manifest_allows_editing_state() {
         let env = SchedulerEnv::new().await;
         let region = build_test_region(&env).await;
-        region.begin_edit().unwrap();
+        region.begin_edit(false).unwrap();
 
         let file_id = FileId::random();
         let edit = RegionEdit {
@@ -4727,7 +4753,7 @@ mod tests {
         let (input_meta, metadata) = seed_series_index_input(&region).await;
         let input = FileHandle::new(input_meta.clone(), crate::test_util::new_noop_file_purger());
         let input_id = input.file_id();
-        region.begin_edit().unwrap();
+        region.begin_edit(false).unwrap();
         assert_eq!(region.state(), RegionState::Leader(LeaderState::EDITING));
         assert!(region.can_run_series_index_maintenance());
         assert!(!region.in_staging_session());
@@ -4793,7 +4819,7 @@ mod tests {
         region
             .manifest_ctx
             .store_state_for_test(RegionState::Leader(LeaderState::STAGING));
-        region.begin_edit().unwrap();
+        region.begin_edit(false).unwrap();
         assert_eq!(
             region.state(),
             RegionState::Leader(LeaderState::EDITING_IN_STAGING)
@@ -4856,7 +4882,7 @@ mod tests {
         stale_meta.file_size += 1;
         let stale_input = FileHandle::new(stale_meta, crate::test_util::new_noop_file_purger());
         let input_id = stale_input.file_id();
-        region.begin_edit().unwrap();
+        region.begin_edit(false).unwrap();
 
         let output = FileMeta {
             region_id: region.region_id,
