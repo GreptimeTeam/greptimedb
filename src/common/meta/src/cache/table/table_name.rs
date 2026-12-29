@@ -53,7 +53,7 @@ pub fn new_table_name_cache_with_concurrency(
     let init = init_factory(table_name_manager.clone());
 
     CacheContainer::new(name, cache, init, CacheIdent::table_name_key)
-        .with_shared_batch_initializer(
+        .with_cross_request_batch_initializer(
             Arc::new(move |names| {
                 let manager = table_name_manager.clone();
                 Box::pin(async move {
@@ -115,7 +115,7 @@ mod tests {
     use crate::kv_backend::txn::TxnService;
 
     #[tokio::test]
-    async fn test_shared_table_name_lookups_isolate_misses_and_decode_errors() {
+    async fn test_cross_request_table_name_lookups_isolate_misses_and_decode_errors() {
         use futures::future::BoxFuture;
         use tokio::sync::mpsc;
 
@@ -166,7 +166,9 @@ mod tests {
             assert!(futures::poll!(&mut first).is_pending());
             let (key, release) = points.recv().await.unwrap();
             // The first read saw no table. CREATE commits before the next lookup.
-            let mut waiter = Box::pin(cache.get(name("cpu")));
+            let cpu = name("cpu");
+            let names = [cpu.clone(), cpu];
+            let mut waiter = Box::pin(cache.get_many(&names));
             let mut bad = Box::pin(cache.get(name("bad")));
             let mut healthy = Box::pin(cache.get(name("mem")));
             assert!(futures::poll!(&mut waiter).is_pending());
@@ -199,7 +201,7 @@ mod tests {
                     more: false,
                 })
                 .unwrap();
-            assert_eq!(waiter.await.unwrap(), Some(43));
+            assert_eq!(waiter.await.unwrap(), [Some(43), Some(43)]);
         })
         .await
         .unwrap();

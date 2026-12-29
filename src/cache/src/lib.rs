@@ -16,6 +16,10 @@
 //! `GREPTIMEDB_<UPPERCASE_CACHE_NAME>_MAX_ENTRIES` (for example,
 //! `GREPTIMEDB_TABLE_INFO_CACHE_MAX_ENTRIES`). Missing, invalid or zero
 //! values keep the default of 65,536 entries per cache.
+//!
+//! `GREPTIMEDB_TABLE_NAME_CACHE_MAX_INFLIGHT_BATCHES` limits concurrent backend
+//! reads per table name cache. It accepts integers from 1 to 65,535 and defaults
+//! to 8 when unset or invalid.
 
 pub mod error;
 

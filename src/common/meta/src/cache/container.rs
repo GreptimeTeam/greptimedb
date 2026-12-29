@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod shared;
+mod cross_request;
 
 use std::borrow::Borrow;
 use std::collections::HashMap;
@@ -27,7 +27,7 @@ use moka::future::Cache;
 use moka::ops::compute::Op;
 use snafu::{OptionExt, ResultExt};
 
-use self::shared::{SharedBatchInitializer, SharedBatchLoader};
+use self::cross_request::{CrossRequestBatchInitializer, CrossRequestBatchLoader};
 use crate::cache_invalidator::{CacheInvalidator, Context};
 use crate::error::{self, Error, Result};
 use crate::instruction::CacheIdent;
@@ -125,24 +125,25 @@ where
         }
     }
 
-    /// Uses the supplied loader for [`get_many`](Self::get_many).
+    /// Batches misses within each [`get_many`](Self::get_many) call.
     pub fn with_batch_initializer(mut self, initializer: BatchInitializer<K, V>) -> Self {
-        self.batch_initializer = Some(BatchLoader::Local(initializer));
+        self.batch_initializer = Some(BatchLoader::RequestLocal(initializer));
         self
     }
 
-    /// Shares only the misses elected by Moka, keeping the same per-key
-    /// ordering with invalidation and retries as request-local loads.
-    pub(crate) fn with_shared_batch_initializer(
+    /// Batches misses across single-key and multi-key requests. Moka still
+    /// coordinates initialization, invalidation and retries for each key.
+    pub(crate) fn with_cross_request_batch_initializer(
         mut self,
-        initializer: SharedBatchInitializer<K, V>,
+        initializer: CrossRequestBatchInitializer<K, V>,
         concurrency: NonZeroU16,
     ) -> Self {
-        let shared = SharedBatchLoader::new(self.initializer.clone(), initializer, concurrency);
-        self.batch_initializer = Some(BatchLoader::Shared(shared.clone()));
+        let loader =
+            CrossRequestBatchLoader::new(self.initializer.clone(), initializer, concurrency);
+        self.batch_initializer = Some(BatchLoader::CrossRequest(loader.clone()));
         self.initializer = Arc::new(move |key| {
-            let shared = shared.clone();
-            Box::pin(async move { shared.load(key).await })
+            let loader = loader.clone();
+            Box::pin(async move { loader.load(key).await })
         });
         self
     }
@@ -281,7 +282,7 @@ where
             Err(Error::ValueNotExist { .. }) => Ok(None),
             // Shared RPC failures already carry the cache error for each caller.
             Err(err @ Error::GetCache { .. })
-                if matches!(self.batch_initializer, Some(BatchLoader::Shared(_))) =>
+                if matches!(self.batch_initializer, Some(BatchLoader::CrossRequest(_))) =>
             {
                 Err(err)
             }
@@ -329,7 +330,7 @@ where
         };
         let on_loaded = |(index, value)| values[index] = value;
         match batch_initializer {
-            BatchLoader::Local(load) => {
+            BatchLoader::RequestLocal(load) => {
                 batch::load(
                     |requests| loads(Self::queued_initializer(requests)),
                     |keys, replies| async move {
@@ -342,10 +343,10 @@ where
                 )
                 .await?
             }
-            BatchLoader::Shared(shared) => {
+            BatchLoader::CrossRequest(loader) => {
                 batch::load(
-                    |requests| loads(SharedBatchLoader::queued_initializer(requests)),
-                    |keys, replies| shared.submit(keys, replies),
+                    |requests| loads(CrossRequestBatchLoader::queued_initializer(requests)),
+                    |keys, replies| loader.submit(keys, replies),
                     on_loaded,
                 )
                 .await?
@@ -377,8 +378,8 @@ where
 type BatchResult<K, V> = std::result::Result<Arc<HashMap<K, V>>, Arc<Error>>;
 
 enum BatchLoader<K, V> {
-    Local(BatchInitializer<K, V>),
-    Shared(Arc<SharedBatchLoader<K, V>>),
+    RequestLocal(BatchInitializer<K, V>),
+    CrossRequest(Arc<CrossRequestBatchLoader<K, V>>),
 }
 
 #[cfg(test)]
@@ -887,7 +888,7 @@ mod tests {
         assert_eq!(cache.get_many(&[1]).await.unwrap(), [Some(20)]);
     }
 
-    fn ordered_batch(batch: BatchInitializer<u32, u32>) -> SharedBatchInitializer<u32, u32> {
+    fn ordered_batch(batch: BatchInitializer<u32, u32>) -> CrossRequestBatchInitializer<u32, u32> {
         Arc::new(move |keys| {
             let load = batch(keys.clone());
             Box::pin(async move {
@@ -900,7 +901,7 @@ mod tests {
         })
     }
 
-    fn shared_batch_cache(
+    fn cross_request_batch_cache(
         concurrency: u16,
     ) -> (
         CacheContainer<u32, u32, CacheIdent>,
@@ -913,13 +914,16 @@ mod tests {
             let load = point(vec![key]);
             Box::pin(async move { Ok(load.await?.remove(&key)) })
         }))
-        .with_shared_batch_initializer(ordered_batch(batch), NonZeroU16::new(concurrency).unwrap());
+        .with_cross_request_batch_initializer(
+            ordered_batch(batch),
+            NonZeroU16::new(concurrency).unwrap(),
+        );
         (cache, batches)
     }
 
     #[tokio::test]
-    async fn test_shared_batch_merges_waiters_and_limits_concurrency() {
-        let (cache, mut batches) = shared_batch_cache(1);
+    async fn test_cross_request_batch_merges_waiters_and_limits_concurrency() {
+        let (cache, mut batches) = cross_request_batch_cache(1);
         let mut first = Box::pin(cache.get(1));
         assert!(futures::poll!(&mut first).is_pending());
         let (keys, release) = batches.recv().await.unwrap();
@@ -942,8 +946,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_shared_batch_backpressure() {
-        let (cache, mut batches) = shared_batch_cache(1);
+    async fn test_cross_request_batch_backpressure() {
+        let (cache, mut batches) = cross_request_batch_cache(1);
         let mut first = Box::pin(cache.get(0));
         assert!(futures::poll!(&mut first).is_pending());
         let (_, release) = batches.recv().await.unwrap();
@@ -985,15 +989,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_shared_batch_error_and_epoch() {
-        let (cache, mut batches) = shared_batch_cache(2);
+    async fn test_cross_request_batch_error_and_epoch() {
+        let (cache, mut batches) = cross_request_batch_cache(2);
         let mut old = Box::pin(cache.get(1));
         assert!(futures::poll!(&mut old).is_pending());
         let (_, release) = batches.recv().await.unwrap();
         cache.invalidate_all().unwrap();
-        let mut new = Box::pin(cache.get_many(&[1]));
+        let mut new = Box::pin(cache.get_many(&[1, 2]));
         assert!(futures::poll!(&mut new).is_pending());
-        let (_, fail) = batches.recv().await.unwrap();
+        let (keys, fail) = batches.recv().await.unwrap();
+        assert_eq!(keys, [1, 2]);
         release.send(Ok(())).unwrap();
         assert_eq!(old.await.unwrap(), Some(1));
         let mut waiter = Box::pin(cache.get(1));
@@ -1016,8 +1021,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_shared_batch_cancellation_and_invalidation() {
-        let (cache, mut batches) = shared_batch_cache(1);
+    async fn test_cross_request_batch_cancellation_and_invalidation() {
+        let (cache, mut batches) = cross_request_batch_cache(1);
         let mut first = Box::pin(cache.get(1));
         assert!(futures::poll!(&mut first).is_pending());
         let (_, release) = batches.recv().await.unwrap();

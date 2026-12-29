@@ -1,6 +1,3 @@
-# Environment only: GREPTIMEDB_TABLE_NAME_CACHE_MAX_INFLIGHT_BATCHES=8 limits concurrent
-# table name reads per cache instance. Each batch reads up to 128 keys.
-
 ## The datanode identifier and should be unique in the cluster.
 ## @toml2docs:none-default
 node_id = 42

@@ -31,7 +31,7 @@ use crate::error::{self, Error, Result};
 const BATCH_SIZE: usize = 128;
 
 /// Returns one result per key in input order, or an error for the whole RPC.
-pub(crate) type SharedBatchInitializer<K, V> =
+pub(crate) type CrossRequestBatchInitializer<K, V> =
     Arc<dyn Fn(Vec<K>) -> BoxFuture<'static, Result<Vec<Result<Option<V>>>>> + Send + Sync>;
 
 type BatchReply<V> = oneshot::Sender<Result<Option<V>>>;
@@ -42,9 +42,9 @@ struct State<K, V> {
 }
 
 /// Only Moka's active initializers enqueue reads. Workers never access the cache.
-pub(super) struct SharedBatchLoader<K, V> {
+pub(super) struct CrossRequestBatchLoader<K, V> {
     point: Initializer<K, V>,
-    batch: SharedBatchInitializer<K, V>,
+    batch: CrossRequestBatchInitializer<K, V>,
     state: Mutex<State<K, V>>,
     slots: Semaphore,
     concurrency: usize,
@@ -52,7 +52,9 @@ pub(super) struct SharedBatchLoader<K, V> {
 
 // Reserve one worker slot for an uncontended read. If it is
 // cancelled, queued reads must still make progress even at concurrency one.
-struct InlineReadGuard<'a, K: Send + 'static, V: Send + 'static>(&'a Arc<SharedBatchLoader<K, V>>);
+struct InlineReadGuard<'a, K: Send + 'static, V: Send + 'static>(
+    &'a Arc<CrossRequestBatchLoader<K, V>>,
+);
 
 impl<K: Send + 'static, V: Send + 'static> Drop for InlineReadGuard<'_, K, V> {
     fn drop(&mut self) {
@@ -65,10 +67,10 @@ impl<K: Send + 'static, V: Send + 'static> Drop for InlineReadGuard<'_, K, V> {
     }
 }
 
-impl<K: Send + 'static, V: Send + 'static> SharedBatchLoader<K, V> {
+impl<K: Send + 'static, V: Send + 'static> CrossRequestBatchLoader<K, V> {
     pub(super) fn new(
         point: Initializer<K, V>,
-        batch: SharedBatchInitializer<K, V>,
+        batch: CrossRequestBatchInitializer<K, V>,
         concurrency: NonZeroU16,
     ) -> Arc<Self> {
         let concurrency = usize::from(concurrency.get());
