@@ -14,7 +14,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common_telemetry::{error, info, warn};
 use common_time::Timestamp;
@@ -26,7 +26,10 @@ use sqlx::{AssertSqlSafe, Connection, MySql, MySqlConnection, MySqlPool, MySqlTr
 use tokio::sync::{Mutex, MutexGuard, broadcast};
 use tokio::time::MissedTickBehavior;
 
-use crate::election::rds::{LEASE_SEP, Lease, RdsLeaderKey, parse_value_and_expire_time};
+use crate::election::rds::{
+    LEASE_SEP, LeaderDeadline, Lease, RdsLeaderKey, parse_value_and_expire_time,
+    watch_leader_deadline,
+};
 use crate::election::{
     Election, ElectionRef, LeaderChangeMessage, LeaderValue, MetasrvNodeInfo, listen_leader_change,
     send_leader_change_and_set_flags,
@@ -536,6 +539,7 @@ pub struct MySqlElection {
     leader_value: String,
     client: Mutex<ElectionMysqlClient>,
     is_leader: AtomicBool,
+    leader_deadline: LeaderDeadline,
     leader_infancy: AtomicBool,
     leader_watcher: broadcast::Sender<LeaderChangeMessage>,
     store_key_prefix: String,
@@ -560,6 +564,7 @@ impl MySqlElection {
             leader_value,
             client: Mutex::new(client),
             is_leader: AtomicBool::new(false),
+            leader_deadline: LeaderDeadline::new(),
             leader_infancy: AtomicBool::new(false),
             leader_watcher: tx,
             store_key_prefix,
@@ -587,7 +592,15 @@ impl Election for MySqlElection {
     type Leader = LeaderValue;
 
     fn is_leader(&self) -> bool {
-        self.is_leader.load(Ordering::Relaxed)
+        if !self.is_leader.load(Ordering::Acquire) {
+            return false;
+        }
+        if !self.leader_deadline.expired() {
+            return true;
+        }
+        warn!("Leader lease was not renewed before the local deadline, stepping down");
+        self.notify_step_down();
+        false
     }
 
     fn in_leader_infancy(&self) -> bool {
@@ -684,11 +697,13 @@ impl Election for MySqlElection {
     }
 
     async fn campaign(&self) -> Result<()> {
-        let mut keep_alive_interval = tokio::time::interval(self.meta_lease_ttl / 2);
-        keep_alive_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        loop {
-            self.do_campaign().await?;
-            keep_alive_interval.tick().await;
+        tokio::select! {
+            result = self.campaign_rounds() => result,
+            never = watch_leader_deadline(
+                &self.leader_deadline,
+                || self.is_leader(),
+                self.meta_lease_ttl / 2,
+            ) => match never {},
         }
     }
 
@@ -704,7 +719,7 @@ impl Election for MySqlElection {
     }
 
     async fn leader(&self) -> Result<Self::Leader> {
-        if self.is_leader.load(Ordering::Relaxed) {
+        if self.is_leader() {
             Ok(self.leader_value.as_bytes().into())
         } else {
             let key = self.election_key();
@@ -730,6 +745,15 @@ impl Election for MySqlElection {
 }
 
 impl MySqlElection {
+    async fn campaign_rounds(&self) -> Result<()> {
+        let mut keep_alive_interval = tokio::time::interval(self.meta_lease_ttl / 2);
+        keep_alive_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            self.do_campaign().await?;
+            keep_alive_interval.tick().await;
+        }
+    }
+
     /// Returns value, expire time and current time.
     async fn get_value_with_lease(
         &self,
@@ -876,7 +900,9 @@ impl MySqlElection {
                 .await?
         };
 
-        let is_leader = self.is_leader();
+        // Reads the flag, not `is_leader()`: a leader past its local deadline renews or
+        // steps down by the lease below.
+        let is_leader = self.is_leader.load(Ordering::Acquire);
         // If current leader value is the same as the leader value in the remote lease,
         // it means the current leader is still valid.
         let is_current_leader = lease
@@ -932,6 +958,7 @@ impl MySqlElection {
     /// Renew the lease
     async fn renew_lease(&self, mut executor: Executor<'_>, lease: Lease) -> Result<()> {
         let key = self.election_key();
+        let sent_at = Instant::now();
         self.update_value_with_lease(
             &key,
             &lease.origin,
@@ -941,8 +968,10 @@ impl MySqlElection {
         )
         .await?;
         executor.commit().await?;
+        self.leader_deadline
+            .renewed(sent_at, self.meta_lease_ttl.as_secs());
 
-        if !self.is_leader() {
+        if !self.is_leader.load(Ordering::Acquire) {
             let key = self.election_key();
             let leader_key = RdsLeaderKey {
                 name: self.leader_value.clone().into_bytes(),
@@ -981,6 +1010,11 @@ impl MySqlElection {
 
     /// Still consider itself as the leader locally but failed to acquire the lock. Step down without deleting the key.
     async fn step_down_without_lock(&self) -> Result<()> {
+        self.notify_step_down();
+        Ok(())
+    }
+
+    fn notify_step_down(&self) {
         let key = self.election_key().into_bytes();
         let leader_key = RdsLeaderKey {
             name: self.leader_value.clone().into_bytes(),
@@ -993,7 +1027,6 @@ impl MySqlElection {
             &self.leader_watcher,
             LeaderChangeMessage::StepDown(Arc::new(leader_key)),
         );
-        Ok(())
     }
 
     /// Elected as leader. The leader should put the key and notify the leader watcher.
@@ -1015,6 +1048,7 @@ impl MySqlElection {
             ElectionLeaderLeaseChangedSnafu
         );
         self.delete_value(&key, &mut executor).await?;
+        let sent_at = Instant::now();
         self.put_value_with_lease(
             &key,
             &self.leader_value,
@@ -1023,6 +1057,8 @@ impl MySqlElection {
         )
         .await?;
         executor.commit().await?;
+        self.leader_deadline
+            .renewed(sent_at, self.meta_lease_ttl.as_secs());
 
         send_leader_change_and_set_flags(
             &self.is_leader,
@@ -1164,6 +1200,7 @@ mod tests {
             leader_value: "test_leader".to_string(),
             client,
             is_leader: AtomicBool::new(false),
+            leader_deadline: LeaderDeadline::new(),
             leader_infancy: AtomicBool::new(true),
             leader_watcher: tx,
             store_key_prefix: uuid,
@@ -1266,6 +1303,7 @@ mod tests {
             leader_value,
             client,
             is_leader: AtomicBool::new(false),
+            leader_deadline: LeaderDeadline::new(),
             leader_infancy: AtomicBool::new(true),
             leader_watcher: tx,
             store_key_prefix,
@@ -1322,6 +1360,7 @@ mod tests {
             leader_value,
             client,
             is_leader: AtomicBool::new(false),
+            leader_deadline: LeaderDeadline::new(),
             leader_infancy: AtomicBool::new(true),
             leader_watcher: tx,
             store_key_prefix: uuid.clone(),
@@ -1387,6 +1426,7 @@ mod tests {
             leader_value: leader_value.clone(),
             client,
             is_leader: AtomicBool::new(false),
+            leader_deadline: LeaderDeadline::new(),
             leader_infancy: AtomicBool::new(true),
             leader_watcher: tx,
             store_key_prefix: uuid,
@@ -1426,6 +1466,7 @@ mod tests {
             leader_value: leader_value.clone(),
             client,
             is_leader: AtomicBool::new(false),
+            leader_deadline: LeaderDeadline::new(),
             leader_infancy: AtomicBool::new(true),
             leader_watcher: tx,
             store_key_prefix: uuid,
@@ -1483,6 +1524,7 @@ mod tests {
             leader_value: leader_value.clone(),
             client,
             is_leader: AtomicBool::new(false),
+            leader_deadline: LeaderDeadline::new(),
             leader_infancy: AtomicBool::new(true),
             leader_watcher: tx,
             store_key_prefix: uuid,
@@ -1575,6 +1617,7 @@ mod tests {
             leader_value: leader_value.clone(),
             client,
             is_leader: AtomicBool::new(false),
+            leader_deadline: LeaderDeadline::new(),
             leader_infancy: AtomicBool::new(true),
             leader_watcher: tx,
             store_key_prefix: uuid,
@@ -1762,6 +1805,7 @@ mod tests {
             leader_value,
             client,
             is_leader: AtomicBool::new(false),
+            leader_deadline: LeaderDeadline::new(),
             leader_infancy: AtomicBool::new(true),
             leader_watcher: tx,
             store_key_prefix: uuid,
@@ -1803,6 +1847,7 @@ mod tests {
             leader_value: "test_follower".to_string(),
             client: follower_client,
             is_leader: AtomicBool::new(false),
+            leader_deadline: LeaderDeadline::new(),
             leader_infancy: AtomicBool::new(true),
             leader_watcher: tx,
             store_key_prefix: uuid.clone(),
@@ -1820,6 +1865,7 @@ mod tests {
             leader_value: "test_leader".to_string(),
             client: leader_client,
             is_leader: AtomicBool::new(false),
+            leader_deadline: LeaderDeadline::new(),
             leader_infancy: AtomicBool::new(true),
             leader_watcher: tx,
             store_key_prefix: uuid,
@@ -2013,5 +2059,49 @@ mod tests {
         let sql = "SELECT CAST(@@session.wait_timeout AS UNSIGNED)";
         let rows = client.query(sqlx::query(sql), sql).await.unwrap();
         assert_eq!(rows[0].get::<u64, _>(0), 37);
+    }
+
+    #[tokio::test]
+    async fn test_leader_steps_down_at_local_deadline() {
+        maybe_skip_mysql_integration_test!();
+        let leader_value = "test_leader".to_string();
+        let table_name = "test_leader_local_deadline_greptime-metakv";
+        let meta_lease_ttl = Duration::from_secs(2);
+        let timeout = Duration::from_secs(10);
+        let client = create_mysql_client(Some(table_name), timeout, Duration::ZERO)
+            .await
+            .unwrap();
+        let (tx, mut rx) = broadcast::channel(100);
+        let election = MySqlElection {
+            leader_value: leader_value.clone(),
+            client,
+            is_leader: AtomicBool::new(false),
+            leader_deadline: LeaderDeadline::new(),
+            leader_infancy: AtomicBool::new(true),
+            leader_watcher: tx,
+            store_key_prefix: uuid::Uuid::new_v4().to_string(),
+            candidate_lease_ttl: timeout,
+            meta_lease_ttl,
+            sql_set: ElectionSqlFactory::new(table_name).build(),
+        };
+
+        election.elect_for_test(None).await.unwrap();
+        assert!(election.is_leader());
+        assert_matches!(rx.recv().await, Ok(LeaderChangeMessage::Elected(_)));
+
+        // A renewal moves the deadline past the one set at election.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        election.do_campaign().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(election.is_leader());
+        assert_matches!(rx.try_recv(), Err(broadcast::error::TryRecvError::Empty));
+
+        // No renewal: the node must stop acting as the leader before its lease expires on
+        // the server, without waiting for its next campaign round.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!election.is_leader());
+        assert_matches!(rx.recv().await, Ok(LeaderChangeMessage::StepDown(_)));
+
+        drop_table(&election.client, table_name).await;
     }
 }
