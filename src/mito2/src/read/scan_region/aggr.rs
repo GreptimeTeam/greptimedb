@@ -346,7 +346,7 @@ impl TermDecision {
         let files: Vec<_> = input
             .files
             .iter()
-            .filter(|file| has_column_fulltext_index(file, column_id))
+            .filter(|file| has_column_fulltext_index(file, column_id, terms.has_phrase()))
             .cloned()
             .collect();
         if files.is_empty() {
@@ -951,12 +951,13 @@ impl Classification {
 
 /// Only a whole-column index that records the native format version holds
 /// postings for the column. Manifests before per-column records list none.
-fn has_column_fulltext_index(file: &FileHandle, column_id: ColumnId) -> bool {
+fn has_column_fulltext_index(file: &FileHandle, column_id: ColumnId, positions: bool) -> bool {
     file.meta_ref().indexes.iter().any(|index| {
         index.column_id == column_id
             && index.json_path.is_none()
             && index.created_indexes.contains(&IndexType::FulltextIndex)
             && index.fulltext_bloom_version == FULLTEXT_NATIVE_VERSION
+            && (index.fulltext_positions || !positions)
     })
 }
 
@@ -989,6 +990,7 @@ fn classify(
     {
         return None;
     }
+    let needs_positions = filters.terms.as_ref().is_some_and(TermFormula::has_phrase);
     let term_column = match &filters.terms {
         Some(terms) => Some(
             input
@@ -1013,8 +1015,10 @@ fn classify(
         let candidate = file.num_rows() > 0
             && (input.append_mode || file.num_rows() == 1 || file.dedup_marker_trusted())
             && rows_satisfy_filters(input, &filters, file)
-            // Keep footer reads for files that may hold postings of the column.
-            && term_column.is_none_or(|column_id| has_column_fulltext_index(file, column_id));
+            // Keep footer reads for files whose postings may decide the terms.
+            && term_column.is_none_or(|column_id| {
+                has_column_fulltext_index(file, column_id, needs_positions)
+            });
         if !candidate && !allow_partial {
             return None;
         }
@@ -1267,17 +1271,20 @@ impl TermFormula {
         }
         // Only lowered native postings can count.
         let options = column.column_schema.fulltext_options().ok()??;
-        let has_phrase = self
-            .clauses
-            .iter()
-            .flatten()
-            .chain(&self.negatives)
-            .any(|term| !is_native_token(term));
         (options.enable
             && options.backend != FulltextBackend::Bloom
             && !options.case_sensitive
-            && (options.positions || !has_phrase))
-            .then_some(self)
+            && (options.positions || !self.has_phrase()))
+        .then_some(self)
+    }
+
+    /// Whether a term is a phrase, which only postings with positions decide.
+    fn has_phrase(&self) -> bool {
+        self.clauses
+            .iter()
+            .flatten()
+            .chain(&self.negatives)
+            .any(|term| !is_native_token(term))
     }
 }
 
@@ -2151,11 +2158,24 @@ mod tests {
             (vec![index(1, None, IndexType::FulltextIndex)], true),
         ] {
             assert_eq!(
-                has_column_fulltext_index(&with_indexes(indexes.clone()), 1),
+                has_column_fulltext_index(&with_indexes(indexes.clone()), 1, false),
                 expected,
                 "{indexes:?}"
             );
         }
+        // A phrase needs positions.
+        let mut positioned = index(1, None, IndexType::FulltextIndex);
+        assert!(!has_column_fulltext_index(
+            &with_indexes(vec![positioned.clone()]),
+            1,
+            true
+        ));
+        positioned.fulltext_positions = true;
+        assert!(has_column_fulltext_index(
+            &with_indexes(vec![positioned]),
+            1,
+            true
+        ));
     }
 
     #[tokio::test]

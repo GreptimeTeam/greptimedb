@@ -4429,16 +4429,13 @@ async fn test_metadata_aggr_phrase_in_mixed_files() {
     let Some(FileRows::Proven(decision)) = &selection.proven.file_rows else {
         unreachable!()
     };
-    let mut files = decision.files().to_vec();
-    files.sort_by_key(|file| file.time_range().0);
-    let mut rows = Vec::new();
-    for file in &files {
-        rows.push(decision.rows(file).await.map(|rows| rows.len()));
-    }
-    assert_eq!(rows, vec![None, Some(2)]);
+    // The file without positions is left to the residual part unread.
+    let [file] = decision.files() else {
+        unreachable!("{:?}", decision.files())
+    };
+    assert_eq!(decision.rows(file).await.map(|rows| rows.len()), Some(2));
 
-    // The count above cached that the first file can't decide the phrase; the
-    // rebuild that adds its positions must not be shadowed by that verdict.
+    // A rebuild adds positions to the first file, which then counts too.
     engine
         .handle_request(
             region_id,

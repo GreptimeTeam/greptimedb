@@ -80,12 +80,12 @@ SELECT count(*) FROM ft_phrase_idx WHERE matches_term(lower(msg), 'could not') A
 
 SELECT count(*) FROM ft_phrase_plain WHERE matches_term(lower(msg), 'could not') AND ts >= 5;
 
--- How postings decided the phrase: the file with positions is proven and the
--- file written before them is scanned.
+-- How postings decided the phrase: the file with positions is proven, and the
+-- file written before them is scanned without reading its postings.
 -- SQLNESS REPLACE (?s).*("term_count":\{[^}]*\}).* ${1}
 EXPLAIN ANALYZE VERBOSE SELECT count(*) FROM ft_phrase_idx WHERE matches_term(lower(msg), 'could not');
 
--- SQLNESS REPLACE (?s).*("term_files_proven":\d+,\s"term_rows_proven":\d+).*("term_files_residual":\d+).* ${1}_${2}
+-- SQLNESS REPLACE (?s).*("term_files_proven":\d+,\s"term_rows_proven":\d+).* ${1}
 EXPLAIN ANALYZE VERBOSE SELECT host, ts FROM ft_phrase_idx WHERE matches_term(lower(msg), 'could not') ORDER BY host, ts;
 
 -- Counts per host of a phrase.
