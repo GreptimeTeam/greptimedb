@@ -62,6 +62,13 @@ impl BloomPlan {
         let mut entries = Vec::new();
         for column in &context.metadata.column_metadatas {
             for (target, options) in BloomFilterIndexer::targets(column).map_err(BoxedError::new)? {
+                // Short-lived flush files stay readable without a remainder directory.
+                // Defer only this target, not whole-column or materialized-path Bloom filters.
+                if context.build_type == IndexBuildType::Flush
+                    && matches!(target, IndexTarget::JsonPathSet(_))
+                {
+                    continue;
+                }
                 entries.push(PlanEntry {
                     column_id: target_column_id(&target),
                     kind: IndexKind::Bloom,
