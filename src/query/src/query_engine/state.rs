@@ -752,26 +752,19 @@ impl QueryPlanner for DfQueryPlanner {
         logical_plan: &DfLogicalPlan,
         session: &dyn Session,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
-        let scoped_state =
-            session
-                .as_any()
-                .downcast_ref::<SessionState>()
-                .and_then(|session_state| {
-                    build_join_scan_bounds_query_scope(logical_plan, session_state).map(|scope| {
-                        let mut scoped_state = session_state.clone();
-                        scoped_state.config_mut().set_extension(scope);
-                        scoped_state
-                    })
-                });
-        let effective_session: &dyn Session = match &scoped_state {
-            Some(scoped_state) => scoped_state,
-            None => session,
-        };
-        let physical_plan = self
-            .physical_planner
-            .create_physical_plan(logical_plan, effective_session)
-            .await?;
-        Ok(physical_plan)
+        if let Some(session_state) = session.as_any().downcast_ref::<SessionState>()
+            && let Some(scope) = build_join_scan_bounds_query_scope(logical_plan, session_state)
+        {
+            let mut scoped_state = session_state.clone();
+            scoped_state.config_mut().set_extension(scope);
+            return self
+                .physical_planner
+                .create_physical_plan(logical_plan, &scoped_state)
+                .await;
+        }
+        self.physical_planner
+            .create_physical_plan(logical_plan, session)
+            .await
     }
 }
 
