@@ -925,9 +925,9 @@ impl MergeScanExec {
             ));
         }
         let (metric, scan_metric) = if share_metrics {
-            // Cloning `MergeScanMetric` keeps the shared max lock, so ready and
-            // finish times stay a maximum across concurrent segment partitions.
-            (self.metric.clone(), self.scan_metric.clone())
+            // Each segment has its own partition maximum for finish time, but
+            // contributes its increases to the template's shared total.
+            (self.metric.clone(), self.scan_metric.for_segment())
         } else {
             let metric = ExecutionPlanMetricsSet::new();
             let scan_metric = MergeScanMetric::new(&metric);
@@ -1802,9 +1802,14 @@ impl Drop for MergeScanExec {
         }
 
         let metrics = self.sub_stage_metrics.lock().unwrap();
-        for (region_id, region_metrics) in metrics.entries() {
-            let load = region_scan_load(&region_metrics);
-            report_region_query_load(query_load_region_id(region_id, &region_metrics), &load);
+        // This load report ignores watermarks, so it can borrow even incomplete segments.
+        for (region_id, region_metrics) in metrics
+            .own
+            .iter()
+            .chain(metrics.segments.iter().map(|(id, metrics)| (id, metrics)))
+        {
+            let load = region_scan_load(region_metrics);
+            report_region_query_load(query_load_region_id(*region_id, region_metrics), &load);
         }
     }
 }
@@ -1812,9 +1817,9 @@ impl Drop for MergeScanExec {
 /// Operator-level metrics shared by all output partitions.
 ///
 /// Partitions scan their regions concurrently, so the three times hold the slowest
-/// partition's value rather than DataFusion's default sum, which would read like wall
-/// clock but grow with the partition count. Per-partition values are in
-/// [`PartitionMetrics`] under `EXPLAIN ANALYZE VERBOSE`.
+/// partition's value rather than DataFusion's default sum. For segment scans,
+/// `finish_time` adds the slowest partition of each segment. Per-partition values
+/// are in [`PartitionMetrics`] under `EXPLAIN ANALYZE VERBOSE`.
 #[derive(Debug, Clone)]
 struct MergeScanMetric {
     /// Elapsed time till a partition got its first region stream.
@@ -1830,6 +1835,8 @@ struct MergeScanMetric {
     greptime_exec_cost: Gauge,
     /// Serializes the read-compare-add in [`Self::raise_to`]; `Time` has no atomic max.
     max_lock: Arc<Mutex<()>>,
+    /// Each segment contributes the increase in its own partition maximum to `finish_time`.
+    segment_finish_max: Option<Arc<Mutex<Duration>>>,
 }
 
 impl MergeScanMetric {
@@ -1841,7 +1848,14 @@ impl MergeScanMetric {
             output_rows: MetricBuilder::new(metric).output_rows(1),
             greptime_exec_cost: MetricBuilder::new(metric).gauge(GREPTIME_EXEC_READ_COST, 1),
             max_lock: Arc::default(),
+            segment_finish_max: None,
         }
+    }
+
+    fn for_segment(&self) -> Self {
+        let mut metric = self.clone();
+        metric.segment_finish_max = Some(Arc::default());
+        metric
     }
 
     fn record_ready(&self, elapsed: Duration) {
@@ -1853,7 +1867,15 @@ impl MergeScanMetric {
     }
 
     fn record_finish(&self, elapsed: Duration) {
-        self.raise_to(&self.finish_time, elapsed);
+        if let Some(segment_finish_max) = &self.segment_finish_max {
+            let mut current = segment_finish_max.lock().unwrap();
+            if elapsed > *current {
+                self.finish_time.add_duration(elapsed - *current);
+                *current = elapsed;
+            }
+        } else {
+            self.raise_to(&self.finish_time, elapsed);
+        }
     }
 
     fn raise_to(&self, time: &Time, elapsed: Duration) {
@@ -3215,6 +3237,37 @@ mod tests {
         assert_eq!(template.metrics().unwrap().output_rows(), Some(4));
     }
 
+    #[test]
+    fn segment_finish_times_sum_partition_maxima() {
+        let template = merge_scan_exec_with_sorted_input(2, 2);
+        let first = template
+            .with_segment_remote_input(template.remote_input().clone())
+            .unwrap();
+        let second = template
+            .with_segment_remote_input(template.remote_input().clone())
+            .unwrap();
+        let first_partition = first.scan_metric.clone();
+        let second_partition = second.scan_metric.clone();
+
+        first.scan_metric.record_finish(Duration::from_nanos(10));
+        first_partition.record_finish(Duration::from_nanos(4));
+        assert_eq!(template.scan_metric.finish_time.value(), 10);
+        second.scan_metric.record_finish(Duration::from_nanos(7));
+        assert_eq!(template.scan_metric.finish_time.value(), 17);
+        second_partition.record_finish(Duration::from_nanos(12));
+        assert_eq!(template.scan_metric.finish_time.value(), 22);
+        first_partition.record_finish(Duration::from_nanos(15));
+        assert_eq!(template.scan_metric.finish_time.value(), 27);
+
+        let fresh = template
+            .with_remote_input(template.remote_input().clone())
+            .unwrap();
+        fresh.scan_metric.record_finish(Duration::from_nanos(9));
+        fresh.scan_metric.record_finish(Duration::from_nanos(3));
+        assert_eq!(fresh.scan_metric.finish_time.value(), 9);
+        assert_eq!(template.scan_metric.finish_time.value(), 27);
+    }
+
     fn segment_metrics_with_watermark(
         plan: &str,
         region_id: RegionId,
@@ -3394,6 +3447,11 @@ mod tests {
         let second_segment = exec();
         let early_stopped_segment = exec();
 
+        template
+            .sub_stage_metrics
+            .lock()
+            .unwrap()
+            .insert(region_id, region_scan_metrics("own", 3, 2));
         first_segment
             .sub_stage_metrics
             .lock()
@@ -3430,11 +3488,11 @@ mod tests {
         drop(template);
         assert_eq!(
             REGION_QUERY_CPU_TIME.with_label_values(&labels).get(),
-            5 + 42 + 8
+            5 + 3 + 42 + 8
         );
         assert_eq!(
             REGION_QUERY_SCANNED_BYTES.with_label_values(&labels).get(),
-            4 + 24 + 6
+            4 + 2 + 24 + 6
         );
 
         let _ = REGION_QUERY_CPU_TIME.remove_label_values(&labels);
@@ -4435,7 +4493,10 @@ mod tests {
         handler: Arc<TestRegionQueryHandler>,
         target_partition: usize,
     ) -> MergeScanExec {
-        let plan = LogicalPlanBuilder::empty(true).build().unwrap();
+        let plan = LogicalPlan::EmptyRelation(datafusion_expr::logical_plan::EmptyRelation {
+            produce_one_row: false,
+            schema: Arc::new(expected_schema.clone().try_into().unwrap()),
+        });
         MergeScanExec::new(
             &SessionStateBuilder::new().build(),
             TableName::new("catalog", "schema", "table"),
@@ -4520,6 +4581,80 @@ mod tests {
                 nanos(name)
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn segment_finish_time_follows_executed_streams() {
+        let batch = || {
+            record_batch(
+                int64_schema(&["a", "b"]),
+                vec![
+                    Arc::new(Int64Vector::from_slice([11])) as _,
+                    Arc::new(Int64Vector::from_slice([12])) as _,
+                ],
+            )
+        };
+        let regions = (0..2).map(|n| RegionId::new(1024, n)).collect::<Vec<_>>();
+        let handler = TestRegionQueryHandler {
+            do_get_delay: Duration::from_secs(10),
+            ..TestRegionQueryHandler::new(regions.iter().map(|region_id| (*region_id, batch())))
+        };
+        let template =
+            merge_scan_exec_with_handler(regions, expected_int64_schema(), Arc::new(handler), 2);
+        let first = template
+            .with_segment_remote_input(template.remote_input().clone())
+            .unwrap();
+        let second = template
+            .with_segment_remote_input(template.remote_input().clone())
+            .unwrap();
+        let context = Arc::new(TaskContext::default());
+        let finish = || {
+            template
+                .metrics()
+                .unwrap()
+                .aggregate_by_name()
+                .sum_by_name("finish_time")
+                .unwrap()
+                .as_usize()
+        };
+
+        let mut slow = first.execute(0, context.clone()).unwrap();
+        let mut fast = first.execute(1, context.clone()).unwrap();
+        let mut slow_next = slow.next();
+        let mut fast_next = fast.next();
+        assert!(futures::poll!(&mut slow_next).is_pending());
+        assert!(futures::poll!(&mut fast_next).is_pending());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        drop(fast_next);
+        drop(fast);
+        assert_eq!(finish(), 2_000_000_000);
+        tokio::time::advance(Duration::from_secs(8)).await;
+        assert!(slow_next.await.unwrap().is_ok());
+        while let Some(batch) = slow.next().await {
+            batch.unwrap();
+        }
+        drop(slow);
+        assert_eq!(finish(), 10_000_000_000);
+
+        let mut cancelled = second.execute(0, context).unwrap();
+        let mut next = cancelled.next();
+        assert!(futures::poll!(&mut next).is_pending());
+        tokio::time::advance(Duration::from_secs(3)).await;
+        drop(next);
+        drop(cancelled);
+        assert_eq!(finish(), 13_000_000_000);
+
+        let fresh = template
+            .with_remote_input(template.remote_input().clone())
+            .unwrap();
+        let mut ordinary = fresh.execute(0, Arc::new(TaskContext::default())).unwrap();
+        let mut next = ordinary.next();
+        assert!(futures::poll!(&mut next).is_pending());
+        tokio::time::advance(Duration::from_secs(4)).await;
+        drop(next);
+        drop(ordinary);
+        assert_eq!(fresh.scan_metric.finish_time.value(), 4_000_000_000);
+        assert_eq!(finish(), 13_000_000_000);
     }
 
     #[tokio::test(start_paused = true)]
