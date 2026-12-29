@@ -214,6 +214,17 @@ impl TableInfoManager {
             .transpose()
     }
 
+    pub(crate) async fn batch_get_results(
+        &self,
+        ids: &[TableId],
+    ) -> Result<impl Iterator<Item = Result<Option<TableInfoValue>>> + use<>> {
+        let keys = ids
+            .iter()
+            .map(|id| TableInfoKey::new(*id).to_bytes())
+            .collect();
+        super::batch_get_results(&self.kv_backend, keys).await
+    }
+
     pub async fn batch_get(
         &self,
         table_ids: &[TableId],

@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
 use std::fmt::Display;
 use std::sync::Arc;
 
@@ -29,7 +28,7 @@ use crate::kv_backend::KvBackendRef;
 use crate::kv_backend::txn::{Txn, TxnOp};
 use crate::range_stream::{DEFAULT_PAGE_SIZE, PaginationStream};
 use crate::rpc::KeyValue;
-use crate::rpc::store::{BatchGetRequest, RangeRequest};
+use crate::rpc::store::RangeRequest;
 
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
 pub struct TableNameKey<'a> {
@@ -238,18 +237,7 @@ impl TableNameManager {
             .into_iter()
             .map(|key| key.to_bytes())
             .collect::<Vec<_>>();
-        let req = BatchGetRequest::new().with_keys(raw_keys.clone());
-        let res = self.kv_backend.batch_get(req).await?;
-        let kvs = res
-            .kvs
-            .into_iter()
-            .map(|kv| (kv.key, kv.value))
-            .collect::<HashMap<_, _>>();
-        Ok(raw_keys.into_iter().map(move |key| {
-            kvs.get(&key)
-                .map(|v| TableNameValue::try_from_raw_value(v))
-                .transpose()
-        }))
+        super::batch_get_results(&self.kv_backend, raw_keys).await
     }
 
     pub async fn exists(&self, key: TableNameKey<'_>) -> Result<bool> {

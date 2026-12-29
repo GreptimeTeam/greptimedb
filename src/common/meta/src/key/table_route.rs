@@ -22,8 +22,8 @@ use store_api::storage::{MAX_REGION_SEQ, RegionId, RegionNumber};
 use table::metadata::TableId;
 
 use crate::error::{
-    InvalidMetadataSnafu, MetadataCorruptionSnafu, Result, SerdeJsonSnafu, TableRouteNotFoundSnafu,
-    UnexpectedLogicalRouteTableSnafu,
+    BatchRequestSnafu, Error, InvalidMetadataSnafu, MetadataCorruptionSnafu, Result,
+    SerdeJsonSnafu, TableRouteNotFoundSnafu, UnexpectedLogicalRouteTableSnafu,
 };
 use crate::key::node_address::{NodeAddressKey, NodeAddressValue};
 use crate::key::txn_helper::TxnOpGetResponseSet;
@@ -730,6 +730,37 @@ impl TableRouteStorage {
             .collect())
     }
 
+    /// Decode routes independently and resolve shared peers in one more read.
+    /// A malformed peer affects only the routes that refer to it.
+    pub(crate) async fn batch_get_results(
+        &self,
+        ids: &[TableId],
+    ) -> Result<impl Iterator<Item = Result<Option<TableRouteValue>>> + use<>> {
+        let keys = ids
+            .iter()
+            .map(|id| TableRouteKey::new(*id).to_bytes())
+            .collect();
+        let routes = super::batch_get_results::<TableRouteValue>(&self.kv_backend, keys)
+            .await?
+            .collect::<Vec<_>>();
+        let keys = routes
+            .iter()
+            .flatten()
+            .flatten()
+            .flat_map(extract_address_keys)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let addresses = self.get_node_addresses(keys).await?;
+        Ok(routes.into_iter().map(move |result| {
+            let mut route = result?;
+            if let Some(value) = &mut route {
+                set_addresses(&addresses, value)?;
+            }
+            Ok(route)
+        }))
+    }
+
     /// Returns batch of [`TableRouteValue`] wrapped with [`DeserializedValueWithBytes`].
     ///
     /// The return value is a vector of [`Option<DeserializedValueWithBytes<TableRouteValue>>`].
@@ -815,10 +846,7 @@ impl TableRouteStorage {
         set_addresses_for_region_routes(&node_addrs, region_routes)
     }
 
-    async fn get_node_addresses(
-        &self,
-        keys: Vec<Vec<u8>>,
-    ) -> Result<HashMap<u64, NodeAddressValue>> {
+    async fn get_node_addresses(&self, keys: Vec<Vec<u8>>) -> Result<NodeAddresses> {
         if keys.is_empty() {
             return Ok(HashMap::default());
         }
@@ -830,26 +858,31 @@ impl TableRouteStorage {
             .into_iter()
             .map(|kv| {
                 let node_id = NodeAddressKey::from_bytes(&kv.key)?.node_id;
-                let node_addr = NodeAddressValue::try_from_raw_value(&kv.value)?;
+                let node_addr = NodeAddressValue::try_from_raw_value(&kv.value).map_err(Arc::new);
                 Ok((node_id, node_addr))
             })
             .collect()
     }
 }
 
+type NodeAddresses = HashMap<u64, std::result::Result<NodeAddressValue, Arc<Error>>>;
+
 fn set_addresses_for_region_routes(
-    node_addrs: &HashMap<u64, NodeAddressValue>,
+    node_addrs: &NodeAddresses,
     region_routes: &mut [RegionRoute],
 ) -> Result<()> {
     for region_route in region_routes {
-        if let Some(leader) = &mut region_route.leader_peer
-            && let Some(node_addr) = node_addrs.get(&leader.id)
+        for peer in region_route
+            .leader_peer
+            .iter_mut()
+            .chain(&mut region_route.follower_peers)
         {
-            leader.addr = node_addr.peer.addr.clone();
-        }
-        for follower in &mut region_route.follower_peers {
-            if let Some(node_addr) = node_addrs.get(&follower.id) {
-                follower.addr = node_addr.peer.addr.clone();
+            if let Some(address) = node_addrs.get(&peer.id) {
+                let address = address
+                    .as_ref()
+                    .map_err(Arc::clone)
+                    .context(BatchRequestSnafu)?;
+                peer.addr.clone_from(&address.peer.addr);
             }
         }
     }
@@ -857,10 +890,7 @@ fn set_addresses_for_region_routes(
     Ok(())
 }
 
-fn set_addresses(
-    node_addrs: &HashMap<u64, NodeAddressValue>,
-    table_route: &mut TableRouteValue,
-) -> Result<()> {
+fn set_addresses(node_addrs: &NodeAddresses, table_route: &mut TableRouteValue) -> Result<()> {
     let TableRouteValue::Physical(physical_table_route) = table_route else {
         return Ok(());
     };
@@ -1221,6 +1251,57 @@ mod tests {
             )
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn test_batch_get_results_isolates_route_and_peer_errors() {
+        let kv = Arc::new(MemoryKvBackend::default());
+        let storage = TableRouteStorage::new(kv.clone());
+        let route = |id| {
+            TableRouteValue::physical(vec![RegionRoute {
+                leader_peer: Some(Peer::empty(id)),
+                ..Default::default()
+            }])
+        };
+        let peer = Peer {
+            id: 1,
+            addr: "new-leader".into(),
+        };
+        for (key, value) in [
+            (
+                TableRouteKey::new(10).to_bytes(),
+                route(1).try_as_raw_value().unwrap(),
+            ),
+            (
+                TableRouteKey::new(11).to_bytes(),
+                route(2).try_as_raw_value().unwrap(),
+            ),
+            (TableRouteKey::new(12).to_bytes(), vec![0xff]),
+            (
+                NodeAddressKey::with_datanode(1).to_bytes(),
+                NodeAddressValue { peer: peer.clone() }
+                    .try_as_raw_value()
+                    .unwrap(),
+            ),
+            (NodeAddressKey::with_datanode(2).to_bytes(), vec![0xff]),
+        ] {
+            kv.put(PutRequest {
+                key,
+                value,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        }
+        let mut results = storage.batch_get_results(&[12, 11, 13, 10]).await.unwrap();
+        assert!(results.next().unwrap().is_err());
+        assert!(results.next().unwrap().is_err());
+        assert!(results.next().unwrap().unwrap().is_none());
+        let healthy = results.next().unwrap().unwrap().unwrap();
+        let TableRouteValue::Physical(physical) = healthy else {
+            panic!("expected physical route")
+        };
+        assert_eq!(physical.region_routes[0].leader_peer, Some(peer));
     }
 
     #[tokio::test]

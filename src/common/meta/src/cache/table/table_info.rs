@@ -39,19 +39,22 @@ pub fn new_table_info_cache(
     let table_info_manager = Arc::new(TableInfoManager::new(kv_backend));
     let init = init_factory(table_info_manager.clone());
 
-    CacheContainer::new(name, cache, init, CacheIdent::table_id_key).with_batch_initializer(
-        Arc::new(move |ids| {
-            let manager = table_info_manager.clone();
-            Box::pin(async move {
-                Ok(manager
-                    .batch_get(&ids)
-                    .await?
-                    .into_iter()
-                    .map(|(id, value)| (id, Arc::new(value.table_info)))
-                    .collect())
-            })
-        }),
-    )
+    CacheContainer::new(name, cache, init, CacheIdent::table_id_key)
+        .with_cross_request_batch_initializer(
+            Arc::new(move |ids| {
+                let manager = table_info_manager.clone();
+                Box::pin(async move {
+                    Ok(manager
+                        .batch_get_results(&ids)
+                        .await?
+                        .map(|result| {
+                            result.map(|value| value.map(|value| Arc::new(value.table_info)))
+                        })
+                        .collect())
+                })
+            }),
+            super::DEFAULT_BATCH_CONCURRENCY,
+        )
 }
 
 fn init_factory(table_info_manager: TableInfoManagerRef) -> Initializer<TableId, Arc<TableInfo>> {
@@ -82,6 +85,43 @@ mod tests {
     use crate::key::TableMetadataManager;
     use crate::key::table_route::TableRouteValue;
     use crate::kv_backend::memory::MemoryKvBackend;
+
+    #[tokio::test]
+    async fn test_table_info_batch_isolates_decode_errors() {
+        use crate::key::table_info::{TableInfoKey, TableInfoValue};
+        use crate::key::{MetadataKey, MetadataValue};
+        use crate::kv_backend::KvBackend;
+        use crate::rpc::store::PutRequest;
+
+        let kv = Arc::new(MemoryKvBackend::default());
+        let info = test_create_table_task("cpu", 1024).table_info;
+        let value = TableInfoValue::new(info.clone())
+            .try_as_raw_value()
+            .unwrap();
+        for (id, value) in [(1024, value), (1025, vec![0xff])] {
+            kv.put(PutRequest {
+                key: TableInfoKey::new(id).to_bytes(),
+                value,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        }
+
+        let manager = TableInfoManager::new(kv.clone());
+        let mut results = manager
+            .batch_get_results(&[1025, 1026, 1024])
+            .await
+            .unwrap();
+        assert!(results.next().unwrap().is_err());
+        assert!(results.next().unwrap().unwrap().is_none());
+        assert_eq!(results.next().unwrap().unwrap().unwrap().table_info, info);
+
+        let cache = new_table_info_cache("test".into(), Cache::new(8), kv);
+        let values = cache.get_many(&[1026, 1024, 1024]).await.unwrap();
+        let info = Arc::new(info);
+        assert_eq!(values, vec![None, Some(info.clone()), Some(info)]);
+    }
 
     #[tokio::test]
     async fn test_schema_after_alter() {

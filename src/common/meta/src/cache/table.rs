@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::num::NonZeroU16;
+
+const DEFAULT_BATCH_CONCURRENCY: NonZeroU16 = NonZeroU16::new(8).unwrap();
+
 mod schema;
 mod table_info;
 mod table_name;
