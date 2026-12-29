@@ -22,14 +22,17 @@ use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_expr::Expr;
 use index::bloom_filter::applier::InListPredicate;
 use index::inverted_index::search::predicate::{Predicate, RangePredicate};
+use index::json_path::OwnedDirectory;
 use index::target::IndexTarget;
 use prometheus::IntGauge;
+use puffin::puffin_manager::file_key::PuffinFileKey;
 use snafu::IntoError;
-use store_api::storage::FileId;
+use store_api::storage::{ColumnId, FileId};
 
 use crate::error::{Error, Result, ScanSeriesSnafu};
 use crate::metrics::{CACHE_BYTES, CACHE_EVICTION, CACHE_HIT, CACHE_MISS, cache_loading_metrics};
 use crate::series_index::columnar::reader::{Decoded, DecodedProjection};
+use crate::sst::file::RegionIndexId;
 use crate::sst::index::fulltext_index::applier::builder::{
     FulltextLike, FulltextRegex, FulltextRequest, FulltextTerm, OrBranch, OrBranchLeaf,
 };
@@ -48,9 +51,19 @@ pub(crate) struct SeriesIndexKey {
     pub(crate) offset: u64,
 }
 
+/// The storage scope, physical path and generation identify the immutable Puffin.
+/// Row count is part of the identity because a cache hit bypasses header checks.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct PathDirectoryKey {
+    pub(crate) file: PuffinFileKey<RegionIndexId>,
+    pub(crate) column: ColumnId,
+    pub(crate) rows: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum IndexResultKey {
     Parquet(PredicateKey, FileId),
+    JsonPath(Arc<PathDirectoryKey>),
     SeriesColumn(SeriesIndexKey),
     SeriesBlock(SeriesIndexKey),
 }
@@ -59,6 +72,7 @@ impl IndexResultKey {
     fn metric_type(&self) -> &'static str {
         match self {
             Self::Parquet(..) => INDEX_RESULT_TYPE,
+            Self::JsonPath(_) => "index_result_json_path",
             Self::SeriesColumn(_) => SERIES_COLUMN_TYPE,
             Self::SeriesBlock(_) => SERIES_BLOCK_TYPE,
         }
@@ -67,6 +81,7 @@ impl IndexResultKey {
 
 enum IndexResultValue {
     Parquet(Arc<RowGroupSelection>),
+    JsonPath(Arc<OwnedDirectory>),
     SeriesColumn(Arc<Decoded>),
     SeriesBlock(Arc<DecodedProjection>),
 }
@@ -160,6 +175,38 @@ impl IndexResultCache {
         Some(result.clone())
     }
 
+    pub(crate) async fn path_directory(
+        &self,
+        key: &Arc<PathDirectoryKey>,
+    ) -> Option<Arc<OwnedDirectory>> {
+        let entry = self.lookup(&IndexResultKey::JsonPath(key.clone())).await?;
+        let IndexResultValue::JsonPath(directory) = &entry.value else {
+            unreachable!("path key contains a different payload");
+        };
+        Some(directory.clone())
+    }
+
+    pub(crate) async fn put_path_directory(
+        &self,
+        key: Arc<PathDirectoryKey>,
+        directory: Arc<OwnedDirectory>,
+    ) {
+        let retained = ENTRY_OVERHEAD
+            .saturating_add(size_of::<PathDirectoryKey>())
+            .saturating_add(key.file.estimated_size())
+            .saturating_add(4 * size_of::<usize>())
+            .saturating_add(directory.memory_usage());
+        let Ok(weight) = u32::try_from(retained) else {
+            return;
+        };
+        if !directory.has_postings() || u64::from(weight) > self.cache.capacity() {
+            return;
+        }
+        let key = IndexResultKey::JsonPath(key);
+        let entry = IndexResultEntry::new(&key, IndexResultValue::JsonPath(directory), weight);
+        self.cache.insert(key, entry).await;
+    }
+
     /// Loads a decoded column in the calling scan and shares it with concurrent readers.
     pub(crate) async fn load_series_column(
         &self,
@@ -215,11 +262,12 @@ impl IndexResultCache {
         self.cache.run_pending_tasks().await;
     }
 
-    /// Removes cached Parquet results for the given file.
+    /// Removes cached Parquet results and all path directory generations for this file.
     pub fn invalidate_file(&self, file_id: FileId) {
         self.cache
             .invalidate_if(move |key, _| {
                 matches!(key, IndexResultKey::Parquet(_, cached) if *cached == file_id)
+                    || matches!(key, IndexResultKey::JsonPath(key) if key.file.handle().file_id() == file_id)
             })
             .expect("cache should support invalidation closures");
     }
