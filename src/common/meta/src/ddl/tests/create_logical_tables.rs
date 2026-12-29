@@ -382,6 +382,89 @@ async fn test_physical_cache_invalidation_after_logical_create_attempt() {
 }
 
 #[tokio::test]
+async fn test_create_metadata_skips_unchanged_physical_catalog() {
+    let columns = test_column_metadatas(&["cpu", "host"]);
+    let (tx, _rx) = mpsc::channel(8);
+    let handler =
+        DatanodeWatcher::new(tx).with_handler(make_creates_request_handler(columns.clone()));
+    let mut ddl = new_ddl_context(Arc::new(MockDatanodeManager::new(handler)));
+    let id = crate::ddl::test_util::create_physical_table(&ddl, "phy").await;
+
+    // A previous logical CREATE installed every requested tag on the physical catalog.
+    let manager = ddl.table_metadata_manager.clone();
+    let current = manager.table_info_manager().get(id).await.unwrap().unwrap();
+    let new_table_info = crate::ddl::utils::raw_table_info::build_new_physical_table_info(
+        current.table_info.clone(),
+        &columns,
+    );
+    let mut value = current.update(new_table_info);
+    value.column_ids_verified = true;
+    manager
+        .update_table_info_value(&current, None, value)
+        .await
+        .unwrap();
+    let before = manager.table_info_manager().get(id).await.unwrap().unwrap();
+    let before_version = before.version();
+    let before_table_info = before.table_info.clone();
+
+    let invalidator = Arc::new(crate::ddl::test_util::FailOnceInvalidator::default());
+    ddl.cache_invalidator = invalidator.clone();
+    let mut procedure = CreateLogicalTablesProcedure::new(
+        vec![test_create_logical_table_task("foo")],
+        id,
+        ddl.clone(),
+    );
+    let ctx = new_test_procedure_context();
+    procedure.on_prepare().await.unwrap();
+    procedure.execute(&ctx).await.unwrap();
+    let status = procedure.execute(&ctx).await.unwrap();
+    assert_matches!(status, Status::Done { .. });
+
+    assert_eq!(invalidator.calls.load(Ordering::Relaxed), 0);
+    let after = manager.table_info_manager().get(id).await.unwrap().unwrap();
+    assert_eq!(after.version(), before_version);
+    assert_eq!(after.table_info, before_table_info);
+    assert_eq!(get_raw_table_info(&ddl, id + 1).await.name, "foo");
+}
+
+#[tokio::test]
+async fn test_create_metadata_recovery_keeps_invalidation_without_catalog_cas() {
+    let columns = test_column_metadatas(&["cpu", "host"]);
+    let (tx, _rx) = mpsc::channel(8);
+    let handler = DatanodeWatcher::new(tx).with_handler(make_creates_request_handler(columns));
+    let mut ddl = new_ddl_context(Arc::new(MockDatanodeManager::new(handler)));
+    let id = crate::ddl::test_util::create_physical_table(&ddl, "phy").await;
+    let invalidator = Arc::new(crate::ddl::test_util::FailOnceInvalidator::default());
+    ddl.cache_invalidator = invalidator.clone();
+    let manager = ddl.table_metadata_manager.clone();
+    let mut procedure = CreateLogicalTablesProcedure::new(
+        vec![test_create_logical_table_task("foo")],
+        id,
+        ddl.clone(),
+    );
+    let ctx = new_test_procedure_context();
+    procedure.on_prepare().await.unwrap();
+    procedure.execute(&ctx).await.unwrap();
+
+    // The first metadata attempt commits the physical update and logical
+    // metadata, then fails to invalidate caches.
+    let err = procedure.execute(&ctx).await.unwrap_err();
+    assert!(!err.is_retry_later());
+    assert_eq!(invalidator.calls.load(Ordering::Relaxed), 1);
+    let after_update = manager.table_info_manager().get(id).await.unwrap().unwrap();
+    let version = after_update.version();
+    assert_eq!(after_update.table_info.meta.next_column_id, 4);
+    assert!(after_update.column_ids_verified);
+
+    // Recovery re-broadcasts invalidation for the already committed schema.
+    let status = procedure.execute(&ctx).await.unwrap();
+    assert_matches!(status, Status::Done { .. });
+    assert_eq!(invalidator.calls.load(Ordering::Relaxed), 2);
+    let after_retry = manager.table_info_manager().get(id).await.unwrap().unwrap();
+    assert_eq!(after_retry.version(), version);
+}
+
+#[tokio::test]
 async fn test_on_create_metadata() {
     common_telemetry::init_default_ut_logging();
     let (tx, mut rx) = mpsc::channel(8);

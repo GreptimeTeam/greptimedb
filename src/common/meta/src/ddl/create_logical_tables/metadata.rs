@@ -68,6 +68,7 @@ impl CreateLogicalTablesProcedure {
             .partition_column_names()
             .cloned()
             .collect();
+        self.data.physical_table_version = Some(physical_table_info.version());
 
         Ok((physical_table_info.into_inner(), route.region_routes))
     }

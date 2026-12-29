@@ -54,9 +54,22 @@ impl CreateLogicalTablesProcedure {
             &self.data.physical_columns,
         );
 
+        let column_ids_verified = self.data.column_ids.has_mapping();
         let physical_table_name = physical_table_info.table_name();
+        if new_table_info == physical_table_info.table_info
+            && column_ids_verified == physical_table_info.column_ids_verified
+        {
+            // A catalog that changed since preparation may have been committed
+            // by an earlier attempt that did not finish cache invalidation.
+            let catalog_changed = self
+                .data
+                .physical_table_version
+                .is_none_or(|version| version != physical_table_info.version());
+            return Ok(catalog_changed.then_some(physical_table_name));
+        }
+
         let mut value = physical_table_info.update(new_table_info);
-        value.column_ids_verified = self.data.column_ids.has_mapping();
+        value.column_ids_verified = column_ids_verified;
         // Update physical table's metadata and we don't need to touch per-region settings.
         self.context
             .table_metadata_manager
