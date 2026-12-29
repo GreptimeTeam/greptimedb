@@ -1999,19 +1999,15 @@ mod test {
 
     #[test]
     fn test_split_overlap_range() {
+        use helpers::partition_range;
+
         let testcases = vec![
             // simple one range
             (
-                vec![PartitionRange {
-                    start: Timestamp::new_second(1),
-                    end: Timestamp::new_second(2),
-                    num_rows: 2,
-                    identifier: 0,
-                    num_rows_unknown: false,
-                }],
+                vec![partition_range(1, 2, 2, 0)],
                 BTreeMap::from_iter(
                     vec![(
-                        (Timestamp::new_second(1), Timestamp::new_second(2)),
+                        (Timestamp::new_millisecond(1), Timestamp::new_millisecond(2)),
                         vec![0],
                     )]
                     .into_iter(),
@@ -2019,59 +2015,29 @@ mod test {
             ),
             // two overlapping range
             (
-                vec![
-                    PartitionRange {
-                        start: Timestamp::new_second(1),
-                        end: Timestamp::new_second(2),
-                        num_rows: 2,
-                        identifier: 0,
-                        num_rows_unknown: false,
-                    },
-                    PartitionRange {
-                        start: Timestamp::new_second(1),
-                        end: Timestamp::new_second(2),
-                        num_rows: 2,
-                        identifier: 1,
-                        num_rows_unknown: false,
-                    },
-                ],
+                vec![partition_range(1, 2, 2, 0), partition_range(1, 2, 2, 1)],
                 BTreeMap::from_iter(
                     vec![(
-                        (Timestamp::new_second(1), Timestamp::new_second(2)),
+                        (Timestamp::new_millisecond(1), Timestamp::new_millisecond(2)),
                         vec![0, 1],
                     )]
                     .into_iter(),
                 ),
             ),
             (
-                vec![
-                    PartitionRange {
-                        start: Timestamp::new_second(1),
-                        end: Timestamp::new_second(3),
-                        num_rows: 2,
-                        identifier: 0,
-                        num_rows_unknown: false,
-                    },
-                    PartitionRange {
-                        start: Timestamp::new_second(2),
-                        end: Timestamp::new_second(4),
-                        num_rows: 2,
-                        identifier: 1,
-                        num_rows_unknown: false,
-                    },
-                ],
+                vec![partition_range(1, 3, 2, 0), partition_range(2, 4, 2, 1)],
                 BTreeMap::from_iter(
                     vec![
                         (
-                            (Timestamp::new_second(1), Timestamp::new_second(2)),
+                            (Timestamp::new_millisecond(1), Timestamp::new_millisecond(2)),
                             vec![0],
                         ),
                         (
-                            (Timestamp::new_second(2), Timestamp::new_second(3)),
+                            (Timestamp::new_millisecond(2), Timestamp::new_millisecond(3)),
                             vec![0, 1],
                         ),
                         (
-                            (Timestamp::new_second(3), Timestamp::new_second(4)),
+                            (Timestamp::new_millisecond(3), Timestamp::new_millisecond(4)),
                             vec![1],
                         ),
                     ]
@@ -2081,40 +2047,22 @@ mod test {
             // three or more overlapping range
             (
                 vec![
-                    PartitionRange {
-                        start: Timestamp::new_second(1),
-                        end: Timestamp::new_second(3),
-                        num_rows: 2,
-                        identifier: 0,
-                        num_rows_unknown: false,
-                    },
-                    PartitionRange {
-                        start: Timestamp::new_second(2),
-                        end: Timestamp::new_second(4),
-                        num_rows: 2,
-                        identifier: 1,
-                        num_rows_unknown: false,
-                    },
-                    PartitionRange {
-                        start: Timestamp::new_second(1),
-                        end: Timestamp::new_second(4),
-                        num_rows: 2,
-                        identifier: 2,
-                        num_rows_unknown: false,
-                    },
+                    partition_range(1, 3, 2, 0),
+                    partition_range(2, 4, 2, 1),
+                    partition_range(1, 4, 2, 2),
                 ],
                 BTreeMap::from_iter(
                     vec![
                         (
-                            (Timestamp::new_second(1), Timestamp::new_second(2)),
+                            (Timestamp::new_millisecond(1), Timestamp::new_millisecond(2)),
                             vec![0, 2],
                         ),
                         (
-                            (Timestamp::new_second(2), Timestamp::new_second(3)),
+                            (Timestamp::new_millisecond(2), Timestamp::new_millisecond(3)),
                             vec![0, 1, 2],
                         ),
                         (
-                            (Timestamp::new_second(3), Timestamp::new_second(4)),
+                            (Timestamp::new_millisecond(3), Timestamp::new_millisecond(4)),
                             vec![1, 2],
                         ),
                     ]
@@ -2123,40 +2071,22 @@ mod test {
             ),
             (
                 vec![
-                    PartitionRange {
-                        start: Timestamp::new_second(1),
-                        end: Timestamp::new_second(3),
-                        num_rows: 2,
-                        identifier: 0,
-                        num_rows_unknown: false,
-                    },
-                    PartitionRange {
-                        start: Timestamp::new_second(1),
-                        end: Timestamp::new_second(4),
-                        num_rows: 2,
-                        identifier: 1,
-                        num_rows_unknown: false,
-                    },
-                    PartitionRange {
-                        start: Timestamp::new_second(2),
-                        end: Timestamp::new_second(4),
-                        num_rows: 2,
-                        identifier: 2,
-                        num_rows_unknown: false,
-                    },
+                    partition_range(1, 3, 2, 0),
+                    partition_range(1, 4, 2, 1),
+                    partition_range(2, 4, 2, 2),
                 ],
                 BTreeMap::from_iter(
                     vec![
                         (
-                            (Timestamp::new_second(1), Timestamp::new_second(2)),
+                            (Timestamp::new_millisecond(1), Timestamp::new_millisecond(2)),
                             vec![0, 1],
                         ),
                         (
-                            (Timestamp::new_second(2), Timestamp::new_second(3)),
+                            (Timestamp::new_millisecond(2), Timestamp::new_millisecond(3)),
                             vec![0, 1, 2],
                         ),
                         (
-                            (Timestamp::new_second(3), Timestamp::new_second(4)),
+                            (Timestamp::new_millisecond(3), Timestamp::new_millisecond(4)),
                             vec![1, 2],
                         ),
                     ]
