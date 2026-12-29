@@ -7,7 +7,7 @@ Author: "Dennis Zhuang <killme2008@gmail.com>"
 
 # Summary
 
-Replace the Tantivy fulltext backend with a native inverted index that stores, for each term, the row ids in an SST that contain it. The index uses the tokenizer and term semantics of `matches_term`, so for supported terms it returns the matching rows instead of candidates. For files that a query covers completely, `COUNT(*)` with such a predicate is computed from the postings without reading data pages. Bloom remains the default fulltext backend. The native index is selected with `backend = 'inverted'`; `'tantivy'` becomes an alias for it, and the Tantivy dependency is removed. Rolling back to v1.2 stays supported.
+Replace the Tantivy fulltext backend with a native inverted index that stores, for each term, the row ids in an SST that contain it. The index uses the tokenizer and term semantics of `matches_term`, so for supported terms it returns the matching rows instead of candidates. For files that a query covers completely, `COUNT(*)` with such a predicate is computed from the postings without reading data pages. Other queries read only the matching rows and skip the text column when they don't output it. A per-column `positions` option records term positions, so ASCII phrases are answered from the index as well. Bloom remains the default fulltext backend. The native index is selected with `backend = 'inverted'`; `'tantivy'` becomes an alias for it, and the Tantivy dependency is removed. Rolling back to v1.2 stays supported.
 
 # Motivation
 
@@ -25,6 +25,7 @@ An index that stores exact row ids per term answers a count directly and limits 
 
 - For a supported predicate, the index result equals the row-by-row result in every file.
 - Index-only `COUNT(*)` for fulltext predicates over files the query fully covers.
+- Reading only the matching rows when the postings decide a predicate, including `ORDER BY ts LIMIT n`.
 - Remove the Tantivy dependency. Query results change only as described in [Query semantics](#query-semantics).
 - Native index builds derive their term buffer budget from the per-file index memory threshold that Bloom uses.
 
@@ -32,7 +33,7 @@ An index that stores exact row ids per term answers a count directly and limits 
 
 - Changing the default backend. Bloom remains the default because it is much smaller.
 - Relevance scoring, ranking, or language-specific analyzers such as stemming or dictionary-based Chinese segmentation.
-- Answering phrase queries without a recheck. See [Future Work](#future-work).
+- Exact phrases in Han or other non-ASCII text. See [Open Questions](#open-questions).
 - Persisted pre-aggregation or term statistics. Counts come from the postings.
 
 # Proposal
@@ -64,8 +65,10 @@ Case-insensitive search is written `matches_term(lower(column), term)`. The inde
 A predicate is exact for a file only when all of these hold:
 
 - The index and the predicate use the same case rule. A lowercased index serves `matches_term(lower(column), ...)`, not the case-sensitive form.
-- Every term is a whole token: lowercase ASCII alphanumerics, or exactly two Han characters.
-- The file is visible as a whole: the time range covers it, and the table has no deduplication or deletes.
+- Every term is a whole token: lowercase ASCII alphanumerics, or exactly two Han characters. On a file with positions, a term can also be an ASCII phrase whose ends are alphanumeric.
+- Every row of the file is visible: the table has no deduplication or deletes.
+
+A phrase matches where its words appear as consecutive tokens separated by the same text that `matches_term` sees. If the check would decode too many positions, or the file didn't record a separator of the phrase, the index leaves the phrase to the recheck instead of reporting it absent.
 
 For other terms, the postings prune only where a posting is a necessary condition for a match, and the remaining rows are evaluated again. Otherwise the file is filtered row by row. A missing posting is not always proof of absence: a single Han character such as `中` matches a row containing `中文`, whose postings hold only the pair `中文`.
 
@@ -83,6 +86,8 @@ A posting is the set of row ids within the SST that contain a term. The blob hol
 
 The writer collects terms in memory. When it reaches its memory budget, it sorts the terms and writes a segment, as Lucene sorts its in-memory postings at flush. Encoded segments go to an intermediate file. Each native column gets a soft budget for its term buffer, derived from the index memory threshold that mito applies to one file's index build and split among the file's native columns, with a floor. The budget does not cover batches, segment directories, or the Bloom columns' own allowance, and concurrent builds are not bounded together. The segment directories stay in memory until the blob is finished and grow with the number of segments. If the distinct terms of a single row are estimated to need more than the budget, the column gets no native blob in that file, and the file is filtered row by row for that column. A partial blob is never written.
 
+With `positions = 'true'`, the blob also records, for each occurrence, the token's ordinal in the row and the text up to the next token. Frequent words such as `error` and `code` have long position lists. The writer therefore also indexes adjacent pairs of frequent words in each segment, and the reader decides a two-word phrase over them from the pair term without reading positions. With positions, the term buffer gets half of the column budget and the pairs the other half. Positions are off by default and need the inverted backend and a case-insensitive column. Turning them on for a column marks its existing files as stale, and `ADMIN BUILD_INDEX` rebuilds them.
+
 The encoding of dictionaries and frames is decided in the implementing change.
 
 ## Index-only COUNT
@@ -92,9 +97,17 @@ For `SELECT count(*) FROM t WHERE <fulltext predicate> AND <time range>`, the sc
 - If the predicate is exact for the file, the file contributes the cardinality of its posting expression. No data page is read.
 - Otherwise, the file is scanned and filtered.
 
-The first version counts a file from the index only when the table is append-only, the time range covers the whole file, the aggregate is `count(*)`, and the predicate is an `AND` of exact terms in one column with at least one positive term, optionally excluding other terms. Scanned files and memtables evaluate the full predicate, and the count sums these disjoint sources. Other shapes, such as `OR`, take the scan path. The accepted shapes can grow within the rules in [Query semantics](#query-semantics) without changing the blob format.
+A file is counted from the index when the table is append-only, the time range covers the whole file, the aggregate is `count(*)`, and the predicate is an `AND` of clauses on one column. Each clause is an `OR` of exact terms or phrases, and the predicate can exclude other terms. For a file that the time range cuts, and for counts with conditions on other columns, the scan reads the matching rows instead, with only the columns those conditions use. Scanned files and memtables evaluate the full predicate, and the count sums these disjoint sources. The accepted shapes can grow within the rules in [Query semantics](#query-semantics) without changing the blob format.
 
 Partial counts are summed like other partial aggregates, including across datanodes.
+
+## Reading matching rows
+
+The postings also narrow scans that read rows. When a query outputs no column that the fulltext predicate reads, such as a projection or a `GROUP BY` over other columns, the scan splits into two parts. The proven part reads only the matching rows of files whose postings decide the predicate, without the text column. The residual part reads memtables and the other files with the original filter. Conditions on other columns are evaluated on the proven rows, and indexes on those columns narrow them further.
+
+For `ORDER BY ts DESC LIMIT n`, a file reads the time index of its matching rows first and fetches the other columns only for rows that can be among the first `n`.
+
+The split and the `ORDER BY` narrowing apply only to append-only tables. `EXPLAIN ANALYZE VERBOSE` reports how many files and rows the postings decided, and how many files they left undecided.
 
 ## Backend name and compatibility
 
@@ -102,7 +115,11 @@ Partial counts are summed like other partial aggregates, including across datano
 
 Rollback to v1.2 is supported. The native index uses its own Puffin blob type, and v1.2 ignores blobs it does not know. For a file that has native postings and no Tantivy blob, v1.2 skips index pruning for the column and filters the rows, so it returns the same rows as without an index. Files that still carry Tantivy blobs, and files that v1.2 writes after the rollback, keep the v1.2 behavior, including its Tantivy prefilter. A table that mixes both kinds of files therefore returns what v1.2 returns for each file. `matches` is evaluated with the v1.2 rule.
 
+Positions use a newer version of the native blob. v1.2 ignores native blobs of every version, so a rollback reads tables written with positions. If v1.2 rewrites the table metadata, it drops the unknown `positions` option, which must then be set again after the next upgrade.
+
 The version that adds the native reader also writes it. After the upgrade, existing Tantivy blobs are ignored: those files are filtered row by row until compaction or `ADMIN BUILD_INDEX` rewrites them with native postings.
+
+`information_schema.statistics` reports the index type of these columns as `fulltext_inverted` instead of `fulltext_tantivy`.
 
 Columns configured with `backend = 'bloom'` or without a backend don't change. In the Bloom backend, `analyzer = 'Chinese'` tokenizes the same way as `'English'`. The native backend does the same.
 
@@ -147,8 +164,9 @@ Drawbacks:
 
 - Postings are much larger than a Bloom filter. On 64 million rows of a ten-column application log with a random request ID in each message, the native index was 46% of the Parquet size, and Bloom was 2.5%. Bloom therefore remains the default, and the native index is configured per column.
 - Build memory has no total upper bound. The term budget is soft and per column, the segment directories grow with the number of segments, and concurrent builds are not bounded together. In one undisturbed run, the streaming prototype reached 3.05 GB peak process RSS while compacting the 64-million-row table.
-- Index-only `COUNT` helps only files that lie inside the time range. How many files a query over the last few minutes covers depends on the flush and compaction layout. The prototype does not count with a filter on another column. On a separate 10-million-row SearchBench dataset, the prototype answered 7 of 57 queries entirely from postings in both the one-SST and 20-SST layouts.
-- Only whole tokens are exact. Substrings, single Han characters, and phrases are evaluated again, and users need to write `matches_term(lower(col), ...)` to get the exact path.
+- Index-only `COUNT` helps only files that lie inside the time range. How many files a query over the last few minutes covers depends on the flush and compaction layout. Files the range cuts, and counts with conditions on other columns, read the matching rows.
+- Only whole tokens, and ASCII phrases on columns with positions, are exact. Substrings, single Han characters, and other phrases are evaluated again, and users need to write `matches_term(lower(col), ...)` to get the exact path.
+- Positions grew the index by 15% to 31% and build time by 19% in a prototype, so they are off by default.
 - `matches` results change where the old rule disagreed with term semantics. Queries that rely on substring matching need `LIKE`.
 - After a rollback to v1.2, queries on native-indexed columns scan the column until the files are rewritten.
 
@@ -158,6 +176,8 @@ Drawbacks:
 2. Add the native reader, writer, and cache with per-file fallback, and the `inverted` backend name. Add compatibility tests for rollback to v1.2: files with only native postings return unindexed results, mixed tables keep the v1.2 behavior per file, and writes, compaction, and a second upgrade after the rollback behave the same.
 3. Add index-only `COUNT` behind the per-file exactness checks, with distributed partial counts and row-level tests.
 4. Remove the Tantivy writer, reader, and dependency.
+5. Read the matching rows: skip the text column, narrow `ORDER BY ts LIMIT n`, accept `OR` and conditions on other columns, and count files the time range cuts.
+6. Add the `positions` option with word pairs, then answer phrases from positions in counts, row reads, and `ORDER BY ts LIMIT n`.
 
 Benchmarks compare the native index with Bloom, the default, as well as with Tantivy, and report cold and hot queries separately. Besides latency, they report bytes read from Parquet and from the index, decoded rows, and object storage requests. On the same data, SQL `INSERT` and flush keep at least the v1.2.1 throughput.
 
@@ -169,20 +189,15 @@ Use Bloom only. Bloom tells whether a range of rows may contain a term. It can't
 
 Store term counts instead of postings. A per-file table of term counts is smaller and answers a single-term `COUNT`. An early prototype did this. Counts can't combine terms with `AND` or exclusion, can't narrow a row fetch, and are dropped when they exceed their budget. Postings give counts as cardinalities and serve the other queries as well.
 
-Store positions by default. With positions, phrase queries can skip the recheck. A prototype answered the tested phrases exactly, but the index grew by 15% to 31% and build time by 19%. Positions are better left as a per-column option, decided separately.
+Store positions by default. With positions, phrase queries can skip the recheck. A prototype answered the tested phrases exactly, but the index grew by 15% to 31% and build time by 19%. Positions are therefore a per-column option, off by default.
 
 # Open Questions
 
-- With positions, should Han terms of other lengths become exact?
+- With positions, should Han terms of other lengths, and Han phrases, become exact?
 
 # Future Work
 
-- Optional per-column positions for exact phrase queries.
-- Skipping the fulltext column when only exact predicates use it, so that projections, `DISTINCT`, and `GROUP BY` read only the other columns of matching rows.
-- `ORDER BY ts DESC LIMIT n` with a fulltext predicate that reads the timestamps of matching rows first and fetches other columns only for the selected rows.
 - Combining the postings with exact results from other indexes, so that counts with a tag filter can skip data pages.
-- Counting over files cut by the time range, reading only the time column of matching rows.
-- `OR` of exact terms in one column, answered as the union of their postings.
 - `lower(column) LIKE '%p%'` for a lowercase ASCII alphanumeric `p`, answered as the union of the postings of dictionary terms that contain `p`.
 - Choosing between Bloom and the native index from data and query history.
 
