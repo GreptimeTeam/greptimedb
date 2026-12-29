@@ -28,10 +28,9 @@ use datafusion_optimizer::AnalyzerRule;
 use datafusion_optimizer::utils::NamePreserver;
 use table::table::adapter::DfTableProviderAdapter;
 
-/// A replacement to DataFusion's [`CountWildcardRule`]. This rule
-/// would prefer to use TIME INDEX for counting wildcard as it's
-/// faster to read comparing to PRIMARY KEYs. An aggregate over filtered
-/// rows of a table keeps `count(1)`, as the scan reads the filter columns anyway.
+/// Prefers the time index over primary keys for unfiltered row counts.
+/// A filter or grouping key that reads input columns lets the aggregate
+/// count rows without adding the time index to the scan.
 ///
 /// [`CountWildcardRule`]: datafusion::optimizer::analyzer::CountWildcardRule
 #[derive(Debug)]
@@ -68,13 +67,13 @@ impl CountWildcardToTimeIndexRule {
         is_target: fn(&AggregateUDF, &[Expr], bool) -> bool,
     ) -> DataFusionResult<Transformed<LogicalPlan>> {
         let name_preserver = NamePreserver::new(&plan);
-        let (time_index, counts_filtered_rows) = Self::try_find_time_index_col(&plan);
+        let (time_index, can_count_rows) = Self::try_find_time_index_col(&plan);
         let new_arg = if let Some(time_index) = time_index {
             vec![col(time_index)]
         } else {
             vec![lit(COUNT_STAR_EXPANSION)]
         };
-        let aggregate_arg = if counts_filtered_rows && matches!(plan, LogicalPlan::Aggregate(_)) {
+        let aggregate_arg = if can_count_rows && matches!(plan, LogicalPlan::Aggregate(_)) {
             vec![lit(COUNT_STAR_EXPANSION)]
         } else {
             new_arg.clone()
@@ -116,14 +115,16 @@ impl CountWildcardToTimeIndexRule {
         })
     }
 
-    /// Returns the time index column to count, and whether `plan` only filters,
-    /// projects, or aliases the rows of a table scan.
+    /// Returns the time index column to count, and whether an aggregate can count
+    /// rows using columns already needed by a single-table scan.
     fn try_find_time_index_col(plan: &LogicalPlan) -> (Option<Column>, bool) {
         let mut finder = TimeIndexFinder::default();
         // Safety: `TimeIndexFinder` won't throw error.
         plan.visit(&mut finder).unwrap();
-        let counts_filtered_rows = finder.has_filter && finder.simple_input;
-        (Self::checked_time_index(plan, finder), counts_filtered_rows)
+        let groups_by_column = matches!(plan, LogicalPlan::Aggregate(agg)
+            if agg.group_expr.iter().any(Expr::any_column_refs));
+        let can_count_rows = finder.simple_input && (finder.has_filter || groups_by_column);
+        (Self::checked_time_index(plan, finder), can_count_rows)
     }
 
     fn checked_time_index(plan: &LogicalPlan, finder: TimeIndexFinder) -> Option<Column> {
@@ -435,6 +436,21 @@ mod test {
             time_index,
             Some(Column::new(Some(table_ref), "greptime_timestamp"))
         );
+    }
+
+    #[test]
+    fn grouped_count_uses_columns_already_read() -> DataFusionResult<()> {
+        let analyze = |groups: Vec<Expr>| {
+            let plan = LogicalPlanBuilder::from(source_plan("source"))
+                .aggregate(groups, vec![count_all()])?
+                .build()?;
+            CountWildcardToTimeIndexRule.analyze(plan, &Default::default())
+        };
+        assert_count_argument_literal_one(&analyze(vec![col("payload")])?);
+        let key = datafusion_expr::cast(col("payload"), arrow_schema::DataType::Utf8);
+        assert_count_argument_literal_one(&analyze(vec![lit(1), key.alias("k")])?);
+        assert_count_argument_column(&analyze(vec![lit(1)])?, "source", "ts");
+        Ok(())
     }
 
     #[test]

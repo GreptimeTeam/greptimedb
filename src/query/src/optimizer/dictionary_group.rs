@@ -216,7 +216,8 @@ fn restore_string_group(
     ProjectionExec::try_new(columns, Arc::new(grouped))
 }
 
-// Only COUNT of a non-null input column has the same semantics as counting rows.
+// Counting a non-null literal or column counts rows. Other expressions must
+// still be evaluated, even when their result is non-nullable.
 fn can_count_rows(agg: &AggregateExec) -> Result<bool> {
     let [expr] = agg.aggr_expr() else {
         return Ok(false);
@@ -234,6 +235,9 @@ fn can_count_rows(agg: &AggregateExec) -> Result<bool> {
     let [arg] = args.as_slice() else {
         return Ok(false);
     };
+    if let Some(literal) = arg.downcast_ref::<Literal>() {
+        return Ok(!literal.value().is_null());
+    }
     Ok(arg.downcast_ref::<PhysicalColumn>().is_some() && !arg.nullable(&agg.input().schema())?)
 }
 
@@ -398,9 +402,22 @@ fn batch_counts(
 
 fn add_positions(dict: &DictionaryArray<Int32Type>, totals: &mut Totals) {
     let values = dict.values().as_string::<i32>();
+    let keys = dict.keys();
     let mut counts = vec![0i64; values.len() + 1];
-    for key in dict.keys().iter() {
-        counts[key.map_or(values.len(), |k| k as usize)] += 1;
+    // Null slots may hold arbitrary indices. Count them once and keep the
+    // inner loop over contiguous runs of valid keys free of null checks.
+    counts[values.len()] = keys.null_count() as i64;
+    let mut count = |run: &[i32]| {
+        for &key in run {
+            counts[key as usize] += 1;
+        }
+    };
+    if let Some(nulls) = keys.nulls() {
+        for (start, end) in nulls.valid_slices() {
+            count(&keys.values()[start..end]);
+        }
+    } else {
+        count(keys.values());
     }
     // Key indices are batch-local. Merge by value, including null values and null keys.
     for (i, n) in counts.into_iter().enumerate().filter(|(_, n)| *n > 0) {
@@ -492,6 +509,36 @@ mod tests {
             batches[0].column(1).as_primitive::<Int64Type>().value(0),
             8191
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_dictionary_count_literals() -> Result<()> {
+        let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(2));
+        ctx.register_udf(low_cardinality_udf()?);
+        let batch = dictionary_batch(vec![0, 0, 0], vec!["a"])?;
+        let table = MemTable::try_new(batch.schema(), vec![vec![batch], vec![]])?;
+        ctx.register_table("t", Arc::new(table))?;
+        for (arg, expected) in [("*", 3), ("2", 3), ("NULL", 0)] {
+            let plan = ctx
+                .sql(&format!(
+                    "SELECT to_low_cardinality(host) AS k, count({arg}) FROM t GROUP BY k"
+                ))
+                .await?
+                .create_physical_plan()
+                .await?;
+            let plan = DictionaryGroupPhysicalRule.optimize(plan, &ConfigOptions::default())?;
+            assert_eq!(
+                plan.exists(|node| Ok(node.is::<PositionCountExec>()))?,
+                expected != 0
+            );
+            let batches = collect(plan, ctx.task_ctx()).await?;
+            assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+            assert_eq!(
+                batches[0].column(1).as_primitive::<Int64Type>().value(0),
+                expected
+            );
+        }
         Ok(())
     }
 
@@ -589,6 +636,22 @@ mod tests {
         assert!(totals.is_empty());
         assert_eq!(batch.num_rows(), 3);
         assert!(batch.column(0).is_null(0));
+        Ok(())
+    }
+
+    #[test]
+    fn test_sliced_dictionary_with_null_runs() -> Result<()> {
+        let mut keys = vec![0; 150];
+        let mut valid = vec![true; keys.len()];
+        for i in [1, 64, 65, 130, 148] {
+            keys[i] = -1;
+            valid[i] = false;
+        }
+        let keys = Int32Array::new(keys.into(), Some(valid.into())).slice(1, 148);
+        let dict = DictionaryArray::try_new(keys, Arc::new(StringArray::from(vec!["a"])))?;
+        let mut totals = Totals::new();
+        add_positions(&dict, &mut totals);
+        assert_eq!(totals, Totals::from([(None, 5), (Some("a".into()), 143)]));
         Ok(())
     }
 

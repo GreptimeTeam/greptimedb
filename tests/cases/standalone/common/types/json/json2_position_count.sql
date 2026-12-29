@@ -42,9 +42,9 @@ FROM json2_position_count GROUP BY event ORDER BY n DESC, event ASC NULLS LAST;
 EXPLAIN ANALYZE VERBOSE SELECT payload.event.kind AS event, count(*) AS n
 FROM json2_position_count GROUP BY event ORDER BY n DESC, event ASC NULLS LAST;
 
--- Explicitly request dictionary grouping.
+-- Dictionary row counts only need the key, not the time index.
 -- SQLNESS REPLACE (?m)^\|.*PositionCountExec.*$ PositionCountExec
--- SQLNESS REPLACE (?m)^\|.*UnorderedScan:.*"physical_field_overrides":.*Dictionary\(Int32,\s*Utf8\).*$ Dictionary scan
+-- SQLNESS REPLACE (?m)^\|.*UnorderedScan:.*"projection":\s*\["payload"\].*"physical_field_overrides":.*Dictionary\(Int32,\s*Utf8\).*$ Dictionary scan (payload only)
 -- SQLNESS REPLACE (?m)^[+|].*\n?
 EXPLAIN ANALYZE VERBOSE SELECT to_low_cardinality(payload.event.kind) AS event, count(*) AS n
 FROM json2_position_count GROUP BY event ORDER BY n DESC, event ASC NULLS LAST;
