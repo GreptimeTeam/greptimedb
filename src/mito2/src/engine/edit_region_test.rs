@@ -828,6 +828,82 @@ async fn narthex_import_preloads_all_parts_from_the_physical_owner() {
 }
 
 #[tokio::test]
+async fn test_queued_truncate_rejects_only_new_writes() {
+    use store_api::region_request::RegionTruncateRequest;
+
+    use crate::request::DdlRequest;
+
+    let mut env = TestEnv::new().await;
+    let (engine, mut rx) = create_engine_with_request_listener(&mut env).await;
+    let id = RegionId::new(1, 1);
+    let create = CreateRequestBuilder::new().build();
+    let schema = rows_schema(&create);
+    engine
+        .handle_request(id, RegionRequest::Create(create))
+        .await
+        .unwrap();
+    let region = engine.get_region(id).unwrap();
+    let guard = region.manifest_ctx.manifest_manager.write().await;
+    let editor = engine.clone();
+    let edit = tokio::spawn(async move {
+        editor
+            .edit_region(id, test_region_edit(id, FileId::random()))
+            .await
+    });
+    wait_until_region_is_in_editing(&region).await;
+
+    let put = |start| {
+        RegionRequest::Put(RegionPutRequest {
+            rows: Rows {
+                schema: schema.clone(),
+                rows: build_rows(start, start + 1),
+            },
+            skip_wal: false,
+            hint: None,
+            partition_expr_version: None,
+        })
+    };
+    let submit = |request| {
+        let engine = engine.clone();
+        tokio::spawn(async move { engine.handle_request(id, request).await })
+    };
+
+    // Keep the edit in progress until the worker has received both sides of the truncate.
+    drain_worker_recv_events(&mut rx);
+    let stalled = submit(put(0));
+    wait_worker_recv_event(&mut rx).await;
+    let truncate = submit_control(
+        &engine,
+        id,
+        DdlRequest::Truncate(RegionTruncateRequest::Unflushed),
+    )
+    .await;
+    wait_worker_recv_event(&mut rx).await;
+    let later = submit(put(1));
+    wait_worker_recv_event(&mut rx).await;
+    let bulk = submit(RegionRequest::BulkInserts(build_bulk_insert_request(
+        id, 2, 3,
+    )));
+    wait_worker_recv_event(&mut rx).await;
+    drop(guard);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        edit.await.unwrap().unwrap();
+        assert_eq!(1, stalled.await.unwrap().unwrap().affected_rows);
+        truncate.await.unwrap().unwrap();
+        for write in [later, bulk] {
+            let err = write.await.unwrap().unwrap_err();
+            assert_eq!(StatusCode::RegionBusy, err.status_code());
+        }
+        assert_eq!(0, region.version().memtables.num_rows());
+        engine.handle_request(id, put(3)).await.unwrap();
+        assert_eq!(1, region.version().memtables.num_rows());
+    })
+    .await
+    .expect("queued truncate did not release writes");
+}
+
+#[tokio::test]
 async fn test_write_during_region_editing_is_queued() {
     let mut env = TestEnv::new().await;
     let (engine, mut request_rx) = create_engine_with_request_listener(&mut env).await;

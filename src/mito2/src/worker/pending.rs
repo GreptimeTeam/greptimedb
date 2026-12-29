@@ -23,6 +23,7 @@ use std::sync::Arc;
 use common_telemetry::debug;
 use snafu::ResultExt;
 use store_api::logstore::LogStore;
+use store_api::region_request::RegionTruncateRequest;
 use store_api::storage::RegionId;
 use tokio::sync::oneshot;
 
@@ -190,6 +191,20 @@ impl RegionRequestQueue {
     /// Returns whether Drop owns the next turn, blocking new writes and edits.
     pub(crate) fn has_drop(&self, region_id: RegionId) -> bool {
         self.front(region_id).is_some_and(PendingRequest::is_drop)
+    }
+
+    /// A truncate can wait behind other requests or for a flush or compaction.
+    /// Only truncates that discard buffered rows must keep later writes out.
+    pub(crate) fn blocks_new_writes(&self, region_id: RegionId) -> bool {
+        self.has_ddl(region_id, |request| {
+            matches!(
+                request,
+                DdlRequest::Drop(_)
+                    | DdlRequest::Truncate(
+                        RegionTruncateRequest::All | RegionTruncateRequest::Unflushed
+                    )
+            )
+        })
     }
 
     fn has_ddl(&self, region_id: RegionId, matches: impl Fn(&DdlRequest) -> bool) -> bool {
@@ -881,6 +896,38 @@ mod tests {
         assert!(!pending.regions.contains_key(&region_id));
         pop_edit(&mut pending, other);
         assert!(pending.regions.is_empty());
+    }
+
+    #[test]
+    fn test_truncate_blocks_new_writes_across_task_waits() {
+        let id = RegionId::new(1, 1);
+        let mut queue = RegionRequestQueue::default();
+        for (request, blocks) in [
+            (RegionTruncateRequest::All, true),
+            (RegionTruncateRequest::Unflushed, true),
+            (
+                RegionTruncateRequest::ByTimeRanges {
+                    time_ranges: vec![],
+                },
+                false,
+            ),
+        ] {
+            queue.enqueue_edit(edit(id).0).unwrap();
+            queue
+                .enqueue_ddl(ddl(id, DdlRequest::Truncate(request)))
+                .unwrap();
+            assert_eq!(blocks, queue.blocks_new_writes(id));
+            assert!(!queue.blocks_new_writes(RegionId::new(1, 2)));
+
+            pop_edit(&mut queue, id);
+            let request = pop_ddl(&mut queue, id);
+            let waiter = queue.wait_for_task(ddl(id, request));
+            assert_eq!(blocks, queue.blocks_new_writes(id));
+            waiter.resume();
+            assert_eq!(blocks, queue.blocks_new_writes(id));
+            assert!(matches!(pop_ddl(&mut queue, id), DdlRequest::Truncate(_)));
+            assert!(!queue.blocks_new_writes(id));
+        }
     }
 
     #[test]

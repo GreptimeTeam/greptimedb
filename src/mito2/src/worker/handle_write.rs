@@ -84,8 +84,12 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         bulk_requests: &mut Vec<SenderBulkRequest>,
         allow_stall: bool,
     ) {
-        self.submit_write_requests(write_requests, bulk_requests, allow_stall)
-            .await;
+        self.submit_write_requests(
+            write_requests,
+            bulk_requests,
+            WriteSubmission::Retry { allow_stall },
+        )
+        .await;
         self.drain_writes(DrainReason::Synchronous).await;
     }
 
@@ -101,7 +105,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             .into_iter()
             .filter_map(|region_id| self.regions.get_region(region_id))
             .collect();
-        self.submit_write_requests(write_requests, bulk_requests, true)
+        self.submit_write_requests(write_requests, bulk_requests, WriteSubmission::New)
             .await;
         self.apply_ready_writes().await;
         #[cfg(test)]
@@ -158,16 +162,28 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     /// Prepares the write requests and submits their WAL entries, in several appends if the log
     /// store asks for a size and the requests exceed it. The writes wait in flight until they are
     /// applied.
-    pub(crate) async fn submit_write_requests(
+    pub(super) async fn submit_write_requests(
         &mut self,
         write_requests: &mut Vec<SenderWriteRequest>,
         bulk_requests: &mut Vec<SenderBulkRequest>,
-        allow_stall: bool,
+        submission: WriteSubmission,
     ) {
-        // Reject new writes only. Stalled writes keep their place until Drop completes.
+        if write_requests.is_empty() && bulk_requests.is_empty() {
+            return;
+        }
+
+        // Check the queue once per region, even when a batch has many writes to the same region.
+        let mut write_region_ids = write_region_ids(write_requests, bulk_requests);
+        let num_regions = write_region_ids.len();
         if self.request_queue.has_queued_requests() {
+            write_region_ids.retain(|id| match submission {
+                WriteSubmission::New => !self.request_queue.blocks_new_writes(*id),
+                WriteSubmission::Retry { .. } => !self.request_queue.has_drop(*id),
+            });
+        }
+        if write_region_ids.len() != num_regions {
             for write in
-                write_requests.extract_if(.., |r| self.request_queue.has_drop(r.request.region_id))
+                write_requests.extract_if(.., |r| !write_region_ids.contains(&r.request.region_id))
             {
                 write.sender.send(
                     crate::error::RegionBusySnafu {
@@ -176,7 +192,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     .fail(),
                 );
             }
-            for bulk in bulk_requests.extract_if(.., |r| self.request_queue.has_drop(r.region_id)) {
+            for bulk in bulk_requests.extract_if(.., |r| !write_region_ids.contains(&r.region_id)) {
                 bulk.sender.send(
                     crate::error::RegionBusySnafu {
                         region_id: bulk.region_id,
@@ -184,12 +200,15 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     .fail(),
                 );
             }
-        }
-        if write_requests.is_empty() && bulk_requests.is_empty() {
-            return;
+            if write_region_ids.is_empty() {
+                return;
+            }
         }
 
-        let write_region_ids = write_region_ids(write_requests, bulk_requests);
+        let allow_stall = match submission {
+            WriteSubmission::New => true,
+            WriteSubmission::Retry { allow_stall } => allow_stall,
+        };
 
         // Check region pressure before writes to match the global write buffer behavior.
         self.maybe_flush_worker();
@@ -448,8 +467,12 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // their own flush releases the pressure.
         for region_id in ready_region_ids {
             let (mut requests, mut bulk) = self.take_region_stalled_requests(&region_id);
-            self.submit_write_requests(&mut requests, &mut bulk, false)
-                .await;
+            self.submit_write_requests(
+                &mut requests,
+                &mut bulk,
+                WriteSubmission::Retry { allow_stall: false },
+            )
+            .await;
             self.apply_ready_writes().await;
         }
     }
@@ -918,6 +941,12 @@ impl<S> RegionWorkerLoop<S> {
             self.listener.on_write_stall();
         }
     }
+}
+
+/// A stalled write was admitted before a later truncate and may still run ahead of it.
+pub(super) enum WriteSubmission {
+    New,
+    Retry { allow_stall: bool },
 }
 
 /// Why a worker waits for its writes in flight, as a metric label.

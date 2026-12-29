@@ -114,7 +114,7 @@ use crate::time_provider::{StdTimeProvider, TimeProviderRef};
 use crate::wal::Wal;
 use crate::worker::handle_flush::StagingRegionsRef;
 use crate::worker::handle_reload::warn_reload_refused;
-use crate::worker::handle_write::{DrainReason, InFlightWrites};
+use crate::worker::handle_write::{DrainReason, InFlightWrites, WriteSubmission};
 use crate::worker::pending::RegionRequestQueue;
 
 /// Identifier for a worker.
@@ -1634,7 +1634,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     write_requests.iter().any(|w| w.request.region_id == id)
                         || bulk_requests.iter().any(|w| w.region_id == id)
                 }) {
-                    self.submit_write_requests(write_requests, bulk_requests, true)
+                    self.submit_write_requests(write_requests, bulk_requests, WriteSubmission::New)
                         .await;
                 }
             }
