@@ -839,8 +839,8 @@ mod tests {
                 .with_bloom_filter_cache(Some(cache.clone()));
                 let requests = applier.compatible_requests_for_sst(&metadata).unwrap();
                 assert_eq!(requests.len(), 1);
-                // The blob's own config serves an SST whose Parquet metadata
-                // still holds the options it was flushed with.
+                // A rebuild doesn't update the flush-time options in the Parquet
+                // metadata, so changed options keep the SST compatible.
                 for changed_options in [
                     FulltextOptions {
                         case_sensitive: true,

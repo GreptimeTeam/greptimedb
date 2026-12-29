@@ -1074,12 +1074,18 @@ impl FileHandle {
     }
 
     pub(crate) fn mark_metadata_miss(&self) {
-        self.inner.metadata_miss.store(true, Ordering::Relaxed);
+        self.inner
+            .lifetime
+            .metadata_miss
+            .store(true, Ordering::Relaxed);
     }
 
     /// Returns whether the metadata missed the cache since the last call.
     pub(crate) fn take_metadata_miss(&self) -> bool {
-        self.inner.metadata_miss.swap(false, Ordering::Relaxed)
+        self.inner
+            .lifetime
+            .metadata_miss
+            .swap(false, Ordering::Relaxed)
     }
 
     /// Atomically marks this file as compacting if it is currently available.
@@ -1246,10 +1252,6 @@ impl PrimaryKeyRange {
 struct FileHandleInner {
     meta: FileMetaRef,
     compacting: AtomicBool,
-    /// Whether a read of the file's metadata missed the cache since the file
-    /// was last queued for download into the write cache. A read that only
-    /// needs the metadata leaves the download to the next read of the data.
-    metadata_miss: AtomicBool,
     /// Allocated only for derived bounds; boxing keeps handles without a cache small.
     primary_key_range: RwLock<Option<Box<PrimaryKeyRange>>>,
     lifetime: Arc<SstLifetime>,
@@ -1275,6 +1277,7 @@ impl FileHandleInner {
         let lifetime = Arc::new(SstLifetime {
             meta: Mutex::new(meta.clone()),
             deleted: AtomicBool::new(false),
+            metadata_miss: AtomicBool::new(false),
             file_purger,
             file_ref_manager,
         });
@@ -1314,7 +1317,6 @@ impl FileHandleInner {
         Self {
             meta,
             compacting: AtomicBool::new(false),
-            metadata_miss: AtomicBool::new(false),
             primary_key_range: RwLock::new(primary_key_range),
             lifetime,
         }
@@ -1327,6 +1329,10 @@ struct SstLifetime {
     /// Latest metadata ensures final purge includes indexes newer than the last reader's view.
     meta: Mutex<FileMetaRef>,
     deleted: AtomicBool,
+    /// Whether a read of the file's metadata missed the cache since a read of
+    /// its data last took the flag to download the file into the write cache.
+    /// Kept here so handles with a newer index version share it.
+    metadata_miss: AtomicBool,
     file_purger: FilePurgerRef,
     /// Tracks each metadata view's readers independently for object-store index GC.
     file_ref_manager: Option<FileReferenceManagerRef>,
@@ -1880,7 +1886,10 @@ mod tests {
         let mut updated = meta.as_ref().clone();
         updated.index_version = 1;
         let updated = FileMetaRef::from(updated);
+        second.mark_metadata_miss();
         let replacement = second.with_updated_index(updated.clone());
+        assert!(replacement.take_metadata_miss());
+        assert!(!second.take_metadata_miss());
         assert_eq!(second.meta_ref().index_version, 0);
         assert_eq!(replacement.meta_ref().index_version, 1);
         assert!(Arc::ptr_eq(
