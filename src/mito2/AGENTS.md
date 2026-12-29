@@ -54,8 +54,10 @@ The worker keeps a submitted batch in flight (`InFlightWrites` in `worker/handle
 its WAL append has completed and its conversion, if one started, has ended. With an object store WAL,
 up to four batches of a worker at a time convert their logged row writes to bulk parts while they
 are in flight (`RegionWriteCtx::start_conversion`), except in `last_non_null` regions and regions
-whose memtable takes no bulk parts. A batch whose append has completed when it is queued, which is
-every batch in the `enqueued` mode, starts no conversion. A conversion writes to no memtable.
+whose memtable takes no bulk parts. Small writes of a region that are next to each other in one
+append share a part there under the rules of `group_writes`. A batch whose append has completed when
+it is queued, which is every batch in the `enqueued` mode, starts no conversion. A conversion writes
+to no memtable.
 A round applies the ready batches at the front of the queue: it answers
 the waiters of the `RegionWriteCtx`s that failed, then merges the others of each region, including
 those that skip the WAL, into one. Each of its waiters gets the result of its own write after the
