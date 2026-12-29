@@ -24,6 +24,15 @@ pub trait ResourceIdAllocator: Send + Sync {
     /// Returns the next value and increments the sequence.
     async fn next(&self) -> Result<u64>;
 
+    /// Allocates `count` unique IDs in request order. They need not be contiguous.
+    async fn next_batch(&self, count: usize) -> Result<Vec<u64>> {
+        let mut ids = Vec::with_capacity(count);
+        for _ in 0..count {
+            ids.push(self.next().await?);
+        }
+        Ok(ids)
+    }
+
     /// Returns the current value stored in the remote storage without incrementing the sequence.
     async fn peek(&self) -> Result<u64>;
 

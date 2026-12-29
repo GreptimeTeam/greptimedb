@@ -358,6 +358,7 @@ impl MetasrvBuilder {
             let sequence = Arc::new(
                 SequenceBuilder::new(TABLE_ID_SEQ, kv_backend.clone())
                     .initial(MIN_USER_TABLE_ID as u64)
+                    .max(u64::from(u32::MAX) + 1)
                     .step(10)
                     .build(),
             );
