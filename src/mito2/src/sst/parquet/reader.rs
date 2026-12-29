@@ -7398,11 +7398,29 @@ mod tests {
         expected_groups: &[usize],
         expected_rows: &[i64],
     ) {
-        let read_cols = json_leaf_full_read_columns(sst);
+        assert_json_leaf_filter_matches_ordinary_with_columns(
+            sst,
+            json_predicate,
+            ordinary_predicate,
+            expected_groups,
+            expected_rows,
+            json_leaf_full_read_columns(sst),
+        )
+        .await;
+    }
+
+    async fn assert_json_leaf_filter_matches_ordinary_with_columns(
+        sst: &WrittenJsonLeafSst,
+        json_predicate: Predicate,
+        ordinary_predicate: Predicate,
+        expected_groups: &[usize],
+        expected_rows: &[i64],
+        read_cols: ReadColumns,
+    ) {
         let (json_groups, json_batches) =
             json_leaf_read_with_predicate(sst, json_predicate, read_cols.clone()).await;
         let (ordinary_groups, ordinary_batches) =
-            json_leaf_read_with_predicate(sst, ordinary_predicate, read_cols).await;
+            json_leaf_read_with_predicate(sst, ordinary_predicate, read_cols.clone()).await;
 
         assert_eq!(ordinary_groups, json_groups, "row groups");
         assert_eq!(
@@ -7418,13 +7436,15 @@ mod tests {
         );
         let schema = json_batches.first().unwrap().schema();
         for column in &sst.metadata.column_metadatas {
-            assert!(
-                schema
-                    .column_with_name(&column.column_schema.name)
-                    .is_some(),
-                "missing column {}",
-                column.column_schema.name
-            );
+            if read_cols.col_ids.contains(&column.column_id) {
+                assert!(
+                    schema
+                        .column_with_name(&column.column_schema.name)
+                        .is_some(),
+                    "missing column {}",
+                    column.column_schema.name
+                );
+            }
         }
     }
 
@@ -7512,13 +7532,412 @@ mod tests {
         ordinary_predicate: Predicate,
         expected: &[usize],
     ) {
-        let read_cols = json_leaf_full_read_columns(sst);
+        assert_json_leaf_groups_with_columns(
+            sst,
+            json_predicate,
+            ordinary_predicate,
+            expected,
+            json_leaf_full_read_columns(sst),
+        )
+        .await;
+    }
+
+    async fn assert_json_leaf_groups_with_columns(
+        sst: &WrittenJsonLeafSst,
+        json_predicate: Predicate,
+        ordinary_predicate: Predicate,
+        expected: &[usize],
+        read_cols: ReadColumns,
+    ) {
         let json_groups =
             json_leaf_groups(json_leaf_builder(sst, json_predicate, read_cols.clone())).await;
         let ordinary_groups =
             json_leaf_groups(json_leaf_builder(sst, ordinary_predicate, read_cols)).await;
         assert_eq!(ordinary_groups, json_groups, "row groups");
         assert_eq!(expected, json_groups.as_slice(), "row groups");
+    }
+
+    fn json_leaf_float_and_ordinary_columns(sst: &WrittenJsonLeafSst) -> ReadColumns {
+        let ordinary = sst.metadata.column_by_name("ord_f").unwrap().column_id;
+        ReadColumns::new(vec![
+            0,
+            ordinary,
+            sst.metadata.time_index_column().column_id,
+        ])
+        .with_json_target_types(BTreeMap::from([(0, nonfinite_json_target(false, false))]))
+    }
+
+    async fn nonfinite_json_leaf_sst(
+        nested: bool,
+        float32: bool,
+        statistics: EnabledStatistics,
+    ) -> WrittenJsonLeafSst {
+        let path: &[&str] = if nested { &["a", "f"] } else { &["f"] };
+        let settings = JsonSettings::try_new(
+            vec![json_leaf_type_hint(
+                path,
+                ConcreteDataType::float64_datatype(),
+            )],
+            Some(0),
+        )
+        .unwrap();
+        let mut f: ArrayRef = Arc::new(Float64Array::from(vec![
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            Some(f64::NEG_INFINITY),
+            Some(1.25),
+            None,
+            Some(-1.5),
+            None,
+            Some(0.0),
+        ]));
+        if float32 {
+            f = cast(&f, &DataType::Float32).unwrap();
+        }
+        if nested {
+            f = Arc::new(StructArray::from(vec![(
+                Arc::new(Field::new("f", f.data_type().clone(), true)),
+                f,
+            )]));
+        }
+        let legacy: ArrayRef = Arc::new(StructArray::from(vec![
+            (
+                Arc::new(Field::new(
+                    if nested { "a" } else { "f" },
+                    f.data_type().clone(),
+                    true,
+                )),
+                f.clone(),
+            ),
+            (
+                Arc::new(Field::new("note", DataType::Utf8, true)),
+                Arc::new(StringArray::from(vec!["row"; 8])) as ArrayRef,
+            ),
+        ]));
+        let extension = Field::new("j", legacy.data_type().clone(), true)
+            .with_extension_type(Json2ExtensionType::default());
+        let physical = JsonArray::from(&legacy)
+            .rewrite_to_v2(&extension, &settings, &settings)
+            .unwrap();
+        let root = physical.as_struct();
+        let field = if nested { "a" } else { "f" };
+        let columns = root
+            .fields()
+            .iter()
+            .zip(root.columns())
+            .map(|(child, column)| {
+                if child.name() == field {
+                    f.clone()
+                } else {
+                    column.clone()
+                }
+            })
+            .collect();
+        let fields = root
+            .fields()
+            .iter()
+            .map(|child| {
+                if child.name() == field {
+                    Arc::new(child.as_ref().clone().with_data_type(f.data_type().clone()))
+                } else {
+                    child.clone()
+                }
+            })
+            .collect::<Vec<_>>();
+        let physical: ArrayRef = Arc::new(StructArray::new(
+            fields.into(),
+            columns,
+            root.nulls().cloned(),
+        ));
+
+        let mut json_schema =
+            ColumnSchema::new("j", ConcreteDataType::json2(JsonNativeType::object()), true);
+        json_schema.with_extension_type(&Json2ExtensionType::new(Arc::new(JsonMetadata::new(
+            settings,
+        ))));
+        let mut builder = RegionMetadataBuilder::new(RegionId::new(1024, 0));
+        builder.push_column_metadata(ColumnMetadata {
+            column_schema: json_schema,
+            semantic_type: SemanticType::Field,
+            column_id: 0,
+        });
+        builder.push_column_metadata(ColumnMetadata {
+            column_schema: ColumnSchema::new(
+                "ts",
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                false,
+            ),
+            semantic_type: SemanticType::Timestamp,
+            column_id: 1,
+        });
+        let metadata = Arc::new(builder.build().unwrap());
+        let mut options = crate::sst::FlatSchemaOptions::default();
+        options
+            .concretized_json_types
+            .insert("j".to_string(), physical.data_type().clone());
+        let schema = crate::sst::to_flat_sst_arrow_schema(&metadata, &options);
+        let columns = schema
+            .fields()
+            .iter()
+            .map(|field| match field.name().as_str() {
+                "j" => physical.clone(),
+                "ts" => Arc::new(TimestampMillisecondArray::from_iter_values(0..8)) as ArrayRef,
+                "__primary_key" => json_leaf_dictionary_pk(8),
+                "__sequence" => Arc::new(UInt64Array::from_value(1, 8)) as ArrayRef,
+                "__op_type" => Arc::new(UInt8Array::from_value(OpType::Put as u8, 8)) as ArrayRef,
+                other => panic!("unexpected column {other}"),
+            })
+            .collect();
+        let batch = RecordBatch::try_new(schema, columns).unwrap();
+        let sst =
+            write_json_leaf_sst(metadata, batch, 2, "nonfinite_json_leaf", Some(statistics)).await;
+        let leaf_path = if nested {
+            vec!["j", "a", "f"]
+        } else {
+            vec!["j", "f"]
+        };
+        let leaf = two_json_leaf_index(&sst, &leaf_path);
+        for group in sst.parquet_meta.row_groups() {
+            assert_eq!(
+                group.column(leaf).statistics().is_some(),
+                matches!(statistics, EnabledStatistics::Chunk)
+            );
+        }
+        let bytes = sst
+            .object_store
+            .read(&sst.file_handle.file_path(&sst.table_dir, PathType::Bare))
+            .await
+            .unwrap()
+            .to_bytes();
+        let batches = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes)
+            .unwrap()
+            .build()
+            .unwrap();
+        let values = batches
+            .flat_map(|batch| {
+                let batch = batch.unwrap();
+                let mut value = batch.column_by_name("j").unwrap().as_struct();
+                if nested {
+                    value = value.column_by_name("a").unwrap().as_struct();
+                }
+                let value = cast(value.column_by_name("f").unwrap(), &DataType::Float64).unwrap();
+                value
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .unwrap()
+                    .iter()
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        assert!(values[0].unwrap().is_nan());
+        assert_eq!(values[1], Some(f64::INFINITY));
+        assert_eq!(values[2], Some(f64::NEG_INFINITY));
+        sst
+    }
+
+    fn nonfinite_json_target(nested: bool, sibling: bool) -> JsonNativeType {
+        let f = JsonObjectType::from([("f".into(), JsonNativeType::f64())]);
+        let mut fields = if nested {
+            JsonObjectType::from([("a".into(), JsonNativeType::Object(f))])
+        } else {
+            f
+        };
+        if sibling {
+            fields.insert("note".into(), JsonNativeType::String);
+        }
+        JsonNativeType::Object(fields)
+    }
+
+    async fn assert_nonfinite_matches_residual(
+        sst: &WrittenJsonLeafSst,
+        read_cols: ReadColumns,
+        expr: Expr,
+        narrow: bool,
+        has_stats: bool,
+    ) {
+        let predicate = Predicate::new(vec![expr.clone()]);
+        let original = read_json_leaf_batches(sst, None, read_cols.clone()).await;
+        if !narrow {
+            let json = JsonArray::from(original[0].column_by_name("j").unwrap());
+            assert_eq!(json.try_get_value(0).unwrap()["note"], "row");
+        } else {
+            let mut root = original[0].column_by_name("j").unwrap().as_struct();
+            if root.column_by_name("a").is_some() {
+                root = root.column_by_name("a").unwrap().as_struct();
+            }
+            let values = root
+                .column_by_name("f")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .unwrap();
+            assert!(values.value(0).is_nan());
+            assert_eq!(values.value(1), f64::INFINITY);
+        }
+        let residual = Predicate::to_physical_expr(&expr, &original[0].schema()).unwrap();
+        let filter = |batches: &[RecordBatch]| {
+            let filtered = batches
+                .iter()
+                .map(|batch| batch_filter(batch, &residual).unwrap())
+                .collect::<Vec<_>>();
+            json_leaf_row_timestamps(&filtered)
+        };
+        let expected = filter(&original);
+        assert_eq!(
+            expected,
+            if narrow {
+                vec![4, 6]
+            } else {
+                vec![0, 1, 2, 4, 6]
+            }
+        );
+        for prefilter_enabled in [false, true] {
+            let mut metrics = ReaderMetrics::default();
+            let (context, selection) = json_leaf_builder(sst, predicate.clone(), read_cols.clone())
+                .enable_predicate_prefilter(prefilter_enabled)
+                .build_reader_input(&mut metrics)
+                .await
+                .unwrap()
+                .unwrap();
+            let groups = selection
+                .iter()
+                .map(|(group, _)| *group)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                groups,
+                if narrow && has_stats {
+                    vec![2, 3]
+                } else {
+                    vec![0, 1, 2, 3]
+                }
+            );
+            assert_eq!(
+                metrics.filter_metrics.rg_minmax_filtered,
+                if narrow && has_stats { 2 } else { 0 }
+            );
+            let builder = context.reader_builder();
+            assert_eq!(
+                builder.prefilter_builder.is_some(),
+                narrow && prefilter_enabled
+            );
+            let bound = bind_json_leaf_predicate(
+                &predicate,
+                context.read_format().metadata(),
+                Some(sst.metadata.as_ref()),
+                context.read_format(),
+                context
+                    .reader_builder()
+                    .parquet_metadata()
+                    .file_metadata()
+                    .schema_descr(),
+            );
+            assert_eq!(bound.is_some(), narrow);
+            if narrow && prefilter_enabled {
+                let mut filtered = 0;
+                for (group, _) in selection.iter() {
+                    filtered += execute_test_prefilter(builder, *group).await.filtered_rows;
+                }
+                assert!(filtered > 0);
+            }
+            let mut reader = ParquetReader::new(Arc::new(context), selection)
+                .await
+                .unwrap();
+            let mut actual = Vec::new();
+            while let Some(batch) = reader.next_record_batch().await.unwrap() {
+                actual.push(batch);
+            }
+            assert_eq!(
+                filter(&actual),
+                expected,
+                "prefilter={prefilter_enabled}, narrow={narrow}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_json_leaf_nonfinite_reconstruction_falls_back() {
+        for nested in [false, true] {
+            for statistics in [EnabledStatistics::Chunk, EnabledStatistics::None] {
+                let sst = nonfinite_json_leaf_sst(nested, false, statistics).await;
+                let path = if nested { "a.f" } else { "f" };
+                let has_stats = matches!(statistics, EnabledStatistics::Chunk);
+                let file_meta = sst.parquet_meta.file_metadata();
+                let parquet_schema = file_meta.schema_descr();
+                let format = FlatReadFormat::new(
+                    sst.metadata.clone(),
+                    ReadColumns::new(vec![0, sst.metadata.time_index_column().column_id]),
+                    Some(Arc::new(
+                        parquet_to_arrow_schema(parquet_schema, file_meta.key_value_metadata())
+                            .unwrap(),
+                    )),
+                    "test",
+                    false,
+                )
+                .unwrap();
+                assert!(
+                    bind_json_leaf_predicate(
+                        &Predicate::new(vec![json_leaf_f(path).is_null()]),
+                        &sst.metadata,
+                        Some(sst.metadata.as_ref()),
+                        &format,
+                        parquet_schema,
+                    )
+                    .is_none()
+                );
+                for (read_cols, narrow) in [
+                    (json_leaf_projection(&sst, JsonNativeType::Variant), false),
+                    (
+                        json_leaf_projection(&sst, nonfinite_json_target(nested, true)),
+                        false,
+                    ),
+                    (
+                        json_leaf_projection(&sst, nonfinite_json_target(nested, false)),
+                        true,
+                    ),
+                ] {
+                    assert_nonfinite_matches_residual(
+                        &sst,
+                        read_cols,
+                        json_leaf_f(path).is_null(),
+                        narrow,
+                        has_stats,
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_json_leaf_float32_reconstruction_binding_gate() {
+        for nested in [false, true] {
+            for statistics in [EnabledStatistics::Chunk, EnabledStatistics::None] {
+                let sst = nonfinite_json_leaf_sst(nested, true, statistics).await;
+                let path = if nested { "a.f" } else { "f" };
+                let leaf_path = if nested {
+                    vec!["j", "a", "f"]
+                } else {
+                    vec!["j", "f"]
+                };
+                let leaf = two_json_leaf_index(&sst, &leaf_path);
+                assert_eq!(
+                    sst.parquet_meta
+                        .file_metadata()
+                        .schema_descr()
+                        .column(leaf)
+                        .physical_type(),
+                    parquet::basic::Type::FLOAT
+                );
+                assert_nonfinite_matches_residual(
+                    &sst,
+                    json_leaf_projection(&sst, JsonNativeType::Variant),
+                    json_leaf_get(path, Some(ScalarValue::Float32(None))).is_null(),
+                    false,
+                    matches!(statistics, EnabledStatistics::Chunk),
+                )
+                .await;
+            }
+        }
     }
 
     #[tokio::test]
@@ -7534,11 +7953,6 @@ mod tests {
             (
                 json_leaf_u("u").eq(lit(ScalarValue::UInt64(Some(max_minus_one)))),
                 col("ord_u").eq(lit(ScalarValue::UInt64(Some(max_minus_one)))),
-                &[2],
-            ),
-            (
-                json_leaf_f("f").eq(lit(ScalarValue::Float64(Some(10.5)))),
-                col("ord_f").eq(lit(ScalarValue::Float64(Some(10.5)))),
                 &[2],
             ),
             (
@@ -7566,11 +7980,6 @@ mod tests {
                 json_leaf_u("u").lt(lit(ScalarValue::UInt64(Some(20)))),
                 col("ord_u").lt(lit(ScalarValue::UInt64(Some(20)))),
                 &[3],
-            ),
-            (
-                json_leaf_f("f").gt(lit(ScalarValue::Float64(Some(4.2)))),
-                col("ord_f").gt(lit(ScalarValue::Float64(Some(4.2)))),
-                &[2, 3],
             ),
             (
                 json_leaf_s("s").gt_eq(lit(ScalarValue::Utf8View(Some("n".to_string())))),
@@ -7622,6 +8031,27 @@ mod tests {
                 Predicate::new(vec![json_expr]),
                 Predicate::new(vec![ordinary_expr]),
                 expected,
+            )
+            .await;
+        }
+        for (json_expr, ordinary_expr, expected) in [
+            (
+                json_leaf_f("f").eq(lit(ScalarValue::Float64(Some(10.5)))),
+                col("ord_f").eq(lit(ScalarValue::Float64(Some(10.5)))),
+                &[2][..],
+            ),
+            (
+                json_leaf_f("f").gt(lit(ScalarValue::Float64(Some(4.2)))),
+                col("ord_f").gt(lit(ScalarValue::Float64(Some(4.2)))),
+                &[2, 3][..],
+            ),
+        ] {
+            assert_json_leaf_groups_with_columns(
+                &sst,
+                Predicate::new(vec![json_expr]),
+                Predicate::new(vec![ordinary_expr]),
+                expected,
+                json_leaf_float_and_ordinary_columns(&sst),
             )
             .await;
         }
@@ -8232,22 +8662,6 @@ mod tests {
                 &[4],
             ),
             (
-                json_leaf_f("f").gt(lit(ScalarValue::Float64(Some(4.2)))),
-                col("ord_f").gt(lit(ScalarValue::Float64(Some(4.2)))),
-                &[4, 5, 7],
-            ),
-            (
-                json_leaf_f("f").between(
-                    lit(ScalarValue::Float64(Some(2.0))),
-                    lit(ScalarValue::Float64(Some(5.0))),
-                ),
-                col("ord_f").between(
-                    lit(ScalarValue::Float64(Some(2.0))),
-                    lit(ScalarValue::Float64(Some(5.0))),
-                ),
-                &[1, 6, 7],
-            ),
-            (
                 json_leaf_s("s").eq(lit(ScalarValue::Utf8View(Some("m".to_string())))),
                 col("ord_s").eq(lit(ScalarValue::Utf8(Some("m".to_string())))),
                 &[2],
@@ -8284,6 +8698,34 @@ mod tests {
             .await;
         }
 
+        for (json_expr, ordinary_expr, expected_rows) in [
+            (
+                json_leaf_f("f").gt(lit(ScalarValue::Float64(Some(4.2)))),
+                col("ord_f").gt(lit(ScalarValue::Float64(Some(4.2)))),
+                &[4, 5, 7][..],
+            ),
+            (
+                json_leaf_f("f").between(
+                    lit(ScalarValue::Float64(Some(2.0))),
+                    lit(ScalarValue::Float64(Some(5.0))),
+                ),
+                col("ord_f").between(
+                    lit(ScalarValue::Float64(Some(2.0))),
+                    lit(ScalarValue::Float64(Some(5.0))),
+                ),
+                &[1, 6, 7][..],
+            ),
+        ] {
+            assert_json_leaf_filter_matches_ordinary_with_columns(
+                &sst,
+                Predicate::new(vec![json_expr]),
+                Predicate::new(vec![ordinary_expr]),
+                &[0, 1, 2, 3],
+                expected_rows,
+                json_leaf_float_and_ordinary_columns(&sst),
+            )
+            .await;
+        }
         assert_json_leaf_filter_matches_ordinary(
             &sst,
             Predicate::new(vec![
