@@ -202,51 +202,13 @@ enum ProjectionSource {
     },
 }
 
-enum PercentileInput {
-    /// Plain Float64 column feeding a local built-in `percentile_cont`.
-    Column(Expr),
-    /// Shared native state column of FE `MergeWrapper` percentile merges.
-    MergedState {
-        state_column: Expr,
-        field_name: String,
-    },
-}
-
-impl PercentileInput {
-    fn same_as(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Column(left), Self::Column(right)) => left == right,
-            (
-                Self::MergedState {
-                    state_column: left,
-                    field_name: left_field,
-                },
-                Self::MergedState {
-                    state_column: right,
-                    field_name: right_field,
-                },
-            ) => left == right && left_field == right_field,
-            _ => false,
-        }
-    }
-
-    fn expr(&self) -> &Expr {
-        match self {
-            Self::Column(expr)
-            | Self::MergedState {
-                state_column: expr, ..
-            } => expr,
-        }
-    }
-}
-
 struct PercentileCluster {
-    input: PercentileInput,
+    input: Expr,
     members: Vec<(usize, f64)>,
 }
 
 struct EligiblePercentile {
-    input: PercentileInput,
+    input: Expr,
     percentile: f64,
 }
 
@@ -267,7 +229,7 @@ fn collect_clusters(aggregate: &Aggregate) -> Option<(Vec<PercentileCluster>, Cl
         let (cluster_index, field_index) = if let Some((cluster_index, cluster)) = clusters
             .iter_mut()
             .enumerate()
-            .find(|(_, cluster)| cluster.input.same_as(&eligible.input))
+            .find(|(_, cluster)| cluster.input == eligible.input)
         {
             let field_index = cluster.members.len();
             cluster.members.push((index, eligible.percentile));
@@ -291,11 +253,7 @@ fn collect_clusters(aggregate: &Aggregate) -> Option<(Vec<PercentileCluster>, Cl
 fn eligible_percentile(expr: &Expr, schema: &DFSchema) -> Option<EligiblePercentile> {
     let aggregate = get_aggr_func(expr)?;
     let params = &aggregate.params;
-    if params.distinct
-        || params.filter.is_some()
-        || !params.order_by.is_empty()
-        || params.null_treatment.is_some()
-    {
+    if params.distinct || params.filter.is_some() || params.null_treatment.is_some() {
         return None;
     }
 
@@ -306,6 +264,11 @@ fn eligible_percentile(expr: &Expr, schema: &DFSchema) -> Option<EligiblePercent
         if !matches!(value, Expr::Column(_)) {
             return None;
         }
+        let descending = match params.order_by.as_slice() {
+            [] => false,
+            [sort] if &sort.expr == value => !sort.asc,
+            _ => return None,
+        };
         let Expr::Literal(ScalarValue::Float64(Some(percentile)), _) = percentile else {
             return None;
         };
@@ -317,11 +280,18 @@ fn eligible_percentile(expr: &Expr, schema: &DFSchema) -> Option<EligiblePercent
             return None;
         }
         return Some(EligiblePercentile {
-            input: PercentileInput::Column(value.clone()),
-            percentile: *percentile,
+            input: value.clone(),
+            percentile: if descending {
+                1.0 - percentile
+            } else {
+                *percentile
+            },
         });
     }
 
+    if !params.order_by.is_empty() {
+        return None;
+    }
     let merge = aggregate.func.inner().downcast_ref::<MergeWrapper>()?;
     let [state_arg] = params.args.as_slice() else {
         return None;
@@ -349,7 +319,6 @@ fn eligible_percentile(expr: &Expr, schema: &DFSchema) -> Option<EligiblePercent
         || original.is_distinct()
         || original.ignore_nulls()
         || original.is_reversed()
-        || !original.order_bys().is_empty()
     {
         return None;
     }
@@ -358,13 +327,19 @@ fn eligible_percentile(expr: &Expr, schema: &DFSchema) -> Option<EligiblePercent
         return None;
     };
     value.as_ref().downcast_ref::<PhysicalColumn>()?;
+    let descending = match original.order_bys() {
+        [] => false,
+        [sort] if sort.expr.as_ref() == value.as_ref() => sort.options.descending,
+        _ => return None,
+    };
     let percentile = physical_literal_percentile(percentile.as_ref())?;
     Some(EligiblePercentile {
-        input: PercentileInput::MergedState {
-            state_column: state_arg.clone(),
-            field_name: state_fields[0].name().clone(),
+        input: state_arg.clone(),
+        percentile: if descending {
+            1.0 - percentile
+        } else {
+            percentile
         },
-        percentile,
     })
 }
 
@@ -382,11 +357,11 @@ fn legal_percentile(percentile: f64) -> bool {
     percentile.is_finite() && (0.0..=1.0).contains(&percentile)
 }
 
-fn shared_aggregate_expr(input: &PercentileInput, percentiles: Vec<f64>, name: String) -> Expr {
+fn shared_aggregate_expr(input: &Expr, percentiles: Vec<f64>, name: String) -> Expr {
     let udaf = AggregateUDF::from(SharedPercentiles::new(percentiles));
     Expr::AggregateFunction(AggregateFunction::new_udf(
         Arc::new(udaf),
-        vec![input.expr().clone()],
+        vec![input.clone()],
         false,
         None,
         vec![],
@@ -1023,6 +998,17 @@ mod tests {
         ))
     }
 
+    fn ordered_pct(ascending: bool, alias: &str) -> Expr {
+        percentile_expr(
+            col("pct"),
+            lit(0.25f64),
+            false,
+            None,
+            vec![col("pct").sort(ascending, true)],
+        )
+        .alias(alias)
+    }
+
     fn session() -> datafusion::execution::SessionState {
         SessionStateBuilder::new()
             .with_config(SessionConfig::new().with_target_partitions(1))
@@ -1204,6 +1190,155 @@ mod tests {
         assert_eq!(actual_rows[1].1[0], Some(5.0));
         assert_eq!(actual_rows[2].0, 3);
         assert!(actual_rows[2].1.iter().all(Option::is_none));
+    }
+
+    #[tokio::test]
+    async fn shares_ordered_and_direct_percentiles_without_extra_sort() {
+        let original = LogicalPlanBuilder::from(pct_values(&[
+            (1, Some(1.0)),
+            (1, Some(2.0)),
+            (1, None),
+            (1, Some(3.0)),
+            (1, Some(4.0)),
+            (2, None),
+            (2, None),
+        ]))
+        .aggregate(
+            vec![col("grp")],
+            vec![
+                ordered_pct(false, "descending"),
+                ordered_pct(true, "ascending"),
+                percentile_expr(col("pct"), lit(0.75f64), false, None, vec![]).alias("direct"),
+            ],
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        let rewritten = share_percentiles(&original)
+            .unwrap()
+            .expect("expected sharing");
+        let LogicalPlan::Projection(projection) = &rewritten else {
+            panic!("expected projection");
+        };
+        let LogicalPlan::Aggregate(lower) = projection.input.as_ref() else {
+            panic!("expected shared aggregate");
+        };
+        assert_eq!(lower.aggr_expr.len(), 1);
+        let shared = get_aggr_func(&lower.aggr_expr[0]).unwrap();
+        assert!(shared.params.order_by.is_empty());
+        let spec = shared
+            .func
+            .inner()
+            .downcast_ref::<SharedPercentiles>()
+            .unwrap();
+        assert_eq!(spec.percentiles(), vec![0.75, 0.25, 0.75]);
+        let physical = DefaultPhysicalPlanner::default()
+            .create_physical_plan(&rewritten, &session())
+            .await
+            .unwrap();
+        let physical_display = datafusion::physical_plan::displayable(physical.as_ref())
+            .indent(true)
+            .to_string();
+        assert!(!physical_display.contains("SortExec"), "{physical_display}");
+        let actual = run_plan(&rewritten).await;
+        assert_eq!(
+            actual,
+            vec![
+                (1, vec![Some(3.25), Some(1.75), Some(3.25)]),
+                (2, vec![None, None, None])
+            ]
+        );
+        for (index, expr) in [
+            ordered_pct(false, "descending"),
+            ordered_pct(true, "ascending"),
+            percentile_expr(col("pct"), lit(0.75f64), false, None, vec![]).alias("direct"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let native = LogicalPlanBuilder::from(pct_values(&[
+                (1, Some(1.0)),
+                (1, Some(2.0)),
+                (1, None),
+                (1, Some(3.0)),
+                (1, Some(4.0)),
+                (2, None),
+                (2, None),
+            ]))
+            .aggregate(vec![col("grp")], vec![expr])
+            .unwrap()
+            .build()
+            .unwrap();
+            for (actual_row, native_row) in actual.iter().zip(run_plan(&native).await) {
+                assert_eq!(actual_row.0, native_row.0);
+                assert_eq!(actual_row.1[index], native_row.1[0]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn shares_ordered_frontend_merges_with_direction_applied_once() {
+        let original = LogicalPlanBuilder::from(pct_values(&[
+            (1, Some(1.0)),
+            (1, Some(2.0)),
+            (1, None),
+            (1, Some(3.0)),
+            (1, Some(4.0)),
+            (2, None),
+            (2, None),
+        ]))
+        .aggregate(
+            vec![col("grp")],
+            vec![
+                ordered_pct(false, "descending"),
+                ordered_pct(true, "ascending"),
+                percentile_expr(col("pct"), lit(0.75f64), false, None, vec![]).alias("direct"),
+            ],
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        let LogicalPlan::Aggregate(aggr) = original else {
+            panic!("expected aggregate");
+        };
+        let split = StateMergeHelper::split_aggr_node(aggr).unwrap();
+        let LogicalPlan::Aggregate(lower) = &split.lower_state else {
+            panic!("expected state");
+        };
+        assert_eq!(lower.aggr_expr.len(), 1);
+        assert!(
+            get_aggr_func(&lower.aggr_expr[0])
+                .unwrap()
+                .params
+                .order_by
+                .is_empty()
+        );
+        let rewritten = share_percentiles(&split.upper_merge)
+            .unwrap()
+            .expect("expected FE sharing");
+        let LogicalPlan::Projection(projection) = &rewritten else {
+            panic!("expected projection");
+        };
+        let LogicalPlan::Aggregate(shared) = projection.input.as_ref() else {
+            panic!("expected shared aggregate");
+        };
+        assert_eq!(shared.aggr_expr.len(), 1);
+        let spec = get_aggr_func(&shared.aggr_expr[0])
+            .unwrap()
+            .func
+            .inner()
+            .downcast_ref::<SharedPercentiles>()
+            .unwrap();
+        assert_eq!(spec.percentiles(), vec![0.75, 0.25, 0.75]);
+        let actual = run_plan(&rewritten).await;
+        assert_eq!(
+            actual,
+            vec![
+                (1, vec![Some(3.25), Some(1.75), Some(3.25)]),
+                (2, vec![None, None, None])
+            ]
+        );
+        assert_same_rows(&actual, &run_plan(&split.upper_merge).await);
     }
 
     #[tokio::test]
@@ -1465,6 +1600,42 @@ mod tests {
     }
 
     #[test]
+    fn leaves_unsafe_merge_ordering_unchanged() {
+        let cases = [
+            vec![col("grp").sort(true, true)],
+            vec![col("pct").sort(true, true), col("grp").sort(true, true)],
+        ];
+        for (index, order) in cases.into_iter().enumerate() {
+            let plan = LogicalPlanBuilder::from(input_plan())
+                .aggregate(
+                    vec![col("grp")],
+                    vec![
+                        percentile_expr(col("pct"), lit(0.25f64), false, None, order)
+                            .alias(format!("unsafe_{index}")),
+                        percentile_expr(col("pct"), lit(0.75f64), false, None, vec![])
+                            .alias(format!("direct_{index}")),
+                    ],
+                )
+                .unwrap()
+                .build()
+                .unwrap();
+            let LogicalPlan::Aggregate(aggr) = plan else {
+                panic!("expected aggregate");
+            };
+            let split = StateMergeHelper::split_aggr_node(aggr).unwrap();
+            let LogicalPlan::Aggregate(lower) = &split.lower_state else {
+                panic!("expected state aggregate");
+            };
+            assert_eq!(lower.aggr_expr.len(), 2);
+            let LogicalPlan::Aggregate(upper) = &split.upper_merge else {
+                panic!("expected merge aggregate");
+            };
+            assert!(eligible_percentile(&upper.aggr_expr[0], upper.input.schema()).is_none());
+            assert!(share_percentiles(&split.upper_merge).unwrap().is_none());
+        }
+    }
+
+    #[test]
     fn leaves_unsupported_percentile_shapes_unchanged() {
         let cases: Vec<(&str, Vec<Expr>)> = vec![
             (
@@ -1494,21 +1665,53 @@ mod tests {
                 ],
             ),
             (
-                "order by",
+                "mismatched order by",
                 vec![
                     percentile_expr(
                         col("pct"),
                         lit(0.25f64),
                         false,
                         None,
-                        vec![datafusion_expr::SortExpr::new(col("pct"), true, true)],
+                        vec![datafusion_expr::SortExpr::new(col("grp"), true, true)],
                     ),
                     percentile_expr(
                         col("pct"),
                         lit(0.75f64),
                         false,
                         None,
-                        vec![datafusion_expr::SortExpr::new(col("pct"), true, true)],
+                        vec![datafusion_expr::SortExpr::new(col("grp"), false, true)],
+                    ),
+                ],
+            ),
+            (
+                "multiple order by expressions",
+                vec![
+                    percentile_expr(
+                        col("pct"),
+                        lit(0.25f64),
+                        false,
+                        None,
+                        vec![col("pct").sort(true, true), col("grp").sort(true, true)],
+                    ),
+                    percentile_expr(
+                        col("pct"),
+                        lit(0.75f64),
+                        false,
+                        None,
+                        vec![col("pct").sort(false, true), col("grp").sort(true, true)],
+                    ),
+                ],
+            ),
+            (
+                "null percentile",
+                vec![
+                    percentile_expr(col("pct"), lit(0.25f64), false, None, vec![]),
+                    percentile_expr(
+                        col("pct"),
+                        lit(ScalarValue::Float64(None)),
+                        false,
+                        None,
+                        vec![],
                     ),
                 ],
             ),
@@ -1543,6 +1746,10 @@ mod tests {
                     None,
                     vec![],
                 )],
+            ),
+            (
+                "single ordered percentile",
+                vec![ordered_pct(false, "single_desc")],
             ),
         ];
 

@@ -213,7 +213,7 @@ impl StateMergeHelper {
         };
         // (unaliased state expression, output column name)
         let mut lower_states: Vec<(Expr, String)> = vec![];
-        let mut percentile_cont_states: Vec<(Expr, String)> = vec![];
+        let mut percentile_cont_states: Vec<(Expr, usize)> = vec![];
         let mut lower_output_names: HashSet<String> = aggr
             .group_expr
             .iter()
@@ -261,20 +261,23 @@ impl StateMergeHelper {
             // share one state expression, and schema names hide casts, so
             // `count(CAST(ts AS Int64))` is named `count(t.ts)` too. Identical states are
             // computed once; a different state with a taken name gets a numeric suffix.
-            let shared_state_name = lower_states
-                .iter()
-                .find(|(e, _)| *e == expr)
-                .map(|(_, name)| name.clone())
-                .or_else(|| {
-                    percentile_share.as_ref().and_then(|value| {
-                        percentile_cont_states
-                            .iter()
-                            .find(|(shared_value, _)| shared_value == value)
-                            .map(|(_, name)| name.clone())
-                    })
-                });
-            let lower_state_output_col_name = if let Some(name) = shared_state_name {
-                name
+            let shared_state_index = percentile_share
+                .as_ref()
+                .and_then(|value| {
+                    percentile_cont_states
+                        .iter()
+                        .find(|(shared_value, _)| shared_value == value)
+                        .map(|(_, index)| *index)
+                })
+                .or_else(|| lower_states.iter().position(|(e, _)| *e == expr));
+            let lower_state_output_col_name = if let Some(index) = shared_state_index {
+                if percentile_share.is_some()
+                    && let Expr::AggregateFunction(state) = &mut lower_states[index].0
+                {
+                    // Percentile state is just the samples; direction is used at merge time.
+                    state.params.order_by.clear();
+                }
+                lower_states[index].1.clone()
             } else {
                 let base = expr.schema_name().to_string();
                 let mut name = base.clone();
@@ -284,10 +287,10 @@ impl StateMergeHelper {
                     name = format!("{base}_{suffix}");
                 }
                 lower_output_names.insert(name.clone());
-                lower_states.push((expr, name.clone()));
-                if let Some(value) = &percentile_share {
-                    percentile_cont_states.push((value.clone(), name.clone()));
+                if let Some(value) = percentile_share {
+                    percentile_cont_states.push((value, lower_states.len()));
                 }
+                lower_states.push((expr, name.clone()));
                 name
             };
 
@@ -389,7 +392,6 @@ impl StateMergeHelper {
 fn percentile_cont_share(aggr_func: &AggregateFunction, schema: &DFSchema) -> Option<Expr> {
     if aggr_func.params.distinct
         || aggr_func.params.filter.is_some()
-        || !aggr_func.params.order_by.is_empty()
         || aggr_func.params.null_treatment.is_some()
         || !aggr_func.func.inner().is::<PercentileCont>()
     {
@@ -400,6 +402,11 @@ fn percentile_cont_share(aggr_func: &AggregateFunction, schema: &DFSchema) -> Op
     };
     if !matches!(value, Expr::Column(_)) {
         return None;
+    }
+    match aggr_func.params.order_by.as_slice() {
+        [] => {}
+        [sort] if &sort.expr == value => {}
+        _ => return None,
     }
     let (_, field) = value.to_field(schema).ok()?;
     if field.data_type() != &DataType::Float64 {
@@ -432,9 +439,18 @@ fn merge_wrapper_name(inner: &AggregateUDF, original_phy_expr: &AggregateFunctio
                 _ => None,
             }
         });
+    let direction = if original_phy_expr
+        .order_bys()
+        .first()
+        .is_some_and(|sort| sort.options.descending)
+    {
+        "_desc"
+    } else {
+        ""
+    };
     match percentile {
-        Some(percentile) => format!("{base}_{percentile}"),
-        None => base,
+        Some(percentile) => format!("{base}_{percentile}{direction}"),
+        None => format!("{base}{direction}"),
     }
 }
 

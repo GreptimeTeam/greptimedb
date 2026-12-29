@@ -1664,6 +1664,127 @@ async fn test_split_shares_percentile_cont_state_across_percentiles() {
     );
 }
 
+#[tokio::test]
+async fn test_split_shares_ordered_percentile_samples_without_losing_direction() {
+    let ctx = SessionContext::new();
+    let schema: SchemaRef = Arc::new(arrow_schema::Schema::new(vec![Field::new(
+        "number",
+        DataType::Float64,
+        true,
+    )]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(Float64Array::from(vec![
+            Some(1.0),
+            Some(2.0),
+            None,
+            Some(3.0),
+            Some(4.0),
+        ])) as ArrayRef],
+    )
+    .unwrap();
+    let number = || Expr::Column(Column::new_unqualified("number"));
+    let ordered = |ascending| {
+        percentile_cont_agg(
+            number(),
+            lit(0.25f64),
+            false,
+            None,
+            vec![SortExpr::new(number(), ascending, true)],
+        )
+    };
+    let plan = LogicalPlan::Aggregate(
+        Aggregate::try_new(
+            Arc::new(percentile_table_scan(schema, Some(batch))),
+            vec![],
+            vec![
+                ordered(false).alias("descending"),
+                ordered(true).alias("ascending"),
+                percentile_cont_agg(number(), lit(0.75f64), false, None, vec![]).alias("direct"),
+            ],
+        )
+        .unwrap(),
+    );
+    let LogicalPlan::Aggregate(aggr) = plan else {
+        panic!("expected aggregate plan");
+    };
+    let split = StateMergeHelper::split_aggr_node(aggr).unwrap();
+    let LogicalPlan::Aggregate(lower) = &split.lower_state else {
+        panic!("expected lower aggregate");
+    };
+    assert_eq!(lower.aggr_expr.len(), 1);
+    assert!(
+        get_aggr_func(&lower.aggr_expr[0])
+            .unwrap()
+            .params
+            .order_by
+            .is_empty()
+    );
+    let LogicalPlan::Aggregate(upper) = &split.upper_merge else {
+        panic!("expected upper aggregate");
+    };
+    let wrappers: Vec<_> = upper
+        .aggr_expr
+        .iter()
+        .map(|expr| {
+            get_aggr_func(expr)
+                .unwrap()
+                .func
+                .inner()
+                .downcast_ref::<MergeWrapper>()
+                .unwrap()
+        })
+        .collect();
+    assert_ne!(wrappers[0], wrappers[1]);
+    assert_ne!(wrappers[0].name(), wrappers[1].name());
+    let mut wrappers_by_identity = std::collections::HashSet::new();
+    wrappers_by_identity.insert(wrappers[0]);
+    wrappers_by_identity.insert(wrappers[1]);
+    assert_eq!(wrappers_by_identity.len(), 2);
+    let split_plan = ctx
+        .state()
+        .create_physical_plan(&split.upper_merge)
+        .await
+        .unwrap();
+    let split_batches = execute_phy_plan(&split_plan).await.unwrap();
+    for (index, expected) in [3.25, 1.75, 3.25].into_iter().enumerate() {
+        assert_eq!(
+            split_batches[0]
+                .column(index)
+                .as_primitive::<Float64Type>()
+                .value(0),
+            expected
+        );
+    }
+}
+
+#[test]
+fn test_split_single_ordered_percentile_keeps_its_order() {
+    let schema: SchemaRef = Arc::new(arrow_schema::Schema::new(vec![Field::new(
+        "number",
+        DataType::Float64,
+        true,
+    )]));
+    let number = Expr::Column(Column::new_unqualified("number"));
+    let split = split_percentile_cont_plan(
+        schema,
+        vec![percentile_cont_agg(
+            number.clone(),
+            lit(0.25f64),
+            false,
+            None,
+            vec![SortExpr::new(number, false, true)],
+        )],
+    );
+    let LogicalPlan::Aggregate(lower) = &split.lower_state else {
+        panic!("expected lower aggregate");
+    };
+    assert_eq!(lower.aggr_expr.len(), 1);
+    let state = get_aggr_func(&lower.aggr_expr[0]).unwrap();
+    assert_eq!(state.params.order_by.len(), 1);
+    assert!(!state.params.order_by[0].asc);
+}
+
 #[test]
 fn test_percentile_cont_state_does_not_depend_on_percentile() {
     let schema = Arc::new(arrow_schema::Schema::new(vec![Field::new(
@@ -1764,21 +1885,59 @@ fn test_split_does_not_share_unsupported_percentile_cont_state() {
             ],
         ),
         (
-            "ordered",
+            "mismatched order",
             vec![
                 percentile_cont_agg(
                     number(),
                     lit(0.25f64),
                     false,
                     None,
-                    vec![SortExpr::new(number(), true, true)],
+                    vec![SortExpr::new(other(), true, true)],
                 ),
                 percentile_cont_agg(
                     number(),
                     lit(0.75f64),
                     false,
                     None,
-                    vec![SortExpr::new(number(), true, true)],
+                    vec![SortExpr::new(other(), false, true)],
+                ),
+            ],
+        ),
+        (
+            "multiple order expressions",
+            vec![
+                percentile_cont_agg(
+                    number(),
+                    lit(0.25f64),
+                    false,
+                    None,
+                    vec![
+                        SortExpr::new(number(), true, true),
+                        SortExpr::new(other(), true, true),
+                    ],
+                ),
+                percentile_cont_agg(
+                    number(),
+                    lit(0.75f64),
+                    false,
+                    None,
+                    vec![
+                        SortExpr::new(number(), false, true),
+                        SortExpr::new(other(), true, true),
+                    ],
+                ),
+            ],
+        ),
+        (
+            "null percentile",
+            vec![
+                percentile_cont_agg(number(), lit(0.25f64), false, None, vec![]),
+                percentile_cont_agg(
+                    number(),
+                    lit(ScalarValue::Float64(None)),
+                    false,
+                    None,
+                    vec![],
                 ),
             ],
         ),

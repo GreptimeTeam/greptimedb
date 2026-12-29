@@ -40,4 +40,21 @@ FROM share_exact_percentiles
 GROUP BY grp
 ORDER BY grp;
 
+-- Same percentile in opposite directions, mixed with the direct form.
+SELECT
+  grp,
+  percentile_cont(0.25) WITHIN GROUP (ORDER BY val DESC) AS p25_desc,
+  percentile_cont(0.25) WITHIN GROUP (ORDER BY val ASC) AS p25_asc,
+  percentile_cont(val, 0.75) AS p75_direct,
+  percentile_cont(0.75) WITHIN GROUP (ORDER BY val DESC) AS p75_desc
+FROM share_exact_percentiles
+GROUP BY grp
+ORDER BY grp;
+
+-- One ordered percentile keeps the existing non-shared path.
+SELECT grp, percentile_cont(0.25) WITHIN GROUP (ORDER BY val DESC) AS p25_desc
+FROM share_exact_percentiles
+GROUP BY grp
+ORDER BY grp;
+
 DROP TABLE share_exact_percentiles;
