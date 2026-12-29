@@ -3004,6 +3004,25 @@ async fn preflight_runs_once_for_every_partition_of_one_execution() {
         }
     }
     assert_eq!(1, preparations);
+    for role in ["series", "samples"] {
+        assert!(narthex_count(&reported, &format!("{role}_store_ranges")) > 0);
+        assert!(narthex_bytes(&reported, &format!("{role}_store")) > 0);
+        assert_eq!(
+            0,
+            narthex_count(&reported, &format!("{role}_write_cache_miss"))
+        );
+    }
+    assert!(narthex_bytes(&reported, "series_payload_fetched") > 0);
+    assert_eq!(
+        1,
+        reported
+            .iter()
+            .filter(|p| {
+                p["metrics"]["narthex_metrics"]["elapsed"]["columnar_prepare_index_discovery_wall"]
+                    .is_string()
+            })
+            .count()
+    );
     engine.stop().await.unwrap();
 }
 
@@ -3356,6 +3375,25 @@ async fn authoritative_narthex_preparation_without_sidecars(
         };
         assert_eq!(rows as u64, sum("num_rows"));
         assert_eq!(stage != 1, sum("num_mem_ranges") > 0);
+        assert_eq!(1, narthex_count(&reported, "prepare_executions"));
+        let owner = reported
+            .iter()
+            .find(|p| p["metrics"]["narthex_metrics"]["counts"]["prepare_executions"] == 1)
+            .unwrap();
+        let elapsed = &owner["metrics"]["narthex_metrics"]["elapsed"];
+        let wait = |key: &str| {
+            elapsed[key]
+                .as_str()
+                .map(|s| humantime::parse_duration(s).unwrap())
+        };
+        let index = wait("columnar_prepare_index_discovery_wall");
+        let mem = wait("columnar_prepare_mem_discovery_wall");
+        assert_eq!(stage != 0, index.is_some());
+        assert_eq!(stage != 1, mem.is_some());
+        assert_eq!(
+            wait("columnar_prepare_discovery_wall").unwrap(),
+            index.unwrap_or_default() + mem.unwrap_or_default()
+        );
         if stage == 0 {
             assert_eq!(sum("mem_rows"), 2);
             assert!(sum("mem_batches") > 0);

@@ -22,7 +22,7 @@ mod tests;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use api::v1::{OpType, SemanticType};
 use common_error::ext::BoxedError;
@@ -84,6 +84,21 @@ use crate::series_index::samples::{SampleIds, encode_metric_prefix, series_id};
 use crate::series_index::{MetricSeriesId, ROW_COUNT_COLUMN};
 use crate::sst::file::FileTimeRange;
 use crate::sst::parquet::flat_format::time_index_column_index;
+
+/// Charges the same batch wait to discovery and its source, including on cancellation.
+struct DiscoveryWait<'a> {
+    total: &'a mut Duration,
+    source: &'a mut Duration,
+    started: Instant,
+}
+
+impl Drop for DiscoveryWait<'_> {
+    fn drop(&mut self) {
+        let elapsed = self.started.elapsed();
+        *self.total += elapsed;
+        *self.source += elapsed;
+    }
+}
 
 fn invalid(reason: impl Into<String>) -> Error {
     InvalidRecordBatchSnafu {
@@ -631,8 +646,15 @@ impl PreparedData {
                 read_ahead.push_back((next_tags, next_filters, None, elapsed, head));
             }
             loop {
-                let timer =
-                    columnar_timer(&mut preparation_metrics.columnar_prepare_discovery_wall);
+                let timer = DiscoveryWait {
+                    total: &mut preparation_metrics.columnar_prepare_discovery_wall,
+                    source: if index_range.is_some() {
+                        &mut preparation_metrics.columnar_prepare_index_discovery_wall
+                    } else {
+                        &mut preparation_metrics.columnar_prepare_mem_discovery_wall
+                    },
+                    started: Instant::now(),
+                };
                 let batch = if let Some((task, _abort, _permit)) = head.take() {
                     let (batch, stream) = task.await.context(crate::error::JoinSnafu)?;
                     batches = Some(stream);
