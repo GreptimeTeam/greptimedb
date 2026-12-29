@@ -778,9 +778,13 @@ pub fn check_sparse_rows(rows: &Rows) -> Result<()> {
 
 /// Casts the encoded sparse primary key column of a bulk batch to the dictionary that the
 /// memtables store, and checks each key that a row references once. Returns the batch with the
-/// cast column, so the conversion for the memtable doesn't deduplicate the keys again. A batch
-/// without the column is returned as it is.
+/// cast column, so the conversion for the memtable doesn't deduplicate the keys again. An empty
+/// batch, which the worker answers without writing, or a batch without the column is returned as
+/// it is.
 pub fn check_sparse_key_column(batch: RecordBatch) -> Result<RecordBatch> {
+    if batch.num_rows() == 0 {
+        return Ok(batch);
+    }
     let Some((index, _)) = batch.schema_ref().column_with_name(PRIMARY_KEY_COLUMN_NAME) else {
         return Ok(batch);
     };

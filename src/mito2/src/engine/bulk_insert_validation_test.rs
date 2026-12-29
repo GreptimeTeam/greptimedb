@@ -275,6 +275,42 @@ async fn test_encoded_sparse_keys_reject_whole_batch_and_replay() {
     }
 }
 
+/// An empty batch writes nothing, so its primary key column is not checked.
+#[tokio::test]
+async fn test_empty_bulk_insert_skips_sparse_key_check() {
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1, 1);
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Create(CreateRequestBuilder::new().build()),
+        )
+        .await
+        .unwrap();
+
+    let empty_strings: ArrayRef = Arc::new(StringArray::from(Vec::<&str>::new()));
+    let output = engine
+        .handle_request(
+            region_id,
+            bulk_request(
+                region_id,
+                vec![
+                    column("__primary_key", empty_strings.clone()),
+                    column("tag_0", empty_strings),
+                    column("field_0", Arc::new(Float64Array::from(Vec::<f64>::new()))),
+                    column(
+                        "ts",
+                        Arc::new(TimestampMillisecondArray::from(Vec::<i64>::new())),
+                    ),
+                ],
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(0, output.affected_rows);
+}
+
 /// No time partition holds the largest timestamp, so a batch with it is refused before the WAL
 /// append, and none of its rows is stored.
 #[tokio::test]
