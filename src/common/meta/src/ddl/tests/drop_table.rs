@@ -247,6 +247,7 @@ async fn test_recovered_soft_drop_preserves_persisted_mode() {
                 leader_state: None,
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             }]),
             HashMap::new(),
         )
@@ -352,6 +353,7 @@ async fn test_recovered_hard_drop_ignores_soft_runtime_context() {
                 leader_state: None,
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             }]),
             HashMap::new(),
         )
@@ -538,6 +540,7 @@ async fn test_on_datanode_drop_regions() {
                     leader_state: None,
                     leader_down_since: None,
                     write_route_policy: None,
+                    ..Default::default()
                 },
                 RegionRoute {
                     region: Region::new_test(RegionId::new(table_id, 2)),
@@ -546,6 +549,7 @@ async fn test_on_datanode_drop_regions() {
                     leader_state: None,
                     leader_down_since: None,
                     write_route_policy: None,
+                    ..Default::default()
                 },
                 RegionRoute {
                     region: Region::new_test(RegionId::new(table_id, 3)),
@@ -554,6 +558,7 @@ async fn test_on_datanode_drop_regions() {
                     leader_state: None,
                     leader_down_since: None,
                     write_route_policy: None,
+                    ..Default::default()
                 },
             ]),
             HashMap::new(),
@@ -630,6 +635,7 @@ async fn test_on_datanode_drop_regions_remaps_addresses_when_retrying() {
                 leader_state: None,
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             }]),
             HashMap::new(),
         )
@@ -683,6 +689,7 @@ async fn test_soft_drop_closes_regions_and_keeps_tombstone() {
                     leader_state: None,
                     leader_down_since: None,
                     write_route_policy: None,
+                    ..Default::default()
                 },
                 RegionRoute {
                     region: Region::new_test(RegionId::new(table_id, 2)),
@@ -691,6 +698,7 @@ async fn test_soft_drop_closes_regions_and_keeps_tombstone() {
                     leader_state: None,
                     leader_down_since: None,
                     write_route_policy: None,
+                    ..Default::default()
                 },
             ]),
             HashMap::new(),
@@ -806,6 +814,7 @@ async fn test_soft_drop_keeps_metadata_live_until_regions_close() {
                 leader_state: None,
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             }]),
             HashMap::new(),
         )
@@ -963,6 +972,7 @@ async fn test_hard_drop_keeps_delete_tombstone_flow() {
                 leader_state: None,
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             }]),
             HashMap::new(),
         )
@@ -1188,6 +1198,7 @@ async fn test_undrop_table_restores_metadata_and_reopens_regions() {
                 leader_state: None,
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             }]),
             HashMap::new(),
         )
@@ -1298,6 +1309,7 @@ async fn test_undrop_table_opens_regions_before_restoring_live_metadata() {
                 leader_state: None,
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             }]),
             HashMap::new(),
         )
@@ -1357,6 +1369,7 @@ async fn test_undrop_logical_table_skips_datanode_open() {
                 leader_state: None,
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             }]),
             HashMap::new(),
         )
@@ -1447,6 +1460,7 @@ async fn test_soft_drop_metric_physical_table_remains_enabled() {
                 leader_state: None,
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             }]),
             HashMap::new(),
         )
@@ -1705,6 +1719,7 @@ async fn test_undrop_table_closes_opened_regions_when_restore_metadata_races_wit
                 leader_state: None,
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             }]),
             HashMap::new(),
         )
@@ -2053,6 +2068,7 @@ async fn test_purge_dropped_table_cleans_regions_offline_and_deletes_tombstone()
                 leader_state: None,
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             }]),
             HashMap::new(),
         )
@@ -2600,6 +2616,7 @@ async fn test_purge_dropped_table_by_id_selects_tombstone_when_live_table_exists
                 leader_state: None,
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             }]),
             HashMap::new(),
         )

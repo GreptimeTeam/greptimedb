@@ -14,6 +14,7 @@
 
 mod ddl;
 pub mod logical_table;
+pub mod metadata;
 
 use std::sync::Arc;
 
@@ -23,7 +24,7 @@ use common_query::Output;
 use session::context::QueryContextRef;
 use table::metadata::TableInfoRef;
 
-pub use self::ddl::{DdlBatchHandler, DdlBatcher};
+pub use self::ddl::{DdlBatchHandler, DdlBatcher, DdlContextKey};
 use crate::error::Result;
 
 /// Keeps a request's admission slot and conversion memory alive across its submissions.

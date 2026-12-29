@@ -107,7 +107,7 @@ use crate::sst::index::inverted_index::applier::InvertedIndexApplierRef;
 use crate::sst::index::inverted_index::applier::builder::InvertedIndexApplierBuilder;
 use crate::sst::parquet::Json2RewriteTargets;
 use crate::sst::parquet::file_range::PreFilterMode;
-use crate::sst::parquet::reader::ReaderMetrics;
+use crate::sst::parquet::reader::{ReaderMetrics, TermFileMetrics};
 use crate::sst::primary_key::PrimaryKeyRangeMapper;
 
 const QUERY_IGNORE_FILE_NOT_FOUND_ENV: &str = "GREPTIME_QUERY_IGNORE_FILE_NOT_FOUND";
@@ -728,10 +728,12 @@ impl ScanRegion {
             if !memtable_range.intersects(&time_range) {
                 continue;
             }
-            let options = RangesOptions::default().with_sequence(SequenceRange::new(
-                self.request.memtable_min_sequence,
-                self.request.memtable_max_sequence,
-            ));
+            let options = RangesOptions::default()
+                .with_metadata(&self.version.metadata)
+                .with_sequence(SequenceRange::new(
+                    self.request.memtable_min_sequence,
+                    self.request.memtable_max_sequence,
+                ));
             let ranges_in_memtable = if keys_only {
                 m.ranges(None, options.with_keys_only(true))?
             } else {
@@ -1388,7 +1390,14 @@ pub(crate) fn take_split(
                 .map(|&index| input.files[index].clone())
                 .collect();
             let mut residual = input.with_sources(files, input.memtables.clone())?;
-            residual.split = plan.term_selection.map(ScanSplitPlan::TermRows);
+            let mut term_selection = plan.term_selection;
+            // A term selection replaces the residual by its parts, so the
+            // count shows on the part that scans what postings didn't decide.
+            match &mut term_selection {
+                Some(selection) => selection.residual.term_count = plan.term_count,
+                None => residual.term_count = plan.term_count,
+            }
+            residual.split = term_selection.map(ScanSplitPlan::TermRows);
             Some(ScanSplit::Statistics(StatisticsSplit {
                 stats: plan.stats,
                 residual: part(residual),
@@ -1411,6 +1420,9 @@ pub struct ScanInput {
     pub(crate) split: Option<ScanSplitPlan>,
     /// How the scan narrows the rows it reads of each file, if it does.
     pub(crate) file_rows: Option<aggr::FileRows>,
+    /// How native postings counted the term filters of the statistics split
+    /// this scan is the residual of.
+    term_count: Option<TermFileMetrics>,
     /// Region SST access layer.
     pub(crate) access_layer: AccessLayerRef,
     /// Maps projected Batches to RecordBatches.
@@ -1559,6 +1571,7 @@ impl ScanInput {
             row_preserving_request: self.row_preserving_request,
             split: None,
             file_rows: None,
+            term_count: None,
             metadata_tag_scan: self.metadata_tag_scan.clone(),
             access_layer: self.access_layer.clone(),
             mapper: self.mapper.clone(),
@@ -1613,6 +1626,7 @@ impl ScanInput {
                 row_preserving_request: true,
                 split: None,
                 file_rows: None,
+                term_count: None,
                 metadata_tag_scan: None,
                 access_layer,
                 read_cols: mapper.read_columns().clone(),
@@ -2249,7 +2263,10 @@ impl ScanInput {
     ) -> Result<FileRangeBuilder> {
         let (proven_rows, footer_cache_miss) = match &self.file_rows {
             None => (None, false),
-            Some(file_rows) => match file_rows.select(file).await {
+            Some(file_rows) => match file_rows
+                .select(file, &mut reader_metrics.filter_metrics.term_files)
+                .await
+            {
                 aggr::FileSelection::Skip => return Ok(FileRangeBuilder::default()),
                 aggr::FileSelection::Read {
                     rows,
@@ -3156,6 +3173,13 @@ impl StreamContext {
                     f,
                     ", \"physical_field_overrides\": {}",
                     serde_json::to_string(&fields).map_err(|_| fmt::Error)?
+                )?;
+            }
+            if let Some(count) = &self.input.term_count {
+                write!(
+                    f,
+                    r#", "term_count":{{"files_proven":{}, "rows_proven":{}, "files_undecided":{}}}"#,
+                    count.files_proven, count.rows_proven, count.files_undecided
                 )?;
             }
             self.format_verbose_content(f)?;

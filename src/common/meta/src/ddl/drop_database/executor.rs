@@ -492,6 +492,7 @@ mod tests {
                 leader_state: Some(LeaderState::Downgrading),
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             }],
             DropTableTarget::Physical,
         );

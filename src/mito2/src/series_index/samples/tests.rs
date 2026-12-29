@@ -181,6 +181,45 @@ fn bulk_series_block_exposes_counts_bounds_and_labels() {
     assert_eq!(keys[1], decoded.sparse_key(1).unwrap());
 }
 
+#[tokio::test]
+async fn encoded_bulk_accepts_appended_tags_but_not_reordered_tags() {
+    use store_api::metadata::RegionMetadataBuilder;
+
+    use crate::series_index::columnar::writer::ColumnarWriter;
+
+    let old = metadata();
+    let key = new_sparse_primary_key(&["a", "x"], &old, 1, 11);
+    let batch = keyed_batch(&old, &[key], &[1000], true);
+    let mut samples = writer::SamplesWriter::memory(old.clone(), Default::default()).unwrap();
+    samples.push_memory(&batch).unwrap();
+    let part = samples.finish_memory().unwrap();
+
+    let mut tag = old.column_by_id(0).unwrap().clone();
+    tag.column_id = 42;
+    tag.column_schema.name = "new_label".to_string();
+    let mut pk = old.primary_key.clone();
+    pk.push(tag.column_id);
+    let mut builder = RegionMetadataBuilder::from_existing((*old).clone());
+    builder.push_column_metadata(tag).primary_key(pk);
+    let mut extended = builder.build().unwrap();
+    let writer = |meta| {
+        ColumnarWriter::new(
+            Default::default(),
+            Arc::new(meta),
+            store(),
+            FileId::random(),
+            "test",
+        )
+        .unwrap()
+    };
+    writer(extended.clone())
+        .append_blocks(part.series())
+        .await
+        .unwrap();
+    extended.primary_key.swap(2, 3);
+    assert!(writer(extended).append_blocks(part.series()).await.is_err());
+}
+
 /// A block that mixes a covered series with a new one is rebuilt row by row.
 #[tokio::test]
 async fn bulk_series_rewrites_a_mixed_part() {

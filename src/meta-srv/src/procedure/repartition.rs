@@ -1323,6 +1323,7 @@ mod tests {
                 leader_state: None,
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             },
             RegionRoute {
                 region: Region::new_test(RegionId::new(1024, 2)),
@@ -1331,6 +1332,7 @@ mod tests {
                 leader_state: Some(LeaderState::Staging),
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             },
             RegionRoute {
                 region: Region::new_test(RegionId::new(1024, 3)),
@@ -1339,6 +1341,7 @@ mod tests {
                 leader_state: Some(LeaderState::Downgrading),
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             },
         ];
 

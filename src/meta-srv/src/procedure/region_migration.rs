@@ -913,7 +913,16 @@ impl RegionMigrationProcedure {
                     break;
                 }
             };
-            let region_routes = table_route.region_routes().unwrap();
+            let region_routes = match table_route
+                .region_routes()
+                .context(error::TableMetadataManagerSnafu)
+            {
+                Ok(region_routes) => region_routes,
+                Err(err) => {
+                    failure = Some(err);
+                    break;
+                }
+            };
             switched_regions.extend(
                 region_routes
                     .iter()
@@ -934,7 +943,7 @@ impl RegionMigrationProcedure {
                 let table_metadata_manager = &ctx.table_metadata_manager;
                 let cleared = table_metadata_manager
                     .update_leader_region_status(table_id, &table_route, |route| {
-                        if regions.contains(&route.region.id) {
+                        if regions.contains(&route.region.id) && route.is_leader_downgrading() {
                             Some(None)
                         } else {
                             None
@@ -1083,10 +1092,10 @@ mod tests {
 
     use common_meta::distributed_time_constants::default_distributed_time_constants;
     use common_meta::instruction::Instruction;
-    use common_meta::key::MetadataKey;
-    use common_meta::key::table_route::TableRouteKey;
+    use common_meta::key::table_route::{TableRouteKey, TableRouteValue};
     use common_meta::key::test_utils::{new_test_table_info, new_test_table_info_with_name};
-    use common_meta::rpc::router::{LeaderState, Region, RegionRoute};
+    use common_meta::key::{MetadataKey, MetadataValue};
+    use common_meta::rpc::router::{LeaderState, Region, RegionOwnership, RegionRoute};
     use common_meta::rpc::store::PutRequest;
 
     use super::*;
@@ -1106,6 +1115,22 @@ mod tests {
 
     #[tokio::test]
     async fn test_rollback_broadcasts_cleared_marks_before_a_later_table_fails() {
+        // The route of the later table cannot be read, or is not physical.
+        rollback_with_failing_route(b"x".to_vec()).await;
+        let logical_route = TableRouteValue::logical(1024).try_as_raw_value().unwrap();
+        let err = rollback_with_failing_route(logical_route).await;
+        assert_matches!(
+            err,
+            error::Error::TableMetadataManager {
+                source: common_meta::error::Error::UnexpectedLogicalRouteTable { .. },
+                ..
+            }
+        );
+    }
+
+    /// Rolls back a batch in which `failing_route` is the route of the later table, and returns
+    /// the error after checking the broadcast.
+    async fn rollback_with_failing_route(failing_route: Vec<u8>) -> error::Error {
         // The rollback visits the tables of a batch in the order of a `HashMap` with a random
         // hasher, so the attempt is repeated until the table that fails comes after the one
         // whose mark is cleared; all 64 attempts miss with probability 2^-64.
@@ -1126,14 +1151,13 @@ mod tests {
                 env.create_physical_table_metadata(table_info, region_routes)
                     .await;
             }
-            // The route of the second table cannot be read.
             let route_key = TableRouteKey::new(failing.table_id()).to_bytes();
             let kv_backend = env.table_metadata_manager().kv_backend().clone();
             kv_backend
                 .put(
                     PutRequest::new()
                         .with_key(route_key.clone())
-                        .with_value(b"x".to_vec()),
+                        .with_value(failing_route.clone()),
                 )
                 .await
                 .unwrap();
@@ -1143,7 +1167,7 @@ mod tests {
                 RegionMigrationProcedure::new(persistent_ctx, env.context_factory(), vec![]);
             let mut rx = env.frontend_receiver().await;
 
-            procedure
+            let err = procedure
                 .rollback_inner(&new_procedure_context())
                 .await
                 .unwrap_err();
@@ -1172,7 +1196,7 @@ mod tests {
                 .await
                 .unwrap();
             assert!(rx.try_recv().is_err());
-            return;
+            return err;
         }
         panic!("In 64 attempts the failing table never came after the cleared one");
     }
@@ -1182,24 +1206,39 @@ mod tests {
         let env = TestingEnv::new();
         // The route switch aborted after the table of `switched` was switched to the target and
         // before the table of `unswitched`, whose leader is still downgrading; the table of
-        // `dropped` has been dropped.
+        // `dropped` has been dropped. `staging` is in the table of `unswitched`.
         let switched = RegionId::new(1024, 1);
         let unswitched = RegionId::new(1025, 1);
+        let staging = RegionId::new(1025, 2);
         let dropped = RegionId::new(1026, 1);
+        let ownership = RegionOwnership {
+            owner_term: 1 << 60,
+            leader_start_term: 5,
+        };
         for (region_id, leader) in [(switched, 2), (unswitched, 1)] {
             let table_id = region_id.table_id();
             let table_info = new_test_table_info_with_name(table_id, &format!("table_{table_id}"));
-            let region_routes = vec![RegionRoute {
+            let mut region_routes = vec![RegionRoute {
                 region: Region::new_test(region_id),
                 leader_peer: Some(Peer::empty(leader)),
                 leader_state: (region_id == unswitched).then_some(LeaderState::Downgrading),
+                ownership: Some(ownership),
                 ..Default::default()
             }];
+            if region_id == unswitched {
+                region_routes.push(RegionRoute {
+                    region: Region::new_test(staging),
+                    leader_peer: Some(Peer::empty(leader)),
+                    leader_state: Some(LeaderState::Staging),
+                    ownership: Some(ownership),
+                    ..Default::default()
+                });
+            }
             env.create_physical_table_metadata(table_info, region_routes)
                 .await;
         }
         let mut persistent_ctx = new_persistent_context();
-        persistent_ctx.region_ids = vec![switched, unswitched, dropped];
+        persistent_ctx.region_ids = vec![switched, unswitched, staging, dropped];
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         let mut context_factory = env.context_factory();
         context_factory.region_failure_detector_controller =
@@ -1213,21 +1252,44 @@ mod tests {
 
         // The target's detectors are replaced by the source's, except for `switched`, which stays
         // monitored on the target.
-        let target = [switched, unswitched, dropped].map(|region_id| (2, region_id));
-        let source = [unswitched, dropped].map(|region_id| (1, region_id));
+        let target = [switched, unswitched, staging, dropped].map(|region_id| (2, region_id));
+        let source = [unswitched, staging, dropped].map(|region_id| (1, region_id));
         assert_matches!(rx.try_recv(), Ok(Event::DeregisterFailureDetectors(r)) if r == target);
         assert_matches!(rx.try_recv(), Ok(Event::RegisterFailureDetectors(r)) if r == source);
         assert_matches!(rx.try_recv(), Ok(Event::ResetFailureDetectors(r)) if r == [(2, switched)]);
         assert!(rx.try_recv().is_err());
-        let table_route = env
+        let storage = env
             .table_metadata_manager()
             .table_route_manager()
-            .table_route_storage()
-            .get(unswitched.table_id())
+            .table_route_storage();
+        let table_route = storage.get(unswitched.table_id()).await.unwrap().unwrap();
+        let region_routes = table_route.region_routes().unwrap();
+        let region_route = &region_routes[0];
+        assert_eq!(region_routes[1].leader_state, Some(LeaderState::Staging));
+        assert_eq!(region_routes[1].ownership, Some(ownership));
+        assert_eq!(region_route.leader_state, None);
+        assert_eq!(
+            region_route.ownership,
+            Some(RegionOwnership {
+                owner_term: ownership.owner_term + 1,
+                ..ownership
+            })
+        );
+        let switched_route = storage.get(switched.table_id()).await.unwrap().unwrap();
+        assert_eq!(
+            switched_route.region_routes().unwrap()[0].ownership,
+            Some(ownership)
+        );
+
+        // The rollback finds no mark.
+        procedure
+            .rollback_inner(&new_procedure_context())
             .await
-            .unwrap()
             .unwrap();
-        assert_eq!(table_route.region_routes().unwrap()[0].leader_state, None);
+        assert_eq!(
+            storage.get(unswitched.table_id()).await.unwrap().unwrap(),
+            table_route
+        );
     }
 
     #[tokio::test]
