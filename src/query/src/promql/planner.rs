@@ -102,7 +102,7 @@ use promql_parser::parser::{
 };
 use regex::{self, Regex};
 use snafu::{OptionExt, ResultExt, ensure};
-use sql::util::{extract_tables_from_prom_expr_checked, extract_tables_from_prom_expr_partial};
+use sql::util::extract_tables_from_prom_expr_checked;
 use sqlparser::ast::{ObjectName, ObjectNamePart};
 use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME, LOGICAL_TABLE_METADATA_KEY,
@@ -7048,20 +7048,20 @@ fn unwrap_statement_wrappers(mut expr: &PromExpr) -> &PromExpr {
     expr
 }
 
-pub(crate) fn statement_tables(stmt: &EvalStmt) -> (bool, Vec<(Option<String>, String)>) {
+/// Returns all statically known tables, or `None` if extraction is incomplete.
+pub(crate) fn statement_tables(stmt: &EvalStmt) -> Option<Vec<(Option<String>, String)>> {
     let expr = unwrap_statement_wrappers(&stmt.expr);
-    let discovers = extract_tables_from_prom_expr_checked(expr).is_none();
-    let named = extract_tables_from_prom_expr_partial(expr)
-        .into_iter()
-        .filter_map(selector_table)
-        .collect();
-    (discovers, named)
+    Some(
+        extract_tables_from_prom_expr_checked(expr)?
+            .filter_map(selector_table)
+            .collect(),
+    )
 }
 
 pub(crate) async fn named_tables_back_narthex(
     table_provider: &mut DfTableSourceProvider,
     tables: &[(Option<String>, String)],
-) -> Result<Option<String>> {
+) -> Result<bool> {
     let mut seen = HashSet::new();
     for (schema, table) in tables {
         if !seen.insert((schema.as_deref(), table.as_str())) {
@@ -7079,7 +7079,7 @@ pub(crate) async fn named_tables_back_narthex(
         let logical_table = table_from_source(&provider)?;
         let info = logical_table.table_info();
         if is_narthex_table_info(&info) {
-            return Ok(Some(info.name.clone()));
+            return Ok(true);
         }
         if info.meta.engine == METRIC_ENGINE_NAME
             && let Some(physical_name) = info
@@ -7096,7 +7096,7 @@ pub(crate) async fn named_tables_back_narthex(
                 Ok(provider) => {
                     let physical_table = table_from_source(&provider)?;
                     if is_narthex_table_info(physical_table.table_info().as_ref()) {
-                        return Ok(Some(info.name.clone()));
+                        return Ok(true);
                     }
                 }
                 Err(error) if error.status_code() == StatusCode::TableNotFound => {}
@@ -7104,7 +7104,7 @@ pub(crate) async fn named_tables_back_narthex(
             }
         }
     }
-    Ok(None)
+    Ok(false)
 }
 
 #[derive(Default, Debug)]

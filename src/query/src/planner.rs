@@ -106,21 +106,15 @@ fn contains_native_fused(plan: &LogicalPlan) -> bool {
         .any(|input| contains_native_fused(input))
 }
 
-fn discovers_any_metric(stmt: &EvalStmt) -> bool {
-    crate::promql::planner::statement_tables(stmt).0
-}
-
 async fn default_native_route(
     table_provider: &mut DfTableSourceProvider,
     stmt: &EvalStmt,
 ) -> Result<bool> {
-    let (discovers, named) = crate::promql::planner::statement_tables(stmt);
-    if discovers {
+    let Some(named) = crate::promql::planner::statement_tables(stmt) else {
         return Ok(true);
-    }
+    };
     crate::promql::planner::named_tables_back_narthex(table_provider, &named)
         .await
-        .map(|table| table.is_some())
         .map_err(BoxedError::new)
         .context(QueryPlanSnafu)
 }
@@ -458,11 +452,11 @@ fn table_provider_for(
     ))
 }
 
-pub async fn first_narthex_table(
+async fn any_narthex_table(
     engine_state: &QueryEngineState,
     engine_context: &QueryEngineContext,
     tables: &[(Option<String>, String)],
-) -> Result<Option<String>> {
+) -> Result<bool> {
     let query_ctx = engine_context.query_ctx();
     let mut table_provider = table_provider_for(engine_state, engine_context.state(), &query_ctx)?;
     crate::promql::planner::named_tables_back_narthex(&mut table_provider, tables)
@@ -900,12 +894,16 @@ impl DfLogicalPlanner {
             // which already publishes the existing columns.
             return Ok(plan);
         }
-        // The existing planner refuses a selector that names no metric, so the native answer's own
-        // columns are the relation's. A series frame is not a table SQL reads, so it still goes to
-        // the existing planner, which refuses it.
-        if discovers_any_metric(eval) && !publishes_series_frame(plan.schema()) {
-            return Ok(plan);
-        }
+        // A series frame is not a table SQL reads; the existing planner refuses that request.
+        // Otherwise, a selector that names no metric has no existing columns to publish.
+        let named = if publishes_series_frame(plan.schema()) {
+            Vec::new()
+        } else {
+            let Some(named) = crate::promql::planner::statement_tables(eval) else {
+                return Ok(plan);
+            };
+            named
+        };
         let native: Vec<String> = plan
             .schema()
             .fields()
@@ -915,25 +913,18 @@ impl DfLogicalPlanner {
         // A Narthex-backed table has no existing plan to publish over the native answer: the
         // existing planner refuses to read it. The relation publishes the native rows themselves,
         // without the per-row name column the Prometheus HTTP response reads.
-        if !publishes_series_frame(plan.schema()) {
-            let (_, named) = crate::promql::planner::statement_tables(eval);
-            if !named.is_empty() {
-                let engine_context =
-                    self.derive_session_state_with_scheduled_time(query_ctx.clone())?;
-                if first_narthex_table(&self.engine_state, &engine_context, &named)
-                    .await?
-                    .is_some()
-                {
-                    let expected: Vec<String> = plan
-                        .schema()
-                        .iter()
-                        .filter(|(_, field)| !datatypes::schema::is_metric_name_field(field))
-                        .map(|(_, field)| field.name().clone())
-                        .collect();
-                    return publish_native_relation(plan).ok_or_else(|| {
-                        NativeColumnsNotPublishableSnafu { native, expected }.build()
-                    });
-                }
+        if !named.is_empty() {
+            let engine_context =
+                self.derive_session_state_with_scheduled_time(query_ctx.clone())?;
+            if any_narthex_table(&self.engine_state, &engine_context, &named).await? {
+                let expected: Vec<String> = plan
+                    .schema()
+                    .iter()
+                    .filter(|(_, field)| !datatypes::schema::is_metric_name_field(field))
+                    .map(|(_, field)| field.name().clone())
+                    .collect();
+                return publish_native_relation(plan)
+                    .ok_or_else(|| NativeColumnsNotPublishableSnafu { native, expected }.build());
             }
         }
         // The relation's columns are SQL-visible, and this route names and orders its output its own
@@ -2234,13 +2225,12 @@ mod tests {
             "session false: {message}"
         );
 
-        let unavailable = promql_query_ctx(None, MetricDiscoveryScope::Unavailable);
         for query in [
             r#"info(some_metric, {version="v1"})"#,
             "info(some_metric)",
             "quantile(scalar(some_metric), other_metric)",
         ] {
-            let plan = plan_promql_query(&engine, query, &unavailable)
+            let plan = plan_promql_query(&engine, query, &ctx)
                 .await
                 .unwrap_or_else(|error| panic!("{query}: {error}"));
             assert!(
@@ -2250,9 +2240,9 @@ mod tests {
             );
         }
         let query = r#"{__name__=~".+"}"#;
-        let aggregate_ctx = promql_query_ctx(None, allowed_discovery_scope(&["some_metric"]));
+        let allowed_narthex = promql_query_ctx(None, allowed_discovery_scope(&["some_metric"]));
         let aggregate = r#"quantile(scalar({__name__=~".+"}), other_metric)"#;
-        let plan = plan_promql_query(&engine, aggregate, &aggregate_ctx)
+        let plan = plan_promql_query(&engine, aggregate, &allowed_narthex)
             .await
             .unwrap_or_else(|error| panic!("{aggregate}: {error}"));
         assert!(
@@ -2263,7 +2253,6 @@ mod tests {
         let formatted = format!("{plan:?}");
         assert!(formatted.contains("some_metric"), "{formatted}");
         assert!(formatted.contains("other_metric"), "{formatted}");
-        let allowed_narthex = promql_query_ctx(None, allowed_discovery_scope(&["some_metric"]));
         let narthex = plan_promql_query(&engine, query, &allowed_narthex)
             .await
             .unwrap();
@@ -2309,9 +2298,7 @@ mod tests {
             "zero-hit discovery stays native: {}",
             empty.display_indent()
         );
-        let error = plan_promql_query(&engine, query, &unavailable)
-            .await
-            .unwrap_err();
+        let error = plan_promql_query(&engine, query, &ctx).await.unwrap_err();
         let message = common_error::ext::ErrorExt::output_msg(&error);
         assert!(
             message.contains("metric discovery is unavailable for this query"),
@@ -2476,8 +2463,9 @@ mod tests {
             else {
                 unreachable!()
             };
-            let (discovers, named) = crate::promql::planner::statement_tables(&eval);
-            assert!(!discovers, "{query}");
+            let named = crate::promql::planner::statement_tables(&eval);
+            assert!(named.is_some(), "{query}");
+            let named = named.unwrap();
             let mut names = named
                 .iter()
                 .map(|(_, table)| table.as_str())
@@ -2490,10 +2478,10 @@ mod tests {
     #[test]
     fn test_statement_tables_unwraps_tql_statement_wrappers() {
         let ctx = QueryContext::arc();
-        for (query, discovers, table) in [
-            ("count by (k) (test)", false, Some("test")),
-            ("some_metric", false, Some("some_metric")),
-            (r#"{__name__=~".+"}"#, true, None),
+        for (query, table) in [
+            ("count by (k) (test)", Some("test")),
+            ("some_metric", Some("some_metric")),
+            (r#"{__name__=~".+"}"#, None),
         ] {
             let mut prom_query = prom_query(query);
             prom_query.alias = Some("c".to_string());
@@ -2507,11 +2495,8 @@ mod tests {
             let QueryStatement::Promql(eval, _) = stmt else {
                 unreachable!()
             };
-            let (actual_discovers, named) = crate::promql::planner::statement_tables(&eval);
-            let expected: Vec<(Option<String>, String)> = table
-                .map(|table| vec![(None, table.to_string())])
-                .unwrap_or_default();
-            assert_eq!(discovers, actual_discovers, "{query}");
+            let named = crate::promql::planner::statement_tables(&eval);
+            let expected = table.map(|table| vec![(None, table.to_string())]);
             assert_eq!(expected, named, "{query}");
         }
     }
