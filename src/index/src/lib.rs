@@ -18,6 +18,7 @@ pub mod error;
 pub mod external_provider;
 pub mod fulltext_index;
 pub mod inverted_index;
+pub mod json_path;
 pub mod target;
 
 pub type Bytes = Vec<u8>;
