@@ -1128,13 +1128,12 @@ fn a_filled_pair_reports_the_dropped_histogram_info() {
 
     let grid = Arc::new(EvalGrid::try_new(GridSpec::try_new(0, 10_000, 2).unwrap()).unwrap());
     let schema = field_schema(1, &grid);
-    let labels = |name: &str, job: &str| -> Labels { name_job(name, job) };
     // count 5, sum 5: one span of one bucket holding 5.
     let text = "0/0/0/4014000000000000/4014000000000000/0/0_1/4014000000000000///";
     let histograms = |job: &str| {
         mixed_series(
             &schema,
-            &labels("hist", job),
+            &name_job("hist", job),
             &BTreeMap::new(),
             &BTreeMap::from([(0, text.to_string()), (1, text.to_string())]),
         )
@@ -1143,7 +1142,7 @@ fn a_filled_pair_reports_the_dropped_histogram_info() {
     let floats = |job: &str| {
         mixed_series(
             &schema,
-            &labels("float", job),
+            &name_job("float", job),
             &BTreeMap::from([(0, 2.0f64.to_bits()), (1, 2.0f64.to_bits())]),
             &BTreeMap::new(),
         )
@@ -1256,7 +1255,6 @@ fn an_incompatible_bucket_layout_drops_the_reset_collision_warning() {
 
     let grid = Arc::new(EvalGrid::try_new(GridSpec::try_new(0, 10_000, 1).unwrap()).unwrap());
     let schema = field_schema(1, &grid);
-    let labels = |job: &str| -> Labels { name_job("hist", job) };
     let operand = |job: &str, text: &str, hint: CounterResetHint| -> Series {
         let histogram = OwnedHistogram::parse(text);
         let mut read = FloatHistogram::try_from_view(&histogram.view()).unwrap();
@@ -1265,7 +1263,10 @@ fn an_incompatible_bucket_layout_drops_the_reset_collision_warning() {
         builder
             .push_samples(0, &[Some(GridSample::Histogram(Box::new(read)))])
             .unwrap();
-        builder.finish(metric_of(&labels(job))).unwrap().unwrap()
+        builder
+            .finish(metric_of(&name_job("hist", job)))
+            .unwrap()
+            .unwrap()
     };
     // count 5, sum 5: one span of one bucket holding 5, no custom bounds.
     let exponential = "0/0/0/4014000000000000/4014000000000000/0/0_1/4014000000000000///";
