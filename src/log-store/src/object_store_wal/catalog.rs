@@ -307,10 +307,9 @@ impl ObjectCatalog {
     /// takes sequence zero. Otherwise the sequence continues after the largest
     /// indexed one, which recovery discovers regardless of insertion order, and
     /// is raised further when the largest entry id of a region lies at or above
-    /// the ids that sequence would assign: ids assigned under the earlier
-    /// contiguous scheme carry no object information, and every new id of a
-    /// region must be greater than every id it already has. A sequence at or
-    /// above [`OBJECT_SEQ_LIMIT`] does not fit an entry id and is rejected.
+    /// the ids that sequence would assign, since every new id of a region must
+    /// be greater than every id it already has. A sequence at or above
+    /// [`OBJECT_SEQ_LIMIT`] does not fit an entry id and is rejected.
     pub(crate) fn next_object_seq(&self) -> Result<u64> {
         let after_last = match self.objects.last_key_value() {
             None => 0,
@@ -700,8 +699,8 @@ mod tests {
             .unwrap();
         assert_eq!(2, catalog.next_object_seq().unwrap());
 
-        // A contiguous id past them names a later object: the sequence
-        // resumes above it, whichever region holds it.
+        // An id past them names a later object: the sequence resumes above
+        // it, whichever region holds it.
         catalog
             .insert_object(2, vec![footer_entry(region_one, 5_000_000, 5_000_000)])
             .unwrap();
@@ -737,7 +736,7 @@ mod tests {
             .unwrap();
         assert_exhausted(&catalog);
 
-        // A sequence that does not fit was written by an earlier scheme.
+        // A sequence that does not fit an entry id is indexed.
         let mut catalog = ObjectCatalog::default();
         catalog
             .insert_object(u64::MAX, vec![footer_entry(region_id, 1, 2)])
