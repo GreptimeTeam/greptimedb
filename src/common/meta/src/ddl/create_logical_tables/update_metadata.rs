@@ -27,12 +27,12 @@ use crate::error::{Result, TableInfoNotFoundSnafu};
 use crate::instruction::CacheIdent;
 
 impl CreateLogicalTablesProcedure {
-    pub(crate) async fn update_physical_table_metadata(&mut self) -> Result<()> {
+    pub(crate) async fn update_physical_table_metadata(&mut self) -> Result<Option<TableName>> {
         if self.data.physical_columns.is_empty() {
             warn!(
                 "No physical columns found, leaving the physical table's schema unchanged when creating logical tables"
             );
-            return Ok(());
+            return Ok(None);
         }
 
         // Fetches old physical table's info
@@ -54,19 +54,23 @@ impl CreateLogicalTablesProcedure {
             &self.data.physical_columns,
         );
 
-        let physical_table_name = TableName::new(
-            &new_table_info.catalog_name,
-            &new_table_info.schema_name,
-            &new_table_info.name,
-        );
-
+        let physical_table_name = physical_table_info.table_name();
+        let mut value = physical_table_info.update(new_table_info);
+        value.column_ids_verified = self.data.column_ids.has_mapping();
         // Update physical table's metadata and we don't need to touch per-region settings.
         self.context
             .table_metadata_manager
-            .update_table_info(&physical_table_info, None, new_table_info)
+            .update_table_info_value(&physical_table_info, None, value)
             .await?;
 
-        // Invalid physical table cache
+        Ok(Some(physical_table_name))
+    }
+
+    /// Invalidates the physical table cache even if a later logical metadata write failed.
+    pub(crate) async fn invalidate_physical_table_cache(
+        &self,
+        physical_table_name: TableName,
+    ) -> Result<()> {
         self.context
             .cache_invalidator
             .invalidate(
@@ -76,9 +80,7 @@ impl CreateLogicalTablesProcedure {
                     CacheIdent::TableName(physical_table_name),
                 ],
             )
-            .await?;
-
-        Ok(())
+            .await
     }
 
     pub(crate) async fn create_logical_tables_metadata(&mut self) -> Result<Vec<TableId>> {

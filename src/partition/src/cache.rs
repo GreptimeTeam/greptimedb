@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use common_base::hash::partition_expr_version;
@@ -19,9 +20,11 @@ use common_error::ext::BoxedError;
 use common_meta::cache::{CacheContainer, Initializer, TableRoute, TableRouteCacheRef};
 use common_meta::instruction::CacheIdent;
 use common_meta::rpc::router::RegionRoute;
+use mito_codec::tsid::TsidHash;
 use moka::future::Cache;
 use snafu::ResultExt;
-use store_api::storage::{RegionId, TableId};
+use store_api::storage::{ColumnId, RegionId, TableId};
+use tokio::sync::OnceCell;
 
 use crate::expr::PartitionExpr;
 use crate::manager::{PartitionInfo, PartitionInfoWithVersion};
@@ -45,20 +48,19 @@ pub struct PhysicalPartitionInfo {
     pub route_version: u64,
 }
 
-#[derive(Debug, Clone)]
-pub enum CachedPartitionInfo {
-    Physical(Arc<PhysicalPartitionInfo>),
-    Logical(TableId),
+/// Physical key metadata shared by logical writers for the lifetime of a route.
+#[derive(Debug)]
+pub struct MetricKey {
+    /// Selected from the physical SST format to match the datanode's TSID encoding.
+    pub hash: TsidHash,
+    /// Dense or legacy tables without physical column IDs use the datanode encoder.
+    pub sparse_ids: Option<HashMap<String, ColumnId>>,
 }
 
-impl CachedPartitionInfo {
-    /// Returns the physical partitions if the cached partition info is physical.
-    pub fn into_physical(self) -> Option<Arc<PhysicalPartitionInfo>> {
-        match self {
-            CachedPartitionInfo::Physical(partitions) => Some(partitions),
-            CachedPartitionInfo::Logical(_) => None,
-        }
-    }
+#[derive(Debug, Clone)]
+pub enum CachedPartitionInfo {
+    Physical(Arc<PhysicalPartitionInfo>, Arc<OnceCell<Arc<MetricKey>>>),
+    Logical(TableId),
 }
 
 pub type PartitionInfoCache = CacheContainer<TableId, CachedPartitionInfo, CacheIdent>;
@@ -137,11 +139,14 @@ fn init_factory(
                         &physical.region_routes,
                     )?;
 
-                    CachedPartitionInfo::Physical(Arc::new(PhysicalPartitionInfo {
-                        partitions,
-                        read_partitions,
-                        route_version: physical.version(),
-                    }))
+                    CachedPartitionInfo::Physical(
+                        Arc::new(PhysicalPartitionInfo {
+                            partitions,
+                            read_partitions,
+                            route_version: physical.version(),
+                        }),
+                        Default::default(),
+                    )
                 }
                 TableRoute::Logical(logical) => {
                     let table_id = logical.physical_table_id();

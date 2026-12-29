@@ -14,9 +14,10 @@
 
 use std::any::Any;
 
-use common_error::ext::ErrorExt;
+use common_error::ext::{ErrorExt, RetryHint};
 use common_error::status_code::StatusCode;
 use common_macro::stack_trace_debug;
+use common_query::error::{datafusion_external_error, datafusion_retry_hint};
 use prost::{DecodeError, EncodeError};
 use snafu::{Location, Snafu};
 
@@ -63,11 +64,45 @@ impl ErrorExt for Error {
     fn status_code(&self) -> StatusCode {
         match self {
             Error::EncodeRel { .. } | Error::DecodeRel { .. } => StatusCode::InvalidArguments,
-            Error::EncodeDfPlan { .. } | Error::DecodeDfPlan { .. } => StatusCode::Unexpected,
+            Error::EncodeDfPlan { .. } => StatusCode::Unexpected,
+            Error::DecodeDfPlan { error, .. } => datafusion_external_error::<Self>(error)
+                .map_or(StatusCode::Unexpected, ErrorExt::status_code),
+        }
+    }
+
+    fn retry_hint(&self) -> RetryHint {
+        match self {
+            Error::DecodeDfPlan { error, .. } => datafusion_retry_hint::<Self>(error),
+            _ => RetryHint::NonRetryable,
         }
     }
 
     fn as_any(&self) -> &dyn Any {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use common_error::ext::BoxedError;
+    use common_error::mock::MockError;
+    use datafusion::error::DataFusionError;
+    use snafu::IntoError;
+
+    use super::*;
+
+    #[test]
+    fn test_decode_preserves_external_error() {
+        for code in [StatusCode::RegionNotFound, StatusCode::RegionNotReady] {
+            let cause = MockError::new(code).with_retry_hint(RetryHint::RetryAfterRouteRefresh);
+            let error = DecodeDfPlanSnafu
+                .into_error(DataFusionError::External(Box::new(BoxedError::new(cause))));
+            assert_eq!(error.status_code(), code);
+            assert_eq!(error.retry_hint(), RetryHint::RetryAfterRouteRefresh);
+        }
+
+        let error = DecodeDfPlanSnafu.into_error(DataFusionError::Plan("malformed plan".into()));
+        assert_eq!(error.status_code(), StatusCode::Unexpected);
+        assert_eq!(error.retry_hint(), RetryHint::NonRetryable);
     }
 }

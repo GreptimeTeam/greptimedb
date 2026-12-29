@@ -1773,7 +1773,6 @@ mod tests {
         use std::collections::BTreeMap;
 
         use arrow::array::BinaryArray;
-        use common_catalog::consts::METRICS_EXEMPLARS_TABLE;
         use common_query::prelude::greptime_timestamp;
         use mito_codec::row_converter::sparse::{SparseOffsetsCache, SparsePrimaryKeyView};
 
@@ -1839,7 +1838,7 @@ mod tests {
         let info = TableInfoBuilder::default()
             .table_id(1)
             .table_version(0)
-            .name(METRICS_EXEMPLARS_TABLE)
+            .name("phy_metrics_exemplar")
             .meta(
                 TableMetaBuilder::empty()
                     .schema(Arc::new(Schema::new(columns)))
@@ -1934,7 +1933,6 @@ mod tests {
     fn test_exemplar_label_path_estimation() {
         use std::collections::BTreeMap;
 
-        use common_catalog::consts::METRICS_EXEMPLARS_TABLE;
         use common_query::prelude::greptime_timestamp;
 
         use crate::insert::Exemplar;
@@ -1976,7 +1974,7 @@ mod tests {
             TableInfoBuilder::default()
                 .table_id(1)
                 .table_version(0)
-                .name(METRICS_EXEMPLARS_TABLE)
+                .name("phy_metrics_exemplar")
                 .meta(
                     TableMetaBuilder::empty()
                         .schema(Arc::new(schema))
@@ -2056,7 +2054,7 @@ mod tests {
         ))));
         let interleaved = sparse_table_info(
             21,
-            METRICS_EXEMPLARS_TABLE,
+            "phy_metrics_exemplar",
             vec![
                 ColumnSchema::new(
                     DATA_SCHEMA_TABLE_ID_COLUMN_NAME,

@@ -183,6 +183,28 @@ select * from csv_null_prefix_import;
 | final | 2023-11-14T22:13:23 |
 +-------+---------------------+
 
+Copy demo TO '${SQLNESS_HOME}/demo/export/csv_options/demo.csv' with (format='csv', delimiter='59', headers='false');
+
+Affected Rows: 3
+
+CREATE TABLE with_csv_options(host string, cpu double, memory double, jsons JSON, ts timestamp time index);
+
+Affected Rows: 0
+
+Copy with_csv_options FROM '${SQLNESS_HOME}/demo/export/csv_options/demo.csv' with (format='csv', delimiter='59', headers='false');
+
+Affected Rows: 3
+
+select host, cpu, memory, json_to_string(jsons), ts from with_csv_options order by ts;
+
++-------+------+--------+----------------------------------------+---------------------+
+| host  | cpu  | memory | json_to_string(with_csv_options.jsons) | ts                  |
++-------+------+--------+----------------------------------------+---------------------+
+| host1 | 66.6 | 1024.0 | {"foo":"bar"}                          | 2022-06-15T07:02:37 |
+| host2 | 88.8 | 333.3  | {"a":null,"foo":"bar"}                 | 2022-06-15T07:02:38 |
+| host3 | 99.9 | 444.4  |                                        | 2024-07-27T10:47:43 |
++-------+------+--------+----------------------------------------+---------------------+
+
 drop table demo;
 
 Affected Rows: 0
@@ -216,6 +238,10 @@ drop table csv_null_prefix;
 Affected Rows: 0
 
 drop table csv_null_prefix_import;
+
+Affected Rows: 0
+
+drop table with_csv_options;
 
 Affected Rows: 0
 

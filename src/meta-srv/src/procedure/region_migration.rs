@@ -120,7 +120,7 @@ pub struct PersistentContext {
     /// The [RegionId] of migration region.
     #[serde(deserialize_with = "single_or_multiple_from", alias = "region_id")]
     pub(crate) region_ids: Vec<RegionId>,
-    /// The timeout for downgrading leader region and upgrading candidate region operations.
+    /// Shared timeout for candidate open, leader downgrade and candidate upgrade.
     #[serde(with = "humantime_serde", default = "default_timeout")]
     pub(crate) timeout: Duration,
     /// The trigger reason persisted for compatibility with versions without procedure context.
@@ -228,7 +228,7 @@ impl PersistentContext {
 /// Metrics of region migration.
 #[derive(Debug, Clone, Default)]
 pub struct Metrics {
-    /// Elapsed time of downgrading region and upgrading region.
+    /// Elapsed time of candidate open, leader downgrade and candidate upgrade.
     operations_elapsed: Duration,
     /// Elapsed time of flushing leader region.
     flush_leader_region_elapsed: Duration,
@@ -259,7 +259,7 @@ impl Display for Metrics {
 }
 
 impl Metrics {
-    /// Updates the elapsed time of downgrading region and upgrading region.
+    /// Updates the elapsed time of candidate open, leader downgrade and candidate upgrade.
     pub fn update_operations_elapsed(&mut self, elapsed: Duration) {
         self.operations_elapsed += elapsed;
     }
@@ -328,6 +328,8 @@ impl Drop for Metrics {
 /// The additional remote fetches are only required in the worst cases.
 #[derive(Debug, Clone, Default)]
 pub struct VolatileContext {
+    /// An earlier open attempt may still be scanning metadata, including after recovery.
+    open_attempted: bool,
     /// `opening_region_guard` will be set after the
     /// [OpenCandidateRegion](crate::procedure::region_migration::open_candidate_region::OpenCandidateRegion) step.
     ///
@@ -465,6 +467,7 @@ impl Context {
         self.persistent_ctx
             .timeout
             .checked_sub(self.volatile_ctx.metrics.operations_elapsed)
+            .filter(|remaining| !remaining.is_zero())
     }
 
     /// Updates operations elapsed.
@@ -875,7 +878,8 @@ impl RegionMigrationProcedure {
             })
             .collect::<Vec<_>>();
 
-        let context = context_factory.new_context(persistent_ctx);
+        let mut context = context_factory.new_context(persistent_ctx);
+        context.volatile_ctx.open_attempted = true;
 
         Ok(Self {
             state: Box::new(RegionMigrationStart),
@@ -1420,7 +1424,7 @@ mod tests {
 
     /// Returns the procedure recovered from the dump of a migration that was persisted at
     /// [OpenCandidateRegion].
-    fn recover_procedure(
+    pub(crate) fn recover_procedure(
         env: &TestingEnv,
         persistent_ctx: PersistentContext,
     ) -> RegionMigrationProcedure {

@@ -84,57 +84,41 @@ pub struct TagColumnInfo {
 /// The TSID is a stable hash of the set of labels (tags) present in each row.
 /// It accounts for both the names and values of all non-null tag columns.
 ///
-/// # Logic
-/// - If a row has no nulls across all `sorted_tag_columns`, it uses a precomputed hash of all label names.
-/// - If a row has nulls, it dynamically computes a hash of the names of labels that are present (non-null).
-/// - In both cases, it then hashes the values of those present labels in the order specified by `sorted_tag_columns`.
+/// `tags` pairs each name with its string array in ascending name order.
+/// Rows without nulls reuse the batch's label-name hash.
 ///
 /// `tsid_hash` must be the hash of the data region the batch is written to; the caller has to
 /// pass it explicitly so that no write path silently falls back to another algorithm.
-pub fn compute_tsid_array(
+pub fn compute_tsid_array<'a>(
     batch: &RecordBatch,
-    sorted_tag_columns: &[TagColumnInfo],
-    tag_arrays: &[&ArrayRef],
+    tags: impl Iterator<Item = (&'a str, &'a ArrayRef)> + Clone,
     tsid_hash: TsidHash,
 ) -> UInt64Array {
     let num_rows = batch.num_rows();
-
-    let label_name_hash =
-        tsid_hash.label_name_hash(sorted_tag_columns.iter().map(|c| c.name.as_str()));
+    let label_name_hash = tsid_hash.label_name_hash(tags.clone().map(|(name, _)| name));
 
     let mut name_hasher = tsid_hash.builder();
     let mut value_hasher = tsid_hash.builder();
     let mut tsid_values = Vec::with_capacity(num_rows);
     for row in 0..num_rows {
-        let has_null = tag_arrays.iter().any(|arr| is_string_null_at(arr, row));
-
-        let tsid = if !has_null {
-            value_hasher.start_with_label_name_hash(label_name_hash);
-            for arr in tag_arrays {
-                if let Some(value) = string_array_value_at_index(arr, row) {
-                    value_hasher.write_str(value);
-                }
-            }
-            value_hasher.finish()
-        } else {
+        let row_label_hash = if tags.clone().any(|(_, arr)| is_string_null_at(arr, row)) {
             name_hasher.clear();
-            for (tc, arr) in sorted_tag_columns.iter().zip(tag_arrays.iter()) {
+            for (name, arr) in tags.clone() {
                 if !is_string_null_at(arr, row) {
-                    name_hasher.write_str(&tc.name);
+                    name_hasher.write_str(name);
                 }
             }
-            let row_label_hash = name_hasher.finish();
-
-            value_hasher.start_with_label_name_hash(row_label_hash);
-            for arr in tag_arrays {
-                if let Some(value) = string_array_value_at_index(arr, row) {
-                    value_hasher.write_str(value);
-                }
-            }
-            value_hasher.finish()
+            name_hasher.finish()
+        } else {
+            label_name_hash
         };
-
-        tsid_values.push(tsid);
+        value_hasher.start_with_label_name_hash(row_label_hash);
+        for (_, arr) in tags.clone() {
+            if let Some(value) = string_array_value_at_index(arr, row) {
+                value_hasher.write_str(value);
+            }
+        }
+        tsid_values.push(value_hasher.finish());
     }
 
     UInt64Array::from(tsid_values)
@@ -194,12 +178,37 @@ pub fn modify_batch_sparse(
     extra_column_indices: &[usize],
     tsid_hash: TsidHash,
 ) -> Result<RecordBatch> {
+    modify_batch_sparse_with_tsids(
+        batch,
+        table_id,
+        sorted_tag_columns,
+        extra_column_indices,
+        tsid_hash,
+    )
+    .map(|(batch, _, _)| batch)
+}
+
+/// Like [`modify_batch_sparse`], also returns the TSIDs encoded into the keys in row order
+/// so partition routing can reuse them without hashing the labels again.
+/// The final flag is true if every key retained all non-null tags.
+pub fn modify_batch_sparse_with_tsids(
+    batch: RecordBatch,
+    table_id: u32,
+    sorted_tag_columns: &[TagColumnInfo],
+    extra_column_indices: &[usize],
+    tsid_hash: TsidHash,
+) -> Result<(RecordBatch, UInt64Array, bool)> {
     let num_rows = batch.num_rows();
     let codec = SparsePrimaryKeyCodec::schemaless();
     let tag_arrays = build_tag_arrays(&batch, sorted_tag_columns)?;
-    let tsid_array = compute_tsid_array(&batch, sorted_tag_columns, &tag_arrays, tsid_hash);
+    let tags = sorted_tag_columns
+        .iter()
+        .map(|tag| tag.name.as_str())
+        .zip(tag_arrays.iter().copied());
+    let tsid_array = compute_tsid_array(&batch, tags, tsid_hash);
 
     let mut pk_builder = BinaryBuilder::with_capacity(num_rows, 0);
+    let mut complete = true;
     let mut buffer = Vec::new();
     for row in 0..num_rows {
         buffer.clear();
@@ -209,8 +218,8 @@ pub fn modify_batch_sparse(
             .filter_map(|(tc, arr)| {
                 string_array_value_at_index(arr, row).map(|value| (tc.column_id, value.as_bytes()))
             });
-        codec
-            .encode_raw(table_id, tsid_array.value(row), tags, &mut buffer)
+        complete &= codec
+            .encode_raw_with_coverage(table_id, tsid_array.value(row), tags, &mut buffer)
             .context(EncodePrimaryKeySnafu)?;
 
         pk_builder.append_value(&buffer);
@@ -231,10 +240,11 @@ pub fn modify_batch_sparse(
     }
 
     let new_schema = Arc::new(ArrowSchema::new(fields));
-    RecordBatch::try_new(new_schema, columns).map_err(|e| {
+    let modified = RecordBatch::try_new(new_schema, columns).map_err(|e| {
         UnexpectedRequestSnafu {
             reason: format!("Failed to build modified sparse RecordBatch: {e}"),
         }
         .build()
-    })
+    })?;
+    Ok((modified, tsid_array, complete))
 }

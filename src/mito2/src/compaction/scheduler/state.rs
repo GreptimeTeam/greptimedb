@@ -420,33 +420,27 @@ impl CompactionStatus {
         self.pause.strong_count() != 0
     }
 
-    pub(super) fn pause(&mut self, sender: oneshot::Sender<Result<PauseCompactionResponse>>) {
+    pub(crate) fn pause(&mut self) -> PauseCompactionResponse {
         let token = self.pause.upgrade().unwrap_or_else(|| {
             let token = Arc::new(());
             self.pause = Arc::downgrade(&token);
             token
         });
         let guard = CompactionGuard { _token: token };
-        if !self.is_compacting() {
-            let _ = sender.send(Ok(PauseCompactionResponse { guard, idle: None }));
-            return;
-        }
+        let idle = self.is_compacting().then(|| {
+            let (notify, idle) = oneshot::channel();
+            self.pause_waiters.retain(|waiter| !waiter.is_closed());
+            self.pause_waiters.push(notify);
+            idle
+        });
+        PauseCompactionResponse { guard, idle }
+    }
 
-        let (notify, idle) = oneshot::channel();
-        if sender
-            .send(Ok(PauseCompactionResponse {
-                guard,
-                idle: Some(idle),
-            }))
-            .is_err()
-        {
-            return;
+    pub(crate) fn cancel_for_pause(&mut self) {
+        if self.is_compacting() {
+            self.cancel_pending();
+            self.cancel_for_staging();
         }
-
-        self.pause_waiters.retain(|waiter| !waiter.is_closed());
-        self.pause_waiters.push(notify);
-        self.cancel_pending();
-        self.request_cancel();
     }
 
     fn cancel_pending(&mut self) {
@@ -611,6 +605,19 @@ impl CompactionStatus {
         let execution = CompactionExecution::new(0, CompactingFiles::empty());
         let phase = CompactionPhase::Remote { execution };
         self.active.phase = phase;
+    }
+
+    /// Release a repartition waiting on uncommitted units. The executor may
+    /// keep computing, but RemotePublication::claim shares the task's commit
+    /// boundary. A late result cannot publish, and a claimed edit still drains.
+    /// Strict-window jobs have no per-unit permit and must finish normally.
+    pub(super) fn cancel_for_staging(&mut self) {
+        if let CompactionPhase::Units(units) = &mut self.active.phase {
+            units.request_cancel();
+            self.publish_state();
+        } else {
+            self.request_cancel();
+        }
     }
 
     pub(super) fn request_cancel(&mut self) -> RequestCancelResult {
@@ -985,7 +992,9 @@ mod tests {
             output_level: 1,
             inputs,
             filter_deleted: false,
+            flushed_sequence: 0,
             output_time_range: Some(plan_time_range(start, end)),
+            unselected_ranges: None,
         };
         let outputs = [
             output(
