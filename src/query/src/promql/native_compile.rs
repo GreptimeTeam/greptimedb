@@ -2587,7 +2587,7 @@ pub(crate) fn constant_value(expr: &PromExpr) -> Option<f64> {
 }
 
 /// The expression inside any number of parentheses.
-fn unparen(mut expr: &PromExpr) -> &PromExpr {
+pub(super) fn unparen(mut expr: &PromExpr) -> &PromExpr {
     while let PromExpr::Paren(paren) = expr {
         expr = &paren.expr;
     }

@@ -94,7 +94,7 @@ use crate::promql::error::{
 use crate::promql::native_compile::{
     CompiledInput, CompiledInputOrigin, CompiledTree, InfoInput, bind_evaluated_binary,
     bind_evaluated_broadcast, compile_selectors_with_grid, compile_statement_with_grid, info_input,
-    statement_grid, subquery_child_grid,
+    statement_grid, subquery_child_grid, unparen,
 };
 use crate::promql::planner::{
     DB_COLUMN_MATCHER, DEFAULT_FIELD_COLUMN, DEFAULT_TIME_INDEX_COLUMN, FIELD_COLUMN_MATCHER,
@@ -1271,7 +1271,6 @@ impl PromPlanner {
                     prom_expr,
                     query_engine_state,
                     FusedOutputFormat::SeriesFrame,
-                    None,
                 )
                 .await;
         }
@@ -1285,21 +1284,13 @@ impl PromPlanner {
             // and offers what it wraps below.
             return Ok(None);
         };
-        let statement_ctx = self.ctx.clone();
+        // Keep the alias until Native knows both the matcher-derived labels and the table key order.
         if self.native_fused && is_direct_absent(&alias.expr) {
-            let mut input_tags = Vec::new();
-            let plan = self
-                .plan_native_root(
-                    &alias.expr,
-                    query_engine_state,
-                    FusedOutputFormat::PlainRows,
-                    Some(&mut input_tags),
-                )
-                .await?;
-            return plan
-                .map(|plan| aliased_absent_rows(plan, &alias.alias, &input_tags))
-                .transpose();
+            return self
+                .try_plan_native_fused(prom_expr, query_engine_state)
+                .await;
         }
+        let statement_ctx = self.ctx.clone();
         let Some(plan) = self
             .try_plan_native_fused(&alias.expr, query_engine_state)
             .await?
@@ -1367,13 +1358,8 @@ impl PromPlanner {
         if !self.native_fused {
             return Ok(None);
         }
-        self.plan_native_root(
-            prom_expr,
-            query_engine_state,
-            FusedOutputFormat::PlainRows,
-            None,
-        )
-        .await
+        self.plan_native_root(prom_expr, query_engine_state, FusedOutputFormat::PlainRows)
+            .await
     }
 
     async fn plan_native_root(
@@ -1381,12 +1367,11 @@ impl PromPlanner {
         prom_expr: &PromExpr,
         query_engine_state: &QueryEngineState,
         format: FusedOutputFormat,
-        input_tags: Option<&mut Vec<String>>,
     ) -> Result<Option<LogicalPlan>> {
         // A cause recorded before this offer cannot describe it.
         let _ = take_native_decline();
         let planned = self
-            .try_plan_native(prom_expr, query_engine_state, format, input_tags)
+            .try_plan_native(prom_expr, query_engine_state, format)
             .await?;
         match (format, planned) {
             (FusedOutputFormat::PlainRows, Some(NativePlanned::Rows(plan))) => Ok(Some(plan)),
@@ -1413,7 +1398,6 @@ impl PromPlanner {
         prom_expr: &'a PromExpr,
         query_engine_state: &'a QueryEngineState,
         format: FusedOutputFormat,
-        input_tags: Option<&'a mut Vec<String>>,
     ) -> BoxFuture<'a, Result<Option<NativePlanned>>> {
         #[cfg(test)]
         NATIVE_ATTEMPTS.with(|attempts| attempts.set(attempts.get() + 1));
@@ -1441,7 +1425,6 @@ impl PromPlanner {
                 prom_expr,
                 query_engine_state,
                 format,
-                input_tags,
             ))
             .await;
             self.ctx = saved.clone();
@@ -1500,12 +1483,7 @@ impl PromPlanner {
             }
             let _ = take_native_decline();
             let planned = self
-                .try_plan_native(
-                    operand,
-                    query_engine_state,
-                    FusedOutputFormat::SeriesFrame,
-                    None,
-                )
+                .try_plan_native(operand, query_engine_state, FusedOutputFormat::SeriesFrame)
                 .await;
             let cause = take_native_decline();
             self.ctx = saved.clone();
@@ -1753,8 +1731,16 @@ impl PromPlanner {
         prom_expr: &PromExpr,
         query_engine_state: &QueryEngineState,
         format: FusedOutputFormat,
-        input_tags: Option<&mut Vec<String>>,
     ) -> Result<Option<NativePlanned>> {
+        let alias = match prom_expr {
+            PromExpr::Extension(extension) if format == FusedOutputFormat::PlainRows => extension
+                .expr
+                .as_any()
+                .downcast_ref::<AliasExpr>()
+                .filter(|alias| is_direct_absent(&alias.expr)),
+            _ => None,
+        };
+        let prom_expr = alias.map_or(prom_expr, |alias| &alias.expr);
         // 1. Statement: the evaluation grid, effective expression, and selector occurrences.
         // The whole expression, even when a subquery root compiles only its inner one.
         let expression = prom_expr.to_string();
@@ -1962,9 +1948,6 @@ impl PromPlanner {
             metric_tags_input.metric.clone(),
             metric_tags_input.tags.clone(),
         );
-        if let Some(input_tags) = input_tags {
-            *input_tags = tags.clone();
-        }
         let multi_input = inputs.len() > 1;
         // The tags each input declares for the output layout. With several inputs, `__name__` is
         // declared so a grouping keeps two metrics apart; a single input only gets it appended by
@@ -2365,6 +2348,41 @@ impl PromPlanner {
         ) else {
             return Ok(None);
         };
+        let alias_labels = if let Some(alias) = alias {
+            ensure!(
+                root_fields.len() == 1,
+                UnsupportedExprSnafu {
+                    name: "alias on multi-value result"
+                }
+            );
+            let mut labels = output_tags.clone();
+            labels.retain(|label| label != METRIC_NAME);
+            labels.sort_by_key(|label| {
+                tags.iter()
+                    .position(|tag| tag == label)
+                    .unwrap_or(tags.len())
+            });
+            Some((&alias.alias, labels))
+        } else {
+            None
+        };
+        let finish = |plan, frame_metadata, time: String, grid| {
+            let plan = if let Some((alias, labels)) = &alias_labels {
+                let Some(plan) = aliased_rows(plan, alias, labels, &time)? else {
+                    return Ok(declined("alias_labels_differ_from_existing_plan"));
+                };
+                plan
+            } else {
+                plan
+            };
+            Ok(Some(native_planned(
+                plan,
+                frame_metadata,
+                root_kind,
+                time,
+                grid,
+            )))
+        };
 
         let mut children = children;
         let mut source_tags = source_tags;
@@ -2414,13 +2432,7 @@ impl PromPlanner {
                 expression_field_names,
             )
         {
-            return Ok(Some(native_planned(
-                plan,
-                frame_metadata,
-                root_kind,
-                time,
-                grid,
-            )));
+            return finish(plan, frame_metadata, time, grid);
         }
         if !regional_pair_placed
             && (required_placement
@@ -2459,13 +2471,7 @@ impl PromPlanner {
                 PromPlanner::segmented_root_schema,
             );
             if let Some(plan) = plan {
-                return Ok(Some(native_planned(
-                    plan,
-                    frame_metadata,
-                    root_kind,
-                    time,
-                    grid,
-                )));
+                return finish(plan, frame_metadata, time, grid);
             }
             // One bare scan does not prove its region holds every contribution a cross-series
             // consumer needs; a per-source input reads frames from every region above the merge.
@@ -2515,13 +2521,7 @@ impl PromPlanner {
             let Some(plan) = plan else {
                 return Ok(declined("evaluated_frame_stages_unavailable"));
             };
-            return Ok(Some(native_planned(
-                plan,
-                frame_metadata,
-                root_kind,
-                time,
-                grid,
-            )));
+            return finish(plan, frame_metadata, time, grid);
         }
         // `RawSeriesSource` children carry their own metric and labels.
         let (tags, metric) = if per_source_inputs {
@@ -2547,13 +2547,7 @@ impl PromPlanner {
         let plan = LogicalPlan::Extension(Extension {
             node: Arc::new(node),
         });
-        Ok(Some(native_planned(
-            plan,
-            frame_metadata,
-            root_kind,
-            time,
-            grid,
-        )))
+        finish(plan, frame_metadata, time, grid)
     }
 
     /// Plans a statement that reads no selector on its evaluation grid.
@@ -3730,70 +3724,17 @@ fn root_matrix_selector(expr: &PromExpr) -> Option<&MatrixSelector> {
 }
 
 /// Whether an alias names an absent operation directly over a selector.
-fn is_direct_absent(mut expr: &PromExpr) -> bool {
-    while let PromExpr::Paren(paren) = expr {
-        expr = &paren.expr;
-    }
-    let PromExpr::Call(call) = expr else {
+fn is_direct_absent(expr: &PromExpr) -> bool {
+    let PromExpr::Call(call) = unparen(expr) else {
         return false;
     };
     let [argument] = call.args.args.as_slice() else {
         return false;
     };
-    let mut argument = argument.as_ref();
-    while let PromExpr::Paren(paren) = argument {
-        argument = &paren.expr;
-    }
     matches!(
-        (call.func.name, argument),
+        (call.func.name, unparen(argument)),
         ("absent", PromExpr::VectorSelector(_)) | ("absent_over_time", PromExpr::MatrixSelector(_))
     )
-}
-
-/// Aliases the actual Native output, omitting unrelated input tags and the metric name.
-fn aliased_absent_rows(
-    plan: LogicalPlan,
-    alias: &str,
-    input_tags: &[String],
-) -> Result<LogicalPlan> {
-    let mut fields = plan
-        .schema()
-        .fields()
-        .iter()
-        .filter(|field| field.name() != METRIC_NAME);
-    let Some(time) = fields.next().map(|field| field.name().clone()) else {
-        return Err(DataFusionError::Plan(
-            "a native rows answer has no time index".to_string(),
-        ))
-        .context(DataFusionPlanningSnafu);
-    };
-    let (mut labels, values): (Vec<_>, Vec<_>) =
-        fields.partition(|field| field.data_type() == &ArrowDataType::Utf8);
-    ensure!(
-        values.len() == 1,
-        UnsupportedExprSnafu {
-            name: "alias on multi-value result"
-        }
-    );
-    // Existing successful aliases use the input table's key order.
-    labels.sort_by_key(|label| {
-        input_tags
-            .iter()
-            .position(|tag| tag == label.name())
-            .unwrap_or(input_tags.len())
-    });
-    let labels = labels
-        .into_iter()
-        .map(|field| field.name().clone())
-        .collect::<Vec<_>>();
-    // The labels and single value came from this schema, so the existing projection must fit.
-    let Some(plan) = aliased_rows(plan, alias, &labels, &time)? else {
-        return Err(DataFusionError::Internal(
-            "the native absent layout changed while projecting its alias".to_string(),
-        ))
-        .context(DataFusionPlanningSnafu);
-    };
-    Ok(plan)
 }
 
 /// Projects a native rows answer into the layout of an aliased statement: the value column under
