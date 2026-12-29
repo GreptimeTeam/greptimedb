@@ -693,18 +693,18 @@ impl PrefilterKey {
             bytes += self.filter_exprs.capacity() * mem::size_of::<Arc<Expr>>();
         }
         for predicate in &self.filter_exprs {
-            bytes += 2 * mem::size_of::<usize>() + prefilter_expr_size(predicate);
+            bytes += 2 * mem::size_of::<usize>() + predicate_expr_size(predicate);
         }
         if let Some(block) = &self.narthex_block {
             for predicate in block.predicates.iter() {
-                bytes += prefilter_expr_size(predicate);
+                bytes += predicate_expr_size(predicate);
             }
         }
         bytes
     }
 }
 
-fn prefilter_expr_size(predicate: &Expr) -> usize {
+pub(crate) fn predicate_expr_size(predicate: &Expr) -> usize {
     let mut bytes = 0;
     predicate
         .apply(|node| {
@@ -3772,7 +3772,7 @@ mod tests {
             scan: ScanRequestFingerprintBuilder {
                 read_columns: ReadColumns::new(std::iter::empty()),
                 read_column_types: vec![],
-                filters: vec!["tag_0 = 1".to_string()],
+                filters: vec![col("tag_0").eq(lit(1))],
                 time_filters: vec![],
                 series_row_selector: None,
                 append_mode: false,
@@ -3908,7 +3908,7 @@ mod tests {
             scan: ScanRequestFingerprintBuilder {
                 read_columns: ReadColumns::new(std::iter::empty()),
                 read_column_types: vec![],
-                filters: vec!["tag_0 = 1".to_string()],
+                filters: vec![col("tag_0").eq(lit(1))],
                 time_filters: vec![],
                 series_row_selector: None,
                 append_mode: false,
