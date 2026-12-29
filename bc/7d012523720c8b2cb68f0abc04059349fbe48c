@@ -1,0 +1,23 @@
+src/servers-api/src/batcher/logical_table/ddl/tests.rs
+  s_efb9a45ae717cb::t_a19983f95f5cf3 543-546,556
+  s_efb9a45ae717cb::t_98bcf799c15779 539,547-555,557-571
+src/operator/src/batcher/logical_table.rs
+  s_efb9a45ae717cb::t_af080d02347e58 23,27,179,245-261
+  s_efb9a45ae717cb::t_d98012e0fc327b 262-263
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "bc7d012523720c8b2cb68f0abc04059349fbe48c",
+  "prompts": {},
+  "sessions": {
+    "s_efb9a45ae717cb": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2bcca-dcb4-7cb2-9dc3-96c7c830cf6a",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
