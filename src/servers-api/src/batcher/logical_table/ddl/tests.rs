@@ -536,34 +536,40 @@ async fn test_execute_separates_conflicting_creates_and_notifies_each_batch() {
 }
 
 #[tokio::test]
-async fn test_invalid_create_name_only_rejects_its_submission() {
+async fn test_invalid_create_only_rejects_its_submission() {
     use common_error::ext::ErrorExt;
     use common_error::status_code::StatusCode;
 
-    for invalid_first in [false, true] {
-        let recorder = RecordingAlterer::new();
-        let handler = LogicalTableDdlHandler::new(recorder.catalog.clone(), recorder.clone());
-        let (valid, valid_result) = DdlRequest::new(SchemaChange::Create(vec![create_table(
-            "cpu",
-            columns("host"),
-        )]));
-        let (invalid, invalid_result) = DdlRequest::new(SchemaChange::Create(vec![
-            create_table("cpu", columns("zone")),
-            create_table("bad/name", columns("host")),
-        ]));
-        let mut requests = vec![valid, invalid];
-        if invalid_first {
-            requests.reverse();
+    for (first_table, table, tag, invalid_name) in [
+        ("cpu", "bad/name", "host", "bad/name"),
+        ("disk", "cpu", "__tsid", "__tsid"),
+        ("disk", "cpu", "__table_id", "__table_id"),
+    ] {
+        for invalid_first in [false, true] {
+            let recorder = RecordingAlterer::new();
+            let handler = LogicalTableDdlHandler::new(recorder.catalog.clone(), recorder.clone());
+            let (valid, valid_result) = DdlRequest::new(SchemaChange::Create(vec![create_table(
+                "cpu",
+                columns("host"),
+            )]));
+            let (invalid, invalid_result) = DdlRequest::new(SchemaChange::Create(vec![
+                create_table(first_table, columns("zone")),
+                create_table(table, columns(tag)),
+            ]));
+            let mut requests = vec![valid, invalid];
+            if invalid_first {
+                requests.reverse();
+            }
+            handler.execute(QueryContext::arc(), requests).await;
+            valid_result.await.unwrap().unwrap();
+            let err = invalid_result.await.unwrap().unwrap_err();
+            assert_eq!(StatusCode::InvalidArguments, err.status_code());
+            assert!(err.to_string().contains(invalid_name));
+            assert_eq!(
+                vec![Changes::from([("cpu".into(), vec!["host".into()])])],
+                *recorder.creates.lock().unwrap()
+            );
         }
-        handler.execute(QueryContext::arc(), requests).await;
-        valid_result.await.unwrap().unwrap();
-        let err = invalid_result.await.unwrap().unwrap_err();
-        assert_eq!(StatusCode::InvalidArguments, err.status_code());
-        assert!(err.to_string().contains("bad/name"));
-        assert_eq!(
-            vec![Changes::from([("cpu".into(), vec!["host".into()])])],
-            *recorder.creates.lock().unwrap()
-        );
     }
 }
 

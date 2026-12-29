@@ -20,10 +20,11 @@ use std::sync::Arc;
 
 use api::v1::{ColumnSchema, SemanticType};
 use prost::Message;
+use store_api::metric_engine_consts::is_metric_engine_internal_column;
 use store_api::storage::TableId;
 use tokio::sync::oneshot;
 
-use crate::error::Error;
+use crate::error::{Error, InvalidInsertRequestSnafu};
 use crate::statement::ddl::validate_create_table_names;
 
 /// A logical table definition including only its own validated semantic options.
@@ -175,9 +176,7 @@ where
         match change {
             SchemaChange::Create(tables) => {
                 // Reject the whole submission before any of its tables join another request.
-                if let Err(err) =
-                    validate_create_table_names(tables.iter().map(|table| table.name.as_str()))
-                {
+                if let Err(err) = validate_create_submission(&tables) {
                     let _ = response.send(Err(Arc::new(err.into())));
                     continue;
                 }
@@ -241,6 +240,25 @@ where
             .await,
         );
     }
+}
+
+fn validate_create_submission(tables: &[LogicalTableCreate]) -> Result<(), Error> {
+    validate_create_table_names(tables.iter().map(|table| table.name.as_str()))?;
+    for table in tables {
+        if let Some(column) = table.columns.iter().find(|column| {
+            column.semantic_type == SemanticType::Tag as i32
+                && is_metric_engine_internal_column(&column.column_name)
+        }) {
+            return InvalidInsertRequestSnafu {
+                reason: format!(
+                    "Tag '{}' in table '{}' conflicts with a reserved metric engine column",
+                    column.column_name, table.name
+                ),
+            }
+            .fail();
+        }
+    }
+    Ok(())
 }
 
 fn merged_creates(tables: HashMap<String, LogicalTableSchema>) -> SchemaChange {
