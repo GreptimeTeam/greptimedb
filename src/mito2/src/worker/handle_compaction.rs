@@ -146,7 +146,7 @@ impl<S> RegionWorkerLoop<S> {
                     CompactionTransition::AutomaticFollowupScheduled => {
                         region.update_schedule_compaction_millis()
                     }
-                    CompactionTransition::DdlReady(ddls) => self.resume_ddls(region_id, ddls).await,
+                    CompactionTransition::DdlReady(ddls) => Self::resume_ddls(ddls),
                     CompactionTransition::NoAction => {}
                 }
             }
@@ -187,7 +187,7 @@ impl<S> RegionWorkerLoop<S> {
                     // Preserve the lifecycle order observed by listeners: compaction
                     // termination is visible before its dependent DDLs are dispatched.
                     self.listener.on_compaction_result_notified(region_id).await;
-                    self.resume_ddls(region_id, pending_ddls).await;
+                    Self::resume_ddls(pending_ddls);
                 }
             }
         }
@@ -309,7 +309,7 @@ impl<S> RegionWorkerLoop<S> {
             }
             CompactionTransition::NoAction => {}
             CompactionTransition::DdlReady(pending_ddls) => {
-                self.resume_ddls(region_id, pending_ddls).await;
+                Self::resume_ddls(pending_ddls);
             }
         }
     }

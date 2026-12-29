@@ -114,7 +114,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 region_id,
                 pending_ddls.len()
             );
-            self.resume_ddls(region_id, pending_ddls).await;
+            Self::resume_ddls(pending_ddls);
+            self.dispatch_pending_region_requests(region_id).await;
         }
         // Maybe flush worker again.
         self.maybe_flush_worker();
@@ -638,7 +639,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         {
             // Perform DDLs first because they require empty memtables.
             // Return completed prerequisites to the worker queue in their original positions.
-            self.resume_ddls(region_id, ddl_requests).await;
+            Self::resume_ddls(ddl_requests);
+            self.dispatch_pending_region_requests(region_id).await;
             if self.flush_scheduler.is_flush_requested(region_id) {
                 // The DDL may schedule another flush, e.g. a close-time flush after writes
                 // arrived in the mutable memtable during the previous flush. Keep pending

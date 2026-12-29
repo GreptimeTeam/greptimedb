@@ -561,12 +561,12 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         }
     }
 
-    /// Resumes DDLs in their original queue positions.
-    pub(crate) async fn resume_ddls(&mut self, region_id: RegionId, waiters: Vec<DdlWaiter>) {
+    /// Restores the original queue positions. The worker dispatches at the end
+    /// of the notification unless the handler needs the DDL to run earlier.
+    pub(crate) fn resume_ddls(waiters: Vec<DdlWaiter>) {
         for waiter in waiters {
             waiter.resume();
         }
-        self.dispatch_pending_region_requests(region_id).await;
     }
 
     /// Only a newly received request checks queue capacity. A resumed operation
