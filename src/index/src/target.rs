@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use snafu::{OptionExt, Snafu, ensure};
 use store_api::storage::ColumnId;
 
-/// Identifies a column or a JSON object path within a column.
+/// Identifies a column, a JSON object path, or a JSON2 remainder path-set within a column.
 ///
 /// # Encoding
 ///
@@ -31,6 +31,8 @@ use store_api::storage::ColumnId;
 ///   as `{UTF-8 byte length}:{segment}`, e.g. `json-1:7:service4:name`.
 ///   IDs and lengths are unsigned decimal integers without leading zeros.
 ///   Segments are read by byte length, so their contents need no escaping.
+/// - JSON2 remainder path-set targets use `json-path-set-v1-{column_id}`, with a
+///   canonical unsigned decimal ID without leading zeros.
 ///
 /// This persisted encoding is independent of the serde representation of these types.
 ///
@@ -41,6 +43,7 @@ use store_api::storage::ColumnId;
 pub enum IndexTarget {
     ColumnId(ColumnId),
     JsonPath(JsonPathTarget),
+    JsonPathSet(ColumnId),
 }
 
 /// An index target for a JSON object path.
@@ -68,7 +71,7 @@ impl IndexTarget {
     pub fn approx_mem_size(&self) -> usize {
         std::mem::size_of::<Self>()
             + match self {
-                Self::ColumnId(_) => 0,
+                Self::ColumnId(_) | Self::JsonPathSet(_) => 0,
                 Self::JsonPath(target) => target
                     .path
                     .iter()
@@ -89,6 +92,7 @@ impl IndexTarget {
         let target = match self {
             Self::ColumnId(id) => return id.to_string(),
             Self::JsonPath(target) => target,
+            Self::JsonPathSet(id) => return format!("json-path-set-v1-{id}"),
         };
         let mut key = format!("json-{}:", target.column_id);
         for part in &target.path {
@@ -116,6 +120,12 @@ impl IndexTarget {
                 && value.bytes().all(|byte| byte.is_ascii_digit())
                 && (value.len() == 1 || !value.starts_with('0'))
         };
+
+        if let Some(column_id) = key.strip_prefix("json-path-set-v1-") {
+            ensure!(is_canonical_decimal(column_id), invalid_key());
+            let column_id = column_id.parse().ok().with_context(invalid_key)?;
+            return Ok(Self::JsonPathSet(column_id));
+        }
 
         // The prefix contains the root column ID; the remainder contains path segments.
         let (column_id, mut rest) = key
@@ -258,6 +268,103 @@ mod tests {
             serde_json::to_string(&IndexTarget::ColumnId(42)).unwrap(),
             r#"{"ColumnId":42}"#
         );
+    }
+
+    #[test]
+    fn json_path_set_target_encode_decode() {
+        for (id, key) in [
+            (0, "json-path-set-v1-0"),
+            (1, "json-path-set-v1-1"),
+            (42, "json-path-set-v1-42"),
+            (ColumnId::MAX, "json-path-set-v1-4294967295"),
+        ] {
+            let target = IndexTarget::JsonPathSet(id);
+            assert_eq!(target.encode(), key);
+            assert_eq!(IndexTarget::decode(key).unwrap(), target);
+            assert_eq!(
+                serde_json::to_string(&target).unwrap(),
+                format!(r#"{{"JsonPathSet":{id}}}"#)
+            );
+            assert_eq!(
+                serde_json::from_str::<IndexTarget>(&format!(r#"{{"JsonPathSet":{id}}}"#)).unwrap(),
+                target
+            );
+            assert_eq!(target.approx_mem_size(), std::mem::size_of::<IndexTarget>());
+        }
+    }
+
+    #[test]
+    fn json_path_set_target_has_independent_identity() {
+        let targets = [
+            IndexTarget::ColumnId(42),
+            IndexTarget::new_json_path(42, vec!["name".into()]).unwrap(),
+            IndexTarget::JsonPathSet(42),
+        ];
+        let keys = ["42", "json-42:4:name", "json-path-set-v1-42"];
+        for (target, key) in targets.iter().zip(keys) {
+            assert_eq!(target.encode(), key);
+            assert_eq!(IndexTarget::decode(key).unwrap(), *target);
+        }
+        for (i, first) in targets.iter().enumerate() {
+            for second in &targets[i + 1..] {
+                assert_ne!(first, second);
+                assert_ne!(first.encode(), second.encode());
+            }
+        }
+    }
+
+    #[test]
+    fn json_path_set_target_rejects_invalid_keys() {
+        for key in [
+            "json-path-set-v1-",
+            "json-path-set-v1-00",
+            "json-path-set-v1-01",
+            "json-path-set-v1-+1",
+            "json-path-set-v1--1",
+            "json-path-set-v1-4294967296",
+            "json-path-set-v1-999999999999999999999999999999999999999999",
+            "json-path-set-v1-١",
+            "json-path-set-v1-1a",
+            "json-path-set-v1-1:1:a",
+            "json-path-set-v1-1-",
+            "json-path-set-v1-1\n",
+            "json-path-set-v0-1",
+            "json-path-set-v2-1",
+            "json-path-set-1",
+        ] {
+            assert!(
+                matches!(
+                    IndexTarget::decode(key),
+                    Err(TargetKeyError::InvalidJsonTarget { .. })
+                ),
+                "{key:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_column_and_json_path_targets_remain_unchanged() {
+        assert_eq!(
+            IndexTarget::decode("00042").unwrap(),
+            IndexTarget::ColumnId(42)
+        );
+        let cases = [
+            ("42", IndexTarget::ColumnId(42)),
+            (
+                "json-42:4:name",
+                IndexTarget::new_json_path(42, vec!["name".into()]).unwrap(),
+            ),
+            (
+                "json-42:11:path-set-v1",
+                IndexTarget::new_json_path(42, vec!["path-set-v1".into()]).unwrap(),
+            ),
+        ];
+        for (key, target) in cases {
+            assert_eq!(IndexTarget::decode(key).unwrap(), target);
+            assert_eq!(target.encode(), key);
+            let json = serde_json::to_string(&target).unwrap();
+            assert_eq!(serde_json::from_str::<IndexTarget>(&json).unwrap(), target);
+        }
     }
 
     #[test]

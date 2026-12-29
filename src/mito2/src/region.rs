@@ -2409,6 +2409,7 @@ impl ManifestContext {
         let mut committed = source.file_meta.clone();
         committed.available_indexes = updated.available_indexes;
         committed.indexes = updated.indexes;
+        committed.json_path_set_bloom_columns = updated.json_path_set_bloom_columns;
         committed.json_path_index_skips = updated.json_path_index_skips;
         committed.index_file_size = updated.index_file_size;
         committed.index_version = updated.index_version;
@@ -4062,6 +4063,7 @@ mod tests {
         let mut first_update = source.clone();
         first_update.index_version = 1;
         first_update.index_file_size = 128;
+        first_update.json_path_set_bloom_columns = vec![7];
         let schema_version = region.version().metadata.schema_version;
         let initial_source = IndexBuildSource::new(source.clone(), schema_version);
         let first_committed = match region
@@ -4073,6 +4075,7 @@ mod tests {
             IndexPublication::Committed { file_meta, .. } => file_meta,
             IndexPublication::Stale(_) => panic!("first index publication should commit"),
         };
+        assert_eq!(first_committed.json_path_set_bloom_columns, vec![7]);
 
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();

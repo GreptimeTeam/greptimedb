@@ -227,6 +227,14 @@ impl InvertedIndexer {
                     let field = SortField::new(leaf.data_type());
                     (leaf, field, SemanticType::Field)
                 }
+                IndexTarget::JsonPathSet(col_id) => {
+                    return InvalidRecordBatchSnafu {
+                        reason: format!(
+                            "JSON path set target {col_id} is not an inverted index target"
+                        ),
+                    }
+                    .fail();
+                }
             };
             for (row, count) in column_index_rows(batch, semantic_type) {
                 let value = IndexValueCodec::encode_value(
@@ -368,6 +376,14 @@ impl InvertedIndexer {
                     let leaf = extract_json_type_hint_values(&root, target.path())?;
                     let field = SortField::new(leaf.data_type());
                     (leaf, field)
+                }
+                IndexTarget::JsonPathSet(col_id) => {
+                    return InvalidRecordBatchSnafu {
+                        reason: format!(
+                            "JSON path set target {col_id} is not an inverted index target"
+                        ),
+                    }
+                    .fail();
                 }
             };
             for row in 0..n {
@@ -692,6 +708,39 @@ mod tests {
         for (expr, expected) in cases {
             let actual = applier_factory(expr.clone()).await;
             assert_eq!(actual, expected, "{expr}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_path_set_rejected_by_inverted_creator_in_both_formats() {
+        for flat in [false, true] {
+            let (dir, _) = PuffinManagerFactory::new_for_test_async("inverted_path_set").await;
+            let metadata = mock_region_metadata();
+            let mut creator = InvertedIndexer::new(
+                FileId::random(),
+                &metadata,
+                new_intm_mgr(dir.path().to_string_lossy()).await,
+                None,
+                NonZeroUsize::new(2).unwrap(),
+                vec![IndexTarget::JsonPathSet(4)],
+            );
+            let error = if flat {
+                let values: ArrayRef = Arc::new(Int64Array::from(vec![1]));
+                let batch = RecordBatch::try_new(
+                    Arc::new(Schema::new(vec![Field::new(
+                        "field_u64",
+                        values.data_type().clone(),
+                        true,
+                    )])),
+                    vec![values],
+                )
+                .unwrap();
+                creator.update_flat(&batch).await.unwrap_err()
+            } else {
+                let mut batch = new_batch("tag", 1, [1]);
+                creator.update(&mut batch).await.unwrap_err()
+            };
+            assert!(error.to_string().contains("not an inverted index target"));
         }
     }
 

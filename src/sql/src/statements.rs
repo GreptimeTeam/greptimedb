@@ -45,7 +45,7 @@ use datatypes::schema::{COMMENT_KEY, ColumnSchema};
 use datatypes::types::json_type::JsonNativeType;
 use datatypes::types::{Decimal128Type, JsonFormat, JsonType, TimestampType};
 use datatypes::value::Value;
-use snafu::{OptionExt, ResultExt};
+use snafu::{OptionExt, ResultExt, ensure};
 use sqlparser::ast::{ExactNumberInfo, Ident};
 
 use crate::ast::{
@@ -178,6 +178,35 @@ fn build_column_schema(
     column_schema.set_inverted_index(column.extensions.inverted_index_options.is_some());
 
     set_json2_extension(&mut column_schema, column)?;
+
+    if let Some(options) = &column.extensions.path_index_options {
+        ensure!(
+            column_schema.data_type.is_json2()
+                && !is_time_index
+                && !has_primary_key_option(&column.column_def),
+            error::InvalidColumnOptionSnafu {
+                name: column.name().to_string(),
+                msg: "PATHS INDEX is only supported on JSON2 field columns",
+            }
+        );
+        ensure!(
+            options.false_positive_rate_in_10000
+                == datatypes::schema::SkippingIndexOptions::default().false_positive_rate_in_10000,
+            error::InvalidColumnOptionSnafu {
+                name: column.name().to_string(),
+                msg: "PATHS INDEX backend options are not configurable",
+            }
+        );
+        column_schema
+            .set_path_index_options(options)
+            .map_err(|error| {
+                error::InvalidColumnOptionSnafu {
+                    name: column.name().to_string(),
+                    msg: format!("invalid PATHS INDEX options: {error}"),
+                }
+                .build()
+            })?;
+    }
 
     Ok(column_schema)
 }
@@ -767,6 +796,52 @@ mod tests {
             metadata["json_settings"]["max_auto_expanded_paths"].as_u64()
         );
         Ok(())
+    }
+
+    #[test]
+    fn test_path_index_schema_validation() {
+        let mut column = Column {
+            column_def: ColumnDef {
+                name: "payload".into(),
+                data_type: SqlDataType::Custom(
+                    sqlparser::ast::ObjectName::from(vec!["JSON2".into()]),
+                    vec![],
+                ),
+                options: vec![],
+            },
+            extensions: ColumnExtensions {
+                path_index_options: Some(datatypes::schema::SkippingIndexOptions::default()),
+                ..Default::default()
+            },
+        };
+        assert!(column_to_schema(&column, "ts", None).is_ok());
+        assert!(column_to_schema(&column, "payload", None).is_err());
+        column.column_def.options.push(ColumnOptionDef {
+            name: None,
+            option: ColumnOption::PrimaryKey(PrimaryKeyConstraint {
+                name: None,
+                index_name: None,
+                index_type: None,
+                columns: vec![],
+                index_options: vec![],
+                characteristics: None,
+            }),
+        });
+        assert!(column_to_schema(&column, "ts", None).is_err());
+        column.column_def.options.clear();
+        column.column_def.data_type = SqlDataType::String(None);
+        assert!(column_to_schema(&column, "ts", None).is_err());
+        column.column_def.data_type = SqlDataType::Custom(
+            sqlparser::ast::ObjectName::from(vec!["JSON2".into()]),
+            vec![],
+        );
+        column
+            .extensions
+            .path_index_options
+            .as_mut()
+            .unwrap()
+            .granularity = 0;
+        assert!(column_to_schema(&column, "ts", None).is_err());
     }
 
     #[test]

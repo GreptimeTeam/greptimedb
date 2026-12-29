@@ -13,6 +13,9 @@
 // limitations under the License.
 
 mod builder;
+mod path;
+#[cfg(test)]
+mod path_tests;
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -34,6 +37,7 @@ use puffin::puffin_manager::{PuffinManager, PuffinReader};
 use snafu::ResultExt;
 use store_api::metadata::RegionMetadataRef;
 use store_api::region_request::PathType;
+use store_api::storage::ColumnId;
 
 use crate::access_layer::{RegionFilePathFactory, WriteCachePathProvider};
 use crate::cache::file_cache::{FileCacheRef, FileType, IndexKey};
@@ -49,6 +53,7 @@ use crate::sst::file::RegionIndexId;
 use crate::sst::index::bloom_filter::INDEX_BLOB_TYPE;
 pub use crate::sst::index::bloom_filter::applier::builder::BloomFilterIndexApplierBuilder;
 use crate::sst::index::column::skipping_target_data_type;
+use crate::sst::index::json_path::PathCondition;
 use crate::sst::index::puffin_manager::{BlobReader, PuffinManagerFactory, SstPuffinManager};
 use crate::sst::index::{TYPE_BLOOM_FILTER_INDEX, trigger_index_background_download};
 
@@ -146,6 +151,8 @@ pub struct BloomFilterIndexApplier {
 
     /// Expected predicate target types from the latest region metadata.
     expected_predicate_target_types: BTreeMap<IndexTarget, ConcreteDataType>,
+    path_condition: Option<PathCondition>,
+    path_columns: BTreeMap<String, ColumnId>,
 }
 
 impl BloomFilterIndexApplier {
@@ -178,6 +185,8 @@ impl BloomFilterIndexApplier {
             bloom_filter_index_cache: None,
             default_predicates,
             expected_predicate_target_types,
+            path_condition: None,
+            path_columns: BTreeMap::new(),
         }
     }
 
@@ -212,6 +221,20 @@ impl BloomFilterIndexApplier {
     ) -> Self {
         self.bloom_filter_index_cache = bloom_filter_index_cache;
         self
+    }
+
+    fn with_path_condition(
+        mut self,
+        condition: Option<PathCondition>,
+        columns: BTreeMap<String, ColumnId>,
+    ) -> Self {
+        self.path_condition = condition;
+        self.path_columns = columns;
+        self
+    }
+
+    pub(crate) fn has_path_condition(&self) -> bool {
+        self.path_condition.is_some()
     }
 
     /// Applies bloom filter predicates to the provided SST file and returns a
@@ -326,8 +349,23 @@ impl BloomFilterIndexApplier {
         file_size_hint: Option<u64>,
         metrics: Option<&mut BloomFilterIndexApplyMetrics>,
     ) -> Result<Option<(PuffinFileKey<RegionIndexId>, BlobReader)>> {
+        let blob_name = Self::target_blob_name(target);
+        self.blob_reader_by_name(file_id, &blob_name, file_size_hint, metrics)
+            .await
+    }
+
+    /// Creates a reader for `blob_name` of the cached or remote index file.
+    ///
+    /// Returns `None` if the index file holds no such blob.
+    async fn blob_reader_by_name(
+        &self,
+        file_id: RegionIndexId,
+        blob_name: &str,
+        file_size_hint: Option<u64>,
+        metrics: Option<&mut BloomFilterIndexApplyMetrics>,
+    ) -> Result<Option<(PuffinFileKey<RegionIndexId>, BlobReader)>> {
         let reader = match self
-            .cached_blob_reader(file_id, target, file_size_hint)
+            .cached_blob_reader(file_id, blob_name, file_size_hint)
             .await
         {
             Ok(Some(puffin_reader)) => puffin_reader,
@@ -343,7 +381,7 @@ impl BloomFilterIndexApplier {
                     warn!(err; "An unexpected error occurred while reading the cached index file. Fallback to remote index file.")
                 }
                 let res = self
-                    .remote_blob_reader(file_id, target, file_size_hint)
+                    .remote_blob_reader(file_id, blob_name, file_size_hint)
                     .await;
                 if let Err(err) = res {
                     // Blob not found means no index for this target.
@@ -364,7 +402,7 @@ impl BloomFilterIndexApplier {
     async fn cached_blob_reader(
         &self,
         file_id: RegionIndexId,
-        target: &IndexTarget,
+        blob_name: &str,
         file_size_hint: Option<u64>,
     ) -> Result<Option<(PuffinFileKey<RegionIndexId>, BlobReader)>> {
         let (Some(file_cache), Some(puffin_manager)) =
@@ -382,14 +420,12 @@ impl BloomFilterIndexApplier {
             return Ok(None);
         };
 
-        let blob_name = Self::target_blob_name(target);
-
         let reader = puffin_manager
             .reader(&file_id)
             .await
             .context(PuffinBuildReaderSnafu)?
             .with_file_size_hint(file_size_hint)
-            .blob(&blob_name)
+            .blob(blob_name)
             .await
             .context(PuffinReadBlobSnafu)?
             .reader()
@@ -408,7 +444,7 @@ impl BloomFilterIndexApplier {
     async fn remote_blob_reader(
         &self,
         file_id: RegionIndexId,
-        target: &IndexTarget,
+        blob_name: &str,
         file_size_hint: Option<u64>,
     ) -> Result<(PuffinFileKey<RegionIndexId>, BlobReader)> {
         let path_factory = RegionFilePathFactory::new(self.table_dir.clone(), self.path_type);
@@ -427,14 +463,12 @@ impl BloomFilterIndexApplier {
             .clone()
             .with_puffin_metadata_cache(self.puffin_metadata_cache.clone());
 
-        let blob_name = Self::target_blob_name(target);
-
         let reader = puffin_manager
             .reader(&file_id)
             .await
             .context(PuffinBuildReaderSnafu)?
             .with_file_size_hint(file_size_hint)
-            .blob(&blob_name)
+            .blob(blob_name)
             .await
             .context(PuffinReadBlobSnafu)?
             .reader()

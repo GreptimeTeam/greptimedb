@@ -169,6 +169,8 @@ pub struct ColumnExtensions {
     pub kll_capacity: Option<u16>,
     /// Skipping index options.
     pub skipping_index_options: Option<OptionMap>,
+    /// JSON2 path index options.
+    pub path_index_options: Option<SkippingIndexOptions>,
     /// Inverted index options.
     ///
     /// Inverted index doesn't have options at present. There won't be any options in that map.
@@ -190,6 +192,16 @@ pub struct Json2Options {
 
 impl Display for Json2Options {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        self.write_sql(f, None)
+    }
+}
+
+impl Json2Options {
+    fn write_sql(
+        &self,
+        f: &mut dyn Write,
+        path_index: Option<&SkippingIndexOptions>,
+    ) -> std::fmt::Result {
         f.write_str("(\n    ")?;
         if let Some(max) = self.max_auto_expanded_paths {
             write!(f, "max_auto_expanded_paths = {max}")?;
@@ -227,13 +239,23 @@ impl Display for Json2Options {
                 f.write_str(" INVERTED INDEX")?;
             }
         }
+        if let Some(options) = path_index {
+            if self.max_auto_expanded_paths.is_some() || !self.type_hints.is_empty() {
+                f.write_str(",\n    ")?;
+            }
+            write!(
+                f,
+                "PATHS INDEX WITH (granularity = '{}')",
+                options.granularity
+            )?;
+        }
         f.write_str("\n  )")
     }
 }
 
 /// Writes a SKIPPING INDEX clause for a column or JSON2 type hint.
 pub(crate) fn write_skipping_index(
-    f: &mut Formatter<'_>,
+    f: &mut dyn Write,
     options: &SkippingIndexOptions,
 ) -> std::fmt::Result {
     write!(
@@ -248,7 +270,7 @@ pub(crate) fn write_skipping_index(
 /// Writes a FULLTEXT INDEX clause, including granularity and false positive rate
 /// only for [`datatypes::schema::FulltextBackend::Bloom`], and positions only when set.
 pub(crate) fn write_fulltext_index(
-    f: &mut Formatter<'_>,
+    f: &mut dyn Write,
     options: &FulltextOptions,
 ) -> std::fmt::Result {
     write!(
@@ -342,8 +364,13 @@ impl Column {
             write!(f, "{} ", self.column_def.name)?;
             write_data_type(f, &self.column_def.data_type)?;
         }
-        if let Some(options) = &self.extensions.json2_options {
-            write!(f, "{options}")?;
+        match (
+            &self.extensions.json2_options,
+            &self.extensions.path_index_options,
+        ) {
+            (Some(options), path_index) => options.write_sql(f, path_index.as_ref())?,
+            (None, Some(path_index)) => Json2Options::default().write_sql(f, Some(path_index))?,
+            (None, None) => {}
         }
         for option in &self.column_def.options {
             write!(f, " {option}")?;
@@ -1113,6 +1140,184 @@ ENGINE=mito
             semantic("'greptime.semantic.bogus'='x'"),
             Err(Error::InvalidTableOption { .. })
         );
+    }
+
+    #[test]
+    fn test_json2_path_index_display_and_schema_roundtrip() -> Result<()> {
+        let sql = r#"CREATE TABLE traces (
+            unindexed JSON2,
+            whole_only JSON2 SKIPPING INDEX WITH (granularity = '4'),
+            hinted_only JSON2(service STRING SKIPPING INDEX WITH (granularity = '8')),
+            indexed JSON2(service STRING SKIPPING INDEX WITH (granularity = '8'),
+                PATHS INDEX WITH (granularity = '2')) SKIPPING INDEX WITH (granularity = '4'),
+            default_indexed JSON2(PATHS INDEX),
+            path_only JSON2(pAtHs iNdEx wItH (GrAnUlArItY = 1024)),
+            ts TIMESTAMP TIME INDEX
+        )"#;
+        let statements = ParserContext::create_with_dialect(
+            sql,
+            &GreptimeDbDialect {},
+            ParseOptions::default(),
+        )?;
+        let Statement::CreateTable(create) = &statements[0] else {
+            panic!("CREATE TABLE expected")
+        };
+
+        for column in &create.columns[..3] {
+            assert!(column.extensions.path_index_options.is_none());
+            assert!(
+                crate::statements::column_to_schema(column, "ts", None)?
+                    .path_index_options()
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let column = &create.columns[3];
+        let path_options = column.extensions.path_index_options.as_ref().unwrap();
+        assert_eq!(path_options.granularity, 2);
+        assert_eq!(path_options.false_positive_rate(), 0.01);
+        assert_eq!(
+            column
+                .extensions
+                .build_skipping_index_options()?
+                .unwrap()
+                .granularity,
+            4
+        );
+        let settings = column.extensions.build_json_settings()?.unwrap();
+        assert_eq!(
+            settings.type_hints()[0]
+                .skipping_index
+                .as_ref()
+                .unwrap()
+                .granularity,
+            8
+        );
+
+        let schema = crate::statements::column_to_schema(column, "ts", None)?;
+        assert_eq!(
+            schema.path_index_options().unwrap().as_ref(),
+            Some(path_options)
+        );
+        assert_eq!(
+            schema
+                .skipping_index_options()
+                .unwrap()
+                .unwrap()
+                .granularity,
+            4
+        );
+        assert_eq!(
+            create.columns[4].extensions.path_index_options,
+            Some(SkippingIndexOptions::default())
+        );
+        let path_only = &create.columns[5];
+        assert!(path_only.extensions.skipping_index_options.is_none());
+        assert!(path_only.extensions.json2_options.is_none());
+        let path_only_schema = crate::statements::column_to_schema(path_only, "ts", None)?;
+        assert!(path_only_schema.skipping_index_options().unwrap().is_none());
+        assert_eq!(
+            path_only_schema
+                .path_index_options()
+                .unwrap()
+                .unwrap()
+                .granularity,
+            1024
+        );
+        let metadata: serde_json::Value = serde_json::from_str(
+            path_only_schema
+                .metadata()
+                .get("ARROW:extension:metadata")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(metadata["layout_version"].as_u64(), Some(2));
+
+        let formatted = create.to_string();
+        assert!(formatted.contains("PATHS INDEX WITH (granularity = '2')"));
+        let reparsed = ParserContext::create_with_dialect(
+            &formatted,
+            &GreptimeDbDialect {},
+            ParseOptions::default(),
+        )?;
+        assert_eq!(statements, reparsed);
+
+        let mut reconstructed = create.clone();
+        reconstructed.columns[3].extensions.path_index_options = None;
+        assert_ne!(reconstructed.to_string(), formatted);
+        reconstructed.columns[3].extensions.path_index_options =
+            schema.path_index_options().unwrap();
+        assert_eq!(reconstructed.to_string(), formatted);
+        Ok(())
+    }
+
+    #[test]
+    fn test_paths_index_with_hints_and_quoted_paths() -> Result<()> {
+        for sql in [
+            "CREATE TABLE t (j JSON2(service.name STRING INVERTED INDEX, PATHS INDEX), ts TIMESTAMP TIME INDEX)",
+            "CREATE TABLE t (j JSON2(PATHS INDEX WITH (granularity='1024'), service.name STRING INVERTED INDEX), ts TIMESTAMP TIME INDEX)",
+            "CREATE TABLE t (j JSON2(PATHS STRING, \"path.s\" BIGINT, PATHS INDEX), ts TIMESTAMP TIME INDEX)",
+            "CREATE TABLE t (j JSON2(\"PATHS\" STRING, PATHS INDEX), ts TIMESTAMP TIME INDEX)",
+        ] {
+            let statements = ParserContext::create_with_dialect(
+                sql,
+                &GreptimeDbDialect {},
+                ParseOptions::default(),
+            )?;
+            let shown = statements[0].to_string();
+            assert!(
+                shown.contains("PATHS INDEX WITH (granularity = '"),
+                "{shown}"
+            );
+            assert!(!shown.contains("BLOOM"), "{shown}");
+            assert!(!shown.contains("USING"), "{shown}");
+            let reparsed = ParserContext::create_with_dialect(
+                &shown,
+                &GreptimeDbDialect {},
+                ParseOptions::default(),
+            )?;
+            assert_eq!(statements, reparsed);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_json2_path_index_rejects_invalid_declarations() {
+        let definitions = [
+            "payload JSON2(PATHS INDEX, PATHS INDEX)",
+            "payload JSON2(PATHS INDEX, , a STRING)",
+            "payload JSON2(PATHS INDEX USING BLOOM)",
+            "payload JSON2 PATH INDEX USING BLOOM",
+            "payload JSON2 PATHS INDEX",
+            "payload JSON PATHS INDEX",
+            "payload STRING PATHS INDEX",
+            "payload JSON2(PATHS INDEX WITH (type = 'BLOOM'))",
+            "payload JSON2(PATHS INDEX WITH (backend = 'BLOOM'))",
+            "payload JSON2(PATHS INDEX WITH (unknown = '1'))",
+            "payload JSON2(PATHS INDEX WITH (false_positive_rate = '0.01'))",
+            "payload JSON2(PATHS INDEX WITH (granularity = '0'))",
+            "payload JSON2(PATHS INDEX WITH (granularity = '-1'))",
+            "payload JSON2(PATHS INDEX WITH (granularity = 'bogus'))",
+            "payload JSON2(PATHS INDEX WITH (granularity = '2', GRANULARITY = '3'))",
+            "payload JSON2(PATHS INDEX WITH (granularity = NULL))",
+            "payload JSON2(path STRING PATHS INDEX)",
+            "payload JSON2(PATHS INDEX) PRIMARY KEY",
+            "payload JSON2(PATHS INDEX), PRIMARY KEY (payload)",
+            "payload JSON2(PATHS INDEX), TIME INDEX (payload)",
+            "ts TIMESTAMP(PATHS INDEX)",
+        ];
+        for definition in definitions {
+            let sql = format!("CREATE TABLE t (ts TIMESTAMP TIME INDEX, {definition})");
+            assert!(
+                ParserContext::create_with_dialect(
+                    &sql,
+                    &GreptimeDbDialect {},
+                    ParseOptions::default(),
+                )
+                .is_err(),
+                "accepted: {sql}"
+            );
+        }
     }
 
     #[test]

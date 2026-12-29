@@ -207,6 +207,7 @@ impl SstVersion {
                             let meta = FileMeta {
                                 available_indexes: current.available_indexes.clone(),
                                 indexes: current.indexes.clone(),
+                                json_path_set_bloom_columns: current.json_path_set_bloom_columns.clone(),
                                 json_path_index_skips: current.json_path_index_skips.clone(),
                                 index_file_size: current.index_file_size,
                                 index_version: current.index_version,
@@ -537,6 +538,7 @@ mod tests {
             file_id: FileId::random(),
             index_version: 2,
             available_indexes: smallvec::smallvec![crate::sst::file::IndexType::InvertedIndex],
+            json_path_set_bloom_columns: vec![7],
             dedup_marker_trusted: trusted,
             ..Default::default()
         };
@@ -549,6 +551,7 @@ mod tests {
                 index_version: 1,
                 dedup_marker_trusted: !trusted,
                 num_rows: 3,
+                json_path_set_bloom_columns: vec![9],
                 ..indexed.clone()
             }]
             .into_iter(),
@@ -559,6 +562,7 @@ mod tests {
         assert_eq!(!trusted, current.dedup_marker_trusted());
         assert_eq!(3, current.num_rows());
         assert_eq!(current.index_id(), old_reader.index_id());
+        assert_eq!(current.meta_ref().json_path_set_bloom_columns, vec![7]);
     }
 
     /// A slot is keyed by bare `FileId`, but a handle names one physical object. Another

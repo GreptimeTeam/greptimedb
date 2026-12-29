@@ -19,9 +19,11 @@ use std::sync::atomic::AtomicUsize;
 use api::v1::SemanticType;
 use arrow_schema::extension::ExtensionType;
 use common_telemetry::{debug, warn};
+use datatypes::arrow::array::{Array, ArrayRef, StructArray};
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::extension::json::Json2ExtensionType;
 use datatypes::vectors::Helper;
+use futures::io::Cursor;
 use index::bloom_filter::creator::BloomFilterCreator;
 use index::target::IndexTarget;
 use mito_codec::index::{IndexValueCodec, IndexValuesCodec};
@@ -46,6 +48,7 @@ use crate::sst::index::column::{column_index_rows, extract_json_type_hint_values
 use crate::sst::index::intermediate::{
     IntermediateLocation, IntermediateManager, TempFileProvider,
 };
+use crate::sst::index::json_path;
 use crate::sst::index::primary_key::PrimaryKeyRuns;
 use crate::sst::index::puffin_manager::SstPuffinWriter;
 use crate::sst::index::statistics::{ByteCount, RowCount, Statistics};
@@ -57,6 +60,12 @@ const PIPE_BUFFER_SIZE_FOR_SENDING_BLOB: usize = 8192;
 pub struct BloomFilterIndexer {
     /// The bloom filter creators.
     creators: HashMap<IndexTarget, BloomFilterCreator>,
+
+    /// Path-set targets, which write one dedicated JSON path blob each and never a Bloom
+    /// blob. A builder that gives up leaves its target without a blob.
+    path_builders: HashMap<IndexTarget, json_path::PathIndexBuilder>,
+
+    skipped_targets: Vec<IndexTarget>,
 
     /// The provider for intermediate files.
     temp_file_provider: Arc<TempFileProvider>,
@@ -112,6 +121,8 @@ impl BloomFilterIndexer {
         targets: Vec<(IndexTarget, datatypes::schema::SkippingIndexOptions)>,
     ) -> Result<Option<Self>> {
         let mut creators = HashMap::new();
+        let mut path_builders = HashMap::new();
+        let mut skipped_targets = Vec::new();
 
         let temp_file_provider = Arc::new(TempFileProvider::new(
             IntermediateLocation::new(&metadata.region_id, &sst_file_id),
@@ -120,6 +131,21 @@ impl BloomFilterIndexer {
         let global_memory_usage = Arc::new(AtomicUsize::new(0));
 
         for (target, options) in targets {
+            if let IndexTarget::JsonPathSet(column_id) = target {
+                let Some(builder) = json_path::PathIndexBuilder::new(
+                    column_id,
+                    options.granularity,
+                    memory_usage_threshold,
+                ) else {
+                    warn!(
+                        "Skip the JSON path index of column {column_id}: it cannot start with its granularity and memory budget"
+                    );
+                    skipped_targets.push(target);
+                    continue;
+                };
+                path_builders.insert(target, builder);
+                continue;
+            }
             let creator = BloomFilterCreator::new(
                 options.granularity as _,
                 options.false_positive_rate(),
@@ -130,7 +156,7 @@ impl BloomFilterIndexer {
             creators.insert(target, creator);
         }
 
-        if creators.is_empty() {
+        if creators.is_empty() && path_builders.is_empty() && skipped_targets.is_empty() {
             return Ok(None);
         }
 
@@ -140,6 +166,8 @@ impl BloomFilterIndexer {
         );
         let indexer = Self {
             creators,
+            path_builders,
+            skipped_targets,
             temp_file_provider,
             codec,
             pk_offsets: SparseOffsetsCache::new(),
@@ -167,6 +195,18 @@ impl BloomFilterIndexer {
         if let Some(options) = options {
             targets.push((IndexTarget::ColumnId(column.column_id), options));
         }
+        if column.semantic_type == SemanticType::Field && column.column_schema.data_type.is_json2()
+        {
+            let options = column
+                .column_schema
+                .path_index_options()
+                .context(IndexOptionsSnafu {
+                    column_name: &column.column_schema.name,
+                })?;
+            if let Some(options) = options {
+                targets.push((IndexTarget::JsonPathSet(column.column_id), options));
+            }
+        }
         if column.column_schema.data_type.is_json2()
             && let Ok(Some(extension)) = column.column_schema.extension_type::<Json2ExtensionType>()
         {
@@ -190,7 +230,7 @@ impl BloomFilterIndexer {
     pub async fn update(&mut self, batch: &mut Batch) -> Result<()> {
         ensure!(!self.aborted, OperateAbortedIndexSnafu);
 
-        if self.creators.is_empty() {
+        if self.creators.is_empty() && self.path_builders.is_empty() {
             return Ok(());
         }
 
@@ -213,7 +253,7 @@ impl BloomFilterIndexer {
     pub async fn update_flat(&mut self, batch: &RecordBatch) -> Result<()> {
         ensure!(!self.aborted, OperateAbortedIndexSnafu);
 
-        if self.creators.is_empty() || batch.num_rows() == 0 {
+        if (self.creators.is_empty() && self.path_builders.is_empty()) || batch.num_rows() == 0 {
             return Ok(());
         }
 
@@ -277,9 +317,25 @@ impl BloomFilterIndexer {
 
         let n = batch.num_rows();
         guard.inc_row_count(n);
+        let mut skipped = Vec::new();
+
+        for (target, builder) in &mut self.path_builders {
+            let IndexTarget::JsonPathSet(column_id) = target else {
+                continue;
+            };
+            let root = batch
+                .field_col_value(*column_id)
+                .map(|values| values.data.to_arrow_array());
+            // A batch without rows registers no path and is no unknown one either.
+            if n > 0 && !Self::push_path_rows(builder, root.as_ref(), n) {
+                skipped.push(target.clone());
+            }
+        }
 
         for (target, creator) in &mut self.creators {
             let (vector, field) = match target {
+                // Path-set targets write their own blob and never own a Bloom creator.
+                IndexTarget::JsonPathSet(_) => continue,
                 IndexTarget::ColumnId(col_id) => {
                     if let Some(col_info) = self.codec.pk_col_info(*col_id) {
                         let pk_idx = col_info.idx;
@@ -342,6 +398,11 @@ impl BloomFilterIndexer {
             }
         }
 
+        // The timer borrows the statistics, and giving up a column borrows the whole indexer.
+        drop(guard);
+        for target in skipped {
+            self.abandon_path_target(&target);
+        }
         Ok(())
     }
 
@@ -354,10 +415,28 @@ impl BloomFilterIndexer {
         let is_sparse = self.metadata.primary_key_encoding == PrimaryKeyEncoding::Sparse;
         let mut sparse_columns: SmallVec<[(ColumnId, &mut BloomFilterCreator); 8]> =
             SmallVec::new();
+        let mut skipped = Vec::new();
+
+        for (target, builder) in &mut self.path_builders {
+            let IndexTarget::JsonPathSet(column_id) = target else {
+                continue;
+            };
+            let root = self
+                .metadata
+                .column_by_id(*column_id)
+                .and_then(|column| batch.column_by_name(&column.column_schema.name));
+            if !Self::push_path_rows(builder, root, n) {
+                skipped.push(target.clone());
+            }
+        }
 
         for (target, creator) in &mut self.creators {
+            // Path-set targets write their own blob and never own a Bloom creator.
+            if matches!(target, IndexTarget::JsonPathSet(_)) {
+                continue;
+            }
             let col_id = match target {
-                IndexTarget::ColumnId(id) => *id,
+                IndexTarget::ColumnId(id) | IndexTarget::JsonPathSet(id) => *id,
                 IndexTarget::JsonPath(path) => path.column_id(),
             };
             // Safety: `creators` are created from the metadata so it won't be None.
@@ -371,6 +450,7 @@ impl BloomFilterIndexer {
                     IndexTarget::JsonPath(path) => {
                         extract_json_type_hint_values(column_array, path.path())?
                     }
+                    IndexTarget::JsonPathSet(_) => unreachable!(),
                 };
                 let sort_field = SortField::new(vector.data_type());
 
@@ -422,8 +502,48 @@ impl BloomFilterIndexer {
                 }
             }
         }
+        drop(sparse_columns);
 
+        // The timer borrows the statistics, and giving up a column borrows the whole indexer.
+        drop(guard);
+        for target in skipped {
+            self.abandon_path_target(&target);
+        }
         Ok(())
+    }
+
+    /// Registers every row of `root` in `builder`.
+    ///
+    /// `false` means the column must be given up: the root is missing or of another shape,
+    /// a row is unknown, or the memory budget is spent.
+    fn push_path_rows(
+        builder: &mut json_path::PathIndexBuilder,
+        root: Option<&ArrayRef>,
+        row_count: usize,
+    ) -> bool {
+        let Some(root) = root.and_then(|array| array.as_any().downcast_ref::<StructArray>()) else {
+            return false;
+        };
+        if root.len() != row_count {
+            return false;
+        }
+        (0..row_count).all(|row| builder.push_row(root, row).is_some())
+    }
+
+    /// Gives up one path-set column: dropping the builder leaves no blob to publish for it.
+    fn abandon_path_target(&mut self, target: &IndexTarget) {
+        match self
+            .path_builders
+            .remove(target)
+            .and_then(|builder| builder.abandoned())
+        {
+            Some(reason) => warn!("Skip the JSON path index of {}: {reason}", target.encode()),
+            None => warn!(
+                "Skip the JSON path index of {}: a remainder row is unknown",
+                target.encode()
+            ),
+        }
+        self.skipped_targets.push(target.clone());
     }
 
     /// TODO(zhongzc): duplicate with `mito2::sst::index::inverted_index::creator::InvertedIndexCreator`
@@ -435,6 +555,33 @@ impl BloomFilterIndexer {
             guard.inc_byte_count(written_bytes);
         }
 
+        for (target, builder) in std::mem::take(&mut self.path_builders) {
+            let IndexTarget::JsonPathSet(column_id) = &target else {
+                continue;
+            };
+            let blob_key = json_path::blob_key(*column_id);
+            let Some(blob) = builder.finish() else {
+                // Serialization needs room on top of a build that fit the budget: the column
+                // ships no blob while every other blob of the file still does.
+                warn!(
+                    "Skip the JSON path index of {}: it cannot be serialized",
+                    target.encode()
+                );
+                self.skipped_targets.push(target);
+                continue;
+            };
+            let written_bytes = puffin_writer
+                .put_blob(
+                    &blob_key,
+                    Cursor::new(blob),
+                    PutOptions::default(),
+                    Default::default(),
+                )
+                .await
+                .context(PuffinAddBlobSnafu)?;
+            guard.inc_byte_count(written_bytes);
+        }
+
         Ok(())
     }
 
@@ -442,6 +589,7 @@ impl BloomFilterIndexer {
         let mut _guard = self.stats.record_cleanup();
 
         self.creators.clear();
+        self.path_builders.clear();
         self.temp_file_provider.cleanup().await
     }
 
@@ -508,11 +656,20 @@ impl BloomFilterIndexer {
     pub fn memory_usage(&self) -> usize {
         self.global_memory_usage
             .load(std::sync::atomic::Ordering::Relaxed)
+            + self
+                .path_builders
+                .values()
+                .map(json_path::PathIndexBuilder::memory_usage)
+                .sum::<usize>()
     }
 
     /// Returns the targets indexed by this creator.
     pub fn indexed_targets(&self) -> impl Iterator<Item = &IndexTarget> {
-        self.creators.keys()
+        self.creators.keys().chain(self.path_builders.keys())
+    }
+
+    pub(crate) fn skipped_targets(&self) -> impl Iterator<Item = &IndexTarget> {
+        self.skipped_targets.iter()
     }
 }
 
@@ -651,6 +808,634 @@ pub(crate) mod tests {
             vec![u64_field],
         )
         .unwrap()
+    }
+
+    fn json_path_test_metadata() -> RegionMetadataRef {
+        use datatypes::types::json_type::{JsonNativeType, JsonObjectType};
+
+        let mut metadata = (*mock_region_metadata()).clone();
+        let column = &mut metadata.column_metadatas[2].column_schema;
+        column.data_type = ConcreteDataType::json2(JsonNativeType::Object(JsonObjectType::new()));
+        column.unset_skipping_options().unwrap();
+        Arc::new(metadata)
+    }
+
+    fn json_path_test_root(values: Vec<Option<&str>>, mixed: bool) -> ArrayRef {
+        use datatypes::arrow::array::{Array, Int64Array, StringArray};
+        use datatypes::arrow::datatypes::Field;
+        use datatypes::extension::json::JSON2_REMAINDER_FIELD_NAME;
+        use parquet::variant::json_to_variant;
+
+        let values: ArrayRef = Arc::new(StringArray::from(values));
+        let variant = json_to_variant(&values).unwrap();
+        let field = Arc::new(variant.field(JSON2_REMAINDER_FIELD_NAME));
+        let mut fields = vec![field];
+        let mut arrays: Vec<ArrayRef> = vec![Arc::new(variant.into_inner())];
+        if mixed {
+            fields.push(Arc::new(Field::new(
+                "materialized",
+                arrow_schema::DataType::Int64,
+                true,
+            )));
+            arrays.push(Arc::new(Int64Array::from(vec![Some(42); values.len()])));
+        }
+        let root = StructArray::new(fields.into(), arrays, None);
+        assert_eq!(root.len(), values.len());
+        Arc::new(root)
+    }
+
+    fn json_path_flat_batch(root: Option<ArrayRef>, rows: usize) -> RecordBatch {
+        use datatypes::arrow::array::StringArray;
+        use datatypes::arrow::datatypes::{Field, Schema};
+
+        let tag: ArrayRef = Arc::new(StringArray::from(vec!["tag1"; rows]));
+        let mut fields = vec![Field::new("tag_str", tag.data_type().clone(), false)];
+        let mut arrays = vec![tag];
+        if let Some(root) = root {
+            fields.push(Field::new("field_u64", root.data_type().clone(), true));
+            arrays.push(root);
+        }
+        RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).unwrap()
+    }
+
+    fn json_path_batch(root: Option<ArrayRef>, rows: usize) -> Batch {
+        let batch = new_batch("tag1", 0..rows as u64);
+        let fields = root
+            .into_iter()
+            .map(|array| BatchColumn {
+                column_id: 3,
+                data: Helper::try_into_vector(array).unwrap(),
+            })
+            .collect();
+        batch.with_fields(fields).unwrap()
+    }
+
+    async fn update_json_path_batch(
+        indexer: &mut BloomFilterIndexer,
+        root: Option<ArrayRef>,
+        rows: usize,
+        flat: bool,
+    ) {
+        if flat {
+            indexer
+                .update_flat(&json_path_flat_batch(root, rows))
+                .await
+                .unwrap();
+        } else {
+            indexer
+                .update(&mut json_path_batch(root, rows))
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_json_path_set_row_alignment_and_blob_readback() {
+        use std::ops::Range;
+
+        use common_base::range_read::RangeReader;
+        use index::json_path::{Directory, Edge};
+
+        use crate::sst::index::handler::IndexCreator;
+
+        for flat in [false, true] {
+            for mixed in [false, true] {
+                let (dir, factory) =
+                    PuffinManagerFactory::new_for_test_async("bloom_json_path_rows_").await;
+                let metadata = json_path_test_metadata();
+                let file_id = FileId::random();
+                let target = IndexTarget::JsonPathSet(3);
+                let mut indexer = BloomFilterIndexer::new_with_targets(
+                    file_id,
+                    &metadata,
+                    new_intm_mgr(dir.path().to_string_lossy()).await,
+                    None,
+                    vec![
+                        (
+                            target.clone(),
+                            SkippingIndexOptions::new(2, 0.01, Default::default()).unwrap(),
+                        ),
+                        (
+                            IndexTarget::ColumnId(1),
+                            SkippingIndexOptions::new(2, 0.01, Default::default()).unwrap(),
+                        ),
+                    ],
+                )
+                .unwrap()
+                .unwrap();
+                let root = json_path_test_root(
+                    vec![
+                        Some("{}"),
+                        None,
+                        Some(r#"{"a":1,"b":2,"items":[{"x":1},{"x":2}]}"#),
+                        Some(r#"{"d":{"e":3}}"#),
+                        Some("{}"),
+                        None,
+                        Some(r#"{"last":true}"#),
+                    ],
+                    mixed,
+                );
+                for (start, len) in [(0, 1), (1, 3), (4, 3)] {
+                    update_json_path_batch(&mut indexer, Some(root.slice(start, len)), len, flat)
+                        .await;
+                }
+                assert!(indexer.indexed_targets().any(|item| item == &target));
+                assert!(
+                    indexer
+                        .indexed_targets()
+                        .any(|item| item == &IndexTarget::ColumnId(1))
+                );
+                assert!(indexer.skipped_targets().next().is_none());
+
+                let manager = factory.build(mock_object_store(), TestPathProvider);
+                let index_id =
+                    RegionIndexId::new(RegionFileId::new(metadata.region_id, file_id), 0);
+                let mut writer = manager.writer(&index_id).await.unwrap();
+                let completed = IndexCreator::finish(&mut indexer, &mut writer)
+                    .await
+                    .unwrap();
+                assert_eq!(completed.len(), 2);
+                assert!(completed.iter().any(|entry| entry.target == target));
+                assert!(
+                    completed
+                        .iter()
+                        .any(|entry| entry.target == IndexTarget::ColumnId(1))
+                );
+                writer.finish().await.unwrap();
+                let puffin = manager.reader(&index_id).await.unwrap();
+                // The ordinary Bloom blob of the tag survives; the path-set target has no
+                // Bloom blob beside its own, so no term is ever written twice.
+                assert!(puffin.blob("greptime-bloom-filter-v1-1").await.is_ok());
+                assert!(puffin.blob("greptime-bloom-filter-v1-3").await.is_err());
+                assert!(
+                    puffin
+                        .blob("greptime-bloom-filter-v1-json-path-set-v1-3")
+                        .await
+                        .is_err()
+                );
+                assert!(puffin.blob(&json_path::blob_key(1)).await.is_err());
+
+                let blob = puffin.blob(&json_path::blob_key(3)).await.unwrap();
+                let length = blob.metadata().length as u64;
+                let bytes = blob.reader().await.unwrap().read(0..length).await.unwrap();
+                let directory = Directory::parse(&bytes, 3, 7).expect("read back the blob");
+                let hits = |path: &[Edge<'_>]| {
+                    let ranges = directory.lookup(path).expect("the blob answers");
+                    assert!(ranges.iter().all(|range: &Range<u64>| range.end <= 7));
+                    ranges
+                };
+                let covered = |path: &[Edge<'_>], row: u64| {
+                    hits(path).iter().any(|range| range.contains(&row))
+                };
+
+                let items = [Edge::Field("items"), Edge::ArrayElement, Edge::Field("x")];
+                assert!(covered(&items, 2));
+                assert!(!covered(&items, 0));
+                assert!(!covered(&items, 4));
+                assert!(!covered(&items, 6));
+                assert!(!covered(&[Edge::Field("items"), Edge::ArrayElement], 0));
+                assert!(covered(&[Edge::Field("items")], 2));
+
+                let deep = [Edge::Field("d"), Edge::Field("e")];
+                assert!(covered(&deep, 3));
+                assert!(!covered(&deep, 6));
+                assert!(!covered(&[Edge::Field("d")], 0));
+
+                assert!(covered(&[Edge::Field("last")], 6));
+                assert!(!covered(&[Edge::Field("last")], 2));
+
+                // Rows 0, 1, 4 and 5 hold nothing, so no path of the file is theirs.
+                let absent = [Edge::Field("absent")];
+                assert!(hits(&absent).is_empty());
+                assert!(!covered(&[Edge::Field("a")], 4));
+
+                // Another column or another row count is not this index.
+                assert!(Directory::parse(&bytes, 4, 7).is_none());
+                assert!(Directory::parse(&bytes, 3, 6).is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_json_path_set_abandoned_without_losing_other_targets() {
+        use crate::sst::index::handler::IndexCreator;
+        use datatypes::arrow::array::Int64Array;
+
+        for flat in [false, true] {
+            for bad in ["missing", "wrong_type", "bad_row"] {
+                let (dir, factory) =
+                    PuffinManagerFactory::new_for_test_async("bloom_json_path_abandon_").await;
+                let metadata = json_path_test_metadata();
+                let file_id = FileId::random();
+                let target = IndexTarget::JsonPathSet(3);
+                let tag = IndexTarget::ColumnId(1);
+                let options = SkippingIndexOptions::new(2, 0.01, Default::default()).unwrap();
+                let mut indexer = BloomFilterIndexer::new_with_targets(
+                    file_id,
+                    &metadata,
+                    new_intm_mgr(dir.path().to_string_lossy()).await,
+                    None,
+                    vec![(target.clone(), options.clone()), (tag.clone(), options)],
+                )
+                .unwrap()
+                .unwrap();
+                update_json_path_batch(
+                    &mut indexer,
+                    Some(json_path_test_root(
+                        vec![Some(r#"{"a":1,"b":2}"#), Some("{}")],
+                        false,
+                    )),
+                    2,
+                    flat,
+                )
+                .await;
+                let root = match bad {
+                    "missing" => None,
+                    "wrong_type" => Some(Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef),
+                    "bad_row" => Some(json_path_test_root(
+                        vec![Some(r#"{"a":1}"#), Some("1")],
+                        false,
+                    )),
+                    _ => unreachable!(),
+                };
+                update_json_path_batch(&mut indexer, root, 2, flat).await;
+                assert!(!indexer.indexed_targets().any(|item| item == &target));
+                assert!(indexer.indexed_targets().any(|item| item == &tag));
+                assert_eq!(
+                    IndexCreator::skipped_targets(&indexer),
+                    vec![target.clone()]
+                );
+                assert_eq!(
+                    indexer.memory_usage(),
+                    indexer
+                        .creators
+                        .values()
+                        .map(BloomFilterCreator::memory_usage)
+                        .sum::<usize>(),
+                );
+                update_json_path_batch(
+                    &mut indexer,
+                    Some(json_path_test_root(vec![Some(r#"{"a":1}"#)], false)),
+                    1,
+                    flat,
+                )
+                .await;
+                assert_eq!(
+                    IndexCreator::skipped_targets(&indexer),
+                    vec![target.clone()]
+                );
+                assert!(!indexer.indexed_targets().any(|item| item == &target));
+
+                let manager = factory.build(mock_object_store(), TestPathProvider);
+                let index_id =
+                    RegionIndexId::new(RegionFileId::new(metadata.region_id, file_id), 0);
+                let mut writer = manager.writer(&index_id).await.unwrap();
+                let completed = IndexCreator::finish(&mut indexer, &mut writer)
+                    .await
+                    .unwrap();
+                assert_eq!(completed.len(), 1);
+                assert_eq!(completed[0].target, tag);
+                assert_eq!(IndexCreator::skipped_targets(&indexer), vec![target]);
+                writer.finish().await.unwrap();
+                let puffin = manager.reader(&index_id).await.unwrap();
+                // A given-up column leaves neither a Bloom nor a JSON path blob, so the
+                // reader keeps scanning its rows.
+                assert!(
+                    puffin
+                        .blob("greptime-bloom-filter-v1-json-path-set-v1-3")
+                        .await
+                        .is_err()
+                );
+                assert!(puffin.blob(&json_path::blob_key(3)).await.is_err());
+                let blob = puffin.blob("greptime-bloom-filter-v1-1").await.unwrap();
+                let reader = BloomFilterReaderImpl::new(blob.reader().await.unwrap());
+                let meta = reader.metadata(None).await.unwrap();
+                assert_eq!(meta.row_count, 5);
+                for index in 0..meta.segment_count as usize {
+                    let loc = &meta.bloom_filter_locs[meta.segment_loc_indices[index] as usize];
+                    assert!(
+                        reader
+                            .bloom_filter(loc, None)
+                            .await
+                            .unwrap()
+                            .contains(b"tag1")
+                    );
+                }
+            }
+        }
+    }
+
+    /// A path index whose budget only covers its build state, so that it can only give up
+    /// while serializing.
+    fn unaffordable_path_index(column_id: u32) -> json_path::PathIndexBuilder {
+        use index::json_path::{Builder, Edge};
+
+        let build = |budget| {
+            let mut builder = Builder::new(column_id, 2, budget).unwrap();
+            for _ in 0..2 {
+                assert!(builder.child(0, Edge::Field("a")).is_some());
+                assert!(builder.finish_row());
+            }
+            builder
+        };
+        let used = build(usize::MAX).memory_usage();
+        json_path::PathIndexBuilder::from_builder(build(used))
+    }
+
+    #[tokio::test]
+    async fn test_json_path_set_gives_up_at_finish_without_hiding_other_blobs() {
+        use crate::sst::index::handler::IndexCreator;
+
+        let (dir, factory) =
+            PuffinManagerFactory::new_for_test_async("bloom_json_path_finish_").await;
+        let metadata = json_path_test_metadata();
+        let file_id = FileId::random();
+        let target = IndexTarget::JsonPathSet(3);
+        let tag = IndexTarget::ColumnId(1);
+        let options = SkippingIndexOptions::new(2, 0.01, Default::default()).unwrap();
+        let mut indexer = BloomFilterIndexer::new_with_targets(
+            file_id,
+            &metadata,
+            new_intm_mgr(dir.path().to_string_lossy()).await,
+            None,
+            vec![(target.clone(), options.clone()), (tag.clone(), options)],
+        )
+        .unwrap()
+        .unwrap();
+        update_json_path_batch(
+            &mut indexer,
+            Some(json_path_test_root(
+                vec![Some(r#"{"a":1,"b":2}"#), Some("{}")],
+                false,
+            )),
+            2,
+            true,
+        )
+        .await;
+        indexer
+            .path_builders
+            .insert(target.clone(), unaffordable_path_index(3));
+        assert!(indexer.indexed_targets().any(|item| item == &target));
+
+        let manager = factory.build(mock_object_store(), TestPathProvider);
+        let index_id = RegionIndexId::new(RegionFileId::new(metadata.region_id, file_id), 0);
+        let mut writer = manager.writer(&index_id).await.unwrap();
+        let completed = IndexCreator::finish(&mut indexer, &mut writer)
+            .await
+            .unwrap();
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].target, tag);
+        assert_eq!(
+            IndexCreator::skipped_targets(&indexer),
+            vec![target.clone()]
+        );
+        writer.finish().await.unwrap();
+        let puffin = manager.reader(&index_id).await.unwrap();
+        assert!(puffin.blob("greptime-bloom-filter-v1-1").await.is_ok());
+        assert!(puffin.blob(&json_path::blob_key(3)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_json_path_set_puffin_failure_still_fails_the_finish() {
+        use crate::sst::index::handler::IndexCreator;
+
+        let (dir, factory) = PuffinManagerFactory::new_for_test_async("bloom_json_path_io_").await;
+        let metadata = json_path_test_metadata();
+        let file_id = FileId::random();
+        let mut indexer = BloomFilterIndexer::new_with_targets(
+            file_id,
+            &metadata,
+            new_intm_mgr(dir.path().to_string_lossy()).await,
+            None,
+            vec![(
+                IndexTarget::JsonPathSet(3),
+                SkippingIndexOptions::new(2, 0.01, Default::default()).unwrap(),
+            )],
+        )
+        .unwrap()
+        .unwrap();
+        update_json_path_batch(
+            &mut indexer,
+            Some(json_path_test_root(vec![Some(r#"{"a":1}"#)], false)),
+            1,
+            true,
+        )
+        .await;
+
+        let manager = factory.build(mock_object_store(), TestPathProvider);
+        let index_id = RegionIndexId::new(RegionFileId::new(metadata.region_id, file_id), 0);
+        let mut writer = manager.writer(&index_id).await.unwrap();
+        // The writer already holds this key, so the blob write fails.
+        writer
+            .put_blob(
+                &json_path::blob_key(3),
+                Cursor::new(vec![0_u8]),
+                PutOptions::default(),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            IndexCreator::finish(&mut indexer, &mut writer)
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn test_json_path_set_is_not_enabled_by_scalar_options() {
+        let metadata = json_path_test_metadata();
+        let mut column = metadata.column_metadatas[2].clone();
+        column
+            .column_schema
+            .set_skipping_options(&SkippingIndexOptions::new(2, 0.01, Default::default()).unwrap())
+            .unwrap();
+        let targets = BloomFilterIndexer::targets(&column).unwrap();
+        assert!(
+            targets
+                .iter()
+                .any(|(target, _)| target == &IndexTarget::ColumnId(3))
+        );
+        assert!(
+            !targets
+                .iter()
+                .any(|(target, _)| target == &IndexTarget::JsonPathSet(3))
+        );
+    }
+
+    #[test]
+    fn test_json_path_set_targets_require_explicit_opt_in() {
+        use datatypes::extension::json::{Json2ExtensionType, JsonMetadata};
+        use datatypes::json::{JsonSettings, JsonTypeHint};
+
+        let metadata = json_path_test_metadata();
+        let mut column = metadata.column_metadatas[2].clone();
+        let options = SkippingIndexOptions::new(7, 0.01, Default::default()).unwrap();
+        column
+            .column_schema
+            .set_path_index_options(&options)
+            .unwrap();
+        let targets = BloomFilterIndexer::targets(&column).unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].0, IndexTarget::JsonPathSet(3));
+        assert_eq!(targets[0].1.granularity, 7);
+
+        let settings = JsonSettings::try_new(
+            vec![JsonTypeHint {
+                path: vec!["typed".into()],
+                data_type: ConcreteDataType::int64_datatype(),
+                inverted_index: false,
+                fulltext_index: None,
+                skipping_index: Some(options.clone()),
+            }],
+            Some(128),
+        )
+        .unwrap();
+        column
+            .column_schema
+            .with_extension_type(&Json2ExtensionType::new(Arc::new(JsonMetadata::new(
+                settings,
+            ))));
+        let targets = BloomFilterIndexer::targets(&column).unwrap();
+        assert_eq!(targets.len(), 2);
+        assert!(
+            targets
+                .iter()
+                .any(|(target, _)| target == &IndexTarget::JsonPathSet(3))
+        );
+        assert!(targets.iter().any(|(target, _)| {
+            target == &IndexTarget::new_json_path(3, vec!["typed".into()]).unwrap()
+        }));
+
+        column.semantic_type = SemanticType::Tag;
+        assert!(
+            !BloomFilterIndexer::targets(&column)
+                .unwrap()
+                .iter()
+                .any(|(target, _)| target == &IndexTarget::JsonPathSet(3))
+        );
+        column.semantic_type = SemanticType::Field;
+        column.column_schema.mut_metadata().insert(
+            datatypes::schema::PATH_INDEX_KEY.to_string(),
+            "invalid".into(),
+        );
+        assert!(BloomFilterIndexer::targets(&column).is_err());
+    }
+
+    #[test]
+    fn test_json_path_set_rejects_mismatched_root_length() {
+        use index::json_path::{Directory, Edge};
+
+        let mut builder = json_path::PathIndexBuilder::new(3, 2, None).unwrap();
+        let root = json_path_test_root(vec![Some(r#"{"a":1}"#)], false);
+        // A builder that registered no row still holds its own bookkeeping.
+        let empty = builder.memory_usage();
+        assert!(!BloomFilterIndexer::push_path_rows(
+            &mut builder,
+            Some(&root),
+            2
+        ));
+        assert_eq!(
+            builder.memory_usage(),
+            empty,
+            "a batch of the wrong root length charges nothing"
+        );
+        assert!(builder.abandoned().is_none());
+
+        assert!(BloomFilterIndexer::push_path_rows(
+            &mut builder,
+            Some(&root),
+            1
+        ));
+        assert!(builder.memory_usage() > empty);
+
+        let blob = builder.finish().expect("the column still finishes");
+        // The rejected batch consumed no row: the blob describes the single accepted one.
+        assert!(Directory::parse(&blob, 3, 2).is_none());
+        let directory = Directory::parse(&blob, 3, 1).expect("one row is registered");
+        let rows = directory
+            .lookup(&[Edge::Field("a")])
+            .expect("the blob answers");
+        assert_eq!(rows, std::iter::once(0_u64..1).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn test_json_path_set_target_is_not_recreated_after_empty_batch() {
+        use crate::sst::index::handler::IndexCreator;
+
+        let (dir, factory) =
+            PuffinManagerFactory::new_for_test_async("bloom_json_path_empty_").await;
+        let metadata = json_path_test_metadata();
+        let target = IndexTarget::JsonPathSet(3);
+        let file_id = FileId::random();
+        let mut indexer = BloomFilterIndexer::new_with_targets(
+            file_id,
+            &metadata,
+            new_intm_mgr(dir.path().to_string_lossy()).await,
+            None,
+            vec![(
+                target.clone(),
+                SkippingIndexOptions::new(2, 0.01, Default::default()).unwrap(),
+            )],
+        )
+        .unwrap()
+        .unwrap();
+        update_json_path_batch(&mut indexer, None, 1, true).await;
+        update_json_path_batch(&mut indexer, None, 0, true).await;
+        assert!(indexer.indexed_targets().next().is_none());
+        let manager = factory.build(mock_object_store(), TestPathProvider);
+        let index_id = RegionIndexId::new(RegionFileId::new(metadata.region_id, file_id), 0);
+        let mut writer = manager.writer(&index_id).await.unwrap();
+        assert!(
+            IndexCreator::finish(&mut indexer, &mut writer)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(IndexCreator::skipped_targets(&indexer), vec![target]);
+    }
+
+    #[tokio::test]
+    async fn test_json_path_set_only_abandoned_cleans_up() {
+        use crate::sst::index::handler::IndexCreator;
+
+        let (dir, factory) =
+            PuffinManagerFactory::new_for_test_async("bloom_json_path_only_").await;
+        let metadata = json_path_test_metadata();
+        let target = IndexTarget::JsonPathSet(3);
+        let file_id = FileId::random();
+        let mut indexer = BloomFilterIndexer::new_with_targets(
+            file_id,
+            &metadata,
+            new_intm_mgr(dir.path().to_string_lossy()).await,
+            None,
+            vec![(
+                target.clone(),
+                SkippingIndexOptions::new(1, 0.01, Default::default()).unwrap(),
+            )],
+        )
+        .unwrap()
+        .unwrap();
+        update_json_path_batch(
+            &mut indexer,
+            Some(json_path_test_root(vec![Some(r#"{"a":1}"#)], false)),
+            1,
+            true,
+        )
+        .await;
+        update_json_path_batch(&mut indexer, None, 1, true).await;
+        assert_eq!(indexer.memory_usage(), 0);
+        let manager = factory.build(mock_object_store(), TestPathProvider);
+        let index_id = RegionIndexId::new(RegionFileId::new(metadata.region_id, file_id), 0);
+        let mut writer = manager.writer(&index_id).await.unwrap();
+        assert!(
+            IndexCreator::finish(&mut indexer, &mut writer)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(IndexCreator::skipped_targets(&indexer), vec![target]);
+        assert_eq!(indexer.memory_usage(), 0);
     }
 
     #[tokio::test]
