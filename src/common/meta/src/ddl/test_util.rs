@@ -98,12 +98,6 @@ pub async fn create_physical_table_metadata(
     create_default_schema(ddl_context).await;
     let id = table_info.ident.table_id;
     let metric = table_info.meta.engine == METRIC_ENGINE_NAME;
-    let routes = table_route.region_routes().unwrap();
-    let mut leaders = crate::rpc::router::find_leaders(routes)
-        .into_iter()
-        .map(|p| p.id)
-        .collect::<Vec<_>>();
-    leaders.sort_unstable();
     ddl_context
         .table_metadata_manager
         .create_table_metadata(table_info, table_route, HashMap::default())
@@ -132,7 +126,7 @@ pub async fn create_physical_table_metadata(
                 meta.next_column_id = next;
             }
         });
-        value.metric_column_id_leaders = leaders;
+        value.column_ids_verified = true;
         manager
             .update_table_info_value(&current, None, value)
             .await

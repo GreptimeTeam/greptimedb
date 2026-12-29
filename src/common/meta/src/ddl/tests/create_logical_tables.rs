@@ -369,7 +369,15 @@ async fn test_physical_cache_invalidation_after_logical_create_attempt() {
             get_raw_table_info(&ddl, 1025).await.name,
             if conflict { "other" } else { "foo" }
         );
-        assert_eq!(get_raw_table_info(&ddl, id).await.meta.next_column_id, 4);
+        let tables = ddl.table_metadata_manager.table_info_manager();
+        let physical = tables.get(id).await.unwrap().unwrap();
+        assert_eq!(physical.table_info.meta.next_column_id, 4);
+        assert!(physical.column_ids_verified);
+        if conflict {
+            assert!(procedure.rollback_supported());
+            procedure.rollback(&ctx).await.unwrap();
+            assert!(!tables.get(id).await.unwrap().unwrap().column_ids_verified);
+        }
     }
 }
 

@@ -56,9 +56,7 @@ impl CreateLogicalTablesProcedure {
 
         let physical_table_name = physical_table_info.table_name();
         let mut value = physical_table_info.update(new_table_info);
-        value
-            .metric_column_id_leaders
-            .clone_from(&self.data.column_ids.leader_ids);
+        value.column_ids_verified = self.data.column_ids.has_mapping();
         // Update physical table's metadata and we don't need to touch per-region settings.
         self.context
             .table_metadata_manager

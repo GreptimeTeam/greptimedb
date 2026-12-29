@@ -106,7 +106,7 @@ fn create_region_request_builder_from_raw_table_info(
     column_ids: &MetricColumnIds,
 ) -> Result<CreateRequestBuilder> {
     let mut template = build_template_from_raw_table_info(raw_table_info)?;
-    if !column_ids.leader_ids.is_empty() {
+    if column_ids.has_mapping() {
         for def in &mut template.column_defs {
             column_ids.assign(def)?;
         }

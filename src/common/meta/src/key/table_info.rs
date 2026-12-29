@@ -83,10 +83,9 @@ impl MetadataKey<'_, TableInfoKey> for TableInfoKey {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TableInfoValue {
     pub table_info: TableInfo,
-    /// Metric leaders whose physical mappings and assigned-ID support were
-    /// checked together. A leader change requires another check.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) metric_column_id_leaders: Vec<crate::DatanodeId>,
+    /// Whether the catalog column IDs have been verified against region metadata.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) column_ids_verified: bool,
     version: u64,
 }
 
@@ -94,7 +93,7 @@ impl TableInfoValue {
     pub fn new(table_info: TableInfo) -> Self {
         Self {
             table_info,
-            metric_column_id_leaders: vec![],
+            column_ids_verified: false,
             version: 0,
         }
     }
@@ -102,7 +101,7 @@ impl TableInfoValue {
     pub fn update(&self, new_table_info: TableInfo) -> Self {
         Self {
             table_info: new_table_info,
-            metric_column_id_leaders: self.metric_column_id_leaders.clone(),
+            column_ids_verified: self.column_ids_verified,
             version: self.version + 1,
         }
     }
@@ -317,7 +316,7 @@ mod tests {
     #[test]
     fn test_value_serialization() {
         let value = TableInfoValue {
-            metric_column_id_leaders: vec![],
+            column_ids_verified: true,
             table_info: new_table_info(42),
             version: 1,
         };

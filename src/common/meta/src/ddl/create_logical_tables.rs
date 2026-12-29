@@ -35,7 +35,9 @@ use table::metadata::{TableId, TableInfo};
 
 use crate::ddl::DdlContext;
 use crate::ddl::event::table::{TableDdlEvent, TableDdlEventType, TableDdlLocator};
-use crate::ddl::utils::metric_column_ids::MetricColumnIds;
+use crate::ddl::utils::metric_column_ids::{
+    MetricColumnIds, invalidate_calibration, submit_region_requests,
+};
 use crate::ddl::utils::{ensure_schema_exists, map_to_procedure_error};
 use crate::error::Result;
 use crate::key::table_route::TableRouteValue;
@@ -169,17 +171,15 @@ impl CreateLogicalTablesProcedure {
                 requests.push((peer, request));
             }
         }
-        self.data.physical_columns = self
-            .data
-            .column_ids
-            .submit_region_requests(
-                ctx,
-                &self.context,
-                self.data.physical_table_id,
-                routes,
-                requests,
-            )
-            .await?;
+        self.data.physical_columns = submit_region_requests(
+            &mut self.data.column_ids,
+            ctx,
+            &self.context,
+            self.data.physical_table_id,
+            routes,
+            requests,
+        )
+        .await?;
         self.data.state = CreateTablesState::CreateMetadata;
         Ok(Status::executing(true))
     }
@@ -249,7 +249,7 @@ impl Procedure for CreateLogicalTablesProcedure {
     }
 
     async fn rollback(&mut self, _: &ProcedureContext) -> ProcedureResult<()> {
-        MetricColumnIds::invalidate_calibration(&self.context, self.data.physical_table_id)
+        invalidate_calibration(&self.context, self.data.physical_table_id)
             .await
             .map_err(map_to_procedure_error)
     }

@@ -105,9 +105,7 @@ impl<'a> AlterLogicalTablesExecutor<'a> {
         );
 
         let mut value = current_table_info_value.update(new_raw_table_info);
-        value
-            .metric_column_id_leaders
-            .clone_from(&column_ids.leader_ids);
+        value.column_ids_verified = column_ids.has_mapping();
         table_metadata_manager
             .update_table_info_value(current_table_info_value, Some(region_distribution), value)
             .await?;

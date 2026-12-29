@@ -38,7 +38,9 @@ use crate::ddl::event::table::{
     TableDdlEvent, TableDdlEventType, TableDdlLocator, alter_table_kind_name,
 };
 use crate::ddl::utils::map_to_procedure_error;
-use crate::ddl::utils::metric_column_ids::MetricColumnIds;
+use crate::ddl::utils::metric_column_ids::{
+    MetricColumnIds, invalidate_calibration, submit_region_requests,
+};
 use crate::error::Result;
 use crate::instruction::CacheIdent;
 use crate::key::DeserializedValueWithBytes;
@@ -207,17 +209,15 @@ impl AlterLogicalTablesProcedure {
                 Ok((peer, request))
             })
             .collect::<Result<Vec<_>>>()?;
-        self.data.physical_columns = self
-            .data
-            .column_ids
-            .submit_region_requests(
-                ctx,
-                &self.context,
-                self.data.physical_table_id,
-                region_routes,
-                requests,
-            )
-            .await?;
+        self.data.physical_columns = submit_region_requests(
+            &mut self.data.column_ids,
+            ctx,
+            &self.context,
+            self.data.physical_table_id,
+            region_routes,
+            requests,
+        )
+        .await?;
         self.data.state = AlterTablesState::UpdateMetadata;
         Ok(Status::executing(true))
     }
@@ -326,7 +326,7 @@ impl Procedure for AlterLogicalTablesProcedure {
     }
 
     async fn rollback(&mut self, _: &Context) -> ProcedureResult<()> {
-        MetricColumnIds::invalidate_calibration(&self.context, self.data.physical_table_id)
+        invalidate_calibration(&self.context, self.data.physical_table_id)
             .await
             .map_err(map_to_procedure_error)
     }

@@ -41,7 +41,7 @@ use crate::ddl::test_util::{
     create_physical_table_metadata, get_raw_table_info, test_column_metadatas,
     test_create_physical_table_task,
 };
-use crate::ddl::utils::metric_column_ids::MetricColumnIds;
+use crate::ddl::utils::metric_column_ids::invalidate_calibration;
 use crate::error::Error::{AlterLogicalTablesInvalidArguments, TableNotFound};
 use crate::error::Result;
 use crate::key::table_name::TableNameKey;
@@ -648,9 +648,7 @@ async fn test_prepare_retry_with_partial_skip_does_not_poison_on_missing_leader(
     let id = create_physical_table(&ddl, "phy").await;
     let a = create_logical_table(ddl.clone(), id, "a").await;
     let b = create_logical_table(ddl.clone(), id, "b").await;
-    MetricColumnIds::invalidate_calibration(&ddl, id)
-        .await
-        .unwrap();
+    invalidate_calibration(&ddl, id).await.unwrap();
     let tasks = vec![
         make_alter_logical_table_add_column_task(None, "a", vec!["host".into()]),
         make_alter_logical_table_add_column_task(None, "b", vec!["az".into()]),
