@@ -1087,17 +1087,22 @@ fn usize_bytes(size: ReadableSize, field: &'static str) -> Result<usize> {
 }
 
 #[cfg(any(test, feature = "testing"))]
+async fn wait_for_count(counter: &watch::Receiver<usize>, expected: usize) -> Result<()> {
+    counter
+        .clone()
+        .wait_for(|count| *count >= expected)
+        .await
+        .ok()
+        .map(|_| ())
+        .context(ObjectStoreWalStoppedSnafu)
+}
+
+#[cfg(any(test, feature = "testing"))]
 impl ObjectStoreLogStore {
     /// Waits until the actor has admitted at least `expected` append calls
     /// since the store was built.
     pub async fn wait_for_admitted_appends(&self, expected: usize) -> Result<()> {
-        self.admitted_appends
-            .clone()
-            .wait_for(|count| *count >= expected)
-            .await
-            .ok()
-            .map(|_| ())
-            .context(ObjectStoreWalStoppedSnafu)
+        wait_for_count(&self.admitted_appends, expected).await
     }
 
     /// Seals the open batch regardless of its size and age and returns once
@@ -1155,26 +1160,14 @@ impl ObjectStoreLogStore {
     /// Waits until at least `expected` creates have been parked by
     /// [`hold_creates`](Self::hold_creates) since the store was built.
     pub async fn wait_for_parked_creates(&self, expected: usize) -> Result<()> {
-        self.parked_creates
-            .clone()
-            .wait_for(|count| *count >= expected)
-            .await
-            .ok()
-            .map(|_| ())
-            .context(ObjectStoreWalStoppedSnafu)
+        wait_for_count(&self.parked_creates, expected).await
     }
 
     /// Waits until at least `expected` calls of
     /// [`wait_durable`](LogStore::wait_durable) have had to wait for an entry
     /// that is not durable since the store was built.
     pub async fn wait_for_durability_waits(&self, expected: usize) -> Result<()> {
-        self.durability_waits
-            .clone()
-            .wait_for(|count| *count >= expected)
-            .await
-            .ok()
-            .map(|_| ())
-            .context(ObjectStoreWalStoppedSnafu)
+        wait_for_count(&self.durability_waits, expected).await
     }
 
     /// Ends the actor the way a crash of the process would: nothing more is
