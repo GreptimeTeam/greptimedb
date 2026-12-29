@@ -23,7 +23,7 @@ use datatypes::schema::ColumnDefaultConstraint;
 use intern_arc::{HashInterner, InternedHash};
 use snafu::{OptionExt, ResultExt};
 use store_api::metadata::{ColumnMetadata, RegionMetadata};
-use store_api::storage::{RegionId, TableId};
+use store_api::storage::{ColumnId, RegionId, TableId};
 
 use crate::engine::MetricEngineInner;
 use crate::error::{MissingPhysicalColumnSnafu, Result, SerializeColumnMetadataSnafu};
@@ -137,25 +137,61 @@ impl MetricEngineInner {
             .metadata_region
             .logical_columns(physical_region_id, logical_region_id)
             .await?;
-        let mut by_id = HashMap::with_capacity(columns.len());
-        for (_, column) in columns {
-            let column_id = column.column_id;
-            let column = self
-                .column_metadata_interner
-                .intern(physical_region_id.table_id(), column)?;
-            by_id.insert(column_id, column);
-        }
+        let mut by_id = self.intern_logical_columns(
+            physical_region_id,
+            columns.into_iter().map(|(_, column)| column),
+        )?;
 
         let mut state = self.state.write().unwrap();
         // Preserve columns already published by a concurrent load.
         if let Some(existing) = state.logical_columns().get(&logical_region_id) {
             by_id.extend(existing.iter().map(|c| (c.column_id, c.clone())));
         }
-        let mut columns: Vec<_> = by_id.into_values().collect();
-        columns.sort_unstable_by(|a, b| a.column_schema.name.cmp(&b.column_schema.name));
-        let columns: LogicalColumns = columns.into();
+        let columns = Self::sorted_logical_columns(by_id);
         state.set_logical_columns(logical_region_id, columns.clone());
         Ok(columns)
+    }
+
+    /// Interns the columns a metadata write just stored for a logical region, ordered by name.
+    ///
+    /// A DDL that knows the definitions the metadata region now holds can publish them with
+    /// [`MetricEngineState`](crate::engine::MetricEngineState) instead of reading the metadata
+    /// region back. The result has the same shape as the one [`Self::load_logical_columns`]
+    /// publishes.
+    pub(crate) fn intern_written_logical_columns(
+        &self,
+        physical_region_id: RegionId,
+        columns: impl IntoIterator<Item = ColumnMetadata>,
+    ) -> Result<LogicalColumns> {
+        Ok(Self::sorted_logical_columns(
+            self.intern_logical_columns(physical_region_id, columns)?,
+        ))
+    }
+
+    /// Interns column definitions by column id, keeping the last definition of an id.
+    fn intern_logical_columns(
+        &self,
+        physical_region_id: RegionId,
+        columns: impl IntoIterator<Item = ColumnMetadata>,
+    ) -> Result<HashMap<ColumnId, InternedHash<ScopedColumnMetadata>>> {
+        let mut by_id = HashMap::new();
+        for column in columns {
+            let column_id = column.column_id;
+            let column = self
+                .column_metadata_interner
+                .intern(physical_region_id.table_id(), column)?;
+            by_id.insert(column_id, column);
+        }
+        Ok(by_id)
+    }
+
+    /// Orders logical columns by column name.
+    fn sorted_logical_columns(
+        by_id: HashMap<ColumnId, InternedHash<ScopedColumnMetadata>>,
+    ) -> LogicalColumns {
+        let mut columns: Vec<_> = by_id.into_values().collect();
+        columns.sort_unstable_by(|a, b| a.column_schema.name.cmp(&b.column_schema.name));
+        columns.into()
     }
 }
 
