@@ -57,17 +57,21 @@ async fn exec_sql(instance: &Arc<Instance>, sql: &str) {
     let _ = exec_sql_with_ctx(instance, sql, QueryContext::arc()).await;
 }
 
+async fn collect_output_batches(sql: &str, data: OutputData) -> Vec<RecordBatch> {
+    match data {
+        OutputData::RecordBatches(batches) => batches.take(),
+        OutputData::Stream(stream) => util::collect(stream).await.unwrap(),
+        other => panic!("unexpected output for {sql}: {other:?}"),
+    }
+}
+
 async fn query_batches(
     instance: &Arc<Instance>,
     sql: &str,
     ctx: QueryContextRef,
 ) -> Vec<RecordBatch> {
     let output = exec_sql_with_ctx(instance, sql, ctx).await;
-    match output.data {
-        OutputData::RecordBatches(batches) => batches.take(),
-        OutputData::Stream(stream) => util::collect(stream).await.unwrap(),
-        other => panic!("unexpected output for {sql}: {other:?}"),
-    }
+    collect_output_batches(sql, output.data).await
 }
 
 async fn query_pretty_rows(instance: &Arc<Instance>, sql: &str, ctx: QueryContextRef) -> String {
@@ -465,14 +469,23 @@ async fn test_distributed_join_selection_heterogeneous_and_self_join_flip() {
         ORDER BY f.host, f.val, d.weight";
     let ms_off_ctx = join_context(&[(BOUNDS, "false")]);
     let ms_on_ctx = join_context(&[(BOUNDS, "true")]);
-    let ms_off_plan = build_physical_plan(fe, merge_sort_sql, ms_off_ctx.clone()).await;
+    let ms_off_output = exec_sql_with_ctx(fe, merge_sort_sql, ms_off_ctx).await;
+    let ms_off_plan = ms_off_output
+        .meta
+        .plan
+        .expect("expected physical plan for merge_sort_sql (bounds off)");
     let ms_off_join = find_hash_join(&ms_off_plan).expect("expected HashJoinExec");
     assert_eq!(ms_off_join.partition_mode(), &PartitionMode::Partitioned);
     assert_eq!(ms_off_join.join_type(), &JoinType::Right);
+    let ms_off_batches = collect_output_batches(merge_sort_sql, ms_off_output.data).await;
 
     let before = flight_info_calls(&cluster);
-    let ms_on_plan = build_physical_plan(fe, merge_sort_sql, ms_on_ctx.clone()).await;
+    let ms_on_output = exec_sql_with_ctx(fe, merge_sort_sql, ms_on_ctx).await;
     assert!(flight_info_calls(&cluster) > before);
+    let ms_on_plan = ms_on_output
+        .meta
+        .plan
+        .expect("expected physical plan for merge_sort_sql (bounds on)");
     let ms_on_display = datafusion::physical_plan::displayable(ms_on_plan.as_ref())
         .indent(false)
         .to_string();
@@ -503,8 +516,7 @@ async fn test_distributed_join_selection_heterogeneous_and_self_join_flip() {
         ms_right[0].resolved_scan_bounds().map(|b| b.max_rows),
         Some(402)
     );
-    let ms_on_batches = query_batches(fe, merge_sort_sql, ms_on_ctx).await;
-    let ms_off_batches = query_batches(fe, merge_sort_sql, ms_off_ctx).await;
+    let ms_on_batches = collect_output_batches(merge_sort_sql, ms_on_output.data).await;
     let ms_on_pretty = pretty_rows(&ms_on_batches);
     assert_eq!(ms_on_pretty, pretty_rows(&ms_off_batches));
     let mut unmatched_rows = 0;

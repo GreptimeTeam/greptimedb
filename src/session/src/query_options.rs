@@ -68,8 +68,13 @@ pub fn reported_query_options() -> impl Iterator<Item = &'static str> {
 }
 
 /// Returns whether a query option is consumed solely on the Frontend and must be
-/// stripped from outgoing wire [`api::v1::QueryContext::extensions`] so mixed-version
-/// Datanodes never reject unknown Frontend-only options.
+/// stripped from outgoing wire [`api::v1::QueryContext::extensions`] and
+/// [`crate::context::QueryContext::remote_extensions`].
+///
+/// Rolling upgrades follow `metasrv -> datanode -> frontend`, so a Datanode is
+/// never older than the calling Frontend. The option is stripped because Flow
+/// metadata persists these extensions, and an older version would reject the
+/// unknown name after a downgrade.
 pub fn is_frontend_only_query_option(key: &str) -> bool {
     key.eq_ignore_ascii_case("query.experimental_enable_join_scan_bounds")
 }

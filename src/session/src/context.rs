@@ -1595,11 +1595,7 @@ mod test {
             .set_extension("flow.return_region_seq".to_string(), "true".to_string())
             .build();
         let direct_remote = direct.remote_extensions();
-        assert!(
-            !direct_remote
-                .keys()
-                .any(|key| crate::query_options::is_frontend_only_query_option(key))
-        );
+        assert!(!direct_remote.contains_key("QUERY.EXPERIMENTAL_ENABLE_JOIN_SCAN_BOUNDS"));
         assert_eq!(
             direct_remote
                 .get("flow.return_region_seq")
