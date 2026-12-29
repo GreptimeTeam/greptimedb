@@ -40,7 +40,7 @@ pub struct RegionRequest<'a> {
 }
 
 impl<'a> RegionRequest<'a> {
-    /// Opens a follower without replaying the WAL.
+    /// Builds a request to open a follower without replaying the WAL.
     #[cfg(feature = "enterprise")]
     pub fn open_follower(
         server_addr: &str,
@@ -58,7 +58,7 @@ impl<'a> RegionRequest<'a> {
         )
     }
 
-    /// Closes a follower with its persisted engine name.
+    /// Builds a request to close a follower with its persisted engine name.
     #[cfg(feature = "enterprise")]
     pub fn close_follower(
         server_addr: &str,
@@ -75,6 +75,7 @@ impl<'a> RegionRequest<'a> {
         )
     }
 
+    /// Builds a close request for the former leader after migration.
     pub(crate) fn close_downgraded(
         server_addr: &str,
         peer: &Peer,
@@ -94,7 +95,7 @@ impl<'a> RegionRequest<'a> {
         )
     }
 
-    /// Only a timeout while waiting for the reply is eligible for the caller's retry policy.
+    /// Sends the request and applies `on_timeout` only when waiting for the reply times out.
     pub async fn send(
         self,
         mailbox: &MailboxRef,
@@ -194,7 +195,7 @@ impl RegionOpener {
             .push(open_region(self.datanode_id, id, info, reason));
     }
 
-    /// Serialize before acquiring pauses. The pause step consumes the batch before send.
+    /// Serializes the batch before the pause step consumes it.
     pub(crate) fn prepare<'a>(
         self,
         server_addr: &str,
@@ -250,5 +251,92 @@ fn ident(datanode_id: DatanodeId, id: RegionId, engine: String) -> RegionIdent {
         table_id: id.table_id(),
         region_number: id.region_number(),
         engine,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use common_catalog::consts::MITO2_ENGINE;
+    use tracing_subscriber::layer::SubscriberExt;
+
+    use super::*;
+    use crate::procedure::test_util;
+
+    #[test]
+    fn test_region_request_payloads() {
+        // A nonempty parent distinguishes propagated traces from empty mailbox headers.
+        let subscriber = tracing_subscriber::registry().with(tracing_opentelemetry::layer());
+        tracing::subscriber::with_default(subscriber, || {
+            let parent = TracingContext::from_json(
+                r#"{"traceparent":"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"}"#,
+            );
+            let _span = parent
+                .attach(tracing::info_span!("region_request"))
+                .entered();
+            let trace = TracingContext::from_current_span().to_w3c();
+            assert!(trace.contains_key("traceparent"));
+
+            let peer = Peer::empty(2);
+            let ids = [RegionId::new(1024, 1)];
+            let info = RegionInfo {
+                engine: MITO2_ENGINE.to_string(),
+                region_storage_path: "catalog/schema".to_string(),
+                region_options: [("ttl".to_string(), "7d".to_string())].into(),
+                region_wal_options: test_util::test_region_wal_options(&[1]),
+            };
+            let mut opener = RegionOpener::new(peer.id, ids.len());
+            opener.add_region(ids[0], &info, OpenRegionReason::RegionMigration);
+            let (open, regions) = opener.prepare("meta", &peer, &ids).unwrap();
+            let close = RegionRequest::close_downgraded("meta", &peer, &ids).unwrap();
+            let expected = OpenRegion {
+                region_ident: RegionIdent {
+                    datanode_id: peer.id,
+                    table_id: 1024,
+                    region_number: 1,
+                    engine: info.engine.clone(),
+                },
+                region_storage_path: info.region_storage_path.clone(),
+                region_options: info.region_options.clone(),
+                region_wal_options: info.region_wal_options.clone(),
+                skip_wal_replay: true,
+                reason: Some(OpenRegionReason::RegionMigration),
+                requirements: RegionRequirements::object_storage(),
+            };
+            assert_eq!(regions, std::slice::from_ref(&expected));
+            assert_eq!(
+                HeartbeatMailbox::json_instruction(&open.message).unwrap(),
+                Instruction::OpenRegions(regions)
+            );
+            assert_eq!(
+                HeartbeatMailbox::json_instruction(&close.message).unwrap(),
+                Instruction::CloseRegions(vec![RegionIdent {
+                    engine: String::new(),
+                    ..expected.region_ident.clone()
+                }])
+            );
+            for request in [open, close] {
+                assert_eq!(request.message.header.unwrap().tracing_context, trace);
+            }
+
+            #[cfg(feature = "enterprise")]
+            {
+                let open = RegionRequest::open_follower("meta", &peer, ids[0], &info).unwrap();
+                let close = RegionRequest::close_follower("meta", &peer, ids[0], &info).unwrap();
+                assert_eq!(
+                    HeartbeatMailbox::json_instruction(&close.message).unwrap(),
+                    Instruction::CloseRegions(vec![expected.region_ident.clone()])
+                );
+                assert_eq!(
+                    HeartbeatMailbox::json_instruction(&open.message).unwrap(),
+                    Instruction::OpenRegions(vec![OpenRegion {
+                        reason: Some(OpenRegionReason::RegionFollower),
+                        ..expected
+                    }])
+                );
+                for request in [open, close] {
+                    assert!(request.message.header.unwrap().tracing_context.is_empty());
+                }
+            }
+        });
     }
 }

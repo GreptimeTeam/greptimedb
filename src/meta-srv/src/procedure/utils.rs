@@ -110,20 +110,7 @@ pub(crate) async fn send_message(
     }
 }
 
-fn instruction_message(
-    server_addr: &str,
-    peer: &Peer,
-    instruction: &Instruction,
-) -> Result<MailboxMessage> {
-    build_message(
-        server_addr,
-        peer,
-        &instruction.to_string(),
-        instruction,
-        Some(TracingContext::from_current_span()),
-    )
-}
-
+/// Builds a datanode mailbox message with the caller's subject and tracing context.
 pub(crate) fn build_message(
     server_addr: &str,
     peer: &Peer,
@@ -142,6 +129,20 @@ pub(crate) fn build_message(
     .with_context(|_| error::SerializeToJsonSnafu {
         input: instruction.to_string(),
     })
+}
+
+fn instruction_message(
+    server_addr: &str,
+    peer: &Peer,
+    instruction: &Instruction,
+) -> Result<MailboxMessage> {
+    build_message(
+        server_addr,
+        peer,
+        &instruction.to_string(),
+        instruction,
+        Some(TracingContext::from_current_span()),
+    )
 }
 
 #[cfg(any(test, feature = "mock"))]

@@ -80,13 +80,14 @@ impl OpenCandidateRegion {
     ) -> Result<RegionOpener> {
         let region_ids = ctx.persistent_ctx.region_ids.clone();
         let from_peer_id = ctx.persistent_ctx.from_peer.id;
+        let to_peer_id = ctx.persistent_ctx.to_peer.id;
 
         let reason = match trigger_reason {
             RegionMigrationTriggerReason::Failover => OpenRegionReason::RegionFailover,
             _ => OpenRegionReason::RegionMigration,
         };
-        let mut opener = RegionOpener::new(ctx.persistent_ctx.to_peer.id, region_ids.len());
         let datanode_table_values = ctx.get_from_peer_datanode_table_values().await?;
+        let mut opener = RegionOpener::new(to_peer_id, region_ids.len());
 
         for region_id in region_ids {
             let table_id = region_id.table_id();

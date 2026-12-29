@@ -8533,6 +8533,7 @@ dependencies = [
  "tonic 0.14.2",
  "tower 0.5.2",
  "tracing",
+ "tracing-opentelemetry",
  "tracing-subscriber",
  "typetag",
  "url",
