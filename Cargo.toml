@@ -313,9 +313,10 @@ tokio-stream = "0.1"
 tokio-util = { version = "0.7", features = ["io-util", "compat"] }
 toml = "0.8.8"
 url = "2.5.9"
+# Releases before 0.14.3 do not bound the size of a decompressed message.
 # Pin below 0.14.5 to avoid the `connection_timeout_future` "async fn resumed after
 # completion" panic (greptimedb#8265 / grpc-rust#2522). Remove once tonic ships a fix.
-tonic = { version = "0.14, <0.14.5", features = ["tls-aws-lc", "gzip", "zstd"] }
+tonic = { version = "0.14.3, <0.14.5", features = ["tls-aws-lc", "gzip", "zstd"] }
 tonic-prost = "0.14"
 tower = "0.5"
 tracing = "0.1"
