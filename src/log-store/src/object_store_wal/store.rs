@@ -636,7 +636,9 @@ impl ObjectStoreLogStore {
         catalog.region_max_entry_id(region_id).unwrap_or(0)
     }
 
-    /// Fences new object-store creates and deletes with `permit`.
+    /// Fences the creates of sealed batches and the deletes of garbage
+    /// collection with `permit`. The delete of the start object, once the store
+    /// gives it up over a missing history, is not fenced.
     ///
     /// The current in-flight operation is not revoked. Supplying a permit is
     /// a cluster integration concern; standalone stores keep the default
