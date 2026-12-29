@@ -24,7 +24,7 @@ use fst::{IntoStreamer, Map, Streamer};
 use roaring::RoaringBitmap;
 use snafu::ResultExt;
 
-use crate::fulltext_index::error::{DecodeNativeDirectorySnafu, IoSnafu, Result};
+use crate::fulltext_index::error::{DecodeNativeDirectorySnafu, IoSnafu, JoinSnafu, Result};
 use crate::fulltext_index::native::{
     DIRECT, FOOTER_ADDRESS_BYTES, FOOTER_READ_BYTES, FORMAT_VERSION, FORMAT_VERSION_POSITIONS,
     MAX_FRAME_BYTES, MODE_LOWERED, MODE_LOWERED_REGULAR, MODE_SENSITIVE, NO_PAIRS,
@@ -36,6 +36,11 @@ use crate::fulltext_index::native::{
 /// per candidate row at most. With more, scanning the text of the candidates
 /// is cheaper. 64 is a rough bound, not tuned.
 const MAX_WALK_PER_CANDIDATE: u64 = 64;
+
+/// Position checks that may decode at most this many occurrences run on the
+/// calling task; larger ones run on a blocking thread so they don't hold an
+/// async worker.
+const MAX_INLINE_WALK: u64 = 1 << 16;
 
 /// Looks up terms in a native postings blob.
 pub struct NativeIndexReader<'a, R> {
@@ -209,6 +214,7 @@ struct SegmentSplit {
 }
 
 /// What checking the positions of a phrase may still do before it gives up.
+#[derive(Clone, Copy)]
 struct Budget {
     /// Occurrences to decode.
     walk_left: u64,
@@ -499,36 +505,33 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
                 .ok_or_else(|| invalid("candidate row without positions"))?;
             postings.push(posting);
         }
-        let mut cursors = postings
-            .iter()
-            .map(|posting| OccurrenceCursor::new(posting, separator_end))
-            .collect::<Result<Vec<_>>>()?;
-        let mut found = RoaringBitmap::new();
-        for row in rows {
-            for cursor in &mut cursors {
-                if !cursor.advance_to(row, &mut budget.walk_left)? {
-                    return Ok(None);
-                }
-            }
-            // With distinct words, a start's searches find occurrences of
-            // later words that no other start finds, plus at most one miss, so
-            // they never exceed the occurrences of the row. Twice that only
-            // stops repeated words, whose searches per start grow with the
-            // phrase length.
-            budget.searches_left += 2 * cursors
-                .iter()
-                .map(|cursor| cursor.occurrences.len())
-                .sum::<usize>();
-            let at = |word: usize| cursors[phrase.slots[word]].occurrences.as_slice();
-            match row_matches(at, separators, &mut budget.searches_left) {
-                Some(true) => {
-                    found.insert(row);
-                }
-                Some(false) => {}
-                None => return Ok(None),
-            }
+        if budget.walk_left <= MAX_INLINE_WALK {
+            return match_rows(
+                &postings,
+                separator_end,
+                &phrase.slots,
+                separators,
+                rows,
+                budget,
+            );
         }
-        Ok(Some(found))
+        let (slots, separators, rows) = (phrase.slots.clone(), separators.to_vec(), rows.clone());
+        let mut left = *budget;
+        let (matched, left) = tokio::task::spawn_blocking(move || {
+            let matched = match_rows(
+                &postings,
+                separator_end,
+                &slots,
+                &separators,
+                &rows,
+                &mut left,
+            )?;
+            Ok::<_, crate::fulltext_index::error::Error>((matched, left))
+        })
+        .await
+        .context(JoinSnafu)??;
+        *budget = left;
+        Ok(matched)
     }
 
     /// Returns the rows of `term` in each segment, empty where it is absent.
@@ -702,6 +705,48 @@ fn advance(start: &mut usize, len: u32) -> Result<Range<usize>> {
     let range = *start..end;
     *start = end;
     Ok(range)
+}
+
+/// Returns the rows of `rows` where the words of a phrase, with `postings` of
+/// its distinct words in one segment, are at consecutive ordinals, each but
+/// the last followed by its separator. Returns `None` once `budget` runs out.
+fn match_rows(
+    postings: &[SegmentPosting],
+    separator_end: u32,
+    slots: &[usize],
+    separators: &[u32],
+    rows: &RoaringBitmap,
+    budget: &mut Budget,
+) -> Result<Option<RoaringBitmap>> {
+    let mut cursors = postings
+        .iter()
+        .map(|posting| OccurrenceCursor::new(posting, separator_end))
+        .collect::<Result<Vec<_>>>()?;
+    let mut found = RoaringBitmap::new();
+    for row in rows {
+        for cursor in &mut cursors {
+            if !cursor.advance_to(row, &mut budget.walk_left)? {
+                return Ok(None);
+            }
+        }
+        // With distinct words, a start's searches find occurrences of later
+        // words that no other start finds, plus at most one miss, so they never
+        // exceed the occurrences of the row. Twice that only stops repeated
+        // words, whose searches per start grow with the phrase length.
+        budget.searches_left += 2 * cursors
+            .iter()
+            .map(|cursor| cursor.occurrences.len())
+            .sum::<usize>();
+        let at = |word: usize| cursors[slots[word]].occurrences.as_slice();
+        match row_matches(at, separators, &mut budget.searches_left) {
+            Some(true) => {
+                found.insert(row);
+            }
+            Some(false) => {}
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(found))
 }
 
 /// Decodes the `(ordinal, separator id)` occurrences of a term in one
