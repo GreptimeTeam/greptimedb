@@ -154,6 +154,12 @@ async fn test_narthex_live_add_between_encoded_writes() -> common_error::ext::Wh
                 RecordBatches::try_collect(engine.scan_to_stream(id, request).await?).await?;
             assert_eq!(2, batches.iter().map(|b| b.num_rows()).sum::<usize>());
             assert!(batches.pretty_print()?.contains(label));
+            if label == "old" {
+                for batch in batches.iter() {
+                    let tag = batch.column_by_name("tag_1").unwrap();
+                    assert_eq!(tag.null_count(), batch.num_rows());
+                }
+            }
         }
     }
     engine.stop().await?;
