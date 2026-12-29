@@ -1330,7 +1330,7 @@ fn same_label_source(left: &RawLabelSource, right: &RawLabelSource) -> bool {
 }
 
 impl DisplayAs for SeriesScanExec {
-    fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+    fn fmt_as(&self, t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         let source = match &self.scan_binding {
             RawLabelSource::Explicit => "explicit",
             RawLabelSource::PrimaryKey { .. } => "primary_key",
@@ -1340,7 +1340,12 @@ impl DisplayAs for SeriesScanExec {
             "SeriesScanExec: source={source}, fields={}, partitions={}",
             self.series_schema.fields.len(),
             self.properties.output_partitioning().partition_count()
-        )
+        )?;
+        if matches!(t, DisplayFormatType::Verbose) {
+            f.write_str(", ")?;
+            self.scan.fmt_as(t, f)?;
+        }
+        Ok(())
     }
 }
 
