@@ -419,8 +419,11 @@ impl Accumulator for CountHashAccumulator {
             &self.random_state,
             &mut self.batch_hashes,
         )?;
-        for hash in hashes {
-            self.values.insert(*hash);
+        match arr.logical_nulls() {
+            Some(nulls) => self
+                .values
+                .extend(nulls.valid_indices().map(|row_idx| hashes[row_idx])),
+            None => self.values.extend(hashes.iter().copied()),
         }
         Ok(())
     }
