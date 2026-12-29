@@ -949,7 +949,9 @@ struct WindowRows {
 /// or ends outside the range of [`Millisecond`] is left out. Group IDs must fit in 32 bits.
 ///
 /// Sorted by group and time, the rows of a window are contiguous, so windows share the sorted rows.
-/// Only a window whose sorted rows are not in input order gets its own copy of them.
+/// Only a window whose sorted rows are not in input order gets its own copy of them. The list is
+/// never longer than the sum of the window sizes, and it has each row once if time is in order
+/// inside every group.
 fn assign_windows(
     align_to: i64,
     range: Millisecond,
@@ -1007,7 +1009,7 @@ fn assign_windows(
     // only within a window and `start` only grows, so the rows of the current window are out of
     // order exactly if this is after `start`.
     let mut unordered = 0;
-    // The end of the last window that shares its rows.
+    // Where the previous window ends in `keys` if it shares its rows, otherwise 0.
     let mut shared_end = 0;
     while start < keys.len() {
         let group_id = group_of(keys[start]);
@@ -1015,7 +1017,8 @@ fn assign_windows(
             // The previous window left this row for the next one.
             window + align
         } else {
-            // No window had this row yet. Skips to the first one that has it.
+            // No window had this row yet. Skips to the first one that has it. That is `last_window`
+            // at most, because only rows before the end of that window have a key.
             time_of(keys[start])
                 .checked_sub(range)
                 .map_or(0, |time| (time / align + 1) * align)
@@ -1033,21 +1036,22 @@ fn assign_windows(
             let copy = rows.len();
             rows.extend(keys[start..end].iter().map(|&key| row_of(key)));
             rows[copy..].sort_unstable();
+            shared_end = 0;
         } else {
-            // Adds the rows that the last sharing window does not have. If a copy was made since,
-            // it has two neighbors out of order. That window ends before the second of them, and
-            // this one does not start before it, so they have no rows in common.
+            // If the previous window shares its rows, they are at the end of `rows`, so only the
+            // rows after them are added.
             let unshared = &keys[start.max(shared_end)..end];
             rows.extend(unshared.iter().map(|&key| row_of(key)));
             shared_end = end;
         }
         windows.push(WindowRows {
             group_id,
+            // Fits, since `window` is `last_window` at most.
             align_ts: origin.saturating_add_unsigned(window),
             rows: rows.len() - (end - start)..rows.len(),
         });
 
-        // Skips the rows that are not in the next window.
+        // Skips the rows that are not in the next window. After `last_window` there is none.
         while start < end && (window == last_window || time_of(keys[start]) - window < align) {
             start += 1;
         }
@@ -1789,20 +1793,35 @@ mod test {
                 let around = [0, Millisecond::MIN, Millisecond::MAX][case % 3];
                 let align_to = [0, -28_800_000, 1_700_000_000_000][case % 9 / 3] + rng.i64(-7..7);
                 let num_rows = rng.usize(0..40);
-                let mut ts_column: Vec<_> = (0..num_rows)
-                    .map(|_| rng.i64(-60..60).saturating_add(around))
+                let mut batch: Vec<_> = (0..num_rows)
+                    .map(|_| (rng.usize(0..3), rng.i64(-60..60).saturating_add(around)))
                     .collect();
-                if case % 2 == 0 {
-                    ts_column.sort_unstable();
+                match case % 4 {
+                    // In time order, groups interleaved.
+                    0 => batch.sort_unstable_by_key(|&(_, ts)| ts),
+                    // Group after group, each in time order.
+                    1 => batch.sort_unstable(),
+                    // In time order except for two rows, so shared and copied windows alternate.
+                    2 if num_rows > 0 => {
+                        batch.sort_unstable_by_key(|&(_, ts)| ts);
+                        batch.swap(rng.usize(0..num_rows), rng.usize(0..num_rows));
+                    }
+                    _ => {}
                 }
-                let group_ids: Vec<_> = (0..num_rows).map(|_| rng.usize(0..3)).collect();
+                let (group_ids, ts_column): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
+                let in_order = (0..3).all(|group_id| {
+                    let rows = ts_column.iter().zip(&group_ids);
+                    rows.filter(|row| *row.1 == group_id)
+                        .map(|row| row.0)
+                        .is_sorted()
+                });
                 let context = format!("{align_to} {range} {align} {ts_column:?} {group_ids:?}");
 
                 let expected =
                     windows_by_definition(align_to, range, align, &ts_column, &group_ids);
                 let (rows, windows) =
                     assigned_windows(align_to, range, align, &ts_column, &group_ids);
-                if ts_column.is_sorted() {
+                if in_order {
                     // Windows share all their rows.
                     let used: BTreeSet<_> = expected.iter().flat_map(|window| &window.1).collect();
                     assert_eq!(used.len(), rows.len(), "{context}");
@@ -1844,6 +1863,26 @@ mod test {
         check((0, 3, 3), &[MIN, MIN + 1, MIN + 2], &[(MIN + 2, vec![2])]);
         // `MAX` is in no window, since the end of a window is exclusive.
         check((1, 6, 2), &[MAX, MAX - 1], &[(MAX - 6, vec![1])]);
+        // One window in all: the one before it would start before `MIN`, the next would end after
+        // `MAX`.
+        check(
+            (-2, MAX, MAX),
+            &[-3, -2, MAX - 3, MAX - 2],
+            &[(-2, vec![1, 2])],
+        );
+        // The longest `RANGE`: the last window starts at 0 and ends at `MAX`.
+        check(
+            (0, MAX, 1),
+            &[MIN, MIN + 1, MAX - 1, MAX],
+            &[(MIN, vec![0, 1]), (MIN + 1, vec![1]), (0, vec![2])],
+        );
+        // `ALIGN TO` at either end.
+        check(
+            (MIN, 4, 3),
+            &[MIN, MIN + 3],
+            &[(MIN, vec![0, 1]), (MIN + 3, vec![1])],
+        );
+        check((MAX, 4, 3), &[MAX - 3, MAX], &[(MAX - 6, vec![0])]);
         check(
             (0, 6, 2),
             &[MIN, MIN + 5, MAX - 10],
@@ -1856,6 +1895,14 @@ mod test {
                 (MAX - 11, vec![2]),
             ],
         );
+    }
+
+    #[test]
+    fn assign_windows_keeps_largest_group_id() {
+        let (ts_column, group_ids) = ([10, 10], [0, u32::MAX as usize]);
+        let expected = windows_by_definition(0, 10, 5, &ts_column, &group_ids);
+        let (_, windows) = assigned_windows(0, 10, 5, &ts_column, &group_ids);
+        assert_eq!(expected, windows);
     }
 
     /// Several ranges in one query over rows that are not in time order, some before 1970, some with
