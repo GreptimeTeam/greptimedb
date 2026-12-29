@@ -1956,6 +1956,7 @@ async fn test_index_build_type_manual_consistency() {
     altered_metadata[1].column_schema.set_inverted_index(true);
     let sync_columns_request = RegionAlterRequest {
         kind: AlterKind::SyncColumns {
+            primary_key: vec![],
             column_metadatas: altered_metadata,
         },
     };

@@ -763,6 +763,7 @@ mod test {
                 .clone();
             let sync_request = RegionAlterRequest {
                 kind: AlterKind::SyncColumns {
+                    primary_key: vec![],
                     column_metadatas: sync_columns,
                 },
             };

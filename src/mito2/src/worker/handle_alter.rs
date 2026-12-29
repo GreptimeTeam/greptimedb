@@ -152,7 +152,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         #[cfg(feature = "enterprise")]
         let request = {
             let mut request = request;
-            if let AlterKind::SyncColumns { column_metadatas } = &mut request.kind {
+            if let AlterKind::SyncColumns {
+                column_metadatas, ..
+            } = &mut request.kind
+            {
                 let width = version
                     .metadata
                     .time_index_column()

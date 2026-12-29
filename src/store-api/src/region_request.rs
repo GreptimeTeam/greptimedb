@@ -880,6 +880,8 @@ pub enum AlterKind {
     /// Sync column metadatas.
     SyncColumns {
         column_metadatas: Vec<ColumnMetadata>,
+        /// Primary key IDs in encoding order. Legacy requests use tag order.
+        primary_key: Vec<ColumnId>,
     },
 }
 #[derive(Debug, PartialEq, Eq, Clone)]
@@ -1246,7 +1248,9 @@ impl AlterKind {
                     .iter()
                     .try_for_each(|col| Self::validate_column_existence(&col.name, metadata))?;
             }
-            AlterKind::SyncColumns { column_metadatas } => {
+            AlterKind::SyncColumns {
+                column_metadatas, ..
+            } => {
                 let new_primary_keys = column_metadatas
                     .iter()
                     .filter(|c| c.semantic_type == SemanticType::Tag)
@@ -1352,8 +1356,12 @@ impl AlterKind {
             AlterKind::SetDefaults { columns } => columns
                 .iter()
                 .any(|x| metadata.column_by_name(&x.name).is_some()),
-            AlterKind::SyncColumns { column_metadatas } => {
+            AlterKind::SyncColumns {
+                column_metadatas,
+                primary_key,
+            } => {
                 metadata.column_metadatas != *column_metadatas
+                    || (!primary_key.is_empty() && metadata.primary_key != *primary_key)
             }
         }
     }
@@ -1527,6 +1535,7 @@ impl TryFrom<alter_request::Kind> for AlterKind {
                     .collect::<Result<Vec<_>>>()?,
             },
             alter_request::Kind::SyncColumns(x) => AlterKind::SyncColumns {
+                primary_key: x.primary_key,
                 column_metadatas: x
                     .column_defs
                     .into_iter()
@@ -2570,6 +2579,34 @@ mod tests {
                 ))
                 .is_err()
             );
+        }
+    }
+
+    #[test]
+    fn test_sync_columns_wire() {
+        use api::v1::region::{SyncColumns, alter_request};
+        use prost::Message;
+
+        let bytes = include_bytes!("../../../tests/compatibility/wire/sync_columns/legacy.pb");
+        let mut request = SyncColumns::decode(bytes.as_slice()).unwrap();
+        assert_eq!(request.encode_to_vec(), bytes);
+        assert!(request.primary_key.is_empty());
+        for expected in [vec![], vec![2]] {
+            request.primary_key = expected.clone();
+            let kind =
+                AlterKind::try_from(alter_request::Kind::SyncColumns(request.clone())).unwrap();
+            let AlterKind::SyncColumns {
+                column_metadatas,
+                primary_key,
+            } = kind
+            else {
+                panic!("expected SyncColumns")
+            };
+            assert_eq!(primary_key, expected);
+            assert_eq!(column_metadatas.len(), 1);
+            assert_eq!(column_metadatas[0].column_id, 2);
+            assert_eq!(column_metadatas[0].column_schema.name, "host");
+            assert_eq!(column_metadatas[0].semantic_type, SemanticType::Tag);
         }
     }
 
@@ -3746,6 +3783,7 @@ mod tests {
     fn test_validate_sync_columns() {
         let metadata = new_metadata();
         let kind = AlterKind::SyncColumns {
+            primary_key: vec![],
             column_metadatas: vec![
                 ColumnMetadata {
                     column_schema: ColumnSchema::new(
@@ -3779,6 +3817,7 @@ mod tests {
         ts_column.column_schema.name = "ts1".to_string();
 
         let kind = AlterKind::SyncColumns {
+            primary_key: vec![],
             column_metadatas: column_metadatas_with_different_ts_column,
         };
         let err = kind.validate(&metadata).unwrap_err();
@@ -3795,6 +3834,7 @@ mod tests {
             .unwrap();
         pk_column.column_id = 100;
         let kind = AlterKind::SyncColumns {
+            primary_key: vec![],
             column_metadatas: column_metadatas_with_different_pk_column,
         };
         let err = kind.validate(&metadata).unwrap_err();
@@ -3811,6 +3851,7 @@ mod tests {
             column_id: 4,
         });
         let kind = AlterKind::SyncColumns {
+            primary_key: vec![],
             column_metadatas: column_metadatas_with_new_field_column,
         };
         kind.validate(&metadata).unwrap();
