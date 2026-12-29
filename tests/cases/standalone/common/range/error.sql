@@ -81,6 +81,6 @@ SELECT ts, min(val) RANGE '5s' FROM tmp ALIGN '5s' BY (1);
 
 SELECT min(val) RANGE '5s' FROM host ALIGN '300000000y';
 
-SELECT min(val) RANGE '300000000y' FROM host ALIGN '5s';
+SELECT min(val) RANGE '300000000y' FROM host ALIGN '250000000y';
 
 DROP TABLE host;

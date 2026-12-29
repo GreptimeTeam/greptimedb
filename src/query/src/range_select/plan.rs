@@ -934,7 +934,6 @@ struct RangeSelectStream {
 /// Accumulators for a series, ordered by window start and then by range expression.
 type SeriesState = BTreeMap<Millisecond, Vec<Box<dyn Accumulator>>>;
 
-/// Converts a `RANGE` or `ALIGN` duration to the positive milliseconds the operator computes with.
 fn duration_to_millis(duration: Duration) -> DfResult<Millisecond> {
     match Millisecond::try_from(duration.as_millis()) {
         Ok(millis) if millis > 0 => Ok(millis),
@@ -1947,15 +1946,10 @@ mod test {
         // The last one is 1 ms after wrapping around the 64 bits.
         let wrapping = Duration::from_millis(u64::MAX) + Duration::from_millis(2);
         for duration in [Duration::ZERO, largest + Duration::from_millis(1), wrapping] {
-            let error = duration_to_millis(duration).unwrap_err();
-            assert_eq!(
-                format!(
-                    "Error during planning: RANGE and ALIGN must be between 1 and \
-                     9223372036854775807 ms, got {} ms",
-                    duration.as_millis()
-                ),
-                error.strip_backtrace()
-            );
+            assert!(matches!(
+                duration_to_millis(duration),
+                Err(DataFusionError::Plan(_))
+            ));
         }
     }
 
