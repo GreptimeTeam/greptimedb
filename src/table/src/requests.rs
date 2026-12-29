@@ -94,19 +94,38 @@ impl RelationalOptions {
     }
 }
 
-/// Redacts the password of a connection DSN, preserving the other fields
-/// (scheme, host, port, user, database). On a parse failure the whole string is
-/// replaced with `REDACTED_OPTION_VALUE` (best-effort).
+/// Masks the entire connection if credentials cannot be safely isolated.
 pub fn redact_connection(connection: &str) -> String {
-    match url::Url::parse(connection) {
-        Ok(mut url) => {
-            if url.password().is_some() {
-                let _ = url.set_password(Some(REDACTED_OPTION_VALUE));
-            }
-            url.to_string()
-        }
-        Err(_) => REDACTED_OPTION_VALUE.to_string(),
+    let Ok(mut url) = url::Url::parse(connection) else {
+        return REDACTED_OPTION_VALUE.to_string();
+    };
+    match url.scheme() {
+        "mysql" => {}
+        "postgres" | "postgresql" if can_redact_postgres_uri(connection, &url) => {}
+        _ => return REDACTED_OPTION_VALUE.to_string(),
     }
+    if url.password().is_some() && url.set_password(Some(REDACTED_OPTION_VALUE)).is_err() {
+        return REDACTED_OPTION_VALUE.to_string();
+    }
+    url.to_string()
+}
+
+fn can_redact_postgres_uri(connection: &str, url: &url::Url) -> bool {
+    // tokio-postgres looks for '@' before parsing the host and path. A raw
+    // slash in the password can make url::Url treat part of it as the path.
+    let Some((_, rest)) = connection.split_once("://") else {
+        return false;
+    };
+    let Some((credentials, target)) = rest.split_once('@') else {
+        return false;
+    };
+    !connection.chars().any(char::is_control)
+        && !credentials.contains(['/', '?', '#'])
+        && !target.contains('@')
+        && !url.username().is_empty()
+        && credentials.contains(':') == url.password().is_some()
+        && url.fragment().is_none()
+        && url.query().is_none_or(|q| q == "sslmode=disable")
 }
 
 pub fn redact_relational_options(encoded: &str) -> String {
@@ -1145,6 +1164,57 @@ mod tests {
         );
         // Unparsable input is fully redacted.
         assert_eq!(redact_connection("not-a-url"), "******");
+    }
+
+    #[test]
+    fn test_redact_postgres_connection() {
+        assert_eq!(
+            redact_connection("postgres://reader:p%2Fss%40word@[::1]:5432/db?sslmode=disable"),
+            "postgres://reader:******@[::1]:5432/db?sslmode=disable"
+        );
+        assert_eq!(
+            redact_connection("postgresql://reader@host/db"),
+            "postgresql://reader@host/db"
+        );
+        for uri in [
+            "postgres://reader:p@ss@host/db",
+            "postgres://reader@host/db?password=secret",
+            "postgres://reader@host/db#secret",
+        ] {
+            assert_eq!(redact_connection(uri), REDACTED_OPTION_VALUE);
+        }
+    }
+
+    #[test]
+    fn test_table_options_redact_ambiguous_postgres_credentials() {
+        for scheme in ["postgres", "postgresql"] {
+            // A numeric password prefix looks like a valid port to url::Url.
+            let relational = RelationalOptions {
+                connection: format!("{scheme}://reader:1234/secret@host/db"),
+                remote_table: "public.sample".to_string(),
+            };
+            assert_eq!(
+                redact_connection(&relational.connection),
+                REDACTED_OPTION_VALUE
+            );
+            let options = TableOptions {
+                extra_options: HashMap::from([(
+                    RELATIONAL_META_KEY.to_string(),
+                    serde_json::to_string(&relational).unwrap(),
+                )]),
+                ..Default::default()
+            };
+            for rendered in [
+                options.to_string(),
+                format!("{options:?}"),
+                format!("{relational:?}"),
+            ] {
+                assert!(rendered.contains(REDACTED_OPTION_VALUE));
+                assert!(rendered.contains("public.sample"));
+                assert!(!rendered.contains("1234"));
+                assert!(!rendered.contains("secret"));
+            }
+        }
     }
 
     #[test]

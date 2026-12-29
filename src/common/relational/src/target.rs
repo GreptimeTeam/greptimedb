@@ -39,7 +39,9 @@ pub enum TargetError {
 impl RemoteTable {
     pub fn parse(connection: &str, remote_table: &str) -> Result<Self, TargetError> {
         match connection.split_once("://") {
-            Some(("mysql", _)) => parse_mysql(connection, remote_table),
+            Some((scheme, _)) if scheme.eq_ignore_ascii_case("mysql") => {
+                parse_mysql(connection, remote_table)
+            }
             Some(("postgres" | "postgresql", _)) => parse_postgres(connection, remote_table),
             _ => Err(TargetError::InvalidConnection),
         }
@@ -103,6 +105,10 @@ fn parse_postgres(connection: &str, name: &str) -> Result<RemoteTable, TargetErr
     let cfg = connection
         .parse::<tokio_postgres::Config>()
         .map_err(|_| TargetError::InvalidConnection)?;
+    // Avoid defaulting to the OS user of the frontend handling the DDL.
+    if cfg.get_user().is_none_or(str::is_empty) {
+        return Err(TargetError::InvalidConnection);
+    }
     if !matches!(cfg.get_hosts(), [Host::Tcp(h)] if !h.is_empty() && !h.contains([',','/']) && !h.contains(char::from(0)))
     {
         return Err(TargetError::InvalidConnection);
@@ -161,7 +167,10 @@ mod tests {
             "other://u@h/db",
             "postgres://u@h",
             "postgres:///db",
-            "postgres://a,b/db",
+            "postgres://host/db",
+            "postgresql://@host/db",
+            "postgres://:secret@host/db",
+            "postgres://u@a,b/db",
             "postgres://a/db?host=b",
             "postgres://a/db?sslmode=require",
         ] {
