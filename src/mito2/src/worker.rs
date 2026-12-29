@@ -194,6 +194,9 @@ pub(crate) struct WorkerGroup {
     /// Limits of the tail replays the workers run.
     #[cfg(test)]
     tail_replay_limits: TailReplayLimits,
+    /// The write buffer shared by the workers.
+    #[cfg(test)]
+    write_buffer_manager: WriteBufferManagerRef,
 }
 
 impl WorkerGroup {
@@ -355,6 +358,8 @@ impl WorkerGroup {
             granted_leases,
             #[cfg(test)]
             tail_replay_limits,
+            #[cfg(test)]
+            write_buffer_manager,
             object_store_manager,
             puffin_manager_factory,
             intermediate_manager,
@@ -694,6 +699,8 @@ impl WorkerGroup {
             granted_leases,
             #[cfg(test)]
             tail_replay_limits,
+            #[cfg(test)]
+            write_buffer_manager,
             object_store_manager,
             puffin_manager_factory,
             intermediate_manager,
@@ -704,6 +711,12 @@ impl WorkerGroup {
     /// Returns the purge scheduler.
     pub(crate) fn purge_scheduler(&self) -> &SchedulerRef {
         &self.purge_scheduler
+    }
+
+    /// Returns the bytes charged to the shared write buffer.
+    #[cfg(test)]
+    pub(crate) fn write_buffer_usage(&self) -> usize {
+        self.write_buffer_manager.memory_usage()
     }
 
     #[cfg(test)]
