@@ -619,14 +619,14 @@ pub struct PutGroupResult {
 }
 
 impl MetricEngine {
-    /// A partial demotion is not enough to skip a metadata compaction pause.
-    pub fn is_physical_region_follower(&self, region_id: RegionId) -> bool {
-        self.role(region_id) == Some(RegionRole::Follower)
-            && self
-                .inner
-                .mito
-                .role(utils::to_metadata_region_id(region_id))
-                == Some(RegionRole::Follower)
+    /// Returns the role of the metadata region paired with a physical region.
+    pub fn metadata_region_role(&self, physical_region: RegionId) -> Option<RegionRole> {
+        if !self.inner.is_physical_region(physical_region) {
+            return None;
+        }
+        self.inner
+            .mito
+            .role(utils::to_metadata_region_id(physical_region))
     }
 
     /// Pauses compaction on the metadata half of a physical metric region.

@@ -23,6 +23,7 @@ use common_meta::instruction::{
 };
 use metric_engine::engine::MetricEngine;
 use mito2::compaction::CompactionGuard;
+use store_api::region_engine::RegionRole;
 use store_api::storage::RegionId;
 use tokio::sync::{OnceCell, oneshot};
 use tokio::time::Instant;
@@ -104,18 +105,20 @@ impl MetadataCompactionHandler {
                     "Source region {region_id} is not a metric region"
                 ))
             })?;
-        if ctx.region_server.is_region_leader(region_id) != Some(true) {
-            if metric.is_physical_region_follower(region_id) {
-                return Err(InstructionError::new(
-                    StatusCode::NotLeader,
-                    format!("Source region {region_id} is a follower"),
-                    RetryHint::Retryable,
-                ));
-            }
-            return Err(InstructionError::legacy_internal_retryable(format!(
-                "Source region {region_id} is not writable"
-            )));
-        }
+        let check_metadata_leader = || match metric.metadata_region_role(region_id) {
+            Some(
+                RegionRole::Leader | RegionRole::StagingLeader | RegionRole::DowngradingLeader,
+            ) => Ok(()),
+            Some(RegionRole::Follower) => Err(InstructionError::new(
+                StatusCode::NotLeader,
+                format!("Source metadata region of {region_id} is a follower"),
+                RetryHint::Retryable,
+            )),
+            None => Err(InstructionError::legacy_internal_retryable(format!(
+                "Source metadata region of {region_id} is unavailable"
+            ))),
+        };
+        check_metadata_leader()?;
         let (lease, deadline) = self.lease(region_id, deadline);
         tokio::time::timeout_at(
             deadline,
@@ -135,13 +138,12 @@ impl MetadataCompactionHandler {
             .get(&region_id)
             .is_none_or(|current| !Arc::ptr_eq(&current.guard, &lease))
             || Instant::now() >= deadline
-            || ctx.region_server.is_region_leader(region_id) != Some(true)
         {
             return Err(InstructionError::legacy_internal_retryable(
-                "Source metadata compaction lease expired or leadership changed",
+                "Source metadata compaction lease expired or was released",
             ));
         }
-        Ok(())
+        check_metadata_leader()
     }
 }
 
@@ -181,7 +183,7 @@ mod tests {
     use store_api::metric_engine_consts::{
         METRIC_ENGINE_NAME, METRIC_METADATA_REGION_GROUP, PHYSICAL_TABLE_METADATA_KEY,
     };
-    use store_api::region_engine::{RegionEngine, RegionRole};
+    use store_api::region_engine::RegionEngine;
     use store_api::region_request::RegionRequest;
     use store_api::storage::RegionId;
 
@@ -258,20 +260,41 @@ mod tests {
         .unwrap();
         compact().await.unwrap();
 
-        // A partial role change must not tell a migration to skip the pause.
+        // Only the metadata region owns the compaction being paused.
         mito.set_region_role(region_id, RegionRole::Follower)
             .unwrap();
-        let error = handler
-            .pause(&ctx, region_id, Duration::from_secs(30))
-            .await
-            .unwrap_err();
-        assert_ne!(error.code, StatusCode::NotLeader);
+        let pause = || handler.pause(&ctx, region_id, Duration::from_secs(30));
+        pause().await.unwrap();
+        assert!(compact().await.is_err());
+
+        handler
+            .handle(&ctx, MetadataCompaction::Release { region_id })
+            .await;
+        // Hold the lease cell while Pause passes its first role check, then demote
+        // the metadata region before the guard becomes available.
+        let (lease, _) = handler.lease(region_id, Instant::now() + Duration::from_secs(30));
+        let mut initializing = Box::pin(lease.get_or_init(std::future::pending));
+        assert!(futures::poll!(&mut initializing).is_pending());
+        let mut waiting = Box::pin(pause());
+        assert!(futures::poll!(&mut waiting).is_pending());
         mito.set_region_role(meta, RegionRole::Follower).unwrap();
-        let error = handler
-            .pause(&ctx, region_id, Duration::from_secs(30))
-            .await
-            .unwrap_err();
+        drop(initializing);
+        let error = waiting.await.unwrap_err();
         assert_eq!(error.code, StatusCode::NotLeader);
+        assert!(error.retry_hint.is_retryable());
+
+        for role in [RegionRole::Follower, RegionRole::Leader] {
+            mito.set_region_role(region_id, role).unwrap();
+            let error = pause().await.unwrap_err();
+            assert_eq!(error.code, StatusCode::NotLeader);
+            assert!(error.retry_hint.is_retryable());
+        }
+
+        mito.handle_request(meta, RegionRequest::Close(Default::default()))
+            .await
+            .unwrap();
+        let error = pause().await.unwrap_err();
+        assert_ne!(error.code, StatusCode::NotLeader);
         assert!(error.retry_hint.is_retryable());
     }
 }
