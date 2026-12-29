@@ -46,6 +46,11 @@ use crate::poison_key::table_poison_key;
 use crate::reconciliation::utils::{check_column_metadatas_consistent, next_user_column_id};
 use crate::rpc::router::{RegionRoute, find_leaders};
 
+enum CalibrationMode {
+    Prepare,
+    VerifyRejection,
+}
+
 /// Checkpointed physical column IDs for one logical DDL batch. Logical tables on
 /// the same physical table share one column namespace.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -55,7 +60,10 @@ pub(crate) struct MetricColumnIds {
     pub(crate) leader_ids: Vec<DatanodeId>,
     /// Restoring a checkpoint cannot rule out a previously applied request.
     #[serde(skip)]
-    first_dispatch: bool,
+    all_unsubmitted: bool,
+    /// Legacy nodes cannot honor a gap in the assigned sequence.
+    #[serde(skip)]
+    legacy_compatible: bool,
 }
 
 impl MetricColumnIds {
@@ -76,22 +84,25 @@ impl MetricColumnIds {
         leaders.sort_unstable();
         let meta = &table.meta;
         let mut mapping = None;
-        let mut next = meta.next_column_id;
+        let mut legacy_next = next_user_column_id(meta.column_ids.iter().copied());
         // A restarted leader can keep its ID but run an older binary. Only
         // consecutive IDs agree with legacy allocation from the physical schema.
         if leaders != physical.metric_column_id_leaders
             || meta.column_ids.len() != meta.schema.num_columns()
-            || next > next_user_column_id(meta.column_ids.iter().copied())
+            || meta.next_column_id > legacy_next
         {
-            let Some(actual) = Self::calibrate(nodes, physical, routes, true).await? else {
+            let Some(actual) =
+                Self::calibrate(nodes, physical, routes, CalibrationMode::Prepare).await?
+            else {
                 return Ok(Self {
-                    first_dispatch: true,
+                    all_unsubmitted: true,
                     ..Default::default()
                 });
             };
-            next = next.max(next_user_column_id(actual.values().copied()));
+            legacy_next = next_user_column_id(actual.values().copied());
             mapping = Some(actual);
         }
+        let mut next = meta.next_column_id.max(legacy_next);
         let physical_id = |name: &str| match &mapping {
             Some(ids) => ids.get(name).copied(),
             None => meta
@@ -122,7 +133,8 @@ impl MetricColumnIds {
         Ok(Self {
             ids,
             leader_ids: leaders,
-            first_dispatch: true,
+            legacy_compatible: meta.next_column_id <= legacy_next,
+            all_unsubmitted: true,
         })
     }
 
@@ -159,9 +171,8 @@ impl MetricColumnIds {
         }))
         .await;
 
-        // A connection failure proves nothing about earlier attempts. Only a
-        // sequence of unsubmitted requests leaves the first dispatch pending.
-        let mut rejected = self.first_dispatch;
+        // A connection failure proves nothing about earlier attempts.
+        let mut rejected = self.all_unsubmitted;
         let mut unsubmitted = HashSet::new();
         let results = replies
             .into_iter()
@@ -180,7 +191,7 @@ impl MetricColumnIds {
                 result.map_err(add_peer_context_if_needed(peer))
             })
             .collect::<Vec<_>>();
-        self.first_dispatch &= unsubmitted.len() == results.len();
+        self.all_unsubmitted &= unsubmitted.len() == results.len();
         let mut results = match handle_multiple_results(results) {
             MultipleResults::Ok(results) => results,
             MultipleResults::AllRetryable(err)
@@ -211,7 +222,13 @@ impl MetricColumnIds {
                         .with_context(|| crate::error::TableInfoNotFoundSnafu {
                             table: table_id.to_string(),
                         })?;
-                    Self::calibrate(&ddl.node_manager, &table, &submitted, false).await
+                    Self::calibrate(
+                        &ddl.node_manager,
+                        &table,
+                        &submitted,
+                        CalibrationMode::VerifyRejection,
+                    )
+                    .await
                 };
                 let verified = check
                     .retry(ExponentialBuilder::default())
@@ -282,7 +299,7 @@ impl MetricColumnIds {
         nodes: &NodeManagerRef,
         physical: &TableInfoValue,
         routes: &[RegionRoute],
-        allow_extra_columns: bool,
+        mode: CalibrationMode,
     ) -> Result<Option<HashMap<String, ColumnId>>> {
         let table = &physical.table_info;
         let table_id = table.ident.table_id;
@@ -305,7 +322,7 @@ impl MetricColumnIds {
                 .column_schemas()
                 .iter()
                 .all(|c| actual.contains_key(&c.name))
-                && (allow_extra_columns
+                && (matches!(mode, CalibrationMode::Prepare)
                     || actual
                         .keys()
                         .all(|n| schema.contains_column(n) || is_metric_engine_internal_column(n)))
@@ -336,7 +353,7 @@ impl MetricColumnIds {
         Ok(Some(actual))
     }
 
-    /// Rechecks capability on replay or a leader change without reallocating IDs.
+    /// Recheck gaps on every dispatch: even an unchanged leader ID can now run older code.
     async fn check_leaders(
         &self,
         nodes: &NodeManagerRef,
@@ -345,7 +362,8 @@ impl MetricColumnIds {
     ) -> Result<()> {
         check_routes(table_id, routes)?;
         if !self.leader_ids.is_empty()
-            && (!self.first_dispatch
+            && (!self.legacy_compatible
+                || !self.all_unsubmitted
                 || routes
                     .iter()
                     .filter_map(|r| r.leader_peer.as_ref())
@@ -444,12 +462,36 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
-    use crate::ddl::test_util::datanode_handler::DatanodeWatcher;
+    use crate::ddl::test_util::datanode_handler::{DatanodeWatcher, ListMetadataDatanodeHandler};
     use crate::ddl::test_util::region_metadata::build_region_metadata;
+    use crate::ddl::test_util::{test_column_metadatas, test_create_physical_table_task};
     use crate::key::MetadataValue;
     use crate::reconciliation::utils::build_column_metadata_from_table_info;
     use crate::rpc::router::Region;
     use crate::test_util::MockDatanodeManager;
+
+    #[tokio::test]
+    async fn test_extra_columns_only_allowed_during_prepare() {
+        let table = TableInfoValue::new(test_create_physical_table_task("phy").table_info);
+        let id = RegionId::new(table.table_info.ident.table_id, 0);
+        let routes = [RegionRoute {
+            region: Region::new_test(id),
+            leader_peer: Some(Peer::empty(0)),
+            ..Default::default()
+        }];
+        let region = build_region_metadata(id, &test_column_metadatas(&["rack"]));
+        let nodes: NodeManagerRef = Arc::new(MockDatanodeManager::new(
+            ListMetadataDatanodeHandler::new(HashMap::from([(id, Some(region))])),
+        ));
+        MetricColumnIds::prepare(&nodes, &table, &routes, vec!["rack"])
+            .await
+            .unwrap();
+        assert!(matches!(
+            MetricColumnIds::calibrate(&nodes, &table, &routes, CalibrationMode::VerifyRejection)
+                .await,
+            Err(Error::MetadataCorruption { .. })
+        ));
+    }
 
     #[tokio::test]
     async fn test_legacy_metric_column_ids() {
@@ -459,6 +501,7 @@ mod tests {
         ))
         .unwrap();
         let info = &table.table_info;
+        let table_id = info.ident.table_id;
         let mapping = info.name_to_ids().unwrap();
         assert_eq!(mapping["az"], 3);
         assert_eq!(info.meta.next_column_id, 3);
@@ -471,18 +514,13 @@ mod tests {
         .unwrap();
         let routes = (0..2)
             .map(|i| RegionRoute {
-                region: Region::new_test(RegionId::new(info.ident.table_id, i)),
+                region: Region::new_test(RegionId::new(table_id, i)),
                 leader_peer: Some(Peer::empty(i as u64)),
-                follower_peers: vec![],
-                leader_state: None,
-                leader_down_since: None,
-                write_route_policy: None,
+                ..Default::default()
             })
             .collect::<Vec<_>>();
         let missing: NodeManagerRef = Arc::new(MockDatanodeManager::new(
-            crate::ddl::test_util::datanode_handler::ListMetadataDatanodeHandler::new(
-                HashMap::new(),
-            ),
+            ListMetadataDatanodeHandler::new(HashMap::new()),
         ));
         let err = MetricColumnIds::prepare(&missing, &table, &routes, vec!["rack"])
             .await
@@ -525,7 +563,7 @@ mod tests {
         let saved: MetricColumnIds =
             serde_json::from_str(&serde_json::to_string(&plan).unwrap()).unwrap();
         assert_eq!(saved.ids, plan.ids);
-        assert!(!saved.first_dispatch);
+        assert!(!saved.all_unsubmitted);
         let legacy = MetricColumnIds::prepare(&nodes(true, false), &table, &routes, names.clone())
             .await
             .unwrap();
@@ -562,49 +600,43 @@ mod tests {
                 .is_err()
         );
         saved
-            .check_leaders(
-                &nodes(true, false),
-                table.table_info.ident.table_id,
-                &routes,
-            )
+            .check_leaders(&nodes(true, false), table_id, &routes)
             .await
             .unwrap();
-        let mut gap = plan;
-        gap.first_dispatch = false;
-        assert!(
-            gap.check_leaders(
-                &nodes(true, false),
-                table.table_info.ident.table_id,
-                &routes
-            )
-            .await
-            .is_err()
-        );
+        // A leader can restart on an older version after preparation, even
+        // before the first request reaches a datanode.
+        while rx.try_recv().is_ok() {}
+        let gap: MetricColumnIds =
+            serde_json::from_str(&serde_json::to_string(&plan).unwrap()).unwrap();
+        for pending in [&plan, &gap] {
+            let err = pending
+                .check_leaders(&nodes(true, false), table_id, &routes)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, Error::MetadataCorruption { .. }));
+        }
         while rx.try_recv().is_ok() {}
         table.table_info.meta.next_column_id = 4;
-        MetricColumnIds::prepare(&nodes(false, false), &table, &routes, vec!["rack"])
+        let consecutive =
+            MetricColumnIds::prepare(&nodes(false, false), &table, &routes, vec!["rack"])
+                .await
+                .unwrap();
+        consecutive
+            .check_leaders(&nodes(false, false), table_id, &routes)
             .await
             .unwrap();
         assert!(rx.is_empty());
         let mut changed = routes;
         changed[1].leader_peer = Some(Peer::empty(2));
         assert!(
-            gap.check_leaders(
-                &nodes(true, false),
-                table.table_info.ident.table_id,
-                &changed
-            )
-            .await
-            .is_err()
+            gap.check_leaders(&nodes(true, false), table_id, &changed)
+                .await
+                .is_err()
         );
         changed[1].leader_peer = None;
         assert!(
             saved
-                .check_leaders(
-                    &nodes(false, false),
-                    table.table_info.ident.table_id,
-                    &changed
-                )
+                .check_leaders(&nodes(false, false), table_id, &changed)
                 .await
                 .is_err()
         );

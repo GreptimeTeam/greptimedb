@@ -23,7 +23,7 @@ use common_telemetry::warn;
 use snafu::{OptionExt, ResultExt};
 use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME, LOGICAL_TABLE_METADATA_KEY,
-    PRIMARY_KEY_ENCODING,
+    METRIC_ASSIGNED_COLUMN_IDS_KEY, PRIMARY_KEY_ENCODING,
 };
 use store_api::region_request::RegionRequirements;
 use store_api::storage::consts::ReservedColumnId;
@@ -62,7 +62,9 @@ pub fn build_template_from_raw_table_info(table_info: &TableInfo) -> Result<Crea
         })
         .collect::<Result<Vec<_>>>()?;
 
-    let options = HashMap::from(&table_info.meta.options);
+    let mut options = HashMap::from(&table_info.meta.options);
+    // Older frontends may have persisted the marker alongside logical ordinals.
+    options.remove(METRIC_ASSIGNED_COLUMN_IDS_KEY);
     let template = CreateRequest {
         region_id: 0,
         engine: table_info.meta.engine.clone(),
@@ -312,6 +314,18 @@ mod tests {
 
     use super::*;
     use crate::key::test_utils;
+
+    #[test]
+    fn test_logical_template_discards_assigned_ids_marker() {
+        let mut task = crate::ddl::test_util::test_create_logical_table_task("foo");
+        let expected = build_template_from_raw_table_info(&task.table_info).unwrap();
+        task.table_info.meta.options.extra_options.insert(
+            METRIC_ASSIGNED_COLUMN_IDS_KEY.to_string(),
+            "true".to_string(),
+        );
+        let template = build_template_from_raw_table_info(&task.table_info).unwrap();
+        assert_eq!(template.options, expected.options);
+    }
 
     #[test]
     fn test_create_sparse_reserved_column_ids() {
