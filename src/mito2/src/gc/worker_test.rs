@@ -46,7 +46,7 @@ use crate::gc::{DeletableFiles, GcConfig, LocalGcWorker, should_delete_file};
 use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList, RemovedFile};
 use crate::manifest::storage::{delta_file, gen_path};
 use crate::metrics::{GC_ERRORS_TOTAL, GC_SKIPPED_UNPARSABLE_FILES};
-use crate::region::{LeaderState, MitoRegionRef};
+use crate::region::{LeaderState, MitoRegionRef, RegionState};
 use crate::sst::file::{
     ColumnIndexMetadata, FileHandle, FileMeta, IndexType, NarthexFileKind, RegionFileId,
     RegionIndexId, UncommittedSsts,
@@ -773,6 +773,318 @@ async fn test_full_listing_gc_skips_region(#[case] cause: &str) {
     );
 }
 
+/// Fast GC uses installed-manifest removals rather than object-store listings,
+/// so a lost response to an unrelated manifest update does not defer its work.
+#[tokio::test]
+async fn test_fast_gc_ignores_uncertain_manifest_response() {
+    let faults = DeltaFaults::default();
+    let mut env = TestEnv::new().await.with_mock_layer(faults.layer());
+    let engine = env
+        .create_engine(MitoConfig {
+            schedule_compaction_after_edit: false,
+            gc: GcConfig {
+                enable: true,
+                lingering_time: None,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Create(CreateRequestBuilder::new().build()),
+        )
+        .await
+        .unwrap();
+    let region = engine.get_region(region_id).unwrap();
+    let file = FileMeta {
+        region_id,
+        file_id: FileId::random(),
+        ..Default::default()
+    };
+    let path = location::sst_file_path(
+        region.access_layer.table_dir(),
+        file.file_id(),
+        region.access_layer.path_type(),
+    );
+    region
+        .access_layer
+        .object_store()
+        .write(&path, Bytes::from_static(b"admitted SST"))
+        .await
+        .unwrap();
+    for edit in [
+        RegionEdit {
+            files_to_add: vec![file.clone().into()],
+            ..Default::default()
+        },
+        RegionEdit {
+            files_to_remove: vec![file.clone()],
+            ..Default::default()
+        },
+    ] {
+        engine.edit_region(region_id, edit).await.unwrap();
+    }
+    faults.lose_next_response();
+    region
+        .manifest_ctx
+        .update_committed(LeaderState::NORMAL, crate::test_util::nop_action())
+        .await
+        .unwrap_err();
+    assert!(
+        region
+            .manifest_ctx
+            .manifest_manager
+            .read()
+            .await
+            .committed_manifest_if_certain()
+            .is_none()
+    );
+
+    let version = region.manifest_ctx.manifest_version().await;
+    let file_ref_manifest = FileRefsManifest {
+        manifest_version: [(region_id, version)].into(),
+        file_refs: Default::default(),
+        cross_region_refs: HashMap::new(),
+    };
+    for pass in 0..2 {
+        let worker = create_gc_worker(
+            &engine,
+            BTreeMap::from([(region_id, Some(region.clone()))]),
+            &file_ref_manifest,
+            false,
+        )
+        .await;
+        let report = worker.run().await.unwrap();
+        assert!(report.processed_regions.contains(&region_id));
+        assert!(
+            !report.need_retry_regions.contains(&region_id),
+            "fast GC must not keep retrying after an uncertain response"
+        );
+        if pass == 0 {
+            assert_eq!(
+                report.deleted_files.get(&region_id),
+                Some(&vec![file.file_id])
+            );
+        } else {
+            assert!(
+                report
+                    .deleted_files
+                    .get(&region_id)
+                    .is_none_or(|files| !files.contains(&file.file_id)),
+                "the acknowledged removal is not retried on the next pass: {:?}",
+                report.deleted_files
+            );
+        }
+        assert!(
+            region
+                .access_layer
+                .object_store()
+                .read(&path)
+                .await
+                .is_err()
+        );
+    }
+
+    // A later committed manifest update still leaves the uncertainty flag set,
+    // and fast GC must keep draining acknowledged removals instead of retrying.
+    region
+        .manifest_ctx
+        .update_committed(LeaderState::NORMAL, crate::test_util::nop_action())
+        .await
+        .unwrap();
+    assert!(
+        region
+            .manifest_ctx
+            .manifest_manager
+            .read()
+            .await
+            .committed_manifest_if_certain()
+            .is_none(),
+        "may_have_unapplied_manifest_update survives later committed writes"
+    );
+    let file2 = FileMeta {
+        region_id,
+        file_id: FileId::random(),
+        ..Default::default()
+    };
+    let path2 = location::sst_file_path(
+        region.access_layer.table_dir(),
+        file2.file_id(),
+        region.access_layer.path_type(),
+    );
+    region
+        .access_layer
+        .object_store()
+        .write(&path2, Bytes::from_static(b"second admitted SST"))
+        .await
+        .unwrap();
+    for edit in [
+        RegionEdit {
+            files_to_add: vec![file2.clone().into()],
+            ..Default::default()
+        },
+        RegionEdit {
+            files_to_remove: vec![file2.clone()],
+            ..Default::default()
+        },
+    ] {
+        engine.edit_region(region_id, edit).await.unwrap();
+    }
+    let version = region.manifest_ctx.manifest_version().await;
+    let file_ref_manifest = FileRefsManifest {
+        manifest_version: [(region_id, version)].into(),
+        file_refs: Default::default(),
+        cross_region_refs: HashMap::new(),
+    };
+    for pass in 0..2 {
+        let worker = create_gc_worker(
+            &engine,
+            BTreeMap::from([(region_id, Some(region.clone()))]),
+            &file_ref_manifest,
+            false,
+        )
+        .await;
+        let report = worker.run().await.unwrap();
+        assert!(report.processed_regions.contains(&region_id));
+        assert!(!report.need_retry_regions.contains(&region_id));
+        if pass == 0 {
+            assert_eq!(
+                report.deleted_files.get(&region_id),
+                Some(&vec![file2.file_id])
+            );
+        } else {
+            assert!(
+                report
+                    .deleted_files
+                    .get(&region_id)
+                    .is_none_or(|files| !files.contains(&file2.file_id)),
+                "the acknowledged removal is not retried on the next pass: {:?}",
+                report.deleted_files
+            );
+        }
+    }
+    assert!(
+        region
+            .access_layer
+            .object_store()
+            .read(&path2)
+            .await
+            .is_err()
+    );
+    engine.stop().await.unwrap();
+}
+
+/// Removing a region stops its manifest manager before removing it from the
+/// worker map without changing `region.state()`. Fast GC holding an `Arc` to the
+/// old region instance must still defer rather than delete from its stale view.
+#[tokio::test]
+async fn test_fast_gc_defers_when_manifest_manager_is_stopped() {
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            schedule_compaction_after_edit: false,
+            gc: GcConfig {
+                enable: true,
+                lingering_time: None,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Create(CreateRequestBuilder::new().build()),
+        )
+        .await
+        .unwrap();
+    let region = engine.get_region(region_id).unwrap();
+    let file = FileMeta {
+        region_id,
+        file_id: FileId::random(),
+        ..Default::default()
+    };
+    let path = location::sst_file_path(
+        region.access_layer.table_dir(),
+        file.file_id(),
+        region.access_layer.path_type(),
+    );
+    region
+        .access_layer
+        .object_store()
+        .write(&path, Bytes::from_static(b"removed SST"))
+        .await
+        .unwrap();
+    for edit in [
+        RegionEdit {
+            files_to_add: vec![file.clone().into()],
+            ..Default::default()
+        },
+        RegionEdit {
+            files_to_remove: vec![file.clone()],
+            ..Default::default()
+        },
+    ] {
+        engine.edit_region(region_id, edit).await.unwrap();
+    }
+    let version = region.manifest_ctx.manifest_version().await;
+    let file_ref_manifest = FileRefsManifest {
+        manifest_version: [(region_id, version)].into(),
+        file_refs: Default::default(),
+        cross_region_refs: HashMap::new(),
+    };
+
+    region
+        .manifest_ctx
+        .manifest_manager
+        .write()
+        .await
+        .stop()
+        .await;
+    assert!(matches!(region.state(), RegionState::Leader(_)));
+    assert!(
+        region
+            .manifest_ctx
+            .manifest_manager
+            .read()
+            .await
+            .is_stopped()
+    );
+    assert_eq!(
+        version,
+        region.manifest_ctx.manifest_version().await,
+        "stopping the manager must not change the installed manifest version"
+    );
+
+    let worker = create_gc_worker(
+        &engine,
+        BTreeMap::from([(region_id, Some(region.clone()))]),
+        &file_ref_manifest,
+        false,
+    )
+    .await;
+    let report = worker.run().await.unwrap();
+    assert!(
+        report.need_retry_regions.contains(&region_id),
+        "a stopped manifest manager must defer fast GC for retry: {report:?}"
+    );
+    assert!(!report.processed_regions.contains(&region_id));
+    assert!(
+        region
+            .access_layer
+            .object_store()
+            .exists(&path)
+            .await
+            .unwrap(),
+        "an SST removed from the stale installed snapshot must survive"
+    );
+    engine.stop().await.unwrap();
+}
+
 /// A manifest edit committed while GC is listing objects (for example an
 /// ordinary `/v1/sst/ingest` admission) must make GC skip the deletion batch
 /// and retry later, instead of deleting the just-admitted file as an orphan.
@@ -929,8 +1241,11 @@ async fn test_full_listing_gc_defers_when_manifest_is_uncertain() {
         })
         .await;
     let region_id = RegionId::new(1, 1);
-    let EncodedNarthexFlushSetup { region, .. } =
-        prepare_encoded_narthex_flush(&engine, region_id).await;
+    let EncodedNarthexFlushSetup {
+        region,
+        sample_paths,
+        ..
+    } = prepare_encoded_narthex_flush(&engine, region_id).await;
     let version = region.manifest_ctx.manifest_version().await;
     let file_ref_manifest = FileRefsManifest {
         manifest_version: [(region_id, version)].into(),
@@ -997,6 +1312,51 @@ async fn test_full_listing_gc_defers_when_manifest_is_uncertain() {
         unguarded > 0,
         "the failed flush must leave an unguarded Narthex artifact"
     );
+
+    // Read and decode the persisted manifest delta that storage accepted even
+    // though its response was lost, proving it references these samples parts.
+    let persisted_narthex_paths = {
+        let manager = region.manifest_ctx.manifest_manager.read().await;
+        let store = manager.store();
+        let deltas = store
+            .delta_storage()
+            .fetch_manifests_strict_from(version + 1, version + 2, region_id)
+            .await
+            .unwrap();
+        assert!(
+            deltas.iter().any(|(v, _)| *v == version + 1),
+            "storage must hold the persisted delta version {}",
+            version + 1
+        );
+        let mut paths = HashSet::new();
+        for (delta_version, bytes) in &deltas {
+            if *delta_version != version + 1 {
+                continue;
+            }
+            let action_list = RegionMetaActionList::decode(bytes).unwrap();
+            for action in &action_list.actions {
+                if let RegionMetaAction::Edit(edit) = action {
+                    for file in &edit.files_to_add {
+                        for (path, _) in file.narthex_objects(&region_dir).unwrap_or_default() {
+                            paths.insert(path);
+                        }
+                    }
+                }
+            }
+        }
+        paths
+    };
+    assert!(
+        !persisted_narthex_paths.is_empty(),
+        "the persisted delta must add Narthex objects"
+    );
+    for path in &sample_paths {
+        assert!(
+            persisted_narthex_paths.contains(path),
+            "persisted delta must reference samples part {path}: {persisted_narthex_paths:?}"
+        );
+    }
+
     let errors = GC_ERRORS_TOTAL
         .with_label_values(&["uncertain_manifest"])
         .get();
@@ -1029,10 +1389,10 @@ async fn test_full_listing_gc_defers_when_manifest_is_uncertain() {
             > errors,
         "the uncertain-manifest skip must be counted"
     );
-    for path in &artifact_paths {
+    for path in artifact_paths.iter().chain(&persisted_narthex_paths) {
         assert!(
             store.exists(path).await.unwrap(),
-            "flushed Narthex part {path} must survive GC"
+            "persisted referenced Narthex object {path} must survive GC"
         );
     }
     engine.stop().await.unwrap();
@@ -3122,8 +3482,15 @@ impl oio::Delete for GatedDeleter {
     }
 }
 
+/// A failed encoded flush cleans up its uploaded samples while its encoded file ID
+/// stays registered for reuse. Full-listing GC lists before the retry uploads,
+/// then deletes after the retry re-uploads the same ID but before publication.
+///
+/// The short TTL stands in for objects older than the configured retention
+/// (24h by default). The write guard must keep GC from deleting the retry's
+/// newly uploaded samples parts, while unrelated old orphans are still collected.
 #[tokio::test]
-async fn test_encoded_flush_retry_gap_keeps_narthex_and_same_id_puffin() {
+async fn test_encoded_flush_retry_gap_keeps_reused_samples_alive() {
     use common_recordbatch::RecordBatches;
     use store_api::storage::ScanRequest;
 
@@ -3190,7 +3557,7 @@ async fn test_encoded_flush_retry_gap_keeps_narthex_and_same_id_puffin() {
         region,
         file_id,
         sample_paths,
-        puffin_path,
+        ..
     } = prepare_encoded_narthex_flush(&engine, region_id).await;
     let registry = region.manifest_ctx.write_guard_registry.clone();
     let manifest_version = region.manifest_ctx.manifest_version().await;
@@ -3230,10 +3597,6 @@ async fn test_encoded_flush_retry_gap_keeps_narthex_and_same_id_puffin() {
             "the failed attempt must have uploaded {path}"
         );
     }
-    store
-        .write(&puffin_path, Bytes::from_static(b"attempt-sidecar"))
-        .await
-        .unwrap();
     // GC only treats unknown objects as deletable once last-modified milliseconds are strictly
     // older than now minus the lingering time.
     tokio::time::sleep(UNKNOWN_FILE_TTL + std::time::Duration::from_millis(10)).await;
@@ -3255,14 +3618,14 @@ async fn test_encoded_flush_retry_gap_keeps_narthex_and_same_id_puffin() {
     listing.wait_entered().await;
 
     a_series.release();
-    assert!(flush_a.await.unwrap().is_err());
+    tokio::time::timeout(std::time::Duration::from_secs(30), flush_a)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
     assert!(
         !store.exists(&sample_paths[0]).await.unwrap(),
         "the failed attempt cleanup must remove its uploaded part"
-    );
-    assert!(
-        !store.exists(&puffin_path).await.unwrap(),
-        "the failed attempt cleanup must remove its same-ID Puffin"
     );
     {
         let manager = region.manifest_ctx.manifest_manager.read().await;
@@ -3283,10 +3646,6 @@ async fn test_encoded_flush_retry_gap_keeps_narthex_and_same_id_puffin() {
     listing.release();
     deletion.wait_entered().await;
 
-    store
-        .write(&puffin_path, Bytes::from_static(b"retry-sidecar"))
-        .await
-        .unwrap();
     b_manifest.arm();
     let engine_b = engine.clone();
     let flush_b = tokio::spawn(async move {
@@ -3301,7 +3660,6 @@ async fn test_encoded_flush_retry_gap_keeps_narthex_and_same_id_puffin() {
             "the retry must have reuploaded the same-ID part {path}"
         );
     }
-    assert!(store.exists(&puffin_path).await.unwrap());
     assert!(
         region.version().ssts.levels()[0].files.is_empty(),
         "the retry must still be unpublished"
@@ -3314,23 +3672,26 @@ async fn test_encoded_flush_retry_gap_keeps_narthex_and_same_id_puffin() {
     );
     assert!(registry.is_registered(file_id));
 
+    // Release publication and deletion together: GC's deletion overlaps the
+    // retry's manifest commit, after the retry has re-uploaded every part.
     deletion.release();
     b_manifest.release();
-    let outcome = gc_task.await.unwrap().unwrap();
-    flush_b.await.unwrap().unwrap();
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(60), gc_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(60), flush_b)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 
     assert!(
         !outcome
             .removed_files
             .contains(&RemovedFile::Narthex(file_id)),
         "GC must not schedule the retry's Narthex artifact: {:?}",
-        outcome.removed_files
-    );
-    assert!(
-        !outcome
-            .removed_files
-            .contains(&RemovedFile::Index(file_id, 0)),
-        "GC must not schedule the retry's same-ID Puffin: {:?}",
         outcome.removed_files
     );
     assert!(
@@ -3347,10 +3708,6 @@ async fn test_encoded_flush_retry_gap_keeps_narthex_and_same_id_puffin() {
         );
     }
     assert!(
-        store.exists(&puffin_path).await.unwrap(),
-        "the retry's same-ID Puffin must survive GC"
-    );
-    assert!(
         !store.exists(&control_path).await.unwrap(),
         "GC must delete the unrelated unknown control"
     );
@@ -3360,6 +3717,22 @@ async fn test_encoded_flush_retry_gap_keeps_narthex_and_same_id_puffin() {
             .contains_key(&file_id),
         "the retry must publish the original encoded file ID"
     );
+    let committed_narthex_paths: Vec<String> = {
+        let manager = region.manifest_ctx.manifest_manager.read().await;
+        let file = manager.manifest().files.get(&file_id).cloned().unwrap();
+        file.narthex_objects(&region_dir)
+            .unwrap()
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect()
+    };
+    for path in &sample_paths {
+        assert!(
+            committed_narthex_paths.contains(path),
+            "committed manifest must reference {path}: {committed_narthex_paths:?}"
+        );
+        assert!(store.exists(path).await.unwrap(), "{path} must exist");
+    }
     let stream = engine
         .scan_to_stream(region_id, ScanRequest::default())
         .await
@@ -3374,6 +3747,7 @@ async fn test_encoded_flush_retry_gap_keeps_narthex_and_same_id_puffin() {
         !registry.is_registered(file_id),
         "the last owner must release the published artifact's guard"
     );
+    engine.stop().await.unwrap();
 }
 
 #[tokio::test]
@@ -3426,6 +3800,77 @@ async fn test_encoded_flush_guard_releases_for_reclamation_after_owner_drops() {
         .write(&puffin_path, Bytes::from_static(b"orphan-puffin"))
         .await
         .unwrap();
+    let parquet_path = location::sst_file_path(
+        access_layer.table_dir(),
+        RegionFileId::new(region_id, file_id),
+        access_layer.path_type(),
+    );
+    store
+        .write(&parquet_path, Bytes::from_static(b"orphan-parquet"))
+        .await
+        .unwrap();
+    let control_id = FileId::random();
+    let control_parquet_path = location::sst_file_path(
+        access_layer.table_dir(),
+        RegionFileId::new(region_id, control_id),
+        access_layer.path_type(),
+    );
+    store
+        .write(
+            &control_parquet_path,
+            Bytes::from_static(b"unguarded-parquet"),
+        )
+        .await
+        .unwrap();
+    // Age all listed objects past `unknown_file_lingering_time` so the unguarded
+    // control object is deleted in this pass while guarded objects survive.
+    tokio::time::sleep(UNKNOWN_FILE_TTL + std::time::Duration::from_millis(10)).await;
+    let file_ref_manifest = FileRefsManifest {
+        file_refs: Default::default(),
+        manifest_version: [(region_id, region.manifest_ctx.manifest_version().await)].into(),
+        cross_region_refs: HashMap::new(),
+    };
+    let protected_worker = LocalGcWorker::try_new(
+        access_layer.clone(),
+        Some(engine.cache_manager()),
+        BTreeMap::from([(region_id, Some(region.clone()))]),
+        engine.mito_config().gc.clone(),
+        file_ref_manifest,
+        &engine.gc_limiter(),
+        true,
+        engine.region_hook(),
+    )
+    .await
+    .unwrap();
+    let outcome = protected_worker
+        .do_region_gc(region_id, Some(region.clone()), &HashSet::new())
+        .await
+        .unwrap();
+    assert!(
+        outcome
+            .removed_files
+            .contains(&RemovedFile::File(control_id, None)),
+        "listing and deletion must run in this pass and reclaim the unguarded control file: {:?}",
+        outcome.removed_files
+    );
+    assert!(
+        !store.exists(&control_parquet_path).await.unwrap(),
+        "the unguarded control Parquet must be deleted"
+    );
+    for removed in [
+        RemovedFile::Narthex(file_id),
+        RemovedFile::File(file_id, None),
+        RemovedFile::Index(file_id, 0),
+    ] {
+        assert!(
+            !outcome.removed_files.contains(&removed),
+            "a registered file ID protects every output format: {removed:?}"
+        );
+    }
+    for path in sample_paths.iter().chain([&puffin_path, &parquet_path]) {
+        assert!(store.exists(path).await.unwrap(), "{path} must survive");
+    }
+    drop(protected_worker);
 
     let releases_before_drop = registry.final_releases();
     drop(region);
@@ -3481,9 +3926,23 @@ async fn test_encoded_flush_guard_releases_for_reclamation_after_owner_drops() {
         "the released same-ID Puffin must be reclaimed: {:?}",
         outcome.removed_files
     );
+    assert!(
+        outcome
+            .removed_files
+            .contains(&RemovedFile::File(file_id, None)),
+        "the released same-ID Parquet must be reclaimed: {:?}",
+        outcome.removed_files
+    );
     for path in &sample_paths {
         assert!(store.read(path).await.is_err());
     }
+    assert!(
+        !outcome
+            .removed_files
+            .contains(&RemovedFile::File(control_id, None)),
+        "the already deleted control file is not listed again"
+    );
     assert!(store.read(&puffin_path).await.is_err());
+    assert!(store.read(&parquet_path).await.is_err());
     engine.stop().await.unwrap();
 }

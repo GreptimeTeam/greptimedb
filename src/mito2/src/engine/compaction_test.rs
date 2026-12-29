@@ -5334,3 +5334,87 @@ async fn test_compaction_fails_closed_on_missing_input_sst() {
     );
     engine.stop().await.unwrap();
 }
+
+/// Local compaction protects the real Parquet outputs through the manifest
+/// publication, then releases the job's final ownership.
+#[tokio::test]
+async fn test_local_compaction_output_guard_lifetime() {
+    use crate::engine::flush_test::MockRegionHook;
+    use crate::engine::region_hook::RegionHookRef;
+    use crate::sst::file::FileFormat;
+    use crate::sst::location::sst_file_path;
+
+    let mut env = TestEnv::new().await;
+    let hook = Arc::new(MockRegionHook::new());
+    let plugins = common_base::Plugins::new();
+    plugins.insert(hook.clone() as RegionHookRef);
+    let engine = env
+        .create_engine_with_plugins(MitoConfig::default(), plugins)
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let request = CreateRequestBuilder::new().build();
+    let columns = rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    put_and_flush(&engine, region_id, &columns, 0..1).await;
+    put_and_flush(&engine, region_id, &columns, 10..11).await;
+    let region = engine.get_region(region_id).unwrap();
+    let registry = region.manifest_ctx.write_guard_registry.clone();
+    let release = Arc::new(Semaphore::new(0));
+    let written = hook.gate_next_sst_write(registry.clone(), release.clone());
+    let compact_engine = engine.clone();
+    let compaction = tokio::spawn(async move { compact(&compact_engine, region_id).await });
+
+    let outputs = tokio::time::timeout(Duration::from_secs(30), written)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!outputs.is_empty());
+    assert!(outputs.iter().all(|id| registry.is_registered(*id)));
+    {
+        let version = region.version();
+        for id in &outputs {
+            assert!(
+                !version
+                    .ssts
+                    .levels()
+                    .iter()
+                    .any(|level| level.files.contains_key(id)),
+                "the compaction output must remain unpublished while its hook is parked"
+            );
+        }
+    }
+    for id in &outputs {
+        assert!(
+            region
+                .access_layer
+                .object_store()
+                .exists(&sst_file_path(
+                    region.access_layer.table_dir(),
+                    RegionFileId::new(region_id, *id),
+                    region.access_layer.path_type(),
+                ))
+                .await
+                .unwrap()
+        );
+    }
+    release.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(30), compaction)
+        .await
+        .unwrap()
+        .unwrap();
+    let version = region.version();
+    for id in outputs {
+        let file = version
+            .ssts
+            .levels()
+            .iter()
+            .find_map(|level| level.files.get(&id))
+            .unwrap_or_else(|| panic!("compaction output {id} must be published"));
+        assert!(matches!(file.meta_ref().format, FileFormat::Parquet));
+        assert!(!registry.is_registered(id));
+    }
+    engine.stop().await.unwrap();
+}

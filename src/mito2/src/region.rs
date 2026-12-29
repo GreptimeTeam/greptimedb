@@ -109,8 +109,8 @@ impl RegionUsage {
     }
 }
 
-/// Region-level registry of Narthex artifacts and their same-ID Puffin indexes while a writer is
-/// still uploading or publishing them.
+/// Region-level registry of Parquet outputs, Narthex artifacts and their same-ID
+/// Puffin indexes while a writer is still uploading or publishing them.
 ///
 /// GC keeps every listed object whose ID is registered here. The owning writer releases the ID
 /// once the artifact is committed or deleted; dropping the registration also releases it.
@@ -1905,7 +1905,7 @@ pub(crate) struct ManifestContext {
     staging_partition_info: Mutex<Option<StagingPartitionInfo>>,
     /// Optional region hook for observing manifest mutations.
     hook: Option<RegionHookRef>,
-    /// Narthex artifacts and same-ID Puffin indexes a writer of this region has not published yet.
+    /// File IDs a writer of this region has not published yet.
     pub(crate) write_guard_registry: WriteGuardRegistry,
     /// Cancelled once the region is stopped, see [MitoRegion::stop].
     pub(crate) stopped: CancellationToken,

@@ -2173,9 +2173,38 @@ async fn run_local(
             return AttemptOutcome::Failed(error);
         }
     };
+    #[cfg(test)]
+    if let Some(gate) = resources.plugins.get::<Arc<LocalMergeOutputGate>>()
+        && let [file] = additions.as_slice()
+    {
+        let sender = gate.output.lock().unwrap().take();
+        if let Some(sender) = sender
+            && sender.send(file.file_id).is_ok()
+        {
+            gate.release.acquire().await.unwrap().forget();
+        }
+    }
     let outcome = publish_attempt(resources, attempt, additions, PublicationSource::Local).await;
     drop(dispatch_permit);
     outcome
+}
+
+/// Test-only observation between writing a real merged index and publishing it.
+#[cfg(test)]
+#[derive(Debug)]
+struct LocalMergeOutputGate {
+    output: Mutex<Option<oneshot::Sender<FileId>>>,
+    release: Semaphore,
+}
+
+#[cfg(test)]
+impl Default for LocalMergeOutputGate {
+    fn default() -> Self {
+        Self {
+            output: Mutex::new(None),
+            release: Semaphore::new(0),
+        }
+    }
 }
 
 async fn merge_local_series(
@@ -6136,12 +6165,20 @@ mod tests {
     #[tokio::test]
     async fn test_local_merge_releases_its_write_guard_after_publish() {
         let mut env = TestEnv::new().await;
+        let gate = Arc::new(LocalMergeOutputGate::default());
+        let (sender, receiver) = oneshot::channel();
+        *gate.output.lock().unwrap() = Some(sender);
+        let plugins = Plugins::new();
+        plugins.insert(gate.clone());
         let engine = env
-            .create_engine(MitoConfig {
-                schedule_compaction_after_edit: false,
-                experimental_series_index_maintenance_interval: Duration::from_secs(3600),
-                ..Default::default()
-            })
+            .create_engine_with_plugins(
+                MitoConfig {
+                    schedule_compaction_after_edit: false,
+                    experimental_series_index_maintenance_interval: Duration::from_secs(3600),
+                    ..Default::default()
+                },
+                plugins,
+            )
             .await;
         let id = RegionId::new(1024, 0);
         create_series_region(&engine, id, None).await;
@@ -6150,9 +6187,29 @@ mod tests {
             flush_sample(&engine, &region, tag, 7, timestamp).await;
         }
         let registry = region.manifest_ctx.write_guard_registry.clone();
-        crate::test_util::reconcile_series_indexes(&engine, id).await;
+        // `reconcile_series_indexes` resolves only after the merge publishes, so
+        // run it concurrently with the gate instead of awaiting it up front.
+        let reconcile_engine = engine.clone();
+        let reconcile = tokio::spawn(async move {
+            crate::test_util::reconcile_series_indexes(&reconcile_engine, id).await;
+        });
+        let merged = tokio::time::timeout(Duration::from_secs(30), receiver)
+            .await
+            .expect("local merge must reach its publication gate within 30s")
+            .expect("publication gate sender must not drop early");
+        assert!(registry.is_registered(merged));
+        assert!(!region.version().ssts.series_indexes().contains_key(&merged));
+        assert!(
+            !reconcile.is_finished(),
+            "reconciliation must still be waiting for publication while parked"
+        );
+        gate.release.add_permits(1);
 
-        let merged = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::time::timeout(Duration::from_secs(30), reconcile)
+            .await
+            .expect("reconciliation must finish within 30s after release")
+            .expect("reconciliation task must not panic");
+        tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 let indexes = region
                     .version()
@@ -6162,9 +6219,10 @@ mod tests {
                     .copied()
                     .collect::<Vec<_>>();
                 if let [only] = indexes[..]
+                    && only == merged
                     && !registry.is_registered(only)
                 {
-                    break only;
+                    break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }

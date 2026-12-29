@@ -648,10 +648,11 @@ async fn invoke_sst_hook(
 }
 
 impl CompactionContext {
-    /// Attaches the job guard of one output, so the merger hands its files over to it.
+    /// Attaches the job-level guard shared by this compaction job's outputs.
     ///
-    /// Each output gets its own guard: a sibling must never be able to release another output's
-    /// registration.
+    /// Clones of the job guard share the same tracked file map. Before releasing
+    /// its own per-output temporary guard, the merger hands its files over to this
+    /// job guard so every written file stays registered across the hand-off.
     fn with_output_guard(mut self, guard: Option<UncommittedSsts>) -> Self {
         self.output_guard = guard;
         self
@@ -1342,9 +1343,6 @@ impl<M: SstMerger> DefaultCompactor<M> {
                     self.cancel_token.clone(),
                 )
                 .await?;
-            if let Some(uncommitted) = &self.uncommitted {
-                uncommitted.track(&infos);
-            }
             result.files_to_add.extend(files);
             result.sst_infos.extend(infos);
         }
@@ -1425,18 +1423,14 @@ where
             let uncommitted = self.uncommitted.clone();
             let cancellation = self.cancel_token.clone();
             let fut = async move {
-                let result = merger
+                merger
                     .merge_single_output(
                         context.with_output_guard(uncommitted.clone()),
                         output,
                         write_opts,
                         cancellation,
                     )
-                    .await;
-                if let (Some(uncommitted), Ok((_, infos))) = (&uncommitted, &result) {
-                    uncommitted.track(infos);
-                }
-                result
+                    .await
             };
             tasks.push((inputs_to_remove, fut));
         }
@@ -3014,17 +3008,15 @@ mod tests {
         assert_eq!(0, calls.load(Ordering::SeqCst));
     }
 
-    /// The merger hands its outputs to the job guard before it releases its own protection, so a
-    /// written artifact stays registered across the whole hand-off.
+    /// The merger hands real Parquet outputs to the job guard before it releases
+    /// its own protection, so a written artifact stays registered across the hand-off.
     #[tokio::test]
-    async fn test_default_merger_hands_output_to_the_job_guard_before_release() {
+    async fn test_default_merger_hands_parquet_output_to_the_job_guard_before_release() {
         use store_api::region_engine::RegionEngine;
         use store_api::region_request::RegionRequest;
 
-        use crate::test_util::sst_util::new_sparse_primary_key;
-        use crate::test_util::{
-            TestEnv, flush_region, sparse_metric_create_request, sparse_metric_put,
-        };
+        use crate::test_util::{CreateRequestBuilder, TestEnv, build_rows, put_rows, rows_schema};
+        use api::v1::Rows;
 
         let mut env = TestEnv::new().await;
         let config = MitoConfig {
@@ -3033,31 +3025,33 @@ mod tests {
         };
         let engine = env.create_engine(config.clone()).await;
         let region_id = RegionId::new(1, 1);
-        let mut request = sparse_metric_create_request("narthex");
-        // Keep the rows in memtables so each flush leaves one Narthex artifact.
-        for (key, value) in [
-            ("memtable.bulk.encode_row_threshold", "1000"),
-            ("memtable.bulk.encode_bytes_threshold", "1000000"),
-        ] {
-            request.options.insert(key.into(), value.into());
-        }
+        let request = CreateRequestBuilder::new().build();
+        let schema = rows_schema(&request);
         engine
             .handle_request(region_id, RegionRequest::Create(request))
             .await
             .unwrap();
-        for tag in ["a", "b"] {
-            let region = engine.get_region(region_id).unwrap();
-            let key = new_sparse_primary_key(&[tag], &region.metadata(), 42, 7);
-            engine
-                .handle_request(region_id, sparse_metric_put(key, 1, Some(1.0)))
-                .await
-                .unwrap();
-            flush_region(&engine, region_id, None).await;
+        for start in [0, 2] {
+            put_rows(
+                &engine,
+                region_id,
+                Rows {
+                    schema: schema.clone(),
+                    rows: build_rows(start, start + 2),
+                },
+            )
+            .await;
+            crate::test_util::flush_region(&engine, region_id, None).await;
         }
         let region = engine.get_region(region_id).unwrap();
         let version = region.version();
         let inputs: Vec<_> = version.ssts.levels()[0].files().cloned().collect();
         assert_eq!(2, inputs.len());
+        assert!(
+            inputs
+                .iter()
+                .all(|file| matches!(file.meta_ref().format, FileFormat::Parquet))
+        );
         let registry = region.manifest_ctx.write_guard_registry.clone();
         let baseline_releases = registry.final_releases();
         let job = UncommittedSsts::new(
@@ -3083,7 +3077,7 @@ mod tests {
                 Default::default(),
             )),
             existing_index_inputs: None,
-            narthex: true,
+            narthex: false,
             output_guard: Some(job.clone()),
             #[cfg(feature = "enterprise")]
             cache_window_start: None,
@@ -3111,8 +3105,8 @@ mod tests {
         assert!(
             infos
                 .iter()
-                .all(|info| matches!(&info.format, FileFormat::NarthexSamples(_))),
-            "the hand-off must be observed on a guarded artifact"
+                .all(|info| matches!(&info.format, FileFormat::Parquet)),
+            "the hand-off must be observed on a real Parquet output"
         );
         assert_eq!(
             infos.len(),
@@ -3126,127 +3120,32 @@ mod tests {
         );
         for info in &infos {
             assert!(registry.is_registered(info.file_id));
+            let file = files
+                .iter()
+                .find(|file| file.file_id == info.file_id)
+                .unwrap();
+            assert!(
+                region
+                    .access_layer
+                    .object_store()
+                    .exists(&file.file_path(
+                        region.access_layer.table_dir(),
+                        region.access_layer.path_type(),
+                    ))
+                    .await
+                    .unwrap(),
+                "the observed ID belongs to a real writer output"
+            );
         }
 
         job.disarm_cleanup();
         assert_eq!(
             infos.len() + baseline_releases,
             registry.final_releases(),
-            "every artifact ends with a single release after the job disarms"
+            "every output ends with a single release after the job disarms"
         );
         for info in &infos {
             assert!(!registry.is_registered(info.file_id));
         }
-    }
-
-    /// An existing alternate merger that returns its output unguarded: the compactor must attach
-    /// the job guard to its context and track what the merger returns.
-    #[derive(Clone, Default)]
-    struct GuardedMerger {
-        calls: Arc<Mutex<Vec<(bool, FileId)>>>,
-    }
-
-    #[async_trait::async_trait]
-    impl SstMerger for GuardedMerger {
-        async fn merge_single_output(
-            &self,
-            context: CompactionContext,
-            _output: CompactionOutput,
-            _write_opts: WriteOptions,
-            _cancellation: CancellationToken,
-        ) -> Result<(Vec<FileMeta>, Vec<SstInfo>)> {
-            let file_id = FileId::random();
-            self.calls
-                .lock()
-                .unwrap()
-                .push((context.output_guard.is_some(), file_id));
-            Ok((
-                vec![FileMeta {
-                    region_id: context.region_id,
-                    file_id,
-                    ..Default::default()
-                }],
-                vec![SstInfo {
-                    file_id,
-                    file_size: 1,
-                    format: FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
-                        parts: Default::default(),
-                    })),
-                    ..Default::default()
-                }],
-            ))
-        }
-    }
-
-    /// Both local compaction paths must attach the job guard to the merger and track the files it
-    /// returns, so an alternate merger that guards nothing is still owned by the job.
-    #[rstest::rstest]
-    #[tokio::test]
-    async fn test_local_compaction_hands_outputs_over_to_the_job_guard(
-        #[values(false, true)] merge_unit: bool,
-        #[values(false, true)] job_tracks: bool,
-    ) {
-        let region = new_test_compaction_region().await;
-        let registry = region.manifest_ctx.write_guard_registry.clone();
-        let job = UncommittedSsts::new(region.region_id, region.access_layer.clone(), None)
-            .with_write_guard(registry.clone());
-        let merger = GuardedMerger::default();
-        let compactor = DefaultCompactor {
-            merger: merger.clone(),
-            cancel_token: CancellationToken::new(),
-            uncommitted: job_tracks.then(|| job.clone()),
-        };
-        let picker_output = PickerOutput {
-            outputs: vec![CompactionOutput {
-                output_level: 1,
-                inputs: vec![new_file_handle(dummy_file_meta())],
-                filter_deleted: false,
-                flushed_sequence: 0,
-                output_time_range: None,
-            }],
-            ..Default::default()
-        };
-        if merge_unit {
-            let context = CompactionContext::try_from(&region).unwrap();
-            let unit = CompactionUnit::from_picker(picker_output)
-                .unwrap()
-                .pop()
-                .unwrap();
-            compactor.merge_unit(&context, &unit).await.unwrap();
-        } else {
-            compactor.merge_ssts(&region, picker_output).await.unwrap();
-        }
-
-        let calls = merger.calls.lock().unwrap();
-        assert_eq!(1, calls.len(), "the single output is merged once");
-        let (saw_output_guard, file_id) = calls[0];
-        drop(calls);
-        assert_eq!(
-            job_tracks, saw_output_guard,
-            "the guard reaches the merger only for a job that tracks outputs"
-        );
-        assert_eq!(
-            usize::from(job_tracks),
-            job.num_tracked_files(),
-            "the caller tracks the file the merger returned unguarded"
-        );
-        assert_eq!(
-            job_tracks,
-            registry.is_registered(file_id),
-            "a tracked output stays registered after the merge returns"
-        );
-        assert_eq!(
-            0,
-            registry.final_releases(),
-            "tracking a returned file must not release it"
-        );
-
-        job.disarm_cleanup();
-        assert_eq!(
-            usize::from(job_tracks),
-            registry.final_releases(),
-            "the job releases each output it tracked exactly once"
-        );
-        assert!(!registry.is_registered(file_id));
     }
 }

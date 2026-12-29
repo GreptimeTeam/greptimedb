@@ -111,14 +111,14 @@ fn narthex_object_dir<'a>(region_dir: &str, file_id: FileId, path: &'a str) -> O
     is_canonical.then_some(parent)
 }
 
-/// Returns true if the entry belongs to a registered Narthex artifact or Puffin index.
+/// Returns true if the entry belongs to a registered unpublished file ID.
 fn is_write_guarded_entry(entry: &Entry, active_ids: &HashSet<FileId>) -> bool {
     if let Some(file_id) = location::parse_narthex_file_id(entry.path()) {
         return active_ids.contains(&file_id);
     }
     matches!(
         location::parse_sst_object_path(entry.name()),
-        Ok((file_id, SstObjectType::Puffin(_))) if active_ids.contains(&file_id)
+        Ok((file_id, _)) if active_ids.contains(&file_id)
     )
 }
 
@@ -747,6 +747,14 @@ impl LocalGcWorker {
         let snapshot_changed = !deletable_files.is_empty()
             && if let (Some(region), Some(snapshot)) = (&region, &manifest) {
                 Self::snapshot_changed(region, snapshot.manifest_version).await
+                    || self.full_file_listing
+                        && region
+                            .manifest_ctx
+                            .manifest_manager
+                            .read()
+                            .await
+                            .committed_manifest_if_certain()
+                            .is_none()
             } else {
                 false
             };
@@ -845,9 +853,13 @@ impl LocalGcWorker {
 
     async fn snapshot_changed(region: &MitoRegionRef, version: ManifestVersion) -> bool {
         let manager = region.manifest_ctx.manifest_manager.read().await;
-        manager
-            .committed_manifest_if_certain()
-            .is_none_or(|committed| committed.manifest_version != version)
+        // Fast GC only uses files tracked by the installed manifest, so an
+        // uncertain response flag alone does not change that snapshot. A stopped
+        // manager, on the other hand, may hide a newer manifest on storage or a
+        // region being removed. Full listings have already required a certain
+        // manifest before they reach this recheck.
+        manager.is_stopped()
+            || manager.manifest().manifest_version != version
             || !matches!(region.state(), RegionState::Leader(_))
     }
 

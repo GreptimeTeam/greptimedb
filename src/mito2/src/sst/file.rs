@@ -1401,11 +1401,11 @@ enum UncommittedFormat {
 
 struct UncommittedFile {
     format: UncommittedFormat,
-    /// The Narthex artifact registration held while this job owns the entry.
+    /// The file ID registration held while this job owns the entry.
     write_guard: Option<WriteGuardToken>,
 }
 
-/// Records an entry, registering a Narthex artifact only when this job does not already hold it.
+/// Records an entry, registering its file ID only when this job does not already hold it.
 fn set_uncommitted_format(
     files: &mut HashMap<FileId, UncommittedFile>,
     registry: Option<&WriteGuardRegistry>,
@@ -1414,15 +1414,12 @@ fn set_uncommitted_format(
 ) {
     if let Some(file) = files.get_mut(&file_id) {
         file.format = format;
-        if file.write_guard.is_none() && matches!(format, UncommittedFormat::Narthex { .. }) {
+        if file.write_guard.is_none() {
             file.write_guard = registry.map(|registry| registry.guard(file_id));
         }
         return;
     }
-    let write_guard = match format {
-        UncommittedFormat::Narthex { .. } => registry.map(|registry| registry.guard(file_id)),
-        UncommittedFormat::Parquet { .. } => None,
-    };
+    let write_guard = registry.map(|registry| registry.guard(file_id));
     files.insert(
         file_id,
         UncommittedFile {
@@ -1447,7 +1444,7 @@ pub(crate) struct UncommittedSsts {
     series_index_records: Arc<Mutex<HashMap<FileId, NarthexFlushOutputsHandle>>>,
     access_layer: AccessLayerRef,
     cache_manager: Option<CacheManagerRef>,
-    /// The region registry that GC reads to keep this job's Narthex artifacts.
+    /// The region registry that GC reads to keep this job's unpublished files.
     write_guard: Option<WriteGuardRegistry>,
 }
 
@@ -1492,7 +1489,7 @@ impl UncommittedSsts {
         }
     }
 
-    /// Lets GC see this job's Narthex artifacts and their same-ID Puffin indexes.
+    /// Lets GC see this job's unpublished files and their same-ID Puffin indexes.
     pub(crate) fn with_write_guard(mut self, write_guard: WriteGuardRegistry) -> Self {
         self.write_guard = Some(write_guard);
         self
@@ -1502,7 +1499,7 @@ impl UncommittedSsts {
         self.write_guard.as_ref()
     }
 
-    /// Records `format` for `file_id`, keeping at most one Narthex registration per job.
+    /// Records `format` for `file_id`, keeping at most one registration per job.
     fn set_format(&self, file_id: FileId, format: UncommittedFormat) {
         let mut files = self.files.lock().unwrap();
         set_uncommitted_format(&mut files, self.write_guard.as_ref(), file_id, format);
