@@ -14,14 +14,14 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use common_telemetry::{error, info, warn};
 use common_time::Timestamp;
 use deadpool_postgres::{Manager, Pool};
 use snafu::{OptionExt, ResultExt, ensure};
 use tokio::sync::{RwLock, broadcast};
-use tokio::time::MissedTickBehavior;
+use tokio::time::{Instant, MissedTickBehavior};
 use tokio_postgres::Row;
 use tokio_postgres::types::ToSql;
 
@@ -383,15 +383,7 @@ impl Election for PgElection {
     type Leader = LeaderValue;
 
     fn is_leader(&self) -> bool {
-        if !self.is_leader.load(Ordering::Acquire) {
-            return false;
-        }
-        if !self.leader_deadline.expired() {
-            return true;
-        }
-        warn!("Leader lease was not renewed before the local deadline, stepping down");
-        self.notify_step_down();
-        false
+        self.leader_deadline.holds(&self.is_leader)
     }
 
     fn in_leader_infancy(&self) -> bool {
@@ -459,25 +451,13 @@ impl Election for PgElection {
         Ok(valid_candidates)
     }
 
-    /// Attempts to acquire leadership by executing a campaign. This function continuously checks
-    /// if the current instance can become the leader by acquiring an advisory lock in the PostgreSQL database.
-    ///
-    /// The function operates in a loop, where it:
-    ///
-    /// 1. Waits for a predefined interval before attempting to acquire the lock again.
-    /// 2. Executes the `CAMPAIGN` SQL query to try to acquire the advisory lock.
-    /// 3. Checks the result of the query:
-    ///    - If the lock is successfully acquired (result is true), it calls the `leader_action` method
-    ///      to perform actions as the leader.
-    ///    - If the lock is not acquired (result is false), it calls the `follower_action` method
-    ///      to perform actions as a follower.
     async fn campaign(&self) -> Result<()> {
         tokio::select! {
             result = self.campaign_rounds() => result,
             never = watch_leader_deadline(
                 &self.leader_deadline,
-                || self.is_leader(),
-                self.meta_lease_ttl / 2,
+                &self.is_leader,
+                || self.notify_step_down(),
             ) => match never {},
         }
     }
@@ -485,9 +465,7 @@ impl Election for PgElection {
     async fn reset_campaign(&self) {
         info!("Resetting campaign");
         if self.is_leader.load(Ordering::Relaxed) {
-            if let Err(err) = self.step_down_without_lock().await {
-                error!(err; "Failed to step down without lock");
-            }
+            self.notify_step_down();
             info!("Step down without lock successfully, due to reset campaign");
         }
         if let Err(err) = self.pg_client.write().await.reset_client().await {
@@ -519,6 +497,18 @@ impl Election for PgElection {
 }
 
 impl PgElection {
+    /// Attempts to acquire leadership by executing a campaign. This function continuously checks
+    /// if the current instance can become the leader by acquiring an advisory lock in the PostgreSQL database.
+    ///
+    /// The function operates in a loop, where it:
+    ///
+    /// 1. Waits for a predefined interval before attempting to acquire the lock again.
+    /// 2. Executes the `CAMPAIGN` SQL query to try to acquire the advisory lock.
+    /// 3. Checks the result of the query:
+    ///    - If the lock is successfully acquired (result is true), it calls the `leader_action` method
+    ///      to perform actions as the leader.
+    ///    - If the lock is not acquired (result is false), it calls the `follower_action` method
+    ///      to perform actions as a follower.
     async fn campaign_rounds(&self) -> Result<()> {
         let mut keep_alive_interval = tokio::time::interval(self.meta_lease_ttl / 2);
         keep_alive_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -735,12 +725,12 @@ impl PgElection {
                                 self.meta_lease_ttl,
                             )
                             .await?;
-                            self.leader_deadline
-                                .renewed(sent_at, self.meta_lease_ttl.as_secs());
-                            // `is_leader()` may have passed the old deadline during the write.
-                            if !self.is_leader.load(Ordering::Acquire) {
-                                self.notify_elected();
-                            }
+                            self.leader_deadline.renewed(
+                                sent_at,
+                                self.meta_lease_ttl.as_secs(),
+                                &self.is_leader,
+                                || self.notify_elected(),
+                            );
                         }
                         // Case 1.2
                         (true, false) => {
@@ -783,7 +773,7 @@ impl PgElection {
         let key = self.election_key();
         // Case 1
         if self.is_leader.load(Ordering::Acquire) {
-            self.step_down_without_lock().await?;
+            self.notify_step_down();
         }
         let lease = self
             .get_value_with_lease(&key)
@@ -824,12 +814,8 @@ impl PgElection {
         Ok(())
     }
 
-    /// Still consider itself as the leader locally but failed to acquire the lock. Step down without deleting the key.
-    async fn step_down_without_lock(&self) -> Result<()> {
-        self.notify_step_down();
-        Ok(())
-    }
-
+    /// Steps down without deleting the key, for a node that still considers itself the
+    /// leader but does not hold the lock or let its lease pass the local deadline.
     fn notify_step_down(&self) {
         let key = self.election_key().into_bytes();
         let leader_key = RdsLeaderKey {
@@ -865,9 +851,12 @@ impl PgElection {
         let sent_at = Instant::now();
         self.put_value_with_lease(&key, &self.leader_value, self.meta_lease_ttl)
             .await?;
-        self.leader_deadline
-            .renewed(sent_at, self.meta_lease_ttl.as_secs());
-        self.notify_elected();
+        self.leader_deadline.renewed(
+            sent_at,
+            self.meta_lease_ttl.as_secs(),
+            &self.is_leader,
+            || self.notify_elected(),
+        );
         Ok(())
     }
 
@@ -1215,7 +1204,7 @@ mod tests {
             _ => panic!("Expected LeaderChangeMessage::Elected"),
         }
 
-        leader_pg_election.step_down_without_lock().await.unwrap();
+        leader_pg_election.notify_step_down();
         let lease = leader_pg_election
             .get_value_with_lease(&leader_pg_election.election_key())
             .await
@@ -1994,21 +1983,17 @@ mod tests {
         assert!(election.is_leader());
         assert_matches!(rx.try_recv(), Err(broadcast::error::TryRecvError::Empty));
 
-        // No renewal: the node still holds the lock, but must stop acting as the leader
-        // before its lease expires on the server.
+        // No renewal: the node still holds the lock, but stops acting as the leader. Readers
+        // neither change the flag nor announce the step-down.
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert!(!election.is_leader());
-        assert_matches!(rx.recv().await, Ok(LeaderChangeMessage::StepDown(_)));
-        let lease = election
-            .get_value_with_lease(&election.election_key())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(lease.leader_value, leader_value);
+        assert!(election.is_leader.load(Ordering::Acquire));
+        assert_matches!(rx.try_recv(), Err(broadcast::error::TryRecvError::Empty));
 
-        // The next round still holds the lock and takes the leadership back.
+        // The next round finds the lease expired and steps down.
         election.leader_action().await.unwrap();
-        assert!(election.is_leader());
+        assert_matches!(rx.recv().await, Ok(LeaderChangeMessage::StepDown(_)));
+        assert!(!election.is_leader.load(Ordering::Acquire));
 
         drop_table(&election, table_name).await;
     }
