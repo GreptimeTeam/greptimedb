@@ -35,7 +35,7 @@ use common_recordbatch::filter::MetadataFilter;
 use common_telemetry::{error, info, warn};
 use common_time::timestamp::TimeUnit;
 use datafusion_common::ScalarValue;
-use futures::stream::{BoxStream, StreamExt};
+use futures::stream::BoxStream;
 use partition::expr::PartitionExpr;
 use snafu::{OptionExt, ResultExt, ensure};
 pub(crate) use state::{LeaderMode, RegionOperation, WriteAdmission};
@@ -53,7 +53,7 @@ use store_api::region_engine::{
 };
 use store_api::region_info::RegionInfoEntry;
 use store_api::region_request::{PathType, StagingPartitionDirective};
-use store_api::sst_entry::{self, ManifestSstEntry};
+use store_api::sst_entry::{self, IndexMetaEntry, ManifestSstEntry};
 use store_api::storage::{FileId, RegionId, SequenceNumber};
 use tokio::sync::RwLockWriteGuard;
 use tokio_util::sync::CancellationToken;
@@ -83,7 +83,10 @@ use crate::region::options::RegionOptions;
 use crate::region::state::{AtomicRegionState, RoleTransition};
 use crate::region::version::{NEW_REGION_IMPORT_SEQUENCE, VersionControlRef, VersionRef};
 use crate::request::{OnFailure, OptionOutputTx};
-use crate::sst::file::{FileHandle, FileMeta, FileMetaRef, FileTimeRange, RegionFileId, overlaps};
+use crate::sst::file::{
+    FileFormat, FileHandle, FileMeta, FileMetaRef, FileTimeRange, RegionFileId, overlaps,
+};
+use crate::sst::file_map::FileMap;
 use crate::sst::file_metadata::FileMetadataInternerRef;
 use crate::sst::file_purger::FilePurgerRef;
 use crate::sst::location::index_file_path;
@@ -1517,8 +1520,85 @@ impl MitoRegion {
         }
     }
 
+    /// Takes both snapshots under the same lock. A region that left staging
+    /// without a commit can still hold staged files.
+    async fn inspection_manifests(&self) -> (Arc<RegionManifest>, Option<Arc<RegionManifest>>) {
+        let manager = self.manifest_ctx.manifest_manager.read().await;
+        (
+            manager.manifest(),
+            manager
+                .staging_manifest()
+                .filter(|_| self.in_staging_session()),
+        )
+    }
+
+    /// Collects Puffin owners for blob inspection and complete series index
+    /// rows from one snapshot. Narthex needs no object reads.
+    pub(crate) async fn manifest_indexes(
+        &self,
+        node_id: Option<u64>,
+    ) -> (Vec<FileMetaRef>, Vec<IndexMetaEntry>) {
+        let (manifest, staging) = self.inspection_manifests().await;
+        let mut puffin_files = Vec::new();
+        let files = inspection_files(&manifest.files, staging.as_ref().map(|s| &s.files));
+        for (i, file) in files.enumerate() {
+            if i > 0 && i % 1024 == 0 {
+                tokio::task::yield_now().await;
+            }
+            if file.index_file_size > 0 {
+                puffin_files.push(file.clone());
+            }
+        }
+
+        let region_id = self.region_id;
+        let mut series = Vec::new();
+        let indexes = inspection_files(
+            &manifest.series_indexes,
+            staging.as_ref().map(|s| &s.series_indexes),
+        );
+        for (i, file) in indexes.enumerate() {
+            if i > 0 && i % 1024 == 0 {
+                tokio::task::yield_now().await;
+            }
+            let FileFormat::NarthexSeriesIndex(index) = &file.format else {
+                continue;
+            };
+            let owner = self.access_layer.build_region_dir(file.region_id);
+            series.push(IndexMetaEntry {
+                table_dir: self.table_dir().to_string(),
+                index_file_path: crate::sst::location::narthex_series_index_dir(
+                    &owner,
+                    file.file_id,
+                ),
+                region_id,
+                table_id: region_id.table_id(),
+                region_number: region_id.region_number(),
+                region_group: region_id.region_group(),
+                region_sequence: region_id.region_sequence(),
+                file_id: file.file_id.to_string(),
+                index_file_size: Some(file.file_size),
+                index_type: "narthex_series".to_string(),
+                target_type: "region".to_string(),
+                target_key: region_id.as_u64().to_string(),
+                target_json: serde_json::json!({"region": region_id.as_u64()}).to_string(),
+                blob_size: None,
+                meta_json: Some(
+                    serde_json::json!({"catalog_tail_size": index.catalog_tail_size}).to_string(),
+                ),
+                node_id,
+                min_ts: file.time_range.0,
+                max_ts: file.time_range.1,
+                num_parts: index.parts.len() as u64,
+                num_series: Some(file.num_series),
+            });
+        }
+        (puffin_files, series)
+    }
+
     /// Returns the SST entries of the region.
+    #[cfg(test)]
     pub(crate) async fn manifest_sst_entries(&self) -> Vec<ManifestSstEntry> {
+        use futures::StreamExt;
         self.manifest_sst_stream(MetadataFilter::default(), ManifestSstProjection::new(None))
             .collect()
             .await
@@ -1535,32 +1615,32 @@ impl MitoRegion {
             let table_dir = self.table_dir();
             let path_type = self.access_layer.path_type();
             let visible_files = self.manifest_visible_file_ids(projection);
-            let (manifest, staging) = {
-                let manager = self.manifest_ctx.manifest_manager.read().await;
-                (manager.manifest(), manager.staging_manifest())
-            };
-            // A region that left staging without a commit may still hold its staged files.
-            let staging = staging.filter(|_| self.in_staging_session());
-            let normal_files = manifest.files.values().map(|meta| (false, meta));
-            let staging_files = staging.iter().flat_map(|s| s.files.values()).map(|meta| (true, meta));
-            for (index, (is_staging, meta)) in normal_files.chain(staging_files).enumerate() {
+            let (manifest, staging) = self.inspection_manifests().await;
+            let files = inspection_files(&manifest.files, staging.as_ref().map(|s| &s.files));
+            for (index, meta) in files.enumerate() {
                 // A selective filter may otherwise traverse millions of files in
                 // a single poll without yielding any rows.
                 if index > 0 && index % 1024 == 0 {
                     tokio::task::yield_now().await;
                 }
-                if !is_staging && staging.as_ref().is_some_and(|s| s.files.contains_key(&meta.file_id)) {
-                    continue;
-                }
                 if !manifest_file_matches(meta, &filters) {
                     continue;
                 }
-                // Paths describe the creating region, not the referring region.
-                // Construct them only when a path predicate or projection needs them.
+                let (file_format, num_parts) = match &meta.format {
+                    FileFormat::Parquet => ("parquet", 1),
+                    FileFormat::NarthexSamples(samples) => ("narthex", samples.parts.len() as u64),
+                    FileFormat::NarthexSeriesIndex(_) => continue,
+                };
+                // Resolve paths lazily against the physical owner after repartition.
+                let path = || match &meta.format {
+                    FileFormat::Parquet => meta.file_path(table_dir, path_type),
+                    _ => crate::sst::location::narthex_samples_dir(
+                        &self.access_layer.build_region_dir(meta.region_id), meta.file_id),
+                };
                 let file_path = OnceCell::new();
                 if !filters.matches(|column| match column {
                     sst_entry::FILE_PATH => Some(file_path.get_or_init(|| {
-                        ScalarValue::Utf8(Some(meta.file_path(table_dir, path_type)))
+                        ScalarValue::Utf8(Some(path()))
                     })),
                     _ => None,
                 }) {
@@ -1583,7 +1663,7 @@ impl MitoRegion {
                 let file_path = if projection.file_path {
                     match file_path.into_inner() {
                         Some(ScalarValue::Utf8(Some(path))) => path,
-                        _ => meta.file_path(table_dir, path_type),
+                        _ => path(),
                     }
                 } else {
                     String::new()
@@ -1599,6 +1679,8 @@ impl MitoRegion {
                     index_version,
                     level: meta.level,
                     file_path,
+                    file_format: if projection.file_format { file_format.to_string() } else { String::new() },
+                    num_parts,
                     file_size: meta.file_size,
                     max_row_group_uncompressed_size: meta.max_row_group_uncompressed_size,
                     index_file_path,
@@ -1664,7 +1746,7 @@ impl MitoRegion {
     ///
     /// In a staging session (e.g. during region copy/migration), the authoritative live file set
     /// lives in the staging manifest, so this method merges both — matching the semantics of
-    /// [`manifest_sst_entries`]. Outside a session it ignores staged files, since a region that
+    /// [Self::manifest_sst_stream]. Outside a session it ignores staged files, since a region that
     /// left staging may still hold them.
     pub async fn all_manifest_files(&self) -> (Vec<FileMeta>, ManifestVersion) {
         let manifest = self.manifest_ctx.manifest().await;
@@ -3963,6 +4045,17 @@ pub fn parse_partition_expr(partition_expr_str: Option<&str>) -> Result<Option<P
     }
 }
 
+/// Staged entries replace normal entries with the same file ID.
+fn inspection_files<'a>(
+    files: &'a FileMap<FileMetaRef>,
+    staged: Option<&'a FileMap<FileMetaRef>>,
+) -> impl Iterator<Item = &'a FileMetaRef> {
+    files
+        .values()
+        .filter(move |file| !staged.is_some_and(|s| s.contains_key(&file.file_id)))
+        .chain(staged.into_iter().flat_map(|s| s.values()))
+}
+
 /// Columns requiring allocations or snapshots during an inspection scan.
 #[derive(Clone, Copy)]
 pub(crate) struct ManifestSstProjection {
@@ -3970,6 +4063,7 @@ pub(crate) struct ManifestSstProjection {
     table_dir: bool,
     file_id: bool,
     file_path: bool,
+    file_format: bool,
     index_file_path: bool,
     partition_expr: bool,
     primary_key_min: bool,
@@ -3995,6 +4089,7 @@ impl ManifestSstProjection {
             table_dir: included(sst_entry::TABLE_DIR),
             file_id: included(sst_entry::FILE_ID),
             file_path: included(sst_entry::FILE_PATH),
+            file_format: included(sst_entry::FILE_FORMAT),
             index_file_path: included(sst_entry::INDEX_FILE_PATH),
             partition_expr: included(sst_entry::PARTITION_EXPR),
             primary_key_min: included(sst_entry::PRIMARY_KEY_MIN),
@@ -4414,18 +4509,18 @@ mod tests {
             &region.access_layer.build_region_dir(region.region_id),
             id,
         );
-        let path = crate::sst::location::narthex_part_path(&dir, 0, "samples");
+
         let mut edit = empty_edit();
         edit.files_to_add.push(
             FileMeta {
                 file_id: id,
                 region_id: region.region_id,
-                file_size: 2,
+                file_size: 4,
                 format: FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
                     parts: smallvec::smallvec![NarthexSamplePartMeta {
                         file_size: 2,
                         tail_size: 1
-                    }],
+                    }; 2],
                 })),
                 ..Default::default()
             }
@@ -4445,10 +4540,14 @@ mod tests {
 
         for filters in [
             MetadataFilter::new(&[]),
-            MetadataFilter::new(&[col("file_path").eq(lit(path.as_str()))]),
+            MetadataFilter::new(&[col("file_path").eq(lit(dir.as_str()))]),
         ] {
             let mut stream = region.manifest_sst_stream(filters, ManifestSstProjection::new(None));
-            assert_eq!(stream.next().await.unwrap().file_path, path);
+            let entry = stream.next().await.unwrap();
+            assert_eq!(entry.file_path, dir);
+            assert_eq!(entry.num_parts, 2);
+            assert_eq!(entry.file_size, 4);
+            assert_eq!(entry.file_format, "narthex");
             assert!(stream.next().await.is_none());
         }
     }

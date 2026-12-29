@@ -44,6 +44,8 @@ pub const FILE_ID: &str = "file_id";
 pub const INDEX_VERSION: &str = "index_version";
 pub const LEVEL: &str = "level";
 pub const FILE_PATH: &str = "file_path";
+pub const FILE_FORMAT: &str = "file_format";
+pub const NUM_PARTS: &str = "num_parts";
 pub const FILE_SIZE: &str = "file_size";
 pub const INDEX_FILE_PATH: &str = "index_file_path";
 pub const INDEX_FILE_SIZE: &str = "index_file_size";
@@ -102,7 +104,7 @@ pub struct ManifestSstEntry {
     pub index_version: u64,
     /// SST level.
     pub level: u8,
-    /// Full path of the SST file in object store.
+    /// Object path for Parquet or UUID directory for Narthex samples.
     pub file_path: String,
     /// File size in bytes.
     pub file_size: u64,
@@ -136,6 +138,10 @@ pub struct ManifestSstEntry {
     pub primary_key_min: Option<Bytes>,
     /// Maximum encoded primary key in the SST.
     pub primary_key_max: Option<Bytes>,
+    /// Storage format of this logical SST.
+    pub file_format: String,
+    /// Number of physical objects in the SST.
+    pub num_parts: u64,
 }
 
 impl ManifestSstEntry {
@@ -173,6 +179,8 @@ impl ManifestSstEntry {
                 false,
             ),
             ColumnSchema::new(PARTITION_EXPR, Ty::string_datatype(), true),
+            ColumnSchema::new(FILE_FORMAT, Ty::string_datatype(), false),
+            ColumnSchema::new(NUM_PARTS, Ty::uint64_datatype(), false),
         ]))
     }
 
@@ -282,20 +290,8 @@ impl ManifestSstBatchBuilder {
                 NUM_SERIES => {
                     Arc::new(UInt64Array::from_iter(entries.iter().map(|e| e.num_series)))
                 }
-                MIN_TS => Arc::new(TimestampNanosecondArray::from_iter(entries.iter().map(
-                    |e| {
-                        e.min_ts
-                            .convert_to(TimeUnit::Nanosecond)
-                            .map(|ts| ts.value())
-                    },
-                ))),
-                MAX_TS => Arc::new(TimestampNanosecondArray::from_iter(entries.iter().map(
-                    |e| {
-                        e.max_ts
-                            .convert_to(TimeUnit::Nanosecond)
-                            .map(|ts| ts.value())
-                    },
-                ))),
+                MIN_TS => timestamp_array(entries.iter().map(|e| e.min_ts)),
+                MAX_TS => timestamp_array(entries.iter().map(|e| e.max_ts)),
                 SEQUENCE => Arc::new(UInt64Array::from_iter(entries.iter().map(|e| e.sequence))),
                 ORIGIN_REGION_ID => Arc::new(UInt64Array::from_iter_values(
                     entries.iter().map(|e| e.origin_region_id.as_u64()),
@@ -312,6 +308,12 @@ impl ManifestSstBatchBuilder {
                 )),
                 MAX_ROW_GROUP_UNCOMPRESSED_SIZE => Arc::new(UInt64Array::from_iter_values(
                     entries.iter().map(|e| e.max_row_group_uncompressed_size),
+                )),
+                FILE_FORMAT => Arc::new(StringArray::from_iter_values(
+                    entries.iter().map(|e| e.file_format.as_str()),
+                )),
+                NUM_PARTS => Arc::new(UInt64Array::from_iter_values(
+                    entries.iter().map(|e| e.num_parts),
                 )),
                 PARTITION_EXPR => Arc::new(StringArray::from_iter(
                     entries.iter().map(|e| e.partition_expr.as_ref()),
@@ -396,12 +398,18 @@ impl StorageSstEntry {
     }
 }
 
-/// An entry describing puffin index metadata for inspection.
+fn timestamp_array(values: impl Iterator<Item = Timestamp>) -> ArrayRef {
+    Arc::new(TimestampNanosecondArray::from_iter(values.map(|ts| {
+        ts.convert_to(TimeUnit::Nanosecond).map(|ts| ts.value())
+    })))
+}
+
+/// One Puffin index target or one independently managed Narthex series index.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PuffinIndexMetaEntry {
+pub struct IndexMetaEntry {
     /// The table directory this index belongs to.
     pub table_dir: String,
-    /// The full path of the index file in object store.
+    /// Puffin object path or Narthex series UUID directory.
     pub index_file_path: String,
     /// The region id referencing the index file.
     pub region_id: RegionId,
@@ -417,7 +425,7 @@ pub struct PuffinIndexMetaEntry {
     pub file_id: String,
     /// Size of the index file in object store (if available).
     pub index_file_size: Option<u64>,
-    /// Logical index type (`bloom_filter`, `fulltext_bloom`, `fulltext_inverted`, `fulltext_tantivy`, `inverted`).
+    /// Logical index type (`narthex_series`, `bloom_filter`, `fulltext_bloom`, `fulltext_inverted`, `fulltext_tantivy`, `inverted`).
     pub index_type: String,
     /// Target type (`column`, ...).
     pub target_type: String,
@@ -425,16 +433,24 @@ pub struct PuffinIndexMetaEntry {
     pub target_key: String,
     /// Structured JSON describing the target.
     pub target_json: String,
-    /// Size of the blob storing this target.
-    pub blob_size: u64,
+    /// Size of the Puffin blob, absent for Narthex series indexes.
+    pub blob_size: Option<u64>,
     /// Structured JSON describing index-specific metadata (if available).
     pub meta_json: Option<String>,
     /// Node id associated with the index file (if known).
     pub node_id: Option<u64>,
+    /// Inclusive lower bound of the indexed SST or series index.
+    pub min_ts: Timestamp,
+    /// Inclusive upper bound of the indexed SST or series index.
+    pub max_ts: Timestamp,
+    /// Number of physical objects in the index.
+    pub num_parts: u64,
+    /// Number of series in a Narthex series index.
+    pub num_series: Option<u64>,
 }
 
-impl PuffinIndexMetaEntry {
-    /// Returns the schema describing puffin index metadata entries.
+impl IndexMetaEntry {
+    /// Returns the schema describing index metadata entries.
     pub fn schema() -> SchemaRef {
         use datatypes::prelude::ConcreteDataType as Ty;
         Arc::new(Schema::new(vec![
@@ -451,13 +467,17 @@ impl PuffinIndexMetaEntry {
             ColumnSchema::new("target_type", Ty::string_datatype(), false),
             ColumnSchema::new("target_key", Ty::string_datatype(), false),
             ColumnSchema::new("target_json", Ty::string_datatype(), false),
-            ColumnSchema::new("blob_size", Ty::uint64_datatype(), false),
+            ColumnSchema::new("blob_size", Ty::uint64_datatype(), true),
             ColumnSchema::new("meta_json", Ty::string_datatype(), true),
-            ColumnSchema::new("node_id", Ty::uint64_datatype(), true),
+            ColumnSchema::new(NODE_ID, Ty::uint64_datatype(), true),
+            ColumnSchema::new(MIN_TS, Ty::timestamp_nanosecond_datatype(), true),
+            ColumnSchema::new(MAX_TS, Ty::timestamp_nanosecond_datatype(), true),
+            ColumnSchema::new(NUM_PARTS, Ty::uint64_datatype(), false),
+            ColumnSchema::new(NUM_SERIES, Ty::uint64_datatype(), true),
         ]))
     }
 
-    /// Converts a list of puffin index metadata entries to a record batch.
+    /// Converts a list of index metadata entries to a record batch.
     pub fn to_record_batch(entries: &[Self]) -> std::result::Result<DfRecordBatch, ArrowError> {
         let schema = Self::schema();
         let table_dirs = entries.iter().map(|e| e.table_dir.as_str());
@@ -491,20 +511,26 @@ impl PuffinIndexMetaEntry {
             Arc::new(StringArray::from_iter_values(target_types)),
             Arc::new(StringArray::from_iter_values(target_keys)),
             Arc::new(StringArray::from_iter_values(target_jsons)),
-            Arc::new(UInt64Array::from_iter_values(blob_sizes)),
+            Arc::new(UInt64Array::from_iter(blob_sizes)),
             Arc::new(StringArray::from_iter(meta_jsons)),
             Arc::new(UInt64Array::from_iter(node_ids)),
+            timestamp_array(entries.iter().map(|e| e.min_ts)),
+            timestamp_array(entries.iter().map(|e| e.max_ts)),
+            Arc::new(UInt64Array::from_iter_values(
+                entries.iter().map(|e| e.num_parts),
+            )),
+            Arc::new(UInt64Array::from_iter(entries.iter().map(|e| e.num_series))),
         ];
 
         DfRecordBatch::try_new(schema.arrow_schema().clone(), columns)
     }
 
-    /// Reserved internal inspect table name for puffin index metadata.
+    /// Keeps the original Puffin inspection name for rolling upgrades.
     pub fn reserved_table_name_for_inspection() -> &'static str {
         "__inspect/__mito/__puffin_index_meta"
     }
 
-    /// Builds a logical plan for scanning puffin index metadata entries.
+    /// Builds a logical plan for scanning index metadata entries.
     pub fn build_plan(scan_request: ScanRequest) -> Result<LogicalPlan, DataFusionError> {
         inspect::build_plan(
             scan_request,
@@ -569,6 +595,8 @@ mod tests {
                 visible: false,
                 primary_key_min: Some(Bytes::from_static(b"aaa")),
                 primary_key_max: Some(Bytes::from_static(b"zzz")),
+                file_format: "parquet".to_string(),
+                num_parts: 1,
             },
             ManifestSstEntry {
                 table_dir: "tdir2".to_string(),
@@ -597,18 +625,28 @@ mod tests {
                 visible: true,
                 primary_key_min: None,
                 primary_key_max: None,
+                file_format: "parquet".to_string(),
+                num_parts: 1,
             },
         ];
 
         let schema = ManifestSstEntry::schema();
         let batch = ManifestSstEntry::to_record_batch(&entries).unwrap();
-        for projection in [vec![], vec![16, 6, 10], vec![1, 1], (0..26).rev().collect()] {
+        for projection in [
+            vec![],
+            vec![16, 6, 10],
+            vec![1, 1],
+            (0..batch.num_columns()).rev().collect(),
+        ] {
             let projected =
                 ManifestSstEntry::to_projected_record_batch(&entries, Some(&projection)).unwrap();
             assert_eq!(projected, batch.project(&projection).unwrap());
             assert_eq!(projected.num_rows(), entries.len());
         }
-        assert!(ManifestSstEntry::to_projected_record_batch(&entries, Some(&[26])).is_err());
+        assert!(
+            ManifestSstEntry::to_projected_record_batch(&entries, Some(&[batch.num_columns()]))
+                .is_err()
+        );
 
         let projected_schema = Arc::new(batch.schema().project(&[6, 9, 6, 11, 25, 9]).unwrap());
         let builder = ManifestSstBatchBuilder::new(projected_schema.clone());
@@ -656,6 +694,8 @@ mod tests {
             "primary_key_max",
             "max_row_group_uncompressed_size",
             "partition_expr",
+            "file_format",
+            "num_parts",
         ];
         assert_eq!(
             expected_columns,
@@ -942,7 +982,7 @@ mod tests {
     #[test]
     fn test_puffin_index_meta_to_record_batch() {
         let entries = vec![
-            PuffinIndexMetaEntry {
+            IndexMetaEntry {
                 table_dir: "table1".to_string(),
                 index_file_path: "index1".to_string(),
                 region_id: RegionId::with_group_and_seq(10, 0, 20),
@@ -956,11 +996,15 @@ mod tests {
                 target_type: "column".to_string(),
                 target_key: "1".to_string(),
                 target_json: "{\"column\":1}".to_string(),
-                blob_size: 256,
+                blob_size: Some(256),
+                min_ts: Timestamp::new_millisecond(0),
+                max_ts: Timestamp::new_millisecond(100),
+                num_parts: 1,
+                num_series: None,
                 meta_json: Some("{\"bloom\":{}}".to_string()),
                 node_id: Some(42),
             },
-            PuffinIndexMetaEntry {
+            IndexMetaEntry {
                 table_dir: "table2".to_string(),
                 index_file_path: "index2".to_string(),
                 region_id: RegionId::with_group_and_seq(11, 0, 21),
@@ -974,14 +1018,18 @@ mod tests {
                 target_type: "unknown".to_string(),
                 target_key: "legacy".to_string(),
                 target_json: "{}".to_string(),
-                blob_size: 0,
+                blob_size: Some(0),
+                min_ts: Timestamp::new_millisecond(0),
+                max_ts: Timestamp::new_millisecond(100),
+                num_parts: 1,
+                num_series: None,
                 meta_json: None,
                 node_id: None,
             },
         ];
 
-        let schema = PuffinIndexMetaEntry::schema();
-        let batch = PuffinIndexMetaEntry::to_record_batch(&entries).unwrap();
+        let schema = IndexMetaEntry::schema();
+        let batch = IndexMetaEntry::to_record_batch(&entries).unwrap();
 
         assert_eq!(schema.arrow_schema().fields().len(), batch.num_columns());
         assert_eq!(2, batch.num_rows());
