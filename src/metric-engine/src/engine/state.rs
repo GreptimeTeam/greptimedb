@@ -21,9 +21,10 @@ use api::v1::SemanticType;
 use common_time::timestamp::TimeUnit;
 use snafu::OptionExt;
 use store_api::codec::PrimaryKeyEncoding;
-use store_api::metadata::ColumnMetadata;
+use store_api::metadata::{ColumnMetadata, RegionMetadataRef};
 use store_api::storage::RegionId;
 
+use crate::engine::encoded_columns::PhysicalColumnsEncodingCache;
 use crate::engine::options::PhysicalRegionOptions;
 use crate::engine::region_metadata::LogicalColumns;
 use crate::error::{PhysicalRegionNotFoundSnafu, Result};
@@ -36,6 +37,10 @@ pub struct PhysicalRegionState {
     /// paths (e.g. write request verification) can hold a cheap snapshot
     /// instead of deep-cloning the whole map on every row batch.
     physical_columns: Arc<HashMap<String, ColumnMetadata>>,
+    /// Encoding of `physical_columns` for the current immutable metadata
+    /// snapshot, reused by repeated logical CREATEs on this physical region.
+    /// One entry per active physical region; removed with the region state.
+    encoded_physical_columns: Option<PhysicalColumnsEncodingCache>,
     /// Name of the time index column, cached at region load so that the write
     /// path doesn't have to scan `physical_columns` for the timestamp on every
     /// row batch. The time index is fixed at region creation and never
@@ -80,6 +85,7 @@ impl PhysicalRegionState {
         Self {
             logical_regions: HashSet::new(),
             physical_columns: Arc::new(physical_columns),
+            encoded_physical_columns: None,
             time_index_column_name,
             physical_fields: Arc::new(physical_fields),
             primary_key_encoding,
@@ -243,6 +249,41 @@ impl MetricEngineState {
 
     pub fn physical_region_states(&self) -> &HashMap<RegionId, PhysicalRegionState> {
         &self.physical_regions
+    }
+
+    /// Returns the cached column metadata encoding of the physical region if it
+    /// matches the immutable metadata snapshot.
+    pub fn cached_physical_columns_encoding(
+        &self,
+        physical_region_id: RegionId,
+        metadata: &RegionMetadataRef,
+    ) -> Option<Arc<Vec<u8>>> {
+        self.physical_regions
+            .get(&to_data_region_id(physical_region_id))?
+            .encoded_physical_columns
+            .as_ref()?
+            .get(metadata)
+    }
+
+    /// Caches the column metadata encoding of the active physical region. Does
+    /// nothing if the physical region is no longer active.
+    pub fn cache_physical_columns_encoding(
+        &mut self,
+        physical_region_id: RegionId,
+        metadata: &RegionMetadataRef,
+        encoded: Arc<Vec<u8>>,
+    ) {
+        if let Some(state) = self
+            .physical_regions
+            .get_mut(&to_data_region_id(physical_region_id))
+            && !state
+                .encoded_physical_columns
+                .as_ref()
+                .is_some_and(|cache| cache.is_newer_than(metadata))
+        {
+            state.encoded_physical_columns =
+                Some(PhysicalColumnsEncodingCache::new(metadata, encoded));
+        }
     }
 
     pub fn exist_physical_region(&self, physical_region_id: RegionId) -> bool {

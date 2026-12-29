@@ -48,7 +48,7 @@ use crate::error::{
     ColumnTypeMismatchSnafu, ConflictRegionOptionSnafu, CreateMitoRegionSnafu,
     InternalColumnOccupiedSnafu, InvalidMetadataSnafu, MissingRegionOptionSnafu,
     MultipleFieldColumnSnafu, NoFieldColumnSnafu, ParseRegionIdSnafu, PhysicalRegionNotFoundSnafu,
-    Result, SerializeColumnMetadataSnafu, UnexpectedRequestSnafu,
+    Result, UnexpectedRequestSnafu,
 };
 use crate::utils::{
     self, append_manifest_info, encode_manifest_info_to_extensions, to_data_region_id,
@@ -341,10 +341,11 @@ impl MetricEngineInner {
 
         self.cache_new_physical_columns(&physical_metadata, new_column_indices.keys().copied())?;
 
+        let encoded_physical_columns =
+            self.encode_physical_columns(physical_region_id, &physical_metadata)?;
         extension_return_value.insert(
             ALTER_PHYSICAL_EXTENSION_KEY.to_string(),
-            ColumnMetadata::encode_list(&physical_metadata.column_metadatas)
-                .context(SerializeColumnMetadataSnafu)?,
+            encoded_physical_columns.as_slice().to_vec(),
         );
 
         // Writes logical regions metadata to metadata region

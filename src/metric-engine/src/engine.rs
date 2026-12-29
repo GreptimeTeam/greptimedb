@@ -20,6 +20,7 @@ mod create;
 #[cfg(test)]
 mod ddl_durability_test;
 mod drop;
+mod encoded_columns;
 mod flush;
 mod open;
 mod options;
