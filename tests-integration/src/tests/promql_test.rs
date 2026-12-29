@@ -27428,7 +27428,7 @@ async fn distributed_native_promql_narthex_count_projects_only_its_labels() {
     let mut state_scans = Vec::new();
     let mut instant_scans = Vec::new();
     for (_, scan) in &scans {
-        match content(*scan) {
+        match content(scan) {
             FrameContent::AggregateState => state_scans.push(*scan),
             FrameContent::Evaluated => instant_scans.push(*scan),
             FrameContent::Raw => panic!("{query}: a region producer ships raw samples: {plan:?}"),
