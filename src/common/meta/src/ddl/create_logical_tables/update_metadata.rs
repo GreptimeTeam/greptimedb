@@ -13,18 +13,24 @@
 // limitations under the License.
 
 use std::ops::Deref;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use common_telemetry::{info, warn};
+use futures::stream::{self, StreamExt};
 use itertools::Itertools;
-use snafu::OptionExt;
-use table::metadata::TableId;
+use snafu::{OptionExt, ensure};
+use table::metadata::{TableId, TableInfo};
 use table::table_name::TableName;
 
 use crate::cache_invalidator::Context;
-use crate::ddl::create_logical_tables::CreateLogicalTablesProcedure;
+use crate::ddl::create_logical_tables::{
+    CreateLogicalTablesProcedure, MAX_CONCURRENT_LOGICAL_TABLE_METADATA_TXN_CHUNKS,
+};
 use crate::ddl::utils::raw_table_info;
 use crate::error::{Result, TableInfoNotFoundSnafu};
 use crate::instruction::CacheIdent;
+use crate::key::TableMetadataManagerRef;
+use crate::key::table_route::TableRouteValue;
 
 impl CreateLogicalTablesProcedure {
     pub(crate) async fn update_physical_table_metadata(&mut self) -> Result<Option<TableName>> {
@@ -105,23 +111,25 @@ impl CreateLogicalTablesProcedure {
                 .context
                 .table_metadata_manager
                 .create_logical_tables_metadata_chunk_size()?;
-            if num_tables > chunk_size {
+            ensure!(
+                chunk_size > 0,
+                crate::error::UnsupportedSnafu {
+                    operation: "create logical tables metadata with max_txn_ops < 3",
+                }
+            );
+            if num_tables <= chunk_size {
+                self.context
+                    .table_metadata_manager
+                    .create_logical_tables_metadata(remaining_tasks)
+                    .await?;
+            } else {
                 let chunks = remaining_tasks
                     .into_iter()
                     .chunks(chunk_size)
                     .into_iter()
                     .map(|chunk| chunk.collect::<Vec<_>>())
                     .collect::<Vec<_>>();
-                for chunk in chunks {
-                    self.context
-                        .table_metadata_manager
-                        .create_logical_tables_metadata(chunk)
-                        .await?;
-                }
-            } else {
-                self.context
-                    .table_metadata_manager
-                    .create_logical_tables_metadata(remaining_tasks)
+                create_logical_tables_metadata_chunks(&self.context.table_metadata_manager, chunks)
                     .await?;
             }
         }
@@ -141,5 +149,56 @@ impl CreateLogicalTablesProcedure {
         );
 
         Ok(table_ids)
+    }
+}
+
+type LogicalTableMetadataChunk = Vec<(TableInfo, TableRouteValue)>;
+
+/// Creates metadata for logical table chunks with bounded concurrency.
+///
+/// Stops scheduling new chunks after a failure, drains transactions that already
+/// started, and returns the failure of the earliest chunk.
+async fn create_logical_tables_metadata_chunks(
+    table_metadata_manager: &TableMetadataManagerRef,
+    chunks: Vec<LogicalTableMetadataChunk>,
+) -> Result<()> {
+    let stop_scheduling = AtomicBool::new(false);
+    let mut results = stream::iter(chunks.into_iter().enumerate())
+        .map(|(index, chunk)| {
+            let stop_scheduling = &stop_scheduling;
+            async move {
+                // Chunks buffered before a failure must not start new transactions.
+                if stop_scheduling.load(Ordering::Acquire) {
+                    return (index, None);
+                }
+                let result = table_metadata_manager
+                    .create_logical_tables_metadata(chunk)
+                    .await;
+                (index, Some(result))
+            }
+        })
+        .buffer_unordered(MAX_CONCURRENT_LOGICAL_TABLE_METADATA_TXN_CHUNKS);
+
+    let mut earliest_failure: Option<(usize, crate::error::Error)> = None;
+    while let Some((index, result)) = results.next().await {
+        let Some(result) = result else {
+            continue;
+        };
+        if let Err(err) = result {
+            if earliest_failure
+                .as_ref()
+                .is_none_or(|(first_index, _)| index < *first_index)
+            {
+                earliest_failure = Some((index, err));
+            }
+            // Stop scheduling new transactions, but keep draining buffered chunks:
+            // submitted writes may still land after we observed the error.
+            stop_scheduling.store(true, Ordering::Release);
+        }
+    }
+
+    match earliest_failure {
+        Some((_, err)) => Err(err),
+        None => Ok(()),
     }
 }

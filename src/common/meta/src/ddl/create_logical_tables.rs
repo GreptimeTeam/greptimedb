@@ -47,6 +47,11 @@ use crate::poison_key::table_poison_key;
 use crate::rpc::ddl::CreateTableTask;
 use crate::rpc::router::find_leaders;
 
+/// Maximum number of logical table metadata transactions submitted concurrently.
+///
+/// Each transaction contains one chunk of at most `max_txn_ops / 3` tables.
+pub(crate) const MAX_CONCURRENT_LOGICAL_TABLE_METADATA_TXN_CHUNKS: usize = 4;
+
 pub struct CreateLogicalTablesProcedure {
     pub context: DdlContext,
     pub data: CreateTablesData,
