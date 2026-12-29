@@ -101,6 +101,7 @@ use table::requests::{
     TABLE_DATA_MODEL_TRACE_V1, TABLE_DATA_MODEL_TRACE_V2, TRACE_TABLE_PARTITIONS_HINT_KEY,
     VALID_TABLE_OPTION_KEYS, is_semantic_option_key, validate_semantic_option,
 };
+use table::table_name::TableName;
 use table::table_reference::TableReference;
 use tokio_util::sync::CancellationToken;
 
@@ -231,6 +232,8 @@ impl Inserter {
         if self.auto_create_disabled_reason(ctx)?.is_some() || ctx.extension(TTL_KEY).is_some() {
             return Ok(false);
         }
+        let schema = ctx.current_schema();
+        let mut names = Vec::with_capacity(requests.inserts.len());
         for request in &requests.inserts {
             // The logical bulk encoder only supports scalar metric schemas;
             // any time index unit is accepted — requests are converted to the
@@ -253,26 +256,20 @@ impl Inserter {
                 return Ok(false);
             }
 
-            let Some(table) = self
-                .get_table(
-                    ctx.current_catalog(),
-                    &ctx.current_schema(),
-                    &request.table_name,
-                )
-                .await?
-            else {
-                continue;
-            };
+            names.push(TableName::new(
+                ctx.current_catalog(),
+                &schema,
+                &request.table_name,
+            ));
+        }
+        let tables = self
+            .catalog_manager
+            .tables_by_names(&names, None)
+            .await
+            .context(CatalogSnafu)?;
+        for table in tables.into_iter().flatten() {
             let info = table.table_info();
-            if info.meta.engine != METRIC_ENGINE_NAME
-                || info.is_ttl_instant_table()
-                || info
-                    .meta
-                    .options
-                    .extra_options
-                    .get(LOGICAL_TABLE_METADATA_KEY)
-                    .map(String::as_str)
-                    != Some(physical_table)
+            if !is_bulk_logical_table(&info, physical_table)
                 || info
                     .meta
                     .schema
@@ -3717,6 +3714,19 @@ pub fn fill_table_options_for_create(
             table_options.insert(APPEND_MODE_KEY.to_string(), "true".to_string());
         }
     }
+}
+
+/// Checks the binding required to encode a logical table directly into physical regions.
+pub fn is_bulk_logical_table(info: &TableInfo, physical_table: &str) -> bool {
+    info.meta.engine == METRIC_ENGINE_NAME
+        && !info.is_ttl_instant_table()
+        && info
+            .meta
+            .options
+            .extra_options
+            .get(LOGICAL_TABLE_METADATA_KEY)
+            .map(String::as_str)
+            == Some(physical_table)
 }
 
 /// The parsed per-table semantic index: `{schema -> {table -> {key -> value}}}`,

@@ -150,6 +150,13 @@ pub struct LogicalTableRouteValue {
 }
 
 impl TableRouteValue {
+    fn physical_table_id(&self, table_id: TableId) -> TableId {
+        match self {
+            Self::Physical(_) => table_id,
+            Self::Logical(route) => route.physical_table_id(),
+        }
+    }
+
     /// Returns a [TableRouteValue::Physical] if `table_id` equals `physical_table_id`.
     /// Otherwise returns a [TableRouteValue::Logical].
     pub(crate) fn new(
@@ -415,10 +422,25 @@ impl TableRouteManager {
                 table_id: logical_or_physical_table_id,
             })?;
 
-        match table_route {
-            TableRouteValue::Physical(_) => Ok(logical_or_physical_table_id),
-            TableRouteValue::Logical(x) => Ok(x.physical_table_id()),
+        Ok(table_route.physical_table_id(logical_or_physical_table_id))
+    }
+
+    /// Resolves physical IDs in input order without loading region peer addresses.
+    /// Like [Self::get_physical_table_id], fails on the first missing route.
+    pub async fn batch_get_physical_table_ids(
+        &self,
+        table_ids: &[TableId],
+    ) -> Result<Vec<TableId>> {
+        const BATCH_SIZE: usize = 128;
+        let mut physical_ids = Vec::with_capacity(table_ids.len());
+        for ids in table_ids.chunks(BATCH_SIZE) {
+            let routes = self.storage.batch_get_inner(ids).await?;
+            for (&table_id, route) in ids.iter().zip(routes) {
+                let route = route.context(TableRouteNotFoundSnafu { table_id })?;
+                physical_ids.push(route.physical_table_id(table_id));
+            }
         }
+        Ok(physical_ids)
     }
 
     /// Returns the [TableRouteValue::Physical] recursively.
@@ -1121,6 +1143,24 @@ mod tests {
             let r = kv.txn(txn).await.unwrap();
             assert!(r.succeeded);
         }
+
+        let (txn, _) = table_route_storage
+            .build_create_txn(1026, &TableRouteValue::physical(vec![]))
+            .unwrap();
+        assert!(kv.txn(txn).await.unwrap().succeeded);
+        assert_eq!(
+            table_route_manager
+                .batch_get_physical_table_ids(&[1025, 1026, 1024, 1025])
+                .await
+                .unwrap(),
+            [1023, 1026, 1023, 1023]
+        );
+        assert!(matches!(
+            table_route_manager
+                .batch_get_physical_table_ids(&[1025, 9999, 8888])
+                .await,
+            Err(crate::error::Error::TableRouteNotFound { table_id: 9999, .. })
+        ));
 
         let results = table_route_storage
             .batch_get(&[9999, 1025, 8888, 1024])
