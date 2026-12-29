@@ -120,10 +120,13 @@ pub trait RemoteCache: Send + Sync + 'static {
         prefetch: &[CacheSlice],
     ) -> Vec<Option<Bytes>>;
 
-    /// Reads a slice as a stream of contiguous, non-empty chunks.
+    /// Reads a slice as a stream of non-empty chunks.
     ///
     /// Returns `None` on a cache miss or failure to open the stream.
-    /// Chunks delivered before an error or early EOF remain valid.
+    /// On a hit, the chunks form a contiguous prefix of the requested slice.
+    /// An empty slice yields no chunks. Clean EOF means the entire slice was
+    /// delivered, even when the object size is unknown. Otherwise the stream
+    /// must yield an `Err` and terminate. All preceding chunks remain valid.
     async fn get_stream(&self, obj: &CacheObject<'_>, slice: &CacheSlice)
     -> Option<BoxBytesStream>;
 
@@ -314,6 +317,7 @@ pub(crate) async fn read_data_ranges(
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
+    use futures::StreamExt;
     use store_api::storage::RegionId;
 
     use super::*;
@@ -347,6 +351,24 @@ mod tests {
             None,
         );
         assert_eq!(object.time_window_start, 0);
+    }
+
+    #[tokio::test]
+    async fn test_get_stream() {
+        let cache = InMemoryRemoteCache::default();
+        let object = test_remote_object("p", 4);
+        let obj = object.object();
+        let slice = CacheSlice::Data(Some(1..3));
+        assert!(cache.get_stream(&obj, &slice).await.is_none());
+
+        cache.insert(&object, Bytes::from_static(b"abcd"));
+        let mut stream = cache.get_stream(&obj, &slice).await.unwrap();
+        assert_eq!(stream.next().await.unwrap().unwrap(), &b"bc"[..]);
+        assert!(stream.next().await.is_none());
+
+        let empty = CacheSlice::Data(Some(2..2));
+        let mut stream = cache.get_stream(&obj, &empty).await.unwrap();
+        assert!(stream.next().await.is_none());
     }
 
     #[tokio::test]
