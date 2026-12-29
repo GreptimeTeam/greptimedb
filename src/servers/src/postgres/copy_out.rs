@@ -30,11 +30,15 @@ use arrow::ipc::writer::{IpcWriteOptions, StreamWriter};
 use bytes::Bytes;
 use common_recordbatch::RecordBatch;
 use common_recordbatch::error::Result as RecordBatchResult;
+use datafusion::sql::sqlparser::ast::{CopyLegacyCsvOption, CopyLegacyOption, CopyOption};
 use datafusion::sql::sqlparser::dialect::GenericDialect;
 use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
 use datatypes::schema::SchemaRef;
 use futures::{Stream, stream};
-use pgwire::api::results::{CopyCsvOptions, CopyEncoder, CopyResponse, CopyTextOptions, FieldInfo};
+use pgwire::api::Type;
+use pgwire::api::results::{
+    CopyCsvOptions, CopyEncoder, CopyResponse, CopyTextOptions, FieldFormat, FieldInfo,
+};
 use pgwire::error::{PgWireError, PgWireResult};
 use pgwire::messages::copy::CopyData;
 use snafu::IntoError;
@@ -47,33 +51,102 @@ use crate::postgres::utils::convert_err;
 /// one message; this only bounds pathological batch sizes on the wire.
 const MAX_CHUNK_BYTES: usize = 32 * 1024 * 1024;
 
-/// The formats `COPY ... TO STDOUT` accepts.
+/// The formats `COPY ... TO STDOUT` accepts, with the options they honor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CopyOutFormat {
     /// PostgreSQL's default text format (also named `text` / `txt`).
-    Text,
-    Csv,
+    Text(DelimitedOptions),
+    Csv(DelimitedOptions),
     /// PostgreSQL's binary COPY format (PGCOPY).
     Binary,
     /// An Arrow IPC stream.
     Arrow,
 }
 
+/// The options of the delimited formats, text and CSV.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DelimitedOptions {
+    /// A single-byte (ASCII) character.
+    pub(crate) delimiter: char,
+    /// Whether the column names go out as the first line.
+    pub(crate) header: bool,
+}
+
+impl DelimitedOptions {
+    pub(crate) const TEXT: Self = Self {
+        delimiter: '\t',
+        header: false,
+    };
+    pub(crate) const CSV: Self = Self {
+        delimiter: ',',
+        header: false,
+    };
+}
+
 impl CopyOutFormat {
-    /// Resolves a `FORMAT` name case-insensitively; `None` is PostgreSQL's
-    /// default (text). Unknown names are rejected rather than silently
-    /// falling back to text, which would pass a misspelled `FORMAT arrow`
-    /// off as a text export.
-    pub(crate) fn parse(name: Option<&str>) -> PgWireResult<Self> {
-        match name.map(str::to_ascii_lowercase).as_deref() {
-            None | Some("text") | Some("txt") => Ok(Self::Text),
-            Some("csv") => Ok(Self::Csv),
-            Some("binary") => Ok(Self::Binary),
-            Some("arrow") => Ok(Self::Arrow),
-            Some(other) => Err(PgWireError::UserError(Box::new(
-                PgErrorCode::Ec0A000
-                    .to_err_info(format!("COPY TO STDOUT does not support format {other:?}")),
-            ))),
+    /// Resolves the format of a `COPY ... TO STDOUT` from its options, in
+    /// either the `WITH (...)` or the pre-9.0 syntax (which psql's `\copy`
+    /// forwards verbatim). Option names follow PostgreSQL. Unknown format
+    /// names are rejected rather than silently falling back to text, which
+    /// would pass a misspelled `FORMAT arrow` off as a text export; options
+    /// that cannot be honored are rejected rather than ignored, which would
+    /// export in a shape the client did not ask for.
+    pub(crate) fn from_options(
+        options: &[CopyOption],
+        legacy_options: &[CopyLegacyOption],
+    ) -> PgWireResult<Self> {
+        let mut format = None;
+        let mut delimiter = None;
+        let mut header = None;
+        for option in options {
+            match option {
+                CopyOption::Format(name) => {
+                    set_option(&mut format, name.value.to_ascii_lowercase())?
+                }
+                CopyOption::Delimiter(c) => set_option(&mut delimiter, *c)?,
+                CopyOption::Header(enabled) => set_option(&mut header, *enabled)?,
+                other => return Err(unsupported_option(other)),
+            }
+        }
+        for option in legacy_options {
+            match option {
+                CopyLegacyOption::Binary => set_option(&mut format, "binary".to_string())?,
+                CopyLegacyOption::Delimiter(c) => set_option(&mut delimiter, *c)?,
+                CopyLegacyOption::Csv(csv_options) => {
+                    set_option(&mut format, "csv".to_string())?;
+                    for csv_option in csv_options {
+                        match csv_option {
+                            CopyLegacyCsvOption::Header => set_option(&mut header, true)?,
+                            other => return Err(unsupported_option(other)),
+                        }
+                    }
+                }
+                other => return Err(unsupported_option(other)),
+            }
+        }
+
+        let header = header.unwrap_or(false);
+        match format.as_deref() {
+            None | Some("text") | Some("txt") => Ok(Self::Text(DelimitedOptions {
+                delimiter: validate_delimiter(delimiter, DelimitedOptions::TEXT.delimiter, false)?,
+                header,
+            })),
+            Some("csv") => Ok(Self::Csv(DelimitedOptions {
+                delimiter: validate_delimiter(delimiter, DelimitedOptions::CSV.delimiter, true)?,
+                header,
+            })),
+            Some("binary") => {
+                reject_delimited_options("BINARY", delimiter, header)?;
+                Ok(Self::Binary)
+            }
+            Some("arrow") => {
+                reject_delimited_options("ARROW", delimiter, header)?;
+                Ok(Self::Arrow)
+            }
+            Some(other) => Err(pg_error(
+                PgErrorCode::Ec0A000,
+                format!("COPY TO STDOUT does not support format {other:?}"),
+            )),
         }
     }
 
@@ -81,19 +154,100 @@ impl CopyOutFormat {
     /// `None` for Arrow, which goes out as one byte stream.
     pub(crate) fn row(self) -> Option<RowCopyFormat> {
         match self {
-            Self::Text => Some(RowCopyFormat::Text),
-            Self::Csv => Some(RowCopyFormat::Csv),
+            Self::Text(options) => Some(RowCopyFormat::Text(options)),
+            Self::Csv(options) => Some(RowCopyFormat::Csv(options)),
             Self::Binary => Some(RowCopyFormat::Binary),
             Self::Arrow => None,
         }
     }
 }
 
+fn pg_error(code: PgErrorCode, message: String) -> PgWireError {
+    PgWireError::UserError(Box::new(code.to_err_info(message)))
+}
+
+fn set_option<T>(slot: &mut Option<T>, value: T) -> PgWireResult<()> {
+    if slot.replace(value).is_some() {
+        return Err(pg_error(
+            PgErrorCode::Ec42601,
+            "conflicting or redundant options".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Names the option by its leading keywords only: its value can be a secret,
+/// such as the string of `CREDENTIALS`, and the error is logged.
+fn unsupported_option(option: &impl std::fmt::Display) -> PgWireError {
+    let option = option.to_string();
+    let name = option
+        .split_whitespace()
+        .take_while(|word| word.bytes().all(|b| b.is_ascii_uppercase() || b == b'_'))
+        .collect::<Vec<_>>()
+        .join(" ");
+    pg_error(
+        PgErrorCode::Ec0A000,
+        format!("COPY TO STDOUT does not support option {name}"),
+    )
+}
+
+/// Applies PostgreSQL's checks on a text or CSV delimiter.
+fn validate_delimiter(delimiter: Option<char>, default: char, csv: bool) -> PgWireResult<char> {
+    let Some(delimiter) = delimiter else {
+        return Ok(default);
+    };
+    if !delimiter.is_ascii() {
+        return Err(pg_error(
+            PgErrorCode::Ec0A000,
+            "COPY delimiter must be a single one-byte character".to_string(),
+        ));
+    }
+    let invalid = |message: String| Err(pg_error(PgErrorCode::Ec22023, message));
+    if delimiter == '\n' || delimiter == '\r' {
+        return invalid("COPY delimiter cannot be newline or carriage return".to_string());
+    }
+    if csv {
+        if delimiter == '"' {
+            return invalid("COPY delimiter and quote must be different".to_string());
+        }
+    } else {
+        // These would be read back as part of an escape sequence or a value.
+        if "\\.abcdefghijklmnopqrstuvwxyz0123456789".contains(delimiter) {
+            return invalid(format!("COPY delimiter cannot be \"{delimiter}\""));
+        }
+        // The text format writes NULL as `\N`.
+        if delimiter == 'N' {
+            return invalid(
+                "COPY delimiter character must not appear in the NULL specification".to_string(),
+            );
+        }
+    }
+    Ok(delimiter)
+}
+
+fn reject_delimited_options(
+    format: &str,
+    delimiter: Option<char>,
+    header: bool,
+) -> PgWireResult<()> {
+    let option = if delimiter.is_some() {
+        "DELIMITER"
+    } else if header {
+        "HEADER"
+    } else {
+        return Ok(());
+    };
+    Err(pg_error(
+        PgErrorCode::Ec42601,
+        format!("cannot specify {option} in {format} mode"),
+    ))
+}
+
 /// The COPY OUT formats encoded row by row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RowCopyFormat {
-    Text,
-    Csv,
+    Text(DelimitedOptions),
+    Csv(DelimitedOptions),
     /// PostgreSQL's binary COPY format (PGCOPY).
     Binary,
 }
@@ -102,7 +256,7 @@ impl RowCopyFormat {
     /// The per-column format code advertised in `CopyOutResponse`.
     pub(crate) fn wire_format_code(self) -> i8 {
         match self {
-            Self::Text | Self::Csv => 0,
+            Self::Text(_) | Self::Csv(_) => 0,
             Self::Binary => 1,
         }
     }
@@ -110,10 +264,52 @@ impl RowCopyFormat {
     /// pgwire's per-row encoder over the PostgreSQL field list.
     pub(crate) fn encoder(self, pg_schema: Arc<Vec<FieldInfo>>) -> CopyEncoder {
         match self {
-            Self::Text => CopyEncoder::new_text(pg_schema, CopyTextOptions::default()),
-            Self::Csv => CopyEncoder::new_csv(pg_schema, CopyCsvOptions::default()),
+            Self::Text(options) => CopyEncoder::new_text(
+                pg_schema,
+                CopyTextOptions {
+                    delimiter: options.delimiter.to_string().into(),
+                    ..Default::default()
+                },
+            ),
+            Self::Csv(options) => CopyEncoder::new_csv(
+                pg_schema,
+                CopyCsvOptions {
+                    delimiter: options.delimiter.to_string().into(),
+                    ..Default::default()
+                },
+            ),
             Self::Binary => CopyEncoder::new_binary(pg_schema),
         }
+    }
+
+    /// The header line with the column names, if the options ask for one.
+    pub(crate) fn header(self, pg_schema: &[FieldInfo]) -> PgWireResult<Option<CopyData>> {
+        let (Self::Text(options) | Self::Csv(options)) = self else {
+            return Ok(None);
+        };
+        if !options.header {
+            return Ok(None);
+        }
+        // PostgreSQL quotes and escapes the names like text values.
+        let names = Arc::new(
+            pg_schema
+                .iter()
+                .map(|field| {
+                    FieldInfo::new(
+                        field.name().to_string(),
+                        None,
+                        None,
+                        Type::TEXT,
+                        FieldFormat::Text,
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
+        let mut encoder = self.encoder(names.clone());
+        for field in names.iter() {
+            encoder.encode_field(&field.name())?;
+        }
+        Ok(Some(encoder.take_copy()))
     }
 }
 
@@ -432,27 +628,25 @@ mod tests {
 
     #[test]
     fn test_copy_out_format_parse() {
-        assert_eq!(CopyOutFormat::parse(None).unwrap(), CopyOutFormat::Text);
+        let parse = |name: Option<&str>| {
+            let options = name
+                .map(|name| CopyOption::Format(name.into()))
+                .into_iter()
+                .collect::<Vec<_>>();
+            CopyOutFormat::from_options(&options, &[])
+        };
+        let text = CopyOutFormat::Text(DelimitedOptions::TEXT);
+        assert_eq!(parse(None).unwrap(), text);
         for name in ["text", "TXT", "txt"] {
-            assert_eq!(
-                CopyOutFormat::parse(Some(name)).unwrap(),
-                CopyOutFormat::Text,
-                "{name}"
-            );
+            assert_eq!(parse(Some(name)).unwrap(), text, "{name}");
         }
         assert_eq!(
-            CopyOutFormat::parse(Some("CSV")).unwrap(),
-            CopyOutFormat::Csv
+            parse(Some("CSV")).unwrap(),
+            CopyOutFormat::Csv(DelimitedOptions::CSV)
         );
-        assert_eq!(
-            CopyOutFormat::parse(Some("Binary")).unwrap(),
-            CopyOutFormat::Binary
-        );
-        assert_eq!(
-            CopyOutFormat::parse(Some("ARROW")).unwrap(),
-            CopyOutFormat::Arrow
-        );
-        let err = CopyOutFormat::parse(Some("parquet")).unwrap_err();
+        assert_eq!(parse(Some("Binary")).unwrap(), CopyOutFormat::Binary);
+        assert_eq!(parse(Some("ARROW")).unwrap(), CopyOutFormat::Arrow);
+        let err = parse(Some("parquet")).unwrap_err();
         assert!(
             err.to_string()
                 .contains("does not support format \"parquet\""),
@@ -462,13 +656,18 @@ mod tests {
 
     #[test]
     fn test_copy_out_row_formats() {
-        assert_eq!(CopyOutFormat::Text.row(), Some(RowCopyFormat::Text));
-        assert_eq!(CopyOutFormat::Csv.row(), Some(RowCopyFormat::Csv));
+        let text = DelimitedOptions::TEXT;
+        let csv = DelimitedOptions::CSV;
+        assert_eq!(
+            CopyOutFormat::Text(text).row(),
+            Some(RowCopyFormat::Text(text))
+        );
+        assert_eq!(CopyOutFormat::Csv(csv).row(), Some(RowCopyFormat::Csv(csv)));
         assert_eq!(CopyOutFormat::Binary.row(), Some(RowCopyFormat::Binary));
         assert_eq!(CopyOutFormat::Arrow.row(), None);
 
-        assert_eq!(RowCopyFormat::Text.wire_format_code(), 0);
-        assert_eq!(RowCopyFormat::Csv.wire_format_code(), 0);
+        assert_eq!(RowCopyFormat::Text(text).wire_format_code(), 0);
+        assert_eq!(RowCopyFormat::Csv(csv).wire_format_code(), 0);
         assert_eq!(RowCopyFormat::Binary.wire_format_code(), 1);
     }
 

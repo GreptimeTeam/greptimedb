@@ -118,7 +118,7 @@ async fn test_last_row(append_mode: bool, flat_format: bool) {
     assert_eq!(expected, sort_batches_and_print(&batches, &["tag_0", "ts"]));
 }
 
-async fn scan_last_row(
+pub(crate) async fn scan_last_row(
     engine: &MitoEngine,
     region_id: RegionId,
     filters: Vec<datafusion_expr::Expr>,

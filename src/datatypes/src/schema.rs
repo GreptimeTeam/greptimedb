@@ -19,10 +19,10 @@ pub mod ext;
 mod sketch;
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::{fmt, mem};
 
-use arrow::datatypes::{Field, Schema as ArrowSchema};
+use arrow::datatypes::{DataType as ArrowType, Field, Schema as ArrowSchema};
 use datafusion_common::DFSchemaRef;
 use serde::{Deserialize, Deserializer, Serialize};
 use snafu::{ResultExt, ensure};
@@ -132,6 +132,11 @@ impl Schema {
         &self.arrow_schema
     }
 
+    /// Sets a projected field's physical type while preserving its logical column and metadata.
+    pub fn set_arrow_field_type(&mut self, name: &str, ty: &ArrowType) -> Option<()> {
+        set_arrow_field_type(Arc::make_mut(&mut self.arrow_schema), name, ty)
+    }
+
     pub fn column_schemas(&self) -> &[ColumnSchema] {
         &self.column_schemas
     }
@@ -236,6 +241,49 @@ impl Schema {
             version: self.version,
         })
     }
+}
+
+/// Physical layout for strings read directly from a Parquet dictionary.
+pub static STRING_DICTIONARY_TYPE: LazyLock<ArrowType> =
+    LazyLock::new(|| ArrowType::Dictionary(Box::new(ArrowType::Int32), Box::new(ArrowType::Utf8)));
+
+/// Sets a root field's type, preserving its position, nullability, and metadata.
+pub fn set_arrow_field_type(schema: &mut ArrowSchema, name: &str, ty: &ArrowType) -> Option<()> {
+    let (index, field) = schema.fields.find(name)?;
+    if schema
+        .fields
+        .iter()
+        .skip(index + 1)
+        .any(|f| f.name() == name)
+    {
+        return None;
+    }
+    let mut fields = schema.fields.to_vec();
+    fields[index] = Arc::new(field.as_ref().clone().with_data_type(ty.clone()));
+    schema.fields = fields.into();
+    Some(())
+}
+
+/// Changes only a single projected JSON path. A shared root with sibling
+/// paths must keep its logical layout.
+pub fn replace_single_json_leaf(
+    ty: &ArrowType,
+    from: &ArrowType,
+    to: &ArrowType,
+) -> Option<ArrowType> {
+    if ty == from {
+        return Some(to.clone());
+    }
+    let ArrowType::Struct(fields) = ty else {
+        return None;
+    };
+    let [field] = fields.as_ref() else {
+        return None;
+    };
+    let child = replace_single_json_leaf(field.data_type(), from, to)?;
+    Some(ArrowType::Struct(
+        vec![field.as_ref().clone().with_data_type(child)].into(),
+    ))
 }
 
 fn arrow_schema_size(schema: &ArrowSchema) -> usize {
@@ -456,6 +504,54 @@ fn try_parse_version(metadata: &HashMap<String, String>, key: &str) -> Result<u3
 mod tests {
     use super::*;
     use crate::data_type::ConcreteDataType;
+    use crate::types::json_type::JsonNativeType;
+
+    #[test]
+    fn test_dictionary_layout_preserves_logical_json_schema() -> Result<()> {
+        let target = JsonNativeType::Object([("collection".into(), JsonNativeType::String)].into());
+        let logical = Schema::try_new(vec![ColumnSchema::new(
+            "data",
+            ConcreteDataType::json2(target.clone()),
+            true,
+        )])?;
+        let mut physical = logical.clone();
+        let ty = replace_single_json_leaf(
+            logical.arrow_schema().field(0).data_type(),
+            &ArrowType::Utf8View,
+            &STRING_DICTIONARY_TYPE,
+        );
+        assert!(
+            ty.and_then(|ty| physical.set_arrow_field_type("data", &ty))
+                .is_some()
+        );
+        let projected = physical.try_project(&[0])?;
+        assert_eq!(projected.column_schemas(), logical.column_schemas());
+        let ty = projected.arrow_schema().field(0).data_type();
+        let ArrowType::Struct(fields) = ty else {
+            panic!("expected a struct")
+        };
+        assert_eq!(
+            fields[0].data_type(),
+            &ArrowType::Dictionary(Box::new(ArrowType::Int32), Box::new(ArrowType::Utf8))
+        );
+        let siblings = ArrowType::Struct(
+            vec![
+                Field::new("a", ArrowType::Utf8View, true),
+                Field::new("b", ArrowType::Utf8View, true),
+            ]
+            .into(),
+        );
+        assert!(
+            replace_single_json_leaf(&siblings, &ArrowType::Utf8View, &STRING_DICTIONARY_TYPE)
+                .is_none()
+        );
+        assert_eq!(JsonNativeType::try_from(ty)?, target);
+        assert_eq!(
+            logical.arrow_schema().field(0).data_type(),
+            &target.as_arrow_type()
+        );
+        Ok(())
+    }
 
     #[test]
     fn test_build_empty_schema() {

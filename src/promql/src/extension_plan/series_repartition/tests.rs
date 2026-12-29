@@ -61,7 +61,7 @@ use crate::extension_plan::test_util::prepare_test_data;
 use crate::grid_series::render_label_set;
 use crate::native::execute::merge_workspace_bytes;
 use crate::vector_match::MatchingLabels;
-use common_query::series_frame::pack_raw_series;
+use common_query::series_frame::{pack_evaluated_series, pack_raw_series};
 
 const GRID_START: i64 = 0;
 const GRID_STEP: i64 = 1_000;
@@ -7268,4 +7268,429 @@ fn raw_identity_charges_only_its_slice_and_detaches_owner() {
     };
     assert_eq!(key, chunk.identity);
     assert!(key.retained_bytes() < frame.len());
+}
+
+const DEADLINE_HANDOFF_CHARGE: usize = 4 * 1024;
+
+type DeadlineFrames = Pin<Box<PackedHandoffStream>>;
+type DeadlineEnding = Arc<Mutex<Ending>>;
+
+fn complete_disjoint_deadline_stream(
+    pool: &Arc<GreedyMemoryPool>,
+    series_schema: Arc<SeriesSchema>,
+) -> (
+    mpsc::UnboundedSender<Queued>,
+    RepartitionStream,
+    DeadlineEnding,
+) {
+    let pool_dyn = Arc::clone(pool) as Arc<dyn MemoryPool>;
+    let ending = Arc::new(Mutex::new(Ending::default()));
+    let inputs = Inputs::new(Arc::clone(&ending), 1, Weak::<SharedExecution>::new());
+    let (sender, receiver) = mpsc::unbounded_channel();
+    let shared = Arc::new(SharedExecution {
+        read: InputRead::Frames,
+        running: Mutex::new(Running {
+            receivers: vec![Some(receiver)],
+            inputs: Arc::clone(&inputs),
+            claimed: 0,
+            remaining: 1,
+        }),
+        ending: Arc::clone(&ending),
+    });
+    let (receiver, lease) = SharedExecution::claim(&shared, 0).expect("output claim");
+    let stream = RepartitionStream::new(
+        receiver,
+        lease,
+        series_schema,
+        &pool_dyn,
+        1,
+        SeriesOrdering::Contiguous,
+        IdentityCompletion::CompleteDisjoint,
+        false,
+    );
+    (sender, stream, ending)
+}
+
+/// A deadline-batched complete-disjoint evaluated output fed from a manually queued channel.
+fn complete_disjoint_deadline_frames(
+    pool: &Arc<GreedyMemoryPool>,
+) -> (mpsc::UnboundedSender<Queued>, DeadlineFrames) {
+    let series_schema = schema();
+    let (sender, stream, _) = complete_disjoint_deadline_stream(pool, Arc::clone(&series_schema));
+    let handoff = Arc::clone(&stream.handoff);
+    let packed = pack_evaluated_series_with(
+        Box::pin(EvaluatedOutputStream {
+            inner: Some(Box::pin(stream)),
+        }),
+        Arc::clone(&series_schema),
+        PendingBatching::Deadline,
+    )
+    .expect("the deadline evaluated output builds");
+    let schema = packed.schema();
+    let frames = Box::pin(PackedHandoffStream {
+        inner: Some(Box::pin(packed)),
+        schema,
+        handoff,
+    });
+    (sender, frames)
+}
+
+fn raw_complete_disjoint_deadline_frames(
+    pool: &Arc<GreedyMemoryPool>,
+) -> (
+    mpsc::UnboundedSender<Queued>,
+    DeadlineFrames,
+    DeadlineEnding,
+) {
+    let series_schema = raw_schema();
+    let (sender, stream, ending) =
+        complete_disjoint_deadline_stream(pool, Arc::clone(&series_schema));
+    let handoff = Arc::clone(&stream.handoff);
+    let packed = pack_raw_series_with_buffered(
+        Box::pin(RawOutputStream {
+            identity: Default::default(),
+            inner: Some(Box::pin(stream)),
+            schema: series_schema,
+            ordering: SeriesOrdering::Contiguous,
+        }),
+        PendingBatching::Deadline,
+    )
+    .expect("the deadline raw output builds");
+    let schema = packed.schema();
+    let frames = Box::pin(PackedHandoffStream {
+        inner: Some(Box::pin(packed)),
+        schema,
+        handoff,
+    });
+    (sender, frames, ending)
+}
+
+async fn queue_deadline_raw_series(
+    sender: &mpsc::UnboundedSender<Queued>,
+    pool: &Arc<dyn MemoryPool>,
+    chunk: RawSeriesChunk,
+) -> usize {
+    let bytes = raw_chunk_slice_bytes(&chunk).expect("raw charge size");
+    let mut stream = futures::stream::iter([Ok(chunk)]);
+    let read_ahead = MemoryConsumer::new("frame-batch-raw").register(pool);
+    assert!(matches!(
+        tokio::task::coop::unconstrained(read_chains(
+            &mut stream,
+            0,
+            &Routing::new(1),
+            std::slice::from_ref(sender),
+            &read_ahead,
+        ))
+        .await,
+        Stop::Ended
+    ));
+    bytes
+}
+
+fn deadline_raw_chunk(key: &str, rows: usize) -> RawSeriesChunk {
+    let times = (0..rows as i64).collect::<Vec<_>>();
+    raw_chunk(
+        key,
+        Some(raw_metric(key)),
+        &times,
+        vec![Some(3.0); rows],
+        true,
+    )
+}
+
+async fn decode_deadline_raw_batch(batch: RecordBatch) -> Vec<RawSeriesChunk> {
+    let frame_schema = batch.schema();
+    let frames = Box::pin(RecordBatchStreamAdapter::new(
+        frame_schema,
+        futures::stream::iter([Ok(batch)]),
+    ));
+    unpack_raw_series(frames, Some(raw_schema()))
+        .expect("raw frames decode")
+        .try_collect()
+        .await
+        .expect("the raw batch decodes")
+}
+
+fn queue_deadline_series(
+    sender: &mpsc::UnboundedSender<Queued>,
+    pool: &Arc<dyn MemoryPool>,
+    series: (Series, bool),
+) {
+    let charge = MemoryConsumer::new("frame-batch-series").register(pool);
+    charge
+        .try_grow(DEADLINE_HANDOFF_CHARGE)
+        .expect("test charge fits");
+    let metadata = MemoryConsumer::new("frame-batch-metadata").register(pool);
+    metadata
+        .try_grow(std::mem::size_of::<Queued>())
+        .expect("message charge fits");
+    sender
+        .send(Queued::Chain {
+            input: 0,
+            chain: RoutedChain::Evaluated(vec![(series, charge)]),
+            _metadata: metadata,
+        })
+        .expect("the queue stays open");
+}
+
+/// A deadline-batched complete-disjoint evaluated output keeps the charges of buffered rows until
+/// the batch is emitted, and releases them on emission and on dropping a pending output.
+#[tokio::test(start_paused = true)]
+async fn complete_disjoint_deadline_handoff_keeps_retained_charges_until_emission_or_drop() {
+    let pool = Arc::new(GreedyMemoryPool::new(usize::MAX));
+    let pool_dyn = Arc::clone(&pool) as Arc<dyn MemoryPool>;
+    let (sender, mut frames) = complete_disjoint_deadline_frames(&pool);
+
+    queue_deadline_series(&sender, &pool_dyn, chunk(labels("a"), 0, 1, true));
+    let first = frames
+        .next()
+        .await
+        .expect("the first batch arrives")
+        .expect("the first batch succeeds");
+    assert_eq!(1, first.num_rows());
+    let baseline = pool.reserved();
+
+    queue_deadline_series(&sender, &pool_dyn, chunk(labels("b"), 0, 1, true));
+    queue_deadline_series(&sender, &pool_dyn, chunk(labels("c"), 0, 1, true));
+    assert!(
+        matches!(futures::poll!(frames.as_mut().next()), Poll::Pending),
+        "a later pending holds the buffered rows for the deadline"
+    );
+    assert!(
+        pool.reserved() >= baseline + 2 * DEADLINE_HANDOFF_CHARGE,
+        "buffered rows retain their charges while pending: {} reserved, baseline {baseline}",
+        pool.reserved()
+    );
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let second = match futures::poll!(frames.as_mut().next()) {
+        Poll::Ready(Some(Ok(batch))) => batch,
+        other => panic!("the deadline must emit the buffered rows, got {other:?}"),
+    };
+    assert_eq!(2, second.num_rows());
+    assert_eq!(
+        baseline,
+        pool.reserved(),
+        "emitting the deadline batch releases the completed charges"
+    );
+
+    queue_deadline_series(&sender, &pool_dyn, chunk(labels("d"), 0, 1, true));
+    queue_deadline_series(&sender, &pool_dyn, chunk(labels("e"), 0, 1, true));
+    assert!(matches!(
+        futures::poll!(frames.as_mut().next()),
+        Poll::Pending
+    ));
+    assert!(
+        pool.reserved() >= baseline + 2 * DEADLINE_HANDOFF_CHARGE,
+        "dropping has not happened yet, so the second buffered batch stays charged"
+    );
+    drop(frames);
+    assert_eq!(
+        0,
+        pool.reserved(),
+        "dropping a pending output releases every retained charge"
+    );
+}
+
+/// An exact full batch leaves its last cursor installed; once that cursor is exhausted and the
+/// source stalls with an empty builder, the completed charge is released instead of held forever.
+#[tokio::test(start_paused = true)]
+async fn complete_disjoint_deadline_releases_charge_after_exact_full_batch_on_stalled_source() {
+    let pool = Arc::new(GreedyMemoryPool::new(usize::MAX));
+    let pool_dyn = Arc::clone(&pool) as Arc<dyn MemoryPool>;
+    let (sender, mut frames) = complete_disjoint_deadline_frames(&pool);
+
+    queue_deadline_series(&sender, &pool_dyn, chunk(labels("seed"), 0, 1, true));
+    let seed = frames
+        .next()
+        .await
+        .expect("the seed batch arrives")
+        .expect("the seed batch succeeds");
+    assert_eq!(1, seed.num_rows());
+    let baseline = pool.reserved();
+
+    let rows = datatypes::series::frame::SeriesFrameBuilder::DEFAULT_MAX_ROWS;
+    for index in 0..rows {
+        queue_deadline_series(
+            &sender,
+            &pool_dyn,
+            chunk(labels(&format!("full-{index}")), 0, 1, true),
+        );
+    }
+    // The channel's cooperative budget would otherwise yield after 128 queued chains and split
+    // the batch before the row bound.
+    let full = tokio::task::coop::unconstrained(frames.next())
+        .await
+        .expect("the exact full batch arrives")
+        .expect("the exact full batch succeeds");
+    assert_eq!(rows, full.num_rows());
+    assert!(
+        pool.reserved() >= baseline + DEADLINE_HANDOFF_CHARGE,
+        "the installed cursor still retains its charge after the full batch"
+    );
+    assert!(matches!(
+        futures::poll!(frames.as_mut().next()),
+        Poll::Pending
+    ));
+    assert_eq!(
+        baseline,
+        pool.reserved(),
+        "an empty pending period releases the completed charge while the source stalls"
+    );
+    drop(frames);
+    assert_eq!(0, pool.reserved(), "dropping releases the read baseline");
+}
+
+#[tokio::test(start_paused = true)]
+async fn raw_deadline_handoff_retains_real_charges_until_emission_and_eof() {
+    const ROWS: usize = 4096;
+    let pool = Arc::new(GreedyMemoryPool::new(usize::MAX));
+    let pool_dyn = Arc::clone(&pool) as Arc<dyn MemoryPool>;
+    let (sender, mut frames, ending) = raw_complete_disjoint_deadline_frames(&pool);
+
+    queue_deadline_raw_series(&sender, &pool_dyn, deadline_raw_chunk("seed", 1)).await;
+    let seed = frames.next().await.unwrap().unwrap();
+    assert_eq!(1, seed.num_rows());
+    let baseline = pool.reserved();
+
+    let mut charged = 0;
+    for key in ["a", "b"] {
+        charged +=
+            queue_deadline_raw_series(&sender, &pool_dyn, deadline_raw_chunk(key, ROWS)).await;
+    }
+    assert!(matches!(
+        futures::poll!(frames.as_mut().next()),
+        Poll::Pending
+    ));
+    assert!(
+        pool.reserved() >= baseline + charged,
+        "raw samples remain charged during pending: {} reserved, baseline {baseline}, payload charge {charged}",
+        pool.reserved()
+    );
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let batch = match futures::poll!(frames.as_mut().next()) {
+        Poll::Ready(Some(Ok(batch))) => batch,
+        other => panic!("the deadline must publish the raw rows, got {other:?}"),
+    };
+    assert_eq!(2, batch.num_rows());
+    assert_eq!(
+        baseline,
+        pool.reserved(),
+        "publication releases completed charges"
+    );
+    let decoded = decode_deadline_raw_batch(batch).await;
+    assert_eq!(2, decoded.len());
+    for (chunk, key) in decoded.iter().zip(["a", "b"]) {
+        assert_eq!(
+            key.as_bytes(),
+            chunk.identity.primary_key().unwrap().as_slice()
+        );
+        assert_eq!(ROWS, chunk.time.len());
+        assert!(chunk.is_last);
+    }
+
+    let charged =
+        queue_deadline_raw_series(&sender, &pool_dyn, deadline_raw_chunk("eof", ROWS)).await;
+    assert!(matches!(
+        futures::poll!(frames.as_mut().next()),
+        Poll::Pending
+    ));
+    assert!(pool.reserved() >= baseline + charged);
+    let eof_metadata = MemoryConsumer::new("frame-batch-eof").register(&pool_dyn);
+    eof_metadata
+        .try_grow(std::mem::size_of::<Queued>())
+        .unwrap();
+    assert!(
+        sender
+            .send(Queued::Eof {
+                input: 0,
+                _metadata: eof_metadata,
+            })
+            .is_ok()
+    );
+    *ending.lock().unwrap_or_else(|e| e.into_inner()) = Ending::Finished;
+    drop(sender);
+    let eof_batch = frames.next().await.unwrap().unwrap();
+    assert_eq!(1, eof_batch.num_rows());
+    let decoded = decode_deadline_raw_batch(eof_batch).await;
+    assert_eq!(1, decoded.len());
+    assert_eq!(
+        b"eof",
+        decoded[0].identity.primary_key().unwrap().as_slice()
+    );
+    assert!(decoded[0].is_last);
+    assert!(frames.next().await.is_none());
+    assert_eq!(0, pool.reserved(), "EOF releases the read and its charges");
+}
+
+#[tokio::test(start_paused = true)]
+async fn raw_deadline_handoff_releases_real_charges_on_drop_or_error() {
+    const ROWS: usize = 4096;
+    for fail in [false, true] {
+        let pool = Arc::new(GreedyMemoryPool::new(usize::MAX));
+        let pool_dyn = Arc::clone(&pool) as Arc<dyn MemoryPool>;
+        let (sender, mut frames, ending) = raw_complete_disjoint_deadline_frames(&pool);
+        queue_deadline_raw_series(&sender, &pool_dyn, deadline_raw_chunk("seed", 1)).await;
+        assert_eq!(1, frames.next().await.unwrap().unwrap().num_rows());
+        let baseline = pool.reserved();
+
+        let charged =
+            queue_deadline_raw_series(&sender, &pool_dyn, deadline_raw_chunk("held", ROWS)).await;
+        assert!(matches!(
+            futures::poll!(frames.as_mut().next()),
+            Poll::Pending
+        ));
+        assert!(pool.reserved() >= baseline + charged);
+        if fail {
+            *ending.lock().unwrap_or_else(|e| e.into_inner()) = Ending::Failed(Arc::new(
+                DataFusionError::Execution("raw read failed".into()),
+            ));
+            let error = frames.next().await.unwrap().unwrap_err();
+            assert!(error.to_string().contains("raw read failed"));
+            assert!(frames.next().await.is_none());
+            assert_eq!(0, pool.reserved(), "error releases buffered charges");
+        } else {
+            drop(frames);
+            assert_eq!(0, pool.reserved(), "drop releases buffered charges");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn raw_deadline_handoff_releases_exact_full_batch_charge_on_empty_pending() {
+    let pool = Arc::new(GreedyMemoryPool::new(usize::MAX));
+    let pool_dyn = Arc::clone(&pool) as Arc<dyn MemoryPool>;
+    let (sender, mut frames, _) = raw_complete_disjoint_deadline_frames(&pool);
+    queue_deadline_raw_series(&sender, &pool_dyn, deadline_raw_chunk("seed", 1)).await;
+    assert_eq!(1, frames.next().await.unwrap().unwrap().num_rows());
+    let baseline = pool.reserved();
+
+    let rows = datatypes::series::frame::SeriesFrameBuilder::DEFAULT_MAX_ROWS;
+    for index in 0..rows {
+        queue_deadline_raw_series(
+            &sender,
+            &pool_dyn,
+            deadline_raw_chunk(&format!("full-{index}"), 1),
+        )
+        .await;
+    }
+    let full = tokio::task::coop::unconstrained(frames.next())
+        .await
+        .expect("the exact full batch arrives")
+        .expect("the exact full batch succeeds");
+    assert_eq!(rows, full.num_rows());
+    assert!(
+        pool.reserved() > baseline,
+        "the last cursor retains its charge"
+    );
+    assert!(matches!(
+        futures::poll!(frames.as_mut().next()),
+        Poll::Pending
+    ));
+    assert_eq!(
+        baseline,
+        pool.reserved(),
+        "empty pending releases the last charge"
+    );
+    drop(frames);
+    assert_eq!(0, pool.reserved());
 }

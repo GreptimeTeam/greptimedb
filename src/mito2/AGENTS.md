@@ -47,8 +47,16 @@ of one request to several regions (one message per worker) → worker loop
 writes SSTs via `access_layer.rs` and appends a `RegionEdit` to the manifest
 (`manifest/manager.rs`).
 
+A log store may ask for a size of an append (`LogStore::max_append_bytes`). The worker then splits
+the row writes of a round that exceed it into several batches, in request order.
+
 The worker keeps a submitted batch in flight (`InFlightWrites` in `worker/handle_write.rs`) until
-its WAL append completes. A round applies the completed writes at the front of the queue: it answers
+its WAL append has completed and its conversion, if one started, has ended. With an object store WAL,
+up to four batches of a worker at a time convert their logged row writes to bulk parts while they
+are in flight (`RegionWriteCtx::start_conversion`), except in `last_non_null` regions and regions
+whose memtable takes no bulk parts. A batch whose append has completed when it is queued, which is
+every batch in the `enqueued` mode, starts no conversion. A conversion writes to no memtable.
+A round applies the ready batches at the front of the queue: it answers
 the waiters of the `RegionWriteCtx`s that failed, then merges the others of each region, including
 those that skip the WAL, into one. Each of its waiters gets the result of its own write after the
 memtable writes finish.
@@ -104,7 +112,11 @@ pending. DDL cancellation retains its existing scheduling fence and priority.
   feature only): a plugin may install a `RemoteCacheRef`. Scans then read Parquet data ranges from it after the local
   write cache misses, each range-read batch querying the cache once for one
   physical object, and fall back to the object store for the ranges it cannot
-  answer. A merge output is shared only when the picker authorized a window:
+  answer. With shared reads, the first batch that misses both caches on all
+  non-empty ranges triggers an eligible whole-file refill once per scan. A normal
+  or pre-encoded Parquet flush may share files ending in the natural window at
+  flush start; tail replay does not. Staged writes mirror the upload, never the
+  local close. A merge output is shared only when the picker authorized a window:
   `PickerOutput.cache_window_start` reaches `CompactionUnit` and
   `CompactionJob`, and only the remote whole-plan entry (`merge_ssts`) turns it
   into a `RemoteWriteContext` that bypasses each `ParquetWriter` file to the
@@ -225,6 +237,12 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   dropped its `WalEntryReceiver`, so nothing before that call may wait for another of them.
 - Sequence numbers are strictly increasing per region; dedup and snapshot reads
   depend on this. Do not change assignment lightly.
+- Files imported by a repartition take a sequence reserved below the newer rows of the target,
+  so those rows win dedup. A new region reserves it at creation, a reused region each time it
+  enters staging, so rows it took in a staging that a restart ended are below it. Files the
+  region already has keep their sequence. A region with `preserve_row_sequence` gives imported
+  files its next sequence instead: an exact sequence scan that continues from a checkpoint
+  taken before the import must still read them.
 - Manifest version is monotonic — never reset or skip it. Staging takes no version:
   its actions stay in memory (`manifest/manager.rs`) and are committed once, as the
   next version, when staging ends (`MitoRegion::end_staging_locked`).

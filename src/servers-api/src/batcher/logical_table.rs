@@ -40,6 +40,7 @@ use common_meta::cache::TableFlownodeSetCacheRef;
 use common_meta::node_manager::NodeManagerRef;
 use common_query::prelude::GREPTIME_PHYSICAL_TABLE;
 use common_query::{Output, WriteCompletion, WriteProgress};
+use common_time::TimeToLive;
 use common_time::timestamp::TimeUnit;
 use meter_core::data::MeterRecord;
 use meter_macros::write_meter;
@@ -48,6 +49,7 @@ use partition::manager::PartitionRuleManagerRef;
 use session::context::QueryContextRef;
 use snafu::ResultExt;
 use store_api::metric_engine_consts::{LOGICAL_TABLE_METADATA_KEY, METRIC_ENGINE_NAME};
+use store_api::mito_engine_options::TTL_KEY;
 use tokio::sync::{Semaphore, broadcast, mpsc, oneshot};
 
 use crate::batcher::flow_notifier::{FlowNotifier, start_flow_notification_worker};
@@ -233,7 +235,11 @@ impl LogicalTablePendingRowsBatcher {
         // selection and flush its rows through the other's regions.
         let mut missing_selections: HashMap<(String, String), String> = HashMap::new();
         for (ctx, requests) in batches {
-            if !self.schema_alterer.auto_create_enabled(ctx) {
+            if !self.schema_alterer.auto_create_enabled(ctx)
+                || ctx.extension(TTL_KEY).is_some_and(|ttl| {
+                    !TimeToLive::from_humantime_or_str(ttl).is_ok_and(|ttl| !ttl.is_instant())
+                })
+            {
                 return false;
             }
             let physical_table = batch_key_from_ctx(ctx).physical_table;
@@ -267,6 +273,7 @@ impl LogicalTablePendingRowsBatcher {
                 };
                 let info = table.table_info();
                 if info.meta.engine != METRIC_ENGINE_NAME
+                    || info.is_ttl_instant_table()
                     || info
                         .meta
                         .options
@@ -719,5 +726,101 @@ mod tests {
         let key = batch_key_from_ctx(&wal_ctx);
         assert_eq!(key, batch_key_from_ctx(&QueryContext::arc()));
         assert_ne!(key, batch_key_from_ctx(&skip_wal_ctx));
+    }
+
+    #[tokio::test]
+    async fn test_accepts_bulk_destinations_rejects_instant_and_invalid_ttl() {
+        use catalog::RegisterTableRequest;
+        use catalog::memory::MemoryCatalogManager;
+        use common_query::prelude::GREPTIME_PHYSICAL_TABLE;
+        use common_time::TimeToLive;
+        use datatypes::prelude::ConcreteDataType;
+        use datatypes::schema::{ColumnSchema as DtColumnSchema, Schema as DtSchema};
+        use store_api::metric_engine_consts::{LOGICAL_TABLE_METADATA_KEY, METRIC_ENGINE_NAME};
+        use store_api::mito_engine_options::TTL_KEY;
+        use table::dist_table::DistTable;
+        use table::test_util::table_info::test_table_info;
+
+        let (batcher, _receiver) = submission_batcher(false).await;
+        let schema = DtSchema::try_new(vec![
+            DtColumnSchema::new(
+                "greptime_timestamp",
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                false,
+            )
+            .with_time_index(true),
+            DtColumnSchema::new("greptime_value", ConcreteDataType::float64_datatype(), true),
+        ])
+        .unwrap();
+        let mut instant_table =
+            test_table_info(2, "cpu_instant", "public", "greptime", Arc::new(schema));
+        instant_table.meta.engine = METRIC_ENGINE_NAME.into();
+        instant_table.meta.options.ttl = Some(TimeToLive::Instant);
+        instant_table.meta.options.extra_options.insert(
+            LOGICAL_TABLE_METADATA_KEY.into(),
+            GREPTIME_PHYSICAL_TABLE.into(),
+        );
+        batcher
+            .catalog_manager
+            .as_any()
+            .downcast_ref::<MemoryCatalogManager>()
+            .unwrap()
+            .register_table_sync(RegisterTableRequest {
+                catalog: "greptime".to_string(),
+                schema: "public".to_string(),
+                table_name: "cpu_instant".to_string(),
+                table_id: 2,
+                table: DistTable::table(Arc::new(instant_table)),
+            })
+            .unwrap();
+
+        let requests_for = |table_name: &str| RowInsertRequests {
+            inserts: vec![RowInsertRequest {
+                table_name: table_name.to_string(),
+                rows: None,
+            }],
+        };
+
+        let ctx_with_ttl = |ttl: Option<&str>| {
+            let mut ctx = QueryContext::with("greptime", "public");
+            if let Some(ttl) = ttl {
+                ctx.set_extension(TTL_KEY, ttl);
+            }
+            Arc::new(ctx)
+        };
+
+        let normal_ctx = ctx_with_ttl(None);
+        let retention_ctx = ctx_with_ttl(Some("30d"));
+        let instant_ctx = ctx_with_ttl(Some("instant"));
+        let invalid_ctx = ctx_with_ttl(Some("not-a-ttl"));
+
+        let normal_req = requests_for("cpu");
+        let instant_req = requests_for("cpu_instant");
+
+        assert!(
+            batcher
+                .accepts_bulk_destinations(std::iter::once((&normal_ctx, &normal_req)))
+                .await
+        );
+        assert!(
+            batcher
+                .accepts_bulk_destinations(std::iter::once((&retention_ctx, &normal_req)))
+                .await
+        );
+        assert!(
+            !batcher
+                .accepts_bulk_destinations(std::iter::once((&instant_ctx, &normal_req)))
+                .await
+        );
+        assert!(
+            !batcher
+                .accepts_bulk_destinations(std::iter::once((&invalid_ctx, &normal_req)))
+                .await
+        );
+        assert!(
+            !batcher
+                .accepts_bulk_destinations(std::iter::once((&normal_ctx, &instant_req)))
+                .await
+        );
     }
 }

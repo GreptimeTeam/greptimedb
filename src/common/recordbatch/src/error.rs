@@ -199,6 +199,22 @@ pub enum Error {
     },
 }
 
+fn stream_source(mut error: &DataFusionError) -> Option<&dyn ErrorExt> {
+    loop {
+        error = match error {
+            DataFusionError::Shared(inner) => inner,
+            DataFusionError::Context(_, inner) | DataFusionError::Diagnostic(_, inner) => inner,
+            DataFusionError::External(source) => {
+                if let Some(source) = source.downcast_ref::<BoxedError>() {
+                    return Some(source);
+                }
+                return source.downcast_ref::<Error>().map(|e| e as &dyn ErrorExt);
+            }
+            _ => return None,
+        };
+    }
+}
+
 impl ErrorExt for Error {
     fn status_code(&self) -> StatusCode {
         match self {
@@ -217,24 +233,7 @@ impl ErrorExt for Error {
             | Error::RecordBatchSliceIndexOverflow { .. } => StatusCode::Internal,
 
             Error::PollStream { error, .. } => {
-                let mut error = error;
-                loop {
-                    error = match error {
-                        DataFusionError::Shared(inner) => inner,
-                        DataFusionError::Context(_, inner)
-                        | DataFusionError::Diagnostic(_, inner) => inner,
-                        _ => break,
-                    };
-                }
-
-                match error {
-                    DataFusionError::External(source) => source
-                        .downcast_ref::<BoxedError>()
-                        .map_or(StatusCode::EngineExecuteQuery, |source| {
-                            source.status_code()
-                        }),
-                    _ => StatusCode::EngineExecuteQuery,
-                }
+                stream_source(error).map_or(StatusCode::EngineExecuteQuery, ErrorExt::status_code)
             }
 
             Error::ArrowCompute { .. } => StatusCode::IllegalState,
@@ -263,6 +262,9 @@ impl ErrorExt for Error {
 
     fn retry_hint(&self) -> RetryHint {
         match self {
+            Error::PollStream { error, .. } => {
+                stream_source(error).map_or(RetryHint::NonRetryable, ErrorExt::retry_hint)
+            }
             Error::ExceedMemoryLimit { .. } => RetryHint::Retryable,
             Error::External { source, .. } => source.retry_hint(),
             Error::SchemaConversion { source, .. } | Error::CastVector { source, .. } => {
@@ -278,9 +280,26 @@ mod tests {
     use std::sync::Arc;
 
     use common_error::ext::PlainError;
+    use common_error::mock::MockError;
     use datafusion::error::DataFusionError;
 
     use super::*;
+
+    #[test]
+    fn poll_stream_preserves_retry_hint_through_repartition() {
+        let source = MockError::new(StatusCode::RegionNotReady)
+            .with_retry_hint(RetryHint::RetryAfterRouteRefresh);
+        let source = Error::External {
+            source: BoxedError::new(source),
+            location: Location::default(),
+        };
+        let error = Error::PollStream {
+            error: DataFusionError::Shared(Arc::new(DataFusionError::External(Box::new(source)))),
+            location: Location::default(),
+        };
+        assert_eq!(error.status_code(), StatusCode::RegionNotReady);
+        assert_eq!(error.retry_hint(), RetryHint::RetryAfterRouteRefresh);
+    }
 
     #[test]
     fn poll_stream_status_code_preserves_boxed_error_through_wrappers() {

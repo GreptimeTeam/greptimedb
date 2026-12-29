@@ -187,6 +187,7 @@ mod tests {
     use datafusion::execution::memory_pool::{GreedyMemoryPool, TrackConsumersPool};
 
     use super::*;
+    use crate::query_engine::greedy_pool::StockedGreedyPool;
 
     /// The refusal text is what users see, so it must stay the one DataFusion produces.
     #[test]
@@ -222,7 +223,7 @@ mod tests {
         assert_eq!(
             expected,
             refusal(Arc::new(ShardedTrackConsumersPool::new(
-                GreedyMemoryPool::new(1000),
+                StockedGreedyPool::new(1000),
                 3
             )))
         );

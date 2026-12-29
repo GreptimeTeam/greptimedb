@@ -18,9 +18,11 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use common_catalog::consts::{
     DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, MITO_ENGINE, MITO2_ENGINE,
+    is_metrics_exemplar_table_name, is_metrics_native_histogram_table_name,
 };
 use common_macro::ToMetaBuilder;
 use common_query::AddColumnLocation;
+use common_query::prelude::GREPTIME_PHYSICAL_TABLE;
 use datafusion_expr::{TableProviderFilterPushDown, TableType as DfTableType};
 use datatypes::error::time_index_not_widening_error;
 pub use datatypes::error::{Error as ConvertError, Result as ConvertResult};
@@ -33,7 +35,7 @@ use datatypes::value::Value;
 use derive_builder::Builder;
 use serde::{Deserialize, Deserializer, Serialize};
 use snafu::{OptionExt, ResultExt, ensure};
-use store_api::metric_engine_consts::{METRIC_ENGINE_NAME, PRIMARY_KEY_ENCODING};
+use store_api::metric_engine_consts::{METRIC_ENGINE_NAME, PRIMARY_KEY_ENCODING, is_metric_engine};
 use store_api::mito_engine_options::{
     APPEND_MODE_KEY, AUTO_FLUSH_INTERVAL_KEY, COMPACTION_EXPERIMENTAL_OUTPUT_PARALLELISM,
     COMPACTION_TYPE, COMPACTION_TYPE_TWCS, MAX_ROW_GROUP_ROW_COUNT, MERGE_MODE_KEY,
@@ -48,8 +50,9 @@ use crate::requests::{
     AddColumnRequest, AlterKind, AnnotationContext, AnnotationFamily, AnnotationValidationError,
     METRIC_PARTITION_COLUMNS, ModifyColumnTypeRequest, REPARTITION_COLUMN_HINT_KEY,
     REPARTITION_PARTITION_NUM_HINT_KEY, SetDefaultRequest, SetIndexOption, SetJsonSettingsRequest,
-    TableOptions, UnsetIndexOption, has_stable_string_form, parse_entity_columns,
-    parse_entity_option_key, validate_and_normalize_annotation, validate_annotation_keys,
+    TABLE_DATA_MODEL_METRICS_EXEMPLAR_V1, TableOptions, UnsetIndexOption, has_stable_string_form,
+    parse_entity_columns, parse_entity_option_key, validate_and_normalize_annotation,
+    validate_annotation_keys,
 };
 use crate::table_reference::TableReference;
 
@@ -1510,6 +1513,45 @@ impl TableInfo {
     /// Returns true when the table is the metric engine's physical table.
     pub fn is_physical_table(&self) -> bool {
         self.meta.options.is_physical_table()
+    }
+
+    /// Returns true when the table is stamped with the metric exemplar data model.
+    pub fn is_metrics_exemplar_table(&self) -> bool {
+        self.meta.options.data_model() == Some(TABLE_DATA_MODEL_METRICS_EXEMPLAR_V1)
+    }
+
+    /// Rejects renaming metric physical tables, metric exemplar companion tables,
+    /// and renaming any table into reserved metric table names.
+    pub fn check_alter_rename(&self, alter_kind: &AlterKind) -> Result<()> {
+        let AlterKind::RenameTable { new_table_name } = alter_kind else {
+            return Ok(());
+        };
+
+        ensure!(
+            !(is_metric_engine(&self.meta.engine) && self.is_physical_table()),
+            error::UnsupportedSnafu {
+                operation: format!("rename metric physical table `{}`", self.full_table_name()),
+            }
+        );
+        ensure!(
+            !(is_metrics_exemplar_table_name(&self.name) && self.is_metrics_exemplar_table()),
+            error::UnsupportedSnafu {
+                operation: format!("rename metric exemplar table `{}`", self.full_table_name()),
+            }
+        );
+        ensure!(
+            new_table_name != GREPTIME_PHYSICAL_TABLE
+                && !is_metrics_exemplar_table_name(new_table_name)
+                && !is_metrics_native_histogram_table_name(new_table_name),
+            error::UnsupportedSnafu {
+                operation: format!(
+                    "rename table `{}` to reserved metric table name `{new_table_name}`",
+                    self.full_table_name()
+                ),
+            }
+        );
+
+        Ok(())
     }
 
     /// Whether a physical metric table declares the ordered identity keys.
@@ -4022,5 +4064,123 @@ mod tests {
         // ...while a string re-add re-satisfies it.
         meta.builder_with_alter_kind("my_table", &add(ConcreteDataType::string_datatype()))
             .unwrap();
+    }
+
+    #[test]
+    fn test_check_alter_rename_metric_and_exemplar_tables() {
+        use common_error::ext::ErrorExt;
+        use common_error::status_code::StatusCode;
+        use store_api::metric_engine_consts::PHYSICAL_TABLE_METADATA_KEY;
+
+        use crate::requests::TABLE_DATA_MODEL;
+
+        let make_info = |name: &str, engine: &str, opts: &[(&str, &str)]| {
+            let mut options = TableOptions::default();
+            for (k, v) in opts {
+                options.extra_options.insert(k.to_string(), v.to_string());
+            }
+            let meta = TableMetaBuilder::empty()
+                .schema(Arc::new(new_test_schema()))
+                .primary_key_indices(vec![0])
+                .engine(engine)
+                .next_column_id(3)
+                .options(options)
+                .build()
+                .unwrap();
+            TableInfoBuilder::default()
+                .table_id(1024)
+                .table_version(0)
+                .name(name)
+                .catalog_name(DEFAULT_CATALOG_NAME)
+                .schema_name(DEFAULT_SCHEMA_NAME)
+                .meta(meta)
+                .build()
+                .unwrap()
+        };
+        let rename = |new_name: &str| AlterKind::RenameTable {
+            new_table_name: new_name.to_string(),
+        };
+
+        // Metric physical tables (default, custom, and Narthex histogram companion) are rejected.
+        for name in [
+            GREPTIME_PHYSICAL_TABLE,
+            "custom_phy",
+            "custom_phy_metrics_native_histogram",
+        ] {
+            let info = make_info(
+                name,
+                METRIC_ENGINE_NAME,
+                &[(PHYSICAL_TABLE_METADATA_KEY, "")],
+            );
+            let err = info.check_alter_rename(&rename("renamed")).unwrap_err();
+            assert_eq!(err.status_code(), StatusCode::Unsupported, "{name}: {err}");
+            assert!(
+                err.to_string().contains("rename metric physical table"),
+                "{err}"
+            );
+        }
+
+        // Stamped exemplar companion table is rejected.
+        let exemplar = make_info(
+            "phy_metrics_exemplar",
+            MITO_ENGINE,
+            &[(TABLE_DATA_MODEL, TABLE_DATA_MODEL_METRICS_EXEMPLAR_V1)],
+        );
+        assert!(exemplar.is_metrics_exemplar_table());
+        let err = exemplar.check_alter_rename(&rename("renamed")).unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::Unsupported);
+        assert!(
+            err.to_string().contains("rename metric exemplar table"),
+            "{err}"
+        );
+
+        // `CREATE TABLE ... LIKE` clone (ordinary name carrying exemplar model) stays renameable.
+        let cloned = make_info(
+            "exemplar_backup",
+            MITO_ENGINE,
+            &[(TABLE_DATA_MODEL, TABLE_DATA_MODEL_METRICS_EXEMPLAR_V1)],
+        );
+        assert!(cloned.is_metrics_exemplar_table());
+        cloned
+            .check_alter_rename(&rename("exemplar_backup_old"))
+            .unwrap();
+
+        // Non-metric colliding ordinary tables stay renameable for recovery.
+        for (name, opts) in [
+            ("phy_metrics_exemplar", &[][..]),
+            ("phy_metrics_native_histogram", &[][..]),
+            ("not_metric_phy", &[(PHYSICAL_TABLE_METADATA_KEY, "")][..]),
+        ] {
+            let info = make_info(name, MITO_ENGINE, opts);
+            info.check_alter_rename(&rename("recovered_table")).unwrap();
+        }
+
+        // Renaming into reserved metric table names is rejected.
+        let ordinary = make_info("ordinary", MITO_ENGINE, &[]);
+        for reserved in [
+            GREPTIME_PHYSICAL_TABLE,
+            "foo_metrics_exemplar",
+            "foo_metrics_native_histogram",
+        ] {
+            let err = ordinary.check_alter_rename(&rename(reserved)).unwrap_err();
+            assert_eq!(
+                err.status_code(),
+                StatusCode::Unsupported,
+                "{reserved}: {err}"
+            );
+            assert!(
+                err.to_string().contains("reserved metric table name"),
+                "{err}"
+            );
+        }
+
+        // Bare suffixes (empty prefix) and ordinary targets stay allowed.
+        for target in [
+            "ordinary_renamed",
+            "_metrics_exemplar",
+            "_metrics_native_histogram",
+        ] {
+            ordinary.check_alter_rename(&rename(target)).unwrap();
+        }
     }
 }
