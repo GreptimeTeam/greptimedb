@@ -51,6 +51,8 @@ pub(crate) struct SeriesIndexKey {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum IndexResultKey {
     Parquet(PredicateKey, FileId),
+    /// Term filters, by their hash, that the native postings of a file can't decide.
+    UndecidedTerms(FileId, u64),
     SeriesColumn(SeriesIndexKey),
     SeriesBlock(SeriesIndexKey),
 }
@@ -58,7 +60,7 @@ enum IndexResultKey {
 impl IndexResultKey {
     fn metric_type(&self) -> &'static str {
         match self {
-            Self::Parquet(..) => INDEX_RESULT_TYPE,
+            Self::Parquet(..) | Self::UndecidedTerms(..) => INDEX_RESULT_TYPE,
             Self::SeriesColumn(_) => SERIES_COLUMN_TYPE,
             Self::SeriesBlock(_) => SERIES_BLOCK_TYPE,
         }
@@ -67,6 +69,7 @@ impl IndexResultKey {
 
 enum IndexResultValue {
     Parquet(Arc<RowGroupSelection>),
+    UndecidedTerms,
     SeriesColumn(Arc<Decoded>),
     SeriesBlock(Arc<DecodedProjection>),
 }
@@ -160,6 +163,25 @@ impl IndexResultCache {
         Some(result.clone())
     }
 
+    /// Records that the native postings of `file_id` can't decide the term
+    /// filters hashed to `terms`.
+    pub(crate) async fn put_undecided_terms(&self, file_id: FileId, terms: u64) {
+        let key = IndexResultKey::UndecidedTerms(file_id, terms);
+        let entry = IndexResultEntry::new(
+            &key,
+            IndexResultValue::UndecidedTerms,
+            ENTRY_OVERHEAD as u32,
+        );
+        self.cache.insert(key, entry).await;
+    }
+
+    /// Whether [`Self::put_undecided_terms`] recorded `terms` for `file_id`.
+    pub(crate) async fn has_undecided_terms(&self, file_id: FileId, terms: u64) -> bool {
+        self.lookup(&IndexResultKey::UndecidedTerms(file_id, terms))
+            .await
+            .is_some()
+    }
+
     /// Loads a decoded column in the calling scan and shares it with concurrent readers.
     pub(crate) async fn load_series_column(
         &self,
@@ -215,11 +237,11 @@ impl IndexResultCache {
         self.cache.run_pending_tasks().await;
     }
 
-    /// Removes cached Parquet results for the given file.
+    /// Removes cached results for the given file.
     pub fn invalidate_file(&self, file_id: FileId) {
         self.cache
             .invalidate_if(move |key, _| {
-                matches!(key, IndexResultKey::Parquet(_, cached) if *cached == file_id)
+                matches!(key, IndexResultKey::Parquet(_, cached) | IndexResultKey::UndecidedTerms(cached, _) if *cached == file_id)
             })
             .expect("cache should support invalidation closures");
     }

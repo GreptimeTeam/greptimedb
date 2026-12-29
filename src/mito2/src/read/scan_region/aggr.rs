@@ -18,6 +18,7 @@
 pub mod overlap;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use common_telemetry::{debug, warn};
@@ -213,14 +214,8 @@ async fn count_term_rows(
             let count = match applier {
                 Some(applier) => {
                     let file_id = file.file_id();
-                    let rows = applier.exact_term_rows(
-                        file.index_id(),
-                        Some(file.meta_ref().index_file_size()),
-                        file.num_rows(),
-                        column_id,
-                        &terms.clauses,
-                        &terms.negatives,
-                    );
+                    let rows =
+                        exact_term_rows(applier, &input.cache_strategy, file, column_id, terms);
                     async move {
                         match rows.await {
                             Ok(rows) => rows.map(|rows| rows.len()),
@@ -257,6 +252,54 @@ async fn count_term_rows(
     classification.exact_rows = exact_rows;
     classification.remaining.sort_unstable();
     Some(())
+}
+
+/// Returns the rows of `file` that match `terms`, or `None` if its native
+/// postings can't decide them. That verdict depends only on the file's index,
+/// so it is cached: deciding a phrase may read the postings of all its words
+/// only to give up. A stale or colliding entry only sends the file to the
+/// residual scan, which applies the full predicate.
+async fn exact_term_rows(
+    applier: &FulltextIndexApplierRef,
+    cache_strategy: &CacheStrategy,
+    file: &FileHandle,
+    column_id: ColumnId,
+    terms: &TermFormula,
+) -> crate::error::Result<Option<RoaringBitmap>> {
+    let cache = cache_strategy.index_result_cache();
+    let index_id = file.index_id();
+    let file_id = index_id.file_id.file_id();
+    let mut hasher = DefaultHasher::new();
+    // A rebuild, e.g. one adding positions, writes a new index version.
+    (
+        index_id.version,
+        column_id,
+        &terms.clauses,
+        &terms.negatives,
+    )
+        .hash(&mut hasher);
+    let key = hasher.finish();
+    if let Some(cache) = cache
+        && cache.has_undecided_terms(file_id, key).await
+    {
+        return Ok(None);
+    }
+    let rows = applier
+        .exact_term_rows(
+            index_id,
+            Some(file.meta_ref().index_file_size()),
+            file.num_rows(),
+            column_id,
+            &terms.clauses,
+            &terms.negatives,
+        )
+        .await?;
+    if rows.is_none()
+        && let Some(cache) = cache
+    {
+        cache.put_undecided_terms(file_id, key).await;
+    }
+    Ok(rows)
 }
 
 /// Which files' native postings prove the rows matching a scan's term
@@ -392,21 +435,19 @@ impl TermDecision {
         {
             return None;
         }
-        self.applier
-            .exact_term_rows(
-                file.index_id(),
-                Some(file.meta_ref().index_file_size()),
-                file.num_rows(),
-                self.column_id,
-                &self.terms.clauses,
-                &self.terms.negatives,
-            )
-            .await
-            .unwrap_or_else(|err| {
-                warn!(err; "Failed to read term postings of {}", file.file_id());
-                None
-            })
-            .map(Arc::new)
+        exact_term_rows(
+            &self.applier,
+            &self.cache_strategy,
+            file,
+            self.column_id,
+            &self.terms,
+        )
+        .await
+        .unwrap_or_else(|err| {
+            warn!(err; "Failed to read term postings of {}", file.file_id());
+            None
+        })
+        .map(Arc::new)
     }
 }
 

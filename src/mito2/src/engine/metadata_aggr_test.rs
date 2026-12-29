@@ -4372,6 +4372,7 @@ async fn test_metadata_aggr_phrase_in_mixed_files() {
             .index_content_size(1 << 20)
             .index_content_page_size(64)
             .puffin_metadata_size(1 << 20)
+            .index_result_cache_size(1 << 20)
             .build(),
     );
     let region = engine.get_region(region_id).unwrap();
@@ -4412,7 +4413,7 @@ async fn test_metadata_aggr_phrase_in_mixed_files() {
 
     let metadata = region.version().metadata.clone();
     let input = scan_region(ScanRequest {
-        filters: vec![phrase],
+        filters: vec![phrase.clone()],
         projection: Some(vec![metadata.column_index_by_name("ts").unwrap()]),
         select_term_rows: true,
         ..Default::default()
@@ -4433,6 +4434,36 @@ async fn test_metadata_aggr_phrase_in_mixed_files() {
         rows.push(decision.rows(file).await.map(|rows| rows.len()));
     }
     assert_eq!(rows, vec![None, Some(2)]);
+
+    // The count above cached that the first file can't decide the phrase; the
+    // rebuild that adds its positions must not be shadowed by that verdict.
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::BuildIndex(store_api::region_request::RegionBuildIndexRequest::default()),
+        )
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while region
+        .all_manifest_files()
+        .await
+        .0
+        .iter()
+        .all(|file| file.index_version == 0)
+    {
+        assert!(tokio::time::Instant::now() < deadline, "index not rebuilt");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let request = ScanRequest {
+        filters: vec![phrase],
+        metadata_aggr_hint: Some(MetadataAggrHint::row_count()),
+        ..Default::default()
+    };
+    let scanner = scan_region(request.clone()).region_scanner().await.unwrap();
+    let (plan, count) = sql_aggregate_on(scanner, request, count_sql).await;
+    assert!(plan.contains("PartialStatAggrExec: exact_rows=3"), "{plan}");
+    assert_eq!(count, ScalarValue::Int64(Some(4)));
 }
 
 /// A file whose postings fail to read once stays residual for the whole scan,
