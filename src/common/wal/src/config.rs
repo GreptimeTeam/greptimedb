@@ -336,6 +336,7 @@ max_batch_bytes = "4MB"
         assert_eq!(config.durable_batch_wait, Duration::from_micros(6250));
         assert!(config.durable_batch_wait_adaptive);
         assert_eq!(config.max_batch_bytes, ReadableSize::mb(8));
+        assert!(config.compress_segments);
         assert_eq!(config.ack_mode, AckMode::Durable);
         assert_eq!(config.max_unpersisted_bytes, ReadableSize::mb(64));
         assert_eq!(config.max_unpersisted_age, Duration::from_secs(8));
@@ -355,6 +356,7 @@ max_batch_bytes = "4MB"
             durable_batch_wait = "12500us"
             durable_batch_wait_adaptive = false
             max_batch_bytes = "4MB"
+            compress_segments = false
             ack_mode = "enqueued"
             max_unpersisted_bytes = "32MB"
             max_unpersisted_age = "4s"
@@ -369,6 +371,7 @@ max_batch_bytes = "4MB"
             durable_batch_wait: Duration::from_micros(12500),
             durable_batch_wait_adaptive: false,
             max_batch_bytes: ReadableSize::mb(4),
+            compress_segments: false,
             ack_mode: AckMode::Enqueued,
             max_unpersisted_bytes: ReadableSize::mb(32),
             max_unpersisted_age: Duration::from_secs(4),
@@ -384,6 +387,7 @@ max_batch_bytes = "4MB"
         assert_eq!(table["ack_mode"].as_str(), Some("enqueued"));
         assert_eq!(table["durable_batch_wait"].as_str(), Some("12ms 500us"));
         assert_eq!(table["durable_batch_wait_adaptive"].as_bool(), Some(false));
+        assert_eq!(table["compress_segments"].as_bool(), Some(false));
         assert_eq!(table["max_unpersisted_bytes"].as_str(), Some("32MiB"));
         assert_eq!(table["max_unpersisted_age"].as_str(), Some("4s"));
         assert_eq!(table["accept_missing_history"].as_bool(), Some(true));

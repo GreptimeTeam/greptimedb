@@ -35,6 +35,7 @@ derive_builder.workspace = true
 futures.workspace = true
 futures-util.workspace = true
 lazy_static.workspace = true
+lz4_flex.workspace = true
 object-store.workspace = true
 pin-project.workspace = true
 prometheus.workspace = true

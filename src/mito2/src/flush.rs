@@ -40,6 +40,8 @@ use crate::access_layer::{
     SstWriteRequest, WriteType,
 };
 use crate::cache::CacheManagerRef;
+#[cfg(feature = "enterprise")]
+use crate::cache::remote_cache::RemoteWriteContext;
 use crate::compaction::{collect_json2_rewrite_plans, rewrite_json2_batch, rewrite_json2_schema};
 use crate::config::{IndexBuildMode, MitoConfig};
 use crate::engine::region_hook::{RegionHookRef, SstFileInfo};
@@ -74,6 +76,8 @@ use crate::series_index::cache::{
 };
 use crate::series_index::coverage::CoverageBucketConfig;
 use crate::series_index::samples::NarthexFlushOutputs;
+#[cfg(feature = "enterprise")]
+use crate::series_index::samples::bulk::NarthexPartWriteThrough;
 use crate::sst::file::{
     FileMeta, FileMetaRef, RegionFileId, RowSequenceProvenance, UncommittedSsts,
 };
@@ -343,6 +347,38 @@ pub(crate) struct MemtableSstWriter {
     series_cache: Option<Arc<SeriesIndexCache>>,
     /// Reads the effective TTL that gates the cache.
     schema_metadata_manager: Option<SchemaMetadataManagerRef>,
+}
+
+/// Shared-cache write-through settings of one flush's Narthex samples.
+///
+/// The authorization itself is opened per write: a queued flush may start after the
+/// window it was planned in has ended, and only the window a write actually lands in
+/// may share its parts.
+#[cfg(feature = "enterprise")]
+#[derive(Clone)]
+struct NarthexRemoteWrite {
+    /// Shared cache installed for this region.
+    cache: crate::cache::remote_cache::RemoteCacheRef,
+    /// Object store alias of the region.
+    storage_name: Option<String>,
+    /// Region that owns the parts.
+    region_id: RegionId,
+    /// Window width of the flushed version, in seconds.
+    time_window_size: i64,
+}
+
+#[cfg(feature = "enterprise")]
+impl NarthexRemoteWrite {
+    /// Returns the authorization of the window that contains now, or `None` when the
+    /// window cannot be aligned.
+    fn open(&self) -> Option<Arc<RemoteWriteContext>> {
+        RemoteWriteContext::for_narthex(
+            self.cache.clone(),
+            self.storage_name.clone(),
+            self.region_id,
+            self.time_window_size,
+        )
+    }
 }
 
 /// Kind of the writes of a [MemtableSstWriter].
@@ -798,6 +834,29 @@ impl MemtableSstWriter {
         &self.cache_manager
     }
 
+    /// Returns the settings a flush of `version` writes its Narthex samples through, or
+    /// `None` when this write may not share anything.
+    ///
+    /// Only a flush of a Narthex region writes through. A Parquet SST keeps its own
+    /// policy, and a replayed WAL tail is not a flush. The width comes from the version
+    /// that is flushed, so every part of its files is routed by the same window.
+    #[cfg(feature = "enterprise")]
+    fn narthex_remote_write(&self, version: &VersionRef) -> Option<NarthexRemoteWrite> {
+        if !matches!(self.kind, MemtableWriteKind::Flush(_))
+            || version.options.sst_format != Some(FormatType::Narthex)
+        {
+            return None;
+        }
+        Some(NarthexRemoteWrite {
+            cache: self.cache_manager.remote_cache()?.clone(),
+            storage_name: version.options.storage.clone(),
+            region_id: self.region_id,
+            time_window_size: crate::compaction::progress::window_seconds(
+                version.compaction_time_window,
+            )?,
+        })
+    }
+
     /// Writes the immutable memtables of `version` to level 0 SSTs, which `uncommitted`
     /// tracks until a manifest edit references them, and returns their file metas. Its log
     /// names the flush reason, or the write type when the write is not a flush.
@@ -900,6 +959,8 @@ impl MemtableSstWriter {
         let mut deltas = Vec::new();
         // Sketches read the index file itself, so a planned sketch keeps the full index.
         let narthex_region = version.options.sst_format == Some(FormatType::Narthex);
+        #[cfg(feature = "enterprise")]
+        let parquet_write = self.parquet_flush_context(version);
         let series_cache = match &self.series_cache {
             // A Parquet region never writes a Narthex index, so it is not a bypass.
             Some(_) if !narthex_region => None,
@@ -976,6 +1037,8 @@ impl MemtableSstWriter {
                     mem.is_possibly_flushed(),
                     sample_indexes.as_ref(),
                     series_cache.as_ref(),
+                    #[cfg(feature = "enterprise")]
+                    parquet_write.as_ref(),
                 )
                 .await?;
             encoded_part_count += num_encoded;
@@ -987,7 +1050,7 @@ impl MemtableSstWriter {
                     delta,
                     metrics,
                     original_row_sequences,
-                } = result?;
+                } = result.map_err(map_flush_write_error)?;
                 if let Some(mut index) = index {
                     index.partition_expr = partition_expr.clone().map(Into::into);
                     series_indexes.push(index.into());
@@ -1064,6 +1127,34 @@ impl MemtableSstWriter {
         })
     }
 
+    /// Freeze the natural window once per flush, even if queued sources start later.
+    #[cfg(feature = "enterprise")]
+    fn parquet_flush_context(&self, version: &VersionRef) -> Option<Arc<RemoteWriteContext>> {
+        use crate::cache::remote_cache::DEFAULT_BYPASS_QUEUE_CAPACITY;
+        use crate::cache::window::align_window_start;
+        use crate::compaction::progress::window_seconds;
+
+        if !matches!(self.kind, MemtableWriteKind::Flush(_))
+            || version.options.sst_format == Some(FormatType::Narthex)
+        {
+            return None;
+        }
+        let cache = self.cache_manager.remote_cache()?.clone();
+        let time_window_size = window_seconds(version.compaction_time_window)?;
+        let cache_window_start =
+            align_window_start(common_time::Timestamp::current_millis(), time_window_size)?;
+        Some(Arc::new(RemoteWriteContext {
+            cache,
+            storage_name: version.options.storage.clone(),
+            logical_region_id: self.region_id,
+            cache_window_start,
+            time_window_size,
+            // Allow two default 8 MiB staging reads without growing with user buffer sizes.
+            max_pending_bytes: 2 * crate::sst::DEFAULT_WRITE_BUFFER_SIZE.as_bytes() as usize,
+            queue_capacity: DEFAULT_BYPASS_QUEUE_CAPACITY,
+        }))
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn flush_flat_mem_ranges(
         &self,
@@ -1075,6 +1166,7 @@ impl MemtableSstWriter {
         preserve_encoded_ssts: bool,
         sample_indexes: Option<&IndexBuildInputs>,
         series_cache: Option<&Arc<SeriesIndexCache>>,
+        #[cfg(feature = "enterprise")] parquet_write: Option<&Arc<RemoteWriteContext>>,
     ) -> Result<FlushFlatMemResult> {
         let batch_schema = to_flat_sst_arrow_schema(
             &version.metadata,
@@ -1095,6 +1187,9 @@ impl MemtableSstWriter {
         let dedup_mode = (matches!(self.kind, MemtableWriteKind::Flush(_))
             && !version.options.append_mode)
             .then(|| version.options.merge_mode());
+        // Opened per write below, so the window is the one the write starts in.
+        #[cfg(feature = "enterprise")]
+        let narthex_remote_write = self.narthex_remote_write(version);
         for (source, max_sequence) in flat_sources.sources {
             let write_request = self.new_write_request(
                 version,
@@ -1102,6 +1197,7 @@ impl MemtableSstWriter {
                 source.with_dedup_mode(dedup_mode),
                 sample_indexes.cloned(),
             );
+            let narthex = write_request.sst_write_format == crate::sst::FormatType::Narthex;
             // Flush sources are this region's own memtable rows, so their `__sequence`
             // values are the numbers its allocator assigned. The writer keeps them only
             // when it does not stamp a uniform sequence.
@@ -1112,6 +1208,10 @@ impl MemtableSstWriter {
             let uncommitted = uncommitted.clone();
             let write_type = self.kind.write_type();
             let region_id = self.region_id;
+            #[cfg(feature = "enterprise")]
+            let remote_write = parquet_write.cloned();
+            #[cfg(feature = "enterprise")]
+            let cancellation = remote_write.as_ref().map(|_| state.cancel_token());
             // A partition change replaces the rows a cached window stands for, so the window is
             // scoped to the routing version the rows are written under.
             let partition_expr_version = version.metadata.partition_expr_version;
@@ -1121,6 +1221,8 @@ impl MemtableSstWriter {
                 version: partition_expr_version,
                 time_range: None,
             });
+            #[cfg(feature = "enterprise")]
+            let narthex_remote_write = narthex_remote_write.clone();
             let task = common_runtime::spawn_global(async move {
                 let _permit = semaphore.acquire().await.unwrap();
                 let mut metrics = Metrics::new(write_type);
@@ -1128,33 +1230,43 @@ impl MemtableSstWriter {
                 // before it is created.
                 let context = SstWriteContext {
                     guard: Some(Arc::new(uncommitted.clone())),
-                    ..Default::default()
-                };
-                let (ssts, index, delta) =
-                    if write_request.sst_write_format == crate::sst::FormatType::Narthex {
-                        let output = crate::sst::narthex::write_samples(
-                            &access_layer,
-                            write_request,
-                            context,
-                            true,
-                            cache,
-                        )
-                        .await?;
-                        (output.samples, output.series, output.delta.map(Arc::new))
+                    #[cfg(feature = "enterprise")]
+                    remote_write: if narthex {
+                        narthex_remote_write
+                            .as_ref()
+                            .and_then(NarthexRemoteWrite::open)
                     } else {
-                        (
-                            access_layer
-                                .write_sst_with_context(
-                                    write_request,
-                                    &write_opts,
-                                    &mut metrics,
-                                    context,
-                                )
-                                .await?,
-                            None,
-                            None,
-                        )
-                    };
+                        remote_write
+                    },
+                    #[cfg(feature = "enterprise")]
+                    cancellation,
+                    #[cfg(not(feature = "enterprise"))]
+                    cancellation: None,
+                };
+                let (ssts, index, delta) = if narthex {
+                    let output = crate::sst::narthex::write_samples(
+                        &access_layer,
+                        write_request,
+                        context,
+                        true,
+                        cache,
+                    )
+                    .await?;
+                    (output.samples, output.series, output.delta.map(Arc::new))
+                } else {
+                    (
+                        access_layer
+                            .write_sst_with_context(
+                                write_request,
+                                &write_opts,
+                                &mut metrics,
+                                context,
+                            )
+                            .await?,
+                        None,
+                        None,
+                    )
+                };
                 if let Some(index) = &index {
                     uncommitted.track_series_index(index);
                 }
@@ -1173,6 +1285,12 @@ impl MemtableSstWriter {
         }
         let build_index = self.engine_config.index.build_mode == IndexBuildMode::Sync;
         for (mut encoded, max_sequence) in flat_sources.encoded {
+            #[cfg(feature = "enterprise")]
+            let context = SstWriteContext {
+                remote_write: parquet_write.cloned(),
+                cancellation: parquet_write.map(|_| state.cancel_token()),
+                ..Default::default()
+            };
             let access_layer = self.access_layer.clone();
             let cache_manager = self.cache_manager.clone();
             let region_id = self.region_id;
@@ -1213,11 +1331,25 @@ impl MemtableSstWriter {
                 version: partition_expr_version,
                 time_range: Some(encoded.sst_info.time_range),
             });
+            #[cfg(feature = "enterprise")]
+            let narthex_remote_write = narthex_remote_write.clone();
             let task = common_runtime::spawn_global(async move {
                 let _permit = semaphore.acquire().await.unwrap();
                 let mut metrics = Metrics::new(write_type);
                 let (index, delta) = match &encoded.data {
                     EncodedData::Narthex(part) => {
+                        // Both writers capture the same natural window. Each checks its
+                        // own final time range, which may differ after series coverage.
+                        #[cfg(feature = "enterprise")]
+                        let remote_write = narthex_remote_write
+                            .as_ref()
+                            .and_then(NarthexRemoteWrite::open);
+                        #[cfg(feature = "enterprise")]
+                        let part_write_through =
+                            remote_write.as_deref().map(|ctx| NarthexPartWriteThrough {
+                                ctx,
+                                file_time_end: encoded.sst_info.time_range.1,
+                            });
                         let start = Instant::now();
                         access_layer
                             .put_narthex_part(
@@ -1225,6 +1357,8 @@ impl MemtableSstWriter {
                                 part,
                                 &cache_manager,
                                 preserve_encoded_ssts,
+                                #[cfg(feature = "enterprise")]
+                                part_write_through,
                             )
                             .await?;
                         metrics.write_batch = start.elapsed();
@@ -1286,6 +1420,8 @@ impl MemtableSstWriter {
                                     encoded.sst_info.time_range,
                                     &uncommitted,
                                     selection,
+                                    #[cfg(feature = "enterprise")]
+                                    remote_write.clone(),
                                 )
                                 .await
                                 {
@@ -1351,6 +1487,8 @@ impl MemtableSstWriter {
                                 index_build_params,
                                 preserve_encoded_ssts,
                                 &mut metrics,
+                                #[cfg(feature = "enterprise")]
+                                context,
                             )
                             .await?;
                         if !preserve_encoded_ssts {
@@ -1527,6 +1665,14 @@ impl FlushedSsts {
         self.samples.extend(other.samples);
         self.series_indexes.extend(other.series_indexes);
         self.deltas.extend(other.deltas);
+    }
+}
+
+// A writer can observe cancellation after select! polls the token but before join_all completes.
+fn map_flush_write_error(err: Error) -> Error {
+    match err {
+        Error::SstWriteCancelled { .. } => FlushCancelledSnafu.build(),
+        other => other,
     }
 }
 
@@ -2333,6 +2479,29 @@ mod tests {
     use crate::test_util::scheduler_util::{SchedulerEnv, VecScheduler};
     use crate::test_util::version_util::{VersionControlBuilder, write_rows_to_version};
 
+    #[cfg(feature = "enterprise")]
+    use crate::cache::remote_cache::RemoteCacheRef;
+    #[cfg(feature = "enterprise")]
+    use crate::cache::test_util::InMemoryRemoteCache;
+    #[cfg(feature = "enterprise")]
+    use crate::engine::MitoEngine;
+    #[cfg(feature = "enterprise")]
+    use crate::memtable::time_partition::TimePartitions;
+    #[cfg(feature = "enterprise")]
+    use crate::region::MitoRegionRef;
+    #[cfg(feature = "enterprise")]
+    use crate::region::version::VersionBuilder;
+    #[cfg(feature = "enterprise")]
+    use crate::test_util::memtable_util::EmptyMemtableBuilder;
+    #[cfg(feature = "enterprise")]
+    use crate::test_util::sst_util::new_sparse_primary_key;
+    #[cfg(feature = "enterprise")]
+    use crate::test_util::{TestEnv, sparse_metric_create_request, sparse_metric_put};
+    #[cfg(feature = "enterprise")]
+    use store_api::region_engine::RegionEngine;
+    #[cfg(feature = "enterprise")]
+    use store_api::region_request::RegionRequest;
+
     struct FailingScheduler;
 
     #[async_trait::async_trait]
@@ -3031,6 +3200,19 @@ mod tests {
         write_rows_to_version(&version_control.current().version, "host0", 0, 10);
         version_control.freeze_mutable().unwrap();
         let version = version_control.current().version;
+        // Exercise cancellation with an otherwise eligible shared-cache stream.
+        #[cfg(feature = "enterprise")]
+        let (version, cache_manager, shared) = {
+            let shared = Arc::new(crate::cache::test_util::InMemoryRemoteCache::default());
+            let manager = CacheManager::builder()
+                .write_cache(cache_manager.write_cache().cloned())
+                .remote_cache(Some(shared.clone()))
+                .build();
+            let version = crate::region::version::VersionBuilder::from_version(version)
+                .compaction_time_window(Some(std::time::Duration::from_secs(36500 * 86400)))
+                .build();
+            (Arc::new(version), Arc::new(manager), shared)
+        };
         let writer = new_test_sst_writer(
             env,
             builder.region_id(),
@@ -3054,6 +3236,8 @@ mod tests {
             "{result:?}"
         );
         assert_eq!(1, uncommitted.num_tracked_files());
+        #[cfg(feature = "enterprise")]
+        shared.assert_nothing_published().await;
         uncommitted
     }
 
@@ -3063,6 +3247,18 @@ mod tests {
             .iter()
             .filter(|entry| entry.path().ends_with(".parquet"))
             .count()
+    }
+
+    #[test]
+    fn test_flush_write_error_mapping() {
+        assert!(matches!(
+            map_flush_write_error(crate::error::SstWriteCancelledSnafu.build()),
+            Error::FlushCancelled { .. }
+        ));
+        assert!(matches!(
+            map_flush_write_error(InvalidSchedulerStateSnafu.build()),
+            Error::InvalidSchedulerState { .. }
+        ));
     }
 
     #[tokio::test]
@@ -3905,5 +4101,298 @@ mod tests {
             .expect("pending DDL must be notified")
             .unwrap_err();
         assert_eq!(err.status_code(), StatusCode::RegionBusy);
+    }
+
+    /// Exactly the parts the object store holds, sorted by path, with their bytes.
+    #[cfg(feature = "enterprise")]
+    type ObjectParts = Vec<(String, Bytes)>;
+
+    /// Returns a cache manager whose shared cache is `cache`.
+    #[cfg(feature = "enterprise")]
+    fn cache_manager_with(cache: RemoteCacheRef) -> CacheManagerRef {
+        Arc::new(CacheManager::builder().remote_cache(Some(cache)).build())
+    }
+
+    /// Returns a version with `options` and a persisted window of `window`.
+    #[cfg(feature = "enterprise")]
+    fn narthex_version(options: RegionOptions, window: Option<std::time::Duration>) -> VersionRef {
+        let metadata = metadata_for_test();
+        let mutable = TimePartitions::new(
+            metadata.clone(),
+            Arc::new(EmptyMemtableBuilder::default()),
+            0,
+            None,
+        );
+        Arc::new(
+            VersionBuilder::new(metadata, mutable)
+                .options(options)
+                .compaction_time_window(window)
+                .build(),
+        )
+    }
+
+    /// One Narthex flush driven through an in-memory shared cache.
+    #[cfg(feature = "enterprise")]
+    struct CachedNarthexFlush {
+        engine: MitoEngine,
+        region: MitoRegionRef,
+        memory: Arc<InMemoryRemoteCache>,
+        written: DoFlushMemtablesResult,
+        uncommitted: UncommittedSsts,
+        /// Owns the data home the flush wrote to; dropped after the engine.
+        _env: TestEnv,
+    }
+
+    #[cfg(feature = "enterprise")]
+    impl CachedNarthexFlush {
+        /// Writes one Narthex region whose rows end at `timestamp_millis` and flushes it.
+        ///
+        /// `encode` selects the encoded bulk path; when it is false the memtable thresholds
+        /// are raised so the flush streams its samples instead. `write_cache` uploads the parts
+        /// through the region's local write cache rather than to the object store directly.
+        async fn flush(
+            encode: bool,
+            write_cache: bool,
+            window: Option<&str>,
+            timestamp_millis: i64,
+        ) -> Self {
+            let mut env = TestEnv::new().await;
+            let config = Arc::new(MitoConfig::default());
+            let engine = env.create_engine(config.as_ref().clone()).await;
+            let region_id = RegionId::new(1, 1);
+            let mut request = sparse_metric_create_request("narthex");
+            if let Some(window) = window {
+                request
+                    .options
+                    .insert("compaction.type".into(), "twcs".into());
+                request
+                    .options
+                    .insert("compaction.twcs.time_window".into(), window.into());
+            }
+            if !encode {
+                // Below the thresholds the flush streams the samples instead.
+                request
+                    .options
+                    .insert("memtable.bulk.encode_row_threshold".into(), "1000".into());
+                request.options.insert(
+                    "memtable.bulk.encode_bytes_threshold".into(),
+                    "1000000".into(),
+                );
+            }
+            engine
+                .handle_request(region_id, RegionRequest::Create(request))
+                .await
+                .unwrap();
+            let region = engine.get_region(region_id).unwrap();
+            let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
+            for offset in [2, 1, 0] {
+                engine
+                    .handle_request(
+                        region_id,
+                        sparse_metric_put(key.clone(), timestamp_millis - offset, Some(1.0)),
+                    )
+                    .await
+                    .unwrap();
+            }
+            if encode {
+                for memtable in region.version().memtables.list_memtables() {
+                    memtable.compact(false).unwrap();
+                }
+            }
+            region.version_control.freeze_mutable().unwrap();
+
+            let memory = Arc::new(InMemoryRemoteCache::default());
+            let cache: RemoteCacheRef = memory.clone();
+            let write_cache = if write_cache {
+                // Narthex publishes a closed staging file with an atomic rename.
+                let local = env.data_home().join("narthex-write-cache");
+                Some(
+                    env.create_write_cache_from_path(local.to_str().unwrap(), ReadableSize::mb(32))
+                        .await,
+                )
+            } else {
+                None
+            };
+            let cache_manager: CacheManagerRef = Arc::new(
+                CacheManager::builder()
+                    .remote_cache(Some(cache))
+                    .write_cache(write_cache)
+                    .build(),
+            );
+            let writer = MemtableSstWriter::new_flush(
+                &region,
+                FlushReason::EngineFull,
+                None,
+                config,
+                cache_manager.clone(),
+                Arc::new(Semaphore::new(2)),
+                None,
+                None,
+            );
+            let uncommitted =
+                UncommittedSsts::new(region_id, region.access_layer.clone(), Some(cache_manager));
+            let written = writer
+                .do_flush_memtables(
+                    &region.version(),
+                    WriteOptions::default(),
+                    &CancellableTaskState::new(),
+                    &uncommitted,
+                )
+                .await
+                .unwrap();
+            assert_eq!(written.encoded_part_count > 0, encode);
+            Self {
+                engine,
+                region,
+                memory,
+                written,
+                uncommitted,
+                _env: env,
+            }
+        }
+
+        /// Compare against both inventories, including every file in an encoded flush.
+        async fn store_parts(&self) -> ObjectParts {
+            let layer = &self.region.access_layer;
+            let dir = layer.build_region_dir(self.region.region_id);
+            let mut parts = Vec::new();
+            for file in self
+                .written
+                .file_metas
+                .iter()
+                .chain(&self.written.series_indexes)
+            {
+                for (path, size) in file.narthex_objects(&dir).unwrap() {
+                    let bytes = layer.object_store().read(&path).await.unwrap().to_bytes();
+                    assert_eq!(bytes.len() as u64, size);
+                    parts.push((path, bytes));
+                }
+            }
+            parts.sort_by(|left, right| left.0.cmp(&right.0));
+            parts
+        }
+
+        async fn finish(self) {
+            self.uncommitted.cleanup().await;
+            self.engine.stop().await.unwrap();
+        }
+    }
+
+    /// Only a Narthex flush with a window and an installed cache may write through, and it
+    /// carries the flushed version's width and the region's storage alias.
+    #[cfg(feature = "enterprise")]
+    #[tokio::test]
+    async fn test_narthex_remote_write_needs_a_flush_with_a_window() {
+        let env = SchedulerEnv::new().await;
+        let region_id = RegionId::new(1024, 7);
+        let cache: RemoteCacheRef = Arc::new(InMemoryRemoteCache::default());
+        let writer = new_test_sst_writer(
+            &env,
+            region_id,
+            FlushReason::EngineFull,
+            cache_manager_with(cache.clone()),
+        );
+        let narthex = RegionOptions {
+            sst_format: Some(FormatType::Narthex),
+            storage: Some("S3".to_string()),
+            ..Default::default()
+        };
+        let hour = Some(std::time::Duration::from_secs(3600));
+        let version = narthex_version(narthex.clone(), hour);
+
+        let wiring = writer
+            .narthex_remote_write(&version)
+            .expect("a Narthex flush may write through");
+        assert_eq!(wiring.region_id, region_id);
+        assert_eq!(wiring.storage_name.as_deref(), Some("S3"));
+        assert_eq!(wiring.time_window_size, 3600);
+        let ctx = wiring.open().expect("a whole hour aligns");
+        assert_eq!(ctx.logical_region_id, region_id);
+        assert_eq!(ctx.time_window_size, 3600);
+        assert_eq!(ctx.cache_window_start % 3600, 0);
+
+        let parquet = RegionOptions {
+            sst_format: Some(FormatType::Flat),
+            ..narthex.clone()
+        };
+        assert!(
+            writer
+                .narthex_remote_write(&narthex_version(parquet, hour))
+                .is_none(),
+            "a Parquet SST keeps its own write-through policy"
+        );
+        assert!(
+            writer
+                .narthex_remote_write(&narthex_version(narthex.clone(), None))
+                .is_none(),
+            "a region without a window has no window to align"
+        );
+
+        let uncached = new_test_sst_writer(
+            &env,
+            region_id,
+            FlushReason::EngineFull,
+            Arc::new(CacheManager::default()),
+        );
+        assert!(uncached.narthex_remote_write(&version).is_none());
+
+        let mut replay = new_test_sst_writer(
+            &env,
+            region_id,
+            FlushReason::EngineFull,
+            cache_manager_with(cache),
+        );
+        replay.kind = MemtableWriteKind::TailReplay;
+        assert!(
+            replay.narthex_remote_write(&version).is_none(),
+            "a replayed WAL tail is not a flush"
+        );
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_narthex_flush_publishes_uploaded_parts(
+        #[values(false, true)] encoded: bool,
+        #[values(false, true)] staged: bool,
+    ) {
+        // Both the fixed input timestamps and the test clock lie in the epoch window.
+        let flush = CachedNarthexFlush::flush(encoded, staged, Some("36500d"), 1000).await;
+        assert_eq!(flush.written.encoded_part_count > 0, encoded);
+        let parts = flush.store_parts().await;
+        assert!(parts.iter().any(|(path, _)| path.ends_with(".samples")));
+        assert!(parts.iter().any(|(path, _)| path.ends_with(".series")));
+        flush.memory.wait_published(parts.len()).await;
+        let mut published = flush.memory.published();
+        published.sort_by(|left, right| left.0.cmp(&right.0));
+        assert_eq!(published, parts);
+        flush.finish().await;
+    }
+
+    /// A file that ends in another window than the current one is not shared.
+    #[cfg(feature = "enterprise")]
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_narthex_flush_skips_a_historical_window(#[values(false, true)] encoded: bool) {
+        let now = common_time::util::current_time_millis();
+        let flush =
+            CachedNarthexFlush::flush(encoded, false, Some("1d"), now - 10 * 24 * 3_600_000).await;
+        assert!(!flush.store_parts().await.is_empty());
+        flush.memory.assert_nothing_published().await;
+        flush.finish().await;
+    }
+
+    /// A region without a window writes nothing through.
+    #[cfg(feature = "enterprise")]
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_narthex_flush_without_a_window_publishes_nothing(
+        #[values(false, true)] encoded: bool,
+    ) {
+        let now = common_time::util::current_time_millis();
+        let flush = CachedNarthexFlush::flush(encoded, false, None, now).await;
+        assert!(!flush.store_parts().await.is_empty());
+        flush.memory.assert_nothing_published().await;
+        flush.finish().await;
     }
 }

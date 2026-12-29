@@ -25,7 +25,7 @@ use store_api::logstore::LogStore;
 
 use super::*;
 use crate::object_store_wal::ObjectStoreLogStore;
-use crate::object_store_wal::format::{ChainLink, Header, Record, encode_object};
+use crate::object_store_wal::format::{ChainLink, FormatVersion, Header, Record, encode_object};
 use crate::object_store_wal::io::ListedObject;
 
 const PREFIX: &str = "wal/datanodes/1/epochs/0";
@@ -52,6 +52,7 @@ async fn put(
 ) {
     let object = encode_object(
         Header {
+            version: FormatVersion::V1,
             object_seq: seq,
             epoch,
             prev: prev.map(|(object_seq, epoch)| ChainLink { object_seq, epoch }),
@@ -874,6 +875,7 @@ async fn test_changed_listing_metadata_refetches_index() {
     let before = observed.gets.lock().unwrap()[&1];
     let replacement = encode_object(
         Header {
+            version: FormatVersion::V1,
             object_seq: 1,
             epoch: 1,
             prev: None,

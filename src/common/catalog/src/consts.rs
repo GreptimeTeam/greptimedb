@@ -258,6 +258,13 @@ pub fn is_metrics_exemplar_table_name(table_name: &str) -> bool {
         .strip_suffix(METRICS_EXEMPLAR_TABLE_SUFFIX)
         .is_some_and(|prefix| !prefix.is_empty())
 }
+
+/// Returns whether the table name is reserved for Narthex native histogram companions.
+pub fn is_metrics_native_histogram_table_name(table_name: &str) -> bool {
+    table_name
+        .strip_suffix(METRICS_NATIVE_HISTOGRAM_TABLE_SUFFIX)
+        .is_some_and(|prefix| !prefix.is_empty())
+}
 // ---- End of special table and fields ----
 
 /// Generate the trace services table name from the trace table name by adding `_services` suffix.
@@ -352,8 +359,14 @@ mod tests {
             assert_eq!(metrics_exemplar_table_name(&hist), dest);
             assert!(is_metrics_exemplar_table_name(&dest));
             assert!(!is_metrics_exemplar_table_name(&hist));
+            assert!(is_metrics_native_histogram_table_name(&hist));
+            assert!(!is_metrics_native_histogram_table_name(&dest));
+            assert!(!is_metrics_native_histogram_table_name(base));
         }
         assert!(!is_metrics_exemplar_table_name("_metrics_exemplar"));
+        assert!(!is_metrics_native_histogram_table_name(
+            "_metrics_native_histogram"
+        ));
         assert_eq!(
             metrics_exemplar_table_name("_metrics_native_histogram"),
             "_metrics_native_histogram_metrics_exemplar"

@@ -47,6 +47,8 @@ use crate::metrics::{COMPACTION_STAGE_ELAPSED, FLUSH_ELAPSED, TAIL_REPLAY_ELAPSE
 use crate::read::FlatSource;
 use crate::region::options::IndexOptions;
 use crate::series_index::samples::bulk::NarthexBulkPart;
+#[cfg(feature = "enterprise")]
+use crate::series_index::samples::bulk::NarthexPartWriteThrough;
 use crate::sst::file::{FileHandle, FileMeta, RegionFileId, RegionIndexId};
 use crate::sst::index::build::IndexBuildInputs;
 use crate::sst::index::intermediate::IntermediateManager;
@@ -59,6 +61,8 @@ use crate::sst::parquet::writer::{ParquetWriter, SstWriteContext};
 use crate::sst::parquet::{SstInfo, WriteOptions};
 use crate::sst::{DEFAULT_WRITE_CONCURRENCY, FormatType};
 
+#[cfg(feature = "enterprise")]
+pub use crate::sst::narthex::write_narthex_pair_with_remote_cache;
 pub use crate::sst::narthex::{
     NarthexPairWriteOutput, NarthexSeriesCacheOptions, NarthexSeriesWriter, SamplesRowObserver,
     write_narthex_pair, write_narthex_pair_with_cache, write_narthex_pair_with_observer,
@@ -621,12 +625,16 @@ impl AccessLayer {
     }
 
     /// Uploads the complete sample parts before making their codec manifest available.
+    ///
+    /// `remote_write` only adds a best-effort copy of the uploaded parts to the shared
+    /// cache; the object store stays authoritative.
     pub(crate) async fn put_narthex_part(
         &self,
         region: RegionId,
         artifact: &NarthexBulkPart,
         cache_manager: &CacheManagerRef,
         preserve_existing: bool,
+        #[cfg(feature = "enterprise")] remote_write: Option<NarthexPartWriteThrough<'_>>,
     ) -> Result<()> {
         let prefix = crate::sst::location::narthex_samples_dir(
             &self.build_region_dir(region),
@@ -639,6 +647,8 @@ impl AccessLayer {
                 region,
                 cache_manager.write_cache().map(Arc::as_ref),
                 preserve_existing,
+                #[cfg(feature = "enterprise")]
+                remote_write,
             )
             .await
     }
@@ -658,15 +668,23 @@ impl AccessLayer {
         index_build_params: Option<EncodedSstIndexBuildParams>,
         preserve_existing: bool,
         metrics: &mut Metrics,
+        #[cfg(feature = "enterprise")] context: SstWriteContext,
     ) -> Result<()> {
         let region_file_id = RegionFileId::new(region_id, sst_info.file_id);
+        let path_provider = RegionFilePathFactory::new(self.table_dir.clone(), self.path_type);
+        #[cfg(feature = "enterprise")]
+        let bypass = context
+            .remote_write
+            .as_ref()
+            .filter(|ctx| ctx.matches_window(sst_info.time_range.1))
+            .map(|ctx| {
+                let path = path_provider.build_sst_file_path(region_file_id);
+                crate::cache::remote_write::RemoteSstBypass::open(ctx, path, region_id)
+            });
         if let Some(write_cache) = cache_manager.write_cache() {
             // Write to cache and upload to remote store
             let upload_request = SstUploadRequest {
-                dest_path_provider: RegionFilePathFactory::new(
-                    self.table_dir.clone(),
-                    self.path_type,
-                ),
+                dest_path_provider: path_provider,
                 remote_store: self.object_store.clone(),
             };
             write_cache
@@ -679,13 +697,14 @@ impl AccessLayer {
                     index_build_params,
                     preserve_existing,
                     metrics,
+                    #[cfg(feature = "enterprise")]
+                    bypass.as_deref(),
                 )
-                .await
+                .await?;
         } else {
             let start = Instant::now();
             let cleaner =
                 TempFileCleaner::new(region_file_id.region_id(), self.object_store.clone());
-            let path_provider = RegionFilePathFactory::new(self.table_dir.clone(), self.path_type);
             let sst_file_path = path_provider.build_sst_file_path(region_file_id);
             let mut writer = self
                 .object_store
@@ -694,6 +713,10 @@ impl AccessLayer {
                 .concurrent(DEFAULT_WRITE_CONCURRENCY)
                 .await
                 .context(OpenDalSnafu)?;
+            #[cfg(feature = "enterprise")]
+            if let Some(bypass) = &bypass {
+                bypass.write(data);
+            }
             if let Err(err) = writer.write(data.clone()).await.context(OpenDalSnafu) {
                 cleaner.clean_by_file_id(region_file_id.file_id()).await;
                 return Err(err);
@@ -716,8 +739,17 @@ impl AccessLayer {
                     build_index_from_parquet_bytes(&builder, region_file_id, data).await;
                 metrics.update_index = start.elapsed();
             }
-            Ok(())
         }
+        #[cfg(feature = "enterprise")]
+        if let Some(bypass) = bypass
+            && !context
+                .cancellation
+                .as_ref()
+                .is_some_and(|token| token.is_cancelled())
+        {
+            bypass.finish(sst_info.file_size, sst_info.time_range.1);
+        }
+        Ok(())
     }
 
     /// Lists the SST entries from the storage layer in the table directory.
@@ -1128,6 +1160,8 @@ mod tests {
                 None,
                 false,
                 &mut Metrics::new(WriteType::Flush),
+                #[cfg(feature = "enterprise")]
+                Default::default(),
             )
             .await
             .unwrap();
@@ -1200,6 +1234,8 @@ mod tests {
                 None,
                 true,
                 &mut Metrics::new(WriteType::Flush),
+                #[cfg(feature = "enterprise")]
+                Default::default(),
             )
             .await
             .unwrap_err();

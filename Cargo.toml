@@ -269,7 +269,7 @@ reqwest = { version = "0.13", default-features = false, features = [
     "multipart",
 ] }
 roaring = "0.10"
-rskafka = { git = "https://github.com/influxdata/rskafka.git", rev = "80f42eb15eb9419579a376bdf4411893a7da2728", features = [
+rskafka = { git = "https://github.com/influxdata/rskafka.git", rev = "2b282323635f51fee4ea76fe6f542e7b3eb07848", features = [
     "transport-tls",
 ] }
 rstest = "0.25"
