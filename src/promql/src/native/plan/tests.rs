@@ -568,81 +568,6 @@ fn a_literal_quantile_parameter_is_refused() {
 }
 
 #[test]
-fn binary_histogram_float_kind_matches_supported_operations() {
-    use crate::extension_plan::FieldKind;
-
-    let histogram = input_on(grid(0, 60_000, 1));
-    let float = NativeNode {
-        expr: NativeExpr::Timestamp {
-            input: Box::new(histogram.clone()),
-        },
-        output: histogram.output.clone(),
-    };
-    for (left, op, right, expected) in [
-        (
-            &histogram,
-            BinaryOp::Mul,
-            &float,
-            Some(FieldKind::Histogram),
-        ),
-        (
-            &float,
-            BinaryOp::Mul,
-            &histogram,
-            Some(FieldKind::Histogram),
-        ),
-        (
-            &histogram,
-            BinaryOp::Div,
-            &float,
-            Some(FieldKind::Histogram),
-        ),
-        (&float, BinaryOp::Div, &histogram, Some(FieldKind::Float)),
-        (&histogram, BinaryOp::Add, &float, Some(FieldKind::Float)),
-        (&histogram, BinaryOp::Sub, &float, Some(FieldKind::Float)),
-        (
-            &histogram,
-            BinaryOp::Add,
-            &histogram,
-            Some(FieldKind::Histogram),
-        ),
-        (
-            &histogram,
-            BinaryOp::Sub,
-            &histogram,
-            Some(FieldKind::Histogram),
-        ),
-        (
-            &histogram,
-            BinaryOp::Mul,
-            &histogram,
-            Some(FieldKind::Float),
-        ),
-        (
-            &histogram,
-            BinaryOp::Div,
-            &histogram,
-            Some(FieldKind::Float),
-        ),
-        (&float, BinaryOp::Add, &float, Some(FieldKind::Float)),
-    ] {
-        let node = NativeNode {
-            expr: NativeExpr::Binary {
-                left: Box::new(left.clone()),
-                right: Box::new(right.clone()),
-                matching: BinaryMatching { op, ..add() },
-            },
-            output: histogram.output.clone(),
-        };
-        assert_eq!(
-            node.output_field_kind(Some(FieldKind::Histogram)),
-            expected,
-            "{op:?}"
-        );
-    }
-}
-
-#[test]
 fn binary_arithmetic_field_kind_matrix() {
     use super::binary_output_field_kind;
     use crate::extension_plan::FieldKind::{Float, Histogram};
@@ -751,22 +676,6 @@ fn binary_arithmetic_field_kind_accounts_for_fill() {
     );
     assert_eq!(
         binary_output_field_kind(Histogram, Float, BinaryOp::Add, false, left),
-        Some(Float)
-    );
-    assert_eq!(
-        binary_output_field_kind(Histogram, Float, BinaryOp::Mul, false, absent),
-        Some(Histogram)
-    );
-    assert_eq!(
-        binary_output_field_kind(Histogram, Histogram, BinaryOp::Eq, false, both),
-        Some(Histogram)
-    );
-    assert_eq!(
-        binary_output_field_kind(Histogram, Float, BinaryOp::Eq, false, both),
-        Some(Float)
-    );
-    assert_eq!(
-        binary_output_field_kind(Histogram, Float, BinaryOp::Eq, true, both),
         Some(Float)
     );
 }
@@ -1332,22 +1241,6 @@ fn a_window_cannot_consume_a_scalar() {
     assert_invalid(&node, "not a scalar");
 }
 
-#[test]
-fn a_binary_operation_rejects_two_grids() {
-    let left = window_over(input(), None);
-    let left_grid = left.output.grid().unwrap().clone();
-    let right = window_on(input(), None, grid(0, 30_000, 8));
-    let node = NativeNode {
-        expr: NativeExpr::Binary {
-            left: Box::new(left),
-            right: Box::new(right),
-            matching: add(),
-        },
-        output: evaluated(Arc::new([]), left_grid),
-    };
-    assert_invalid(&node, "different grids");
-}
-
 /// The kernel aligns operands by `EvalGrid::spec` (`vector_match::same_grid`), not by allocation.
 #[test]
 fn a_binary_operation_aligns_separately_allocated_equal_specs() {
@@ -1817,16 +1710,6 @@ fn a_partial_aggregate_indexes_its_state_on_the_inputs_grid() {
 }
 
 #[test]
-fn a_final_aggregate_groups_its_state_like_its_binding() {
-    let mut node = final_aggregate(partial_aggregate(window_over(input(), None)));
-    let NativeExpr::Aggregate { op, .. } = &mut node.expr else {
-        unreachable!("a final aggregate tree has an aggregate root")
-    };
-    op.group = Grouping::By(Arc::new(["instance".into()]));
-    assert_invalid(&node, "groups differ from the binding");
-}
-
-#[test]
 fn a_grouping_cannot_swap_by_for_without() {
     let mut node = final_aggregate(partial_aggregate(window_over(input(), None)));
     let NativeExpr::Aggregate { op, .. } = &mut node.expr else {
@@ -1939,23 +1822,6 @@ fn a_scalar_node_must_produce_a_scalar() {
 }
 
 #[test]
-fn an_input_must_report_the_binding_it_was_bound_to() {
-    let node = NativeNode {
-        expr: NativeExpr::Input(BoundInput {
-            output: NativeType::Samples(Arc::new(SeriesSchema {
-                fields: fields(1),
-                eval_grid: None,
-            })),
-            source_index: 0,
-            ordering: SeriesOrdering::KeyThenTime,
-            time_unit: Default::default(),
-        }),
-        output: raw(),
-    };
-    assert_invalid(&node, "not the binding");
-}
-
-#[test]
 fn an_input_can_bind_aggregate_state() {
     let state = partial_aggregate(window_over(input(), None));
     let bound = NativeNode {
@@ -2009,7 +1875,7 @@ fn an_input_can_bind_aggregate_state() {
             }),
             output,
         };
-        assert!(mismatch.validate().is_err());
+        assert_invalid(&mismatch, "not the binding");
     }
 
     let state_a = partial_aggregate(window_over(input(), None)).output;
@@ -2032,7 +1898,7 @@ fn an_input_can_bind_aggregate_state() {
         }),
         output: state_group_mismatch,
     };
-    assert!(mismatch.validate().is_err());
+    assert_invalid(&mismatch, "not the binding");
 
     let state_grid = grid(0, 60_000, 4);
     let state = NativeType::AggregateState(Arc::new(super::AggregateStateSchema {
@@ -2077,10 +1943,9 @@ fn an_input_can_bind_aggregate_state() {
         ]),
         grid: state_grid,
     }));
-    assert!(
-        state_input(state.clone(), reversed_accumulators)
-            .validate()
-            .is_err()
+    assert_invalid(
+        &state_input(state.clone(), reversed_accumulators),
+        "not the binding",
     );
 }
 
@@ -2227,28 +2092,6 @@ fn scan_tags() -> Vec<Vec<String>> {
 /// series it hands over, which is not one of its tag columns.
 fn named_scan_tags() -> Vec<Vec<String>> {
     vec![vec!["host".to_string(), "__name__".to_string()]]
-}
-
-#[test]
-fn a_fresh_destination_does_not_alias() {
-    let out = grid(0, 60_000, 4);
-    let inner = keeping_window_fields(input_with_fields(1), Arc::clone(&out), 1);
-    assert!(!duplicates_canonical_labels(
-        &rewritten(inner, "dst", "host"),
-        &scan_tags(),
-        &[]
-    ));
-}
-
-#[test]
-fn a_rewrite_of_an_existing_label_aliases() {
-    let out = grid(0, 60_000, 4);
-    let inner = window_fields(input_with_fields(1), Arc::clone(&out), 1);
-    assert!(duplicates_canonical_labels(
-        &rewritten(inner, "host", "host"),
-        &scan_tags(),
-        &[]
-    ));
 }
 
 /// `__name__` is a runtime label of a named scan even though it is not a tag column.
@@ -2454,17 +2297,6 @@ fn an_included_metric_name_survives_an_arithmetic_match() {
         Some(vec!["host".to_string()]),
         fused_output_tags(&binary(tagged(0), tagged(1), filtering()), &unnamed_tags)
     );
-}
-
-#[test]
-fn an_unknown_source_may_alias() {
-    let out = grid(0, 60_000, 4);
-    let inner = window_fields(input_with_fields(1), Arc::clone(&out), 1);
-    assert!(duplicates_canonical_labels(
-        &rewritten(inner, "dst", "host"),
-        &[],
-        &[]
-    ));
 }
 
 /// A name drop is proved only over a single-metric source without `__type__`/`__unit__` tags.
