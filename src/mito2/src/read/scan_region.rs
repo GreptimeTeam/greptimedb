@@ -1389,6 +1389,9 @@ pub(crate) fn take_split(
                 .collect();
             let mut residual = input.with_sources(files, input.memtables.clone())?;
             residual.split = plan.term_selection.map(ScanSplitPlan::TermRows);
+            // Narrow only the consumed part. FileRows also disables cache reuse
+            // and time-range fingerprints for this masked read.
+            residual.file_rows = plan.counted_groups.map(aggr::FileRows::CountResidual);
             Some(ScanSplit::Statistics(StatisticsSplit {
                 stats: plan.stats,
                 residual: part(residual),
@@ -2247,14 +2250,15 @@ impl ScanInput {
         predicate: Option<Predicate>,
         reader_metrics: &mut ReaderMetrics,
     ) -> Result<FileRangeBuilder> {
-        let (proven_rows, footer_cache_miss) = match &self.file_rows {
-            None => (None, false),
+        let (proven_rows, footer_cache_miss, excluded_groups) = match &self.file_rows {
+            None => (None, false, None),
             Some(file_rows) => match file_rows.select(file).await {
                 aggr::FileSelection::Skip => return Ok(FileRangeBuilder::default()),
+                aggr::FileSelection::ExcludeGroups(groups) => (None, false, Some(groups)),
                 aggr::FileSelection::Read {
                     rows,
                     footer_cache_miss,
-                } => (rows, footer_cache_miss),
+                } => (rows, footer_cache_miss, None),
             },
         };
         let may_build_selective_row_selection = predicate.is_some() || proven_rows.is_some();
@@ -2303,9 +2307,17 @@ impl ScanInput {
             }
         };
 
-        let Some((mut file_range_ctx, selection)) = read_input else {
+        let Some((mut file_range_ctx, mut selection)) = read_input else {
             return Ok(FileRangeBuilder::default());
         };
+        if let Some(groups) = excluded_groups {
+            for &group in groups.iter() {
+                selection.remove_row_group(group);
+            }
+            if selection.is_empty() {
+                return Ok(FileRangeBuilder::default());
+            }
+        }
 
         let need_compat = !compat::has_same_columns_and_pk_encoding(
             &self.mapper,

@@ -1428,6 +1428,157 @@ async fn test_metadata_aggr_cold_residual_footer_falls_back_without_reads() {
     engine.stop().await.unwrap();
 }
 
+async fn create_row_group_count_region(
+    env: &mut TestEnv,
+    region_id: RegionId,
+) -> (MitoEngine, Vec<api::v1::ColumnSchema>) {
+    let engine = env
+        .create_engine(MitoConfig {
+            experimental_metadata_aggr: true,
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        })
+        .await;
+    let create = CreateRequestBuilder::new()
+        .insert_option("max_row_group_row_count", "4")
+        .insert_option("compaction.type", "twcs")
+        .insert_option("compaction.twcs.time_window", "1h")
+        .insert_option("compaction.twcs.active_window.trigger_file_num", "10")
+        .build();
+    let schema = test_util::rows_schema(&create);
+    engine
+        .handle_request(region_id, RegionRequest::Create(create))
+        .await
+        .unwrap();
+    (engine, schema)
+}
+
+// One series spans four groups of four rows and a one-row tail. A write at
+// the start of group 1 keeps just that group and the new SST in the merge.
+#[rstest::rstest]
+#[case::overwrite(false, 4)]
+#[case::delete(true, 3)]
+#[tokio::test]
+async fn test_metadata_aggr_row_group_count_with_history(
+    #[case] delete: bool,
+    #[case] residual_rows: usize,
+) {
+    let mut env = TestEnv::new().await;
+    let region_id = RegionId::new(1, 1);
+    let (engine, schema) = create_row_group_count_region(&mut env, region_id).await;
+    put_and_flush(&engine, region_id, &schema, 100..117).await;
+    if delete {
+        delete_and_flush(&engine, region_id, &schema, 104..105).await;
+    } else {
+        put_and_flush(&engine, region_id, &schema, 104..105).await;
+    }
+    let request = ScanRequest {
+        metadata_aggr_hint: Some(MetadataAggrHint::row_count()),
+        ..Default::default()
+    };
+    let region = engine.get_region(region_id).unwrap();
+    for history in [0, 5] {
+        if history > 0 {
+            put_and_flush(&engine, region_id, &schema, 0..history).await;
+        }
+        let manifest = region.manifest_ctx.manifest().await;
+        wait_for_sst_meta_prewarm(&engine, &manifest).await;
+
+        let exact = 13 + history;
+        let visible = plain_rows(&engine, region_id, request.clone()).await;
+        assert_eq!(visible, exact + residual_rows);
+        let mut scanner = engine
+            .handle_query(region_id, request.clone())
+            .await
+            .unwrap();
+        assert_eq!(scanner.properties().exact_num_rows(), None);
+        let mut split = scanner.take_statistics_split().unwrap();
+        assert_eq!(split.exact_rows(), Some(exact));
+        assert!(scanner.take_statistics_split().is_none());
+        assert_eq!(split.residual.properties().exact_num_rows(), None);
+        assert!(split.residual.take_statistics_split().is_none());
+        let whole = (
+            Timestamp::new_millisecond(0),
+            Timestamp::new_millisecond(117_000),
+        );
+        assert_eq!(
+            split.residual.time_range_fingerprints(&[whole]),
+            vec![TimeRangeRows::Unknown]
+        );
+        assert_eq!(
+            scanned_rows(split.residual, request.clone()).await,
+            residual_rows
+        );
+
+        // A caller that ignores the split must still see all rows.
+        let full = engine
+            .handle_query(region_id, request.clone())
+            .await
+            .unwrap();
+        assert_eq!(scanned_rows(full, request.clone()).await, visible);
+        let (plan, count) = sql_count(&engine, region_id, request.clone()).await;
+        assert!(
+            plan.contains(&format!("PartialStatAggrExec: exact_rows={exact}")),
+            "{plan}"
+        );
+        assert_eq!(count, visible as i64);
+    }
+
+    // A new file spanning all groups prevents any refinement. The five
+    // historical rows still count, and the full overwrite restores the delete.
+    put_and_flush(&engine, region_id, &schema, 100..117).await;
+    let manifest = region.manifest_ctx.manifest().await;
+    wait_for_sst_meta_prewarm(&engine, &manifest).await;
+    assert_eq!(split_rows(&engine, region_id, request).await, Some((5, 17)));
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_metadata_aggr_row_group_count_with_time_and_key_bounds() {
+    let mut env = TestEnv::new().await;
+    let region_id = RegionId::new(1, 1);
+    let (engine, schema) = create_row_group_count_region(&mut env, region_id).await;
+    let rows = ["a", "b", "c"]
+        .into_iter()
+        .flat_map(|key| test_util::build_rows_for_key(key, 0, 8, 0))
+        .collect();
+    put_and_flush_rows(
+        &engine,
+        region_id,
+        api::v1::Rows {
+            schema: schema.clone(),
+            rows,
+        },
+    )
+    .await;
+    // Each key has two groups, [0, 3] and [4, 7] seconds. The predicate
+    // cuts the first groups. The delete at a@4 blocks only a's second group.
+    let request = ScanRequest {
+        filters: vec![col("ts").gt_eq(lit(ScalarValue::TimestampMillisecond(Some(3_000), None)))],
+        metadata_aggr_hint: Some(MetadataAggrHint::row_count()),
+        ..Default::default()
+    };
+    // The single SST has an explicit range per group. The overlapping
+    // pair uses a wildcard range and must retain both versions of a@4.
+    let region = engine.get_region(region_id).unwrap();
+    for (deleted, exact, residual) in [(false, 12, 3), (true, 8, 6)] {
+        if deleted {
+            delete_and_flush(&engine, region_id, &schema, 4..5).await;
+        }
+        let manifest = region.manifest_ctx.manifest().await;
+        wait_for_sst_meta_prewarm(&engine, &manifest).await;
+        assert_eq!(
+            plain_rows(&engine, region_id, request.clone()).await,
+            exact + residual
+        );
+        assert_eq!(
+            split_rows(&engine, region_id, request.clone()).await,
+            Some((exact, residual))
+        );
+    }
+    engine.stop().await.unwrap();
+}
+
 #[tokio::test]
 async fn test_metadata_aggr_discards_split_after_dynamic_filter() {
     let mut env = TestEnv::new().await;
