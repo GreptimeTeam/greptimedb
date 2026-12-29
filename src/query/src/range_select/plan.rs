@@ -950,7 +950,7 @@ struct WindowRows {
 ///
 /// Sorted by group and time, the rows of a window are contiguous, so windows share the sorted rows.
 /// Only a window whose sorted rows are not in input order gets its own copy of them. The list is
-/// never longer than the sum of the window sizes, and it has each row once if time is in order
+/// never longer than the sum of the window sizes, and it has no row twice if time is in order
 /// inside every group.
 fn assign_windows(
     align_to: i64,
