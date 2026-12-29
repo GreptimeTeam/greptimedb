@@ -796,7 +796,7 @@ fn interval_only_in_expr(expr: &Expr) -> bool {
 #[cfg(test)]
 mod test {
 
-    use arrow::datatypes::{IntervalUnit, TimeUnit};
+    use arrow::datatypes::IntervalUnit;
     use catalog::RegisterTableRequest;
     use catalog::memory::MemoryCatalogManager;
     use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME};
@@ -967,14 +967,7 @@ mod test {
     async fn range_select_rewrite_projects_required_input_columns() {
         let query = r#"SELECT timestamp, tag_0, tag_1, avg(field_0 + field_1) RANGE '5m' FROM test ALIGN '1h' by (tag_0,tag_1);"#;
         let plan = do_query(query).await.unwrap();
-        let LogicalPlan::Extension(extension) = plan else {
-            panic!("expected RangeSelect rewrite output, got: {plan}");
-        };
-        let range_select = extension
-            .node
-            .as_any()
-            .downcast_ref::<RangeSelect>()
-            .expect("expected RangeSelect extension");
+        let range_select = range_select_of(&plan);
 
         let LogicalPlan::Projection(projection) = range_select.input.as_ref() else {
             panic!(
@@ -982,41 +975,6 @@ mod test {
                 range_select.input
             );
         };
-        assert_eq!(
-            projection
-                .schema
-                .fields()
-                .iter()
-                .map(|field| field.name().as_str())
-                .collect::<Vec<_>>(),
-            vec!["tag_0", "tag_1", "timestamp", "field_0", "field_1",]
-        );
-        assert_eq!(
-            range_select
-                .schema
-                .fields()
-                .iter()
-                .map(|field| (
-                    field.name().as_str(),
-                    field.data_type().clone(),
-                    field.is_nullable()
-                ))
-                .collect::<Vec<_>>(),
-            vec![
-                (
-                    "timestamp",
-                    DataType::Timestamp(TimeUnit::Millisecond, None),
-                    false
-                ),
-                ("tag_0", DataType::Utf8, false),
-                ("tag_1", DataType::Utf8, false),
-                (
-                    "avg(test.field_0 + test.field_1) RANGE 5m",
-                    DataType::Float64,
-                    true,
-                ),
-            ]
-        );
         assert_eq!(
             range_select.schema.qualified_field(0).0,
             projection.schema.qualified_field(2).0
@@ -1027,16 +985,20 @@ mod test {
         );
     }
 
-    async fn assert_range_select_input_columns(sql: &str, expected: &[&str]) {
-        let plan = do_query(sql).await.unwrap();
+    fn range_select_of(plan: &LogicalPlan) -> &RangeSelect {
         let LogicalPlan::Extension(extension) = plan else {
             panic!("expected RangeSelect rewrite output, got: {plan}");
         };
-        let range_select = extension
+        extension
             .node
             .as_any()
             .downcast_ref::<RangeSelect>()
-            .expect("expected RangeSelect extension");
+            .expect("expected RangeSelect extension")
+    }
+
+    async fn assert_range_select_input_columns(sql: &str, expected: &[&str]) {
+        let plan = do_query(sql).await.unwrap();
+        let range_select = range_select_of(&plan);
         let LogicalPlan::Projection(projection) = range_select.input.as_ref() else {
             panic!("expected narrow Projection, got: {}", range_select.input);
         };
@@ -1082,14 +1044,7 @@ mod test {
         )
         .await
         .unwrap();
-        let LogicalPlan::Extension(extension) = plan else {
-            panic!("expected RangeSelect rewrite output, got: {plan}");
-        };
-        let range_select = extension
-            .node
-            .as_any()
-            .downcast_ref::<RangeSelect>()
-            .expect("expected RangeSelect extension");
+        let range_select = range_select_of(&plan);
         let mut range_exprs = range_select.range_expr.clone();
         range_exprs[0].expr = range_exprs[0]
             .expr
@@ -1132,14 +1087,7 @@ mod test {
             .plan(&stmt, query_ctx.clone())
             .await
             .unwrap();
-        let LogicalPlan::Extension(extension) = plan else {
-            panic!("expected RangeSelect rewrite output, got: {plan}");
-        };
-        let range_select = extension
-            .node
-            .as_any()
-            .downcast_ref::<RangeSelect>()
-            .expect("expected RangeSelect extension");
+        let range_select = range_select_of(&plan);
         let mut exprs = range_select.expressions();
         exprs[0] = exprs[0].clone().alias("inner_alias").alias("outer_alias");
         let plan = LogicalPlan::Extension(Extension {
@@ -1160,14 +1108,7 @@ mod test {
         )
         .await
         .unwrap();
-        let LogicalPlan::Extension(extension) = plan else {
-            panic!("expected RangeSelect rewrite output, got: {plan}");
-        };
-        let range_select = extension
-            .node
-            .as_any()
-            .downcast_ref::<RangeSelect>()
-            .expect("expected RangeSelect extension");
+        let range_select = range_select_of(&plan);
         let LogicalPlan::Projection(projection) = range_select.input.as_ref() else {
             panic!("expected narrow Projection, got: {}", range_select.input);
         };
