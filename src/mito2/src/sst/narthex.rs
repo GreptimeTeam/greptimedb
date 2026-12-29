@@ -1822,6 +1822,7 @@ mod sidecar_tests {
                 .await
                 .map_err(BoxedError::new)?;
             Ok(vec![CompletedEntry {
+                fulltext_positions: false,
                 target: index::target::IndexTarget::ColumnId(ORDER_TARGET),
                 kind: IndexKind::Extension(ExtensionIndexKind::Hll),
                 format_version: 1,
