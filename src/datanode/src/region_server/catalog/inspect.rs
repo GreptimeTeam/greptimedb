@@ -228,7 +228,11 @@ impl InspectSource for CompactionProgressSource {
         let builder = CompactionProgressBatchBuilder::new(request.schema.clone());
         let stream = self
             .engine
-            .scan_compaction_progress(&request.filters, request.batch_size)
+            .scan_compaction_progress_projected(
+                &request.filters,
+                request.batch_size,
+                request.projection.as_deref(),
+            )
             .map(move |entries| {
                 entries
                     .map_err(|error| DataFusionError::External(Box::new(error)))

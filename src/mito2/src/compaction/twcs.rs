@@ -810,6 +810,16 @@ impl OrderedFile<'_> {
     }
 }
 
+/// Size-based output estimate shared by TWCS and per-window inspection.
+/// A disabled split threshold (including Narthex) gives one output. The
+/// writer can produce fewer files because it splits at series boundaries.
+pub(crate) fn predicted_output_files(total_bytes: u64, split_size: Option<u64>) -> u64 {
+    match split_size {
+        Some(max) if max > 0 => total_bytes.div_ceil(max).max(1),
+        _ => 1,
+    }
+}
+
 /// Metrics of a candidate compaction input, accumulated one file at a time.
 #[derive(Debug, Default)]
 struct Candidate {
@@ -881,23 +891,14 @@ impl Candidate {
         }
     }
 
-    /// Predicted number of output files after compacting this candidate. Compaction
-    /// output holds at most the input bytes, so a split threshold of
-    /// `max_output_file_size` yields at most `ceil(total_size / threshold)` files.
-    /// Without a threshold the output is a single file.
-    fn predicted_output_files(&self, max_output_file_size: Option<u64>) -> usize {
-        match max_output_file_size {
-            Some(max) if max > 0 => self.total_size.div_ceil(max as usize).max(1),
-            _ => 1,
-        }
-    }
-
     /// Net file count reduction compacting this candidate would achieve, i.e. how
     /// many fewer physical SSTs the window holds afterwards. Zero when the output
     /// would be split back into at least as many files as the input.
     fn file_reduction(&self, max_output_file_size: Option<u64>) -> usize {
         self.num_files
-            .saturating_sub(self.predicted_output_files(max_output_file_size))
+            .saturating_sub(
+                predicted_output_files(self.total_size as u64, max_output_file_size) as usize,
+            )
     }
 
     /// A large historical file is only rewritten once its peers contribute at least

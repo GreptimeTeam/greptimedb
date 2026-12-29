@@ -428,6 +428,9 @@ async fn test_compaction_progress_scan_and_pushdown() {
     assert!(window.l0_bytes > 0);
     assert!(!window.is_compacting);
     assert_eq!(0.0, window.compaction_progress());
+    assert_eq!(1, window.expected_files);
+    assert_eq!(0.5, window.layout_readiness());
+    assert_eq!(1, window.excess_files());
     // A test engine has no reporting node identity.
     assert_eq!(None, window.node_id);
 
@@ -455,6 +458,9 @@ async fn test_compaction_progress_scan_and_pushdown() {
     assert_eq!(0, window.l0_bytes);
     assert!(window.l1_bytes > 0);
     assert_eq!(1.0, window.compaction_progress());
+    assert_eq!(1, window.expected_files);
+    assert_eq!(1.0, window.layout_readiness());
+    assert_eq!(0, window.excess_files());
     // The heartbeat sample reads the same installed layout.
     assert_eq!(
         Some(1.0),
@@ -488,6 +494,8 @@ async fn test_compaction_progress_scan_and_pushdown() {
         "SELECT count(*) FROM progress WHERE l1_files > 0",
         "SELECT count(*) FROM progress WHERE l0_files > 0",
         "SELECT window_seconds FROM progress WHERE window_start_seconds = 0",
+        "SELECT expected_files, excess_files FROM progress WHERE layout_readiness = 1.0",
+        "SELECT count(*) FROM progress WHERE excess_files > 0",
         "SELECT window_seconds FROM progress WHERE window_start IS NOT NULL",
         "SELECT count(*) FROM progress LIMIT 0",
         "SELECT 1 FROM progress LIMIT 1",
