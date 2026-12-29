@@ -136,13 +136,22 @@ pub(crate) fn rows_to_aligned_record_batch(
                 source_map.insert(&target_ts_name, (src_idx, src_arrow_type));
             }
             ArrowDataType::Utf8 => {
-                // The final lookup may still see a schema predating a concurrent ALTER.
-                ensure!(
-                    target_tags.contains(&col.column_name),
-                    error::LogicalTableChangedSnafu {
+                if !target_tags.contains(&col.column_name) {
+                    ensure!(
+                        target_schema.column_with_name(&col.column_name).is_none(),
+                        error::InvalidPromRemoteRequestSnafu {
+                            msg: format!(
+                                "label '{}' conflicts with a timestamp or value column",
+                                col.column_name
+                            ),
+                        }
+                    );
+                    // The final lookup may still see a schema predating a concurrent ALTER.
+                    return error::LogicalTableChangedSnafu {
                         reason: format!("target schema is missing tag '{}'", col.column_name),
                     }
-                );
+                    .fail();
+                }
                 source_map.insert(&col.column_name, (src_idx, src_arrow_type));
             }
             other => {
@@ -610,6 +619,46 @@ mod tests {
             .unwrap();
         assert_eq!(values.value(0), 42.0);
         assert_eq!(values.value(1), 99.0);
+    }
+
+    #[test]
+    fn test_tag_conflicts_with_custom_timestamp_or_value() {
+        use common_error::ext::{ErrorExt, RetryHint};
+
+        let target = ArrowSchema::new(vec![
+            Field::new(
+                "ts",
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                false,
+            ),
+            Field::new("val", DataType::Float64, true),
+        ]);
+        for name in ["ts", "val"] {
+            let rows = Rows {
+                schema: vec![ColumnSchema {
+                    column_name: name.into(),
+                    datatype: ColumnDataType::String as i32,
+                    semantic_type: SemanticType::Tag as i32,
+                    ..Default::default()
+                }],
+                rows: vec![Row {
+                    values: vec![Value {
+                        value_data: Some(ValueData::StringValue("host".into())),
+                    }],
+                }],
+            };
+            assert!(
+                identify_missing_columns_from_proto(&rows.schema, &target)
+                    .unwrap()
+                    .is_empty()
+            );
+            let err = rows_to_aligned_record_batch(&rows, &target).unwrap_err();
+            assert_eq!(err.retry_hint(), RetryHint::NonRetryable);
+            assert!(matches!(
+                err,
+                crate::error::Error::InvalidPromRemoteRequest { .. }
+            ));
+        }
     }
 
     #[test]

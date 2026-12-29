@@ -126,6 +126,13 @@ impl<E> DdlRequest<E> {
 /// Splits only between submissions. CREATEs precede ALTER rechecks, including
 /// when a context group spans several backend requests.
 pub fn ddl_batches<E>(requests: Vec<DdlRequest<E>>) -> Vec<Vec<DdlRequest<E>>> {
+    if requests.is_empty() {
+        return Vec::new();
+    }
+    if requests.len() == 1 {
+        return vec![requests];
+    }
+
     let (creates, alters): (Vec<_>, Vec<_>) = requests
         .into_iter()
         .partition(|request| matches!(request.change, SchemaChange::Create(_)));
@@ -357,6 +364,11 @@ mod tests {
                 .collect();
             DdlRequest::<Error>::new(SchemaChange::Alter(tables)).0
         };
+        assert!(ddl_batches::<Error>(vec![]).is_empty());
+        let single = ddl_batches(vec![request(MAX_BATCH_TABLES + 1, 1)]);
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0][0].alters().len(), MAX_BATCH_TABLES + 1);
+
         let batches = ddl_batches(vec![
             request(MAX_BATCH_TABLES - 1, 1),
             request(1, 1),

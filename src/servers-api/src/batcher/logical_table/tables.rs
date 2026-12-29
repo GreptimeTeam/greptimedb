@@ -277,25 +277,26 @@ impl LogicalTablePendingRowsBatcher {
             return Ok(());
         }
 
-        let index = parse_per_table_semantic_index(ctx);
-        let changes = plan
-            .tables_to_create
-            .iter_mut()
-            .map(|(name, columns)| {
-                let mut semantic_options = HashMap::new();
-                apply_per_table_semantic_options(
-                    &mut semantic_options,
-                    index.as_ref(),
-                    schema,
-                    name,
-                );
-                LogicalTableCreate {
-                    name: name.clone(),
-                    columns: std::mem::take(columns),
-                    semantic_options,
-                }
-            })
-            .collect();
+        let changes = {
+            let index = parse_per_table_semantic_index(ctx);
+            plan.tables_to_create
+                .iter_mut()
+                .map(|(name, columns)| {
+                    let mut semantic_options = HashMap::new();
+                    apply_per_table_semantic_options(
+                        &mut semantic_options,
+                        index.as_ref(),
+                        schema,
+                        name,
+                    );
+                    LogicalTableCreate {
+                        name: name.clone(),
+                        columns: std::mem::take(columns),
+                        semantic_options,
+                    }
+                })
+                .collect()
+        };
         self.submit_ddl(ctx, SchemaChange::Create(changes)).await?;
 
         let names = plan

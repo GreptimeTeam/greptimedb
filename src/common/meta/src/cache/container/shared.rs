@@ -25,7 +25,7 @@ use futures::future::BoxFuture;
 use snafu::OptionExt;
 use tokio::sync::Semaphore;
 
-use super::Initializer;
+use crate::cache::Initializer;
 use crate::error::{self, Error, Result};
 
 const BATCH_SIZE: usize = 128;
