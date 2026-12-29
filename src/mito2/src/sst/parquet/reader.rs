@@ -249,7 +249,7 @@ fn exact_row_selection(rows: &RoaringBitmap, parquet_meta: &ParquetMetaData) -> 
 /// Rows of a file the reader narrows its read to.
 #[derive(Clone)]
 pub(crate) enum ProvenRows {
-    /// Rows known to match filters the predicate no longer carries.
+    /// Rows known to match the term filters.
     Exact(Arc<RoaringBitmap>),
     /// Rows of which each row group reads only the ones a time-index Top-K
     /// may keep.
@@ -283,19 +283,26 @@ fn selected_proven_offsets(
     len: usize,
     proven: usize,
 ) -> Vec<usize> {
-    let is_proven = |offset: usize| rows.contains((start + offset as u64) as u32);
     let mut offsets = Vec::with_capacity(proven);
+    let proven = rows
+        .range(start as u32..=(start + len as u64 - 1) as u32)
+        .map(|row| (u64::from(row) - start) as usize);
     let Some(row_selection) = row_selection else {
-        offsets.extend((0..len).filter(|&offset| is_proven(offset)));
+        offsets.extend(proven);
         return offsets;
     };
-    let mut position = 0;
-    for selector in row_selection.iter() {
-        if !selector.skip {
-            offsets.extend((position..position + selector.row_count).filter(|&o| is_proven(o)));
+    let mut selectors = row_selection.iter();
+    let (mut end, mut skip) = (0, true);
+    offsets.extend(proven.filter(|&offset| {
+        while offset >= end {
+            let Some(selector) = selectors.next() else {
+                return false;
+            };
+            end += selector.row_count;
+            skip = selector.skip;
         }
-        position += selector.row_count;
-    }
+        !skip
+    }));
     offsets
 }
 
@@ -1245,8 +1252,7 @@ impl ParquetReaderBuilder {
         }
 
         // The proven rows answer the term filters; the other indexes narrow
-        // them further. The fulltext appliers of a proven read hold only the
-        // other filters. Empty proven rows rule the file out at once; other
+        // them further. Empty proven rows rule the file out at once; other
         // proven rows wait for the inverted index, which may rule it out
         // before the selection, up to one range per row, is built.
         if let Some(rows) = self.exact_rows()
@@ -1844,6 +1850,48 @@ pub(crate) struct ReaderFilterMetrics {
     pub(crate) pruner_prune_cost: Duration,
     /// Number of files pruned by their manifest time range or primary key range.
     pub(crate) files_manifest_pruned: usize,
+    /// How native postings decided the term filters of the files.
+    pub(crate) term_files: TermFileMetrics,
+}
+
+/// How the native postings of a scan's files decided its term filters.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct TermFileMetrics {
+    /// Files whose postings proved the rows matching the term filters.
+    pub(crate) files_proven: usize,
+    /// Rows those files proved.
+    pub(crate) rows_proven: usize,
+    /// Files whose postings couldn't decide the term filters, so their rows
+    /// are filtered by scanning their text. Files scanned without trying their
+    /// postings are not counted.
+    pub(crate) files_undecided: usize,
+}
+
+impl TermFileMetrics {
+    pub(crate) fn record_proven(&mut self, rows: &RoaringBitmap) {
+        self.files_proven += 1;
+        self.rows_proven += rows.len() as usize;
+    }
+
+    pub(crate) fn merge_from(&mut self, other: &TermFileMetrics) {
+        self.files_proven += other.files_proven;
+        self.rows_proven += other.rows_proven;
+        self.files_undecided += other.files_undecided;
+    }
+
+    /// Writes the non-zero counts as JSON fields.
+    pub(crate) fn fmt_fields(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        for (name, value) in [
+            ("term_files_proven", self.files_proven),
+            ("term_rows_proven", self.rows_proven),
+            ("term_files_undecided", self.files_undecided),
+        ] {
+            if value > 0 {
+                write!(f, ", \"{name}\":{value}")?;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl ReaderFilterMetrics {
@@ -1874,6 +1922,7 @@ impl ReaderFilterMetrics {
         self.pruner_cache_miss += other.pruner_cache_miss;
         self.pruner_prune_cost += other.pruner_prune_cost;
         self.files_manifest_pruned += other.files_manifest_pruned;
+        self.term_files.merge_from(&other.term_files);
 
         // Merge optional applier metrics
         if let Some(other_metrics) = &other.inverted_index_apply_metrics {
@@ -2334,9 +2383,10 @@ impl RowGroupReaderBuilder {
     /// the time index can keep. A proven row strictly worse than the
     /// `fetch`-th best proven row of the selection is beaten by `fetch` rows
     /// that satisfy every filter, so it can't be among the first `fetch`.
-    /// Ties are kept for the other sort keys. Returns `None` to keep the
-    /// selection, or the narrowed selection with the memory its selectors
-    /// hold.
+    /// Ties are kept for the other sort keys. A row group with at most
+    /// `fetch` proven rows reads just them, as pruning may keep more. Returns
+    /// `None` to keep the selection, or the narrowed selection with the
+    /// memory its selectors hold.
     async fn select_time_topk(
         &self,
         topk: &TimeTopKRead,
@@ -2356,9 +2406,6 @@ impl RowGroupReaderBuilder {
             .rows
             .range_cardinality(start as u32..=(start + len - 1) as u32)
             as usize;
-        if proven <= selection.fetch {
-            return Ok(None);
-        }
         // Per proven row of the row group, the scratch space holds its offset,
         // time and sorted time, and the selection holds a skip and a select
         // for a fragmented selection, plus a trailing skip, in a buffer
@@ -2384,9 +2431,6 @@ impl RowGroupReaderBuilder {
             proven,
         );
         let count = offsets.len();
-        if count <= selection.fetch {
-            return Ok(None);
-        }
         let select = |offsets: &mut dyn Iterator<Item = usize>| {
             let mut offsets = offsets.peekable();
             let ranges = std::iter::from_fn(|| {
@@ -2400,6 +2444,9 @@ impl RowGroupReaderBuilder {
             RowSelection::from_consecutive_ranges(ranges, len as usize)
         };
         let candidates = select(&mut offsets.iter().copied());
+        if count <= selection.fetch {
+            return Ok(Some((candidates, selectors)));
+        }
         let mask = ProjectionMask::roots(
             self.parquet_meta.file_metadata().schema_descr(),
             [topk.time_index],
