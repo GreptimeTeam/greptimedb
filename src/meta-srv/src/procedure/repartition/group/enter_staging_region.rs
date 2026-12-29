@@ -238,20 +238,12 @@ impl EnterStagingRegion {
             .fail();
         };
         let total = replies.len();
-        let (mut ready, mut not_ready, mut with_error) = (0, 0, 0);
         for reply in replies {
-            if reply.error.is_some() {
-                with_error += 1;
-            } else if reply.ready {
-                ready += 1;
-            } else {
-                not_ready += 1;
-            }
             RegionReply::EnterStaging(&reply).check(peer, &now)?;
         }
         info!(
-            "Received enter staging regions reply, peer: {:?}, total_regions: {}, ready: {}, not_ready: {}, with_error: {}, elapsed: {:?}",
-            peer, total, ready, not_ready, with_error, elapsed
+            "Received enter staging regions reply, peer: {:?}, total_regions: {}, ready: {}, not_ready: 0, with_error: 0, elapsed: {:?}",
+            peer, total, total, elapsed
         );
 
         Ok(supports_remap_staging_blob)

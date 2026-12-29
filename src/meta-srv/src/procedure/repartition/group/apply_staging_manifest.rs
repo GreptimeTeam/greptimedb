@@ -244,21 +244,13 @@ impl ApplyStagingManifest {
             .fail();
         };
         let total = replies.len();
-        let (mut ready, mut not_ready, mut with_error) = (0, 0, 0);
         let region_ids = replies.iter().map(|r| r.region_id).collect::<Vec<_>>();
         for reply in replies {
-            if reply.error.is_some() {
-                with_error += 1;
-            } else if reply.ready {
-                ready += 1;
-            } else {
-                not_ready += 1;
-            }
             RegionReply::ApplyStaging(&reply).check(peer, &now)?;
         }
         info!(
-            "Received apply staging manifests reply, peer: {:?}, total_regions: {}, regions:{:?}, ready: {}, not_ready: {}, with_error: {}, elapsed: {:?}",
-            peer, total, region_ids, ready, not_ready, with_error, elapsed
+            "Received apply staging manifests reply, peer: {:?}, total_regions: {}, regions:{:?}, ready: {}, not_ready: 0, with_error: 0, elapsed: {:?}",
+            peer, total, region_ids, total, elapsed
         );
 
         Ok(())

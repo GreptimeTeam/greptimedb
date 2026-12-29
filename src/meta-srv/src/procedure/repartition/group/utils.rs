@@ -124,9 +124,9 @@ impl RegionReply<'_> {
         }
         if let Some(err) = error {
             let operation = match self {
-                Self::EnterStaging(_) => format!("enter staging region {region_id}"),
-                Self::ApplyStaging(_) => "apply staging manifest".to_string(),
-                Self::Sync(_) => format!("sync region {region_id}"),
+                Self::EnterStaging(_) => format_args!("enter staging region {region_id}"),
+                Self::ApplyStaging(_) => format_args!("apply staging manifest"),
+                Self::Sync(_) => format_args!("sync region {region_id}"),
             };
             return crate::procedure::utils::instruction_error_result(
                 err,

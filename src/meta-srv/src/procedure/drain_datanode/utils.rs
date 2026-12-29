@@ -43,11 +43,7 @@ use crate::selector::{SelectionAffinity, common};
 
 /// Returns the datanode's current role in the region.
 pub(super) fn region_role(route: &RegionRoute, node_id: DatanodeId) -> Option<RegionRole> {
-    if route
-        .leader_peer
-        .as_ref()
-        .is_some_and(|peer| peer.id == node_id)
-    {
+    if route.is_leader(node_id) {
         route.leader_region_role()
     } else {
         route.is_follower(node_id).then_some(RegionRole::Follower)
