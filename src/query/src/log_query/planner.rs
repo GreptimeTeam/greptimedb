@@ -721,34 +721,47 @@ mod tests {
 
     #[tokio::test]
     async fn test_query_to_plan() {
-        let mut planner = test_planner("test_table");
+        let schema = "[message:Utf8, timestamp:Timestamp(ms), host:Utf8;N, is_active:Boolean;N]";
+        let filter = format!(
+            "Filter: greptime.public.test_table.timestamp >= Utf8(\"2021-01-01T00:00:00Z\") AND greptime.public.test_table.timestamp < Utf8(\"2021-01-02T00:00:00Z\") AND greptime.public.test_table.message LIKE Utf8(\"%error%\") {schema}"
+        );
+        let scan = format!("TableScan: greptime.public.test_table {schema}");
+        let cases = [
+            (Some(100), None, Some("Limit: skip=0, fetch=100")),
+            (None, Some(10), Some("Limit: skip=10, fetch=None")),
+            (None, None, None),
+        ];
 
-        let log_query = LogQuery {
-            table: TableName::new(DEFAULT_CATALOG_NAME, "public", "test_table"),
-            time_filter: TimeFilter {
-                start: Some("2021-01-01T00:00:00Z".to_string()),
-                end: Some("2021-01-02T00:00:00Z".to_string()),
-                span: None,
-            },
-            filters: Filters::Single(ColumnFilters {
-                expr: Box::new(LogExpr::NamedIdent("message".to_string())),
-                filters: vec![ContentFilter::Contains("error".to_string())],
-            }),
-            limit: Limit {
-                skip: None,
-                fetch: Some(100),
-            },
-            context: Context::None,
-            columns: vec![],
-            exprs: vec![],
-        };
+        for (fetch, skip, limit) in cases {
+            let mut planner = test_planner("test_table");
+            let log_query = LogQuery {
+                table: TableName::new(DEFAULT_CATALOG_NAME, "public", "test_table"),
+                time_filter: TimeFilter {
+                    start: Some("2021-01-01T00:00:00Z".to_string()),
+                    end: Some("2021-01-02T00:00:00Z".to_string()),
+                    span: None,
+                },
+                filters: Filters::Single(ColumnFilters {
+                    expr: Box::new(LogExpr::NamedIdent("message".to_string())),
+                    filters: vec![ContentFilter::Contains("error".to_string())],
+                }),
+                limit: Limit { skip, fetch },
+                context: Context::None,
+                columns: vec![],
+                exprs: vec![],
+            };
 
-        let plan = planner.query_to_plan(log_query).await.unwrap();
-        let expected = "Limit: skip=0, fetch=100 [message:Utf8, timestamp:Timestamp(ms), host:Utf8;N, is_active:Boolean;N]\
-\n  Filter: greptime.public.test_table.timestamp >= Utf8(\"2021-01-01T00:00:00Z\") AND greptime.public.test_table.timestamp < Utf8(\"2021-01-02T00:00:00Z\") AND greptime.public.test_table.message LIKE Utf8(\"%error%\") [message:Utf8, timestamp:Timestamp(ms), host:Utf8;N, is_active:Boolean;N]\
-\n    TableScan: greptime.public.test_table [message:Utf8, timestamp:Timestamp(ms), host:Utf8;N, is_active:Boolean;N]";
-
-        assert_eq!(plan.display_indent_schema().to_string(), expected);
+            let plan = planner.query_to_plan(log_query).await.unwrap();
+            let expected = limit
+                .map(|limit| format!("{limit} {schema}"))
+                .into_iter()
+                .chain([filter.clone(), scan.clone()])
+                .enumerate()
+                .map(|(depth, line)| format!("{}{line}", "  ".repeat(depth)))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert_eq!(plan.display_indent_schema().to_string(), expected);
+        }
     }
 
     #[tokio::test]
@@ -1218,69 +1231,6 @@ mod tests {
             .and(col("message").like(lit(ScalarValue::Utf8(Some("WARN%".to_string())))));
 
         assert_eq!(format!("{:?}", expr), format!("{:?}", expected_expr));
-    }
-
-    #[tokio::test]
-    async fn test_query_to_plan_with_only_skip() {
-        let mut planner = test_planner("test_table");
-
-        let log_query = LogQuery {
-            table: TableName::new(DEFAULT_CATALOG_NAME, "public", "test_table"),
-            time_filter: TimeFilter {
-                start: Some("2021-01-01T00:00:00Z".to_string()),
-                end: Some("2021-01-02T00:00:00Z".to_string()),
-                span: None,
-            },
-            filters: Filters::Single(ColumnFilters {
-                expr: Box::new(LogExpr::NamedIdent("message".to_string())),
-                filters: vec![ContentFilter::Contains("error".to_string())],
-            }),
-            limit: Limit {
-                skip: Some(10),
-                fetch: None,
-            },
-            context: Context::None,
-            columns: vec![],
-            exprs: vec![],
-        };
-
-        let plan = planner.query_to_plan(log_query).await.unwrap();
-        let expected = "Limit: skip=10, fetch=None [message:Utf8, timestamp:Timestamp(ms), host:Utf8;N, is_active:Boolean;N]\
-\n  Filter: greptime.public.test_table.timestamp >= Utf8(\"2021-01-01T00:00:00Z\") AND greptime.public.test_table.timestamp < Utf8(\"2021-01-02T00:00:00Z\") AND greptime.public.test_table.message LIKE Utf8(\"%error%\") [message:Utf8, timestamp:Timestamp(ms), host:Utf8;N, is_active:Boolean;N]\
-\n    TableScan: greptime.public.test_table [message:Utf8, timestamp:Timestamp(ms), host:Utf8;N, is_active:Boolean;N]";
-
-        assert_eq!(plan.display_indent_schema().to_string(), expected);
-    }
-
-    #[tokio::test]
-    async fn test_query_to_plan_without_limit() {
-        let mut planner = test_planner("test_table");
-
-        let log_query = LogQuery {
-            table: TableName::new(DEFAULT_CATALOG_NAME, "public", "test_table"),
-            time_filter: TimeFilter {
-                start: Some("2021-01-01T00:00:00Z".to_string()),
-                end: Some("2021-01-02T00:00:00Z".to_string()),
-                span: None,
-            },
-            filters: Filters::Single(ColumnFilters {
-                expr: Box::new(LogExpr::NamedIdent("message".to_string())),
-                filters: vec![ContentFilter::Contains("error".to_string())],
-            }),
-            limit: Limit {
-                skip: None,
-                fetch: None,
-            },
-            context: Context::None,
-            columns: vec![],
-            exprs: vec![],
-        };
-
-        let plan = planner.query_to_plan(log_query).await.unwrap();
-        let expected = "Filter: greptime.public.test_table.timestamp >= Utf8(\"2021-01-01T00:00:00Z\") AND greptime.public.test_table.timestamp < Utf8(\"2021-01-02T00:00:00Z\") AND greptime.public.test_table.message LIKE Utf8(\"%error%\") [message:Utf8, timestamp:Timestamp(ms), host:Utf8;N, is_active:Boolean;N]\
-\n  TableScan: greptime.public.test_table [message:Utf8, timestamp:Timestamp(ms), host:Utf8;N, is_active:Boolean;N]";
-
-        assert_eq!(plan.display_indent_schema().to_string(), expected);
     }
 
     #[test]
