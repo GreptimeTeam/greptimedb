@@ -97,7 +97,7 @@ impl InvertedIndexReadMetrics {
 }
 
 /// InvertedIndexReader defines an asynchronous reader of inverted index data
-#[mockall::automock]
+#[cfg_attr(test, mockall::automock)]
 #[async_trait]
 pub trait InvertedIndexReader: Send + Sync {
     /// Seeks to given offset and reads data with exact size as provided.

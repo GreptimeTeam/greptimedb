@@ -168,7 +168,7 @@ datasketches = { git = "https://github.com/WenyXu/datasketches-rust.git", rev = 
 deadpool = "0.12"
 deadpool-postgres = "0.14"
 derive_builder = "0.20"
-derive_more = { version = "2.1", features = ["full"] }
+derive_more = { version = "2.1", features = ["debug", "display", "eq"] }
 dotenv = "0.15"
 either = "1.15"
 etcd-client = { version = "0.17", features = [
