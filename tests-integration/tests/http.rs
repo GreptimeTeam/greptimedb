@@ -287,6 +287,7 @@ macro_rules! http_tests {
                 test_elasticsearch_logs,
                 test_elasticsearch_logs_with_index,
                 test_elasticsearch_logs_with_new_field,
+                test_elasticsearch_custom_time_index,
                 test_elasticsearch_pipeline_version,
                 test_splunk_logs,
                 test_splunk_raw,
@@ -21531,6 +21532,48 @@ pub async fn test_elasticsearch_logs_with_new_field(store_type: StorageType) {
         "test_elasticsearch_logs_with_new_field",
         &client,
         "select a, b from es_new_field order by coalesce(a, b);",
+        expected,
+    )
+    .await;
+
+    guard.remove_all().await;
+}
+
+pub async fn test_elasticsearch_custom_time_index(store_type: StorageType) {
+    common_telemetry::init_default_ut_logging();
+    let (app, mut guard) =
+        setup_test_http_app_with_frontend(store_type, "test_elasticsearch_custom_time_index").await;
+
+    let client = TestClient::new(app).await;
+
+    let body = r#"
+        {"create":{"_index":"es_event_time"}}
+        {"@timestamp":"2001-09-09T01:46:40.000Z","msg":"old"}
+        {"create":{"_index":"es_event_time"}}
+        {"@timestamp":"2041-01-01T00:00:00.123Z","msg":"future"}
+    "#;
+
+    let res = send_req(
+        &client,
+        vec![(
+            HeaderName::from_static("content-type"),
+            HeaderValue::from_static("application/json"),
+        )],
+        "/v1/elasticsearch/_bulk?ignore_errors=false&custom_time_index=%40timestamp%3Bdatestr%3B%25%2B",
+        body.as_bytes().to_vec(),
+        false,
+    )
+    .await;
+
+    assert_eq!(StatusCode::OK, res.status());
+    let response: Value = serde_json::from_str(&res.text().await).unwrap();
+    assert_eq!(response["errors"], json!(false));
+
+    let expected = r#"[[1000000000000000000,"old"],[2240611200123000000,"future"]]"#;
+    validate_data(
+        "test_elasticsearch_custom_time_index",
+        &client,
+        "select \"@timestamp\", msg from es_event_time order by 1;",
         expected,
     )
     .await;

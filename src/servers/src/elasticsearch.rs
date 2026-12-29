@@ -203,8 +203,13 @@ async fn do_handle_bulk_api(
     };
     let log_num = requests.len();
 
-    let pipeline_result = to_pipeline_version(pipeline_version)
-        .and_then(|version| PipelineDefinition::from_name(pipeline_name, version, None));
+    let ignore_errors = params
+        .ignore_errors
+        .unwrap_or(log_state.log_handler.pipeline_options().ignore_errors);
+    let custom_time_index = params.custom_time_index.map(|s| (s, ignore_errors));
+    let pipeline_result = to_pipeline_version(pipeline_version).and_then(|version| {
+        PipelineDefinition::from_name(pipeline_name, version, custom_time_index)
+    });
     let pipeline = match pipeline_result {
         Ok(pipeline) => pipeline,
         Err(e) => {
