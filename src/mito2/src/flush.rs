@@ -40,6 +40,8 @@ use crate::access_layer::{
     SstWriteRequest, WriteType,
 };
 use crate::cache::CacheManagerRef;
+#[cfg(feature = "enterprise")]
+use crate::cache::remote_cache::RemoteWriteContext;
 use crate::compaction::{collect_json2_rewrite_plans, rewrite_json2_batch, rewrite_json2_schema};
 use crate::config::{IndexBuildMode, MitoConfig};
 use crate::engine::region_hook::{RegionHookRef, SstFileInfo};
@@ -900,6 +902,8 @@ impl MemtableSstWriter {
         let mut deltas = Vec::new();
         // Sketches read the index file itself, so a planned sketch keeps the full index.
         let narthex_region = version.options.sst_format == Some(FormatType::Narthex);
+        #[cfg(feature = "enterprise")]
+        let parquet_write = self.parquet_flush_context(version);
         let series_cache = match &self.series_cache {
             // A Parquet region never writes a Narthex index, so it is not a bypass.
             Some(_) if !narthex_region => None,
@@ -976,6 +980,8 @@ impl MemtableSstWriter {
                     mem.is_possibly_flushed(),
                     sample_indexes.as_ref(),
                     series_cache.as_ref(),
+                    #[cfg(feature = "enterprise")]
+                    parquet_write.as_ref(),
                 )
                 .await?;
             encoded_part_count += num_encoded;
@@ -987,7 +993,7 @@ impl MemtableSstWriter {
                     delta,
                     metrics,
                     original_row_sequences,
-                } = result?;
+                } = result.map_err(map_flush_write_error)?;
                 if let Some(mut index) = index {
                     index.partition_expr = partition_expr.clone().map(Into::into);
                     series_indexes.push(index.into());
@@ -1064,6 +1070,34 @@ impl MemtableSstWriter {
         })
     }
 
+    /// Freeze the natural window once per flush, even if queued sources start later.
+    #[cfg(feature = "enterprise")]
+    fn parquet_flush_context(&self, version: &VersionRef) -> Option<Arc<RemoteWriteContext>> {
+        use crate::cache::remote_cache::DEFAULT_BYPASS_QUEUE_CAPACITY;
+        use crate::cache::window::align_window_start;
+        use crate::compaction::progress::window_seconds;
+
+        if !matches!(self.kind, MemtableWriteKind::Flush(_))
+            || version.options.sst_format == Some(FormatType::Narthex)
+        {
+            return None;
+        }
+        let cache = self.cache_manager.remote_cache()?.clone();
+        let time_window_size = window_seconds(version.compaction_time_window)?;
+        let cache_window_start =
+            align_window_start(common_time::Timestamp::current_millis(), time_window_size)?;
+        Some(Arc::new(RemoteWriteContext {
+            cache,
+            storage_name: version.options.storage.clone(),
+            logical_region_id: self.region_id,
+            cache_window_start,
+            time_window_size,
+            // Allow two default 8 MiB staging reads without growing with user buffer sizes.
+            max_pending_bytes: 2 * crate::sst::DEFAULT_WRITE_BUFFER_SIZE.as_bytes() as usize,
+            queue_capacity: DEFAULT_BYPASS_QUEUE_CAPACITY,
+        }))
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn flush_flat_mem_ranges(
         &self,
@@ -1075,6 +1109,7 @@ impl MemtableSstWriter {
         preserve_encoded_ssts: bool,
         sample_indexes: Option<&IndexBuildInputs>,
         series_cache: Option<&Arc<SeriesIndexCache>>,
+        #[cfg(feature = "enterprise")] parquet_write: Option<&Arc<RemoteWriteContext>>,
     ) -> Result<FlushFlatMemResult> {
         let batch_schema = to_flat_sst_arrow_schema(
             &version.metadata,
@@ -1112,6 +1147,10 @@ impl MemtableSstWriter {
             let uncommitted = uncommitted.clone();
             let write_type = self.kind.write_type();
             let region_id = self.region_id;
+            #[cfg(feature = "enterprise")]
+            let remote_write = parquet_write.cloned();
+            #[cfg(feature = "enterprise")]
+            let cancellation = remote_write.as_ref().map(|_| state.cancel_token());
             // A partition change replaces the rows a cached window stands for, so the window is
             // scoped to the routing version the rows are written under.
             let partition_expr_version = version.metadata.partition_expr_version;
@@ -1128,7 +1167,12 @@ impl MemtableSstWriter {
                 // before it is created.
                 let context = SstWriteContext {
                     guard: Some(Arc::new(uncommitted.clone())),
-                    ..Default::default()
+                    #[cfg(feature = "enterprise")]
+                    remote_write,
+                    #[cfg(feature = "enterprise")]
+                    cancellation,
+                    #[cfg(not(feature = "enterprise"))]
+                    cancellation: None,
                 };
                 let (ssts, index, delta) =
                     if write_request.sst_write_format == crate::sst::FormatType::Narthex {
@@ -1173,6 +1217,12 @@ impl MemtableSstWriter {
         }
         let build_index = self.engine_config.index.build_mode == IndexBuildMode::Sync;
         for (mut encoded, max_sequence) in flat_sources.encoded {
+            #[cfg(feature = "enterprise")]
+            let context = SstWriteContext {
+                remote_write: parquet_write.cloned(),
+                cancellation: parquet_write.map(|_| state.cancel_token()),
+                ..Default::default()
+            };
             let access_layer = self.access_layer.clone();
             let cache_manager = self.cache_manager.clone();
             let region_id = self.region_id;
@@ -1351,6 +1401,8 @@ impl MemtableSstWriter {
                                 index_build_params,
                                 preserve_encoded_ssts,
                                 &mut metrics,
+                                #[cfg(feature = "enterprise")]
+                                context,
                             )
                             .await?;
                         if !preserve_encoded_ssts {
@@ -1527,6 +1579,14 @@ impl FlushedSsts {
         self.samples.extend(other.samples);
         self.series_indexes.extend(other.series_indexes);
         self.deltas.extend(other.deltas);
+    }
+}
+
+// A writer can observe cancellation after select! polls the token but before join_all completes.
+fn map_flush_write_error(err: Error) -> Error {
+    match err {
+        Error::SstWriteCancelled { .. } => FlushCancelledSnafu.build(),
+        other => other,
     }
 }
 
@@ -3031,6 +3091,19 @@ mod tests {
         write_rows_to_version(&version_control.current().version, "host0", 0, 10);
         version_control.freeze_mutable().unwrap();
         let version = version_control.current().version;
+        // Exercise cancellation with an otherwise eligible shared-cache stream.
+        #[cfg(feature = "enterprise")]
+        let (version, cache_manager, shared) = {
+            let shared = Arc::new(crate::cache::test_util::InMemoryRemoteCache::default());
+            let manager = CacheManager::builder()
+                .write_cache(cache_manager.write_cache().cloned())
+                .remote_cache(Some(shared.clone()))
+                .build();
+            let version = crate::region::version::VersionBuilder::from_version(version)
+                .compaction_time_window(Some(std::time::Duration::from_secs(36500 * 86400)))
+                .build();
+            (Arc::new(version), Arc::new(manager), shared)
+        };
         let writer = new_test_sst_writer(
             env,
             builder.region_id(),
@@ -3054,6 +3127,8 @@ mod tests {
             "{result:?}"
         );
         assert_eq!(1, uncommitted.num_tracked_files());
+        #[cfg(feature = "enterprise")]
+        shared.assert_nothing_published().await;
         uncommitted
     }
 
@@ -3063,6 +3138,18 @@ mod tests {
             .iter()
             .filter(|entry| entry.path().ends_with(".parquet"))
             .count()
+    }
+
+    #[test]
+    fn test_flush_write_error_mapping() {
+        assert!(matches!(
+            map_flush_write_error(crate::error::SstWriteCancelledSnafu.build()),
+            Error::FlushCancelled { .. }
+        ));
+        assert!(matches!(
+            map_flush_write_error(InvalidSchedulerStateSnafu.build()),
+            Error::InvalidSchedulerState { .. }
+        ));
     }
 
     #[tokio::test]

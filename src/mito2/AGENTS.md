@@ -112,7 +112,11 @@ pending. DDL cancellation retains its existing scheduling fence and priority.
   feature only): a plugin may install a `RemoteCacheRef`. Scans then read Parquet data ranges from it after the local
   write cache misses, each range-read batch querying the cache once for one
   physical object, and fall back to the object store for the ranges it cannot
-  answer. A merge output is shared only when the picker authorized a window:
+  answer. With shared reads, the first batch that misses both caches on all
+  non-empty ranges triggers an eligible whole-file refill once per scan. A normal
+  or pre-encoded Parquet flush may share files ending in the natural window at
+  flush start; tail replay does not. Staged writes mirror the upload, never the
+  local close. A merge output is shared only when the picker authorized a window:
   `PickerOutput.cache_window_start` reaches `CompactionUnit` and
   `CompactionJob`, and only the remote whole-plan entry (`merge_ssts`) turns it
   into a `RemoteWriteContext` that bypasses each `ParquetWriter` file to the

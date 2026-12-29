@@ -101,11 +101,15 @@ use crate::sst::parquet::prefilter::{
     PrefilterContextBuilder, build_reader_filter_plan, execute_prefilter,
     has_cached_prefilter_result, identity_row_selection, prefilter_read_projection,
 };
+#[cfg(feature = "enterprise")]
+use crate::sst::parquet::push_decoder::ParquetRefill;
 use crate::sst::parquet::push_decoder::{
     PrefetchedRanges, SstParquetRangeFetcher, build_sst_parquet_record_batch_stream,
     first_fetch_ranges,
 };
 use crate::sst::parquet::read_columns::{ProjectionMaskPlan, build_projection_plan};
+#[cfg(feature = "enterprise")]
+use crate::sst::parquet::row_group;
 use crate::sst::parquet::row_group::ParquetFetchMetrics;
 use crate::sst::parquet::row_selection::RowGroupSelection;
 use crate::sst::parquet::stats::RowGroupPruningStats;
@@ -785,8 +789,29 @@ impl ParquetReaderBuilder {
 
         drop(footer);
 
-        // Trigger background download if metadata had a cache miss and selection is not empty
-        if cache_miss && !selection.is_empty() {
+        // Compaction consumes L0 once. Do not let a skipped shared read defer refill.
+        #[cfg(feature = "enterprise")]
+        let remote_read = if self.compaction && self.file_handle.meta_ref().level == 0 {
+            None
+        } else {
+            self.remote_read.clone()
+        };
+        // With shared reads, data misses decide refill even when metadata is cached.
+        #[cfg(feature = "enterprise")]
+        let local_refill = if !selection.is_empty()
+            && remote_read.is_some()
+            && let CacheStrategy::EnableAll(manager) = &self.cache_strategy
+            && manager.remote_cache().is_some()
+            && manager.write_cache().is_some()
+        {
+            Some(Arc::new(ParquetRefill::new(self.file_handle.clone())))
+        } else {
+            None
+        };
+        let refill_on_metadata_miss = cache_miss && !selection.is_empty();
+        #[cfg(feature = "enterprise")]
+        let refill_on_metadata_miss = refill_on_metadata_miss && local_refill.is_none();
+        if refill_on_metadata_miss {
             use crate::cache::file_cache::{FileType, IndexKey};
             let index_key = IndexKey::new(
                 self.file_handle.region_id(),
@@ -875,14 +900,10 @@ impl ParquetReaderBuilder {
             _ => None,
         };
         let reader_builder = RowGroupReaderBuilder {
-            // A compaction reads its L0 inputs once; sharing them would evict the
-            // outputs later merges and queries reuse.
             #[cfg(feature = "enterprise")]
-            remote_read: if self.compaction && self.file_handle.meta_ref().level == 0 {
-                None
-            } else {
-                self.remote_read.clone()
-            },
+            local_refill,
+            #[cfg(feature = "enterprise")]
+            remote_read,
             memory_tracker: self.memory_tracker.clone(),
             file_handle: self.file_handle.clone(),
             file_path,
@@ -2051,6 +2072,8 @@ pub(crate) struct RowGroupReaderBuilder {
     batch_size: usize,
     /// Optional shared quota for projected row-group decoding.
     memory_tracker: Option<QueryMemoryTracker>,
+    #[cfg(feature = "enterprise")]
+    local_refill: Option<Arc<ParquetRefill>>,
     /// Remote-cache settings of the scan that opened this file.
     #[cfg(feature = "enterprise")]
     remote_read: Option<Arc<RemoteReadContext>>,
@@ -2270,12 +2293,25 @@ impl RowGroupReaderBuilder {
             row_selection,
             projection,
         )?;
-        let charge = PrefetchedRanges::charge_of(
-            &ranges,
-            self.cache_strategy
-                .sst_page_cache()
-                .map(|cache| cache.page_size()),
-        );
+        let page_size = self
+            .cache_strategy
+            .sst_page_cache()
+            .map(|cache| cache.page_size());
+        let charge = PrefetchedRanges::charge_of(&ranges, page_size);
+        #[cfg(feature = "enterprise")]
+        let remote = self.remote_read_target();
+        // A partial hit can split an otherwise merged read into separately pooled buffers.
+        #[cfg(feature = "enterprise")]
+        let charge = if remote.is_some() && page_size.is_none() {
+            charge.max(
+                ranges
+                    .iter()
+                    .map(|r| row_group::align_to_pooled_buf_size(r.end - r.start))
+                    .sum(),
+            )
+        } else {
+            charge
+        };
         if charge > max_len {
             return None;
         }
@@ -2293,7 +2329,7 @@ impl RowGroupReaderBuilder {
         )
         .with_file_size(self.file_handle.meta_ref().file_size);
         #[cfg(feature = "enterprise")]
-        let fetcher = fetcher.with_remote_read(self.remote_read_target());
+        let fetcher = fetcher.with_remote_read(remote, self.local_refill.clone());
         Some(PrefetchedRanges::new(fetcher, ranges, charge, reservation))
     }
 
@@ -2449,7 +2485,8 @@ impl RowGroupReaderBuilder {
         )
         .with_file_size(self.file_handle.meta_ref().file_size);
         #[cfg(feature = "enterprise")]
-        let range_fetcher = range_fetcher.with_remote_read(self.remote_read_target());
+        let range_fetcher =
+            range_fetcher.with_remote_read(self.remote_read_target(), self.local_refill.clone());
         let range_fetcher = range_fetcher
             .with_memory_tracker(self.memory_tracker.clone())
             .with_prefetched(prefetched);
@@ -4363,6 +4400,8 @@ mod tests {
                 batch_size: DEFAULT_READ_BATCH_SIZE,
                 #[cfg(feature = "enterprise")]
                 remote_read: None,
+                #[cfg(feature = "enterprise")]
+                local_refill: None,
             },
             metadata,
         )
