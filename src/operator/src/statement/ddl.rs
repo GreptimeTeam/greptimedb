@@ -624,6 +624,24 @@ impl StatementExecutor {
         query_ctx: QueryContextRef,
         trigger_reason: TriggerReason,
     ) -> Result<TableRef> {
+        self.create_table_with_auto_options(
+            create_table,
+            partitions,
+            query_ctx,
+            trigger_reason,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn create_table_with_auto_options(
+        &self,
+        create_table: &mut CreateTableExpr,
+        partitions: Option<Partitions>,
+        query_ctx: QueryContextRef,
+        trigger_reason: TriggerReason,
+        auto_type: Option<&crate::insert::AutoCreateTableType>,
+    ) -> Result<TableRef> {
         ensure_table_definition_writable(&create_table.schema_name, &create_table.table_name)?;
         // Direct gRPC DDL bypasses SQL key normalization. Resolve the table kind afterwards.
         normalize_storage_options(&mut create_table.table_options)
@@ -650,8 +668,14 @@ impl StatementExecutor {
             })
         } else {
             // Create other normal table
-            self.create_non_logic_table(create_table, partitions, query_ctx, trigger_reason)
-                .await
+            self.create_non_logic_table_with_auto_options(
+                create_table,
+                partitions,
+                query_ctx,
+                trigger_reason,
+                auto_type,
+            )
+            .await
         }
     }
 
@@ -676,13 +700,31 @@ impl StatementExecutor {
         }
     }
 
-    #[tracing::instrument(skip_all)]
     pub async fn create_non_logic_table(
         &self,
         create_table: &mut CreateTableExpr,
         partitions: Option<Partitions>,
         query_ctx: QueryContextRef,
         trigger_reason: TriggerReason,
+    ) -> Result<TableRef> {
+        self.create_non_logic_table_with_auto_options(
+            create_table,
+            partitions,
+            query_ctx,
+            trigger_reason,
+            None,
+        )
+        .await
+    }
+
+    #[tracing::instrument(skip_all)]
+    async fn create_non_logic_table_with_auto_options(
+        &self,
+        create_table: &mut CreateTableExpr,
+        partitions: Option<Partitions>,
+        query_ctx: QueryContextRef,
+        trigger_reason: TriggerReason,
+        auto_type: Option<&crate::insert::AutoCreateTableType>,
     ) -> Result<TableRef> {
         let _timer = crate::metrics::DIST_CREATE_TABLE.start_timer();
 
@@ -732,10 +774,16 @@ impl StatementExecutor {
         validate_create_table_names([create_table.table_name.as_str()])?;
 
         if let Some(schema_options) = schema {
-            Self::inherit_schema_table_options(
-                &mut create_table.table_options,
-                &schema_options.into_inner(),
-            );
+            let schema_options = schema_options.into_inner();
+            if let Some(auto_type) = auto_type {
+                crate::insert::reconcile_auto_create_schema_options(
+                    &mut create_table.table_options,
+                    auto_type,
+                    &query_ctx,
+                    &schema_options,
+                );
+            }
+            Self::inherit_schema_table_options(&mut create_table.table_options, &schema_options);
         }
 
         let table_name = TableName::new(

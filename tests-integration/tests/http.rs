@@ -23995,6 +23995,36 @@ pub async fn test_jaeger_query_api_for_trace_v1(store_type: StorageType) {
 }
 
 #[apply(both_deployment_cases)]
+async fn test_opentsdb_inherits_database_append_mode(distributed: bool) {
+    let instance = MockInstanceImpl::new("opentsdb_inherited_append_mode", distributed).await;
+    let frontend = instance.frontend();
+    let server = HttpServerBuilder::new(HttpOptions::default())
+        .with_sql_handler(frontend.clone())
+        .with_opentsdb_handler(frontend)
+        .build();
+    let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
+
+    let result = execute_sql(&client, "CREATE DATABASE dapp WITH (append_mode='true')").await;
+    assert!(result.status().is_success(), "{}", result.text().await);
+    for _ in 0..3 {
+        let result = client
+            .post("/v1/opentsdb/api/put?db=dapp")
+            .header("content-type", "application/json")
+            .body(r#"{"metric":"m1","timestamp":1667446797,"value":1,"tags":{"h":"a"}}"#)
+            .send()
+            .await;
+        assert!(result.status().is_success(), "{}", result.text().await);
+    }
+    validate_data(
+        "opentsdb append mode",
+        &client,
+        "SELECT count(*) FROM dapp.m1",
+        "[[3]]",
+    )
+    .await;
+}
+
+#[apply(both_deployment_cases)]
 async fn test_opentsdb_skip_wal(distributed: bool) {
     let cases = vec![HttpWalCase::new(
         "OpenTSDB",

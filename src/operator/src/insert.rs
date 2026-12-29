@@ -2383,28 +2383,16 @@ impl Inserter {
             | AutoCreateTableType::Exemplar
             | AutoCreateTableType::Log
             | AutoCreateTableType::LastNonNull => {
-                let schema_options = if !create_tables.is_empty()
-                    && !matches!(auto_create_table_type, AutoCreateTableType::Physical)
-                {
-                    statement_executor
-                        .get_schema_options(ctx.current_catalog(), &ctx.current_schema())
-                        .await?
-                } else {
-                    None
-                };
-                // note that auto create table shouldn't be ttl instant table
-                // for it's a very unexpected behavior and should be set by user explicitly
-                for mut create_table in create_tables {
-                    if let Some(schema_options) = schema_options.as_ref() {
-                        reconcile_auto_create_schema_options(
-                            &mut create_table.table_options,
-                            &auto_create_table_type,
-                            ctx,
-                            schema_options,
-                        );
-                    }
+                // Auto-created tables must not be TTL-instant tables.
+                for create_table in create_tables {
                     let table = self
-                        .create_physical_table(create_table, None, ctx, statement_executor)
+                        .create_physical_table(
+                            create_table,
+                            None,
+                            ctx,
+                            statement_executor,
+                            Some(&auto_create_table_type),
+                        )
                         .await?;
                     if is_exemplar {
                         validate_exemplar_table(&table.table_info())?;
@@ -2414,13 +2402,6 @@ impl Inserter {
             }
 
             AutoCreateTableType::Trace { .. } if auto_create_disabled_reason.is_none() => {
-                let schema_options = if !create_tables.is_empty() {
-                    statement_executor
-                        .get_schema_options(ctx.current_catalog(), &ctx.current_schema())
-                        .await?
-                } else {
-                    None
-                };
                 let trace_table_name = ctx
                     .extension(TRACE_TABLE_NAME_SESSION_KEY)
                     .unwrap_or(TRACE_TABLE_NAME);
@@ -2456,7 +2437,13 @@ impl Inserter {
                         create_table.table_options.remove(TTL_KEY);
 
                         let table = self
-                            .create_physical_table(create_table, None, ctx, statement_executor)
+                            .create_physical_table(
+                                create_table,
+                                None,
+                                ctx,
+                                statement_executor,
+                                None,
+                            )
                             .await?;
                         created_tables.insert(table.table_info().name.clone(), table);
                     } else {
@@ -2536,21 +2523,13 @@ impl Inserter {
                                 .unwrap_or(TABLE_DATA_MODEL_TRACE_V1)
                                 .to_string(),
                         );
-                        if let Some(schema_options) = schema_options.as_ref() {
-                            reconcile_auto_create_schema_options(
-                                &mut create_table.table_options,
-                                &auto_create_table_type,
-                                ctx,
-                                schema_options,
-                            );
-                        }
-
                         let table = self
                             .create_physical_table(
                                 create_table,
                                 partitions,
                                 ctx,
                                 statement_executor,
+                                Some(&auto_create_table_type),
                             )
                             .await?;
                         created_tables.insert(table.table_info().name.clone(), table);
@@ -3125,13 +3104,15 @@ impl Inserter {
         partitions: Option<Partitions>,
         ctx: &QueryContextRef,
         statement_executor: &StatementExecutor,
+        auto_type: Option<&AutoCreateTableType>,
     ) -> Result<TableRef> {
         let res = statement_executor
-            .create_table_inner(
+            .create_table_with_auto_options(
                 &mut create_table_expr,
                 partitions,
                 ctx.clone(),
                 TriggerReason::AutoCreate,
+                auto_type,
             )
             .await;
 
@@ -3730,6 +3711,9 @@ pub fn fill_table_options_for_create(
             table_options.insert(APPEND_MODE_KEY.to_string(), "true".to_string());
         }
         AutoCreateTableType::LastNonNull => {
+            if let Some(append_mode) = ctx.extension(APPEND_MODE_KEY) {
+                table_options.insert(APPEND_MODE_KEY.to_string(), append_mode.to_string());
+            }
             if ctx
                 .extension(APPEND_MODE_KEY)
                 .is_some_and(|value| value.eq_ignore_ascii_case("true"))
@@ -3750,7 +3734,7 @@ pub fn fill_table_options_for_create(
 
 /// Aligns implicit auto-create defaults with inherited database options so
 /// `create_non_logic_table` cannot produce an invalid `append_mode`/`merge_mode` pair.
-fn reconcile_auto_create_schema_options(
+pub(crate) fn reconcile_auto_create_schema_options(
     table_options: &mut std::collections::HashMap<String, String>,
     create_type: &AutoCreateTableType,
     ctx: &QueryContextRef,
@@ -3758,6 +3742,14 @@ fn reconcile_auto_create_schema_options(
 ) {
     match create_type {
         AutoCreateTableType::LastNonNull => {
+            if ctx.extension(MERGE_MODE_KEY).is_none()
+                && !ctx
+                    .extension(APPEND_MODE_KEY)
+                    .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+                && schema_options.extra_options.contains_key(MERGE_MODE_KEY)
+            {
+                table_options.remove(MERGE_MODE_KEY);
+            }
             if ctx.extension(APPEND_MODE_KEY).is_none()
                 && ctx.extension(MERGE_MODE_KEY).is_none()
                 && schema_options
@@ -3765,7 +3757,6 @@ fn reconcile_auto_create_schema_options(
                     .get(APPEND_MODE_KEY)
                     .is_some_and(|value| value.eq_ignore_ascii_case("true"))
             {
-                table_options.insert(APPEND_MODE_KEY.to_string(), "true".to_string());
                 table_options.insert(MERGE_MODE_KEY.to_string(), "last_row".to_string());
             }
         }
@@ -6570,7 +6561,10 @@ mod tests {
 
         fill_table_options_for_create(&mut table_options, &AutoCreateTableType::LastNonNull, &ctx);
 
-        assert!(!table_options.contains_key(APPEND_MODE_KEY));
+        assert_eq!(
+            table_options.get(APPEND_MODE_KEY).map(String::as_str),
+            Some("false")
+        );
         assert_eq!(
             Some("last_non_null"),
             table_options.get(MERGE_MODE_KEY).map(String::as_str)
@@ -9333,10 +9327,30 @@ mod tests {
             &ctx,
             &schema_opts,
         );
+        StatementExecutor::inherit_schema_table_options(&mut last_nn_opts, &schema_opts);
         assert_eq!(
             last_nn_opts.get(APPEND_MODE_KEY).map(String::as_str),
             Some("true")
         );
+        assert_eq!(
+            last_nn_opts.get(MERGE_MODE_KEY).map(String::as_str),
+            Some("last_row")
+        );
+
+        let mut merge_only = schema_opts.clone();
+        merge_only.extra_options.remove(APPEND_MODE_KEY);
+        merge_only
+            .extra_options
+            .insert(MERGE_MODE_KEY.to_string(), "last_row".to_string());
+        let mut last_nn_opts = std::collections::HashMap::new();
+        fill_table_options_for_create(&mut last_nn_opts, &AutoCreateTableType::LastNonNull, &ctx);
+        reconcile_auto_create_schema_options(
+            &mut last_nn_opts,
+            &AutoCreateTableType::LastNonNull,
+            &ctx,
+            &merge_only,
+        );
+        StatementExecutor::inherit_schema_table_options(&mut last_nn_opts, &merge_only);
         assert_eq!(
             last_nn_opts.get(MERGE_MODE_KEY).map(String::as_str),
             Some("last_row")
