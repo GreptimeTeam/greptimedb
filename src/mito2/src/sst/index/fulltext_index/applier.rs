@@ -21,7 +21,9 @@ use std::time::Instant;
 use async_trait::async_trait;
 use bytes::Bytes;
 use common_base::range_read::{Metadata, RangeReader};
-use common_base::term_token::{extract_like_probes, extract_regex_probes, extract_term_probes};
+use common_base::term_token::{
+    CharClass, classify_char, extract_like_probes, extract_regex_probes, extract_term_probes,
+};
 use common_telemetry::{tracing, warn};
 use datatypes::schema::{FulltextBackend, FulltextOptions};
 use index::bloom_filter::applier::{BloomFilterApplier, InListPredicate};
@@ -1023,8 +1025,14 @@ impl IndexSource {
 }
 
 /// Whether `term`, a lowercase `matches_term` term, is one native token
-/// rather than a phrase.
+/// rather than a phrase: ASCII alphanumerics, or two Han characters, which
+/// `matches_term` finds as a substring wherever the index has their bigram.
 pub(crate) fn is_native_token(term: &str) -> bool {
+    let han = |c: Option<char>| c.is_some_and(|c| classify_char(c) == CharClass::Han);
+    let mut chars = term.chars();
+    if han(chars.next()) && han(chars.next()) && chars.next().is_none() {
+        return true;
+    }
     term.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
@@ -1189,6 +1197,58 @@ mod tests {
             .unwrap(),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn test_native_han_terms() {
+        let rows = [
+            "登录手机号18888888888的动态key",
+            "手机，号码",
+            "旧手机",
+            "手",
+            "iphone手机",
+        ];
+        let blob = |positions| {
+            let mut writer = if positions {
+                NativeIndexWriter::with_positions(false, MAX_TERM_BUDGET)
+            } else {
+                NativeIndexWriter::new(false, MAX_TERM_BUDGET)
+            };
+            for text in rows {
+                writer.push(text).unwrap();
+            }
+            writer.finish().unwrap()
+        };
+        let term_rows = async |blob: &Vec<u8>, term: &str| {
+            FulltextIndexApplier::native_term_rows(blob, rows.len(), &[vec![term.to_string()]], &[])
+                .await
+                .unwrap()
+                .map(|rows| rows.iter().collect::<Vec<_>>())
+        };
+        let matching = |term: &str| {
+            let finder = MatchesTermFinder::new(term);
+            (0..rows.len() as u32)
+                .filter(|&row| finder.find(rows[row as usize]))
+                .collect::<Vec<_>>()
+        };
+        // Two Han characters are a bigram of every text that has them.
+        let (lowered, positioned) = (blob(false), blob(true));
+        assert_eq!(term_rows(&lowered, "手机").await, Some(matching("手机")));
+        assert_eq!(matching("手机"), vec![0, 1, 2, 4]);
+        // Longer Han terms need the positions of their bigrams.
+        assert_eq!(term_rows(&lowered, "手机号").await, None);
+        for term in ["手机号", "录手机号", "手机，号码"] {
+            assert_eq!(
+                term_rows(&positioned, term).await,
+                Some(matching(term)),
+                "{term}"
+            );
+        }
+        // An edge that is a single Han character or not Han may be part of a
+        // longer token.
+        for term in ["手", "e手机", "手机号1"] {
+            assert_eq!(term_rows(&positioned, term).await, None, "{term}");
+        }
     }
 
     #[tokio::test]

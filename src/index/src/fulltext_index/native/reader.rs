@@ -19,7 +19,7 @@ use std::sync::OnceLock;
 
 use bytes::Bytes;
 use common_base::range_read::RangeReader;
-use common_base::term_token::tokenize;
+use common_base::term_token::{CharClass, classify_char, tokenize};
 use fst::{IntoStreamer, Map, Streamer};
 use roaring::RoaringBitmap;
 use snafu::ResultExt;
@@ -28,8 +28,8 @@ use crate::fulltext_index::error::{DecodeNativeDirectorySnafu, IoSnafu, JoinSnaf
 use crate::fulltext_index::native::{
     DIRECT, FOOTER_ADDRESS_BYTES, FOOTER_READ_BYTES, FORMAT_VERSION, FORMAT_VERSION_POSITIONS,
     MAX_FRAME_BYTES, MODE_LOWERED, MODE_LOWERED_REGULAR, MODE_SENSITIVE, NO_PAIRS,
-    SEPARATOR_FIRST_ID, frame_content, frame_range, invalid, is_indexed_term, pair_key, read_u32,
-    read_u64, read_varint, take,
+    SEPARATOR_FIRST_ID, SEPARATOR_OVERLAP, frame_content, frame_range, invalid, is_indexed_term,
+    pair_key, read_u32, read_u64, read_varint, take,
 };
 
 /// Occurrences of the words of a phrase that checking its positions decodes
@@ -125,7 +125,8 @@ impl PairBounds {
 /// A phrase split into the words and separators the index records.
 struct Phrase<'p> {
     words: Vec<&'p str>,
-    /// The text between each two adjacent words.
+    /// The text between each two adjacent words, empty between the
+    /// overlapping bigrams of a Han run.
     gaps: Vec<&'p str>,
     /// The separator id of each of `gaps`, or `None` if one is missing from
     /// the dictionary but may still occur in a row.
@@ -146,11 +147,7 @@ enum Parsed<'p> {
 
 impl<'p> Phrase<'p> {
     fn parse(phrase: &'p str, index: &PositionIndex) -> Result<Parsed<'p>> {
-        let alphanumeric = |c: Option<u8>| c.is_some_and(|c| c.is_ascii_alphanumeric());
-        if !phrase.is_ascii()
-            || !alphanumeric(phrase.bytes().next())
-            || !alphanumeric(phrase.bytes().last())
-        {
+        if !has_whole_edge_tokens(phrase) {
             return Ok(Parsed::Undecided);
         }
         let words = tokenize(phrase);
@@ -160,15 +157,29 @@ impl<'p> Phrase<'p> {
             return Ok(Parsed::Undecided);
         }
         let offset = |word: &str| word.as_ptr() as usize - phrase.as_ptr() as usize;
+        let overlaps: Vec<bool> = words
+            .windows(2)
+            .map(|pair| offset(pair[1]) < offset(pair[0]) + pair[0].len())
+            .collect();
         let gaps: Vec<&str> = words
             .windows(2)
-            .map(|pair| &phrase[offset(pair[0]) + pair[0].len()..offset(pair[1])])
+            .zip(&overlaps)
+            .map(|(pair, &overlap)| match overlap {
+                true => "",
+                false => &phrase[offset(pair[0]) + pair[0].len()..offset(pair[1])],
+            })
             .collect();
         let separator_ids = index
             .separator_ids()
             .ok_or_else(|| invalid("duplicate separator"))?;
         let mut separators = Some(Vec::with_capacity(gaps.len()));
-        for gap in &gaps {
+        for (gap, overlap) in gaps.iter().zip(overlaps) {
+            if overlap {
+                if let Some(separators) = &mut separators {
+                    separators.push(SEPARATOR_OVERLAP);
+                }
+                continue;
+            }
             match separator_ids.get(gap.as_bytes()) {
                 Some(&id) => {
                     if let Some(separators) = &mut separators {
@@ -200,6 +211,23 @@ impl<'p> Phrase<'p> {
             slots,
         }))
     }
+}
+
+/// Whether the tokens at the edges of `phrase` are whole tokens of every text
+/// that `matches_term` finds it in, so the phrase is the run of tokens it
+/// splits into. An ASCII phrase only matches between word boundaries, so its
+/// edges must be alphanumeric. A phrase with Han characters matches as a plain
+/// substring, so it must start and end with two Han characters: its edge
+/// bigrams are then tokens of the text, while a single edge character may be
+/// part of a longer run there.
+fn has_whole_edge_tokens(phrase: &str) -> bool {
+    if phrase.is_ascii() {
+        let alphanumeric = |c: Option<u8>| c.is_some_and(|c| c.is_ascii_alphanumeric());
+        return alphanumeric(phrase.bytes().next()) && alphanumeric(phrase.bytes().last());
+    }
+    let han = |c: Option<char>| c.is_some_and(|c| classify_char(c) == CharClass::Han);
+    let (mut head, mut tail) = (phrase.chars(), phrase.chars().rev());
+    han(head.next()) && han(head.next()) && han(tail.next()) && han(tail.next())
 }
 
 /// The candidate rows of a phrase, by how they are decided.
@@ -443,7 +471,9 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
             if rows.is_empty() {
                 continue;
             }
+            // The writer pairs ASCII words only.
             if let [first, second] = phrase.slots[..]
+                && phrase.words.iter().all(|word| word.is_ascii())
                 && bounds.has(&word_rows[first][segment], &word_rows[second][segment])
             {
                 if pair_rows.is_none() {
