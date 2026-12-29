@@ -33,9 +33,11 @@ use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use snafu::{OptionExt, ResultExt};
+#[cfg(test)]
+use store_api::logstore::AppendBatchResponse;
 use store_api::logstore::entry::Entry;
 use store_api::logstore::provider::Provider;
-use store_api::logstore::{AppendBatchResponse, AppendTicket, LogStore, WalReadUpperBound};
+use store_api::logstore::{AppendTicket, LogStore, WalReadUpperBound};
 use store_api::storage::RegionId;
 use tokio::sync::watch;
 
@@ -458,9 +460,8 @@ impl<S: LogStore> WalWriter<S> {
     }
 
     /// Write all buffered entries to the WAL.
-    pub async fn write_to_wal(&mut self) -> Result<AppendBatchResponse> {
-        // TODO(yingwen): metrics.
-
+    #[cfg(test)]
+    pub(crate) async fn write_to_wal(&mut self) -> Result<AppendBatchResponse> {
         let entries = mem::take(&mut self.entries);
         self.store
             .append_batch(entries)
