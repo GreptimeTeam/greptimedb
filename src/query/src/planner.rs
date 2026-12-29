@@ -3031,7 +3031,7 @@ mod tests {
                 .children()
                 .iter()
                 .find(|child| {
-                    !fused_series_nodes(*child).into_iter().any(|fused| {
+                    !fused_series_nodes(child).into_iter().any(|fused| {
                         matches!(&fused.tree().root().expr,
                             NativeExpr::Vector { input, .. }
                                 if matches!(input.expr, NativeExpr::Input(_)))
