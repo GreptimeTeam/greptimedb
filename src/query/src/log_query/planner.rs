@@ -1541,14 +1541,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_build_is_true_filter() {
+    async fn test_build_is_false_filter() {
         let planner = test_planner("test_table");
         let schema = mock_schema();
 
-        // Test IsTrue filter
         let column_filter = ColumnFilters {
             expr: Box::new(LogExpr::NamedIdent("is_active".to_string())),
-            filters: vec![ContentFilter::IsTrue],
+            filters: vec![ContentFilter::IsFalse],
         };
 
         let expr_option = planner
@@ -1558,7 +1557,7 @@ mod tests {
 
         let expr = expr_option.unwrap();
         let expected_expr_string =
-            "IsTrue(Column(Column { relation: None, name: \"is_active\" }))".to_string();
+            "IsFalse(Column(Column { relation: None, name: \"is_active\" }))".to_string();
 
         assert_eq!(format!("{:?}", expr), expected_expr_string);
     }
