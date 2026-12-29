@@ -123,6 +123,15 @@ The [legacy TWCS options](meta/twcs_options/compaction.json) are checked by mito
 `test_legacy_twcs_options_default_to_one_group`: an absent per-window group limit
 keeps the previous one-group behavior and encoding.
 
+## Region route fixtures
+
+The [region route with an ownership](meta/region_route/ownership.json) checks that the shape
+before the field existed ignores it, and that a route without it encodes as before:
+
+```shell
+cargo nextest run -p common-meta -E 'test(test_region_route_ownership_compatibility)'
+```
+
 ## Object store WAL fixtures
 
 Frozen objects of the object store WAL are checked byte for byte by the format tests of
@@ -173,6 +182,9 @@ the current version.
 
 Frozen region manifests that carry pending WAL tails are checked by the manifest tests of `mito2`.
 No SQL statement records a pending tail. See the [fixture notes](manifest/pending_tails/README.md).
+
+Frozen region manifests that carry the owner of the region are checked by the manifest tests of
+`mito2`. No SQL statement records an owner. See the [fixture notes](manifest/region_owner/README.md).
 
 ## Quick Start
 

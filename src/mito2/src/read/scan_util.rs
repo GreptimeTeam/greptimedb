@@ -57,7 +57,9 @@ use crate::sst::index::inverted_index::applier::InvertedIndexApplyMetrics;
 use crate::sst::parquet::file_range::{FileRange, PreFilterMode};
 use crate::sst::parquet::flat_format::{sequence_column_index, time_index_column_index};
 use crate::sst::parquet::json_align;
-use crate::sst::parquet::reader::{MetadataCacheMetrics, ReaderFilterMetrics, ReaderMetrics};
+use crate::sst::parquet::reader::{
+    MetadataCacheMetrics, ReaderFilterMetrics, ReaderMetrics, TermFileMetrics,
+};
 use crate::sst::parquet::row_group::ParquetFetchMetrics;
 use crate::sst::parquet::{DEFAULT_READ_BATCH_SIZE, DEFAULT_ROW_GROUP_SIZE};
 
@@ -201,6 +203,8 @@ pub(crate) struct ScanMetricsSet {
     pruner_prune_cost: Duration,
     /// Number of files pruned by their manifest time range or primary key range.
     files_manifest_pruned: usize,
+    /// How native postings decided the term filters of the files.
+    term_files: TermFileMetrics,
     /// Number of record batches read from SST.
     num_sst_record_batches: usize,
     /// Number of batches decoded from SST.
@@ -332,6 +336,7 @@ impl fmt::Debug for ScanMetricsSet {
             pruner_cache_miss,
             pruner_prune_cost,
             files_manifest_pruned,
+            term_files,
             num_sst_record_batches,
             num_sst_batches,
             num_sst_rows,
@@ -401,6 +406,7 @@ impl fmt::Debug for ScanMetricsSet {
         if *files_manifest_pruned > 0 {
             write!(f, ", \"files_manifest_pruned\":{files_manifest_pruned}")?;
         }
+        term_files.fmt_fields(f)?;
         if *rg_fulltext_filtered > 0 {
             write!(f, ", \"rg_fulltext_filtered\":{rg_fulltext_filtered}")?;
         }
@@ -690,6 +696,7 @@ impl ScanMetricsSet {
                     pruner_cache_miss,
                     pruner_prune_cost,
                     files_manifest_pruned,
+                    term_files,
                     inverted_index_apply_metrics,
                     bloom_filter_apply_metrics,
                     fulltext_index_apply_metrics,
@@ -708,6 +715,7 @@ impl ScanMetricsSet {
         self.sst_scan_cost += *scan_cost;
 
         self.files_manifest_pruned += *files_manifest_pruned;
+        self.term_files.merge_from(term_files);
 
         self.rg_total += *rg_total;
         self.rg_fulltext_filtered += *rg_fulltext_filtered;

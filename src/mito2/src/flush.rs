@@ -1010,8 +1010,12 @@ impl MemtableSstWriter {
                 write_opts.row_group_size,
             );
             // Sets `for_flush` flag and propagates the reader batch size.
-            let mem_ranges =
-                mem.ranges(None, RangesOptions::for_flush().with_batch_size(batch_size))?;
+            let mem_ranges = mem.ranges(
+                None,
+                RangesOptions::for_flush()
+                    .with_metadata(&version.metadata)
+                    .with_batch_size(batch_size),
+            )?;
             let num_mem_ranges = mem_ranges.ranges.len();
 
             // Aggregate stats from all ranges

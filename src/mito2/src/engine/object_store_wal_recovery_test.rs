@@ -61,9 +61,7 @@ use crate::engine::object_store_wal_test::{
     CANDIDATE_LEASE_ID, is_replaced, next_manifest_version, scan_rows, wait_until,
 };
 use crate::engine::pending_tail_test::set_pending_tails;
-use crate::manifest::action::{
-    PendingTail, RegionEdit, RegionMetaAction, RegionMetaActionList, UptoKind,
-};
+use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList};
 use crate::region::{LeaderState, MitoRegionRef, RegionState};
 use crate::request::WorkerRequest;
 use crate::sst::location::region_dir_from_table_dir;
@@ -3265,12 +3263,7 @@ async fn test_wal_pressure_skips_regions_capped_by_own_tails(
             .await;
     }
     assert_eq!(vec![REGION_A], store.flush_candidates());
-    let tail = PendingTail {
-        node_id,
-        after,
-        upto: latest(&store, REGION_A),
-        upto_kind: UptoKind::Reported,
-    };
+    let tail = tail(node_id, after, latest(&store, REGION_A));
     set_pending_tails(&engine, REGION_A, vec![tail]).await;
 
     clock.set_now(now + 120_000);

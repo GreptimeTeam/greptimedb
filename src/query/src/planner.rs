@@ -1264,6 +1264,7 @@ mod tests {
     use common_time::Timezone;
     use datafusion::physical_plan::ExecutionPlan;
     use datatypes::arrow::array::{Array, Float64Array, StringArray};
+    use datatypes::extension::json::Json2ExtensionType;
     use datatypes::prelude::ConcreteDataType;
     use datatypes::schema::{ColumnSchema, Schema};
     use datatypes::series::frame::{FrameContent, SeriesFrameDeclaration};
@@ -1280,6 +1281,7 @@ mod tests {
 
     use super::*;
     use crate::datafusion::QUERY_FALLBACK_HINT;
+    use crate::error::Error;
     use crate::parser::{PromQuery, QueryLanguageParser};
     use crate::promql::planner::NATIVE_PROMQL_EXTENSION_KEY;
     use crate::promql::planner::native::{take_native_attempts, take_reported_decline};
@@ -1867,6 +1869,75 @@ mod tests {
                 .unwrap();
         }
         (engine, backend, table_route_cache)
+    }
+
+    #[tokio::test]
+    async fn test_json2_distinct_order_by() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let mut column = ColumnSchema::new("j", ConcreteDataType::json2(Default::default()), true);
+        column.with_extension_type(&Json2ExtensionType::default());
+        let columns = vec![column];
+        let meta = TableMetaBuilder::empty()
+            .schema(Arc::new(Schema::new(columns)))
+            .primary_key_indices(vec![])
+            .next_column_id(1)
+            .build()?;
+        let info = TableInfoBuilder::new("test", meta).build()?;
+        let engine = crate::tests::new_query_engine_with_table(EmptyTable::from_table_info(&info));
+        let ctx = QueryContext::arc();
+        let planner = engine.planner();
+
+        for (sql, expected) in [
+            (
+                "SELECT DISTINCT j.a.b FROM test ORDER BY j.a.b",
+                "SELECT DISTINCT j.a.b FROM test ORDER BY 1",
+            ),
+            (
+                r#"SELECT DISTINCT (t.j.a.b) AS "Value" FROM test t ORDER BY J.a.b DESC"#,
+                r#"SELECT DISTINCT (t.j.a.b) AS "Value" FROM test t ORDER BY 1 DESC"#,
+            ),
+            (
+                r#"SELECT DISTINCT j."a" FROM test ORDER BY test.j.a"#,
+                r#"SELECT DISTINCT j."a" FROM test ORDER BY 1"#,
+            ),
+            (
+                "SELECT DISTINCT j.arr[0] FROM test ORDER BY j.arr[0]",
+                "SELECT DISTINCT j.arr[0] FROM test ORDER BY 1",
+            ),
+            (
+                "SELECT DISTINCT t.j.a AS j FROM test t ORDER BY t.j.a",
+                "SELECT DISTINCT t.j.a AS j FROM test t ORDER BY 1",
+            ),
+            (
+                "SELECT DISTINCT j.a, j.b FROM test ORDER BY j.b NULLS FIRST, j.a DESC",
+                "SELECT DISTINCT j.a, j.b FROM test ORDER BY 2 NULLS FIRST, 1 DESC",
+            ),
+        ] {
+            let stmt = QueryLanguageParser::parse_sql(sql, &ctx)?;
+            let expected = QueryLanguageParser::parse_sql(expected, &ctx)?;
+            assert_eq!(
+                planner.plan(&stmt, ctx.clone()).await?,
+                planner.plan(&expected, ctx.clone()).await?,
+                "{sql}"
+            );
+        }
+
+        for sql in [
+            "SELECT DISTINCT j.a FROM test ORDER BY j.b",
+            r#"SELECT DISTINCT j.a FROM test ORDER BY j."A""#,
+            "SELECT DISTINCT l.j.a FROM test l CROSS JOIN test r ORDER BY r.j.a",
+            "SELECT DISTINCT j.missing.a FROM test j ORDER BY j.missing.b",
+        ] {
+            let stmt = QueryLanguageParser::parse_sql(sql, &ctx)?;
+            let result = planner.plan(&stmt, ctx.clone()).await;
+            let Err(Error::PlanSql { error, .. }) = &result else {
+                panic!("Expected a SQL planning error for {sql}, got {result:?}");
+            };
+            assert!(
+                error.to_string().contains("must appear in select list"),
+                "{sql}: {error}"
+            );
+        }
+        Ok(())
     }
 
     async fn parse_sql_to_plan(sql: &str) -> LogicalPlan {

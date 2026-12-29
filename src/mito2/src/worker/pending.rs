@@ -216,6 +216,7 @@ impl RegionQueue {
                 && edit.flushed_entry_id.is_none()
                 && edit.flushed_sequence.is_none()
                 && edit.committed_sequence.is_none()
+                && edit.owner.is_none()
                 && edit.wal_recovery == WalRecoveryEdit::default())
             .then_some((request.kind, paired))
         }
@@ -263,6 +264,7 @@ mod tests {
     use crate::error::{Error, Result};
     use crate::manifest::action::RegionEdit;
     use crate::request::OptionOutputTx;
+    use crate::test_util::owner_edit;
 
     fn ddl(region_id: RegionId, request: DdlRequest) -> SenderDdlRequest {
         SenderDdlRequest {
@@ -444,5 +446,19 @@ mod tests {
                 assert!(pending.regions.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn test_edit_with_owner_is_not_merged() {
+        let region_id = RegionId::new(1, 1);
+        let mut pending = PendingRequests::default();
+        pending.enqueue_edit(edit(region_id).0).unwrap();
+        let mut request = edit(region_id).0;
+        request.edit = owner_edit();
+        pending.enqueue_edit(request).unwrap();
+
+        assert_eq!(pop_edit(&mut pending, region_id).edit.owner, None);
+        let second = pop_edit(&mut pending, region_id);
+        assert_eq!(second.edit.owner, owner_edit().owner);
     }
 }

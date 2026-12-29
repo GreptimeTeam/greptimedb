@@ -269,6 +269,25 @@ impl TimePartitions {
         }
     }
 
+    /// Rebuild the sparse write codec but share the buffered parts with old snapshots.
+    pub(crate) fn with_added_tags(&self, metadata: &RegionMetadataRef) -> Self {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for part in &inner.parts {
+            part.memtable.update_narthex_tags(metadata);
+        }
+        Self {
+            inner: Mutex::new(inner.clone()),
+            metadata: metadata.clone(),
+            primary_key_codec: build_primary_key_codec(metadata),
+            part_duration: self.part_duration,
+            builder: self.builder.clone(),
+            bulk_schema: self.bulk_schema.clone(),
+        }
+    }
+
     /// Write key values to memtables.
     ///
     /// It creates new partitions if necessary.
@@ -827,7 +846,7 @@ fn partition_start_timestamp(ts: Timestamp, bucket: Duration) -> Option<Timestam
     PartTimeRange::containing(ts, bucket).map(|range| range.min_timestamp)
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct PartitionsInner {
     /// All partitions.
     parts: PartitionVec,

@@ -84,7 +84,8 @@ use crate::engine::{MITO_ENGINE_NAME, MitoEngine};
 use crate::error::Result;
 use crate::flush::{WriteBufferManager, WriteBufferManagerRef};
 use crate::manifest::action::{
-    PendingTail, RegionEdit, RegionMetaAction, RegionMetaActionList, UptoKind, WalRecoveryEdit,
+    PendingTail, RegionEdit, RegionMetaAction, RegionMetaActionList, RegionOwner, UptoKind,
+    WalRecoveryEdit,
 };
 use crate::manifest::manager::{RegionManifestManager, RegionManifestOptions};
 use crate::manifest::storage::{
@@ -131,17 +132,22 @@ pub fn tail(node_id: u64, after: EntryId, upto: EntryId) -> PendingTail {
 /// Returns an edit that replaces the pending tails of a region with `pending_tails`.
 pub fn pending_tails_edit(pending_tails: Vec<PendingTail>) -> RegionEdit {
     RegionEdit {
-        files_to_add: vec![],
-        files_to_remove: vec![],
-        timestamp_ms: None,
-        compaction_time_window: None,
-        flushed_entry_id: None,
-        flushed_sequence: None,
-        committed_sequence: None,
         wal_recovery: WalRecoveryEdit {
             pending_tails: Some(pending_tails),
             handoff_floor: None,
         },
+        ..Default::default()
+    }
+}
+
+/// Returns an edit that only sets the region owner.
+pub(crate) fn owner_edit() -> RegionEdit {
+    RegionEdit {
+        owner: Some(RegionOwner {
+            owner_term: 5,
+            node_id: 1,
+            node_epoch: 100,
+        }),
         ..Default::default()
     }
 }
