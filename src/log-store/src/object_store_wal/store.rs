@@ -196,8 +196,6 @@ pub struct ObjectStoreLogStore {
     /// The storage the prefix is read from, as configured, for messages.
     storage: String,
     ack_mode: AckMode,
-    on_corrupted_segment: CorruptedSegmentAction,
-    accept_missing_history: bool,
     /// Whether the prefix held no object when the store opened.
     found_empty: bool,
     /// The sequence above the newest object holding entries that recovery
@@ -352,7 +350,7 @@ impl fmt::Debug for ObjectStoreLogStore {
         f.debug_struct("ObjectStoreLogStore")
             .field("prefix", &self.prefix)
             .field("ack_mode", &self.ack_mode)
-            .field("on_corrupted_segment", &self.on_corrupted_segment)
+            .field("on_corrupted_segment", &self.config.on_corrupted_segment)
             .finish_non_exhaustive()
     }
 }
@@ -602,8 +600,6 @@ impl ObjectStoreLogStore {
             node_readers,
             storage,
             ack_mode: config.ack_mode,
-            on_corrupted_segment: config.on_corrupted_segment,
-            accept_missing_history: config.accept_missing_history,
             found_empty,
             history_end,
             started_regions,
@@ -635,22 +631,14 @@ impl ObjectStoreLogStore {
         }))
     }
 
-    /// Returns the largest entry id of the provider's region whose object is
-    /// durable and indexed, or zero for a region without such entries. In the
-    /// `enqueued` acknowledgement mode an entry id that an append returned
-    /// stays above this value until the object holding it is created.
-    pub(crate) fn durable_entry_id(&self, provider: &Provider) -> Result<EntryId> {
-        self.check_terminal()?;
-        let region_id = self.region_of(provider)?;
-        Ok(self.durable_entry_id_of(region_id))
-    }
-
     fn durable_entry_id_of(&self, region_id: RegionId) -> EntryId {
         let catalog = self.catalog.read().unwrap_or_else(PoisonError::into_inner);
         catalog.region_max_entry_id(region_id).unwrap_or(0)
     }
 
-    /// Fences new object-store creates and deletes with `permit`.
+    /// Fences the creates of sealed batches and the deletes of garbage
+    /// collection with `permit`. The delete of the start object, once the store
+    /// gives it up over a missing history, is not fenced.
     ///
     /// The current in-flight operation is not revoked. Supplying a permit is
     /// a cluster integration concern; standalone stores keep the default
@@ -729,7 +717,7 @@ impl ObjectStoreLogStore {
         &self,
         regions: Vec<(RegionId, EntryId)>,
         depth: usize,
-    ) -> Result<SendableRegionEntryStream<'static, Entry, Error>> {
+    ) -> SendableRegionEntryStream<'static, Entry, Error> {
         let mut region_starts = HashMap::with_capacity(regions.len());
         let mut objects: BTreeMap<u64, Vec<FooterEntry>> = BTreeMap::new();
         {
@@ -744,7 +732,7 @@ impl ObjectStoreLogStore {
                     && obsolete != Some(EntryId::MAX)
                 {
                     let segments =
-                        catalog.objects_for_entry_range(region_id, start_entry_id, max_entry_id)?;
+                        catalog.objects_for_entry_range(region_id, start_entry_id, max_entry_id);
                     for (object_seq, entry) in segments {
                         objects.entry(object_seq).or_default().push(entry.clone());
                     }
@@ -758,10 +746,10 @@ impl ObjectStoreLogStore {
         let io = self.io.clone();
         let catalog = self.catalog.clone();
         let deleting = self.deleting.clone();
-        let on_corrupted_segment = self.on_corrupted_segment;
+        let on_corrupted_segment = self.config.on_corrupted_segment;
         let wal_holes = self.wal_holes.clone();
         let prefetch_budget = self.read_prefetch_budget.clone();
-        Ok(Box::pin(stream! {
+        Box::pin(stream! {
             let started_at = Instant::now();
             let mut segments = prefetch::ranges(io.clone(), ranges, depth, prefetch_budget);
             while let Some((object_seq, footer_entry, fetched)) = segments.next().await {
@@ -809,7 +797,7 @@ impl ObjectStoreLogStore {
                 }
             }
             METRIC_OBJECT_STORE_WAL_READ_SECONDS.observe(started_at.elapsed().as_secs_f64());
-        }))
+        })
     }
 
     fn check_region(&self, provider: &Provider, region_id: RegionId) -> Result<()> {
@@ -1101,17 +1089,22 @@ fn usize_bytes(size: ReadableSize, field: &'static str) -> Result<usize> {
 }
 
 #[cfg(any(test, feature = "testing"))]
+async fn wait_for_count(counter: &watch::Receiver<usize>, expected: usize) -> Result<()> {
+    counter
+        .clone()
+        .wait_for(|count| *count >= expected)
+        .await
+        .ok()
+        .map(|_| ())
+        .context(ObjectStoreWalStoppedSnafu)
+}
+
+#[cfg(any(test, feature = "testing"))]
 impl ObjectStoreLogStore {
     /// Waits until the actor has admitted at least `expected` append calls
     /// since the store was built.
     pub async fn wait_for_admitted_appends(&self, expected: usize) -> Result<()> {
-        self.admitted_appends
-            .clone()
-            .wait_for(|count| *count >= expected)
-            .await
-            .ok()
-            .map(|_| ())
-            .context(ObjectStoreWalStoppedSnafu)
+        wait_for_count(&self.admitted_appends, expected).await
     }
 
     /// Seals the open batch regardless of its size and age and returns once
@@ -1169,26 +1162,14 @@ impl ObjectStoreLogStore {
     /// Waits until at least `expected` creates have been parked by
     /// [`hold_creates`](Self::hold_creates) since the store was built.
     pub async fn wait_for_parked_creates(&self, expected: usize) -> Result<()> {
-        self.parked_creates
-            .clone()
-            .wait_for(|count| *count >= expected)
-            .await
-            .ok()
-            .map(|_| ())
-            .context(ObjectStoreWalStoppedSnafu)
+        wait_for_count(&self.parked_creates, expected).await
     }
 
     /// Waits until at least `expected` calls of
     /// [`wait_durable`](LogStore::wait_durable) have had to wait for an entry
     /// that is not durable since the store was built.
     pub async fn wait_for_durability_waits(&self, expected: usize) -> Result<()> {
-        self.durability_waits
-            .clone()
-            .wait_for(|count| *count >= expected)
-            .await
-            .ok()
-            .map(|_| ())
-            .context(ObjectStoreWalStoppedSnafu)
+        wait_for_count(&self.durability_waits, expected).await
     }
 
     /// Ends the actor the way a crash of the process would: nothing more is
@@ -1235,7 +1216,7 @@ impl ObjectStoreLogStore {
         let region_id = self.region_of(provider)?;
         let catalog = self.catalog.read().unwrap_or_else(PoisonError::into_inner);
         Ok(catalog
-            .objects_for_entry_range(region_id, 0, EntryId::MAX)?
+            .objects_for_entry_range(region_id, 0, EntryId::MAX)
             .into_iter()
             .find(|(seq, _)| *seq == object_seq)
             .map(|(_, entry)| {
@@ -1362,7 +1343,7 @@ impl LogStore for ObjectStoreLogStore {
         self.check_terminal()?;
         let region_id = self.region_of(provider)?;
         let regions = vec![(region_id, entry_id)];
-        let mut entries = self.read_segments(regions, prefetch::READ_PREFETCH_DEPTH)?;
+        let mut entries = self.read_segments(regions, prefetch::READ_PREFETCH_DEPTH);
         Ok(Box::pin(try_stream! {
             while let Some((_, entries)) = entries.next().await {
                 yield entries?;
@@ -1389,7 +1370,7 @@ impl LogStore for ObjectStoreLogStore {
                 Err(error) => rejected_regions.push((region_id, Err(error))),
             }
         }
-        let entries = self.read_segments(checked_regions, prefetch::REGIONS_PREFETCH_DEPTH)?;
+        let entries = self.read_segments(checked_regions, prefetch::REGIONS_PREFETCH_DEPTH);
         Ok(futures::stream::iter(rejected_regions)
             .chain(entries)
             .boxed())
@@ -1544,8 +1525,14 @@ impl LogStore for ObjectStoreLogStore {
         }))
     }
 
+    /// Returns the largest entry id of the provider's region whose object is
+    /// durable and indexed, or zero for a region without such entries. In the
+    /// `enqueued` acknowledgement mode an entry id that an append returned
+    /// stays above this value until the object holding it is created.
     fn latest_entry_id(&self, provider: &Provider) -> Result<EntryId> {
-        self.durable_entry_id(provider)
+        self.check_terminal()?;
+        let region_id = self.region_of(provider)?;
+        Ok(self.durable_entry_id_of(region_id))
     }
 
     /// Waits until every entry of the provider's region with an id at or
@@ -1579,7 +1566,7 @@ impl LogStore for ObjectStoreLogStore {
         let Some(reason) = self.missing_history(region_id, entry_id) else {
             return self.check_terminal();
         };
-        if !self.accept_missing_history {
+        if !self.config.accept_missing_history {
             if self.found_empty {
                 self.withdraw_start().await;
             }
@@ -4813,6 +4800,9 @@ mod tests {
     async fn test_node_lease_stopped_probe_does_not_mark_io_blocked() {
         let _serialized = SERIALIZED.lock().await;
         let store = open(memory_store(), &enqueued(manual())).await;
+        store
+            .set_io_permit(Arc::new(TestIoPermit::default()))
+            .unwrap();
         inspect_actor(&store, |actor| {
             actor.enter_failing(ObjectStoreWalStoppedSnafu.build());
             actor.stopped.store(true, Ordering::Release);
@@ -6653,49 +6643,18 @@ mod tests {
         assert_stopped(&store.append_batch(Vec::new()).await.unwrap_err());
     }
 
-    /// Builds a store whose commands the test receives instead of an actor.
-    fn store_without_actor() -> (ObjectStoreLogStore, mpsc::Receiver<Command>) {
+    /// Opens a store whose commands the test receives instead of the actor.
+    async fn open_intercepting_commands() -> (Arc<ObjectStoreLogStore>, mpsc::Receiver<Command>) {
         let (command_tx, command_rx) = mpsc::channel(COMMAND_BUFFER);
-        let (append_tx, _) = mpsc::channel(APPEND_BUFFER);
-        let store = ObjectStoreLogStore {
-            prefix: PREFIX.to_string(),
-            config: eager(),
-            generation: 0,
-            node_readers: ObjectStoreWalReaders::new(memory_store()),
-            storage: String::new(),
-            ack_mode: AckMode::Durable,
-            on_corrupted_segment: CorruptedSegmentAction::Skip,
-            accept_missing_history: false,
-            found_empty: false,
-            history_end: 0,
-            started_regions: StartedRegions::default(),
-            io: Arc::new(ObjectStoreIo::new(memory_store(), PREFIX).unwrap()),
-            catalog: Arc::default(),
-            wal_holes: WalHoles::default(),
-            deleting: Arc::default(),
-            read_prefetch_budget: Arc::new(Semaphore::new(READ_PREFETCH_BYTES)),
-            terminal_error: Arc::default(),
-            stopped: Arc::new(AtomicBool::new(false)),
-            io_permit: Arc::default(),
-            command_tx,
-            append_budget: Arc::new(Semaphore::new(MAX_PENDING_APPEND_BYTES)),
-            lease_expirations: Arc::default(),
-            append_tx,
-            max_payload_len: MAX_PAYLOAD_LEN,
-            admitted_appends: watch::channel(0).1,
-            creates_held: watch::channel(false).0,
-            creates_fail: Arc::default(),
-            next_create_fails_after_write: Arc::default(),
-            parked_creates: watch::channel(0).1,
-            durability_waits: watch::channel(0).1,
-        };
+        let mut store = open(memory_store(), &eager()).await;
+        Arc::get_mut(&mut store).unwrap().command_tx = command_tx;
         (store, command_rx)
     }
 
     #[tokio::test]
     async fn test_store_stop_with_actor_gone() {
         let _serialized = SERIALIZED.lock().await;
-        let (store, command_rx) = store_without_actor();
+        let (store, command_rx) = open_intercepting_commands().await;
         drop(command_rx);
         store.stop().await.unwrap();
         store.stop().await.unwrap();
@@ -7575,7 +7534,10 @@ mod tests {
         let (path, footer) = write_corrupted_segment(&object_store).await;
         let (io, reads) = RecordingIo::over(object_store);
         let store = open_over(io, &eager()).await;
-        assert_eq!(CorruptedSegmentAction::Skip, store.on_corrupted_segment);
+        assert_eq!(
+            CorruptedSegmentAction::Skip,
+            store.config.on_corrupted_segment
+        );
         let skipped = METRIC_OBJECT_STORE_WAL_SKIPPED_SEGMENTS_TOTAL.get();
 
         // Recovery indexes the object; a read of the other region and one of
@@ -8024,7 +7986,10 @@ mod tests {
         })
         .await;
         let store = open(object_store.clone(), &eager()).await;
-        assert_eq!(CorruptedSegmentAction::Skip, store.on_corrupted_segment);
+        assert_eq!(
+            CorruptedSegmentAction::Skip,
+            store.config.on_corrupted_segment
+        );
         let skipped = METRIC_OBJECT_STORE_WAL_SKIPPED_SEGMENTS_TOTAL.get();
 
         // A collection removes object 9 after the read listed it.
@@ -8872,7 +8837,7 @@ mod tests {
     #[tokio::test]
     async fn test_store_obsolete_queued_behind_stop_records_the_watermark() {
         let _serialized = SERIALIZED.lock().await;
-        let (store, mut command_rx) = store_without_actor();
+        let (store, mut command_rx) = open_intercepting_commands().await;
         let region_id = region(1);
         let provider_one = provider(region_id);
 
@@ -11885,7 +11850,6 @@ mod tests {
         );
         assert_eq!(vec![0], object_seqs(store.io.as_ref()).await);
         assert_eq!(0, latest(&store, region_id));
-        assert_eq!(0, store.durable_entry_id(&provider(region_id)).unwrap());
         assert!(read_entries(&store, region_id, 1).await.is_empty());
         let response = append(&store, region_id, "a2").await.unwrap();
         assert_eq!(
@@ -11896,10 +11860,6 @@ mod tests {
         store.seal_open_batch().await.unwrap();
         assert_eq!(vec![1], collected_object_seqs(&store).await);
         assert_eq!(id(1, 2), latest(&store, region_id));
-        assert_eq!(
-            id(1, 2),
-            store.durable_entry_id(&provider(region_id)).unwrap()
-        );
         assert_eq!(
             expected_entries(region_id, &[(id(1, 1), "a1"), (id(1, 2), "a2")]),
             read_entries(&store, region_id, 1).await
@@ -11923,7 +11883,7 @@ mod tests {
         );
         let (object_seq, release) = next_parked_operation(&mut parked).await;
         assert_eq!(1, object_seq);
-        assert_eq!(0, store.durable_entry_id(&provider(region_one)).unwrap());
+        assert_eq!(0, latest(&store, region_one));
         let wait = |entry_id| {
             let store = store.clone();
             tokio::spawn(async move { store.wait_durable(&provider(region_one), entry_id).await })
@@ -11945,11 +11905,8 @@ mod tests {
         for wait in waits {
             timeout(WAIT, wait).await.unwrap().unwrap().unwrap();
         }
-        assert_eq!(
-            id(1, 1),
-            store.durable_entry_id(&provider(region_one)).unwrap()
-        );
-        assert_eq!(0, store.durable_entry_id(&provider(region_two)).unwrap());
+        assert_eq!(id(1, 1), latest(&store, region_one));
+        assert_eq!(0, latest(&store, region_two));
         assert_eq!(vec![1], collected_object_seqs(&store).await);
     }
 
@@ -15400,10 +15357,6 @@ mod tests {
         fn storage(&self) -> String {
             self.inner.storage()
         }
-
-        fn prefix(&self) -> &str {
-            self.inner.prefix()
-        }
     }
 
     #[async_trait::async_trait]
@@ -15522,10 +15475,6 @@ mod tests {
 
         fn storage(&self) -> String {
             self.inner.storage()
-        }
-
-        fn prefix(&self) -> &str {
-            self.inner.prefix()
         }
     }
 
@@ -15685,10 +15634,6 @@ mod tests {
 
         fn storage(&self) -> String {
             self.inner.storage()
-        }
-
-        fn prefix(&self) -> &str {
-            self.inner.prefix()
         }
     }
 
@@ -15850,9 +15795,7 @@ mod tests {
                 let started_at = Instant::now();
                 for _ in 0..100 {
                     let catalog = store.catalog.read().unwrap();
-                    let found = catalog
-                        .objects_for_entry_range(region_id, start, EntryId::MAX)
-                        .unwrap();
+                    let found = catalog.objects_for_entry_range(region_id, start, EntryId::MAX);
                     assert_eq!(10, found.len());
                 }
                 let lookups = started_at.elapsed();
@@ -15895,10 +15838,6 @@ mod tests {
 
             fn storage(&self) -> String {
                 self.inner.storage()
-            }
-
-            fn prefix(&self) -> &str {
-                self.inner.prefix()
             }
         }
 
@@ -17039,7 +16978,7 @@ mod tests {
             let (object_seq, repeat) = next_parked_operation(&mut parked).await;
             assert_eq!(1, object_seq);
             assert_eq!(vec![0], object_seqs(io.as_ref()).await);
-            assert_eq!(0, store.durable_entry_id(&provider(region_id)).unwrap());
+            assert_eq!(0, latest(&store, region_id));
             assert!(read_entries(&store, region_id, 1).await.is_empty());
             assert_indexed(io.as_ref(), &[0]).await;
             assert_eq!(
@@ -17139,7 +17078,7 @@ mod tests {
             assert_eq!(1, failing_stores());
             let error = append(&store, region_id, "a4").await.unwrap_err();
             assert_rejected(&error, ErrorKind::PermissionDenied);
-            assert_eq!(0, store.durable_entry_id(&provider(region_id)).unwrap());
+            assert_eq!(0, latest(&store, region_id));
             assert!(read_entries(&store, region_id, 1).await.is_empty());
             assert!(terminal(&store.terminal_error).is_none());
             assert_indexed(io.as_ref(), &[0]).await;
