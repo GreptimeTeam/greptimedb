@@ -19759,18 +19759,29 @@ async fn native_promql_cuts_segments_only_where_a_gather_would_swallow_them() {
         assert_eq!(native, legacy, "{query}: answers differ");
     }
 
-    // Each side of the division plans on its own: the nested `max` folds over its evaluated prefix
-    // in the frontend side, the `sum` side splits into a regional `Partial` and a frontend `Final`,
-    // and each side reads its own table's region.
+    // Only the inner max splits on the left; its complete outer sum runs before the division.
     let query = "sum(max by (host) (seg_a)) / sum(seg_b)";
     let sql = format!("TQL EVAL (0, 1, '1s') {query}");
     observer.clear();
-    let native = eval_text_nameless(native_tql_output(&instance, &sql, true).await);
+    let batches = rows_batches(native_tql_output(&instance, &sql, true).await).await;
+    let native = eval_text_nameless(Output::new_with_record_batches(
+        common_recordbatch::RecordBatches::try_new(
+            batches.schema(),
+            batches.iter().cloned().collect(),
+        )
+        .unwrap(),
+    ));
+    let values = native_scalar_rows(Output::new_with_record_batches(batches)).await;
     let root = observer.root_plan();
+    assert_eq!(
+        values,
+        vec![(0, 20.0 / 27.0), (1_000, 0.5)],
+        "{query}: the completed aggregates produce both grid points"
+    );
     let display = datafusion::physical_plan::displayable(root.as_ref())
         .indent(true)
         .to_string();
-    let sides = divided_fused_sides(&root, query);
+    let sides = divided_fused_sides_folding_an_operand(&root, query);
     let mut regions = 0;
     for plan in observer.region_plans() {
         regions += fused_nodes_in_root(&plan).len();
@@ -19779,30 +19790,52 @@ async fn native_promql_cuts_segments_only_where_a_gather_would_swallow_them() {
         regions >= 1,
         "{query}: each side's segment runs in a region:\n{display}"
     );
-    let nested_side = sides
-        .iter()
-        .find(|(_, scan)| scan.contains("seg_a"))
-        .unwrap_or_else(|| panic!("{query}: no fused side reads seg_a:\n{display}"));
-    let nested_tree = fused_node_tree(&nested_side.0);
+    let division = fused_nodes_in_root(&root)
+        .into_iter()
+        .find(|node| node.children().len() == 2)
+        .expect("the division must have two inputs");
+    let division_tree = fused_node_tree(&division);
+    let lines = division_tree.lines().collect::<Vec<_>>();
     assert!(
-        nested_tree.contains("Aggregate: sum by [] complete")
-            && nested_tree.contains("Aggregate: max by [host] complete"),
-        "{query}: the nested max folds in the frontend side over its evaluated prefix:\n{nested_tree}"
+        lines.len() == 6
+            && lines[0] == "native_tree=["
+            && lines[1].starts_with("Binary: / ignoring [] one-to-one")
+            && lines[2].starts_with("  Aggregate: sum by [] complete")
+            && lines[3].starts_with("    Input: evaluated samples source=0")
+            && lines[4].starts_with("  Input: evaluated samples source=1")
+            && lines[5] == "]",
+        "{query}: sum the max answers only on the left before division:\n{division_tree}"
     );
-    assert!(
-        !nested_tree.contains("Input: aggregate state"),
-        "{query}: the nested max side splits no state across the region boundary:\n{nested_tree}"
-    );
-    let summed_side = sides
-        .iter()
-        .find(|(_, scan)| scan.contains("seg_b"))
-        .unwrap_or_else(|| panic!("{query}: no fused side reads seg_b:\n{display}"));
-    let summed_tree = fused_node_tree(&summed_side.0);
-    assert!(
-        summed_tree.contains("Aggregate: sum by [] final")
-            && summed_tree.contains("Input: aggregate state"),
-        "{query}: the plain sum finishes its regional Partial in a frontend Final:\n{summed_tree}"
-    );
+    for ((side, scan), (metric, kind, group, final_aggregate)) in sides.iter().zip([
+        (
+            "seg_a",
+            "Max",
+            "[\"host\"]",
+            "Aggregate: max by [host] final",
+        ),
+        ("seg_b", "Sum", "[]", "Aggregate: sum by [] final"),
+    ]) {
+        let identity = format!("metric_name: Some(\"{metric}\")");
+        assert!(
+            scan.contains(&identity)
+                && scan.contains(&format!("kind: {kind}, group: By({group}), stage: Partial"))
+                && scan.contains("AggregateState")
+                && !scan.contains("stage: Final")
+                && !scan.contains("stage: Complete")
+                && !scan.contains("Binary {"),
+            "{query}: {metric} must export its own Partial state:\n{scan}"
+        );
+        let tree = fused_node_tree(side);
+        let lines = tree.lines().collect::<Vec<_>>();
+        assert!(
+            lines.len() == 4
+                && lines[0] == "native_tree=["
+                && lines[1].starts_with(final_aggregate)
+                && lines[2].starts_with("  Input: aggregate state")
+                && lines[3] == "]",
+            "{query}: {metric} must finalize its own state:\n{tree}"
+        );
+    }
     let legacy = eval_text(native_tql_output(&instance, &sql, false).await);
     assert_eq!(native, legacy, "{query}: answers differ");
 }
@@ -23997,17 +24030,18 @@ async fn distributed_native_promql_narthex_aggregate_ratio_finals_before_divisio
         merge_scan_debugs.len(),
         merge_scan_debugs.join("\n---\n")
     );
-
     assert_eq!(
         2,
         merge_scan_debugs.len(),
         "each side reads its region through a merge scan:\n{evidence}"
     );
+
     for metric in ["http_errors_total", "http_requests_total"] {
+        let identity = format!("metric_name: Some(\"{metric}\")");
         let partial = merge_scan_debugs
             .iter()
             .filter(|debug| {
-                debug.contains(metric)
+                debug.contains(&identity)
                     && debug.contains("FusedSeries")
                     && debug.contains("stage: Partial")
                     && debug.contains("AggregateState")
