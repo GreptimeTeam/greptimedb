@@ -1852,13 +1852,38 @@ pub fn every_target_has_a_single_source(mapping: &HashMap<RegionId, Vec<RegionId
     sources_sharing_a_target(mapping).is_empty()
 }
 
+/// The part of a split source to export to new regions that are not in the route yet.
+///
+/// The caller sends `Base`, makes the source enter staging once with
+/// [`StagingPartitionDirective::RejectAllWrites`](crate::region_request::StagingPartitionDirective::RejectAllWrites),
+/// then sends `Delta`. Entering staging again invalidates the base.
+///
+/// Repeating a completed phase returns the same paths while the export lasts and the source has a
+/// valid lease: a `Base` until the source enters staging, a `Delta` in the staging session in which
+/// it ran. Repeating a phase that still runs fails as busy. A `Base` for other new regions replaces
+/// the current export, even while its base runs. The `Delta` of the replaced one then fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SplitPhase {
+    /// Exports every file while the source keeps serving writes and flushes.
+    ///
+    /// Once admitted, the source starts no compaction and publishes no new checkpoint; the export
+    /// waits for one that is past cancellation. Both pauses and the export end when the request
+    /// fails, when the region instance goes away, or with a Leader lease from a heartbeat sent at or
+    /// after the admission. The route must therefore already grant only StagingLeader.
+    Base,
+    /// Exports the files that the source added after the base, and the base files whose index was
+    /// rebuilt since.
+    Delta,
+}
+
 /// Request to remap manifests from old regions to new regions.
 #[derive(Debug, Clone, Default)]
 pub struct RemapManifestsRequest {
     /// The [`RegionId`] of a staging region used to obtain table directory and storage configuration for the remap operation.
     ///
     /// For a [`Self::validate_only`] request this is the region the check reads, which is an
-    /// ordinary (not staging) region.
+    /// ordinary (not staging) region. For [`SplitPhase::Base`] it is the source of the split, a
+    /// writable region.
     pub region_id: RegionId,
     /// Regions to remap manifests from.
     pub input_regions: Vec<RegionId>,
@@ -1875,6 +1900,9 @@ pub struct RemapManifestsRequest {
     pub validate_only: bool,
     /// All staging peers can apply `RemapStagingBlob` instead of a full region manifest.
     pub use_remap_staging_blob: bool,
+    /// Exports [`Self::region_id`] to new regions only, as full manifests. `None` for other remaps,
+    /// including a [`Self::validate_only`] request.
+    pub split_phase: Option<SplitPhase>,
 }
 
 /// Response to remap manifests from old regions to new regions.
@@ -1882,8 +1910,13 @@ pub struct RemapManifestsRequest {
 pub struct RemapManifestsResponse {
     /// Maps region id to its staging manifest path.
     ///
-    /// These paths are relative paths within the central region's staging blob storage,
-    /// and should be passed to [`ApplyStagingManifestRequest`](RegionRequest::ApplyStagingManifest) to finalize the repartition.
+    /// Without [`RemapManifestsRequest::split_phase`], these paths are relative paths within the
+    /// central region's staging blob storage, and should be passed to
+    /// [`ApplyStagingManifestRequest`](RegionRequest::ApplyStagingManifest) to finalize the repartition.
+    ///
+    /// With a split phase, each path is relative to the staging blob storage of its new region. Do
+    /// not import these manifests with `ApplyStagingManifestRequest`: it would end the staging of
+    /// the new region and drop the committed sequence.
     pub manifest_paths: HashMap<RegionId, String>,
 }
 

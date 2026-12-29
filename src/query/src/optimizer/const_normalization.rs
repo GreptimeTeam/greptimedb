@@ -165,10 +165,14 @@ fn rewrite_like_expr(
         escape_char,
         case_insensitive,
     } = like;
-    let Some((target, constants)) = extract_rewrite_operands(expr, [pattern.as_ref()], schema)?
+    let Some((mut target, constants)) = extract_rewrite_operands(expr, [pattern.as_ref()], schema)?
     else {
         return Ok(None);
     };
+    // A scan can expose a dictionary tag as plain Utf8. Keep its LIKE pattern plain too.
+    if let DataType::Dictionary(_, value_type) = target.data_type.clone() {
+        target.data_type = *value_type;
+    }
     let Some(mut constants) = target.normalize_constants(&constants) else {
         return Ok(None);
     };
@@ -1059,6 +1063,40 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn test_dictionary_like_scan_filter_stays_utf8() {
+        let schema = test_schema(vec![Field::new(
+            "host",
+            DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Utf8)),
+            true,
+        )]);
+
+        for negated in [false, true] {
+            let LogicalPlan::TableScan(scan) = build_scan_plan(schema.clone()) else {
+                panic!("expected table scan");
+            };
+            let plan = LogicalPlan::TableScan(TableScan {
+                filters: vec![Expr::Like(Like::new(
+                    negated,
+                    Box::new(col("host")),
+                    Box::new(lit("grid%")),
+                    None,
+                    false,
+                ))],
+                ..scan
+            });
+
+            let filters = extract_scan_filters(&analyze_plan(plan));
+            let Expr::Like(Like { pattern, .. }) = &filters[0] else {
+                panic!("expected LIKE filter");
+            };
+            assert_eq!(
+                Some(&ScalarValue::Utf8(Some("grid%".to_string()))),
+                pattern.as_ref().as_literal()
+            );
+        }
     }
 
     #[test]

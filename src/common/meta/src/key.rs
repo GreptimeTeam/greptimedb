@@ -1594,8 +1594,23 @@ impl TableMetadataManager {
         region_distribution: Option<RegionDistribution>,
         new_table_info: TableInfo,
     ) -> Result<()> {
-        let table_id = current_table_info_value.table_info.ident.table_id;
         let new_table_info_value = current_table_info_value.update(new_table_info);
+        self.update_table_info_value(
+            current_table_info_value,
+            region_distribution,
+            new_table_info_value,
+        )
+        .await
+    }
+
+    /// Persists an already versioned [TableInfoValue] together with its region options.
+    pub(crate) async fn update_table_info_value(
+        &self,
+        current_table_info_value: &DeserializedValueWithBytes<TableInfoValue>,
+        region_distribution: Option<RegionDistribution>,
+        new_table_info_value: TableInfoValue,
+    ) -> Result<()> {
+        let table_id = current_table_info_value.table_info.ident.table_id;
 
         // Updates table info.
         let (update_table_info_txn, on_update_table_info_failure) = self

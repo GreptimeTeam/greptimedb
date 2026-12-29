@@ -416,8 +416,7 @@ async fn read_range(
         return Ok((bytes, stats));
     }
     let bytes = area
-        .reader
-        .read(range.clone())
+        .read_reserved(range.clone(), reservation)
         .await
         .context(OpenDalSnafu)?;
     let stats = PageFetchStats {

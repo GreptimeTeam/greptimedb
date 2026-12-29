@@ -163,9 +163,9 @@ use store_api::region_request::{
     AffectedRows, RegionCatchupRequest, RegionOpenRequest, RegionPutRequest, RegionRequest,
 };
 use store_api::sketch::SketchReader;
-use store_api::sst_entry::{self, ManifestSstEntry, PuffinIndexMetaEntry, StorageSstEntry};
+use store_api::sst_entry::{self, IndexMetaEntry, ManifestSstEntry, StorageSstEntry};
 use store_api::storage::{
-    FileId, FileRefsManifest, RegionId, ReplicaRequirement, ScanRequest, SequenceNumber,
+    FileRefsManifest, RegionId, ReplicaRequirement, ScanRequest, SequenceNumber,
 };
 use tokio::sync::{Notify, Semaphore, oneshot};
 
@@ -199,7 +199,7 @@ use crate::region::version::VersionControlData;
 use crate::region::{LeaderState, MitoRegion, MitoRegionRef, RegionMetadataLoader, RegionState};
 use crate::request::{RegionEditKind, RegionEditRequest, WorkerRequest};
 use crate::sst::FormatType;
-use crate::sst::file::{FileFormat, FileMeta, RegionFileId, RegionIndexId};
+use crate::sst::file::{FileFormat, FileMeta};
 use crate::sst::file_ref::FileReferenceManagerRef;
 use crate::sst::index::handler::IndexKindProviderRef;
 use crate::sst::index::intermediate::IntermediateManager;
@@ -1106,8 +1106,8 @@ impl MitoEngine {
         })
     }
 
-    /// Lists metadata about all puffin index targets stored in the engine.
-    pub async fn all_index_metas(&self) -> Vec<PuffinIndexMetaEntry> {
+    /// Lists Puffin targets and Narthex series indexes in the manifest.
+    pub async fn all_index_metas(&self) -> Vec<IndexMetaEntry> {
         let node_id = self.inner.workers.file_ref_manager().node_id();
         let cache_manager = self.inner.workers.cache_manager();
         let puffin_metadata_cache = cache_manager.puffin_metadata_cache().cloned();
@@ -1117,15 +1117,20 @@ impl MitoEngine {
         let mut results = Vec::new();
 
         for region in self.inner.workers.all_regions() {
-            let manifest_entries = region.manifest_sst_entries().await;
+            let (puffin_files, series) = region.manifest_indexes(node_id).await;
+            results.extend(series);
+            if puffin_files.is_empty() {
+                continue;
+            }
+            let region_id = region.region_id();
             let access_layer = region.access_layer.clone();
-            let table_dir = access_layer.table_dir().to_string();
+            let table_dir = access_layer.table_dir();
             let path_type = access_layer.path_type();
             let object_store = access_layer.object_store().clone();
             let puffin_factory = access_layer.puffin_manager_factory().clone();
-            let path_factory = RegionFilePathFactory::new(table_dir, path_type);
+            let path_factory = RegionFilePathFactory::new(table_dir.to_string(), path_type);
 
-            let entry_futures = manifest_entries.into_iter().map(|entry| {
+            let entry_futures = puffin_files.into_iter().map(|file| {
                 let object_store = object_store.clone();
                 let path_factory = path_factory.clone();
                 let puffin_factory = puffin_factory.clone();
@@ -1134,39 +1139,17 @@ impl MitoEngine {
                 let inverted_index_cache = inverted_index_cache.clone();
 
                 async move {
-                    let Some(index_file_path) = entry.index_file_path.as_ref() else {
-                        return Vec::new();
-                    };
-
-                    let index_version = entry.index_version;
-                    let file_id = match FileId::parse_str(&entry.file_id) {
-                        Ok(file_id) => file_id,
-                        Err(err) => {
-                            warn!(
-                                err;
-                                "Failed to parse puffin index file id, table_dir: {}, file_id: {}",
-                                entry.table_dir,
-                                entry.file_id
-                            );
-                            return Vec::new();
-                        }
-                    };
-                    // The index file path is derived from the physical file owner. After
-                    // repartition, `entry.region_id` is only the referring region.
-                    let region_index_id = RegionIndexId::new(
-                        RegionFileId::new(entry.origin_region_id, file_id),
-                        index_version,
+                    let region_index_id = file.index_id();
+                    let index_file_path = crate::sst::location::index_file_path(
+                        table_dir,
+                        region_index_id,
+                        path_type,
                     );
                     let context = IndexEntryContext {
-                        table_dir: &entry.table_dir,
-                        index_file_path: index_file_path.as_str(),
-                        region_id: entry.region_id,
-                        table_id: entry.table_id,
-                        region_number: entry.region_number,
-                        region_group: entry.region_group,
-                        region_sequence: entry.region_sequence,
-                        file_id: &entry.file_id,
-                        index_file_size: entry.index_file_size,
+                        table_dir,
+                        index_file_path: &index_file_path,
+                        region_id,
+                        file: &file,
                         node_id,
                     };
 

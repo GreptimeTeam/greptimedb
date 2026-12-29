@@ -145,6 +145,10 @@ impl State for ReconcileRegions {
             .result_summary
             .mark_region_phase_completed();
 
+        // Rebuild the cached table metadata if SyncColumns returned a different schema.
+        if column_metadatas != self.column_metadatas {
+            ctx.volatile_ctx.table_meta = None;
+        }
         // The synced columns may come from the regions rather than the table info
         // (`UseLatest`), so the table info has to follow them. `UpdateTableInfo`
         // skips the write when nothing changed.

@@ -73,6 +73,13 @@ layout before them:
 cargo nextest run -p common-meta -E 'test(test_downgrade_region_reply_flags_wire)'
 ```
 
+The [remap manifest fixture](wire/remap_manifest_split_phase/README.md) checks that a request
+without a split phase keeps its encoding, and that an older datanode decodes one with a phase:
+
+```shell
+cargo nextest run -p common-meta -E 'test(test_remap_manifest_split_phase_wire)'
+```
+
 The [table watermark fixture](wire/table_watermark/README.md) checks that the metrics of a
 record batch stream without a table watermark decode and encode as before the field existed,
 and that a watermark only adds its own key:

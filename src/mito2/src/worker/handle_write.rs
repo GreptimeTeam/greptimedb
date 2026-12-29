@@ -34,14 +34,13 @@ use crate::error::{
     RejectWriteInStagingSnafu, RejectWriteSnafu, Result, UnacknowledgedWriteSnafu,
     WorkerStoppedSnafu,
 };
-use crate::memtable::bulk::part::BulkPart;
 use crate::metrics;
 use crate::metrics::{
     WRITE_APPLY_BATCHES, WRITE_DRAIN_ELAPSED, WRITE_REJECT_TOTAL, WRITE_ROWS_TOTAL,
     WRITE_STAGE_ELAPSED, WRITE_STALL_TOTAL,
 };
 use crate::region::{LeaderState, MitoRegionRef, RegionOperation, RegionState, WriteAdmission};
-use crate::region_write_ctx::{RegionWriteCtx, WriteSource};
+use crate::region_write_ctx::{ConvertedPart, RegionWriteCtx, WriteSource};
 use crate::request::{
     SenderBulkRequest, SenderWriteRequest, WriteRequest, check_bulk_insert_batch,
 };
@@ -973,7 +972,7 @@ enum Conversion {
 }
 
 /// Converted mutations of the contexts of a write.
-type ConvertedParts = Vec<(RegionId, Vec<Result<(BulkPart, bool)>>)>;
+type ConvertedParts = Vec<(RegionId, Vec<ConvertedPart>)>;
 
 impl InFlightWrite {
     /// Starts to convert the rows that [RegionWriteCtx::start_conversion] allows. Returns whether

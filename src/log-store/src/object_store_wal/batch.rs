@@ -15,7 +15,7 @@
 //! Accumulation of admitted entries into the batch that becomes the next
 //! object, and the entry id scheme.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use snafu::ensure;
@@ -61,6 +61,17 @@ pub(crate) fn sequence_floor(entry_id: EntryId) -> u64 {
     } else {
         (entry_id >> POSITION_BITS) + 1
     }
+}
+
+/// What [`OpenBatch::seal`] takes out of the batch.
+#[derive(Debug)]
+pub(crate) struct SealedEntries {
+    pub(crate) entries: Vec<Entry>,
+    /// The regions of `entries`. The entries of each start at position one.
+    pub(crate) region_ids: HashSet<RegionId>,
+    pub(crate) estimated_bytes: usize,
+    /// When the first entry was admitted, or now without entries.
+    pub(crate) first_admitted_at: Instant,
 }
 
 /// Entries admitted since the last seal, together with the position of the
@@ -164,14 +175,15 @@ impl OpenBatch {
         !self.is_empty() && self.estimated_bytes >= self.max_bytes
     }
 
-    /// Takes the admitted entries out of the batch together with the time the
-    /// first of them was admitted. The next admission starts at position one
-    /// again, under the next sequence.
-    pub(crate) fn seal(&mut self) -> (Vec<Entry>, Instant) {
-        self.estimated_bytes = 0;
-        self.positions.clear();
-        let first_admitted_at = self.first_admitted_at.take().unwrap_or_else(Instant::now);
-        (std::mem::take(&mut self.entries), first_admitted_at)
+    /// Takes the admitted entries out of the batch. The next admission starts
+    /// at position one again, under the next sequence.
+    pub(crate) fn seal(&mut self) -> SealedEntries {
+        SealedEntries {
+            entries: std::mem::take(&mut self.entries),
+            region_ids: std::mem::take(&mut self.positions).into_keys().collect(),
+            estimated_bytes: std::mem::take(&mut self.estimated_bytes),
+            first_admitted_at: self.first_admitted_at.take().unwrap_or_else(Instant::now),
+        }
     }
 
     /// Drops the admitted entries, so the next admission under the same
@@ -256,7 +268,7 @@ mod tests {
                 (region_a, entry_id(5, 2)),
                 (region_b, entry_id(5, 3)),
             ],
-            entry_ids(&batch.seal().0)
+            entry_ids(&batch.seal().entries)
         );
         assert!(batch.is_empty());
         assert_eq!(
@@ -280,7 +292,7 @@ mod tests {
         batch.admit(0, vec![second]).unwrap();
         assert!(batch.should_seal());
 
-        assert_eq!(2, batch.seal().0.len());
+        assert_eq!(2, batch.seal().entries.len());
         assert!(!batch.should_seal());
     }
 
@@ -299,7 +311,7 @@ mod tests {
         assert!(first_admitted_at >= before);
         batch.admit(0, vec![entry(region_id, 1)]).unwrap();
         assert_eq!(Some(first_admitted_at), batch.first_admitted_at());
-        assert_eq!(first_admitted_at, batch.seal().1);
+        assert_eq!(first_admitted_at, batch.seal().first_admitted_at);
         assert_eq!(None, batch.first_admitted_at());
     }
 
@@ -354,7 +366,7 @@ mod tests {
             matches!(error, Error::WalEntryPositionExhausted { .. }),
             "unexpected error: {error:?}"
         );
-        assert_eq!(POSITION_LIMIT as usize - 1, batch.seal().0.len());
+        assert_eq!(POSITION_LIMIT as usize - 1, batch.seal().entries.len());
         assert_eq!(
             HashMap::from([(region_a, entry_id(1, 1))]),
             batch.admit(1, entries(region_a, 1)).unwrap()

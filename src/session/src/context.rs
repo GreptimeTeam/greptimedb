@@ -681,6 +681,11 @@ impl QueryContext {
         self.extensions.insert(key.into(), value.into());
     }
 
+    /// Removes a request-scoped extension before forwarding a derived context.
+    pub fn remove_extension(&mut self, key: &str) -> Option<String> {
+        self.extensions.remove(key)
+    }
+
     pub fn extension<S: AsRef<str>>(&self, key: S) -> Option<&str> {
         self.extensions.get(key.as_ref()).map(|v| v.as_str())
     }

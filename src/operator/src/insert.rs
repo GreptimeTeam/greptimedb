@@ -97,10 +97,11 @@ use table::TableRef;
 use table::metadata::{TableInfo, TableInfoRef};
 use table::requests::{
     AUTO_CREATE_TABLE_KEY, InsertRequest as TableInsertRequest, SEMANTIC_PER_TABLE_INDEX_KEY,
-    SEMANTIC_PIPELINE, TABLE_DATA_MODEL, TABLE_DATA_MODEL_TRACE_V1, TABLE_DATA_MODEL_TRACE_V2,
-    TRACE_TABLE_PARTITIONS_HINT_KEY, VALID_TABLE_OPTION_KEYS, is_semantic_option_key,
-    validate_semantic_option,
+    SEMANTIC_PIPELINE, TABLE_DATA_MODEL, TABLE_DATA_MODEL_METRICS_EXEMPLAR_V1,
+    TABLE_DATA_MODEL_TRACE_V1, TABLE_DATA_MODEL_TRACE_V2, TRACE_TABLE_PARTITIONS_HINT_KEY,
+    VALID_TABLE_OPTION_KEYS, is_semantic_option_key, validate_semantic_option,
 };
+use table::table_name::TableName;
 use table::table_reference::TableReference;
 use tokio_util::sync::CancellationToken;
 
@@ -231,6 +232,8 @@ impl Inserter {
         if self.auto_create_disabled_reason(ctx)?.is_some() || ctx.extension(TTL_KEY).is_some() {
             return Ok(false);
         }
+        let schema = ctx.current_schema();
+        let mut names = Vec::with_capacity(requests.inserts.len());
         for request in &requests.inserts {
             // The logical bulk encoder only supports scalar metric schemas;
             // any time index unit is accepted — requests are converted to the
@@ -253,26 +256,20 @@ impl Inserter {
                 return Ok(false);
             }
 
-            let Some(table) = self
-                .get_table(
-                    ctx.current_catalog(),
-                    &ctx.current_schema(),
-                    &request.table_name,
-                )
-                .await?
-            else {
-                continue;
-            };
+            names.push(TableName::new(
+                ctx.current_catalog(),
+                &schema,
+                &request.table_name,
+            ));
+        }
+        let tables = self
+            .catalog_manager
+            .tables_by_names(&names, None)
+            .await
+            .context(CatalogSnafu)?;
+        for table in tables.into_iter().flatten() {
             let info = table.table_info();
-            if info.meta.engine != METRIC_ENGINE_NAME
-                || info.is_ttl_instant_table()
-                || info
-                    .meta
-                    .options
-                    .extra_options
-                    .get(LOGICAL_TABLE_METADATA_KEY)
-                    .map(String::as_str)
-                    != Some(physical_table)
+            if !is_bulk_logical_table(&info, physical_table)
                 || info
                     .meta
                     .schema
@@ -3441,6 +3438,17 @@ fn exemplar_source_add_columns(
 pub fn validate_exemplar_table(table: &TableInfo) -> Result<()> {
     let meta = &table.meta;
     let options = &meta.options.extra_options;
+    if let Some(actual) = meta.options.data_model() {
+        ensure!(
+            actual == TABLE_DATA_MODEL_METRICS_EXEMPLAR_V1,
+            InvalidInsertRequestSnafu {
+                reason: format!(
+                    "Exemplar table `{}` uses {actual}, expected {TABLE_DATA_MODEL_METRICS_EXEMPLAR_V1}",
+                    table.name,
+                ),
+            }
+        );
+    }
     ensure!(
         meta.engine == default_engine()
             && options
@@ -3671,6 +3679,10 @@ pub fn fill_table_options_for_create(
                 store_api::metric_engine_consts::PRIMARY_KEY_ENCODING.to_string(),
                 "sparse".to_string(),
             );
+            table_options.insert(
+                TABLE_DATA_MODEL.to_string(),
+                TABLE_DATA_MODEL_METRICS_EXEMPLAR_V1.to_string(),
+            );
         }
         AutoCreateTableType::Physical => {
             if let Some(append_mode) = ctx.extension(APPEND_MODE_KEY) {
@@ -3702,6 +3714,19 @@ pub fn fill_table_options_for_create(
             table_options.insert(APPEND_MODE_KEY.to_string(), "true".to_string());
         }
     }
+}
+
+/// Checks the binding required to encode a logical table directly into physical regions.
+pub fn is_bulk_logical_table(info: &TableInfo, physical_table: &str) -> bool {
+    info.meta.engine == METRIC_ENGINE_NAME
+        && !info.is_ttl_instant_table()
+        && info
+            .meta
+            .options
+            .extra_options
+            .get(LOGICAL_TABLE_METADATA_KEY)
+            .map(String::as_str)
+            == Some(physical_table)
 }
 
 /// The parsed per-table semantic index: `{schema -> {table -> {key -> value}}}`,
@@ -5471,6 +5496,10 @@ mod tests {
             store_api::metric_engine_consts::PRIMARY_KEY_ENCODING.to_string(),
             "sparse".to_string(),
         );
+        info.meta.options.extra_options.insert(
+            TABLE_DATA_MODEL.to_string(),
+            TABLE_DATA_MODEL_METRICS_EXEMPLAR_V1.to_string(),
+        );
         if instant {
             info.meta.options.ttl = Some(TimeToLive::Instant);
         }
@@ -6229,6 +6258,7 @@ mod tests {
             ("otlp_metric_compat", "prometheus"),
             (table::requests::SEMANTIC_SIGNAL_TYPE, "metric"),
             (SEMANTIC_PER_TABLE_INDEX_KEY, "{}"),
+            (TABLE_DATA_MODEL, TABLE_DATA_MODEL_TRACE_V1),
             ("ttl", "7d"),
             ("compaction.twcs.time_window", "1h"),
         ] {
@@ -6244,10 +6274,41 @@ mod tests {
                     store_api::metric_engine_consts::PRIMARY_KEY_ENCODING.into(),
                     "sparse".into()
                 ),
+                (
+                    TABLE_DATA_MODEL.into(),
+                    TABLE_DATA_MODEL_METRICS_EXEMPLAR_V1.into()
+                ),
                 ("ttl".into(), "7d".into()),
                 (COMPACTION_TYPE.into(), "twcs".into()),
                 ("compaction.twcs.time_window".into(), "1h".into()),
             ])
+        );
+    }
+
+    #[test]
+    fn test_validate_exemplar_table_data_model() {
+        let stamped =
+            test_exemplar_table_info(1, DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, &[], false);
+        validate_exemplar_table(&stamped).unwrap();
+
+        let mut unstamped = (*stamped).clone();
+        unstamped
+            .meta
+            .options
+            .extra_options
+            .remove(TABLE_DATA_MODEL);
+        validate_exemplar_table(&unstamped).unwrap();
+
+        let mut mismatched = (*stamped).clone();
+        mismatched.meta.options.extra_options.insert(
+            TABLE_DATA_MODEL.to_string(),
+            TABLE_DATA_MODEL_TRACE_V1.to_string(),
+        );
+        let err = validate_exemplar_table(&mismatched).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("expected greptime_metrics_exemplar_v1"),
+            "{err}"
         );
     }
 

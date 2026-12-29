@@ -460,8 +460,9 @@ fn find_nearest_variant_parent(
 }
 
 fn is_variant_leaf(leaf_col: &ColumnDescriptor) -> bool {
-    // TODO(fys): Recognize JSON2 variant type from Arrow extension metadata
-    // if the parquet Arrow schema preserves it for nested fields.
+    // Only called below a JSON2 root. JsonNativeType::Variant is stored as JSONB
+    // in an unannotated Binary field. JSON2 has no separate opaque binary type
+    // and its writer sets no Arrow extension on these leaves.
     matches!(
         leaf_col.physical_type(),
         PhysicalType::BYTE_ARRAY | PhysicalType::FIXED_LEN_BYTE_ARRAY
@@ -471,14 +472,26 @@ fn is_variant_leaf(leaf_col: &ColumnDescriptor) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::error::Error;
+    use std::panic::resume_unwind;
     use std::sync::Arc;
+    use std::thread;
 
+    use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
+    use bytes::Bytes;
+    use datatypes::arrow::array::{ArrayRef, AsArray, BinaryArray, RecordBatch, StructArray};
     use datatypes::arrow::datatypes::{DataType, Field, Fields, Schema as ArrowSchema};
     use datatypes::extension::json::{Json2ExtensionType, JsonMetadata};
-    use datatypes::json::JsonSettings;
+    use datatypes::json::{JSON2_MAX_STRUCTURED_DEPTH, JsonSettings};
+    use datatypes::prelude::ConcreteDataType;
+    use datatypes::schema::ColumnSchema;
+    use datatypes::types::json_type::{JsonNativeType, jsonb_to_serde_json};
+    use parquet::arrow::ArrowWriter;
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use parquet::basic::{LogicalType, Repetition, VariantType};
     use parquet::errors::ParquetError;
     use parquet::schema::types::Type;
+    use serde_json::json;
 
     use super::*;
 
@@ -656,26 +669,115 @@ mod tests {
         Ok(())
     }
 
-    // A nested path under an explicit Variant is stored entirely in that Variant parent. The
-    // remainder may preserve `opaque: null`, but it cannot contain `opaque.leaf`, so reading the
-    // nearest Variant parent is sufficient.
-    #[test]
-    fn test_v2_variant_parent_path_reads_parent() -> Result<(), ParquetError> {
-        let parquet = build_test_v2_schema()?;
-        let projection =
-            ParquetReadColumns::from_deduped(vec![ParquetReadColumn::new(0).with_nested_paths(
-                vec![vec![
-                    "j".to_string(),
-                    "opaque".to_string(),
-                    "leaf".to_string(),
-                ]],
-            )]);
-
+    fn round_trip_projection(
+        field: Field,
+        array: ArrayRef,
+        paths: Vec<ParquetNestedPath>,
+    ) -> Result<RecordBatch, Box<dyn Error + Send + Sync>> {
+        let batch = RecordBatch::try_new(Arc::new(ArrowSchema::new(vec![field])), vec![array])?;
+        let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), None)?;
+        writer.write(&batch)?;
+        let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(writer.into_inner()?))?;
+        let projection = ParquetReadColumns::from_deduped(vec![
+            ParquetReadColumn::new(0).with_nested_paths(paths),
+        ]);
         let plan =
-            build_projection_plan(&projection, &parquet, &[Some(NestedSelectionPolicy::Json2)]);
+            super::build_projection_plan(&projection, reader.parquet_schema(), reader.schema())?;
+        assert_eq!(plan.projected_root_presence, [true]);
+        Ok(reader
+            .with_projection(plan.mask)
+            .build()?
+            .next()
+            .ok_or("missing batch")??)
+    }
 
-        assert_eq!(vec![true], plan.projected_root_presence);
-        assert_eq!(ProjectionMask::leaves(&parquet, [4]), plan.mask);
+    #[test]
+    fn test_json2_variant_parent_round_trip() -> Result<(), Box<dyn Error + Send + Sync>> {
+        // Match the runtime's 8 MiB stack for the recursive Arrow and Parquet calls
+        // at the JSON2 depth limit in debug builds.
+        thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(check_json2_variant_parent)?
+            .join()
+            .unwrap_or_else(|panic| resume_unwind(panic))
+    }
+
+    fn check_json2_variant_parent() -> Result<(), Box<dyn Error + Send + Sync>> {
+        // At the depth limit the object is encoded as one JSONB leaf in both layouts.
+        let payload = json!({"leaf": 42});
+        let mut value = payload.clone();
+        let mut path = vec!["j".to_string()];
+        for _ in 0..JSON2_MAX_STRUCTURED_DEPTH {
+            value = json!({"a": value});
+            path.push("a".to_string());
+        }
+        path.push("leaf".to_string());
+
+        for metadata in [
+            JsonMetadata::new_v1(JsonSettings::default()),
+            JsonMetadata::new(JsonSettings::new_v2()),
+        ] {
+            let is_v2 = metadata.is_version_2();
+            let encoded = metadata.json_settings().encode(value.clone())?;
+            let extension = Json2ExtensionType::new(Arc::new(metadata));
+            let mut column =
+                ColumnSchema::new("j", ConcreteDataType::json2(JsonNativeType::object()), true);
+            column.with_extension_type(&extension);
+            let mut builder = column.create_mutable_vector_for_write(1);
+            builder.try_push_value_ref(&encoded.as_value_ref())?;
+            let array = builder.to_vector().to_arrow_array();
+            assert_eq!(
+                array
+                    .as_struct()
+                    .column_by_name(JSON2_REMAINDER_FIELD_NAME)
+                    .is_some(),
+                is_v2
+            );
+            let field =
+                Field::new("j", array.data_type().clone(), true).with_extension_type(extension);
+
+            let batch = round_trip_projection(field, array, vec![path.clone()])?;
+            // The Variant contains the entire subtree, so we can skip the v2 remainder.
+            let mut current = batch.column(0);
+            for _ in 0..JSON2_MAX_STRUCTURED_DEPTH {
+                let parent = current.as_struct();
+                assert_eq!(parent.num_columns(), 1);
+                assert_eq!(parent.fields()[0].extension_type_name(), None);
+                current = &parent["a"];
+            }
+            assert_eq!(
+                jsonb_to_serde_json(current.as_binary::<i32>().value(0))?,
+                payload
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_opaque_binary_round_trip() -> Result<(), Box<dyn Error + Send + Sync>> {
+        let plain = Field::new("plain", DataType::Binary, true);
+        let tagged = Field::new("tagged", DataType::Binary, true).with_metadata(
+            [
+                (EXTENSION_TYPE_NAME_KEY.into(), "test.opaque".into()),
+                (EXTENSION_TYPE_METADATA_KEY.into(), "opaque".into()),
+            ]
+            .into(),
+        );
+        let bytes: ArrayRef = Arc::new(BinaryArray::from_vec(vec![b"raw"]));
+        let array = Arc::new(StructArray::from(vec![
+            (Arc::new(plain), bytes.clone()),
+            (Arc::new(tagged.clone()), bytes),
+        ])) as ArrayRef;
+        let field = Field::new("j", array.data_type().clone(), true);
+        let paths = vec![
+            vec!["j".into(), "plain".into(), "leaf".into()],
+            vec!["j".into(), "tagged".into()],
+        ];
+        let batch = round_trip_projection(field, array, paths)?;
+        // A plain Struct has no Variant fallback. Only the directly selected field survives.
+        let projected = batch.column(0).as_struct();
+        assert_eq!(projected.num_columns(), 1);
+        assert_eq!(projected.fields()[0].as_ref(), &tagged);
         Ok(())
     }
 
@@ -863,18 +965,10 @@ mod tests {
                 .with_repetition(Repetition::OPTIONAL)
                 .build()?,
         );
-        // Normally there are no other explicit Variant fields exist if a remainder field is present.
-        // However, when structured values reach JSON2_MAX_STRUCTURED_DEPTH, there are. `opaque`
-        // models such a deep leaf without building a deeply nested test schema.
-        let opaque = Arc::new(
-            Type::primitive_type_builder("opaque", parquet::basic::Type::BYTE_ARRAY)
-                .with_repetition(Repetition::OPTIONAL)
-                .build()?,
-        );
         let root = Arc::new(
             Type::group_type_builder("j")
                 .with_repetition(Repetition::OPTIONAL)
-                .with_fields(vec![remainder, commit, hot, opaque])
+                .with_fields(vec![remainder, commit, hot])
                 .build()?,
         );
         Ok(SchemaDescriptor::new(Arc::new(

@@ -40,7 +40,7 @@ use partition::expr::{PartitionExpr, col};
 use store_api::mito_engine_options::WRITE_BUFFER_SIZE_KEY;
 use store_api::region_engine::{
     RegionEngine, RegionRole, RemapManifestsRequest, SetRegionRoleStateResponse,
-    SettableRegionRoleState,
+    SettableRegionRoleState, SplitPhase,
 };
 use store_api::region_request::{
     ApplyStagingManifestRequest, EnterStagingRequest, RegionAlterRequest, RegionBulkInsertsRequest,
@@ -48,6 +48,7 @@ use store_api::region_request::{
     RegionRequest, RegionTruncateRequest, StagingPartitionDirective,
 };
 use store_api::storage::{FileId, RegionId, ScanRequest};
+use tokio::sync::Notify;
 
 use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
@@ -67,7 +68,7 @@ use crate::request::{BackgroundNotify, RegionEditRequest, WorkerRequest};
 use crate::sst::FormatType;
 use crate::sst::file::FileMeta;
 use crate::test_util::{
-    CheckpointTaskBlocker, CreateRequestBuilder, MockWriteBufferManager, TestEnv,
+    CheckpointTaskBlocker, CreateRequestBuilder, Gate, MockWriteBufferManager, TestEnv,
     build_delete_rows, build_rows, delete_rows, delete_rows_schema, flush_region, put_rows,
     reopen_region, rows_schema,
 };
@@ -305,6 +306,7 @@ async fn test_staging_write_partition_expr_version_with_format(flat_format: bool
         .remap_manifests(RemapManifestsRequest {
             validate_only: false,
             use_remap_staging_blob: false,
+            split_phase: None,
             region_id,
             input_regions: vec![region_id],
             region_mapping: [(region_id, vec![region_id])].into_iter().collect(),
@@ -1162,15 +1164,23 @@ async fn test_demotion_before_enter_staging_result_clears_partition_info() {
     assert!(region.manifest_ctx.staging_partition_info().is_none());
 }
 
-#[rstest::rstest]
-#[case::before_publication(None)]
-#[case::checkpoint_object(Some(CheckpointTaskBlocker::block_checkpoint_object_write()))]
-#[case::checkpoint_pointer(Some(CheckpointTaskBlocker::block_last_checkpoint_write()))]
-#[case::cleanup(Some(CheckpointTaskBlocker::block_cleanup()))]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_enter_staging_handles_pending_checkpoint(
-    #[case] block_io: Option<(CheckpointTaskBlocker, MockLayer)>,
-) {
+/// A region whose first checkpoint is held before its publication, or by `blocker` during it.
+struct PendingCheckpoint {
+    engine: MitoEngine,
+    region: MitoRegionRef,
+    schema: Vec<ColumnSchema>,
+    table_dir: String,
+    before_publish: Arc<Gate>,
+    wait_started: Arc<Notify>,
+    blocker: Option<CheckpointTaskBlocker>,
+    /// Owns the data directory of the region.
+    env: TestEnv,
+}
+
+async fn region_with_pending_checkpoint(
+    region_id: RegionId,
+    block_io: Option<(CheckpointTaskBlocker, MockLayer)>,
+) -> PendingCheckpoint {
     let env = TestEnv::new().await;
     let (mut env, blocker) = match block_io {
         Some((blocker, layer)) => (env.with_mock_layer(layer), Some(blocker)),
@@ -1182,7 +1192,6 @@ async fn test_enter_staging_handles_pending_checkpoint(
             ..Default::default()
         })
         .await;
-    let region_id = RegionId::new(1, 1);
     let request = CreateRequestBuilder::new().build();
     let table_dir = request.table_dir.clone();
     let schema = rows_schema(&request);
@@ -1211,6 +1220,38 @@ async fn test_enter_staging_handles_pending_checkpoint(
     } else {
         before_publish.wait_entered().await;
     }
+    PendingCheckpoint {
+        engine,
+        region,
+        schema,
+        table_dir,
+        before_publish,
+        wait_started,
+        blocker,
+        env,
+    }
+}
+
+#[rstest::rstest]
+#[case::before_publication(None)]
+#[case::checkpoint_object(Some(CheckpointTaskBlocker::block_checkpoint_object_write()))]
+#[case::checkpoint_pointer(Some(CheckpointTaskBlocker::block_last_checkpoint_write()))]
+#[case::cleanup(Some(CheckpointTaskBlocker::block_cleanup()))]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_enter_staging_handles_pending_checkpoint(
+    #[case] block_io: Option<(CheckpointTaskBlocker, MockLayer)>,
+) {
+    let region_id = RegionId::new(1, 1);
+    let PendingCheckpoint {
+        engine,
+        region,
+        table_dir,
+        before_publish,
+        wait_started,
+        blocker,
+        env: _env,
+        ..
+    } = region_with_pending_checkpoint(region_id, block_io).await;
 
     let before = region.manifest_ctx.manifest().await;
     let published = blocker.is_some();
@@ -1245,6 +1286,7 @@ async fn test_enter_staging_handles_pending_checkpoint(
         .remap_manifests(RemapManifestsRequest {
             validate_only: false,
             use_remap_staging_blob: false,
+            split_phase: None,
             region_id,
             input_regions: vec![region_id],
             region_mapping: [(region_id, vec![region_id])].into_iter().collect(),
@@ -1293,6 +1335,135 @@ async fn test_enter_staging_handles_pending_checkpoint(
         .await;
     assert_eq!(before.manifest_version, reopened.manifest_version);
     assert_eq!(before.files, reopened.files);
+}
+
+/// Returns a request that exports a source of table 1 to two new regions, split by `field_0`.
+pub(crate) fn split_export_request(source: RegionId, phase: SplitPhase) -> RemapManifestsRequest {
+    let targets = [(2, 0., 50.), (3, 50., 100.)].map(|(number, start, end)| {
+        let expr = float_range_expr("field_0", start, end);
+        (RegionId::new(1, number), expr.as_json_str().unwrap())
+    });
+    RemapManifestsRequest {
+        split_phase: Some(phase),
+        region_id: source,
+        input_regions: vec![source],
+        region_mapping: [(source, targets.iter().map(|(id, _)| *id).collect())].into(),
+        new_partition_exprs: targets.into(),
+        ..Default::default()
+    }
+}
+
+/// The base of a split cancels a checkpoint, or waits out its publication without blocking
+/// flushes. No other one starts until a Leader lease that was sent after the base shows that the
+/// split was abandoned. During a split the source receives StagingLeader leases.
+#[rstest::rstest]
+#[case::before_publication(None)]
+#[case::checkpoint_object(Some(CheckpointTaskBlocker::block_checkpoint_object_write()))]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_split_base_pauses_checkpoints(
+    #[case] block_io: Option<(CheckpointTaskBlocker, MockLayer)>,
+) {
+    let region_id = RegionId::new(1, 1);
+    let PendingCheckpoint {
+        engine,
+        region,
+        schema,
+        before_publish,
+        wait_started,
+        blocker,
+        env: _env,
+        ..
+    } = region_with_pending_checkpoint(region_id, block_io).await;
+    let write_and_flush = async |row| {
+        put_range(&engine, region_id, &schema, (row, row + 1)).await;
+        flush_region(&engine, region_id, None).await;
+    };
+    let last_checkpoint = async || {
+        let mut manager = region.manifest_ctx.manifest_manager.write().await;
+        manager.wait_for_pending_checkpoint().await;
+        manager.checkpointer().last_checkpoint_version()
+    };
+
+    let publishing = blocker.is_some();
+    let export = |request| {
+        let engine = engine.clone();
+        tokio::spawn(async move { engine.remap_manifests(request).await })
+    };
+    let wait_for_publication = async || {
+        tokio::time::timeout(Duration::from_secs(5), wait_started.notified())
+            .await
+            .expect("the base did not wait for the publishing checkpoint")
+    };
+    let mut replaced = None;
+    if publishing {
+        let mut request = split_export_request(region_id, SplitPhase::Base);
+        let exprs = request.new_partition_exprs.values_mut();
+        exprs.for_each(|expr| *expr = expr.replace("50", "60"));
+        replaced = Some(export(request));
+        wait_for_publication().await;
+    }
+    let sent_before_base = std::time::Instant::now();
+    let base = export(split_export_request(region_id, SplitPhase::Base));
+    if let Some(blocker) = &blocker {
+        wait_for_publication().await;
+        assert!(!base.is_finished());
+        tokio::time::timeout(Duration::from_secs(5), write_and_flush(1))
+            .await
+            .expect("the base blocked a flush");
+        blocker.release();
+    }
+    let base = tokio::time::timeout(Duration::from_secs(5), base)
+        .await
+        .expect("the base waited for a checkpoint it could still cancel")
+        .unwrap()
+        .unwrap();
+    if let (Some(replaced), Some(blocker)) = (replaced, blocker) {
+        replaced.await.unwrap().unwrap_err();
+        let staged = blocker.staging_blobs.load(Ordering::Relaxed);
+        assert_eq!(staged, base.manifest_paths.len());
+    }
+    before_publish.release();
+    let checkpoint = last_checkpoint().await;
+    assert_eq!(publishing, checkpoint != 0);
+
+    let promote = |sent_at| {
+        region
+            .manifest_ctx
+            .promote_unless_downgrade_started_after(sent_at, region_id);
+    };
+    promote(sent_before_base);
+    let now = std::time::Instant::now();
+    let deadline = now + Duration::from_secs(60);
+    engine
+        .set_region_role_with_lease(region_id, RegionRole::StagingLeader, now, deadline, None)
+        .unwrap();
+    write_and_flush(2).await;
+    assert_eq!(checkpoint, last_checkpoint().await);
+    let request = split_export_request(region_id, SplitPhase::Base);
+    let repeated = engine.remap_manifests(request).await.unwrap();
+    assert_eq!(base.manifest_paths, repeated.manifest_paths);
+    promote(std::time::Instant::now());
+    write_and_flush(3).await;
+    let version = region.manifest_ctx.manifest().await.manifest_version;
+    assert_eq!(version, last_checkpoint().await);
+    engine
+        .handle_request(region_id, RegionRequest::Compact(Default::default()))
+        .await
+        .unwrap();
+
+    // A late delta of the abandoned split finds no base.
+    let request = EnterStagingRequest {
+        partition_directive: StagingPartitionDirective::RejectAllWrites,
+    };
+    engine
+        .handle_request(region_id, RegionRequest::EnterStaging(request))
+        .await
+        .unwrap();
+    let error = engine
+        .remap_manifests(split_export_request(region_id, SplitPhase::Delta))
+        .await
+        .unwrap_err();
+    assert!(error.output_msg().contains("No split base was exported"));
 }
 
 #[tokio::test]
@@ -2729,6 +2900,7 @@ async fn test_apply_staging_manifest_revalidates_after_close_during_read() {
             .remap_manifests(RemapManifestsRequest {
                 validate_only: false,
                 use_remap_staging_blob: false,
+                split_phase: None,
                 region_id,
                 input_regions: vec![region_id],
                 region_mapping: [(region_id, vec![region_id])].into_iter().collect(),
