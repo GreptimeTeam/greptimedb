@@ -1604,8 +1604,9 @@ mod test {
         let rows = rows.iter().map(text_fields).collect::<Vec<_>>();
 
         // The PostgreSQL text form of each column, one entry per row. The
-        // encoder writes `e38` for `e+38` and keeps zero fractional seconds
-        // and `.0`, which PostgreSQL trims; both parse to the same values.
+        // encoder writes `e38` for `e+38` and keeps trailing zeros in
+        // fractions (`.000000`, `.001000`, `1.0`), which PostgreSQL trims;
+        // both parse to the same values.
         let expected: [[Option<&str>; 3]; 24] = [
             [None, None, None],
             [Some("t"), Some("f"), None],
