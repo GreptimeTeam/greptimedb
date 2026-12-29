@@ -17,9 +17,14 @@
 use crate::data::export_v2::schema::{DDL_DIR, SCHEMA_DIR};
 
 pub(crate) fn ddl_path_for_schema(schema: &str) -> String {
+    ddl_path_in(SCHEMA_DIR, schema)
+}
+
+/// Returns the DDL file of a schema below the snapshot's schema directory.
+pub(crate) fn ddl_path_in(schema_dir: &str, schema: &str) -> String {
     format!(
         "{}/{}/{}.sql",
-        SCHEMA_DIR,
+        schema_dir,
         DDL_DIR,
         encode_path_segment(schema)
     )

@@ -29,6 +29,22 @@ pub enum Error {
     #[snafu(display("Invalid packed snapshot: {reason}"))]
     InvalidPackedSnapshot { reason: String },
 
+    #[snafu(display("The first run of the incremental snapshot is not complete"))]
+    SnapshotNotPublished {
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
+        "The snapshot changed during the import and no longer lists chunks {chunks:?}. The target may lack rows of these chunks. Discard the imported data, delete the import state file at '{state_path}', and import again."
+    ))]
+    SnapshotChanged {
+        chunks: Vec<u32>,
+        state_path: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Snapshot not found at '{}'", uri))]
     SnapshotNotFound {
         uri: String,
@@ -200,6 +216,7 @@ impl ErrorExt for Error {
             | Error::IncompleteSnapshot { .. }
             | Error::EmptyChunkManifest { .. }
             | Error::InvalidPackedSnapshot { .. }
+            | Error::SnapshotNotPublished { .. }
             | Error::MissingChunkData { .. } => StatusCode::InvalidArguments,
             Error::ImportStatePathUnavailable { .. }
             | Error::ImportStateUnknownTask { .. }
@@ -219,7 +236,9 @@ impl ErrorExt for Error {
             }
             Error::ImportStateParse { .. } => StatusCode::Internal,
             Error::ImportStateIo { .. } => StatusCode::StorageUnavailable,
-            Error::ImportStateLocked { .. } => StatusCode::IllegalState,
+            Error::ImportStateLocked { .. } | Error::SnapshotChanged { .. } => {
+                StatusCode::IllegalState
+            }
         }
     }
 

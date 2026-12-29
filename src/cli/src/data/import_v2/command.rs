@@ -14,7 +14,7 @@
 
 //! Import V2 CLI command.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -27,7 +27,7 @@ use snafu::{OptionExt, ResultExt};
 use crate::Tool;
 use crate::common::ObjectStoreConfig;
 use crate::data::export_v2::data::{build_copy_source, execute_copy_database_from};
-use crate::data::export_v2::manifest::{ChunkMeta, ChunkStatus, DataFormat};
+use crate::data::export_v2::manifest::{ChunkMeta, ChunkStatus, Manifest};
 use crate::data::import_v2::coordinator::{
     ImportResumeConfig, ImportTaskExecutor, build_import_tasks, chunk_has_schema_files,
     import_with_resume_session_with_progress, prepare_import_resume,
@@ -35,12 +35,12 @@ use crate::data::import_v2::coordinator::{
 use crate::data::import_v2::error::{
     ChunkImportFailedSnafu, EmptyChunkManifestSnafu, ImportStatePathUnavailableSnafu,
     IncompleteSnapshotSnafu, MissingChunkDataSnafu, Result, SchemaNotInSnapshotSnafu,
-    SnapshotStorageSnafu,
+    SnapshotNotPublishedSnafu, SnapshotStorageSnafu,
 };
 use crate::data::import_v2::executor::{DdlExecutor, DdlStatement};
 use crate::data::import_v2::preflight::check_target_schemas;
 use crate::data::import_v2::state::{ImportTaskKey, default_state_path, legacy_default_state_path};
-use crate::data::path::{data_dir_for_schema_chunk, ddl_path_for_schema};
+use crate::data::path::{data_dir_for_schema_chunk, ddl_path_in};
 use crate::data::progress::{ProgressMode, build_progress_reporter};
 use crate::data::resolve_requested_schema;
 use crate::data::snapshot_storage::{OpenDalStorage, SnapshotStorage, validate_uri};
@@ -246,6 +246,7 @@ impl Import {
         manifest.validate_layout().map_err(|reason| {
             crate::data::import_v2::error::InvalidPackedSnapshotSnafu { reason }.build()
         })?;
+        let schema_dir = manifest.schema_dir().context(SnapshotNotPublishedSnafu)?;
         let capabilities = if manifest.is_packed() {
             let capabilities = self
                 .database_client
@@ -271,7 +272,9 @@ impl Import {
         info!("Importing schemas: {:?}", schemas_to_import);
 
         // 3. Read DDL statements
-        let ddl_statements = self.read_ddl_statements(&schemas_to_import).await?;
+        let ddl_statements = self
+            .read_ddl_statements(&schema_dir, &schemas_to_import)
+            .await?;
 
         info!("Generated {} DDL statements", ddl_statements.len());
 
@@ -370,8 +373,7 @@ impl Import {
         if let Some(resume_session) = resume_session {
             let executor = CopyDatabaseImportTaskExecutor {
                 import: self,
-                format: manifest.format,
-                packed: manifest.is_packed(),
+                manifest: &manifest,
             };
             let progress = build_progress_reporter(self.progress);
             import_with_resume_session_with_progress(resume_session, &executor, progress.as_ref())
@@ -390,10 +392,14 @@ impl Import {
         Ok(())
     }
 
-    async fn read_ddl_statements(&self, schemas: &[String]) -> Result<Vec<DdlStatement>> {
+    async fn read_ddl_statements(
+        &self,
+        schema_dir: &str,
+        schemas: &[String],
+    ) -> Result<Vec<DdlStatement>> {
         let mut statements = Vec::new();
         for schema in schemas {
-            let path = ddl_path_for_schema(schema);
+            let path = ddl_path_in(schema_dir, schema);
             let content = self
                 .storage
                 .read_text(&path)
@@ -410,8 +416,7 @@ impl Import {
 
 struct CopyDatabaseImportTaskExecutor<'a> {
     import: &'a Import,
-    format: DataFormat,
-    packed: bool,
+    manifest: &'a Manifest,
 }
 
 #[async_trait]
@@ -433,14 +438,34 @@ impl ImportTaskExecutor for CopyDatabaseImportTaskExecutor<'_> {
             &self.import.catalog,
             &task.schema,
             &source,
-            self.format,
-            self.packed,
+            self.manifest.format,
+            self.manifest.is_packed(),
         )
         .await
         .context(ChunkImportFailedSnafu {
             chunk_id: task.chunk_id,
             schema: task.schema.clone(),
         })
+    }
+
+    async fn removed_chunks(&self, tasks: &[ImportTaskKey]) -> Result<BTreeSet<u32>> {
+        if !self.manifest.is_incremental() {
+            return Ok(BTreeSet::new());
+        }
+        let current = self
+            .import
+            .storage
+            .read_manifest()
+            .await
+            .context(SnapshotStorageSnafu)?;
+        let mut chunks: BTreeSet<_> = tasks.iter().map(|task| task.chunk_id).collect();
+        // `create --force` replaces the snapshot and starts again at chunk 1.
+        if current.snapshot_id == self.manifest.snapshot_id {
+            for chunk in &current.chunks {
+                chunks.remove(&chunk.id);
+            }
+        }
+        Ok(chunks)
     }
 }
 
@@ -728,6 +753,9 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::data::export_v2::incremental::tests::{
+        decode, sample_manifest, unpublished_manifest,
+    };
     use crate::data::export_v2::manifest::{ChunkMeta, ChunkStatus, Manifest, TimeRange};
     use crate::data::export_v2::schema::SchemaSnapshot;
     use crate::data::schema_export::tests::{records, start_mock_sql_server};
@@ -847,7 +875,7 @@ mod tests {
         storage.write_manifest(&manifest).await.unwrap();
         storage
             .write_text(
-                &ddl_path_for_schema("public"),
+                &ddl_path_in("schema", "public"),
                 r#"CREATE TABLE IF NOT EXISTS metrics (ts TIMESTAMP TIME INDEX, cpu DOUBLE);
                    CREATE TABLE new_table (ts TIMESTAMP TIME INDEX);
                    CREATE TABLE "public"."a.b" (ts TIMESTAMP TIME INDEX);
@@ -900,6 +928,104 @@ mod tests {
         assert!(output.contains("Target schema checks skipped"));
         assert_eq!(server.finish().await, ["POST /v1/sql HTTP/1.1"]);
         assert!(!state.exists());
+    }
+
+    #[tokio::test]
+    async fn unpublished_snapshot_is_rejected_before_any_request() {
+        use crate::data::import_v2::error::Error;
+
+        let server = RecordingServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state.json");
+        let mut import = import_against(
+            &server.address,
+            decode(&unpublished_manifest()).unwrap(),
+            vec![],
+            None,
+        );
+        import.state_path = Some(state.clone());
+
+        let error = import.run().await.unwrap_err();
+        assert!(
+            matches!(error, Error::SnapshotNotPublished { .. }),
+            "{error:?}"
+        );
+        assert!(server.finish().await.is_empty());
+        assert!(!state.exists());
+    }
+
+    #[tokio::test]
+    async fn pending_run_is_not_imported() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = url::Url::from_directory_path(dir.path()).unwrap();
+        let storage = OpenDalStorage::from_uri(uri.as_str(), &Default::default()).unwrap();
+        let manifest = decode(&sample_manifest()).unwrap();
+        storage.write_manifest(&manifest).await.unwrap();
+        for (schema_id, table) in [(41, "published"), (42, "staged")] {
+            storage
+                .write_text(
+                    &ddl_path_in(&format!("schema/{schema_id}"), "public"),
+                    &format!("CREATE TABLE {table} (ts TIMESTAMP TIME INDEX);"),
+                )
+                .await
+                .unwrap();
+        }
+        let pending = manifest.incremental.as_ref().unwrap().pending.as_ref();
+        let pending_files = pending.unwrap().chunks.iter().flat_map(|c| &c.files);
+        let published_files = manifest.chunks.iter().map(|c| &c.files);
+        for file in published_files.chain(pending_files).flatten() {
+            storage.write_text(file, "").await.unwrap();
+        }
+
+        let server = RecordingServer::start().await;
+        let mut import = import_against(&server.address, manifest, vec![], None);
+        import.storage = Box::new(storage);
+        let output = dry_run_output(import).await;
+        assert!(output.contains("CREATE TABLE published"), "{output}");
+        assert!(!output.contains("CREATE TABLE staged"), "{output}");
+        assert!(
+            output.contains(
+                "-- Chunk 1: Skipped\n\
+                 -- Chunk 2: Completed\n--   public -> COPY DATABASE FROM\n\
+                 -- Chunk 3: Completed\n--   public -> COPY DATABASE FROM\n\n"
+            ),
+            "{output}"
+        );
+    }
+
+    #[tokio::test]
+    async fn removed_chunks_compares_the_published_chunks() {
+        let manifest = decode(&sample_manifest()).unwrap();
+        let tasks = build_import_tasks(&manifest.chunks, &manifest.schemas);
+        let removed = async |manifest: &Manifest, current: Manifest| {
+            let import = import_against("127.0.0.1:0", current, vec![], None);
+            let executor = CopyDatabaseImportTaskExecutor {
+                import: &import,
+                manifest,
+            };
+            let chunks = executor.removed_chunks(&tasks).await.unwrap();
+            chunks.into_iter().collect::<Vec<_>>()
+        };
+
+        let mut current = manifest.clone();
+        current.incremental.as_mut().unwrap().pending = None;
+        let mut appended = ChunkMeta::new(4, TimeRange::unbounded());
+        appended.status = ChunkStatus::Completed;
+        current.chunks.push(appended);
+        // No data was read from the skipped chunk 1.
+        current.chunks.remove(0);
+        assert!(removed(&manifest, current.clone()).await.is_empty());
+
+        current.chunks.remove(0);
+        assert_eq!(removed(&manifest, current.clone()).await, [2]);
+
+        let mut recreated = manifest.clone();
+        recreated.snapshot_id = uuid::Uuid::new_v4();
+        assert_eq!(removed(&manifest, recreated).await, [2, 3]);
+
+        let mut version_1 = manifest.clone();
+        version_1.version = 1;
+        assert!(removed(&version_1, current).await.is_empty());
     }
 
     #[tokio::test]
