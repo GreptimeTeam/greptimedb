@@ -88,6 +88,11 @@ EXPLAIN ANALYZE VERBOSE SELECT count(*) FROM ft_phrase_idx WHERE matches_term(lo
 -- SQLNESS REPLACE (?s).*("term_files_proven":\d+,\s"term_rows_proven":\d+).* ${1}
 EXPLAIN ANALYZE VERBOSE SELECT host, ts FROM ft_phrase_idx WHERE matches_term(lower(msg), 'could not') ORDER BY host, ts;
 
+-- A count that splits off the file with positions and selects the rows of the
+-- partly covered file shows the term count once.
+-- SQLNESS REPLACE (?s).*("term_count":\{[^}]*\}).* ${1}
+EXPLAIN ANALYZE VERBOSE SELECT count(*) FROM ft_phrase_idx WHERE matches_term(lower(msg), 'could') AND ts >= 2;
+
 -- Counts per host of a phrase.
 SELECT host, count(*) AS c FROM ft_phrase_idx WHERE matches_term(lower(msg), 'could not') GROUP BY host ORDER BY host;
 

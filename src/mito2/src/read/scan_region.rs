@@ -1388,8 +1388,14 @@ pub(crate) fn take_split(
                 .map(|&index| input.files[index].clone())
                 .collect();
             let mut residual = input.with_sources(files, input.memtables.clone())?;
-            residual.split = plan.term_selection.map(ScanSplitPlan::TermRows);
-            residual.term_count = plan.term_count;
+            let mut term_selection = plan.term_selection;
+            // A term selection replaces the residual by its parts, so the
+            // count shows on the part that scans what postings didn't decide.
+            match &mut term_selection {
+                Some(selection) => selection.residual.term_count = plan.term_count,
+                None => residual.term_count = plan.term_count,
+            }
+            residual.split = term_selection.map(ScanSplitPlan::TermRows);
             Some(ScanSplit::Statistics(StatisticsSplit {
                 stats: plan.stats,
                 residual: part(residual),
