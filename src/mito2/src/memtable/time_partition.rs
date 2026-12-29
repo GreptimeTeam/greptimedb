@@ -271,7 +271,10 @@ impl TimePartitions {
 
     /// Rebuild the sparse write codec but share the buffered parts with old snapshots.
     pub(crate) fn with_added_tags(&self, metadata: &RegionMetadataRef) -> Self {
-        let inner = self.inner.lock().unwrap();
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         for part in &inner.parts {
             part.memtable.update_narthex_tags(metadata);
         }

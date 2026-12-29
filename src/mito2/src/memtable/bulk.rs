@@ -898,7 +898,11 @@ impl Memtable for BulkMemtable {
 
     fn update_narthex_tags(&self, metadata: &RegionMetadataRef) {
         debug_assert!(self.narthex_format);
-        self.parts.write().unwrap().narthex_metadata = Some(metadata.clone());
+        let mut parts = self
+            .parts
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        parts.narthex_metadata = Some(metadata.clone());
     }
 
     fn compact(&self, for_flush: bool) -> Result<()> {
