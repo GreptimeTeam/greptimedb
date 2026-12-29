@@ -85,6 +85,19 @@ pub fn try_as_column_schema(column_def: &ColumnDef) -> Result<ColumnSchema> {
         .context(error::InvalidColumnCompressionSnafu {
             column: &column_def.name,
         })?;
+    if let Some(fulltext) =
+        schema
+            .fulltext_options()
+            .context(error::InvalidColumnFulltextSnafu {
+                column: &column_def.name,
+            })?
+    {
+        fulltext
+            .check_positions()
+            .context(error::InvalidColumnFulltextSnafu {
+                column: &column_def.name,
+            })?;
+    }
     schema
         .with_time_index(column_def.semantic_type() == SemanticType::Timestamp)
         .with_default_constraint(constraint)
@@ -254,6 +267,7 @@ pub fn json_fulltext_options_to_proto(
         },
         granularity: options.granularity,
         false_positive_rate: options.false_positive_rate(),
+        positions: options.positions,
     }
 }
 
@@ -281,7 +295,8 @@ pub fn json_fulltext_options_from_proto(
         as_fulltext_option_backend(backend),
         options.granularity,
         options.false_positive_rate,
-    )
+    )?
+    .with_positions(options.positions)
 }
 
 /// Validates skipping options received for a JSON2 type hint.
@@ -449,6 +464,35 @@ mod tests {
             let err = try_as_column_schema(&column_def).unwrap_err();
             assert_eq!(StatusCode::InvalidArguments, err.status_code(), "{json}");
         }
+    }
+
+    #[test]
+    fn test_reject_positions_on_bloom() {
+        use common_error::ext::ErrorExt;
+        use common_error::status_code::StatusCode;
+
+        let bloom = r#"{"enable":true,"backend":"bloom","positions":true}"#;
+        let schema =
+            ColumnSchema::new("test", ConcreteDataType::string_datatype(), true).with_metadata(
+                HashMap::from([(FULLTEXT_KEY.to_string(), bloom.to_string())]),
+            );
+        let column_def = try_as_column_def(&schema, false).unwrap();
+        let err = try_as_column_schema(&column_def).unwrap_err();
+        assert_eq!(StatusCode::InvalidArguments, err.status_code());
+
+        let options = |backend: PbFulltextBackend| crate::v1::JsonFulltextIndexOptions {
+            backend: backend.into(),
+            granularity: 1,
+            false_positive_rate: 0.01,
+            positions: true,
+            ..Default::default()
+        };
+        assert!(json_fulltext_options_from_proto(options(PbFulltextBackend::Bloom)).is_err());
+        assert!(
+            json_fulltext_options_from_proto(options(PbFulltextBackend::Tantivy))
+                .unwrap()
+                .positions
+        );
     }
 
     #[test]

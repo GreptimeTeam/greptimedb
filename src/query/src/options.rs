@@ -192,6 +192,13 @@ pub struct QueryOptions {
     pub experimental_slice_agg_cache_idle_timeout: Duration,
     /// Experimental: enables time-range chunking for joins locally on this node. A per-request
     /// `query.experimental_time_range_join_chunk` option overrides it. Default: `false`.
+    ///
+    /// Chunked joins disable remote dynamic filter propagation, which may increase the amount of
+    /// data scanned. Backfills concurrent with execution may be missed in already-scanned windows
+    /// but visible in later windows. Chunking creates no additional snapshot.
+    ///
+    /// Explicit snapshot sequence bounds are inherited by each window per region. If a region's
+    /// flush advances past its bound, the scan propagates the original stale-snapshot error.
     pub experimental_time_range_join_chunk: bool,
     /// Experimental: enables join-key bucketing for joins locally on this node. A per-request
     /// `query.experimental_group_key_bucket` option overrides it. Default: `false`.

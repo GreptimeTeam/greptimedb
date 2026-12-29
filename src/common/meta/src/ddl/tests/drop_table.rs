@@ -37,7 +37,6 @@ use table::metadata::TableId;
 use tokio::sync::{Mutex, mpsc};
 
 use crate::ddl::DdlContext;
-use crate::ddl::create_logical_tables::CreateLogicalTablesProcedure;
 #[cfg(feature = "enterprise")]
 use crate::ddl::create_table::CreateTableProcedure;
 use crate::ddl::drop_table::{DropTableProcedure, DropTableState};
@@ -47,9 +46,11 @@ use crate::ddl::purge_dropped_table::PurgeDroppedTableProcedure;
 use crate::ddl::test_util::create_default_schema;
 use crate::ddl::test_util::create_table::test_create_table_task;
 use crate::ddl::test_util::datanode_handler::{DatanodeWatcher, NaiveDatanodeHandler};
+#[cfg(feature = "enterprise")]
+use crate::ddl::test_util::test_create_logical_table_task;
 use crate::ddl::test_util::{
     create_logical_table, create_physical_table, create_physical_table_metadata,
-    put_datanode_address, test_create_logical_table_task, test_create_physical_table_task,
+    put_datanode_address, test_create_physical_table_task,
 };
 #[cfg(feature = "enterprise")]
 use crate::ddl::undrop_table::UndropTableProcedure;
@@ -2669,19 +2670,10 @@ async fn test_on_rollback() {
         TableRouteValue::Physical(table_route),
     )
     .await;
-    // The create logical table procedure.
     let physical_table_id = table_id;
-    // Creates the logical table metadata.
-    let task = test_create_logical_table_task("foo");
-    let mut procedure =
-        CreateLogicalTablesProcedure::new(vec![task], physical_table_id, ddl_context.clone());
-    procedure.on_prepare().await.unwrap();
+    let logical_id = create_logical_table(ddl_context.clone(), physical_table_id, "foo").await;
+    assert_eq!(1025, logical_id);
     let ctx = new_test_procedure_context();
-    procedure.execute(&ctx).await.unwrap();
-    // Triggers procedure to create table metadata
-    let status = procedure.execute(&ctx).await.unwrap();
-    let table_ids = status.downcast_output_ref::<Vec<u32>>().unwrap();
-    assert_eq!(*table_ids, vec![1025]);
 
     let expected_kvs = kv_backend.dump();
     // Drops the physical table
@@ -2714,7 +2706,7 @@ async fn test_on_rollback() {
 
     // Drops the logical table
     ddl_context.soft_drop_enabled = false;
-    let task = new_drop_table_task("foo", table_ids[0], false);
+    let task = new_drop_table_task("foo", logical_id, false);
     let mut procedure = DropTableProcedure::new(task, ddl_context.clone());
     procedure.on_prepare().await.unwrap();
     assert!(!procedure.rollback_supported());

@@ -36,6 +36,7 @@ use store_api::storage::FileId;
 use crate::cache::manifest_cache::ManifestCache;
 use crate::error::{Error, Result};
 use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList};
+use crate::manifest::manager::ManifestTarget;
 use crate::manifest::manager::{RegionManifestManager, RegionManifestOptions};
 use crate::manifest::storage::{
     LAST_CHECKPOINT_FILE, ManifestObjectStore, checkpoint_file, delta_file, gen_path,
@@ -96,7 +97,7 @@ async fn open_manager(options: RegionManifestOptions) -> RegionManifestManager {
 
 async fn commit(manager: &mut RegionManifestManager) -> Result<ManifestVersion> {
     manager
-        .update_with_verification(nop_action(), false, true, || false)
+        .update_with_verification(nop_action(), ManifestTarget::Committed, true, || false)
         .await
 }
 
@@ -178,7 +179,9 @@ async fn test_ordinary_commit_writes_once_without_listing(#[case] conditional: b
     writes.store(0, Ordering::Relaxed);
 
     manager
-        .update_with_verification(nop_action(), false, true, || !conditional)
+        .update_with_verification(nop_action(), ManifestTarget::Committed, true, || {
+            !conditional
+        })
         .await
         .unwrap();
 
@@ -209,7 +212,7 @@ async fn test_list_error_during_verification_conflicts(
     let mut manager = create_manager(options(&store, CompressionType::Gzip, 1, true)).await;
 
     let error = manager
-        .update_with_verification(nop_action(), false, true, || true)
+        .update_with_verification(nop_action(), ManifestTarget::Committed, true, || true)
         .await
         .unwrap_err();
 
@@ -318,7 +321,7 @@ async fn test_stale_checkpoint_pointer_does_not_hide_newer_edits() {
         manager.wait_for_pending_checkpoint().await;
     }
     manager
-        .update_with_verification(nop_action(), false, false, || false)
+        .update_with_verification(nop_action(), ManifestTarget::Committed, false, || false)
         .await
         .unwrap();
     store.write(&pointer, stale_pointer).await.unwrap();
@@ -367,7 +370,12 @@ async fn test_recovery_with_a_legacy_gap(
     let mut manager = create_manager(legacy.clone()).await;
     for allow_checkpoint in [checkpoint, false, false, false] {
         manager
-            .update_with_verification(nop_action(), false, allow_checkpoint, || false)
+            .update_with_verification(
+                nop_action(),
+                ManifestTarget::Committed,
+                allow_checkpoint,
+                || false,
+            )
             .await
             .unwrap();
         manager.wait_for_pending_checkpoint().await;
@@ -391,12 +399,14 @@ async fn test_recovery_with_a_legacy_gap(
 
 #[derive(Clone, Copy)]
 enum Cleanup {
+    DeleteBeforeRead,
     Recreate,
     DeleteAll,
     KeepLatest,
 }
 
 #[rstest]
+#[case::deleted_after_list(11, Cleanup::DeleteBeforeRead)]
 #[case::recreated(11, Cleanup::Recreate)]
 #[case::empty_after_checkpoint(11, Cleanup::DeleteAll)]
 #[case::empty_from_zero(0, Cleanup::DeleteAll)]
@@ -432,7 +442,7 @@ async fn test_checkpoint_advances_during_open(#[case] start: u64, #[case] cleanu
         }
     };
     let mut layer = MockLayerBuilder::default();
-    if matches!(cleanup, Cleanup::Recreate) {
+    if matches!(cleanup, Cleanup::Recreate | Cleanup::DeleteBeforeRead) {
         layer.reader_factory(Arc::new(move |path, _, inner| {
             if path == delta_key(start).trim_start_matches('/') {
                 publish();
@@ -458,12 +468,19 @@ async fn test_checkpoint_advances_during_open(#[case] start: u64, #[case] cleanu
             .layer(fail_manifest_reads_layer(is_delta_file));
     }
     let error = try_open(opts.clone()).await.unwrap_err();
-    assert!(
-        matches!(error, Error::ManifestCheckpointAdvanced {
-        replay_start_version, checkpoint_version, ..
-    } if replay_start_version == start && checkpoint_version == latest),
-        "{error:?}"
-    );
+    if matches!(cleanup, Cleanup::DeleteBeforeRead) {
+        assert!(
+            matches!(error, Error::ManifestDeltaNotFound { version, .. } if version == start),
+            "{error:?}"
+        );
+    } else {
+        assert!(
+            matches!(error, Error::ManifestCheckpointAdvanced {
+                replay_start_version, checkpoint_version, ..
+            } if replay_start_version == start && checkpoint_version == latest),
+            "{error:?}"
+        );
+    }
     assert_eq!(StatusCode::StorageUnavailable, error.status_code());
     assert!(error.retry_hint().is_retryable());
     let key = delta_key(start);

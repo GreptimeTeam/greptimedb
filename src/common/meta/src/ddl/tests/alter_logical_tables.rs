@@ -21,8 +21,9 @@ use api::v1::region::sync_request::ManifestInfo;
 use api::v1::region::{MetricManifestInfo, RegionRequest, SyncRequest, region_request};
 use api::v1::{ColumnDataType, SemanticType};
 use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME};
-use common_procedure::{Procedure, ProcedureId, Status};
-use common_procedure_test::MockContextProvider;
+use common_procedure::store::poison_store::PoisonStore;
+use common_procedure::{Procedure, Status};
+use common_procedure_test::{MockContextProvider, new_test_procedure_context};
 use store_api::metadata::ColumnMetadata;
 use store_api::metric_engine_consts::{ALTER_PHYSICAL_EXTENSION_KEY, MANIFEST_INFO_EXTENSION_KEY};
 use store_api::region_engine::RegionManifestInfo;
@@ -34,11 +35,13 @@ use crate::ddl::alter_logical_tables::AlterLogicalTablesProcedure;
 use crate::ddl::test_util::alter_table::TestAlterTableExprBuilder;
 use crate::ddl::test_util::columns::TestColumnDefBuilder;
 use crate::ddl::test_util::datanode_handler::DatanodeWatcher;
+use crate::ddl::test_util::region_metadata::build_region_metadata;
 use crate::ddl::test_util::{
     assert_column_name, create_logical_table, create_physical_table,
     create_physical_table_metadata, get_raw_table_info, test_column_metadatas,
     test_create_physical_table_task,
 };
+use crate::ddl::utils::metric_column_ids::invalidate_calibration;
 use crate::error::Error::{AlterLogicalTablesInvalidArguments, TableNotFound};
 use crate::error::Result;
 use crate::key::table_name::TableNameKey;
@@ -227,6 +230,29 @@ async fn test_on_prepare_logical_table_not_exists() {
 }
 
 #[tokio::test]
+async fn test_overlapping_alter_rejected_before_dispatch() {
+    let ddl = new_ddl_context(Arc::new(MockDatanodeManager::new(())));
+    let id = create_physical_table(&ddl, "phy").await;
+    let logical = create_logical_table(ddl.clone(), id, "cpu").await;
+    // Another ALTER installed host after the frontend validated this batch.
+    let mut task =
+        make_alter_logical_table_add_column_task(None, "cpu", vec!["host".into(), "rack".into()]);
+    let Some(api::v1::alter_table_expr::Kind::AddColumns(add)) = &mut task.alter_table.kind else {
+        unreachable!()
+    };
+    add.add_columns[0].add_if_not_exists = false;
+    let mut procedure = AlterLogicalTablesProcedure::new(vec![task], id, vec![logical], ddl);
+    let err = procedure.on_prepare().await.unwrap_err();
+    assert_matches!(
+        err,
+        crate::error::Error::Table {
+            source: table::error::Error::ColumnExists { .. },
+            ..
+        }
+    );
+}
+
+#[tokio::test]
 async fn test_on_prepare() {
     let node_manager = Arc::new(MockDatanodeManager::new(()));
     let ddl_context = new_ddl_context(node_manager);
@@ -253,6 +279,26 @@ async fn test_on_prepare() {
             clean_poisons: false
         })
     );
+}
+
+#[test]
+fn test_restore_update_metadata_without_updated_on() {
+    let ddl = new_ddl_context(Arc::new(MockDatanodeManager::new(())));
+    // This UpdateMetadata checkpoint already has column IDs. It only exercises
+    // the fallback for a missing batch timestamp.
+    let json = include_str!(
+        "../../../../../../tests/compatibility/meta/metric_column_ids/alter_logical_tables.json"
+    );
+    let procedure = AlterLogicalTablesProcedure::from_json(json, ddl.clone()).unwrap();
+    let restored = AlterLogicalTablesProcedure::from_json(&procedure.dump().unwrap(), ddl).unwrap();
+    let updates = |p: &AlterLogicalTablesProcedure| {
+        p.build_update_metadata()
+            .unwrap()
+            .into_iter()
+            .map(|(_, table)| table)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(updates(&procedure), updates(&restored));
 }
 
 #[tokio::test]
@@ -291,11 +337,7 @@ async fn test_on_update_metadata() {
         }
     );
 
-    let ctx = common_procedure::Context {
-        procedure_id: ProcedureId::random(),
-        provider: Arc::new(MockContextProvider::default()),
-        event_context: None,
-    };
+    let ctx = new_test_procedure_context();
     // on_submit_alter_region_requests
     status = procedure.execute(&ctx).await.unwrap();
     assert_matches!(
@@ -305,15 +347,22 @@ async fn test_on_update_metadata() {
             clean_poisons: false
         }
     );
-    // on_update_metadata
-    status = procedure.execute(&ctx).await.unwrap();
-    assert_matches!(
-        status,
-        Status::Executing {
-            persist: true,
-            clean_poisons: false
-        }
-    );
+    // Replay a committed batch before the next checkpoint, both live and after recovery.
+    let checkpoint = procedure.dump().unwrap();
+    procedure.update_physical_table_metadata().await.unwrap();
+    procedure.update_logical_tables_metadata().await.unwrap();
+    let recovered =
+        AlterLogicalTablesProcedure::from_json(&checkpoint, ddl_context.clone()).unwrap();
+    for mut replay in [recovered, procedure] {
+        status = replay.execute(&ctx).await.unwrap();
+        assert_matches!(
+            status,
+            Status::Executing {
+                persist: true,
+                clean_poisons: true
+            }
+        );
+    }
     let (peer, request) = rx.try_recv().unwrap();
     rx.try_recv().unwrap_err();
     assert_alters_request(
@@ -377,11 +426,7 @@ async fn test_on_part_duplicate_alter_request() {
         }
     );
 
-    let ctx = common_procedure::Context {
-        procedure_id: ProcedureId::random(),
-        provider: Arc::new(MockContextProvider::default()),
-        event_context: None,
-    };
+    let ctx = new_test_procedure_context();
     // on_submit_alter_region_requests
     status = procedure.execute(&ctx).await.unwrap();
     assert_matches!(
@@ -397,7 +442,7 @@ async fn test_on_part_duplicate_alter_request() {
         status,
         Status::Executing {
             persist: true,
-            clean_poisons: false
+            clean_poisons: true
         }
     );
     let (peer, request) = rx.try_recv().unwrap();
@@ -464,11 +509,7 @@ async fn test_on_part_duplicate_alter_request() {
         }
     );
 
-    let ctx = common_procedure::Context {
-        procedure_id: ProcedureId::random(),
-        provider: Arc::new(MockContextProvider::default()),
-        event_context: None,
-    };
+    let ctx = new_test_procedure_context();
     // on_submit_alter_region_requests
     status = procedure.execute(&ctx).await.unwrap();
     assert_matches!(
@@ -484,7 +525,7 @@ async fn test_on_part_duplicate_alter_request() {
         status,
         Status::Executing {
             persist: true,
-            clean_poisons: false
+            clean_poisons: true
         }
     );
 
@@ -592,6 +633,64 @@ async fn test_on_part_duplicate_alter_request() {
 }
 
 #[tokio::test]
+async fn test_prepare_retry_with_partial_skip_does_not_poison_on_missing_leader() {
+    let (tx, mut rx) = mpsc::channel(4);
+    let handler = DatanodeWatcher::new(tx).with_handler(|_, req| {
+        let Some(region_request::Body::ListMetadata(list)) = req.body else {
+            panic!("unexpected write before preflight");
+        };
+        let id = RegionId::from_u64(list.region_ids[0]);
+        let metadata = build_region_metadata(id, &test_column_metadatas(&[]));
+        Ok(RegionResponse::from_metadata(
+            serde_json::to_vec(&[metadata]).unwrap(),
+        ))
+    });
+    let ddl = new_ddl_context(Arc::new(MockDatanodeManager::new(handler)));
+    let id = create_physical_table(&ddl, "phy").await;
+    let a = create_logical_table(ddl.clone(), id, "a").await;
+    let b = create_logical_table(ddl.clone(), id, "b").await;
+    invalidate_calibration(&ddl, id).await.unwrap();
+    let tasks = vec![
+        make_alter_logical_table_add_column_task(None, "a", vec!["host".into()]),
+        make_alter_logical_table_add_column_task(None, "b", vec!["az".into()]),
+    ];
+    let mut procedure = AlterLogicalTablesProcedure::new(tasks, id, vec![a, b], ddl);
+    let nodes = procedure.context.node_manager.clone();
+    let (tx, _rx) = mpsc::channel(1);
+    let unavailable = DatanodeWatcher::new(tx)
+        .with_handler(move |_, _| crate::error::NoLeaderSnafu { table_id: id }.fail());
+    procedure.context.node_manager = Arc::new(MockDatanodeManager::new(unavailable));
+    assert!(procedure.on_prepare().await.is_err());
+    procedure.context.node_manager = nodes;
+    procedure.on_prepare().await.unwrap();
+    rx.try_recv().unwrap();
+
+    // Leadership is lost after calibration but before the first dispatch.
+    procedure
+        .physical_table_route
+        .as_mut()
+        .unwrap()
+        .region_routes[0]
+        .leader_peer = None;
+    let provider = Arc::new(MockContextProvider::default());
+    let ctx = common_procedure::Context {
+        provider: provider.clone(),
+        ..new_test_procedure_context()
+    };
+    assert!(procedure.execute(&ctx).await.is_err());
+    let key = crate::poison_key::table_poison_key(id).to_string();
+    assert!(
+        provider
+            .poison_manager()
+            .get_poison(&key)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(rx.is_empty());
+}
+
+#[tokio::test]
 async fn test_on_submit_alter_region_request() {
     common_telemetry::init_default_ut_logging();
     let (tx, mut rx) = mpsc::channel(8);
@@ -623,12 +722,19 @@ async fn test_on_submit_alter_region_request() {
 
     let tasks = vec![
         make_alter_logical_table_add_column_task(None, "table1", vec!["new_col".to_string()]),
-        make_alter_logical_table_add_column_task(None, "table2", vec!["mew_col".to_string()]),
+        make_alter_logical_table_add_column_task(
+            None,
+            "table2",
+            vec!["mew_col".to_string(), "new_col".to_string()],
+        ),
     ];
 
     let mut procedure = AlterLogicalTablesProcedure::new(tasks, phy_id, vec![], ddl_context);
     procedure.on_prepare().await.unwrap();
-    procedure.on_submit_alter_region_requests().await.unwrap();
+    procedure
+        .execute(&new_test_procedure_context())
+        .await
+        .unwrap();
     let mut results = Vec::new();
     for _ in 0..2 {
         let result = rx.try_recv().unwrap();
@@ -637,7 +743,25 @@ async fn test_on_submit_alter_region_request() {
     rx.try_recv().unwrap_err();
     let (peer, request) = results.remove(0);
     assert_eq!(peer.id, 1);
-    assert_matches!(request.body.unwrap(), region_request::Body::Alters(_));
+    let Some(region_request::Body::Alters(batch)) = request.body else {
+        panic!("expected a batch of logical alters");
+    };
+    let ids = batch
+        .requests
+        .iter()
+        .map(|request| {
+            let Some(api::v1::region::alter_request::Kind::AddColumns(columns)) = &request.kind
+            else {
+                panic!("expected ADD COLUMNS");
+            };
+            columns
+                .add_columns
+                .iter()
+                .map(|c| c.column_def.as_ref().unwrap().column_id)
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(ids, [vec![2], vec![3, 2]]);
     let (peer, request) = results.remove(0);
     assert_eq!(peer.id, 5);
     assert_matches!(

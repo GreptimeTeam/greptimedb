@@ -38,7 +38,7 @@ use std::sync::Arc;
 
 use arrow::datatypes::{DataType, SchemaRef};
 use common_recordbatch::adapter::CollectedNodeMetrics;
-use common_telemetry::{debug, info};
+use common_telemetry::debug;
 use common_time::timestamp::TimeUnit;
 use datafusion::config::ConfigOptions;
 use datafusion::execution::TaskContext;
@@ -64,7 +64,7 @@ const MAX_SEGMENTS: usize = 256;
 const JOIN_EXEC_NAME: &str = "TimeRangeJoinChunkExec";
 
 fn log_reject(site: &str, step: &str, line: u32) {
-    info!(
+    debug!(
         "{JOIN_EXEC_NAME} reject site={} step={} line={}",
         site, step, line
     );

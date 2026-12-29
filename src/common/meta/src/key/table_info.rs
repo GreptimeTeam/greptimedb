@@ -83,6 +83,9 @@ impl MetadataKey<'_, TableInfoKey> for TableInfoKey {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TableInfoValue {
     pub table_info: TableInfo,
+    /// Whether the catalog column IDs have been verified against region metadata.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) column_ids_verified: bool,
     version: u64,
 }
 
@@ -90,6 +93,7 @@ impl TableInfoValue {
     pub fn new(table_info: TableInfo) -> Self {
         Self {
             table_info,
+            column_ids_verified: false,
             version: 0,
         }
     }
@@ -97,6 +101,7 @@ impl TableInfoValue {
     pub fn update(&self, new_table_info: TableInfo) -> Self {
         Self {
             table_info: new_table_info,
+            column_ids_verified: self.column_ids_verified,
             version: self.version + 1,
         }
     }
@@ -107,10 +112,7 @@ impl TableInfoValue {
     {
         let mut new_table_info = self.table_info.clone();
         update(&mut new_table_info);
-        Self {
-            table_info: new_table_info,
-            version: self.version + 1,
-        }
+        self.update(new_table_info)
     }
 
     pub fn table_ref(&self) -> TableReference<'_> {
@@ -314,6 +316,7 @@ mod tests {
     #[test]
     fn test_value_serialization() {
         let value = TableInfoValue {
+            column_ids_verified: true,
             table_info: new_table_info(42),
             version: 1,
         };

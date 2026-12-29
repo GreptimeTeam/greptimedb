@@ -41,7 +41,7 @@ use std::sync::{Arc, Mutex, Weak};
 use arrow::datatypes::{DataType, SchemaRef};
 use common_catalog::consts::{MITO_ENGINE, MITO2_ENGINE};
 use common_recordbatch::adapter::CollectedNodeMetrics;
-use common_telemetry::info;
+use common_telemetry::debug;
 use common_time::timestamp::TimeUnit;
 use datafusion::config::ConfigOptions;
 use datafusion::datasource::DefaultTableSource;
@@ -1355,7 +1355,7 @@ impl JoinChunks {
         let stream = async_stream::try_stream! {
             let memory_pool_before = context.memory_pool().reserved();
             segments_total.add(1);
-            info!(
+            debug!(
                 "{JOIN_EXEC_NAME} join segment {}/{} span=[{}, {}) start memory_pool_reserved={}",
                 partition + 1,
                 segment_count,
@@ -1402,7 +1402,7 @@ impl JoinChunks {
             };
             let memory_pool_after = context.memory_pool().reserved();
             segments_released.add(1);
-            info!(
+            debug!(
                 "{JOIN_EXEC_NAME} join segment {}/{} span=[{}, {}) released streams_dropped=1 memory_pool_reserved={} output_rows={}",
                 partition + 1,
                 segment_count,

@@ -1526,7 +1526,7 @@ mod tests {
         // A plain table whose metadata partitions on a field, but whose single-region route keeps
         // every series together.
         let mut single_region_info = split_info.clone();
-        single_region_info.ident.table_id = 1031;
+        single_region_info.ident.table_id = 1035;
         single_region_info.name = "single_region_metric".to_string();
         catalog_manager
             .register_table_sync(RegisterTableRequest {
@@ -1537,11 +1537,19 @@ mod tests {
                 table: EmptyTable::from_table_info(&single_region_info),
             })
             .unwrap();
-        // Unpartitioned; a test changes its routes between logical and physical planning.
+        // Unpartitioned Int64 field; a test changes its routes between logical and physical
+        // planning, and the field fails the region-local optimization's float table shape.
         let mut rerouted_info = split_info.clone();
         rerouted_info.ident.table_id = 1029;
         rerouted_info.name = "rerouted_metric".to_string();
         rerouted_info.meta.partition_key_indices = vec![];
+        let mut rerouted_columns = split_info.meta.schema.column_schemas().to_vec();
+        rerouted_columns
+            .iter_mut()
+            .find(|column| column.name == "field_0")
+            .unwrap()
+            .data_type = ConcreteDataType::int64_datatype();
+        rerouted_info.meta.schema = Arc::new(Schema::new(rerouted_columns));
         catalog_manager
             .register_table_sync(RegisterTableRequest {
                 catalog: DEFAULT_CATALOG_NAME.to_string(),
@@ -1602,7 +1610,103 @@ mod tests {
                 table: EmptyTable::from_table_info(&hist_info),
             })
             .unwrap();
-
+        let mut pair_info = split_info.clone();
+        pair_info.ident.table_id = 1031;
+        pair_info.name = "pair_metric".to_string();
+        pair_info.meta.partition_key_indices = vec![0];
+        catalog_manager
+            .register_table_sync(RegisterTableRequest {
+                catalog: DEFAULT_CATALOG_NAME.to_string(),
+                schema: DEFAULT_SCHEMA_NAME.to_string(),
+                table_name: pair_info.name.clone(),
+                table_id: pair_info.ident.table_id,
+                table: EmptyTable::from_table_info(&pair_info),
+            })
+            .unwrap();
+        let pair_table_schema = |tag_0_nullable: bool, tag_1_nullable: bool| {
+            Arc::new(Schema::new(vec![
+                ColumnSchema::new(
+                    tags[0].to_string(),
+                    ConcreteDataType::string_datatype(),
+                    tag_0_nullable,
+                ),
+                ColumnSchema::new(
+                    tags[1].to_string(),
+                    ConcreteDataType::string_datatype(),
+                    tag_1_nullable,
+                ),
+                ColumnSchema::new(
+                    "timestamp",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                )
+                .with_time_index(true),
+                ColumnSchema::new("field_0", ConcreteDataType::float64_datatype(), true),
+            ]))
+        };
+        let mut nullable_pair_info = split_info.clone();
+        nullable_pair_info.ident.table_id = 1032;
+        nullable_pair_info.name = "nullable_pair_metric".to_string();
+        nullable_pair_info.meta.partition_key_indices = vec![0];
+        nullable_pair_info.meta.schema = pair_table_schema(false, true);
+        catalog_manager
+            .register_table_sync(RegisterTableRequest {
+                catalog: DEFAULT_CATALOG_NAME.to_string(),
+                schema: DEFAULT_SCHEMA_NAME.to_string(),
+                table_name: nullable_pair_info.name.clone(),
+                table_id: nullable_pair_info.ident.table_id,
+                table: EmptyTable::from_table_info(&nullable_pair_info),
+            })
+            .unwrap();
+        let mut nullable_partition_pair_info = split_info.clone();
+        nullable_partition_pair_info.ident.table_id = 1033;
+        nullable_partition_pair_info.name = "nullable_partition_pair_metric".to_string();
+        nullable_partition_pair_info.meta.partition_key_indices = vec![0];
+        nullable_partition_pair_info.meta.schema = pair_table_schema(true, false);
+        catalog_manager
+            .register_table_sync(RegisterTableRequest {
+                catalog: DEFAULT_CATALOG_NAME.to_string(),
+                schema: DEFAULT_SCHEMA_NAME.to_string(),
+                table_name: nullable_partition_pair_info.name.clone(),
+                table_id: nullable_partition_pair_info.ident.table_id,
+                table: EmptyTable::from_table_info(&nullable_partition_pair_info),
+            })
+            .unwrap();
+        let mut triple_pair_info = pair_info.clone();
+        triple_pair_info.ident.table_id = 1034;
+        triple_pair_info.name = "triple_pair_metric".to_string();
+        triple_pair_info.meta.primary_key_indices = vec![0, 1, 2];
+        triple_pair_info.meta.value_indices = vec![4];
+        triple_pair_info.meta.partition_key_indices = vec![0];
+        triple_pair_info.meta.schema = Arc::new(Schema::new(vec![
+            ColumnSchema::new(
+                tags[0].to_string(),
+                ConcreteDataType::string_datatype(),
+                false,
+            ),
+            ColumnSchema::new(
+                tags[1].to_string(),
+                ConcreteDataType::string_datatype(),
+                false,
+            ),
+            ColumnSchema::new("tag_2", ConcreteDataType::string_datatype(), false),
+            ColumnSchema::new(
+                "timestamp",
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                false,
+            )
+            .with_time_index(true),
+            ColumnSchema::new("field_0", ConcreteDataType::float64_datatype(), true),
+        ]));
+        catalog_manager
+            .register_table_sync(RegisterTableRequest {
+                catalog: DEFAULT_CATALOG_NAME.to_string(),
+                schema: DEFAULT_SCHEMA_NAME.to_string(),
+                table_name: triple_pair_info.name.clone(),
+                table_id: triple_pair_info.ident.table_id,
+                table: EmptyTable::from_table_info(&triple_pair_info),
+            })
+            .unwrap();
         let region_query_handler = partition_rule_manager.as_ref().map(|_| {
             Arc::new(crate::region_query::tests::PlanningOnlyRegionQueryHandler)
                 as crate::region_query::RegionQueryHandlerRef
@@ -1700,7 +1804,7 @@ mod tests {
             ),
             (
                 "single_region_metric",
-                TableRouteValue::physical(vec![route(1031, 1, None)]),
+                TableRouteValue::physical(vec![route(1035, 1, None)]),
             ),
             (
                 "hist_metric",
@@ -1715,6 +1819,34 @@ mod tests {
                 TableRouteValue::physical(vec![
                     route(1028, 1, Some(col("timestamp").lt(Value::Int64(0)))),
                     route(1028, 2, Some(col("timestamp").gt_eq(Value::Int64(0)))),
+                ]),
+            ),
+            (
+                "pair_metric",
+                TableRouteValue::physical(vec![
+                    route(1031, 1, Some(col("tag_0").lt(Value::String("m".into())))),
+                    route(1031, 2, Some(col("tag_0").gt_eq(Value::String("m".into())))),
+                ]),
+            ),
+            (
+                "nullable_pair_metric",
+                TableRouteValue::physical(vec![
+                    route(1032, 1, Some(col("tag_0").lt(Value::String("m".into())))),
+                    route(1032, 2, Some(col("tag_0").gt_eq(Value::String("m".into())))),
+                ]),
+            ),
+            (
+                "nullable_partition_pair_metric",
+                TableRouteValue::physical(vec![
+                    route(1033, 1, Some(col("tag_0").lt(Value::String("m".into())))),
+                    route(1033, 2, Some(col("tag_0").gt_eq(Value::String("m".into())))),
+                ]),
+            ),
+            (
+                "triple_pair_metric",
+                TableRouteValue::physical(vec![
+                    route(1034, 1, Some(col("tag_0").lt(Value::String("m".into())))),
+                    route(1034, 2, Some(col("tag_0").gt_eq(Value::String("m".into())))),
                 ]),
             ),
         ] {
@@ -3397,10 +3529,537 @@ mod tests {
         );
     }
 
-    /// A bare same-table pair that no matching key routes together requires the complete physical
-    /// route to have one region. A flow node plans without a distributed planner, so the frontend
-    /// places the encoded pair; a two-region route must reject it even when the route still matches
-    /// the captured layout, rather than falling back locally.
+    /// General binary placement runs whole in the regions when its matching signature retains the
+    /// physical partition keys: more than two tags, default/`on`/`ignoring` matching, operators
+    /// other than addition, windowed operands and metric-engine tables all qualify; a nullable
+    /// ignored key still admits the pair. Losing a partition key, a nullable partition key, a
+    /// partition on a non-tag field or a route that rewrites the routing key keeps the pair off
+    /// the regions and evaluates each whole-series selector in its own region.
+    #[tokio::test]
+    async fn test_native_regional_binary_pair_admits_only_retained_key_routing() {
+        let (engine, _backend, _routes) =
+            create_routed_promql_test_engine(crate::options::QueryOptions {
+                experimental_native_promql: true,
+                ..Default::default()
+            })
+            .await;
+        let query_ctx = Arc::new(
+            QueryContextBuilder::default()
+                .set_extension(NATIVE_PROMQL_EXTENSION_KEY.to_string(), "true".to_string())
+                .build(),
+        );
+        let state = engine.engine_state().session_state();
+        for (case, query, expected_tags, dropped, filters) in [
+            (
+                "ignoring",
+                r#"pair_metric{tag_1="a"} + ignoring(tag_1) pair_metric{tag_1="b"}"#,
+                &["tag_0"][..],
+                Some("tag_1"),
+                ["a", "b"],
+            ),
+            (
+                "nullable_ignored",
+                r#"nullable_pair_metric{tag_1="a"} + ignoring(tag_1) nullable_pair_metric{tag_1="b"}"#,
+                &["tag_0"][..],
+                Some("tag_1"),
+                ["a", "b"],
+            ),
+            (
+                "three_tags",
+                r#"triple_pair_metric{tag_1="a"} + ignoring(tag_1) triple_pair_metric{tag_1="b"}"#,
+                &["tag_0", "tag_2"][..],
+                Some("tag_1"),
+                ["a", "b"],
+            ),
+            (
+                "on_retained",
+                r#"pair_metric{tag_1="a"} + on(tag_0) pair_metric{tag_1="b"}"#,
+                &["tag_0"][..],
+                Some("tag_1"),
+                ["a", "b"],
+            ),
+            (
+                "default_match",
+                r#"pair_metric{tag_1="a"} + pair_metric{tag_1="a"}"#,
+                &["tag_0", "tag_1"][..],
+                None,
+                ["a", "a"],
+            ),
+            (
+                "subtract",
+                r#"pair_metric{tag_1="a"} - ignoring(tag_1) pair_metric{tag_1="b"}"#,
+                &["tag_0"][..],
+                Some("tag_1"),
+                ["a", "b"],
+            ),
+            (
+                "window_on_retained",
+                r#"last_over_time(pair_metric{tag_1="a"}[5m]) + on(tag_0) last_over_time(pair_metric{tag_1="b"}[5m])"#,
+                &["tag_0"][..],
+                Some("tag_1"),
+                ["a", "b"],
+            ),
+            (
+                "metric_engine",
+                r#"some_metric{tag_1="a"} + ignoring(tag_1) some_metric{tag_1="b"}"#,
+                &["tag_0"][..],
+                Some("tag_1"),
+                ["a", "b"],
+            ),
+            (
+                "timestamp",
+                r#"timestamp(pair_metric{tag_1="a"} + ignoring(tag_1) pair_metric{tag_1="b"})"#,
+                &["tag_0"][..],
+                Some("tag_1"),
+                ["a", "b"],
+            ),
+            (
+                "clamp_min_time",
+                r#"clamp_min(pair_metric{tag_1="a"} + ignoring(tag_1) pair_metric{tag_1="b"}, time())"#,
+                &["tag_0"][..],
+                Some("tag_1"),
+                ["a", "b"],
+            ),
+            (
+                "multiply_time",
+                r#"(pair_metric{tag_1="a"} + ignoring(tag_1) pair_metric{tag_1="b"}) * time()"#,
+                &["tag_0"][..],
+                Some("tag_1"),
+                ["a", "b"],
+            ),
+        ] {
+            let admitted = plan_remote_native_promql(&engine, &query_ctx, query).await;
+            let display = admitted.display_indent().to_string();
+            assert!(!display.contains("RawSeriesSource"), "{case}: {display}");
+            assert!(display.contains("FusedSeries"), "{case}: {display}");
+            let fields = admitted
+                .schema()
+                .fields()
+                .iter()
+                .map(|field| field.name().as_str())
+                .collect::<Vec<_>>();
+            for tag in expected_tags {
+                assert!(fields.contains(tag), "{case}: {fields:?}");
+            }
+            if let Some(dropped) = dropped {
+                assert!(!fields.contains(&dropped), "{case}: {fields:?}");
+            }
+            state.create_physical_plan(&admitted).await.unwrap();
+            let analyzed = state
+                .analyzer()
+                .execute_and_check(admitted.clone(), state.config_options(), |_, _| {})
+                .unwrap();
+            let merge_scans = logical_plan_nodes(&analyzed)
+                .into_iter()
+                .filter_map(|node| match node {
+                    LogicalPlan::Extension(extension) => extension
+                        .node
+                        .as_any()
+                        .downcast_ref::<crate::dist_plan::MergeScanLogicalPlan>(
+                    ),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(1, merge_scans.len(), "{case}: {analyzed}");
+            let LogicalPlan::Extension(extension) = merge_scans[0].input() else {
+                panic!("{case}: the admitted pair must be one MergeScan remote input: {analyzed}");
+            };
+            let fused = extension
+                .node
+                .as_any()
+                .downcast_ref::<promql::extension_plan::FusedSeries>()
+                .expect("the remote input must stay a FusedSeries");
+            let [
+                LogicalPlan::TableScan(first),
+                LogicalPlan::TableScan(second),
+            ] = fused.children()
+            else {
+                panic!("{case}: the admitted pair must keep both scans: {analyzed}");
+            };
+            for (scan, fixed) in [(first, filters[0]), (second, filters[1])] {
+                assert!(
+                    scan.filters.iter().any(|filter| {
+                        let DfExpr::BinaryExpr(binary) = filter else {
+                            return false;
+                        };
+                        binary.op == datafusion_expr::Operator::Eq
+                            && matches!(
+                                (binary.left.as_ref(), binary.right.as_ref()),
+                                (
+                                    DfExpr::Column(column),
+                                    DfExpr::Literal(ScalarValue::Utf8(Some(value)), _),
+                                ) if column.name.as_str() == "tag_1" && value.as_str() == fixed
+                            )
+                    }),
+                    "{case}: the admitted pair must keep both selector filters in one remote input: {analyzed}"
+                );
+            }
+        }
+
+        // Ignoring or omitting the partition column, or using a nullable partition key, keeps the
+        // pair unadmitted, so each selector is evaluated independently in its own region and only
+        // the match stays on the frontend.
+        let ignored = plan_remote_native_promql(
+            &engine,
+            &query_ctx,
+            r#"pair_metric{tag_0="a"} + ignoring(tag_0) pair_metric{tag_0="b"}"#,
+        )
+        .await;
+        let on_drops_partition = plan_remote_native_promql(
+            &engine,
+            &query_ctx,
+            r#"pair_metric{tag_0="a"} + on(tag_1) pair_metric{tag_0="b"}"#,
+        )
+        .await;
+        let nullable_partition = plan_remote_native_promql(
+            &engine,
+            &query_ctx,
+            r#"nullable_partition_pair_metric{tag_1="a"} + ignoring(tag_1) nullable_partition_pair_metric{tag_1="b"}"#,
+        )
+        .await;
+        for (case, plan) in [
+            ("ignored", ignored),
+            ("on_drops_partition", on_drops_partition),
+            ("nullable_partition", nullable_partition),
+        ] {
+            let display = plan.display_indent().to_string();
+            assert!(!display.contains("RawSeriesSource"), "{case}: {display}");
+            let fused = fused_series_nodes(&plan);
+            assert_eq!(3, fused.len(), "{case}: {display}");
+            assert_eq!(
+                promql::extension_plan::FusedOutputFormat::PlainRows,
+                fused[0].format(),
+                "{case}: {display}"
+            );
+            for child in fused[0].children() {
+                let LogicalPlan::Extension(extension) = child else {
+                    panic!("{case}: the frontend pair reads evaluated producers: {display}");
+                };
+                let producer = extension
+                    .node
+                    .as_any()
+                    .downcast_ref::<promql::extension_plan::FusedSeries>()
+                    .unwrap_or_else(|| panic!("{case}: expected fused producer: {display}"));
+                assert_eq!(
+                    promql::extension_plan::FusedOutputFormat::SeriesFrame,
+                    producer.format(),
+                    "{case}: each selector exports an evaluated frame: {display}"
+                );
+                assert!(
+                    matches!(producer.children(), [LogicalPlan::TableScan(_)]),
+                    "{case}: the producer reads its own bare scan: {display}"
+                );
+                assert!(
+                    matches!(
+                        &producer.tree().root().expr,
+                        promql::native::plan::NativeExpr::Instant { .. }
+                    ),
+                    "{case}: the producer evaluates the selector's instant prefix: {display}"
+                );
+            }
+            let analyzed = state
+                .analyzer()
+                .execute_and_check(plan.clone(), state.config_options(), |_, _| {})
+                .unwrap();
+            let merge_scans = logical_plan_nodes(&analyzed)
+                .into_iter()
+                .filter_map(|node| match node {
+                    LogicalPlan::Extension(extension) => extension
+                        .node
+                        .as_any()
+                        .downcast_ref::<crate::dist_plan::MergeScanLogicalPlan>(
+                    ),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(2, merge_scans.len(), "{case}: {analyzed}");
+            for merge_scan in merge_scans {
+                let LogicalPlan::Extension(extension) = merge_scan.input() else {
+                    panic!("{case}: each selector evaluates in its own region input: {analyzed}");
+                };
+                let producer = extension
+                    .node
+                    .as_any()
+                    .downcast_ref::<promql::extension_plan::FusedSeries>()
+                    .unwrap_or_else(|| {
+                        panic!("{case}: the remote input is the selector producer: {analyzed}")
+                    });
+                assert_eq!(
+                    promql::extension_plan::FusedOutputFormat::SeriesFrame,
+                    producer.format(),
+                    "{case}: {analyzed}"
+                );
+                assert!(
+                    matches!(producer.children(), [LogicalPlan::TableScan(_)]),
+                    "{case}: the selector producer reads one scan: {analyzed}"
+                );
+            }
+        }
+
+        // A partition column that is not a tag splits each series across regions, and a route
+        // that repartitions by time rewrites the actual routing key; neither selector prefix can
+        // be placed independently and both stay raw.
+        let split = plan_remote_native_promql(
+            &engine,
+            &query_ctx,
+            r#"split_metric{tag_1="a"} + ignoring(tag_1) split_metric{tag_1="b"}"#,
+        )
+        .await;
+        let route_rewrites_key = plan_remote_native_promql(
+            &engine,
+            &query_ctx,
+            r#"ts_routed_metric{tag_1="a"} + ignoring(tag_1) ts_routed_metric{tag_1="b"}"#,
+        )
+        .await;
+        for (case, plan) in [
+            ("split_series", split),
+            ("route_rewrites_key", route_rewrites_key),
+        ] {
+            let display = plan.display_indent().to_string();
+            assert!(display.contains("RawSeriesSource"), "{case}: {display}");
+            assert_eq!(1, fused_series_nodes(&plan).len(), "{case}: {display}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_native_regional_binary_pair_under_nonlocal_aggregate_keeps_both_cuts() {
+        let (engine, _backend, _routes) =
+            create_routed_promql_test_engine(crate::options::QueryOptions {
+                experimental_native_promql: true,
+                ..Default::default()
+            })
+            .await;
+        let query_ctx = Arc::new(
+            QueryContextBuilder::default()
+                .set_extension(NATIVE_PROMQL_EXTENSION_KEY.to_string(), "true".to_string())
+                .build(),
+        );
+        let state = engine.engine_state().session_state();
+        for query in [
+            r#"sum(pair_metric{tag_1="a"} + ignoring(tag_1) pair_metric{tag_1="b"})"#,
+            r#"sum(timestamp(pair_metric{tag_1="a"} + ignoring(tag_1) pair_metric{tag_1="b"}))"#,
+            r#"sum(clamp_min(pair_metric{tag_1="a"} + ignoring(tag_1) pair_metric{tag_1="b"}, time()))"#,
+            r#"sum((pair_metric{tag_1="a"} + ignoring(tag_1) pair_metric{tag_1="b"}) * time())"#,
+        ] {
+            let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
+            let display = plan.display_indent().to_string();
+            assert!(!display.contains("RawSeriesSource"), "{query}: {display}");
+            let fused = fused_series_nodes(&plan);
+            let Some(root) = fused.first() else {
+                panic!("{query}: the nonlocal aggregate answers the statement: {display}");
+            };
+            assert_eq!(
+                promql::extension_plan::FusedOutputFormat::PlainRows,
+                root.format(),
+                "{query}: {display}"
+            );
+            assert!(
+                matches!(
+                    &root.tree().root().expr,
+                    promql::native::plan::NativeExpr::Aggregate { .. }
+                ),
+                "{query}: the nonlocal parent stays the aggregate: {display}"
+            );
+            let producers = fused
+                .iter()
+                .filter(|producer| matches!(producer.children(), [LogicalPlan::TableScan(_)]))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                2,
+                producers.len(),
+                "{query}: each evaluated cut reads one bare scan: {display}"
+            );
+            for producer in producers {
+                assert_eq!(
+                    promql::extension_plan::FusedOutputFormat::SeriesFrame,
+                    producer.format(),
+                    "{query}: each evaluated cut exports a frame: {display}"
+                );
+                assert!(
+                    matches!(
+                        &producer.tree().root().expr,
+                        promql::native::plan::NativeExpr::Instant { .. }
+                    ),
+                    "{query}: each evaluated cut evaluates its selector: {display}"
+                );
+            }
+            state.create_physical_plan(&plan).await.unwrap();
+            let analyzed = state
+                .analyzer()
+                .execute_and_check(plan.clone(), state.config_options(), |_, _| {})
+                .unwrap();
+            let merge_scans = logical_plan_nodes(&analyzed)
+                .into_iter()
+                .filter_map(|node| match node {
+                    LogicalPlan::Extension(extension) => extension
+                        .node
+                        .as_any()
+                        .downcast_ref::<crate::dist_plan::MergeScanLogicalPlan>(
+                    ),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(2, merge_scans.len(), "{query}: {analyzed}");
+            for merge_scan in merge_scans {
+                let LogicalPlan::Extension(extension) = merge_scan.input() else {
+                    panic!("{query}: each evaluated cut has a region input: {analyzed}");
+                };
+                assert!(
+                    extension
+                        .node
+                        .as_any()
+                        .is::<promql::extension_plan::FusedSeries>(),
+                    "{query}: the region input is an evaluated cut: {analyzed}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_native_regional_binary_pair_keeps_subquery_window_and_selector_cuts() {
+        let (engine, _backend, _routes) =
+            create_routed_promql_test_engine(crate::options::QueryOptions {
+                experimental_native_promql: true,
+                ..Default::default()
+            })
+            .await;
+        let query_ctx = Arc::new(
+            QueryContextBuilder::default()
+                .set_extension(NATIVE_PROMQL_EXTENSION_KEY.to_string(), "true".to_string())
+                .build(),
+        );
+        let query = r#"last_over_time(pair_metric{tag_1="a"}[5m:1m]) + ignoring(tag_1) pair_metric{tag_1="b"}"#;
+        let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
+        let display = plan.display_indent().to_string();
+        assert!(!display.contains("RawSeriesSource"), "{query}: {display}");
+
+        let producers = fused_series_nodes(&plan)
+            .into_iter()
+            .filter(|producer| matches!(producer.children(), [LogicalPlan::TableScan(_)]))
+            .collect::<Vec<_>>();
+        assert!(
+            producers.iter().any(|producer| {
+                producer.format() == promql::extension_plan::FusedOutputFormat::SeriesFrame
+                    && matches!(
+                        &producer.tree().root().expr,
+                        promql::native::plan::NativeExpr::Window { input, op }
+                            if matches!(op.function, RangeFunction::LastOverTime)
+                                && op.input_grid.is_some()
+                                && matches!(
+                                    &input.expr,
+                                    promql::native::plan::NativeExpr::Instant { .. }
+                                )
+                    )
+            }),
+            "{query}: the region window stays an evaluated producer: {display}"
+        );
+        assert!(
+            producers.iter().any(|producer| {
+                producer.format() == promql::extension_plan::FusedOutputFormat::SeriesFrame
+                    && matches!(
+                        &producer.tree().root().expr,
+                        promql::native::plan::NativeExpr::Instant { .. }
+                    )
+            }),
+            "{query}: the selector stays an evaluated producer: {display}"
+        );
+
+        let state = engine.engine_state().session_state();
+        state.create_physical_plan(&plan).await.unwrap();
+    }
+
+    /// Physical planning revalidates the complete route by the retained key: a route that still
+    /// matches the captured layout and table shape is refused when one leader is staging, and a
+    /// missing route never falls back locally.
+    #[tokio::test]
+    async fn test_native_regional_binary_pair_rechecks_full_route_at_physical_planning() {
+        use common_error::ext::{ErrorExt, RetryHint};
+        use common_error::status_code::StatusCode;
+        use common_meta::instruction::CacheIdent;
+        use common_meta::key::table_route::{TableRouteKey, TableRouteValue};
+        use common_meta::key::{MetadataKey, MetadataValue};
+        use common_meta::kv_backend::KvBackend;
+        use common_meta::rpc::store::PutRequest;
+        use datatypes::value::Value;
+        use partition::expr::col;
+
+        let (engine, backend, routes) =
+            create_routed_promql_test_engine(crate::options::QueryOptions {
+                experimental_native_promql: true,
+                ..Default::default()
+            })
+            .await;
+        let query_ctx = Arc::new(
+            QueryContextBuilder::default()
+                .set_extension(NATIVE_PROMQL_EXTENSION_KEY.to_string(), "true".to_string())
+                .build(),
+        );
+        let plan = plan_remote_native_promql(
+            &engine,
+            &query_ctx,
+            r#"pair_metric{tag_1="a"} + ignoring(tag_1) pair_metric{tag_1="b"}"#,
+        )
+        .await;
+        assert!(
+            !plan
+                .display_indent()
+                .to_string()
+                .contains("RawSeriesSource"),
+            "{}",
+            plan.display_indent()
+        );
+        let state = engine.engine_state().session_state();
+        state.create_physical_plan(&plan).await.unwrap();
+
+        // Both routes keep the captured tag_0 layout while the table keeps its admitted shape, so
+        // the layout and table-shape guards accept the route; the staging leader is the only reason
+        // the retained-key proof of the full route fails.
+        let mut staged_route =
+            test_region_route(1031, 1, Some(col("tag_0").lt(Value::String("m".into()))));
+        staged_route.set_leader_staging();
+        let staged = TableRouteValue::physical(vec![
+            staged_route,
+            test_region_route(1031, 2, Some(col("tag_0").gt_eq(Value::String("m".into())))),
+        ]);
+        backend
+            .put(
+                PutRequest::new()
+                    .with_key(TableRouteKey::new(1031).to_bytes())
+                    .with_value(staged.try_as_raw_value().unwrap()),
+            )
+            .await
+            .unwrap();
+        routes
+            .invalidate(&[CacheIdent::TableId(1031)])
+            .await
+            .unwrap();
+
+        let error = crate::error::Error::from(state.create_physical_plan(&plan).await.unwrap_err());
+        assert_eq!(error.status_code(), StatusCode::RequestOutdated, "{error}");
+        assert_eq!(error.retry_hint(), RetryHint::Retryable, "{error}");
+
+        backend
+            .delete(&TableRouteKey::new(1031).to_bytes(), false)
+            .await
+            .unwrap();
+        routes
+            .invalidate(&[CacheIdent::TableId(1031)])
+            .await
+            .unwrap();
+        let error = state.create_physical_plan(&plan).await.unwrap_err();
+        assert!(
+            error.to_string().contains("Partition rule manager error"),
+            "{error}"
+        );
+    }
+
+    /// A same-table pair whose route has no retained-key proof requires the complete physical
+    /// route to have one region: both a bare pair and a pair a flow node admits by shape before
+    /// the route is known, over a table whose Int64 field fails the region-local optimization's
+    /// float shape. A flow node plans without a distributed planner, so the frontend places the
+    /// encoded pair; a single-region route owns every row and skips the table-shape proof, while
+    /// a two-region route must reject it even when the route still matches the captured layout,
+    /// rather than falling back locally.
     #[tokio::test]
     async fn test_native_same_table_pair_requires_single_region_route() {
         use common_error::ext::{ErrorExt, RetryHint};
@@ -3426,7 +4085,9 @@ mod tests {
         let mut plans = Vec::new();
         for query in [
             "rerouted_metric + rerouted_metric offset 1m",
+            "rerouted_metric - ignoring(tag_0) rerouted_metric",
             r#"rerouted_metric{tag_1="a"} + ignoring(tag_1) rerouted_metric{tag_1="b"}"#,
+            r#"label_replace(rerouted_metric + rerouted_metric, "__unit__", "s", "tag_0", ".*")"#,
         ] {
             let plan = plan_remote_native_promql(&flow_engine, &query_ctx, query).await;
             let fused = fused_series_nodes(&plan);
@@ -3448,8 +4109,9 @@ mod tests {
             state.create_physical_plan(plan).await.unwrap();
         }
 
-        // Both legacy bounds match the unpartitioned captured layout, so the route layout check
-        // passes and only the single-region requirement can reject the pair.
+        // Both legacy bounds still match the unpartitioned captured layout; the bare pairs then
+        // fail the single-region requirement and the shape-admitted pair fails the table-shape
+        // and retained-key proof.
         let mut first = test_region_route(1029, 1, None);
         first.region.partition_expr = r#"{"Value":{"UInt32":10}}"#.to_string();
         let mut second = test_region_route(1029, 2, None);
@@ -3616,7 +4278,7 @@ mod tests {
         assert!(!empty.is_empty(), "{query} has no empty input");
         for node in empty {
             assert!(
-                crate::promql::planner::native::is_empty_discovered_input(node),
+                crate::promql::planner::native::is_typed_empty_input(node),
                 "{query}: {node:?}"
             );
             let LogicalPlan::EmptyRelation(relation) = node else {

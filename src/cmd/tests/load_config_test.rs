@@ -598,10 +598,6 @@ fn test_load_datanode_example_config() {
                     flush_metadata_region_interval: Duration::from_secs(30),
                 }),
             ],
-            query: QueryOptions {
-                memory_pool_size: MemoryLimit::Percentage(50),
-                ..Default::default()
-            },
             logging: LoggingOptions {
                 level: Some("info".to_string()),
                 dir: format!("{}/{}", DEFAULT_DATA_HOME, DEFAULT_LOGGING_DIR),
@@ -670,10 +666,6 @@ fn test_load_frontend_example_config() {
             internal_grpc: Some(GrpcOptions::internal_default()),
             http: HttpOptions {
                 cors_allowed_origins: vec!["https://example.com".to_string()],
-                ..Default::default()
-            },
-            query: QueryOptions {
-                memory_pool_size: MemoryLimit::Percentage(50),
                 ..Default::default()
             },
             ..Default::default()
@@ -778,7 +770,6 @@ fn test_load_flownode_example_config() {
             query: QueryOptions {
                 parallelism: 1,
                 allow_query_fallback: false,
-                memory_pool_size: MemoryLimit::Percentage(50),
                 enable_per_region_metrics: false,
                 ..Default::default()
             },
@@ -857,10 +848,6 @@ fn test_load_standalone_example_config() {
                 ..Default::default()
             },
             grpc: GrpcOptions::default(),
-            query: QueryOptions {
-                memory_pool_size: MemoryLimit::Percentage(50),
-                ..Default::default()
-            },
             ..Default::default()
         },
         ..Default::default()

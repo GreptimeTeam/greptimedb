@@ -80,6 +80,7 @@ pub const COLUMN_FULLTEXT_OPT_KEY_CASE_SENSITIVE: &str = "case_sensitive";
 pub const COLUMN_FULLTEXT_OPT_KEY_BACKEND: &str = "backend";
 pub const COLUMN_FULLTEXT_OPT_KEY_GRANULARITY: &str = "granularity";
 pub const COLUMN_FULLTEXT_OPT_KEY_FALSE_POSITIVE_RATE: &str = "false_positive_rate";
+pub const COLUMN_FULLTEXT_OPT_KEY_POSITIONS: &str = "positions";
 
 /// Keys used in SKIPPING index options
 pub const COLUMN_SKIPPING_INDEX_OPT_KEY_GRANULARITY: &str = "granularity";
@@ -161,6 +162,17 @@ impl ColumnSchema {
         self.create_vector_with_json_strings(capacity, JsonStringEncoding::Utf8)
     }
 
+    /// Returns the JSON2 extension if this is a JSON2 column with layout version 2.
+    pub fn json2_v2_extension(&self) -> Option<Json2ExtensionType> {
+        if !self.data_type.is_json2() {
+            return None;
+        }
+        self.extension_type::<Json2ExtensionType>()
+            .ok()
+            .flatten()
+            .filter(|ext| ext.metadata().is_version_2())
+    }
+
     fn create_vector_with_json_strings(
         &self,
         capacity: usize,
@@ -170,13 +182,6 @@ impl ColumnSchema {
             return self.data_type.create_mutable_vector(capacity);
         };
         Box::new(self.json2_builder(json, capacity, strings))
-    }
-
-    fn json2_v2_extension(&self) -> Option<Json2ExtensionType> {
-        self.extension_type::<Json2ExtensionType>()
-            .ok()
-            .flatten()
-            .filter(|ext| ext.metadata().is_version_2())
     }
 
     fn json2_builder(
@@ -900,6 +905,11 @@ pub struct FulltextOptions {
     /// The false positive rate of the fulltext index (for bloom backend only)
     #[serde(default = "index_options_default_false_positive_rate_in_10000")]
     pub false_positive_rate_in_10000: u32,
+    /// Whether the index records where terms occur in rows, which answers
+    /// phrases exactly (native backend only). Omitted when false so that columns
+    /// without it keep their serialized form.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub positions: bool,
 }
 
 fn fulltext_options_default_granularity() -> u32 {
@@ -960,7 +970,33 @@ impl FulltextOptions {
             backend,
             granularity,
             false_positive_rate_in_10000: (false_positive_rate * 10000.0) as u32,
+            positions: false,
         }
+    }
+
+    /// Sets whether the index records term positions.
+    pub fn with_positions(mut self, positions: bool) -> Result<Self> {
+        self.positions = positions;
+        self.check_positions()?;
+        Ok(self)
+    }
+
+    /// Rejects positions on the Bloom backend, which can't record them, and
+    /// on case-sensitive columns, whose phrases no query reads by position.
+    pub fn check_positions(&self) -> Result<()> {
+        ensure!(
+            !self.positions || self.backend != FulltextBackend::Bloom,
+            error::InvalidFulltextOptionSnafu {
+                msg: "positions require backend 'inverted'".to_string(),
+            }
+        );
+        ensure!(
+            !self.positions || !self.case_sensitive,
+            error::InvalidFulltextOptionSnafu {
+                msg: "positions require 'case_sensitive' = 'false'".to_string(),
+            }
+        );
+        Ok(())
     }
 
     /// Gets the false positive rate.
@@ -993,6 +1029,9 @@ impl fmt::Display for FulltextOptions {
                 write!(f, ", granularity={}", self.granularity)?;
                 write!(f, ", false_positive_rate={}", self.false_positive_rate())?;
             }
+            if self.positions {
+                write!(f, ", positions=true")?;
+            }
         }
         Ok(())
     }
@@ -1004,6 +1043,9 @@ impl fmt::Display for FulltextOptions {
 pub enum FulltextBackend {
     #[default]
     Bloom,
+    /// The native inverted index. Tantivy is no longer used.
+    // TODO: rename to `Native` with `#[serde(rename = "tantivy")]`, so stored
+    // schemas keep the same name.
     Tantivy,
 }
 
@@ -1067,15 +1109,31 @@ impl TryFrom<HashMap<String, String>> for FulltextOptions {
         if let Some(backend) = options.get(COLUMN_FULLTEXT_OPT_KEY_BACKEND) {
             match backend.to_ascii_lowercase().as_str() {
                 "bloom" => fulltext_options.backend = FulltextBackend::Bloom,
-                "tantivy" => fulltext_options.backend = FulltextBackend::Tantivy,
+                // Both names select the native index. The variant keeps its
+                // `tantivy` name so that older versions can read the schema.
+                "inverted" | "tantivy" => fulltext_options.backend = FulltextBackend::Tantivy,
                 _ => {
                     return InvalidFulltextOptionSnafu {
-                        msg: format!("{backend}, expected: 'bloom' | 'tantivy'"),
+                        msg: format!("{backend}, expected: 'bloom' | 'inverted' | 'tantivy'"),
                     }
                     .fail();
                 }
             }
         }
+
+        if let Some(positions) = options.get(COLUMN_FULLTEXT_OPT_KEY_POSITIONS) {
+            match positions.to_ascii_lowercase().as_str() {
+                "true" => fulltext_options.positions = true,
+                "false" => fulltext_options.positions = false,
+                _ => {
+                    return InvalidFulltextOptionSnafu {
+                        msg: format!("{positions}, expected: 'true' | 'false'"),
+                    }
+                    .fail();
+                }
+            }
+        }
+        fulltext_options.check_positions()?;
 
         if fulltext_options.backend == FulltextBackend::Bloom {
             // Parse granularity with default value 10240
@@ -1622,6 +1680,25 @@ mod tests {
     }
 
     #[test]
+    fn test_json2_v2_extension_requires_a_json2_column() {
+        let extension =
+            Json2ExtensionType::new(Arc::new(JsonMetadata::new(JsonSettings::new_v2())));
+        for (data_type, expected) in [
+            (ConcreteDataType::json2(JsonNativeType::object()), true),
+            (ConcreteDataType::json_datatype(), false),
+            (ConcreteDataType::string_datatype(), false),
+        ] {
+            let mut column = ColumnSchema::new("c", data_type, true);
+            column.with_extension_type(&extension);
+            assert_eq!(
+                expected,
+                column.json2_v2_extension().is_some(),
+                "{column:?}"
+            );
+        }
+    }
+
+    #[test]
     fn test_json2_write_defaults_match_row_builder() -> Result<()> {
         let settings = JsonSettings::try_new(
             vec![JsonTypeHint {
@@ -2017,6 +2094,34 @@ mod tests {
 
         let options_str = serde_json::to_string(&options).unwrap();
         assert_eq!(options_str, original_options);
+    }
+
+    #[test]
+    fn test_fulltext_options_positions() {
+        let parse = |pairs: &[(&str, &str)]| {
+            FulltextOptions::try_from(
+                pairs
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect::<HashMap<_, _>>(),
+            )
+        };
+        let options = parse(&[("backend", "inverted"), ("positions", "TRUE")]).unwrap();
+        assert!(options.positions);
+        let json = serde_json::to_string(&options).unwrap();
+        assert!(json.ends_with(",\"positions\":true}"), "{json}");
+        assert!(!parse(&[("backend", "inverted")]).unwrap().positions);
+        assert!(parse(&[("backend", "bloom"), ("positions", "true")]).is_err());
+        assert!(parse(&[("positions", "true")]).is_err());
+        assert!(parse(&[("backend", "inverted"), ("positions", "yes")]).is_err());
+        assert!(
+            parse(&[
+                ("backend", "inverted"),
+                ("case_sensitive", "true"),
+                ("positions", "true")
+            ])
+            .is_err()
+        );
     }
 
     #[test]

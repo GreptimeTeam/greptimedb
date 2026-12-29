@@ -19,6 +19,7 @@ use crate::error::Result;
 use crate::handler::{HandleControl, HeartbeatAccumulator, HeartbeatHandler};
 use crate::metasrv::Context;
 
+/// Admits heartbeats once the current leader has reset its in-memory state.
 pub struct CheckLeaderHandler;
 
 #[async_trait::async_trait]
@@ -37,13 +38,12 @@ impl HeartbeatHandler for CheckLeaderHandler {
             return Ok(HandleControl::Continue);
         };
 
-        if election.is_leader() {
+        if crate::state::leader_since(&ctx.state, election).is_some() {
             return Ok(HandleControl::Continue);
         }
 
         warn!(
-            "A heartbeat was received {:?}, however, since the current node is not the leader,\
-            this heartbeat will be disregarded.",
+            "Ignoring heartbeat {:?} because this node is not ready to serve as leader",
             req.header
         );
 

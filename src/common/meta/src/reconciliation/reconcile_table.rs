@@ -39,7 +39,7 @@ use crate::error::Result;
 use crate::key::table_info::TableInfoValue;
 use crate::key::table_route::PhysicalTableRouteValue;
 use crate::key::{DeserializedValueWithBytes, TableMetadataManagerRef};
-use crate::lock_key::{CatalogLock, SchemaLock, TableNameLock};
+use crate::lock_key::{CatalogLock, SchemaLock, TableLock, TableNameLock};
 use crate::metrics;
 use crate::node_manager::NodeManagerRef;
 use crate::reconciliation::event::{
@@ -345,19 +345,16 @@ impl Procedure for ReconcileTableProcedure {
     fn lock_key(&self) -> LockKey {
         let table_ref = &self.context.table_name().table_ref();
 
-        if self.context.persistent_ctx.is_subprocedure {
-            // The catalog and schema are already locked by the parent procedure.
-            // Only lock the table name.
-            return LockKey::new(vec![
-                TableNameLock::new(table_ref.catalog, table_ref.schema, table_ref.table).into(),
-            ]);
-        }
-
-        LockKey::new(vec![
-            CatalogLock::Read(table_ref.catalog).into(),
-            SchemaLock::read(table_ref.catalog, table_ref.schema).into(),
+        // Logical DDL locks the physical table by ID, even when it never locks its name.
+        let mut keys = vec![
             TableNameLock::new(table_ref.catalog, table_ref.schema, table_ref.table).into(),
-        ])
+            TableLock::Write(self.context.table_id()).into(),
+        ];
+        if !self.context.persistent_ctx.is_subprocedure {
+            keys.push(CatalogLock::Read(table_ref.catalog).into());
+            keys.push(SchemaLock::read(table_ref.catalog, table_ref.schema).into());
+        }
+        LockKey::new(keys)
     }
 
     fn event(&self, ctx: &EventContext<'_>) -> Option<Box<dyn common_event_recorder::Event>> {
@@ -429,27 +426,36 @@ pub(crate) trait State: Sync + Send + Debug {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::sync::Arc;
 
+    use api::region::RegionResponse;
+    use api::v1::SemanticType;
     use common_event_recorder::{EventTypeFilter, EventTypeFilterRef};
     use common_procedure::{
         ChildSubmissionOutcome, EventContext, EventTrigger, Procedure, ProcedureId, ProcedureState,
         RetryPhase,
     };
     use common_procedure_test::MockContextProvider;
+    use datatypes::prelude::ConcreteDataType;
+    use datatypes::schema::ColumnSchema;
     use serde_json::{Value, json};
+    use store_api::metric_engine_consts::TABLE_COLUMN_METADATA_EXTENSION_KEY;
     use store_api::storage::RegionId;
+    use tokio::sync::mpsc;
 
     use super::*;
-    use crate::ddl::test_util::datanode_handler::PartialSuccessDatanodeHandler;
-    use crate::key::DeserializedValueWithBytes;
+    use crate::ddl::test_util::datanode_handler::{DatanodeWatcher, PartialSuccessDatanodeHandler};
+    use crate::key::datanode_table::DatanodeTableKey;
     use crate::key::table_info::TableInfoValue;
-    use crate::key::table_route::PhysicalTableRouteValue;
+    use crate::key::table_route::{PhysicalTableRouteValue, TableRouteValue};
     use crate::key::test_utils::new_test_table_info_with_name;
+    use crate::key::{DeserializedValueWithBytes, MetadataKey, MetadataValue};
     use crate::peer::Peer;
     use crate::reconciliation::reconcile_table::reconcile_regions::ReconcileRegions;
     use crate::reconciliation::utils::build_column_metadata_from_table_info;
     use crate::rpc::router::{Region, RegionRoute};
+    use crate::rpc::store::PutRequest;
     use crate::test_util::{MockDatanodeManager, new_ddl_context};
 
     struct TableEventHarness {
@@ -781,6 +787,160 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn use_latest_region_sync_updates_stale_table_info() {
+        let table_id = 42;
+        let region_id = RegionId::new(table_id, 1);
+        let migrated_region_id = RegionId::new(table_id, 2);
+        let mut table_info = new_test_table_info_with_name(table_id, "metrics");
+        table_info.meta.column_ids = vec![0, 1, 2];
+        let name_to_ids = table_info.name_to_ids().unwrap();
+        let mut latest_columns = build_column_metadata_from_table_info(
+            table_info.meta.schema.column_schemas(),
+            &table_info.meta.primary_key_indices,
+            &name_to_ids,
+        )
+        .unwrap();
+        // The newest region has a column that the stored table info lacks.
+        latest_columns.push(ColumnMetadata {
+            column_schema: ColumnSchema::new("col3", ConcreteDataType::int32_datatype(), true),
+            semantic_type: SemanticType::Field,
+            column_id: 3,
+        });
+
+        // A datanode answers `SyncColumns` with the columns it was sent.
+        let synced = ColumnMetadata::encode_list(&latest_columns).unwrap();
+        let (tx, _rx) = mpsc::channel(8);
+        let handler = DatanodeWatcher::new(tx).with_handler(move |_, _| {
+            let mut response = RegionResponse::new(0);
+            response.extensions.insert(
+                TABLE_COLUMN_METADATA_EXTENSION_KEY.to_string(),
+                synced.clone(),
+            );
+            Ok(response)
+        });
+        let ddl_context = new_ddl_context(Arc::new(MockDatanodeManager::new(handler)));
+        let region_route = |region_id, peer_id| RegionRoute {
+            region: Region::new_test(region_id),
+            leader_peer: Some(Peer::empty(peer_id)),
+            ..Default::default()
+        };
+        let table_metadata_manager = ddl_context.table_metadata_manager.clone();
+        table_metadata_manager
+            .create_table_metadata(
+                table_info,
+                TableRouteValue::physical(vec![
+                    region_route(region_id, 1),
+                    region_route(migrated_region_id, 1),
+                ]),
+                HashMap::new(),
+            )
+            .await
+            .unwrap();
+        // The datanode table options differ from the table info, as `COMMENT ON TABLE`
+        // leaves them.
+        let datanode_table_key = DatanodeTableKey::new(1, table_id);
+        let mut datanode_table = table_metadata_manager
+            .datanode_table_manager()
+            .get(&datanode_table_key)
+            .await
+            .unwrap()
+            .unwrap();
+        datanode_table
+            .region_info
+            .region_options
+            .insert("comment".to_string(), "stale".to_string());
+        table_metadata_manager
+            .kv_backend()
+            .put(
+                PutRequest::new()
+                    .with_key(datanode_table_key.to_bytes())
+                    .with_value(datanode_table.try_as_raw_value().unwrap()),
+            )
+            .await
+            .unwrap();
+
+        let mut procedure = ReconcileTableProcedure::new(
+            Context {
+                node_manager: ddl_context.node_manager,
+                table_metadata_manager: ddl_context.table_metadata_manager,
+                cache_invalidator: ddl_context.cache_invalidator,
+            },
+            table_id,
+            TableName::new("greptime", "public", "metrics"),
+            ResolveStrategy::UseLatest,
+            false,
+        );
+        procedure.context.persistent_ctx.table_info_value = table_metadata_manager
+            .table_info_manager()
+            .get(table_id)
+            .await
+            .unwrap();
+        let old_version = procedure
+            .context
+            .persistent_ctx
+            .table_info_value
+            .as_ref()
+            .unwrap()
+            .table_info
+            .ident
+            .version;
+        // The route was read before region 2 migrated from datanode 2 to datanode 1.
+        procedure.context.persistent_ctx.physical_table_route =
+            Some(PhysicalTableRouteValue::new(vec![
+                region_route(region_id, 1),
+                region_route(migrated_region_id, 2),
+            ]));
+        procedure.state = Box::new(ReconcileRegions::new(
+            latest_columns,
+            vec![region_id, migrated_region_id],
+        ));
+
+        let procedure_ctx = ProcedureContext {
+            procedure_id: ProcedureId::random(),
+            provider: Arc::new(MockContextProvider::default()),
+            event_context: None,
+        };
+        for _ in 0..4 {
+            if procedure.execute(&procedure_ctx).await.unwrap().is_done() {
+                break;
+            }
+        }
+
+        let table_info = table_metadata_manager
+            .table_info_manager()
+            .get(table_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .into_inner()
+            .table_info;
+        assert!(
+            table_info
+                .meta
+                .schema
+                .column_schema_by_name("col3")
+                .is_some(),
+            "{:?}",
+            table_info.meta.schema
+        );
+        assert_eq!(table_info.ident.version, old_version + 1);
+        let datanode_table_manager = table_metadata_manager.datanode_table_manager();
+        let datanode_table = datanode_table_manager
+            .get(&DatanodeTableKey::new(1, table_id))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(datanode_table.regions, vec![1, 2]);
+        assert!(
+            datanode_table_manager
+                .get(&DatanodeTableKey::new(2, table_id))
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
     fn populated_summary() -> ReconcileTableResultSummary {
         ReconcileTableResultSummary {
             metadata_state: Some(TableMetadataState::Inconsistent),
@@ -790,6 +950,17 @@ mod tests {
             updated_region_count: 1,
             table_info_updated: true,
             last_completed_phase: Some(TablePhase::UpdateTableInfo),
+        }
+    }
+
+    #[test]
+    fn test_reconcile_locks_table_id() {
+        for child in [false, true] {
+            let lock = test_procedure(child).lock_key();
+            assert!(
+                lock.keys_to_lock()
+                    .any(|key| key == &TableLock::Write(42).into())
+            );
         }
     }
 

@@ -17,10 +17,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use bytes::Bytes;
+use common_base::readable_size::ReadableSize;
 use common_function::aggrs::aggr_wrapper::{aggr_state_func_name, classify_builtin_stat_aggr};
 use common_function::function_registry::FUNCTION_REGISTRY;
+use common_time::Timestamp;
 use datafusion::catalog::Session;
 use datafusion::datasource::TableProvider;
+use datafusion::functions::string::lower;
 use datafusion::logical_expr::{Expr, TableType};
 use datafusion::physical_plan::expressions::{
     BinaryExpr, Column, DynamicFilterPhysicalExpr, col as physical_col, lit as physical_lit,
@@ -36,19 +40,45 @@ use datafusion_common::stats::Precision;
 use datafusion_expr::{Operator, col, lit};
 use datatypes::arrow::datatypes::SchemaRef;
 use object_store::layers::mock::MockLayerBuilder;
-use store_api::region_engine::{PrepareRequest, RegionEngine, RegionScannerRef};
+use parquet::file::metadata::ParquetMetaDataReader;
+use store_api::region_engine::{
+    PrepareRequest, RegionEngine, RegionScanner, RegionScannerRef, ScanSplit, ScanSplitKind,
+    StatisticsSplit, TimeRangeRows,
+};
 use store_api::region_request::{RegionDeleteRequest, RegionPutRequest, RegionRequest};
 use store_api::storage::{
-    ColumnStatFlags, MetadataAggrHint, RegionId, ScanRequest, TimeSeriesRowSelector,
+    ColumnStatFlags, MetadataAggrHint, RegionId, ScanRequest, TimeSeriesRowSelector, TimeTopK,
 };
 use table::table::scan::{PartialStatAggrRule, RegionScanExec};
 
+use crate::cache::file_cache::{FileType, IndexKey};
+use crate::cache::{CacheManager, CacheStrategy};
 use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
 use crate::engine::compaction_test::{compact, delete_and_flush, put_and_flush};
+use crate::engine::index_build_test::async_build_mode_config;
+use crate::engine::listener::IndexBuildListener;
 use crate::manifest::action::RegionManifest;
+use crate::read::scan_region::aggr::{FileRows, FileSelection, TimeTopKRows};
+use crate::read::scan_region::{ScanInput, ScanRegion, ScanSplitPlan, StreamContext};
 use crate::sst::file::{FileHandle, RegionFileId};
+use crate::sst::parquet::file_range::PreFilterMode;
+use crate::sst::parquet::reader::ReaderMetrics;
 use crate::test_util::{self, CreateRequestBuilder, TestEnv};
+
+/// Takes the statistics split of a scanner under test.
+trait TakeStatisticsSplit {
+    fn take_statistics_split(&mut self) -> Option<StatisticsSplit>;
+}
+
+impl<T: RegionScanner + ?Sized> TakeStatisticsSplit for T {
+    fn take_statistics_split(&mut self) -> Option<StatisticsSplit> {
+        match self.take_split(ScanSplitKind::Statistics)? {
+            ScanSplit::Statistics(split) => Some(split),
+            ScanSplit::TermRows(_) => unreachable!("asked for a statistics split"),
+        }
+    }
+}
 
 /// Exercises DataFusion's normal SQL physical optimizer over a real Mito scan.
 /// GreptimeDB's SQL-to-count hint is covered separately by ScanHintRule tests.
@@ -100,11 +130,13 @@ fn count_context() -> SessionContext {
         index + 1,
         Arc::new(PartialStatAggrRule::new(classify_builtin_stat_aggr)),
     );
+    rules.insert(index + 2, Arc::new(table::table::scan::TermSelectionRule));
     let state = datafusion::execution::session_state::SessionStateBuilder::new()
         .with_default_features()
         .with_physical_optimizer_rules(rules)
         .build();
     let ctx = SessionContext::new_with_state(state);
+    ctx.register_udf(matches_term_udf().as_ref().clone());
     for name in ["count", "min", "max"] {
         ctx.register_udaf(
             FUNCTION_REGISTRY
@@ -113,6 +145,17 @@ fn count_context() -> SessionContext {
         );
     }
     ctx
+}
+
+fn matches_term_udf() -> Arc<datafusion_expr::ScalarUDF> {
+    use common_function::function::FunctionRef;
+    use common_function::function_factory::ScalarFunctionFactory;
+    use common_function::scalars::matches_term::MatchesTermFunction;
+
+    Arc::new(
+        ScalarFunctionFactory::from(Arc::new(MatchesTermFunction::default()) as FunctionRef)
+            .provide(Default::default()),
+    )
 }
 
 /// Plans and runs `SELECT count(*)` over a scan of the region with the query
@@ -140,6 +183,14 @@ async fn sql_aggregate(
         .handle_query(region_id, request.clone())
         .await
         .unwrap();
+    sql_aggregate_on(scanner, request, sql).await
+}
+
+async fn sql_aggregate_on(
+    scanner: RegionScannerRef,
+    request: ScanRequest,
+    sql: &str,
+) -> (String, ScalarValue) {
     let plan = Arc::new(RegionScanExec::new(scanner, request, None).unwrap());
     let ctx = count_context();
     ctx.register_table("t", Arc::new(CountTable { plan }))
@@ -2263,7 +2314,7 @@ impl datafusion::physical_plan::DisplayAs for CountingScanner {
     }
 }
 
-impl store_api::region_engine::RegionScanner for CountingScanner {
+impl RegionScanner for CountingScanner {
     fn name(&self) -> &str {
         self.inner.name()
     }
@@ -2317,8 +2368,8 @@ impl store_api::region_engine::RegionScanner for CountingScanner {
         self.inner.set_query_load_region_id(region_id);
     }
 
-    fn take_statistics_split(&mut self) -> Option<store_api::region_engine::StatisticsSplit> {
-        self.inner.take_statistics_split()
+    fn take_split(&mut self, kind: ScanSplitKind) -> Option<ScanSplit> {
+        self.inner.take_split(kind)
     }
 
     fn snapshot_sequence(&self) -> Option<store_api::storage::SequenceNumber> {
@@ -3728,5 +3779,987 @@ async fn test_metadata_aggr_append_mode_unfiltered_min_max_ts() {
             ScalarValue::TimestampMillisecond(Some(22_000), None),
         ]
     );
+    engine.stop().await.unwrap();
+}
+
+/// Term counts come from the native postings of fully covered SSTs; the
+/// memtable and other files are scanned with the full filter.
+#[tokio::test]
+async fn test_metadata_aggr_counts_term_postings() {
+    use api::v1::value::ValueData;
+    use datatypes::prelude::ConcreteDataType;
+    use datatypes::schema::{ColumnSchema, FulltextBackend, FulltextOptions};
+
+    use crate::test_util::{build_rows, flush_region, put_rows, rows_schema};
+
+    let mut env = TestEnv::new().await;
+    let listener = Arc::new(IndexBuildListener::default());
+    let config = MitoConfig {
+        experimental_metadata_aggr: true,
+        ..async_build_mode_config(true)
+    };
+    let engine = env
+        .create_engine_with(config, None, Some(listener.clone()), None)
+        .await;
+    let region_id = RegionId::new(1, 1);
+    env.get_schema_metadata_manager()
+        .register_region_table_info(
+            region_id.table_id(),
+            "term_count",
+            "greptime",
+            "public",
+            None,
+            env.get_kv_backend(),
+        )
+        .await;
+    let mut request = CreateRequestBuilder::new()
+        .insert_option("append_mode", "true")
+        .build();
+    request.column_metadatas[1].column_schema =
+        ColumnSchema::new("field_0", ConcreteDataType::string_datatype(), true);
+    request.column_metadatas[1]
+        .column_schema
+        .set_fulltext_options(&FulltextOptions {
+            enable: true,
+            backend: FulltextBackend::Tantivy,
+            ..Default::default()
+        })
+        .unwrap();
+    request.column_metadatas[0]
+        .column_schema
+        .set_inverted_index(true);
+    let schema = rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+
+    let texts = [
+        "ERROR disk full",
+        "error: terror",
+        "warn disk",
+        "error_code=7",
+        // Second SST.
+        "Error retry disk",
+        "terror",
+        "ok",
+        "error error",
+        // Memtable.
+        "error disk",
+        "fine",
+    ];
+    let put = async |start: usize, end: usize| {
+        let mut rows = build_rows(start, end);
+        for (row, text) in rows.iter_mut().zip(&texts[start..end]) {
+            row.values[1] = api::v1::Value {
+                value_data: Some(ValueData::StringValue(text.to_string())),
+            };
+        }
+        put_rows(
+            &engine,
+            region_id,
+            api::v1::Rows {
+                schema: schema.clone(),
+                rows,
+            },
+        )
+        .await;
+    };
+    put(0, 4).await;
+    flush_region(&engine, region_id, None).await;
+    put(4, 8).await;
+    flush_region(&engine, region_id, None).await;
+    listener.wait_finish(2).await;
+    put(8, 10).await;
+
+    let udf = matches_term_udf();
+    let term = |term: &str| udf.call(vec![lower().call(vec![col("field_0")]), lit(term)]);
+    let ts = |millis: i64| lit(ScalarValue::TimestampMillisecond(Some(millis), None));
+    // The test workers build index caches without pages, so the native blob
+    // is read through a cache configured like a datanode's.
+    let cache = Arc::new(
+        CacheManager::builder()
+            .index_metadata_size(1 << 20)
+            .index_content_size(1 << 20)
+            .index_content_page_size(64)
+            .puffin_metadata_size(1 << 20)
+            .build(),
+    );
+    let region = engine.get_region(region_id).unwrap();
+    let count = async |filters: Vec<Expr>, sql: &str| {
+        let request = ScanRequest {
+            filters,
+            metadata_aggr_hint: Some(MetadataAggrHint::row_count()),
+            ..Default::default()
+        };
+        let scanner = ScanRegion::new(
+            region.version(),
+            region.access_layer.clone(),
+            request.clone(),
+            CacheStrategy::EnableAll(cache.clone()),
+        )
+        .with_experimental_metadata_aggr(true)
+        .region_scanner()
+        .await
+        .unwrap();
+        let (plan, count) = sql_aggregate_on(scanner, request, sql).await;
+        let ScalarValue::Int64(Some(count)) = count else {
+            unreachable!()
+        };
+        (plan, count)
+    };
+    let error = "matches_term(lower(field_0), 'error')";
+
+    // Postings give 3 rows of the first SST and 2 of the second; the memtable
+    // adds one.
+    let (plan, rows) = count(
+        vec![term("error")],
+        &format!("SELECT count(*) FROM t WHERE {error}"),
+    )
+    .await;
+    assert!(plan.contains("PartialStatAggrExec: exact_rows=5"), "{plan}");
+    assert_eq!(rows, 6);
+
+    let (plan, rows) = count(
+        vec![term("error"), Expr::Not(Box::new(term("disk")))],
+        &format!(
+            "SELECT count(*) FROM t WHERE {error} AND NOT matches_term(lower(field_0), 'disk')"
+        ),
+    )
+    .await;
+    assert!(plan.contains("PartialStatAggrExec: exact_rows=3"), "{plan}");
+    assert_eq!(rows, 3);
+
+    let (plan, rows) = count(
+        vec![term("error"), term("disk")],
+        &format!("SELECT count(*) FROM t WHERE {error} AND matches_term(lower(field_0), 'disk')"),
+    )
+    .await;
+    assert!(plan.contains("PartialStatAggrExec: exact_rows=2"), "{plan}");
+    assert_eq!(rows, 3);
+
+    let (plan, rows) = count(
+        vec![term("missing")],
+        "SELECT count(*) FROM t WHERE matches_term(lower(field_0), 'missing')",
+    )
+    .await;
+    assert!(plan.contains("PartialStatAggrExec: exact_rows=0"), "{plan}");
+    assert_eq!(rows, 0);
+
+    // The time filter covers part of the second SST only, so every source is
+    // scanned.
+    let (plan, rows) = count(
+        vec![term("error"), col("ts").gt_eq(ts(5000))],
+        &format!("SELECT count(*) FROM t WHERE {error}"),
+    )
+    .await;
+    assert!(!plan.contains("PartialStatAggrExec"), "{plan}");
+    assert_eq!(rows, 2);
+
+    // A filter condition the scan request doesn't hold, a counted column, and
+    // a negation alone all keep the plain plan over every row.
+    for (filters, sql, expected) in [
+        (
+            vec![term("error")],
+            format!("SELECT count(*) FROM t WHERE {error} AND field_0 <> 'error error'"),
+            5,
+        ),
+        (
+            vec![term("error")],
+            format!("SELECT count(field_0) FROM t WHERE {error}"),
+            6,
+        ),
+        (
+            vec![Expr::Not(Box::new(term("error")))],
+            format!("SELECT count(*) FROM t WHERE NOT {error}"),
+            4,
+        ),
+    ] {
+        let (plan, rows) = count(filters, &sql).await;
+        assert!(!plan.contains("PartialStatAggrExec"), "{sql}: {plan}");
+        assert_eq!(rows, expected, "{sql}");
+    }
+
+    // With every source counted, the count is still only a split: the scan
+    // itself yields rows the filter drops, so it must not report the count as
+    // its row count.
+    flush_region(&engine, region_id, None).await;
+    listener.wait_finish(3).await;
+    let region = engine.get_region(region_id).unwrap();
+    let request = ScanRequest {
+        filters: vec![term("error")],
+        metadata_aggr_hint: Some(MetadataAggrHint::row_count()),
+        ..Default::default()
+    };
+    let scanner = ScanRegion::new(
+        region.version(),
+        region.access_layer.clone(),
+        request.clone(),
+        CacheStrategy::EnableAll(cache.clone()),
+    )
+    .with_experimental_metadata_aggr(true)
+    .region_scanner()
+    .await
+    .unwrap();
+    let exec = RegionScanExec::new(scanner, request, None).unwrap();
+    let stats = StatisticsContext::new()
+        .compute(&exec, &StatisticsArgs::new())
+        .unwrap();
+    assert!(!stats.num_rows.is_exact().unwrap_or(false), "{stats:?}");
+    let (plan, rows) = count(
+        vec![term("error")],
+        &format!("SELECT count(*) FROM t WHERE {error}"),
+    )
+    .await;
+    assert!(plan.contains("PartialStatAggrExec: exact_rows=6"), "{plan}");
+    assert_eq!(rows, 6);
+
+    // Selecting the rows for other columns reads the proven files without
+    // the text column.
+    let metadata = region.version().metadata.clone();
+    let text_id = metadata.column_by_name("field_0").unwrap().column_id;
+    let select_request = ScanRequest {
+        filters: vec![term("error")],
+        projection: Some(vec![
+            metadata.column_index_by_name("tag_0").unwrap(),
+            metadata.column_index_by_name("ts").unwrap(),
+        ]),
+        select_term_rows: true,
+        ..Default::default()
+    };
+    let scan_input = || async {
+        ScanRegion::new(
+            region.version(),
+            region.access_layer.clone(),
+            select_request.clone(),
+            CacheStrategy::EnableAll(cache.clone()),
+        )
+        .with_experimental_metadata_aggr(true)
+        .scan_input()
+        .await
+        .unwrap()
+    };
+    let input = scan_input().await;
+    let Some(ScanSplitPlan::TermRows(selection)) = input.split else {
+        unreachable!()
+    };
+    assert_eq!(selection.proven.files.len(), 3);
+    assert!(
+        !selection.proven.read_cols.column_ids().contains(&text_id),
+        "{:?}",
+        selection.proven.read_cols.column_ids()
+    );
+    let Some(FileRows::Proven(decision)) = &selection.proven.file_rows else {
+        unreachable!()
+    };
+    let mut proven_rows = 0;
+    for file in decision.files() {
+        proven_rows += decision.rows(file).await.unwrap().len();
+    }
+    assert_eq!(proven_rows, 6);
+    // The proven part has no predicate left, and its rows skip pages only
+    // with the offset index.
+    let range = selection
+        .proven
+        .prune_file(
+            &decision.files()[0],
+            PreFilterMode::All,
+            &mut ReaderMetrics::default(),
+        )
+        .await
+        .unwrap();
+    let context = range.context().unwrap();
+    assert!(
+        context
+            .reader_builder()
+            .parquet_metadata()
+            .offset_index()
+            .is_some()
+    );
+    // The rows a part reads depend on postings reads, not on the file
+    // metadata a fingerprint covers.
+    let whole = (
+        Timestamp::new_millisecond(i64::MIN),
+        Timestamp::new_millisecond(i64::MAX),
+    );
+    assert_eq!(
+        StreamContext::seq_scan_ctx(selection.proven).time_range_fingerprints(&[whole]),
+        vec![TimeRangeRows::Unknown]
+    );
+
+    // The tag index still prunes the proven rows by the other filters: "1a"
+    // sorts inside the keys of the first file but matches none of its rows.
+    let input = ScanRegion::new(
+        region.version(),
+        region.access_layer.clone(),
+        ScanRequest {
+            filters: vec![term("error"), col("tag_0").eq(lit("1a"))],
+            ..select_request.clone()
+        },
+        CacheStrategy::EnableAll(cache.clone()),
+    )
+    .with_experimental_metadata_aggr(true)
+    .scan_input()
+    .await
+    .unwrap();
+    let Some(ScanSplitPlan::TermRows(selection)) = input.split else {
+        unreachable!()
+    };
+    let file = selection
+        .proven
+        .files
+        .iter()
+        .min_by_key(|file| file.time_range().0)
+        .unwrap()
+        .clone();
+    let mut metrics = ReaderMetrics::default();
+    selection
+        .proven
+        .prune_file(&file, PreFilterMode::All, &mut metrics)
+        .await
+        .unwrap();
+    assert!(metrics.filter_metrics.rows_inverted_filtered > 0);
+
+    // An older sst-replace can leave manifest bounds the footer contradicts
+    // next to correct rebuilt postings. The Top-K reads such a file in full
+    // rather than trust its bounds.
+    let topk_request = ScanRequest {
+        select_term_rows: false,
+        time_topk: Some(TimeTopK {
+            fetch: 1,
+            descending: true,
+        }),
+        ..select_request.clone()
+    };
+    let mut input = scan_input().await;
+    // The first flush holds more than `fetch` proven rows.
+    let file = input
+        .files
+        .iter()
+        .min_by_key(|file| file.time_range().0)
+        .unwrap()
+        .clone();
+    let topk_select = async |input: &ScanInput, file: &FileHandle| {
+        let topk = TimeTopKRows::new(input, &topk_request).unwrap();
+        FileRows::TimeTopK(Arc::new(topk)).select(file).await
+    };
+    input.files = vec![file.clone()];
+    assert!(matches!(
+        topk_select(&input, &file).await,
+        FileSelection::Read { rows: Some(_), .. }
+    ));
+    let stale_keys = FileHandle::new_with_primary_key_range(
+        file.meta_ref().clone(),
+        file.file_purger(),
+        Some((Bytes::from_static(b"stale"), Bytes::from_static(b"stale"))),
+    );
+    let mut stale_meta = file.meta_ref().clone();
+    let (start, end) = stale_meta.time_range;
+    stale_meta.time_range = (start, Timestamp::new(end.value() + 1, end.unit()));
+    let stale_time = FileHandle::new(stale_meta, file.file_purger());
+    for stale in [stale_keys, stale_time] {
+        input.files = vec![stale.clone()];
+        assert!(matches!(
+            topk_select(&input, &stale).await,
+            FileSelection::Read { rows: None, .. }
+        ));
+    }
+
+    // The decision's footer read warms the metadata cache, so the proven part
+    // still downloads a file whose footer missed it.
+    let write_cache = env
+        .create_write_cache_from_path(
+            &env.data_home().join("refill").display().to_string(),
+            ReadableSize::mb(32),
+        )
+        .await;
+    let cold = Arc::new(
+        CacheManager::builder()
+            .sst_meta_cache_size(1 << 20)
+            .index_metadata_size(1 << 20)
+            .index_content_size(1 << 20)
+            .index_content_page_size(64)
+            .puffin_metadata_size(1 << 20)
+            .write_cache(Some(write_cache.clone()))
+            .build(),
+    );
+    let input = ScanRegion::new(
+        region.version(),
+        region.access_layer.clone(),
+        select_request.clone(),
+        CacheStrategy::EnableAll(cold),
+    )
+    .with_experimental_metadata_aggr(true)
+    .scan_input()
+    .await
+    .unwrap();
+    let Some(ScanSplitPlan::TermRows(selection)) = input.split else {
+        unreachable!()
+    };
+    selection
+        .proven
+        .prune_file(&file, PreFilterMode::All, &mut ReaderMetrics::default())
+        .await
+        .unwrap();
+    let key = IndexKey::new(region_id, file.file_id().file_id(), FileType::Parquet);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !write_cache.file_cache().contains_key(&key) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // A count over a time range that covers the third file and cuts the
+    // second counts the third from metadata and selects the rows of the
+    // second; neither part reads the third.
+    let request = ScanRequest {
+        filters: vec![term("error"), col("ts").gt_eq(ts(5000))],
+        projection: Some(vec![metadata.column_index_by_name("field_0").unwrap()]),
+        metadata_aggr_hint: Some(MetadataAggrHint::row_count()),
+        select_term_rows: true,
+        ..Default::default()
+    };
+    let scan_region = || {
+        crate::read::scan_region::ScanRegion::new(
+            region.version(),
+            region.access_layer.clone(),
+            request.clone(),
+            crate::cache::CacheStrategy::EnableAll(cache.clone()),
+        )
+        .with_experimental_metadata_aggr(true)
+    };
+    let input = scan_region().scan_input().await.unwrap();
+    let Some(ScanSplitPlan::Statistics(split)) = input.split else {
+        unreachable!()
+    };
+    assert_eq!(split.stats.exact_rows, Some(1));
+    let [remaining] = split.remaining_file_indices[..] else {
+        unreachable!("{:?}", split.remaining_file_indices)
+    };
+    let selection = split.term_selection.unwrap();
+    let file_id = |file: &crate::sst::file::FileHandle| file.file_id();
+    assert_eq!(
+        selection
+            .proven
+            .files
+            .iter()
+            .map(file_id)
+            .collect::<Vec<_>>(),
+        vec![input.files[remaining].file_id()]
+    );
+    assert_eq!(
+        selection
+            .residual
+            .files
+            .iter()
+            .map(file_id)
+            .collect::<Vec<_>>(),
+        vec![input.files[remaining].file_id()]
+    );
+
+    // The unordered scan hands the selection to its residual scan.
+    let mut scanner = scan_region().region_scanner().await.unwrap();
+    assert_eq!(scanner.name(), "UnorderedScan");
+    let mut residual = scanner.take_statistics_split().unwrap().residual;
+    assert!(residual.take_split(ScanSplitKind::TermRows).is_some());
+}
+
+/// A file whose postings fail to read once stays residual for the whole scan,
+/// so the parts never both read it or both skip it; the union still returns
+/// every matching row, and a proven file's text column is never fetched.
+#[tokio::test]
+async fn test_term_selection_keeps_failed_file_residual() {
+    use api::v1::value::ValueData;
+    use datatypes::prelude::ConcreteDataType;
+    use datatypes::schema::{ColumnSchema, FulltextBackend, FulltextOptions};
+    use object_store::layers::mock;
+
+    use crate::test_util::{build_rows, flush_region, put_rows, rows_schema};
+
+    struct FailingReader;
+    impl mock::Read for FailingReader {
+        async fn read(
+            &self,
+            _: mock::BytesRange,
+        ) -> object_store::Result<(mock::RpRead, object_store::Buffer)> {
+            Err(mock::Error::new(mock::ErrorKind::Unexpected, "injected"))
+        }
+
+        async fn open(
+            &self,
+            _: mock::BytesRange,
+        ) -> object_store::Result<(mock::RpRead, Box<dyn mock::ReadStreamDyn>)> {
+            Err(mock::Error::new(mock::ErrorKind::Unexpected, "injected"))
+        }
+    }
+
+    struct RecordingReader {
+        inner: mock::Reader,
+        path: String,
+        reads: Arc<Mutex<Vec<(String, mock::BytesRange)>>>,
+    }
+    impl mock::Read for RecordingReader {
+        async fn read(
+            &self,
+            range: mock::BytesRange,
+        ) -> object_store::Result<(mock::RpRead, object_store::Buffer)> {
+            self.reads.lock().unwrap().push((self.path.clone(), range));
+            self.inner.read(range).await
+        }
+
+        async fn open(
+            &self,
+            range: mock::BytesRange,
+        ) -> object_store::Result<(mock::RpRead, Box<dyn mock::ReadStreamDyn>)> {
+            self.reads.lock().unwrap().push((self.path.clone(), range));
+            self.inner.open(range).await
+        }
+    }
+
+    // The next read of this file's index fails; later reads succeed.
+    let fail_next: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let armed = fail_next.clone();
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let recorded = reads.clone();
+    let layer = MockLayerBuilder::default()
+        .reader_factory(Arc::new(move |path, _, inner| {
+            if path.ends_with(".parquet") {
+                return Box::new(RecordingReader {
+                    inner,
+                    path: path.to_string(),
+                    reads: recorded.clone(),
+                });
+            }
+            let mut armed = armed.lock().unwrap();
+            if path.ends_with(".puffin")
+                && armed
+                    .as_ref()
+                    .is_some_and(|file_id| path.contains(file_id.as_str()))
+            {
+                *armed = None;
+                return Box::new(FailingReader);
+            }
+            inner
+        }))
+        .build()
+        .unwrap();
+    let mut env = TestEnv::new().await.with_mock_layer(layer);
+    let listener = Arc::new(IndexBuildListener::default());
+    let config = MitoConfig {
+        experimental_metadata_aggr: true,
+        ..async_build_mode_config(true)
+    };
+    let engine = env
+        .create_engine_with(config, None, Some(listener.clone()), None)
+        .await;
+    let region_id = RegionId::new(1, 1);
+    env.get_schema_metadata_manager()
+        .register_region_table_info(
+            region_id.table_id(),
+            "term_select",
+            "greptime",
+            "public",
+            None,
+            env.get_kv_backend(),
+        )
+        .await;
+    let mut request = CreateRequestBuilder::new()
+        .insert_option("append_mode", "true")
+        .build();
+    request.column_metadatas[1].column_schema =
+        ColumnSchema::new("field_0", ConcreteDataType::string_datatype(), true);
+    request.column_metadatas[1]
+        .column_schema
+        .set_fulltext_options(&FulltextOptions {
+            enable: true,
+            backend: FulltextBackend::Tantivy,
+            ..Default::default()
+        })
+        .unwrap();
+    let schema = rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    let texts = [
+        "error one",
+        "fine",
+        "error two",
+        "Error three",
+        "ok",
+        "error",
+    ];
+    // Text chunks far above the parquet reader's 512 KiB merge gap, so a read
+    // that skips the text column does not fetch its bytes as filler.
+    let mut seed = 1u64;
+    let mut filler = || {
+        (0..400 * 1024)
+            .map(|_| {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                char::from(b'a' + (seed >> 59) as u8)
+            })
+            .collect::<String>()
+    };
+    for (start, end) in [(0, 3), (3, 6)] {
+        let mut rows = build_rows(start, end);
+        for (row, text) in rows.iter_mut().zip(&texts[start..end]) {
+            row.values[1] = api::v1::Value {
+                value_data: Some(ValueData::StringValue(format!("{text} {}", filler()))),
+            };
+        }
+        put_rows(
+            &engine,
+            region_id,
+            api::v1::Rows {
+                schema: schema.clone(),
+                rows,
+            },
+        )
+        .await;
+        flush_region(&engine, region_id, None).await;
+    }
+    listener.wait_finish(2).await;
+
+    let region = engine.get_region(region_id).unwrap();
+    let mut files: Vec<_> = region
+        .version()
+        .ssts
+        .levels()
+        .iter()
+        .flat_map(|level| level.files())
+        .cloned()
+        .collect();
+    files.sort_by_key(|file| file.time_range().0);
+    let failed = files[0].file_id().file_id().to_string();
+    let term = matches_term_udf().call(vec![lower().call(vec![col("field_0")]), lit("error")]);
+    let metadata = region.version().metadata.clone();
+    let request = ScanRequest {
+        filters: vec![term],
+        projection: Some(vec![
+            metadata.column_index_by_name("field_0").unwrap(),
+            metadata.column_index_by_name("ts").unwrap(),
+        ]),
+        select_term_rows: true,
+        ..Default::default()
+    };
+    let scan_region = |request: &ScanRequest| {
+        // A cold cache so every decision reads the index files.
+        let cache = Arc::new(
+            CacheManager::builder()
+                .index_metadata_size(1 << 20)
+                .index_content_size(1 << 20)
+                .index_content_page_size(64)
+                .puffin_metadata_size(1 << 20)
+                .build(),
+        );
+        ScanRegion::new(
+            region.version(),
+            region.access_layer.clone(),
+            request.clone(),
+            CacheStrategy::EnableAll(cache),
+        )
+        .with_experimental_metadata_aggr(true)
+    };
+
+    let input = scan_region(&request).scan_input().await.unwrap();
+    let Some(ScanSplitPlan::TermRows(selection)) = input.split else {
+        unreachable!()
+    };
+    let Some(FileRows::Proven(decision)) = &selection.proven.file_rows else {
+        unreachable!()
+    };
+    *fail_next.lock().unwrap() = Some(failed.clone());
+    assert!(decision.rows(&files[0]).await.is_none());
+    assert!(fail_next.lock().unwrap().is_none());
+    assert_eq!(decision.rows(&files[1]).await.unwrap().len(), 2);
+    // The index reads now, but the decision stands.
+    assert!(decision.rows(&files[0]).await.is_none());
+
+    *fail_next.lock().unwrap() = Some(failed);
+    reads.lock().unwrap().clear();
+    let scanner = scan_region(&request).region_scanner().await.unwrap();
+    let plan = Arc::new(RegionScanExec::new(scanner, request.clone(), None).unwrap());
+    let ctx = count_context();
+    ctx.register_table("t", Arc::new(CountTable { plan }))
+        .unwrap();
+    let plan = ctx
+        .sql("SELECT ts FROM t WHERE matches_term(lower(field_0), 'error') ORDER BY ts")
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    let text = displayable(plan.as_ref()).indent(true).to_string();
+    assert!(text.contains("UnionExec"), "{text}");
+    // An append-mode scan keeps the unordered scanner for both parts.
+    assert_eq!(text.matches("UnorderedScan:").count(), 2, "{text}");
+    let batches = collect(plan, ctx.task_ctx()).await.unwrap();
+    assert!(fail_next.lock().unwrap().is_none());
+    let ts: Vec<_> = batches
+        .iter()
+        .flat_map(|batch| {
+            (0..batch.num_rows())
+                .map(|row| ScalarValue::try_from_array(batch.column(0), row).unwrap())
+        })
+        .collect();
+    let expected: Vec<_> = [0, 2, 3, 5]
+        .into_iter()
+        .map(|i| ScalarValue::TimestampMillisecond(Some(i * 1000), None))
+        .collect();
+    assert_eq!(ts, expected);
+
+    // Bytes of a file's `field_0` chunks fetched outside the footer prefetch,
+    // which reads a fixed 64 KiB tail and may cover the text chunk's end.
+    let store = region.access_layer.object_store().clone();
+    let reads = reads.lock().unwrap().clone();
+    let text_reads = async |file: &FileHandle| {
+        let file_id = file.file_id().file_id().to_string();
+        let file_reads: Vec<_> = reads
+            .iter()
+            .filter(|(path, _)| path.contains(file_id.as_str()))
+            .collect();
+        assert!(!file_reads.is_empty(), "no reads of {file_id}");
+        let bytes = store.read(&file_reads[0].0).await.unwrap().to_bytes();
+        let footer = ParquetMetaDataReader::new()
+            .parse_and_finish(&bytes)
+            .unwrap();
+        let column = footer
+            .file_metadata()
+            .schema_descr()
+            .columns()
+            .iter()
+            .position(|column| column.name() == "field_0")
+            .unwrap();
+        let text: Vec<_> = footer
+            .row_groups()
+            .iter()
+            .map(|row_group| {
+                let (start, len) = row_group.column(column).byte_range();
+                assert!(len > 512 * 1024);
+                start..start + len
+            })
+            .collect();
+        let file_len = bytes.len() as u64;
+        let text_bytes = |range: &mock::BytesRange| {
+            let end = range.size().map_or(file_len, |size| range.offset() + size);
+            text.iter()
+                .map(|text| {
+                    end.min(text.end)
+                        .saturating_sub(range.offset().max(text.start))
+                })
+                .sum::<u64>()
+        };
+        let footer_start = file_len.saturating_sub(64 * 1024);
+        let fetched = |range: &mock::BytesRange| {
+            let footer = range.offset() == footer_start
+                && range
+                    .size()
+                    .is_none_or(|size| footer_start + size == file_len);
+            if footer { 0 } else { text_bytes(range) }
+        };
+        // Whole-file and open-ended reads still count.
+        assert!(fetched(&mock::BytesRange::new(0, None)) > 0);
+        assert!(fetched(&mock::BytesRange::new(text[0].start, None)) > 0);
+        file_reads
+            .iter()
+            .map(|(_, range)| fetched(range))
+            .sum::<u64>()
+    };
+    assert!(text_reads(&files[0]).await > 0);
+    assert_eq!(text_reads(&files[1]).await, 0);
+
+    // A file whose postings failed to count is left to the residual scan
+    // without trying its postings again.
+    *fail_next.lock().unwrap() = Some(files[1].file_id().file_id().to_string());
+    let count_request = ScanRequest {
+        metadata_aggr_hint: Some(MetadataAggrHint::row_count()),
+        ..request.clone()
+    };
+    let input = scan_region(&count_request).scan_input().await.unwrap();
+    assert!(fail_next.lock().unwrap().is_none());
+    let Some(ScanSplitPlan::Statistics(split)) = input.split else {
+        unreachable!()
+    };
+    assert_eq!(split.stats.exact_rows, Some(2));
+    let [uncounted] = split.uncounted_file_indices[..] else {
+        unreachable!("{:?}", split.uncounted_file_indices)
+    };
+    assert_eq!(input.files[uncounted].file_id(), files[1].file_id());
+    assert_eq!(split.remaining_file_indices, [uncounted]);
+    assert!(split.term_selection.is_none());
+
+    // The same holds when no file is counted and the scan has no split.
+    *fail_next.lock().unwrap() = Some(files[1].file_id().file_id().to_string());
+    let count_request = ScanRequest {
+        filters: vec![
+            count_request.filters[0].clone(),
+            col("ts").gt_eq(lit(ScalarValue::TimestampMillisecond(Some(3000), None))),
+        ],
+        ..count_request
+    };
+    let input = scan_region(&count_request).scan_input().await.unwrap();
+    assert!(fail_next.lock().unwrap().is_none());
+    assert!(input.split.is_none());
+}
+
+/// A covered SST without native postings is scanned with the full filter next to
+/// one counted from its postings.
+#[tokio::test]
+async fn test_metadata_aggr_scans_sst_without_term_postings() {
+    use api::v1::value::ValueData;
+    use datatypes::prelude::ConcreteDataType;
+    use datatypes::schema::{ColumnSchema, FulltextBackend, FulltextOptions};
+    use store_api::region_request::RegionBuildIndexRequest;
+
+    use crate::test_util::{build_rows, flush_region, put_rows, rows_schema};
+
+    let mut env = TestEnv::new().await;
+    let listener = Arc::new(IndexBuildListener::default());
+    // Flushes build no index; only an explicit build does.
+    let config = MitoConfig {
+        experimental_metadata_aggr: true,
+        ..async_build_mode_config(false)
+    };
+    let engine = env
+        .create_engine_with(config, None, Some(listener.clone()), None)
+        .await;
+    let region_id = RegionId::new(1, 1);
+    env.get_schema_metadata_manager()
+        .register_region_table_info(
+            region_id.table_id(),
+            "term_count_mixed",
+            "greptime",
+            "public",
+            None,
+            env.get_kv_backend(),
+        )
+        .await;
+    let mut request = CreateRequestBuilder::new()
+        .insert_option("append_mode", "true")
+        .build();
+    request.column_metadatas[1].column_schema =
+        ColumnSchema::new("field_0", ConcreteDataType::string_datatype(), true);
+    request.column_metadatas[1]
+        .column_schema
+        .set_fulltext_options(&FulltextOptions {
+            enable: true,
+            backend: FulltextBackend::Tantivy,
+            ..Default::default()
+        })
+        .unwrap();
+    let schema = rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+
+    let texts = [
+        // Indexed SST: 3 matches.
+        "ERROR disk full",
+        "error: terror",
+        "warn disk",
+        "error_code=7",
+        // SST without an index: 2 matches.
+        "Error retry disk",
+        "terror",
+        "ok",
+        "error error",
+        // Memtable: 1 match.
+        "error disk",
+        "fine",
+    ];
+    let put = async |start: usize, end: usize| {
+        let mut rows = build_rows(start, end);
+        for (row, text) in rows.iter_mut().zip(&texts[start..end]) {
+            row.values[1] = api::v1::Value {
+                value_data: Some(ValueData::StringValue(text.to_string())),
+            };
+        }
+        put_rows(
+            &engine,
+            region_id,
+            api::v1::Rows {
+                schema: schema.clone(),
+                rows,
+            },
+        )
+        .await;
+    };
+    let udf = matches_term_udf();
+    let request = ScanRequest {
+        filters: vec![udf.call(vec![lower().call(vec![col("field_0")]), lit("error")])],
+        metadata_aggr_hint: Some(MetadataAggrHint::row_count()),
+        ..Default::default()
+    };
+    let scan_region = |region: &crate::region::MitoRegionRef| {
+        ScanRegion::new(
+            region.version(),
+            region.access_layer.clone(),
+            request.clone(),
+            CacheStrategy::Disabled,
+        )
+        .with_experimental_metadata_aggr(true)
+    };
+
+    put(0, 4).await;
+    flush_region(&engine, region_id, None).await;
+    // Without postings to split the count, the scan stays unordered.
+    let region = engine.get_region(region_id).unwrap();
+    assert!(matches!(
+        scan_region(&region).scanner().await.unwrap(),
+        crate::read::scan_region::Scanner::Unordered(_)
+    ));
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::BuildIndex(RegionBuildIndexRequest::default()),
+        )
+        .await
+        .unwrap();
+    listener.wait_finish(1).await;
+    put(4, 8).await;
+    flush_region(&engine, region_id, None).await;
+    put(8, 10).await;
+
+    let region = engine.get_region(region_id).unwrap();
+    let files = region.all_manifest_files().await.0;
+    assert_eq!(files.len(), 2);
+    assert_eq!(
+        files.iter().filter(|file| file.index_file_size > 0).count(),
+        1
+    );
+
+    let cache = Arc::new(
+        CacheManager::builder()
+            .index_metadata_size(1 << 20)
+            .index_content_size(1 << 20)
+            .index_content_page_size(64)
+            .puffin_metadata_size(1 << 20)
+            .build(),
+    );
+    let scanner = ScanRegion::new(
+        region.version(),
+        region.access_layer.clone(),
+        request.clone(),
+        CacheStrategy::EnableAll(cache),
+    )
+    .with_experimental_metadata_aggr(true)
+    .region_scanner()
+    .await
+    .unwrap();
+    // A split keeps the unordered scan, which has no limit on the files a
+    // range reads at once.
+    assert_eq!(scanner.name(), "UnorderedScan");
+    let (plan, count) = sql_aggregate_on(
+        scanner,
+        request,
+        "SELECT count(*) FROM t WHERE matches_term(lower(field_0), 'error')",
+    )
+    .await;
+    assert!(plan.contains("PartialStatAggrExec: exact_rows=3"), "{plan}");
+    assert_eq!(count, ScalarValue::Int64(Some(6)));
     engine.stop().await.unwrap();
 }

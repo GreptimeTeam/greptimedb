@@ -15,6 +15,7 @@ INSERT INTO json2_fulltext_bloom VALUES
     (6, '{"nested":{"message":""}}', '');
 ADMIN FLUSH_TABLE('json2_fulltext_bloom');
 SELECT ts FROM json2_fulltext_bloom WHERE matches_term(attrs.nested.message, 'error') ORDER BY ts;
+SELECT ts FROM json2_fulltext_bloom WHERE matches_term(attrs.nested.message::STRING, 'error') ORDER BY ts;
 SELECT ts FROM json2_fulltext_bloom WHERE matches_term(ordinary, 'error') ORDER BY ts;
 -- Combine fulltext predicates with inverted/skipping equality predicates.
 SELECT ts FROM json2_fulltext_bloom WHERE matches_term(attrs.nested.message, 'error') AND attrs.nested.message = 'error timeout' ORDER BY ts;
@@ -44,6 +45,26 @@ SELECT ts FROM json2_fulltext_bloom WHERE ordinary LIKE '%error timeout%' ORDER 
 -- SQLNESS REPLACE "index_size":\d+ "index_size":REDACTED
 -- SQLNESS REPLACE "max_part_range":\s*\{[^}]*\} "max_part_range":REDACTED
 EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_fulltext_bloom WHERE matches_term(attrs.nested.message, 'absenttoken');
+
+-- A STRING cast on a STRING-hinted path keeps the index.
+-- SQLNESS REPLACE "metrics_per_partition":.*("rows_fulltext_filtered":\d+).*metrics= "metrics_per_partition":{$1} metrics=
+-- SQLNESS REPLACE "metrics_per_partition":\s*\[.*metrics= "metrics_per_partition":REDACTED metrics=
+-- SQLNESS REPLACE (metrics=\{.*\}) metrics=REDACTED
+-- SQLNESS REPLACE (metrics=\[[^\]]*\]) metrics=REDACTED
+-- SQLNESS REPLACE (RoundRobinBatch.*) REDACTED
+-- SQLNESS REPLACE (-+) -
+-- SQLNESS REPLACE (\s\s+) _
+-- SQLNESS REPLACE "(file_id|time_range_start|time_range_end)":"[^"]+" "$1":"REDACTED"
+-- SQLNESS REPLACE ("[a-z_]+":"[0-9\.]+(ns|us|µs|ms|s)") "DURATION": REDACTED
+-- SQLNESS REPLACE "(size|flat_format)":\s*(\d+|true|false) "$1":REDACTED
+-- SQLNESS REPLACE ,\s*filter=.*?metrics=  metrics=
+-- SQLNESS REPLACE Total\s+rows:\s+\d+ Total rows: REDACTED
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE region=\d+\(\d+,\s+\d+\) region=REDACTED
+-- SQLNESS REPLACE ,\s"dyn_filters":\s\[.* REDACTED
+-- SQLNESS REPLACE "index_size":\d+ "index_size":REDACTED
+-- SQLNESS REPLACE "max_part_range":\s*\{[^}]*\} "max_part_range":REDACTED
+EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_fulltext_bloom WHERE matches_term(attrs.nested.message::STRING, 'absenttoken');
 
 -- SQLNESS REPLACE "metrics_per_partition":.*("rows_fulltext_filtered":\d+).*metrics= "metrics_per_partition":{$1} metrics=
 -- SQLNESS REPLACE "metrics_per_partition":\s*\[.*metrics= "metrics_per_partition":REDACTED metrics=
@@ -114,7 +135,7 @@ SELECT ts FROM json2_fulltext_tantivy WHERE matches(json_get(attrs, '$."nested.m
 SELECT ts FROM json2_fulltext_tantivy WHERE attrs.nested.message IS NULL ORDER BY ts;
 SELECT ts FROM json2_fulltext_tantivy WHERE matches(attrs.nested.message, 'error') OR matches(json_get(attrs, '$."nested.message"'), 'error') ORDER BY ts;
 
--- Tantivy blobs are not read, so no row is pruned here.
+-- No row holds the token, so the native index prunes every row.
 -- SQLNESS REPLACE "metrics_per_partition":.*("rows_fulltext_filtered":\d+).*metrics= "metrics_per_partition":{$1} metrics=
 -- SQLNESS REPLACE "metrics_per_partition":\s*\[.*metrics= "metrics_per_partition":REDACTED metrics=
 -- SQLNESS REPLACE (metrics=\{.*\}) metrics=REDACTED

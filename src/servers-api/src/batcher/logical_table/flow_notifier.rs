@@ -12,20 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#[cfg(test)]
-use common_meta::cache::TableFlownodeSetCacheRef;
-#[cfg(test)]
-use common_meta::node_manager::NodeManagerRef;
 use common_telemetry::error;
 use datatypes::timestamp::append_timestamps;
 
 use crate::batcher::flow_notifier::FlowNotifier;
-#[cfg(test)]
-use crate::batcher::flow_notifier::start_flow_notification_worker;
 use crate::batcher::flow_sender::FlowNotification;
 use crate::batcher::logical_table::batch_convert::TableBatch;
-#[cfg(test)]
-use crate::metrics::FLOW_NOTIFICATION_DROPPED;
 
 pub(in crate::batcher::logical_table) fn extract_timestamps(table_batch: &TableBatch) -> Vec<i64> {
     let mut timestamps = Vec::with_capacity(table_batch.row_count);
@@ -59,21 +51,6 @@ pub(in crate::batcher::logical_table) fn enqueue_flow_notifications(
 }
 
 #[cfg(test)]
-pub(in crate::batcher::logical_table) fn notify_flow_dirty_windows_after_flush(
-    table_batches: Vec<TableBatch>,
-    table_flownode_set_cache: TableFlownodeSetCacheRef,
-    node_manager: NodeManagerRef,
-) {
-    let (tx, rx) = FlowNotifier::try_new(
-        table_batches.len().max(1),
-        FLOW_NOTIFICATION_DROPPED.clone(),
-    )
-    .unwrap();
-    start_flow_notification_worker(rx, table_flownode_set_cache, node_manager);
-    enqueue_flow_notifications(table_batches, &tx);
-}
-
-#[cfg(test)]
 mod tests {
     use std::any::Any;
     use std::sync::{Arc, Mutex};
@@ -81,7 +58,7 @@ mod tests {
 
     use api::v1::meta::Peer;
     use async_trait::async_trait;
-    use common_meta::cache::new_table_flownode_set_cache;
+    use common_meta::cache::{TableFlownodeSetCacheRef, new_table_flownode_set_cache};
     use common_meta::error::Result as MetaResult;
     use common_meta::instruction::{CacheIdent, CreateFlow};
     use common_meta::kv_backend::{KvBackend, TxnService};
@@ -94,12 +71,28 @@ mod tests {
     use moka::future::CacheBuilder;
     use tokio::sync::{Notify, mpsc, oneshot};
 
+    use crate::batcher::flow_notifier::{FlowNotifier, start_flow_notification_worker};
     use crate::batcher::logical_table::batch_convert::TableBatch;
-    use crate::batcher::logical_table::flow_notifier::notify_flow_dirty_windows_after_flush;
+    use crate::batcher::logical_table::flow_notifier::enqueue_flow_notifications;
     use crate::batcher::logical_table::test_util::{
         FlowNotificationMockNodeManager, RecordingFlownode, mock_aligned_tag_batch,
     };
     use crate::batcher::test_util::mock_table_flownode_cache;
+    use crate::metrics::FLOW_NOTIFICATION_DROPPED;
+
+    fn notify_flow_dirty_windows_after_flush(
+        table_batches: Vec<TableBatch>,
+        table_flownode_set_cache: TableFlownodeSetCacheRef,
+        node_manager: NodeManagerRef,
+    ) {
+        let (tx, rx) = FlowNotifier::try_new(
+            table_batches.len().max(1),
+            FLOW_NOTIFICATION_DROPPED.clone(),
+        )
+        .unwrap();
+        start_flow_notification_worker(rx, table_flownode_set_cache, node_manager);
+        enqueue_flow_notifications(table_batches, &tx);
+    }
 
     #[tokio::test]
     async fn test_flow_notifications_do_not_block_on_previous_table_cache_lookup() {

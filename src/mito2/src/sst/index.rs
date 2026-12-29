@@ -92,6 +92,7 @@ use crate::sst::file_purger::FilePurgerRef;
 use crate::sst::index::bloom_filter::creator::BloomFilterIndexer;
 #[cfg(test)]
 use crate::sst::index::fulltext_index::FULLTEXT_BLOOM_VERSION;
+use crate::sst::index::fulltext_index::FULLTEXT_NATIVE_VERSION;
 use crate::sst::index::handler::SkippedJsonPaths;
 use crate::sst::index::intermediate::IntermediateManager;
 #[cfg(feature = "testing")]
@@ -161,7 +162,7 @@ pub(crate) fn trigger_index_background_download(
             file_id.file_id(),
             FileType::Puffin(file_id.version),
         );
-        let remote_path = path_factory.build_index_file_path(file_id.file_id);
+        let remote_path = path_factory.build_index_file_path_with_version(*file_id);
         file_cache.maybe_download_background(
             index_key,
             remote_path,
@@ -178,16 +179,18 @@ pub struct CompletedEntry {
     pub target: IndexTarget,
     /// Registered index identity.
     pub kind: crate::sst::index::kind::IndexKind,
-    /// Fulltext bloom version published in column metadata. Extension format
+    /// Fulltext index format version published in column metadata. Extension format
     /// versions belong to their Puffin blob properties and are not published here.
     pub format_version: u32,
+    /// Whether the fulltext index records term positions.
+    pub fulltext_positions: bool,
 }
 
 impl CompletedEntry {
     fn fulltext_bloom_version(&self) -> Result<u8> {
         u8::try_from(self.format_version).map_err(|_| {
             InvalidConfigSnafu {
-                reason: format!("fulltext bloom version {} exceeds u8", self.format_version),
+                reason: format!("fulltext index version {} exceeds u8", self.format_version),
             }
             .build()
         })
@@ -207,8 +210,8 @@ impl CompletedEntry {
     }
 }
 
-/// Completed indexes and skipped JSON paths published together for one SST.
-/// A rebuild that only records skips produces no Puffin file.
+/// Completed indexes and skipped targets published together for one SST.
+/// Output that only records skips has no Puffin file.
 #[derive(Debug, Clone, Default)]
 pub struct IndexOutput {
     /// Size of the file.
@@ -217,7 +220,8 @@ pub struct IndexOutput {
     pub version: u64,
     /// Successfully written column indexes.
     pub entries: Vec<CompletedEntry>,
-    /// Configured JSON path indexes unsupported by this SST during rebuild.
+    /// Configured indexes this SST does not have: JSON paths it does not support,
+    /// and whole-column native full-text targets over the native index limits.
     pub json_path_index_skips: Vec<JsonPathIndexSkip>,
     /// Whether this build created the Puffin object, even if closing it failed.
     ///
@@ -272,6 +276,7 @@ impl IndexOutput {
                 }
                 if kind == IndexType::FulltextIndex {
                     metadata.fulltext_bloom_version = entry.fulltext_bloom_version()?;
+                    metadata.fulltext_positions = entry.fulltext_positions;
                 }
             }
         }
@@ -297,6 +302,8 @@ pub struct Indexer {
     failure: Option<Arc<Error>>,
     /// Optional index kinds dropped by the operation's resource policy.
     discarded: Vec<kind::IndexKind>,
+    /// Targets a finished creator dropped while its other targets were written.
+    skipped: Vec<(kind::IndexKind, IndexTarget)>,
 }
 
 impl Indexer {
@@ -1176,21 +1183,12 @@ impl IndexBuildTask {
         // path, abort before publishing to keep the old Puffin. The manifest retains its
         // previous skip list, so any newly discovered skips are discarded with this build.
         if !skipped.is_empty()
-            && matches!(self.reason, IndexBuildType::Flush | IndexBuildType::Compact)
+            && let Some(kind) = self.omitted_existing_kind()
         {
-            for kind in [IndexKind::Inverted, IndexKind::Fulltext, IndexKind::Bloom] {
-                if !plan
-                    .planned()
-                    .iter()
-                    .any(|plan| plan.kinds().contains(&kind))
-                    && self.source_has_index(kind)
-                {
-                    return Ok(ControlFlow::Break(self.aborted(&format!(
-                        "Background plan omits existing {}",
-                        kind.as_str()
-                    ))));
-                }
-            }
+            return Ok(ControlFlow::Break(self.aborted(&format!(
+                "Background plan omits existing {}",
+                kind.as_str()
+            ))));
         }
         let mut indexer = self
             .indexer_builder
@@ -1269,12 +1267,22 @@ impl IndexBuildTask {
                 region_id: self.region_id,
             });
         }
+        // Publish this rebuild's skips alongside the built indexes so the manifest
+        // replaces both parts of the previous generation together.
+        output.json_path_index_skips.extend(json_path_index_skips);
         if output.file_size == 0 {
-            return Ok(ControlFlow::Break(self.aborted("No index was created")));
+            if output.json_path_index_skips.is_empty() {
+                return Ok(ControlFlow::Break(self.aborted("No index was created")));
+            }
+            let source = &self.source.file_meta;
+            if !source.exists_index()
+                && source.json_path_index_skips == output.json_path_index_skips
+            {
+                return Ok(ControlFlow::Break(
+                    self.aborted("Index is already up to date"),
+                ));
+            }
         }
-        // Creators only report built indexes. Publish this rebuild's skips alongside them
-        // so the manifest replaces both parts of the previous generation together.
-        output.json_path_index_skips = json_path_index_skips;
         Ok(ControlFlow::Continue((indexer, output)))
     }
 
@@ -1292,6 +1300,34 @@ impl IndexBuildTask {
     /// A budget skip may omit a new kind, but must not erase an existing one.
     fn check_rebuild_indexer(&self, indexer: &Indexer) -> Result<(), Arc<Error>> {
         indexer.check_success()?;
+        if let Some((kind, target)) = indexer
+            .skipped
+            .iter()
+            .find(|(kind, target)| self.source_has_target(*kind, target))
+        {
+            warn!(
+                "Preserving previous index generation after skipping an indexed target, region_id: {}, file_id: {}, kind: {}, target: {:?}",
+                self.region_id,
+                self.source.file_meta.file_id,
+                kind.as_str(),
+                target
+            );
+            return Err(Arc::new(OperateAbortedIndexSnafu.build()));
+        }
+        // Like a JSON path skip at plan time, a creator's skip must not retire a
+        // kind the plan omits. The manifest does not record JSON path skips, so
+        // check the creators' list.
+        if !indexer.skipped.is_empty()
+            && let Some(kind) = self.omitted_existing_kind()
+        {
+            warn!(
+                "Preserving previous index generation after a skip, background plan omits existing {}, region_id: {}, file_id: {}",
+                kind.as_str(),
+                self.region_id,
+                self.source.file_meta.file_id
+            );
+            return Err(Arc::new(OperateAbortedIndexSnafu.build()));
+        }
         if indexer
             .discarded()
             .iter()
@@ -1306,6 +1342,54 @@ impl IndexBuildTask {
             return Err(Arc::new(OperateAbortedIndexSnafu.build()));
         }
         Ok(())
+    }
+
+    fn source_has_target(&self, kind: IndexKind, target: &IndexTarget) -> bool {
+        let source = &self.source.file_meta;
+        let index_type = kind.index_type();
+        let (column_id, json_path) = match target {
+            IndexTarget::ColumnId(id) => (*id, None),
+            IndexTarget::JsonPath(path) => (path.column_id(), Some(path.path())),
+        };
+        // Only the native fulltext creator skips targets, and queries read a native
+        // target only from a native blob. A legacy Tantivy or a Bloom generation of the
+        // target is unusable, so the rebuild records the skip instead of keeping it.
+        if kind == IndexKind::Fulltext {
+            return source.indexes.iter().any(|index| {
+                index.column_id == column_id
+                    && index.json_path.as_deref() == json_path
+                    && index.created_indexes.contains(&index_type)
+                    && index.fulltext_bloom_version == FULLTEXT_NATIVE_VERSION
+            });
+        }
+        let has_descriptors = source
+            .indexes
+            .iter()
+            .any(|index| index.created_indexes.contains(&index_type));
+        // Legacy file-level descriptors do not identify individual targets.
+        (!has_descriptors && source.available_indexes.contains(&index_type))
+            || source.indexes.iter().any(|index| {
+                index.column_id == column_id
+                    && index.json_path.as_deref() == json_path
+                    && index.created_indexes.contains(&index_type)
+            })
+    }
+
+    /// A built-in kind the source has but this background plan does not build.
+    fn omitted_existing_kind(&self) -> Option<IndexKind> {
+        if !matches!(self.reason, IndexBuildType::Flush | IndexBuildType::Compact) {
+            return None;
+        }
+        let plan = self.indexer_builder.plan();
+        [IndexKind::Inverted, IndexKind::Fulltext, IndexKind::Bloom]
+            .into_iter()
+            .find(|kind| {
+                !plan
+                    .planned()
+                    .iter()
+                    .any(|plan| plan.kinds().contains(kind))
+                    && self.source_has_index(*kind)
+            })
     }
 
     fn source_has_index(&self, kind: IndexKind) -> bool {
@@ -1490,6 +1574,7 @@ impl IndexBuildTask {
                     UploadOptions {
                         op_type: OperationType::Compact,
                         write_buffer_size: crate::sst::DEFAULT_WRITE_BUFFER_SIZE,
+                        expected_size: None,
                     },
                 )
                 .await
@@ -1983,7 +2068,7 @@ mod tests {
     use crate::config::{FulltextIndexConfig, IndexBuildMode, MitoConfig, Mode};
     use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList};
     use crate::memtable::time_partition::TimePartitions;
-    use crate::region::RegionLeaderState;
+    use crate::region::LeaderState;
     use crate::region::version::{VersionBuilder, VersionControl};
     use crate::schedule::scheduler::{LocalScheduler, Scheduler};
     use crate::sst::file::{FileMeta, RegionFileId};
@@ -2017,8 +2102,8 @@ mod tests {
 
     async fn seed_manifest_file(manifest_ctx: &ManifestContextRef, file_meta: &FileMeta) {
         manifest_ctx
-            .update_manifest(
-                RegionLeaderState::Writable,
+            .update_committed(
+                LeaderState::NORMAL,
                 RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
                     files_to_add: vec![file_meta.clone().into()],
                     files_to_remove: Vec::new(),
@@ -2029,7 +2114,6 @@ mod tests {
                     compaction_time_window: None,
                     ..Default::default()
                 })),
-                false,
             )
             .await
             .unwrap();
@@ -2693,6 +2777,7 @@ mod tests {
                 return Err(provider_test_error());
             }
             let mut entries = vec![CompletedEntry {
+                fulltext_positions: false,
                 target: IndexTarget::ColumnId(0),
                 kind: kind::IndexKind::Extension(kind::ExtensionIndexKind::Hll),
                 format_version: 2,
@@ -3102,6 +3187,7 @@ mod tests {
         let path = vec!["name".to_string()];
         let output = IndexOutput {
             entries: vec![CompletedEntry {
+                fulltext_positions: false,
                 target: IndexTarget::new_json_path(1, path.clone()).unwrap(),
                 kind: kind::IndexKind::Inverted,
                 format_version: 0,
@@ -3140,6 +3226,7 @@ mod tests {
             .into_iter()
             .enumerate()
             .map(|(position, kind)| CompletedEntry {
+                fulltext_positions: false,
                 target: IndexTarget::ColumnId(if position == 6 { 2 } else { 1 }),
                 kind,
                 format_version: 0,
@@ -3175,21 +3262,25 @@ mod tests {
         let output = IndexOutput {
             entries: vec![
                 CompletedEntry {
+                    fulltext_positions: false,
                     target: IndexTarget::ColumnId(2),
                     kind: IndexKind::Bloom,
                     format_version: 0,
                 },
                 CompletedEntry {
+                    fulltext_positions: false,
                     target: IndexTarget::ColumnId(2),
                     kind: IndexKind::Fulltext,
                     format_version: u32::from(FULLTEXT_BLOOM_VERSION),
                 },
                 CompletedEntry {
+                    fulltext_positions: false,
                     target: IndexTarget::ColumnId(2),
                     kind: IndexKind::Inverted,
                     format_version: 0,
                 },
                 CompletedEntry {
+                    fulltext_positions: false,
                     target: IndexTarget::ColumnId(3),
                     kind: IndexKind::Fulltext,
                     format_version: 0,
@@ -3211,12 +3302,14 @@ mod tests {
             actual,
             vec![
                 ColumnIndexMetadata {
+                    fulltext_positions: false,
                     column_id: 2,
                     json_path: None,
                     created_indexes: expected_kinds.into(),
                     fulltext_bloom_version: FULLTEXT_BLOOM_VERSION,
                 },
                 ColumnIndexMetadata {
+                    fulltext_positions: false,
                     column_id: 3,
                     json_path: None,
                     created_indexes: vec![IndexType::FulltextIndex].into(),
@@ -3230,6 +3323,7 @@ mod tests {
     fn test_build_indexes_rejects_unrepresentable_fulltext_version() {
         let mut output = IndexOutput {
             entries: vec![CompletedEntry {
+                fulltext_positions: false,
                 target: IndexTarget::ColumnId(7),
                 kind: kind::IndexKind::Fulltext,
                 format_version: u8::MAX.into(),
@@ -3245,13 +3339,14 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("fulltext bloom version 256 exceeds u8")
+                .contains("fulltext index version 256 exceeds u8")
         );
     }
 
     #[test]
     fn test_completed_entry_validation() {
         let mut entry = CompletedEntry {
+            fulltext_positions: false,
             target: IndexTarget::ColumnId(1),
             kind: kind::IndexKind::Fulltext,
             format_version: u8::MAX.into(),
@@ -3263,6 +3358,95 @@ mod tests {
         assert!(entry.validate().is_ok()); // Extension versions belong to Puffin.
         entry.target = IndexTarget::new_json_path(1, vec!["name".to_string()]).unwrap();
         assert!(entry.validate().is_err());
+    }
+
+    #[tokio::test]
+    async fn test_indexer_records_skipped_fulltext_targets() {
+        use datatypes::arrow::array::{
+            Float64Array, Int64Array, StringArray, TimestampMillisecondArray, UInt8Array,
+            UInt64Array,
+        };
+        use datatypes::schema::FulltextBackend;
+
+        let (dir, factory) =
+            PuffinManagerFactory::new_for_test_async("test_indexer_records_skipped_").await;
+        let mut metadata = mock_region_metadata(MetaConfig {
+            with_inverted: false,
+            with_fulltext: true,
+            with_skipping_bloom: false,
+        });
+        let column = Arc::make_mut(&mut metadata)
+            .column_metadatas
+            .iter_mut()
+            .find(|column| column.column_id == 4)
+            .unwrap();
+        column.column_schema = column
+            .column_schema
+            .clone()
+            .with_fulltext_options(FulltextOptions {
+                enable: true,
+                backend: FulltextBackend::Tantivy,
+                ..Default::default()
+            })
+            .unwrap();
+        let mut indexer = IndexerBuilderImpl {
+            index_build_inputs: None,
+            build_type: IndexBuildType::Flush,
+            metadata,
+            puffin_manager: factory.build(
+                mock_object_store(),
+                RegionFilePathFactory::new(
+                    "skipped-target-test/".into(),
+                    store_api::region_request::PathType::Bare,
+                ),
+            ),
+            write_cache_enabled: false,
+            intermediate_manager: mock_intm_mgr(dir.path().to_string_lossy()).await,
+            index_options: IndexOptions::default(),
+            registry: Arc::new(crate::sst::index::registry::IndexRegistry::new(
+                InvertedIndexConfig::default(),
+                FulltextIndexConfig::default(),
+                BloomFilterConfig::default(),
+            )),
+        }
+        .build(random_region_file_id(), 0, Some(1024))
+        .await;
+        // More distinct terms than the largest per-target budget, and over the
+        // 1 MiB batch size: pushing the second row reports the first row's
+        // budget error, so the target is skipped while rows are pushed.
+        let wide: String = (0..200_000).map(|i| format!("w{i} ")).collect();
+        let mut batch = crate::read::BatchBuilder::new(Vec::new());
+        batch
+            .push_field_array(1, Arc::new(Int64Array::from(vec![1, 2])))
+            .unwrap()
+            .push_field_array(2, Arc::new(Float64Array::from(vec![1.0, 2.0])))
+            .unwrap()
+            .push_field_array(4, Arc::new(StringArray::from(vec![wide.clone(), wide])))
+            .unwrap()
+            .timestamps_array(Arc::new(TimestampMillisecondArray::from(vec![0, 1])))
+            .unwrap()
+            .sequences_array(Arc::new(UInt64Array::from(vec![0, 0])))
+            .unwrap()
+            .op_types_array(Arc::new(UInt8Array::from(vec![1, 1])))
+            .unwrap();
+        indexer.update(&mut batch.build().unwrap()).await;
+        let output = indexer.finish().await;
+        assert!(indexer.check_success().is_ok());
+        assert!(output.entries.is_empty());
+        // No Puffin file is written when every target is skipped.
+        assert_eq!(output.file_size, 0);
+        assert_eq!(
+            output.json_path_index_skips,
+            vec![JsonPathIndexSkip {
+                column_id: 4,
+                path: Vec::new(),
+                index_type: IndexType::FulltextIndex,
+            }]
+        );
+        assert_eq!(
+            indexer.skipped,
+            vec![(kind::IndexKind::Fulltext, IndexTarget::ColumnId(4))]
+        );
     }
 
     #[tokio::test]
@@ -4076,6 +4260,7 @@ mod tests {
             );
         }
         file.indexes.push(ColumnIndexMetadata {
+            fulltext_positions: false,
             column_id: 0,
             json_path: Some(vec!["message".into()]),
             created_indexes: smallvec![IndexType::FulltextIndex],
@@ -4379,6 +4564,78 @@ mod tests {
             task.manifest_ctx.manifest().await.files[&original.file_id].as_ref(),
             &original
         );
+    }
+
+    #[tokio::test]
+    async fn test_background_rebuild_creator_skip_preserves_omitted_index() {
+        let env = SchedulerEnv::new().await;
+        let (mut task, _, _rx) =
+            json_rebuild_task(&env, vec![fulltext_hint("missing")], IndexBuildType::Flush).await;
+        let mut indexer = Indexer::default();
+        assert!(task.check_rebuild_indexer(&indexer).is_ok());
+        // A native fulltext JSON path over the term budget, which the manifest
+        // does not record. The flush plan omits the source's inverted index.
+        indexer.skipped.push((
+            IndexKind::Fulltext,
+            IndexTarget::new_json_path(0, vec!["a".to_string()]).unwrap(),
+        ));
+        assert!(task.check_rebuild_indexer(&indexer).is_err());
+        task.reason = IndexBuildType::Manual;
+        assert!(task.check_rebuild_indexer(&indexer).is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_rebuild_preserves_generation_for_skipped_indexed_target() {
+        let env = SchedulerEnv::new().await;
+        let (mut task, _, _rx) =
+            json_rebuild_task(&env, vec![json_hint("a")], IndexBuildType::Manual).await;
+        let column = IndexTarget::ColumnId(1);
+        let path = IndexTarget::new_json_path(1, vec!["a".into()]).unwrap();
+        let indexed_as = |json_path: Option<Vec<String>>, version| ColumnIndexMetadata {
+            column_id: 1,
+            json_path,
+            created_indexes: smallvec![IndexType::FulltextIndex],
+            fulltext_bloom_version: version,
+            fulltext_positions: false,
+        };
+        let indexed = |json_path| indexed_as(json_path, FULLTEXT_NATIVE_VERSION);
+        let mut indexer = Indexer {
+            skipped: vec![(IndexKind::Fulltext, column.clone())],
+            ..Default::default()
+        };
+        for (indexes, available, preserved) in [
+            // A target the previous generation did not index has nothing to lose.
+            (vec![], false, false),
+            (vec![indexed(Some(vec!["a".into()]))], true, false),
+            (vec![indexed(None)], true, true),
+            // Legacy Tantivy and Bloom generations cannot serve a native target.
+            (vec![indexed_as(None, 0)], true, false),
+            (vec![indexed_as(None, FULLTEXT_BLOOM_VERSION)], true, false),
+            (vec![], true, false),
+        ] {
+            let source = FileMeta {
+                indexes,
+                available_indexes: if available {
+                    smallvec![IndexType::FulltextIndex]
+                } else {
+                    smallvec![]
+                },
+                ..Default::default()
+            };
+            task.source = IndexBuildSource::new(source, 0);
+            assert_eq!(task.check_rebuild_indexer(&indexer).is_err(), preserved);
+        }
+
+        indexer.skipped = vec![(IndexKind::Fulltext, path)];
+        task.source = IndexBuildSource::new(
+            FileMeta {
+                indexes: vec![indexed(Some(vec!["a".into()]))],
+                available_indexes: smallvec![IndexType::FulltextIndex],
+                ..Default::default()
+            },
+            0,
+        );
+        assert!(task.check_rebuild_indexer(&indexer).is_err());
     }
 
     #[tokio::test]
@@ -4705,6 +4962,7 @@ mod tests {
             file_meta
                 .indexes
                 .push(crate::sst::file::ColumnIndexMetadata {
+                    fulltext_positions: false,
                     column_id: metadata.column_metadatas[0].column_id,
                     json_path: None,
                     created_indexes: smallvec::smallvec![crate::sst::file::IndexType::HllIndex],
@@ -5450,5 +5708,61 @@ mod tests {
             scheduler.on_task_stopped(region_id, building_file_id);
             assert!(!scheduler.region_status.contains_key(&region_id));
         }
+    }
+
+    #[tokio::test]
+    async fn test_background_download_fetches_the_versioned_index() {
+        let local = common_test_util::temp_dir::create_temp_dir("");
+        let file_cache = Arc::new(crate::cache::file_cache::FileCache::new(
+            crate::cache::test_util::new_fs_store(local.path().to_str().unwrap()),
+            ReadableSize::mb(16),
+            None,
+            None,
+            true,
+        ));
+        let store = ObjectStore::new(Memory::default()).unwrap();
+        let path_factory = RegionFilePathFactory::new(
+            "table".to_string(),
+            store_api::region_request::PathType::Bare,
+        );
+        let index_id =
+            RegionIndexId::new(RegionFileId::new(RegionId::new(1, 1), FileId::random()), 2);
+        let v0 = vec![0u8; 64];
+        let v2 = vec![2u8; 32];
+        store
+            .write(&path_factory.build_index_file_path(index_id.file_id), v0)
+            .await
+            .unwrap();
+        store
+            .write(
+                &path_factory.build_index_file_path_with_version(index_id),
+                v2.clone(),
+            )
+            .await
+            .unwrap();
+
+        trigger_index_background_download(
+            Some(&file_cache),
+            &index_id,
+            Some(v2.len() as u64),
+            &path_factory,
+            &store,
+        );
+        let key = IndexKey::new(
+            index_id.region_id(),
+            index_id.file_id(),
+            FileType::Puffin(2),
+        );
+        let reader = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(reader) = file_cache.reader(key).await {
+                    break reader;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(v2, reader.read(..).await.unwrap().to_vec());
     }
 }
