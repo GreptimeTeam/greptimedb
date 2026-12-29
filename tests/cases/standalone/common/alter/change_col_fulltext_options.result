@@ -285,6 +285,14 @@ SHOW INDEX FROM test;
 | test  | 1          | TIME INDEX             | 1            | time        | A         |             |          |        |      | TIME       |         |               | YES     |            |
 +-------+------------+------------------------+--------------+-------------+-----------+-------------+----------+--------+------+------------+---------+---------------+---------+------------+
 
+ADMIN FLUSH_TABLE('test');
+
++---------------------------+
+| ADMIN FLUSH_TABLE('test') |
++---------------------------+
+| 0                         |
++---------------------------+
+
 ALTER TABLE test MODIFY COLUMN message SET FULLTEXT INDEX WITH(analyzer = 'Chinese', case_sensitive = 'true', backend = 'tantivy');
 
 Affected Rows: 0
@@ -321,6 +329,44 @@ SELECT column_name, greptime_index_type FROM information_schema.statistics WHERE
 | column_name | greptime_index_type |
 +-------------+---------------------+
 | message     | fulltext_inverted   |
++-------------+---------------------+
+
+SELECT DISTINCT index_type FROM information_schema.ssts_index_meta WHERE table_id = (SELECT table_id FROM information_schema.tables WHERE table_name = 'test');
+
++----------------+
+| index_type     |
++----------------+
+| fulltext_bloom |
++----------------+
+
+-- A rebuild replaces the Bloom index of the flushed files with native postings.
+ADMIN BUILD_INDEX('test');
+
++---------------------------+
+| ADMIN BUILD_INDEX('test') |
++---------------------------+
+| 0                         |
++---------------------------+
+
+SELECT DISTINCT index_type FROM information_schema.ssts_index_meta WHERE table_id = (SELECT table_id FROM information_schema.tables WHERE table_name = 'test');
+
++-------------------+
+| index_type        |
++-------------------+
+| fulltext_inverted |
++-------------------+
+
+SELECT * FROM test WHERE matches_term(message, 'hello') ORDER BY time;
+
++-------------+---------------------+
+| message     | time                |
++-------------+---------------------+
+| hello       | 2020-01-01T00:00:00 |
+| hello world | 2020-01-02T00:00:00 |
+| world hello | 2020-01-02T00:00:01 |
+| hello NiKo  | 2020-01-03T00:00:00 |
+| NiKo hello  | 2020-01-03T00:00:01 |
+| hello hello | 2020-01-04T00:00:00 |
 +-------------+---------------------+
 
 -- Invalid options
