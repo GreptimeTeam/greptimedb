@@ -678,11 +678,6 @@ impl<S> RegionWorkerLoop<S> {
             if let Err(e) = sender_req
                 .request
                 .check_primary_key_encoding(&region_ctx.version().metadata)
-                .and_then(|_| {
-                    sender_req
-                        .request
-                        .check_time_index(&region_ctx.version().metadata)
-                })
             {
                 sender_req.sender.send(Err(e));
                 continue;
@@ -720,6 +715,14 @@ impl<S> RegionWorkerLoop<S> {
             {
                 sender_req.sender.send(Err(e));
 
+                continue;
+            }
+            // After the last fill, as the time index may come from its default value.
+            if let Err(e) = sender_req
+                .request
+                .check_time_index(&region_ctx.version().metadata)
+            {
+                sender_req.sender.send(Err(e));
                 continue;
             }
 

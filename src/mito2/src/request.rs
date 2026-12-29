@@ -256,7 +256,13 @@ impl WriteRequest {
     /// refuse them after the WAL append, so the replay would meet them again.
     pub(crate) fn check_time_index(&self, metadata: &RegionMetadata) -> Result<()> {
         let time_index = &metadata.time_index_column().column_schema.name;
-        let Some(index) = self.column_index_by_name(time_index) else {
+        // `name_to_index` only knows the columns the request sent, not the filled ones.
+        let Some(index) = self
+            .rows
+            .schema
+            .iter()
+            .position(|column| column.column_name == *time_index)
+        else {
             return Ok(());
         };
         let refused = self

@@ -597,6 +597,74 @@ async fn test_replay_keeps_acknowledged_row_after_time_window_grows() {
     assert_eq!(vec!["acked"], stored_tags(&engine, region_id).await);
 }
 
+/// A time index filled from a default of the largest timestamp is refused before the WAL append
+/// too.
+#[tokio::test]
+async fn test_largest_default_time_index_is_refused_before_wal() {
+    use datatypes::schema::ColumnDefaultConstraint;
+
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1, 1);
+    let mut request = CreateRequestBuilder::new()
+        .with_ts_type(ConcreteDataType::timestamp_nanosecond_datatype())
+        .build();
+    let mut schema = rows_schema(&request);
+    let time_index = request
+        .column_metadatas
+        .iter_mut()
+        .find(|column| column.semantic_type == SemanticType::Timestamp)
+        .unwrap();
+    time_index.column_schema = time_index
+        .column_schema
+        .clone()
+        .with_default_constraint(Some(ColumnDefaultConstraint::Value(
+            datatypes::value::Value::Timestamp(common_time::Timestamp::new_nanosecond(i64::MAX)),
+        )))
+        .unwrap();
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+
+    schema.retain(|column| column.semantic_type != SemanticType::Timestamp as i32);
+    let entry_id_before_refused = engine
+        .find_region(region_id)
+        .unwrap()
+        .version_control
+        .current()
+        .last_entry_id;
+    let error = engine
+        .handle_request(
+            region_id,
+            RegionRequest::Put(RegionPutRequest {
+                rows: Rows {
+                    schema,
+                    rows: vec![row(vec![
+                        ValueData::StringValue("a".to_string()),
+                        ValueData::F64Value(1.0),
+                    ])],
+                },
+                hint: None,
+                skip_wal: false,
+                partition_expr_version: None,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(StatusCode::InvalidArguments, error.status_code());
+    assert!(format!("{error:?}").contains("out of range"), "{error:?}");
+    assert_eq!(
+        entry_id_before_refused,
+        engine
+            .find_region(region_id)
+            .unwrap()
+            .version_control
+            .current()
+            .last_entry_id
+    );
+}
+
 /// Rows are readable up to both ends of the time index, whose partitions are cut there. The
 /// largest timestamp is refused before the WAL append, so a replay never meets it.
 #[rstest::rstest]
