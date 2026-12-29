@@ -4150,6 +4150,18 @@ async fn test_metadata_aggr_counts_term_postings() {
         topk_select(&input, &file).await,
         FileSelection::Read { rows: Some(_), .. }
     ));
+    // A file whose postings prove no row matches is not read at all.
+    let absent = ScanRequest {
+        filters: vec![term("absent")],
+        ..topk_request.clone()
+    };
+    let topk = TimeTopKRows::new(&input, &absent).unwrap();
+    assert!(matches!(
+        FileRows::TimeTopK(Arc::new(topk))
+            .select(&file, &mut Default::default())
+            .await,
+        FileSelection::Skip
+    ));
     let stale_keys = FileHandle::new_with_primary_key_range(
         file.meta_ref().clone(),
         file.file_purger(),

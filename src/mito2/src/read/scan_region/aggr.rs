@@ -520,6 +520,9 @@ impl TimeTopKRows {
             Some(rows) => metrics.record_proven(rows),
             None => metrics.files_residual += 1,
         }
+        if decision.rows.as_ref().is_some_and(|rows| rows.is_empty()) {
+            return FileSelection::Skip;
+        }
         // A file with at most `fetch` proven rows has nothing to narrow, so it
         // keeps read-ahead and the lazy page index.
         let rows = decision
