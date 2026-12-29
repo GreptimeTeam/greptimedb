@@ -973,6 +973,100 @@ async fn test_repartition_append_count_memtable_file() {
     assert!(home_guard.path().is_dir());
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn test_metric_reconcile_split_preserves_column_order() {
+    use common_meta::reconciliation::ResolveStrategy;
+    use store_api::region_engine::RegionEngine;
+    use store_api::region_request::{AddColumn, AlterKind, RegionAlterRequest, RegionRequest};
+
+    let (cluster, _guard) = repartition_cluster("metric_reconcile_split").await;
+    let fe = cluster.fe_instance();
+    execute_sql(
+        fe,
+        "CREATE TABLE phy (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING PRIMARY KEY)
+        PARTITION ON COLUMNS (host) (host < 'm', host >= 'm')
+        ENGINE=metric WITH (physical_metric_table='true')",
+    )
+    .await;
+    execute_sql(
+        fe,
+        "CREATE TABLE cpu (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING PRIMARY KEY)
+        ENGINE=metric WITH (on_physical_table='phy')",
+    )
+    .await;
+
+    let id = get_table_id(&cluster.metasrv, "phy").await;
+    let manager = cluster.metasrv.table_metadata_manager();
+    let routes = || async {
+        manager
+            .table_route_manager()
+            .get_physical_table_route(id)
+            .await
+            .unwrap()
+            .1
+            .region_routes
+    };
+    let engine = |node: u64| {
+        cluster.datanode_instances[&node]
+            .region_server()
+            .mito_engine()
+            .unwrap()
+    };
+    let initial = routes().await;
+    let region = &initial[0];
+    let leader = engine(region.leader_peer.as_ref().unwrap().id);
+    let metadata = leader.get_metadata(region.region.id).await.unwrap();
+
+    // Simulates an ALTER that reached only one physical region.
+    let mut tag = metadata.column_by_name("host").unwrap().clone();
+    tag.column_schema.name = "az".into();
+    tag.column_id = 3;
+    leader
+        .handle_request(
+            region.region.id,
+            RegionRequest::Alter(RegionAlterRequest {
+                kind: AlterKind::AddColumns {
+                    columns: vec![AddColumn {
+                        column_metadata: tag,
+                        location: None,
+                    }],
+                },
+            }),
+        )
+        .await
+        .unwrap();
+    let expected = leader.get_metadata(region.region.id).await.unwrap();
+    let info = manager.table_info_manager().get(id).await.unwrap().unwrap();
+    let pid = cluster
+        .metasrv
+        .reconciliation_manager()
+        .reconcile_table(info.table_ref(), ResolveStrategy::UseLatest)
+        .await
+        .unwrap();
+    watcher::wait(
+        &mut cluster
+            .metasrv
+            .procedure_manager()
+            .procedure_watcher(pid)
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    execute_sql(fe, "ALTER TABLE phy SPLIT PARTITION (host < 'm') INTO (host < 'b', host >= 'b' AND host < 'm')").await;
+    let after_split = routes().await;
+    assert_eq!(after_split.len(), 3);
+    for route in after_split {
+        let actual = engine(route.leader_peer.unwrap().id)
+            .get_metadata(route.region.id)
+            .await
+            .unwrap();
+        assert_eq!(actual.primary_key, expected.primary_key);
+        assert_eq!(actual.column_metadatas, expected.column_metadatas);
+    }
+    execute_sql(fe, "ALTER TABLE cpu ADD COLUMN dc STRING PRIMARY KEY").await;
+}
+
 async fn repartition_cluster(name: &str) -> (GreptimeDbCluster, Arc<TempDir>) {
     repartition_cluster_with_batcher(name, BatcherOptions::default()).await
 }
