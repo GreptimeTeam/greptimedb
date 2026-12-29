@@ -3802,6 +3802,7 @@ mod tests {
                 metric_names: Vec::new(),
                 label_metric_names: Vec::new(),
                 label_lookups: Mutex::new(Vec::new()),
+                name_lookups: Mutex::new(0),
                 queries: Mutex::new(Vec::new()),
                 permission_batches: Mutex::new(Vec::new()),
                 ordered_outputs: Mutex::new(Vec::new()),
