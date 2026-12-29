@@ -446,6 +446,8 @@ async fn test_create_metadata_recovery_keeps_invalidation_without_catalog_cas() 
     procedure.on_prepare().await.unwrap();
     procedure.execute(&ctx).await.unwrap();
 
+    let checkpoint = procedure.dump().unwrap();
+
     // The first metadata attempt commits the physical update and logical
     // metadata, then fails to invalidate caches.
     let err = procedure.execute(&ctx).await.unwrap_err();
@@ -456,7 +458,8 @@ async fn test_create_metadata_recovery_keeps_invalidation_without_catalog_cas() 
     assert_eq!(after_update.table_info.meta.next_column_id, 4);
     assert!(after_update.column_ids_verified);
 
-    // Recovery re-broadcasts invalidation for the already committed schema.
+    // Resume the checkpoint from before the catalog commit, not the in-memory attempt.
+    let mut procedure = CreateLogicalTablesProcedure::from_json(&checkpoint, ddl.clone()).unwrap();
     let status = procedure.execute(&ctx).await.unwrap();
     assert_matches!(status, Status::Done { .. });
     assert_eq!(invalidator.calls.load(Ordering::Relaxed), 2);
