@@ -894,6 +894,11 @@ impl std::fmt::Debug for NarthexMetrics {
 
         f.write_str(r#","elapsed":"#)?;
         let mut elapsed = f.debug_map();
+        fmt_columnar_elapsed(
+            &mut elapsed,
+            "columnar_prepare_discovery_wall",
+            self.preparation.discovery_wall(),
+        );
         self.preparation.fmt_elapsed(&mut elapsed);
         self.series.fmt_elapsed(&mut elapsed);
         self.samples.fmt_elapsed(&mut elapsed);
@@ -927,6 +932,12 @@ pub(crate) struct FetchIo {
 
 /// Cloned into page and metadata loaders only for verbose scans.
 pub(crate) type SourceIoRef = Arc<Mutex<SourceIo>>;
+
+fn fmt_columnar_elapsed(map: &mut std::fmt::DebugMap<'_, '_>, name: &str, elapsed: Duration) {
+    if !elapsed.is_zero() {
+        map.entry(&name, &format_args!(r#""{elapsed:?}""#));
+    }
+}
 
 /// Keeps field declarations, partition sums and verbose output in sync.
 /// Byte labels are explicit because `ipc_group_read` is also a count.
@@ -974,9 +985,7 @@ macro_rules! columnar_metrics {
             }
 
             fn fmt_elapsed(&self, map: &mut std::fmt::DebugMap<'_, '_>) {
-                $(if !self.$time.is_zero() {
-                    map.entry(&stringify!($time), &format_args!(r#""{:?}""#, self.$time));
-                })*
+                $(fmt_columnar_elapsed(map, stringify!($time), self.$time);)*
             }
         }
 
@@ -1044,7 +1053,6 @@ columnar_metrics! {
             columnar_prepare_candidates,
             columnar_prepare_compile,
             columnar_prepare_coverage,
-            columnar_prepare_discovery_wall,
             columnar_prepare_index_discovery_wall,
             columnar_prepare_mem_discovery_wall,
             columnar_prepare_merge,
@@ -1057,6 +1065,10 @@ columnar_metrics! {
 }
 
 impl PreparationMetrics {
+    fn discovery_wall(&self) -> Duration {
+        self.columnar_prepare_index_discovery_wall + self.columnar_prepare_mem_discovery_wall
+    }
+
     fn observe(&self) {
         observe_count("prepare_executions", self.prepare_executions);
         observe_count(
@@ -1068,10 +1080,7 @@ impl PreparationMetrics {
             "columnar_prepare_acquire_wall",
             self.columnar_prepare_acquire_wall,
         );
-        observe_elapsed(
-            "columnar_prepare_discovery_wall",
-            self.columnar_prepare_discovery_wall,
-        );
+        observe_elapsed("columnar_prepare_discovery_wall", self.discovery_wall());
         observe_elapsed("columnar_prepare_wall", self.columnar_prepare_wall);
     }
 }
