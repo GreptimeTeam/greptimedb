@@ -728,10 +728,12 @@ impl ScanRegion {
             if !memtable_range.intersects(&time_range) {
                 continue;
             }
-            let options = RangesOptions::default().with_sequence(SequenceRange::new(
-                self.request.memtable_min_sequence,
-                self.request.memtable_max_sequence,
-            ));
+            let options = RangesOptions::default()
+                .with_metadata(&self.version.metadata)
+                .with_sequence(SequenceRange::new(
+                    self.request.memtable_min_sequence,
+                    self.request.memtable_max_sequence,
+                ));
             let ranges_in_memtable = if keys_only {
                 m.ranges(None, options.with_keys_only(true))?
             } else {
