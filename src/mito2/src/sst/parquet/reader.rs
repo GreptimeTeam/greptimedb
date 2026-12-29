@@ -352,8 +352,6 @@ pub struct ParquetReaderBuilder {
     /// internal columns. See [Self::skip_fixed_columns].
     fixed_columns_mapper: Option<Arc<FlatProjectionMapper>>,
     proven_rows: Option<ProvenRows>,
-    /// Whether an earlier read of the footer missed the metadata cache.
-    footer_cache_miss: bool,
     /// Remote-cache settings of the scan that opened this reader.
     #[cfg(feature = "enterprise")]
     remote_read: Option<Arc<RemoteReadContext>>,
@@ -396,7 +394,6 @@ impl ParquetReaderBuilder {
             batch_size: DEFAULT_READ_BATCH_SIZE,
             fixed_columns_mapper: None,
             proven_rows: None,
-            footer_cache_miss: false,
             #[cfg(feature = "enterprise")]
             remote_read: None,
         }
@@ -406,15 +403,6 @@ impl ParquetReaderBuilder {
     #[must_use]
     pub(crate) fn proven_rows(mut self, rows: Option<ProvenRows>) -> Self {
         self.proven_rows = rows;
-        self
-    }
-
-    /// Downloads the file in the background, as a miss of the reader's own
-    /// footer read would, if an earlier footer read that warmed the metadata
-    /// cache missed it.
-    #[must_use]
-    pub(crate) fn footer_cache_miss(mut self, miss: bool) -> Self {
-        self.footer_cache_miss = miss;
         self
     }
 
@@ -619,7 +607,7 @@ impl ParquetReaderBuilder {
         } else {
             self.page_index_policy
         };
-        let (sst_meta, mut cache_miss) = self
+        let (sst_meta, _) = self
             .read_parquet_metadata_with_footer(
                 &file_path,
                 file_size,
@@ -628,7 +616,6 @@ impl ParquetReaderBuilder {
                 footer.as_mut(),
             )
             .await?;
-        cache_miss |= self.footer_cache_miss;
         let mut parquet_meta = sst_meta.parquet_metadata();
         let mut parquet_metadata_size = sst_meta.parquet_metadata_size();
         let region_meta = sst_meta.region_metadata();
@@ -780,7 +767,7 @@ impl ParquetReaderBuilder {
                 || matches!(self.proven_rows, Some(ProvenRows::TimeTopK(_)))
                 || has_row_level_selection(&selection, &parquet_meta))
         {
-            let (sst_meta, page_index_cache_miss) = self
+            let (sst_meta, _) = self
                 .read_parquet_metadata_with_footer(
                     &file_path,
                     file_size,
@@ -791,7 +778,6 @@ impl ParquetReaderBuilder {
                 .await?;
             parquet_meta = sst_meta.parquet_metadata();
             parquet_metadata_size = sst_meta.parquet_metadata_size();
-            cache_miss |= page_index_cache_miss;
         }
 
         drop(footer);
@@ -815,10 +801,11 @@ impl ParquetReaderBuilder {
         } else {
             None
         };
-        let refill_on_metadata_miss = cache_miss && !selection.is_empty();
+        let refill_on_metadata_miss =
+            !selection.is_empty() && self.cache_strategy.downloads_in_background();
         #[cfg(feature = "enterprise")]
         let refill_on_metadata_miss = refill_on_metadata_miss && local_refill.is_none();
-        if refill_on_metadata_miss {
+        if refill_on_metadata_miss && self.file_handle.take_metadata_miss() {
             use crate::cache::file_cache::{FileType, IndexKey};
             let index_key = IndexKey::new(
                 self.file_handle.region_id(),
@@ -1036,17 +1023,13 @@ impl ParquetReaderBuilder {
     /// row group statistics. Uses the same metadata caches as scans and skips
     /// the page index unless `page_index_policy` asks for it.
     pub(crate) async fn read_statistics(&self) -> Result<Arc<CachedSstMeta>> {
-        Ok(self.read_statistics_with_miss().await?.0)
-    }
-
-    /// Like [Self::read_statistics], also returning whether the read missed
-    /// the metadata cache.
-    pub(crate) async fn read_statistics_with_miss(&self) -> Result<(Arc<CachedSstMeta>, bool)> {
         let file_path = self.file_handle.file_path(&self.table_dir, self.path_type);
         let file_size = self.file_handle.meta_ref().file_size;
         let mut metrics = MetadataCacheMetrics::default();
-        self.read_parquet_metadata(&file_path, file_size, &mut metrics, self.page_index_policy)
-            .await
+        let (meta, _) = self
+            .read_parquet_metadata(&file_path, file_size, &mut metrics, self.page_index_policy)
+            .await?;
+        Ok(meta)
     }
 
     /// Reads parquet metadata of specific file.
@@ -1124,6 +1107,9 @@ impl ParquetReaderBuilder {
         cache_metrics.num_reads += loader_metrics.num_reads;
         cache_metrics.bytes_read += loader_metrics.bytes_read;
         cache_metrics.metadata_load_cost += start.elapsed();
+        if let Ok((_, true)) = &result {
+            self.file_handle.mark_metadata_miss();
+        }
         result
     }
 

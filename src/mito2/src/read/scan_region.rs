@@ -2259,17 +2259,14 @@ impl ScanInput {
         predicate: Option<Predicate>,
         reader_metrics: &mut ReaderMetrics,
     ) -> Result<FileRangeBuilder> {
-        let (proven_rows, footer_cache_miss) = match &self.file_rows {
-            None => (None, false),
+        let proven_rows = match &self.file_rows {
+            None => None,
             Some(file_rows) => match file_rows
                 .select(file, &mut reader_metrics.filter_metrics.term_files)
                 .await
             {
                 aggr::FileSelection::Skip => return Ok(FileRangeBuilder::default()),
-                aggr::FileSelection::Read {
-                    rows,
-                    footer_cache_miss,
-                } => (rows, footer_cache_miss),
+                aggr::FileSelection::Read { rows } => rows,
             },
         };
         let may_build_selective_row_selection = predicate.is_some() || proven_rows.is_some();
@@ -2303,7 +2300,6 @@ impl ScanInput {
                 (self.skip_fixed_columns && !self.compaction).then(|| self.mapper.clone()),
             )
             .proven_rows(proven_rows)
-            .footer_cache_miss(footer_cache_miss)
             .build_reader_input(reader_metrics)
             .await;
         let read_input = match res {

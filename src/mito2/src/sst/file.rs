@@ -1073,6 +1073,15 @@ impl FileHandle {
         self.inner.compacting.store(compacting, Ordering::Relaxed);
     }
 
+    pub(crate) fn mark_metadata_miss(&self) {
+        self.inner.metadata_miss.store(true, Ordering::Relaxed);
+    }
+
+    /// Returns whether the metadata missed the cache since the last call.
+    pub(crate) fn take_metadata_miss(&self) -> bool {
+        self.inner.metadata_miss.swap(false, Ordering::Relaxed)
+    }
+
     /// Atomically marks this file as compacting if it is currently available.
     pub fn try_set_compacting(&self) -> bool {
         self.inner
@@ -1237,6 +1246,10 @@ impl PrimaryKeyRange {
 struct FileHandleInner {
     meta: FileMetaRef,
     compacting: AtomicBool,
+    /// Whether a read of the file's metadata missed the cache since the file
+    /// was last queued for download into the write cache. A read that only
+    /// needs the metadata leaves the download to the next read of the data.
+    metadata_miss: AtomicBool,
     /// Allocated only for derived bounds; boxing keeps handles without a cache small.
     primary_key_range: RwLock<Option<Box<PrimaryKeyRange>>>,
     lifetime: Arc<SstLifetime>,
@@ -1301,6 +1314,7 @@ impl FileHandleInner {
         Self {
             meta,
             compacting: AtomicBool::new(false),
+            metadata_miss: AtomicBool::new(false),
             primary_key_range: RwLock::new(primary_key_range),
             lifetime,
         }
