@@ -284,7 +284,8 @@ async fn test_on_prepare() {
 #[test]
 fn test_restore_update_metadata_without_updated_on() {
     let ddl = new_ddl_context(Arc::new(MockDatanodeManager::new(())));
-    // Captured at UpdateMetadata before the batch timestamp was checkpointed.
+    // This UpdateMetadata checkpoint already has column IDs. It only exercises
+    // the fallback for a missing batch timestamp.
     let json = include_str!(
         "../../../../../../tests/compatibility/meta/metric_column_ids/alter_logical_tables.json"
     );

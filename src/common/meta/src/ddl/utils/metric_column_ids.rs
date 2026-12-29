@@ -307,11 +307,9 @@ impl MetricColumnIds {
             return Ok(());
         }
         let mut actual = HashMap::with_capacity(self.ids.len().min(columns.len()));
-        // Skip the extra lookup when the batch already reserves space for the whole schema.
-        let fits_in_batch = columns.len() <= actual.capacity();
         for column in columns {
             let name = column.column_schema.name.as_str();
-            if fits_in_batch || self.ids.contains_key(name) {
+            if self.ids.contains_key(name) {
                 actual.insert(name, column.column_id);
             }
         }
