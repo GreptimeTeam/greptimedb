@@ -53,6 +53,7 @@ use crate::peer::Peer;
 use crate::rpc::ddl::CreateTableTask;
 use crate::rpc::store::PutRequest;
 
+/// Fails the first targeted cache invalidation and accepts subsequent attempts.
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct FailOnceInvalidator {

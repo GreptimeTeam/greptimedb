@@ -190,10 +190,10 @@ impl CreateLogicalTablesProcedure {
     /// Abort(not-retry):
     /// - Failed to create table metadata.
     pub async fn on_create_metadata(&mut self) -> Result<Status> {
-        let physical = self.update_physical_table_metadata().await?;
+        let physical_table_name = self.update_physical_table_metadata().await?;
         let table_ids = self.create_logical_tables_metadata().await;
         // The physical update is committed even if a logical metadata batch failed.
-        let invalidation = match physical {
+        let invalidation = match physical_table_name {
             Some(name) => self.invalidate_physical_table_cache(name).await,
             None => Ok(()),
         };

@@ -282,7 +282,7 @@ async fn test_on_prepare() {
 }
 
 #[test]
-fn test_legacy_logical_alter_checkpoint() {
+fn test_restore_update_metadata_without_updated_on() {
     let ddl = new_ddl_context(Arc::new(MockDatanodeManager::new(())));
     // Captured at UpdateMetadata before the batch timestamp was checkpointed.
     let json = include_str!(

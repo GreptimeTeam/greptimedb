@@ -66,6 +66,7 @@ impl CreateLogicalTablesProcedure {
         Ok(Some(physical_table_name))
     }
 
+    /// Invalidates the physical table cache even if a later logical metadata write failed.
     pub(crate) async fn invalidate_physical_table_cache(
         &self,
         physical_table_name: TableName,

@@ -406,7 +406,7 @@ impl Procedure for AlterLogicalTablesProcedure {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct AlterTablesData {
     state: AlterTablesState,
-    /// Rebuild the same metadata on retry, including the timestamp checked by CAS.
+    /// Batch timestamp reused on retry so the metadata matches the CAS value.
     #[serde(default = "Utc::now")]
     updated_on: DateTime<Utc>,
     tasks: Vec<AlterTableTask>,

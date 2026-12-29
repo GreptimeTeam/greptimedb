@@ -44,17 +44,12 @@ use crate::poison_key::table_poison_key;
 use crate::reconciliation::utils::{check_column_metadatas_consistent, next_column_id};
 use crate::rpc::router::RegionRoute;
 
-enum CalibrationMode<'a> {
-    Prepare,
-    VerifyRejection(Option<&'a HashMap<String, ColumnId>>),
-}
-
 /// Checkpointed physical column IDs for one logical DDL batch. Logical tables on
 /// the same physical table share one column namespace.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub(crate) struct MetricColumnIds {
     ids: HashMap<String, ColumnId>,
-    /// Detect leader changes between preparation and dispatch. Recovery rechecks support.
+    /// Leaders observed during preparation. Recovery rechecks support after a restart.
     #[serde(skip)]
     leader_ids: HashSet<DatanodeId>,
     /// Only a live first attempt can prove a rejection left the mapping unchanged.
@@ -157,6 +152,7 @@ impl MetricColumnIds {
         Ok(())
     }
 
+    /// Returns whether rollback must invalidate calibration because a write may have landed.
     pub(crate) fn needs_recalibration(&self) -> bool {
         !self.mapping_unchanged
     }
@@ -258,7 +254,7 @@ impl MetricColumnIds {
         Ok((actual, supported))
     }
 
-    /// Recheck gaps on every dispatch: even an unchanged leader ID can now run older code.
+    /// Rechecks gaps on every dispatch because a leader can restart on older code.
     async fn check_leader_compatibility(
         &self,
         nodes: &NodeManagerRef,
@@ -310,10 +306,15 @@ impl MetricColumnIds {
         if !self.has_mapping() {
             return Ok(());
         }
-        let actual = columns
-            .iter()
-            .map(|c| (c.column_schema.name.as_str(), c.column_id))
-            .collect::<HashMap<_, _>>();
+        let mut actual = HashMap::with_capacity(self.ids.len().min(columns.len()));
+        // Skip the extra lookup when the batch already reserves space for the whole schema.
+        let fits_in_batch = columns.len() <= actual.capacity();
+        for column in columns {
+            let name = column.column_schema.name.as_str();
+            if fits_in_batch || self.ids.contains_key(name) {
+                actual.insert(name, column.column_id);
+            }
+        }
         for (name, id) in &self.ids {
             ensure!(
                 actual.get(name.as_str()) == Some(id),
@@ -353,44 +354,44 @@ pub(crate) async fn submit_region_requests(
 
     // Even if every request failed this time, an earlier attempt could have
     // changed a region. Only release the poison if the mapping is unchanged.
-    let mut rejected = column_ids.mapping_unchanged;
-    let mut unsubmitted = HashSet::new();
+    let mut can_verify_unchanged = column_ids.mapping_unchanged;
+    let mut unsubmitted_peer_ids = HashSet::new();
     let results = replies
         .into_iter()
         .map(|(peer, result)| {
             match &result {
                 Err(e) if e.submission_disposition() == SubmissionDisposition::NotSubmitted => {
-                    unsubmitted.insert(peer.id);
+                    unsubmitted_peer_ids.insert(peer.id);
                 }
                 Err(e)
                     if matches!(
                         e.status_code(),
                         StatusCode::InvalidArguments | StatusCode::SchemaTypeMismatch
                     ) => {}
-                _ => rejected = false,
+                _ => can_verify_unchanged = false,
             }
             result.map_err(add_peer_context_if_needed(peer))
         })
         .collect::<Vec<_>>();
-    column_ids.mapping_unchanged &= unsubmitted.len() == results.len();
+    column_ids.mapping_unchanged &= unsubmitted_peer_ids.len() == results.len();
     let mut results = match handle_multiple_results(results) {
         MultipleResults::Ok(results) => results,
         MultipleResults::AllRetryable(err)
         | MultipleResults::AllNonRetryable(err)
         | MultipleResults::PartialNonRetryable(err)
-            if rejected =>
+            if can_verify_unchanged =>
         {
-            let submitted = routes
+            let routes_to_verify = routes
                 .iter()
                 .filter(|route| {
                     route
                         .leader_peer
                         .as_ref()
-                        .is_none_or(|p| !unsubmitted.contains(&p.id))
+                        .is_none_or(|p| !unsubmitted_peer_ids.contains(&p.id))
                 })
                 .cloned()
                 .collect::<Vec<_>>();
-            if submitted.is_empty() {
+            if routes_to_verify.is_empty() {
                 return Err(err.with_clean_poisons());
             }
             // Only the reachable leaders could have applied a rejected write.
@@ -406,7 +407,7 @@ pub(crate) async fn submit_region_requests(
                 MetricColumnIds::calibrate(
                     &ddl.node_manager,
                     &table,
-                    &submitted,
+                    &routes_to_verify,
                     CalibrationMode::VerifyRejection(column_ids.baseline.as_ref()),
                 )
                 .await
@@ -439,8 +440,7 @@ pub(crate) async fn submit_region_requests(
     Ok(columns)
 }
 
-/// A terminal failure can leave only some regions updated. Keep the poison
-/// and force calibration even if an operator later removes it manually.
+/// Forces recalibration after a possible partial write, even if the poison is removed manually.
 pub(crate) async fn invalidate_calibration(ddl: &DdlContext, table_id: TableId) -> Result<()> {
     let manager = &ddl.table_metadata_manager;
     let Some(current) = manager.table_info_manager().get(table_id).await? else {
@@ -452,6 +452,11 @@ pub(crate) async fn invalidate_calibration(ddl: &DdlContext, table_id: TableId) 
     let mut value = current.update(current.table_info.clone());
     value.column_ids_verified = false;
     manager.update_table_info_value(&current, None, value).await
+}
+
+enum CalibrationMode<'a> {
+    Prepare,
+    VerifyRejection(Option<&'a HashMap<String, ColumnId>>),
 }
 
 fn describe_mismatch(regions: &[RegionMetadata]) -> String {
@@ -499,6 +504,20 @@ mod tests {
     use crate::reconciliation::utils::build_column_metadata_from_table_info;
     use crate::rpc::router::Region;
     use crate::test_util::MockDatanodeManager;
+
+    #[test]
+    fn test_validate_batch_column_ids() {
+        let batch = MetricColumnIds {
+            ids: HashMap::from([("rack".into(), 2)]),
+            ..Default::default()
+        };
+        let columns = test_column_metadatas(&["rack", "az"]);
+        batch.validate(&columns).unwrap();
+        for tags in [vec!["az"], vec!["az", "rack"]] {
+            let err = batch.validate(&test_column_metadatas(&tags)).unwrap_err();
+            assert!(matches!(err, Error::MetadataCorruption { .. }));
+        }
+    }
 
     #[tokio::test]
     async fn test_rejection_requires_unchanged_mapping() {
