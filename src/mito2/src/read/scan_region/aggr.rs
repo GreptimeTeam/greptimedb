@@ -524,20 +524,23 @@ impl TimeTopKRows {
         if decision.rows.as_ref().is_some_and(|rows| rows.is_empty()) {
             return FileSelection::Skip;
         }
-        // A file with at most `fetch` proven rows has nothing to narrow, so it
-        // keeps read-ahead and the lazy page index.
-        let rows = decision
-            .rows
-            .as_ref()
-            .filter(|rows| rows.len() > self.fetch as u64);
-        FileSelection::Read {
-            rows: rows.map(|rows| {
-                ProvenRows::TimeTopK(TimeTopKSelection {
+        let rows = match &decision.rows {
+            Some(rows) if rows.len() > self.fetch as u64 => {
+                Some(ProvenRows::TimeTopK(TimeTopKSelection {
                     rows: rows.clone(),
                     fetch: self.fetch,
                     descending: self.descending,
-                })
-            }),
+                }))
+            }
+            // Pruning keeps the rows that have the words of a phrase apart.
+            Some(rows) if self.decision.terms.has_phrase() => Some(ProvenRows::Exact(rows.clone())),
+            // A file with at most `fetch` proven rows of single words has
+            // nothing to narrow, so it keeps read-ahead and the lazy page
+            // index.
+            _ => None,
+        };
+        FileSelection::Read {
+            rows,
             footer_cache_miss: decision.footer_cache_miss,
         }
     }

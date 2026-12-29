@@ -4446,6 +4446,30 @@ async fn test_metadata_aggr_phrase_in_mixed_files() {
         unreachable!("{:?}", decision.files())
     };
     assert_eq!(decision.rows(file).await.map(|rows| rows.len()), Some(2));
+    // A Top-K reads just the proven rows of a phrase, even fewer than it keeps:
+    // pruning would keep the rows with the words apart.
+    let topk_request = ScanRequest {
+        filters: vec![phrase.clone()],
+        time_topk: Some(TimeTopK {
+            fetch: 10,
+            descending: true,
+        }),
+        ..Default::default()
+    };
+    let input = scan_region(topk_request.clone())
+        .scan_input()
+        .await
+        .unwrap();
+    let topk = TimeTopKRows::new(&input, &topk_request).unwrap();
+    assert!(matches!(
+        FileRows::TimeTopK(Arc::new(topk))
+            .select(file, &mut Default::default())
+            .await,
+        FileSelection::Read {
+            rows: Some(crate::sst::parquet::reader::ProvenRows::Exact(_)),
+            ..
+        }
+    ));
 
     // A rebuild adds positions to the first file, which then counts too.
     engine
