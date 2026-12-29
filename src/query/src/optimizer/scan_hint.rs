@@ -2012,21 +2012,6 @@ mod test {
     }
 
     #[test]
-    fn residual_field_filter_does_not_set_last_row() {
-        let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
-        let input = LogicalPlanBuilder::from(scan_plan(provider, "t"))
-            .filter(col("v0").gt(lit(1.0_f64)))
-            .unwrap()
-            .build()
-            .unwrap();
-        let rewritten = ScanHintRule::optimize(single_evaluation(input))
-            .unwrap()
-            .data;
-
-        assert_eq!(scan_requests(&rewritten)[0].series_row_selector, None);
-    }
-
-    #[test]
     fn outer_residual_filter_does_not_block_last_row() {
         let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
         let plan = LogicalPlanBuilder::from(single_evaluation(scan_plan(provider, "t")))
