@@ -14,6 +14,7 @@
 
 mod ddl;
 pub mod logical_table;
+pub mod metadata;
 
 use std::sync::Arc;
 

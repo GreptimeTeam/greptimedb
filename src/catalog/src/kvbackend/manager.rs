@@ -31,7 +31,7 @@ use common_meta::key::catalog_name::CatalogNameKey;
 use common_meta::key::flow::FlowMetadataManager;
 use common_meta::key::schema_name::SchemaNameKey;
 use common_meta::key::table_info::TableInfoValue;
-use common_meta::key::table_name::TableNameKey;
+use common_meta::key::table_name::{TableNameKey, TableNameManager};
 use common_meta::key::{MetadataKey, TableMetadataManagerRef};
 use common_meta::kv_backend::KvBackendRef;
 use common_procedure::ProcedureManagerRef;
@@ -59,7 +59,7 @@ use crate::information_schema::{
     InformationExtensionRef, InformationSchemaProvider, InformationSchemaTableFactoryRef,
     QueryOptionValueProviderRef,
 };
-use crate::kvbackend::TableCacheRef;
+use crate::kvbackend::{CachedKvBackend, TableCacheRef};
 use crate::process_manager::ProcessManagerRef;
 use crate::system_schema::SystemSchemaProvider;
 use crate::system_schema::numbers_table_provider::NumbersTableProvider;
@@ -246,6 +246,27 @@ impl KvBackendCatalogManager {
 
     pub fn table_metadata_manager_ref(&self) -> &TableMetadataManagerRef {
         &self.table_metadata_manager
+    }
+
+    /// Reads persisted name bindings without consulting or populating the frontend
+    /// caches. Used after a failed DDL when invalidations may still be in flight.
+    pub async fn uncached_table_ids(
+        &self,
+        keys: Vec<TableNameKey<'_>>,
+    ) -> Result<Vec<Option<TableId>>> {
+        let backend = self.table_metadata_manager.kv_backend();
+        let backend = backend
+            .as_any()
+            .downcast_ref::<CachedKvBackend>()
+            .map_or(backend, CachedKvBackend::uncached_backend);
+        let values = TableNameManager::new(backend.clone())
+            .batch_get(keys)
+            .await
+            .context(TableMetadataManagerSnafu)?;
+        Ok(values
+            .into_iter()
+            .map(|value| value.map(|v| v.table_id()))
+            .collect())
     }
 
     pub fn procedure_manager(&self) -> Option<ProcedureManagerRef> {
@@ -1105,6 +1126,44 @@ mod tests {
         let system = pg_lookup(&manager, PG_CATALOG_NAME, "pg_tables", pg).await;
         assert_eq!(local, Some(1024));
         assert_ne!(system.unwrap(), 1024);
+    }
+
+    #[tokio::test]
+    async fn test_uncached_table_ids_after_recreate() {
+        use common_meta::key::MetadataValue;
+        use common_meta::key::table_name::TableNameValue;
+        use common_meta::kv_backend::KvBackend;
+        use common_meta::rpc::store::PutRequest;
+
+        let backend = Arc::new(MemoryKvBackend::default());
+        let cached =
+            Arc::new(crate::kvbackend::CachedKvBackendBuilder::new(backend.clone()).build());
+        let registry = cache::build_datanode_layered_cache_registry(cached.clone());
+        let manager = batch_lookup_manager(cached, Arc::new(registry));
+        let key = |name| TableNameKey::new(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, name);
+        let put = |id| {
+            PutRequest::new()
+                .with_key(key("cpu").to_bytes())
+                .with_value(TableNameValue::new(id).try_as_raw_value().unwrap())
+        };
+        backend.put(put(1024)).await.unwrap();
+        let names = manager.table_metadata_manager.table_name_manager();
+        assert_eq!(
+            names.get(key("cpu")).await.unwrap().unwrap().table_id(),
+            1024
+        );
+        backend.put(put(1025)).await.unwrap();
+        assert_eq!(
+            manager
+                .uncached_table_ids(vec![key("missing"), key("cpu")])
+                .await
+                .unwrap(),
+            [None, Some(1025)]
+        );
+        assert_eq!(
+            names.get(key("cpu")).await.unwrap().unwrap().table_id(),
+            1024
+        );
     }
 
     #[tokio::test]

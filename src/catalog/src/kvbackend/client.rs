@@ -358,6 +358,10 @@ impl CachedKvBackend {
         }
     }
 
+    pub(super) fn uncached_backend(&self) -> &KvBackendRef {
+        &self.kv_backend
+    }
+
     pub fn cache(&self) -> &CacheBackend {
         &self.cache
     }
