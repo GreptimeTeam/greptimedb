@@ -781,7 +781,7 @@ pub fn check_sparse_rows(rows: &Rows) -> Result<()> {
 /// cast column, so the conversion for the memtable doesn't deduplicate the keys again. A batch
 /// without the column is returned as it is.
 pub fn check_sparse_key_column(batch: RecordBatch) -> Result<RecordBatch> {
-    let Ok(index) = batch.schema_ref().index_of(PRIMARY_KEY_COLUMN_NAME) else {
+    let Some((index, _)) = batch.schema_ref().column_with_name(PRIMARY_KEY_COLUMN_NAME) else {
         return Ok(batch);
     };
     let column = batch.column(index);

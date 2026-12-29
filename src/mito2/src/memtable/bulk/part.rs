@@ -176,10 +176,10 @@ impl TryFrom<&BulkPart> for BulkWalEntry {
 /// Returns `batch` with a dictionary encoded sparse primary key column cast to binary.
 fn decode_sparse_key_dictionary(batch: &RecordBatch) -> Result<RecordBatch> {
     let schema = batch.schema();
-    let Ok(index) = schema.index_of(PRIMARY_KEY_COLUMN_NAME) else {
+    let Some((index, field)) = schema.column_with_name(PRIMARY_KEY_COLUMN_NAME) else {
         return Ok(batch.clone());
     };
-    let ArrowDataType::Dictionary(_, value) = schema.field(index).data_type() else {
+    let ArrowDataType::Dictionary(_, value) = field.data_type() else {
         return Ok(batch.clone());
     };
     let mut columns = batch.columns().to_vec();
