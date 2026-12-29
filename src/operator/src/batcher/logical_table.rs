@@ -369,7 +369,15 @@ async fn create_tables<D: LogicalTableDdl>(
     if let Err(err) = ddl.create(tables).await {
         return reject_all(requests, err);
     }
-    let names = tables.iter().map(|table| table.name.clone()).collect();
+    let names = match merged {
+        Some(tables) => tables.into_iter().map(|table| table.name).collect(),
+        None => first
+            .changes
+            .creates
+            .iter()
+            .map(|table| table.name.clone())
+            .collect(),
+    };
     refresh_after_create(ddl, requests, names, |mut request, current| {
         let tables = &request.changes.creates;
         let result = tables.iter().try_for_each(|table| {
@@ -468,7 +476,7 @@ async fn alter_tables<D: LogicalTableDdl>(ddl: &D, requests: Vec<DdlRequest<D::E
     }
 }
 
-/// Retry only a strictly smaller set of idempotent ADD COLUMN operations.
+/// Retries only a strictly smaller set of idempotent ADD COLUMN operations.
 /// Surviving ALTERs keep their original IDs.
 async fn recover_failed_alter<D: LogicalTableDdl>(
     ddl: &D,
@@ -532,7 +540,7 @@ async fn stale_alters<D: LogicalTableDdl>(
     (!stale.is_empty()).then_some(stale)
 }
 
-/// Keep the original contributions only when rejecting one submission can
+/// Keeps the original contributions only when rejecting one submission can
 /// remove tags from another table. Single-table submissions can move their tags.
 fn merge_alters<E>(requests: &mut [DdlRequest<E>]) -> Vec<LogicalTableAlter> {
     let single = requests.len() == 1;

@@ -41,7 +41,8 @@ pub struct LogicalTableResolver<'a> {
 }
 
 impl<'a> LogicalTableResolver<'a> {
-    /// Uses the caller's catalog visibility and schema for every lookup.
+    /// Uses the caller's catalog and visibility. Initial resolution takes an explicit
+    /// schema, while DDL refreshes and ID checks use the context's current schema.
     pub fn new(manager: &'a dyn CatalogManager, ctx: &'a QueryContext) -> Self {
         Self { manager, ctx }
     }
@@ -188,7 +189,9 @@ impl TableIdReader {
         self.batch_size
     }
 
-    /// Acquires a permit before invoking the callback, even if it spawns the read.
+    /// Holds a permit from callback invocation until its future completes or is dropped.
+    /// The future must cancel any outstanding work on drop. Dropping a bare
+    /// [`tokio::task::JoinHandle`] detaches the task and releases the permit too early.
     pub async fn read_chunk<Fut: Future>(&self, read: impl FnOnce() -> Fut) -> Fut::Output {
         let wait = self.timings.as_ref().map(|(wait, _)| wait.start_timer());
         // Only this type owns the semaphore and it is never closed.
@@ -200,6 +203,8 @@ impl TableIdReader {
 
     /// Resolves IDs in input order. The callback can offload independent chunks
     /// when parallelism is available. Single chunks stay on the caller's task.
+    /// A failed chunk drops the other pending reads, so each callback must follow
+    /// the cancellation contract of [`Self::read_chunk`].
     pub async fn read<'a, K, E, F, Fut>(
         &self,
         names: &'a [K],

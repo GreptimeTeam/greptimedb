@@ -68,7 +68,8 @@ pub trait PendingRowsSchemaAlterer: Send + Sync {
 
 pub type PendingRowsSchemaAltererRef = Arc<dyn PendingRowsSchemaAlterer>;
 
-pub(super) struct ResolvedTable {
+/// A table snapshot and any metric column positions planned against it.
+pub(crate) struct ResolvedTable {
     info: TableInfoRef,
     // DDL can replace the schema while retaining the ID. Recompute positions
     // during alignment unless planning used this exact snapshot.
@@ -267,7 +268,7 @@ impl LogicalTablePendingRowsBatcher {
 impl LogicalTablePendingRowsBatcher {
     /// Converts proto rows to `RecordBatch` values aligned to resolved region
     /// schemas and returns `(table_name, table_id, batch)` tuples.
-    pub(super) fn build_aligned_batches(
+    pub(crate) fn build_aligned_batches(
         table_rows: &[(&str, &Rows)],
         resolved: &HashMap<String, ResolvedTable>,
     ) -> Result<Vec<(String, u32, RecordBatchWithTsIdx)>> {

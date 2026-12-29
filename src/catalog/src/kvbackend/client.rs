@@ -358,7 +358,8 @@ impl CachedKvBackend {
         }
     }
 
-    pub(super) fn uncached_backend(&self) -> &KvBackendRef {
+    /// Returns the underlying backend for reads that must bypass the frontend cache.
+    pub(crate) fn uncached_backend(&self) -> &KvBackendRef {
         &self.kv_backend
     }
 

@@ -97,6 +97,11 @@ impl<K: Eq + Hash, T> WorkerRegistry<K, T> {
 
     /// Enqueues an item, retrying with the original payload if a worker retires.
     /// The callback starts the worker synchronously so cancellation cannot strand its receiver.
+    ///
+    /// # Panics
+    ///
+    /// Panics when creating or replacing a worker if `capacity` is zero or exceeds
+    /// [`tokio::sync::Semaphore::MAX_PERMITS`].
     pub async fn submit(
         &self,
         key: &K,

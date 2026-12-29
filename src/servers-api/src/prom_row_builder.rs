@@ -162,7 +162,7 @@ pub(crate) fn identify_missing_columns_from_proto(
     Ok(plan_metric_columns(rows_schema, target_schema)?.1)
 }
 
-/// Validate types before DDL and retain the column positions for ready tables.
+/// Locates timestamp and value columns and lists missing string columns before DDL.
 pub(crate) fn plan_metric_columns(
     rows_schema: &[ColumnSchema],
     target_schema: &Schema,
@@ -425,7 +425,7 @@ mod tests {
 
     use super::{
         build_prom_create_table_schema_from_proto, identify_missing_columns_from_proto,
-        rows_to_aligned_record_batch,
+        plan_metric_columns, rows_to_aligned_record_batch,
     };
 
     #[test]
@@ -529,9 +529,8 @@ mod tests {
         assert_eq!(ts.value(0), 123_000);
     }
 
-    #[test]
-    fn test_rows_to_aligned_record_batch_renames_and_reorders() {
-        let rows = Rows {
+    fn metric_rows() -> Rows {
+        Rows {
             schema: vec![
                 ColumnSchema {
                     column_name: "greptime_timestamp".to_string(),
@@ -580,8 +579,12 @@ mod tests {
                     ],
                 },
             ],
-        };
+        }
+    }
 
+    #[test]
+    fn test_rows_to_aligned_record_batch_renames_and_reorders() {
+        let rows = metric_rows();
         // Target schema has renamed columns and different ordering.
         let target = Arc::new(ArrowSchema::new(vec![
             Field::new(
@@ -626,6 +629,52 @@ mod tests {
             .unwrap();
         assert_eq!(values.value(0), 42.0);
         assert_eq!(values.value(1), 99.0);
+    }
+
+    #[test]
+    fn test_canonical_metric_columns_take_precedence_over_earlier_typed_fields() {
+        use common_error::ext::{ErrorExt, RetryHint};
+
+        let mut rows = metric_rows();
+        let timestamp = DataType::Timestamp(TimeUnit::Millisecond, None);
+        let target = Schema::try_from(ArrowSchema::new(vec![
+            Field::new("ts", timestamp.clone(), true),
+            Field::new("val", DataType::Float64, true),
+            Field::new("host", DataType::Utf8, true),
+            Field::new("greptime_timestamp", timestamp, false),
+            Field::new("greptime_value", DataType::Float64, true),
+        ]))
+        .unwrap();
+        let (planned, missing) = plan_metric_columns(&rows.schema, &target).unwrap();
+        assert!(missing.is_empty());
+        for columns in [Some(planned), None] {
+            let (batch, index) = rows_to_aligned_record_batch(&rows, &target, columns)
+                .unwrap()
+                .into_parts();
+            assert_eq!(3, index);
+            assert_eq!(2, batch.column(0).null_count());
+            assert_eq!(2, batch.column(1).null_count());
+            assert_eq!(
+                batch.column(3).as_ref(),
+                &TimestampMillisecondArray::from(vec![1000, 2000]) as &dyn Array
+            );
+            assert_eq!(
+                batch.column(4).as_ref(),
+                &Float64Array::from(vec![42.0, 99.0]) as &dyn Array
+            );
+        }
+
+        for name in ["ts", "val"] {
+            rows.schema[1].column_name = name.into();
+            for columns in [Some(planned), None] {
+                let err = rows_to_aligned_record_batch(&rows, &target, columns).unwrap_err();
+                assert_eq!(err.retry_hint(), RetryHint::NonRetryable);
+                assert!(matches!(
+                    err,
+                    crate::error::Error::InvalidPromRemoteRequest { .. }
+                ));
+            }
+        }
     }
 
     #[test]
