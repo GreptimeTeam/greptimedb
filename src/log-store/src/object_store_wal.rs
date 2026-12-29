@@ -31,6 +31,16 @@
 //! carries the CRC32 of the footer and of the whole object, so a reader locates
 //! the footer by reading the fixed-length trailer at the end of the object.
 //!
+//! In format version 1 segments are stored raw. In version 2 a segment is
+//! stored raw or as one LZ4 block of its raw bytes, and its footer entry ends
+//! with the length and the CRC32 of the raw segment. The raw length equals the
+//! stored length for a raw segment and is above it, up to 16 MiB, for a
+//! compressed one. The writer compresses a segment of 8 KiB to 16 MiB if that
+//! leaves at most 85% of its length. Every other CRC32 covers the bytes as
+//! stored. Both versions are read; `compress_segments` selects the version of
+//! the objects a store writes, its start object included. A store that knows
+//! only version 1 does not open a prefix in which it lists a version 2 object.
+//!
 //! Object sequences increase monotonically within one prefix and may leave
 //! gaps, so recovery continues after the largest sequence present. An object is
 //! created conditionally: rewriting a sequence with the content it already
@@ -69,7 +79,7 @@
 //! indexed object is deleted, on the chain or not. A region that is dropped,
 //! or whose entries are all made obsolete, is released: a release record of
 //! the region goes into an object sealed at once, as the single entry of a
-//! segment of a reserved region id, so the object keeps format version 1.
+//! segment of a reserved region id.
 //! Closing a region can instead queue a release through a safe entry id;
 //! queued records share the next sealed object, including a release-only
 //! object while idle. Acceptance does not wait for persistence, so a crash
@@ -104,6 +114,7 @@
 
 mod batch;
 mod catalog;
+mod early_seal;
 mod format;
 mod history;
 mod index;

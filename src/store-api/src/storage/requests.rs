@@ -17,6 +17,7 @@ use std::fmt::{Display, Formatter};
 
 use common_recordbatch::OrderOption;
 use datafusion_expr::expr::Expr;
+use datatypes::arrow::datatypes::DataType as ArrowDataType;
 use datatypes::types::json_type::JsonNativeType;
 use itertools::Itertools;
 use strum::Display;
@@ -153,6 +154,13 @@ impl MetadataAggrHint {
     }
 }
 
+/// The first `fetch` rows by the time index, in one direction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimeTopK {
+    pub fetch: usize,
+    pub descending: bool,
+}
+
 /// Requests a metadata-only tag projection from live series metadata.
 ///
 /// The engine derives the tag column ids from the scan's transformed
@@ -191,6 +199,14 @@ pub struct ScanRequest {
     /// Requests bounded asynchronous statistics preparation for metadata
     /// aggregation. Unsupported scans retain normal execution.
     pub metadata_aggr_hint: Option<MetadataAggrHint>,
+    /// Asks the engine to prepare, for the files whose fulltext postings prove
+    /// the `matches_term` filters, a separate scan of only the matching rows
+    /// without the filtered text column. Unsupported scans ignore it.
+    pub select_term_rows: bool,
+    /// Asks the engine, when the caller keeps only these first rows by the time
+    /// index of the filtered scan, to skip reading the other columns of rows
+    /// that can't be among them. Unsupported scans ignore it.
+    pub time_topk: Option<TimeTopK>,
     /// Optional projection information for the scan. `None` reads all root
     /// columns.
     pub projection: Option<Vec<usize>>,
@@ -235,10 +251,33 @@ pub struct ScanRequest {
     pub distribution: Option<TimeSeriesDistribution>,
     /// Optional hint from query-driven JSON type concretization.
     pub json_type_hint: HashMap<String, JsonNativeType>,
+    /// Preferred Arrow layouts by root column. Engines may decline hints and
+    /// must preserve the logical values and nullability of every column.
+    pub physical_type_hints: HashMap<String, ArrowDataType>,
     /// Whether Mito should keep string primary-key columns dictionary encoded in its output.
     pub preserve_pk_dictionary_encoding: bool,
     /// Optional hint on how the scan uses result caches. It never changes the returned rows.
     pub read_policy: ScanReadPolicy,
+}
+
+impl ScanRequest {
+    /// Replace the inferred JSON types, returning whether the scan changed.
+    pub fn set_json_type_hint(&mut self, types: HashMap<String, JsonNativeType>) -> bool {
+        if self.json_type_hint == types {
+            return false;
+        }
+        self.json_type_hint = types;
+        true
+    }
+
+    /// Update one physical override without changing other columns or logical types.
+    pub fn set_physical_type_hint(&mut self, name: String, ty: ArrowDataType) -> bool {
+        if self.physical_type_hints.get(&name) == Some(&ty) {
+            return false;
+        }
+        self.physical_type_hints.insert(name, ty);
+        true
+    }
 }
 
 impl Display for ScanRequest {
@@ -364,6 +403,14 @@ impl Display for ScanRequest {
                     .join(", ")
             )?;
         }
+        if !self.physical_type_hints.is_empty() {
+            write!(
+                f,
+                "{}physical_type_hints: {:?}",
+                delimiter.as_str(),
+                self.physical_type_hints.iter().collect::<BTreeMap<_, _>>()
+            )?;
+        }
         write!(f, " }}")
     }
 }
@@ -373,6 +420,22 @@ mod tests {
     use datafusion_expr::{Operator, binary_expr, col, lit};
 
     use super::*;
+
+    #[test]
+    fn test_scan_type_hints_are_independent() {
+        let mut request = ScanRequest::default();
+        let types = HashMap::from([("j".to_string(), JsonNativeType::String)]);
+        assert!(request.set_json_type_hint(types.clone()));
+        assert!(request.set_physical_type_hint("j".into(), ArrowDataType::Utf8));
+        assert!(!request.set_json_type_hint(types));
+        assert!(!request.set_physical_type_hint("j".into(), ArrowDataType::Utf8));
+
+        assert!(request.set_physical_type_hint("k".into(), ArrowDataType::Utf8));
+        assert!(request.set_physical_type_hint("j".into(), ArrowDataType::Utf8View));
+        assert!(request.set_json_type_hint(HashMap::new()));
+        assert_eq!(request.physical_type_hints["k"], ArrowDataType::Utf8);
+        assert_eq!(request.physical_type_hints["j"], ArrowDataType::Utf8View);
+    }
 
     #[test]
     fn test_display_scan_request() {

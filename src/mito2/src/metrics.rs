@@ -578,6 +578,29 @@ lazy_static! {
         "greptime_mito_narthex_out_of_order_samples_skipped_total",
         "Narthex samples skipped for timestamp or sequence order violations",
     ).unwrap();
+    /// Column chunks written to sample blocks, without the timestamps that a block reuses. The Arrow IPC
+    /// layout has no such chunks.
+    pub static ref NARTHEX_SAMPLE_CHUNKS: IntCounterVec = register_int_counter_vec!(
+        "greptime_mito_narthex_sample_chunks_total",
+        "Column chunks written to Narthex sample blocks",
+        &["column", "encoding"],
+    ).unwrap();
+    /// Stored bytes of the chunks in `NARTHEX_SAMPLE_CHUNKS`.
+    pub static ref NARTHEX_SAMPLE_CHUNK_BYTES: IntCounterVec = register_int_counter_vec!(
+        "greptime_mito_narthex_sample_chunk_bytes_total",
+        "Stored bytes of column chunks written to Narthex sample blocks",
+        &["column", "encoding"],
+    ).unwrap();
+    /// Blocks that refer to the timestamps of an earlier block.
+    pub static ref NARTHEX_REUSED_TIMESTAMPS: IntCounter = register_int_counter!(
+        "greptime_mito_narthex_reused_timestamps_total",
+        "Narthex sample blocks that reuse the timestamps of an earlier block",
+    ).unwrap();
+    /// Stored bytes that the blocks in `NARTHEX_REUSED_TIMESTAMPS` did not write again.
+    pub static ref NARTHEX_REUSED_TIMESTAMP_BYTES: IntCounter = register_int_counter!(
+        "greptime_mito_narthex_reused_timestamp_bytes_total",
+        "Stored bytes saved by reusing Narthex sample timestamps",
+    ).unwrap();
     /// Series rows by the decision the series index cache returned for them.
     pub static ref NARTHEX_SERIES_CACHE_SERIES_TOTAL: IntCounterVec = register_int_counter_vec!(
         "greptime_mito_narthex_series_cache_series_total",

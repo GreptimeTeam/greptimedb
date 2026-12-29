@@ -247,24 +247,29 @@ impl fmt::Debug for RemoteReadTarget {
     }
 }
 
-/// Admission and queue limits for an immutable output. Parquet uses the picker
-/// window. Narthex snapshots the current window once per write, shared by its
-/// parts, and checks the final file bounds before publishing any of them.
+/// Authorizes output copies for the window selected by the TWCS picker for a
+/// remote merge, or the natural window captured at flush or Narthex write start
+/// (shared across a Narthex write's parts). The file's final inclusive end must
+/// align to that same window before its copy can be published.
 #[derive(Clone)]
 pub struct RemoteWriteContext {
     /// Shared cache.
     pub cache: RemoteCacheRef,
     /// Object store alias of the region. `None` is the default store.
     pub storage_name: Option<String>,
-    /// Writing region. A frontend batch spanning logical tables uses its physical target.
+    /// Region that initiated the write. A frontend batch spanning logical tables
+    /// uses its physical target.
     pub logical_region_id: RegionId,
-    /// Window start approved for this write, in seconds.
+    /// Authorized window start, in seconds.
     pub cache_window_start: i64,
     /// Window width, in seconds.
     pub time_window_size: i64,
-    /// Maximum queued bytes per streamed object. Streamed chunks are also bounded
-    /// by a process-wide retention budget, and already-encoded bulk parts use a
-    /// separate shared limit on retained buffers.
+    /// Maximum queued bytes per streamed object (4 MiB for compaction, 16 MiB
+    /// for flush). A single encoded write over this limit disables caching for
+    /// the whole SST, even with an empty queue; the object store upload
+    /// continues. Streamed chunks are also bounded by a process-wide retention
+    /// budget, and already-encoded bulk parts use a separate shared limit on
+    /// retained buffers.
     pub max_pending_bytes: usize,
     /// Queued frames allowed per output before the bypass is dropped.
     pub queue_capacity: usize,
@@ -310,6 +315,7 @@ impl RemoteWriteContext {
     }
 
     /// Tests the inclusive upper endpoint, without the read-side fallback to zero.
+    /// An unrepresentable file end never matches an authorized window.
     pub(crate) fn matches_window(&self, end: Timestamp) -> bool {
         crate::cache::window::align_window_start(end, self.time_window_size)
             == Some(self.cache_window_start)

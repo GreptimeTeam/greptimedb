@@ -3353,6 +3353,7 @@ mod tests {
         use common_time::range::TimestampRange;
         use datafusion_expr::{col, lit};
         use datatypes::arrow::datatypes::Float64Type;
+        use store_api::region_engine::RegionRole;
         use store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
         use store_api::storage::{MetadataTagScan, ScanRequest};
 
@@ -3445,6 +3446,13 @@ mod tests {
             id.tsid
         );
         assert!(series.try_next().await?.is_none());
+
+        // The captured sequence and schema still match after a demotion.
+        engine.set_region_role(region_id, RegionRole::Follower)?;
+        assert!(matches!(
+            scan(fresh.committed_sequence).await,
+            Err(crate::error::Error::StaleLeaderView { .. })
+        ));
 
         Ok(())
     }

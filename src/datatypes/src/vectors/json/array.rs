@@ -25,7 +25,10 @@ use arrow_schema::{DataType, Field};
 use serde_json::Value;
 use snafu::{OptionExt, ResultExt};
 
-use crate::arrow_array::{binary_array_value, string_array_value};
+use crate::arrow_array::{
+    binary_array_value, cast_string_array, is_string_dictionary, string_array_value,
+    string_array_value_at_index,
+};
 use crate::data_type::{ConcreteDataType, DataType as _};
 use crate::error::{
     AlignJsonArraySnafu, ArrowComputeSnafu, InvalidJsonSnafu, InvalidJsonbSnafu, Result,
@@ -96,6 +99,7 @@ impl JsonArray<'_> {
                 }
                 Value::Array(values)
             }
+            ty if is_string_dictionary(ty) => Value::from(string_array_value_at_index(array, i)),
             t => {
                 return InvalidJsonSnafu {
                     value: format!("unknown JSON type {t}"),
@@ -315,6 +319,9 @@ impl JsonArray<'_> {
 
     fn project_values_to(&self, to_type: &DataType) -> Result<ArrayRef> {
         let from_type = self.inner.data_type();
+        if to_type.is_string() && is_string_dictionary(from_type) {
+            return cast_string_array(self.inner.as_ref(), to_type).context(ArrowComputeSnafu);
+        }
         if can_fast_cast_types(from_type, to_type) {
             return cast(self.inner.as_ref(), to_type).context(ArrowComputeSnafu);
         }
@@ -396,8 +403,9 @@ mod test {
 
     use arrow_array::types::Int64Type;
     use arrow_array::{
-        BinaryArray, BooleanArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array,
-        Int64Array, ListArray, StringArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+        BinaryArray, BooleanArray, DictionaryArray, Float32Array, Float64Array, Int8Array,
+        Int16Array, Int32Array, Int64Array, ListArray, StringArray, UInt8Array, UInt16Array,
+        UInt32Array, UInt64Array,
     };
     use arrow_schema::{Field, Fields};
     use serde_json::json;
@@ -405,7 +413,44 @@ mod test {
     use super::*;
     use crate::extension::json::{Json2ExtensionType, JsonMetadata};
     use crate::json::{JsonSettings, JsonTypeHint};
+    use crate::types::json_type::JsonNativeType;
     use crate::vectors::json::variant::{json_values_to_variant, variant_field};
+
+    #[test]
+    fn dictionary_view_preserves_null_values_and_keys() -> Result<()> {
+        let values = StringArray::from(vec![Some("post"), None, Some("")]);
+        let keys = Int32Array::from(vec![Some(0), Some(1), Some(2), None]);
+        let encoded: ArrayRef =
+            Arc::new(DictionaryArray::try_new(keys, Arc::new(values)).context(ArrowComputeSnafu)?);
+        let decoded = JsonArray::from(&encoded).project_to(&DataType::Utf8View)?;
+        assert_eq!(
+            decoded.as_string_view().iter().collect::<Vec<_>>(),
+            [Some("post"), None, Some(""), None]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn string_dictionary_layouts() -> Result<()> {
+        let strings: ArrayRef = Arc::new(StringArray::from(vec![Some("post"), None]));
+        for value in [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View] {
+            let ty = DataType::Dictionary(Box::new(DataType::UInt16), Box::new(value));
+            assert_eq!(JsonNativeType::try_from(&ty)?, JsonNativeType::String);
+            let encoded = cast(&strings, &ty).context(ArrowComputeSnafu)?;
+            let json = JsonArray::from(&encoded);
+            assert!(Arc::ptr_eq(&encoded, &json.project_to(&ty)?));
+            assert_eq!(json.try_get_value(0)?, json!("post"));
+            assert_eq!(json.try_get_value(1)?, Value::Null);
+            let decoded = json.project_to(&DataType::Utf8View)?;
+            assert_eq!(
+                decoded.as_string_view().iter().collect::<Vec<_>>(),
+                [Some("post"), None]
+            );
+        }
+        let numbers = DataType::Dictionary(Box::new(DataType::UInt16), Box::new(DataType::Int64));
+        assert!(!is_string_dictionary(&numbers));
+        Ok(())
+    }
 
     #[test]
     fn test_try_get_value() -> Result<()> {

@@ -31,8 +31,6 @@ use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME};
 use common_catalog::{build_db_string, parse_catalog_and_schema_from_db_string};
 use common_error::ext::ErrorExt;
 use common_telemetry::warn;
-use common_time::Timezone;
-use common_time::timezone::parse_timezone;
 use headers::Header;
 use serde::Serialize;
 pub use servers_api::http::authorize::AuthScheme;
@@ -40,7 +38,7 @@ use servers_api::http::authorize::{Password, Username, decode_basic};
 use session::context::{QueryContext, QueryContextBuilder};
 use snafu::{OptionExt, ResultExt, ensure};
 
-use crate::http::header::{GREPTIME_TIMEZONE_HEADER_NAME, GreptimeDbName};
+use crate::http::header::{GreptimeDbName, timezone_from_headers};
 use crate::http::result::admin_response::AdminResponseFormat;
 use crate::http::result::error_result::ErrorResponse;
 use crate::http::splunk::is_splunk_request;
@@ -111,8 +109,10 @@ pub async fn inner_auth<B>(
             return Err(ErrorResponse::from_error(e).into_response());
         }
     };
-    // TODO(ruihang): move this out of auth module
-    let timezone = extract_timezone(&req);
+    let timezone = match timezone_from_headers(req.headers()) {
+        Ok(timezone) => timezone,
+        Err(e) => return Err(ErrorResponse::from_error(e).into_response()),
+    };
     let query_ctx_builder = QueryContextBuilder::default()
         .current_catalog(catalog.clone())
         .current_schema(schema.unwrap_or_default())
@@ -433,7 +433,7 @@ pub(crate) fn parse_request_catalog_and_schema<B>(
     if let Some(header_db) = request
         .headers()
         .get(GreptimeDbName::name())
-        // eat this invalid ascii error and give user the final IllegalParam error
+        // A value that is not visible ASCII is ignored, as if the header were absent.
         .and_then(|header| header.to_str().ok())
         .filter(|db| !db.is_empty())
     {
@@ -464,7 +464,7 @@ pub fn extract_catalog_and_schema<B>(request: &Request<B>) -> (String, String) {
     let dbname = request
         .headers()
         .get(GreptimeDbName::name())
-        // eat this invalid ascii error and give user the final IllegalParam error
+        // A value that is not visible ASCII is ignored, as if the header were absent.
         .and_then(|header| header.to_str().ok())
         .filter(|db| !db.is_empty())
         .or_else(|| {
@@ -478,17 +478,6 @@ pub fn extract_catalog_and_schema<B>(request: &Request<B>) -> (String, String) {
         .unwrap_or(DEFAULT_SCHEMA_NAME);
 
     parse_catalog_and_schema_from_db_string(dbname)
-}
-
-fn extract_timezone<B>(request: &Request<B>) -> Timezone {
-    // parse timezone from header
-    let timezone = request
-        .headers()
-        .get(&GREPTIME_TIMEZONE_HEADER_NAME)
-        // eat this invalid ascii error and give user the final IllegalParam error
-        .and_then(|header| header.to_str().ok())
-        .unwrap_or("");
-    parse_timezone(Some(timezone))
 }
 
 fn get_influxdb_credentials<B>(request: &Request<B>) -> Result<Option<(Username, Password)>> {
@@ -1552,5 +1541,34 @@ pub(crate) mod tests {
             .get::<session::context::QueryContext>()
             .unwrap();
         assert_eq!(ctx.current_schema(), "denied");
+    }
+
+    #[tokio::test]
+    async fn test_inner_auth_rejects_invalid_timezone_header() {
+        use crate::http::header::GREPTIME_TIMEZONE_HEADER_NAME;
+
+        let request = |timezone: http::HeaderValue| {
+            Request::builder()
+                .uri("http://localhost/v1/sql")
+                .header(&GREPTIME_TIMEZONE_HEADER_NAME, timezone)
+                .body(())
+                .unwrap()
+        };
+
+        let authed = inner_auth::<()>(None, request(http::HeaderValue::from_static("+08:00")))
+            .await
+            .unwrap();
+        let ctx = authed.extensions().get::<QueryContext>().unwrap();
+        assert_eq!(ctx.timezone().to_string(), "+08:00");
+
+        for invalid in [
+            http::HeaderValue::from_static("Mars/Olympus_Mons"),
+            http::HeaderValue::from_bytes(b"Asia/\xe4\xb8\x8a\xe6\xb5\xb7").unwrap(),
+        ] {
+            let resp = inner_auth::<()>(None, request(invalid.clone()))
+                .await
+                .unwrap_err();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{invalid:?}");
+        }
     }
 }

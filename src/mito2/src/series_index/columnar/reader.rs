@@ -369,6 +369,7 @@ impl FormatReader for ColumnarReader {
                             .map(|t| t.value()),
                     )
                 });
+        let projection = Arc::new(projection);
         let request = Arc::new(request);
         let mut pages = self.leaf_pages(LeafRead::Query(request.clone()));
         Ok(Box::pin(async_stream::try_stream! {
@@ -399,7 +400,8 @@ impl FormatReader for ColumnarReader {
                         };
                         let Some(i) = selected.next() else { break; };
                         let (area, page) = (area.clone(), page.clone());
-                        let (request, projected) = (request.clone(), projected.clone());
+                        let (request, projected, projection) =
+                            (request.clone(), projected.clone(), projection.clone());
                         // A block load can hold a cache initializer that other queries wait on.
                         // It runs in a task so that a paused stream cannot stall them.
                         let task = common_runtime::spawn_query(async move {
@@ -408,7 +410,7 @@ impl FormatReader for ColumnarReader {
                             let block = &page.blocks()?[i];
                             metrics.series_blocks_read += 1;
                             metrics.series_rows_examined += u64::from(block.rows);
-                            read_block(&area, block, &request, time_range, projected, metrics).await
+                            read_block(&area, block, &request, &projection, time_range, projected, metrics).await
                         });
                         let abort = AbortOnDrop(task.abort_handle());
                         blocks.push_back((task, abort, permit));
@@ -1376,35 +1378,22 @@ pub(super) fn decode_column_bytes(
     }
 }
 
-async fn get_column(
-    area: &PartArea,
-    block: &Block,
-    name: &str,
-    metrics: &mut SeriesReadMetrics,
-) -> Result<Decoded> {
-    if name == TABLE_ID_COLUMN {
-        return Ok(Decoded::Table(block.table_id));
-    }
-    match block.columns.iter().find(|c| c.name.as_ref() == name) {
-        Some(column) => load_column_chunk(area, column, block, metrics).await,
-        None => Ok(Decoded::Null(block.rows as usize)),
-    }
-}
-
 pub(crate) type DecodedProjection = HashMap<Arc<str>, Arc<Decoded>>;
 
 async fn get_query_column(
     area: &PartArea,
     block: &Block,
     name: &str,
+    column: Option<&Column>,
     metrics: &mut SeriesReadMetrics,
 ) -> Result<Arc<Decoded>> {
-    if let Some(column) = block
-        .columns
-        .iter()
-        .find(|column| column.name.as_ref() == name)
-        && let Some((cache, key)) = area.series_index(column.payload.offset)
-    {
+    if name == TABLE_ID_COLUMN {
+        return Ok(Arc::new(Decoded::Table(block.table_id)));
+    }
+    let Some(column) = column else {
+        return Ok(Arc::new(Decoded::Null(block.rows as usize)));
+    };
+    if let Some((cache, key)) = area.series_index(column.payload.offset) {
         let (rows, first, last) = (block.rows as usize, block.first, block.last);
         return cache
             .load_series_column(
@@ -1413,7 +1402,9 @@ async fn get_query_column(
             )
             .await;
     }
-    get_column(area, block, name, metrics).await.map(Arc::new)
+    load_column_chunk(area, column, block, metrics)
+        .await
+        .map(Arc::new)
 }
 
 /// Blocks of one leaf page whose columns are read before the query consumes them.
@@ -1571,6 +1562,7 @@ async fn read_block(
     area: &PartArea,
     block: &Block,
     request: &SeriesReadRequest,
+    projection: &[usize],
     time_range: Option<(TimeBounds, Option<i64>, Option<i64>)>,
     schema: SchemaRef,
     metrics: &mut SeriesReadMetrics,
@@ -1578,7 +1570,8 @@ async fn read_block(
     let mut decoded = HashMap::new();
     let mut selected: Vec<_> = (0..block.rows as usize).collect();
     if let Some(ids) = &request.ids {
-        let column = get_query_column(area, block, TSID_COLUMN, metrics).await?;
+        let column =
+            get_query_column(area, block, TSID_COLUMN, block.column(TSID_COLUMN), metrics).await?;
         if let Decoded::Integers(values) = column.as_ref() {
             selected.retain(|&i| {
                 ids.contains(&MetricSeriesId {
@@ -1614,9 +1607,11 @@ async fn read_block(
             let name = filter.column_name();
             if !decoded.contains_key(name) {
                 metrics.series_filter_columns += 1;
+                let column = block.column(name);
+                let key = column.map_or_else(|| Arc::from(name), |column| column.name.clone());
                 decoded.insert(
-                    block.column_name(name),
-                    get_query_column(area, block, name, metrics).await?,
+                    key,
+                    get_query_column(area, block, name, column, metrics).await?,
                 );
             }
             let started = Instant::now();
@@ -1639,8 +1634,22 @@ async fn read_block(
     if let Some((bounds, start, end)) = time_range
         && !selected.is_empty()
     {
-        let min = get_query_column(area, block, MIN_TS_COLUMN, metrics).await?;
-        let max = get_query_column(area, block, MAX_TS_COLUMN, metrics).await?;
+        let min = get_query_column(
+            area,
+            block,
+            MIN_TS_COLUMN,
+            block.column(MIN_TS_COLUMN),
+            metrics,
+        )
+        .await?;
+        let max = get_query_column(
+            area,
+            block,
+            MAX_TS_COLUMN,
+            block.column(MAX_TS_COLUMN),
+            metrics,
+        )
+        .await?;
         let (Decoded::Integers(min), Decoded::Integers(max)) = (min.as_ref(), max.as_ref()) else {
             return Err(invalid("missing series time bound columns"));
         };
@@ -1659,13 +1668,22 @@ async fn read_block(
         cached_block_projection(area, block, &request.projection, &mut decoded, metrics).await?;
     metrics.series_block_projection += u64::from(used);
     let mut columns = Vec::with_capacity(request.projection.len());
-    for name in &request.projection {
+    // Catalog tags start at schema index 3; adaptation only appends missing tags.
+    for (name, &index) in request.projection.iter().zip(projection) {
         let name = name.as_str();
         if !decoded.contains_key(name) {
             metrics.series_projection_columns += 1;
+            let column = if name == TABLE_ID_COLUMN {
+                None
+            } else if index >= 3 {
+                block.tag_column(index - 3)
+            } else {
+                block.column(name)
+            };
+            let key = column.map_or_else(|| Arc::from(name), |column| column.name.clone());
             decoded.insert(
-                block.column_name(name),
-                get_query_column(area, block, name, metrics).await?,
+                key,
+                get_query_column(area, block, name, column, metrics).await?,
             );
         }
         columns.push(

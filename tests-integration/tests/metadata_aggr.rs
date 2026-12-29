@@ -651,27 +651,84 @@ async fn check_fulltext_term_counts(frontend: &Instance) {
             ),
         )
         .await;
+        execute_sql(frontend, &format!("ADMIN FLUSH_TABLE('{table}')")).await;
+        execute_sql(
+            frontend,
+            &format!("INSERT INTO {table} VALUES ('a', 6000, 'error'), ('z', 6000, 'disk error')"),
+        )
+        .await;
     }
 
-    // (filter, whether the postings answer the flushed files)
-    for (filter, counted) in [
-        ("matches_term(lower(msg), 'error')", true),
-        ("matches(msg, 'Error')", true),
-        ("matches(msg, 'error -disk')", true),
+    // (filter, whether the postings count the flushed files, whether the
+    // proven rows of the files they don't count are read)
+    for (filter, counted, selected) in [
+        ("matches_term(lower(msg), 'error')", true, false),
+        ("matches(msg, 'Error')", true, false),
+        ("matches(msg, 'error -disk')", true, false),
         (
             "matches_term(lower(msg), 'error') AND matches_term(lower(msg), 'disk')",
             true,
+            false,
         ),
-        ("matches_term(lower(msg), 'error') AND ts >= 0", true),
-        ("matches_term(lower(msg), 'missing')", true),
-        ("matches_term(lower(msg), 'error') AND host = 'a'", true),
-        // Disjunctions, partial time coverage, a negation alone, and terms
-        // that are not single tokens are scanned.
-        ("matches(msg, 'error disk')", false),
-        ("matches_term(lower(msg), 'error') AND ts >= 2000", false),
-        ("NOT matches_term(lower(msg), 'error')", false),
-        ("matches_term(lower(msg), 'error_code')", false),
-        ("matches_term(msg, 'error')", false),
+        ("matches_term(lower(msg), 'error') AND ts >= 0", true, false),
+        ("matches_term(lower(msg), 'missing')", true, false),
+        (
+            "matches_term(lower(msg), 'error') AND host = 'a'",
+            true,
+            false,
+        ),
+        ("matches(msg, 'error disk')", true, false),
+        (
+            "matches_term(lower(msg), 'warn') OR matches_term(lower(msg), 'retry')",
+            true,
+            false,
+        ),
+        (
+            "(matches_term(lower(msg), 'warn') OR matches_term(lower(msg), 'missing')) \
+             AND NOT matches_term(lower(msg), 'full')",
+            true,
+            false,
+        ),
+        // The simplifier rewrites the negated disjunction into two negated
+        // terms before it reaches the scan.
+        (
+            "matches_term(lower(msg), 'terror') \
+             AND NOT (matches_term(lower(msg), 'disk') OR matches_term(lower(msg), 'ok'))",
+            true,
+            false,
+        ),
+        // Files cut by the time range are counted from their proven rows.
+        (
+            "matches_term(lower(msg), 'error') AND ts >= 2000",
+            true,
+            true,
+        ),
+        (
+            "matches(msg, 'error -disk') AND ts >= 2000 AND ts < 3000",
+            false,
+            true,
+        ),
+        // A negation alone or inside a disjunction, disjunctions with other
+        // conditions, and terms that are not single tokens are scanned.
+        (
+            "matches_term(lower(msg), 'error') OR NOT matches_term(lower(msg), 'disk')",
+            false,
+            false,
+        ),
+        (
+            "matches_term(lower(msg), 'error') OR host = 'a'",
+            false,
+            false,
+        ),
+        (
+            "(matches_term(lower(msg), 'error') AND matches_term(lower(msg), 'disk')) \
+             OR matches_term(lower(msg), 'warn')",
+            false,
+            false,
+        ),
+        ("NOT matches_term(lower(msg), 'error')", false, false),
+        ("matches_term(lower(msg), 'error_code')", false, false),
+        ("matches_term(msg, 'error')", false, false),
     ] {
         let truth = count_rows(
             frontend,
@@ -686,6 +743,7 @@ async fn check_fulltext_term_counts(frontend: &Instance) {
             counted,
             "{sql}: {plan}"
         );
+        assert_eq!(plan.contains("UnionExec"), selected, "{sql}: {plan}");
     }
 
     // Shapes whose filter or aggregate the postings cannot answer are not
@@ -789,6 +847,21 @@ async fn check_fulltext_term_counts(frontend: &Instance) {
         2,
     )
     .await;
+    // The selection still splits the scan; only the old SST stays residual.
+    let sql =
+        "SELECT host, count(*) FROM ft_added WHERE matches_term(lower(msg), 'error') GROUP BY host";
+    let plan = explain_count(frontend, sql).await;
+    assert!(plan.contains("UnionExec"), "{plan}");
+    let output = execute_sql(frontend, sql).await.data.pretty_print().await;
+    assert_eq!(
+        output,
+        "\
++------+----------+
+| host | count(*) |
++------+----------+
+| a    | 2        |
++------+----------+",
+    );
 }
 
 /// Returns the result of a COUNT without GROUP BY, which must be one non-NULL row.
@@ -814,4 +887,495 @@ async fn count_rows(frontend: &Instance, sql: &str) -> i64 {
         panic!("{sql}: expected one COUNT row, got {counts:?}");
     };
     count
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fulltext_term_selection_standalone() {
+    common_telemetry::init_default_ut_logging();
+    let standalone = GreptimeDbStandaloneBuilder::new("fulltext_term_selection")
+        .with_mito_config(term_count_config())
+        .build()
+        .await;
+    check_fulltext_term_selection(standalone.fe_instance()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fulltext_term_selection_distributed() {
+    common_telemetry::init_default_ut_logging();
+    let cluster = GreptimeDbClusterBuilder::new("fulltext_term_selection_dist")
+        .await
+        .with_datanodes(2)
+        .with_mito_config(term_count_config())
+        .build(false)
+        .await;
+    check_fulltext_term_selection(cluster.fe_instance()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fulltext_term_selection_disabled() {
+    common_telemetry::init_default_ut_logging();
+    let standalone = GreptimeDbStandaloneBuilder::new("fulltext_term_selection_disabled")
+        .with_mito_config(MitoConfig {
+            experimental_metadata_aggr: false,
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        })
+        .build()
+        .await;
+    let frontend = standalone.fe_instance();
+    execute_sql(
+        frontend,
+        "CREATE TABLE ft_off (
+            host STRING PRIMARY KEY, ts TIMESTAMP TIME INDEX,
+            msg STRING FULLTEXT INDEX WITH (backend = 'inverted')
+        ) ENGINE=mito WITH (append_mode = 'true')",
+    )
+    .await;
+    execute_sql(
+        frontend,
+        "INSERT INTO ft_off VALUES ('a', 1000, 'error'), ('b', 1000, 'fine')",
+    )
+    .await;
+    execute_sql(frontend, "ADMIN FLUSH_TABLE('ft_off')").await;
+    // Without the experimental option the grouped scan keeps its plan.
+    let plan = explain_count(
+        frontend,
+        "SELECT host, count(*) FROM ft_off WHERE matches_term(lower(msg), 'error') GROUP BY host ORDER BY host",
+    )
+    .await;
+    assert!(plan.contains("SeriesScan:"), "{plan}");
+    assert!(!plan.contains("UnionExec"), "{plan}");
+}
+
+/// Queries that read other columns of the rows matching `matches_term`
+/// filters must return the rows of the same table without an index, with
+/// rows coming from files the postings prove, an unindexed file and
+/// memtables.
+async fn check_fulltext_term_selection(frontend: &Instance) {
+    for (table, indexed) in [("ft_sel", true), ("ft_sel_truth", false)] {
+        let skipping = if indexed {
+            "SKIPPING INDEX WITH (granularity = '1')"
+        } else {
+            ""
+        };
+        execute_sql(
+            frontend,
+            &format!(
+                "CREATE TABLE {table} (
+                    host STRING PRIMARY KEY, ts TIMESTAMP TIME INDEX, msg STRING, code INT {skipping}
+                ) PARTITION ON COLUMNS (host) (host < 'm', host >= 'm')
+                ENGINE=mito WITH (append_mode = 'true')"
+            ),
+        )
+        .await;
+        // Written before the index exists.
+        execute_sql(
+            frontend,
+            &format!(
+                "INSERT INTO {table} VALUES
+                    ('a', 1000, 'error early', 1), ('z', 1000, 'fine', 2),
+                    ('b', 1500, NULL, 3)"
+            ),
+        )
+        .await;
+        execute_sql(frontend, &format!("ADMIN FLUSH_TABLE('{table}')")).await;
+        if indexed {
+            execute_sql(
+                frontend,
+                &format!(
+                    "ALTER TABLE {table} MODIFY COLUMN msg SET FULLTEXT INDEX
+                    WITH (analyzer = 'English', case_sensitive = 'false', backend = 'inverted')"
+                ),
+            )
+            .await;
+        }
+        execute_sql(
+            frontend,
+            &format!(
+                "INSERT INTO {table} VALUES
+                    ('a', 2000, 'ERROR disk full', 4), ('a', 3000, NULL, 5),
+                    ('b', 2000, 'error: terror', 6), ('z', 2000, 'Error retry disk', 7),
+                    ('z', 3000, 'warn disk', 8), ('z', 3500, 'error', NULL)"
+            ),
+        )
+        .await;
+        execute_sql(frontend, &format!("ADMIN FLUSH_TABLE('{table}')")).await;
+        execute_sql(
+            frontend,
+            &format!(
+                "INSERT INTO {table} VALUES
+                    ('a', 4000, 'error disk', 9), ('z', 4000, 'terror', 10)"
+            ),
+        )
+        .await;
+    }
+
+    // (query, whether the postings select the rows of the indexed file)
+    for (query, selected) in [
+        (
+            "SELECT host, count(*) FROM {t} WHERE matches_term(lower(msg), 'error') GROUP BY host ORDER BY host",
+            true,
+        ),
+        (
+            "SELECT host, ts, code FROM {t} WHERE matches_term(lower(msg), 'error') ORDER BY host, ts",
+            true,
+        ),
+        (
+            "SELECT DISTINCT host FROM {t} WHERE matches_term(lower(msg), 'disk') ORDER BY host",
+            true,
+        ),
+        (
+            "SELECT host, ts FROM {t} WHERE matches(msg, 'error -disk') AND ts >= 2000 ORDER BY host, ts",
+            true,
+        ),
+        (
+            "SELECT ts FROM {t} WHERE matches_term(lower(msg), 'error') AND host = 'z' ORDER BY ts",
+            true,
+        ),
+        // Only z/3500 of the indexed file passes both the terms and the time.
+        (
+            "SELECT host, ts FROM {t} WHERE matches(msg, 'error -disk') AND ts > 2000 ORDER BY host, ts",
+            true,
+        ),
+        // The top rows come from the memtable and the indexed file. A
+        // time-index Top-K keeps its own scan instead of the split.
+        (
+            "SELECT host, ts FROM {t} WHERE matches_term(lower(msg), 'error') ORDER BY ts DESC, host LIMIT 3",
+            false,
+        ),
+        (
+            "SELECT host, ts FROM {t} WHERE matches_term(lower(msg), 'missing') ORDER BY host, ts",
+            true,
+        ),
+        (
+            "SELECT host, ts FROM {t} WHERE matches(msg, 'warn retry') ORDER BY host, ts",
+            true,
+        ),
+        (
+            "SELECT host, ts FROM {t} WHERE (matches_term(lower(msg), 'warn') \
+             OR matches_term(lower(msg), 'terror')) AND NOT matches_term(lower(msg), 'disk') \
+             ORDER BY host, ts",
+            true,
+        ),
+        // Conditions on other columns filter the proven rows.
+        (
+            "SELECT host, ts FROM {t} WHERE matches_term(lower(msg), 'error') AND code > 4 ORDER BY host, ts",
+            true,
+        ),
+        (
+            "SELECT host, ts FROM {t} WHERE matches(msg, 'error disk') \
+             AND (code > 6 OR host = 'b') AND code IS NOT NULL ORDER BY host, ts",
+            true,
+        ),
+        (
+            "SELECT host, ts FROM {t} WHERE matches_term(lower(msg), 'error') AND code = 7 ORDER BY host, ts",
+            true,
+        ),
+        (
+            "SELECT host, max(code) AS m FROM {t} WHERE matches_term(lower(msg), 'disk') \
+             AND ts >= 2000 AND code < 9 GROUP BY host ORDER BY host",
+            true,
+        ),
+        (
+            "SELECT count(*) FROM {t} WHERE matches_term(lower(msg), 'error') AND code > 4",
+            true,
+        ),
+        (
+            "SELECT count(*) FROM {t} WHERE matches_term(lower(msg), 'error') AND ts >= 2500",
+            true,
+        ),
+        (
+            "SELECT count(code) AS c FROM {t} WHERE matches_term(lower(msg), 'error') AND host <> 'a'",
+            true,
+        ),
+        // The text column is read, a term sits in a disjunction with a
+        // negation, or an output is computed.
+        (
+            "SELECT host, ts FROM {t} WHERE matches_term(lower(msg), 'error') \
+             AND (code > 4 OR msg = 'error') ORDER BY host, ts",
+            false,
+        ),
+        (
+            "SELECT host, ts FROM {t} WHERE matches_term(lower(msg), 'error') \
+             AND msg LIKE '%disk%' ORDER BY host, ts",
+            false,
+        ),
+        (
+            "SELECT count(msg) AS c FROM {t} WHERE matches_term(lower(msg), 'error')",
+            false,
+        ),
+        (
+            "SELECT host, ts FROM {t} WHERE matches_term(lower(msg), 'error') \
+             OR NOT matches_term(lower(msg), 'disk') ORDER BY host, ts",
+            false,
+        ),
+        (
+            "SELECT host, count(*) AS c FROM {t} WHERE matches_term(lower(msg), 'disk') \
+             OR matches_term(lower(msg), 'retry') GROUP BY host ORDER BY host",
+            true,
+        ),
+        (
+            "SELECT host, ts FROM {t} WHERE matches_term(lower(msg), 'error') \
+             AND matches_term(lower(host), 'z') ORDER BY host, ts",
+            false,
+        ),
+        (
+            "SELECT host, ts FROM {t} WHERE matches_term(lower(msg), 'error') OR code = 3 \
+             ORDER BY host, ts",
+            false,
+        ),
+        (
+            "SELECT host, ts FROM {t} WHERE NOT matches_term(lower(msg), 'error') ORDER BY host, ts",
+            false,
+        ),
+        (
+            "SELECT host, msg FROM {t} WHERE matches_term(lower(msg), 'error') ORDER BY host, ts",
+            false,
+        ),
+        (
+            "SELECT upper(host) AS h FROM {t} WHERE matches_term(lower(msg), 'error') ORDER BY h",
+            false,
+        ),
+    ] {
+        let truth = execute_sql(frontend, &query.replace("{t}", "ft_sel_truth"))
+            .await
+            .data
+            .pretty_print()
+            .await;
+        let sql = query.replace("{t}", "ft_sel");
+        let output = execute_sql(frontend, &sql).await.data.pretty_print().await;
+        assert_eq!(output, truth, "{sql}");
+        let plan = explain_count(frontend, &sql).await;
+        assert_eq!(plan.contains("UnionExec"), selected, "{sql}: {plan}");
+        // The proven scan reads neither the text column nor the term filters.
+        let text_free_scan = plan.lines().any(|line| {
+            (line.contains("SeqScan:") || line.contains("UnorderedScan:")) && !line.contains("msg")
+        });
+        assert_eq!(text_free_scan, selected, "{sql}: {plan}");
+    }
+
+    // Min-max drops the indexed file of hosts below 'm'. Of the proven
+    // rows of the other, z/2000 and z/3500, the skipping index on `code`
+    // keeps z/2000.
+    let plan = execute_sql(
+        frontend,
+        "EXPLAIN ANALYZE VERBOSE SELECT host, ts FROM ft_sel \
+         WHERE matches_term(lower(msg), 'error') AND code = 7",
+    )
+    .await
+    .data
+    .pretty_print()
+    .await;
+    let proven_scans: Vec<_> = plan
+        .lines()
+        .filter(|line| {
+            (line.contains("SeqScan:") || line.contains("UnorderedScan:")) && !line.contains("msg")
+        })
+        .collect();
+    // The proven terms aren't looked up again for pruning.
+    assert!(
+        proven_scans
+            .iter()
+            .all(|line| !line.contains("fulltext_index_cache")),
+        "{plan}"
+    );
+    let bloom_filtered: usize = proven_scans
+        .iter()
+        .flat_map(|line| line.split("\"rows_bloom_filtered\":").skip(1))
+        .map(|rest| {
+            rest.split(|c: char| !c.is_ascii_digit())
+                .next()
+                .unwrap()
+                .parse::<usize>()
+                .unwrap()
+        })
+        .sum();
+    assert_eq!(bloom_filtered, 1, "{plan}");
+
+    // The split scan has more than one partition, and an inner Top-K must
+    // stay global under an outer sort in another order. The table without an
+    // index can read several partitions too, so these check known rows.
+    for (sql, expected) in [
+        (
+            "SELECT code FROM (SELECT code FROM ft_sel WHERE matches_term(lower(msg), 'error') ORDER BY code LIMIT 2) s ORDER BY code DESC",
+            "+------+\n| code |\n+------+\n| 4    |\n| 1    |\n+------+",
+        ),
+        (
+            "SELECT code FROM (SELECT code FROM ft_sel WHERE matches_term(lower(msg), 'error') ORDER BY code DESC LIMIT 3) s ORDER BY code LIMIT 1",
+            "+------+\n| code |\n+------+\n| 7    |\n+------+",
+        ),
+    ] {
+        let output = execute_sql(frontend, sql).await.data.pretty_print().await;
+        assert_eq!(output, expected, "{sql}");
+        let plan = explain_count(frontend, sql).await;
+        assert!(plan.contains("UnionExec"), "{sql}: {plan}");
+    }
+
+    // Without postings the grouped scan keeps its per-series layout.
+    let plan = explain_count(
+        frontend,
+        "SELECT host, count(*) FROM ft_sel_truth WHERE matches_term(lower(msg), 'error') GROUP BY host ORDER BY host",
+    )
+    .await;
+    assert!(plan.contains("SeriesScan:"), "{plan}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fulltext_time_topk_standalone() {
+    common_telemetry::init_default_ut_logging();
+    let standalone = GreptimeDbStandaloneBuilder::new("fulltext_time_topk")
+        .with_mito_config(term_count_config())
+        .build()
+        .await;
+    check_fulltext_time_topk(standalone.fe_instance()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fulltext_time_topk_distributed() {
+    common_telemetry::init_default_ut_logging();
+    let cluster = GreptimeDbClusterBuilder::new("fulltext_time_topk_dist")
+        .await
+        .with_datanodes(2)
+        .with_mito_config(term_count_config())
+        .build(false)
+        .await;
+    check_fulltext_time_topk(cluster.fe_instance()).await;
+}
+
+/// A sort keeping the first rows by time over `matches_term` filters must
+/// return the rows of the same table without an index, and narrow the
+/// proven file rows of the queries marked so.
+async fn check_fulltext_time_topk(frontend: &Instance) {
+    let patterns = ["error disk", "error", "ok", "Error retry"];
+    for (table, index) in [
+        ("ft_topk", "FULLTEXT INDEX WITH (backend = 'inverted')"),
+        ("ft_topk_truth", ""),
+    ] {
+        execute_sql(
+            frontend,
+            &format!(
+                "CREATE TABLE {table} (
+                    host STRING PRIMARY KEY, ts TIMESTAMP TIME INDEX, msg STRING {index}
+                ) PARTITION ON COLUMNS (host) (host < 'm', host >= 'm')
+                ENGINE=mito WITH (append_mode = 'true')"
+            ),
+        )
+        .await;
+        // Two files whose rows tie on ts across hosts.
+        for base in [0, 40] {
+            let values: Vec<_> = (0..40)
+                .flat_map(|i| {
+                    let ts = (base + i + 1) * 1000;
+                    [
+                        format!("('a', {ts}, '{}')", patterns[i % 4]),
+                        format!("('z', {ts}, '{}')", patterns[(i + 1) % 4]),
+                    ]
+                })
+                .collect();
+            execute_sql(
+                frontend,
+                &format!("INSERT INTO {table} VALUES {}", values.join(",")),
+            )
+            .await;
+            execute_sql(frontend, &format!("ADMIN FLUSH_TABLE('{table}')")).await;
+        }
+        // In one file with both hosts 'a' and 'b': the newest `error` row has
+        // `disk`, and the two newest `error` rows are of host 'b'.
+        execute_sql(
+            frontend,
+            &format!(
+                "INSERT INTO {table} VALUES
+                    ('b', 98000, 'error disk'), ('b', 97000, 'error'), ('b', 96500, 'error'),
+                    ('a', 96000, 'error'), ('a', 94000, 'error'), ('b', 93000, 'Error')"
+            ),
+        )
+        .await;
+        execute_sql(frontend, &format!("ADMIN FLUSH_TABLE('{table}')")).await;
+        execute_sql(
+            frontend,
+            &format!("INSERT INTO {table} VALUES ('a', 200000, 'error disk newest')"),
+        )
+        .await;
+    }
+
+    let term = "matches_term(lower(msg), 'error')";
+    // (where clause, order and limit, whether the file reads are narrowed).
+    // `None` where dynamic filters may skip the narrowed files: the result
+    // rows are all in the memtable or in files that aren't narrowed.
+    for (filter, order, narrowed) in [
+        (term.to_string(), "ts DESC, host LIMIT 3", Some(true)),
+        (term.to_string(), "ts ASC, host LIMIT 3", Some(true)),
+        // Only the rows are checked: whether a query with an offset is
+        // narrowed is not part of this contract.
+        (term.to_string(), "ts DESC, host LIMIT 3 OFFSET 2", None),
+        (term.to_string(), "ts DESC, host LIMIT 1", None),
+        (
+            "matches(msg, 'error -disk')".to_string(),
+            "ts DESC, host LIMIT 1",
+            Some(true),
+        ),
+        (
+            "matches_term(lower(msg), 'ok') OR matches_term(lower(msg), 'retry')".to_string(),
+            "ts DESC, host LIMIT 3",
+            Some(true),
+        ),
+        // The file with host 'b' isn't narrowed.
+        (format!("{term} AND host = 'a'"), "ts DESC LIMIT 2", None),
+        // The newest proven rows of the file with hosts 'a' and 'b' are of
+        // host 'b', so narrowing to them would drop a/96000.
+        (
+            format!("{term} AND host <> 'b'"),
+            "ts DESC, host LIMIT 2",
+            Some(false),
+        ),
+        (
+            format!("{term} AND ts >= 50000"),
+            "ts DESC, host LIMIT 3",
+            Some(true),
+        ),
+        // Files cut by the time range keep every matching row.
+        (
+            format!("{term} AND ts >= 50000 AND ts < 60000"),
+            "ts DESC, host LIMIT 3",
+            Some(false),
+        ),
+        (term.to_string(), "host, ts DESC LIMIT 3", Some(false)),
+        (
+            format!("{term} AND length(msg) > 5"),
+            "ts DESC, host LIMIT 3",
+            Some(false),
+        ),
+    ] {
+        let rows = |table: &str| {
+            format!("SELECT host, ts, msg FROM {table} WHERE {filter} ORDER BY {order}")
+        };
+        let truth = execute_sql(frontend, &rows("ft_topk_truth"))
+            .await
+            .data
+            .pretty_print()
+            .await;
+        let sql = rows("ft_topk");
+        let output = execute_sql(frontend, &sql).await.data.pretty_print().await;
+        assert_eq!(output, truth, "{sql}");
+        let Some(narrowed) = narrowed else {
+            continue;
+        };
+        let plan = execute_sql(frontend, &format!("EXPLAIN ANALYZE VERBOSE {sql}"))
+            .await
+            .data
+            .pretty_print()
+            .await;
+        let skipped: usize = plan
+            .split("\"time_topk_filtered_rows\":")
+            .skip(1)
+            .map(|rest| {
+                rest.split(|c: char| !c.is_ascii_digit())
+                    .next()
+                    .unwrap()
+                    .parse::<usize>()
+                    .unwrap()
+            })
+            .sum();
+        assert_eq!(skipped > 0, narrowed, "{sql}: {plan}");
+    }
 }

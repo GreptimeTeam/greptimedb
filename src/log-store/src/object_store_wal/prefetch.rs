@@ -40,15 +40,16 @@ pub(crate) const REGIONS_PREFETCH_DEPTH: usize = 32;
 /// downloads along with them.
 pub(crate) const MAX_UNUSED_GAP_BYTES: u64 = 1024 * 1024;
 /// Bytes of decoded segments that all reads of one store, or of one remote
-/// source prefix, together fetch ahead. A range counts as its length, which
-/// bounds its payloads, plus a [`Record`] per entry. A read always fetches the
-/// range it yields next, as a read that fetched one range at a time did, and a
-/// later range only while it fits in what is left. So each read holds one range
-/// outside these bytes: the read of one region a segment, up to about
-/// `max_batch_bytes` or more for one oversized append, and a read of several
-/// regions a whole [`SegmentRange`], the unused gaps in it included. While a
-/// fetch copies the payloads out of the downloaded range it briefly holds the
-/// range's length once more.
+/// source prefix, together fetch ahead. A range counts as its length with its
+/// compressed segments decoded, which bounds its payloads, plus a [`Record`]
+/// per entry. A read with no other fetch always fetches the next range, as a
+/// read that fetched one range at a time did, and a later range only while it
+/// fits in what is left. So each read holds up to one range outside these
+/// bytes: the read of one region a segment, up to about `max_batch_bytes` or
+/// more for one oversized append, and a read of several regions a whole
+/// [`SegmentRange`], the unused gaps in it included. While a fetch copies the
+/// payloads out of the downloaded range it briefly holds the range's length
+/// once more, and the raw bytes of one compressed segment.
 pub(crate) const READ_PREFETCH_BYTES: usize = 64 * 1024 * 1024;
 
 /// Segments of one object that one request downloads, ordered by offset.
@@ -134,18 +135,17 @@ async fn refetch_segment(
 }
 
 /// Takes from `budget` the bytes `range` holds once decoded, if they are free:
-/// its length plus a [`Record`] per entry.
+/// its length with its compressed segments decoded plus a [`Record`] per entry.
 fn try_reserve_prefetch_bytes(
     budget: &Arc<Semaphore>,
     range: &SegmentRange,
 ) -> Option<OwnedSemaphorePermit> {
-    let entries: u64 = range
+    let decoded: u64 = range
         .segments
         .iter()
-        .map(|e| u64::from(e.entry_count))
+        .map(|e| e.saved_len() + u64::from(e.entry_count) * std::mem::size_of::<Record>() as u64)
         .sum();
-    let records = entries * std::mem::size_of::<Record>() as u64;
-    let bytes = u32::try_from(range.len().checked_add(records)?).ok()?;
+    let bytes = u32::try_from(range.len().checked_add(decoded)?).ok()?;
     budget.clone().try_acquire_many_owned(bytes).ok()
 }
 
@@ -247,6 +247,7 @@ mod tests {
     use store_api::storage::RegionId;
 
     use super::*;
+    use crate::object_store_wal::format::RawSegment;
 
     #[test]
     fn test_plan_splits_at_a_wide_gap() {
@@ -259,6 +260,7 @@ mod tests {
             segment_offset,
             segment_len: 10,
             segment_crc32: 0,
+            raw: None,
         };
         let wide = 30 + 2 * MIB + 1;
         let ranges = SegmentRange::plan(1, vec![segment(wide), segment(20 + MIB), segment(10)]);
@@ -277,5 +279,28 @@ mod tests {
             vec![(10, first, first + 2 * record), (wide, 10, 10 + record)],
             ranges.collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn test_prefetch_reserves_the_decoded_length() {
+        let segment = |segment_offset, segment_len, len| FooterEntry {
+            region_id: RegionId::new(1, 1),
+            min_entry_id: 1,
+            max_entry_id: 1,
+            entry_count: 1,
+            segment_offset,
+            segment_len,
+            segment_crc32: 0,
+            raw: Some(RawSegment { len, crc32: 0 }),
+        };
+        let record = std::mem::size_of::<Record>() as u32;
+        let budget = Arc::new(Semaphore::new(6000));
+        // A compressed segment, a gap of 10 bytes and a raw segment.
+        let segments = vec![segment(100, 50, 5000), segment(160, 40, 40)];
+        let range = SegmentRange::plan(1, segments).pop().unwrap();
+        let permit = try_reserve_prefetch_bytes(&budget, &range).unwrap();
+        assert_eq!(5000 + 10 + 40 + 2 * record, permit.num_permits() as u32);
+        // The download would fit in what is left, the decoded segments do not.
+        assert!(try_reserve_prefetch_bytes(&budget, &range).is_none());
     }
 }

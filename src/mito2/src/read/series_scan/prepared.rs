@@ -27,9 +27,7 @@ use std::time::Instant;
 use api::v1::{OpType, SemanticType};
 use common_error::ext::BoxedError;
 use common_recordbatch::filter::SimpleFilterEvaluator;
-use datafusion::execution::memory_pool::{
-    MemoryConsumer, MemoryPool, MemoryReservation, UnboundedMemoryPool,
-};
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion_common::tree_node::TreeNode;
 use datafusion_expr::{Expr, utils::split_conjunction};
 use datatypes::arrow::array::{
@@ -41,13 +39,14 @@ use datatypes::arrow::compute::{cast, filter_record_batch, max, min, take_record
 use datatypes::arrow::datatypes::{DataType, Schema, SchemaRef, TimeUnit, UInt32Type};
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::series::raw::{RawSeriesChunk, SeriesIdentity};
-use datatypes::series::{SeriesLabelBatch, SeriesLabels, SeriesOrdering};
+use datatypes::series::{LocalLabels, SeriesLabelBatch, SeriesLabels, SeriesOrdering};
 use datatypes::value::Value;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 #[cfg(test)]
 use mito_codec::row_converter::SparsePrimaryKeyCodec;
 use snafu::{IntoError, ResultExt};
+use store_api::memory_pool::is_unbounded;
 use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME,
 };
@@ -1345,8 +1344,7 @@ impl PreparedData {
                         .is_none_or(|column| column.semantic_type != SemanticType::Tag)
                 }) || (explicit_labels
                     // Tagged pages can reserve more memory than the per-series path.
-                    // A wrapper may report an infinite limit but enforce a parent budget.
-                    && scan_pool.is::<UnboundedMemoryPool>()
+                    && is_unbounded(scan_pool.as_ref())
                     && output_keeps_tag_dictionary(&context)
                     && !has_large_tag));
             let mut filtered_selection: Option<MemoryReservation> = None;
@@ -1532,7 +1530,7 @@ impl PreparedData {
                         (0..samples.len()).map(|_| None).collect();
                     // Only this pool cannot deny later reads while buffered siblings
                     // are live. Other pools must be able to retry before any output.
-                    let unbounded = scan_pool.as_ref().is::<UnboundedMemoryPool>();
+                    let unbounded = is_unbounded(scan_pool.as_ref());
                     let mut remaining = selection.clone();
                     let buffer_reservation = Arc::new(
                         MemoryConsumer::new("ColumnarCrossSourceTail").register(&scan_pool),
@@ -1762,6 +1760,7 @@ impl PreparedSeriesSource for ColumnarPreparedSource {
             let mut pending: Option<RawSeriesChunk> = None;
             // Output is ordered by ID. Some candidates have no visible samples.
             let mut remaining = &candidates[range];
+            let mut local_labels = LocalLabels::default();
             let mut attach = |mut chunk: RawSeriesChunk| {
                 let SeriesIdentity::Metric(id) = chunk.identity else {
                     return Err(BoxedError::new(invalid("expected metric identity")));
@@ -1771,8 +1770,9 @@ impl PreparedSeriesSource for ColumnarPreparedSource {
                 }
                 let candidate = remaining.first().filter(|c| c.key == id)
                     .ok_or_else(|| BoxedError::new(invalid("unknown merged series identity")))?;
-                chunk.metric = Some(candidate.metric.clone()
-                    .ok_or_else(|| BoxedError::new(invalid("missing series labels")))?);
+                let metric = candidate.metric.as_ref()
+                    .ok_or_else(|| BoxedError::new(invalid("missing series labels")))?;
+                chunk.metric = Some(local_labels.localize(metric));
                 Ok(chunk)
             };
             while let Some(item) = output.try_next().await.map_err(BoxedError::new)? {

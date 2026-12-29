@@ -20,7 +20,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use common_cache::paged::PageFetchStats;
-use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
+use datafusion::execution::memory_pool::{
+    MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
+};
 use datatypes::arrow::array::{
     Array, ArrayRef, BinaryArray, DictionaryArray, Float64Array, Int64Array,
     TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
@@ -52,12 +54,13 @@ use crate::series_index::samples::bulk::NarthexBulkPart;
 use crate::series_index::samples::cached_page::Leaf;
 use crate::series_index::samples::ipc_pages;
 use crate::series_index::samples::metadata::{
-    self, Areas, Block, BlockOrder, Bounds, Column, Page, PageReference,
+    self, Areas, Block, BlockOrder, Bounds, Column, Page, PageReference, PayloadReference,
 };
 use crate::series_index::samples::{
-    CachedPage, FLOAT64_ENCODING, Manifest, MetricSeriesId, PartDescriptor,
-    SHUFFLED_FLOAT64_ENCODING, SamplesSchema, TimestampUnit, ValueColumn, codec, histogram,
-    invalid, require, unsupported,
+    CachedPage, DECIMAL_FLOAT64_ENCODING, DECIMAL_PLANES_ENCODING, FLOAT64_ENCODING,
+    GRID_TIME_ENCODING, Manifest, MetricSeriesId, PartDescriptor, SHUFFLED_FLOAT64_ENCODING,
+    SamplesSchema, TimestampUnit, ValueColumn, codec, histogram, invalid, is_dense_float, require,
+    unsupported,
 };
 use crate::sst::byte_range;
 use crate::sst::file::{FileFormat, FileHandle, NarthexSamplePartMeta, NarthexSamplesMeta};
@@ -92,8 +95,8 @@ fn decode_float_column(
         )));
     }
     require(
-        encoding != SHUFFLED_FLOAT64_ENCODING,
-        "shuffled samples float chunk has nulls",
+        !is_dense_float(encoding),
+        "null-free samples float chunk has nulls",
     )?;
     if encoding != FLOAT64_ENCODING {
         return Err(unsupported("samples Float64 encoding"));
@@ -114,6 +117,8 @@ fn decode_nonnull_float_column(
         SHUFFLED_FLOAT64_ENCODING => {
             Ok(codec::decode_shuffled_float(bytes, rows, selected)?.into())
         }
+        DECIMAL_FLOAT64_ENCODING => Ok(codec::decode_decimal_float(bytes, rows, selected)?.into()),
+        DECIMAL_PLANES_ENCODING => Ok(codec::decode_decimal_planes(bytes, rows, selected)?.into()),
         FLOAT64_ENCODING => Ok(
             ScalarBuffer::from(codec::decode_nonnull_float(bytes, rows)?)
                 .slice(selected.start, selected.len()),
@@ -736,15 +741,17 @@ impl SamplesFormatReader for SamplesReader {
             // uses the current worker's Zstd context, so waiting for I/O never pins it.
             let mut decoder = codec::PayloadDecoder::default();
             let mut scratch = ReadScratch::for_stream();
+            scratch.times.pool = request.memory_pool.as_ref()
+                .map(|pool| (pool.clone(), MemoryConsumer::new("ColumnarSamplesTimes").register(pool)));
             let mut current = Block::empty();
             // Holds the probed tail block while `current` holds the first block of its run.
             let mut tail_block = Block::empty();
             let current_reservation = request.memory_pool.as_ref()
                 .map(|pool| MemoryConsumer::new("ColumnarSamplesBlock").register(pool));
-            // Only the consumer identity is hoisted: a reservation still belongs to one block's
-            // batch, so it is registered per block and released with that batch.
-            let buffers_consumer = request.memory_pool.as_ref()
-                .map(|_| MemoryConsumer::new("ColumnarSamplesBuffers"));
+            // Stays empty. Each block takes its own reservation from this registration and
+            // releases it with its batch.
+            let buffers_reservation = request.memory_pool.as_ref()
+                .map(|pool| MemoryConsumer::new("ColumnarSamplesBuffers").register(pool));
             // Traversal state: the last block this stream visited, whatever it selected, and
             // whether it is the block immediately before the next one in the artifact.
             let mut previous: Option<BlockOrder> = None;
@@ -825,6 +832,8 @@ impl SamplesFormatReader for SamplesReader {
                     let mut next_leaf = 0;
                     let mut row_count = 0u64; let mut block_count = 0u64;
                     let mut payload_position = group.start;
+                    // Offsets repeat in other parts.
+                    scratch.times.clear();
                     // Exact keys live in the group's key area, outside every metadata page. Every
                     // block of one series references the same copy, so one load serves them all.
                     let keys_reservation = request.memory_pool.as_ref()
@@ -863,7 +872,7 @@ impl SamplesFormatReader for SamplesReader {
                         let mut pending_tail: Option<PendingTailBlock> = None;
                         for block_index in 0..leaf.len() {
                             let block = leaf.read(block_index, &mut current);
-                            reserve_scratch(current_reservation.as_ref(), leaf.scratch_size(block) + leaf.scratch_size(&tail_block))?;
+                            reserve_scratch(current_reservation.as_ref(), leaf.scratch_size(block) + leaf.scratch_size(&tail_block), &mut prefetched, &mut scratch, metrics)?;
                             row_count = row_count.checked_add(u64::from(block.rows)).ok_or_else(|| invalid("samples row count overflow"))?;
                             block_count += 1;
                             let tail_run = tail_runs.as_deref().and_then(|runs| tail_run_at(runs, block_index));
@@ -888,7 +897,7 @@ impl SamplesFormatReader for SamplesReader {
                                     group.payload_end,
                                 )?;
                                 let probe = leaf.read(last, &mut tail_block);
-                                reserve_scratch(current_reservation.as_ref(), leaf.scratch_size(block) + leaf.scratch_size(probe))?;
+                                reserve_scratch(current_reservation.as_ref(), leaf.scratch_size(block) + leaf.scratch_size(probe), &mut prefetched, &mut scratch, metrics)?;
                                 drop(std::mem::take(&mut prefetched));
                                 scratch.release();
                                 metrics.blocks += 1;
@@ -901,7 +910,7 @@ impl SamplesFormatReader for SamplesReader {
                                     &manifest,
                                     &request,
                                     allow_float_put,
-                                    buffers_consumer.as_ref(),
+                                    buffers_reservation.as_ref(),
                                     &projection,
                                     &payload_projection,
                                     projected.clone(),
@@ -1004,12 +1013,12 @@ impl SamplesFormatReader for SamplesReader {
                                         // Release the previous window before reserving the next one.
                                         drop(std::mem::take(&mut prefetched));
                                         let protect_from = tail_runs.as_deref().and_then(|runs| next_tail_run_start(runs, block_index));
-                                        prefetched = prefetch_blocks(&payload, leaf, block_index, &payload_projection, &request, ids, group.areas(), max_gap, protect_from, metrics).await?;
+                                        prefetched = prefetch_blocks(&payload, leaf, block_index, &payload_projection, &request, ids, group.areas(), max_gap, protect_from, &scratch.times, metrics).await?;
                                     }
                                     metrics.blocks += 1;
                                     metrics.decoded_rows += u64::from(block.rows);
                                     let prepared = if protected_tail_run { None } else { prefetched.plan(block_index) };
-                                    read_block(&payload, block, prepared, &manifest, &request, allow_float_put, buffers_consumer.as_ref(), &projection, &payload_projection, projected.clone(), &mut prefetched, &mut scratch, &mut decoder, metrics).await?.map(|(batch, reservation, _)| (batch, reservation))
+                                    read_block(&payload, block, prepared, &manifest, &request, allow_float_put, buffers_reservation.as_ref(), &projection, &payload_projection, projected.clone(), &mut prefetched, &mut scratch, &mut decoder, metrics).await?.map(|(batch, reservation, _)| (batch, reservation))
                                 }
                             } else { None };
                             // The block's payload slices are shared with the read-ahead window and
@@ -1274,11 +1283,20 @@ impl GroupKeyReader {
 }
 
 /// Reserves the memory of the blocks a stream unpacks into. They keep their allocation when a plain
-/// leaf follows, so the reservation only grows.
-fn reserve_scratch(reservation: Option<&MemoryReservation>, bytes: usize) -> Result<()> {
+/// leaf follows, so the reservation only grows. Read-ahead and kept timestamps make room for it.
+fn reserve_scratch(
+    reservation: Option<&MemoryReservation>,
+    bytes: usize,
+    prefetched: &mut PrefetchedBlocks,
+    scratch: &mut ReadScratch,
+    metrics: &mut SamplesReadMetrics,
+) -> Result<()> {
     if let Some(reservation) = reservation
         && bytes > reservation.size()
+        && reservation.try_resize(bytes).is_err()
     {
+        release_read_ahead(prefetched, &mut scratch.buffers, metrics);
+        scratch.times.clear();
         reservation
             .try_resize(bytes)
             .context(crate::error::ScanMemoryExhaustedSnafu)?;
@@ -1311,7 +1329,7 @@ fn tail_probe_candidate(block: &Block, payload_projection: &PayloadProjection<'_
         && block
             .columns
             .first()
-            .is_some_and(|column| matches!(column.payload.encoding, 1 | 2))
+            .is_some_and(|column| matches!(column.payload.encoding, 1 | 2 | GRID_TIME_ENCODING))
         && block
             .columns
             .get(1)
@@ -1322,9 +1340,7 @@ fn tail_probe_candidate(block: &Block, payload_projection: &PayloadProjection<'_
             .is_some_and(|column| column.payload.encoding == 6)
         && block
             .field_column(*index, payload_projection.manifest_fields)
-            .is_some_and(|column| {
-                column.nulls == 0 && column.payload.encoding == SHUFFLED_FLOAT64_ENCODING
-            })
+            .is_some_and(|column| column.nulls == 0 && is_dense_float(column.payload.encoding))
 }
 
 fn leaf_tail_runs(
@@ -1384,7 +1400,7 @@ fn validate_leaf_block(
     complete: bool,
     previous: Option<BlockOrder>,
     adjacent: bool,
-    mut payload_position: u64,
+    payload_position: u64,
     payload_end: u64,
 ) -> Result<u64> {
     if let Some(prior) = &previous {
@@ -1403,13 +1419,7 @@ fn validate_leaf_block(
     } else if complete {
         require(block.ordinal == 0, "initial sample ordinal is not zero")?;
     }
-    for column in &block.columns {
-        column
-            .payload
-            .validate(payload_position, payload_end, false)?;
-        payload_position = column.payload.end()?;
-    }
-    Ok(payload_position)
+    block.validate_payloads(payload_position, payload_end)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1524,20 +1534,27 @@ async fn load_metadata_page(
     )
     .await
 }
+/// Payload slices of one block, keyed by their stored offset.
+///
+/// Refilled for every block, so it avoids the slower hash of the std map.
+type ColumnBuffers = hashbrown::HashMap<u64, bytes::Bytes>;
+
 /// Keep column loads separate from metadata for future Mito cache integration.
 fn load_column_chunk<'a>(
-    buffers: &'a HashMap<u64, bytes::Bytes>,
+    buffers: &'a ColumnBuffers,
     column: &Column,
     decoder: &'a mut codec::PayloadDecoder,
 ) -> Result<&'a [u8]> {
     let allowed = match column.role {
-        1 => matches!(column.payload.encoding, 1 | 2),
+        1 => matches!(column.payload.encoding, 1 | 2 | GRID_TIME_ENCODING),
         2 => matches!(column.payload.encoding, 3 | 4),
         3 => matches!(column.payload.encoding, 6 | 7),
-        4 => matches!(
-            column.payload.encoding,
-            FLOAT64_ENCODING | histogram::ENCODING | SHUFFLED_FLOAT64_ENCODING
-        ),
+        4 => {
+            matches!(
+                column.payload.encoding,
+                FLOAT64_ENCODING | histogram::ENCODING
+            ) || is_dense_float(column.payload.encoding)
+        }
         _ => false,
     };
     if !allowed {
@@ -1585,11 +1602,111 @@ struct ReadScratch {
     /// [`Self::ranges`] after bounded gap coalescing.
     merged: Vec<Range<u64>>,
     /// This block's payload slices, keyed by their stored offset.
-    buffers: HashMap<u64, bytes::Bytes>,
+    buffers: ColumnBuffers,
     /// Projection indices in physical order.
     sorted: Vec<usize>,
     /// Projected arrays waiting for the batch's column order.
     arrays: BTreeMap<usize, ArrayRef>,
+    times: GroupTimes,
+}
+
+/// Shared timestamps of the current group, kept for its later blocks while there is memory to spare.
+/// The writer bounds their stored size.
+///
+/// The key is the whole reference: a block with a damaged one must not find the values of another.
+#[derive(Default)]
+struct GroupTimes {
+    values: HashMap<PayloadReference, SharedTime>,
+    decoded: usize,
+    /// Whether a lookup found any of `values`.
+    reused: bool,
+    pool: Option<(Arc<dyn MemoryPool>, MemoryReservation)>,
+}
+
+#[derive(Clone)]
+enum SharedTime {
+    Stored(bytes::Bytes),
+    Decoded(SampleTimestamps),
+}
+
+impl GroupTimes {
+    /// At most 64 KiB each. Other timestamps are decoded for every block.
+    const MAX_DECODED: usize = 64;
+    /// Timestamps kept before the first reuse. Compaction reads many files at once, and timestamps
+    /// that no other series has would fill memory.
+    const MAX_UNUSED: usize = 128;
+    /// Charged per entry. A map that has just grown has more than two buckets for each.
+    const ENTRY_BYTES: usize = 3 * std::mem::size_of::<(PayloadReference, SharedTime)>();
+
+    fn try_reserve(&self, bytes: usize) -> bool {
+        let Some((pool, reservation)) = &self.pool else {
+            return true;
+        };
+        // Leave half of the pool to reservations that scans cannot do without.
+        if let MemoryLimit::Finite(limit) = pool.memory_limit()
+            && pool.reserved().saturating_add(bytes) > limit / 2
+        {
+            return false;
+        }
+        reservation.try_grow(bytes).is_ok()
+    }
+
+    fn get(&mut self, payload: &PayloadReference) -> Option<SharedTime> {
+        let time = self.values.get(payload).cloned();
+        self.reused |= time.is_some();
+        time
+    }
+
+    /// Keeps `values`, or a copy of the `stored` bytes when enough others are decoded.
+    fn insert(&mut self, payload: PayloadReference, stored: &[u8], values: &SampleTimestamps) {
+        if self.values.contains_key(&payload) {
+            return;
+        }
+        if !self.reused && self.values.len() >= Self::MAX_UNUSED {
+            self.drop_stored();
+        }
+        let bytes = match values {
+            SampleTimestamps::Explicit(values) => values.inner().len(),
+            SampleTimestamps::Regular(_) => 0,
+        };
+        let time =
+            if self.decoded < Self::MAX_DECODED && self.try_reserve(Self::ENTRY_BYTES + bytes) {
+                self.decoded += 1;
+                SharedTime::Decoded(values.clone())
+            } else if self.try_reserve(Self::ENTRY_BYTES + stored.len()) {
+                SharedTime::Stored(bytes::Bytes::copy_from_slice(stored))
+            } else {
+                return;
+            };
+        self.values.insert(payload, time);
+    }
+
+    /// Makes room for later timestamps. The decoded ones stay, as every scrape target of a large
+    /// cluster may come before the first one repeats.
+    fn drop_stored(&mut self) {
+        let mut freed = 0;
+        self.values.retain(|_, time| match time {
+            SharedTime::Decoded(_) => true,
+            SharedTime::Stored(bytes) => {
+                freed += Self::ENTRY_BYTES + bytes.len();
+                false
+            }
+        });
+        self.values.shrink_to_fit();
+        if let Some((_, reservation)) = &self.pool {
+            reservation.shrink(freed);
+        }
+    }
+
+    fn clear(&mut self) {
+        // Frees the buckets too, as they are no longer charged.
+        self.values = HashMap::new();
+        self.decoded = 0;
+        self.reused = false;
+        if let Some((_, reservation)) = &self.pool {
+            reservation.free();
+        }
+    }
 }
 
 impl ReadScratch {
@@ -1719,7 +1836,7 @@ async fn read_block(
     manifest: &Manifest,
     request: &SamplesReadRequest,
     allow_float_put: bool,
-    buffers_consumer: Option<&MemoryConsumer>,
+    buffers_reservation: Option<&MemoryReservation>,
     projection: &[usize],
     payload_projection: &PayloadProjection<'_>,
     schema: SchemaRef,
@@ -1731,33 +1848,49 @@ async fn read_block(
     let boundary = request.start.is_some_and(|start| start > block.min)
         || request.end.is_some_and(|end| end <= block.max);
     let needs_time = boundary || payload_projection.time;
-    let reservation = buffers_consumer
-        .zip(request.memory_pool.as_ref())
-        .map(|(consumer, pool)| consumer.clone_with_new_id().register(pool));
+    let shared_time = needs_time && block.shares_time();
+    let own_time = needs_time && !shared_time;
+    let time_payload = block.columns[0].payload;
+    let group_time = shared_time
+        .then(|| scratch.times.get(&time_payload))
+        .flatten();
+    let reservation = buffers_reservation.map(MemoryReservation::new_empty);
     // Stored buffers, decompression, typed values, selection, and Arrow output coexist.
     // Reserve before any payload I/O/allocation. The reservation survives the yield.
     let mut columns = Vec::new();
     let payload_bytes = if let Some(plan) = &prepared {
-        plan.payload_bytes
+        let time = if shared_time {
+            payload_reservation_bytes(
+                time_payload.stored as usize,
+                time_payload.stored as usize,
+                time_payload.decoded as usize,
+                1,
+            )
+        } else {
+            0
+        };
+        plan.payload_bytes + time
     } else {
-        columns.extend(payload_projection.columns(block, needs_time));
+        columns.extend(payload_projection.columns(block, own_time));
         scratch.ranges.clear();
         let mut stored = 0;
         let mut decoded = 0;
-        for column in &columns {
+        // Shared timestamps lie behind the other columns.
+        let time = shared_time.then_some(&block.columns[0]);
+        for column in columns.iter().copied().chain(time) {
             scratch
                 .ranges
                 .push(column.payload.offset..column.payload.end()?);
             stored += column.payload.stored as usize;
             decoded += column.payload.decoded as usize;
         }
-        merge_read_ranges_into(&scratch.ranges, &mut scratch.merged, MAX_READ_GAP);
+        merge_block_ranges_into(&scratch.ranges, columns.len(), &mut scratch.merged);
         let merged = scratch
             .merged
             .iter()
             .map(|range| (range.end - range.start) as usize)
             .sum();
-        payload_reservation_bytes(merged, stored, decoded, columns.len())
+        payload_reservation_bytes(merged, stored, decoded, scratch.ranges.len())
     };
     // Each batch carries one ID or one legacy key, regardless of its row count.
     let key_bytes = if block.key.length == 0 || request.selection.by_id() {
@@ -1775,17 +1908,22 @@ async fn read_block(
         + projection.len() * (ARRAY_HEADER_BYTES + BUFFER_ALIGNMENT);
     if let Some(reservation) = &reservation {
         let mut result = reservation.try_grow(bytes);
-        if result.is_err() && !prefetched.buffers.is_empty() {
-            release_read_ahead(prefetched, &mut scratch.buffers);
+        if result.is_err() && prefetched.reservation.is_some() {
+            release_read_ahead(prefetched, &mut scratch.buffers, metrics);
             if prepared.take().is_some() {
-                columns.extend(payload_projection.columns(block, needs_time));
+                columns.extend(payload_projection.columns(block, own_time));
             }
+            result = reservation.try_grow(bytes);
+        }
+        if result.is_err() {
+            scratch.times.clear();
             result = reservation.try_grow(bytes);
         }
         result.context(crate::error::ScanMemoryExhaustedSnafu)?;
     }
     // The map keeps its allocation; the previous block's slices were already released.
     scratch.buffers.clear();
+    let mut missing = Vec::new();
     if let Some(plan) = prepared {
         for (offset, bytes) in &mut prefetched.buffers[plan.ranges] {
             if let Some(bytes) = bytes.take() {
@@ -1798,25 +1936,32 @@ async fn read_block(
                 scratch.buffers.insert(column.payload.offset, bytes);
             }
         }
-        if boundary {
-            fetch_columns(
-                reader,
-                &[&block.columns[0]],
-                &mut scratch.buffers,
-                reservation.as_ref(),
-                metrics,
-            )
-            .await?;
-        } else {
-            fetch_columns(
-                reader,
-                &columns,
-                &mut scratch.buffers,
-                reservation.as_ref(),
-                metrics,
-            )
-            .await?;
+        if !boundary {
+            missing.extend(&columns);
+        } else if own_time {
+            missing.push(&block.columns[0]);
         }
+    }
+    let stored_time = match &group_time {
+        Some(SharedTime::Stored(bytes)) => Some(bytes.clone()),
+        None if shared_time => prefetched.shared(time_payload.offset),
+        _ => None,
+    };
+    let missing_time =
+        (shared_time && group_time.is_none() && stored_time.is_none()).then_some(&block.columns[0]);
+    if let Some(bytes) = stored_time {
+        scratch.buffers.insert(time_payload.offset, bytes);
+    }
+    if !missing.is_empty() || missing_time.is_some() {
+        fetch_columns(
+            reader,
+            &missing,
+            missing_time,
+            &mut scratch.buffers,
+            reservation.as_ref(),
+            metrics,
+        )
+        .await?;
     }
     let decode_started = Instant::now();
     let rows = block.rows as usize;
@@ -1824,14 +1969,29 @@ async fn read_block(
     let mut times = None;
     if needs_time {
         let column = &block.columns[0];
-        let payload = load_column_chunk(&scratch.buffers, column, decoder)?;
-        let values = if column.payload.encoding == 1 {
-            SampleTimestamps::Regular(codec::decode_regular_time(payload, rows)?)
+        let values = if let Some(SharedTime::Decoded(values)) = group_time {
+            metrics.shared_times_reused += 1;
+            values
         } else {
-            let decoded = codec::decode_numbers(payload, column.payload.encoding, rows)?;
-            SampleTimestamps::Explicit(ScalarBuffer::from(Buffer::from_vec(decoded)))
+            let payload = load_column_chunk(&scratch.buffers, column, decoder)?;
+            let values = if column.payload.encoding == 1 {
+                SampleTimestamps::Regular(codec::decode_regular_time(payload, rows)?)
+            } else {
+                let decoded = codec::decode_numbers(payload, column.payload.encoding, rows)?;
+                SampleTimestamps::Explicit(ScalarBuffer::from(Buffer::from_vec(decoded)))
+            };
+            if shared_time {
+                metrics.shared_times_decoded += 1;
+                let stored = &scratch.buffers[&time_payload.offset];
+                scratch.times.insert(time_payload, stored, &values);
+            }
+            values
         };
         let timestamps = values.view();
+        require(
+            timestamps.len() == rows,
+            "shared sample timestamp count mismatch",
+        )?;
         require(
             timestamps.timestamp(0) == block.min && timestamps.timestamp(rows - 1) == block.max,
             "sample timestamp bounds mismatch",
@@ -1861,6 +2021,7 @@ async fn read_block(
             fetch_columns(
                 reader,
                 &remaining,
+                None,
                 &mut scratch.buffers,
                 reservation.as_ref(),
                 metrics,
@@ -1883,16 +2044,13 @@ async fn read_block(
     let float_put_request = allow_float_put
         && matches!(manifest.schema.timestamp.unit, TimestampUnit::Millisecond)
         && float_value.is_some_and(|column| {
-            matches!(
-                column.payload.encoding,
-                FLOAT64_ENCODING | SHUFFLED_FLOAT64_ENCODING
-            )
+            column.payload.encoding == FLOAT64_ENCODING || is_dense_float(column.payload.encoding)
         });
     let last_row_tail_request = request.last_row_block_tail
         && manifest.schema.layout.by_id()
         && request.selection.by_id()
         && selected.len() > 2
-        && float_value.is_some_and(|column| column.payload.encoding == SHUFFLED_FLOAT64_ENCODING);
+        && float_value.is_some_and(|column| is_dense_float(column.payload.encoding));
     let put_block = (float_put_request || last_row_tail_request)
         && times
             .as_ref()
@@ -2054,7 +2212,12 @@ async fn read_block(
                                     let decoded =
                                         histogram::decoded_bytes(bytes, block.rows as usize)?;
                                     if reservation.try_grow(decoded).is_err() {
-                                        release_read_ahead(prefetched, &mut scratch.buffers);
+                                        release_read_ahead(
+                                            prefetched,
+                                            &mut scratch.buffers,
+                                            metrics,
+                                        );
+                                        scratch.times.clear();
                                         reservation
                                             .try_grow(decoded)
                                             .context(crate::error::ScanMemoryExhaustedSnafu)?;
@@ -2131,15 +2294,18 @@ async fn read_block(
 async fn fetch_columns(
     reader: &PartArea,
     columns: &[&Column],
-    buffers: &mut HashMap<u64, bytes::Bytes>,
+    shared_time: Option<&Column>,
+    buffers: &mut ColumnBuffers,
     reservation: Option<&MemoryReservation>,
     metrics: &mut SamplesReadMetrics,
 ) -> Result<()> {
-    let columns: Vec<_> = columns
+    let mut columns: Vec<_> = columns
         .iter()
         .copied()
         .filter(|c| !buffers.contains_key(&c.payload.offset))
         .collect();
+    let own = columns.len();
+    columns.extend(shared_time);
     if columns.is_empty() {
         return Ok(());
     }
@@ -2147,7 +2313,12 @@ async fn fetch_columns(
         .iter()
         .map(|column| Ok(column.payload.offset..column.payload.end()?))
         .collect::<Result<Vec<_>>>()?;
-    let fetched = fetch_ranges(reader, &ranges, MAX_READ_GAP, reservation, metrics).await?;
+    let merge = || {
+        let mut merged = Vec::new();
+        merge_block_ranges_into(&ranges, own, &mut merged);
+        merged
+    };
+    let fetched = fetch_merged_ranges(reader, &ranges, merge, reservation, metrics).await?;
     for (column, bytes) in columns.iter().zip(fetched) {
         buffers.insert(column.payload.offset, bytes);
     }
@@ -2192,6 +2363,18 @@ async fn fetch_ranges(
     reservation: Option<&MemoryReservation>,
     metrics: &mut SamplesReadMetrics,
 ) -> Result<Vec<bytes::Bytes>> {
+    let merge = || merge_read_ranges(ranges, max_gap);
+    fetch_merged_ranges(reader, ranges, merge, reservation, metrics).await
+}
+
+/// Fetches sorted `ranges` with the reads that `merge` returns. Each range lies inside one read.
+async fn fetch_merged_ranges(
+    reader: &PartArea,
+    ranges: &[Range<u64>],
+    merge: impl FnOnce() -> Vec<Range<u64>>,
+    reservation: Option<&MemoryReservation>,
+    metrics: &mut SamplesReadMetrics,
+) -> Result<Vec<bytes::Bytes>> {
     metrics.column_ranges += ranges.len() as u64;
     metrics.requested_bytes += ranges.iter().map(|r| r.end - r.start).sum::<u64>();
     if ranges.is_empty() {
@@ -2212,7 +2395,7 @@ async fn fetch_ranges(
 
     // Merging is bounded by [`MAX_READ_BYTES`], and a requested range never exceeds that, so
     // every range lies inside exactly one merged read.
-    let merged = merge_read_ranges(ranges, max_gap);
+    let merged = merge();
     metrics.payload_reads += 1;
     let fetched = reader.fetch(merged.clone()).await.context(OpenDalSnafu)?;
     metrics.columnar_payload_fetch_wall += started.elapsed();
@@ -2294,13 +2477,26 @@ fn merge_read_ranges(ranges: &[Range<u64>], max_gap: u64) -> Vec<Range<u64>> {
 fn merge_read_ranges_into(ranges: &[Range<u64>], merged: &mut Vec<Range<u64>>, max_gap: u64) {
     merged.clear();
     for range in ranges {
-        if let Some(previous) = merged.last_mut()
-            && can_merge_ranges(previous, range, max_gap)
-        {
-            previous.end = range.end;
-        } else {
-            merged.push(range.clone());
-        }
+        push_read_range(merged, range, max_gap);
+    }
+}
+
+/// Merges the ranges of one block, of which those from `own` on are shared timestamps. Other blocks
+/// lie in between. Reading them with every block would multiply the bytes read.
+fn merge_block_ranges_into(ranges: &[Range<u64>], own: usize, merged: &mut Vec<Range<u64>>) {
+    merge_read_ranges_into(&ranges[..own], merged, MAX_READ_GAP);
+    for range in &ranges[own..] {
+        push_read_range(merged, range, 0);
+    }
+}
+
+fn push_read_range(merged: &mut Vec<Range<u64>>, range: &Range<u64>, max_gap: u64) {
+    if let Some(previous) = merged.last_mut()
+        && can_merge_ranges(previous, range, max_gap)
+    {
+        previous.end = range.end;
+    } else {
+        merged.push(range.clone());
     }
 }
 
@@ -2338,7 +2534,12 @@ fn payload_reservation_bytes(
 ///
 /// A slice retains its whole shared fetch, whose charge leaves with the window, so the current
 /// block's slices are copied out first. The block's own reservation already covers them.
-fn release_read_ahead(prefetched: &mut PrefetchedBlocks, buffers: &mut HashMap<u64, bytes::Bytes>) {
+fn release_read_ahead(
+    prefetched: &mut PrefetchedBlocks,
+    buffers: &mut ColumnBuffers,
+    metrics: &mut SamplesReadMetrics,
+) {
+    metrics.prefetch_released += u64::from(!prefetched.buffers.is_empty());
     for (offset, bytes) in buffers.iter_mut() {
         if prefetched
             .buffers
@@ -2370,7 +2571,7 @@ struct PrefetchedBlocks {
     plans: Vec<PrefetchedBlock>,
     next_plan: usize,
     next_buffer: usize,
-    _reservation: Option<MemoryReservation>,
+    reservation: Option<MemoryReservation>,
 }
 
 impl PrefetchedBlocks {
@@ -2407,6 +2608,15 @@ impl PrefetchedBlocks {
         self.next_buffer = index + 1;
         self.buffers[index].1.take()
     }
+
+    /// Timestamps that other blocks of the window may need too.
+    fn shared(&self, offset: u64) -> Option<bytes::Bytes> {
+        let index = self
+            .buffers
+            .binary_search_by_key(&offset, |entry| entry.0)
+            .ok()?;
+        self.buffers[index].1.clone()
+    }
 }
 
 /// Whether the window is expected to hold samples of a block it cuts. A window that reaches
@@ -2436,10 +2646,13 @@ async fn prefetch_blocks(
     areas: Areas,
     max_gap: u64,
     protect_from: Option<usize>,
+    times: &GroupTimes,
     metrics: &mut SamplesReadMetrics,
 ) -> Result<PrefetchedBlocks> {
     const MAX_BLOCKS: usize = 128;
-    let mut ranges = Vec::new();
+    let mut ranges: Vec<Range<u64>> = Vec::new();
+    let mut shared_times = BTreeMap::new();
+    let mut shared_bytes = 0;
     let mut plans = Vec::new();
     let mut size = CoalescedReadSize::default();
 
@@ -2459,8 +2672,9 @@ async fn prefetch_blocks(
         // A block the window may well miss reads its timestamps first, so its other columns
         // are fetched only if some rows are selected.
         let timestamps_only = boundary && !window_expects_samples(block, request);
+        let needs_time = boundary || payload_projection.time;
         let selected = payload_projection
-            .columns(block, boundary || payload_projection.time)
+            .columns(block, needs_time && !block.shares_time())
             .filter(|column| !timestamps_only || column.role == 1);
         let mut next_size = size.clone();
         let mut block_size = CoalescedReadSize::default();
@@ -2478,9 +2692,20 @@ async fn prefetch_blocks(
             stored += column.payload.stored as usize;
             decoded += column.payload.decoded as usize;
         }
-        if next_size.bytes > MAX_READ_BYTES as usize {
+        let time = &block.columns[0].payload;
+        let new_time = needs_time
+            && block.shares_time()
+            && !times.values.contains_key(time)
+            && !shared_times.contains_key(&time.offset);
+        let time_bytes = if new_time { time.stored as usize } else { 0 };
+        if next_size.bytes + shared_bytes + time_bytes > MAX_READ_BYTES as usize {
             ranges.truncate(first);
             break;
+        }
+        if new_time {
+            time.validate(areas.payload_start, areas.payload_end, false)?;
+            shared_times.insert(time.offset, *time);
+            shared_bytes += time_bytes;
         }
         size = next_size;
         if !timestamps_only {
@@ -2505,38 +2730,54 @@ async fn prefetch_blocks(
         .memory_pool
         .as_ref()
         .map(|pool| MemoryConsumer::new("ColumnarSamplesPrefetch").register(pool));
+    let own_ranges = ranges.len();
+    for time in shared_times.values() {
+        ranges.push(time.offset..time.end()?);
+    }
+    // The leaf validates nonempty payloads in offset order across its blocks.
+    // Selecting projected columns retains that order. Shared timestamps follow all blocks.
+    require(
+        ranges.is_sorted_by(|a, b| a.end <= b.start),
+        "sample payload ranges overlap",
+    )?;
+    let mut merged = merge_read_ranges(&ranges[..own_ranges], max_gap);
+    // Other windows read what lies before and between the shared timestamps. Reading small gaps
+    // again costs less than another request.
+    for range in &ranges[own_ranges..] {
+        push_read_range(&mut merged, range, max_gap.min(MAX_READ_GAP));
+    }
+    let read_bytes = merged.iter().map(|r| r.end - r.start).sum::<u64>() as usize;
     // Include aligned payload buffers in the optional read-ahead reservation.
     if let Some(reservation) = &reservation
         && reservation
             .try_grow(
-                2 * size.bytes
+                2 * read_bytes
                     + ranges.len() * 256
                     + plans.capacity() * std::mem::size_of::<PrefetchedBlock>(),
             )
             .is_err()
     {
+        metrics.prefetch_refused += 1;
         return Ok(PrefetchedBlocks {
             end,
             ..Default::default()
         });
     }
-    // The leaf validates nonempty payloads in offset order across its blocks.
-    // Selecting projected columns retains that order.
     let fetched = if ranges.is_empty() {
         Vec::new()
     } else {
-        fetch_ranges(reader, &ranges, max_gap, reservation.as_ref(), metrics).await?
+        fetch_merged_ranges(reader, &ranges, || merged, reservation.as_ref(), metrics).await?
     };
     let buffers = ranges
-        .into_iter()
-        .map(|range| range.start)
-        .zip(fetched.into_iter().map(Some))
+        .iter()
+        .zip(fetched)
+        .map(|(range, bytes)| (range.start, Some(bytes)))
         .collect();
     Ok(PrefetchedBlocks {
         end,
         buffers,
         plans,
-        _reservation: reservation,
+        reservation,
         ..Default::default()
     })
 }
@@ -2566,9 +2807,9 @@ mod tests {
         let plan = prefetched.plan(10).unwrap();
         assert_eq!(plan.payload_bytes, 23);
         let (_, bytes) = &mut prefetched.buffers[plan.ranges][0];
-        let mut current = HashMap::from([(3, bytes.take().unwrap())]);
+        let mut current = ColumnBuffers::from([(3, bytes.take().unwrap())]);
         assert!(prefetched.take(3).is_none());
-        release_read_ahead(&mut prefetched, &mut current);
+        release_read_ahead(&mut prefetched, &mut current, &mut Default::default());
         assert_eq!(prefetched.end, 11);
         assert!(prefetched.buffers.is_empty());
         assert_eq!(current[&3], b"full".as_slice());
@@ -2585,7 +2826,7 @@ mod tests {
         let column = |role, id, offset| Column {
             role,
             id,
-            payload: metadata::PayloadReference {
+            payload: PayloadReference {
                 offset,
                 stored: 8,
                 decoded: 8,
@@ -2627,6 +2868,51 @@ mod tests {
                 assert!(selected.next().is_none());
             }
         }
+    }
+
+    #[test]
+    fn group_times_charge_their_map() {
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+        let mut times = GroupTimes {
+            pool: Some((pool.clone(), MemoryConsumer::new("test").register(&pool))),
+            ..Default::default()
+        };
+        let regular = SampleTimestamps::Regular(codec::decode_regular_time(&[0; 16], 1).unwrap());
+        let payload = |offset| PayloadReference {
+            offset,
+            stored: 16,
+            decoded: 16,
+            encoding: 1,
+            compression: 0,
+        };
+        let insert = |times: &mut GroupTimes| {
+            for offset in 0..1000 {
+                times.insert(payload(offset), &[0; 16], &regular);
+            }
+        };
+        insert(&mut times);
+        assert!(times.values.len() <= GroupTimes::MAX_UNUSED);
+        // The first and the latest ones are kept.
+        assert!(times.values.contains_key(&payload(0)));
+        assert!(times.get(&payload(999)).is_some());
+        insert(&mut times);
+        assert_eq!(1000, times.values.len());
+        let entry = std::mem::size_of::<(PayloadReference, SharedTime)>();
+        assert!(pool.reserved() > times.values.capacity() * entry);
+        times.clear();
+        assert_eq!((0, 0), (pool.reserved(), times.values.capacity()));
+        insert(&mut times);
+        assert!(times.values.len() <= GroupTimes::MAX_UNUSED);
+        assert!(pool.reserved() > times.values.capacity() * entry);
+        times.clear();
+
+        // Nothing is kept once other reservations take half of the pool.
+        let other = MemoryConsumer::new("other").register(&pool);
+        other.try_grow(512 * 1024).unwrap();
+        insert(&mut times);
+        assert!(times.values.is_empty());
     }
 
     #[test]
