@@ -1,4 +1,4 @@
-// Warns when a repository member has too many open pull requests.
+// Warns when an author has too many open pull requests.
 //
 // Review capacity is the bottleneck, so authors are expected to land or close
 // existing work before opening more. Drafts are not counted and never warned
@@ -10,8 +10,6 @@ import { appendFileSync } from "node:fs";
 const MARKER = "<!-- pr-open-limit -->";
 // GITHUB_TOKEN can only edit comments authored by the Actions bot itself.
 const COMMENT_AUTHOR = "github-actions[bot]";
-// Repository permissions that mark someone as part of the team.
-const TEAM_PERMISSIONS = ["admin", "maintain", "write"];
 // Keep the comment readable for authors who are far over the limit.
 const MAX_LISTED_PRS = 10;
 
@@ -20,29 +18,6 @@ function summary(text) {
     appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${text}\n`);
   }
   console.log(text);
-}
-
-// `author_association` cannot be used here: it is computed from what the caller
-// is allowed to see, so GITHUB_TOKEN reports a private organization member as
-// CONTRIBUTOR. Repository permission is viewer-independent.
-//
-// On error this returns true rather than false. A token that cannot read
-// permissions would otherwise make the whole check silently pass everyone.
-async function isTeamMember(octokit, owner, repo, username) {
-  try {
-    const { data } = await octokit.repos.getCollaboratorPermissionLevel({
-      owner,
-      repo,
-      username,
-    });
-    // Never log the level itself: job logs are public.
-    return TEAM_PERMISSIONS.includes(data.permission);
-  } catch (error) {
-    console.log(
-      `Cannot read repository permission for \`${username}\` (HTTP ${error.status}); applying the limit anyway.`
-    );
-    return true;
-  }
 }
 
 function buildComment(author, total, limit, owner, repo, openPrs) {
@@ -66,12 +41,12 @@ function buildComment(author, total, limit, owner, repo, openPrs) {
 > [!WARNING]
 > @${author} has **${total}** open non-draft pull requests in this repository, over the limit of **${limit}**.
 
-Review is the scarcest resource here. Please land or close some of these before
-pushing this one forward.
+Review is the scarcest resource here. Please land, close, or convert some of
+these to draft before pushing this one forward.
 
 ${list}[View your open pull requests](${url})
 
-This check is advisory for now and blocks nothing.`;
+This comment is advisory. A separate [CI limit](https://github.com/${owner}/${repo}/blob/main/.github/heavy-ci.md#admission-of-ready-prs) has its own threshold; above it, CI starts only for the author's oldest ready pull requests.`;
 }
 
 async function upsertComment(octokit, params, body) {
@@ -116,11 +91,6 @@ async function upsertComment(octokit, params, body) {
   }
 
   const octokit = new Octokit({ auth: process.env.GITHUB_TOKEN });
-
-  if (!(await isTeamMember(octokit, owner, repo, author))) {
-    summary(`Skipping \`${author}\`: not a team member.`);
-    return;
-  }
 
   const allOpen = await octokit.paginate(octokit.pulls.list, {
     owner,
