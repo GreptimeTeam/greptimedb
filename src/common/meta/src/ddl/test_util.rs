@@ -32,7 +32,7 @@ use datatypes::schema::ColumnSchema;
 use store_api::metadata::ColumnMetadata;
 use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME, LOGICAL_TABLE_METADATA_KEY,
-    METRIC_ENGINE_NAME,
+    METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY,
 };
 use store_api::storage::consts::ReservedColumnId;
 use table::metadata::{TableId, TableInfo};
@@ -273,6 +273,10 @@ pub fn test_create_physical_table_task(name: &str) -> CreateTableTask {
         .primary_keys(["value".into()])
         .table_name(name)
         .engine(METRIC_ENGINE_NAME)
+        .table_options(HashMap::from([(
+            PHYSICAL_TABLE_METADATA_KEY.to_string(),
+            "true".to_string(),
+        )]))
         .build()
         .unwrap()
         .into();

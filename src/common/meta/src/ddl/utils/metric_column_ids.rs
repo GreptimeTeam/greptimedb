@@ -46,9 +46,9 @@ use crate::poison_key::table_poison_key;
 use crate::reconciliation::utils::{check_column_metadatas_consistent, next_user_column_id};
 use crate::rpc::router::{RegionRoute, find_leaders};
 
-enum CalibrationMode {
+enum CalibrationMode<'a> {
     Prepare,
-    VerifyRejection,
+    VerifyRejection(Option<&'a HashMap<String, ColumnId>>),
 }
 
 /// Checkpointed physical column IDs for one logical DDL batch. Logical tables on
@@ -58,9 +58,12 @@ pub(crate) struct MetricColumnIds {
     ids: HashMap<String, ColumnId>,
     /// An empty list selects legacy allocation on the datanodes.
     pub(crate) leader_ids: Vec<DatanodeId>,
+    /// Only a live first attempt can prove a rejection left the mapping unchanged.
+    #[serde(skip)]
+    baseline: Option<HashMap<String, ColumnId>>,
     /// Restoring a checkpoint cannot rule out a previously applied request.
     #[serde(skip)]
-    all_unsubmitted: bool,
+    mapping_unchanged: bool,
     /// Legacy nodes cannot honor a gap in the assigned sequence.
     #[serde(skip)]
     legacy_compatible: bool,
@@ -91,11 +94,12 @@ impl MetricColumnIds {
             || meta.column_ids.len() != meta.schema.num_columns()
             || meta.next_column_id > legacy_next
         {
-            let Some(actual) =
-                Self::calibrate(nodes, physical, routes, CalibrationMode::Prepare).await?
-            else {
+            let (actual, supported) =
+                Self::calibrate(nodes, physical, routes, CalibrationMode::Prepare).await?;
+            if !supported {
                 return Ok(Self {
-                    all_unsubmitted: true,
+                    baseline: Some(actual),
+                    mapping_unchanged: true,
                     ..Default::default()
                 });
             };
@@ -132,9 +136,10 @@ impl MetricColumnIds {
         }
         Ok(Self {
             ids,
+            baseline: mapping,
             leader_ids: leaders,
             legacy_compatible: meta.next_column_id <= legacy_next,
-            all_unsubmitted: true,
+            mapping_unchanged: true,
         })
     }
 
@@ -172,7 +177,7 @@ impl MetricColumnIds {
         .await;
 
         // A connection failure proves nothing about earlier attempts.
-        let mut rejected = self.all_unsubmitted;
+        let mut rejected = self.mapping_unchanged;
         let mut unsubmitted = HashSet::new();
         let results = replies
             .into_iter()
@@ -191,7 +196,7 @@ impl MetricColumnIds {
                 result.map_err(add_peer_context_if_needed(peer))
             })
             .collect::<Vec<_>>();
-        self.all_unsubmitted &= unsubmitted.len() == results.len();
+        self.mapping_unchanged &= unsubmitted.len() == results.len();
         let mut results = match handle_multiple_results(results) {
             MultipleResults::Ok(results) => results,
             MultipleResults::AllRetryable(err)
@@ -226,7 +231,7 @@ impl MetricColumnIds {
                         &ddl.node_manager,
                         &table,
                         &submitted,
-                        CalibrationMode::VerifyRejection,
+                        CalibrationMode::VerifyRejection(self.baseline.as_ref()),
                     )
                     .await
                 };
@@ -238,6 +243,7 @@ impl MetricColumnIds {
                     warn!(e; "Failed to verify rejected logical DDL for table {table_id}");
                     return Err(err);
                 }
+                self.mapping_unchanged = true;
                 return Err(err.with_clean_poisons());
             }
             MultipleResults::AllNonRetryable(err)
@@ -256,6 +262,25 @@ impl MetricColumnIds {
             error!(e; "Failed to sync regions for physical table {table_id}");
         }
         Ok(columns)
+    }
+
+    pub(crate) fn needs_recalibration(&self) -> bool {
+        !self.mapping_unchanged
+    }
+
+    /// A terminal failure can leave only some regions updated. Keep the poison
+    /// and force calibration even if an operator later removes it manually.
+    pub(crate) async fn invalidate_calibration(ddl: &DdlContext, table_id: TableId) -> Result<()> {
+        let manager = &ddl.table_metadata_manager;
+        let Some(current) = manager.table_info_manager().get(table_id).await? else {
+            return Ok(());
+        };
+        if current.metric_column_id_leaders.is_empty() {
+            return Ok(());
+        }
+        let mut value = current.update(current.table_info.clone());
+        value.metric_column_id_leaders.clear();
+        manager.update_table_info_value(&current, None, value).await
     }
 
     /// A null entry means the region has not registered yet. Duplicate or
@@ -294,13 +319,13 @@ impl MetricColumnIds {
     }
 
     /// Preparation can recover columns published on every leader. Verification
-    /// after rejection requires an unchanged catalog mapping.
+    /// after rejection must instead match the pre-dispatch mapping.
     async fn calibrate(
         nodes: &NodeManagerRef,
         physical: &TableInfoValue,
         routes: &[RegionRoute],
-        mode: CalibrationMode,
-    ) -> Result<Option<HashMap<String, ColumnId>>> {
+        mode: CalibrationMode<'_>,
+    ) -> Result<(HashMap<String, ColumnId>, bool)> {
         let table = &physical.table_info;
         let table_id = table.ident.table_id;
         let (regions, supported) = Self::list_regions(nodes, table_id, routes).await?;
@@ -322,10 +347,13 @@ impl MetricColumnIds {
                 .column_schemas()
                 .iter()
                 .all(|c| actual.contains_key(&c.name))
-                && (matches!(mode, CalibrationMode::Prepare)
-                    || actual
+                && match mode {
+                    CalibrationMode::Prepare => true,
+                    CalibrationMode::VerifyRejection(Some(before)) => before == &actual,
+                    CalibrationMode::VerifyRejection(None) => actual
                         .keys()
-                        .all(|n| schema.contains_column(n) || is_metric_engine_internal_column(n)))
+                        .all(|n| schema.contains_column(n) || is_metric_engine_internal_column(n)),
+                }
                 && table
                     .name_to_ids()
                     .as_ref()
@@ -348,9 +376,8 @@ impl MetricColumnIds {
                     )
                 }
             );
-            return Ok(None);
         }
-        Ok(Some(actual))
+        Ok((actual, supported))
     }
 
     /// Recheck gaps on every dispatch: even an unchanged leader ID can now run older code.
@@ -363,7 +390,7 @@ impl MetricColumnIds {
         check_routes(table_id, routes)?;
         if !self.leader_ids.is_empty()
             && (!self.legacy_compatible
-                || !self.all_unsubmitted
+                || !self.mapping_unchanged
                 || routes
                     .iter()
                     .filter_map(|r| r.leader_peer.as_ref())
@@ -471,7 +498,7 @@ mod tests {
     use crate::test_util::MockDatanodeManager;
 
     #[tokio::test]
-    async fn test_extra_columns_only_allowed_during_prepare() {
+    async fn test_rejection_requires_unchanged_mapping() {
         let table = TableInfoValue::new(test_create_physical_table_task("phy").table_info);
         let id = RegionId::new(table.table_info.ident.table_id, 0);
         let routes = [RegionRoute {
@@ -483,12 +510,25 @@ mod tests {
         let nodes: NodeManagerRef = Arc::new(MockDatanodeManager::new(
             ListMetadataDatanodeHandler::new(HashMap::from([(id, Some(region))])),
         ));
-        MetricColumnIds::prepare(&nodes, &table, &routes, vec!["rack"])
+        let plan = MetricColumnIds::prepare(&nodes, &table, &routes, vec!["rack"])
             .await
             .unwrap();
+        MetricColumnIds::calibrate(
+            &nodes,
+            &table,
+            &routes,
+            CalibrationMode::VerifyRejection(plan.baseline.as_ref()),
+        )
+        .await
+        .unwrap();
         assert!(matches!(
-            MetricColumnIds::calibrate(&nodes, &table, &routes, CalibrationMode::VerifyRejection)
-                .await,
+            MetricColumnIds::calibrate(
+                &nodes,
+                &table,
+                &routes,
+                CalibrationMode::VerifyRejection(None)
+            )
+            .await,
             Err(Error::MetadataCorruption { .. })
         ));
     }
@@ -563,7 +603,7 @@ mod tests {
         let saved: MetricColumnIds =
             serde_json::from_str(&serde_json::to_string(&plan).unwrap()).unwrap();
         assert_eq!(saved.ids, plan.ids);
-        assert!(!saved.all_unsubmitted);
+        assert!(!saved.mapping_unchanged);
         let legacy = MetricColumnIds::prepare(&nodes(true, false), &table, &routes, names.clone())
             .await
             .unwrap();
@@ -628,11 +668,11 @@ mod tests {
         assert!(rx.is_empty());
         let mut changed = routes;
         changed[1].leader_peer = Some(Peer::empty(2));
-        assert!(
-            gap.check_leaders(&nodes(true, false), table_id, &changed)
-                .await
-                .is_err()
-        );
+        consecutive
+            .check_leaders(&nodes(false, false), table_id, &changed)
+            .await
+            .unwrap();
+        assert_eq!(rx.len(), 2);
         changed[1].leader_peer = None;
         assert!(
             saved

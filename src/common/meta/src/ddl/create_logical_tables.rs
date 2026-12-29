@@ -240,6 +240,20 @@ impl Procedure for CreateLogicalTablesProcedure {
         serde_json::to_string(&self.data).context(ToJsonSnafu)
     }
 
+    fn rollback_supported(&self) -> bool {
+        self.data.column_ids.needs_recalibration()
+            && matches!(
+                self.data.state,
+                CreateTablesState::DatanodeCreateRegions | CreateTablesState::CreateMetadata
+            )
+    }
+
+    async fn rollback(&mut self, _: &ProcedureContext) -> ProcedureResult<()> {
+        MetricColumnIds::invalidate_calibration(&self.context, self.data.physical_table_id)
+            .await
+            .map_err(map_to_procedure_error)
+    }
+
     fn poison_keys(&self) -> common_procedure::PoisonKeys {
         common_procedure::PoisonKeys::new([table_poison_key(self.data.physical_table_id)])
     }

@@ -41,6 +41,7 @@ use crate::ddl::test_util::{
     create_physical_table_metadata, get_raw_table_info, test_column_metadatas,
     test_create_physical_table_task,
 };
+use crate::ddl::utils::metric_column_ids::MetricColumnIds;
 use crate::error::Error::{AlterLogicalTablesInvalidArguments, TableNotFound};
 use crate::error::Result;
 use crate::key::table_name::TableNameKey;
@@ -226,6 +227,29 @@ async fn test_on_prepare_logical_table_not_exists() {
     let mut procedure = AlterLogicalTablesProcedure::new(tasks, phy_id, vec![], ddl_context);
     let err = procedure.on_prepare().await.unwrap_err();
     assert_matches!(err, TableNotFound { .. });
+}
+
+#[tokio::test]
+async fn test_overlapping_alter_rejected_before_dispatch() {
+    let ddl = new_ddl_context(Arc::new(MockDatanodeManager::new(())));
+    let id = create_physical_table(&ddl, "phy").await;
+    let logical = create_logical_table(ddl.clone(), id, "cpu").await;
+    // Another ALTER installed host after the frontend validated this batch.
+    let mut task =
+        make_alter_logical_table_add_column_task(None, "cpu", vec!["host".into(), "rack".into()]);
+    let Some(api::v1::alter_table_expr::Kind::AddColumns(add)) = &mut task.alter_table.kind else {
+        unreachable!()
+    };
+    add.add_columns[0].add_if_not_exists = false;
+    let mut procedure = AlterLogicalTablesProcedure::new(vec![task], id, vec![logical], ddl);
+    let err = procedure.on_prepare().await.unwrap_err();
+    assert_matches!(
+        err,
+        crate::error::Error::Table {
+            source: table::error::Error::ColumnExists { .. },
+            ..
+        }
+    );
 }
 
 #[tokio::test]
@@ -598,12 +622,7 @@ async fn test_retry_partial_skip_before_dispatch() {
     let id = create_physical_table(&ddl, "phy").await;
     let a = create_logical_table(ddl.clone(), id, "a").await;
     let b = create_logical_table(ddl.clone(), id, "b").await;
-    let manager = &ddl.table_metadata_manager;
-    let current = manager.table_info_manager().get(id).await.unwrap().unwrap();
-    let mut uncalibrated = current.update(current.table_info.clone());
-    uncalibrated.metric_column_id_leaders.clear();
-    manager
-        .update_table_info_value(&current, None, uncalibrated)
+    MetricColumnIds::invalidate_calibration(&ddl, id)
         .await
         .unwrap();
     let tasks = vec![

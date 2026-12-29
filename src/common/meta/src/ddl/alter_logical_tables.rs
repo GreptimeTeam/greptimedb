@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
 use store_api::metadata::ColumnMetadata;
 use strum::AsRefStr;
-use table::metadata::TableId;
+use table::metadata::{TableId, TableInfo};
 
 use crate::cache_invalidator::Context as CacheContext;
 use crate::ddl::DdlContext;
@@ -52,6 +52,8 @@ use crate::rpc::router::{find_leaders, region_distribution};
 pub struct AlterLogicalTablesProcedure {
     pub context: DdlContext,
     pub data: AlterTablesData,
+    // Rebuild from the checkpoint on recovery instead of persisting a second schema.
+    pending_updates: Option<Vec<(DeserializedValueWithBytes<TableInfoValue>, TableInfo)>>,
     /// Physical table route cache.
     pub physical_table_route: Option<PhysicalTableRouteValue>,
 }
@@ -103,6 +105,7 @@ impl AlterLogicalTablesProcedure {
                 column_ids: MetricColumnIds::default(),
                 table_cache_keys_to_invalidate: vec![],
             },
+            pending_updates: None,
             physical_table_route: None,
         }
     }
@@ -112,6 +115,7 @@ impl AlterLogicalTablesProcedure {
         Ok(Self {
             context,
             data,
+            pending_updates: None,
             physical_table_route: None,
         })
     }
@@ -176,6 +180,8 @@ impl AlterLogicalTablesProcedure {
         self.data.physical_table_info = Some(physical_table_info);
         self.data.table_info_values = table_info_values;
         debug_assert_eq!(self.data.tasks.len(), self.data.table_info_values.len());
+        // A concurrent ALTER may have installed only part of this batch.
+        self.pending_updates = Some(self.build_update_metadata()?);
         self.physical_table_route = Some(physical_table_route);
         self.data.state = AlterTablesState::SubmitAlterRegionRequests;
         Ok(Status::executing(true))
@@ -304,6 +310,20 @@ impl Procedure for AlterLogicalTablesProcedure {
 
     fn dump(&self) -> ProcedureResult<String> {
         serde_json::to_string(&self.data).context(ToJsonSnafu)
+    }
+
+    fn rollback_supported(&self) -> bool {
+        self.data.column_ids.needs_recalibration()
+            && matches!(
+                self.data.state,
+                AlterTablesState::SubmitAlterRegionRequests | AlterTablesState::UpdateMetadata
+            )
+    }
+
+    async fn rollback(&mut self, _: &Context) -> ProcedureResult<()> {
+        MetricColumnIds::invalidate_calibration(&self.context, self.data.physical_table_id)
+            .await
+            .map_err(map_to_procedure_error)
     }
 
     fn poison_keys(&self) -> common_procedure::PoisonKeys {

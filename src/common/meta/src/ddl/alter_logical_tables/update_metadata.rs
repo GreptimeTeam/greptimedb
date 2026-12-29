@@ -50,7 +50,10 @@ impl AlterLogicalTablesProcedure {
     }
 
     pub(crate) async fn update_logical_tables_metadata(&mut self) -> Result<()> {
-        let table_info_values = self.build_update_metadata()?;
+        let table_info_values = match self.pending_updates.take() {
+            Some(updates) => updates,
+            None => self.build_update_metadata()?,
+        };
         batch_update_table_info_values(&self.context.table_metadata_manager, table_info_values)
             .await
     }

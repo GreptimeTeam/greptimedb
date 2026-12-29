@@ -17,8 +17,8 @@ use std::sync::Arc;
 
 use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::{ColumnSchema, Schema};
-use snafu::OptionExt;
-use store_api::metric_engine_consts::is_metric_engine_internal_column;
+use snafu::{OptionExt, ensure};
+use store_api::metric_engine_consts::{is_metric_engine, is_metric_engine_internal_column};
 
 use crate::ddl::create_logical_tables::CreateLogicalTablesProcedure;
 use crate::error::Result;
@@ -52,6 +52,16 @@ impl CreateLogicalTablesProcedure {
                 table: format!("physical table {}", self.data.physical_table_id),
             })?;
 
+        let table = &physical_table_info.table_info;
+        ensure!(
+            is_metric_engine(&table.meta.engine) && table.is_physical_table(),
+            crate::error::CreateLogicalTablesInvalidArgumentsSnafu {
+                err_msg: format!(
+                    "Expected a physical metric table, got {}",
+                    table.table_ref()
+                ),
+            }
+        );
         self.data.physical_partition_columns = physical_table_info
             .table_info
             .meta
