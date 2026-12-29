@@ -391,6 +391,15 @@ const INSTANT_TTL_FLOW_QUERY_ERROR: &str = "instant-TTL source tables are no lon
 
 const DISTINCT_ON_FLOW_QUERY_ERROR: &str = "DISTINCT ON is not supported in flow queries";
 
+/// Checks a CREATE target before it can affect other requests in a DDL batch.
+pub fn validate_table_name(table_name: &str) -> Result<()> {
+    ensure!(
+        NAME_PATTERN_REG.is_match(table_name),
+        InvalidTableNameSnafu { table_name }
+    );
+    Ok(())
+}
+
 impl StatementExecutor {
     pub fn catalog_manager(&self) -> CatalogManagerRef {
         self.catalog_manager.clone()
@@ -704,12 +713,7 @@ impl StatementExecutor {
             };
         }
 
-        ensure!(
-            NAME_PATTERN_REG.is_match(&create_table.table_name),
-            InvalidTableNameSnafu {
-                table_name: &create_table.table_name,
-            }
-        );
+        validate_table_name(&create_table.table_name)?;
 
         let table_name = TableName::new(
             &create_table.catalog_name,
@@ -787,12 +791,7 @@ impl StatementExecutor {
 
         // Check table names
         for create_table in &create_table_exprs {
-            ensure!(
-                NAME_PATTERN_REG.is_match(&create_table.table_name),
-                InvalidTableNameSnafu {
-                    table_name: &create_table.table_name,
-                }
-            );
+            validate_table_name(&create_table.table_name)?;
         }
 
         let raw_tables_info = create_table_exprs
@@ -826,24 +825,19 @@ impl StatementExecutor {
         // metadata (e.g. partition_key_indices) from their physical tables.
         // And the returned table info also included extra partition columns that are in physical table but not in logical table's create table expr
         let mut tables_info = Vec::with_capacity(table_ids.len());
-        for (table_id, create_table) in table_ids.iter().zip(create_table_exprs.iter()) {
-            let table = self
-                .catalog_manager
-                .table(
-                    &create_table.catalog_name,
-                    &create_table.schema_name,
-                    &create_table.table_name,
-                    Some(&query_context),
-                )
-                .await
-                .context(CatalogSnafu)?
-                .with_context(|| TableNotFoundSnafu {
-                    table_name: format_full_table_name(
-                        &create_table.catalog_name,
-                        &create_table.schema_name,
-                        &create_table.table_name,
-                    ),
-                })?;
+        let names = create_table_exprs
+            .iter()
+            .map(|expr| TableName::new(&expr.catalog_name, &expr.schema_name, &expr.table_name))
+            .collect::<Vec<_>>();
+        let tables = self
+            .catalog_manager
+            .tables_by_names(&names, Some(&query_context))
+            .await
+            .context(CatalogSnafu)?;
+        for ((table_id, name), table) in table_ids.iter().zip(names).zip(tables) {
+            let table = table.with_context(|| TableNotFoundSnafu {
+                table_name: name.to_string(),
+            })?;
 
             let table_info = table.table_info();
             // Safety check: ensure we are returning the table info that matches the newly created table id.
@@ -854,11 +848,7 @@ impl StatementExecutor {
                         "Table id mismatch after creation, expected {}, got {} for table {}",
                         table_id,
                         table_info.table_id(),
-                        format_full_table_name(
-                            &create_table.catalog_name,
-                            &create_table.schema_name,
-                            &create_table.table_name
-                        )
+                        name
                     )
                 }
             );
@@ -1628,30 +1618,33 @@ impl StatementExecutor {
         query_context: QueryContextRef,
         trigger_reason: TriggerReason,
     ) -> Result<Output> {
+        let names = alter_table_exprs
+            .iter()
+            .map(|expr| {
+                let catalog = if expr.catalog_name.is_empty() {
+                    query_context.current_catalog()
+                } else {
+                    &expr.catalog_name
+                };
+                let schema = if expr.schema_name.is_empty() {
+                    query_context.current_schema()
+                } else {
+                    expr.schema_name.clone()
+                };
+                TableName::new(catalog, schema, &expr.table_name)
+            })
+            .collect::<Vec<_>>();
+        let resolved = self
+            .catalog_manager
+            .tables_by_names(&names, Some(&query_context))
+            .await
+            .context(CatalogSnafu)?;
         let mut tables = Vec::with_capacity(alter_table_exprs.len());
-        for expr in alter_table_exprs {
-            // Get table_id from catalog_manager
-            let catalog = if expr.catalog_name.is_empty() {
-                query_context.current_catalog()
-            } else {
-                &expr.catalog_name
-            };
-            let schema = if expr.schema_name.is_empty() {
-                query_context.current_schema()
-            } else {
-                expr.schema_name.clone()
-            };
-            let table_name = &expr.table_name;
-            let table = self
-                .catalog_manager
-                .table(catalog, &schema, table_name, Some(&query_context))
-                .await
-                .context(CatalogSnafu)?
-                .with_context(|| TableNotFoundSnafu {
-                    table_name: format_full_table_name(catalog, &schema, table_name),
-                })?;
-            let table_id = table.table_info().ident.table_id;
-            tables.push((table_id, expr));
+        for ((expr, name), table) in alter_table_exprs.into_iter().zip(names).zip(resolved) {
+            let table = table.with_context(|| TableNotFoundSnafu {
+                table_name: name.to_string(),
+            })?;
+            tables.push((table.table_info().table_id(), expr));
         }
         self.alter_logical_tables_with_ids(tables, query_context, trigger_reason)
             .await
@@ -1672,13 +1665,14 @@ impl StatementExecutor {
             }
         );
         let mut groups: HashMap<TableId, Vec<(TableId, AlterTableExpr)>> = HashMap::new();
-        for (table_id, expr) in tables {
-            let physical_table_id = self
-                .table_metadata_manager
-                .table_route_manager()
-                .get_physical_table_id(table_id)
-                .await
-                .context(TableMetadataManagerSnafu)?;
+        let table_ids = tables.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+        let physical_ids = self
+            .table_metadata_manager
+            .table_route_manager()
+            .batch_get_physical_table_ids(&table_ids)
+            .await
+            .context(TableMetadataManagerSnafu)?;
+        for ((table_id, expr), physical_table_id) in tables.into_iter().zip(physical_ids) {
             groups
                 .entry(physical_table_id)
                 .or_default()

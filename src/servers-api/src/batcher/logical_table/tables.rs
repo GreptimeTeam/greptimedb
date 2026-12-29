@@ -21,6 +21,7 @@ use async_trait::async_trait;
 use common_time::timestamp::TimeUnit;
 use session::context::QueryContextRef;
 use snafu::OptionExt;
+use table::table_name::TableName;
 
 use crate::batcher::logical_table::LogicalTablePendingRowsBatcher;
 use crate::batcher::logical_table::batch_convert::RecordBatchWithTsIdx;
@@ -210,16 +211,16 @@ impl LogicalTablePendingRowsBatcher {
             let _timer = PENDING_ROWS_BATCH_INGEST_STAGE_ELAPSED
                 .with_label_values(&["align_resolve_table"])
                 .start_timer();
-            futures::future::join_all(unique_tables.iter().map(|(table_name, _)| {
-                self.catalog_manager
-                    .table(catalog, schema, table_name, Some(ctx.as_ref()))
-            }))
-            .await
+            let names = unique_tables
+                .iter()
+                .map(|(table_name, _)| TableName::new(catalog, schema, *table_name))
+                .collect::<Vec<_>>();
+            self.catalog_manager
+                .tables_by_names(&names, Some(ctx))
+                .await?
         };
 
-        for ((table_name, rows_schema), table_result) in unique_tables.iter().zip(resolved_tables) {
-            let table = table_result?;
-
+        for ((table_name, rows_schema), table) in unique_tables.iter().zip(resolved_tables) {
             if let Some(table) = table {
                 let table_info = table.table_info();
                 let table_id = table_info.ident.table_id;
@@ -275,32 +276,19 @@ impl LogicalTablePendingRowsBatcher {
             .collect();
         self.submit_ddl(ctx, SchemaChange::Create(changes)).await?;
 
-        let created_table_results = {
-            let _timer = PENDING_ROWS_BATCH_INGEST_STAGE_ELAPSED
-                .with_label_values(&["align_resolve_table_after_create"])
-                .start_timer();
-            futures::future::join_all(plan.tables_to_create.iter().map(|(table_name, _)| {
-                self.catalog_manager
-                    .table(catalog, schema, table_name, Some(ctx.as_ref()))
-            }))
-            .await
-        };
-
-        for ((table_name, _), table_result) in
-            plan.tables_to_create.iter().zip(created_table_results)
-        {
-            let table = table_result?.with_context(|| error::UnexpectedResultSnafu {
-                reason: format!(
-                    "Table not found after pending batch create attempt: {}",
-                    table_name
-                ),
-            })?;
-            let table_info = table.table_info();
-            let table_id = table_info.ident.table_id;
-            let region_schema = table_info.meta.schema.arrow_schema().clone();
-            plan.region_schemas
-                .insert(table_name.clone(), (region_schema, table_id));
-        }
+        let names = plan
+            .tables_to_create
+            .iter()
+            .map(|(name, _)| TableName::new(catalog, schema, name))
+            .collect();
+        self.refresh_region_schemas(
+            ctx,
+            names,
+            plan,
+            "align_resolve_table_after_create",
+            "create",
+        )
+        .await?;
 
         Self::enqueue_alter_for_new_tables(table_rows, plan)?;
 
@@ -369,33 +357,50 @@ impl LogicalTablePendingRowsBatcher {
             .collect();
         self.submit_ddl(ctx, SchemaChange::Alter(changes)).await?;
 
-        let altered_table_results = {
-            let _timer = PENDING_ROWS_BATCH_INGEST_STAGE_ELAPSED
-                .with_label_values(&["align_resolve_table_after_schema_alter"])
-                .start_timer();
-            futures::future::join_all(plan.tables_to_alter.iter().map(|(table_name, _)| {
-                self.catalog_manager
-                    .table(catalog, schema, table_name, Some(ctx.as_ref()))
-            }))
-            .await
-        };
+        let names = plan
+            .tables_to_alter
+            .iter()
+            .map(|(name, _)| TableName::new(catalog, schema, name))
+            .collect();
+        self.refresh_region_schemas(
+            ctx,
+            names,
+            plan,
+            "align_resolve_table_after_schema_alter",
+            "schema alter",
+        )
+        .await
+    }
 
-        for ((table_name, _), table_result) in
-            plan.tables_to_alter.iter().zip(altered_table_results)
-        {
-            let table = table_result?.with_context(|| error::UnexpectedResultSnafu {
+    async fn refresh_region_schemas(
+        &self,
+        ctx: &QueryContextRef,
+        names: Vec<TableName>,
+        plan: &mut TableResolutionPlan,
+        stage: &str,
+        operation: &str,
+    ) -> Result<()> {
+        let tables = {
+            let _timer = PENDING_ROWS_BATCH_INGEST_STAGE_ELAPSED
+                .with_label_values(&[stage])
+                .start_timer();
+            self.catalog_manager
+                .tables_by_names(&names, Some(ctx))
+                .await?
+        };
+        for (name, table) in names.into_iter().zip(tables) {
+            let table = table.with_context(|| error::UnexpectedResultSnafu {
                 reason: format!(
-                    "Table not found after pending batch schema alter: {}",
-                    table_name
+                    "Table not found after pending batch {operation} attempt: {}",
+                    name.table_name
                 ),
             })?;
-            let table_info = table.table_info();
-            let table_id = table_info.ident.table_id;
-            let refreshed_region_schema = table_info.meta.schema.arrow_schema().clone();
-            plan.region_schemas
-                .insert(table_name.clone(), (refreshed_region_schema, table_id));
+            let info = table.table_info();
+            plan.region_schemas.insert(
+                name.table_name,
+                (info.meta.schema.arrow_schema().clone(), info.table_id()),
+            );
         }
-
         Ok(())
     }
 }

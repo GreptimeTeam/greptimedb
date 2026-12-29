@@ -459,3 +459,41 @@ async fn test_execute_separates_conflicting_creates_and_notifies_each_batch() {
         }
     }
 }
+
+#[tokio::test]
+async fn test_invalid_create_name_only_rejects_its_submission() {
+    use common_error::ext::ErrorExt;
+    use common_error::status_code::StatusCode;
+
+    for invalid_first in [false, true] {
+        let recorder = RecordingAlterer::new();
+        let handler = LogicalTableDdlHandler::new(recorder.catalog.clone(), recorder.clone());
+        let (valid, valid_result) = oneshot::channel();
+        let (invalid, invalid_result) = oneshot::channel();
+        let mut requests = vec![
+            DdlRequest {
+                change: SchemaChange::Create(vec![("cpu".into(), columns("host"))]),
+                response: valid,
+            },
+            DdlRequest {
+                change: SchemaChange::Create(vec![
+                    ("cpu".into(), columns("zone")),
+                    ("bad/name".into(), columns("host")),
+                ]),
+                response: invalid,
+            },
+        ];
+        if invalid_first {
+            requests.reverse();
+        }
+        handler.execute(QueryContext::arc(), requests).await;
+        valid_result.await.unwrap().unwrap();
+        let err = invalid_result.await.unwrap().unwrap_err();
+        assert_eq!(StatusCode::InvalidArguments, err.status_code());
+        assert!(err.to_string().contains("bad/name"));
+        assert_eq!(
+            vec![Changes::from([("cpu".into(), vec!["host".into()])])],
+            *recorder.creates.lock().unwrap()
+        );
+    }
+}

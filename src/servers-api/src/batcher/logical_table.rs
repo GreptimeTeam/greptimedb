@@ -52,6 +52,7 @@ use session::context::QueryContextRef;
 use snafu::ResultExt;
 use store_api::metric_engine_consts::{LOGICAL_TABLE_METADATA_KEY, METRIC_ENGINE_NAME};
 use store_api::mito_engine_options::TTL_KEY;
+use table::table_name::TableName;
 use tokio::sync::{Semaphore, broadcast, mpsc, oneshot};
 
 use crate::batcher::flow_notifier::{FlowNotifier, start_flow_notification_worker};
@@ -256,27 +257,48 @@ impl LogicalTablePendingRowsBatcher {
             }
             let physical_table = batch_key_from_ctx(ctx).physical_table;
             let schema = ctx.current_schema();
-            for request in &requests.inserts {
-                if !checked.insert((
-                    schema.clone(),
-                    request.table_name.clone(),
-                    physical_table.clone(),
-                )) {
-                    continue;
+            let names = requests
+                .inserts
+                .iter()
+                .filter(|request| {
+                    checked.insert((
+                        schema.clone(),
+                        request.table_name.clone(),
+                        physical_table.clone(),
+                    ))
+                })
+                .map(|request| TableName::new(ctx.current_catalog(), &schema, &request.table_name))
+                .collect::<Vec<_>>();
+            let tables = match self.catalog_manager.tables_by_names(&names, None).await {
+                Ok(tables) => tables,
+                Err(_) => {
+                    // Keep the per-destination fallback on lookup errors. A failed
+                    // batch must not hide another table's physical binding.
+                    let mut tables = Vec::with_capacity(names.len());
+                    for name in &names {
+                        tables.push(
+                            self.catalog_manager
+                                .table(
+                                    &name.catalog_name,
+                                    &name.schema_name,
+                                    &name.table_name,
+                                    None,
+                                )
+                                .await
+                                .ok()
+                                .flatten(),
+                        );
+                    }
+                    tables
                 }
-                let Ok(Some(table)) = self
-                    .catalog_manager
-                    .table(ctx.current_catalog(), &schema, &request.table_name, None)
-                    .await
-                else {
+            };
+            for (name, table) in names.into_iter().zip(tables) {
+                let Some(table) = table else {
                     // New table: created on the selected physical table, but
                     // a conflicting selection within the same request cannot
                     // be batched.
                     if missing_selections
-                        .insert(
-                            (schema.clone(), request.table_name.clone()),
-                            physical_table.clone(),
-                        )
+                        .insert((name.schema_name, name.table_name), physical_table.clone())
                         .is_some_and(|previous| previous != physical_table)
                     {
                         return false;

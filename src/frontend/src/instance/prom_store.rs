@@ -62,6 +62,7 @@ use session::protocol_ctx::{PromStoreCtx, ProtocolCtx};
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::metric_engine_consts::METRIC_ENGINE_NAME;
 use table::TableRef;
+use table::table_name::TableName;
 use table::table_reference::TableReference;
 use tracing::instrument;
 
@@ -324,13 +325,17 @@ impl PendingRowsSchemaAlterer for Instance {
         // concurrently created by another request).
         let mut create_exprs: Vec<CreateTableExpr> = Vec::with_capacity(tables.len());
         let mut per_table_semantics: Option<Option<PerTableSemanticIndex>> = None;
-        for &(table_name, request_schema) in tables {
-            let existing = self
-                .catalog_manager()
-                .table(catalog, schema, table_name, Some(ctx.as_ref()))
-                .await
-                .map_err(BoxedError::new)
-                .context(error::ExecuteGrpcQuerySnafu)?;
+        let names = tables
+            .iter()
+            .map(|(name, _)| TableName::new(catalog, schema, *name))
+            .collect::<Vec<_>>();
+        let ids = self
+            .catalog_manager()
+            .table_ids(&names)
+            .await
+            .map_err(BoxedError::new)
+            .context(error::ExecuteGrpcQuerySnafu)?;
+        for (&(table_name, request_schema), existing) in tables.iter().zip(ids) {
             if existing.is_some() {
                 continue;
             }

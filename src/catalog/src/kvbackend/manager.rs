@@ -70,6 +70,14 @@ use crate::system_schema::visibility::{
     MetadataObject, MetadataResource, MetadataVisibilityProviderRef, RowVisibility,
 };
 
+/// System tables are bound to the caller's context. Only user tables need a KV lookup.
+#[derive(Clone)]
+enum ResolvedTableName {
+    System(TableRef),
+    User(TableId),
+    Missing,
+}
+
 /// Access all existing catalog, schema and tables.
 ///
 /// The result comes from two source, all the user tables are presented in
@@ -273,6 +281,44 @@ impl KvBackendCatalogManager {
             ));
         }
         Ok(table)
+    }
+
+    async fn resolve_table_names(
+        &self,
+        names: Vec<TableName>,
+        query_ctx: Option<&QueryContext>,
+    ) -> Result<Vec<ResolvedTableName>> {
+        let mut results = vec![ResolvedTableName::Missing; names.len()];
+        let mut missing = Vec::new();
+        let mut positions = Vec::new();
+        for (index, name) in names.into_iter().enumerate() {
+            if let Some(table) = self.system_catalog.table(
+                &name.catalog_name,
+                &name.schema_name,
+                &name.table_name,
+                query_ctx,
+            ) {
+                results[index] = ResolvedTableName::System(table);
+            } else {
+                missing.push(name);
+                positions.push(index);
+            }
+        }
+        if missing.is_empty() {
+            return Ok(results);
+        }
+        let cache: TableNameCacheRef = self.cache_registry.get().context(CacheNotFoundSnafu {
+            name: "table_name_cache",
+        })?;
+        for (index, value) in positions
+            .into_iter()
+            .zip(cache.get_many(&missing).await.context(GetTableCacheSnafu)?)
+        {
+            if let Some(id) = value {
+                results[index] = ResolvedTableName::User(id);
+            }
+        }
+        Ok(results)
     }
 
     async fn load_tables(
@@ -595,33 +641,70 @@ impl CatalogManager for KvBackendCatalogManager {
     }
 
     async fn table_ids(&self, names: &[TableName]) -> Result<Vec<Option<TableId>>> {
-        let mut results = vec![None; names.len()];
-        let mut missing = Vec::new();
-        let mut positions = Vec::new();
-        for (index, name) in names.iter().enumerate() {
-            if let Some(table) = self.system_catalog.table(
-                &name.catalog_name,
-                &name.schema_name,
-                &name.table_name,
-                None,
-            ) {
-                results[index] = Some(table.table_info().table_id());
-            } else {
-                missing.push(name.clone());
-                positions.push(index);
-            }
+        let batches = BatchScanner::METADATA.scan(
+            futures_util::stream::iter(names.iter().cloned().map(Ok)),
+            |batch| self.resolve_table_names(batch, None),
+        );
+        let mut results = Vec::with_capacity(names.len());
+        let mut batches = std::pin::pin!(batches);
+        while let Some(batch) = batches.try_next().await? {
+            results.extend(batch.into_iter().map(|entry| match entry {
+                ResolvedTableName::System(table) => Some(table.table_info().table_id()),
+                ResolvedTableName::User(id) => Some(id),
+                ResolvedTableName::Missing => None,
+            }));
         }
-        if missing.is_empty() {
-            return Ok(results);
+        Ok(results)
+    }
+
+    async fn tables_by_names(
+        &self,
+        names: &[TableName],
+        query_ctx: Option<&QueryContext>,
+    ) -> Result<Vec<Option<TableRef>>> {
+        if let [name] = names {
+            return Ok(vec![
+                self.table(
+                    &name.catalog_name,
+                    &name.schema_name,
+                    &name.table_name,
+                    query_ctx,
+                )
+                .await?,
+            ]);
         }
-        let cache: TableNameCacheRef = self.cache_registry.get().context(CacheNotFoundSnafu {
-            name: "table_name_cache",
-        })?;
-        for (index, value) in positions
-            .into_iter()
-            .zip(cache.get_many(&missing).await.context(GetTableCacheSnafu)?)
-        {
-            results[index] = value;
+        let batches = BatchScanner::METADATA.scan(
+            futures_util::stream::iter(names.iter().cloned().map(Ok)),
+            |batch| async move {
+                let resolved = self.resolve_table_names(batch, query_ctx).await?;
+                let ids = resolved
+                    .iter()
+                    .filter_map(|entry| match entry {
+                        ResolvedTableName::User(id) => Some(*id),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                let mut tables = HashMap::new();
+                if !ids.is_empty() {
+                    let (infos, routes) = self.table_caches()?;
+                    for table in Self::load_tables(ids, &infos, &routes).await? {
+                        tables.insert(
+                            table.table_info().table_id(),
+                            self.apply_row_visibility(table),
+                        );
+                    }
+                }
+                Ok(resolved.into_iter().map(move |entry| match entry {
+                    ResolvedTableName::System(table) => Some(table),
+                    ResolvedTableName::User(id) => tables.get(&id).cloned(),
+                    ResolvedTableName::Missing => None,
+                }))
+            },
+        );
+        let mut results = Vec::with_capacity(names.len());
+        let mut batches = std::pin::pin!(batches);
+        while let Some(batch) = batches.try_next().await? {
+            results.extend(batch);
         }
         Ok(results)
     }
@@ -958,6 +1041,18 @@ mod tests {
             .table_id(DEFAULT_CATALOG_NAME, schema, name, ctx.as_ref())
             .await
             .unwrap();
+        let target = TableName::new(DEFAULT_CATALOG_NAME, schema, name);
+        let batch = manager
+            .tables_by_names(&[target.clone(), target], ctx.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(
+            batch
+                .into_iter()
+                .map(|t| t.map(|t| t.table_info().table_id()))
+                .collect::<Vec<_>>(),
+            [id, id]
+        );
         assert_eq!(
             id,
             table.map(|table| {
@@ -1090,6 +1185,12 @@ mod tests {
                 Some(1027)
             ]
         );
+        let tables = manager.tables_by_names(&names, None).await.unwrap();
+        let ids = tables
+            .into_iter()
+            .map(|table| table.map(|table| table.table_info().table_id()))
+            .collect::<Vec<_>>();
+        assert_eq!(ids, manager.table_ids(&names).await.unwrap());
         let infos = manager
             .table_infos_by_ids(&[1026, 4040, 1024, 1025, 1026])
             .await
@@ -1486,6 +1587,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_tables_by_names_inherit_physical_metadata() {
+        let manager = table_listing_manager().await;
+        let targets = ["logical_metric", "missing", "physical_metric"]
+            .map(|name| TableName::new(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, name));
+        let tables = manager.tables_by_names(&targets, None).await.unwrap();
+        for (name, table) in targets.iter().zip(tables) {
+            let single = manager
+                .table(
+                    &name.catalog_name,
+                    &name.schema_name,
+                    &name.table_name,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                table.map(|t| t.table_info()),
+                single.map(|t| t.table_info())
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn test_tables_reuse_batch_loaded_metadata() {
         use std::collections::HashMap;
         use std::sync::Mutex;
@@ -1511,6 +1635,8 @@ mod tests {
                 TableInfoValue::new(info).try_as_raw_value().unwrap(),
             );
         }
+        let name_keys = names.iter().map(|kv| kv.key.clone()).collect::<Vec<_>>();
+        infos.extend(names.iter().map(|kv| (kv.key.clone(), kv.value.clone())));
         let reads = Arc::new(Mutex::new(Vec::new()));
         let observed = reads.clone();
         let backend = MockKvBackendBuilder::default()
@@ -1564,7 +1690,19 @@ mod tests {
                 .unwrap();
             assert_eq!(ids_read, ids);
         }
-        assert_eq!(*reads.lock().unwrap(), vec![keys]);
+        assert_eq!(std::mem::take(&mut *reads.lock().unwrap()), vec![keys]);
+        let targets =
+            ids.map(|id| TableName::new(DEFAULT_CATALOG_NAME, "scan_test", format!("table_{id}")));
+        for _ in 0..2 {
+            let tables = manager.tables_by_names(&targets, None).await.unwrap();
+            let resolved = tables
+                .into_iter()
+                .map(|table| table.unwrap().table_info().table_id())
+                .collect::<Vec<_>>();
+            assert_eq!(resolved, ids);
+        }
+        // The scan warmed the info cache. Only the first name lookup reaches KV.
+        assert_eq!(*reads.lock().unwrap(), vec![name_keys]);
     }
 
     #[tokio::test]

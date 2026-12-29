@@ -25,8 +25,10 @@ use api::v1::{ColumnSchema, SemanticType};
 use async_trait::async_trait;
 use catalog::CatalogManagerRef;
 use operator::batcher::DdlBatchHandler;
+use operator::statement::ddl::validate_table_name;
 use session::context::QueryContextRef;
 use snafu::ResultExt;
+use table::table_name::TableName;
 use tokio::sync::oneshot;
 
 use crate::batcher::logical_table::{
@@ -125,24 +127,21 @@ impl LogicalTableDdlHandler {
         let catalog = ctx.current_catalog();
         let schema = ctx.current_schema();
         // A preceding batch may already have added some or all requested tags.
-        let tables =
-            futures::future::try_join_all(tables.into_iter().map(|(name, mut columns)| {
-                let schema = &schema;
-                async move {
-                    if let Some(table) = self
-                        .catalog_manager
-                        .table(catalog, schema, &name, Some(ctx))
-                        .await?
-                    {
-                        let info = table.table_info();
-                        columns.retain(|column| {
-                            info.meta.schema.column_schema_by_name(column).is_none()
-                        });
-                    }
-                    Ok::<_, Error>((name, columns))
-                }
-            }))
+        let mut tables = tables.into_iter().collect::<Vec<_>>();
+        let names = tables
+            .iter()
+            .map(|(name, _)| TableName::new(catalog, &schema, name))
+            .collect::<Vec<_>>();
+        let resolved = self
+            .catalog_manager
+            .tables_by_names(&names, Some(ctx))
             .await?;
+        for ((_, columns), table) in tables.iter_mut().zip(resolved) {
+            if let Some(table) = table {
+                let info = table.table_info();
+                columns.retain(|column| info.meta.schema.column_schema_by_name(column).is_none());
+            }
+        }
         let alters = tables
             .iter()
             .filter(|(_, columns)| !columns.is_empty())
@@ -169,6 +168,14 @@ impl DdlBatchHandler for LogicalTableDdlHandler {
         for DdlRequest { change, response } in requests {
             match change {
                 SchemaChange::Create(tables) => {
+                    // Reject the whole submission before any of its tables join another request.
+                    if let Err(err) = tables
+                        .iter()
+                        .try_for_each(|(name, _)| validate_table_name(name))
+                    {
+                        let _ = response.send(Err(Arc::new(err.into())));
+                        continue;
+                    }
                     if tables.iter().any(|(name, columns)| {
                         creates
                             .get(name)

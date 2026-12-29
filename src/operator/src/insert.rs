@@ -101,6 +101,7 @@ use table::requests::{
     TRACE_TABLE_PARTITIONS_HINT_KEY, VALID_TABLE_OPTION_KEYS, is_semantic_option_key,
     validate_semantic_option,
 };
+use table::table_name::TableName;
 use table::table_reference::TableReference;
 use tokio_util::sync::CancellationToken;
 
@@ -231,6 +232,8 @@ impl Inserter {
         if self.auto_create_disabled_reason(ctx)?.is_some() || ctx.extension(TTL_KEY).is_some() {
             return Ok(false);
         }
+        let schema = ctx.current_schema();
+        let mut names = Vec::with_capacity(requests.inserts.len());
         for request in &requests.inserts {
             // The logical bulk encoder only supports scalar metric schemas;
             // any time index unit is accepted — requests are converted to the
@@ -253,16 +256,18 @@ impl Inserter {
                 return Ok(false);
             }
 
-            let Some(table) = self
-                .get_table(
-                    ctx.current_catalog(),
-                    &ctx.current_schema(),
-                    &request.table_name,
-                )
-                .await?
-            else {
-                continue;
-            };
+            names.push(TableName::new(
+                ctx.current_catalog(),
+                &schema,
+                &request.table_name,
+            ));
+        }
+        let tables = self
+            .catalog_manager
+            .tables_by_names(&names, None)
+            .await
+            .context(CatalogSnafu)?;
+        for table in tables.into_iter().flatten() {
             let info = table.table_info();
             if info.meta.engine != METRIC_ENGINE_NAME
                 || info.is_ttl_instant_table()
