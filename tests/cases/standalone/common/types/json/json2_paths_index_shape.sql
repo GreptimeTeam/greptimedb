@@ -32,11 +32,14 @@ CREATE TABLE json2_paths_old_syntax (
 ) WITH ('append_mode' = 'true', 'sst_format' = 'flat');
 -- With two rows per segment, rows 3-4 are missing site.name entirely.
 -- Row 4 contains JSON null, row 5 is SQL NULL, and row 8 has site.name JSON null.
+-- Insert and flush two independent batches, so SWCS has two SST files to merge.
 INSERT INTO json2_paths_shape VALUES
     (1, '{"service":{"name":"api"},"site":{"name":"east"}}'),
     (2, '{"service":{"name":"worker"},"site":{"name":"west"}}'),
     (3, '{"service":{"name":"api"},"other":"absent"}'),
-    (4, '{"service":{"name":null},"other":"null"}'),
+    (4, '{"service":{"name":null},"other":"null"}');
+ADMIN FLUSH_TABLE('json2_paths_shape');
+INSERT INTO json2_paths_shape VALUES
     (5, NULL),
     (6, '{"service":{"name":"worker"},"site":{"name":"east"}}'),
     (7, '{"service":{"name":"api"},"site":{"name":"east"}}'),
@@ -49,7 +52,38 @@ FROM json2_paths_shape ORDER BY ts;
 SELECT ts FROM json2_paths_shape WHERE json_get(attrs, '$.site.name', NULL::STRING) = 'east' ORDER BY ts;
 SELECT ts FROM json2_paths_shape WHERE ts >= TIMESTAMP '1970-01-01 00:00:00.003' AND ts <= TIMESTAMP '1970-01-01 00:00:00.006' AND json_get(attrs, '$.site.name', NULL::STRING) = 'east' ORDER BY ts;
 SELECT ts FROM json2_paths_shape WHERE json_get(attrs, '$.service.name', NULL::STRING) = 'api' ORDER BY ts;
+
 ADMIN FLUSH_TABLE('json2_paths_shape');
+
+-- Flushing alone must not write the path-set blob; the two flushes leave two files.
+SELECT COUNT(*) AS path_index_blobs
+FROM information_schema.ssts_index_meta
+WHERE table_id = (SELECT table_id FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'json2_paths_shape')
+  AND index_type = 'json_path';
+SELECT COUNT(*) AS sst_files, SUM(num_rows) AS rows
+FROM information_schema.ssts_manifest
+WHERE table_id = (SELECT table_id FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'json2_paths_shape')
+  AND visible = true;
+
+SELECT ts, attrs, json_get(attrs, '$.service.name', NULL::STRING) AS service,
+       json_get(attrs, '$.site.name', NULL::STRING) AS site
+FROM json2_paths_shape ORDER BY ts;
+SELECT ts FROM json2_paths_shape WHERE json_get(attrs, '$.site.name', NULL::STRING) = 'east' ORDER BY ts;
+SELECT ts FROM json2_paths_shape WHERE ts >= TIMESTAMP '1970-01-01 00:00:00.003' AND ts <= TIMESTAMP '1970-01-01 00:00:00.006' AND json_get(attrs, '$.site.name', NULL::STRING) = 'east' ORDER BY ts;
+SELECT ts FROM json2_paths_shape WHERE json_get(attrs, '$.service.name', NULL::STRING) = 'api' ORDER BY ts;
+
+ADMIN COMPACT_TABLE('json2_paths_shape', 'swcs', '86400');
+
+-- Compaction merges the two files and writes one dedicated path-set blob.
+SELECT COUNT(*) AS path_index_blobs
+FROM information_schema.ssts_index_meta
+WHERE table_id = (SELECT table_id FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'json2_paths_shape')
+  AND index_type = 'json_path';
+SELECT COUNT(*) AS sst_files, SUM(num_rows) AS rows
+FROM information_schema.ssts_manifest
+WHERE table_id = (SELECT table_id FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'json2_paths_shape')
+  AND visible = true;
+
 SELECT ts, attrs, json_get(attrs, '$.service.name', NULL::STRING) AS service,
        json_get(attrs, '$.site.name', NULL::STRING) AS site
 FROM json2_paths_shape ORDER BY ts;
