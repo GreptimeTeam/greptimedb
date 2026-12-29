@@ -947,7 +947,7 @@ struct WindowRows {
 /// Returns a list of row indices, and the windows that have rows, ordered by group and time. Each
 /// window sees its rows in input order, since an aggregate can depend on it. A window that starts
 /// or ends outside the range of [`Millisecond`] is left out. Row indices and group IDs must fit in
-/// 32 bits, see [`check_sort_key_limit`].
+/// 32 bits, see [`MAX_GROUPS`] and [`MAX_BATCH_ROWS`].
 ///
 /// Sorted by group and time, the rows of a window are contiguous, so windows share the sorted rows.
 /// Only a window whose sorted rows are not in input order gets its own copy of them. The list is
@@ -1062,10 +1062,10 @@ fn assign_windows(
 
 /// The most groups of a `RANGE` query. [`assign_windows`] keeps 32 bits of a group ID.
 const MAX_GROUPS: u64 = u32::MAX as u64;
-/// The most rows of an input batch. [`assign_windows`] keeps 32 bits of a row index.
+/// The most rows of an input batch. Their indices go up to `u32::MAX`, and [`assign_windows`] keeps
+/// 32 bits of a row index.
 const MAX_BATCH_ROWS: u64 = 1 << 32;
 
-/// Returns an error if `count` is above `limit`, one of [`MAX_GROUPS`] and [`MAX_BATCH_ROWS`].
 fn check_sort_key_limit(count: usize, limit: u64, counted: &str) -> DfResult<()> {
     if count as u64 > limit {
         return Err(DataFusionError::Execution(format!(
@@ -1640,6 +1640,16 @@ mod test {
         by: Vec<Expr>,
         projection: &[Expr],
     ) -> DfResult<Vec<RecordBatch>> {
+        let (plan, ctx) = plan_range(batches, range_expr, by, projection).await;
+        datafusion::physical_plan::collect(plan, ctx.task_ctx()).await
+    }
+
+    async fn plan_range(
+        batches: Vec<RecordBatch>,
+        range_expr: Vec<RangeFn>,
+        by: Vec<Expr>,
+        projection: &[Expr],
+    ) -> (Arc<dyn ExecutionPlan>, SessionContext) {
         use datafusion::execution::config::SessionConfig;
         use datafusion_expr::col;
 
@@ -1664,7 +1674,7 @@ mod test {
                 &PhysicalPlanningContext::default(),
             )
             .unwrap();
-        datafusion::physical_plan::collect(plan, ctx.task_ctx()).await
+        (plan, ctx)
     }
 
     #[tokio::test]
@@ -1931,6 +1941,60 @@ mod test {
                 error.strip_backtrace()
             );
         }
+    }
+
+    #[tokio::test]
+    #[cfg(target_pointer_width = "64")]
+    async fn range_refuses_oversized_batch_before_reading_it() {
+        use datafusion::arrow::record_batch::RecordBatchOptions;
+        use datafusion::functions_aggregate::expr_fn::sum;
+        use datafusion::physical_plan::test::exec::MockExec;
+        use datafusion::physical_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions};
+        use datafusion_expr::col;
+
+        let batch = RecordBatch::try_from_iter([
+            (
+                "ts",
+                Arc::new(TimestampMillisecondArray::from(vec![0])) as ArrayRef,
+            ),
+            ("host", Arc::new(StringArray::from(vec!["a"])) as _),
+            ("v", Arc::new(Int64Array::from(vec![1])) as _),
+        ])
+        .unwrap();
+        let range_fn = RangeFn {
+            name: "total".to_string(),
+            data_type: DataType::Int64,
+            expr: sum(col("v")),
+            range: Duration::from_secs(10),
+            fill: None,
+            need_cast: false,
+        };
+        let (plan, ctx) = plan_range(
+            vec![batch.clone()],
+            vec![range_fn],
+            vec![col("host")],
+            &[col("host"), col("ts"), col("total")],
+        )
+        .await;
+        // The batch has a row count and no column, so reading a column of it panics.
+        let options = RecordBatchOptions::new().with_row_count(Some(MAX_BATCH_ROWS as usize + 1));
+        let oversized =
+            RecordBatch::try_new_with_options(Arc::new(Schema::empty()), vec![], &options).unwrap();
+        let input = MockExec::new(vec![Ok(oversized)], batch.schema());
+        let plan = plan
+            .replace_children(
+                vec![Arc::new(input)],
+                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+            )
+            .unwrap();
+
+        let error = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            "Execution error: RANGE query has more than 4294967296 rows in a batch",
+            error.strip_backtrace()
+        );
     }
 
     /// Records the argument of every `update_batch` call.
