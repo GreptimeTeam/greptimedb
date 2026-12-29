@@ -823,10 +823,6 @@ impl MergeScanExec {
         self
     }
 
-    pub(crate) fn is_broadcast(&self) -> bool {
-        self.broadcast.is_some()
-    }
-
     pub(crate) fn route_layout(&self) -> Option<&RouteLayout> {
         self.route_layout.as_ref()
     }

@@ -44,9 +44,14 @@ use table::table::adapter::DfTableProviderAdapter;
 use crate::dist_plan::{MergeScanLogicalPlan, PredicateExtractor, RouteLayout};
 
 /// Region count and disk usage for one side of a broadcast candidate.
+///
+/// Disk bytes are summed at region granularity, so the probe size is an upper bound rather than
+/// the filtered input size: a partition predicate narrower than the region it selects still gets
+/// the full region price.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DistJoinTableStats {
-    /// Total approximate disk bytes of the priced regions.
+    /// Total approximate disk bytes of the priced regions (an upper bound when a partition
+    /// predicate is narrower than the selected regions).
     pub total_bytes: u64,
     /// Number of regions included in this price.
     pub region_count: usize,
@@ -363,6 +368,30 @@ pub(crate) fn aggregate_region_stats(
     expected_regions: &[RegionId],
     reports: &[&RegionStat],
 ) -> Option<DistJoinTableStats> {
+    aggregate_region_stats_inner(expected_regions, reports, false)
+}
+
+/// Totals the `approximate_bytes` of the selected `expected_regions` for selected-region join
+/// pricing.
+///
+/// Applies the same checks as [`aggregate_region_stats`] and additionally requires every selected
+/// leader region to own at least one SST (`sst_num > 0`). A region created by `SPLIT PARTITION`
+/// can reference SSTs still owned by its source region until compaction rewrites them, so its own
+/// report carries `sst_num == 0` and little more than its manifest size while the source region
+/// still accounts for those bytes; returning `None` lets the caller fall back to whole-table
+/// pricing.
+pub(crate) fn aggregate_selected_region_stats(
+    expected_regions: &[RegionId],
+    reports: &[&RegionStat],
+) -> Option<DistJoinTableStats> {
+    aggregate_region_stats_inner(expected_regions, reports, true)
+}
+
+fn aggregate_region_stats_inner(
+    expected_regions: &[RegionId],
+    reports: &[&RegionStat],
+    require_sst: bool,
+) -> Option<DistJoinTableStats> {
     let expected = expected_regions.iter().copied().collect::<BTreeSet<_>>();
     if expected.is_empty() {
         return None;
@@ -377,7 +406,7 @@ pub(crate) fn aggregate_region_stats(
         if sizes.insert(report.id, report.approximate_bytes).is_some() {
             return None;
         }
-        if report.approximate_bytes == 0 {
+        if report.approximate_bytes == 0 || (require_sst && report.sst_num == 0) {
             return None;
         }
     }
@@ -638,7 +667,7 @@ mod tests {
             memtable_size: 0,
             manifest_size: 0,
             sst_size: 0,
-            sst_num: 0,
+            sst_num: 1,
             index_size: 0,
             region_manifest: RegionManifestInfo::Mito {
                 manifest_version: 0,
@@ -823,6 +852,38 @@ mod tests {
                 "case: {name}"
             );
         }
+    }
+
+    /// Selected-region pricing rejects a selected leader with `sst_num == 0` (e.g., a
+    /// `SPLIT PARTITION` region whose SSTs are still owned by its source region), while
+    /// whole-table pricing still aggregates all regions and unselected/non-leader `sst_num == 0`
+    /// reports are ignored.
+    #[test]
+    fn aggregate_selected_region_stats_rejects_zero_sst_num() {
+        let mut split_child = region_stat(RegionId::new(1, 2), 4_096, RegionRole::Leader);
+        split_child.sst_num = 0;
+        let source = region_stat(RegionId::new(1, 1), 70_000, RegionRole::Leader);
+        let mut follower = region_stat(RegionId::new(1, 1), 70_000, RegionRole::Follower);
+        follower.sst_num = 0;
+        let reports = vec![source, split_child, follower];
+        let report_refs = reports_of_table(&reports);
+
+        // Selecting the split child (`sst_num == 0`) fails selected-region pricing...
+        assert_eq!(
+            None,
+            aggregate_selected_region_stats(&[RegionId::new(1, 2)], &report_refs)
+        );
+        // ...while whole-table pricing still counts the shared bytes under the source region.
+        assert_eq!(
+            Some(table_stats(74_096, 2)),
+            aggregate_region_stats(&[RegionId::new(1, 1), RegionId::new(1, 2)], &report_refs)
+        );
+        // Selecting only the source region (`sst_num == 1`) succeeds despite the unselected child
+        // and non-leader reports having `sst_num == 0`.
+        assert_eq!(
+            Some(table_stats(70_000, 1)),
+            aggregate_selected_region_stats(&[RegionId::new(1, 1)], &report_refs)
+        );
     }
 
     /// A physical table route provides the expected regions, and only when it lists one.
