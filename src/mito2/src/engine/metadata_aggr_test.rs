@@ -1496,6 +1496,10 @@ async fn test_metadata_aggr_row_group_count_with_history(
         assert_eq!(split.exact_rows(), Some(exact));
         assert!(scanner.take_statistics_split().is_none());
         assert_eq!(split.residual.properties().exact_num_rows(), None);
+        // Four base rows and one overlapping update share one deduplication range.
+        let ranges = &split.residual.properties().partitions[0];
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(ranges[0].num_rows, 5);
         assert!(split.residual.take_statistics_split().is_none());
         let whole = (
             Timestamp::new_millisecond(0),
@@ -1541,6 +1545,7 @@ async fn test_metadata_aggr_row_group_count_with_time_and_key_bounds() {
     let rows = ["a", "b", "c"]
         .into_iter()
         .flat_map(|key| test_util::build_rows_for_key(key, 0, 8, 0))
+        .chain(test_util::build_rows_for_key("d", 3, 4, 0))
         .collect();
     put_and_flush_rows(
         &engine,
@@ -1551,8 +1556,8 @@ async fn test_metadata_aggr_row_group_count_with_time_and_key_bounds() {
         },
     )
     .await;
-    // Each key has two groups, [0, 3] and [4, 7] seconds. The predicate
-    // cuts the first groups. The delete at a@4 blocks only a's second group.
+    // Keys a..c have groups [0, 3] and [4, 7] seconds. Key d adds a
+    // one-row tail. The delete at a@4 blocks only a's second group.
     let request = ScanRequest {
         filters: vec![col("ts").gt_eq(lit(ScalarValue::TimestampMillisecond(Some(3_000), None)))],
         metadata_aggr_hint: Some(MetadataAggrHint::row_count()),
@@ -1561,7 +1566,7 @@ async fn test_metadata_aggr_row_group_count_with_time_and_key_bounds() {
     // The single SST has an explicit range per group. The overlapping
     // pair uses a wildcard range and must retain both versions of a@4.
     let region = engine.get_region(region_id).unwrap();
-    for (deleted, exact, residual) in [(false, 12, 3), (true, 8, 6)] {
+    for (deleted, exact, residual) in [(false, 13, 3), (true, 9, 6)] {
         if deleted {
             delete_and_flush(&engine, region_id, &schema, 4..5).await;
         }
@@ -1571,9 +1576,18 @@ async fn test_metadata_aggr_row_group_count_with_time_and_key_bounds() {
             plain_rows(&engine, region_id, request.clone()).await,
             exact + residual
         );
+        let mut scanner = engine
+            .handle_query(region_id, request.clone())
+            .await
+            .unwrap();
+        let split = scanner.take_statistics_split().unwrap();
+        assert_eq!(split.exact_rows(), Some(exact));
+        let ranges = &split.residual.properties().partitions[0];
+        let weights = ranges.iter().map(|r| r.num_rows).collect::<Vec<_>>();
+        assert_eq!(weights, if deleted { vec![17] } else { vec![4, 4, 4] });
         assert_eq!(
-            split_rows(&engine, region_id, request.clone()).await,
-            Some((exact, residual))
+            scanned_rows(split.residual, request.clone()).await,
+            residual
         );
     }
     engine.stop().await.unwrap();

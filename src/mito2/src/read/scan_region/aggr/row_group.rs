@@ -30,7 +30,7 @@ use store_api::region_engine::MetadataAggrStats;
 use crate::cache::CachedSstMeta;
 use crate::read::scan_region::ScanInput;
 use crate::read::scan_region::aggr::{
-    CountedGroups, DiscreteTimeWindow, StatisticsSplitPlan, bounds_match,
+    CountedFileGroups, CountedGroups, DiscreteTimeWindow, StatisticsSplitPlan, bounds_match,
 };
 use crate::region::options::MergeMode;
 use crate::sst::file::FileHandle;
@@ -81,15 +81,17 @@ pub(crate) async fn refine(
     let mut remaining = Vec::new();
     let mut counted_groups = CountedGroups::new();
     for (owner, file) in pinned.iter().enumerate() {
+        let before = exact;
         let mut rows = 0_usize;
-        let mut counted = Vec::new();
         let footer = file.sst.parquet_metadata();
+        let mut remaining_rows = Vec::with_capacity(footer.num_row_groups());
         for (ordinal, group) in footer.row_groups().iter().enumerate() {
             let n = usize::try_from(group.num_rows()).ok()?;
             if n == 0 {
                 return None;
             }
             rows = rows.checked_add(n)?;
+            remaining_rows.push(n);
 
             // The scan range alone can be wider than the exact predicate.
             let (start, end) = file.group_time(group)?;
@@ -112,16 +114,23 @@ pub(crate) async fn refine(
                 .all(|(other, extent)| owner == other || !candidate.overlaps(extent))
             {
                 exact = exact.checked_add(n)?;
-                counted.push(ordinal);
+                remaining_rows[ordinal] = 0;
             }
         }
         if rows != file.handle.num_rows() {
             return None;
         }
-        if counted.len() != footer.num_row_groups() {
+        let counted = exact - before;
+        if counted != rows {
             remaining.push(file.index);
-            if !counted.is_empty() {
-                counted_groups.insert(file.handle.file_id(), counted.into());
+            if counted > 0 {
+                counted_groups.insert(
+                    file.handle.file_id(),
+                    CountedFileGroups {
+                        num_rows: counted,
+                        remaining_rows: remaining_rows.into(),
+                    },
+                );
             }
         }
     }
@@ -178,12 +187,12 @@ fn check_key_budget(files: &[PinnedFile<'_>], mut remaining: usize) -> Option<()
                 return None;
             }
             let (first, last) = (key.min_bytes_opt()?, key.max_bytes_opt()?);
-            if first > last {
-                return None;
-            }
             remaining = remaining
                 .checked_sub(first.len())?
                 .checked_sub(last.len())?;
+            if first > last {
+                return None;
+            }
         }
     }
     Some(())
@@ -435,8 +444,10 @@ mod tests {
         // [10, 11] and [14, 14] count, [12, 13] touches the overwrite.
         assert_eq!(warm.stats.exact_rows, Some(2 + 3));
         assert_eq!(
-            warm.counted_groups.unwrap()[&input.files[1].file_id()].as_ref(),
-            &[0, 2]
+            warm.counted_groups.unwrap()[&input.files[1].file_id()]
+                .remaining_rows
+                .as_ref(),
+            &[0, 2, 0]
         );
 
         let check_original = |result| {

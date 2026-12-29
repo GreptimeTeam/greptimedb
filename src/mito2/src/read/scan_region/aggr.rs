@@ -75,8 +75,15 @@ pub(crate) enum MetadataAggr {
     Uncounted(Vec<usize>),
 }
 
-/// Counted row-group ordinals of partially counted files, keyed by physical identity.
-pub(crate) type CountedGroups = HashMap<RegionFileId, Arc<[usize]>>;
+/// A partial file count and the residual scan weights from the same proof.
+pub(crate) struct CountedFileGroups {
+    /// Total physical rows already counted from the file.
+    pub(crate) num_rows: usize,
+    /// Physical rows left per group. Zero marks a group included in the count.
+    pub(crate) remaining_rows: Arc<[usize]>,
+}
+
+pub(crate) type CountedGroups = HashMap<RegionFileId, CountedFileGroups>;
 
 /// Disjoint source sets for an exact part and a residual scan of one read view.
 pub(crate) struct StatisticsSplitPlan {
@@ -556,8 +563,8 @@ pub(crate) enum FileRows {
 /// How a scan reads one file.
 pub(crate) enum FileSelection {
     Skip,
-    /// Applies these exclusions after ordinary row-group pruning.
-    ExcludeGroups(Arc<[usize]>),
+    /// After ordinary pruning, exclude groups with zero remaining rows.
+    RemainingRowsByGroup(Arc<[usize]>),
     Read {
         /// The rows to read, or `None` for all of them.
         rows: Option<ProvenRows>,
@@ -588,7 +595,9 @@ impl FileRows {
             },
             FileRows::TimeTopK(topk) => topk.select(file).await,
             FileRows::CountResidual(groups) => match groups.get(&file.file_id()) {
-                Some(counted) => FileSelection::ExcludeGroups(counted.clone()),
+                Some(counted) => {
+                    FileSelection::RemainingRowsByGroup(counted.remaining_rows.clone())
+                }
                 None => FileSelection::Read {
                     rows: None,
                     footer_cache_miss: false,

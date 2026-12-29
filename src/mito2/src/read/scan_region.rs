@@ -2250,11 +2250,11 @@ impl ScanInput {
         predicate: Option<Predicate>,
         reader_metrics: &mut ReaderMetrics,
     ) -> Result<FileRangeBuilder> {
-        let (proven_rows, footer_cache_miss, excluded_groups) = match &self.file_rows {
+        let (proven_rows, footer_cache_miss, remaining_rows) = match &self.file_rows {
             None => (None, false, None),
             Some(file_rows) => match file_rows.select(file).await {
                 aggr::FileSelection::Skip => return Ok(FileRangeBuilder::default()),
-                aggr::FileSelection::ExcludeGroups(groups) => (None, false, Some(groups)),
+                aggr::FileSelection::RemainingRowsByGroup(rows) => (None, false, Some(rows)),
                 aggr::FileSelection::Read {
                     rows,
                     footer_cache_miss,
@@ -2310,9 +2310,11 @@ impl ScanInput {
         let Some((mut file_range_ctx, mut selection)) = read_input else {
             return Ok(FileRangeBuilder::default());
         };
-        if let Some(groups) = excluded_groups {
-            for &group in groups.iter() {
-                selection.remove_row_group(group);
+        if let Some(rows) = remaining_rows {
+            for (group, &remaining) in rows.iter().enumerate() {
+                if remaining == 0 {
+                    selection.remove_row_group(group);
+                }
             }
             if selection.is_empty() {
                 return Ok(FileRangeBuilder::default());
@@ -3066,7 +3068,33 @@ impl StreamContext {
         let ranges = self
             .ranges
             .iter()
-            .filter_map(|range| range.remap_sources(&mapping, &part))
+            .filter_map(|range| {
+                let mut range = range.remap_sources(&mapping, &part)?;
+                if let Some(aggr::FileRows::CountResidual(counted)) = &part.file_rows {
+                    // Only single-source ranges have explicit group ordinals.
+                    // Keep overlapping sources together and adjust their cost only.
+                    for &index in &range.row_group_indices {
+                        let file = part.file_from_index(index);
+                        let Some(groups) = counted.get(&file.file_id()) else {
+                            continue;
+                        };
+                        if index.row_group_index < 0 {
+                            range.num_rows = range.num_rows.saturating_sub(groups.num_rows);
+                        } else if range.row_group_indices.len() == 1
+                            && let Some(&rows) =
+                                groups.remaining_rows.get(index.row_group_index as usize)
+                        {
+                            if rows == 0 {
+                                return None;
+                            }
+                            // The original split spreads the file weight evenly,
+                            // but a short tail changes the weights of retained groups.
+                            range.num_rows = rows;
+                        }
+                    }
+                }
+                Some(range)
+            })
             .collect();
         Self::with_ranges(part, ranges, self.query_start)
     }
