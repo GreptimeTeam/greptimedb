@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use arrow::compute::{CastOptions, can_cast_types, cast};
@@ -23,11 +22,11 @@ use arrow_array::types::{
 };
 use arrow_array::{Array, ArrayRef, GenericListArray, StructArray, new_null_array};
 use arrow_schema::extension::ExtensionType;
-use arrow_schema::{ArrowError, DataType, Field};
+use arrow_schema::{DataType, Field};
 use parquet_variant::{VariantPath, VariantPathElement};
 use parquet_variant_compute::{GetOptions, VariantType, variant_get};
 use serde_json::Value;
-use snafu::{IntoError, OptionExt, ResultExt};
+use snafu::{OptionExt, ResultExt};
 
 use crate::arrow_array::{
     binary_array_value, cast_string_array, is_string_dictionary, string_array_value,
@@ -133,9 +132,7 @@ impl JsonArray<'_> {
     /// literal object keys (including empty strings). Expanded paths and paths
     /// beneath expanded non-struct or Variant fields are rejected. Unexpanded
     /// siblings under expanded structs are allowed. Rows with a null root or a
-    /// missing path project as null. A payload that makes the Parquet Variant
-    /// decoder unwind is reported as an error; other undecodable payloads are
-    /// not detected.
+    /// missing path project as null.
     ///
     /// The target must be a scalar Arrow type: dictionary and nested targets are
     /// rejected with an unsupported-type error. A successful projection returns
@@ -194,20 +191,18 @@ impl JsonArray<'_> {
                 .map(|segment| VariantPathElement::field(segment.as_str()))
                 .collect(),
         );
-        let extracted = decode_variant(|| {
-            variant_get(
-                remainder,
-                GetOptions::new_with_path(variant_path).with_cast_options(CastOptions {
-                    safe: false,
-                    ..Default::default()
-                }),
-            )
-            .context(ArrowComputeSnafu)
-        })?;
+        let extracted = variant_get(
+            remainder,
+            GetOptions::new_with_path(variant_path).with_cast_options(CastOptions {
+                safe: false,
+                ..Default::default()
+            }),
+        )
+        .context(ArrowComputeSnafu)?;
         let mut values = if extracted.data_type().is_null() {
             vec![Value::Null; structs.len()]
         } else {
-            decode_variant(|| variant_to_json_values(&extracted))?
+            variant_to_json_values(&extracted)?
                 .into_iter()
                 .map(|value| value.unwrap_or(Value::Null))
                 .collect()
@@ -487,16 +482,6 @@ fn can_fast_cast_types(from_type: &DataType, to_type: &DataType) -> bool {
     is_scalar(from_type) && is_scalar(to_type) && can_cast_types(from_type, to_type)
 }
 
-/// `parquet-variant` 59.2.0 calls `Variant::new` even in fallible reads. Convert an unwind
-/// from the read-only decoder to an error so the prefilter can keep the batch.
-fn decode_variant<T>(decode: impl FnOnce() -> Result<T>) -> Result<T> {
-    catch_unwind(AssertUnwindSafe(decode)).map_err(|_| {
-        ArrowComputeSnafu.into_error(ArrowError::ComputeError(
-            "Parquet Variant decoder panicked".to_string(),
-        ))
-    })?
-}
-
 fn project_json_values(values: Vec<Value>, to_type: &DataType) -> Result<ArrayRef> {
     let concrete_type = ConcreteDataType::try_from(to_type)?;
     let mut builder = concrete_type.create_mutable_vector(values.len());
@@ -517,12 +502,11 @@ impl<'a> From<&'a ArrayRef> for JsonArray<'a> {
 mod test {
     use std::sync::Arc;
 
-    use arrow::buffer::NullBuffer;
     use arrow_array::types::Int64Type;
     use arrow_array::{
-        BinaryArray, BinaryViewArray, BooleanArray, DictionaryArray, Float32Array, Float64Array,
-        Int8Array, Int16Array, Int32Array, Int64Array, ListArray, StringArray, UInt8Array,
-        UInt16Array, UInt32Array, UInt64Array,
+        BinaryArray, BooleanArray, DictionaryArray, Float32Array, Float64Array, Int8Array,
+        Int16Array, Int32Array, Int64Array, ListArray, StringArray, UInt8Array, UInt16Array,
+        UInt32Array, UInt64Array,
     };
     use arrow_schema::{Field, Fields, TimeUnit};
     use serde_json::json;
@@ -1336,95 +1320,6 @@ mod test {
                 )
                 .is_err()
         );
-        Ok(())
-    }
-
-    fn raw_variant_remainder(
-        metadata: Vec<&[u8]>,
-        value: Vec<&[u8]>,
-        nulls: Option<NullBuffer>,
-    ) -> ArrayRef {
-        // Canonical Variant layout: non-nullable `metadata`/`value`, nullable struct.
-        let field = variant_field(JSON2_REMAINDER_FIELD_NAME, true);
-        let DataType::Struct(fields) = field.data_type() else {
-            unreachable!("a Variant field is a struct")
-        };
-        let columns: Vec<ArrayRef> = vec![
-            Arc::new(BinaryViewArray::from(metadata)),
-            Arc::new(BinaryViewArray::from(value)),
-        ];
-        Arc::new(StructArray::new(fields.clone(), columns, nulls))
-    }
-
-    fn variant_root(remainder: ArrayRef) -> ArrayRef {
-        let field = variant_field(JSON2_REMAINDER_FIELD_NAME, true);
-        assert_eq!(field.data_type(), remainder.data_type());
-        Arc::new(StructArray::new(
-            Fields::from(vec![Arc::new(field)]),
-            vec![remainder],
-            None,
-        ))
-    }
-
-    fn assert_panicking_payload(error: Error) {
-        let Error::ArrowCompute { error, .. } = &error else {
-            panic!("unexpected error {error}");
-        };
-        assert!(error.to_string().contains("panicked"), "{error}");
-    }
-
-    #[test]
-    fn test_project_remainder_path_reports_panicking_variant_payloads() -> Result<()> {
-        let payloads: &[(&[u8], &[u8])] = &[
-            // Empty `value`: `Variant::new` expects at least one value byte.
-            (&[1, 1, 0, 0], &[]),
-            // Empty `metadata`.
-            (&[], &[0x00]),
-            // Int8 value without its payload byte.
-            (&[1, 0, 0], &[0x0c]),
-        ];
-        for (metadata, value) in payloads {
-            let remainder = raw_variant_remainder(vec![*metadata], vec![*value], None);
-            assert_panicking_payload(
-                decode_variant(|| variant_to_json_values(&remainder)).unwrap_err(),
-            );
-            assert_panicking_payload(
-                JsonArray::from(&variant_root(remainder))
-                    .project_remainder_path(&["n".to_string()], &DataType::Utf8View)
-                    .unwrap_err(),
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn test_decode_variant_keeps_decodable_payloads() -> Result<()> {
-        // Arrow null, JSON null and an empty object key all decode without panicking.
-        let values = [None, Some(Value::Null), Some(json!({"": 1}))];
-        let remainder = json_values_to_variant(&values)?;
-        assert_eq!(
-            values.to_vec(),
-            decode_variant(|| variant_to_json_values(&remainder))?
-        );
-        let extracted = JsonArray::from(&variant_root(remainder))
-            .project_remainder_path(&["".to_string()], &DataType::Int64)?;
-        assert_eq!(Value::Null, JsonArray::from(&extracted).try_get_value(0)?);
-        assert_eq!(Value::Null, JsonArray::from(&extracted).try_get_value(1)?);
-        assert_eq!(json!(1), JsonArray::from(&extracted).try_get_value(2)?);
-
-        // A null variant row keeps its undecodable bytes untouched.
-        let null_row = raw_variant_remainder(
-            vec![&[][..]],
-            vec![&[][..]],
-            Some(NullBuffer::from(vec![false])),
-        );
-        assert_eq!(
-            vec![None],
-            decode_variant(|| variant_to_json_values(&null_row))?
-        );
-        let extracted = JsonArray::from(&variant_root(null_row))
-            .project_remainder_path(&["n".to_string()], &DataType::Int64)?;
-        assert_eq!(Value::Null, JsonArray::from(&extracted).try_get_value(0)?);
         Ok(())
     }
 

@@ -716,13 +716,11 @@ impl PrefilterContextBuilder {
         }
 
         let arrow_schema = read_format.arrow_schema();
-        // A bound leaf reads its whole root, so it counts as reading that root, and several
-        // leaves of one root still count once. The counted set grows from the ordinary filter
-        // columns to the materialized roots and then to the remainder roots, so each budget
-        // step takes its count from the same set instead of rebuilding one.
+        // Each root counts once toward the budget, even when several of its leaves are
+        // projected. Add materialized roots before remainder roots so the remainder filters
+        // can be dropped first when the budget is exceeded.
         let mut counted_column_names = prefilter_column_names;
         let base_prefilter_count = compute_projection_count(&counted_column_names, arrow_schema);
-        let mut has_materialized_leaf = false;
         for binding in filters
             .iter()
             .filter_map(|filter_ctx| filter_ctx.leaf_binding())
@@ -733,15 +731,10 @@ impl PrefilterContextBuilder {
             )
             .filter(|binding| !binding.is_remainder())
         {
-            has_materialized_leaf = true;
             counted_column_names.insert(binding.root_column_name().to_string());
         }
-        let materialized_prefilter_count = if has_materialized_leaf {
-            compute_projection_count(&counted_column_names, arrow_schema)
-        } else {
-            base_prefilter_count
-        };
-        let mut has_remainder = false;
+        let materialized_prefilter_count =
+            compute_projection_count(&counted_column_names, arrow_schema);
         for binding in filters
             .iter()
             .filter_map(|filter_ctx| filter_ctx.leaf_binding())
@@ -752,14 +745,9 @@ impl PrefilterContextBuilder {
             )
             .filter(|binding| binding.is_remainder())
         {
-            has_remainder = true;
             counted_column_names.insert(binding.root_column_name().to_string());
         }
-        let prefilter_count = if has_remainder {
-            compute_projection_count(&counted_column_names, arrow_schema)
-        } else {
-            materialized_prefilter_count
-        };
+        let prefilter_count = compute_projection_count(&counted_column_names, arrow_schema);
 
         if prefilter_count == 0 {
             return None;
@@ -777,9 +765,7 @@ impl PrefilterContextBuilder {
             read_format.parquet_read_columns().root_indices().len() + skipped_fixed_columns;
 
         if !within_prefilter_budget(prefilter_count, total_count, pk_filters.is_some()) {
-            let has_bound_leaf = has_materialized_leaf || has_remainder;
-            if has_remainder
-                && materialized_prefilter_count != 0
+            if materialized_prefilter_count != 0
                 && within_prefilter_budget(
                     materialized_prefilter_count,
                     total_count,
@@ -798,8 +784,7 @@ impl PrefilterContextBuilder {
                         .leaf_binding()
                         .is_some_and(JsonFilterBinding::is_remainder)
                 });
-            } else if !has_bound_leaf
-                || base_prefilter_count == 0
+            } else if base_prefilter_count == 0
                 || !within_prefilter_budget(base_prefilter_count, total_count, pk_filters.is_some())
             {
                 return None;

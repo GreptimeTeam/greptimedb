@@ -888,43 +888,6 @@ mod tests {
     }
 
     #[test]
-    fn test_json_get_float32_matches_narrow_float64_projection()
-    -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let values = vec![
-            None,
-            Some(json!({})),
-            Some(json!({"f": null})),
-            Some(json!({"f": "1.5"})),
-            Some(json!({"f": 2.25})),
-            Some(json!({"f": 42})),
-            Some(json!({"f": true})),
-            Some(json!({"f": "001"})),
-            Some(json!({"f": {"x": 1}})),
-            Some(json!({"f": [1, 2]})),
-        ];
-        let v2 = build_json2_v2_remainder(&values)?;
-        let root = project_json2_root_binary(&v2)?;
-        let path = "$.f";
-        let segments = json_object_path(path)?.expect("object path");
-
-        let udf = invoke_json_get(&root, path, &DataType::Float32)?;
-        let direct = JsonArray::from(&v2).project_remainder_path(&segments, &DataType::Float32)?;
-        assert_eq!(&udf, &direct);
-
-        let narrow = JsonArray::from(&v2).project_to_v2(
-            test_json_field(&v2, true).as_ref(),
-            &nested_projection_type(&segments, &DataType::Float64),
-        )?;
-        assert_eq!(
-            &DataType::Struct(vec![Arc::new(Field::new("f", DataType::Float64, true))].into()),
-            narrow.data_type()
-        );
-        let via_float64 = invoke_json_get(&narrow, path, &DataType::Float32)?;
-        assert_eq!(&udf, &via_float64);
-        Ok(())
-    }
-
-    #[test]
     fn test_json_get_invalid_path() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let json = parse_string_to_jsonb(r#"{"a": 1}"#)?;
         let arrays: Vec<ArrayRef> = vec![

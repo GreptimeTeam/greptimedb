@@ -196,28 +196,16 @@ impl JsonFilterBinding {
                 }),
             None => JsonArray::from(root).project_remainder_path(&self.path, &self.leaf_type),
         };
-        let projected = match projected {
-            Ok(projected) => projected,
+        match projected {
+            Ok(projected) => Some(projected),
             Err(error) => {
                 debug!(
                     "Failed to project the JSON2 remainder binding of column '{}' (id {}) at path {:?} to {:?}: {}",
                     self.root_column_name, self.root_column_id, self.path, self.leaf_type, error
                 );
-                return None;
+                None
             }
-        };
-        if projected.data_type() != &self.leaf_type {
-            debug!(
-                "Projected JSON2 remainder binding of column '{}' (id {}) at path {:?} has type {}, but {:?} is required",
-                self.root_column_name,
-                self.root_column_id,
-                self.path,
-                projected.data_type(),
-                self.leaf_type
-            );
-            return None;
         }
-        Some(projected)
     }
 }
 
@@ -513,17 +501,6 @@ impl BindingBuilder<'_> {
             _ => return None,
         };
 
-        // A duplicate root name would make the projected batch column ambiguous.
-        if self
-            .arrow_schema
-            .fields()
-            .iter()
-            .filter(|field| field.name() == &call.root_name)
-            .count()
-            != 1
-        {
-            return None;
-        }
         let (root_index, root_field) = self.arrow_schema.column_with_name(&call.root_name)?;
         // The root must expose a V2 remainder that carries the Variant extension.
         let _ = json2_remainder_field(root_field).ok()??;
