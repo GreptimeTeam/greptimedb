@@ -61,6 +61,12 @@ fn fields(count: usize) -> Arc<[FieldSpec]> {
         .into()
 }
 
+/// Asserts `node` fails validation with an error naming `reason`.
+fn assert_invalid(node: &NativeNode, reason: &str) {
+    let error = node.validate().unwrap_err();
+    assert!(error.to_string().contains(reason), "{error}");
+}
+
 fn raw() -> NativeType {
     NativeType::Samples(Arc::new(SeriesSchema {
         fields: Arc::new([]),
@@ -1063,8 +1069,7 @@ fn a_map_cannot_consume_raw_samples() {
         },
         output: evaluated(Arc::new([]), grid(0, 60_000, 4)),
     };
-    let error = node.validate().unwrap_err();
-    assert!(error.to_string().contains("an evaluated vector"), "{error}");
+    assert_invalid(&node, "an evaluated vector");
 }
 
 #[test]
@@ -1103,8 +1108,7 @@ fn a_map_cannot_consume_a_scalar() {
         },
         output: evaluated(Arc::new([]), out),
     };
-    let error = node.validate().unwrap_err();
-    assert!(error.to_string().contains("not a scalar"), "{error}");
+    assert_invalid(&node, "not a scalar");
 }
 
 #[test]
@@ -1118,8 +1122,7 @@ fn a_map_needs_an_operation() {
         },
         output: evaluated(Arc::new([]), out),
     };
-    let error = node.validate().unwrap_err();
-    assert!(error.to_string().contains("no operation"), "{error}");
+    assert_invalid(&node, "no operation");
 }
 
 #[test]
@@ -1140,13 +1143,7 @@ fn a_map_cannot_change_the_field_count() {
             out,
         ),
     };
-    let error = node.validate().unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("a map declares 1 field(s) but its input provides 0"),
-        "{error}"
-    );
+    assert_invalid(&node, "a map declares 1 field(s) but its input provides 0");
 }
 
 #[test]
@@ -1175,12 +1172,9 @@ fn a_window_cannot_change_the_field_count() {
             out,
         ),
     };
-    let error = node.validate().unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("a window declares 1 field(s) but its input provides 0"),
-        "{error}"
+    assert_invalid(
+        &node,
+        "a window declares 1 field(s) but its input provides 0",
     );
 }
 
@@ -1200,12 +1194,9 @@ fn an_instant_selection_cannot_change_the_field_count() {
         },
         output: evaluated(fields(1), out),
     };
-    let error = node.validate().unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("an instant selection declares 1 field(s) but its input provides 2"),
-        "{error}"
+    assert_invalid(
+        &node,
+        "an instant selection declares 1 field(s) but its input provides 2",
     );
 }
 
@@ -1225,8 +1216,7 @@ fn an_instant_selection_reads_raw_samples() {
         },
         output: evaluated(Arc::new([]), out),
     };
-    let error = node.validate().unwrap_err();
-    assert!(error.to_string().contains("reads evaluated"), "{error}");
+    assert_invalid(&node, "reads evaluated");
 }
 
 #[test]
@@ -1249,8 +1239,7 @@ fn an_instant_selection_cannot_consume_state() {
         },
         output: evaluated(Arc::new([]), out),
     };
-    let error = node.validate().unwrap_err();
-    assert!(error.to_string().contains("aggregate state"), "{error}");
+    assert_invalid(&node, "aggregate state");
 }
 
 #[test]
@@ -1258,13 +1247,7 @@ fn a_window_checks_its_declared_input_grid() {
     let inner_grid = grid(0, 60_000, 4);
     let other_grid = grid(0, 30_000, 8);
     let node = window_over(input_on(inner_grid), Some(other_grid));
-    let error = node.validate().unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("input grid is not the input's grid"),
-        "{error}"
-    );
+    assert_invalid(&node, "input grid is not the input's grid");
 }
 
 #[test]
@@ -1296,13 +1279,7 @@ fn an_instant_selection_cannot_read_interleaved_input() {
         },
         output: evaluated(Arc::new([]), out),
     };
-    let error = node.validate().unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("interleaved chunks cannot be fed to it"),
-        "{error}"
-    );
+    assert_invalid(&node, "interleaved chunks cannot be fed to it");
     // The map itself is well-typed; only validating its input finds the interleaved scan.
     let error = NativeTree::try_new(map_over(node)).unwrap_err();
     assert!(
@@ -1320,8 +1297,7 @@ fn a_window_reads_a_non_empty_range() {
         unreachable!("a window tree has a window root")
     };
     op.window.range_ms = 0;
-    let error = node.validate().unwrap_err();
-    assert!(error.to_string().contains("empty range"), "{error}");
+    assert_invalid(&node, "empty range");
 }
 
 #[test]
@@ -1331,13 +1307,7 @@ fn a_window_checks_its_output_grid() {
         unreachable!("a window tree has a window root")
     };
     op.output_grid = grid(0, 30_000, 8);
-    let error = node.validate().unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("declares a grid its output does not carry"),
-        "{error}"
-    );
+    assert_invalid(&node, "declares a grid its output does not carry");
 }
 
 #[test]
@@ -1348,8 +1318,7 @@ fn a_window_cannot_consume_state() {
         None,
         grid(0, 60_000, 4),
     );
-    let error = node.validate().unwrap_err();
-    assert!(error.to_string().contains("aggregate state"), "{error}");
+    assert_invalid(&node, "aggregate state");
 }
 
 #[test]
@@ -1360,8 +1329,7 @@ fn a_window_cannot_consume_a_scalar() {
         Some(out),
         grid(0, 60_000, 4),
     );
-    let error = node.validate().unwrap_err();
-    assert!(error.to_string().contains("not a scalar"), "{error}");
+    assert_invalid(&node, "not a scalar");
 }
 
 #[test]
@@ -1377,8 +1345,7 @@ fn a_binary_operation_rejects_two_grids() {
         },
         output: evaluated(Arc::new([]), left_grid),
     };
-    let error = node.validate().unwrap_err();
-    assert!(error.to_string().contains("different grids"), "{error}");
+    assert_invalid(&node, "different grids");
 }
 
 /// The kernel aligns operands by `EvalGrid::spec` (`vector_match::same_grid`), not by allocation.
@@ -1402,8 +1369,7 @@ fn a_binary_operation_aligns_separately_allocated_equal_specs() {
         },
         output: evaluated(Arc::new([]), grid(0, 60_000, 4)),
     };
-    let error = node.validate().unwrap_err();
-    assert!(error.to_string().contains("different grids"), "{error}");
+    assert_invalid(&node, "different grids");
 }
 
 #[test]
@@ -1572,13 +1538,7 @@ fn a_scalar_broadcast_cannot_change_the_field_count() {
         },
         output: evaluated(fields(1), shared),
     };
-    let error = node.validate().unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("does not produce the vector side's fields"),
-        "{error}"
-    );
+    assert_invalid(&node, "does not produce the vector side's fields");
 }
 
 /// `vector_match::binary_output_schema` keeps `min(lhs, rhs)` fields.
@@ -1593,12 +1553,9 @@ fn a_binary_operation_over_two_vectors_matches_the_shorter_side() {
         },
         output: evaluated(fields(2), Arc::clone(&shared)),
     };
-    let error = node.validate().unwrap_err();
-    assert!(
-        error.to_string().contains(
-            "a binary operation over two vectors declares 2 field(s) but its input provides 1"
-        ),
-        "{error}"
+    assert_invalid(
+        &node,
+        "a binary operation over two vectors declares 2 field(s) but its input provides 1",
     );
 
     let node = NativeNode {
@@ -1623,13 +1580,7 @@ fn two_scalars_cannot_produce_a_vector() {
         },
         output: evaluated(Arc::new([]), shared),
     };
-    let error = node.validate().unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("two scalars do not produce a scalar"),
-        "{error}"
-    );
+    assert_invalid(&node, "two scalars do not produce a scalar");
 }
 
 #[test]
@@ -1649,21 +1600,12 @@ fn vector_of_keeps_its_scalars_grid() {
         fields: fields(1),
         eval_grid: None,
     })));
-    let error = missing.validate().unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("vector() produces values without a grid"),
-        "{error}"
-    );
+    assert_invalid(&missing, "vector() produces values without a grid");
 
     let mismatched = vector_of(evaluated(fields(1), grid(0, 30_000, 8)));
-    let error = mismatched.validate().unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("vector() declares a grid its output does not carry"),
-        "{error}"
+    assert_invalid(
+        &mismatched,
+        "vector() declares a grid its output does not carry",
     );
 }
 
@@ -1737,11 +1679,7 @@ fn a_binary_operation_cannot_consume_raw_samples() {
         },
         output: evaluated(Arc::new([]), Arc::clone(&shared)),
     };
-    let error = left_raw.validate().unwrap_err();
-    assert!(
-        error.to_string().contains("not raw samples on its left"),
-        "{error}"
-    );
+    assert_invalid(&left_raw, "not raw samples on its left");
 
     let right_raw = NativeNode {
         expr: NativeExpr::Binary {
@@ -1751,11 +1689,7 @@ fn a_binary_operation_cannot_consume_raw_samples() {
         },
         output: evaluated(Arc::new([]), shared),
     };
-    let error = right_raw.validate().unwrap_err();
-    assert!(
-        error.to_string().contains("not raw samples on its right"),
-        "{error}"
-    );
+    assert_invalid(&right_raw, "not raw samples on its right");
 }
 
 #[test]
@@ -1773,8 +1707,7 @@ fn a_binary_operation_cannot_consume_state() {
         },
         output: evaluated(Arc::new([]), Arc::clone(&shared)),
     };
-    let error = node.validate().unwrap_err();
-    assert!(error.to_string().contains("aggregate state"), "{error}");
+    assert_invalid(&node, "aggregate state");
 }
 
 #[test]
@@ -1792,12 +1725,9 @@ fn a_complete_aggregate_cannot_change_the_field_count() {
         },
         output: evaluated(fields(1), out),
     };
-    let error = node.validate().unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("a complete aggregate declares 1 field(s) but its input provides 2"),
-        "{error}"
+    assert_invalid(
+        &node,
+        "a complete aggregate declares 1 field(s) but its input provides 2",
     );
 }
 
@@ -1817,11 +1747,7 @@ fn an_aggregate_stage_must_agree_with_its_type() {
         },
         output: evaluated(Arc::new([]), value_grid),
     };
-    let error = node.validate().unwrap_err();
-    assert!(
-        error.to_string().contains("produces aggregate state"),
-        "{error}"
-    );
+    assert_invalid(&node, "produces aggregate state");
 }
 
 #[test]
@@ -1848,12 +1774,9 @@ fn a_partial_aggregate_cannot_change_the_accumulator_count() {
             grid: out,
         })),
     };
-    let error = node.validate().unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("a partial aggregate declares 1 field(s) but its input provides 2"),
-        "{error}"
+    assert_invalid(
+        &node,
+        "a partial aggregate declares 1 field(s) but its input provides 2",
     );
 }
 
@@ -1864,11 +1787,7 @@ fn a_partial_aggregate_groups_its_state_like_its_binding() {
         unreachable!("a partial aggregate tree has an aggregate root")
     };
     op.group = Grouping::By(Arc::new(["instance".into()]));
-    let error = node.validate().unwrap_err();
-    assert!(
-        error.to_string().contains("groups differ from the binding"),
-        "{error}"
-    );
+    assert_invalid(&node, "groups differ from the binding");
 }
 
 #[test]
@@ -1894,13 +1813,7 @@ fn a_partial_aggregate_indexes_its_state_on_the_inputs_grid() {
             grid: grid(0, 30_000, 8),
         })),
     };
-    let error = node.validate().unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("indexed on a grid the input does not produce"),
-        "{error}"
-    );
+    assert_invalid(&node, "indexed on a grid the input does not produce");
 }
 
 #[test]
@@ -1910,11 +1823,7 @@ fn a_final_aggregate_groups_its_state_like_its_binding() {
         unreachable!("a final aggregate tree has an aggregate root")
     };
     op.group = Grouping::By(Arc::new(["instance".into()]));
-    let error = node.validate().unwrap_err();
-    assert!(
-        error.to_string().contains("groups differ from the binding"),
-        "{error}"
-    );
+    assert_invalid(&node, "groups differ from the binding");
 }
 
 #[test]
@@ -1924,11 +1833,7 @@ fn a_grouping_cannot_swap_by_for_without() {
         unreachable!("a final aggregate tree has an aggregate root")
     };
     op.group = Grouping::Without(Arc::new(["job".into()]));
-    let error = node.validate().unwrap_err();
-    assert!(
-        error.to_string().contains("groups differ from the binding"),
-        "{error}"
-    );
+    assert_invalid(&node, "groups differ from the binding");
 
     let mut node = final_aggregate(partial_aggregate(window_over(input(), None)));
     let NativeExpr::Aggregate { op, .. } = &mut node.expr else {
@@ -1980,12 +1885,9 @@ fn a_final_aggregate_cannot_change_the_field_count() {
         },
         output: evaluated(fields(1), out),
     };
-    let error = node.validate().unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("a final aggregate declares 1 field(s) but its input provides 2"),
-        "{error}"
+    assert_invalid(
+        &node,
+        "a final aggregate declares 1 field(s) but its input provides 2",
     );
 }
 
@@ -2005,11 +1907,7 @@ fn a_final_aggregate_cannot_consume_a_window() {
         },
         output: evaluated(Arc::new([]), value_grid),
     };
-    let error = node.validate().unwrap_err();
-    assert!(
-        error.to_string().contains("consumes aggregate state"),
-        "{error}"
-    );
+    assert_invalid(&node, "consumes aggregate state");
 }
 
 #[test]
@@ -2028,11 +1926,7 @@ fn a_complete_aggregate_cannot_consume_state() {
         },
         output: evaluated(Arc::new([]), state_grid),
     };
-    let error = node.validate().unwrap_err();
-    assert!(
-        error.to_string().contains("consumes an evaluated vector"),
-        "{error}"
-    );
+    assert_invalid(&node, "consumes an evaluated vector");
 }
 
 #[test]
@@ -2041,11 +1935,7 @@ fn a_scalar_node_must_produce_a_scalar() {
         expr: NativeExpr::Scalar(BoundScalar { value: 1.0 }),
         output: evaluated(Arc::new([]), grid(0, 60_000, 4)),
     };
-    let error = node.validate().unwrap_err();
-    assert!(
-        error.to_string().contains("does not produce a scalar"),
-        "{error}"
-    );
+    assert_invalid(&node, "does not produce a scalar");
 }
 
 #[test]
@@ -2062,8 +1952,7 @@ fn an_input_must_report_the_binding_it_was_bound_to() {
         }),
         output: raw(),
     };
-    let error = node.validate().unwrap_err();
-    assert!(error.to_string().contains("not the binding"), "{error}");
+    assert_invalid(&node, "not the binding");
 }
 
 #[test]
@@ -2204,8 +2093,7 @@ fn a_vector_operation_cannot_consume_raw_samples() {
         },
         output: evaluated(Arc::new([]), grid(0, 60_000, 4)),
     };
-    let error = node.validate().unwrap_err();
-    assert!(error.to_string().contains("an evaluated vector"), "{error}");
+    assert_invalid(&node, "an evaluated vector");
 }
 
 /// Built directly, because every public constructor declines this node.
