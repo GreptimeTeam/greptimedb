@@ -40,11 +40,13 @@ use snafu::ResultExt;
 use store_api::metadata::RegionMetadata;
 use store_api::storage::ColumnId;
 
-use super::{BloomFilterIndexApplier, BloomFilterIndexApplyMetrics};
 use crate::error::{MetadataSnafu, Result};
 use crate::metrics::INDEX_APPLY_ELAPSED;
 use crate::sst::file::RegionIndexId;
 use crate::sst::index::TYPE_BLOOM_FILTER_INDEX;
+use crate::sst::index::bloom_filter::applier::{
+    BloomFilterIndexApplier, BloomFilterIndexApplyMetrics,
+};
 use crate::sst::index::json_path::{PathCondition, blob_key};
 use crate::sst::parquet::read_columns::json_path_in_remainder_only;
 
