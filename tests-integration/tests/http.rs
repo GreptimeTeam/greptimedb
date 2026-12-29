@@ -12483,8 +12483,8 @@ pub async fn test_prometheus_narthex_series_discovery(store_type: StorageType) {
     assert_eq!(StatusCode::BAD_REQUEST, status, "{body}");
     route.take_promql_executions();
 
-    // Rename and name reuse keep metadata ownership on the original Narthex
-    // physical table.
+    // Rejected physical-table rename leaves metadata ownership on the Narthex
+    // physical table intact.
     let check_ownership = async |client: &TestClient| {
         for (path, expected_series) in [
             (
@@ -12510,37 +12510,23 @@ pub async fn test_prometheus_narthex_series_discovery(store_type: StorageType) {
         assert_eq!(
             0,
             route.take_promql_executions(),
-            "rename-safe discovery must not execute PromQL"
+            "metadata discovery must not execute PromQL"
         );
     };
 
     route.take_promql_executions();
     check_ownership(&client).await;
     let response = execute_sql(&client, "ALTER TABLE nx_phy RENAME nx_phy_renamed").await;
-    assert!(response.status().is_success(), "{}", response.text().await);
-    let (status, ddl) = get(&client, "/v1/sql?sql=SHOW CREATE TABLE nx_phy_renamed").await;
-    assert_eq!(StatusCode::OK, status, "{ddl}");
-    assert!(ddl.contains("sst_format = 'narthex'"), "{ddl}");
-    route.take_promql_executions();
-    check_ownership(&client).await;
-
-    prom_write(
-        &client,
-        "/v1/prometheus/write?physical_table=nx_phy",
-        vec![prom_series(
-            "nx_reused",
-            &[("job", "reused"), ("pod", "reused_pod")],
-            8.0,
-            1000,
-        )],
-    )
-    .await;
+    let status = response.status();
+    let body = response.text().await;
+    assert!(!status.is_success(), "{status}: {body}");
+    assert!(
+        body.contains("Unsupported operation: rename metric physical table"),
+        "{status}: {body}"
+    );
     let (status, ddl) = get(&client, "/v1/sql?sql=SHOW CREATE TABLE nx_phy").await;
     assert_eq!(StatusCode::OK, status, "{ddl}");
-    assert!(
-        ddl.contains("physical_metric_table = 'true'") && !ddl.contains("narthex"),
-        "{ddl}"
-    );
+    assert!(ddl.contains("sst_format = 'narthex'"), "{ddl}");
     route.take_promql_executions();
     check_ownership(&client).await;
 
@@ -12554,7 +12540,7 @@ pub async fn test_prometheus_narthex_series_discovery(store_type: StorageType) {
         .collect::<Vec<_>>();
     prom_write(
         &client,
-        "/v1/prometheus/write?physical_table=nx_phy_renamed&experimental_narthex=true",
+        "/v1/prometheus/write?physical_table=nx_phy&experimental_narthex=true",
         bulk_series,
     )
     .await;
