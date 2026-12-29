@@ -27,12 +27,12 @@ use operator::batcher::logical_table::{
     DdlStage, LogicalTableAlter, LogicalTableChanges, LogicalTableCreate, LogicalTableDdl,
     execute_ddl_batch,
 };
+use operator::batcher::metadata;
 use operator::insert::is_bulk_logical_table;
 use session::context::QueryContextRef;
 use snafu::ResultExt;
 use table::metadata::{TableId, TableInfoRef};
 use table::requests::SEMANTIC_PER_TABLE_INDEX_KEY;
-use table::table_name::TableName;
 
 use crate::batcher::logical_table::{
     LogicalTablePendingRowsBatcher, PendingRowsSchemaAltererRef, physical_table_name,
@@ -72,6 +72,7 @@ impl LogicalTablePendingRowsBatcher {
 pub(crate) struct LogicalTableDdlHandler {
     catalog_manager: CatalogManagerRef,
     schema_alterer: PendingRowsSchemaAltererRef,
+    table_ids: metadata::TableIdReader,
 }
 
 impl LogicalTableDdlHandler {
@@ -83,6 +84,7 @@ impl LogicalTableDdlHandler {
         Self {
             catalog_manager,
             schema_alterer,
+            table_ids: metadata::TableIdReader::new(1, 128),
         }
     }
 }
@@ -93,7 +95,7 @@ impl DdlBatchHandler for LogicalTableDdlHandler {
 
     async fn execute(&self, ctx: QueryContextRef, requests: Vec<DdlRequest>) {
         execute_ddl_batch(
-            &LogicalTableResolver {
+            &LogicalTableDdlContext {
                 handler: self.clone(),
                 ctx,
             },
@@ -104,12 +106,18 @@ impl DdlBatchHandler for LogicalTableDdlHandler {
 }
 
 #[derive(Clone)]
-struct LogicalTableResolver {
+struct LogicalTableDdlContext {
     handler: LogicalTableDdlHandler,
     ctx: QueryContextRef,
 }
 
-impl LogicalTableDdl for LogicalTableResolver {
+impl LogicalTableDdlContext {
+    fn resolver(&self) -> metadata::LogicalTableResolver<'_> {
+        metadata::LogicalTableResolver::new(self.handler.catalog_manager.as_ref(), &self.ctx)
+    }
+}
+
+impl LogicalTableDdl for LogicalTableDdlContext {
     type Error = Error;
 
     async fn create(&self, tables: &[LogicalTableCreate]) -> Result<()> {
@@ -142,6 +150,15 @@ impl LogicalTableDdl for LogicalTableResolver {
             .await
     }
 
+    async fn current_table_ids(
+        &self,
+        tables: &[LogicalTableAlter],
+    ) -> Option<Vec<Option<TableId>>> {
+        self.resolver()
+            .current_table_ids(&self.handler.table_ids, tables)
+            .await
+    }
+
     async fn lookup_tables(
         &self,
         names: Vec<String>,
@@ -155,32 +172,7 @@ impl LogicalTableDdl for LogicalTableResolver {
         let _timer = PENDING_ROWS_BATCH_INGEST_STAGE_ELAPSED
             .with_label_values(&[stage])
             .start_timer();
-        let schema = self.ctx.current_schema();
-        if let [name] = names.as_slice() {
-            let table = self
-                .handler
-                .catalog_manager
-                .table(self.ctx.current_catalog(), &schema, name, Some(&self.ctx))
-                .await?;
-            return Ok(names
-                .into_iter()
-                .zip(table.map(|t| t.table_info()))
-                .collect());
-        }
-        let names = names
-            .into_iter()
-            .map(|name| TableName::new(self.ctx.current_catalog(), &schema, name))
-            .collect::<Vec<_>>();
-        let resolved = self
-            .handler
-            .catalog_manager
-            .tables_by_names(&names, Some(&self.ctx))
-            .await?;
-        Ok(names
-            .into_iter()
-            .zip(resolved)
-            .filter_map(|(name, table)| table.map(|table| (name.table_name, table.table_info())))
-            .collect())
+        Ok(self.resolver().refresh(names).await?)
     }
 
     fn check_binding(
@@ -189,8 +181,7 @@ impl LogicalTableDdl for LogicalTableResolver {
         expected: Option<TableId>,
         current: Option<&TableInfoRef>,
     ) -> Result<TableInfoRef> {
-        if let Some(info) = current
-            && expected.is_none_or(|id| id == info.table_id())
+        if let Some(info) = metadata::bound_table(current, expected)
             && is_bulk_logical_table(info, physical_table_name(&self.ctx))
         {
             return Ok(info.clone());

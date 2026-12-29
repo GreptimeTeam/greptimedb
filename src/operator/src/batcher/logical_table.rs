@@ -185,6 +185,15 @@ pub trait LogicalTableDdl: Clone + Send + Sync + 'static {
         tables: &[LogicalTableAlter],
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
+    /// Reads persisted IDs in ALTER order after a merged operation fails.
+    /// Without an authoritative read, the original error goes to every waiter.
+    fn current_table_ids(
+        &self,
+        _tables: &[LogicalTableAlter],
+    ) -> impl Future<Output = Option<Vec<Option<TableId>>>> + Send {
+        std::future::ready(None)
+    }
+
     /// Reads a batch of distinct logical table names.
     fn lookup_tables(
         &self,
@@ -214,6 +223,28 @@ pub enum DdlStage {
     AfterCreate,
     BeforeAlter,
     AfterAlter,
+}
+
+/// Combines tag-only submissions in first-seen order. Returns the name of
+/// the first conflicting column so the caller can report its own error.
+pub fn merge_tag_columns(
+    columns: impl IntoIterator<Item = ColumnSchema>,
+) -> Result<Vec<ColumnSchema>, String> {
+    let mut schema = LogicalTableSchema::default();
+    for column in columns {
+        match schema.column(&column.column_name) {
+            Some(existing) if existing != &column => return Err(column.column_name),
+            Some(_) => {}
+            None => schema.append(column),
+        }
+    }
+    Ok(schema.columns)
+}
+
+/// Whether merged DDL fits the per-phase batching budget. This is a
+/// scheduling estimate, not a limit on an individual RPC.
+pub fn fits_ddl_batch(tables: usize, bytes: usize) -> bool {
+    tables <= MAX_BATCH_TABLES && bytes <= MAX_BATCH_BYTES
 }
 
 /// Runs both phases on the current worker. CREATEs precede ALTER rechecks,
@@ -311,9 +342,7 @@ fn split_ddl_batches<E>(requests: Vec<DdlRequest<E>>) -> Vec<Vec<DdlRequest<E>>>
     let (mut tables, mut bytes) = (0, 0);
     for request in requests {
         let (count, size) = request.changes.estimate_phase_size();
-        if !batch.is_empty()
-            && (tables + count > MAX_BATCH_TABLES || bytes + size > MAX_BATCH_BYTES)
-        {
+        if !batch.is_empty() && !fits_ddl_batch(tables + count, bytes + size) {
             batches.push(std::mem::take(&mut batch));
             (tables, bytes) = (0, 0);
         }
@@ -381,11 +410,8 @@ async fn alter_tables<D: LogicalTableDdl>(ddl: &D, requests: Vec<DdlRequest<D::E
         Ok(current) => current,
         Err(err) => return reject_all(requests, err),
     };
-    let mut positions = HashMap::<String, usize>::new();
-    let mut waiters = Vec::new();
-    let mut tables = Vec::<LogicalTableAlter>::new();
+    let mut waiters = Vec::with_capacity(requests.len());
     let request_count = requests.len();
-    let single = request_count == 1;
     for mut request in requests {
         // Validate an entire submission before contributing any of its tags.
         if let Err(err) = request.changes.alters.iter().try_for_each(|table| {
@@ -406,34 +432,21 @@ async fn alter_tables<D: LogicalTableDdl>(ddl: &D, requests: Vec<DdlRequest<D::E
             table
                 .columns
                 .retain(|col| !info.meta.schema.contains_column(col));
-            if table.columns.is_empty() {
-                continue;
-            }
-            if !single && let Some(&index) = positions.get(&table.name) {
-                tables[index].columns.append(&mut table.columns);
-            } else {
-                if !single {
-                    positions.insert(table.name.clone(), tables.len());
-                }
-                tables.push(LogicalTableAlter {
-                    name: table.name.clone(),
-                    table_id: table.table_id,
-                    columns: std::mem::take(&mut table.columns),
-                });
-            }
         }
         waiters.push(request);
     }
 
+    let tables = merge_alters(&mut waiters);
     if !tables.is_empty() {
-        for table in &mut tables {
-            if table.columns.len() > 1 {
-                let mut seen = HashSet::new();
-                table.columns.retain(|name| seen.insert(name.clone()));
-            }
-        }
         if let Err(err) = ddl.alter(&tables).await {
-            return reject_all(waiters, err);
+            if waiters.len() == 1 {
+                return reject_all(waiters, err);
+            }
+            // Keep the metadata retry state out of the worker's normal future.
+            waiters = Box::pin(recover_failed_alter(ddl, waiters, tables, err)).await;
+            if waiters.is_empty() {
+                return;
+            }
         }
         // An absent result must never fall back to the pre-ALTER snapshot.
         let names = if waiters.len() == request_count {
@@ -453,6 +466,108 @@ async fn alter_tables<D: LogicalTableDdl>(ddl: &D, requests: Vec<DdlRequest<D::E
             complete_alter(ddl, request, &current);
         }
     }
+}
+
+/// Retry only a strictly smaller set of idempotent ADD COLUMN operations.
+/// Surviving ALTERs keep their original IDs.
+async fn recover_failed_alter<D: LogicalTableDdl>(
+    ddl: &D,
+    mut waiters: Vec<DdlRequest<D::Error>>,
+    mut tables: Vec<LogicalTableAlter>,
+    mut err: D::Error,
+) -> Vec<DdlRequest<D::Error>> {
+    loop {
+        let Some(stale) = stale_alters(ddl, &tables).await else {
+            reject_all(waiters, err);
+            return Vec::new();
+        };
+
+        // A rejected submission must not contribute tags to a surviving
+        // table, even when another submission requested that same table.
+        let rebuild = waiters.iter().any(|r| r.changes.alters.len() > 1);
+        let failure = Arc::new(err);
+        for request in waiters.extract_if(.., |r| {
+            r.changes.alters.iter().any(|t| stale.contains(&t.table_id))
+        }) {
+            request.reject(failure.clone());
+        }
+        if waiters.is_empty() {
+            break;
+        }
+        if rebuild {
+            tables = merge_alters(&mut waiters);
+        } else {
+            tables.retain(|table| !stale.contains(&table.table_id));
+        }
+        if tables.is_empty() {
+            break;
+        }
+        match ddl.alter(&tables).await {
+            Ok(()) => break,
+            Err(error) if waiters.len() == 1 => {
+                reject_all(waiters, error);
+                return Vec::new();
+            }
+            Err(error) => err = error,
+        }
+    }
+    waiters
+}
+
+/// An unavailable or incomplete lookup cannot establish which submissions
+/// are safe to retry. Preserve the original ALTER error in that case.
+async fn stale_alters<D: LogicalTableDdl>(
+    ddl: &D,
+    tables: &[LogicalTableAlter],
+) -> Option<HashSet<TableId>> {
+    let ids = ddl.current_table_ids(tables).await?;
+    if ids.len() != tables.len() {
+        return None;
+    }
+    let stale = tables
+        .iter()
+        .zip(ids)
+        .filter_map(|(table, id)| (Some(table.table_id) != id).then_some(table.table_id))
+        .collect::<HashSet<_>>();
+    (!stale.is_empty()).then_some(stale)
+}
+
+/// Keep the original contributions only when rejecting one submission can
+/// remove tags from another table. Single-table submissions can move their tags.
+fn merge_alters<E>(requests: &mut [DdlRequest<E>]) -> Vec<LogicalTableAlter> {
+    let single = requests.len() == 1;
+    let preserve = !single && requests.iter().any(|r| r.changes.alters.len() > 1);
+    let mut positions = HashMap::<&str, usize>::new();
+    let mut tables = Vec::<LogicalTableAlter>::new();
+    for table in requests.iter_mut().flat_map(|r| &mut r.changes.alters) {
+        if table.columns.is_empty() {
+            continue;
+        }
+        let columns = if preserve {
+            table.columns.clone()
+        } else {
+            std::mem::take(&mut table.columns)
+        };
+        if !single && let Some(&index) = positions.get(table.name.as_str()) {
+            tables[index].columns.extend(columns);
+        } else {
+            if !single {
+                positions.insert(&table.name, tables.len());
+            }
+            tables.push(LogicalTableAlter {
+                name: table.name.clone(),
+                table_id: table.table_id,
+                columns,
+            });
+        }
+    }
+    for table in &mut tables {
+        if table.columns.len() > 1 {
+            let mut seen = HashSet::new();
+            table.columns.retain(|name| seen.insert(name.clone()));
+        }
+    }
+    tables
 }
 
 fn resolve_alter<D: LogicalTableDdl>(
@@ -601,6 +716,7 @@ fn into_create_requests(tables: HashMap<String, LogicalTableSchema>) -> Vec<Logi
 }
 
 /// Keeps the first request's column order and appends new tags in arrival order.
+#[derive(Default)]
 struct LogicalTableSchema {
     semantic_options: HashMap<String, String>,
     columns: Vec<ColumnSchema>,
@@ -636,18 +752,25 @@ impl LogicalTableSchema {
                 .iter()
                 .filter(|col| col.semantic_type != SemanticType::Tag as i32))
             && columns.iter().all(|column| {
-                self.positions
-                    .get(&column.column_name)
-                    .is_none_or(|&idx| self.columns[idx] == *column)
+                self.column(&column.column_name)
+                    .is_none_or(|existing| existing == column)
             })
+    }
+
+    fn column(&self, name: &str) -> Option<&ColumnSchema> {
+        self.positions.get(name).map(|&idx| &self.columns[idx])
+    }
+
+    fn append(&mut self, column: ColumnSchema) {
+        self.positions
+            .insert(column.column_name.clone(), self.columns.len());
+        self.columns.push(column);
     }
 
     fn merge(&mut self, columns: &[ColumnSchema]) {
         for column in columns {
             if !self.positions.contains_key(&column.column_name) {
-                self.positions
-                    .insert(column.column_name.clone(), self.columns.len());
-                self.columns.push(column.clone());
+                self.append(column.clone());
             }
         }
     }
@@ -670,6 +793,19 @@ mod tests {
             ..Default::default()
         })
         .collect()
+    }
+
+    #[test]
+    fn test_merge_tag_columns() {
+        let zone = columns("zone").pop().unwrap();
+        let host = columns("host").pop().unwrap();
+        assert_eq!(
+            merge_tag_columns([zone.clone(), host.clone(), zone.clone()]).unwrap(),
+            vec![zone.clone(), host]
+        );
+        let mut conflicting = zone.clone();
+        conflicting.datatype += 1;
+        assert_eq!(merge_tag_columns([zone, conflicting]).unwrap_err(), "zone");
     }
 
     #[test]
@@ -755,8 +891,18 @@ mod tests {
 
     #[derive(Clone, Default)]
     struct TestCatalog {
+        recovery: Option<Arc<AlterFailure>>,
         pending: bool,
         reads: Arc<std::sync::Mutex<Vec<Vec<String>>>>,
+    }
+
+    type AlterCall = Vec<(String, Vec<String>)>;
+
+    #[derive(Default)]
+    struct AlterFailure {
+        fail_retry: bool,
+        ids: Option<Vec<Option<TableId>>>,
+        calls: std::sync::Mutex<Vec<AlterCall>>,
     }
 
     impl LogicalTableDdl for TestCatalog {
@@ -783,7 +929,7 @@ mod tests {
                 .into_iter()
                 .map(|name| {
                     let info = table::test_util::table_info::test_table_info(
-                        1,
+                        if name == "disk" { 2 } else { 1 },
                         &name,
                         "public",
                         "greptime",
@@ -799,9 +945,37 @@ mod tests {
         }
 
         async fn alter(&self, tables: &[LogicalTableAlter]) -> Result<(), Error> {
+            if let Some(failure) = &self.recovery {
+                let mut calls = failure.calls.lock().unwrap();
+                calls.push(
+                    tables
+                        .iter()
+                        .map(|t| (t.name.clone(), t.columns.clone()))
+                        .collect(),
+                );
+                if calls.len() == 1 || failure.fail_retry {
+                    let reason = if calls.len() == 1 {
+                        "ALTER failed"
+                    } else {
+                        "retry failed"
+                    };
+                    return InvalidInsertRequestSnafu { reason }.fail();
+                }
+                return Ok(());
+            }
             assert_eq!(tables.len(), 1);
             assert_eq!(tables[0].name, "cpu");
             Ok(())
+        }
+
+        async fn current_table_ids(
+            &self,
+            tables: &[LogicalTableAlter],
+        ) -> Option<Vec<Option<TableId>>> {
+            let failure = self.recovery.as_ref().unwrap();
+            assert_eq!(failure.calls.lock().unwrap().len(), 1);
+            assert_eq!(tables[0].name, "cpu");
+            failure.ids.clone()
         }
 
         fn check_binding(
@@ -880,6 +1054,96 @@ mod tests {
             }],
             ..Default::default()
         })
+    }
+
+    #[tokio::test]
+    async fn test_failed_alter_retries_only_independent_submissions() {
+        for (ids, retry) in [
+            (None, false),
+            (Some(vec![Some(1)]), false),
+            (Some(vec![Some(1), Some(2)]), false),
+            (Some(vec![None, Some(2)]), true),
+            (Some(vec![Some(3), Some(2)]), true),
+        ] {
+            for shared in [false, true] {
+                let failure = Arc::new(AlterFailure {
+                    ids: ids.clone(),
+                    ..Default::default()
+                });
+                let ddl = TestCatalog {
+                    recovery: Some(failure.clone()),
+                    ..Default::default()
+                };
+                let (mut first, failed) = alter_request("cpu", 1);
+                first.changes.alters[0].columns.push("host".into());
+                if shared {
+                    first.changes.alters.push(LogicalTableAlter {
+                        name: "disk".into(),
+                        table_id: 2,
+                        columns: vec!["zone".into()],
+                    });
+                }
+                let (mut other, reply) = alter_request("disk", 2);
+                other.changes.alters[0].columns.push("rack".into());
+                execute_ddl_batch(&ddl, vec![first, other]).await;
+                let original = failed.await.unwrap().unwrap_err();
+                assert!(original.to_string().contains("ALTER failed"));
+                let result = reply.await.unwrap();
+                let calls = failure.calls.lock().unwrap();
+                if retry {
+                    assert_eq!(result.unwrap()[0].table_id(), 2);
+                    assert_eq!(calls.len(), 2);
+                    assert_eq!(calls[1], [("disk".into(), vec!["rack".into()])]);
+                    assert_eq!(ddl.reads.lock().unwrap()[1], ["disk"]);
+                } else {
+                    assert!(Arc::ptr_eq(&original, &result.unwrap_err()));
+                    assert_eq!(calls.len(), 1);
+                    assert_eq!(ddl.reads.lock().unwrap().len(), 1);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_alter_recovery_stops_at_the_last_submission() {
+        for no_op in [false, true] {
+            let failure = Arc::new(AlterFailure {
+                fail_retry: true,
+                ids: Some(if no_op {
+                    vec![None]
+                } else {
+                    vec![None, Some(2)]
+                }),
+                ..Default::default()
+            });
+            let ddl = TestCatalog {
+                recovery: Some(failure.clone()),
+                ..Default::default()
+            };
+            let (mut first, rejected) = alter_request("cpu", 1);
+            first.changes.alters[0].columns.push("host".into());
+            let (mut second, reply) = alter_request("disk", 2);
+            if !no_op {
+                second.changes.alters[0].columns.push("zone".into());
+            }
+            execute_ddl_batch(&ddl, vec![first, second]).await;
+            assert!(
+                rejected
+                    .await
+                    .unwrap()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("ALTER failed")
+            );
+            let result = reply.await.unwrap();
+            if no_op {
+                assert_eq!(result.unwrap()[0].table_id(), 2);
+                assert_eq!(failure.calls.lock().unwrap().len(), 1);
+            } else {
+                assert!(result.unwrap_err().to_string().contains("retry failed"));
+                assert_eq!(failure.calls.lock().unwrap().len(), 2);
+            }
+        }
     }
 
     #[tokio::test]
