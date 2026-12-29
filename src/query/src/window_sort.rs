@@ -2387,7 +2387,7 @@ mod test {
                     start: Timestamp::new_millisecond(2),
                     end: Timestamp::new_millisecond(4),
                 },
-                Ok((1, 2)),
+                (1, 2),
             ),
             (
                 Arc::new(TimestampMillisecondArray::from_iter_values([
@@ -2398,7 +2398,7 @@ mod test {
                     start: Timestamp::new_millisecond(-1),
                     end: Timestamp::new_millisecond(4),
                 },
-                Ok((1, 5)),
+                (1, 5),
             ),
             (
                 Arc::new(TimestampMillisecondArray::from_iter_values([1, 3, 4, 6])) as ArrayRef,
@@ -2407,7 +2407,7 @@ mod test {
                     start: Timestamp::new_millisecond(2),
                     end: Timestamp::new_millisecond(5),
                 },
-                Ok((1, 2)),
+                (1, 2),
             ),
             (
                 Arc::new(TimestampMillisecondArray::from_iter_values([1, 2, 3, 4, 6])) as ArrayRef,
@@ -2416,7 +2416,7 @@ mod test {
                     start: Timestamp::new_millisecond(2),
                     end: Timestamp::new_millisecond(5),
                 },
-                Ok((1, 3)),
+                (1, 3),
             ),
             (
                 Arc::new(TimestampMillisecondArray::from_iter_values([1, 3, 4, 5, 6])) as ArrayRef,
@@ -2425,7 +2425,7 @@ mod test {
                     start: Timestamp::new_millisecond(2),
                     end: Timestamp::new_millisecond(5),
                 },
-                Ok((1, 2)),
+                (1, 2),
             ),
             (
                 Arc::new(TimestampMillisecondArray::from_iter_values([1, 2, 3, 4, 5])) as ArrayRef,
@@ -2434,7 +2434,7 @@ mod test {
                     start: Timestamp::new_millisecond(6),
                     end: Timestamp::new_millisecond(7),
                 },
-                Ok((5, 0)),
+                (5, 0),
             ),
             // descending off by one cases
             (
@@ -2444,7 +2444,7 @@ mod test {
                     end: Timestamp::new_millisecond(4),
                     start: Timestamp::new_millisecond(1),
                 },
-                Ok((1, 3)),
+                (1, 3),
             ),
             (
                 Arc::new(TimestampMillisecondArray::from_iter_values([
@@ -2455,7 +2455,7 @@ mod test {
                     end: Timestamp::new_millisecond(4),
                     start: Timestamp::new_millisecond(1),
                 },
-                Ok((2, 3)),
+                (2, 3),
             ),
             (
                 Arc::new(TimestampMillisecondArray::from_iter_values([5, 3, 2, 0])) as ArrayRef,
@@ -2464,7 +2464,7 @@ mod test {
                     end: Timestamp::new_millisecond(4),
                     start: Timestamp::new_millisecond(1),
                 },
-                Ok((1, 2)),
+                (1, 2),
             ),
             (
                 Arc::new(TimestampMillisecondArray::from_iter_values([5, 4, 3, 2, 0])) as ArrayRef,
@@ -2473,7 +2473,7 @@ mod test {
                     end: Timestamp::new_millisecond(4),
                     start: Timestamp::new_millisecond(1),
                 },
-                Ok((2, 2)),
+                (2, 2),
             ),
             (
                 Arc::new(TimestampMillisecondArray::from_iter_values([5, 4, 3, 2, 1])) as ArrayRef,
@@ -2482,7 +2482,7 @@ mod test {
                     end: Timestamp::new_millisecond(5),
                     start: Timestamp::new_millisecond(2),
                 },
-                Ok((1, 3)),
+                (1, 3),
             ),
             (
                 Arc::new(TimestampMillisecondArray::from_iter_values([5, 4, 3, 1])) as ArrayRef,
@@ -2491,7 +2491,7 @@ mod test {
                     end: Timestamp::new_millisecond(5),
                     start: Timestamp::new_millisecond(2),
                 },
-                Ok((1, 2)),
+                (1, 2),
             ),
             (
                 Arc::new(TimestampMillisecondArray::from_iter_values([6, 4, 3, 2, 1])) as ArrayRef,
@@ -2500,7 +2500,7 @@ mod test {
                     end: Timestamp::new_millisecond(5),
                     start: Timestamp::new_millisecond(2),
                 },
-                Ok((1, 3)),
+                (1, 3),
             ),
             (
                 Arc::new(TimestampMillisecondArray::from_iter_values([6, 4, 3, 1])) as ArrayRef,
@@ -2509,7 +2509,7 @@ mod test {
                     end: Timestamp::new_millisecond(5),
                     start: Timestamp::new_millisecond(2),
                 },
-                Ok((1, 2)),
+                (1, 2),
             ),
             (
                 Arc::new(TimestampMillisecondArray::from_iter_values([
@@ -2520,7 +2520,7 @@ mod test {
                     end: Timestamp::new_millisecond(5),
                     start: Timestamp::new_millisecond(2),
                 },
-                Ok((5, 0)),
+                (5, 0),
             ),
             // test off by one case
             (
@@ -2530,7 +2530,7 @@ mod test {
                     end: Timestamp::new_millisecond(4),
                     start: Timestamp::new_millisecond(3),
                 },
-                Ok((0, 1)),
+                (0, 1),
             ),
             (
                 Arc::new(TimestampMillisecondArray::from_iter_values([5, 3, 2])) as ArrayRef,
@@ -2539,7 +2539,7 @@ mod test {
                     end: Timestamp::new_millisecond(4),
                     start: Timestamp::new_millisecond(3),
                 },
-                Ok((1, 1)),
+                (1, 1),
             ),
             (
                 Arc::new(TimestampMillisecondArray::from_iter_values([5, 4, 3, 2])) as ArrayRef,
@@ -2548,7 +2548,7 @@ mod test {
                     end: Timestamp::new_millisecond(4),
                     start: Timestamp::new_millisecond(3),
                 },
-                Ok((2, 1)),
+                (2, 1),
             ),
         ];
 
@@ -2560,26 +2560,11 @@ mod test {
                     ..Default::default()
                 }),
             };
-            let ret = find_slice_from_range(&sort_column, &range);
-            match (ret, expected) {
-                (Ok(ret), Ok(expected)) => {
-                    assert_eq!(
-                        ret, expected,
-                        "sort_vals: {:?}, range: {:?}",
-                        sort_column, range
-                    )
-                }
-                (Err(err), Err(expected)) => {
-                    let expected: &str = expected;
-                    assert!(
-                        err.to_string().contains(expected),
-                        "err: {:?}, expected: {:?}",
-                        err,
-                        expected
-                    );
-                }
-                (r, e) => panic!("unexpected result: {:?}, expected: {:?}", r, e),
-            }
+            let ret = find_slice_from_range(&sort_column, &range).unwrap();
+            assert_eq!(
+                ret, expected,
+                "sort_vals: {sort_column:?}, range: {range:?}"
+            );
         }
     }
 
