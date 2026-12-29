@@ -3616,7 +3616,7 @@ async fn test_handover_preloads_caches_of_kept_reopen_only() {
     );
     let file_cache = engine.cache_manager().write_cache().unwrap().file_cache();
     // The cache recovers its files before it runs queued tasks, so none comes back after this.
-    wait_for_queued_cache_tasks(engine, &old).await;
+    wait_for_queued_cache_tasks(engine).await;
     file_cache.remove(key).await;
     let last = region
         .write_remote_rows_after(region_id, 6, 9, Some(current.last_entry_id))
@@ -3638,7 +3638,7 @@ async fn test_handover_preloads_caches_of_kept_reopen_only() {
         .unwrap_err();
 
     assert_eq!(StatusCode::RegionBusy, error.status_code(), "{error:?}");
-    wait_for_queued_cache_tasks(engine, &old).await;
+    wait_for_queued_cache_tasks(engine).await;
     assert!(!file_cache.contains_key(&key));
     let flushed = current.version.flushed_entry_id;
     let tail = own_tail(flushed, current.last_entry_id, UptoKind::Listed);
@@ -3646,13 +3646,13 @@ async fn test_handover_preloads_caches_of_kept_reopen_only() {
     region.publish_edit(region_id, edit).await;
     engine.handle_request(region_id, catchup()).await.unwrap();
     assert!(is_replaced(engine, &old));
-    wait_for_queued_cache_tasks(engine, &old).await;
+    wait_for_queued_cache_tasks(engine).await;
     assert!(file_cache.contains_key(&key));
 }
 
 /// Waits until the write cache of `engine` has run the region cache tasks queued so far, which it
-/// runs one at a time in order, by queueing one that `region` holds no file of.
-async fn wait_for_queued_cache_tasks(engine: &MitoEngine, _region: &MitoRegion) {
+/// runs one at a time in order.
+async fn wait_for_queued_cache_tasks(engine: &MitoEngine) {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let task = RegionLoadCacheTask::Barrier(tx);
     let write_cache = engine.cache_manager().write_cache().unwrap().clone();
