@@ -95,6 +95,29 @@ impl<K: Eq + Hash, T> WorkerRegistry<K, T> {
         }
     }
 
+    /// Enqueues an item, retrying with the original payload if a worker retires.
+    /// The callback starts the worker synchronously so cancellation cannot strand its receiver.
+    pub async fn submit(
+        &self,
+        key: &K,
+        capacity: usize,
+        mut item: T,
+        mut start: impl FnMut(Sender<T>, Receiver<T>),
+    ) where
+        K: Clone,
+    {
+        loop {
+            let (tx, rx) = self.get_or_create(key.clone(), capacity).await;
+            if let Some(rx) = rx {
+                start(tx.clone(), rx);
+            }
+            match tx.send(item).await {
+                Ok(()) => return,
+                Err(err) => item = err.0,
+            }
+        }
+    }
+
     /// Executes one batch at a time, taking up to the channel capacity without
     /// waiting for more items. Submissions during execution form the next batch.
     ///
@@ -166,6 +189,23 @@ mod tests {
     use tokio::sync::{Barrier, broadcast, mpsc};
 
     use crate::worker_registry::WorkerRegistry;
+
+    #[tokio::test]
+    async fn test_submit_retries_after_blocked_send_loses_receiver() {
+        let workers = WorkerRegistry::new();
+        let (old, receiver) = workers.get_or_create(1, 1).await;
+        old.send(1).await.unwrap();
+        let mut replacement = None;
+        {
+            let send = workers.submit(&1, 1, 2, |_, rx| replacement = Some(rx));
+            tokio::pin!(send);
+            assert!(futures::poll!(&mut send).is_pending());
+            drop(receiver);
+            send.await;
+        }
+        assert_eq!(replacement.unwrap().recv().await, Some(2));
+        assert!(!workers.remove_if_same(&1, &old).await);
+    }
 
     #[tokio::test]
     async fn test_live_lookup_uses_read_lock() {
@@ -310,6 +350,30 @@ mod tests {
         assert!(first.0.same_channel(&second.0));
         assert_ne!(first.1.is_some(), second.1.is_some());
         assert_eq!(1, registry.len().await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_send_at_idle_deadline_keeps_worker_registered() {
+        let registry = WorkerRegistry::new();
+        let (tx, rx) = registry.get_or_create(1, 2).await;
+        let (_shutdown, shutdown_rx) = broadcast::channel(1);
+        let idle = Duration::from_secs(1);
+        let (observed, mut batches) = mpsc::unbounded_channel();
+        let worker =
+            registry.run_serial_worker(1, tx.clone(), rx.unwrap(), idle, shutdown_rx, |items| {
+                observed.send(items).unwrap();
+                std::future::ready(())
+            });
+        tokio::pin!(worker);
+        assert!(futures::poll!(&mut worker).is_pending());
+        tokio::time::advance(idle).await;
+        tx.try_send(1).unwrap();
+        tx.try_send(2).unwrap();
+        assert!(futures::poll!(&mut worker).is_pending());
+        assert_eq!(batches.try_recv().unwrap(), vec![1, 2]);
+        assert!(registry.get(&1).await.unwrap().same_channel(&tx));
+        worker.await;
+        assert!(registry.is_empty().await);
     }
 
     #[tokio::test(start_paused = true)]
