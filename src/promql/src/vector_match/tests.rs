@@ -15,11 +15,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Float64Array, UInt32Array};
+use datafusion::arrow::array::Float64Array;
 use datafusion::error::DataFusionError;
-use datatypes::series::histogram::HistogramBatchBuilder;
 use datatypes::series::samples::{
-    FieldSpec, HistogramSamples, RowCursor, SampleRef, Samples, Series, SeriesFields, SeriesSchema,
+    FieldSpec, RowCursor, SampleRef, Samples, Series, SeriesFields, SeriesSchema,
 };
 use datatypes::series::time::{EvalGrid, GridRange, GridSpec, TimeAxis};
 use datatypes::series::{Label, SeriesLabels};
@@ -907,13 +906,7 @@ fn assert_close(
 fn histogram_operators_match_prometheus() {
     let (mut answers, mut errors, mut histograms) = (0, 0, 0);
     for case in golden_cases(include_str!("histogram_cases.txt")) {
-        let schema = Arc::new(SeriesSchema {
-            fields: vec![FieldSpec {
-                name: Arc::from("value"),
-            }]
-            .into(),
-            eval_grid: Some(case.grid.clone()),
-        });
+        let schema = field_schema(1, &case.grid);
         let (mut lhs, mut rhs) = (Vec::new(), Vec::new());
         for ((labels, floats), texts) in case.inputs.iter().zip(&case.histograms) {
             let Some(series) = mixed_series(&schema, labels, floats, texts) else {
@@ -1041,13 +1034,7 @@ fn histogram_operators_match_prometheus() {
 #[test]
 fn colliding_reset_hints_do_not_count_as_a_match() {
     let grid = Arc::new(EvalGrid::try_new(GridSpec::try_new(0, 10_000, 1).unwrap()).unwrap());
-    let schema = Arc::new(SeriesSchema {
-        fields: vec![FieldSpec {
-            name: Arc::from("value"),
-        }]
-        .into(),
-        eval_grid: Some(grid),
-    });
+    let schema = field_schema(1, &grid);
     let series = |labels: &[(&str, &str)], hint: u8| {
         let labels: Labels = labels
             .iter()
@@ -1086,13 +1073,7 @@ fn colliding_reset_hints_do_not_count_as_a_match() {
 #[test]
 fn a_failed_pair_leaves_its_sample_to_the_fill() {
     let grid = Arc::new(EvalGrid::try_new(GridSpec::try_new(0, 10_000, 1).unwrap()).unwrap());
-    let schema = Arc::new(SeriesSchema {
-        fields: vec![FieldSpec {
-            name: Arc::from("value"),
-        }]
-        .into(),
-        eval_grid: Some(grid),
-    });
+    let schema = field_schema(1, &grid);
     let labels = |pairs: &[(&str, &str)]| -> Labels {
         pairs
             .iter()
@@ -1147,12 +1128,7 @@ fn a_filled_pair_reports_the_dropped_histogram_info() {
 
     let grid = Arc::new(EvalGrid::try_new(GridSpec::try_new(0, 10_000, 2).unwrap()).unwrap());
     let schema = field_schema(1, &grid);
-    let labels = |name: &str, job: &str| -> Labels {
-        Labels::from([
-            ("__name__".to_string(), name.to_string()),
-            ("job".to_string(), job.to_string()),
-        ])
-    };
+    let labels = |name: &str, job: &str| -> Labels { name_job(name, job) };
     // count 5, sum 5: one span of one bucket holding 5.
     let text = "0/0/0/4014000000000000/4014000000000000/0/0_1/4014000000000000///";
     let histograms = |job: &str| {
@@ -1280,12 +1256,7 @@ fn an_incompatible_bucket_layout_drops_the_reset_collision_warning() {
 
     let grid = Arc::new(EvalGrid::try_new(GridSpec::try_new(0, 10_000, 1).unwrap()).unwrap());
     let schema = field_schema(1, &grid);
-    let labels = |job: &str| -> Labels {
-        Labels::from([
-            ("__name__".to_string(), "hist".to_string()),
-            ("job".to_string(), job.to_string()),
-        ])
-    };
+    let labels = |job: &str| -> Labels { name_job("hist", job) };
     let operand = |job: &str, text: &str, hint: CounterResetHint| -> Series {
         let histogram = OwnedHistogram::parse(text);
         let mut read = FloatHistogram::try_from_view(&histogram.view()).unwrap();
@@ -1405,13 +1376,17 @@ fn budget_grid(points: usize) -> Arc<EvalGrid> {
     Arc::new(EvalGrid::try_new(GridSpec::try_new(0, 1, len).unwrap()).unwrap())
 }
 
+fn name_job(name: &str, job: &str) -> Labels {
+    Labels::from([
+        ("__name__".to_string(), name.to_string()),
+        ("job".to_string(), job.to_string()),
+    ])
+}
+
 /// A single-field operand of `schema` holding its position number at each of `at`, with `job` set
 /// to `job`.
 fn jobbed_operand(schema: &Arc<SeriesSchema>, name: &str, job: &str, at: &[usize]) -> Series {
-    let labels = Labels::from([
-        ("__name__".to_string(), name.to_string()),
-        ("job".to_string(), job.to_string()),
-    ]);
+    let labels = name_job(name, job);
     let points: Points = at
         .iter()
         .map(|&position| (position, f64::to_bits(position as f64)))
@@ -1423,49 +1398,6 @@ fn jobbed_operand(schema: &Arc<SeriesSchema>, name: &str, job: &str, at: &[usize
 /// `job` label.
 fn budget_operand(schema: &Arc<SeriesSchema>, name: &str, at: &[usize]) -> Series {
     jobbed_operand(schema, name, "x", at)
-}
-
-/// The first sample of a one-field, one-row series.
-fn first_sample(series: &Series) -> SampleRef<'_> {
-    series.fields.as_slice()[0].cursor().at(0)
-}
-
-/// A one-field operand on `grid` whose first point holds a histogram of `buckets` buckets with
-/// `count` as its count, and whose remaining points hold the float 1.
-///
-/// A comparison can therefore discard the histogram at the first point and keep the floats after
-/// it, which is the shape the ownership regressions need.
-fn wide_histogram_operand(
-    grid: &Arc<EvalGrid>,
-    name: &str,
-    points: usize,
-    buckets: usize,
-    count: &str,
-) -> Series {
-    let labels = Labels::from([
-        ("__name__".to_string(), name.to_string()),
-        ("job".to_string(), "x".to_string()),
-    ]);
-    let floats: Float64Array = std::iter::once(None::<f64>)
-        .chain((1..points).map(|_| Some(1.0)))
-        .collect();
-    let list = vec!["4014000000000000"; buckets].join(",");
-    let text = format!("0/0/0/{count}/4014000000000000/0/0_{buckets}/{list}///");
-    let mut builder = HistogramBatchBuilder::new();
-    let index = builder.push(OwnedHistogram::parse(&text).view()).unwrap();
-    let indices: Vec<Option<u32>> = std::iter::once(Some(index))
-        .chain((1..points).map(|_| None))
-        .collect();
-    let samples = Samples::try_from_mixed(
-        floats,
-        HistogramSamples::try_new(UInt32Array::from(indices), builder.finish().unwrap()).unwrap(),
-    )
-    .unwrap();
-    Series {
-        metric: metric_of(&labels),
-        time: TimeAxis::Grid(GridRange::try_new(grid.clone(), 0, points).unwrap()),
-        fields: SeriesFields::one(samples),
-    }
 }
 
 fn budget_matching(op: BinaryOp, labels: MatchingLabels) -> BinaryMatching {
@@ -1586,10 +1518,7 @@ fn the_budget_charges_the_values_on_matching_copies() {
     let schema = field_schema(1, &grid);
     let matching = budget_matching(BinaryOp::Add, MatchingLabels::On(vec![Arc::from("job")]));
     let measure = |len: usize| -> usize {
-        let labels = Labels::from([
-            ("__name__".to_string(), "a".to_string()),
-            ("job".to_string(), "x".repeat(len)),
-        ]);
+        let labels = name_job("a", &"x".repeat(len));
         let points: Points = (0..8)
             .map(|position| (position, f64::to_bits(position as f64)))
             .collect();
@@ -1610,10 +1539,7 @@ fn the_budget_charges_the_bucket_union() {
     let schema = field_schema(1, &grid);
     let five = "4014000000000000";
     let series = |name: &str, spans: &str, buckets: &str| -> Series {
-        let labels = Labels::from([
-            ("__name__".to_string(), name.to_string()),
-            ("job".to_string(), "x".to_string()),
-        ]);
+        let labels = name_job(name, "x");
         let text = format!("0/0/0/{five}/{five}/0/{spans}/{buckets}///");
         mixed_series(
             &schema,
@@ -1842,10 +1768,7 @@ fn a_pairing_the_operator_skips_files_no_row() {
     let text = "0/0/0/4014000000000000/4014000000000000/0/0_1/4014000000000000///";
     let empty = "0/0/0/0/0/0/////";
     let series = |name: &str, text: &str| -> Series {
-        let labels = Labels::from([
-            ("__name__".to_string(), name.to_string()),
-            ("job".to_string(), "x".to_string()),
-        ]);
+        let labels = name_job(name, "x");
         mixed_series(
             &schema,
             &labels,
@@ -1939,24 +1862,24 @@ fn a_kept_histogram_payload_is_refused_and_a_small_result_is_not() {
     let matching = budget_matching(BinaryOp::Add, MatchingLabels::On(vec![Arc::from("job")]));
     // One point holding a histogram of `buckets` buckets on both sides: the row is kept and the
     // payload of the union is retained until the operation returns.
-    let lhs = vec![wide_histogram_operand(
-        &grid,
-        "a",
-        1,
-        buckets,
-        "4014000000000000",
-    )];
-    let rhs = vec![wide_histogram_operand(
-        &grid,
-        "b",
-        1,
-        buckets,
-        "4014000000000000",
-    )];
+    let list = vec!["4014000000000000"; buckets].join(",");
+    let text = format!("0/0/0/4014000000000000/4014000000000000/0/0_{buckets}/{list}///");
+    let wide = |name: &str| {
+        vec![
+            mixed_series(
+                &schema,
+                &name_job(name, "x"),
+                &Points::new(),
+                &BTreeMap::from([(0, text.clone())]),
+            )
+            .expect("the operand holds a histogram"),
+        ]
+    };
+    let (lhs, rhs) = (wide("a"), wide("b"));
     let (output, seen) = budgeted(&matching, &schema, &lhs, &schema, &rhs, usize::MAX);
     let output = output.expect("`+` of two histograms keeps the union");
     assert_eq!(output.len(), 1, "{output:?}");
-    match first_sample(&output[0]) {
+    match output[0].fields.as_slice()[0].cursor().at(0) {
         SampleRef::Histogram(view) => assert_eq!(
             view.positive.buckets.len(),
             buckets,
@@ -2063,16 +1986,13 @@ fn a_dense_result_is_refused_where_a_sparse_one_is_admitted() {
 }
 
 /// A field that meets its first histogram after a float backfills the index column of the rows
-/// before it, and the budget covers the column all the same.
+/// before it.
 #[test]
 fn a_field_that_meets_a_histogram_late_backfills_its_column() {
     let grid = budget_grid(2);
     let schema = field_schema(1, &grid);
     let text = "0/0/0/4014000000000000/4014000000000000/0/0_1/4014000000000000///";
-    let labels = Labels::from([
-        ("__name__".to_string(), "a".to_string()),
-        ("job".to_string(), "x".to_string()),
-    ]);
+    let labels = name_job("a", "x");
     // The left side holds a float at the first point and a histogram at the second.
     let lhs = vec![
         mixed_series(
@@ -2085,8 +2005,8 @@ fn a_field_that_meets_a_histogram_late_backfills_its_column() {
     ];
     let rhs = vec![budget_operand(&schema, "b", &[0, 1])];
     let matching = budget_matching(BinaryOp::Mul, MatchingLabels::Ignoring(Vec::new()));
-    let (output, _) = budgeted(&matching, &schema, &lhs, &schema, &rhs, usize::MAX);
-    let output = output.expect("a histogram times a float is a histogram");
+    let output = binary_vectors(&matching, &schema, &lhs, &schema, &rhs)
+        .expect("a histogram times a float is a histogram");
     assert_eq!(output.len(), 1, "{output:?}");
     let mut kinds = Vec::new();
     let mut cursor = output[0].fields.as_slice()[0].cursor();
@@ -2145,12 +2065,7 @@ fn only_the_field_that_matches_keeps_storage() {
     let grid = budget_grid(points);
     let schema = field_schema(2, &grid);
     let mut builder = GridSeriesBuilder::try_new(schema.clone()).unwrap();
-    let named = |name: &str| {
-        metric_of(&Labels::from([
-            ("__name__".to_string(), name.to_string()),
-            ("job".to_string(), "x".to_string()),
-        ]))
-    };
+    let named = |name: &str| metric_of(&name_job(name, "x"));
     // The first field holds a value on both sides at every point; the second holds none on the
     // left, so that pairing has nothing to match.
     builder.begin_series();
@@ -2203,10 +2118,7 @@ fn successful_fields_keep_no_message_storage() {
     let grid = budget_grid(points);
     let schema = field_schema(2, &grid);
     let operand = |builder: &mut GridSeriesBuilder, name: &str, text: &str, values: [f64; 2]| {
-        let mut labels = Labels::from([
-            ("__name__".to_string(), name.to_string()),
-            ("job".to_string(), "x".to_string()),
-        ]);
+        let mut labels = name_job(name, "x");
         for index in 0..40 {
             labels.insert(format!("l{index}"), text.to_string());
         }
@@ -2603,10 +2515,7 @@ fn a_dense_run_charges_its_output_columns_once_per_row() {
                 builder.push(point, &row).unwrap();
             }
             builder
-                .finish(metric_of(&Labels::from([
-                    ("__name__".to_string(), name.to_string()),
-                    ("job".to_string(), "x".to_string()),
-                ])))
+                .finish(metric_of(&name_job(name, "x")))
                 .unwrap()
                 .into_iter()
                 .collect()
@@ -2691,10 +2600,7 @@ fn fields_holding_disjoint_points_are_charged_their_columns() {
             builder.push(point, &row).unwrap();
         }
         builder
-            .finish(metric_of(&Labels::from([
-                ("__name__".to_string(), name.to_string()),
-                ("job".to_string(), "x".to_string()),
-            ])))
+            .finish(metric_of(&name_job(name, "x")))
             .unwrap()
             .into_iter()
             .collect()
@@ -2762,19 +2668,13 @@ fn a_duplicate_scan_is_charged_the_points_it_collects() {
     // A member of the group with no value at any point: its axis is the whole grid.
     let null_member = |name: &str| -> Series {
         Series {
-            metric: metric_of(&Labels::from([
-                ("__name__".to_string(), name.to_string()),
-                ("job".to_string(), "x".to_string()),
-            ])),
+            metric: metric_of(&name_job(name, "x")),
             time: TimeAxis::Grid(GridRange::try_new(grid.clone(), 0, points).unwrap()),
             fields: SeriesFields::one(Samples::from_float(Float64Array::new_null(points))),
         }
     };
     let sparse_member = |name: &str, at: &[usize]| -> Series {
-        let labels = Labels::from([
-            ("__name__".to_string(), name.to_string()),
-            ("job".to_string(), "x".to_string()),
-        ]);
+        let labels = name_job(name, "x");
         let values: Points = at
             .iter()
             .map(|&position| (position, f64::to_bits(position as f64)))
@@ -2858,10 +2758,7 @@ fn sparse_wide_results_are_charged_their_index_columns() {
             builder.push_samples(point, &row).unwrap();
         }
         builder
-            .finish(metric_of(&Labels::from([
-                ("__name__".to_string(), name.to_string()),
-                ("job".to_string(), "x".to_string()),
-            ])))
+            .finish(metric_of(&name_job(name, "x")))
             .unwrap()
             .into_iter()
             .collect()
@@ -2957,10 +2854,7 @@ fn a_histogram_comparison_filter_keeps_the_payload_of_the_operand_it_keeps() {
     let other =
         "0/0/0/4014000000000000/4020000000000000/2/0_2/4000000000000000,4008000000000000///";
     let operand = |name: &str, job: &str, text: &str, start: i64| -> Series {
-        let labels = Labels::from([
-            ("__name__".to_string(), name.to_string()),
-            ("job".to_string(), job.to_string()),
-        ]);
+        let labels = name_job(name, job);
         let histogram = OwnedHistogram::parse(text);
         let mut builder = GridSeriesBuilder::try_new(schema.clone()).unwrap();
         for point in [0, 2] {
@@ -3116,10 +3010,7 @@ fn a_set_operation_keeps_the_payload_of_the_sample_it_keeps() {
     let rhs_text =
         "0/0/0/4014000000000000/4020000000000000/2/0_2/4000000000000000,4008000000000000///";
     let operand = |name: &str, text: &str, start: i64, points: &[usize]| -> Series {
-        let labels = Labels::from([
-            ("__name__".to_string(), name.to_string()),
-            ("job".to_string(), "x".to_string()),
-        ]);
+        let labels = name_job(name, "x");
         let histogram = OwnedHistogram::parse(text);
         let mut builder = GridSeriesBuilder::try_new(schema.clone()).unwrap();
         for &point in points {
@@ -3359,7 +3250,6 @@ fn binary_field_publishes_presence_and_records_excluded_duplicate() {
         result.is_ok(),
         "the local gate excludes the duplicate: {result:?}"
     );
-    assert!(evidence.verdict().is_none());
     assert!(
         evidence.verdict().is_none(),
         "absent left keeps duplicate ineligible"
@@ -3536,7 +3426,6 @@ fn duplicate_evidence_skips_ineligible_earlier_point() {
     evidence
         .record_candidate(0, 0, 1, Arc::new(vec![]), "left", 0)
         .unwrap();
-    assert_eq!(evidence.verdict().unwrap().point, 1);
     assert_eq!(evidence.verdict().unwrap().point, 1);
 }
 
