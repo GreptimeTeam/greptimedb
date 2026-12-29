@@ -370,7 +370,7 @@ impl AlterTableProcedure {
             };
         }
 
-        let results = self
+        let (results, all_unsubmitted) = self
             .executor
             .on_alter_regions(
                 &self.context.node_manager,
@@ -393,23 +393,25 @@ impl AlterTableProcedure {
                 ))
             }
             MultipleResults::AllRetryable(error) => {
+                // Keep the poison unless every request is known not to have reached a datanode.
                 let err = BoxedError::new(error);
                 Err(err).context(RetryLaterSnafu {
-                    clean_poisons: !self.regions_may_have_changed,
+                    clean_poisons: !self.regions_may_have_changed && all_unsubmitted,
                 })
             }
             MultipleResults::Ok(results) => {
                 self.submit_sync_region_requests(&results, &physical_table_route.region_routes)
                     .await;
                 self.handle_alter_region_response(results)?;
-                Ok(Status::executing_with_clean_poisons(true))
+                // Keep the poison until UpdateMetadata commits for region-first ALTER.
+                Ok(Status::executing(true))
             }
             MultipleResults::AllNonRetryable(error) => {
                 error!(error; "All alter requests returned non-retryable errors for table {}, table_id: {}", self.data.table_ref(), self.data.table_id());
-
+                // Only clean poisons when no request could have reached a datanode.
                 let err = BoxedError::new(error);
                 Err(err).context(AbortProcedureSnafu {
-                    clean_poisons: !self.regions_may_have_changed,
+                    clean_poisons: !self.regions_may_have_changed && all_unsubmitted,
                 })
             }
         }
@@ -493,7 +495,11 @@ impl AlterTableProcedure {
             "Updated table metadata for table {table_ref}, table_id: {table_id}, kind: {alter_kind:?}"
         );
         self.data.state = flow.after_metadata();
-        Ok(Status::executing(true))
+        Ok(if flow == AlterTableFlow::RegionFirst {
+            Status::executing_with_clean_poisons(true)
+        } else {
+            Status::executing(true)
+        })
     }
 
     /// Broadcasts the invalidating table cache instructions.

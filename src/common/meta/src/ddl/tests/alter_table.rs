@@ -1682,14 +1682,15 @@ async fn test_on_submit_alter_request_with_all_failure_retrybale() {
         .await
         .unwrap_err();
     assert!(err.is_retry_later());
-    assert!(err.need_clean_poisons());
+    // Potentially submitted errors must keep the poison in case a datanode applied the alter.
+    assert!(!err.need_clean_poisons());
     // submits again
     let err = procedure
         .submit_alter_region_requests(procedure_id, provider.as_ref())
         .await
         .unwrap_err();
     assert!(err.is_retry_later());
-    assert!(err.need_clean_poisons());
+    assert!(!err.need_clean_poisons());
 }
 
 #[tokio::test]
@@ -1706,7 +1707,7 @@ async fn test_on_submit_alter_request_with_all_failure_non_retrybale() {
         .unwrap_err();
     assert_matches!(err, Error::AbortProcedure { .. });
     assert!(!err.is_retry_later());
-    assert!(err.need_clean_poisons());
+    assert!(!err.need_clean_poisons());
 
     // submits again
     let err = procedure
@@ -1715,7 +1716,126 @@ async fn test_on_submit_alter_request_with_all_failure_non_retrybale() {
         .unwrap_err();
     assert_matches!(err, Error::AbortProcedure { .. });
     assert!(!err.is_retry_later());
-    assert!(err.need_clean_poisons());
+    assert!(!err.need_clean_poisons());
+}
+
+#[derive(Debug)]
+struct NotSubmittedError {
+    retryable: bool,
+}
+
+impl std::fmt::Display for NotSubmittedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "request not submitted")
+    }
+}
+
+impl std::error::Error for NotSubmittedError {}
+
+impl common_error::ext::StackError for NotSubmittedError {
+    fn debug_fmt(&self, _layer: usize, buf: &mut Vec<String>) {
+        buf.push(self.to_string());
+    }
+
+    fn next(&self) -> Option<&dyn common_error::ext::StackError> {
+        None
+    }
+}
+
+impl ErrorExt for NotSubmittedError {
+    fn status_code(&self) -> StatusCode {
+        if self.retryable {
+            StatusCode::Internal
+        } else {
+            StatusCode::InvalidArguments
+        }
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn retry_hint(&self) -> common_error::ext::RetryHint {
+        if self.retryable {
+            common_error::ext::RetryHint::Retryable
+        } else {
+            common_error::ext::RetryHint::NonRetryable
+        }
+    }
+
+    fn submission_disposition(&self) -> common_error::ext::SubmissionDisposition {
+        common_error::ext::SubmissionDisposition::NotSubmitted
+    }
+}
+
+#[derive(Clone)]
+struct AllUnsubmittedDatanodeHandler {
+    retryable: bool,
+}
+
+#[async_trait::async_trait]
+impl crate::test_util::MockDatanodeHandler for AllUnsubmittedDatanodeHandler {
+    async fn handle(&self, _peer: &Peer, _request: RegionRequest) -> Result<RegionResponse> {
+        Err(Error::External {
+            source: common_error::ext::BoxedError::new(NotSubmittedError {
+                retryable: self.retryable,
+            }),
+            location: snafu::Location::default(),
+        })
+    }
+
+    async fn handle_query(
+        &self,
+        _peer: &Peer,
+        _request: common_query::request::QueryRequest,
+    ) -> Result<common_recordbatch::SendableRecordBatchStream> {
+        unreachable!()
+    }
+}
+
+#[tokio::test]
+async fn test_on_submit_alter_request_all_unsubmitted_cleans_poisons() {
+    for retryable in [true, false] {
+        let node_manager = Arc::new(MockDatanodeManager::new(AllUnsubmittedDatanodeHandler {
+            retryable,
+        }));
+        let provider = Arc::new(MockContextProvider::default());
+        let (mut procedure, procedure_id) = prepare_alter_table_procedure(node_manager).await;
+        let err = procedure
+            .submit_alter_region_requests(procedure_id, provider.as_ref())
+            .await
+            .unwrap_err();
+        assert_eq!(err.is_retry_later(), retryable);
+        assert!(err.need_clean_poisons());
+    }
+}
+
+#[tokio::test]
+async fn test_region_first_alter_defers_poison_cleanup_until_metadata_commits() {
+    let node_manager = Arc::new(MockDatanodeManager::new(
+        crate::ddl::test_util::datanode_handler::NaiveDatanodeHandler,
+    ));
+    let provider = Arc::new(MockContextProvider::default());
+    let (mut procedure, procedure_id) = prepare_alter_table_procedure(node_manager).await;
+    let status = procedure
+        .submit_alter_region_requests(procedure_id, provider.as_ref())
+        .await
+        .unwrap();
+    assert_matches!(
+        status,
+        Status::Executing {
+            persist: true,
+            clean_poisons: false,
+        }
+    );
+    let status = procedure.on_update_metadata().await.unwrap();
+    assert_matches!(
+        status,
+        Status::Executing {
+            persist: true,
+            clean_poisons: true,
+        }
+    );
 }
 
 #[tokio::test]
