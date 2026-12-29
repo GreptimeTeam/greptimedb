@@ -77,9 +77,9 @@ pub struct AlterTableProcedure {
     /// But we already validated it in the prepare step.
     new_table_info: Option<TableInfo>,
     /// A later failed attempt cannot rule out a write from an earlier attempt.
-    /// While this flag is `false`, we assume that an attempt with no successful
-    /// replies wrote nothing. A datanode could still have applied the ALTER
-    /// before its reply was lost.
+    /// Set before dispatch and cleared only when every request in the attempt
+    /// was proven `SubmissionDisposition::NotSubmitted` and no earlier attempt
+    /// was uncertain.
     regions_may_have_changed: bool,
     /// The alter table executor.
     executor: AlterTableExecutor,
@@ -134,7 +134,8 @@ impl AlterTableProcedure {
         let executor = build_executor_from_alter_expr(&data);
 
         Ok(AlterTableProcedure {
-            // Retries do not checkpoint the results of individual region requests.
+            // Retries do not checkpoint the results of individual region requests,
+            // and recovery may have interrupted a dispatch before a reply was recorded.
             regions_may_have_changed: matches!(
                 data.state,
                 AlterTableState::SubmitAlterRegionRequests
@@ -370,6 +371,8 @@ impl AlterTableProcedure {
             };
         }
 
+        let earlier_submission_uncertain = self.regions_may_have_changed;
+        self.regions_may_have_changed = true;
         let (results, all_unsubmitted) = self
             .executor
             .on_alter_regions(
@@ -379,11 +382,9 @@ impl AlterTableProcedure {
             )
             .await;
 
+        self.regions_may_have_changed = earlier_submission_uncertain || !all_unsubmitted;
         match handle_multiple_results(results) {
-            MultipleResults::PartialRetryable(error) => {
-                self.regions_may_have_changed = true;
-                Err(error)
-            }
+            MultipleResults::PartialRetryable(error) => Err(error),
             MultipleResults::PartialNonRetryable(error) => {
                 error!(error; "Partial non-retryable errors occurred during alter table, table {}, table_id: {}", self.data.table_ref(), self.data.table_id());
                 // No retry will be done.
@@ -396,7 +397,7 @@ impl AlterTableProcedure {
                 // Keep the poison unless every request is known not to have reached a datanode.
                 let err = BoxedError::new(error);
                 Err(err).context(RetryLaterSnafu {
-                    clean_poisons: !self.regions_may_have_changed && all_unsubmitted,
+                    clean_poisons: !self.regions_may_have_changed,
                 })
             }
             MultipleResults::Ok(results) => {
@@ -411,7 +412,7 @@ impl AlterTableProcedure {
                 // Only clean poisons when no request could have reached a datanode.
                 let err = BoxedError::new(error);
                 Err(err).context(AbortProcedureSnafu {
-                    clean_poisons: !self.regions_may_have_changed && all_unsubmitted,
+                    clean_poisons: !self.regions_may_have_changed,
                 })
             }
         }
