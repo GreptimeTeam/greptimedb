@@ -1856,8 +1856,9 @@ pub(crate) struct TermFileMetrics {
     /// Rows those files proved.
     pub(crate) rows_proven: usize,
     /// Files whose postings couldn't decide the term filters, so their rows
-    /// are filtered by scanning their text.
-    pub(crate) files_residual: usize,
+    /// are filtered by scanning their text. Files scanned without trying their
+    /// postings are not counted.
+    pub(crate) files_undecided: usize,
 }
 
 impl TermFileMetrics {
@@ -1869,7 +1870,7 @@ impl TermFileMetrics {
     pub(crate) fn merge_from(&mut self, other: &TermFileMetrics) {
         self.files_proven += other.files_proven;
         self.rows_proven += other.rows_proven;
-        self.files_residual += other.files_residual;
+        self.files_undecided += other.files_undecided;
     }
 
     /// Writes the non-zero counts as JSON fields.
@@ -1877,7 +1878,7 @@ impl TermFileMetrics {
         for (name, value) in [
             ("term_files_proven", self.files_proven),
             ("term_rows_proven", self.rows_proven),
-            ("term_files_residual", self.files_residual),
+            ("term_files_undecided", self.files_undecided),
         ] {
             if value > 0 {
                 write!(f, ", \"{name}\":{value}")?;

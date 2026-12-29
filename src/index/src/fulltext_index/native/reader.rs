@@ -57,7 +57,7 @@ pub struct NativeIndexReader<'a, R> {
     /// Phrase checks give up beyond this many occurrences decoded per
     /// candidate row; see [`MAX_WALK_PER_CANDIDATE`]. A field so tests can
     /// change it.
-    pub(super) max_walk_per_candidate: u64,
+    pub(crate) max_walk_per_candidate: u64,
 }
 
 pub(super) struct PositionIndex {
@@ -315,11 +315,6 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
             positions,
             max_walk_per_candidate: MAX_WALK_PER_CANDIDATE,
         })
-    }
-
-    /// Whether the blob records positions, without which no phrase is decided.
-    pub fn has_positions(&self) -> bool {
-        self.positions.is_some()
     }
 
     /// Whether terms were indexed without lowercasing.
@@ -664,11 +659,13 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
                     }
                     let positions = match (positions, positions_range) {
                         (Some(address), Some(range)) if with_positions => {
-                            let frame = Bytes::from(decompress(&self.read_frame(address).await?)?);
+                            let frame = decompress(&self.read_frame(address).await?)?;
                             if range.end > frame.len() {
                                 return Err(invalid("positions out of range"));
                             }
-                            Some(frame.slice(range))
+                            // Copied: a slice would keep the whole block's
+                            // positions alive for as long as the posting.
+                            Some(Bytes::copy_from_slice(&frame[range]))
                         }
                         _ => None,
                     };
@@ -709,7 +706,7 @@ fn advance(start: &mut usize, len: u32) -> Result<Range<usize>> {
 
 /// Decodes the `(ordinal, separator id)` occurrences of a term in one
 /// segment, a row at a time in row order.
-pub(super) struct OccurrenceCursor<'a> {
+pub(crate) struct OccurrenceCursor<'a> {
     positions: &'a [u8],
     rows: roaring::bitmap::Iter<'a>,
     separator_end: u32,
@@ -718,11 +715,11 @@ pub(super) struct OccurrenceCursor<'a> {
     pending: Option<(u32, u32)>,
     /// The occurrences of the last row passed to [`Self::advance_to`], in
     /// ordinal order.
-    pub(super) occurrences: Vec<(u32, u32)>,
+    pub(crate) occurrences: Vec<(u32, u32)>,
 }
 
 impl<'a> OccurrenceCursor<'a> {
-    pub(super) fn new(posting: &'a SegmentPosting, separator_end: u32) -> Result<Self> {
+    pub(crate) fn new(posting: &'a SegmentPosting, separator_end: u32) -> Result<Self> {
         Ok(Self {
             positions: posting
                 .positions
@@ -738,7 +735,7 @@ impl<'a> OccurrenceCursor<'a> {
     /// Decodes the occurrences of `row`, a row of the posting after the
     /// previous one, walking past the rows before it. Returns `false` once that
     /// decodes more than `walk_left` occurrences.
-    pub(super) fn advance_to(&mut self, row: u32, walk_left: &mut u64) -> Result<bool> {
+    pub(crate) fn advance_to(&mut self, row: u32, walk_left: &mut u64) -> Result<bool> {
         loop {
             let (entry, mut separator) = self
                 .next_entry()?

@@ -283,7 +283,7 @@ SELECT count(*) FROM ft_phrase_plain WHERE matches_term(lower(msg), 'could not')
 -- SQLNESS REPLACE (?s).*("term_count":\{[^}]*\}).* ${1}
 EXPLAIN ANALYZE VERBOSE SELECT count(*) FROM ft_phrase_idx WHERE matches_term(lower(msg), 'could not');
 
-"term_count":{"files_proven":1, "rows_proven":3, "files_residual":0}
+"term_count":{"files_proven":1, "rows_proven":3, "files_undecided":0}
 
 -- SQLNESS REPLACE (?s).*("term_files_proven":\d+,\s"term_rows_proven":\d+).* ${1}
 EXPLAIN ANALYZE VERBOSE SELECT host, ts FROM ft_phrase_idx WHERE matches_term(lower(msg), 'could not') ORDER BY host, ts;

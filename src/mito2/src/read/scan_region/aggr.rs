@@ -272,7 +272,7 @@ async fn exact_term_rows(
     let index_id = file.index_id();
     let file_id = index_id.file_id.file_id();
     let mut hasher = DefaultHasher::new();
-    // A rebuild, e.g. one adding positions, writes a new index version.
+    // A rebuild writes a new index version.
     (
         index_id.version,
         column_id,
@@ -343,10 +343,11 @@ impl TermDecision {
         let metadata = input.region_metadata();
         let terms = selection_terms(metadata, &request.filters)?;
         let column_id = metadata.column_by_name(&terms.column)?.column_id;
+        let needs_positions = terms.has_phrase();
         let files: Vec<_> = input
             .files
             .iter()
-            .filter(|file| has_column_fulltext_index(file, column_id, terms.has_phrase()))
+            .filter(|file| has_column_fulltext_index(file, column_id, needs_positions))
             .cloned()
             .collect();
         if files.is_empty() {
@@ -518,7 +519,7 @@ impl TimeTopKRows {
         };
         match &decision.rows {
             Some(rows) => metrics.record_proven(rows),
-            None => metrics.files_residual += 1,
+            None => metrics.files_undecided += 1,
         }
         if decision.rows.as_ref().is_some_and(|rows| rows.is_empty()) {
             return FileSelection::Skip;
@@ -593,7 +594,7 @@ impl FileRows {
                 Some(FileDecision { rows: Some(_), .. }) => FileSelection::Skip,
                 decision => {
                     if decision.is_some() {
-                        metrics.files_residual += 1;
+                        metrics.files_undecided += 1;
                     }
                     FileSelection::Read {
                         rows: None,
@@ -730,7 +731,7 @@ fn resolve(
         term_count: split_only.then_some(TermFileMetrics {
             files_proven: classification.exact.len(),
             rows_proven: classification.exact_rows,
-            files_residual: classification.uncounted.len(),
+            files_undecided: classification.uncounted.len(),
         }),
         uncounted_file_indices: classification.uncounted,
         term_selection: None,

@@ -3170,8 +3170,8 @@ impl StreamContext {
             if let Some(count) = &self.input.term_count {
                 write!(
                     f,
-                    r#", "term_count":{{"files_proven":{}, "rows_proven":{}, "files_residual":{}}}"#,
-                    count.files_proven, count.rows_proven, count.files_residual
+                    r#", "term_count":{{"files_proven":{}, "rows_proven":{}, "files_undecided":{}}}"#,
+                    count.files_proven, count.rows_proven, count.files_undecided
                 )?;
             }
             self.format_verbose_content(f)?;

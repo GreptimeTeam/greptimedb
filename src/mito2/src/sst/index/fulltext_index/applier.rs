@@ -496,17 +496,6 @@ impl FulltextIndexApplier {
         if reader.case_sensitive() {
             return Ok(None);
         }
-        // Without positions no phrase is decided; don't look up the words
-        // before it first.
-        if !reader.has_positions()
-            && clauses
-                .iter()
-                .flatten()
-                .chain(negatives)
-                .any(|term| !is_native_token(term))
-        {
-            return Ok(None);
-        }
         // An unindexed term may be in rows its lookup misses. `phrase` checks
         // the words of a phrase.
         if clauses
@@ -1175,9 +1164,6 @@ mod tests {
         // Phrases are decided only from positions, in any clause or negation.
         assert_eq!(term_rows(&[&["disk full"]], &[]).await, None);
         assert_eq!(term_rows(&[&["error"]], &["disk full"]).await, None);
-        // Without positions the file is undecided before any word is looked
-        // up, even one that would leave no row.
-        assert_eq!(term_rows(&[&["missing"], &["disk full"]], &[]).await, None);
         let phrase = async |clauses: &[&[&str]], negatives: &[&str]| {
             rows_of(&positioned, clauses, negatives).await
         };
