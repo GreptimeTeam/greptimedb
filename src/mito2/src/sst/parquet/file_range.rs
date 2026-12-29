@@ -48,7 +48,7 @@ use crate::sst::file::FileHandle;
 use crate::sst::parquet::flat_format::{
     DecodedPrimaryKeys, FlatReadFormat, decode_primary_keys, time_index_column_index,
 };
-use crate::sst::parquet::push_decoder::PrefetchedRanges;
+use crate::sst::parquet::push_decoder::{FirstFetch, PrefetchedRanges};
 use crate::sst::parquet::reader::{
     FlatRowGroupReader, MaybeFilter, RowGroupBuildContext, RowGroupReaderBuilder,
     SimpleFilterContext,
@@ -192,6 +192,7 @@ impl FileRange {
         &self,
         path: &[String],
         metrics: Option<&ParquetFetchMetrics>,
+        prefetched: &mut Option<FirstFetch>,
     ) -> Result<Option<store_api::region_engine::DictionaryCounts>> {
         if !self.select_all()
             || self.compat_batch().is_some()
@@ -203,7 +204,7 @@ impl FileRange {
         }
         self.context
             .reader_builder
-            .dictionary_counts(self.row_group_idx, path, metrics, self.prefetched.clone())
+            .dictionary_counts(self.row_group_idx, path, metrics, prefetched)
             .await
     }
 
@@ -223,19 +224,25 @@ impl FileRange {
         &self,
         selector: Option<TimeSeriesRowSelector>,
         fetch_metrics: Option<&ParquetFetchMetrics>,
-        prefetched: Option<PrefetchedRanges>,
+        prefetched: Option<FirstFetch>,
     ) -> Result<Option<FlatPruneReader>> {
         if !self.in_dynamic_filter_range() {
             return Ok(None);
         }
         // Compute skip_fields once for this row group
         let skip_fields = self.context.base.pre_filter_mode.skip_fields();
+        // Only a whole-group probe can return a chunk. Omit an identity selection
+        // so the decoder asks for that chunk, not individual page ranges.
+        let selection = match &prefetched {
+            Some(FirstFetch::Chunk { .. }) => None,
+            _ => self.row_selection.clone(),
+        };
         let parquet_reader = self
             .context
             .reader_builder
             .build(self.context.build_context(
                 self.row_group_idx,
-                self.row_selection.clone(),
+                selection,
                 fetch_metrics,
                 prefetched,
             ))
@@ -391,7 +398,7 @@ impl FileRangeContext {
         row_group_idx: usize,
         row_selection: Option<RowSelection>,
         fetch_metrics: Option<&'a ParquetFetchMetrics>,
-        prefetched: Option<PrefetchedRanges>,
+        prefetched: Option<FirstFetch>,
     ) -> RowGroupBuildContext<'a> {
         RowGroupBuildContext {
             row_group_idx,

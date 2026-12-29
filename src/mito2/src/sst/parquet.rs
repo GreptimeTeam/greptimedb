@@ -1765,7 +1765,11 @@ mod tests {
             let reads_before = reads.load(std::sync::atomic::Ordering::Relaxed);
             let fetch_metrics = ParquetFetchMetrics::default();
             let mut reader = range
-                .flat_reader_with_prefetched(None, Some(&fetch_metrics), prefetched)
+                .flat_reader_with_prefetched(
+                    None,
+                    Some(&fetch_metrics),
+                    prefetched.map(push_decoder::FirstFetch::Ahead),
+                )
                 .await
                 .unwrap()
                 .unwrap();

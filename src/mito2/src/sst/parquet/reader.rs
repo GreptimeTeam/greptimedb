@@ -104,7 +104,7 @@ use crate::sst::parquet::prefilter::{
 #[cfg(feature = "enterprise")]
 use crate::sst::parquet::push_decoder::ParquetRefill;
 use crate::sst::parquet::push_decoder::{
-    PrefetchedRanges, SstParquetRangeFetcher, build_sst_parquet_record_batch_stream,
+    FirstFetch, PrefetchedRanges, SstParquetRangeFetcher, build_sst_parquet_record_batch_stream,
     first_fetch_ranges,
 };
 use crate::sst::parquet::read_columns::{ProjectionMaskPlan, build_projection_plan};
@@ -2089,7 +2089,7 @@ pub(crate) struct RowGroupBuildContext<'a> {
     /// Metrics for tracking fetch operations.
     pub(crate) fetch_metrics: Option<&'a ParquetFetchMetrics>,
     /// Bytes of the first read of the row group, read ahead of it.
-    pub(crate) prefetched: Option<PrefetchedRanges>,
+    pub(crate) prefetched: Option<FirstFetch>,
 }
 
 impl RowGroupReaderBuilder {
@@ -2106,15 +2106,19 @@ impl RowGroupReaderBuilder {
         }
         let schema = self.parquet_meta.file_metadata().schema_descr();
         let index = super::read_columns::find_leaf_index(schema, path)?;
-        self.projection.mask.leaf_included(index).then_some(index)
+        // A fallback decoder must request exactly the chunk we probe.
+        (0..schema.num_columns())
+            .filter(|&i| self.projection.mask.leaf_included(i))
+            .eq([index])
+            .then_some(index)
     }
 
-    pub(super) async fn dictionary_counts(
+    pub(crate) async fn dictionary_counts(
         &self,
         row_group: usize,
         path: &[String],
         metrics: Option<&ParquetFetchMetrics>,
-        prefetched: Option<PrefetchedRanges>,
+        prefetched: &mut Option<FirstFetch>,
     ) -> Result<Option<store_api::region_engine::DictionaryCounts>> {
         if self.prefilter_builder.is_some()
             || self.time_topk.is_some()
@@ -2126,35 +2130,9 @@ impl RowGroupReaderBuilder {
             return Ok(None);
         };
         let group = self.parquet_meta.row_group(row_group);
-        let column = group.column(index);
-        let Some(range) = super::dictionary_count::chunk_range(column, group.num_rows()) else {
-            return Ok(None);
-        };
-        let size = usize::try_from(column.uncompressed_size())
-            .ok()
-            .context(UnexpectedSnafu {
-                reason: "Invalid dictionary column size",
-            })?;
-        let _reservation = self
-            .memory_tracker
-            .as_ref()
-            .map(|tracker| tracker.reserve(size))
-            .transpose()
-            .context(crate::error::RecordBatchSnafu)?;
-        let bytes = self
-            .range_fetcher(metrics)
-            .with_prefetched(prefetched)
-            .fetch_ranges(std::slice::from_ref(&range))
-            .await?
-            .pop()
-            .context(UnexpectedSnafu {
-                reason: "Missing dictionary column bytes",
-            })?;
-        super::dictionary_count::count(column, bytes, group.num_rows() as usize).context(
-            crate::error::ReadParquetSnafu {
-                path: &self.file_path,
-            },
-        )
+        self.range_fetcher(metrics)
+            .dictionary_counts(group.column(index), group.num_rows(), prefetched)
+            .await
     }
 
     fn range_fetcher(&self, fetch_metrics: Option<&ParquetFetchMetrics>) -> SstParquetRangeFetcher {
@@ -2550,7 +2528,7 @@ impl RowGroupReaderBuilder {
         row_selection: Option<RowSelection>,
         projection: ProjectionMask,
         fetch_metrics: Option<&ParquetFetchMetrics>,
-        prefetched: Option<PrefetchedRanges>,
+        prefetched: Option<FirstFetch>,
     ) -> Result<ProjectedRecordBatchStream> {
         let range_fetcher = self
             .range_fetcher(fetch_metrics)
