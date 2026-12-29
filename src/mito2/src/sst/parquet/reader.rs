@@ -5576,7 +5576,7 @@ mod tests {
                 assert_eq!(fast.lookup(&path), reference.lookup(&path));
             }
             assert_eq!(
-                Some(vec![0..root.len() as u64]),
+                Some(std::iter::once(0..root.len() as u64).collect()),
                 fast.lookup(&[Edge::Field("nested"), Edge::Field("y")])
             );
             if has_captured_shapes {

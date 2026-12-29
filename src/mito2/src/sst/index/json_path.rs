@@ -1182,11 +1182,11 @@ mod tests {
         }
         assert_eq!(
             fast.lookup(&[Edge::Field("a"), Edge::Field("x")]),
-            Some(vec![0..6])
+            Some(std::iter::once(0..6).collect())
         );
         assert_eq!(
             fast.lookup(&[Edge::Field("a"), Edge::Field("y")]),
-            Some(vec![0..6])
+            Some(std::iter::once(0..6).collect())
         );
     }
 
@@ -1261,7 +1261,7 @@ mod tests {
         let directory = Directory::parse(&blob, 3, 1).unwrap();
         assert_eq!(
             directory.lookup(&[Edge::Field("a"), Edge::Field("x")]),
-            Some(vec![0..1])
+            Some(std::iter::once(0..1).collect())
         );
     }
 
@@ -1289,7 +1289,10 @@ mod tests {
         let blob = builder.finish().unwrap();
         let directory = Directory::parse(&blob, 3, 1).unwrap();
         let last = format!("k{}", count - 1);
-        assert_eq!(directory.lookup(&[Edge::Field(&last)]), Some(vec![0..1]));
+        assert_eq!(
+            directory.lookup(&[Edge::Field(&last)]),
+            Some(std::iter::once(0..1).collect())
+        );
     }
 
     #[test]
@@ -1309,7 +1312,10 @@ mod tests {
         assert_eq!(stats.fallback_rows, 0);
         let blob = builder.finish().unwrap();
         let directory = Directory::parse(&blob, 3, 1).unwrap();
-        assert_eq!(directory.lookup(&[Edge::Field(&key)]), Some(vec![0..1]));
+        assert_eq!(
+            directory.lookup(&[Edge::Field(&key)]),
+            Some(std::iter::once(0..1).collect())
+        );
     }
 
     fn compare_directories(
@@ -1392,7 +1398,10 @@ mod tests {
         let blob = fast.finish().unwrap();
         let directory = Directory::parse(&blob, 3, 3).unwrap();
         assert_eq!(directory.lookup(&paths[0]), Some(vec![0..1, 2..3]));
-        assert_eq!(directory.lookup(&paths[1]), Some(vec![1..2]));
+        assert_eq!(
+            directory.lookup(&paths[1]),
+            Some(std::iter::once(1..2).collect())
+        );
     }
 
     #[test]
@@ -1451,7 +1460,10 @@ mod tests {
         );
         let blob = builder.finish().unwrap();
         let directory = index::json_path::Directory::parse(&blob, 3, 2).unwrap();
-        assert_eq!(directory.lookup(&paths[1]), Some(vec![0..2]));
+        assert_eq!(
+            directory.lookup(&paths[1]),
+            Some(std::iter::once(0..2).collect())
+        );
     }
 
     #[test]

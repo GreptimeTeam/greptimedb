@@ -2429,15 +2429,15 @@ mod tests {
         }
         assert_eq!(
             shaped_directory.lookup(&[Edge::Field("a")]),
-            Some(vec![0..4])
+            Some(std::iter::once(0..4).collect())
         );
         assert_eq!(
             shaped_directory.lookup(&[Edge::Field("a"), Edge::Field("x")]),
-            Some(vec![0..4])
+            Some(std::iter::once(0..4).collect())
         );
         assert_eq!(
             shaped_directory.lookup(&[Edge::Field("a"), Edge::Field("y")]),
-            Some(vec![0..4])
+            Some(std::iter::once(0..4).collect())
         );
         assert_eq!(
             shaped_directory.lookup(&[Edge::Field("missing")]),
