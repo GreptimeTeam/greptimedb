@@ -543,57 +543,6 @@ fn fields_are_aggregated_independently() {
 }
 
 #[test]
-fn incremental_retained_bytes_match_full_recount_after_updates() {
-    let schema = schema_with_grid_len(&["value", "other"], 256);
-    let mut aggregator =
-        FloatAggregator::try_new(&schema, AggregateOp::Sum, Grouping::By(&["zone", "rack"]))
-            .unwrap();
-    assert_eq!(
-        aggregator.state_bytes(),
-        aggregator.recounted_state_bytes(),
-        "initial state"
-    );
-    let updates = [
-        input(
-            &schema,
-            metric("m", &[("zone", "a"), ("rack", "1")]),
-            0,
-            &[vec![Some(1.0)], vec![Some(2.0)]],
-        ),
-        input(
-            &schema,
-            metric("m", &[("zone", "a"), ("rack", "1")]),
-            64,
-            &[vec![Some(3.0)], vec![Some(4.0)]],
-        ),
-        input(
-            &schema,
-            metric("m", &[("zone", "a"), ("rack", "1")]),
-            0,
-            &[vec![Some(5.0)], vec![Some(6.0)]],
-        ),
-        input(
-            &schema,
-            metric("m", &[("zone", "b"), ("rack", "2")]),
-            128,
-            &[vec![Some(7.0)], vec![Some(8.0)]],
-        ),
-    ];
-    for (index, series) in updates.iter().enumerate() {
-        let previous = aggregator.state_bytes();
-        aggregator.update(series).unwrap();
-        assert_eq!(
-            aggregator.state_bytes(),
-            aggregator.recounted_state_bytes(),
-            "update {index}"
-        );
-        if index == 2 {
-            assert_eq!(aggregator.state_bytes(), previous);
-        }
-    }
-}
-
-#[test]
 fn incremental_retained_bytes_match_full_recount_for_many_groups() {
     let schema = schema(&["value"]);
     let mut aggregator =
@@ -682,14 +631,25 @@ fn every_operation_recounts_the_states_it_keeps() {
                 128,
                 &[vec![Some(6.0)], vec![Some(7.0)]],
             ),
+            // Lands in the first group's first block, which already holds every state it writes.
+            input(
+                &schema,
+                metric("m", &[("zone", "a")]),
+                1,
+                &[vec![Some(8.0)], vec![Some(9.0)]],
+            ),
         ];
         for (index, series) in updates.iter().enumerate() {
+            let previous = aggregator.state_bytes();
             aggregator.update(series).unwrap();
             assert_eq!(
                 aggregator.state_bytes(),
                 aggregator.recounted_state_bytes(),
                 "{op:?} update {index}"
             );
+            if index == 3 {
+                assert_eq!(aggregator.state_bytes(), previous, "{op:?} update {index}");
+            }
         }
         // The first group wrote two blocks of two fields.
         let blocks = &aggregator.groups[0].blocks;
@@ -700,58 +660,6 @@ fn every_operation_recounts_the_states_it_keeps() {
             "{op:?} words per block"
         );
     }
-}
-
-#[test]
-fn repeated_updates_in_one_group_and_block_keep_one_block_charge() {
-    let schema = schema(&["value"]);
-    let first = input(&schema, metric("m", &[]), 0, &[vec![Some(1.0)]]);
-    let second = input(&schema, metric("m", &[]), 1, &[vec![Some(3.0)]]);
-    let mut aggregator =
-        FloatAggregator::try_new(&schema, AggregateOp::Sum, Grouping::By(&[])).unwrap();
-    aggregator.update(&first).unwrap();
-    let retained = aggregator.state_bytes();
-    aggregator.update(&second).unwrap();
-    assert_eq!(aggregator.state_bytes(), retained);
-}
-
-#[test]
-fn adjacent_blocks_are_admitted_and_accounted_separately() {
-    let schema = schema(&["value"]);
-    let series = input(&schema, metric("m", &[]), 63, &[vec![Some(1.0), Some(2.0)]]);
-    let mut aggregator =
-        FloatAggregator::try_new(&schema, AggregateOp::Sum, Grouping::By(&[])).unwrap();
-    let mut admissions = Vec::new();
-    aggregator
-        .update_budgeted(&series, |bytes| {
-            admissions.push(bytes);
-            Ok(())
-        })
-        .unwrap();
-    assert_eq!(aggregator.groups(), 1);
-    assert_eq!(aggregator.groups[0].blocks.len(), 2);
-    // A new block is admitted on the retained state alone, so the last admission is exactly what
-    // the fold keeps.
-    let block = block_bytes(schema.fields.len(), AggregateOp::Sum);
-    let (first, second) = (
-        admissions[admissions.len() - 2],
-        admissions[admissions.len() - 1],
-    );
-    assert_eq!(
-        first,
-        admissions[admissions.len() - 3]
-            .saturating_add(btree_backing_bytes(1))
-            .saturating_add(block),
-        "the first block adds its states and its tree node to the retained state"
-    );
-    assert_eq!(
-        second,
-        first
-            .saturating_add(btree_backing_bytes(2).saturating_sub(btree_backing_bytes(1)))
-            .saturating_add(block),
-        "the second block is admitted after the first"
-    );
-    assert_eq!(admissions.last().copied(), Some(aggregator.state_bytes()));
 }
 
 #[test]
@@ -891,43 +799,6 @@ fn a_bound_equal_to_the_fold_peak_admits_the_whole_series() {
     );
 }
 
-/// The fold releases the series' grouping workspace at its entry, so a block is charged on the
-/// retained state alone and the retained figure is the recount afterwards.
-#[test]
-fn the_fold_releases_the_series_workspace_before_it_admits_a_block() {
-    let schema = schema(&["value"]);
-    let series = input(&schema, metric("m", &[("i", "0")]), 0, &[vec![Some(1.0)]]);
-    let mut aggregator =
-        FloatAggregator::try_new(&schema, AggregateOp::Sum, Grouping::By(&["i"])).unwrap();
-    let mut admissions = Vec::new();
-    aggregator
-        .update_budgeted(&series, |bytes| {
-            admissions.push(bytes);
-            Ok(())
-        })
-        .unwrap();
-    let state = aggregator.state_bytes();
-    assert_eq!(aggregator.recounted_state_bytes(), state);
-
-    let block = block_bytes(schema.fields.len(), AggregateOp::Sum);
-    let entry = state
-        .saturating_sub(block)
-        .saturating_sub(btree_backing_bytes(1));
-    assert_eq!(admissions[admissions.len() - 2], entry);
-    assert_eq!(admissions[admissions.len() - 1], state);
-    // Opening the group admitted the grouping workspace on top of the same retained state. The
-    // entry asked for less than that, so the workspace is not charged while the block is.
-    let grouping = admissions[..admissions.len() - 2]
-        .iter()
-        .copied()
-        .max()
-        .expect("the group was opened with an admission");
-    assert!(
-        grouping > entry,
-        "the series workspace was still charged at the fold entry: {grouping} <= {entry}"
-    );
-}
-
 /// A chunk admits its workspace and the group it may open in one pool call, releases the
 /// workspace at the fold entry, and pays for each block it opens: three calls for a chunk that
 /// falls in one block, four for one that opens two.
@@ -958,10 +829,10 @@ fn a_chunk_admits_its_workspace_release_and_blocks_in_three_or_four_calls() {
             })
             .unwrap();
         assert_eq!(aggregator.state_bytes(), aggregator.recounted_state_bytes());
-        calls
+        (calls, aggregator.state_bytes())
     };
 
-    let one = admissions(&one_block);
+    let (one, state) = admissions(&one_block);
     assert_eq!(
         one.len(),
         3,
@@ -979,14 +850,28 @@ fn a_chunk_admits_its_workspace_release_and_blocks_in_three_or_four_calls() {
             .saturating_add(btree_backing_bytes(1)),
         "the block is admitted on the retained state alone"
     );
+    assert_eq!(one[2], state, "the last admission is what the fold keeps");
 
-    let two = admissions(&two_blocks);
+    let (two, state) = admissions(&two_blocks);
     assert_eq!(
         two.len(),
         4,
         "the workspace, the release and two blocks: {two:?}"
     );
-    assert!(two[3] > two[2], "each block is admitted separately");
+    assert_eq!(
+        two[2],
+        two[1]
+            .saturating_add(block)
+            .saturating_add(btree_backing_bytes(1))
+    );
+    assert_eq!(
+        two[3],
+        two[2]
+            .saturating_add(block)
+            .saturating_add(btree_backing_bytes(2).saturating_sub(btree_backing_bytes(1))),
+        "the second block is admitted after the first"
+    );
+    assert_eq!(two[3], state);
 }
 
 /// A chunk that only writes into states its group already holds costs the workspace admission and
