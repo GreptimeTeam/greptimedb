@@ -130,7 +130,7 @@ impl WriteDispatcher {
                     }
                     .build()
                 })?;
-                let region_id = regions[index];
+                let region_id = RegionId::from_u64(request.region_id);
                 let peer = get_peer(&peers, region_id)?;
                 let batch = *by_peer.entry(peer.clone()).or_insert_with(|| {
                     batches.push(CaptureBatch {
@@ -223,10 +223,7 @@ impl WriteDispatcher {
                         if error.submission_disposition() == SubmissionDisposition::NotSubmitted {
                             Some(FirstRoundOutcome::NotSubmitted)
                         } else {
-                            error
-                                .retry_hint()
-                                .is_retryable()
-                                .then_some(FirstRoundOutcome::Unknown)
+                            error.is_retryable().then_some(FirstRoundOutcome::Unknown)
                         };
                     let error = Arc::new(BatchRequestSnafu.into_error(Arc::new(error)));
                     for &index in &indices {
@@ -283,12 +280,13 @@ impl WriteDispatcher {
             .map(|(index, error)| ((false, *index), error))
             .into_iter()
             .chain(entries.iter().enumerate().filter_map(|(index, entry)| {
-                entry
-                    .error
-                    .as_ref()
-                    // Retryable failures rejected by a mismatch are diagnostic only.
-                    .filter(|error| entry.candidate.is_some() || !error.is_retryable())
-                    .map(|error| ((entry.candidate.is_some(), index), error))
+                let error = entry.error.as_ref()?;
+                let candidate = entry.candidate.is_some();
+                // Retryable failures rejected by a mismatch are diagnostic only.
+                if !candidate && error.is_retryable() {
+                    return None;
+                }
+                Some(((candidate, index), error))
             }))
             .min_by_key(|(key, _)| *key);
         CapturedFirstRound {
