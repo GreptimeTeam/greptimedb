@@ -2141,64 +2141,30 @@ mod test {
     }
 
     #[test]
-    fn single_evaluation_with_tag_filter_sets_last_row() {
-        let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
-        let plan = instant_plan_with_filters(provider, vec![col("k0").eq(lit("tag"))]);
-        let rewritten = ScanHintRule::optimize(plan).unwrap().data;
+    fn single_evaluation_scan_filters_decide_last_row() {
+        let last_row = Some(TimeSeriesRowSelector::LastRow { after_merge: true });
+        let cases = [
+            (col("k0").eq(lit("tag")), last_row),
+            (col("ts").gt_eq(lit(1_i64)), last_row),
+            (
+                Expr::Cast(Cast::new(Box::new(col("ts")), DataType::Int64)).gt(lit(1_i64)),
+                None,
+            ),
+            (col("ts").gt(col("k0")), None),
+            (col("v0").gt(lit(1.0_f64)), None),
+            (col("unknown").eq(lit(1_i64)), None),
+        ];
+        for (filter, expected) in cases {
+            let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
+            let plan = instant_plan_with_filters(provider, vec![filter.clone()]);
+            let rewritten = ScanHintRule::optimize(plan).unwrap().data;
 
-        assert_eq!(
-            scan_requests(&rewritten)[0].series_row_selector,
-            Some(TimeSeriesRowSelector::LastRow { after_merge: true })
-        );
-    }
-
-    #[test]
-    fn single_evaluation_with_timestamp_filter_sets_last_row() {
-        let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
-        let plan = instant_plan_with_filters(provider, vec![col("ts").gt_eq(lit(1_i64))]);
-        let rewritten = ScanHintRule::optimize(plan).unwrap().data;
-
-        assert_eq!(
-            scan_requests(&rewritten)[0].series_row_selector,
-            Some(TimeSeriesRowSelector::LastRow { after_merge: true })
-        );
-    }
-
-    #[test]
-    fn single_evaluation_with_cast_timestamp_filter_does_not_set_last_row() {
-        let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
-        let filter = Expr::Cast(Cast::new(Box::new(col("ts")), DataType::Int64)).gt(lit(1_i64));
-        let plan = instant_plan_with_filters(provider, vec![filter]);
-        let rewritten = ScanHintRule::optimize(plan).unwrap().data;
-
-        assert_eq!(scan_requests(&rewritten)[0].series_row_selector, None);
-    }
-
-    #[test]
-    fn single_evaluation_with_multi_column_timestamp_filter_does_not_set_last_row() {
-        let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
-        let plan = instant_plan_with_filters(provider, vec![col("ts").gt(col("k0"))]);
-        let rewritten = ScanHintRule::optimize(plan).unwrap().data;
-
-        assert_eq!(scan_requests(&rewritten)[0].series_row_selector, None);
-    }
-
-    #[test]
-    fn single_evaluation_with_field_filter_does_not_set_last_row() {
-        let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
-        let plan = instant_plan_with_filters(provider, vec![col("v0").gt(lit(1.0_f64))]);
-        let rewritten = ScanHintRule::optimize(plan).unwrap().data;
-
-        assert_eq!(scan_requests(&rewritten)[0].series_row_selector, None);
-    }
-
-    #[test]
-    fn single_evaluation_with_unknown_filter_does_not_set_last_row() {
-        let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
-        let plan = instant_plan_with_filters(provider, vec![col("unknown").eq(lit(1_i64))]);
-        let rewritten = ScanHintRule::optimize(plan).unwrap().data;
-
-        assert_eq!(scan_requests(&rewritten)[0].series_row_selector, None);
+            assert_eq!(
+                scan_requests(&rewritten)[0].series_row_selector,
+                expected,
+                "{filter}"
+            );
+        }
     }
 
     #[test]
