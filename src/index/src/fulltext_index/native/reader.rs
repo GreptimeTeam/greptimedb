@@ -37,10 +37,10 @@ use crate::fulltext_index::native::{
 /// is cheaper. 64 is a rough bound, not tuned.
 const MAX_WALK_PER_CANDIDATE: u64 = 64;
 
-/// Position checks that may decode at most this many occurrences run on the
-/// calling task; larger ones run on a blocking thread so they don't hold an
-/// async worker.
-const MAX_INLINE_WALK: u64 = 1 << 16;
+/// Position checks that may decode at most this many occurrences and run at
+/// most this many searches run on the calling task; larger ones run on a
+/// blocking thread so they don't hold an async worker.
+const MAX_INLINE_WORK: u64 = 1 << 16;
 
 /// Looks up terms in a native postings blob.
 pub struct NativeIndexReader<'a, R> {
@@ -505,7 +505,8 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
                 .ok_or_else(|| invalid("candidate row without positions"))?;
             postings.push(posting);
         }
-        if budget.walk_left <= MAX_INLINE_WALK {
+        // Unused searches carry over from earlier segments.
+        if budget.walk_left.max(budget.searches_left as u64) <= MAX_INLINE_WORK {
             return match_rows(
                 &postings,
                 separator_end,
