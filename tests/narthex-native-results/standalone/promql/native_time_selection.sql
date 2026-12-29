@@ -1,7 +1,5 @@
--- A copy of tests/cases/standalone/common/promql/native_time_selection.sql that differs
--- only in the `-- SQLNESS REPLACE` lines before each `TQL ANALYZE VERBOSE`. The native
--- plan includes variable runtime metrics. Standalone combines the time bounds with
--- AND while distributed lists them separately. Keep this file in step with mainline.
+-- A copy of tests/cases/standalone/common/promql/native_time_selection.sql with native directives.
+-- REPLACE masks variable runtime metrics in native TQL ANALYZE VERBOSE output.
 -- Regression coverage for instant and range selection on native microsecond and
 -- nanosecond time indexes.
 
@@ -48,7 +46,6 @@ TQL EXPLAIN (1, 1, '1s', '1ms') native_time_us{series="exact"};
 -- SQLNESS REPLACE (\s\s+) _
 -- SQLNESS REPLACE (peers.*) REDACTED
 -- SQLNESS REPLACE region=\d+\(\d+,\s+\d+\) region=REDACTED
--- SQLNESS REPLACE \)",\s"ts\s<= ) AND ts <=
 -- SQLNESS REPLACE "time_range":.*("metrics_per_partition":\s*\[)\{"partition":\d+,.*\}\]\} $1"REDACTED"]}
 -- SQLNESS REPLACE (elapsed_compute.*) REDACTED
 -- SQLNESS REPLACE (self_compute_time_ns|peak_reserved_bytes):\s[0-9.]+[a-zA-Z]* \1: <normalized>
@@ -140,7 +137,6 @@ TQL EXPLAIN (1, 1, '1s', '1ms') native_time_ns{series="exact"};
 -- SQLNESS REPLACE (\s\s+) _
 -- SQLNESS REPLACE (peers.*) REDACTED
 -- SQLNESS REPLACE region=\d+\(\d+,\s+\d+\) region=REDACTED
--- SQLNESS REPLACE \)",\s"ts\s<= ) AND ts <=
 -- SQLNESS REPLACE "time_range":.*("metrics_per_partition":\s*\[)\{"partition":\d+,.*\}\]\} $1"REDACTED"]}
 -- SQLNESS REPLACE (elapsed_compute.*) REDACTED
 -- SQLNESS REPLACE (self_compute_time_ns|peak_reserved_bytes):\s[0-9.]+[a-zA-Z]* \1: <normalized>
