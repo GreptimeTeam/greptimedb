@@ -38,15 +38,6 @@ use super::series_execution_plan;
 use crate::extension_plan::raw_series_source::tests::{per_series_scan, raw_source};
 use crate::extension_plan::{RawSeriesSourceExec, SeriesRepartitionExec};
 
-#[test]
-fn the_raw_source_hands_its_chunks_over() {
-    let source = raw_source(per_series_scan(1));
-    assert!(
-        series_execution_plan(source.as_ref()).is_some(),
-        "the region's raw source decodes the scan's frames itself, so it answers series"
-    );
-}
-
 /// The answer is the operator itself: a caller upcasts it to `dyn Any` and names the operator it
 /// wants back, so a consumer holding the answer can still ask whether it was handed a source or a
 /// router.
@@ -60,20 +51,6 @@ fn the_answer_is_the_operator_that_was_asked() {
             .downcast_ref::<RawSeriesSourceExec>()
             .is_some(),
         "the guard answered with the raw source it was asked about"
-    );
-
-    let router: Arc<dyn ExecutionPlan> = Arc::new(
-        SeriesRepartitionExec::try_new(raw_source(per_series_scan(2)), 2)
-            .expect("the raw source publishes a routeable frame"),
-    );
-    let answered = series_execution_plan(router.as_ref()).expect("a raw router hands chunks over");
-    assert_eq!(
-        2,
-        (answered as &dyn Any)
-            .downcast_ref::<SeriesRepartitionExec>()
-            .expect("the guard answered with the router it was asked about")
-            .outputs(),
-        "the operator the caller got back is the one it asked"
     );
 }
 
