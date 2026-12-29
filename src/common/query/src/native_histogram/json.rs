@@ -150,6 +150,9 @@ pub fn decode_native_histogram_json_array(
             Some(text) if text.trim_start().starts_with('{') => {
                 let histogram: StoredHistogram = serde_json::from_str(text).map_err(invalid)?;
                 histogram.validate().map_err(invalid)?;
+                if !histogram.zero_threshold.is_finite() || histogram.zero_threshold < 0.0 {
+                    return Err(invalid("zero_threshold must be finite and non-negative"));
+                }
                 Ok(Some(histogram))
             }
             Some(_) => Err(invalid("expected a JSON object")),
@@ -383,6 +386,32 @@ mod tests {
             assert_eq!(array.null_count(), len);
             assert_eq!(array.data_type(), &native_histogram_arrow_type());
         }
+    }
+
+    #[test]
+    fn validates_zero_threshold_as_a_record_error() {
+        let mut row = fixture();
+        row["sum"] = json!(1.0);
+        for threshold in [
+            json!(-1.0),
+            json!("NaN"),
+            json!("StaleNaN"),
+            json!("Inf"),
+            json!("+Inf"),
+            json!("-Inf"),
+        ] {
+            row["zero_threshold"] = threshold;
+            let strings = StringArray::from(vec![row.to_string()]);
+            assert!(matches!(
+                decode_native_histogram_json_array(&strings, true),
+                Err(DataFusionError::ArrowError(err, _))
+                    if matches!(err.as_ref(), ArrowError::ParseError(msg) if msg.contains("zero_threshold"))
+            ));
+        }
+
+        row["zero_threshold"] = json!(-0.0);
+        let strings = StringArray::from(vec![row.to_string()]);
+        decode_native_histogram_json_array(&strings, false).unwrap();
     }
 
     #[test]

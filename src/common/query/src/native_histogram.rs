@@ -800,6 +800,9 @@ fn reconcile_exponential(
     left: &NativeHistogram,
     right: &NativeHistogram,
 ) -> Option<(NativeHistogram, NativeHistogram)> {
+    if left.zero_threshold.is_nan() || right.zero_threshold.is_nan() {
+        return None;
+    }
     let schema = left.schema.min(right.schema);
     let mut left = left.copy_to_schema(schema)?;
     let mut right = right.copy_to_schema(schema)?;
@@ -2417,6 +2420,18 @@ mod tests {
         let result = empty.add(&populated).unwrap();
         assert!(result.custom_values.is_empty());
         assert_eq!(result.positive_buckets, vec![2.0]);
+    }
+
+    #[test]
+    fn exponential_arithmetic_rejects_nan_zero_threshold() {
+        for (a, b) in [(f64::NAN, 0.0), (0.0, f64::NAN), (f64::NAN, f64::NAN)] {
+            let mut left = histogram(vec![], vec![]);
+            let mut right = left.clone();
+            left.zero_threshold = a;
+            right.zero_threshold = b;
+            assert!(left.add(&right).is_none());
+            assert!(left.sub(&right).is_none());
+        }
     }
 
     #[test]

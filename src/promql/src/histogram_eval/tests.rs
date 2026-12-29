@@ -353,6 +353,50 @@ fn histogram(text: &str) -> FloatHistogram {
 }
 
 #[test]
+fn nan_zero_threshold_rejects_arithmetic_before_mutation() {
+    let stale = f64::from_bits(common_query::prometheus::PROMETHEUS_STALE_NAN_BITS);
+    for (a, b) in [(f64::NAN, 0.0), (0.0, stale), (stale, f64::NAN)] {
+        let mut left =
+            histogram("1/0/0/3ff0000000000000/3ff0000000000000/0/1_1/3ff0000000000000///");
+        let mut right = left.clone();
+        left.start_timestamp = Some(1500);
+        left.zero_threshold = a;
+        right.zero_threshold = b;
+        let before = format!("{left:?}");
+        let check = |err, left: &FloatHistogram| {
+            assert!(matches!(
+                err,
+                DataFusionError::Execution(msg) if msg.contains("zero_threshold")
+            ));
+            assert_eq!(format!("{left:?}"), before);
+            assert_eq!(left.zero_threshold.to_bits(), a.to_bits());
+        };
+        check(left.add(&right).unwrap_err(), &left);
+        check(left.sub(&right).unwrap_err(), &left);
+        check(left.kahan_add(&right, None).unwrap_err(), &left);
+        check(
+            left.kahan_add_with_layout(&right, None, BucketLayout::Compact)
+                .unwrap_err(),
+            &left,
+        );
+    }
+}
+
+#[test]
+fn custom_buckets_ignore_nan_zero_threshold_and_preserve_schema_errors() {
+    let mut custom = histogram("-53/0/0/0/0/0/////3ff0000000000000");
+    custom.zero_threshold = f64::NAN;
+    custom.add(&custom.clone()).unwrap();
+
+    let mut exponential = histogram("1/0/0/0/0/0/////");
+    exponential.zero_threshold = f64::NAN;
+    assert!(matches!(
+        exponential.add(&custom),
+        Err(DataFusionError::Execution(msg)) if msg.contains("exponential and custom buckets")
+    ));
+}
+
+#[test]
 fn compact_kahan_add_keeps_only_live_buckets_between_samples() {
     let mut sum = histogram("8/0/0/0/0/3/////");
     let mut c = None;
