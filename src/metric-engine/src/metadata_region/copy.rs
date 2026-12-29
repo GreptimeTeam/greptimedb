@@ -48,18 +48,11 @@ impl MetadataRegion {
         physical_region_id: RegionId,
         source_region_id: RegionId,
     ) -> Result<()> {
-        // The engine rejects the writes of a region once its memtables and its writes in flight
-        // reach twice `default_region_write_buffer_size`, which a group can do on its own.
         let limit = self.mito.mito_config().default_region_write_buffer_size;
-        let parallelism = if limit.as_bytes() > 0 {
-            1
-        } else {
-            COPY_PARALLELISM
-        };
         self.copy_logical_regions(
             physical_region_id,
             source_region_id,
-            parallelism,
+            copy_parallelism(limit),
             |target, batches| self.put_batches(target, batches),
         )
         .await
@@ -123,6 +116,19 @@ impl MetadataRegion {
         );
         Ok(())
     }
+}
+
+/// Returns how many batches a copy writes at a time under `limit`, the engine's
+/// `default_region_write_buffer_size`.
+///
+/// The engine rejects the writes of a region once its memtables and its writes in flight reach
+/// twice the limit, so a group of full batches stays within an eighth of it.
+fn copy_parallelism(limit: ReadableSize) -> usize {
+    if limit.as_bytes() == 0 {
+        return COPY_PARALLELISM;
+    }
+    let batches = limit.as_bytes() / (8 * COPY_BATCH_BYTES.as_bytes());
+    (batches as usize).clamp(1, COPY_PARALLELISM)
 }
 
 /// Copies entries into WAL-backed puts in groups of `parallelism` batches, waiting for each group
@@ -398,6 +404,26 @@ mod tests {
             matches!(err, crate::error::Error::InvalidRequest { region_id, .. } if region_id == logical),
             "{err}"
         );
+    }
+
+    #[test]
+    fn test_copy_parallelism_follows_region_write_buffer_limit() {
+        for (limit_mb, parallelism) in [
+            (0, 8),
+            (6, 1),
+            (32, 1),
+            (64, 2),
+            (128, 4),
+            (255, 7),
+            (256, 8),
+            (1024, 8),
+        ] {
+            assert_eq!(
+                copy_parallelism(ReadableSize::mb(limit_mb)),
+                parallelism,
+                "{limit_mb} MiB"
+            );
+        }
     }
 
     #[tokio::test]
