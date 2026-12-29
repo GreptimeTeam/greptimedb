@@ -170,7 +170,12 @@ fn leaf_values(
     is_min: bool,
     typed_strings: bool,
 ) -> Option<ArrayRef> {
-    let null_scalar: ScalarValue = data_type.try_into().ok()?;
+    // Timestamp bounds below are physical Int64 values. An empty group must use
+    // the same scalar type or iter_to_array discards the entire file's bounds.
+    let null_scalar = match data_type {
+        ArrowDataType::Timestamp(_, _) => ScalarValue::Int64(None),
+        _ => ScalarValue::try_from(data_type).ok()?,
+    };
     let scalar_values = row_groups
         .iter()
         .map(|meta| {
