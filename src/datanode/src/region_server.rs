@@ -1082,7 +1082,11 @@ impl RegionServer {
         // Serialize metadata to JSON
         let json_result = serde_json::to_vec(&region_metadatas).context(SerializeJsonSnafu)?;
 
-        let response = RegionResponse::from_metadata(json_result);
+        let mut response = RegionResponse::from_metadata(json_result);
+        response.extensions.insert(
+            store_api::metric_engine_consts::METRIC_ASSIGNED_COLUMN_IDS_KEY.to_string(),
+            vec![],
+        );
 
         Ok(response)
     }

@@ -39,7 +39,7 @@ use crate::error::Result;
 use crate::key::table_info::TableInfoValue;
 use crate::key::table_route::PhysicalTableRouteValue;
 use crate::key::{DeserializedValueWithBytes, TableMetadataManagerRef};
-use crate::lock_key::{CatalogLock, SchemaLock, TableNameLock};
+use crate::lock_key::{CatalogLock, SchemaLock, TableLock, TableNameLock};
 use crate::metrics;
 use crate::node_manager::NodeManagerRef;
 use crate::reconciliation::event::{
@@ -345,19 +345,16 @@ impl Procedure for ReconcileTableProcedure {
     fn lock_key(&self) -> LockKey {
         let table_ref = &self.context.table_name().table_ref();
 
-        if self.context.persistent_ctx.is_subprocedure {
-            // The catalog and schema are already locked by the parent procedure.
-            // Only lock the table name.
-            return LockKey::new(vec![
-                TableNameLock::new(table_ref.catalog, table_ref.schema, table_ref.table).into(),
-            ]);
-        }
-
-        LockKey::new(vec![
-            CatalogLock::Read(table_ref.catalog).into(),
-            SchemaLock::read(table_ref.catalog, table_ref.schema).into(),
+        // Logical DDL locks the physical table by ID, even when it never locks its name.
+        let mut keys = vec![
             TableNameLock::new(table_ref.catalog, table_ref.schema, table_ref.table).into(),
-        ])
+            TableLock::Write(self.context.table_id()).into(),
+        ];
+        if !self.context.persistent_ctx.is_subprocedure {
+            keys.push(CatalogLock::Read(table_ref.catalog).into());
+            keys.push(SchemaLock::read(table_ref.catalog, table_ref.schema).into());
+        }
+        LockKey::new(keys)
     }
 
     fn event(&self, ctx: &EventContext<'_>) -> Option<Box<dyn common_event_recorder::Event>> {
@@ -953,6 +950,17 @@ mod tests {
             updated_region_count: 1,
             table_info_updated: true,
             last_completed_phase: Some(TablePhase::UpdateTableInfo),
+        }
+    }
+
+    #[test]
+    fn test_reconcile_locks_table_id() {
+        for child in [false, true] {
+            let lock = test_procedure(child).lock_key();
+            assert!(
+                lock.keys_to_lock()
+                    .any(|key| key == &TableLock::Write(42).into())
+            );
         }
     }
 
