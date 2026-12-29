@@ -814,6 +814,16 @@ impl FileMeta {
         metadata: &[ColumnMetadata],
         index_options: &IndexOptions,
     ) -> bool {
+        self.indexes_match_build(metadata, index_options, true)
+    }
+
+    /// A flush may omit remainder directories even when other built-in indexes are required.
+    pub(crate) fn indexes_match_build(
+        &self,
+        metadata: &[ColumnMetadata],
+        index_options: &IndexOptions,
+        require_path_sets: bool,
+    ) -> bool {
         let mut columns = HashMap::new();
         let mut paths: HashMap<_, HashMap<&[String], &ColumnIndexMetadata>> = HashMap::new();
         let mut path_sets: HashSet<_> = self.json_path_set_bloom_columns.iter().copied().collect();
@@ -919,7 +929,7 @@ impl FileMeta {
             }
             if column.semantic_type == api::v1::SemanticType::Field {
                 match schema.path_index_options() {
-                    Ok(Some(_)) if !path_sets.remove(&id) => return false,
+                    Ok(Some(_)) if !path_sets.remove(&id) && require_path_sets => return false,
                     Ok(_) => {}
                     Err(_) => return false,
                 }

@@ -469,9 +469,10 @@ impl<S> RegionWorkerLoop<S> {
                 .into_iter()
                 .filter(|file_id| {
                     let file = &manifest.files[file_id];
-                    !file.is_index_consistent_with_region(
+                    !file.indexes_match_build(
                         &snapshot.metadata.column_metadatas,
                         &snapshot.index_options,
+                        build_type != IndexBuildType::Flush,
                     ) || index_needs_rebuild(&registry, &snapshot, file, build_type.clone())
                 })
                 .collect::<Vec<_>>();
