@@ -312,9 +312,7 @@ mod test {
     use std::sync::Arc;
 
     use common_catalog::consts::DEFAULT_CATALOG_NAME;
-    use common_error::ext::{BoxedError, ErrorExt, StackError};
-    use common_error::status_code::StatusCode;
-    use common_recordbatch::{RecordBatch, SendableRecordBatchStream};
+    use common_recordbatch::RecordBatch;
     use datafusion::functions_aggregate::count::count_all;
     use datafusion::functions_aggregate::min_max::max;
     use datafusion_common::{Column, TableReference};
@@ -323,12 +321,10 @@ mod test {
     use datatypes::data_type::ConcreteDataType;
     use datatypes::schema::{ColumnSchema, Schema, SchemaBuilder};
     use datatypes::vectors::{Int64Vector, TimestampMillisecondVector, VectorRef};
-    use store_api::data_source::DataSource;
-    use store_api::storage::ScanRequest;
-    use table::metadata::{FilterPushDownType, TableInfoBuilder, TableMetaBuilder, TableType};
+    use table::metadata::{TableInfoBuilder, TableMetaBuilder, TableType};
     use table::table::numbers::NumbersTable;
-    use table::test_util::MemTable;
-    use table::{Table, TableRef};
+    use table::TableRef;
+    use table::test_util::{EmptyTable, MemTable};
 
     use super::*;
 
@@ -801,51 +797,6 @@ mod test {
             .table_type(TableType::Base)
             .build()
             .unwrap();
-        let data_source = Arc::new(DummyDataSource);
-        Arc::new(Table::new(
-            Arc::new(info),
-            FilterPushDownType::Unsupported,
-            data_source,
-        ))
-    }
-
-    struct DummyDataSource;
-
-    impl DataSource for DummyDataSource {
-        fn get_stream(
-            &self,
-            _request: ScanRequest,
-        ) -> Result<SendableRecordBatchStream, BoxedError> {
-            Err(BoxedError::new(DummyDataSourceError))
-        }
-    }
-
-    #[derive(Debug)]
-    struct DummyDataSourceError;
-
-    impl std::fmt::Display for DummyDataSourceError {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(f, "dummy data source error")
-        }
-    }
-
-    impl std::error::Error for DummyDataSourceError {}
-
-    impl StackError for DummyDataSourceError {
-        fn debug_fmt(&self, _: usize, _: &mut Vec<String>) {}
-
-        fn next(&self) -> Option<&dyn StackError> {
-            None
-        }
-    }
-
-    impl ErrorExt for DummyDataSourceError {
-        fn status_code(&self) -> StatusCode {
-            StatusCode::Internal
-        }
-
-        fn as_any(&self) -> &dyn std::any::Any {
-            self
-        }
+        EmptyTable::from_table_info(&info)
     }
 }
