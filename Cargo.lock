@@ -2355,6 +2355,7 @@ dependencies = [
  "geo-types",
  "geohash",
  "h3o",
+ "hashbrown 0.16.1",
  "hyperloglogplus",
  "jsonb",
  "memchr",

@@ -14,9 +14,8 @@
 
 use std::sync::Arc;
 
-use common_memory_manager::{AtomicTrackAlloc, AtomicTrackVec};
-
 use arrow::array::AsArray;
+use common_memory_manager::{MemoryAccount, TrackVec};
 use datafusion::arrow::array::{Array, ArrayRef};
 use datafusion::common::cast::as_primitive_array;
 use datafusion::error::{DataFusionError, Result as DfResult};
@@ -39,18 +38,22 @@ const DEFAULT_LIST_FIELD_NAME: &str = "item";
 
 #[derive(Debug)]
 pub struct JsonEncodePathAccumulator {
-    lat: AtomicTrackVec<Option<f64>>,
-    lng: AtomicTrackVec<Option<f64>>,
-    timestamp: AtomicTrackVec<Option<i64>>,
+    lat: TrackVec<Option<f64>>,
+    lng: TrackVec<Option<f64>>,
+    timestamp: TrackVec<Option<i64>>,
+    // Dropped last, so it publishes the vectors' deallocations on the dropping thread.
+    account: MemoryAccount,
 }
 
 impl Default for JsonEncodePathAccumulator {
     fn default() -> Self {
-        let allocator = AtomicTrackAlloc::default();
+        let account = MemoryAccount::default();
+        let allocator = account.allocator();
         Self {
-            lat: AtomicTrackVec::new_in(allocator.clone()),
-            lng: AtomicTrackVec::new_in(allocator.clone()),
-            timestamp: AtomicTrackVec::new_in(allocator),
+            lat: TrackVec::new_in(allocator),
+            lng: TrackVec::new_in(allocator),
+            timestamp: TrackVec::new_in(allocator),
+            account,
         }
     }
 }
@@ -148,6 +151,7 @@ impl DfAccumulator for JsonEncodePathAccumulator {
             });
         }
 
+        self.account.publish();
         Ok(())
     }
 
@@ -178,7 +182,7 @@ impl DfAccumulator for JsonEncodePathAccumulator {
     }
 
     fn size(&self) -> usize {
-        std::mem::size_of::<Self>() + self.lat.allocator().requested_bytes()
+        std::mem::size_of::<Self>() + self.account.requested()
     }
 
     fn state(&mut self) -> datafusion::error::Result<Vec<ScalarValue>> {
@@ -230,9 +234,9 @@ impl DfAccumulator for JsonEncodePathAccumulator {
         let lat_lists = as_list_array(state.column(0))?;
         let lng_lists = as_list_array(state.column(1))?;
         let ts_lists = as_list_array(state.column(2))?;
-        for row in 0..state.len() {
+        let result = (0..state.len()).try_for_each(|row| {
             if state.is_null(row) {
-                continue;
+                return Ok(());
             }
             let lat_list = lat_lists.value(row);
             let lng_list = lng_lists.value(row);
@@ -244,18 +248,95 @@ impl DfAccumulator for JsonEncodePathAccumulator {
                 .extend(as_primitive_array::<Float64Type>(&lng_list)?);
             self.timestamp
                 .extend(as_primitive_array::<Int64Type>(&ts_list)?);
-        }
+            Ok(())
+        });
 
-        Ok(())
+        self.account.publish();
+        result
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::mem::size_of;
+
     use datafusion::arrow::array::{Float64Array, TimestampNanosecondArray};
     use datafusion::scalar::ScalarValue;
 
     use super::*;
+
+    #[test]
+    fn test_json_encode_path_memory_across_workers() {
+        let mut accumulator = JsonEncodePathAccumulator::new();
+        let account = accumulator.account.clone();
+        let observed = account.clone();
+        let base = size_of::<JsonEncodePathAccumulator>();
+        accumulator
+            .update_batch(&[
+                Arc::new(Float64Array::from(vec![1.0; 3])),
+                Arc::new(Float64Array::from(vec![2.0; 3])),
+                Arc::new(TimestampNanosecondArray::from(vec![3_i64; 3])),
+            ])
+            .unwrap();
+        let bytes = accumulator.lat.capacity() * size_of::<Option<f64>>()
+            + accumulator.lng.capacity() * size_of::<Option<f64>>()
+            + accumulator.timestamp.capacity() * size_of::<Option<i64>>();
+        let lat_capacity = accumulator.lat.capacity();
+        assert!(bytes > 0);
+        let ScalarValue::Struct(state) = accumulator.state().unwrap().remove(0) else {
+            panic!("Expected Struct scalar value");
+        };
+        // Force a reallocation regardless of the allocator's initial capacity.
+        let states = vec![state.as_ref() as &dyn Array; lat_capacity / accumulator.lat.len() + 1];
+        let states = compute::concat(&states).unwrap();
+        let mut fields = state.fields().to_vec();
+        let mut columns = state.columns().to_vec();
+        columns[2] = columns[0].clone();
+        fields[2] = Arc::new(Field::new(
+            TIMESTAMP_FIELD,
+            columns[2].data_type().clone(),
+            false,
+        ));
+        let malformed = Arc::new(StructArray::new(fields.into(), columns, None));
+        let accumulator = std::thread::spawn(move || {
+            assert_eq!(observed.publish(), 0);
+            assert_eq!(accumulator.size(), base + bytes);
+            accumulator.merge_batch(&[states]).unwrap();
+            assert_eq!(accumulator.account.publish(), 0);
+            accumulator
+        })
+        .join()
+        .unwrap();
+        assert!(accumulator.lat.capacity() > lat_capacity);
+        assert!(accumulator.size() > base + bytes);
+        std::thread::spawn(move || drop(accumulator))
+            .join()
+            .unwrap();
+        assert_eq!(account.requested(), 0);
+
+        let mut accumulator = JsonEncodePathAccumulator::new();
+        let account = accumulator.account.clone();
+        let accumulator = std::thread::spawn(move || {
+            assert!(accumulator.merge_batch(&[malformed]).is_err());
+            assert_eq!(accumulator.account.publish(), 0);
+            accumulator
+        })
+        .join()
+        .unwrap();
+        assert_eq!(accumulator.lat.len(), 3);
+        assert_eq!(accumulator.lng.len(), 3);
+        assert_eq!(accumulator.timestamp.len(), 0);
+        let bytes = accumulator.lat.capacity() * size_of::<Option<f64>>()
+            + accumulator.lng.capacity() * size_of::<Option<f64>>()
+            + accumulator.timestamp.capacity() * size_of::<Option<i64>>();
+        assert!(bytes > 0);
+        assert_eq!(account.requested(), bytes);
+        assert_eq!(accumulator.size(), base + bytes);
+        std::thread::spawn(move || drop(accumulator))
+            .join()
+            .unwrap();
+        assert_eq!(account.requested(), 0);
+    }
 
     #[test]
     fn test_json_encode_path_basic() {
@@ -332,14 +413,14 @@ mod tests {
             accumulator1.size(),
             std::mem::size_of::<JsonEncodePathAccumulator>() + expected1
         );
-        let allocation1 = accumulator1.lat.allocator().clone();
-        let allocation2 = accumulator2.lat.allocator().clone();
+        let allocation1 = accumulator1.account.clone();
+        let allocation2 = accumulator2.account.clone();
         let state1 = accumulator1.state().unwrap();
         let state2 = accumulator2.state().unwrap();
         drop(accumulator1);
         drop(accumulator2);
-        assert_eq!(allocation1.requested_bytes(), 0);
-        assert_eq!(allocation2.requested_bytes(), 0);
+        assert_eq!(allocation1.requested(), 0);
+        assert_eq!(allocation2.requested(), 0);
 
         // Create a merged accumulator
         let mut merged = JsonEncodePathAccumulator::new();

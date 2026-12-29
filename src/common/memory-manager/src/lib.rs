@@ -24,7 +24,6 @@ mod guard;
 mod manager;
 mod memory_tracking;
 mod policy;
-mod tracking;
 
 #[cfg(test)]
 mod tests;
@@ -35,7 +34,6 @@ pub use guard::MemoryGuard;
 pub use manager::{MemoryManager, MemoryMetrics};
 pub use memory_tracking::{MemoryAccount, TrackAlloc, TrackVec};
 pub use policy::{DEFAULT_MEMORY_WAIT_TIMEOUT, OnExhaustedPolicy};
-pub use tracking::{AtomicTrackAlloc, AtomicTrackVec};
 
 /// No-op metrics implementation for testing.
 #[derive(Clone, Copy, Debug, Default)]

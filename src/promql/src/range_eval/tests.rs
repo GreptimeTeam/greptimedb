@@ -87,11 +87,11 @@ fn accumulate_positioning_comparison_counts() {
     fn count(samples: usize, points: usize, window_samples: usize, cadence: i64) -> u64 {
         let account = MemoryAccount::default();
         let allocator = account.allocator();
-        let mut field = FieldSamples::new(false, &allocator);
+        let mut field = FieldSamples::new(false, allocator);
         field
             .timestamps
             .extend((0..samples as i64).map(|sample| sample * cadence));
-        let mut pending = PendingBatch::with_fields(1, &allocator);
+        let mut pending = PendingBatch::with_fields(1, allocator);
         POSITION_COMPARISONS.with(|count| count.set(0));
         for point in 0..points {
             let eval_ts = point as i64 + window_samples as i64 - 1;
@@ -1737,6 +1737,200 @@ fn an_evicted_histogram_releases_its_payload() {
     );
 }
 
+fn actual_histogram_payload(evaluator: &RangeEvaluator) -> usize {
+    evaluator
+        .fields
+        .iter()
+        .flat_map(|field| field.histograms.iter())
+        .map(|(_, histogram)| histogram.heap_bytes())
+        .sum()
+}
+
+fn assert_retained_histogram_payload(evaluator: &RangeEvaluator) {
+    let payload = actual_histogram_payload(evaluator);
+    assert_eq!(evaluator.histogram_bytes, payload);
+    let without_payload = evaluator.account.requested()
+        + super::boxed_bytes(&evaluator.row)
+        + evaluator
+            .series
+            .as_ref()
+            .map_or(0, super::SeriesState::identity_bytes)
+        + (evaluator.converted.0.capacity() + evaluator.converted.1.capacity()) * size_of::<i64>()
+        + evaluator.point_parameters.as_ref().map_or(0, |parameters| {
+            parameters.capacity() * size_of::<Option<f64>>()
+        });
+    assert_eq!(evaluator.retained_bytes(), without_payload + payload);
+}
+
+#[test]
+fn histogram_payload_tracks_multiple_fields_partial_eviction_and_clear() {
+    let schema = raw_schema(2);
+    let one_field = raw_schema(1);
+    let fields_at = |timestamp: i64, buckets: [i32; 2]| {
+        let fields = buckets
+            .into_iter()
+            .map(|count| {
+                histogram_chunk(&one_field, count, timestamp)
+                    .fields
+                    .as_slice()[0]
+                    .clone()
+            })
+            .collect();
+        SeriesFields::try_from_vec(fields).unwrap()
+    };
+    let make_chunk = |timestamp, buckets| {
+        RawSeriesChunk::try_new(
+            &schema,
+            Buffer::from(0u64.to_le_bytes().to_vec()),
+            Some(metric(0)),
+            RawTimestamps::try_new(ScalarBuffer::from(vec![timestamp])).unwrap(),
+            fields_at(timestamp, buckets),
+            false,
+        )
+        .unwrap()
+    };
+    let mut evaluator = RangeEvaluator::try_new(
+        &schema,
+        grid(0, 10, 5),
+        RangeWindow {
+            range_ms: 20,
+            offset_ms: 0,
+            anchor_ms: None,
+            modifier: None,
+        },
+        RangeFunction::CountOverTime,
+    )
+    .unwrap();
+    assert_retained_histogram_payload(&evaluator);
+    evaluator.push(&make_chunk(0, [2, 4])).unwrap();
+    assert!(
+        evaluator
+            .fields
+            .iter()
+            .all(|field| field.histograms.len() == 1)
+    );
+    assert!(actual_histogram_payload(&evaluator) > 0);
+    assert_retained_histogram_payload(&evaluator);
+
+    evaluator.push(&make_chunk(5, [6, 12])).unwrap();
+    assert!(
+        evaluator
+            .fields
+            .iter()
+            .all(|field| field.histograms.len() == 2)
+    );
+    assert_retained_histogram_payload(&evaluator);
+
+    evaluator.push(&make_chunk(10, [8, 16])).unwrap();
+    let lengths: Vec<_> = evaluator
+        .fields
+        .iter()
+        .map(|field| field.histograms.len())
+        .collect();
+    assert_eq!(lengths, [2, 2]);
+    assert!(
+        evaluator
+            .fields
+            .iter()
+            .all(|field| { field.histograms[0].0 == 5 && field.histograms[1].0 == 10 })
+    );
+    assert_retained_histogram_payload(&evaluator);
+
+    evaluator
+        .push(&chunk(&[(20, vec![Some(1.0); 2])], 2, 0, false))
+        .unwrap();
+    assert!(
+        evaluator
+            .fields
+            .iter()
+            .all(|field| field.histograms.is_empty())
+    );
+    assert_eq!(actual_histogram_payload(&evaluator), 0);
+    assert_retained_histogram_payload(&evaluator);
+
+    evaluator.push(&make_chunk(30, [3, 5])).unwrap();
+    assert!(actual_histogram_payload(&evaluator) > 0);
+    assert_retained_histogram_payload(&evaluator);
+    evaluator
+        .push(&chunk(&[(40, vec![Some(1.0); 2])], 2, 0, true))
+        .unwrap();
+    assert!(
+        evaluator
+            .fields
+            .iter()
+            .all(|field| field.histograms.is_empty())
+    );
+    assert_eq!(actual_histogram_payload(&evaluator), 0);
+    assert_retained_histogram_payload(&evaluator);
+}
+
+#[test]
+fn histogram_payload_survives_partial_ingest_error() {
+    let schema = raw_schema(2);
+    let one_field = raw_schema(1);
+    let first = histogram_chunk(&one_field, 3, 0).fields.as_slice()[0].clone();
+    let second = histogram_chunk(&one_field, 7, 0).fields.as_slice()[0].clone();
+    let mut evaluator = RangeEvaluator::try_new(
+        &schema,
+        grid(0, 10, 2),
+        RangeWindow {
+            range_ms: 10,
+            offset_ms: 5,
+            anchor_ms: None,
+            modifier: None,
+        },
+        RangeFunction::CountOverTime,
+    )
+    .unwrap();
+    let first_row = SeriesFields::try_from_vec(vec![first.clone(), second.clone()]).unwrap();
+    evaluator.ingest(&[0], None, 5, &first_row, true).unwrap();
+    let retained = actual_histogram_payload(&evaluator);
+    let stale_row = SeriesFields::try_from_vec(vec![
+        first.clone(),
+        Samples::from_float(Float64Array::from(vec![stale()])),
+    ])
+    .unwrap();
+    evaluator.ingest(&[1], None, 5, &stale_row, true).unwrap();
+    assert_eq!(actual_histogram_payload(&evaluator), retained);
+    assert_retained_histogram_payload(&evaluator);
+    drop(evaluator);
+
+    let input = RawSeriesChunk::try_new(
+        &schema,
+        Buffer::from(0u64.to_le_bytes().to_vec()),
+        Some(metric(0)),
+        RawTimestamps::try_new(ScalarBuffer::from(vec![0, i64::MAX - 1])).unwrap(),
+        SeriesFields::try_from_vec(vec![
+            Samples::try_from_chunks(vec![first.clone(), first]).unwrap(),
+            Samples::try_from_chunks(vec![second.clone(), second]).unwrap(),
+        ])
+        .unwrap(),
+        false,
+    )
+    .unwrap();
+    let mut evaluator = RangeEvaluator::try_new(
+        &schema,
+        grid(0, 10, 2),
+        RangeWindow {
+            range_ms: 10,
+            offset_ms: 5,
+            anchor_ms: None,
+            modifier: None,
+        },
+        RangeFunction::CountOverTime,
+    )
+    .unwrap();
+    execution_error(evaluator.push(&input));
+    assert!(
+        evaluator
+            .fields
+            .iter()
+            .all(|field| field.histograms.len() == 1)
+    );
+    assert!(actual_histogram_payload(&evaluator) > 0);
+    assert_retained_histogram_payload(&evaluator);
+}
+
 /// The shared allocator charges the outer per-field arrays, multi-field growth shows up in
 /// `retained_bytes`, and dropping the evaluator releases all of it.
 #[test]
@@ -2693,8 +2887,12 @@ fn offset_overflow_fails_unless_the_sample_is_stale() {
     let mut evaluator = probe_evaluator(1, grid(0, 10, 4), window);
     execution_error(evaluator.push(&chunk(&[(late, vec![Some(1.0)])], 1, 0, true)));
     let scratch = evaluator.bulk_scratch.as_ref().unwrap();
-    assert!(scratch.bytes() > 0);
-    let allocator = scratch.account.clone();
+    assert!(expected_scratch_account(scratch) > 0);
+    assert_eq!(
+        evaluator.account.requested(),
+        expected_evaluator_account(&evaluator)
+    );
+    let allocator = evaluator.account.clone();
     drop(evaluator);
     assert_eq!(allocator.requested(), 0);
 
@@ -2747,16 +2945,31 @@ fn bulk_scratch_charge_tracks_growth_reuse_and_drop() {
     let mut evaluated = Vec::new();
     evaluated.extend(evaluator.push(&chunks[0]).unwrap());
     let scratch = evaluator.bulk_scratch.as_ref().unwrap();
-    let allocator = scratch.account.clone();
-    let first = scratch.bytes();
+    let allocator = evaluator.account.clone();
+    let first = expected_scratch_account(scratch);
     assert!(first > 0);
+    assert_eq!(
+        allocator.requested(),
+        expected_evaluator_account(&evaluator)
+    );
 
     evaluated.extend(evaluator.push(&chunks[1]).unwrap());
-    let grown = evaluator.bulk_scratch.as_ref().unwrap().bytes();
+    let grown = expected_scratch_account(evaluator.bulk_scratch.as_ref().unwrap());
     assert!(grown > first);
+    assert_eq!(
+        allocator.requested(),
+        expected_evaluator_account(&evaluator)
+    );
 
     evaluated.extend(evaluator.push(&chunks[2]).unwrap());
-    assert_eq!(evaluator.bulk_scratch.as_ref().unwrap().bytes(), grown);
+    assert_eq!(
+        expected_scratch_account(evaluator.bulk_scratch.as_ref().unwrap()),
+        grown
+    );
+    assert_eq!(
+        allocator.requested(),
+        expected_evaluator_account(&evaluator)
+    );
 
     let series = fold_chunks(&evaluated, evaluator.output_schema()).unwrap();
     let expected = vec![
@@ -2777,6 +2990,7 @@ fn expected_evaluator_account(evaluator: &RangeEvaluator) -> usize {
     let fields = &evaluator.fields;
     let pending = &evaluator.pending;
     fields.capacity() * size_of::<FieldSamples>()
+        + evaluator.row.capacity() * size_of::<Option<GridSample>>()
         + fields
             .iter()
             .map(|field| {
@@ -2806,6 +3020,10 @@ fn expected_evaluator_account(evaluator: &RangeEvaluator) -> usize {
             .sum::<usize>()
         + pending.ends.capacity() * size_of::<usize>()
         + pending.positioned.capacity() * size_of::<bool>()
+        + evaluator
+            .bulk_scratch
+            .as_ref()
+            .map_or(0, expected_scratch_account)
 }
 
 fn expected_scratch_account(scratch: &super::BulkScratch) -> usize {
@@ -2828,60 +3046,59 @@ fn evaluator_accounts_survive_thread_handoffs_errors_and_final_drop() {
         modifier: None,
     };
     let mut evaluator = probe_evaluator(1, grid(0, 10, 4), window);
-    let main_account = evaluator.account.clone();
+    let account = evaluator.account.clone();
     evaluator
         .push(&chunk(&[(1, vec![Some(1.0)])], 1, 0, false))
         .unwrap();
-    let scratch_account = evaluator.bulk_scratch.as_ref().unwrap().account.clone();
-    let observed_main = main_account.clone();
-    let observed_scratch = scratch_account.clone();
 
-    let (evaluator, main_bytes, scratch_bytes) = std::thread::spawn(move || {
-        let main_bytes = evaluator.account.requested();
-        let scratch_bytes = evaluator.bulk_scratch.as_ref().unwrap().account.requested();
-        assert_eq!(main_bytes, expected_evaluator_account(&evaluator));
-        assert_eq!(
-            scratch_bytes,
-            expected_scratch_account(evaluator.bulk_scratch.as_ref().unwrap())
-        );
-        assert!(main_bytes > 0 && scratch_bytes > 0);
+    let (sent, received) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let before = evaluator.account.requested();
+        let scratch_before = expected_scratch_account(evaluator.bulk_scratch.as_ref().unwrap());
+        assert_eq!(before, expected_evaluator_account(&evaluator));
+        assert!(before > 0 && scratch_before > 0);
         let mut evaluator = evaluator;
         let rows: Vec<_> = (2..=50).map(|ts| (ts, vec![Some(ts as f64)])).collect();
         evaluator.push(&chunk(&rows, 1, 0, false)).unwrap();
-        (evaluator, main_bytes, scratch_bytes)
-    })
-    .join()
-    .unwrap();
+        assert!(sent.send((evaluator, before, scratch_before)).is_ok());
+        released.recv().unwrap();
+    });
 
-    let expected_main = observed_main.requested();
-    let expected_scratch = observed_scratch.requested();
-    assert!(expected_main > main_bytes && expected_scratch > scratch_bytes);
-    assert_eq!(expected_main, expected_evaluator_account(&evaluator));
-    assert_eq!(
-        expected_scratch,
-        expected_scratch_account(evaluator.bulk_scratch.as_ref().unwrap())
-    );
-    let evaluator = std::thread::spawn(move || {
+    let (evaluator, before, scratch_before) = received.recv().unwrap();
+    let after = account.requested();
+    let scratch_after = expected_scratch_account(evaluator.bulk_scratch.as_ref().unwrap());
+    assert!(after > before && scratch_after > scratch_before);
+    assert_eq!(after, expected_evaluator_account(&evaluator));
+    release.send(()).unwrap();
+    worker.join().unwrap();
+
+    let (sent, received) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
         let mut evaluator = evaluator;
-        assert_eq!(evaluator.account.requested(), expected_main);
+        assert_eq!(evaluator.account.requested(), after);
         assert_eq!(
-            evaluator.bulk_scratch.as_ref().unwrap().account.requested(),
-            expected_scratch
+            expected_scratch_account(evaluator.bulk_scratch.as_ref().unwrap()),
+            scratch_after
         );
-        assert!(
-            evaluator
-                .push(&chunk(&[(i64::MAX - 1, vec![Some(3.0)])], 1, 0, true))
-                .is_err()
-        );
-        evaluator
-    })
-    .join()
-    .unwrap();
-    assert!(main_account.requested() > 0);
-    assert!(scratch_account.requested() > 0);
+        let rows: Vec<_> = (1..=200)
+            .map(|delta| (i64::MAX - delta, vec![Some(3.0)]))
+            .rev()
+            .collect();
+        assert!(evaluator.push(&chunk(&rows, 1, 0, true)).is_err());
+        assert!(sent.send(evaluator).is_ok());
+        released.recv().unwrap();
+    });
+    let evaluator = received.recv().unwrap();
+    assert!(expected_scratch_account(evaluator.bulk_scratch.as_ref().unwrap()) > scratch_after);
+    let after_error = account.requested();
+    assert!(after_error > after);
+    assert_eq!(after_error, expected_evaluator_account(&evaluator));
+    release.send(()).unwrap();
+    worker.join().unwrap();
     std::thread::spawn(move || drop(evaluator)).join().unwrap();
-    assert_eq!(main_account.requested(), 0);
-    assert_eq!(scratch_account.requested(), 0);
+    assert_eq!(account.requested(), 0);
 }
 
 #[test]
@@ -2941,31 +3158,26 @@ fn evaluator_error_publishes_growth_before_handoff() {
             .push(&chunk(&[(i64::MAX - 1, vec![Some(1.0)])], 1, 0, true))
             .is_err()
     );
-    let main = evaluator.account.clone();
-    let scratch = evaluator.bulk_scratch.as_ref().unwrap().account.clone();
+    let account = evaluator.account.clone();
     std::thread::spawn(move || {
         assert_eq!(
             evaluator.account.requested(),
             expected_evaluator_account(&evaluator)
         );
         let scratch = evaluator.bulk_scratch.as_ref().unwrap();
-        assert_eq!(
-            scratch.account.requested(),
-            expected_scratch_account(scratch)
-        );
-        assert!(scratch.account.requested() > 0);
+        assert!(expected_scratch_account(scratch) > 0);
         drop(evaluator);
     })
     .join()
     .unwrap();
-    assert_eq!(main.requested(), 0);
-    assert_eq!(scratch.requested(), 0);
+    assert_eq!(account.requested(), 0);
 }
 
 #[test]
 fn evaluator_constructor_publishes_before_a_thread_handoff() {
+    let fields = 4;
     let evaluator = probe_evaluator(
-        4,
+        fields,
         grid(0, 10, 2),
         RangeWindow {
             range_ms: 10,
@@ -2973,6 +3185,39 @@ fn evaluator_constructor_publishes_before_a_thread_handoff() {
             anchor_ms: None,
             modifier: None,
         },
+    );
+    assert_eq!(evaluator.fields.capacity(), fields);
+    assert_eq!(evaluator.row.capacity(), fields);
+    assert_eq!(evaluator.pending.spans.capacity(), fields);
+    assert_eq!(evaluator.pending.columns.capacity(), fields);
+    assert_eq!(evaluator.pending.ends.capacity(), fields);
+    assert_eq!(evaluator.pending.positioned.capacity(), fields);
+    assert_eq!(evaluator.pending.spans.len(), fields);
+    assert_eq!(evaluator.pending.columns.len(), fields);
+    assert_eq!(evaluator.pending.indices.capacity(), 0);
+    assert_eq!(evaluator.pending.eval_ts.capacity(), 0);
+    assert_eq!(evaluator.pending.ends.as_slice(), &[0; 4]);
+    assert_eq!(evaluator.pending.positioned.as_slice(), &[false; 4]);
+    assert!(evaluator.row.is_empty());
+    for field in &evaluator.fields {
+        assert_eq!(field.timestamps.capacity(), 0);
+        assert_eq!(field.values.capacity(), 0);
+        assert_eq!(field.histograms.capacity(), 0);
+        assert_eq!(field.resets.capacity(), 0);
+    }
+    assert!(
+        evaluator
+            .pending
+            .spans
+            .iter()
+            .all(|v| v.is_empty() && v.capacity() == 0)
+    );
+    assert!(
+        evaluator
+            .pending
+            .columns
+            .iter()
+            .all(|v| v.is_empty() && v.capacity() == 0)
     );
     let account = evaluator.account.clone();
     std::thread::spawn(move || {
@@ -3093,8 +3338,8 @@ fn bulk_reset_index_matches_scalar_across_chunks_and_float_edge_cases() {
                 .collect();
             let account = MemoryAccount::default();
             let allocator = account.allocator();
-            let mut scalar = FieldSamples::new(true, &allocator);
-            let mut bulk = FieldSamples::new(true, &allocator);
+            let mut scalar = FieldSamples::new(true, allocator);
+            let mut bulk = FieldSamples::new(true, allocator);
             for field in [&mut scalar, &mut bulk] {
                 field.base = 700;
                 field.push(-1, None, 90.0);

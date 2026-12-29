@@ -176,7 +176,10 @@ pub struct RangeEvaluator {
     input_grid: Option<GridSpec>,
     series: Option<SeriesState>,
     fields: TrackVec<FieldSamples>,
-    row: Vec<Option<GridSample>>,
+    /// Heap payload of all retained histograms, including those before each field's head.
+    /// Histograms are not modified between admission and drain.
+    histogram_bytes: usize,
+    row: TrackVec<Option<GridSample>>,
     drops_metric_name: bool,
     /// Raised by the first non-empty window, where Prometheus validates function arguments.
     window_error: Option<String>,
@@ -207,33 +210,20 @@ pub struct RangeEvaluator {
 }
 
 /// The buffers the bulk ingest needs for a chunk whose samples are not retained as they arrive:
-/// the timestamps shifted by the selector offset, and one compacted column per field. Every
-/// buffer allocates through the same [`TrackAlloc`], so `bytes` reads the shared charge
-/// instead of walking capacities.
+/// the timestamps shifted by the selector offset, and one compacted column per field.
 struct BulkScratch {
     timestamps: TrackVec<i64>,
     windows: TrackVec<i64>,
     columns: TrackVec<TrackVec<f64>>,
-    account: MemoryAccount,
-}
-
-impl Default for BulkScratch {
-    fn default() -> Self {
-        let account = MemoryAccount::default();
-        let allocator = account.allocator();
-        Self {
-            timestamps: allocator.vec(),
-            windows: allocator.vec(),
-            columns: TrackVec::new_in(allocator),
-            account,
-        }
-    }
 }
 
 impl BulkScratch {
-    /// The bytes these buffers currently hold, as requested from their shared allocator.
-    fn bytes(&self) -> usize {
-        self.account.requested()
+    fn new(allocator: TrackAlloc) -> Self {
+        Self {
+            timestamps: TrackVec::new_in(allocator),
+            windows: TrackVec::new_in(allocator),
+            columns: TrackVec::new_in(allocator),
+        }
     }
 }
 
@@ -263,16 +253,20 @@ struct PendingBatch {
 }
 
 impl PendingBatch {
-    fn with_fields(fields: usize, allocator: &TrackAlloc) -> Self {
-        let mut ends = allocator.vec_with_capacity(fields);
+    fn with_fields(fields: usize, allocator: TrackAlloc) -> Self {
+        let mut ends = TrackVec::with_capacity_in(fields, allocator);
         ends.resize(fields, 0);
-        let mut positioned = allocator.vec_with_capacity(fields);
+        let mut positioned = TrackVec::with_capacity_in(fields, allocator);
         positioned.resize(fields, false);
+        let mut spans = TrackVec::with_capacity_in(fields, allocator);
+        spans.resize_with(fields, || TrackVec::new_in(allocator));
+        let mut columns = TrackVec::with_capacity_in(fields, allocator);
+        columns.resize_with(fields, || TrackVec::new_in(allocator));
         Self {
-            indices: allocator.vec(),
-            eval_ts: allocator.vec(),
-            spans: allocator.vec_with(fields, |allocator| allocator.vec()),
-            columns: allocator.vec_with(fields, |allocator| allocator.vec()),
+            indices: TrackVec::new_in(allocator),
+            eval_ts: TrackVec::new_in(allocator),
+            spans,
+            columns,
             ends,
             positioned,
         }
@@ -438,7 +432,7 @@ fn flush_batch(
     pending: &mut PendingBatch,
     fields: &[FieldSamples],
     range_ms: i64,
-    row: &mut Vec<Option<GridSample>>,
+    row: &mut TrackVec<Option<GridSample>>,
     output: &mut GridSeriesBuilder,
     #[cfg(test)] batch_calls: &mut usize,
 ) -> Result<()> {
@@ -543,10 +537,6 @@ struct FieldSamples {
     /// Histograms before `histogram_head` are behind every remaining window; their payloads are
     /// released by [`advance_histograms`](Self::advance_histograms).
     histogram_head: usize,
-    /// Heap payload of the histograms in `histograms`, behind `histogram_head` included. Added on
-    /// admission and subtracted on drain; a histogram is never modified in between, so both
-    /// measurements agree.
-    histogram_bytes: usize,
     /// Absolute sequence number of `values[0]`, monotonic across series, so dropping samples
     /// does not renumber the reset positions.
     base: u64,
@@ -578,17 +568,16 @@ fn resets_between(resets: &[CounterReset], start: u64, end: u64) -> &[CounterRes
 }
 
 impl FieldSamples {
-    fn new(index_resets: bool, allocator: &TrackAlloc) -> Self {
+    fn new(index_resets: bool, allocator: TrackAlloc) -> Self {
         Self {
-            timestamps: allocator.vec(),
+            timestamps: TrackVec::new_in(allocator),
             windows: None,
-            values: allocator.vec(),
+            values: TrackVec::new_in(allocator),
             head: 0,
-            histograms: allocator.vec(),
+            histograms: TrackVec::new_in(allocator),
             histogram_head: 0,
-            histogram_bytes: 0,
             base: 0,
-            resets: allocator.vec(),
+            resets: TrackVec::new_in(allocator),
             index_resets,
         }
     }
@@ -665,18 +654,16 @@ impl FieldSamples {
         self.resets.drain(..dropped);
     }
 
-    /// Drops the histograms before `histogram_head`, releasing the payload they held.
-    fn advance_histograms(&mut self) {
+    /// Drops the histograms before `histogram_head`, returning their released payload bytes.
+    fn advance_histograms(&mut self) -> usize {
         let head = std::mem::take(&mut self.histogram_head);
         if head == 0 {
-            return;
+            return 0;
         }
-        let dropped: usize = self.histograms[..head]
-            .iter()
+        self.histograms
+            .drain(..head)
             .map(|(_, histogram)| histogram.heap_bytes())
-            .sum();
-        self.histogram_bytes = self.histogram_bytes.saturating_sub(dropped);
-        self.histograms.drain(..head);
+            .sum()
     }
 
     /// The resets inside the window holding `len` samples from `head`.
@@ -806,10 +793,12 @@ impl RangeEvaluator {
         let account = MemoryAccount::default();
         let allocator = account.allocator();
         let output = GridSeriesBuilder::try_new(output_schema.clone())?;
-        let fields = allocator.vec_with(input.fields.len(), |allocator| {
+        let mut fields = TrackVec::with_capacity_in(input.fields.len(), allocator);
+        fields.resize_with(input.fields.len(), || {
             FieldSamples::new(index_resets, allocator)
         });
-        let pending = PendingBatch::with_fields(fields.len(), fields.allocator());
+        let pending = PendingBatch::with_fields(fields.len(), allocator);
+        let row = TrackVec::with_capacity_in(input.fields.len(), allocator);
         account.publish();
         Ok(Self {
             grid,
@@ -824,7 +813,8 @@ impl RangeEvaluator {
             output_schema,
             series: None,
             fields,
-            row: Vec::with_capacity(input.fields.len()),
+            histogram_bytes: 0,
+            row,
             drops_metric_name: false,
             window_error: None,
             #[cfg(test)]
@@ -846,7 +836,8 @@ impl RangeEvaluator {
     pub fn with_raw_time_unit(mut self, unit: RawTimeUnit) -> Self {
         self.raw_time_unit = unit;
         for field in &mut self.fields {
-            field.windows = (!unit.is_whole_millis()).then(|| field.timestamps.allocator().vec());
+            field.windows =
+                (!unit.is_whole_millis()).then(|| TrackVec::new_in(*field.timestamps.allocator()));
         }
         self.account.publish();
         self
@@ -914,14 +905,10 @@ impl RangeEvaluator {
     /// the caller charges for the duration of a push.
     pub(crate) fn retained_bytes(&self) -> usize {
         let tracked = self.account.requested();
-        let histogram_payload: usize = self.fields.iter().map(|field| field.histogram_bytes).sum();
-        let row = self.row.capacity() * std::mem::size_of::<Option<GridSample>>();
         tracked
-            + histogram_payload
-            + row
+            + self.histogram_bytes
             + boxed_bytes(&self.row)
             + self.series.as_ref().map_or(0, SeriesState::identity_bytes)
-            + self.bulk_scratch.as_ref().map_or(0, BulkScratch::bytes)
             + (self.converted.0.capacity() + self.converted.1.capacity())
                 * std::mem::size_of::<i64>()
             + self.point_parameters.as_ref().map_or(0, |parameters| {
@@ -992,13 +979,10 @@ impl RangeEvaluator {
 
     /// Runs one synchronous operator call and publishes the deltas it left on this thread, `Err`
     /// included, so an account read from another thread sees the bytes the call retained or
-    /// released. The bulk scratch allocates through an account of its own.
+    /// released.
     fn publish_after<T>(&mut self, work: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         let result = work(self);
         self.account.publish();
-        if let Some(scratch) = &self.bulk_scratch {
-            scratch.account.publish();
-        }
         result
     }
 
@@ -1362,7 +1346,9 @@ impl RangeEvaluator {
             }
             return Ok(());
         }
-        let scratch = self.bulk_scratch.get_or_insert_with(BulkScratch::default);
+        let scratch = self
+            .bulk_scratch
+            .get_or_insert_with(|| BulkScratch::new(self.account.allocator()));
         let BulkScratch {
             timestamps: shifted,
             windows: kept_windows,
@@ -1402,7 +1388,7 @@ impl RangeEvaluator {
             }
             Some(stale) => {
                 if compacted.len() != columns.len() {
-                    compacted.resize_with(columns.len(), || shifted.allocator().vec());
+                    compacted.resize_with(columns.len(), || TrackVec::new_in(*shifted.allocator()));
                 }
                 for (retained, values) in compacted.iter_mut().zip(columns) {
                     retained.clear();
@@ -1492,9 +1478,9 @@ impl RangeEvaluator {
                         if !raw && h.reset_hint != CounterResetHint::Gauge {
                             h.reset_hint = CounterResetHint::Unknown;
                         }
-                        field.histogram_bytes =
-                            field.histogram_bytes.saturating_add(h.heap_bytes());
+                        let bytes = h.heap_bytes();
                         field.histograms.push((shifted, h));
+                        self.histogram_bytes = self.histogram_bytes.saturating_add(bytes);
                     }
                 }
             }
@@ -1754,7 +1740,9 @@ impl RangeEvaluator {
             }
             drains_samples |= field.head > 0;
             field.advance();
-            field.advance_histograms();
+            self.histogram_bytes = self
+                .histogram_bytes
+                .saturating_sub(field.advance_histograms());
         }
         // A drain shifts retained-array indices. Batch flushes do not, so they leave cursors valid.
         if drains_samples {
@@ -1802,7 +1790,7 @@ impl RowEvaluator<'_> {
         window_end: i64,
         eval_ts: i64,
         point: usize,
-        row: &mut Vec<Option<GridSample>>,
+        row: &mut TrackVec<Option<GridSample>>,
     ) -> Result<()> {
         row.clear();
         // A smoothed window also reads the samples after its end.
