@@ -131,6 +131,10 @@ impl State for ResolveColumnMetadata {
             // Update metrics.
             ctx.mut_metrics().resolve_column_metadata_result =
                 Some(ResolveColumnMetadataResult::Consistent);
+            // A partial reorder would make AbortOnConflict reject its own changes on recovery.
+            if matches!(self.strategy, ResolveStrategy::AbortOnConflict) {
+                return Ok(ReconcileRegions::new(column_metadatas, vec![]).into_next_state(ctx));
+            }
             return self.reconcile_regions(ctx, column_metadatas, vec![]);
         };
 

@@ -446,21 +446,26 @@ mod tests {
 
     use api::region::RegionResponse;
     use api::v1::SemanticType;
+    use api::v1::region::region_request::Body;
+    use api::v1::region::{SyncColumns, alter_request};
     use common_event_recorder::{EventTypeFilter, EventTypeFilterRef};
     use common_procedure::{
         ChildSubmissionOutcome, EventContext, EventTrigger, Procedure, ProcedureId, ProcedureState,
         RetryPhase,
     };
-    use common_procedure_test::MockContextProvider;
+    use common_procedure_test::{execute_procedure_until, new_test_procedure_context};
     use datatypes::prelude::ConcreteDataType;
     use datatypes::schema::ColumnSchema;
     use serde_json::{Value, json};
+    use store_api::metadata::RegionMetadata;
     use store_api::metric_engine_consts::TABLE_COLUMN_METADATA_EXTENSION_KEY;
     use store_api::storage::RegionId;
     use tokio::sync::mpsc;
 
     use super::*;
+    use crate::ddl::create_table::template::build_region_column_defs;
     use crate::ddl::test_util::datanode_handler::{DatanodeWatcher, PartialSuccessDatanodeHandler};
+    use crate::ddl::test_util::region_metadata::build_region_metadata;
     use crate::key::datanode_table::DatanodeTableKey;
     use crate::key::table_info::TableInfoValue;
     use crate::key::table_route::{PhysicalTableRouteValue, TableRouteValue};
@@ -468,6 +473,7 @@ mod tests {
     use crate::key::{DeserializedValueWithBytes, MetadataKey, MetadataValue};
     use crate::peer::Peer;
     use crate::reconciliation::reconcile_table::reconcile_regions::ReconcileRegions;
+    use crate::reconciliation::reconcile_table::resolve_column_metadata::ResolveColumnMetadata;
     use crate::reconciliation::utils::build_column_metadata_from_table_info;
     use crate::rpc::router::{Region, RegionRoute};
     use crate::rpc::store::PutRequest;
@@ -721,49 +727,137 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn abort_on_conflict_preserves_consistent_region_order() {
+        let (mut procedure, regions) =
+            procedure_with_reordered_tags(MITO_ENGINE, ResolveStrategy::AbortOnConflict).await;
+        procedure.state = Box::new(ResolveColumnMetadata::new(
+            procedure.context.persistent_ctx.resolve_strategy,
+            regions,
+        ));
+        procedure
+            .execute(&new_test_procedure_context())
+            .await
+            .unwrap();
+        assert_eq!(procedure.state.name(), "UpdateTableInfo");
+    }
+
+    #[tokio::test]
     async fn restored_reconciliation_refreshes_leader_capabilities() {
         for engine in [
             MITO_ENGINE,
             store_api::metric_engine_consts::METRIC_ENGINE_NAME,
         ] {
-            let mut procedure = test_procedure(false);
-            let mut info = new_test_table_info_with_name(42, "metrics");
-            info.meta.engine = engine.to_string();
-            info.meta.column_ids = vec![0, 1, 2];
-            let columns = build_column_metadata_from_table_info(
-                info.meta.schema.column_schemas(),
-                &info.meta.primary_key_indices,
-                &info.name_to_ids().unwrap(),
-            )
-            .unwrap();
-            procedure.context.persistent_ctx.table_info_value = Some(
-                DeserializedValueWithBytes::from_inner(TableInfoValue::new(info)),
-            );
-            procedure
-                .context
-                .volatile_ctx
-                .supports_sync_columns_primary_key = Some(true);
-            let meta = procedure.context.build_table_meta(&columns).unwrap();
-            let mut region = store_api::metadata::RegionMetadataBuilder::new(RegionId::new(42, 1));
-            for column in &columns[..2] {
-                region.push_column_metadata(column.clone());
-            }
-            region.primary_key(vec![0]);
-            let state =
-                ReconcileRegions::from_table_meta(columns, &meta, &[region.build().unwrap()])
-                    .unwrap();
-            procedure.state = Box::new(state);
-            let mut restored =
-                ReconcileTableProcedure::from_json(test_context(), &procedure.dump().unwrap())
-                    .unwrap();
-            let ctx = ProcedureContext {
-                procedure_id: ProcedureId::random(),
-                provider: Arc::new(MockContextProvider::default()),
-                event_context: None,
+            let (mut procedure, mut regions) =
+                procedure_with_reordered_tags(engine, ResolveStrategy::UseMetasrv).await;
+            // Only the second region has the uncommitted field.
+            let mut columns = regions[0].column_metadatas.clone();
+            columns.push(ColumnMetadata {
+                column_schema: ColumnSchema::new("extra", ConcreteDataType::int32_datatype(), true),
+                semantic_type: SemanticType::Field,
+                column_id: 3,
+            });
+            regions[1] = build_region_metadata(regions[1].region_id, &columns);
+            procedure.state = Box::new(ResolveColumnMetadata::new(
+                procedure.context.persistent_ctx.resolve_strategy,
+                regions.clone(),
+            ));
+            let ctx = new_test_procedure_context();
+            procedure.execute(&ctx).await.unwrap();
+            assert_eq!(procedure.state.name(), "ReconcileRegions");
+
+            // The new leader does not advertise explicit primary key support.
+            let expected = &regions[0].column_metadatas;
+            let column_defs = build_region_column_defs(expected).unwrap();
+            let synced = ColumnMetadata::encode_list(expected).unwrap();
+            let (tx, mut rx) = mpsc::channel(4);
+            let handler = DatanodeWatcher::new(tx).with_handler(move |_, request| {
+                if matches!(request.body, Some(Body::ListMetadata(_))) {
+                    return Ok(RegionResponse::from_metadata(
+                        serde_json::to_vec(&regions).unwrap(),
+                    ));
+                }
+                let mut response = RegionResponse::new(0);
+                response.extensions.insert(
+                    TABLE_COLUMN_METADATA_EXTENSION_KEY.to_string(),
+                    synced.clone(),
+                );
+                Ok(response)
+            });
+            let context = Context {
+                node_manager: Arc::new(MockDatanodeManager::new(handler)),
+                table_metadata_manager: procedure.context.table_metadata_manager.clone(),
+                cache_invalidator: procedure.context.cache_invalidator.clone(),
             };
+            let checkpoint = procedure.dump().unwrap();
+            let value: Value = serde_json::from_str(&checkpoint).unwrap();
+            assert!(value["state"].get("sync_columns").is_none());
+            assert!(
+                value["persistent_ctx"]
+                    .get("supports_sync_columns_primary_key")
+                    .is_none()
+            );
+            let mut restored = ReconcileTableProcedure::from_json(context, &checkpoint).unwrap();
             restored.execute(&ctx).await.unwrap();
             assert_eq!(restored.state.name(), ReconciliationStart.name());
+            execute_procedure_until(&mut restored, |p| p.state.name() == "UpdateTableInfo").await;
+            assert!(matches!(
+                rx.try_recv().unwrap().1.body,
+                Some(Body::ListMetadata(_))
+            ));
+            let Some(Body::Alter(request)) = rx.try_recv().unwrap().1.body else {
+                panic!("expected an alter request");
+            };
+            assert_eq!(request.region_id, RegionId::new(42, 2).as_u64());
+            assert_eq!(
+                request.kind,
+                Some(alter_request::Kind::SyncColumns(SyncColumns {
+                    column_defs,
+                    primary_key: vec![],
+                }))
+            );
+            assert!(rx.try_recv().is_err());
         }
+    }
+
+    async fn procedure_with_reordered_tags(
+        engine: &str,
+        strategy: ResolveStrategy,
+    ) -> (ReconcileTableProcedure, Vec<RegionMetadata>) {
+        let mut procedure = test_procedure(false);
+        procedure.context.persistent_ctx.resolve_strategy = strategy;
+        let mut info = new_test_table_info_with_name(42, "metrics");
+        info.meta.engine = engine.to_string();
+        info.meta.column_ids = vec![0, 1, 2];
+        info.meta.primary_key_indices = vec![2, 0];
+        info.meta.value_indices = vec![1];
+        let mut columns = build_column_metadata_from_table_info(
+            info.meta.schema.column_schemas(),
+            &info.meta.primary_key_indices,
+            &info.name_to_ids().unwrap(),
+        )
+        .unwrap();
+        // Regions store tags in key order, while the table keeps its original column order.
+        columns.swap(0, 2);
+        let regions = [1, 2].map(|i| build_region_metadata(RegionId::new(42, i), &columns));
+        let routes = regions
+            .iter()
+            .map(|region| RegionRoute {
+                region: Region::new_test(region.region_id),
+                leader_peer: Some(Peer::empty(1)),
+                ..Default::default()
+            })
+            .collect();
+        procedure
+            .context
+            .table_metadata_manager
+            .create_table_metadata(info, TableRouteValue::physical(routes), HashMap::new())
+            .await
+            .unwrap();
+        procedure
+            .context
+            .volatile_ctx
+            .supports_sync_columns_primary_key = Some(true);
+        (procedure, regions.into())
     }
 
     #[tokio::test]
@@ -821,11 +915,7 @@ mod tests {
         );
         procedure.state = Box::new(ReconcileRegions::new(column_metadatas, region_ids.to_vec()));
 
-        let procedure_ctx = ProcedureContext {
-            procedure_id: ProcedureId::random(),
-            provider: Arc::new(MockContextProvider::default()),
-            event_context: None,
-        };
+        let procedure_ctx = new_test_procedure_context();
         assert!(procedure.execute(&procedure_ctx).await.is_err());
 
         assert_eq!(
@@ -957,11 +1047,7 @@ mod tests {
             vec![region_id, migrated_region_id],
         ));
 
-        let procedure_ctx = ProcedureContext {
-            procedure_id: ProcedureId::random(),
-            provider: Arc::new(MockContextProvider::default()),
-            event_context: None,
-        };
+        let procedure_ctx = new_test_procedure_context();
         for _ in 0..4 {
             if procedure.execute(&procedure_ctx).await.unwrap().is_done() {
                 break;

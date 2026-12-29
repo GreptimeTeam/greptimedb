@@ -126,7 +126,7 @@ pub fn build_template_from_raw_table_info_for_physical_table(
     Ok(template)
 }
 
-/// Converts physical columns in schema order for region creation and reconciliation.
+/// Converts physical columns to region definitions in the supplied order.
 pub(crate) fn build_region_column_defs<'a>(
     column_metadatas: impl IntoIterator<Item = &'a ColumnMetadata>,
 ) -> Result<Vec<RegionColumnDef>> {

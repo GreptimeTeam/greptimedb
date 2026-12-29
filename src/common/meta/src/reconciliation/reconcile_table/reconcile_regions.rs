@@ -63,14 +63,9 @@ impl ReconcileRegions {
     ) -> Result<Self> {
         // Keep region comments intact. The catalog can have newer column comments.
         let mut ordered = column_metadatas.iter().collect::<Vec<_>>();
-        for column in &column_metadatas {
-            // Safety: the table schema was built from these columns.
-            let index = meta
-                .schema
-                .column_index_by_name(&column.column_schema.name)
-                .unwrap();
-            ordered[index] = column;
-        }
+        ordered.sort_unstable_by_key(|column| {
+            meta.schema.column_index_by_name(&column.column_schema.name)
+        });
         let primary_key = meta
             .primary_key_indices
             .iter()

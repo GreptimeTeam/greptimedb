@@ -508,11 +508,6 @@ async fn check_sync_columns_primary_key_order(flat_format: bool, explicit_primar
         assert_eq!(StatusCode::InvalidArguments, err.status_code());
         assert_sync_columns_readable(&engine, region_id, &metadata, &before).await;
 
-        let first = metadata.column_index_by_id(0).unwrap();
-        let second = metadata.column_index_by_id(3).unwrap();
-        if first < second {
-            columns.swap(first, second);
-        }
         metadata.primary_key.clone()
     } else {
         let tags = metadata.primary_key_columns().cloned().collect::<Vec<_>>();
