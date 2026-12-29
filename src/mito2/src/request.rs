@@ -28,7 +28,7 @@ use api::v1::{ColumnDataType, ColumnSchema, OpType, Rows, SemanticType, Value, W
 use common_telemetry::info;
 use common_time::Timestamp;
 use datatypes::arrow::array::{Array, ArrayRef, AsArray};
-use datatypes::arrow::datatypes::{DataType as ArrowDataType, Schema};
+use datatypes::arrow::datatypes::DataType as ArrowDataType;
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::prelude::{ConcreteDataType, DataType};
 use mito_codec::row_converter::sparse::{MAX_SPARSE_KEY_BYTES, SparsePrimaryKeyValidator};
@@ -58,13 +58,13 @@ use crate::compaction::{CompactionExecution, CompactionGuard, CompactionPickFini
 use crate::error::{
     CompactRegionSnafu, ComputeArrowSnafu, ConvertColumnDataTypeSnafu, CreateDefaultSnafu,
     EncodeSnafu, Error, FillDefaultSnafu, FlushRegionSnafu, InvalidPartitionExprSnafu,
-    InvalidRecordBatchSnafu, InvalidRequestSnafu, MissingPartitionExprSnafu, NewRecordBatchSnafu,
-    RecvSnafu, Result, UnexpectedSnafu,
+    InvalidRecordBatchSnafu, InvalidRequestSnafu, MissingPartitionExprSnafu, RecvSnafu, Result,
+    UnexpectedSnafu,
 };
 use crate::flush::FlushReason;
 use crate::manifest::action::{PendingTail, RegionEdit, TruncateKind};
 use crate::memtable::MemtableId;
-use crate::memtable::bulk::part::BulkPart;
+use crate::memtable::bulk::part::{BulkPart, replace_column};
 use crate::memtable::time_partition::fits_time_partition;
 use crate::metrics::COMPACTION_ELAPSED_TOTAL;
 use crate::region::catchup::TakeoverPrepared;
@@ -809,19 +809,7 @@ pub fn check_sparse_key_column(batch: RecordBatch) -> Result<RecordBatch> {
     let keys = datatypes::arrow::compute::cast(column, &primary_key_dictionary_type())
         .context(ComputeArrowSnafu)?;
     validate_sparse_dictionary(keys.as_ref())?;
-
-    let schema = batch.schema();
-    let mut fields = schema.fields().to_vec();
-    fields[index] = Arc::new(
-        fields[index]
-            .as_ref()
-            .clone()
-            .with_data_type(keys.data_type().clone()),
-    );
-    let mut columns = batch.columns().to_vec();
-    columns[index] = keys;
-    let schema = Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()));
-    RecordBatch::try_new(schema, columns).context(NewRecordBatchSnafu)
+    replace_column(&batch, index, keys)
 }
 
 /// Returns the Arrow type of a primary key dictionary in the memtables.
@@ -2192,8 +2180,11 @@ mod tests {
                 keys.data_type().clone(),
                 true,
             );
-            let batch =
-                RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![keys]).unwrap();
+            let batch = RecordBatch::try_new(
+                Arc::new(datatypes::arrow::datatypes::Schema::new(vec![field])),
+                vec![keys],
+            )
+            .unwrap();
             check_sparse_key_column(batch)
         };
         let sliced = dictionary(vec![Some(1), Some(0), Some(0), Some(2)]).slice(1, 2);

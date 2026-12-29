@@ -182,15 +182,26 @@ fn decode_sparse_key_dictionary(batch: &RecordBatch) -> Result<RecordBatch> {
     let ArrowDataType::Dictionary(_, value) = field.data_type() else {
         return Ok(batch.clone());
     };
-    let mut columns = batch.columns().to_vec();
-    columns[index] = arrow::compute::cast(&columns[index], value).context(ComputeArrowSnafu)?;
+    let keys = arrow::compute::cast(batch.column(index), value).context(ComputeArrowSnafu)?;
+    replace_column(batch, index, keys)
+}
+
+/// Returns `batch` with the column at `index` replaced by `column`, whose type the field takes.
+pub(crate) fn replace_column(
+    batch: &RecordBatch,
+    index: usize,
+    column: ArrayRef,
+) -> Result<RecordBatch> {
+    let schema = batch.schema();
     let mut fields = schema.fields().to_vec();
     fields[index] = Arc::new(
         fields[index]
             .as_ref()
             .clone()
-            .with_data_type(value.as_ref().clone()),
+            .with_data_type(column.data_type().clone()),
     );
+    let mut columns = batch.columns().to_vec();
+    columns[index] = column;
     let schema = Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()));
     RecordBatch::try_new(schema, columns).context(NewRecordBatchSnafu)
 }
