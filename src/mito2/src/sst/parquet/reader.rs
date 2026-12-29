@@ -283,19 +283,26 @@ fn selected_proven_offsets(
     len: usize,
     proven: usize,
 ) -> Vec<usize> {
-    let is_proven = |offset: usize| rows.contains((start + offset as u64) as u32);
     let mut offsets = Vec::with_capacity(proven);
+    let proven = rows
+        .range(start as u32..=(start + len as u64 - 1) as u32)
+        .map(|row| (u64::from(row) - start) as usize);
     let Some(row_selection) = row_selection else {
-        offsets.extend((0..len).filter(|&offset| is_proven(offset)));
+        offsets.extend(proven);
         return offsets;
     };
-    let mut position = 0;
-    for selector in row_selection.iter() {
-        if !selector.skip {
-            offsets.extend((position..position + selector.row_count).filter(|&o| is_proven(o)));
+    let mut selectors = row_selection.iter();
+    let (mut end, mut skip) = (0, true);
+    offsets.extend(proven.filter(|&offset| {
+        while offset >= end {
+            let Some(selector) = selectors.next() else {
+                return false;
+            };
+            end += selector.row_count;
+            skip = selector.skip;
         }
-        position += selector.row_count;
-    }
+        !skip
+    }));
     offsets
 }
 
@@ -2376,9 +2383,10 @@ impl RowGroupReaderBuilder {
     /// the time index can keep. A proven row strictly worse than the
     /// `fetch`-th best proven row of the selection is beaten by `fetch` rows
     /// that satisfy every filter, so it can't be among the first `fetch`.
-    /// Ties are kept for the other sort keys. Returns `None` to keep the
-    /// selection, or the narrowed selection with the memory its selectors
-    /// hold.
+    /// Ties are kept for the other sort keys. A row group with at most
+    /// `fetch` proven rows reads just them, as pruning may keep more. Returns
+    /// `None` to keep the selection, or the narrowed selection with the
+    /// memory its selectors hold.
     async fn select_time_topk(
         &self,
         topk: &TimeTopKRead,
@@ -2398,9 +2406,6 @@ impl RowGroupReaderBuilder {
             .rows
             .range_cardinality(start as u32..=(start + len - 1) as u32)
             as usize;
-        if proven <= selection.fetch {
-            return Ok(None);
-        }
         // Per proven row of the row group, the scratch space holds its offset,
         // time and sorted time, and the selection holds a skip and a select
         // for a fragmented selection, plus a trailing skip, in a buffer
@@ -2426,9 +2431,6 @@ impl RowGroupReaderBuilder {
             proven,
         );
         let count = offsets.len();
-        if count <= selection.fetch {
-            return Ok(None);
-        }
         let select = |offsets: &mut dyn Iterator<Item = usize>| {
             let mut offsets = offsets.peekable();
             let ranges = std::iter::from_fn(|| {
@@ -2442,6 +2444,9 @@ impl RowGroupReaderBuilder {
             RowSelection::from_consecutive_ranges(ranges, len as usize)
         };
         let candidates = select(&mut offsets.iter().copied());
+        if count <= selection.fetch {
+            return Ok(Some((candidates, selectors)));
+        }
         let mask = ProjectionMask::roots(
             self.parquet_meta.file_metadata().schema_descr(),
             [topk.time_index],
