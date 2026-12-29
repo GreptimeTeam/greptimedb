@@ -462,7 +462,10 @@ impl Accumulator for CountHashAccumulator {
 
 #[cfg(test)]
 mod tests {
-    use datatypes::arrow::array::{Array, BooleanArray, Int32Array, Int64Array};
+    use datatypes::arrow::array::{
+        Array, BooleanArray, DictionaryArray, Int32Array, Int64Array, StringArray,
+    };
+    use datatypes::arrow::datatypes::Int64Type;
 
     use super::*;
 
@@ -494,7 +497,7 @@ mod tests {
         ])) as ArrayRef;
         acc.update_batch(&[array])?;
         let result = acc.evaluate()?;
-        assert_eq!(result, ScalarValue::Int64(Some(4)));
+        assert_eq!(result, ScalarValue::Int64(Some(3)));
 
         // Test with empty data
         let mut acc = create_test_accumulator();
@@ -508,29 +511,51 @@ mod tests {
         let array = Arc::new(Int32Array::from(vec![None, None, None])) as ArrayRef;
         acc.update_batch(&[array])?;
         let result = acc.evaluate()?;
-        assert_eq!(result, ScalarValue::Int64(Some(1)));
+        assert_eq!(result, ScalarValue::Int64(Some(0)));
 
         Ok(())
     }
 
     #[test]
     fn test_count_hash_accumulator_typed_null_state_merge() -> Result<()> {
-        let typed_nulls = Arc::new(Int32Array::from(vec![None, None])) as ArrayRef;
+        let mut nulls = create_test_accumulator();
+        nulls.update_batch(&[Arc::new(Int32Array::from(vec![None, None])) as ArrayRef])?;
+        let null_state = nulls.state()?[0].to_array()?;
 
-        let mut fresh = create_test_accumulator();
-        fresh.update_batch(&[typed_nulls])?;
-        let fresh_state = fresh.state()?;
-        assert_eq!(fresh.evaluate()?, ScalarValue::Int64(Some(1)));
+        let mut merged = create_test_accumulator();
+        merged.merge_batch(&[ArrayRef::clone(&null_state)])?;
+        assert_eq!(merged.evaluate()?, ScalarValue::Int64(Some(0)));
 
-        let persisted_state = Arc::new(
-            SingleRowListArrayBuilder::new(Arc::new(UInt64Array::from(vec![0])) as ArrayRef)
-                .build_list_array(),
-        ) as ArrayRef;
-        let mut restored = create_test_accumulator();
-        restored.merge_batch(&[persisted_state])?;
+        merged.update_batch(&[Arc::new(Int32Array::from(vec![Some(1), None])) as ArrayRef])?;
+        merged.merge_batch(&[null_state])?;
+        assert_eq!(merged.evaluate()?, ScalarValue::Int64(Some(1)));
 
-        assert_eq!(restored.evaluate()?, fresh.evaluate()?);
-        assert_eq!(restored.state()?, fresh_state);
+        Ok(())
+    }
+
+    #[test]
+    fn test_count_hash_accumulators_agree_on_nulls() -> Result<()> {
+        // The last key is valid but points to a null dictionary value.
+        let dictionary = DictionaryArray::new(
+            Int32Array::from(vec![Some(0), Some(0), Some(1), None, Some(2)]),
+            Arc::new(StringArray::from(vec![Some("a"), Some("b"), None])),
+        );
+        let arrays = [
+            Arc::new(Int64Array::from(vec![Some(1), Some(1), Some(3), None])) as ArrayRef,
+            Arc::new(dictionary) as ArrayRef,
+        ];
+
+        for array in arrays {
+            let mut acc = create_test_accumulator();
+            acc.update_batch(&[ArrayRef::clone(&array)])?;
+            assert_eq!(acc.evaluate()?, ScalarValue::Int64(Some(2)));
+
+            let mut group_acc = create_test_group_accumulator();
+            let group_indices = vec![0; array.len()];
+            group_acc.update_batch(&[array], &group_indices, None, 1)?;
+            let result = group_acc.evaluate(EmitTo::All)?;
+            assert_eq!(result.as_primitive::<Int64Type>().value(0), 2);
+        }
 
         Ok(())
     }
