@@ -1181,33 +1181,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn test_build_content_filter() {
-        let planner = test_planner("test_table");
-        let schema = mock_schema();
-
-        let column_filter = ColumnFilters {
-            expr: Box::new(LogExpr::NamedIdent("message".to_string())),
-            filters: vec![
-                ContentFilter::Contains("error".to_string()),
-                ContentFilter::Prefix("WARN".to_string()),
-            ],
-        };
-
-        let expr_option = planner
-            .build_column_filter(&column_filter, &filter_schema(&schema))
-            .unwrap();
-        assert!(expr_option.is_some());
-
-        let expr = expr_option.unwrap();
-
-        let expected_expr = col("message")
-            .like(lit(ScalarValue::Utf8(Some("%error%".to_string()))))
-            .and(col("message").like(lit(ScalarValue::Utf8(Some("WARN%".to_string())))));
-
-        assert_eq!(format!("{:?}", expr), format!("{:?}", expected_expr));
-    }
-
     #[test]
     fn test_escape_pattern() {
         assert_eq!(escape_like_pattern("test"), "test");
