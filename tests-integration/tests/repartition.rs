@@ -983,7 +983,7 @@ async fn test_reconcile_split_preserves_column_order(#[case] metric: bool) {
 
     let (cluster, _guard) = repartition_cluster("reconcile_split").await;
     let fe = cluster.fe_instance();
-    let (source, new_id, next_alter) = if metric {
+    let (source, new_id) = if metric {
         execute_sql(
             fe,
             "CREATE TABLE phy (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING PRIMARY KEY)
@@ -997,11 +997,7 @@ async fn test_reconcile_split_preserves_column_order(#[case] metric: bool) {
             ENGINE=metric WITH (on_physical_table='phy')",
         )
         .await;
-        (
-            "host",
-            3,
-            "ALTER TABLE cpu ADD COLUMN dc STRING PRIMARY KEY",
-        )
+        ("host", 3)
     } else {
         execute_sql(fe, "CREATE TABLE phy (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING, rack STRING, PRIMARY KEY (rack, host))
             PARTITION ON COLUMNS (host) (host < 'm', host >= 'm')
@@ -1011,7 +1007,7 @@ async fn test_reconcile_split_preserves_column_order(#[case] metric: bool) {
             "INSERT INTO phy VALUES (1,1,'a','west'), (2,2,'d','north'), (3,3,'z','east')",
         )
         .await;
-        ("val", 4, "ALTER TABLE phy ADD COLUMN dc DOUBLE")
+        ("val", 4)
     };
 
     let id = get_table_id(&cluster.metasrv, "phy").await;
@@ -1072,24 +1068,51 @@ async fn test_reconcile_split_preserves_column_order(#[case] metric: bool) {
     .await
     .unwrap();
 
-    // Check the existing regions before Split can replace either of them.
-    for split in [false, true] {
-        if split {
-            execute_sql(fe, "ALTER TABLE phy SPLIT PARTITION (host < 'm') INTO (host < 'b', host >= 'b' AND host < 'm')").await;
-        }
+    let assert_region_order = async |count: usize, added_tags: &[&str]| {
         let current = routes().await;
-        assert_eq!(current.len(), if split { 3 } else { 2 });
-        for route in current {
+        assert_eq!(current.len(), count);
+        let mut columns = expected.column_metadatas.clone();
+        let mut primary_key = expected.primary_key.clone();
+        for (index, route) in current.into_iter().enumerate() {
             let actual = engine(route.leader_peer.unwrap().id)
                 .get_metadata(route.region.id)
                 .await
                 .unwrap();
-            assert_eq!(actual.primary_key, expected.primary_key);
-            assert_eq!(actual.column_metadatas, expected.column_metadatas);
+            // Use the first region's new tag IDs and require every region to agree.
+            if index == 0 {
+                for name in added_tags {
+                    let tag = actual.column_by_name(name).unwrap_or_else(|| {
+                        panic!("missing tag {name} in region {}", route.region.id)
+                    });
+                    primary_key.push(tag.column_id);
+                    columns.push(tag.clone());
+                }
+            }
+            assert_eq!(actual.primary_key, primary_key);
+            assert_eq!(actual.column_metadatas, columns);
         }
+    };
+    assert_region_order(2, &[]).await;
+    if metric {
+        execute_sql(fe, "ALTER TABLE cpu ADD COLUMN dc STRING PRIMARY KEY").await;
+        assert_region_order(2, &["dc"]).await;
     }
-    execute_sql(fe, next_alter).await;
-    if !metric {
+
+    execute_sql(fe, "ALTER TABLE phy SPLIT PARTITION (host < 'm') INTO (host < 'b', host >= 'b' AND host < 'm')").await;
+    if metric {
+        assert_region_order(3, &["dc"]).await;
+        execute_sql(
+            fe,
+            "CREATE TABLE disk (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING, rack STRING,
+             PRIMARY KEY (host, rack)) ENGINE=metric WITH (on_physical_table='phy')",
+        )
+        .await;
+        assert_region_order(3, &["dc", "rack"]).await;
+        execute_sql(fe, "ALTER TABLE cpu ADD COLUMN zone STRING PRIMARY KEY").await;
+        assert_region_order(3, &["dc", "rack", "zone"]).await;
+    } else {
+        assert_region_order(3, &[]).await;
+        execute_sql(fe, "ALTER TABLE phy ADD COLUMN dc DOUBLE").await;
         let output = execute_sql(fe, "SELECT host, rack, val FROM phy ORDER BY host").await;
         check_output_stream(output.data, "+------+-------+-----+\n| host | rack  | val |\n+------+-------+-----+\n| a    | west  | 1.0 |\n| d    | north | 2.0 |\n| z    | east  | 3.0 |\n+------+-------+-----+").await;
     }
