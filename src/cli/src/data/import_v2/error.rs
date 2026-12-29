@@ -29,6 +29,12 @@ pub enum Error {
     #[snafu(display("Invalid packed snapshot: {reason}"))]
     InvalidPackedSnapshot { reason: String },
 
+    #[snafu(display("Importing incremental snapshots (manifest version 3) is not supported"))]
+    IncrementalSnapshotUnsupported {
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Snapshot not found at '{}'", uri))]
     SnapshotNotFound {
         uri: String,
@@ -200,6 +206,7 @@ impl ErrorExt for Error {
             | Error::IncompleteSnapshot { .. }
             | Error::EmptyChunkManifest { .. }
             | Error::InvalidPackedSnapshot { .. }
+            | Error::IncrementalSnapshotUnsupported { .. }
             | Error::MissingChunkData { .. } => StatusCode::InvalidArguments,
             Error::ImportStatePathUnavailable { .. }
             | Error::ImportStateUnknownTask { .. }

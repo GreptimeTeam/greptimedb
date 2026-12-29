@@ -246,6 +246,9 @@ impl Import {
         manifest.validate_layout().map_err(|reason| {
             crate::data::import_v2::error::InvalidPackedSnapshotSnafu { reason }.build()
         })?;
+        if manifest.is_incremental() {
+            return crate::data::import_v2::error::IncrementalSnapshotUnsupportedSnafu.fail();
+        }
         let capabilities = if manifest.is_packed() {
             let capabilities = self
                 .database_client
@@ -899,6 +902,31 @@ mod tests {
         assert!(output.contains("public -> COPY DATABASE FROM"));
         assert!(output.contains("Target schema checks skipped"));
         assert_eq!(server.finish().await, ["POST /v1/sql HTTP/1.1"]);
+        assert!(!state.exists());
+    }
+
+    #[tokio::test]
+    async fn incremental_snapshot_is_rejected_before_any_request() {
+        use crate::data::export_v2::incremental::tests::{decode, sample_manifest};
+        use crate::data::import_v2::error::Error;
+
+        let server = RecordingServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state.json");
+        let mut import = import_against(
+            &server.address,
+            decode(&sample_manifest()).unwrap(),
+            vec![],
+            None,
+        );
+        import.state_path = Some(state.clone());
+
+        let error = import.run().await.unwrap_err();
+        assert!(
+            matches!(error, Error::IncrementalSnapshotUnsupported { .. }),
+            "{error:?}"
+        );
+        assert!(server.finish().await.is_empty());
         assert!(!state.exists());
     }
 

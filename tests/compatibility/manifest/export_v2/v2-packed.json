@@ -1,0 +1,33 @@
+{
+  "version": 2,
+  "data_layout": "metric-parquet-packs",
+  "snapshot_id": "445a7d5c-d81c-4243-beac-b41606face57",
+  "catalog": "greptime",
+  "schemas": [
+    "greptime_private",
+    "public"
+  ],
+  "time_range": {
+    "start": "2026-11-01T00:00:00Z",
+    "end": "2026-11-01T01:00:00Z"
+  },
+  "schema_only": false,
+  "format": "parquet",
+  "chunks": [
+    {
+      "id": 1,
+      "time_range": {
+        "start": "2026-11-01T00:00:00Z",
+        "end": "2026-11-01T01:00:00Z"
+      },
+      "status": "completed",
+      "files": [
+        "data/greptime_private/1/pack-index.json",
+        "data/public/1/pack-000000.bin",
+        "data/public/1/pack-index.json"
+      ]
+    }
+  ],
+  "created_at": "2026-12-25T04:23:29.655615Z",
+  "updated_at": "2026-12-25T04:23:29.749980Z"
+}
