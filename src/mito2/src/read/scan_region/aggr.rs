@@ -55,7 +55,7 @@ use crate::sst::index::fulltext_index::applier::{FulltextIndexApplierRef, is_nat
 use crate::sst::parquet::metadata::{
     extract_primary_key_range, extract_time_range, has_deduped_sst_marker, has_only_puts,
 };
-use crate::sst::parquet::reader::{ProvenRows, TimeTopKSelection};
+use crate::sst::parquet::reader::{ProvenRows, TermFileMetrics, TimeTopKSelection};
 
 /// Maximum SST footers missing from the decoded and compact memory caches
 /// that one metadata aggregation pass can fetch during planning.
@@ -86,6 +86,8 @@ pub(crate) struct StatisticsSplitPlan {
     pub(crate) uncounted_file_indices: Vec<usize>,
     /// Term selection of the residual scan, over the remaining files only.
     pub(crate) term_selection: Option<Box<TermSelectionPlan>>,
+    /// How native postings counted the term filters, if the scan has them.
+    pub(crate) term_count: Option<TermFileMetrics>,
 }
 
 /// Classifies sources once. Candidates whose footers are read verify physical
@@ -503,7 +505,7 @@ impl TimeTopKRows {
         })
     }
 
-    async fn select(&self, file: &FileHandle) -> FileSelection {
+    async fn select(&self, file: &FileHandle, metrics: &mut TermFileMetrics) -> FileSelection {
         let decision = match self.files.contains(&file.file_id().file_id()) {
             true => self.decision.decide(file).await,
             false => None,
@@ -514,6 +516,10 @@ impl TimeTopKRows {
                 footer_cache_miss: false,
             };
         };
+        match &decision.rows {
+            Some(rows) => metrics.record_proven(rows),
+            None => metrics.files_residual += 1,
+        }
         // A file with at most `fetch` proven rows has nothing to narrow, so it
         // keeps read-ahead and the lazy page index.
         let rows = decision
@@ -558,26 +564,41 @@ pub(crate) enum FileSelection {
 }
 
 impl FileRows {
-    pub(crate) async fn select(&self, file: &FileHandle) -> FileSelection {
+    /// Returns how to read `file`. Records a proven file only in the part
+    /// that reads its proven rows, and an undecided one only in the part that
+    /// scans it.
+    pub(crate) async fn select(
+        &self,
+        file: &FileHandle,
+        metrics: &mut TermFileMetrics,
+    ) -> FileSelection {
         match self {
             FileRows::Proven(decision) => match decision.decide(file).await {
                 Some(FileDecision {
                     rows: Some(rows),
                     footer_cache_miss,
-                }) => FileSelection::Read {
-                    rows: Some(ProvenRows::Exact(rows.clone())),
-                    footer_cache_miss: *footer_cache_miss,
-                },
+                }) => {
+                    metrics.record_proven(rows);
+                    FileSelection::Read {
+                        rows: Some(ProvenRows::Exact(rows.clone())),
+                        footer_cache_miss: *footer_cache_miss,
+                    }
+                }
                 _ => FileSelection::Skip,
             },
             FileRows::Residual(decision) => match decision.decide(file).await {
                 Some(FileDecision { rows: Some(_), .. }) => FileSelection::Skip,
-                decision => FileSelection::Read {
-                    rows: None,
-                    footer_cache_miss: decision.is_some_and(|d| d.footer_cache_miss),
-                },
+                decision => {
+                    if decision.is_some() {
+                        metrics.files_residual += 1;
+                    }
+                    FileSelection::Read {
+                        rows: None,
+                        footer_cache_miss: decision.is_some_and(|d| d.footer_cache_miss),
+                    }
+                }
             },
-            FileRows::TimeTopK(topk) => topk.select(file).await,
+            FileRows::TimeTopK(topk) => topk.select(file, metrics).await,
         }
     }
 }
@@ -703,6 +724,11 @@ fn resolve(
     Some(MetadataAggr::Split(StatisticsSplitPlan {
         stats,
         remaining_file_indices: classification.remaining,
+        term_count: split_only.then_some(TermFileMetrics {
+            files_proven: classification.exact.len(),
+            rows_proven: classification.exact_rows,
+            files_residual: classification.uncounted.len(),
+        }),
         uncounted_file_indices: classification.uncounted,
         term_selection: None,
     }))

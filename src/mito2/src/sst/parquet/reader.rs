@@ -1844,6 +1844,47 @@ pub(crate) struct ReaderFilterMetrics {
     pub(crate) pruner_prune_cost: Duration,
     /// Number of files pruned by their manifest time range or primary key range.
     pub(crate) files_manifest_pruned: usize,
+    /// How native postings decided the term filters of the files.
+    pub(crate) term_files: TermFileMetrics,
+}
+
+/// How the native postings of a scan's files decided its term filters.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct TermFileMetrics {
+    /// Files whose postings proved the rows matching the term filters.
+    pub(crate) files_proven: usize,
+    /// Rows those files proved.
+    pub(crate) rows_proven: usize,
+    /// Files whose postings couldn't decide the term filters, so their rows
+    /// are filtered by scanning their text.
+    pub(crate) files_residual: usize,
+}
+
+impl TermFileMetrics {
+    pub(crate) fn record_proven(&mut self, rows: &RoaringBitmap) {
+        self.files_proven += 1;
+        self.rows_proven += rows.len() as usize;
+    }
+
+    pub(crate) fn merge_from(&mut self, other: &TermFileMetrics) {
+        self.files_proven += other.files_proven;
+        self.rows_proven += other.rows_proven;
+        self.files_residual += other.files_residual;
+    }
+
+    /// Writes the non-zero counts as JSON fields.
+    pub(crate) fn fmt_fields(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        for (name, value) in [
+            ("term_files_proven", self.files_proven),
+            ("term_rows_proven", self.rows_proven),
+            ("term_files_residual", self.files_residual),
+        ] {
+            if value > 0 {
+                write!(f, ", \"{name}\":{value}")?;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl ReaderFilterMetrics {
@@ -1874,6 +1915,7 @@ impl ReaderFilterMetrics {
         self.pruner_cache_miss += other.pruner_cache_miss;
         self.pruner_prune_cost += other.pruner_prune_cost;
         self.files_manifest_pruned += other.files_manifest_pruned;
+        self.term_files.merge_from(&other.term_files);
 
         // Merge optional applier metrics
         if let Some(other_metrics) = &other.inverted_index_apply_metrics {

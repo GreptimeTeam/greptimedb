@@ -4141,7 +4141,9 @@ async fn test_metadata_aggr_counts_term_postings() {
         .clone();
     let topk_select = async |input: &ScanInput, file: &FileHandle| {
         let topk = TimeTopKRows::new(input, &topk_request).unwrap();
-        FileRows::TimeTopK(Arc::new(topk)).select(file).await
+        FileRows::TimeTopK(Arc::new(topk))
+            .select(file, &mut Default::default())
+            .await
     };
     input.files = vec![file.clone()];
     assert!(matches!(
