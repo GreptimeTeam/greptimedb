@@ -192,7 +192,9 @@ impl IndexResultCache {
         directory: Arc<OwnedDirectory>,
     ) {
         let retained = ENTRY_OVERHEAD
-            .saturating_add(size_of::<PathDirectoryKey>())
+            .saturating_add(
+                size_of::<PathDirectoryKey>() - size_of::<PuffinFileKey<RegionIndexId>>(),
+            )
             .saturating_add(key.file.estimated_size())
             .saturating_add(4 * size_of::<usize>())
             .saturating_add(directory.memory_usage());
