@@ -62,7 +62,7 @@ pub(crate) use scan_bounds::build_join_scan_bounds_query_scope;
 pub use scan_bounds::{
     DEFAULT_JOIN_SCAN_BOUNDS_MAX_CONCURRENT_PEERS, DEFAULT_JOIN_SCAN_BOUNDS_MAX_WORK_UNITS,
     DEFAULT_JOIN_SCAN_BOUNDS_TIMEOUT, ExtractedScanBoundsPlan, JoinScanBoundsOptions,
-    extract_scan_bounds_subplan, group_regions_by_peer_single_route,
+    bucket_scan_bounds_allowed, extract_scan_bounds_subplan, group_regions_by_peer_single_route,
     merge_all_or_nothing_region_bounds, query_context_has_read_fences,
     remote_plan_preserves_scan_upper_bound,
 };

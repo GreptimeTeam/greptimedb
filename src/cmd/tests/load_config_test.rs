@@ -1225,6 +1225,35 @@ fn test_load_time_range_join_chunk() {
 }
 
 #[test]
+fn test_load_group_key_bucket() {
+    let config = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(
+        config.path(),
+        "[query]\nexperimental_group_key_bucket = true\n",
+    )
+    .unwrap();
+
+    let datanode =
+        GreptimeOptions::<DatanodeOptions>::load_layered_options(config.path().to_str(), "")
+            .unwrap();
+    let frontend =
+        GreptimeOptions::<FrontendOptions>::load_layered_options(config.path().to_str(), "")
+            .unwrap();
+    let standalone =
+        GreptimeOptions::<StandaloneOptions>::load_layered_options(config.path().to_str(), "")
+            .unwrap();
+    for options in [
+        datanode.component.query,
+        frontend.component.query,
+        standalone.component.datanode_options().query,
+        standalone.component.frontend_options().query,
+    ] {
+        assert!(options.experimental_group_key_bucket);
+        assert!(!options.experimental_time_range_join_chunk);
+    }
+}
+
+#[test]
 fn test_load_removed_histogram_options() {
     for enabled in [false, true] {
         let config = tempfile::NamedTempFile::new().unwrap();

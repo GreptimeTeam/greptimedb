@@ -37,6 +37,7 @@ const QUERY_OPTIONS: &[(&str, &[&str])] = &[
     ("query.experimental_native_promql", &[]),
     ("query.experimental_slice_agg_cache", &[]),
     ("query.experimental_time_range_join_chunk", &[]),
+    ("query.experimental_group_key_bucket", &[]),
 ];
 
 /// DataFusion optimizer options accepted as query options. Each one is part of the public
@@ -157,17 +158,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn time_range_join_chunk_option_is_reported_and_parses_booleans() {
-        const OPTION: &str = "query.experimental_time_range_join_chunk";
-        assert!(reported_query_options().any(|reported| reported == OPTION));
-        assert_eq!(
-            Some((OPTION.to_string(), "true".to_string())),
-            parse_query_option(OPTION, "TRUE", MAX_PUBLIC_PARALLELISM).unwrap()
-        );
-        assert_eq!(
-            Some((OPTION.to_string(), "false".to_string())),
-            parse_query_option(OPTION, "false", MAX_PUBLIC_PARALLELISM).unwrap()
-        );
+    fn experimental_join_options_are_reported_and_parse_booleans() {
+        for option in [
+            "query.experimental_time_range_join_chunk",
+            "query.experimental_group_key_bucket",
+        ] {
+            assert!(reported_query_options().any(|reported| reported == option));
+            assert_eq!(
+                Some((option.to_string(), "true".to_string())),
+                parse_query_option(option, "TRUE", MAX_PUBLIC_PARALLELISM).unwrap()
+            );
+            assert_eq!(
+                Some((option.to_string(), "false".to_string())),
+                parse_query_option(option, "false", MAX_PUBLIC_PARALLELISM).unwrap()
+            );
+        }
     }
 
     #[test]

@@ -34,6 +34,8 @@
 //! finished and proved all its regions. Any unsupported shape keeps the original
 //! plan.
 
+pub(super) mod key_bucket;
+
 use std::sync::{Arc, Mutex, Weak};
 
 use arrow::datatypes::{DataType, SchemaRef};
@@ -45,12 +47,16 @@ use datafusion::config::ConfigOptions;
 use datafusion::datasource::DefaultTableSource;
 use datafusion::execution::TaskContext;
 use datafusion::physical_expr::expressions::{Column as PhysicalColumn, UnKnownColumn};
+use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_optimizer::sanity_checker::SanityCheckPlan;
+use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
+use datafusion::physical_plan::coop::CooperativeExec;
 use datafusion::physical_plan::joins::{HashJoinExec, HashJoinExecBuilder, PartitionMode};
 use datafusion::physical_plan::metrics::{
     ExecutionPlanMetricsSet, Metric, MetricBuilder, MetricValue, MetricsSet,
 };
+use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
@@ -61,7 +67,7 @@ use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, DFSchema, DataFusionError, Result as DfResult, internal_err};
 use datafusion_expr::{Expr, JoinType, LogicalPlan, TableScan, Volatility};
 use futures::StreamExt;
-use session::context::QueryContextRef;
+use session::context::QueryContext;
 use store_api::storage::ScanReadPolicy;
 use table::table::adapter::DfTableProviderAdapter;
 
@@ -89,7 +95,10 @@ macro_rules! reject_false {
 /// Returns `Some(true)` when the query asks for terminal region watermarks,
 /// `Some(false)` for an ordinary query, and `None` when Flow bounds or sink
 /// reads require the original plan.
-fn flow_watermark_guard(query_ctx: &QueryContextRef) -> Option<bool> {
+///
+/// Shared with the Frontend planning-time scan-bound admission, which admits
+/// `Some(true)` for bucket inputs only.
+pub(crate) fn flow_watermark_guard(query_ctx: &QueryContext) -> Option<bool> {
     match FlowQueryExtensions::parse_flow_extensions(&query_ctx.extensions()) {
         Err(_) => None,
         Ok(None) => Some(false),
@@ -281,9 +290,18 @@ struct RemoteSide {
     ts_index: usize,
     scan: TableScan,
     range: (i64, i64),
+    /// The first primary key the scan's table declares, named as in the table's schema.
+    first_primary_key: Option<String>,
 }
 
 fn find_join_candidate(plan: &Arc<dyn ExecutionPlan>) -> DfResult<Option<Arc<dyn ExecutionPlan>>> {
+    find_join_candidate_with_mode(plan, false)
+}
+
+fn find_join_candidate_with_mode(
+    plan: &Arc<dyn ExecutionPlan>,
+    allow_collect_left: bool,
+) -> DfResult<Option<Arc<dyn ExecutionPlan>>> {
     let mut candidate = None;
     let mut join_count = 0usize;
     let mut merge_scan_count = 0usize;
@@ -327,8 +345,21 @@ fn find_join_candidate(plan: &Arc<dyn ExecutionPlan>) -> DfResult<Option<Arc<dyn
     if *join.join_type() != JoinType::Inner {
         reject!("join_not_inner");
     }
-    if *join.partition_mode() != PartitionMode::Partitioned {
+    let collect_left = allow_collect_left && *join.partition_mode() == PartitionMode::CollectLeft;
+    if *join.partition_mode() != PartitionMode::Partitioned && !collect_left {
         reject!("join_not_partitioned");
+    }
+    if collect_left && candidate.output_partitioning().partition_count() != 1 {
+        reject!("join_collect_left_partitions");
+    }
+    if collect_left
+        && (join.null_aware
+            || join.on().iter().any(|(left, right)| {
+                resolve_plain_column(left, &join.left().schema()).is_none()
+                    || resolve_plain_column(right, &join.right().schema()).is_none()
+            }))
+    {
+        reject!("join_collect_left_on");
     }
     if join.filter().is_some() {
         reject!("join_filter");
@@ -343,15 +374,23 @@ fn find_join_candidate(plan: &Arc<dyn ExecutionPlan>) -> DfResult<Option<Arc<dyn
         reject!("join_output_ordering");
     }
     for child in candidate.children() {
-        if !child.is::<RepartitionExec>() {
+        if collect_left {
+            if !child.is::<CooperativeExec>() || child.output_partitioning().partition_count() != 1
+            {
+                reject!("join_child_not_single_cooperative");
+            }
+        } else if !child.is::<RepartitionExec>() {
             reject!("join_child_not_repartition");
         }
-        let repartition_children = child.children();
-        if repartition_children.len() != 1 {
+        let children = child.children();
+        if children.len() != 1 {
             reject!("join_repartition_children");
         }
-        if !repartition_children[0].is::<MergeScanExec>() {
+        if !children[0].is::<MergeScanExec>() {
             reject!("join_child_not_merge_scan");
+        }
+        if collect_left && children[0].output_partitioning().partition_count() != 1 {
+            reject!("join_merge_scan_partitions");
         }
     }
     Ok(Some(candidate))
@@ -474,6 +513,12 @@ fn analyze_remote_side(remote: &LogicalPlan) -> DfResult<Option<RemoteSide>> {
     let Some(ts_column) = table_schema.timestamp_column() else {
         reject!("remote_ts_column");
     };
+    let first_primary_key = info
+        .meta
+        .primary_key_indices
+        .first()
+        .and_then(|index| info.meta.schema.column_schemas().get(*index))
+        .map(|column| column.name.clone());
     let ts_name = ts_column.name.clone();
     let Some(ts_unit) = ts_column.data_type.as_timestamp().map(|value| value.unit()) else {
         reject!("remote_ts_unit");
@@ -503,6 +548,7 @@ fn analyze_remote_side(remote: &LogicalPlan) -> DfResult<Option<RemoteSide>> {
         ts_index,
         scan,
         range: (start, end),
+        first_primary_key,
     }))
 }
 
@@ -577,50 +623,52 @@ fn join_on_raw_time_index(
     Ok(true)
 }
 
-fn output_column_is_raw_ts(
-    plan: &LogicalPlan,
-    mut index: usize,
-    ts_name: &str,
-    ts_index: usize,
-) -> bool {
+/// Where a column of a remote plan comes from in that plan's table scan.
+struct ScanColumn {
+    /// Index of the column in the scan's projected schema.
+    index: usize,
+    /// Name of the column in the scan's projected schema.
+    name: String,
+}
+
+/// Follows output column `index` of a remote plan through its filters, aliases, projections, and
+/// aggregate group keys to the column of the one table scan that reads it.
+fn output_column_scan_column(plan: &LogicalPlan, mut index: usize) -> Option<ScanColumn> {
     let mut current = plan;
     loop {
         match current {
             LogicalPlan::TableScan(scan) => {
-                return index == ts_index
-                    && scan.projected_schema.as_arrow().field(index).name() == ts_name;
+                let field = scan.projected_schema.as_arrow().fields().get(index)?;
+                return Some(ScanColumn {
+                    index,
+                    name: field.name().clone(),
+                });
             }
             LogicalPlan::Filter(filter) => current = filter.input.as_ref(),
             LogicalPlan::SubqueryAlias(alias) => current = alias.input.as_ref(),
             LogicalPlan::Projection(projection) => {
-                let Some(expr) = projection.expr.get(index) else {
-                    return false;
-                };
-                let Some(column) = raw_column(expr) else {
-                    return false;
-                };
-                let Some(input_index) = resolve_column(projection.input.schema(), column) else {
-                    return false;
-                };
-                index = input_index;
+                let column = raw_column(projection.expr.get(index)?)?;
+                index = resolve_column(projection.input.schema(), column)?;
                 current = projection.input.as_ref();
             }
             LogicalPlan::Aggregate(aggregate) => {
-                let Some(expr) = aggregate.group_expr.get(index) else {
-                    return false;
-                };
-                let Some(column) = raw_column(expr) else {
-                    return false;
-                };
-                let Some(input_index) = resolve_column(aggregate.input.schema(), column) else {
-                    return false;
-                };
-                index = input_index;
+                let column = raw_column(aggregate.group_expr.get(index)?)?;
+                index = resolve_column(aggregate.input.schema(), column)?;
                 current = aggregate.input.as_ref();
             }
-            _ => return false,
+            _ => return None,
         }
     }
+}
+
+fn output_column_is_raw_ts(
+    plan: &LogicalPlan,
+    index: usize,
+    ts_name: &str,
+    ts_index: usize,
+) -> bool {
+    output_column_scan_column(plan, index)
+        .is_some_and(|column| column.index == ts_index && column.name == ts_name)
 }
 
 fn raw_column(expr: &Expr) -> Option<&Column> {
@@ -636,6 +684,312 @@ fn resolve_column(schema: &DFSchema, column: &Column) -> Option<usize> {
         .index_of_column(column)
         .ok()
         .or_else(|| schema.index_of_column_by_name(None, &column.name))
+}
+
+/// The first primary key both sides of a join match on and the final aggregation groups by.
+///
+/// Every row of a group that groups by that key has one value of it on both sides, because the join
+/// only emits rows whose two sides are equal on it. Filtering both remote sides by that value
+/// therefore keeps the group whole. The group may group by more than that key, but every key it is
+/// followed through must be a plain column or a deterministic expression: a group that follows the
+/// key only partly, or through anything that changes between rows, could end up split over buckets.
+struct JoinGroupKey {
+    /// The key column of the left join input.
+    left: RemoteKeyColumn,
+    /// The key column of the right join input.
+    right: RemoteKeyColumn,
+}
+
+/// A key column of one remote join side, followed from the side's join input to its table scan.
+struct RemoteKeyColumn {
+    /// Index of the column in the remote plan output, which is the side's join input.
+    output_index: usize,
+    /// Index of the column in the scan's projected schema.
+    scan_index: usize,
+    /// Type of the key's values in the scan's projected schema.
+    data_type: DataType,
+    /// The one table scan the column is read from.
+    scan: TableScan,
+}
+
+#[cfg(test)]
+impl RemoteKeyColumn {
+    /// Name of the key column in the scan's projected schema, for the tests that name the key.
+    fn scan_column(&self) -> &str {
+        self.scan
+            .projected_schema
+            .as_arrow()
+            .field(self.scan_index)
+            .name()
+            .as_str()
+    }
+}
+
+/// Proves that the final aggregation of `plan` groups by the first primary key both join sides
+/// match on, and returns the column of each remote side that carries that key.
+///
+/// The grouping keys are followed from the final or single-stage [`AggregateExec`] through any
+/// hash repartition and partial aggregation, the optional [`ProjectionExec`], the join output, and
+/// each remote plan's projections and aggregate group keys down to the one table scan it reads. One
+/// key proven to be the join's first primary key is enough; the other group keys may also be
+/// deterministic expressions, which cannot bucket the group but do not split it either. A plan
+/// outside that shape, or whose keys cannot be followed as plain columns, returns `None` so the
+/// caller keeps the original plan.
+fn find_join_group_key(plan: &Arc<dyn ExecutionPlan>) -> DfResult<Option<JoinGroupKey>> {
+    let Some(final_agg) = plan.downcast_ref::<AggregateExec>() else {
+        reject!("group_key_final_aggregate");
+    };
+    let single = *final_agg.mode() == AggregateMode::Single;
+    if (!single && *final_agg.mode() != AggregateMode::FinalPartitioned)
+        || final_agg.group_expr().is_empty()
+        || final_agg.limit_options().is_some()
+        || final_agg.filter_expr().iter().any(Option::is_some)
+        || (single
+            && (plan.output_partitioning().partition_count() != 1
+                || final_agg.input().output_partitioning().partition_count() != 1))
+    {
+        reject!("group_key_final_aggregate_shape");
+    }
+    if has_grouping_set(final_agg.group_expr()) {
+        reject!("group_key_final_grouping_set");
+    }
+    let partial_plan = if single {
+        Arc::clone(plan)
+    } else {
+        let repartition = Arc::clone(final_agg.input());
+        let Some(repartition_exec) = repartition.downcast_ref::<RepartitionExec>() else {
+            reject!("group_key_repartition");
+        };
+        if !matches!(repartition_exec.partitioning(), Partitioning::Hash(_, _)) {
+            reject!("group_key_repartition_hash");
+        }
+        Arc::clone(repartition_exec.input())
+    };
+    let Some(partial_agg) = partial_plan.downcast_ref::<AggregateExec>() else {
+        reject!("group_key_partial_aggregate");
+    };
+    if (!single && *partial_agg.mode() != AggregateMode::Partial)
+        || partial_agg.group_expr().is_empty()
+        || partial_agg.limit_options().is_some()
+        || partial_agg.filter_expr().iter().any(Option::is_some)
+    {
+        reject!("group_key_partial_aggregate_shape");
+    }
+    if has_grouping_set(partial_agg.group_expr()) {
+        reject!("group_key_partial_grouping_set");
+    }
+    let join_plan = Arc::clone(partial_agg.input());
+    let join_plan = match join_plan.downcast_ref::<ProjectionExec>() {
+        Some(projection) => Arc::clone(projection.input()),
+        None => Arc::clone(&join_plan),
+    };
+
+    let Some(candidate) = find_join_candidate_with_mode(plan, single)? else {
+        return Ok(None);
+    };
+    if !Arc::ptr_eq(&candidate, &join_plan) {
+        reject!("group_key_join_candidate");
+    }
+    let Some(join) = join_plan.downcast_ref::<HashJoinExec>() else {
+        reject!("group_key_join");
+    };
+    if single && *join.partition_mode() != PartitionMode::CollectLeft {
+        reject!("group_key_single_join_mode");
+    }
+    let Some((left_leaf, right_leaf)) = join_merge_scans(&candidate) else {
+        reject!("group_key_join_leaves");
+    };
+    let Some(left_merge) = left_leaf.downcast_ref::<MergeScanExec>() else {
+        reject!("group_key_left_leaf");
+    };
+    let Some(right_merge) = right_leaf.downcast_ref::<MergeScanExec>() else {
+        reject!("group_key_right_leaf");
+    };
+    let Some(left_side) = analyze_remote_side(left_merge.remote_input())? else {
+        return Ok(None);
+    };
+    let Some(right_side) = analyze_remote_side(right_merge.remote_input())? else {
+        return Ok(None);
+    };
+    if join.left().schema().fields() != left_side.remote_plan.schema().as_arrow().fields()
+        || join.right().schema().fields() != right_side.remote_plan.schema().as_arrow().fields()
+    {
+        reject!("group_key_side_schema");
+    }
+
+    let partial_input = Arc::clone(partial_agg.input());
+    let projection = partial_input.downcast_ref::<ProjectionExec>();
+    let mut group_columns = Vec::with_capacity(final_agg.group_expr().expr().len());
+    for (final_expr, _alias) in final_agg.group_expr().expr() {
+        let partial_expr = if single {
+            final_expr
+        } else {
+            if !is_plain_column(final_expr) {
+                if !physical_expr_is_deterministic(final_expr) {
+                    reject!("group_key_final_expression");
+                }
+                continue;
+            }
+            let Some(partial_index) = resolve_plain_column(final_expr, &partial_plan.schema())
+            else {
+                reject!("group_key_final_column");
+            };
+            let Some((partial_expr, _alias)) = partial_agg.group_expr().expr().get(partial_index)
+            else {
+                reject!("group_key_final_group_key");
+            };
+            partial_expr
+        };
+        if !is_plain_column(partial_expr) {
+            if !physical_expr_is_deterministic(partial_expr) {
+                reject!("group_key_partial_expression");
+            }
+            continue;
+        }
+        let Some(input_index) = resolve_plain_column(partial_expr, &partial_input.schema()) else {
+            reject!("group_key_partial_column");
+        };
+        let join_index = match projection {
+            Some(projection) => {
+                let Some(projected) = projection.expr().get(input_index) else {
+                    reject!("group_key_projection_columns");
+                };
+                if !is_plain_column(&projected.expr) {
+                    if !physical_expr_is_deterministic(&projected.expr) {
+                        reject!("group_key_projection_expression");
+                    }
+                    continue;
+                }
+                let Some(join_index) = resolve_plain_column(&projected.expr, &join_plan.schema())
+                else {
+                    reject!("group_key_projection_column");
+                };
+                join_index
+            }
+            None => input_index,
+        };
+        let Some(column) = join_output_column(join, join_index) else {
+            reject!("group_key_join_column");
+        };
+        group_columns.push(column);
+    }
+
+    let left_len = join.left().schema().fields().len();
+    let mut key_columns: Option<(RemoteKeyColumn, RemoteKeyColumn)> = None;
+    for (left_expr, right_expr) in join.on() {
+        let (Some(left_index), Some(right_index)) = (
+            resolve_plain_column(left_expr, &join.left().schema()),
+            resolve_plain_column(right_expr, &join.right().schema()),
+        ) else {
+            continue;
+        };
+        let (Some(left), Some(right)) = (
+            first_primary_key_column(&left_side, left_index),
+            first_primary_key_column(&right_side, right_index),
+        ) else {
+            continue;
+        };
+        let known = key_columns.as_ref().map(|(known_left, known_right)| {
+            known_left.output_index == left.output_index
+                && known_right.output_index == right.output_index
+        });
+        match known {
+            Some(true) => {}
+            Some(false) => reject!("group_key_primary_key_ambiguous"),
+            None => key_columns = Some((left, right)),
+        }
+    }
+    let Some((left, right)) = key_columns else {
+        reject!("group_key_primary_key");
+    };
+    if left.data_type != right.data_type {
+        reject!("group_key_type_mismatch");
+    }
+    if !group_columns.contains(&left.output_index)
+        && !group_columns.contains(&(left_len + right.output_index))
+    {
+        reject!("group_key_not_grouped");
+    }
+    Ok(Some(JoinGroupKey { left, right }))
+}
+
+/// The column of the join's `left ++ right` input that output column `index` refers to.
+fn join_output_column(join: &HashJoinExec, index: usize) -> Option<usize> {
+    match &join.projection {
+        Some(projection) => projection.get(index).copied(),
+        None => (index < join.schema().fields().len()).then_some(index),
+    }
+}
+
+/// The remote column that carries the side's first primary key, if `output_index` of the side is
+/// that key.
+fn first_primary_key_column(side: &RemoteSide, output_index: usize) -> Option<RemoteKeyColumn> {
+    let first_primary_key = side.first_primary_key.as_deref()?;
+    let column = output_column_scan_column(&side.remote_plan, output_index)?;
+    let scan_schema = side.scan.projected_schema.as_arrow();
+    if scan_schema.index_of(first_primary_key).ok()? != column.index {
+        return None;
+    }
+    let data_type = key_data_type(scan_schema.fields().get(column.index)?.data_type())?;
+    Some(RemoteKeyColumn {
+        output_index,
+        scan_index: column.index,
+        data_type,
+        scan: side.scan.clone(),
+    })
+}
+
+/// The key type a bucket filter can compare a value of, if `data_type` is one both sides can hold.
+///
+/// Scans expose primary-key strings dictionary encoded, and a bucket filter compares the values
+/// inside the dictionary, so a string dictionary is taken at its value type. No other dictionary
+/// carries a first primary key, and a dictionary of a dictionary is not a key.
+fn key_data_type(data_type: &DataType) -> Option<DataType> {
+    match data_type {
+        DataType::Dictionary(_, value) if **value == DataType::Utf8 => Some(DataType::Utf8),
+        DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64
+        | DataType::Utf8 => Some(data_type.clone()),
+        _ => None,
+    }
+}
+
+/// Whether the grouping uses grouping sets, rollup, or cube.
+fn has_grouping_set(group_by: &PhysicalGroupBy) -> bool {
+    group_by.has_grouping_set() || !group_by.null_expr().is_empty() || group_by.groups().len() > 1
+}
+
+/// Whether the expression is a plain column rather than a computation.
+fn is_plain_column(expr: &Arc<dyn PhysicalExpr>) -> bool {
+    expr.downcast_ref::<PhysicalColumn>().is_some()
+}
+
+/// The index `expr` names in `schema`, if it is a plain column that schema holds at that index.
+fn resolve_plain_column(expr: &Arc<dyn PhysicalExpr>, schema: &SchemaRef) -> Option<usize> {
+    let column = expr.downcast_ref::<PhysicalColumn>()?;
+    let field = schema.fields().get(column.index())?;
+    (field.name().as_str() == column.name()).then_some(column.index())
+}
+
+/// Whether every function in `expr` gives the same value for the same row wherever it runs.
+fn physical_expr_is_deterministic(expr: &Arc<dyn PhysicalExpr>) -> bool {
+    let mut deterministic = true;
+    let mut pending = vec![expr];
+    while let Some(current) = pending.pop() {
+        if let Some(function) = current.downcast_ref::<ScalarFunctionExpr>()
+            && function.fun().signature().volatility == Volatility::Volatile
+        {
+            deterministic = false;
+        }
+        pending.extend(current.children());
+    }
+    deterministic
 }
 
 fn join_segments(start: i64, end: i64, unit: TimeUnit) -> Option<Vec<(i64, i64)>> {
@@ -1175,6 +1529,19 @@ impl ChunkNodeMetrics {
             }
         }
     }
+
+    /// Folds figures another wrapper already summed for a node this template rebuilt into that node.
+    ///
+    /// A bucket that splits its range in time runs its join and the repartitions of its two inputs
+    /// inside the time-range wrapper, which reports them once it finished; the node this template
+    /// holds never ran, so this is where its figures come from.
+    fn fold_collected(&self, template_node: &Arc<dyn ExecutionPlan>, figures: &MetricsSet) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        merge_node(&mut state.finished, template_node, figures);
+    }
 }
 
 /// Folds the figures of a segment in when it ends, however it ends.
@@ -1255,8 +1622,9 @@ fn merge_metric(existing: &mut MetricValue, next: &MetricValue) {
     }
 }
 
-// Structural validation of a rebuilt join output only, never distribution equivalence.
-// `UnKnownColumn::eq` is intentionally false even for itself when a projection drops a hash key.
+// Structural validation of a rebuilt node output that only repeats the partitioning of its input —
+// a partitioned join's and a partial aggregation's — never distribution equivalence.
+// `UnKnownColumn::eq` is intentionally false even for itself when the output drops a hash key.
 fn same_join_output_partitioning(left: &Partitioning, right: &Partitioning) -> bool {
     if super::same_partitioning(left, right) {
         return true;
@@ -1557,6 +1925,8 @@ fn refresh_join_leaves(
 
 #[cfg(test)]
 mod tests {
+    mod key_execution;
+
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -1565,8 +1935,10 @@ mod tests {
     use datafusion::catalog::TableProvider;
     use datafusion::datasource::provider_as_source;
     use datafusion::execution::SessionStateBuilder;
+    use datafusion::functions_aggregate::expr_fn::sum;
     use datafusion::physical_expr::PhysicalExpr;
     use datafusion::physical_expr::expressions::Column as PhysicalColumn;
+    use datafusion::physical_expr::expressions::{BinaryExpr, lit};
     use datafusion::physical_plan::common::collect as collect_batches;
     use datafusion::physical_plan::displayable;
     use datafusion::physical_plan::execution_plan::{ExecutionPlanProperties, reset_plan_states};
@@ -1576,11 +1948,16 @@ mod tests {
     use datafusion::physical_plan::{
         ChildrenPropertiesMode, ExecutionPlan, Partitioning, ReplaceChildrenOptions,
     };
-    use datafusion_common::{Column, Result as DfResult, ScalarValue};
-    use datafusion_expr::{Expr, JoinType, LogicalPlan, LogicalPlanBuilder, Operator, binary_expr};
+    use datafusion_common::{Column, Result as DfResult, ScalarValue, TableReference};
+    use datafusion_expr::{
+        Expr, JoinType, LogicalPlan, LogicalPlanBuilder, Operator, ScalarUDF, binary_expr,
+    };
+    use datafusion_functions::datetime::date_bin::DateBinFunc;
+    use datafusion_functions::math::random;
     use datatypes::arrow::array::Int32Array;
     use datatypes::arrow::datatypes::{
-        DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema,
+        DataType as ArrowDataType, Field as ArrowField, IntervalMonthDayNano,
+        Schema as ArrowSchema, TimeUnit as ArrowTimeUnit,
     };
     use datatypes::arrow::record_batch::RecordBatch as ArrowRecordBatch;
     use datatypes::data_type::ConcreteDataType;
@@ -2236,6 +2613,607 @@ mod tests {
         assert!(guardless.start_bucket(0));
         assert!(!guardless.finish_bucket(0, true, &left, &right));
         assert!(!guardless.proved);
+    }
+
+    const GROUP_KEY_HOST_INDEX: usize = 1;
+
+    fn plain_column(name: &str, index: usize) -> Arc<dyn PhysicalExpr> {
+        Arc::new(PhysicalColumn::new(name, index))
+    }
+
+    fn group_key_table_provider() -> Arc<DfTableProviderAdapter> {
+        group_key_table_provider_with(ConcreteDataType::int64_datatype())
+    }
+
+    fn group_key_table_provider_with(host_type: ConcreteDataType) -> Arc<DfTableProviderAdapter> {
+        let column_schemas = vec![
+            ColumnSchema::new(
+                "ts",
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                false,
+            )
+            .with_time_index(true),
+            ColumnSchema::new("host", host_type, false),
+            ColumnSchema::new("v", ConcreteDataType::int64_datatype(), true),
+        ];
+        let schema = SchemaBuilder::try_from_columns(column_schemas)
+            .unwrap()
+            .build()
+            .unwrap();
+        let meta = TableMeta {
+            schema: Arc::new(schema),
+            primary_key_indices: vec![GROUP_KEY_HOST_INDEX],
+            value_indices: vec![2],
+            engine: MITO2_ENGINE.to_string(),
+            next_column_id: 3,
+            options: Default::default(),
+            created_on: Default::default(),
+            updated_on: Default::default(),
+            partition_key_indices: vec![],
+            column_ids: vec![0, 1, 2],
+        };
+        let info = TableInfoBuilder::new("t", meta)
+            .table_id(1024)
+            .table_version(0)
+            .catalog_name("greptime")
+            .schema_name("public")
+            .table_type(TableType::Base)
+            .build()
+            .unwrap();
+        let table: TableRef = Arc::new(Table::new(
+            Arc::new(info),
+            FilterPushDownType::Inexact,
+            Arc::new(PlanningOnlySource),
+        ));
+        Arc::new(DfTableProviderAdapter::new(table))
+    }
+
+    fn group_key_remote_plan(provider: &Arc<DfTableProviderAdapter>, alias: &str) -> LogicalPlan {
+        let source = provider_as_source(Arc::clone(provider) as Arc<dyn TableProvider>);
+        let ts = Expr::Column(Column::from_name("ts"));
+        let filters = vec![
+            binary_expr(
+                ts.clone(),
+                Operator::GtEq,
+                Expr::Literal(ScalarValue::TimestampMillisecond(Some(0), None), None),
+            ),
+            binary_expr(
+                ts,
+                Operator::Lt,
+                Expr::Literal(
+                    ScalarValue::TimestampMillisecond(Some(FULL_SPAN_MS), None),
+                    None,
+                ),
+            ),
+        ];
+        LogicalPlanBuilder::scan_with_filters(alias, source, Some(vec![0, 1, 2]), filters)
+            .unwrap()
+            .build()
+            .unwrap()
+    }
+
+    fn group_key_join_on() -> Vec<(Arc<dyn PhysicalExpr>, Arc<dyn PhysicalExpr>)> {
+        vec![
+            (plain_column("ts", 0), plain_column("ts", 0)),
+            (
+                plain_column("host", GROUP_KEY_HOST_INDEX),
+                plain_column("host", GROUP_KEY_HOST_INDEX),
+            ),
+        ]
+    }
+
+    /// `date_bin(300s, ts)`, a computed key that no bucket can split.
+    fn binned_ts(column_index: usize) -> Arc<dyn PhysicalExpr> {
+        let stride = ScalarValue::IntervalMonthDayNano(Some(IntervalMonthDayNano::new(
+            0,
+            0,
+            300 * 1_000_000_000,
+        )));
+        let return_field = Arc::new(ArrowField::new(
+            "binned",
+            ArrowDataType::Timestamp(ArrowTimeUnit::Millisecond, None),
+            false,
+        ));
+        Arc::new(ScalarFunctionExpr::new(
+            "date_bin",
+            Arc::new(ScalarUDF::new_from_impl(DateBinFunc::new())),
+            vec![
+                lit(stride),
+                plain_column("ts", column_index),
+                lit(ScalarValue::TimestampMillisecond(Some(0), None)),
+            ],
+            return_field,
+            Arc::new(ConfigOptions::default()),
+        ))
+    }
+
+    fn group_key_plan(
+        provider: &Arc<DfTableProviderAdapter>,
+        query_ctx: &QueryContextRef,
+        on: Vec<(Arc<dyn PhysicalExpr>, Arc<dyn PhysicalExpr>)>,
+        join_projection: Option<Vec<usize>>,
+        projection: Option<Vec<(Arc<dyn PhysicalExpr>, String)>>,
+        group_by: PhysicalGroupBy,
+    ) -> Arc<dyn ExecutionPlan> {
+        let left_leaf = merge_scan(group_key_remote_plan(provider, "l"), query_ctx);
+        let right_leaf = merge_scan(group_key_remote_plan(provider, "r"), query_ctx);
+        let left = hash_repartition(left_leaf, "host", 2);
+        let right = hash_repartition(right_leaf, "host", 2);
+        let join = HashJoinExecBuilder::new(left, right, on, JoinType::Inner)
+            .with_partition_mode(PartitionMode::Partitioned)
+            .with_projection(join_projection)
+            .build_exec()
+            .unwrap();
+        let aggregate_input: Arc<dyn ExecutionPlan> = match projection {
+            Some(exprs) => Arc::new(ProjectionExec::try_new(exprs, join).unwrap()),
+            None => join,
+        };
+        let partial = Arc::new(
+            AggregateExec::try_new(
+                AggregateMode::Partial,
+                group_by,
+                vec![],
+                vec![],
+                Arc::clone(&aggregate_input),
+                aggregate_input.schema(),
+            )
+            .unwrap(),
+        );
+        let partial_plan: Arc<dyn ExecutionPlan> = Arc::clone(&partial) as Arc<dyn ExecutionPlan>;
+        let group_name = partial.schema().field(0).name().clone();
+        let repartition: Arc<dyn ExecutionPlan> = Arc::new(
+            RepartitionExec::try_new(
+                Arc::clone(&partial_plan),
+                Partitioning::Hash(vec![plain_column(&group_name, 0)], 2),
+            )
+            .unwrap(),
+        );
+        let final_group_by = PhysicalGroupBy::new_single(
+            partial
+                .group_expr()
+                .expr()
+                .iter()
+                .enumerate()
+                .map(|(index, (_expr, alias))| (plain_column(alias, index), alias.clone()))
+                .collect::<Vec<_>>(),
+        );
+        Arc::new(
+            AggregateExec::try_new(
+                AggregateMode::FinalPartitioned,
+                final_group_by,
+                vec![],
+                vec![],
+                Arc::clone(&repartition),
+                repartition.schema(),
+            )
+            .unwrap(),
+        ) as Arc<dyn ExecutionPlan>
+    }
+
+    fn find_group_key(plan: &Arc<dyn ExecutionPlan>) -> Option<JoinGroupKey> {
+        find_join_group_key(plan).unwrap()
+    }
+
+    #[test]
+    fn finds_the_first_primary_key_both_sides_join_and_group_on() {
+        let provider = group_key_table_provider();
+        let query_ctx = QueryContext::arc();
+        let plan = group_key_plan(
+            &provider,
+            &query_ctx,
+            group_key_join_on(),
+            None,
+            None,
+            PhysicalGroupBy::new_single(vec![(
+                plain_column("host", GROUP_KEY_HOST_INDEX),
+                "host".to_string(),
+            )]),
+        );
+
+        let key = find_group_key(&plan).expect("the grouping follows the join key");
+
+        assert_eq!(key.left.output_index, GROUP_KEY_HOST_INDEX);
+        assert_eq!(key.left.scan_index, GROUP_KEY_HOST_INDEX);
+        assert_eq!(key.left.scan_column(), "host");
+        assert_eq!(key.left.data_type, ArrowDataType::Int64);
+        assert_eq!(key.left.scan.table_name, TableReference::bare("l"));
+        assert_eq!(key.right.output_index, GROUP_KEY_HOST_INDEX);
+        assert_eq!(key.right.scan_index, GROUP_KEY_HOST_INDEX);
+        assert_eq!(key.right.scan_column(), "host");
+        assert_eq!(key.right.scan.table_name, TableReference::bare("r"));
+    }
+
+    #[test]
+    fn follows_the_key_through_a_renaming_projection() {
+        let provider = group_key_table_provider();
+        let query_ctx = QueryContext::arc();
+        let plan = group_key_plan(
+            &provider,
+            &query_ctx,
+            group_key_join_on(),
+            None,
+            Some(vec![(
+                plain_column("host", GROUP_KEY_HOST_INDEX),
+                "host_l".to_string(),
+            )]),
+            PhysicalGroupBy::new_single(vec![(plain_column("host_l", 0), "host".to_string())]),
+        );
+
+        let key = find_group_key(&plan).expect("the renamed column still carries the key");
+
+        assert_eq!(key.left.scan_column(), "host");
+        assert_eq!(key.left.scan_index, GROUP_KEY_HOST_INDEX);
+        assert_eq!(key.right.scan_column(), "host");
+    }
+
+    #[test]
+    fn follows_the_key_through_a_reordered_projection() {
+        let provider = group_key_table_provider();
+        let query_ctx = QueryContext::arc();
+        let plan = group_key_plan(
+            &provider,
+            &query_ctx,
+            group_key_join_on(),
+            None,
+            Some(vec![
+                (plain_column("v", 2), "v".to_string()),
+                (
+                    plain_column("host", GROUP_KEY_HOST_INDEX),
+                    "host".to_string(),
+                ),
+            ]),
+            PhysicalGroupBy::new_single(vec![
+                (plain_column("host", 1), "host".to_string()),
+                (plain_column("v", 0), "v".to_string()),
+            ]),
+        );
+
+        let key = find_group_key(&plan).expect("the reordered projection still carries the key");
+
+        assert_eq!(key.left.scan_column(), "host");
+        assert_eq!(key.left.scan_index, GROUP_KEY_HOST_INDEX);
+        assert_eq!(key.right.scan_index, GROUP_KEY_HOST_INDEX);
+    }
+
+    #[test]
+    fn takes_a_join_projection_key_from_the_side_it_names() {
+        let provider = group_key_table_provider();
+        let query_ctx = QueryContext::arc();
+        let plan = group_key_plan(
+            &provider,
+            &query_ctx,
+            group_key_join_on(),
+            Some(vec![4, 1]),
+            None,
+            PhysicalGroupBy::new_single(vec![(plain_column("host", 0), "host".to_string())]),
+        );
+
+        let key = find_group_key(&plan).expect("the right side column is the key");
+
+        assert_eq!(key.left.output_index, GROUP_KEY_HOST_INDEX);
+        assert_eq!(key.left.scan.table_name, TableReference::bare("l"));
+        assert_eq!(key.right.output_index, GROUP_KEY_HOST_INDEX);
+        assert_eq!(key.right.scan.table_name, TableReference::bare("r"));
+    }
+
+    #[test]
+    fn groups_by_a_computed_key_next_to_the_primary_key() {
+        let provider = group_key_table_provider();
+        let query_ctx = QueryContext::arc();
+        let plan = group_key_plan(
+            &provider,
+            &query_ctx,
+            group_key_join_on(),
+            None,
+            None,
+            PhysicalGroupBy::new_single(vec![
+                (binned_ts(0), "binned".to_string()),
+                (
+                    plain_column("host", GROUP_KEY_HOST_INDEX),
+                    "host".to_string(),
+                ),
+            ]),
+        );
+
+        let key = find_group_key(&plan).expect("the binned key does not stop the bucket key");
+
+        assert_eq!(key.left.scan_column(), "host");
+        assert_eq!(key.left.scan_index, GROUP_KEY_HOST_INDEX);
+        assert_eq!(key.right.scan_index, GROUP_KEY_HOST_INDEX);
+    }
+
+    #[test]
+    fn rejects_a_grouping_that_only_computes_its_keys() {
+        let provider = group_key_table_provider();
+        let query_ctx = QueryContext::arc();
+        let plan = group_key_plan(
+            &provider,
+            &query_ctx,
+            group_key_join_on(),
+            None,
+            None,
+            PhysicalGroupBy::new_single(vec![(binned_ts(0), "binned".to_string())]),
+        );
+
+        assert!(find_group_key(&plan).is_none());
+    }
+
+    #[test]
+    fn finds_a_utf8_first_primary_key() {
+        let provider = group_key_table_provider_with(ConcreteDataType::string_datatype());
+        let query_ctx = QueryContext::arc();
+        let plan = group_key_plan(
+            &provider,
+            &query_ctx,
+            group_key_join_on(),
+            None,
+            None,
+            PhysicalGroupBy::new_single(vec![(
+                plain_column("host", GROUP_KEY_HOST_INDEX),
+                "host".to_string(),
+            )]),
+        );
+
+        let key = find_group_key(&plan).expect("a Utf8 key buckets too");
+
+        assert_eq!(key.left.data_type, ArrowDataType::Utf8);
+        assert_eq!(key.left.scan_column(), "host");
+        assert_eq!(key.right.data_type, ArrowDataType::Utf8);
+        assert_eq!(key.right.scan.table_name, TableReference::bare("r"));
+    }
+
+    #[test]
+    fn accepts_only_key_types_a_bucket_can_compare() {
+        for supported in [
+            ArrowDataType::Int8,
+            ArrowDataType::Int16,
+            ArrowDataType::Int32,
+            ArrowDataType::Int64,
+            ArrowDataType::UInt8,
+            ArrowDataType::UInt16,
+            ArrowDataType::UInt32,
+            ArrowDataType::UInt64,
+            ArrowDataType::Utf8,
+        ] {
+            assert_eq!(
+                key_data_type(&supported),
+                Some(supported.clone()),
+                "{supported}"
+            );
+        }
+        for refused in [
+            ArrowDataType::Float64,
+            ArrowDataType::Boolean,
+            ArrowDataType::LargeUtf8,
+            ArrowDataType::Timestamp(ArrowTimeUnit::Millisecond, None),
+        ] {
+            assert_eq!(key_data_type(&refused), None, "{refused}");
+        }
+    }
+
+    #[test]
+    fn accepts_only_a_utf8_dictionary_encoded_key() {
+        let dictionary = |value: ArrowDataType| {
+            ArrowDataType::Dictionary(Box::new(ArrowDataType::UInt32), Box::new(value))
+        };
+
+        assert_eq!(
+            key_data_type(&dictionary(ArrowDataType::Utf8)),
+            Some(ArrowDataType::Utf8)
+        );
+        for refused in [
+            dictionary(ArrowDataType::LargeUtf8),
+            dictionary(ArrowDataType::Utf8View),
+            dictionary(ArrowDataType::Int64),
+            dictionary(ArrowDataType::Boolean),
+            dictionary(dictionary(ArrowDataType::Utf8)),
+        ] {
+            assert_eq!(key_data_type(&refused), None, "{refused}");
+        }
+    }
+
+    #[test]
+    fn follows_the_key_through_a_remote_pre_aggregation() {
+        let provider = group_key_table_provider();
+        let aggregate = LogicalPlanBuilder::from(group_key_remote_plan(&provider, "l"))
+            .aggregate(
+                vec![
+                    Expr::Column(Column::from_name("host")),
+                    Expr::Column(Column::from_name("ts")),
+                ],
+                vec![sum(Expr::Column(Column::from_name("v")))],
+            )
+            .unwrap();
+        let total = aggregate.schema().field(2).name().clone();
+        let remote = aggregate
+            .project(vec![
+                Expr::Column(Column::from_name("ts")),
+                Expr::Column(Column::from_name("host")).alias("host_key"),
+                Expr::Column(Column::from_name(total)),
+            ])
+            .unwrap()
+            .build()
+            .unwrap();
+        let side = analyze_remote_side(&remote)
+            .unwrap()
+            .expect("a pre-aggregated remote plan stays linear");
+
+        let ts = output_column_scan_column(&remote, 0).expect("ts is read from the scan");
+        assert_eq!((ts.index, ts.name.as_str()), (0, "ts"));
+        let host = output_column_scan_column(&remote, 1).expect("host is grouped from the scan");
+        assert_eq!(
+            (host.index, host.name.as_str()),
+            (GROUP_KEY_HOST_INDEX, "host")
+        );
+        assert!(output_column_scan_column(&remote, 2).is_none());
+
+        assert!(first_primary_key_column(&side, 0).is_none());
+        let key = first_primary_key_column(&side, 1).expect("the grouped host is the first key");
+        assert_eq!(key.scan_index, GROUP_KEY_HOST_INDEX);
+        assert_eq!(key.scan_column(), "host");
+        assert_eq!(key.output_index, 1);
+        assert_eq!(key.data_type, ArrowDataType::Int64);
+        assert_eq!(key.scan.table_name, TableReference::bare("l"));
+        assert!(first_primary_key_column(&side, 2).is_none());
+    }
+
+    #[test]
+    fn rejects_a_grouping_keyed_by_a_column_that_is_not_the_primary_key() {
+        let provider = group_key_table_provider();
+        let query_ctx = QueryContext::arc();
+        let plan = group_key_plan(
+            &provider,
+            &query_ctx,
+            group_key_join_on(),
+            None,
+            None,
+            PhysicalGroupBy::new_single(vec![(plain_column("v", 2), "v".to_string())]),
+        );
+
+        assert!(find_group_key(&plan).is_none());
+    }
+
+    #[test]
+    fn rejects_a_grouping_that_leaves_the_primary_key_out() {
+        let provider = group_key_table_provider();
+        let query_ctx = QueryContext::arc();
+        let plan = group_key_plan(
+            &provider,
+            &query_ctx,
+            group_key_join_on(),
+            None,
+            None,
+            PhysicalGroupBy::new_single(vec![(plain_column("ts", 0), "ts".to_string())]),
+        );
+
+        assert!(find_group_key(&plan).is_none());
+    }
+
+    #[test]
+    fn rejects_a_join_that_does_not_match_the_primary_key() {
+        let provider = group_key_table_provider();
+        let query_ctx = QueryContext::arc();
+        let plan = group_key_plan(
+            &provider,
+            &query_ctx,
+            vec![(plain_column("ts", 0), plain_column("ts", 0))],
+            None,
+            None,
+            PhysicalGroupBy::new_single(vec![(
+                plain_column("host", GROUP_KEY_HOST_INDEX),
+                "host".to_string(),
+            )]),
+        );
+
+        assert!(find_group_key(&plan).is_none());
+    }
+
+    #[test]
+    fn rejects_a_partial_grouping_that_uses_grouping_sets() {
+        let provider = group_key_table_provider();
+        let query_ctx = QueryContext::arc();
+        let group_by = PhysicalGroupBy::new(
+            vec![
+                (
+                    plain_column("host", GROUP_KEY_HOST_INDEX),
+                    "host".to_string(),
+                ),
+                (plain_column("v", 2), "v".to_string()),
+            ],
+            vec![
+                (lit(ScalarValue::Int64(None)), "host".to_string()),
+                (lit(ScalarValue::Int64(None)), "v".to_string()),
+            ],
+            vec![vec![false, true], vec![true, false], vec![false, false]],
+            true,
+        );
+        let plan = group_key_plan(
+            &provider,
+            &query_ctx,
+            group_key_join_on(),
+            None,
+            None,
+            group_by,
+        );
+
+        assert!(find_group_key(&plan).is_none());
+    }
+
+    #[test]
+    fn resolves_only_plain_columns_that_name_their_own_index() {
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("ts", ArrowDataType::Int64, false),
+            ArrowField::new("host", ArrowDataType::Int64, false),
+        ]));
+
+        assert_eq!(
+            resolve_plain_column(&plain_column("host", 1), &schema),
+            Some(1)
+        );
+        assert_eq!(
+            resolve_plain_column(&plain_column("host", 0), &schema),
+            None
+        );
+        assert_eq!(resolve_plain_column(&plain_column("v", 1), &schema), None);
+        assert_eq!(
+            resolve_plain_column(&plain_column("host", 2), &schema),
+            None
+        );
+        let expression = Arc::new(BinaryExpr::new(
+            plain_column("host", 1),
+            Operator::Plus,
+            lit(ScalarValue::Int64(Some(1))),
+        )) as Arc<dyn PhysicalExpr>;
+        assert_eq!(resolve_plain_column(&expression, &schema), None);
+    }
+
+    #[test]
+    fn refuses_only_grouping_expressions_that_vary_between_rows() {
+        assert!(physical_expr_is_deterministic(&binned_ts(0)));
+        let offset = Arc::new(BinaryExpr::new(
+            plain_column("v", 2),
+            Operator::Plus,
+            lit(ScalarValue::Int64(Some(1))),
+        )) as Arc<dyn PhysicalExpr>;
+        assert!(physical_expr_is_deterministic(&offset));
+        let volatile = Arc::new(ScalarFunctionExpr::new(
+            "random",
+            random(),
+            vec![],
+            Arc::new(ArrowField::new("random", ArrowDataType::Float64, false)),
+            Arc::new(ConfigOptions::default()),
+        )) as Arc<dyn PhysicalExpr>;
+        assert!(!physical_expr_is_deterministic(&volatile));
+    }
+
+    #[test]
+    fn refuses_group_bys_that_use_grouping_sets() {
+        let exprs = vec![(
+            plain_column("host", GROUP_KEY_HOST_INDEX),
+            "host".to_string(),
+        )];
+
+        assert!(!has_grouping_set(&PhysicalGroupBy::new_single(
+            exprs.clone()
+        )));
+        assert!(has_grouping_set(&PhysicalGroupBy::new(
+            exprs.clone(),
+            vec![(lit(ScalarValue::Int64(None)), "host".to_string())],
+            vec![vec![false]],
+            true,
+        )));
+        assert!(has_grouping_set(&PhysicalGroupBy::new(
+            exprs.clone(),
+            vec![],
+            vec![vec![false], vec![false]],
+            false,
+        )));
+        assert!(has_grouping_set(&PhysicalGroupBy::new(
+            exprs,
+            vec![(lit(ScalarValue::Int64(None)), "host".to_string())],
+            vec![vec![false]],
+            false,
+        )));
     }
 
     #[test]

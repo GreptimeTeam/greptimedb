@@ -445,25 +445,30 @@ impl ExtensionPlanner for DistExtensionPlanner {
             .config()
             .get_extension()
             .unwrap_or_else(QueryContext::arc);
-        let resolved_scan_bounds = if let Some(scope) = session_state
+        let scope = session_state
             .config()
-            .get_extension::<JoinScanBoundsQueryScope>()
-        {
-            let occurrence_key = occurrence_key_for_node(node, merge_scan);
-            resolve_occurrence_scan_bounds(
-                &scope,
-                occurrence_key,
-                input_plan,
-                route_plan.table_info.as_ref(),
-                route_plan.physical_table_id,
-                route_plan.physical_table_route.as_ref(),
-                &regions,
-                &query_ctx,
-                &self.region_query_handler,
-            )
-            .await
-        } else {
-            None
+            .get_extension::<JoinScanBoundsQueryScope>();
+        let (resolved_scan_bounds, bucket_plan_input) = match scope {
+            Some(scope) => {
+                let occurrence_key = occurrence_key_for_node(node, merge_scan);
+                match resolve_occurrence_scan_bounds(
+                    &scope,
+                    occurrence_key,
+                    input_plan,
+                    route_plan.table_info.as_ref(),
+                    route_plan.physical_table_id,
+                    route_plan.physical_table_route.as_ref(),
+                    &regions,
+                    &query_ctx,
+                    &self.region_query_handler,
+                )
+                .await
+                {
+                    Some(resolved) => (resolved.bounds, resolved.bucket),
+                    None => (None, None),
+                }
+            }
+            None => (None, None),
         };
         // A source that merges label sets does so above this merge scan, where every region's
         // answer arrives; a region running that merge too would buffer its whole answer and
@@ -496,7 +501,8 @@ impl ExtensionPlanner for DistExtensionPlanner {
         )?
         .with_raw_series_disjoint(series_disjoint)?
         .with_route_layout(route_plan.route_layout)
-        .with_resolved_scan_bounds(resolved_scan_bounds);
+        .with_resolved_scan_bounds(resolved_scan_bounds)
+        .with_bucket_plan_input(bucket_plan_input);
         let merge_scan_plan = Arc::new(merge_scan_plan) as Arc<dyn ExecutionPlan>;
         match label_set_source {
             Some(source) => source.merged_by_label_set(merge_scan_plan).map(Some),

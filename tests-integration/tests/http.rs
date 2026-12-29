@@ -5555,6 +5555,7 @@ experimental_native_promql = false
 experimental_slice_agg_cache = false
 experimental_slice_agg_cache_idle_timeout = "1h"
 experimental_time_range_join_chunk = false
+experimental_group_key_bucket = false
 remote_allowed_hosts = []
 allow_server_credentials = true
 

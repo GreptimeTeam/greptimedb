@@ -92,8 +92,11 @@ use crate::metrics::{
 use crate::optimizer::expr_depth;
 use crate::optimizer::time_range_chunk::chunked_node_metrics;
 use crate::options::FLOW_ID;
-use crate::options::{FLOW_MAX_MEMORY_BYTES, ScheduledTimeExtension, scan_read_policy};
+use crate::options::{
+    FLOW_MAX_MEMORY_BYTES, ScheduledTimeExtension, TimeRangeChunkOptions, scan_read_policy,
+};
 use crate::physical_wrapper::PhysicalPlanWrapperRef;
+use crate::plan;
 use crate::planner::{DfLogicalPlanner, LogicalPlanner};
 use crate::query_engine::bounded_memory_pool;
 use crate::query_engine::{DescribeResult, QueryEngineContext, QueryEngineState};
@@ -249,6 +252,17 @@ fn has_json2_boundary_schema(schema: &DFSchemaRef) -> bool {
 pub struct DatafusionQueryEngine {
     state: Arc<QueryEngineState>,
     plugins: Plugins,
+}
+
+/// The table a statement writes, carried into the planning of the input it reads.
+#[derive(Debug, Clone, Copy)]
+enum WriteTarget {
+    /// An `INSERT` into a plain Mito base table, the only target whose identity proves that a read
+    /// of another table cannot touch the rows being written.
+    Insert(TableId),
+    /// A `DELETE`, whose input reads the rows it deletes, or an `INSERT` into a table whose engine
+    /// or type cannot be confirmed: no read of the input is proven to leave the target alone.
+    SelfRead,
 }
 
 impl DatafusionQueryEngine {
@@ -915,6 +929,49 @@ impl DatafusionQueryEngine {
         Ok(physical_plan)
     }
 
+    /// Turns the time-range chunking and the join-key bucketing of `plan` off when the statement
+    /// writes a table its input may read: both derive chunks of a read from the regions of a table,
+    /// so chunking the table the statement writes back into would race that write.
+    ///
+    /// The plan is walked only for an `INSERT` into a known target and only when a switch is on;
+    /// a plain query has no target.
+    fn restrict_bucket_source_planning(
+        ctx: &mut QueryEngineContext,
+        write_target: Option<WriteTarget>,
+        plan: &LogicalPlan,
+    ) {
+        let Some(write_target) = write_target else {
+            return;
+        };
+        let chunk_options = ctx
+            .state()
+            .config_options()
+            .extensions
+            .get::<TimeRangeChunkOptions>()
+            .copied();
+        let Some(chunk_options) = chunk_options else {
+            return;
+        };
+        if !chunk_options.join && !chunk_options.bucket_plan_admitted() {
+            return;
+        }
+        let reads_other_tables = match write_target {
+            WriteTarget::Insert(table_id) => plan::reads_provably_other_tables(plan, table_id),
+            WriteTarget::SelfRead => false,
+        };
+        if reads_other_tables {
+            return;
+        }
+        ctx.config_mut()
+            .options_mut()
+            .extensions
+            .insert(TimeRangeChunkOptions {
+                join: false,
+                group_key_bucket: false,
+                bucket_budget_bytes: None,
+            });
+    }
+
     /// Executes `plan` as a stream of record batches.
     ///
     /// The query is retried once with the original plan when its broadcast materialization fails
@@ -922,11 +979,15 @@ impl DatafusionQueryEngine {
     /// error. The retry is safe for every statement that reaches this method, `INSERT ... SELECT`
     /// and `DELETE` included: `exec_dml_statement` writes nothing before it reads the first batch,
     /// and the retry only happens before one.
+    ///
+    /// `write_target` is the table of the statement whose input `plan` is, for an `INSERT` that
+    /// reads the rows it writes.
     #[tracing::instrument(skip_all)]
     async fn exec_query_plan(
         &self,
         plan: LogicalPlan,
         query_ctx: QueryContextRef,
+        write_target: Option<WriteTarget>,
     ) -> Result<Output> {
         let mut ctx = self.engine_context(query_ctx)?;
         let query_ctx = ctx.query_ctx();
@@ -937,6 +998,7 @@ impl DatafusionQueryEngine {
         } else {
             plan
         };
+        Self::restrict_bucket_source_planning(&mut ctx, write_target, &plan);
 
         let physical_plan = self.plan_query(&mut ctx, &plan).await?;
         let stream = self.execute_stream(&ctx, &physical_plan)?;
@@ -990,8 +1052,13 @@ impl DatafusionQueryEngine {
         let table_name = dml.table_name.resolve(default_catalog, default_schema);
         let table = self.find_table(&table_name, &query_ctx).await?;
 
+        let write_target = if matches!(dml.op, WriteOp::Insert(_)) {
+            plan::mito_base_table_id(&table).map_or(WriteTarget::SelfRead, WriteTarget::Insert)
+        } else {
+            WriteTarget::SelfRead
+        };
         let Output { data, meta } = self
-            .exec_query_plan((*dml.input).clone(), query_ctx.clone())
+            .exec_query_plan((*dml.input).clone(), query_ctx.clone(), Some(write_target))
             .await?;
         let mut stream = match data {
             OutputData::RecordBatches(batches) => batches.as_stream(),
@@ -1471,6 +1538,13 @@ impl BroadcastFallback {
             }
 
             let mut ctx = engine.engine_context(Arc::new(query_ctx))?;
+            // The retry replans a query whose first plan already failed; the statement that writes a
+            // table is not known here, so neither chunking switch is planned for it.
+            DatafusionQueryEngine::restrict_bucket_source_planning(
+                &mut ctx,
+                Some(WriteTarget::SelfRead),
+                &plan,
+            );
             let physical_plan = engine.plan_query(&mut ctx, &plan).await?;
             engine.execute_stream(&ctx, &physical_plan)
         }
@@ -1664,7 +1738,7 @@ impl QueryEngine for DatafusionQueryEngine {
     async fn execute(&self, plan: LogicalPlan, query_ctx: QueryContextRef) -> Result<Output> {
         match plan {
             LogicalPlan::Dml(dml) => self.exec_dml_statement(dml, query_ctx).await,
-            _ => self.exec_query_plan(plan, query_ctx).await,
+            _ => self.exec_query_plan(plan, query_ctx, None).await,
         }
     }
 
@@ -4951,7 +5025,7 @@ mod tests {
 
         let (checks_before, walks_before) = (checks(), walks());
         engine
-            .exec_query_plan(one_row_plan(), QueryContext::arc())
+            .exec_query_plan(one_row_plan(), QueryContext::arc(), None)
             .await
             .expect("the query runs");
 
@@ -4973,13 +5047,109 @@ mod tests {
             .set_experimental_dist_join(true);
         let checks_before = checks();
         engine
-            .exec_query_plan(one_row_plan(), Arc::new(opted_in))
+            .exec_query_plan(one_row_plan(), Arc::new(opted_in), None)
             .await
             .expect("the query runs");
         assert!(
             checks() > checks_before,
             "an opted-in query is checked for a broadcast fallback"
         );
+    }
+
+    /// `INSERT ... SELECT` keeps its time-range chunking and join-key bucketing only while its
+    /// input provably reads another table; a write over its own input, or a statement whose target
+    /// cannot be confirmed, keeps neither.
+    #[test]
+    fn test_bucket_source_inputs_follow_the_write_target() {
+        let engine = broadcast_fallback_engine();
+        let mut ctx = engine.engine_context(QueryContext::arc()).unwrap();
+        let chunk_options = |ctx: &QueryEngineContext| {
+            ctx.state()
+                .config_options()
+                .extensions
+                .get::<TimeRangeChunkOptions>()
+                .map(|options| {
+                    (
+                        options.join,
+                        options.group_key_bucket,
+                        options.bucket_plan_admitted(),
+                    )
+                })
+        };
+        let enable = |ctx: &mut QueryEngineContext, join: bool, bucket: bool| {
+            ctx.config_mut()
+                .options_mut()
+                .extensions
+                .insert(TimeRangeChunkOptions {
+                    join,
+                    group_key_bucket: bucket,
+                    bucket_budget_bytes: bucket.then_some(1),
+                });
+        };
+        let insert_into_probe = Some(WriteTarget::Insert(PROBE_TABLE_ID));
+        let other = dist_join_test_scan("build", BUILD_TABLE_ID, "build");
+        let self_read = dist_join_test_scan("probe", PROBE_TABLE_ID, "probe");
+
+        // A plain query has no write target, and a default (off) context is left untouched.
+        DatafusionQueryEngine::restrict_bucket_source_planning(&mut ctx, None, &self_read);
+        DatafusionQueryEngine::restrict_bucket_source_planning(
+            &mut ctx,
+            insert_into_probe,
+            &self_read,
+        );
+        assert_eq!(Some((false, false, false)), chunk_options(&ctx));
+
+        // Join-key bucketing alone keeps a write over another table admitted ...
+        enable(&mut ctx, false, true);
+        DatafusionQueryEngine::restrict_bucket_source_planning(&mut ctx, insert_into_probe, &other);
+        assert_eq!(Some((false, true, true)), chunk_options(&ctx));
+
+        // ... but is disabled when the input reads the table being written.
+        DatafusionQueryEngine::restrict_bucket_source_planning(
+            &mut ctx,
+            insert_into_probe,
+            &self_read,
+        );
+        assert_eq!(Some((false, false, false)), chunk_options(&ctx));
+
+        // Time-range chunking alone still keeps a write over another table chunked ...
+        enable(&mut ctx, true, false);
+        DatafusionQueryEngine::restrict_bucket_source_planning(&mut ctx, insert_into_probe, &other);
+        assert_eq!(Some((true, false, false)), chunk_options(&ctx));
+
+        // ... but loses it when the input reads the table being written.
+        DatafusionQueryEngine::restrict_bucket_source_planning(
+            &mut ctx,
+            insert_into_probe,
+            &self_read,
+        );
+        assert_eq!(Some((false, false, false)), chunk_options(&ctx));
+
+        // A plain query is left alone even with both switches on ...
+        enable(&mut ctx, true, true);
+        DatafusionQueryEngine::restrict_bucket_source_planning(&mut ctx, None, &self_read);
+        assert_eq!(Some((true, true, true)), chunk_options(&ctx));
+
+        // ... and a write that provably reads another table keeps both ...
+        DatafusionQueryEngine::restrict_bucket_source_planning(&mut ctx, insert_into_probe, &other);
+        assert_eq!(Some((true, true, true)), chunk_options(&ctx));
+
+        // ... loses both when the input reads the table being written ...
+        DatafusionQueryEngine::restrict_bucket_source_planning(
+            &mut ctx,
+            insert_into_probe,
+            &self_read,
+        );
+        assert_eq!(Some((false, false, false)), chunk_options(&ctx));
+
+        // ... and never has either for a statement whose target is unconfirmed.
+        enable(&mut ctx, true, true);
+        DatafusionQueryEngine::restrict_bucket_source_planning(
+            &mut ctx,
+            Some(WriteTarget::SelfRead),
+            &other,
+        );
+        assert_eq!(Some((false, false, false)), chunk_options(&ctx));
     }
 
     /// A plan without a broadcast stage is never walked for async UDFs: the walk copies the
@@ -5009,7 +5179,9 @@ mod tests {
         let walks = || ASYNC_UDF_WALKS.with(|walks| walks.get());
         let before = walks();
         let engine = broadcast_fallback_engine();
-        let result = engine.exec_query_plan(plan, QueryContext::arc()).await;
+        let result = engine
+            .exec_query_plan(plan, QueryContext::arc(), None)
+            .await;
 
         assert_eq!(
             before,

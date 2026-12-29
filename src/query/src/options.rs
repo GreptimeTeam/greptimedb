@@ -193,6 +193,9 @@ pub struct QueryOptions {
     /// Experimental: enables time-range chunking for joins locally on this node. A per-request
     /// `query.experimental_time_range_join_chunk` option overrides it. Default: `false`.
     pub experimental_time_range_join_chunk: bool,
+    /// Experimental: enables join-key bucketing for joins locally on this node. A per-request
+    /// `query.experimental_group_key_bucket` option overrides it. Default: `false`.
+    pub experimental_group_key_bucket: bool,
     /// Hosts that object stores built from SQL statements (`COPY`, `COPY DATABASE`,
     /// `EXPORT/IMPORT DATABASE` and external tables) may connect to. Empty means no restriction.
     pub remote_allowed_hosts: Vec<String>,
@@ -224,6 +227,7 @@ impl Default for QueryOptions {
             experimental_slice_agg_cache_slice_width: None,
             experimental_slice_agg_cache_idle_timeout: Duration::from_secs(3600),
             experimental_time_range_join_chunk: false,
+            experimental_group_key_bucket: false,
             remote_allowed_hosts: Vec::new(),
             allow_server_credentials: true,
         }
@@ -670,12 +674,26 @@ impl ExtensionOptions for SliceAggCacheExtension {
     }
 }
 
-/// Whether the query chunks time-range joins locally: the per-request
-/// `query.experimental_time_range_join_chunk` option resolved over its
-/// [`QueryOptions`] default.
+/// Whether the query chunks joins locally by time range and splits them into join-key buckets:
+/// the per-request `query.experimental_time_range_join_chunk` and
+/// `query.experimental_group_key_bucket` options resolved over their [`QueryOptions`] defaults.
+/// The two switches keep their own bits.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TimeRangeChunkOptions {
     pub(crate) join: bool,
+    pub(crate) group_key_bucket: bool,
+    /// The finite planning budget the frontend enforces for this query, in bytes: the tighter of
+    /// the engine's query memory pool and the pool the session runs against. `None` when neither
+    /// pool reports a positive finite limit.
+    pub(crate) bucket_budget_bytes: Option<usize>,
+}
+
+impl TimeRangeChunkOptions {
+    /// Whether the query admits bucket-source planning: the join-key bucket switch is on and a
+    /// finite planning budget is known, so the bucket inputs can be sized against it.
+    pub(crate) fn bucket_plan_admitted(&self) -> bool {
+        self.group_key_bucket && self.bucket_budget_bytes.is_some()
+    }
 }
 
 impl ConfigExtension for TimeRangeChunkOptions {
@@ -702,11 +720,18 @@ impl ExtensionOptions for TimeRangeChunkOptions {
     }
 
     fn entries(&self) -> Vec<ConfigEntry> {
-        vec![ConfigEntry {
-            key: "join".to_string(),
-            value: Some(self.join.to_string()),
-            description: "Whether time-range joins are chunked",
-        }]
+        vec![
+            ConfigEntry {
+                key: "join".to_string(),
+                value: Some(self.join.to_string()),
+                description: "Whether time-range joins are chunked",
+            },
+            ConfigEntry {
+                key: "group_key_bucket".to_string(),
+                value: Some(self.group_key_bucket.to_string()),
+                description: "Whether joins are chunked into join-key buckets",
+            },
+        ]
     }
 }
 

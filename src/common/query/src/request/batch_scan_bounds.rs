@@ -18,16 +18,19 @@ use std::time::{Duration, Instant};
 use api::v1::SemanticType;
 use api::v1::region::RegionRequestHeader;
 use bytes::Bytes;
+use datafusion_common::ScalarValue;
 use datafusion_execution::TaskContext;
 use datafusion_expr::Expr;
 use datafusion_proto::logical_plan::DefaultLogicalExtensionCodec;
 use datafusion_proto::logical_plan::from_proto::parse_expr;
 use datafusion_proto::logical_plan::to_proto::serialize_expr;
 use datafusion_proto::protobuf::LogicalExprNode;
-use datatypes::arrow::datatypes::{Field, Schema as ArrowSchema};
+use datatypes::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
 use datatypes::arrow::ipc::{convert, writer};
-use prost::Message;
-use store_api::region_engine::{ExpectedScanColumn, RegionScanBounds, ScanColumnBinding};
+use prost::{Message, Oneof};
+use store_api::region_engine::{
+    ExpectedScanColumn, FirstKeyRange, RegionScanBounds, ScanColumnBinding,
+};
 use store_api::storage::{RegionId, TableId};
 
 /// Current wire version for Flight `GetFlightInfo` batch scan-bounds payloads.
@@ -37,6 +40,7 @@ const MAX_FLIGHT_SCAN_BOUNDS_REGIONS: usize = 4096;
 const MAX_FLIGHT_SCAN_BOUNDS_SCHEMA_BYTES: usize = 128 * 1024;
 const MAX_FLIGHT_SCAN_BOUNDS_FILTERS: usize = 256;
 const MAX_FLIGHT_SCAN_BOUNDS_EXPR_BYTES: usize = 16 * 1024;
+const MAX_FLIGHT_SCAN_BOUNDS_FIRST_KEY_BYTES: usize = 1024;
 
 /// In-memory request to inspect conservative pruning-only scan upper bounds for a batch of
 /// regions on one datanode sharing the same scan predicates and column bindings.
@@ -52,6 +56,8 @@ pub struct BatchScanBoundsRequest {
     pub expected_columns: Arc<[ExpectedScanColumn]>,
     /// Static top-level conjunction of base-table scan predicates (`ScanRequest.filters`).
     pub filters: Arc<[Expr]>,
+    /// Optional physical column ID whose [`FirstKeyRange`] the caller wants, if present.
+    pub first_key_column_id: Option<u32>,
     /// Monotonic planning deadline in the local process clock.
     pub deadline: Instant,
     /// Optional cap on metadata work units allocated to this peer batch.
@@ -105,6 +111,7 @@ impl BatchScanBoundsRequest {
             filter_exprs_proto,
             timeout_micros: Some(u64::try_from(remaining.as_micros()).unwrap_or(u64::MAX)),
             max_work_units: self.max_work_units.map(|units| units as u64),
+            first_key_column_id: self.first_key_column_id.map(u64::from),
         }))
     }
 
@@ -116,19 +123,60 @@ impl BatchScanBoundsRequest {
             region_ids,
             expected_columns: Arc::default(),
             filters: Arc::default(),
+            first_key_column_id: None,
             deadline: Instant::now() + timeout,
             max_work_units: Some(256),
         }
     }
+
+    /// Returns the declared column selected by [`Self::first_key_column_id`] that a
+    /// [`FirstKeyRange`] can describe, or `None` if the id is absent, undeclared or untyped.
+    pub fn first_key_column(&self) -> Option<&ExpectedScanColumn> {
+        let column_id = self.first_key_column_id?;
+        self.expected_columns
+            .iter()
+            .find(|column| column.binding.column_id == column_id)
+            .filter(|column| hint_data_type(&column.data_type).is_some())
+    }
+
+    /// Returns the logical type a [`FirstKeyRange`] for this request must carry, or `None`
+    /// if no hint was requested for a declared column that can hold one.
+    pub fn first_key_hint_data_type(&self) -> Option<DataType> {
+        hint_data_type(&self.first_key_column()?.data_type)
+    }
+}
+
+/// Returns the logical type a [`FirstKeyRange`] carries for `data_type`, if it can hold one.
+///
+/// A tag column is physically dictionary-encoded, so `Dictionary(UInt32, Utf8)` hints as
+/// `Utf8`: the range holds decoded strings, never dictionary keys.
+fn hint_data_type(data_type: &DataType) -> Option<DataType> {
+    match data_type {
+        DataType::Dictionary(_, value) if matches!(value.as_ref(), DataType::Utf8) => {
+            Some(DataType::Utf8)
+        }
+        DataType::Utf8
+        | DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64 => Some(data_type.clone()),
+        _ => None,
+    }
 }
 
 /// Per-region scan-bound entry returned in a [`BatchScanBoundsResponse`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RegionScanBoundsEntry {
     /// Target region identifier.
     pub region_id: RegionId,
     /// Conservative upper bounds for this region, or `None` if unavailable/unsupported.
     pub bounds: Option<RegionScanBounds>,
+    /// Non-exhaustive first-key hint, or `None` if unavailable or unsupported.
+    pub first_key_range: Option<FirstKeyRange>,
 }
 
 /// Batch outcome returned by a datanode for [`BatchScanBoundsRequest`].
@@ -152,6 +200,10 @@ impl BatchScanBoundsResponse {
                     max_rows: Some(bounds.max_rows),
                     scan_cost_bytes: Some(bounds.scan_cost_bytes),
                 }),
+                first_key_range: entry
+                    .first_key_range
+                    .as_ref()
+                    .and_then(encode_first_key_range),
             })
             .collect();
         ScanBoundsEnvelope::encode_v1(&BatchScanBoundsWireResponse {
@@ -180,7 +232,15 @@ impl BatchScanBoundsResponse {
                 }),
                 None => None,
             };
-            regions.push(RegionScanBoundsEntry { region_id, bounds });
+            let first_key_range = entry
+                .first_key_range
+                .as_ref()
+                .and_then(decode_first_key_range);
+            regions.push(RegionScanBoundsEntry {
+                region_id,
+                bounds,
+                first_key_range,
+            });
         }
         Ok(Self {
             regions,
@@ -197,9 +257,30 @@ impl BatchScanBoundsResponse {
                 .map(|region_id| RegionScanBoundsEntry {
                     region_id,
                     bounds: None,
+                    first_key_range: None,
                 })
                 .collect(),
             consumed_work_units: 0,
+        }
+    }
+
+    /// Drops every hint the peer did not ask for or cannot read, keeping each entry's
+    /// bounds and the batch work accounting intact.
+    ///
+    /// `expected` is the logical type from
+    /// [`BatchScanBoundsRequest::first_key_hint_data_type`]: both ends of a kept hint must
+    /// carry exactly that type.
+    pub fn retain_requested_hints(&mut self, expected: Option<&DataType>) {
+        for entry in &mut self.regions {
+            let Some(range) = &entry.first_key_range else {
+                continue;
+            };
+            let readable = expected.is_some_and(|data_type| {
+                range.min.data_type() == *data_type && range.max.data_type() == *data_type
+            });
+            if !readable {
+                entry.first_key_range = None;
+            }
         }
     }
 }
@@ -225,6 +306,8 @@ pub struct BatchScanBoundsWireRequest {
     timeout_micros: Option<u64>,
     #[prost(uint64, optional, tag = "8")]
     max_work_units: Option<u64>,
+    #[prost(uint64, optional, tag = "9")]
+    first_key_column_id: Option<u64>,
 }
 
 impl BatchScanBoundsWireRequest {
@@ -301,6 +384,10 @@ impl BatchScanBoundsWireRequest {
                 .collect(),
             expected_columns: expected_columns.into(),
             filters: filters.into(),
+            // An id the wire can carry but the domain cannot must not bind a neighbour column.
+            first_key_column_id: self
+                .first_key_column_id
+                .and_then(|id| u32::try_from(id).ok()),
             deadline,
             max_work_units,
         })
@@ -362,6 +449,8 @@ struct WireRegionScanBoundsEntry {
     region_id: Option<u64>,
     #[prost(message, optional, tag = "2")]
     bounds: Option<WireRegionScanBounds>,
+    #[prost(bytes = "bytes", optional, tag = "3")]
+    first_key_range: Option<Bytes>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -370,6 +459,105 @@ struct WireRegionScanBounds {
     max_rows: Option<u64>,
     #[prost(uint64, optional, tag = "2")]
     scan_cost_bytes: Option<u64>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct WireFirstKeyRange {
+    #[prost(message, optional, tag = "1")]
+    min: Option<WireHintScalar>,
+    #[prost(message, optional, tag = "2")]
+    max: Option<WireHintScalar>,
+}
+
+/// The integer and UTF-8 variants of the DataFusion `ScalarValue` message, whose field
+/// numbers this mirrors. Every other variant stays an unknown field here, so a peer cannot
+/// hand the decoder a value that the hint contract does not cover.
+#[derive(Clone, PartialEq, Message)]
+struct WireHintScalar {
+    #[prost(oneof = "WireHintScalarValue", tags = "2, 4, 5, 6, 7, 8, 9, 10, 11")]
+    value: Option<WireHintScalarValue>,
+}
+
+/// Tags 4-6 and 8-10 are carried in 64-bit fields even though the DataFusion message
+/// declares `int32`/`uint32`: prost decodes those with a silent `as` cast, so an
+/// out-of-range varint would be truncated before this decoder could reject it.
+#[derive(Clone, PartialEq, Oneof)]
+enum WireHintScalarValue {
+    #[prost(string, tag = "2")]
+    Utf8(String),
+    #[prost(int64, tag = "4")]
+    Int8(i64),
+    #[prost(int64, tag = "5")]
+    Int16(i64),
+    #[prost(int64, tag = "6")]
+    Int32(i64),
+    #[prost(int64, tag = "7")]
+    Int64(i64),
+    #[prost(uint64, tag = "8")]
+    UInt8(u64),
+    #[prost(uint64, tag = "9")]
+    UInt16(u64),
+    #[prost(uint64, tag = "10")]
+    UInt32(u64),
+    #[prost(uint64, tag = "11")]
+    UInt64(u64),
+}
+
+fn encode_first_key_range(range: &FirstKeyRange) -> Option<Bytes> {
+    if !range.is_valid() {
+        return None;
+    }
+    let range = WireFirstKeyRange {
+        min: Some(encode_hint_scalar(&range.min)?),
+        max: Some(encode_hint_scalar(&range.max)?),
+    };
+    Some(Bytes::from(range.encode_to_vec()))
+}
+
+fn encode_hint_scalar(value: &ScalarValue) -> Option<WireHintScalar> {
+    let value = match value {
+        ScalarValue::Utf8(Some(value)) => WireHintScalarValue::Utf8(value.clone()),
+        ScalarValue::Int8(Some(value)) => WireHintScalarValue::Int8(i64::from(*value)),
+        ScalarValue::Int16(Some(value)) => WireHintScalarValue::Int16(i64::from(*value)),
+        ScalarValue::Int32(Some(value)) => WireHintScalarValue::Int32(i64::from(*value)),
+        ScalarValue::Int64(Some(value)) => WireHintScalarValue::Int64(*value),
+        ScalarValue::UInt8(Some(value)) => WireHintScalarValue::UInt8(u64::from(*value)),
+        ScalarValue::UInt16(Some(value)) => WireHintScalarValue::UInt16(u64::from(*value)),
+        ScalarValue::UInt32(Some(value)) => WireHintScalarValue::UInt32(u64::from(*value)),
+        ScalarValue::UInt64(Some(value)) => WireHintScalarValue::UInt64(*value),
+        _ => return None,
+    };
+    Some(WireHintScalar { value: Some(value) })
+}
+
+// A hint that a newer, truncated or malformed peer wrote is dropped here instead of failing
+// the whole response, so the other regions keep their bounds and work accounting.
+fn decode_first_key_range(bytes: &Bytes) -> Option<FirstKeyRange> {
+    if bytes.len() > MAX_FLIGHT_SCAN_BOUNDS_FIRST_KEY_BYTES {
+        return None;
+    }
+    let range = WireFirstKeyRange::decode(bytes.as_ref()).ok()?;
+    let min = decode_hint_scalar(range.min.as_ref()?)?;
+    let max = decode_hint_scalar(range.max.as_ref()?)?;
+    FirstKeyRange::new(min, max)
+}
+
+fn decode_hint_scalar(value: &WireHintScalar) -> Option<ScalarValue> {
+    Some(match value.value.as_ref()? {
+        WireHintScalarValue::Utf8(value) => ScalarValue::Utf8(Some(value.clone())),
+        WireHintScalarValue::Int8(value) => ScalarValue::Int8(Some(i8::try_from(*value).ok()?)),
+        WireHintScalarValue::Int16(value) => ScalarValue::Int16(Some(i16::try_from(*value).ok()?)),
+        WireHintScalarValue::Int32(value) => ScalarValue::Int32(Some(i32::try_from(*value).ok()?)),
+        WireHintScalarValue::Int64(value) => ScalarValue::Int64(Some(*value)),
+        WireHintScalarValue::UInt8(value) => ScalarValue::UInt8(Some(u8::try_from(*value).ok()?)),
+        WireHintScalarValue::UInt16(value) => {
+            ScalarValue::UInt16(Some(u16::try_from(*value).ok()?))
+        }
+        WireHintScalarValue::UInt32(value) => {
+            ScalarValue::UInt32(Some(u32::try_from(*value).ok()?))
+        }
+        WireHintScalarValue::UInt64(value) => ScalarValue::UInt64(Some(*value)),
+    })
 }
 
 fn required<T>(value: Option<T>, field: &str) -> Result<T, String> {
@@ -408,6 +596,7 @@ mod tests {
     use datafusion_expr::{col, lit};
     use datatypes::arrow::datatypes::{DataType, TimeUnit};
 
+    use super::WireHintScalarValue::{Int8, Int32, Int64, UInt8, UInt32, Utf8};
     use super::*;
 
     fn fixture(name: &str) -> Bytes {
@@ -415,6 +604,48 @@ mod tests {
             .join("../../../tests/compatibility/wire/flight_scan_bounds")
             .join(name);
         std::fs::read(path).unwrap().into()
+    }
+
+    fn request_v1_first_key() -> &'static [u8] {
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../tests/compatibility/wire/flight_scan_bounds/request_v1_first_key.pb"
+        ))
+    }
+
+    fn response_v1_first_key() -> &'static [u8] {
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../tests/compatibility/wire/flight_scan_bounds/response_v1_first_key.pb"
+        ))
+    }
+
+    fn hinted_entry(
+        region_id: RegionId,
+        min: ScalarValue,
+        max: ScalarValue,
+    ) -> RegionScanBoundsEntry {
+        RegionScanBoundsEntry {
+            region_id,
+            bounds: Some(RegionScanBounds {
+                max_rows: 64,
+                scan_cost_bytes: 4_096,
+            }),
+            first_key_range: FirstKeyRange::new(min, max),
+        }
+    }
+
+    // Both ends are `Option` so a case can omit a field, not just send a bad value.
+    fn hint_scalar(value: WireHintScalarValue) -> Option<WireHintScalar> {
+        Some(WireHintScalar { value: Some(value) })
+    }
+
+    fn empty_scalar() -> Option<WireHintScalar> {
+        Some(WireHintScalar { value: None })
+    }
+
+    fn hint_bytes(min: Option<WireHintScalar>, max: Option<WireHintScalar>) -> Bytes {
+        WireFirstKeyRange { min, max }.encode_to_vec().into()
     }
 
     #[test]
@@ -443,6 +674,7 @@ mod tests {
                     max_rows: 0,
                     scan_cost_bytes: 0,
                 }),
+                first_key_range: None,
             }],
             consumed_work_units: 0,
         };
@@ -551,6 +783,7 @@ mod tests {
             region_ids: vec![r0, r1],
             expected_columns: Arc::from(expected_columns),
             filters: Arc::from(filters),
+            first_key_column_id: None,
             deadline: Instant::now() + Duration::from_millis(150),
             max_work_units: Some(512),
         };
@@ -561,6 +794,7 @@ mod tests {
         let received_at = Instant::now();
         let decoded = wire.into_request(received_at).unwrap();
         assert_eq!(decoded.deadline, received_at + Duration::from_millis(150));
+        assert_eq!(decoded.first_key_column_id, None);
 
         let cmd = req.encode_flight_cmd().unwrap();
         let roundtrip = BatchScanBoundsWireRequest::from_cmd(cmd.into())
@@ -574,6 +808,7 @@ mod tests {
             assert_eq!(actual.expected_columns, req.expected_columns);
             assert_eq!(actual.filters, req.filters);
             assert_eq!(actual.max_work_units, req.max_work_units);
+            assert_eq!(actual.first_key_column_id, req.first_key_column_id);
         }
 
         let resp = BatchScanBoundsResponse {
@@ -584,10 +819,12 @@ mod tests {
                         max_rows: 8_192,
                         scan_cost_bytes: 65_536,
                     }),
+                    first_key_range: None,
                 },
                 RegionScanBoundsEntry {
                     region_id: r1,
                     bounds: None,
+                    first_key_range: None,
                 },
             ],
             consumed_work_units: 12,
@@ -598,5 +835,466 @@ mod tests {
             BatchScanBoundsResponse::decode_flight_metadata(frozen).unwrap(),
             resp
         );
+    }
+
+    #[test]
+    fn test_scan_bounds_frozen_first_key_fixtures_stay_additive() {
+        let old_request = fixture("request_v1.pb");
+        let new_request = Bytes::from_static(request_v1_first_key());
+        let old_wire = BatchScanBoundsWireRequest::from_cmd(old_request.clone()).unwrap();
+        let new_wire = BatchScanBoundsWireRequest::from_cmd(new_request.clone()).unwrap();
+        assert_eq!(new_wire.first_key_column_id, Some(1));
+        assert_eq!(old_wire.first_key_column_id, None);
+        assert_eq!(ScanBoundsEnvelope::encode_v1(&new_wire), new_request);
+        // A peer without the field decodes the hinted body with the pre-hint schema only,
+        // so rewriting what it read reproduces the old fixture byte for byte.
+        let legacy: LegacyWireRequest =
+            ScanBoundsEnvelope::decode_v1(new_request.clone(), "request").unwrap();
+        assert_eq!(ScanBoundsEnvelope::encode_v1(&legacy), old_request);
+
+        // The same old bytes still select the same columns and no hint on this side.
+        let received_at = Instant::now();
+        let replayed = old_wire.into_request(received_at).unwrap();
+        assert_eq!(replayed.first_key_column_id, None);
+        assert_eq!(
+            replayed.expected_columns,
+            new_wire
+                .clone()
+                .into_request(received_at)
+                .unwrap()
+                .expected_columns
+        );
+
+        let old_response = fixture("response_v1.pb");
+        let new_response = Bytes::from_static(response_v1_first_key());
+        let decoded =
+            BatchScanBoundsResponse::decode_flight_metadata(new_response.clone()).unwrap();
+        assert_eq!(decoded.consumed_work_units, 12);
+        assert_eq!(decoded.regions[0].region_id, RegionId::new(1024, 0));
+        assert_eq!(
+            decoded.regions[0].first_key_range,
+            FirstKeyRange::new(
+                ScalarValue::Utf8(Some("a".to_string())),
+                ScalarValue::Utf8(Some("m".to_string()))
+            )
+        );
+        assert!(decoded.regions[0].bounds.is_some());
+        assert_eq!(decoded.regions[1].region_id, RegionId::new(1024, 1));
+        assert_eq!(decoded.regions[1].first_key_range, None);
+        assert_eq!(decoded.regions[1].bounds, None);
+        assert_eq!(decoded.encode_flight_metadata(), new_response);
+        // The same reply read and rewritten by a pre-hint frontend is the old fixture.
+        let legacy: LegacyWireResponse =
+            ScanBoundsEnvelope::decode_v1(new_response.clone(), "response").unwrap();
+        assert_eq!(ScanBoundsEnvelope::encode_v1(&legacy), old_response.clone());
+
+        let old_decoded =
+            BatchScanBoundsResponse::decode_flight_metadata(old_response.clone()).unwrap();
+        assert!(
+            old_decoded
+                .regions
+                .iter()
+                .all(|entry| entry.first_key_range.is_none())
+        );
+        assert_eq!(old_decoded.encode_flight_metadata(), old_response);
+    }
+
+    #[test]
+    fn test_scan_bounds_request_rejects_an_out_of_range_first_key_column_id() {
+        let frozen = fixture("request_v1.pb");
+        let envelope = ScanBoundsEnvelope::decode(frozen).unwrap();
+        let mut payload = envelope.payload.to_vec();
+        // Field 9 (varint) carrying 2^32 + 1: as `uint32` this truncates to 1, the column
+        // the frozen body does declare, so the batch would ask for a hint nobody requested.
+        payload.extend_from_slice(&[0x48, 0x81, 0x80, 0x80, 0x80, 0x10]);
+        let raw: Bytes = ScanBoundsEnvelope {
+            version: envelope.version,
+            payload: payload.into(),
+        }
+        .encode_to_vec()
+        .into();
+
+        let wire = BatchScanBoundsWireRequest::from_cmd(raw).unwrap();
+        assert_eq!(wire.first_key_column_id, Some((1u64 << 32) + 1));
+        let received_at = Instant::now();
+        let request = wire.into_request(received_at).unwrap();
+        assert_eq!(request.first_key_column_id, None);
+        assert!(request.first_key_column().is_none());
+        assert!(request.first_key_hint_data_type().is_none());
+        // The rest of the request is untouched by the unusable hint id.
+        assert_eq!(request.table_id, 1024);
+        assert_eq!(
+            request.region_ids,
+            vec![RegionId::new(1024, 0), RegionId::new(1024, 1)]
+        );
+        assert_eq!(request.expected_columns.len(), 2);
+        assert_eq!(request.expected_columns[0].binding.column_id, 1);
+        assert_eq!(request.filters.len(), 2);
+        assert_eq!(request.max_work_units, Some(512));
+        assert_eq!(request.deadline, received_at + Duration::from_millis(150));
+
+        // The largest id the domain accepts still round-trips through the wire field.
+        let mut requested = request;
+        requested.first_key_column_id = Some(u32::MAX);
+        requested.deadline = Instant::now() + Duration::from_millis(150);
+        let cmd = requested.encode_flight_cmd().unwrap();
+        let wire = BatchScanBoundsWireRequest::from_cmd(cmd.into()).unwrap();
+        assert_eq!(wire.first_key_column_id, Some(u64::from(u32::MAX)));
+        assert_eq!(
+            wire.into_request(received_at).unwrap().first_key_column_id,
+            Some(u32::MAX)
+        );
+    }
+
+    #[test]
+    fn test_scan_bounds_first_key_hints_roundtrip_and_drop_bad_hints() {
+        let hinted = BatchScanBoundsResponse {
+            regions: vec![
+                hinted_entry(
+                    RegionId::new(7, 0),
+                    ScalarValue::Int64(Some(-3)),
+                    ScalarValue::Int64(Some(3)),
+                ),
+                hinted_entry(
+                    RegionId::new(7, 1),
+                    ScalarValue::Utf8(Some("a".to_string())),
+                    ScalarValue::Utf8(Some("m".to_string())),
+                ),
+            ],
+            consumed_work_units: 3,
+        };
+        let bytes = hinted.encode_flight_metadata();
+        let wire: BatchScanBoundsWireResponse =
+            ScanBoundsEnvelope::decode_v1(bytes.clone().into(), "response").unwrap();
+        assert!(
+            wire.regions
+                .iter()
+                .all(|entry| entry.first_key_range.is_some())
+        );
+        assert_eq!(
+            BatchScanBoundsResponse::decode_flight_metadata(bytes.into()).unwrap(),
+            hinted
+        );
+
+        // Hints rejected by the contract never reach the wire.
+        let mut rejected = hinted.clone();
+        rejected.regions[0].first_key_range = Some(FirstKeyRange {
+            min: ScalarValue::Utf8(Some("a".repeat(257))),
+            max: ScalarValue::Utf8(Some("a".repeat(257))),
+        });
+        rejected.regions[1].first_key_range = Some(FirstKeyRange {
+            min: ScalarValue::Float64(Some(1.0)),
+            max: ScalarValue::Float64(Some(2.0)),
+        });
+        let wire: BatchScanBoundsWireResponse =
+            ScanBoundsEnvelope::decode_v1(rejected.encode_flight_metadata().into(), "response")
+                .unwrap();
+        assert!(
+            wire.regions
+                .iter()
+                .all(|entry| entry.first_key_range.is_none())
+        );
+
+        // Every hint a peer cannot vouch for is dropped on its own entry only.
+        let too_long = Bytes::from(vec![0u8; MAX_FLIGHT_SCAN_BOUNDS_FIRST_KEY_BYTES + 1]);
+        for (case, hint) in [
+            (
+                "narrowed int8",
+                hint_bytes(hint_scalar(Int8(256)), hint_scalar(Int8(1))),
+            ),
+            (
+                "narrowed uint8",
+                hint_bytes(hint_scalar(UInt8(256)), hint_scalar(UInt8(1))),
+            ),
+            (
+                "inverted",
+                hint_bytes(hint_scalar(Int64(9)), hint_scalar(Int64(1))),
+            ),
+            (
+                "mismatched",
+                hint_bytes(hint_scalar(Int64(1)), hint_scalar(Utf8("m".to_string()))),
+            ),
+            ("missing max", hint_bytes(hint_scalar(Int64(1)), None)),
+            (
+                "empty scalar",
+                hint_bytes(empty_scalar(), hint_scalar(Int64(1))),
+            ),
+            (
+                "oversize end",
+                hint_bytes(
+                    hint_scalar(Utf8("a".repeat(257))),
+                    hint_scalar(Utf8("m".to_string())),
+                ),
+            ),
+            ("too long", too_long),
+            (
+                "truncated message",
+                Bytes::from_static(&[0x0a, 0x05, 0x0a, 0x03]),
+            ),
+            // Unknown DataFusion variants, including the decimal ones: never converted.
+            (
+                "float variant",
+                Bytes::from_static(&[0x0a, 0x09, 0x69, 0, 0, 0, 0, 0, 0, 0xf0, 0x3f]),
+            ),
+            (
+                "decimal variant",
+                Bytes::from_static(&[
+                    0x0a, 0x09, 0xa2, 0x01, 0x07, 0x0a, 0x01, 0x01, 0x10, 0x26, 0x18, 0x02,
+                ]),
+            ),
+            // A `string` field with invalid UTF-8 fails inside the inner message only.
+            (
+                "invalid utf8",
+                Bytes::from_static(&[0x0a, 0x04, 0x12, 0x02, 0xff, 0xfe]),
+            ),
+            // `uint8_value` = 2^32 on the wire: carrying tags 8-10 as `uint32` would decode
+            // it as 0 and accept 0..1 instead of dropping the hint.
+            (
+                "truncated uint8",
+                Bytes::from_static(&[
+                    0x0a, 0x06, 0x40, 0x80, 0x80, 0x80, 0x80, 0x10, 0x12, 0x02, 0x40, 0x01,
+                ]),
+            ),
+            (
+                "underflowing int8",
+                hint_bytes(hint_scalar(Int8(-129)), hint_scalar(Int8(0))),
+            ),
+            (
+                "overflowing int32",
+                hint_bytes(hint_scalar(Int32(1 << 31)), hint_scalar(Int32(0))),
+            ),
+            (
+                "overflowing uint32",
+                hint_bytes(hint_scalar(UInt32(1 << 32)), hint_scalar(UInt32(0))),
+            ),
+        ] {
+            let mut response = hinted.clone();
+            response.regions[0].first_key_range = None;
+            let mut wire: BatchScanBoundsWireResponse =
+                ScanBoundsEnvelope::decode_v1(response.encode_flight_metadata().into(), "response")
+                    .unwrap();
+            wire.regions[0].first_key_range = Some(hint);
+            let decoded = BatchScanBoundsResponse::decode_flight_metadata(
+                ScanBoundsEnvelope::encode_v1(&wire).into(),
+            )
+            .unwrap();
+            assert_eq!(decoded.regions[0].first_key_range, None, "{case}");
+            assert_eq!(
+                decoded.regions[0].bounds, response.regions[0].bounds,
+                "{case}"
+            );
+            assert_eq!(decoded.regions[1], response.regions[1], "{case}");
+            assert_eq!(decoded.consumed_work_units, 3, "{case}");
+        }
+    }
+
+    #[test]
+    fn test_scan_bounds_hint_scalars_roundtrip_at_every_width() {
+        for (min, max) in [
+            (
+                ScalarValue::Int8(Some(i8::MIN)),
+                ScalarValue::Int8(Some(i8::MAX)),
+            ),
+            (
+                ScalarValue::Int16(Some(i16::MIN)),
+                ScalarValue::Int16(Some(i16::MAX)),
+            ),
+            (
+                ScalarValue::Int32(Some(i32::MIN)),
+                ScalarValue::Int32(Some(i32::MAX)),
+            ),
+            (
+                ScalarValue::Int64(Some(i64::MIN)),
+                ScalarValue::Int64(Some(i64::MAX)),
+            ),
+            (
+                ScalarValue::UInt8(Some(0)),
+                ScalarValue::UInt8(Some(u8::MAX)),
+            ),
+            (
+                ScalarValue::UInt16(Some(0)),
+                ScalarValue::UInt16(Some(u16::MAX)),
+            ),
+            (
+                ScalarValue::UInt32(Some(0)),
+                ScalarValue::UInt32(Some(u32::MAX)),
+            ),
+            (
+                ScalarValue::UInt64(Some(0)),
+                ScalarValue::UInt64(Some(u64::MAX)),
+            ),
+        ] {
+            let response = BatchScanBoundsResponse {
+                regions: vec![RegionScanBoundsEntry {
+                    region_id: RegionId::new(1, 0),
+                    bounds: None,
+                    first_key_range: FirstKeyRange::new(min.clone(), max.clone()),
+                }],
+                consumed_work_units: 1,
+            };
+            let expected = Some(FirstKeyRange { min, max });
+            let decoded = BatchScanBoundsResponse::decode_flight_metadata(
+                response.encode_flight_metadata().into(),
+            )
+            .unwrap();
+            assert_eq!(decoded.regions[0].first_key_range, expected);
+        }
+    }
+
+    #[test]
+    fn test_scan_bounds_first_key_column_needs_a_declared_request() {
+        let request =
+            |columns: Vec<ExpectedScanColumn>, first_key_column_id| BatchScanBoundsRequest {
+                header: None,
+                table_id: 1,
+                region_ids: vec![RegionId::new(1, 0)],
+                expected_columns: Arc::from(columns),
+                filters: Arc::default(),
+                first_key_column_id,
+                deadline: Instant::now(),
+                max_work_units: None,
+            };
+        let column = |column_id: u32, data_type: DataType| ExpectedScanColumn {
+            name: format!("c{column_id}"),
+            binding: ScanColumnBinding {
+                column_id,
+                semantic_type: SemanticType::Tag,
+            },
+            data_type,
+            is_nullable: true,
+        };
+        // A physically dictionary-encoded tag column still carries logical strings.
+        let dictionary = DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Utf8));
+        for (data_type, expected) in [
+            (dictionary, Some(1)),
+            (DataType::Utf8, Some(1)),
+            (DataType::Int64, Some(1)),
+            (DataType::Float64, None),
+            (DataType::Timestamp(TimeUnit::Millisecond, None), None),
+            (
+                DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Int32)),
+                None,
+            ),
+        ] {
+            let request = request(vec![column(1, data_type)], Some(1));
+            assert_eq!(
+                request
+                    .first_key_column()
+                    .map(|column| column.binding.column_id),
+                expected
+            );
+        }
+
+        // Asking for nothing, or for a column the request never declared, selects nothing.
+        let declared = || request(vec![column(1, DataType::Utf8)], None);
+        assert!(declared().first_key_column().is_none());
+        let mut undeclared = request(vec![column(1, DataType::Utf8)], Some(1));
+        undeclared.first_key_column_id = Some(9);
+        assert!(undeclared.first_key_column().is_none());
+    }
+
+    #[test]
+    fn test_scan_bounds_output_hints_follow_the_requested_column() {
+        let host = ExpectedScanColumn {
+            name: "host".to_string(),
+            binding: ScanColumnBinding {
+                column_id: 1,
+                semantic_type: SemanticType::Tag,
+            },
+            data_type: DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Utf8)),
+            is_nullable: true,
+        };
+        let request = |first_key_column_id| BatchScanBoundsRequest {
+            header: None,
+            table_id: 1,
+            region_ids: vec![RegionId::new(1, 0)],
+            expected_columns: Arc::from(vec![host.clone()]),
+            filters: Arc::default(),
+            first_key_column_id,
+            deadline: Instant::now(),
+            max_work_units: None,
+        };
+        let response = |first_key_range| BatchScanBoundsResponse {
+            regions: vec![RegionScanBoundsEntry {
+                region_id: RegionId::new(1, 0),
+                bounds: Some(RegionScanBounds {
+                    max_rows: 7,
+                    scan_cost_bytes: 64,
+                }),
+                first_key_range,
+            }],
+            consumed_work_units: 2,
+        };
+        let utf8_hint = || {
+            FirstKeyRange::new(
+                ScalarValue::Utf8(Some("a".to_string())),
+                ScalarValue::Utf8(Some("m".to_string())),
+            )
+        };
+        let bounds = response(None).regions[0].bounds;
+
+        // The dictionary-encoded tag column hints its decoded strings, so `Utf8` is accepted.
+        let declared = request(Some(1));
+        assert_eq!(declared.first_key_hint_data_type(), Some(DataType::Utf8));
+        let mut kept = response(utf8_hint());
+        kept.retain_requested_hints(declared.first_key_hint_data_type().as_ref());
+        assert_eq!(kept.regions[0].first_key_range, utf8_hint());
+
+        for (case, first_key_column_id, hint) in [
+            ("unrequested", None, utf8_hint()),
+            ("unbound", Some(9), utf8_hint()),
+            (
+                "mismatched",
+                Some(1),
+                FirstKeyRange::new(ScalarValue::Int64(Some(1)), ScalarValue::Int64(Some(2))),
+            ),
+        ] {
+            let mut filtered = response(hint);
+            filtered.retain_requested_hints(
+                request(first_key_column_id)
+                    .first_key_hint_data_type()
+                    .as_ref(),
+            );
+            assert_eq!(filtered.regions[0].first_key_range, None, "{case}");
+            assert_eq!(filtered.regions[0].bounds, bounds, "{case}");
+            assert_eq!(filtered.consumed_work_units, 2, "{case}");
+        }
+    }
+
+    // The pre-hint v1 schemas, used to prove a mixed-version peer drops the new tags only.
+    #[derive(Clone, PartialEq, Message)]
+    struct LegacyWireRequest {
+        #[prost(message, optional, tag = "1")]
+        header: Option<RegionRequestHeader>,
+        #[prost(uint32, optional, tag = "2")]
+        table_id: Option<TableId>,
+        #[prost(uint64, repeated, packed, tag = "3")]
+        region_ids: Vec<u64>,
+        #[prost(bytes = "bytes", tag = "4")]
+        expected_schema_ipc: Bytes,
+        #[prost(message, repeated, tag = "5")]
+        column_bindings: Vec<WireColumnBinding>,
+        #[prost(bytes = "bytes", repeated, tag = "6")]
+        filter_exprs_proto: Vec<Bytes>,
+        #[prost(uint64, optional, tag = "7")]
+        timeout_micros: Option<u64>,
+        #[prost(uint64, optional, tag = "8")]
+        max_work_units: Option<u64>,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    struct LegacyWireResponse {
+        #[prost(message, repeated, tag = "1")]
+        regions: Vec<LegacyWireRegionScanBoundsEntry>,
+        #[prost(uint64, optional, tag = "2")]
+        consumed_work_units: Option<u64>,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    struct LegacyWireRegionScanBoundsEntry {
+        #[prost(uint64, optional, tag = "1")]
+        region_id: Option<u64>,
+        #[prost(message, optional, tag = "2")]
+        bounds: Option<WireRegionScanBounds>,
     }
 }

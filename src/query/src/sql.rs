@@ -943,6 +943,13 @@ fn query_option_value(context: &crate::QueryEngineContext, canonical: &str) -> R
             .get::<crate::options::TimeRangeChunkOptions>()
             .is_some_and(|options| options.join)
             .to_string(),
+        "query.experimental_group_key_bucket" => context
+            .state()
+            .config_options()
+            .extensions
+            .get::<crate::options::TimeRangeChunkOptions>()
+            .is_some_and(|options| options.group_key_bucket)
+            .to_string(),
         "datafusion.optimizer.filter_null_join_keys"
             if context
                 .state()
@@ -2099,44 +2106,104 @@ mod test {
     fn test_show_experimental_time_range_join_chunk() {
         const JOIN: &str = "query.experimental_time_range_join_chunk";
         for default in [false, true] {
-            let engine = QueryEngineFactory::new(
-                catalog::memory::MemoryCatalogManager::with_default_setup(),
-                None,
-                None,
-                None,
-                None,
-                false,
-                crate::options::QueryOptions {
-                    experimental_time_range_join_chunk: default,
-                    ..Default::default()
-                },
-            )
-            .query_engine();
-            let query_ctx = Arc::new(QueryContextBuilder::default().build());
-            assert_eq!(
-                default.to_string(),
-                exec_show_option(engine.as_ref(), query_ctx.clone(), JOIN)
-            );
-            query_ctx
-                .configuration_parameter()
-                .set_query_option(JOIN, &(!default).to_string())
-                .unwrap();
-            assert_eq!(
-                (!default).to_string(),
-                exec_show_option(engine.as_ref(), query_ctx, JOIN)
-            );
-
-            let mut request = QueryContextBuilder::default().build();
-            request
-                .configuration_parameter()
-                .set_query_option(JOIN, &default.to_string())
-                .unwrap();
-            request.set_extension(JOIN, (!default).to_string());
-            assert_eq!(
-                (!default).to_string(),
-                exec_show_option(engine.as_ref(), Arc::new(request), JOIN)
-            );
+            let engine = experimental_join_engine(default, false);
+            assert_show_option_layers(engine.as_ref(), JOIN, default);
         }
+    }
+
+    /// `SHOW query.experimental_group_key_bucket` reports the session value over the engine
+    /// default.
+    #[test]
+    fn test_show_experimental_group_key_bucket() {
+        const BUCKET: &str = "query.experimental_group_key_bucket";
+        for default in [false, true] {
+            let engine = experimental_join_engine(false, default);
+            assert_show_option_layers(engine.as_ref(), BUCKET, default);
+        }
+    }
+
+    /// The two experimental join switches keep their own bits.
+    #[test]
+    fn test_show_experimental_join_options_are_independent() {
+        const JOIN: &str = "query.experimental_time_range_join_chunk";
+        const BUCKET: &str = "query.experimental_group_key_bucket";
+
+        let engine = experimental_join_engine(true, false);
+        let query_ctx = Arc::new(QueryContextBuilder::default().build());
+        assert_eq!(
+            "false",
+            exec_show_option(engine.as_ref(), query_ctx.clone(), BUCKET)
+        );
+        query_ctx
+            .configuration_parameter()
+            .set_query_option(BUCKET, "true")
+            .unwrap();
+        assert_eq!(
+            "true",
+            exec_show_option(engine.as_ref(), query_ctx.clone(), BUCKET)
+        );
+        assert_eq!("true", exec_show_option(engine.as_ref(), query_ctx, JOIN));
+
+        let engine = experimental_join_engine(false, true);
+        let query_ctx = Arc::new(QueryContextBuilder::default().build());
+        query_ctx
+            .configuration_parameter()
+            .set_query_option(JOIN, "false")
+            .unwrap();
+        assert_eq!(
+            "true",
+            exec_show_option(engine.as_ref(), query_ctx.clone(), BUCKET)
+        );
+        assert_eq!("false", exec_show_option(engine.as_ref(), query_ctx, JOIN));
+    }
+
+    /// Checks the engine default, the session value over it, and the request value over that.
+    fn assert_show_option_layers(engine: &dyn QueryEngine, option: &str, default: bool) {
+        let query_ctx = Arc::new(QueryContextBuilder::default().build());
+        assert_eq!(
+            default.to_string(),
+            exec_show_option(engine, query_ctx.clone(), option)
+        );
+        query_ctx
+            .configuration_parameter()
+            .set_query_option(option, &(!default).to_string())
+            .unwrap();
+        assert_eq!(
+            (!default).to_string(),
+            exec_show_option(engine, query_ctx, option)
+        );
+
+        let mut request = QueryContextBuilder::default().build();
+        request
+            .configuration_parameter()
+            .set_query_option(option, &default.to_string())
+            .unwrap();
+        request.set_extension(option, (!default).to_string());
+        assert_eq!(
+            (!default).to_string(),
+            exec_show_option(engine, Arc::new(request), option)
+        );
+    }
+
+    /// A query engine that only states the experimental join options.
+    fn experimental_join_engine(
+        experimental_time_range_join_chunk: bool,
+        experimental_group_key_bucket: bool,
+    ) -> crate::QueryEngineRef {
+        QueryEngineFactory::new(
+            catalog::memory::MemoryCatalogManager::with_default_setup(),
+            None,
+            None,
+            None,
+            None,
+            false,
+            crate::options::QueryOptions {
+                experimental_time_range_join_chunk,
+                experimental_group_key_bucket,
+                ..Default::default()
+            },
+        )
+        .query_engine()
     }
 
     /// A query engine that only states the native route option.

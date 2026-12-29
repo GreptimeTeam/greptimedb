@@ -16,6 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use catalog_api::CatalogManagerRef;
+use common_catalog::consts::{MITO_ENGINE, MITO2_ENGINE};
 use datafusion::datasource::{DefaultTableSource, provider_as_source};
 use datafusion_common::TableReference;
 use datafusion_common::tree_node::{Transformed, TreeNodeRecursion, TreeNodeRewriter};
@@ -23,6 +24,7 @@ use datafusion_expr::LogicalPlan;
 use datafusion_expr::logical_plan::TableScan;
 use session::context::{QueryContext, QueryContextRef};
 use snafu::ResultExt;
+use store_api::storage::TableId;
 use table::TableRef;
 use table::dist_table::DistTable;
 pub use table::metadata::TableType;
@@ -30,6 +32,7 @@ use table::table::PartitionRules;
 use table::table::adapter::DfTableProviderAdapter;
 use table::table_name::TableName;
 
+use crate::dist_plan::MergeScanLogicalPlan;
 use crate::error::{CatalogSnafu, Result};
 
 pub(crate) fn is_bound_table_scan(scan: &TableScan) -> bool {
@@ -231,6 +234,49 @@ fn scanned_base_table(scan: &TableScan) -> Option<TableRef> {
     (table.table_type() == TableType::Base && !table.requires_frontend_scan()).then_some(table)
 }
 
+/// Returns the id of `table` when it is a plain base table of either Mito engine (`mito` or
+/// `mito2`), the only tables whose regions a bucket-source plan may be derived from and whose
+/// identity proves that a read of another table cannot touch the rows being written.
+pub(crate) fn mito_base_table_id(table: &TableRef) -> Option<TableId> {
+    let info = table.table_info();
+    (info.table_type == TableType::Base
+        && matches!(info.meta.engine.as_str(), MITO_ENGINE | MITO2_ENGINE)
+        && !table.requires_frontend_scan())
+    .then(|| info.table_id())
+}
+
+/// Returns whether every table `plan` reads, subqueries included, proves by id that it is another
+/// plain Mito base table than `target`.
+///
+/// A scan the walk cannot attribute to such a table - a view, a metric logical alias, another
+/// engine, a bound or a frontend-only source - answers `false`, as does a node that could keep a
+/// read out of the walk: `RecursiveQuery`, and any extension node other than the `MergeScan` whose
+/// remote input is walked here because it is not among its [`inputs`](LogicalPlan::inputs).
+pub(crate) fn reads_provably_other_tables(plan: &LogicalPlan, target: TableId) -> bool {
+    let mut other = true;
+    let walked = plan.apply_with_subqueries(|node| {
+        let proven = match node {
+            LogicalPlan::TableScan(scan) => scanned_base_table(scan)
+                .and_then(|table| mito_base_table_id(&table))
+                .is_some_and(|table_id| table_id != target),
+            LogicalPlan::Extension(extension) => extension
+                .node
+                .as_any()
+                .downcast_ref::<MergeScanLogicalPlan>()
+                .is_some_and(|merge_scan| reads_provably_other_tables(merge_scan.input(), target)),
+            LogicalPlan::RecursiveQuery(_) => false,
+            _ => true,
+        };
+        if proven {
+            Ok(TreeNodeRecursion::Continue)
+        } else {
+            other = false;
+            Ok(TreeNodeRecursion::Stop)
+        }
+    });
+    other && walked.is_ok()
+}
+
 fn has_same_partition_columns(left: &TableRef, right: &TableRef) -> bool {
     left.table_info()
         .meta
@@ -278,14 +324,19 @@ pub(crate) mod tests {
     use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
     use catalog::RegisterTableRequest;
     use catalog::memory::MemoryCatalogManager;
-    use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME};
+    use common_catalog::consts::{
+        DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, FILE_ENGINE, METRIC_ENGINE,
+    };
+    use common_recordbatch::RecordBatch;
     use datafusion::logical_expr::builder::LogicalTableSource;
     use datafusion::logical_expr::{
         Expr, LogicalPlan, LogicalPlanBuilder, col, lit, scalar_subquery,
     };
-    use datatypes::prelude::ConcreteDataType;
+    use datatypes::prelude::{ConcreteDataType, VectorRef};
     use datatypes::schema::{ColumnSchema, Schema as TableSchema};
+    use datatypes::vectors::StringVector;
     use session::context::QueryContextBuilder;
+    use table::test_util::MemTable;
     use table::test_util::table_info::test_table_info;
 
     use super::*;
@@ -555,5 +606,156 @@ pub(crate) mod tests {
         assert_eq!(original.projected_schema, refreshed.projected_schema);
         assert_eq!(original.filters, refreshed.filters);
         assert_eq!(original.fetch, refreshed.fetch);
+    }
+
+    fn test_schema() -> Arc<TableSchema> {
+        Arc::new(TableSchema::new(vec![ColumnSchema::new(
+            "a",
+            ConcreteDataType::string_datatype(),
+            true,
+        )]))
+    }
+
+    /// A Mito base table with `table_id`, backed by a real (non-frontend) data source.
+    fn mito_table(table_id: TableId, name: &str) -> TableRef {
+        let batch = RecordBatch::new(
+            test_schema(),
+            vec![Arc::new(StringVector::from_slice(&["x"])) as VectorRef],
+        )
+        .unwrap();
+        MemTable::new_with_catalog(
+            name,
+            batch,
+            table_id,
+            DEFAULT_CATALOG_NAME.to_string(),
+            DEFAULT_SCHEMA_NAME.to_string(),
+        )
+    }
+
+    /// A base table of `engine` with `table_id`, without a data source of its own.
+    fn engine_table(table_id: TableId, name: &str, engine: &str) -> TableRef {
+        let mut info = test_table_info(
+            table_id,
+            name,
+            DEFAULT_SCHEMA_NAME,
+            DEFAULT_CATALOG_NAME,
+            test_schema(),
+        );
+        info.meta.engine = engine.to_string();
+        DistTable::table(Arc::new(info))
+    }
+
+    fn scan_plan(table: &TableRef, name: &str) -> LogicalPlan {
+        LogicalPlanBuilder::scan(
+            name,
+            provider_as_source(Arc::new(DfTableProviderAdapter::new(table.clone()))),
+            None,
+        )
+        .unwrap()
+        .build()
+        .unwrap()
+    }
+
+    #[test]
+    fn test_mito_base_table_id_requires_a_plain_mito_base() {
+        assert_eq!(
+            Some(TABLE_ID),
+            mito_base_table_id(&mito_table(TABLE_ID, "t"))
+        );
+
+        for engine in [MITO_ENGINE, MITO2_ENGINE] {
+            assert_eq!(
+                Some(TABLE_ID),
+                mito_base_table_id(&engine_table(TABLE_ID, "t", engine)),
+                "`{engine}` is a Mito base table"
+            );
+        }
+
+        for engine in [METRIC_ENGINE, FILE_ENGINE, "test_engine"] {
+            assert_eq!(
+                None,
+                mito_base_table_id(&engine_table(TABLE_ID, "t", engine)),
+                "`{engine}` is no Mito base table"
+            );
+        }
+
+        let mut view = (*mito_table(TABLE_ID, "t").table_info()).clone();
+        view.table_type = TableType::View;
+        assert_eq!(None, mito_base_table_id(&DistTable::table(Arc::new(view))));
+    }
+
+    /// The alias a scan is read through says nothing about the table it binds.
+    #[test]
+    fn test_a_scan_of_the_target_under_an_alias_reads_the_target() {
+        let target = mito_table(TABLE_ID, "t");
+        let plan = LogicalPlanBuilder::from(scan_plan(&target, "src"))
+            .alias("a")
+            .unwrap()
+            .build()
+            .unwrap();
+
+        assert!(!reads_provably_other_tables(&plan, TABLE_ID));
+    }
+
+    #[test]
+    fn test_a_scan_of_another_table_with_the_target_name_is_proven_other() {
+        let other = mito_table(TABLE_ID + 1, "t");
+
+        assert!(reads_provably_other_tables(
+            &scan_plan(&other, "t"),
+            TABLE_ID
+        ));
+    }
+
+    /// Only another plain Mito base table proves by id: a metric logical alias or another engine
+    /// reads rows the walk cannot attribute.
+    #[test]
+    fn test_reads_of_other_engines_are_not_proven() {
+        let mito2 = engine_table(TABLE_ID + 1, "t", MITO2_ENGINE);
+        assert!(reads_provably_other_tables(
+            &scan_plan(&mito2, "t"),
+            TABLE_ID
+        ));
+
+        for engine in [METRIC_ENGINE, FILE_ENGINE, "test_engine"] {
+            let table = engine_table(TABLE_ID + 1, "t", engine);
+            assert!(
+                !reads_provably_other_tables(&scan_plan(&table, "t"), TABLE_ID),
+                "`{engine}` is no plain Mito base table"
+            );
+        }
+    }
+
+    #[test]
+    fn test_unknown_sources_and_hidden_remote_inputs_are_not_proven() {
+        let target = mito_table(TABLE_ID, "t");
+
+        // A source the walk cannot attribute to a base table.
+        let unknown = LogicalPlanBuilder::scan("t", mock_table_source(), None)
+            .unwrap()
+            .build()
+            .unwrap();
+        assert!(!reads_provably_other_tables(&unknown, TABLE_ID));
+
+        // A `MergeScan` keeps its remote input out of `inputs()`.
+        let merge_scan =
+            MergeScanLogicalPlan::new(scan_plan(&target, "t"), false).into_logical_plan();
+        assert!(!reads_provably_other_tables(&merge_scan, TABLE_ID));
+    }
+
+    #[test]
+    fn test_subqueries_of_other_tables_are_proven_other() {
+        let target = mito_table(TABLE_ID, "t");
+        let other = mito_table(TABLE_ID + 1, "t");
+
+        let of_other = |table: &TableRef| {
+            LogicalPlanBuilder::empty(false)
+                .project(vec![scalar_subquery(Arc::new(scan_plan(table, "t")))])
+                .unwrap()
+                .build()
+                .unwrap()
+        };
+        assert!(reads_provably_other_tables(&of_other(&other), TABLE_ID));
+        assert!(!reads_provably_other_tables(&of_other(&target), TABLE_ID));
     }
 }

@@ -17,7 +17,7 @@ use std::cell::Cell;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ahash::HashMap;
+use ahash::{HashMap, HashSet};
 use arrow_schema::{
     ArrowError, DataType as ArrowDataType, Field, Schema as ArrowSchema,
     SchemaRef as ArrowSchemaRef, SortOptions,
@@ -68,7 +68,8 @@ use store_api::metric_engine_consts::DATA_SCHEMA_TABLE_ID_COLUMN_NAME;
 use store_api::metrics::{
     REGION_QUERY_CPU_TIME, REGION_QUERY_SCANNED_BYTES, region_query_load_label,
 };
-use store_api::storage::{RegionId, RegionNumber, ScanReadPolicy, TableId};
+use store_api::region_engine::{FirstKeyRange, RegionScanBounds};
+use store_api::storage::{ColumnId, RegionId, RegionNumber, ScanReadPolicy, TableId};
 use table::table_name::TableName;
 use tokio::sync::OnceCell;
 use tokio::time;
@@ -650,6 +651,32 @@ impl SubStageMetrics {
         self.own.insert(region_id, metrics);
     }
 
+    fn proves_all_regions(&self, regions: &[RegionId]) -> bool {
+        if regions.is_empty() {
+            return false;
+        }
+        if !self.own.is_empty() {
+            return self.segments.is_empty()
+                && regions.iter().all(|region_id| {
+                    self.own
+                        .get(region_id)
+                        .is_some_and(|metrics| reports_watermark(metrics, *region_id))
+                });
+        }
+        if self.segments.is_empty() || !self.segments_complete {
+            return false;
+        }
+
+        let mut uncovered: HashSet<RegionId> = regions.iter().copied().collect();
+        for (region_id, metrics) in &self.segments {
+            if !reports_watermark(metrics, *region_id) {
+                return false;
+            }
+            uncovered.remove(region_id);
+        }
+        uncovered.is_empty()
+    }
+
     fn entries(&self) -> Vec<(RegionId, RecordBatchMetrics)> {
         let mut entries: Vec<_> = self
             .own
@@ -666,6 +693,27 @@ impl SubStageMetrics {
         entries.sort_by_key(|(region_id, _)| *region_id);
         entries
     }
+}
+
+fn reports_watermark(metrics: &RecordBatchMetrics, region_id: RegionId) -> bool {
+    metrics
+        .region_watermarks
+        .iter()
+        .any(|entry| entry.region_id == region_id.as_u64() && entry.watermark.is_some())
+}
+
+/// Planning-time bucket inputs of one [`MergeScanExec`], kept apart from its `Statistics` and
+/// from [`MergeScanExec::resolved_scan_bounds`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MergeScanBucketPlanInput {
+    /// Row bound and scan cost of the raw scan below any remote aggregation.
+    pub scan_bounds: RegionScanBounds,
+    /// Physical id of the table's leftmost primary key the hint describes.
+    pub first_key_column_id: ColumnId,
+    /// Non-exhaustive hint on the leftmost primary-key values the selected regions' sources hold,
+    /// kept only when every region reports one of a single type. It steers bucket selection and
+    /// never prunes rows.
+    pub first_key_range: Option<FirstKeyRange>,
 }
 
 #[derive(Clone)]
@@ -693,7 +741,9 @@ pub struct MergeScanExec {
     target_partition: usize,
     enable_per_region_metrics: bool,
     /// Row bound and scan cost for this occurrence, separate from DataFusion statistics.
-    resolved_scan_bounds: Option<store_api::region_engine::RegionScanBounds>,
+    resolved_scan_bounds: Option<RegionScanBounds>,
+    /// Bucket planning inputs for this occurrence, also kept out of DataFusion statistics.
+    bucket_plan_input: Option<MergeScanBucketPlanInput>,
     /// The local build side when this stage is a materialized broadcast join.
     broadcast: Option<MergeScanBroadcast>,
     /// The route layout this stage selected its regions from.
@@ -809,6 +859,7 @@ impl MergeScanExec {
             target_partition,
             enable_per_region_metrics,
             resolved_scan_bounds: None,
+            bucket_plan_input: None,
             broadcast: None,
             route_layout: None,
             table_progress,
@@ -816,17 +867,25 @@ impl MergeScanExec {
     }
 
     /// Attaches planning-time row bound and scan cost resolved for this occurrence.
-    pub fn with_resolved_scan_bounds(
-        mut self,
-        bounds: Option<store_api::region_engine::RegionScanBounds>,
-    ) -> Self {
+    pub fn with_resolved_scan_bounds(mut self, bounds: Option<RegionScanBounds>) -> Self {
         self.resolved_scan_bounds = bounds;
         self
     }
 
     /// Returns the planning-time row bound and scan cost resolved for this occurrence.
-    pub fn resolved_scan_bounds(&self) -> Option<store_api::region_engine::RegionScanBounds> {
+    pub fn resolved_scan_bounds(&self) -> Option<RegionScanBounds> {
         self.resolved_scan_bounds
+    }
+
+    /// Attaches the planning-time bucket inputs resolved for this occurrence.
+    pub fn with_bucket_plan_input(mut self, input: Option<MergeScanBucketPlanInput>) -> Self {
+        self.bucket_plan_input = input;
+        self
+    }
+
+    /// Returns the planning-time bucket inputs resolved for this occurrence.
+    pub fn bucket_plan_input(&self) -> Option<&MergeScanBucketPlanInput> {
+        self.bucket_plan_input.as_ref()
     }
 
     /// Declares that this stage ships a materialized build side to its regions.
@@ -954,14 +1013,7 @@ impl MergeScanExec {
             let mut segment_metrics = segment.sub_stage_metrics.lock().unwrap();
             std::mem::take(&mut *segment_metrics)
         };
-        let proved = !segment.regions.is_empty()
-            && segment.regions.iter().all(|region_id| {
-                drained.own.get(region_id).is_some_and(|metrics| {
-                    metrics.region_watermarks.iter().any(|entry| {
-                        entry.region_id == region_id.as_u64() && entry.watermark.is_some()
-                    })
-                })
-            });
+        let proved = drained.proves_all_regions(&segment.regions);
         let mut template_metrics = self.sub_stage_metrics.lock().unwrap();
         template_metrics.segments_complete = false;
         template_metrics.segments.extend(drained.own);
@@ -3319,6 +3371,151 @@ mod tests {
             terminal_region_watermarks(template),
             vec![RegionWatermarkEntry {
                 region_id: first_region.as_u64(),
+                watermark: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn nested_segment_template_requires_inner_and_outer_proof() {
+        let first_region = RegionId::new(1024, 0);
+        let second_region = RegionId::new(1024, 1);
+        for (inner_marks, outer_marks, expected_absorb, expected_watermark) in [
+            (true, true, true, Some(42)),
+            (true, false, true, None),
+            (false, false, false, None),
+        ] {
+            let outer = merge_scan_exec_with_sorted_input(2, 1);
+            let inner = outer
+                .with_segment_remote_input(outer.remote_input().clone())
+                .unwrap();
+            let leaf = inner
+                .with_segment_remote_input(inner.remote_input().clone())
+                .unwrap();
+            for region_id in [first_region, second_region] {
+                leaf.sub_stage_metrics.lock().unwrap().insert(
+                    region_id,
+                    segment_metrics_with_watermark("nested segment", region_id, Some(42)),
+                );
+            }
+            assert!(inner.absorb_sub_stage_metrics(&leaf));
+            if inner_marks {
+                inner.mark_segments_complete();
+            }
+
+            assert_eq!(outer.absorb_sub_stage_metrics(&inner), expected_absorb);
+            if outer_marks {
+                outer.mark_segments_complete();
+            }
+
+            let metrics = outer.sub_stage_metrics();
+            assert_eq!(metrics.len(), 2);
+            assert!(
+                metrics
+                    .iter()
+                    .all(|metrics| metrics.plan_metrics[0].plan == "nested segment")
+            );
+            let expected = expected_watermark.map_or_else(Vec::new, |watermark| {
+                [first_region, second_region]
+                    .into_iter()
+                    .map(|region_id| RegionWatermarkEntry {
+                        region_id: region_id.as_u64(),
+                        watermark: Some(watermark),
+                    })
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(
+                metrics
+                    .iter()
+                    .flat_map(|metrics| metrics.region_watermarks.clone())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(
+                terminal_region_watermarks(outer),
+                [first_region, second_region]
+                    .map(|region_id| RegionWatermarkEntry {
+                        region_id: region_id.as_u64(),
+                        watermark: expected_watermark,
+                    })
+                    .to_vec()
+            );
+        }
+    }
+
+    #[test]
+    fn nested_segment_template_rejects_inner_missing_regions() {
+        let first_region = RegionId::new(1024, 0);
+        let second_region = RegionId::new(1024, 1);
+        for mark_inner in [false, true] {
+            let outer = merge_scan_exec_with_sorted_input(2, 1);
+            let inner = outer
+                .with_segment_remote_input(outer.remote_input().clone())
+                .unwrap();
+            let leaf = inner
+                .with_segment_remote_input(inner.remote_input().clone())
+                .unwrap();
+            leaf.sub_stage_metrics.lock().unwrap().insert(
+                first_region,
+                segment_metrics_with_watermark("first region only", first_region, Some(42)),
+            );
+            assert!(!inner.absorb_sub_stage_metrics(&leaf));
+            if mark_inner {
+                inner.mark_segments_complete();
+            }
+
+            assert!(!outer.absorb_sub_stage_metrics(&inner));
+            assert_eq!(
+                terminal_region_watermarks(outer),
+                vec![
+                    RegionWatermarkEntry {
+                        region_id: first_region.as_u64(),
+                        watermark: None,
+                    },
+                    RegionWatermarkEntry {
+                        region_id: second_region.as_u64(),
+                        watermark: None,
+                    },
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn nested_segment_template_keeps_conflicting_watermarks_for_terminal_veto() {
+        let region_id = RegionId::new(1024, 0);
+        let outer = merge_scan_exec_with_sorted_input(1, 1);
+        let inner = outer
+            .with_segment_remote_input(outer.remote_input().clone())
+            .unwrap();
+        for (plan, watermark) in [("first segment", 42), ("second segment", 43)] {
+            let segment = inner
+                .with_segment_remote_input(inner.remote_input().clone())
+                .unwrap();
+            segment.sub_stage_metrics.lock().unwrap().insert(
+                region_id,
+                segment_metrics_with_watermark(plan, region_id, Some(watermark)),
+            );
+            assert!(inner.absorb_sub_stage_metrics(&segment));
+        }
+        inner.mark_segments_complete();
+
+        assert!(outer.absorb_sub_stage_metrics(&inner));
+        outer.mark_segments_complete();
+
+        let metrics = outer.sub_stage_metrics();
+        assert_eq!(metrics.len(), 2);
+        assert_eq!(
+            metrics
+                .iter()
+                .map(|metrics| metrics.region_watermarks[0].watermark)
+                .collect::<Vec<_>>(),
+            [Some(42), Some(43)]
+        );
+        assert_eq!(
+            terminal_region_watermarks(outer),
+            vec![RegionWatermarkEntry {
+                region_id: region_id.as_u64(),
                 watermark: None,
             }]
         );
