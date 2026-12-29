@@ -121,16 +121,15 @@ impl NativeIndexWriter {
         let row = self.rows;
         for token in tokens {
             if let Some(rows) = self.terms.get_mut(token) {
-                // Rows arrive in increasing order, so only the last container of
-                // the bitmap grows. Its serialized size is 8 bytes plus 2 per row
-                // up to 4096 rows, after which it is a fixed-size bitmap.
+                // Rows arrive in increasing order. Only the last container can
+                // grow, by 8 bytes for its header and 2 per row up to 4096 rows.
                 let container_rows = rows.range_cardinality(row & !0xFFFF..);
-                if rows.push(row) {
-                    self.charged += match container_rows {
-                        0 => 10,
-                        1..4096 => 2,
-                        _ => 0,
-                    };
+                if container_rows >= 4096 {
+                    // The serialized size is now fixed. On a bitmap, `push` scans
+                    // backwards for the maximum while `insert` sets the bit directly.
+                    rows.insert(row);
+                } else if rows.push(row) {
+                    self.charged += if container_rows == 0 { 10 } else { 2 };
                 }
             } else {
                 let rows = RoaringBitmap::from_iter([row]);
@@ -308,6 +307,10 @@ mod tests {
                 writer.push("a").unwrap();
             }
         }
+        // Dropping writes inside a dense container would leave the charge
+        // unchanged, so check the row ids as well.
+        assert!(writer.terms["a"].iter().eq(0..70_000));
+        assert!(writer.terms["s"].iter().eq((0..70_000).step_by(1000)));
         let expected: usize = writer
             .terms
             .iter()
