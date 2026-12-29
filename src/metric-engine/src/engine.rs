@@ -858,7 +858,7 @@ mod test {
     use common_wal::options::{KafkaWalOptions, WalOptions};
     use datatypes::arrow::array::{Float64Array, TimestampMillisecondArray};
     use datatypes::value::Value as DatatypesValue;
-    use datatypes::vectors::{Helper, Vector};
+    use datatypes::vectors::Helper;
     use mito2::sst::location::region_dir_from_table_dir;
     use mito2::test_util::{kafka_log_store_factory, prepare_test_for_kafka_log_store};
     use rstest::rstest;
