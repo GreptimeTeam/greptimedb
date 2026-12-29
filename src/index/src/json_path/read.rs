@@ -19,9 +19,9 @@ use std::ops::Range;
 
 use roaring::RoaringBitmap;
 
-use super::Edge;
-use super::format;
-use super::format::{Header, NodeRecord, POSTING_CRC_LEN};
+use crate::json_path::Edge;
+use crate::json_path::format;
+use crate::json_path::format::{Header, NodeRecord, POSTING_CRC_LEN};
 
 // Bound decoded segment vectors, output range vectors, and roaring scratch.
 // A lookup can hold two roaring postings or one posting and an output at once.

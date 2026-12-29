@@ -17,9 +17,9 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use super::Edge;
-use super::encode::{OutBlob, OutNode, estimate_peak, serialize};
-use super::format::{NODE_ARRAY, NODE_FIELD, NODE_ROOT};
+use crate::json_path::Edge;
+use crate::json_path::encode::{OutBlob, OutNode, estimate_peak, serialize};
+use crate::json_path::format::{NODE_ARRAY, NODE_FIELD, NODE_ROOT};
 
 /// Approximation of the bookkeeping bytes a hash map entry costs on top of its
 /// key and value.
