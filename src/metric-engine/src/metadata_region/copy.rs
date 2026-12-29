@@ -28,6 +28,11 @@ use crate::utils;
 // The row limit bounds per-row protobuf overhead. The byte limit counts key/value payload.
 const COPY_BATCH_ROWS: usize = 8 * 1024;
 const COPY_BATCH_BYTES: ReadableSize = ReadableSize::mb(4);
+// Every write waits for the WAL, so the batches of a group are written in parallel. A group is
+// also what a copy holds in memory at a time.
+const COPY_PARALLELISM: usize = 8;
+
+type Batch = Vec<(String, String)>;
 
 impl MetadataRegion {
     /// Updates logical region metadata so that any entries previously referencing
@@ -43,9 +48,20 @@ impl MetadataRegion {
         physical_region_id: RegionId,
         source_region_id: RegionId,
     ) -> Result<()> {
-        self.copy_logical_regions(physical_region_id, source_region_id, |target, batch| {
-            self.put_entries(target, batch)
-        })
+        // The engine rejects the writes of a region once its memtables and its writes in flight
+        // reach twice `default_region_write_buffer_size`, which a group can do on its own.
+        let limit = self.mito.mito_config().default_region_write_buffer_size;
+        let parallelism = if limit.as_bytes() > 0 {
+            1
+        } else {
+            COPY_PARALLELISM
+        };
+        self.copy_logical_regions(
+            physical_region_id,
+            source_region_id,
+            parallelism,
+            |target, batches| self.put_batches(target, batches),
+        )
         .await
     }
 
@@ -53,7 +69,8 @@ impl MetadataRegion {
         &self,
         physical_region_id: RegionId,
         source_region_id: RegionId,
-        mut put: impl FnMut(RegionId, Vec<(String, String)>) -> Fut,
+        parallelism: usize,
+        mut put: impl FnMut(RegionId, Vec<Batch>) -> Fut,
     ) -> Result<()> {
         let metadata_region_id = utils::to_metadata_region_id(physical_region_id);
         let data_region_id = utils::to_data_region_id(physical_region_id);
@@ -89,15 +106,15 @@ impl MetadataRegion {
                             .map(|key| key.map(|key| (key, value))),
                     )
                 });
-        let mut put_batch = |batch| put(metadata_region_id, batch);
-        copy_entries(columns, &mut put_batch).await?;
+        let mut put_batches = |batches| put(metadata_region_id, batches);
+        copy_entries(columns, parallelism, &mut put_batches).await?;
 
         // All columns are durable before the first marker is published. If a later
         // marker put fails, retrying replays the completed batches at the same keys.
         let markers = target_by_source
             .values()
             .map(|id| Ok((Self::concat_region_key(*id), String::new())));
-        copy_entries(stream::iter(markers), put_batch).await?;
+        copy_entries(stream::iter(markers), parallelism, put_batches).await?;
         info!(
             "Transformed {} logical regions metadata to physical region {}, source region: {}",
             target_by_source.len(),
@@ -108,13 +125,15 @@ impl MetadataRegion {
     }
 }
 
-/// Copies entries into WAL-backed puts, waiting for each write before reading further.
-/// An entry larger than the payload budget is written on its own.
+/// Copies entries into WAL-backed puts in groups of `parallelism` batches, waiting for each group
+/// before reading further. An entry larger than the payload budget gets a batch of its own.
 async fn copy_entries<Fut: Future<Output = Result<()>>>(
     entries: impl Stream<Item = Result<(String, String)>>,
-    mut put_batch: impl FnMut(Vec<(String, String)>) -> Fut,
+    parallelism: usize,
+    mut put_batches: impl FnMut(Vec<Batch>) -> Fut,
 ) -> Result<()> {
     pin_mut!(entries);
+    let mut batches = Vec::new();
     let mut batch = Vec::new();
     let mut bytes = 0;
     while let Some((key, value)) = entries.try_next().await? {
@@ -123,14 +142,20 @@ async fn copy_entries<Fut: Future<Output = Result<()>>>(
             && (batch.len() == COPY_BATCH_ROWS
                 || bytes + size > COPY_BATCH_BYTES.as_bytes() as usize)
         {
-            put_batch(std::mem::take(&mut batch)).await?;
+            batches.push(std::mem::take(&mut batch));
             bytes = 0;
+            if batches.len() == parallelism {
+                put_batches(std::mem::take(&mut batches)).await?;
+            }
         }
         bytes += size;
         batch.push((key, value));
     }
     if !batch.is_empty() {
-        put_batch(batch).await?;
+        batches.push(batch);
+    }
+    if !batches.is_empty() {
+        put_batches(batches).await?;
     }
     Ok(())
 }
@@ -157,17 +182,19 @@ fn remap_column_key(
 mod tests {
     use std::collections::BTreeMap;
 
+    use mito2::config::MitoConfig;
     use store_api::region_engine::RegionEngine;
     use store_api::region_request::RegionRequest;
 
     use super::*;
+    use crate::config::EngineConfig;
     use crate::test_util::TestEnv;
     use crate::utils::to_metadata_region_id;
 
     async fn batch_lengths(entries: impl Iterator<Item = (String, String)>) -> Vec<usize> {
         let mut lengths = Vec::new();
-        copy_entries(stream::iter(entries.map(Ok)), |batch| {
-            lengths.push(batch.len());
+        copy_entries(stream::iter(entries.map(Ok)), 1, |batches| {
+            lengths.extend(batches.iter().map(Vec::len));
             future::ready(Ok(()))
         })
         .await
@@ -233,8 +260,8 @@ mod tests {
 
         let mut puts = Vec::new();
         let err = metadata
-            .copy_logical_regions(target, source, |region, entries| {
-                puts.push(entries.len());
+            .copy_logical_regions(target, source, 1, |region, batches| {
+                puts.extend(batches.iter().map(Vec::len));
                 let fail = puts.len() == 3;
                 let metadata = &metadata;
                 async move {
@@ -245,7 +272,7 @@ mod tests {
                         }
                         .fail();
                     }
-                    metadata.put_entries(region, entries).await
+                    metadata.put_batches(region, batches).await
                 }
             })
             .await
@@ -308,8 +335,8 @@ mod tests {
         .build();
         let input = entries.iter().cloned().map(Ok).chain([Err(failure)]);
         assert!(
-            copy_entries(stream::iter(input), |batch| metadata
-                .put_entries(region, batch))
+            copy_entries(stream::iter(input), 1, |batches| metadata
+                .put_batches(region, batches))
             .await
             .is_err()
         );
@@ -319,8 +346,8 @@ mod tests {
         );
         assert_eq!(metadata.get(region, "tail").await.unwrap(), None);
 
-        copy_entries(stream::iter(entries.into_iter().map(Ok)), |batch| {
-            metadata.put_entries(region, batch)
+        copy_entries(stream::iter(entries.into_iter().map(Ok)), 1, |batches| {
+            metadata.put_batches(region, batches)
         })
         .await
         .unwrap();
@@ -374,6 +401,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_transform_under_region_write_buffer_limit() {
+        // Eight of the batches below are more than twice this limit.
+        let mito_config = MitoConfig {
+            default_region_write_buffer_size: ReadableSize::mb(6),
+            ..Default::default()
+        };
+        let env = TestEnv::with_mito_config("", mito_config, EngineConfig::default()).await;
+        let target = env.default_physical_region_id();
+        env.create_physical_region(target, "/copy", vec![]).await;
+        let metadata = env.metadata_region();
+        let region = to_metadata_region_id(target);
+        let source = RegionId::new(target.table_id(), 0);
+        let logical = RegionId::new(10, source.region_number());
+        let marker = (MetadataRegion::concat_region_key(logical), String::new());
+        metadata.put_entries(region, vec![marker]).await.unwrap();
+        // Each column fills a batch of its own.
+        let value = "v".repeat(COPY_BATCH_BYTES.as_bytes() as usize / 2);
+        for i in 0..2 * COPY_PARALLELISM {
+            let key = MetadataRegion::concat_column_key(logical, &format!("column_{i}"));
+            let column = (key, value.clone());
+            metadata.put_entries(region, vec![column]).await.unwrap();
+        }
+        metadata
+            .mito
+            .handle_request(region, RegionRequest::Flush(Default::default()))
+            .await
+            .unwrap();
+
+        metadata
+            .transform_logical_region_metadata(target, source)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn test_transform_marked_source_regions_across_batches() {
         let env = TestEnv::new().await;
         let target = env.default_physical_region_id();
@@ -414,16 +476,32 @@ mod tests {
             .await
             .unwrap();
 
-        for _ in 0..2 {
-            let mut batch_sizes = Vec::new();
+        // Columns and markers never share a group, whatever the parallelism.
+        for (parallelism, expected_groups) in [
+            (
+                1,
+                vec![
+                    vec![COPY_BATCH_ROWS],
+                    vec![COPY_BATCH_ROWS],
+                    vec![1],
+                    vec![2],
+                ],
+            ),
+            (
+                2,
+                vec![vec![COPY_BATCH_ROWS, COPY_BATCH_ROWS], vec![1], vec![2]],
+            ),
+            (16, vec![vec![COPY_BATCH_ROWS, COPY_BATCH_ROWS, 1], vec![2]]),
+        ] {
+            let mut groups = Vec::new();
             metadata
-                .copy_logical_regions(target, source, |region, entries| {
-                    batch_sizes.push(entries.len());
-                    metadata.put_entries(region, entries)
+                .copy_logical_regions(target, source, parallelism, |region, batches| {
+                    groups.push(batches.iter().map(Vec::len).collect::<Vec<_>>());
+                    metadata.put_batches(region, batches)
                 })
                 .await
                 .unwrap();
-            assert_eq!(batch_sizes, [COPY_BATCH_ROWS, COPY_BATCH_ROWS, 1, 2]);
+            assert_eq!(groups, expected_groups);
             let actual = metadata.load_all(region).await.unwrap();
             assert_eq!(actual.key_values.len(), expected.len());
             for (key, value) in &expected {
