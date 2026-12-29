@@ -1145,14 +1145,68 @@ fn extract_timestamp_tick(scalar: &ScalarValue) -> Option<i64> {
     }
 }
 
+/// Intersection of comparisons on a single, memcomparable key field.
+/// Bounds are half-open so we can tighten either endpoint by byte order.
+#[derive(Default)]
+struct LeftmostKeyRange {
+    lower: Option<Vec<u8>>,
+    upper: Option<Vec<u8>>,
+}
+
+impl LeftmostKeyRange {
+    fn intersect(&mut self, op: Operator, key: Vec<u8>) {
+        // In lexicographic byte order, appending zero gives the immediate
+        // successor of the complete single-field encoding. This also works
+        // for the largest integer and for strings containing zero bytes.
+        let after = |mut key: Vec<u8>| {
+            key.push(0);
+            key
+        };
+        let (lower, upper) = match op {
+            Operator::Lt => (None, Some(key)),
+            Operator::LtEq => (None, Some(after(key))),
+            Operator::Gt => (Some(after(key)), None),
+            Operator::GtEq => (Some(key), None),
+            Operator::Eq => (Some(key.clone()), Some(after(key))),
+            _ => return,
+        };
+        if let Some(low) = lower
+            && self.lower.as_ref().is_none_or(|old| low > *old)
+        {
+            self.lower = Some(low);
+        }
+        if let Some(high) = upper
+            && self.upper.as_ref().is_none_or(|old| high < *old)
+        {
+            self.upper = Some(high);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        matches!((&self.lower, &self.upper), (Some(low), Some(high)) if low >= high)
+    }
+
+    fn classify(&self, min: &[u8], max: &[u8]) -> KeyBoundMatch {
+        let below = |key: &[u8]| self.lower.as_deref().is_some_and(|low| key < low);
+        let above = |key: &[u8]| self.upper.as_deref().is_some_and(|high| key >= high);
+        if below(max) || above(min) {
+            KeyBoundMatch::Disjoint
+        } else if below(min) || above(max) {
+            KeyBoundMatch::PartialOrUnknown
+        } else {
+            KeyBoundMatch::AllMatch
+        }
+    }
+}
+
 /// Static scan predicates a metadata count or pruning-bound pass can evaluate.
 pub(crate) struct AggrFilters {
     time_unit: TimeUnit,
     time_window: DiscreteTimeWindow,
-    /// Values the leftmost primary key column must equal.
+    /// Values required by the strict metadata aggregation path.
     leftmost_values: Vec<Value>,
-    /// Single-field memcomparable encodings of required leftmost primary-key values.
-    encoded_targets: Vec<Vec<u8>>,
+    /// Encoded constraints used for pruning.
+    key_range: LeftmostKeyRange,
     /// Single-field memcomparable encoder for the leftmost primary-key column.
     compare_codec: Option<DensePrimaryKeyCodec>,
     codec: Option<Arc<dyn PrimaryKeyCodec>>,
@@ -1289,9 +1343,8 @@ impl AggrFilters {
         }
         let mut time_window = DiscreteTimeWindow::default();
         let mut leftmost_values = Vec::new();
-        let mut encoded_targets = Vec::new();
+        let mut key_range = LeftmostKeyRange::default();
         let mut compare_codec: Option<DensePrimaryKeyCodec> = None;
-        let mut contradictory = false;
         let mut terms = TermFormula::default();
         for expr in conjuncts {
             if time_filter(expr, &time_index.name, &time_type) {
@@ -1308,12 +1361,7 @@ impl AggrFilters {
             let val = Value::try_from(value.clone()).ok()?;
             let cmp = compare_codec.get_or_insert_with(|| build_leftmost_compare_codec(pk0));
             let enc = cmp.encode([val.as_value_ref()].into_iter()).ok()?;
-            if encoded_targets.iter().any(|existing| existing != &enc) {
-                contradictory = true;
-            }
-            if !encoded_targets.contains(&enc) {
-                encoded_targets.push(enc);
-            }
+            key_range.intersect(Operator::Eq, enc);
             leftmost_values.push(val);
         }
         let terms = if terms.column.is_empty() {
@@ -1326,11 +1374,11 @@ impl AggrFilters {
             time_unit,
             time_window,
             leftmost_values,
-            encoded_targets,
+            contradictory: key_range.is_empty(),
+            key_range,
             compare_codec,
             codec,
             leftmost_not_null: false,
-            contradictory,
             required_not_null_col_ids: BTreeSet::new(),
             required_null_col_ids: BTreeSet::new(),
             terms,
@@ -1338,7 +1386,7 @@ impl AggrFilters {
     }
 
     /// Permissive conjunction mode for pruning upper bounds: captures supported
-    /// time-index comparisons, leftmost primary-key equalities, and column
+    /// time-index comparisons, leftmost primary-key comparisons, and column
     /// `IS [NOT] NULL` predicates while safely ignoring unrecognized top-level
     /// `AND` conjuncts by intersection monotonicity.
     pub(crate) fn for_pruning(metadata: &RegionMetadata, filters: &[Expr]) -> Option<Self> {
@@ -1354,8 +1402,7 @@ impl AggrFilters {
         }
 
         let mut time_window = DiscreteTimeWindow::default();
-        let mut leftmost_values = Vec::new();
-        let mut encoded_targets: Vec<Vec<u8>> = Vec::new();
+        let mut key_range = LeftmostKeyRange::default();
         let mut compare_codec: Option<DensePrimaryKeyCodec> = None;
         let mut leftmost_not_null = false;
         let mut contradictory = false;
@@ -1367,22 +1414,19 @@ impl AggrFilters {
                 continue;
             }
             if let Some(pk0) = pk0
-                && let Some(scalar) = eq_literal(
+                && let Some((op, scalar)) = key_comparison(
                     expr,
                     &pk0.column_schema.name,
                     &pk0.column_schema.data_type.as_arrow_type(),
                 )
+                && (op == Operator::Eq
+                    || metadata.primary_key_encoding == PrimaryKeyEncoding::Dense)
                 && let Ok(val) = Value::try_from(scalar.clone())
             {
                 let cmp = compare_codec.get_or_insert_with(|| build_leftmost_compare_codec(pk0));
                 if let Ok(enc) = cmp.encode([val.as_value_ref()].into_iter()) {
-                    if encoded_targets.iter().any(|existing| existing != &enc) {
-                        contradictory = true;
-                    }
-                    if !encoded_targets.contains(&enc) {
-                        encoded_targets.push(enc);
-                    }
-                    leftmost_values.push(val);
+                    key_range.intersect(op, enc);
+                    leftmost_not_null = true;
                     if required_null_col_ids.contains(&pk0.column_id) {
                         contradictory = true;
                     }
@@ -1420,7 +1464,7 @@ impl AggrFilters {
                         if let Some(pk0) = pk0
                             && pk0.column_id == col_meta.column_id
                         {
-                            if !leftmost_values.is_empty() {
+                            if leftmost_not_null {
                                 contradictory = true;
                             } else if metadata.primary_key_encoding == PrimaryKeyEncoding::Dense {
                                 let cmp = compare_codec
@@ -1428,12 +1472,7 @@ impl AggrFilters {
                                 if let Ok(enc) =
                                     cmp.encode([Value::Null.as_value_ref()].into_iter())
                                 {
-                                    if encoded_targets.iter().any(|existing| existing != &enc) {
-                                        contradictory = true;
-                                    }
-                                    if !encoded_targets.contains(&enc) {
-                                        encoded_targets.push(enc);
-                                    }
+                                    key_range.intersect(Operator::Eq, enc);
                                 }
                             }
                         }
@@ -1444,7 +1483,8 @@ impl AggrFilters {
             // Unrecognized conjuncts narrow the intersection; ignore safely.
         }
 
-        let need_key_codec = !encoded_targets.is_empty() || leftmost_not_null;
+        let need_key_codec =
+            leftmost_not_null || key_range.lower.is_some() || key_range.upper.is_some();
         if need_key_codec
             && compare_codec.is_none()
             && let Some(pk0) = pk0
@@ -1456,12 +1496,12 @@ impl AggrFilters {
         Some(Self {
             time_unit,
             time_window,
-            leftmost_values,
-            encoded_targets,
+            leftmost_values: Vec::new(),
+            contradictory: contradictory || key_range.is_empty(),
+            key_range,
             compare_codec,
             codec,
             leftmost_not_null,
-            contradictory,
             required_not_null_col_ids,
             required_null_col_ids,
             terms: None,
@@ -1505,6 +1545,10 @@ impl AggrFilters {
         let (Some(codec), Some(compare_codec)) = (&self.codec, &self.compare_codec) else {
             return KeyBoundMatch::AllMatch;
         };
+        // Even a NULL leading field needs a marker byte in a Dense key.
+        if min.is_empty() || max.is_empty() {
+            return KeyBoundMatch::PartialOrUnknown;
+        }
         let (Ok(Some(low)), Ok(Some(high))) =
             (codec.decode_leftmost(min), codec.decode_leftmost(max))
         else {
@@ -1519,23 +1563,17 @@ impl AggrFilters {
         if enc_low > enc_high {
             return KeyBoundMatch::PartialOrUnknown;
         }
-        if self.leftmost_not_null && low.is_null() && high.is_null() {
-            return KeyBoundMatch::Disjoint;
+        let coverage = self.key_range.classify(&enc_low, &enc_high);
+        // NULL sorts before any non-null key but never satisfies a comparison.
+        if self.leftmost_not_null && low.is_null() {
+            if high.is_null() {
+                return KeyBoundMatch::Disjoint;
+            }
+            if coverage == KeyBoundMatch::AllMatch {
+                return KeyBoundMatch::PartialOrUnknown;
+            }
         }
-        if self
-            .encoded_targets
-            .iter()
-            .any(|t| t.as_slice() < enc_low.as_slice() || t.as_slice() > enc_high.as_slice())
-        {
-            return KeyBoundMatch::Disjoint;
-        }
-        if !self.encoded_targets.is_empty()
-            && enc_low == enc_high
-            && self.encoded_targets.iter().all(|t| t == &enc_low)
-        {
-            return KeyBoundMatch::AllMatch;
-        }
-        KeyBoundMatch::PartialOrUnknown
+        coverage
     }
 
     /// Whether the leftmost key equalities hold for every row of the file.
@@ -1622,18 +1660,42 @@ pub(crate) fn eq_literal<'a>(
     name: &str,
     data_type: &ArrowDataType,
 ) -> Option<&'a ScalarValue> {
+    let (op, value) = key_comparison(expr, name, data_type)?;
+    (op == Operator::Eq).then_some(value)
+}
+
+/// Range pruning needs agreement between Arrow's comparison and the encoded
+/// order on the entire domain, including endpoints such as NaNs in float keys.
+fn supports_key_range(data_type: &ArrowDataType) -> bool {
+    data_type.is_integer()
+        || matches!(
+            data_type,
+            ArrowDataType::Utf8
+                | ArrowDataType::Boolean
+                | ArrowDataType::Date32
+                | ArrowDataType::Timestamp(..)
+        )
+}
+
+/// Normalizes a column comparison with a same-type, non-null literal.
+fn key_comparison<'a>(
+    expr: &'a Expr,
+    name: &str,
+    data_type: &ArrowDataType,
+) -> Option<(Operator, &'a ScalarValue)> {
     let Expr::BinaryExpr(binary) = expr else {
         return None;
     };
-    if binary.op != Operator::Eq {
+    let flipped = flip_comparison_op(binary.op)?;
+    if binary.op != Operator::Eq && !supports_key_range(data_type) {
         return None;
     }
-    let value = match (binary.left.as_ref(), binary.right.as_ref()) {
+    let (op, value) = match (binary.left.as_ref(), binary.right.as_ref()) {
         (left, Expr::Literal(value, _)) if matching_column(left, name, data_type).is_some() => {
-            value
+            (binary.op, value)
         }
         (Expr::Literal(value, _), right) if matching_column(right, name, data_type).is_some() => {
-            value
+            (flipped, value)
         }
         _ => return None,
     };
@@ -1654,7 +1716,7 @@ pub(crate) fn eq_literal<'a>(
     } {
         return None;
     }
-    (!value.is_null() && &value.data_type() == data_type).then_some(value)
+    (!value.is_null() && &value.data_type() == data_type).then_some((op, value))
 }
 
 fn time_filter(expr: &Expr, name: &str, data_type: &datatypes::arrow::datatypes::DataType) -> bool {
@@ -1974,6 +2036,107 @@ mod tests {
         assert_eq!(
             (classification.exact_rows, classification.remaining.len()),
             (3, 1)
+        );
+    }
+
+    #[test]
+    fn test_leading_key_range_endpoints() {
+        use crate::test_util::sst_util::sst_region_metadata;
+
+        let metadata = sst_region_metadata();
+        let codec = DensePrimaryKeyCodec::new(&metadata);
+        let key = |value| {
+            codec
+                .encode([value, ValueRef::String("suffix")].into_iter())
+                .unwrap()
+        };
+        let missing = Vec::new();
+        let null = key(ValueRef::Null);
+        let a = key(ValueRef::String("a"));
+        let a_zero = key(ValueRef::String("a\0"));
+        let b = key(ValueRef::String("b"));
+        let tag = col("tag_0");
+        let parse = |filter| AggrFilters::for_pruning(&metadata, &[filter]).unwrap();
+        let covered = parse(tag.clone().lt(lit("b")));
+        for (low, high, expected) in [
+            (&null, &null, KeyBoundMatch::Disjoint),
+            (&null, &a, KeyBoundMatch::PartialOrUnknown),
+            (&a, &a_zero, KeyBoundMatch::AllMatch),
+            (&a, &b, KeyBoundMatch::PartialOrUnknown),
+            (&b, &a, KeyBoundMatch::PartialOrUnknown),
+            (&missing, &b, KeyBoundMatch::PartialOrUnknown),
+            (&a, &missing, KeyBoundMatch::PartialOrUnknown),
+        ] {
+            assert_eq!(covered.classify_mapped_key_bounds(low, high), expected);
+        }
+
+        // Strengthening a bound must be independent of conjunct order. Appending
+        // a zero character to the literal still yields a distinct, larger key.
+        let strict = tag.clone().gt(lit("a"));
+        let weak = tag.clone().gt_eq(lit("a"));
+        for filter in [strict.clone().and(weak.clone()), weak.and(strict)] {
+            let filters = parse(filter);
+            assert_eq!(
+                filters.classify_mapped_key_bounds(&a, &a),
+                KeyBoundMatch::Disjoint
+            );
+            assert_eq!(
+                filters.classify_mapped_key_bounds(&a_zero, &b),
+                KeyBoundMatch::AllMatch
+            );
+        }
+        assert!(parse(tag.clone().is_null().and(tag.clone().lt(lit("b")))).is_contradictory());
+        assert!(parse(tag.clone().lt(lit("b")).and(tag.clone().is_null())).is_contradictory());
+        assert!(AggrFilters::new(&metadata, &[tag.lt(lit("b"))]).is_none());
+    }
+
+    #[test]
+    fn test_leading_key_range_eligibility() {
+        use crate::test_util::sst_util::sst_region_metadata_with_encoding;
+
+        let metadata = metadata_with_primary_key(vec![1, 0], false);
+        let codec = DensePrimaryKeyCodec::new(&metadata);
+        let max = codec
+            .encode([ValueRef::UInt32(u32::MAX), ValueRef::String("a")].into_iter())
+            .unwrap();
+        for (filter, expected) in [
+            (col("k1").gt(lit(u32::MAX)), KeyBoundMatch::Disjoint),
+            (col("k1").lt_eq(lit(u32::MAX)), KeyBoundMatch::AllMatch),
+        ] {
+            let filters = AggrFilters::for_pruning(&metadata, &[filter]).unwrap();
+            assert_eq!(filters.classify_mapped_key_bounds(&max, &max), expected);
+        }
+        for filter in [
+            col("k0").gt(lit("z")),
+            col("k1").gt(lit(2_i64)),
+            col("k1").lt(lit(ScalarValue::UInt32(None))),
+            col("k1").gt(lit(1_u32)).or(col("k1").lt(lit(1_u32))),
+            Expr::Cast(datafusion_expr::Cast::new(
+                Box::new(col("k1")),
+                ArrowDataType::Utf8,
+            ))
+            .lt(lit("1")),
+        ] {
+            assert!(
+                !AggrFilters::for_pruning(&metadata, &[filter])
+                    .unwrap()
+                    .has_key_filters()
+            );
+        }
+        let floats = metadata_with_primary_key(vec![4], false);
+        assert!(
+            !AggrFilters::for_pruning(&floats, &[col("v1").lt(lit(1.0_f64))])
+                .unwrap()
+                .has_key_filters()
+        );
+        let sparse = sst_region_metadata_with_encoding(PrimaryKeyEncoding::Sparse);
+        assert!(
+            !AggrFilters::for_pruning(
+                &sparse,
+                &[col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME).lt(lit(100_u32))]
+            )
+            .unwrap()
+            .has_key_filters()
         );
     }
 
