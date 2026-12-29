@@ -35,6 +35,7 @@ use store_api::storage::{RegionId, ScanRequest, SeriesSample, TimeSeriesDistribu
 use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
 use crate::engine::pk_sample_test::{counters, delta, lock_pk_sample_stats};
+use crate::read::scan_region::Scanner;
 use crate::test_util::sst_util::new_sparse_primary_key;
 use crate::test_util::{TestEnv, flush_region, sparse_metric_create_request};
 
@@ -104,10 +105,16 @@ fn put_schema() -> Vec<ColumnSchema> {
 }
 
 /// Builds the values of one row of fixture series `index` at `ts`.
-fn row_values(engine: &MitoEngine, region_id: RegionId, index: usize, ts: i64) -> Vec<Value> {
+fn row_values(
+    engine: &MitoEngine,
+    region_id: RegionId,
+    index: usize,
+    tsid: u64,
+    ts: i64,
+) -> Vec<Value> {
     let metadata = engine.get_region(region_id).unwrap().metadata();
     let tag = tag_of(index);
-    let key = new_sparse_primary_key(&[tag.as_str()], &metadata, TABLE_ID, tsid_of(index));
+    let key = new_sparse_primary_key(&[tag.as_str()], &metadata, TABLE_ID, tsid);
     [
         ValueData::BinaryValue(key),
         ValueData::TimestampMillisecondValue(ts),
@@ -126,9 +133,22 @@ async fn put_points(
     region_id: RegionId,
     points: impl Iterator<Item = (usize, i64)>,
 ) {
+    put_tsids(
+        engine,
+        region_id,
+        points.map(|(index, ts)| (index, tsid_of(index), ts)),
+    )
+    .await;
+}
+
+async fn put_tsids(
+    engine: &MitoEngine,
+    region_id: RegionId,
+    points: impl Iterator<Item = (usize, u64, i64)>,
+) {
     let rows: Vec<Row> = points
-        .map(|(index, ts)| Row {
-            values: row_values(engine, region_id, index, ts),
+        .map(|(index, tsid, ts)| Row {
+            values: row_values(engine, region_id, index, tsid, ts),
         })
         .collect();
     if rows.is_empty() {
@@ -165,6 +185,10 @@ async fn read_series(
 ) -> BTreeMap<String, Vec<i64>> {
     let stream = engine.scan_to_stream(region_id, request).await.unwrap();
     let batches = RecordBatches::try_collect(stream).await.unwrap();
+    series_from_batches(&batches)
+}
+
+fn series_from_batches(batches: &RecordBatches) -> BTreeMap<String, Vec<i64>> {
     let mut series: BTreeMap<String, Vec<i64>> = BTreeMap::new();
     for batch in batches.iter() {
         let batch = batch.df_record_batch();
@@ -194,14 +218,13 @@ async fn read_series(
 }
 
 /// The scan request of `SAMPLE SERIES (<num>/<den>)`, as the query layer sends it:
-/// a fraction of the series of one logical table, read per series.
+/// a fraction of the series of one logical table, without a distribution hint.
 fn series_sample_request(num: u32, den: u32) -> ScanRequest {
     ScanRequest {
         filters: vec![
             col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME).eq(lit(TABLE_ID)),
             col("field_0").gt_eq(lit(0.0)),
         ],
-        distribution: Some(TimeSeriesDistribution::PerSeries),
         sample: Some(SeriesSample { num, den }),
         ..Default::default()
     }
@@ -300,8 +323,8 @@ async fn test_flat_series_sample_prunes_whole_files() {
     let region_id = RegionId::new(1024, 1);
     create_flat_metric_region(&engine, region_id).await;
 
-    // 4 files of 8 series each, in `tsid` order: the first two files hold the
-    // series a 1/4 sample keeps, the last two are entirely above its bound.
+    // 4 files of 8 series each, in `tsid` order: the first holds the
+    // series a 1/4 sample keeps, the last three are entirely above its bound.
     const FILES: usize = 4;
     const SERIES_PER_FILE: usize = 8;
     for file in 0..FILES {
@@ -348,6 +371,71 @@ async fn test_flat_series_sample_prunes_whole_files() {
     );
 }
 
+/// Both ordinary flat scanners apply the exclusive boundary to SST and memtable rows.
+#[tokio::test]
+async fn test_flat_series_sample_exclusive_boundary() {
+    let _guard = lock_pk_sample_stats().await;
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(one_file_per_flush_config()).await;
+    let bound = SeriesSample { num: 1, den: 4 }.tsid_max();
+
+    for (append_mode, region_number) in [(false, 4), (true, 5)] {
+        let region_id = RegionId::new(1024, region_number);
+        let mut create = sparse_metric_create_request("flat");
+        create
+            .options
+            .insert("append_mode".into(), append_mode.to_string());
+        engine
+            .handle_request(region_id, RegionRequest::Create(create))
+            .await
+            .unwrap();
+
+        for timestamp in [1000, 2000] {
+            put_tsids(
+                &engine,
+                region_id,
+                [bound - 1, bound, bound + 1]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, tsid)| (index, tsid, timestamp)),
+            )
+            .await;
+            if timestamp == 1000 {
+                flush_region(&engine, region_id, None).await;
+            }
+        }
+        let full = read_series(&engine, region_id, ScanRequest::default()).await;
+        assert_eq!(
+            (0..3)
+                .map(|index| (tag_of(index), vec![1000, 2000]))
+                .collect::<BTreeMap<_, _>>(),
+            full
+        );
+        for distribution in [
+            None,
+            Some(TimeSeriesDistribution::TimeWindowed),
+            Some(TimeSeriesDistribution::PerSeries),
+        ] {
+            let mut request = series_sample_request(1, 4);
+            request.distribution = distribution;
+            let scanner = engine.scanner(region_id, request.clone()).await.unwrap();
+            match (append_mode, distribution) {
+                (_, Some(TimeSeriesDistribution::PerSeries)) => {
+                    assert!(matches!(scanner, Scanner::Series(_)));
+                }
+                (true, _) => assert!(matches!(scanner, Scanner::Unordered(_))),
+                (false, _) => assert!(matches!(scanner, Scanner::Seq(_))),
+            }
+            let sampled = read_series(&engine, region_id, request).await;
+            assert_eq!(
+                BTreeMap::from([(tag_of(0), vec![1000, 2000])]),
+                sampled,
+                "append_mode {append_mode}, distribution {distribution:?}"
+            );
+        }
+    }
+}
+
 /// A file straddling the bound is kept, its row groups above it are pruned, and the
 /// rows of the kept file outside it are filtered exactly.
 #[tokio::test]
@@ -359,10 +447,10 @@ async fn test_flat_series_sample_keeps_file_straddling_the_bound() {
     let region_id = RegionId::new(1024, 2);
     create_flat_metric_region(&engine, region_id).await;
 
-    // One file of 16 series: the bound `1/4 * 2^64` falls between series 7 and 8, so
-    // the file is neither entirely below nor entirely above it. With three points per
-    // series and eight rows per row group, the row groups below the bound end exactly
-    // at series 7, so the groups of series 8 and later are prunable on their own.
+    // One file of 16 series: the exclusive bound `1/4 * 2^64` equals the tsid of
+    // series 8, so the file is neither entirely below nor entirely above it. With
+    // three points per series and eight rows per group, the groups below the bound
+    // end exactly at series 7, so the groups of series 8 and later are prunable.
     const SERIES: usize = 16;
     let points = (0..SERIES).flat_map(|index| TIMESTAMPS.map(|ts| (index, ts)));
     put_points(&engine, region_id, points).await;
@@ -370,8 +458,15 @@ async fn test_flat_series_sample_keeps_file_straddling_the_bound() {
 
     let full = read_series(&engine, region_id, ScanRequest::default()).await;
     let before = counters();
-    let sampled = read_series(&engine, region_id, series_sample_request(1, 4)).await;
+    let scanner = engine
+        .scanner(region_id, series_sample_request(1, 4))
+        .await
+        .unwrap();
+    assert!(matches!(&scanner, Scanner::Seq(_)));
+    let stream = scanner.scan().await.unwrap();
+    let batches = RecordBatches::try_collect(stream).await.unwrap();
     let after = counters();
+    let sampled = series_from_batches(&batches);
 
     let files_pruned = delta(&before, &after, "files_pruned");
     let row_groups_pruned = delta(&before, &after, "row_groups_pruned");
@@ -427,6 +522,58 @@ async fn test_series_sample_rejects_non_metric_region() {
     };
     assert!(
         error.to_string().contains("sparse metric region"),
+        "{error}"
+    );
+}
+
+/// A sparse key alone does not make a non-flat, non-Narthex region sampleable.
+#[tokio::test]
+async fn test_series_sample_rejects_unsupported_format() {
+    use std::sync::Arc;
+
+    use store_api::codec::PrimaryKeyEncoding;
+
+    use crate::cache::CacheStrategy;
+    use crate::memtable::time_partition::TimePartitions;
+    use crate::read::scan_region::ScanRegion;
+    use crate::region::options::RegionOptions;
+    use crate::region::version::VersionBuilder;
+    use crate::test_util::memtable_util::EmptyMemtableBuilder;
+    use crate::test_util::scheduler_util::SchedulerEnv;
+    use crate::test_util::sst_util::sst_region_metadata_with_encoding;
+
+    let env = SchedulerEnv::new().await;
+    let metadata = Arc::new(sst_region_metadata_with_encoding(
+        PrimaryKeyEncoding::Sparse,
+    ));
+    let mutable = TimePartitions::new(
+        metadata.clone(),
+        Arc::new(EmptyMemtableBuilder::default()),
+        0,
+        None,
+    );
+    let version = Arc::new(
+        VersionBuilder::new(metadata, mutable)
+            .options(RegionOptions {
+                sst_format: Some(crate::sst::FormatType::PrimaryKey),
+                ..Default::default()
+            })
+            .build(),
+    );
+    let error = match ScanRegion::new(
+        version,
+        env.access_layer.clone(),
+        series_sample_request(1, 4),
+        CacheStrategy::Disabled,
+    )
+    .scanner()
+    .await
+    {
+        Ok(_) => panic!("a sparse region with an unsupported format must reject a series sample"),
+        Err(error) => error,
+    };
+    assert!(
+        error.to_string().contains("Narthex- or flat-formatted"),
         "{error}"
     );
 }

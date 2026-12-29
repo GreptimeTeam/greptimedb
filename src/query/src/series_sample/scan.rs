@@ -424,10 +424,7 @@ mod tests {
         assert!(matches!(lowered, LogicalPlan::TableScan(_)), "{lowered}");
         let request = scan_request(&lowered);
         assert_eq!(request.sample, Some(SeriesSample { num: 1, den: 16 }));
-        assert_eq!(
-            request.distribution,
-            Some(TimeSeriesDistribution::PerSeries)
-        );
+        assert_eq!(request.distribution, None);
         // A scan samples one dimension only.
         assert_eq!(request.pk_sample, None);
     }
@@ -456,6 +453,7 @@ mod tests {
         };
         provider.with_time_topk(topk);
         provider.with_sequence(42);
+        provider.with_distribution(TimeSeriesDistribution::TimeWindowed);
         let scan = region_plan(provider.clone());
 
         let series = lower(sampled_plan(scan.clone(), FRACTION)).unwrap();
@@ -471,6 +469,10 @@ mod tests {
         for request in [&original_request, &series_request, &primary_key_request] {
             assert_eq!(request.time_topk, Some(topk));
             assert_eq!(request.memtable_max_sequence, Some(42));
+            assert_eq!(
+                request.distribution,
+                Some(TimeSeriesDistribution::TimeWindowed)
+            );
         }
         assert_eq!(original_request.sample, None);
         assert_eq!(original_request.pk_sample, None);
@@ -483,6 +485,20 @@ mod tests {
         assert_eq!(
             primary_key_request.pk_sample,
             Some(PkSample { num: 1, den: 4 })
+        );
+    }
+
+    #[test]
+    fn test_lowering_preserves_per_series_distribution() {
+        let provider = Arc::new(mock_table_provider(RegionId::new(1024, 1)));
+        provider.with_distribution(TimeSeriesDistribution::PerSeries);
+        let plan = sampled_plan(region_plan(provider), FRACTION);
+
+        let request = scan_request(&lower(plan).unwrap());
+        assert_eq!(request.sample, Some(SeriesSample { num: 1, den: 16 }));
+        assert_eq!(
+            request.distribution,
+            Some(TimeSeriesDistribution::PerSeries)
         );
     }
 

@@ -4618,21 +4618,33 @@ async fn sampled_series_obey_exclusive_threshold_across_index_and_memtable() {
         };
         write_with_tags(&engine, &region, tsid, 2000, Some(2.0), &[&tag, "x"]).await;
     }
-    let (actual, metrics) = read_series_rows_with_metrics(
-        &engine,
-        region.region_id,
-        ScanRequest {
-            distribution: Some(TimeSeriesDistribution::PerSeries),
+    for distribution in [
+        None,
+        Some(TimeSeriesDistribution::TimeWindowed),
+        Some(TimeSeriesDistribution::PerSeries),
+    ] {
+        let request = ScanRequest {
+            distribution,
             sample: Some(SeriesSample { num: 1, den: 4 }),
             ..Default::default()
-        },
-    )
-    .await;
-    assert_eq!(
-        vec![(threshold - 2, 2000, 2.0), (threshold - 1, 1000, 1.0)],
-        actual
-    );
-    assert_eq!(Some(2), reported(&metrics, "sample_series_kept"));
+        };
+        let scanner = engine
+            .scanner(region.region_id, request.clone())
+            .await
+            .unwrap();
+        assert!(matches!(
+            scanner,
+            crate::read::scan_region::Scanner::Series(_)
+        ));
+        let (actual, metrics) =
+            read_series_rows_with_metrics(&engine, region.region_id, request).await;
+        assert_eq!(
+            vec![(threshold - 2, 2000, 2.0), (threshold - 1, 1000, 1.0)],
+            actual,
+            "distribution {distribution:?}"
+        );
+        assert_eq!(Some(2), reported(&metrics, "sample_series_kept"));
+    }
     engine.stop().await.unwrap();
 }
 
@@ -4879,39 +4891,30 @@ fn assert_sampled_subset(
     assert_eq!(kept, sampled, "a kept series must keep every row");
 }
 
-/// A sample on a scan that cannot prune by `tsid` is refused instead of ignored.
 #[tokio::test]
-async fn series_sample_requires_a_tsid_series_scan() {
+async fn series_sample_rejects_invalid_fractions() {
     let (_env, engine, region) = fixture().await;
-    let request = ScanRequest {
-        sample: Some(SeriesSample { num: 1, den: 4 }),
-        ..Default::default()
-    };
-    // Without a per-series distribution the scan has no candidate phase to prune.
-    let error = engine
-        .handle_query(region.region_id, request.clone())
-        .await
-        .unwrap_err();
-    assert!(
-        error.to_string().contains("series sample 1/4"),
-        "unexpected error: {error}"
-    );
-    // An invalid fraction is refused as well.
-    let error = engine
-        .handle_query(
-            region.region_id,
-            ScanRequest {
-                distribution: Some(TimeSeriesDistribution::PerSeries),
-                sample: Some(SeriesSample { num: 4, den: 4 }),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        error.to_string().contains("invalid series sample 4/4"),
-        "unexpected error: {error}"
-    );
+    for sample in [
+        SeriesSample { num: 4, den: 4 },
+        SeriesSample { num: 1, den: 0 },
+    ] {
+        let error = engine
+            .handle_query(
+                region.region_id,
+                ScanRequest {
+                    sample: Some(sample),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("invalid series sample {sample}")),
+            "unexpected error: {error}"
+        );
+    }
     engine.stop().await.unwrap();
 }
 

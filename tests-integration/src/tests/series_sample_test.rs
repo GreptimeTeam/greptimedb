@@ -78,7 +78,7 @@ struct ScanStats {
     regions: HashSet<String>,
 }
 
-fn scan_stats(scanner: &str, details: &Value, sampled: bool, stats: &mut ScanStats) {
+fn scan_stats(details: &Value, sampled: bool, stats: &mut ScanStats) {
     assert_eq!(details["flat_format"].as_bool(), Some(true), "{details}");
     assert_eq!(details.get("series_sample").is_some(), sampled, "{details}");
     let partitions = details["metrics_per_partition"]
@@ -88,12 +88,8 @@ fn scan_stats(scanner: &str, details: &Value, sampled: bool, stats: &mut ScanSta
         !partitions.is_empty(),
         "missing partition metrics: {details}"
     );
-    if scanner == "SeriesScan" {
-        assert_eq!(details["mode"].as_str(), Some("legacy"), "{details}");
-    }
     let mut seen = HashSet::new();
     let mut reading_entries = 0;
-    let mut distributor_entries = 0;
     for partition in partitions {
         let id = partition["partition"].as_u64().expect("metrics entry id");
         assert!(seen.insert(id), "duplicate metrics entry {id}: {details}");
@@ -105,11 +101,7 @@ fn scan_stats(scanner: &str, details: &Value, sampled: bool, stats: &mut ScanSta
         stats.files_manifest_pruned += metrics["files_manifest_pruned"].as_u64().unwrap_or(0);
         stats.metric_entries += 1;
 
-        let distributor = scanner == "SeriesScan" && metrics.get("num_distributor_rows").is_some();
-        distributor_entries += usize::from(distributor);
-        let has_read = ranges > 0
-            || metrics["num_sst_rows"].as_u64().expect("num_sst_rows") > 0
-            || distributor;
+        let has_read = ranges > 0 || metrics["num_sst_rows"].as_u64().expect("num_sst_rows") > 0;
         if has_read {
             reading_entries += 1;
         }
@@ -142,12 +134,6 @@ fn scan_stats(scanner: &str, details: &Value, sampled: bool, stats: &mut ScanSta
         reading_entries > 0,
         "no identifiable reading metrics: {details}"
     );
-    if scanner == "SeriesScan" {
-        assert_eq!(
-            distributor_entries, 1,
-            "missing distributor metrics: {details}"
-        );
-    }
 }
 
 #[allow(clippy::print_stdout)]
@@ -180,9 +166,7 @@ async fn explain(instance: &Arc<Instance>, sql: &str, sampled: bool) -> ScanStat
                 let Some((scanner, rest)) = line.split_once(": region=") else {
                     continue;
                 };
-                if !matches!(scanner, "SeqScan" | "UnorderedScan" | "SeriesScan") {
-                    continue;
-                }
+                assert_eq!(scanner, "SeqScan", "unexpected scanner in plan: {line}");
                 let json_start = rest.find(", {").expect("region scan details");
                 let region = &rest[..json_start];
                 let details: Value = Deserializer::from_str(&rest[json_start + 2..])
@@ -195,7 +179,7 @@ async fn explain(instance: &Arc<Instance>, sql: &str, sampled: bool) -> ScanStat
                     "duplicate scan {region}"
                 );
                 stats.scanners.insert(scanner.to_string());
-                scan_stats(scanner, &details, sampled, &mut stats);
+                scan_stats(&details, sampled, &mut stats);
             }
         }
         assert!(
@@ -416,11 +400,12 @@ async fn benchmark_sample_series_flat_metric() {
             );
         }
     }
-    for (sql, sampled) in [(FULL, false), (SAMPLE, true)] {
-        let stats = explain(instance, sql, sampled).await;
+    let full_stats = explain(instance, FULL, false).await;
+    let sample_stats = explain(instance, SAMPLE, true).await;
+    for (label, stats) in [("full", &full_stats), ("sample", &sample_stats)] {
         println!(
             "{}: merged page_size_to_fetch_store={} bytes, scanners={:?}, metrics entries={}, entries with fetch={}, regions={}, files_manifest_pruned={}, num_file_ranges={}; manifest row groups={groups}",
-            if sampled { "sample" } else { "full" },
+            label,
             stats.bytes,
             stats.scanners,
             stats.metric_entries,
@@ -430,4 +415,12 @@ async fn benchmark_sample_series_flat_metric() {
             stats.file_ranges
         );
     }
+    assert!(
+        sample_stats.file_ranges < full_stats.file_ranges,
+        "sample should read fewer file ranges: full={full_stats:?}, sample={sample_stats:?}"
+    );
+    assert!(
+        sample_stats.bytes < full_stats.bytes,
+        "sample should request fewer store bytes: full={full_stats:?}, sample={sample_stats:?}"
+    );
 }

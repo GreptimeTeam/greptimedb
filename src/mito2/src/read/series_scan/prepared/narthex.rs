@@ -2195,10 +2195,11 @@ mod tests {
 
     #[tokio::test]
     async fn metadata_only_tags_read_selected_memtable_keys_without_samples() {
+        use common_error::ext::ErrorExt;
         use datafusion_common::ScalarValue;
         use datafusion_expr::{Operator, binary_expr, col, lit};
         use store_api::region_engine::QueryScanContext;
-        use store_api::storage::{MetadataTagScan, ScanRequest};
+        use store_api::storage::{MetadataTagScan, ScanRequest, SeriesSample};
 
         let reads = Arc::new(Mutex::new(Vec::new()));
         let deny_samples = Arc::new(AtomicBool::new(false));
@@ -2275,19 +2276,40 @@ mod tests {
         let tag_index = metadata.column_index_by_name("tag_0").unwrap();
         let time_name = metadata.time_index_column().column_schema.name.clone();
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+        let request = ScanRequest {
+            projection: Some(vec![tag_index]),
+            filters: vec![col(TABLE_ID_COLUMN).eq(lit(10u32))],
+            metadata_tag_scan: Some(MetadataTagScan::Logical(10)),
+            distribution: None,
+            ..Default::default()
+        };
+        for sample in [
+            SeriesSample { num: 0, den: 1 },
+            SeriesSample { num: 1, den: 4 },
+        ] {
+            let result = engine
+                .handle_query(
+                    region_id,
+                    ScanRequest {
+                        sample: Some(sample),
+                        ..request.clone()
+                    },
+                )
+                .await;
+            let Err(err) = result else {
+                panic!("metadata tag scan with series sample {sample} must be rejected");
+            };
+            assert!(
+                matches!(
+                    err.as_any().downcast_ref::<crate::error::Error>(),
+                    Some(crate::error::Error::InvalidRequest { reason, .. })
+                        if reason == "metadata tag scans cannot carry a series sample"
+                ),
+                "unexpected error for series sample {sample}: {err}"
+            );
+        }
 
-        let mut scanner = engine
-            .handle_query(
-                region_id,
-                ScanRequest {
-                    projection: Some(vec![tag_index]),
-                    filters: vec![col(TABLE_ID_COLUMN).eq(lit(10u32))],
-                    metadata_tag_scan: Some(MetadataTagScan::Logical(10)),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
+        let mut scanner = engine.handle_query(region_id, request).await.unwrap();
         scanner.set_logical_region(true);
         let batches = scan_metadata_partitions(scanner.as_ref(), pool.clone()).await;
         let mut rows = logical_tag_rows(&batches);

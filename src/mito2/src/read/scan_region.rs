@@ -586,16 +586,14 @@ impl ScanRegion {
         let sst_format = self.version.options.sst_format;
         let narthex = sst_format == Some(crate::sst::FormatType::Narthex);
         ensure!(
-            self.request.distribution == Some(TimeSeriesDistribution::PerSeries)
-                && (narthex || sst_format == Some(crate::sst::FormatType::Flat))
+            (narthex || sst_format == Some(crate::sst::FormatType::Flat))
                 && is_sparse_metric_metadata(&self.version.metadata),
             InvalidRequestSnafu {
                 region_id,
                 reason: format!(
-                    "series sample {sample} requires a per-series ({}) scan of a sparse metric \
-                     region with __table_id/__tsid primary keys and a Narthex- or flat-formatted \
-                     region (got {sst_format:?})",
-                    TimeSeriesDistribution::PerSeries
+                    "series sample {sample} requires a sparse metric region with \
+                     __table_id/__tsid primary keys and a Narthex- or flat-formatted \
+                     region (got {sst_format:?})"
                 ),
             }
         );
@@ -933,6 +931,13 @@ impl ScanRegion {
                 return InvalidRequestSnafu {
                     region_id: self.region_id(),
                     reason: "metadata tag scans cannot carry a metadata aggregate hint".to_string(),
+                }
+                .fail();
+            }
+            if self.request.sample.is_some() {
+                return InvalidRequestSnafu {
+                    region_id: self.region_id(),
+                    reason: "metadata tag scans cannot carry a series sample".to_string(),
                 }
                 .fail();
             }
@@ -4366,33 +4371,36 @@ mod tests {
         );
 
         for table_id in [None, Some(42_u32)] {
-            let filters = table_id
-                .map(|id| vec![col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME).eq(lit(id))])
-                .unwrap_or_default();
-            let request = ScanRequest {
-                filters,
-                distribution: Some(TimeSeriesDistribution::PerSeries),
-                sample: Some(SeriesSample { num: 1, den: 4 }),
-                metadata_aggr_hint: Some(store_api::storage::MetadataAggrHint::row_count()),
-                ..Default::default()
-            };
-            let input = ScanRegion::new(
-                version.clone(),
-                env.access_layer.clone(),
-                request,
-                CacheStrategy::Disabled,
-            )
-            .with_experimental_metadata_aggr(true)
-            .scan_input()
-            .await
-            .unwrap();
+            for distribution in [None, Some(TimeSeriesDistribution::PerSeries)] {
+                let filters = table_id
+                    .map(|id| vec![col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME).eq(lit(id))])
+                    .unwrap_or_default();
+                let request = ScanRequest {
+                    filters,
+                    distribution,
+                    sample: Some(SeriesSample { num: 1, den: 4 }),
+                    metadata_aggr_hint: Some(store_api::storage::MetadataAggrHint::row_count()),
+                    ..Default::default()
+                };
+                let input = ScanRegion::new(
+                    version.clone(),
+                    env.access_layer.clone(),
+                    request,
+                    CacheStrategy::Disabled,
+                )
+                .with_experimental_metadata_aggr(true)
+                .scan_input()
+                .await
+                .unwrap();
 
-            assert!(input.sample.is_none());
-            assert_eq!(input.series_sample.is_some(), table_id.is_some());
-            assert!(!input.row_preserving_request);
-            assert!(!input.allows_exact_row_count());
-            assert!(!input.scanner_properties().total_rows_is_exact());
-            assert!(input.metadata_aggr_stats.is_none());
+                assert!(input.sample.is_none());
+                assert_eq!(input.distribution, distribution);
+                assert_eq!(input.series_sample.is_some(), table_id.is_some());
+                assert!(!input.row_preserving_request);
+                assert!(!input.allows_exact_row_count());
+                assert!(!input.scanner_properties().total_rows_is_exact());
+                assert!(input.metadata_aggr_stats.is_none());
+            }
         }
     }
 

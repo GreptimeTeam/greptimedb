@@ -406,15 +406,14 @@ impl DummyTableProvider {
     /// Sets the sampling hint of the query to the provider.
     ///
     /// A scan keeps a fraction of one dimension only, so the hint clears the
-    /// other one: the two describe different scans. A series sample prunes whole
-    /// series by `tsid`, which only a per-series scan produces.
+    /// other one: the two describe different scans. Sampling does not change the
+    /// requested output distribution.
     pub fn with_sample(&self, method: SampleMethod) {
         let mut request = self.scan_request.lock().unwrap();
         match method {
             SampleMethod::Series { num, den } => {
                 request.pk_sample = None;
                 request.sample = Some(SeriesSample { num, den });
-                request.distribution = Some(TimeSeriesDistribution::PerSeries);
             }
             SampleMethod::PrimaryKey { num, den } => {
                 request.sample = None;
