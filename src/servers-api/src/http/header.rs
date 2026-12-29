@@ -15,12 +15,17 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use common_error::ext::ErrorExt;
 use common_plugins::GREPTIME_EXEC_PREFIX;
+use common_time::Timezone;
+use common_time::timezone::parse_timezone;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::metrics::MetricValue;
 use headers::{Header, HeaderName, HeaderValue};
 use http::HeaderMap;
 use serde_json::Value;
+
+use crate::error::InvalidParameterSnafu;
 
 pub mod constants {
     // New HTTP headers would better distinguish use cases among:
@@ -147,6 +152,27 @@ impl GreptimeDbName {
     pub fn value(&self) -> Option<&String> {
         self.0.as_ref()
     }
+}
+
+/// Returns the timezone the `x-greptime-timezone` header selects, UTC when it
+/// is absent or empty. An invalid value is an error rather than UTC: answering
+/// in another timezone would silently shift every time the client reads or
+/// writes.
+pub fn timezone_from_headers(headers: &HeaderMap) -> crate::error::Result<Timezone> {
+    let Some(header) = headers.get(&GREPTIME_TIMEZONE_HEADER_NAME) else {
+        return Ok(parse_timezone(None));
+    };
+    let invalid = |reason: String| {
+        InvalidParameterSnafu {
+            reason: format!("invalid {GREPTIME_TIMEZONE_HEADER_NAME} header: {reason}"),
+        }
+        .build()
+    };
+    let timezone = header.to_str().map_err(|e| invalid(e.to_string()))?;
+    if timezone.is_empty() {
+        return Ok(parse_timezone(None));
+    }
+    Timezone::from_tz_string(timezone).map_err(|e| invalid(e.output_msg()))
 }
 
 // collect write

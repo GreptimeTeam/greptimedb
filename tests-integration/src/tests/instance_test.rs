@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use client::{DEFAULT_SCHEMA_NAME, OutputData};
-use common_catalog::consts::{DEFAULT_CATALOG_NAME, METRICS_EXEMPLARS_TABLE};
+use common_catalog::consts::{DEFAULT_CATALOG_NAME, metrics_exemplar_table_name};
 use common_error::ext::{ErrorExt, RetryHint};
 use common_error::status_code::StatusCode;
 use common_query::Output;
@@ -47,6 +47,10 @@ use crate::tests::test_util::{
     standalone_instance_case, standalone_with_multiple_object_stores, standalone_with_rollup_cache,
     standalone_with_rollup_cache_options,
 };
+
+const DEFAULT_EXEMPLAR: &str = "greptime_physical_table_metrics_exemplar";
+const SOURCE_EXEMPLAR: &str = "source_physical_metrics_exemplar";
+const CUSTOM_EXEMPLAR: &str = "exemplar_sources_metrics_exemplar";
 
 /// One point per minute from 20 to 65 minutes past the epoch, in milliseconds.
 fn cache_ts_ms() -> Vec<i64> {
@@ -4471,6 +4475,7 @@ async fn test_exemplar_preserves_physical_table_routing(#[case] batching: bool) 
     use http::Request;
     use prost::Message;
     use servers::prom_store::snappy_compress;
+    use servers::prometheus_handler::PrometheusHandler;
     use tower::ServiceExt;
 
     use crate::standalone::GreptimeDbStandaloneBuilder;
@@ -4510,15 +4515,11 @@ async fn test_exemplar_preserves_physical_table_routing(#[case] batching: bool) 
                         timestamp: 1000,
                         value: 1.0,
                     }],
-                    exemplars: if suffix == "a" {
-                        vec![Exemplar {
-                            timestamp: 1000,
-                            value: 0.5,
-                            labels: vec![],
-                        }]
-                    } else {
-                        vec![]
-                    },
+                    exemplars: vec![Exemplar {
+                        timestamp: 1000,
+                        value: 0.5,
+                        labels: vec![],
+                    }],
                     ..Default::default()
                 })
                 .collect(),
@@ -4598,7 +4599,7 @@ async fn test_exemplar_preserves_physical_table_routing(#[case] batching: bool) 
             );
             assert_eq!(
                 response.headers()["x-prometheus-remote-write-exemplars-written"],
-                "1"
+                "2"
             );
         }
         for suffix in ["a", "b"] {
@@ -4607,27 +4608,221 @@ async fn test_exemplar_preserves_physical_table_routing(#[case] batching: bool) 
                 table.table_info().meta.options.extra_options["on_physical_table"],
                 format!("physical_{suffix}")
             );
+            let destination = metrics_exemplar_table_name(&format!("physical_{suffix}"));
+            let output = execute_sql(frontend, &format!(
+                "SELECT count(*) FROM {destination} e JOIN physical_{suffix} m ON e.__table_id = m.__table_id AND e.job = m.job WHERE e.greptime_metric = 'routed_{version}_{suffix}'"
+            )).await;
+            check_output_stream(
+                output.data,
+                "+----------+\n| count(*) |\n+----------+\n| 1        |\n+----------+",
+            )
+            .await;
+            let table = get_table(frontend, &destination).await;
+            let info = table.table_info();
+            let ids = info.name_to_ids().unwrap();
+            assert_eq!(
+                ids["__table_id"],
+                store_api::storage::consts::ReservedColumnId::table_id()
+            );
+            assert_eq!(
+                ids["__tsid"],
+                store_api::storage::consts::ReservedColumnId::tsid()
+            );
         }
-        let output = execute_sql(frontend, &format!(
-            "SELECT count(*) FROM {METRICS_EXEMPLARS_TABLE} e JOIN physical_a m ON e.__table_id = m.__table_id AND e.job = m.job WHERE e.greptime_metric = 'routed_{version}_a'"
-        )).await;
-        check_output_stream(
-            output.data,
-            "+----------+\n| count(*) |\n+----------+\n| 1        |\n+----------+",
+        for expression in [
+            format!("routed_{version}_a + routed_{version}_b"),
+            format!(r#"{{__name__=~"routed_{version}_.*"}}"#),
+        ] {
+            let query =
+                servers::exemplar::query::Query::parse(expression, "0", "2", "public").unwrap();
+            let series = frontend
+                .query_exemplars(query, QueryContext::arc())
+                .await
+                .unwrap();
+            assert_eq!(series.len(), 2);
+            for suffix in ["a", "b"] {
+                assert!(
+                    series.iter().any(
+                        |s| s.series_labels["__name__"] == format!("routed_{version}_{suffix}")
+                    )
+                );
+            }
+        }
+    }
+
+    let build_v2_request = |labels: &[(&str, &str)],
+                            samples: Vec<v2::Sample>,
+                            histograms: Vec<v2::Histogram>,
+                            exemplars: Vec<v2::Exemplar>| {
+        let mut req = v2::Request {
+            symbols: vec![String::new()],
+            timeseries: vec![],
+        };
+        let mut labels_refs = Vec::new();
+        for (name, value) in labels {
+            labels_refs.extend([req.symbols.len() as u32, req.symbols.len() as u32 + 1]);
+            req.symbols.extend([(*name).into(), (*value).into()]);
+        }
+        req.timeseries.push(v2::TimeSeries {
+            labels_refs,
+            samples,
+            histograms,
+            exemplars,
+            ..Default::default()
+        });
+        req.encode_to_vec()
+    };
+
+    let empty_nh_body = build_v2_request(
+        &[("__name__", "empty_nh"), ("__physical_table__", "")],
+        vec![],
+        vec![v2::Histogram {
+            count: Some(v2::histogram::Count::CountInt(1)),
+            timestamp: 2000,
+            ..Default::default()
+        }],
+        vec![v2::Exemplar {
+            timestamp: 2000,
+            value: 0.5,
+            labels_refs: vec![],
+        }],
+    );
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/prometheus/write?experimental_narthex=true")
+                .header("Content-Encoding", "snappy")
+                .header(
+                    "Content-Type",
+                    "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+                )
+                .body(Body::from(snappy_compress(&empty_nh_body).unwrap()))
+                .unwrap(),
         )
-        .await;
-        let table = get_table(frontend, METRICS_EXEMPLARS_TABLE).await;
-        let info = table.table_info();
-        let ids = info.name_to_ids().unwrap();
-        assert_eq!(
-            ids["__table_id"],
-            store_api::storage::consts::ReservedColumnId::table_id()
-        );
-        assert_eq!(
-            ids["__tsid"],
-            store_api::storage::consts::ReservedColumnId::tsid()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        400,
+        "{:?}",
+        to_bytes(response.into_body(), usize::MAX).await.unwrap()
+    );
+    for name in [
+        "empty_nh",
+        "_metrics_native_histogram",
+        "_metrics_exemplar",
+        "_metrics_native_histogram_metrics_exemplar",
+    ] {
+        assert!(
+            frontend
+                .catalog_manager()
+                .table("greptime", "public", name, None)
+                .await
+                .unwrap()
+                .is_none(),
+            "unexpected table created: {name}"
         );
     }
+
+    let empty_exemplar_only_body = build_v2_request(
+        &[("__name__", "empty_exemplar_only")],
+        vec![],
+        vec![],
+        vec![v2::Exemplar {
+            timestamp: 2000,
+            value: 0.5,
+            labels_refs: vec![],
+        }],
+    );
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/prometheus/write?physical_table=")
+                .header("Content-Encoding", "snappy")
+                .header(
+                    "Content-Type",
+                    "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+                )
+                .body(Body::from(
+                    snappy_compress(&empty_exemplar_only_body).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        400,
+        "{:?}",
+        to_bytes(response.into_body(), usize::MAX).await.unwrap()
+    );
+    assert!(
+        frontend
+            .catalog_manager()
+            .table("greptime", "public", "_metrics_exemplar", None)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let existing_empty_phy_body = build_v2_request(
+        &[
+            ("__name__", "routed_2_a"),
+            ("__physical_table__", ""),
+            ("job", "api"),
+        ],
+        vec![v2::Sample {
+            timestamp: 2000,
+            value: 2.0,
+            ..Default::default()
+        }],
+        vec![],
+        vec![v2::Exemplar {
+            timestamp: 2000,
+            value: 1.5,
+            labels_refs: vec![],
+        }],
+    );
+    let response = app
+        .oneshot(
+            Request::post("/v1/prometheus/write")
+                .header("Content-Encoding", "snappy")
+                .header(
+                    "Content-Type",
+                    "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+                )
+                .body(Body::from(
+                    snappy_compress(&existing_empty_phy_body).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        204,
+        "{:?}",
+        to_bytes(response.into_body(), usize::MAX).await.unwrap()
+    );
+    assert!(
+        frontend
+            .catalog_manager()
+            .table("greptime", "public", "_metrics_exemplar", None)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let destination = metrics_exemplar_table_name("physical_a");
+    let output = execute_sql(
+        frontend,
+        &format!("SELECT count(*) FROM {destination} WHERE greptime_metric = 'routed_2_a'"),
+    )
+    .await;
+    check_output_stream(
+        output.data,
+        "+----------+\n| count(*) |\n+----------+\n| 2        |\n+----------+",
+    )
+    .await;
 }
 
 #[rstest]
@@ -4807,7 +5002,7 @@ async fn test_exemplar_precreated_table_options(
     execute_sql(frontend, "CREATE TABLE source_physical (ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric WITH ('physical_metric_table'='')").await;
     execute_sql(frontend, "CREATE TABLE metric_source (job STRING PRIMARY KEY, ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric WITH ('on_physical_table'='source_physical')").await;
     execute_sql(frontend, &format!(
-        "CREATE TABLE {METRICS_EXEMPLARS_TABLE} (__table_id INT UNSIGNED NOT NULL, __tsid BIGINT UNSIGNED NOT NULL, greptime_metric STRING, greptime_timestamp TIMESTAMP({precision}) TIME INDEX, greptime_value DOUBLE, greptime_exemplar_labels JSON2, PRIMARY KEY (__table_id, __tsid, greptime_metric)) ENGINE=mito WITH ('append_mode'='{append_mode}', 'primary_key_encoding'='{encoding}', 'compaction.type'='twcs')"
+        "CREATE TABLE {SOURCE_EXEMPLAR} (__table_id INT UNSIGNED NOT NULL, __tsid BIGINT UNSIGNED NOT NULL, greptime_metric STRING, greptime_timestamp TIMESTAMP({precision}) TIME INDEX, greptime_value DOUBLE, greptime_exemplar_labels JSON2, PRIMARY KEY (__table_id, __tsid, greptime_metric)) ENGINE=mito WITH ('append_mode'='{append_mode}', 'primary_key_encoding'='{encoding}', 'compaction.type'='twcs')"
     )).await;
     let request = ExemplarBatch::try_new(vec![Exemplar {
         metric: "metric_source".into(),
@@ -4827,12 +5022,12 @@ async fn test_exemplar_precreated_table_options(
         assert_eq!(error.status_code(), StatusCode::InvalidArguments);
         assert!(
             error.output_msg().contains(&format!(
-                "{METRICS_EXEMPLARS_TABLE} requires Mito, append_mode=true and primary_key_encoding=sparse"
+                "{SOURCE_EXEMPLAR} requires Mito, append_mode=true and primary_key_encoding=sparse"
             )),
             "{error:?}"
         );
     }
-    let table = get_table(frontend, METRICS_EXEMPLARS_TABLE).await;
+    let table = get_table(frontend, SOURCE_EXEMPLAR).await;
     // Invalid destinations must fail before auto-ALTER adds the inherited label.
     assert_eq!(
         table.schema().column_schema_by_name("job").is_some(),
@@ -4841,10 +5036,10 @@ async fn test_exemplar_precreated_table_options(
     let sql = if accepted {
         let timestamp = 1_234_567_890 / 10_i64.pow(9 - precision);
         format!(
-            "SELECT count(*) FROM {METRICS_EXEMPLARS_TABLE} WHERE job = 'api' AND greptime_value = 2.0 AND CAST(greptime_timestamp AS BIGINT) = {timestamp}"
+            "SELECT count(*) FROM {SOURCE_EXEMPLAR} WHERE job = 'api' AND greptime_value = 2.0 AND CAST(greptime_timestamp AS BIGINT) = {timestamp}"
         )
     } else {
-        format!("SELECT count(*) FROM {METRICS_EXEMPLARS_TABLE}")
+        format!("SELECT count(*) FROM {SOURCE_EXEMPLAR}")
     };
     let output = execute_sql(frontend, &sql).await;
     check_output_stream(
@@ -4896,12 +5091,7 @@ async fn test_exemplar_source_identity_policy() {
     assert!(
         frontend
             .catalog_manager()
-            .table(
-                DEFAULT_CATALOG_NAME,
-                "public",
-                METRICS_EXEMPLARS_TABLE,
-                None
-            )
+            .table(DEFAULT_CATALOG_NAME, "public", DEFAULT_EXEMPLAR, None)
             .await
             .unwrap()
             .is_none()
@@ -4956,7 +5146,7 @@ async fn test_exemplar_source_identity_policy() {
         .write_exemplars_prepared(request("metric_source"), QueryContext::arc())
         .await
         .unwrap();
-    let table = get_table(frontend, METRICS_EXEMPLARS_TABLE).await;
+    let table = get_table(frontend, SOURCE_EXEMPLAR).await;
     let info = table.table_info();
     assert_eq!(
         info.meta
@@ -4978,7 +5168,7 @@ async fn test_exemplar_source_identity_policy() {
     assert_eq!(info.meta.primary_key_indices, [0, 1, 2, 3]);
     let output = execute_sql(
         frontend,
-        &format!("SELECT __table_id FROM {METRICS_EXEMPLARS_TABLE} ORDER BY __table_id"),
+        &format!("SELECT __table_id FROM {SOURCE_EXEMPLAR} ORDER BY __table_id"),
     )
     .await;
     let OutputData::Stream(stream) = output.data else {
@@ -5009,12 +5199,15 @@ async fn stored_series_identity(frontend: &Arc<Instance>, physical: &str) -> (u3
 }
 
 /// The `(__table_id, __tsid)` the exemplar of `metric` is stored under.
-async fn exemplar_series_identity(frontend: &Arc<Instance>, metric: &str) -> (u32, u64) {
+async fn exemplar_series_identity(
+    frontend: &Arc<Instance>,
+    metric: &str,
+    physical: &str,
+) -> (u32, u64) {
+    let destination = metrics_exemplar_table_name(physical);
     series_identity(
         frontend,
-        &format!(
-            "SELECT __table_id, __tsid FROM {METRICS_EXEMPLARS_TABLE} WHERE greptime_metric='{metric}'"
-        ),
+        &format!("SELECT __table_id, __tsid FROM {destination} WHERE greptime_metric='{metric}'"),
         metric,
     )
     .await
@@ -5133,15 +5326,16 @@ async fn test_exemplar_series_identity_uses_the_fixed_hash() {
         )
         .await;
         execute_sql(frontend, &format!("ADMIN flush_table('{physical}')")).await;
+        let destination = metrics_exemplar_table_name(physical);
+        execute_sql(frontend, &format!("ADMIN flush_table('{destination}')")).await;
     }
-    execute_sql(frontend, "ADMIN flush_table('greptime_metrics_exemplars')").await;
 
     let expected = TsidHash::Xxh3.tsid_from_sorted_tags([("host", "host1")].into_iter());
     for (metric, physical, keeps_identity) in [
         ("phy_flat_logical", "phy_flat", false),
         ("phy_narthex_logical", "phy_narthex", true),
     ] {
-        let (table_id, tsid) = exemplar_series_identity(frontend, metric).await;
+        let (table_id, tsid) = exemplar_series_identity(frontend, metric, physical).await;
         assert_eq!(
             tsid, expected,
             "{metric} must store the fixed XXH3 series id"
@@ -5176,21 +5370,18 @@ async fn test_exemplar_series_identity_uses_the_fixed_hash() {
         .unwrap();
     read_back.sort_by(|a, b| a.series_labels["__name__"].cmp(&b.series_labels["__name__"]));
     let read_back = read_back
-        .iter()
-        .map(|series| {
-            (
-                series.series_labels["__name__"].clone(),
-                series.series_labels[store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME]
-                    .clone(),
-            )
-        })
+        .into_iter()
+        .map(|series| series.series_labels)
         .collect::<Vec<_>>();
+    // The stored identity checked above stays out of the public labels.
     assert_eq!(
         read_back,
-        [
-            ("phy_flat_logical".to_string(), expected.to_string()),
-            ("phy_narthex_logical".to_string(), expected.to_string()),
-        ]
+        ["phy_flat_logical", "phy_narthex_logical"].map(|metric| {
+            BTreeMap::from([
+                ("__name__".to_string(), metric.to_string()),
+                ("host".to_string(), "host1".to_string()),
+            ])
+        })
     );
 }
 
@@ -5608,32 +5799,15 @@ async fn test_exemplar_source_tag_reconciliation() {
         exemplar("first", "later", "present"),
     ];
     let requests = ExemplarBatch::try_new(exemplars.clone()).unwrap();
-    // Both sources write through a flat physical table, which must not change the id an
-    // exemplar is stored under.
-    let tsids = exemplars
-        .iter()
-        .map(|exemplar| {
-            operator::insert::TsidHash::Xxh3
-                .tsid_from_sorted_tags(
-                    exemplar
-                        .series_labels
-                        .iter()
-                        .map(|(name, value)| (name.as_str(), value.as_str())),
-                )
-                .to_string()
-        })
-        .collect::<Vec<_>>();
     frontend
         .write_exemplars_prepared(requests, QueryContext::arc())
         .await
         .unwrap();
-    let mut source_ids = BTreeMap::new();
     for (name, expected) in [
         ("first", vec!["first_only", "later"]),
         ("second", vec!["second_only"]),
     ] {
         let info = get_table(frontend, name).await.table_info();
-        source_ids.insert(name, info.table_id());
         let tags = info
             .meta
             .primary_key_indices
@@ -5655,15 +5829,15 @@ async fn test_exemplar_source_tag_reconciliation() {
         .await
         .unwrap();
     assert_eq!(before.len(), 3);
-    for (exemplar, tsid) in exemplars.iter().zip(tsids) {
+    // The stored source IDs stay out of the reported labels.
+    for exemplar in &exemplars {
         let mut expected = (*exemplar.series_labels).clone();
         expected.insert("__name__".into(), exemplar.metric.to_string());
-        expected.insert(
-            "__table_id".into(),
-            source_ids[exemplar.metric.as_ref()].to_string(),
-        );
-        expected.insert("__tsid".into(), tsid);
         assert!(before.iter().any(|series| series.series_labels == expected));
+    }
+    for series in &before {
+        assert!(!series.series_labels.contains_key("__table_id"));
+        assert!(!series.series_labels.contains_key("__tsid"));
     }
 
     // Disabled automatic DDL and malformed values must not add source tags.
@@ -5696,6 +5870,11 @@ async fn test_exemplar_source_tag_reconciliation() {
         error.output_msg().contains("must be a string tag"),
         "{error}"
     );
+    execute_sql(
+        frontend,
+        "CREATE TABLE app_metrics_exemplar (ts TIMESTAMP TIME INDEX, val DOUBLE)",
+    )
+    .await;
     // Missing sources retain all tags; recreated sources define the exact query's tag projection.
     execute_sql(frontend, "DROP TABLE first").await;
     let missing = frontend
@@ -5708,16 +5887,23 @@ async fn test_exemplar_source_tag_reconciliation() {
         .query_exemplars(query(), QueryContext::arc())
         .await
         .unwrap();
-    let mut pruned = before.clone();
-    for series in &mut pruned {
-        series.series_labels.remove("first_only");
-        series.series_labels.remove("later");
-    }
-    assert_eq!(pruned, after);
+    // Dropping the source prunes its tags; with the stored IDs gone from the
+    // labels, the two pruned `first` series share one label set and merge into
+    // a single entry. Their observations are identical, so only one remains.
+    assert_eq!(after.len(), 2);
+    let first = after
+        .iter()
+        .find(|series| {
+            series.series_labels == BTreeMap::from([("__name__".into(), "first".to_string())])
+        })
+        .unwrap();
     assert_eq!(
-        after.len(),
-        3,
-        "stored IDs must keep pruned series distinct"
+        first.exemplars,
+        vec![servers::exemplar::query::Observation {
+            labels: BTreeMap::from([("trace_id".into(), "trace".to_string())]),
+            value: "1".into(),
+            timestamp: 0.0,
+        }]
     );
     let filtered = frontend
         .query_exemplars(
@@ -5729,8 +5915,8 @@ async fn test_exemplar_source_tag_reconciliation() {
     assert_eq!(filtered.len(), 1);
     assert!(!filtered[0].series_labels.contains_key("later"));
     assert_eq!(
-        filtered[0].series_labels["__table_id"],
-        source_ids["first"].to_string()
+        filtered[0].series_labels,
+        BTreeMap::from([("__name__".into(), "first".to_string())])
     );
     for expression in [
         "{__name__=~\"first|second\"}",
@@ -5828,7 +6014,7 @@ async fn exemplar_protocol_storage_lifecycle(distributed: bool, batching: bool, 
         execute_sql(
             &context.frontend(),
             &format!(
-                "CREATE TABLE {METRICS_EXEMPLARS_TABLE} (
+                "CREATE TABLE {DEFAULT_EXEMPLAR} (
             __table_id INT UNSIGNED NOT NULL,
             __tsid BIGINT UNSIGNED NOT NULL,
             greptime_timestamp TIMESTAMP(6) TIME INDEX,
@@ -6102,19 +6288,15 @@ async fn exemplar_protocol_storage_lifecycle(distributed: bool, batching: bool, 
                 context.rebuild().await;
                 app = router(context.frontend());
             }
-            "sst" => {
-                execute_sql(
-                    &context.frontend(),
-                    &format!("admin flush_table('{METRICS_EXEMPLARS_TABLE}')"),
-                )
-                .await;
-            }
-            "compaction" => {
-                execute_sql(
-                    &context.frontend(),
-                    &format!("admin compact_table('{METRICS_EXEMPLARS_TABLE}', 'strict_window', 'window=3600')"),
-                )
-                .await;
+            "sst" | "compaction" => {
+                for table in [DEFAULT_EXEMPLAR, CUSTOM_EXEMPLAR] {
+                    let sql = if phase == "sst" {
+                        format!("admin flush_table('{table}')")
+                    } else {
+                        format!("admin compact_table('{table}', 'strict_window', 'window=3600')")
+                    };
+                    execute_sql(&context.frontend(), &sql).await;
+                }
             }
             _ => {}
         }
@@ -6130,11 +6312,9 @@ async fn exemplar_protocol_storage_lifecycle(distributed: bool, batching: bool, 
         assert_eq!(value["status"], "success", "{phase}: {value}");
         for series in value["data"].as_array().unwrap() {
             let labels = &series["seriesLabels"];
-            let source = get_table(&context.frontend(), labels["__name__"].as_str().unwrap())
-                .await
-                .table_info();
-            assert_eq!(labels["__table_id"], source.table_id().to_string());
-            assert!(labels["__tsid"].as_str().unwrap().parse::<u64>().is_ok());
+            // Internal source IDs stay out of the label set a client sees.
+            assert!(labels.get("__table_id").is_none(), "{phase}: {value}");
+            assert!(labels.get("__tsid").is_none(), "{phase}: {value}");
         }
         assert_eq!(
             value["data"].as_array().unwrap().len(),
@@ -6158,7 +6338,7 @@ async fn exemplar_protocol_storage_lifecycle(distributed: bool, batching: bool, 
         };
         let output = execute_sql(
             &context.frontend(),
-            &format!("SELECT COUNT(*) FROM {METRICS_EXEMPLARS_TABLE} WHERE greptime_metric = 'otlp_exemplar' AND CAST(greptime_timestamp AS BIGINT) = {stored_timestamp}"),
+            &format!("SELECT COUNT(*) FROM {DEFAULT_EXEMPLAR} WHERE greptime_metric = 'otlp_exemplar' AND CAST(greptime_timestamp AS BIGINT) = {stored_timestamp}"),
         ).await;
         check_output_stream(
             output.data,
@@ -6181,8 +6361,10 @@ async fn exemplar_protocol_storage_lifecycle(distributed: bool, batching: bool, 
         }
     }
     execute_sql(&context.frontend(), "DROP TABLE exemplar_metric").await;
-    // Storage columns are absent labels; ordinary null tags have empty-label semantics.
+    // The default destination has no zone column, but has a NULL job on the OTLP row.
     for (expression, count) in [
+        (r#"otlp_exemplar{job=""}"#, 1),
+        (r#"otlp_exemplar{job!~".+"}"#, 1),
         ("exemplar_metric{zone=\"\"}", 1),
         ("exemplar_metric{zone!~\".+\"}", 1),
         ("exemplar_metric{greptime_value=\"\"}", 1),
@@ -6261,11 +6443,11 @@ async fn test_exemplar_query_bounds_and_malformed_rows(
         .build()
         .await;
     let frontend = instance.fe_instance();
-    execute_sql(frontend, &format!("CREATE TABLE {METRICS_EXEMPLARS_TABLE} (__table_id INT UNSIGNED NOT NULL, __tsid BIGINT UNSIGNED NOT NULL, greptime_timestamp TIMESTAMP(9) TIME INDEX, greptime_metric STRING, job STRING, greptime_value DOUBLE, greptime_exemplar_labels JSON2, PRIMARY KEY (__table_id, __tsid, greptime_metric, job)) WITH ('append_mode'='true', 'primary_key_encoding'='sparse')")).await;
+    execute_sql(frontend, &format!("CREATE TABLE {DEFAULT_EXEMPLAR} (__table_id INT UNSIGNED NOT NULL, __tsid BIGINT UNSIGNED NOT NULL, greptime_timestamp TIMESTAMP(9) TIME INDEX, greptime_metric STRING, job STRING, greptime_value DOUBLE, greptime_exemplar_labels JSON2, PRIMARY KEY (__table_id, __tsid, greptime_metric, job)) WITH ('append_mode'='true', 'primary_key_encoding'='sparse')")).await;
     execute_sql(
         frontend,
         &format!(
-            r#"INSERT INTO {METRICS_EXEMPLARS_TABLE} VALUES
+            r#"INSERT INTO {DEFAULT_EXEMPLAR} VALUES
         (42, 7, 1000000, 'metric', 'api', 1, '{{"trace_id":"good"}}'),
         (42, 7, 1000000, 'metric', 'api', 1, '{{"trace_id":"good"}}'),
         (42, 7, 1999999, 'metric', 'api', 1, '{{"trace_id":"good"}}'),
@@ -6331,8 +6513,11 @@ async fn test_exemplar_query_bounds_and_malformed_rows(
             assert!(response.get("warnings").is_none(), "{response}");
         }
         if series > 0 {
-            assert_eq!(response["data"][0]["seriesLabels"]["__table_id"], "42");
-            assert_eq!(response["data"][0]["seriesLabels"]["__tsid"], "7");
+            assert_eq!(
+                response["data"][0]["seriesLabels"],
+                serde_json::json!({"__name__": "metric", "job": "api"}),
+                "{response}"
+            );
             assert_eq!(
                 response["data"][0]["exemplars"].as_array().unwrap().len(),
                 2,
@@ -6406,9 +6591,7 @@ async fn test_exemplar_concurrent_ddl_and_precreated_contract() {
         });
         assert_eq!(futures::future::join_all(writes).await, vec![1; 8]);
     }
-    let info = get_table(frontend, METRICS_EXEMPLARS_TABLE)
-        .await
-        .table_info();
+    let info = get_table(frontend, CUSTOM_EXEMPLAR).await.table_info();
     assert_eq!(info.meta.primary_key_indices.len(), 12);
     operator::insert::validate_exemplar_table(&info).unwrap();
     let source = get_table(frontend, "concurrent").await.table_info();
@@ -6427,7 +6610,7 @@ async fn test_exemplar_concurrent_ddl_and_precreated_contract() {
 
     // Incompatible pre-created tables must be rejected before adding inherited tags.
     let definition = format!(
-        "CREATE TABLE {METRICS_EXEMPLARS_TABLE} (__table_id INT UNSIGNED NOT NULL, __tsid BIGINT UNSIGNED NOT NULL, greptime_timestamp TIMESTAMP(6) TIME INDEX, greptime_metric STRING, greptime_value DOUBLE, greptime_exemplar_labels JSON2(max_auto_expanded_paths=0, trace_id STRING), PRIMARY KEY (__table_id, __tsid, greptime_metric)) WITH ('append_mode'='true', 'primary_key_encoding'='sparse')"
+        "CREATE TABLE {CUSTOM_EXEMPLAR} (__table_id INT UNSIGNED NOT NULL, __tsid BIGINT UNSIGNED NOT NULL, greptime_timestamp TIMESTAMP(6) TIME INDEX, greptime_metric STRING, greptime_value DOUBLE, greptime_exemplar_labels JSON2(max_auto_expanded_paths=0, trace_id STRING), PRIMARY KEY (__table_id, __tsid, greptime_metric)) WITH ('append_mode'='true', 'primary_key_encoding'='sparse')"
     );
     for definition in [
         definition.replace("greptime_value DOUBLE", "greptime_value BIGINT"),
@@ -6435,11 +6618,9 @@ async fn test_exemplar_concurrent_ddl_and_precreated_contract() {
         definition.replace("JSON2(max_auto_expanded_paths=0, trace_id STRING)", "JSON"),
         definition.replace("trace_id STRING", "trace_id BIGINT"),
     ] {
-        execute_sql(frontend, &format!("DROP TABLE {METRICS_EXEMPLARS_TABLE}")).await;
+        execute_sql(frontend, &format!("DROP TABLE {CUSTOM_EXEMPLAR}")).await;
         execute_sql(frontend, &definition).await;
-        let before = get_table(frontend, METRICS_EXEMPLARS_TABLE)
-            .await
-            .table_info();
+        let before = get_table(frontend, CUSTOM_EXEMPLAR).await.table_info();
         assert!(
             frontend
                 .write_exemplars_prepared(request("must_not_add".into(), 0), QueryContext::arc())
@@ -6447,9 +6628,19 @@ async fn test_exemplar_concurrent_ddl_and_precreated_contract() {
                 .is_err(),
             "{definition}"
         );
-        let after = get_table(frontend, METRICS_EXEMPLARS_TABLE)
-            .await
-            .table_info();
+        for expression in ["concurrent", r#"{__name__=~"concurrent.*"}"#] {
+            let query = Query::parse(expression.into(), "0", "1", "public").unwrap();
+            let error = frontend
+                .query_exemplars(query, QueryContext::arc())
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.status_code(),
+                StatusCode::InvalidArguments,
+                "{expression}: {definition}: {error:?}"
+            );
+        }
+        let after = get_table(frontend, CUSTOM_EXEMPLAR).await.table_info();
         assert_eq!(before, after, "incompatible table must not be altered");
         let source_after = get_table(frontend, "concurrent").await.table_info();
         assert_eq!(
@@ -6472,7 +6663,7 @@ async fn test_exemplar_concurrent_ddl_and_precreated_contract() {
     assert!(
         frontend
             .catalog_manager()
-            .table("greptime", "public", METRICS_EXEMPLARS_TABLE, None)
+            .table("greptime", "public", CUSTOM_EXEMPLAR, None)
             .await
             .unwrap()
             .is_none()
@@ -6490,7 +6681,7 @@ async fn test_exemplar_concurrent_ddl_and_precreated_contract() {
         if instant {
             execute_sql(
                 frontend,
-                &format!("ALTER TABLE {METRICS_EXEMPLARS_TABLE} SET ttl = 'instant'"),
+                &format!("ALTER TABLE {CUSTOM_EXEMPLAR} SET ttl = 'instant'"),
             )
             .await;
         }
@@ -6547,7 +6738,7 @@ async fn test_exemplar_precreated_precision_and_label_defaults(
     let ctx = Arc::new(ctx);
     let create_table = |default: &str| {
         format!(
-            "CREATE TABLE {METRICS_EXEMPLARS_TABLE} (
+            "CREATE TABLE {CUSTOM_EXEMPLAR} (
                 __table_id INT UNSIGNED NOT NULL,
                 __tsid BIGINT UNSIGNED NOT NULL,
                 greptime_timestamp TIMESTAMP(6) TIME INDEX,
@@ -6590,7 +6781,7 @@ async fn test_exemplar_precreated_precision_and_label_defaults(
         assert_eq!(series.len(), 1);
         assert!(!series[0].series_labels.contains_key("site"));
         assert_eq!(series[0].exemplars[0].timestamp, -0.001);
-        execute_sql(frontend, &format!("DROP TABLE {METRICS_EXEMPLARS_TABLE}")).await;
+        execute_sql(frontend, &format!("DROP TABLE {CUSTOM_EXEMPLAR}")).await;
     }
 }
 
@@ -6651,14 +6842,12 @@ async fn test_exemplar_cross_schema_exact_identity() {
         .query_exemplars(query, QueryContext::arc())
         .await
         .unwrap();
-    assert_eq!(response.len(), 2);
-    assert_ne!(
-        response[0].series_labels["__table_id"],
-        response[1].series_labels["__table_id"]
-    );
+    // Both physical series share the same public label set, so they merge into one
+    // reported series; identical observations across them are deduplicated.
+    assert_eq!(response.len(), 1);
     assert_eq!(
-        response[0].series_labels["__tsid"],
-        response[1].series_labels["__tsid"]
+        response[0].series_labels,
+        BTreeMap::from([("__name__".to_string(), "identity".to_string())])
     );
     let encoded = serde_json::to_string(&response).unwrap();
     for series in &response {
@@ -6793,7 +6982,7 @@ async fn test_exemplar_typed_interceptor_hook() {
 
     let output = execute_sql(
         frontend,
-        &format!("SELECT COUNT(*) FROM {METRICS_EXEMPLARS_TABLE}"),
+        &format!("SELECT COUNT(*) FROM {DEFAULT_EXEMPLAR}"),
     )
     .await;
     check_output_stream(
@@ -6801,4 +6990,240 @@ async fn test_exemplar_typed_interceptor_hook() {
         "+----------+\n| count(*) |\n+----------+\n| 1        |\n+----------+",
     )
     .await;
+}
+
+#[rstest]
+#[case::standalone(false)]
+#[case::distributed(true)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_disallow_renaming_metric_physical_and_exemplar_tables(#[case] distributed: bool) {
+    use api::greptime_proto::io::prometheus::write::v2;
+    use api::v1::alter_table_expr::Kind;
+    use api::v1::ddl_request::Expr as DdlExpr;
+    use api::v1::greptime_request::Request as GrpcRequest;
+    use api::v1::{AlterTableExpr, DdlRequest, RenameTable};
+    use axum::body::{Body, to_bytes};
+    use common_catalog::consts::metrics_native_histogram_table_name;
+    use common_query::prelude::GREPTIME_PHYSICAL_TABLE;
+    use http::Request;
+    use prost::Message;
+    use servers::prom_store::snappy_compress;
+    use servers::query_handler::grpc::GrpcQueryHandler;
+    use table::requests::TABLE_DATA_MODEL_METRICS_EXEMPLAR_V1;
+    use tower::ServiceExt;
+
+    use crate::cluster::GreptimeDbClusterBuilder;
+    use crate::standalone::GreptimeDbStandaloneBuilder;
+    use crate::test_util::build_test_prom_server_with_exemplars;
+    use crate::tests::test_util::{MockInstanceBuilder, TestContext};
+
+    let name = format!("disallow_rename_metric_{distributed}");
+    let builder = if distributed {
+        MockInstanceBuilder::Distributed(
+            GreptimeDbClusterBuilder::new(&name).await.with_datanodes(2),
+        )
+    } else {
+        MockInstanceBuilder::Standalone(GreptimeDbStandaloneBuilder::new(&name))
+    };
+    let context = TestContext::new(builder).await;
+    let frontend = context.frontend();
+    let server = build_test_prom_server_with_exemplars(frontend.clone(), true, true, None).build();
+    let app = server.build(server.make_app()).unwrap();
+
+    let build_v2_request = |labels: &[(&str, &str)],
+                            samples: Vec<v2::Sample>,
+                            histograms: Vec<v2::Histogram>,
+                            exemplars: Vec<v2::Exemplar>| {
+        let mut req = v2::Request {
+            symbols: vec![String::new()],
+            timeseries: vec![],
+        };
+        let mut labels_refs = Vec::new();
+        for (name, value) in labels {
+            labels_refs.extend([req.symbols.len() as u32, req.symbols.len() as u32 + 1]);
+            req.symbols.extend([(*name).into(), (*value).into()]);
+        }
+        req.timeseries.push(v2::TimeSeries {
+            labels_refs,
+            samples,
+            histograms,
+            exemplars,
+            ..Default::default()
+        });
+        req.encode_to_vec()
+    };
+
+    // Auto-create `greptime_physical_table`, `greptime_physical_table_metrics_native_histogram`,
+    // and `greptime_physical_table_metrics_exemplar`.
+    for body in [
+        build_v2_request(
+            &[("__name__", "rename_scalar_metric"), ("job", "api")],
+            vec![v2::Sample {
+                timestamp: 1000,
+                value: 1.0,
+                ..Default::default()
+            }],
+            vec![],
+            vec![v2::Exemplar {
+                timestamp: 1000,
+                value: 1.0,
+                labels_refs: vec![],
+            }],
+        ),
+        build_v2_request(
+            &[("__name__", "rename_hist_metric"), ("job", "api")],
+            vec![],
+            vec![v2::Histogram {
+                count: Some(v2::histogram::Count::CountInt(1)),
+                zero_count: Some(v2::histogram::ZeroCount::ZeroCountInt(1)),
+                timestamp: 2000,
+                ..Default::default()
+            }],
+            vec![],
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/prometheus/write?experimental_narthex=true")
+                    .header("Content-Encoding", "snappy")
+                    .header(
+                        "Content-Type",
+                        "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+                    )
+                    .body(Body::from(snappy_compress(&body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(status, http::StatusCode::NO_CONTENT, "{body:?}");
+    }
+
+    let default_hist = metrics_native_histogram_table_name(GREPTIME_PHYSICAL_TABLE);
+    let exemplar_info = get_table(&frontend, DEFAULT_EXEMPLAR).await.table_info();
+    assert_eq!(
+        exemplar_info.meta.options.data_model(),
+        Some(TABLE_DATA_MODEL_METRICS_EXEMPLAR_V1)
+    );
+    assert!(exemplar_info.is_metrics_exemplar_table());
+
+    execute_sql(
+        &frontend,
+        "CREATE TABLE custom_phy (ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric WITH (physical_metric_table='')",
+    )
+    .await;
+    execute_sql(
+        &frontend,
+        "CREATE TABLE ordinary_tbl (ts TIMESTAMP TIME INDEX, val DOUBLE)",
+    )
+    .await;
+
+    let grpc_rename = |table_name: &str, new_table_name: &str| {
+        let frontend = frontend.clone();
+        let expr = AlterTableExpr {
+            catalog_name: DEFAULT_CATALOG_NAME.to_string(),
+            schema_name: DEFAULT_SCHEMA_NAME.to_string(),
+            table_name: table_name.to_string(),
+            kind: Some(Kind::RenameTable(RenameTable {
+                new_table_name: new_table_name.to_string(),
+            })),
+        };
+        async move {
+            GrpcQueryHandler::do_query(
+                frontend.as_ref(),
+                GrpcRequest::Ddl(DdlRequest {
+                    expr: Some(DdlExpr::AlterTable(expr)),
+                }),
+                QueryContext::arc(),
+            )
+            .await
+        }
+    };
+
+    // Both SQL and gRPC reject renaming physical tables, native histogram companion, and
+    // auto-created exemplar companion tables.
+    for source in [
+        GREPTIME_PHYSICAL_TABLE,
+        default_hist.as_str(),
+        "custom_phy",
+        DEFAULT_EXEMPLAR,
+    ] {
+        let sql_err = try_execute_sql(
+            &frontend,
+            &format!("ALTER TABLE {source} RENAME {source}_new"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            sql_err.status_code(),
+            StatusCode::Unsupported,
+            "SQL {source}: {sql_err}"
+        );
+        let grpc_err = grpc_rename(source, &format!("{source}_new"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            grpc_err.status_code(),
+            StatusCode::Unsupported,
+            "gRPC {source}: {grpc_err}"
+        );
+    }
+
+    // Both SQL and gRPC reject renaming an ordinary table into reserved metric names.
+    for target in [
+        GREPTIME_PHYSICAL_TABLE,
+        "other_metrics_exemplar",
+        "other_metrics_native_histogram",
+    ] {
+        let sql_err = try_execute_sql(
+            &frontend,
+            &format!("ALTER TABLE ordinary_tbl RENAME {target}"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            sql_err.status_code(),
+            StatusCode::Unsupported,
+            "SQL target {target}: {sql_err}"
+        );
+        let grpc_err = grpc_rename("ordinary_tbl", target).await.unwrap_err();
+        assert_eq!(
+            grpc_err.status_code(),
+            StatusCode::Unsupported,
+            "gRPC target {target}: {grpc_err}"
+        );
+    }
+
+    // `CREATE TABLE ... LIKE` clone of an exemplar table stays renameable (SQL and gRPC).
+    execute_sql(
+        &frontend,
+        &format!("CREATE TABLE exemplar_backup LIKE {DEFAULT_EXEMPLAR}"),
+    )
+    .await;
+    execute_sql(
+        &frontend,
+        "ALTER TABLE exemplar_backup RENAME exemplar_backup_2",
+    )
+    .await;
+    grpc_rename("exemplar_backup_2", "exemplar_backup_3")
+        .await
+        .unwrap();
+
+    // Unstamped colliding ordinary tables remain renameable for recovery.
+    for (name, target) in [
+        ("colliding_metrics_exemplar", "colliding_exemplar_recovered"),
+        (
+            "colliding_metrics_native_histogram",
+            "colliding_hist_recovered",
+        ),
+    ] {
+        execute_sql(
+            &frontend,
+            &format!("CREATE TABLE {name} (ts TIMESTAMP TIME INDEX, val DOUBLE)"),
+        )
+        .await;
+        execute_sql(&frontend, &format!("ALTER TABLE {name} RENAME {target}")).await;
+    }
 }

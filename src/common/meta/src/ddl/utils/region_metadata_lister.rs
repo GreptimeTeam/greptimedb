@@ -44,6 +44,18 @@ impl RegionMetadataLister {
         table_id: TableId,
         region_routes: &[RegionRoute],
     ) -> Result<Vec<Option<RegionMetadata>>> {
+        Ok(self
+            .list_with_metric_column_id_support(table_id, region_routes)
+            .await?
+            .0)
+    }
+
+    /// Returns region metadata and whether every leader accepts assigned metric column IDs.
+    pub(crate) async fn list_with_metric_column_id_support(
+        &self,
+        table_id: TableId,
+        region_routes: &[RegionRoute],
+    ) -> Result<(Vec<Option<RegionMetadata>>, bool)> {
         let region_distribution = region_distribution(region_routes);
         let leaders = find_leaders(region_routes)
             .into_iter()
@@ -84,18 +96,20 @@ impl RegionMetadataLister {
         let results = join_all(list_metadata_tasks)
             .await
             .into_iter()
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .map(|r| r.metadata);
+            .collect::<Result<Vec<_>>>()?;
+        let supports_assigned_column_ids = results.iter().all(|r| {
+            r.extensions
+                .contains_key(store_api::metric_engine_consts::METRIC_ASSIGNED_COLUMN_IDS_KEY)
+        });
 
         let mut output = Vec::with_capacity(total_num_region);
         for result in results {
             let region_metadatas: Vec<Option<RegionMetadata>> =
-                serde_json::from_slice(&result).context(DecodeJsonSnafu)?;
+                serde_json::from_slice(&result.metadata).context(DecodeJsonSnafu)?;
             output.extend(region_metadatas);
         }
 
-        Ok(output)
+        Ok((output, supports_assigned_column_ids))
     }
 
     fn build_list_metadata_request(region_ids: Vec<u64>) -> RegionRequest {
@@ -172,6 +186,7 @@ mod tests {
                 leader_state: None,
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             },
             RegionRoute {
                 region: Region::new_test(RegionId::new(1024, 2)),
@@ -180,6 +195,7 @@ mod tests {
                 leader_state: None,
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             },
             RegionRoute {
                 region: Region::new_test(RegionId::new(1024, 3)),
@@ -188,6 +204,7 @@ mod tests {
                 leader_state: None,
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             },
         ];
         let region_metadatas = lister.list(1024, &region_routes).await.unwrap();
@@ -227,6 +244,7 @@ mod tests {
                 leader_state: None,
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             },
             RegionRoute {
                 region: Region::new_test(RegionId::new(1024, 1)),
@@ -235,6 +253,7 @@ mod tests {
                 leader_state: None,
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             },
         ];
         let region_metadatas = lister.list(1024, &region_routes).await.unwrap();

@@ -22,7 +22,6 @@ use common_meta::kv_backend::KvBackendRef;
 use common_telemetry::error;
 use common_telemetry::tracing_context::FutureExt;
 use snafu::OptionExt;
-use store_api::storage::GcReport;
 use strum::AsRefStr;
 
 mod apply_staging_manifest;
@@ -44,7 +43,9 @@ use crate::heartbeat::handler::downgrade_region::DowngradeRegionsHandler;
 use crate::heartbeat::handler::enter_staging::EnterStagingRegionsHandler;
 use crate::heartbeat::handler::file_ref::{GetFileRefsHandler, GetPackedFileRefsHandler};
 use crate::heartbeat::handler::flush_region::FlushRegionsHandler;
-use crate::heartbeat::handler::gc_worker::{GcRegionsHandler, PackedGcRegionsHandler};
+use crate::heartbeat::handler::gc_worker::{
+    GcRegionTracker, GcRegionsHandler, PackedGcRegionsHandler,
+};
 use crate::heartbeat::handler::metadata_compaction::MetadataCompactionHandler;
 use crate::heartbeat::handler::open_region::OpenRegionsHandler;
 use crate::heartbeat::handler::remap_manifest::RemapManifestHandler;
@@ -61,7 +62,7 @@ pub struct RegionHeartbeatResponseHandler {
     flush_tasks: TaskTracker<()>,
     metadata_compaction: MetadataCompactionHandler,
     open_region_parallelism: usize,
-    gc_tasks: TaskTracker<GcReport>,
+    gc_tasks: GcRegionTracker,
     kv_backend: KvBackendRef,
 }
 
@@ -80,7 +81,7 @@ pub struct HandlerContext {
     pub region_server: RegionServer,
     pub downgrade_tasks: TaskTracker<()>,
     pub flush_tasks: TaskTracker<()>,
-    pub gc_tasks: TaskTracker<GcReport>,
+    pub gc_tasks: GcRegionTracker,
     pub kv_backend: KvBackendRef,
 }
 
@@ -91,7 +92,7 @@ impl HandlerContext {
             region_server,
             downgrade_tasks: TaskTracker::new(),
             flush_tasks: TaskTracker::new(),
-            gc_tasks: TaskTracker::new(),
+            gc_tasks: GcRegionTracker::default(),
             kv_backend,
         }
     }
@@ -107,7 +108,7 @@ impl RegionHeartbeatResponseHandler {
             metadata_compaction: MetadataCompactionHandler::default(),
             // Default to half of the number of CPUs.
             open_region_parallelism: (num_cpus::get() / 2).max(1),
-            gc_tasks: TaskTracker::new(),
+            gc_tasks: GcRegionTracker::default(),
             kv_backend,
         }
     }

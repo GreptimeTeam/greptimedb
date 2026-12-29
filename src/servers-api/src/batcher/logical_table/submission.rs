@@ -16,7 +16,6 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
-use api::v1::ColumnSchema;
 use async_trait::async_trait;
 use catalog::memory::MemoryCatalogManager;
 use common_meta::test_util::MockDatanodeManager;
@@ -24,6 +23,7 @@ use common_query::prelude::GREPTIME_PHYSICAL_TABLE;
 use common_time::timestamp::TimeUnit;
 use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::{ColumnSchema as DtColumnSchema, Schema as DtSchema};
+use operator::batcher::logical_table::{LogicalTableAlter, LogicalTableCreate};
 use operator::test_util::{create_partition_rule_manager, prepare_mocked_backend};
 use operator::write_dispatcher::WriteDispatcher;
 use session::context::{QueryContext, QueryContextRef};
@@ -51,7 +51,7 @@ impl PendingRowsSchemaAlterer for UnexpectedSchemaAlterer {
         &self,
         _: &str,
         _: &str,
-        _: &[(&str, &[ColumnSchema])],
+        _: &[LogicalTableCreate],
         _: QueryContextRef,
     ) -> error::Result<()> {
         unreachable!()
@@ -61,7 +61,7 @@ impl PendingRowsSchemaAlterer for UnexpectedSchemaAlterer {
         &self,
         _: &str,
         _: &str,
-        _: &[(&str, &[String])],
+        _: &[LogicalTableAlter],
         _: QueryContextRef,
     ) -> error::Result<()> {
         unreachable!()

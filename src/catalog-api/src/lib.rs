@@ -78,6 +78,8 @@ pub trait CatalogManager: Send + Sync {
         query_ctx: Option<&QueryContext>,
     ) -> Result<Vec<String>>;
 
+    /// Lists table names within the given catalog and schema. Computed system
+    /// overlays shadow same-named physical tables, as in [Self::table].
     async fn table_names(
         &self,
         catalog: &str,
@@ -110,6 +112,23 @@ pub trait CatalogManager: Send + Sync {
         table_name: &str,
         query_ctx: Option<&QueryContext>,
     ) -> Result<Option<TableRef>>;
+
+    /// Like [Self::table], preserving input order, duplicates and missing tables.
+    async fn tables_by_names(
+        &self,
+        names: &[TableName],
+        query_ctx: Option<&QueryContext>,
+    ) -> Result<Vec<Option<TableRef>>> {
+        futures_util::future::try_join_all(names.iter().map(|name| {
+            self.table(
+                &name.catalog_name,
+                &name.schema_name,
+                &name.table_name,
+                query_ctx,
+            )
+        }))
+        .await
+    }
 
     /// Returns the table id of provided table ident.
     async fn table_id(
@@ -165,7 +184,8 @@ pub trait CatalogManager: Send + Sync {
         table_ids: &[TableId],
     ) -> Result<Vec<TableRef>>;
 
-    /// Returns all tables with a stream by catalog and schema.
+    /// Streams tables within the given catalog and schema. Computed system
+    /// overlays shadow same-named physical tables, as in [Self::table].
     fn tables<'a>(
         &'a self,
         catalog: &'a str,

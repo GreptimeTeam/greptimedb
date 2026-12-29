@@ -14,8 +14,8 @@
 
 use std::sync::{Arc, Weak};
 
-use api::v1::ColumnSchema;
 use async_trait::async_trait;
+use operator::batcher::logical_table::{LogicalTableAlter, LogicalTableCreate};
 use servers_api::batcher::BatchingProtocol;
 use servers_api::batcher::logical_table::{
     LogicalTablePendingRowsBatcher, PendingRowsSchemaAlterer,
@@ -87,7 +87,7 @@ impl PendingRowsSchemaAlterer for LogicalTables {
         &self,
         catalog: &str,
         schema: &str,
-        tables: &[(&str, &[ColumnSchema])],
+        tables: &[LogicalTableCreate],
         ctx: QueryContextRef,
     ) -> Result<()> {
         self.0
@@ -101,7 +101,7 @@ impl PendingRowsSchemaAlterer for LogicalTables {
         &self,
         catalog: &str,
         schema: &str,
-        tables: &[(&str, &[String])],
+        tables: &[LogicalTableAlter],
         ctx: QueryContextRef,
     ) -> Result<()> {
         self.0

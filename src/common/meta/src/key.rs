@@ -1594,8 +1594,23 @@ impl TableMetadataManager {
         region_distribution: Option<RegionDistribution>,
         new_table_info: TableInfo,
     ) -> Result<()> {
-        let table_id = current_table_info_value.table_info.ident.table_id;
         let new_table_info_value = current_table_info_value.update(new_table_info);
+        self.update_table_info_value(
+            current_table_info_value,
+            region_distribution,
+            new_table_info_value,
+        )
+        .await
+    }
+
+    /// Persists an already versioned [TableInfoValue] together with its region options.
+    pub(crate) async fn update_table_info_value(
+        &self,
+        current_table_info_value: &DeserializedValueWithBytes<TableInfoValue>,
+        region_distribution: Option<RegionDistribution>,
+        new_table_info_value: TableInfoValue,
+    ) -> Result<()> {
+        let table_id = current_table_info_value.table_info.ident.table_id;
 
         // Updates table info.
         let (update_table_info_txn, on_update_table_info_failure) = self
@@ -1804,6 +1819,10 @@ impl TableMetadataManager {
     }
 
     /// Updates the leader status of the [RegionRoute].
+    ///
+    /// Marking a leader as downgrading issues a new ownership term, also when it already is
+    /// downgrading: the last term may belong to another migration target. Clearing the mark
+    /// issues one too.
     pub async fn update_leader_region_status<F>(
         &self,
         table_id: TableId,
@@ -1817,9 +1836,15 @@ impl TableMetadataManager {
 
         let mut updated = 0;
         for route in &mut new_region_routes {
-            if let Some(state) = next_region_route_status(route)
-                && route.set_leader_state(state)
-            {
+            let Some(state) = next_region_route_status(route) else {
+                continue;
+            };
+            let issues_term =
+                state == Some(LeaderState::Downgrading) || route.is_leader_downgrading();
+            if issues_term {
+                route.issue_owner_term();
+            }
+            if route.set_leader_state(state) || issues_term {
                 updated += 1;
             }
         }
@@ -1981,7 +2006,9 @@ mod tests {
     use crate::kv_backend::read_only::ReadOnlyKvBackend;
     use crate::kv_backend::test_util::MockKvBackend;
     use crate::peer::Peer;
-    use crate::rpc::router::{LeaderState, Region, RegionRoute, region_distribution};
+    use crate::rpc::router::{
+        LeaderState, Region, RegionOwnership, RegionRoute, region_distribution,
+    };
     use crate::rpc::store::{BatchGetResponse, PutRequest, RangeRequest, RangeResponse};
     use crate::wal_provider::{RegionWalOptions, WalProvider};
 
@@ -2030,6 +2057,7 @@ mod tests {
             leader_state: None,
             leader_down_since: None,
             write_route_policy: None,
+            ..Default::default()
         }
     }
 
@@ -2110,6 +2138,7 @@ mod tests {
             leader_state: None,
             leader_down_since: None,
             write_route_policy: None,
+            ..Default::default()
         }
     }
 
@@ -2729,6 +2758,7 @@ mod tests {
                 follower_peers: vec![],
                 leader_down_since: Some(current_time_millis()),
                 write_route_policy: None,
+                ..Default::default()
             },
             RegionRoute {
                 region: Region {
@@ -2742,6 +2772,7 @@ mod tests {
                 follower_peers: vec![],
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             },
         ];
         let table_info = new_test_table_info();
@@ -2799,6 +2830,14 @@ mod tests {
                 .leader_down_since
                 .is_some()
         );
+        assert_eq!(
+            updated_route_value.region_routes().unwrap()[0].ownership,
+            None
+        );
+        let first = updated_route_value.region_routes().unwrap()[1]
+            .ownership
+            .unwrap();
+        assert_eq!(first.leader_start_term, first.owner_term);
     }
 
     async fn assert_datanode_table(
@@ -3234,6 +3273,7 @@ mod tests {
                         leader_state: None,
                         leader_down_since: None,
                         write_route_policy: None,
+                        ..Default::default()
                     },
                     RegionRoute {
                         region: Region::new_test(RegionId::new(table_id, 2)),
@@ -3242,6 +3282,7 @@ mod tests {
                         leader_state: None,
                         leader_down_since: None,
                         write_route_policy: None,
+                        ..Default::default()
                     },
                     RegionRoute {
                         region: Region::new_test(RegionId::new(table_id, 3)),
@@ -3250,6 +3291,7 @@ mod tests {
                         leader_state: None,
                         leader_down_since: None,
                         write_route_policy: None,
+                        ..Default::default()
                     },
                 ]),
                 serialized_options,
@@ -3291,6 +3333,10 @@ mod tests {
                         leader_state: None,
                         leader_down_since: None,
                         write_route_policy: None,
+                        ownership: Some(RegionOwnership {
+                            owner_term: 6,
+                            leader_start_term: 5,
+                        }),
                     },
                     RegionRoute {
                         region: Region::new_test(RegionId::new(table_id, 2)),
@@ -3299,6 +3345,7 @@ mod tests {
                         leader_state: None,
                         leader_down_since: None,
                         write_route_policy: None,
+                        ..Default::default()
                     },
                     RegionRoute {
                         region: Region::new_test(RegionId::new(table_id, 3)),
@@ -3307,6 +3354,7 @@ mod tests {
                         leader_state: None,
                         leader_down_since: None,
                         write_route_policy: None,
+                        ..Default::default()
                     },
                 ]),
                 serialized_options,

@@ -303,6 +303,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 engine_config,
                 self.cache_manager.clone(),
                 self.flush_semaphore.clone(),
+                self.series_index_cache.clone(),
+                Some(self.schema_metadata_manager.clone()),
             )
             .with_index_provider(self.plugins.get()),
             durability_barrier: self
@@ -342,7 +344,7 @@ fn region_write_buffer_status(
     };
 
     let mutable_usage = version.memtables.mutable_usage();
-    let memory_usage = region_memtable_usage(version);
+    let memory_usage = mutable_usage + version.memtables.immutables_usage();
     region_write_buffer_status_from_usage(
         write_buffer_size,
         mutable_usage,
@@ -530,6 +532,12 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 
         self.apply_published_edit(&region, request.edit.clone(), &request.memtables_to_remove)
             .await;
+        if let Some(cache) = &self.series_index_cache {
+            // Only now may the rows admit a skip: the edit above made the index visible.
+            for delta in &request.deltas {
+                cache.commit_written(delta);
+            }
+        }
 
         // The flush has committed its manifest. Count its data files, before
         // WAL cleanup (which can fail after the commit).

@@ -19,13 +19,20 @@ use api::v1::{ColumnSchema, RowInsertRequests, Rows, SemanticType};
 use arrow::datatypes::Schema as ArrowSchema;
 use async_trait::async_trait;
 use common_time::timestamp::TimeUnit;
+use operator::batcher::logical_table::{LogicalTableAlter, LogicalTableCreate, SchemaChange};
+use operator::insert::{
+    apply_per_table_semantic_options, is_bulk_logical_table, parse_per_table_semantic_index,
+};
 use session::context::QueryContextRef;
 use snafu::OptionExt;
+use table::metadata::TableId;
+use table::table_name::TableName;
 
 use crate::batcher::logical_table::LogicalTablePendingRowsBatcher;
 use crate::batcher::logical_table::batch_convert::RecordBatchWithTsIdx;
 use crate::error;
 use crate::error::Result;
+use crate::http::prom_store::physical_table_name;
 use crate::metrics::PENDING_ROWS_BATCH_INGEST_STAGE_ELAPSED;
 use crate::prom_row_builder::{
     build_prom_create_table_schema_from_proto, identify_missing_columns_from_proto,
@@ -40,22 +47,20 @@ pub trait PendingRowsSchemaAlterer: Send + Sync {
     fn auto_create_enabled(&self, ctx: &QueryContextRef) -> bool;
 
     /// Batch-create multiple logical tables that are missing.
-    /// Each entry is `(table_name, request_schema)`.
     async fn create_tables_if_missing_batch(
         &self,
         catalog: &str,
         schema: &str,
-        tables: &[(&str, &[ColumnSchema])],
+        tables: &[LogicalTableCreate],
         ctx: QueryContextRef,
     ) -> Result<()>;
 
     /// Batch-alter multiple logical tables to add missing tag columns.
-    /// Each entry is `(table_name, missing_column_names)`.
     async fn add_missing_prom_tag_columns_batch(
         &self,
         catalog: &str,
         schema: &str,
-        tables: &[(&str, &[String])],
+        tables: &[LogicalTableAlter],
         ctx: QueryContextRef,
     ) -> Result<()>;
 }
@@ -64,13 +69,13 @@ pub type PendingRowsSchemaAltererRef = Arc<dyn PendingRowsSchemaAlterer>;
 
 /// Intermediate planning state for resolving and preparing logical tables
 /// before row-to-batch alignment.
-pub(in crate::batcher::logical_table) struct TableResolutionPlan {
+struct TableResolutionPlan {
     /// Resolved table schema and table id by logical table name.
-    pub(in crate::batcher::logical_table) region_schemas: HashMap<String, (Arc<ArrowSchema>, u32)>,
+    region_schemas: HashMap<String, (Arc<ArrowSchema>, TableId)>,
     /// Missing tables that need to be created before alignment.
-    pub(in crate::batcher::logical_table) tables_to_create: Vec<(String, Vec<ColumnSchema>)>,
+    tables_to_create: Vec<(String, Vec<ColumnSchema>)>,
     /// Existing tables that need tag-column schema evolution.
-    pub(in crate::batcher::logical_table) tables_to_alter: Vec<(String, Vec<String>)>,
+    tables_to_alter: Vec<LogicalTableAlter>,
 }
 
 impl LogicalTablePendingRowsBatcher {
@@ -139,9 +144,7 @@ fn align_create_schema_time_index(request_schema: &mut [ColumnSchema], unit: Tim
 impl LogicalTablePendingRowsBatcher {
     /// Extracts non-empty `(table_name, rows)` pairs and computes total row
     /// count across the retained entries.
-    pub(in crate::batcher::logical_table) fn collect_non_empty_table_rows(
-        requests: &RowInsertRequests,
-    ) -> (Vec<(&str, &Rows)>, usize) {
+    fn collect_non_empty_table_rows(requests: &RowInsertRequests) -> (Vec<(&str, &Rows)>, usize) {
         let mut table_rows: Vec<(&str, &Rows)> = Vec::with_capacity(requests.inserts.len());
         let mut total_rows = 0;
 
@@ -162,9 +165,8 @@ impl LogicalTablePendingRowsBatcher {
 }
 
 impl LogicalTablePendingRowsBatcher {
-    /// Returns unique `(table_name, proto_schema)` pairs while keeping the
-    /// first-seen schema for duplicate table names.
-    pub(in crate::batcher::logical_table) fn collect_unique_table_schemas<'a>(
+    /// Returns one schema per table, rejecting duplicate table names.
+    fn collect_unique_table_schemas<'a>(
         table_rows: &[(&'a str, &'a Rows)],
     ) -> Result<Vec<(&'a str, &'a [ColumnSchema])>> {
         let mut unique_tables: Vec<(&str, &[ColumnSchema])> = Vec::with_capacity(table_rows.len());
@@ -192,7 +194,7 @@ impl LogicalTablePendingRowsBatcher {
 impl LogicalTablePendingRowsBatcher {
     /// Resolves table metadata and classifies each table into existing,
     /// to-create, and to-alter groups used by subsequent DDL steps.
-    pub(in crate::batcher::logical_table) async fn plan_table_resolution(
+    async fn plan_table_resolution(
         &self,
         catalog: &str,
         schema: &str,
@@ -209,18 +211,24 @@ impl LogicalTablePendingRowsBatcher {
             let _timer = PENDING_ROWS_BATCH_INGEST_STAGE_ELAPSED
                 .with_label_values(&["align_resolve_table"])
                 .start_timer();
-            futures::future::join_all(unique_tables.iter().map(|(table_name, _)| {
-                self.catalog_manager
-                    .table(catalog, schema, table_name, Some(ctx.as_ref()))
-            }))
-            .await
+            let names = unique_tables
+                .iter()
+                .map(|(table_name, _)| TableName::new(catalog, schema, *table_name))
+                .collect::<Vec<_>>();
+            self.catalog_manager
+                .tables_by_names(&names, Some(ctx))
+                .await?
         };
 
-        for ((table_name, rows_schema), table_result) in unique_tables.iter().zip(resolved_tables) {
-            let table = table_result?;
-
+        for ((table_name, rows_schema), table) in unique_tables.iter().zip(resolved_tables) {
             if let Some(table) = table {
                 let table_info = table.table_info();
+                if !is_bulk_logical_table(&table_info, physical_table_name(ctx)) {
+                    return error::LogicalTableChangedSnafu {
+                        reason: format!("incompatible destination for {table_name}"),
+                    }
+                    .fail();
+                }
                 let table_id = table_info.ident.table_id;
                 let region_schema = table_info.meta.schema.arrow_schema().clone();
 
@@ -231,8 +239,11 @@ impl LogicalTablePendingRowsBatcher {
                     identify_missing_columns_from_proto(rows_schema, region_schema.as_ref())?
                 };
                 if !missing_columns.is_empty() {
-                    plan.tables_to_alter
-                        .push(((*table_name).to_string(), missing_columns));
+                    plan.tables_to_alter.push(LogicalTableAlter {
+                        name: (*table_name).to_string(),
+                        table_id,
+                        columns: missing_columns,
+                    });
                 }
                 plan.region_schemas
                     .insert((*table_name).to_string(), (region_schema, table_id));
@@ -255,7 +266,7 @@ impl LogicalTablePendingRowsBatcher {
 impl LogicalTablePendingRowsBatcher {
     /// Batch-creates missing tables, refreshes their schema metadata, and
     /// enqueues follow-up alters for extra tag columns discovered in later rows.
-    pub(in crate::batcher::logical_table) async fn create_missing_tables_and_refresh_schemas(
+    async fn create_missing_tables_and_refresh_schemas(
         &self,
         catalog: &str,
         schema: &str,
@@ -267,47 +278,41 @@ impl LogicalTablePendingRowsBatcher {
             return Ok(());
         }
 
-        let create_refs: Vec<(&str, &[ColumnSchema])> = plan
+        let changes = {
+            let index = parse_per_table_semantic_index(ctx);
+            plan.tables_to_create
+                .iter_mut()
+                .map(|(name, columns)| {
+                    let mut semantic_options = HashMap::new();
+                    apply_per_table_semantic_options(
+                        &mut semantic_options,
+                        index.as_ref(),
+                        schema,
+                        name,
+                    );
+                    LogicalTableCreate {
+                        name: name.clone(),
+                        columns: std::mem::take(columns),
+                        semantic_options,
+                    }
+                })
+                .collect()
+        };
+        self.submit_ddl(ctx, SchemaChange::Create(changes)).await?;
+
+        let names = plan
             .tables_to_create
             .iter()
-            .map(|(name, schema)| (name.as_str(), schema.as_slice()))
+            .map(|(name, _)| TableName::new(catalog, schema, name))
             .collect();
-
-        {
-            let _timer = PENDING_ROWS_BATCH_INGEST_STAGE_ELAPSED
-                .with_label_values(&["align_batch_create_tables"])
-                .start_timer();
-            self.schema_alterer
-                .create_tables_if_missing_batch(catalog, schema, &create_refs, ctx.clone())
-                .await?;
-        }
-
-        let created_table_results = {
-            let _timer = PENDING_ROWS_BATCH_INGEST_STAGE_ELAPSED
-                .with_label_values(&["align_resolve_table_after_create"])
-                .start_timer();
-            futures::future::join_all(plan.tables_to_create.iter().map(|(table_name, _)| {
-                self.catalog_manager
-                    .table(catalog, schema, table_name, Some(ctx.as_ref()))
-            }))
-            .await
-        };
-
-        for ((table_name, _), table_result) in
-            plan.tables_to_create.iter().zip(created_table_results)
-        {
-            let table = table_result?.with_context(|| error::UnexpectedResultSnafu {
-                reason: format!(
-                    "Table not found after pending batch create attempt: {}",
-                    table_name
-                ),
-            })?;
-            let table_info = table.table_info();
-            let table_id = table_info.ident.table_id;
-            let region_schema = table_info.meta.schema.arrow_schema().clone();
-            plan.region_schemas
-                .insert(table_name.clone(), (region_schema, table_id));
-        }
+        self.refresh_region_schemas(
+            ctx,
+            names,
+            plan,
+            "align_resolve_table_after_create",
+            "create",
+        )
+        .await?;
 
         Self::enqueue_alter_for_new_tables(table_rows, plan)?;
 
@@ -318,7 +323,7 @@ impl LogicalTablePendingRowsBatcher {
 impl LogicalTablePendingRowsBatcher {
     /// For newly created tables, re-checks all row schemas and appends alter
     /// operations when additional tag columns are still missing.
-    pub(in crate::batcher::logical_table) fn enqueue_alter_for_new_tables(
+    fn enqueue_alter_for_new_tables(
         table_rows: &[(&str, &Rows)],
         plan: &mut TableResolutionPlan,
     ) -> Result<()> {
@@ -333,22 +338,18 @@ impl LogicalTablePendingRowsBatcher {
                 continue;
             }
 
-            let Some((region_schema, _)) = plan.region_schemas.get(*table_name) else {
+            let Some((region_schema, table_id)) = plan.region_schemas.get(*table_name) else {
                 continue;
             };
 
             let missing_columns = identify_missing_columns_from_proto(&rows.schema, region_schema)?;
-            if missing_columns.is_empty()
-                || plan
-                    .tables_to_alter
-                    .iter()
-                    .any(|(existing_name, _)| existing_name == *table_name)
-            {
-                continue;
+            if !missing_columns.is_empty() {
+                plan.tables_to_alter.push(LogicalTableAlter {
+                    name: table_name.to_string(),
+                    table_id: *table_id,
+                    columns: missing_columns,
+                });
             }
-
-            plan.tables_to_alter
-                .push((table_name.to_string(), missing_columns));
         }
 
         Ok(())
@@ -358,7 +359,7 @@ impl LogicalTablePendingRowsBatcher {
 impl LogicalTablePendingRowsBatcher {
     /// Batch-alters tables that have missing tag columns and refreshes the
     /// in-memory schema map used for row alignment.
-    pub(in crate::batcher::logical_table) async fn alter_tables_and_refresh_schemas(
+    async fn alter_tables_and_refresh_schemas(
         &self,
         catalog: &str,
         schema: &str,
@@ -369,47 +370,62 @@ impl LogicalTablePendingRowsBatcher {
             return Ok(());
         }
 
-        let alter_refs: Vec<(&str, &[String])> = plan
-            .tables_to_alter
+        let changes = std::mem::take(&mut plan.tables_to_alter);
+        let names = changes
             .iter()
-            .map(|(name, cols)| (name.as_str(), cols.as_slice()))
+            .map(|table| TableName::new(catalog, schema, &table.name))
             .collect();
-        {
-            let _timer = PENDING_ROWS_BATCH_INGEST_STAGE_ELAPSED
-                .with_label_values(&["align_batch_add_missing_columns"])
-                .start_timer();
-            self.schema_alterer
-                .add_missing_prom_tag_columns_batch(catalog, schema, &alter_refs, ctx.clone())
-                .await?;
-        }
+        self.submit_ddl(ctx, SchemaChange::Alter(changes)).await?;
+        self.refresh_region_schemas(
+            ctx,
+            names,
+            plan,
+            "align_resolve_table_after_schema_alter",
+            "schema alter",
+        )
+        .await
+    }
 
-        let altered_table_results = {
+    async fn refresh_region_schemas(
+        &self,
+        ctx: &QueryContextRef,
+        names: Vec<TableName>,
+        plan: &mut TableResolutionPlan,
+        stage: &str,
+        operation: &str,
+    ) -> Result<()> {
+        let tables = {
             let _timer = PENDING_ROWS_BATCH_INGEST_STAGE_ELAPSED
-                .with_label_values(&["align_resolve_table_after_schema_alter"])
+                .with_label_values(&[stage])
                 .start_timer();
-            futures::future::join_all(plan.tables_to_alter.iter().map(|(table_name, _)| {
-                self.catalog_manager
-                    .table(catalog, schema, table_name, Some(ctx.as_ref()))
-            }))
-            .await
+            self.catalog_manager
+                .tables_by_names(&names, Some(ctx))
+                .await?
         };
-
-        for ((table_name, _), table_result) in
-            plan.tables_to_alter.iter().zip(altered_table_results)
-        {
-            let table = table_result?.with_context(|| error::UnexpectedResultSnafu {
+        for (name, table) in names.into_iter().zip(tables) {
+            let table = table.with_context(|| error::LogicalTableChangedSnafu {
                 reason: format!(
-                    "Table not found after pending batch schema alter: {}",
-                    table_name
+                    "Table not found after pending batch {operation} attempt: {}",
+                    name.table_name
                 ),
             })?;
-            let table_info = table.table_info();
-            let table_id = table_info.ident.table_id;
-            let refreshed_region_schema = table_info.meta.schema.arrow_schema().clone();
-            plan.region_schemas
-                .insert(table_name.clone(), (refreshed_region_schema, table_id));
+            let info = table.table_info();
+            if !is_bulk_logical_table(&info, physical_table_name(ctx))
+                || plan
+                    .region_schemas
+                    .get(&name.table_name)
+                    .is_some_and(|(_, id)| *id != info.table_id())
+            {
+                return error::LogicalTableChangedSnafu {
+                    reason: format!("destination changed for {name} after {operation}"),
+                }
+                .fail();
+            }
+            plan.region_schemas.insert(
+                name.table_name,
+                (info.meta.schema.arrow_schema().clone(), info.table_id()),
+            );
         }
-
         Ok(())
     }
 }
@@ -419,7 +435,7 @@ impl LogicalTablePendingRowsBatcher {
     /// schemas and returns `(table_name, table_id, batch)` tuples.
     pub(in crate::batcher::logical_table) fn build_aligned_batches(
         table_rows: &[(&str, &Rows)],
-        region_schemas: &HashMap<String, (Arc<ArrowSchema>, u32)>,
+        region_schemas: &HashMap<String, (Arc<ArrowSchema>, TableId)>,
     ) -> Result<Vec<(String, u32, RecordBatchWithTsIdx)>> {
         let mut aligned_batches = Vec::with_capacity(table_rows.len());
         for (table_name, rows) in table_rows {

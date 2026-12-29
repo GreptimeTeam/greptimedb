@@ -20,6 +20,7 @@ mod copy_database_schema_evolution;
 mod database_ddl_event;
 mod dict_groupby_sst;
 mod drain_datanode;
+mod drop_table_region_move;
 mod event_recorder_test_util;
 #[macro_use]
 mod grpc;

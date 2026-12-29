@@ -20,56 +20,58 @@ use std::time::Duration;
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
-use tokio::sync::{Mutex, Notify, mpsc};
+use tokio::sync::Semaphore;
 
 use crate::metrics::{CacheMetrics, CacheSizeMetric, CacheSizeRegistration};
 
-/// Bounded workers that drive cache misses independently of downstream readers.
+type SpawnFn = dyn Fn(BoxFuture<'static, ()>) -> tokio::task::JoinHandle<()> + Send + Sync;
+
+/// Drives cache misses on their own tasks, independently of downstream readers,
+/// and bounds how many run at once.
 pub struct LoadPool {
-    jobs: mpsc::Sender<BoxFuture<'static, ()>>,
-    space: Arc<Notify>,
+    permits: Arc<Semaphore>,
+    spawn: Box<SpawnFn>,
 }
 
 impl LoadPool {
-    /// Starts a fixed number of workers and buffers up to one job per worker.
-    /// Dropping the pool closes the queue and lets the workers exit.
+    /// Creates a pool that runs at most `max_concurrency` jobs at a time.
+    /// Tasks waiting on the semaphore receive permits in FIFO order.
     pub fn new(
-        workers: NonZeroUsize,
-        mut spawn: impl FnMut(BoxFuture<'static, ()>) -> tokio::task::JoinHandle<()>,
+        max_concurrency: NonZeroUsize,
+        spawn: impl Fn(BoxFuture<'static, ()>) -> tokio::task::JoinHandle<()> + Send + Sync + 'static,
     ) -> Self {
-        let (jobs, receiver) = mpsc::channel::<BoxFuture<'static, ()>>(workers.get());
-        let receiver = Arc::new(Mutex::new(receiver));
-        let space = Arc::new(Notify::new());
-        for _ in 0..workers.get() {
-            let space = space.clone();
-            let receiver = receiver.clone();
-            spawn(Box::pin(async move {
-                loop {
-                    let job = receiver.lock().await.recv().await;
-                    let Some(job) = job else { break };
-                    space.notify_waiters();
-                    job.await;
-                }
-            }));
+        Self {
+            permits: Arc::new(Semaphore::new(max_concurrency.get())),
+            spawn: Box::new(spawn),
         }
-        Self { jobs, space }
     }
 
-    /// Drives a load until it returns or its caller is dropped. A closed queue
-    /// or lost worker reply lets the caller retry directly from storage.
+    /// Drives a load until it returns or its caller is dropped. Returns `None` if
+    /// the job panics or its task is lost, so the caller can retry directly from storage.
+    ///
+    /// A job must not wait for another `run` on the same pool, directly or through a
+    /// task it spawns. Once such jobs hold every permit, none of them can finish.
     pub async fn run<T: Send + 'static>(
         &self,
         job: impl Future<Output = T> + Send + 'static,
     ) -> Option<T> {
-        let slot = self.reserve().await?;
+        let job = std::panic::AssertUnwindSafe(job).catch_unwind();
         let (mut reply, result) = tokio::sync::oneshot::channel();
-        slot.send(
+        let permits = self.permits.clone();
+        // The spawned task waits for the permit, not the caller. A fair semaphore
+        // hands a permit to a waiter before it is polled, so a paused reader waiting
+        // here would hold the permit without using it.
+        (self.spawn)(
             async move {
+                let load = async move {
+                    let _permit = permits.acquire_owned().await.ok()?;
+                    job.await.ok()
+                };
                 tokio::select! {
                     biased;
                     _ = reply.closed() => {}
-                    output = std::panic::AssertUnwindSafe(job).catch_unwind() => {
-                        if let Ok(value) = output {
+                    value = load => {
+                        if let Some(value) = value {
                             let _ = reply.send(value);
                         }
                     }
@@ -78,25 +80,6 @@ impl LoadPool {
             .boxed(),
         );
         result.await.ok()
-    }
-
-    async fn reserve(&self) -> Option<mpsc::Permit<'_, BoxFuture<'static, ()>>> {
-        loop {
-            // Subscribe before checking capacity so a concurrent dequeue wakes us.
-            // An async channel reservation could grant the only free slot to a
-            // paused reader. Reserve only in the poll that actually submits the job.
-            let space = self.space.notified();
-            match self.jobs.try_reserve() {
-                Ok(slot) => return Some(slot),
-                Err(mpsc::error::TrySendError::Closed(_)) => return None,
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    tokio::select! {
-                        _ = space => (),
-                        _ = self.jobs.closed() => return None,
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -303,6 +286,9 @@ where
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    use tokio::sync::Notify;
 
     use super::*;
 
@@ -343,7 +329,6 @@ mod tests {
         running.await.unwrap();
         let mut queued = Box::pin(pool.run(async { 2 }));
         assert!(futures::poll!(&mut queued).is_pending());
-        assert_eq!(pool.jobs.capacity(), 0);
         let mut parked = Box::pin(pool.run(async { 3 }));
         assert!(futures::poll!(&mut parked).is_pending());
 
@@ -355,6 +340,83 @@ mod tests {
             .unwrap();
         assert_eq!(later, Some(4));
         assert_eq!(first.await, Some(()));
+    }
+
+    #[tokio::test]
+    async fn dropped_callers_abort_their_jobs_and_free_the_slot() {
+        let pool = LoadPool::new(NonZeroUsize::MIN, tokio::spawn);
+        let (started, running) = tokio::sync::oneshot::channel();
+        let mut active = Box::pin(pool.run(async move {
+            started.send(()).unwrap();
+            std::future::pending::<()>().await;
+        }));
+        assert!(futures::poll!(&mut active).is_pending());
+        running.await.unwrap();
+        // Dropped together with whatever the queued job captured.
+        let (captured, released) = tokio::sync::oneshot::channel::<()>();
+        let mut queued = Box::pin(pool.run(async move {
+            let _captured = captured;
+            std::future::pending::<()>().await;
+        }));
+        assert!(futures::poll!(&mut queued).is_pending());
+        // Let the queued job reach the semaphore before its caller goes away.
+        tokio::task::yield_now().await;
+
+        drop(queued);
+        // The active job still holds the only slot.
+        let released = tokio::time::timeout(Duration::from_secs(5), released)
+            .await
+            .expect("a cancelled job must not wait for a slot to release its captures");
+        assert!(released.is_err());
+
+        drop(active);
+        let next = tokio::time::timeout(Duration::from_secs(5), pool.run(async { 1 }))
+            .await
+            .unwrap();
+        assert_eq!(next, Some(1));
+    }
+
+    /// Runs a fixed number of short jobs from `callers` closed-loop tasks.
+    async fn time_loads(callers: usize) -> Duration {
+        const CONCURRENCY: usize = 384;
+        const JOBS: usize = 24_000;
+
+        let pool = Arc::new(LoadPool::new(
+            NonZeroUsize::new(CONCURRENCY).unwrap(),
+            tokio::spawn,
+        ));
+        let active = Arc::new(AtomicUsize::new(0));
+        let start = Instant::now();
+        let tasks = (0..callers).map(|_| {
+            let pool = pool.clone();
+            let active = active.clone();
+            tokio::spawn(async move {
+                for _ in 0..JOBS / callers {
+                    let active = active.clone();
+                    pool.run(async move {
+                        assert!(active.fetch_add(1, Ordering::Relaxed) < CONCURRENCY);
+                        tokio::time::sleep(Duration::from_micros(500)).await;
+                        active.fetch_sub(1, Ordering::Relaxed);
+                    })
+                    .await
+                    .unwrap();
+                }
+            })
+        });
+        futures::future::try_join_all(tasks).await.unwrap();
+        start.elapsed()
+    }
+
+    // Waking every waiter per dequeue once made throughput collapse when callers
+    // outnumbered the pool.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn load_throughput_survives_more_callers_than_slots() {
+        let few = time_loads(300).await;
+        let many = time_loads(2000).await;
+        assert!(
+            many < few * 10,
+            "300 callers took {few:?}, 2000 callers took {many:?}"
+        );
     }
 
     #[tokio::test]

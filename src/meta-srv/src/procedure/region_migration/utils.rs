@@ -347,6 +347,7 @@ mod tests {
             leader_state: None,
             leader_down_since: None,
             write_route_policy: None,
+            ..Default::default()
         };
         update_result_with_region_route(&mut result, &region_route, 2, 1).unwrap();
         assert_eq!(
@@ -367,6 +368,7 @@ mod tests {
             leader_state: None,
             leader_down_since: None,
             write_route_policy: None,
+            ..Default::default()
         };
         update_result_with_region_route(&mut result, &region_route, 2, 3).unwrap();
         assert_eq!(
@@ -387,6 +389,7 @@ mod tests {
             leader_state: None,
             leader_down_since: None,
             write_route_policy: None,
+            ..Default::default()
         };
         update_result_with_region_route(&mut result, &region_route, 1, 2).unwrap();
         assert_eq!(
@@ -407,6 +410,7 @@ mod tests {
             leader_state: None,
             leader_down_since: None,
             write_route_policy: None,
+            ..Default::default()
         };
         update_result_with_region_route(&mut result, &region_route, 1, 3).unwrap();
         assert_eq!(
@@ -427,6 +431,7 @@ mod tests {
             leader_state: None,
             leader_down_since: None,
             write_route_policy: None,
+            ..Default::default()
         };
         let err = update_result_with_region_route(&mut result, &region_route, 1, 3).unwrap_err();
         assert_matches!(err, Error::Unexpected { .. });
@@ -516,6 +521,7 @@ mod tests {
                         leader_state: None,
                         leader_down_since: None,
                         write_route_policy: None,
+                        ..Default::default()
                     },
                     // Leader peer changed.
                     RegionRoute {
@@ -525,6 +531,7 @@ mod tests {
                         leader_state: None,
                         leader_down_since: None,
                         write_route_policy: None,
+                        ..Default::default()
                     },
                     // Peer conflict.
                     RegionRoute {
@@ -534,6 +541,7 @@ mod tests {
                         leader_state: None,
                         leader_down_since: None,
                         write_route_policy: None,
+                        ..Default::default()
                     },
                     // Normal case.
                     RegionRoute {
@@ -543,6 +551,7 @@ mod tests {
                         leader_state: None,
                         leader_down_since: None,
                         write_route_policy: None,
+                        ..Default::default()
                     },
                 ])),
             )
