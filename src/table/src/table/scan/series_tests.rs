@@ -154,8 +154,8 @@ impl fmt::Display for TestScanner {
     }
 }
 impl DisplayAs for TestScanner {
-    fn fmt_as(&self, _format: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{self}")
+    fn fmt_as(&self, format: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self} ({format:?})")
     }
 }
 impl RegionScanner for TestScanner {
@@ -610,6 +610,23 @@ async fn unsupported_native_scan_preserves_ordinary_data() {
     );
     assert_eq!(state.lock().unwrap().legacy_calls, 1);
     assert_eq!(scan.metrics().unwrap().output_rows(), Some(1));
+}
+
+#[test]
+fn series_scan_displays_scanner_details_only_in_verbose_mode() {
+    let (scan, _) = fixture(Some(series_schema()), vec![]);
+    let plan = scan
+        .try_to_series_scan(RawLabelSource::Explicit)
+        .unwrap()
+        .unwrap();
+    let display = |format| fmt::from_fn(|f| plan.fmt_as(format, f)).to_string();
+    let summary = "SeriesScanExec: source=explicit, fields=1, partitions=1";
+    assert_eq!(display(DisplayFormatType::Default), summary);
+    assert_eq!(display(DisplayFormatType::TreeRender), summary);
+    assert_eq!(
+        display(DisplayFormatType::Verbose),
+        format!("{summary}, TestScanner (Verbose)")
+    );
 }
 
 #[tokio::test]
