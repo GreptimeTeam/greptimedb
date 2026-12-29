@@ -1060,13 +1060,16 @@ fn assign_windows(
     (rows, windows)
 }
 
-/// Returns an error if `count` row indices or group IDs do not fit in the 32 bits that
-/// [`assign_windows`] keeps of each.
-fn check_sort_key_limit(count: usize, counted: &str) -> DfResult<()> {
-    if count > u32::MAX as usize {
+/// The most groups of a `RANGE` query. [`assign_windows`] keeps 32 bits of a group ID.
+const MAX_GROUPS: u64 = u32::MAX as u64;
+/// The most rows of an input batch. [`assign_windows`] keeps 32 bits of a row index.
+const MAX_BATCH_ROWS: u64 = 1 << 32;
+
+/// Returns an error if `count` is above `limit`, one of [`MAX_GROUPS`] and [`MAX_BATCH_ROWS`].
+fn check_sort_key_limit(count: usize, limit: u64, counted: &str) -> DfResult<()> {
+    if count as u64 > limit {
         return Err(DataFusionError::Execution(format!(
-            "RANGE query has more than {} {counted}",
-            u32::MAX
+            "RANGE query has more than {limit} {counted}"
         )));
     }
     Ok(())
@@ -1098,6 +1101,7 @@ impl RangeSelectStream {
 
     fn update_range_context(&mut self, batch: RecordBatch) -> DfResult<()> {
         let _timer = self.metric.elapsed_compute().timer();
+        check_sort_key_limit(batch.num_rows(), MAX_BATCH_ROWS, "rows in a batch")?;
         let ts_column = batch.column(self.time_index);
         // `compute::cast` divides toward zero, so a pre-1970 value with a sub-millisecond part
         // moves up by 1ms, and one in the last millisecond before a slot start lands in the next
@@ -1130,8 +1134,7 @@ impl RangeSelectStream {
         let by_arrays = self.evaluate_many(&batch, &self.by)?;
         let mut group_ids = Vec::new();
         self.group_values.intern(&by_arrays, &mut group_ids)?;
-        check_sort_key_limit(batch.num_rows(), "rows in a batch")?;
-        check_sort_key_limit(self.group_values.len(), "groups")?;
+        check_sort_key_limit(self.group_values.len(), MAX_GROUPS, "groups")?;
         self.series
             .resize_with(self.group_values.len(), SeriesState::default);
 
@@ -1916,14 +1919,18 @@ mod test {
 
     #[test]
     #[cfg(target_pointer_width = "64")]
-    fn sort_key_limit_is_u32_max() {
-        let limit = u32::MAX as usize;
-        check_sort_key_limit(limit, "groups").unwrap();
-        let error = check_sort_key_limit(limit + 1, "groups").unwrap_err();
-        assert_eq!(
-            "Execution error: RANGE query has more than 4294967295 groups",
-            error.strip_backtrace()
-        );
+    fn sort_key_limits() {
+        for (limit, count, counted) in [
+            (MAX_GROUPS, u32::MAX as usize, "groups"),
+            (MAX_BATCH_ROWS, u32::MAX as usize + 1, "rows in a batch"),
+        ] {
+            check_sort_key_limit(count, limit, counted).unwrap();
+            let error = check_sort_key_limit(count + 1, limit, counted).unwrap_err();
+            assert_eq!(
+                format!("Execution error: RANGE query has more than {count} {counted}"),
+                error.strip_backtrace()
+            );
+        }
     }
 
     /// Records the argument of every `update_batch` call.
