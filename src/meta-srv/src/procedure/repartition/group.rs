@@ -26,7 +26,6 @@ use std::collections::HashMap;
 use std::fmt::{Debug, Display};
 use std::time::{Duration, Instant};
 
-use common_error::ext::BoxedError;
 use common_meta::cache_invalidator::CacheInvalidatorRef;
 use common_meta::ddl::DdlContext;
 use common_meta::instruction::CacheIdent;
@@ -45,7 +44,7 @@ use common_procedure::{
 };
 use common_telemetry::{error, info};
 use serde::{Deserialize, Serialize};
-use snafu::{OptionExt, ResultExt};
+use snafu::ResultExt;
 use store_api::storage::{RegionId, TableId};
 use uuid::Uuid;
 
@@ -446,24 +445,12 @@ impl Context {
     pub async fn get_table_route_value(
         &self,
     ) -> Result<DeserializedValueWithBytes<TableRouteValue>> {
-        let table_id = self.persistent_ctx.table_id;
-        let group_id = self.persistent_ctx.group_id;
-        let table_route_value = self
-            .table_metadata_manager
-            .table_route_manager()
-            .table_route_storage()
-            .get_with_raw_bytes(table_id)
-            .await
-            .map_err(BoxedError::new)
-            .with_context(|_| error::RetryLaterWithSourceSnafu {
-                reason: format!(
-                    "Failed to get table route for table: {}, repartition group: {}",
-                    table_id, group_id
-                ),
-            })?
-            .context(error::TableRouteNotFoundSnafu { table_id })?;
-
-        Ok(table_route_value)
+        repartition::get_table_route_value(
+            &self.table_metadata_manager,
+            self.persistent_ctx.table_id,
+            Some(self.persistent_ctx.group_id),
+        )
+        .await
     }
 
     /// Returns the `datanode_table_value`

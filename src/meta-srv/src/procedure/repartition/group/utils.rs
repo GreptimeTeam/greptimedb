@@ -51,8 +51,8 @@ pub(crate) fn group_region_routes_by_peer(
     map
 }
 
-/// Waiters drain all peers before reporting failures. A single permanent error
-/// makes the whole step non-retryable, including a mixed batch.
+/// Each peer reports its first failing region. Once all peers have replied,
+/// a permanent error from any peer takes precedence over retryable errors from others.
 pub(crate) fn check_peer_results<T>(
     peers: &[&Peer],
     results: &[Result<T>],
@@ -372,13 +372,15 @@ async fn send_validate_only(
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::time::Instant;
 
     use api::v1::meta::MailboxMessage;
     use api::v1::meta::mailbox_message::Payload;
     use common_error::ext::{ErrorExt, RetryHint};
     use common_error::status_code::StatusCode;
     use common_meta::instruction::{
-        Instruction, InstructionError, InstructionReply, RemapManifestReply,
+        EnterStagingRegionReply, Instruction, InstructionError, InstructionReply,
+        RemapManifestReply,
     };
     use common_meta::peer::Peer;
     use common_meta::rpc::router::RegionRoute;
@@ -388,7 +390,9 @@ mod tests {
     use crate::error::{self, Error};
     use crate::handler::HeartbeatMailbox;
     use crate::procedure::repartition::group::GroupPrepareResult;
-    use crate::procedure::repartition::group::utils::{check_peer_results, validate_merge_sources};
+    use crate::procedure::repartition::group::utils::{
+        RegionReply, check_peer_results, validate_merge_sources,
+    };
     use crate::procedure::repartition::plan::{SourceRegionDescriptor, TargetRegionDescriptor};
     use crate::procedure::repartition::test_util::{
         TestingEnv, new_persistent_context, range_expr, test_region_route,
@@ -396,6 +400,23 @@ mod tests {
     use crate::service::mailbox::Channel;
 
     const TABLE_ID: u32 = 1024;
+
+    #[test]
+    fn test_missing_region_takes_precedence_over_retryable_error() {
+        let reply = EnterStagingRegionReply {
+            region_id: RegionId::new(TABLE_ID, 1),
+            ready: false,
+            exists: false,
+            error: Some(InstructionError::legacy_internal_retryable(
+                "Region is not writable",
+            )),
+        };
+        let err = RegionReply::EnterStaging(&reply)
+            .check(&Peer::empty(1), &Instant::now())
+            .unwrap_err();
+        assert!(matches!(err, Error::Unexpected { .. }));
+        assert!(!err.is_retryable());
+    }
 
     #[test]
     fn test_check_peer_results() {

@@ -239,6 +239,28 @@ impl Metrics {
     }
 }
 
+async fn get_table_route_value(
+    manager: &TableMetadataManagerRef,
+    table_id: TableId,
+    group_id: Option<group::GroupId>,
+) -> Result<DeserializedValueWithBytes<TableRouteValue>> {
+    manager
+        .table_route_manager()
+        .table_route_storage()
+        .get_with_raw_bytes(table_id)
+        .await
+        .map_err(BoxedError::new)
+        .with_context(|_| error::RetryLaterWithSourceSnafu {
+            reason: match group_id {
+                Some(id) => format!(
+                    "Failed to get table route for table: {table_id}, repartition group: {id}"
+                ),
+                None => format!("Failed to get table route for table: {table_id}"),
+            },
+        })?
+        .context(error::TableRouteNotFoundSnafu { table_id })
+}
+
 impl Context {
     pub fn new(
         ddl_ctx: &DdlContext,
@@ -305,20 +327,12 @@ impl Context {
     pub async fn get_table_route_value(
         &self,
     ) -> Result<DeserializedValueWithBytes<TableRouteValue>> {
-        let table_id = self.persistent_ctx.table_id;
-        let table_route_value = self
-            .table_metadata_manager
-            .table_route_manager()
-            .table_route_storage()
-            .get_with_raw_bytes(table_id)
-            .await
-            .map_err(BoxedError::new)
-            .with_context(|_| error::RetryLaterWithSourceSnafu {
-                reason: format!("Failed to get table route for table: {}", table_id),
-            })?
-            .context(error::TableRouteNotFoundSnafu { table_id })?;
-
-        Ok(table_route_value)
+        get_table_route_value(
+            &self.table_metadata_manager,
+            self.persistent_ctx.table_id,
+            None,
+        )
+        .await
     }
 
     async fn reserve_region_numbers(

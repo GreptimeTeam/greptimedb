@@ -35,7 +35,6 @@ use crate::procedure::repartition::group::utils::{
 };
 use crate::procedure::repartition::group::{Context, State};
 use crate::procedure::repartition::plan::TargetRegionDescriptor;
-
 use crate::service::mailbox::MailboxRef;
 
 #[derive(Debug, Serialize, Deserialize)]
