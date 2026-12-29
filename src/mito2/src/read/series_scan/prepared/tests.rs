@@ -3382,9 +3382,18 @@ async fn authoritative_narthex_preparation_without_sidecars(
             .unwrap();
         let elapsed = &owner["metrics"]["narthex_metrics"]["elapsed"];
         let wait = |key: &str| {
-            elapsed[key]
-                .as_str()
-                .map(|s| humantime::parse_duration(s).unwrap())
+            elapsed[key].as_str().map(|s| {
+                // Duration's Debug format includes fractional values and a Unicode µs suffix.
+                let (value, unit) = s.split_at(s.find(char::is_alphabetic).unwrap());
+                let scale = match unit {
+                    "ns" => Duration::from_nanos(1),
+                    "µs" => Duration::from_micros(1),
+                    "ms" => Duration::from_millis(1),
+                    "s" => Duration::from_secs(1),
+                    _ => panic!("unexpected duration {s}"),
+                };
+                scale.mul_f64(value.parse().unwrap())
+            })
         };
         let index = wait("columnar_prepare_index_discovery_wall");
         let mem = wait("columnar_prepare_mem_discovery_wall");
