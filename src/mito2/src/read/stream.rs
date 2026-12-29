@@ -32,6 +32,7 @@ use crate::cache::CacheStrategy;
 use crate::error::{JoinSnafu, Result, UnexpectedSnafu};
 use crate::read::BoxedRecordBatchStream;
 use crate::read::flat_projection::FlatProjectionMapper;
+use crate::read::scan_region::ScanInput;
 use crate::read::scan_util::PartitionMetrics;
 use crate::read::series_scan::SeriesBatch;
 
@@ -50,19 +51,24 @@ pub(crate) struct ConvertBatchStream {
     cache_strategy: CacheStrategy,
     partition_metrics: PartitionMetrics,
     pending: VecDeque<RecordBatch>,
+    #[cfg(feature = "enterprise")]
+    extension_region: Option<store_api::storage::RegionId>,
 }
 
 impl ConvertBatchStream {
     pub(crate) fn new(
         inner: ScanBatchStream,
-        projection_mapper: Arc<FlatProjectionMapper>,
-        cache_strategy: CacheStrategy,
+        input: &ScanInput,
         partition_metrics: PartitionMetrics,
     ) -> Self {
         Self {
             inner,
-            projection_mapper,
-            cache_strategy,
+            projection_mapper: input.mapper.clone(),
+            cache_strategy: input.cache_strategy.clone(),
+            #[cfg(feature = "enterprise")]
+            extension_region: input
+                .has_extension_provider()
+                .then(|| input.region_metadata().region_id),
             partition_metrics,
             pending: VecDeque::new(),
         }
@@ -121,7 +127,14 @@ impl Stream for ConvertBatchStream {
                     .inc_convert_batch_cost(start.elapsed());
                 record_batch
             }
-            Err(e) => Err(BoxedError::new(e)).context(ExternalSnafu),
+            Err(e) => {
+                #[cfg(feature = "enterprise")]
+                let e = match self.extension_region {
+                    Some(region_id) => e.into_extension_scan_error(region_id),
+                    None => e,
+                };
+                Err(BoxedError::new(e)).context(ExternalSnafu)
+            }
         };
         Poll::Ready(Some(record_batch))
     }

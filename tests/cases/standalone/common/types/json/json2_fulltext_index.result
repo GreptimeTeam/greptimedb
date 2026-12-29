@@ -57,6 +57,14 @@ SELECT ts FROM json2_fulltext_bloom WHERE matches_term(attrs.nested.message, 'er
 | 1970-01-01T00:00:00.001 |
 +-------------------------+
 
+SELECT ts FROM json2_fulltext_bloom WHERE matches_term(attrs.nested.message::STRING, 'error') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
++-------------------------+
+
 SELECT ts FROM json2_fulltext_bloom WHERE matches_term(ordinary, 'error') ORDER BY ts;
 
 +-------------------------+
@@ -161,6 +169,39 @@ EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_fulltext_bloom WHERE matches_term(a
 | 1_| 0_|_FilterExec: matches_term(json_get(attrs@1, $.nested.message, NULL), absenttoken), projection=[ts@0] metrics=REDACTED_|
 |_|_|_RepartitionExec: partitioning=REDACTED
 |_|_|_UnorderedScan: region=REDACTED, {"partition_count":{"count":1, "mem_ranges":0, "files":1, "file_ranges":1}, "projection": ["ts", "attrs"], "filters": ["matches_term(json_get(attrs, Utf8(\"$.nested.message\"), Utf8View(NULL)), Utf8View(\"absenttoken\"))"], "time_range": "TimestampRange{{[#,#)}}", "file_summary": {"files":1,"rows":6,"row_groups":1,"size":REDACTED,"index_size":REDACTED}, "max_part_range":REDACTED, "json_target_types": {"attrs":{"nested":{"message":"String"}}}, "files": [{"file_id":"REDACTED","level":0,"time_range_start":"REDACTED","time_range_end":"REDACTED","rows":6,"size":REDACTED,"index_size":REDACTED}], "flat_format":REDACTED, "metrics_per_partition":{"rows_fulltext_filtered":6} metrics=REDACTED |
+|_|_|_|
+|_|_| Total rows: REDACTED_|
++-+-+-+
+
+-- A STRING cast on a STRING-hinted path keeps the index.
+-- SQLNESS REPLACE "metrics_per_partition":.*("rows_fulltext_filtered":\d+).*metrics= "metrics_per_partition":{$1} metrics=
+-- SQLNESS REPLACE "metrics_per_partition":\s*\[.*metrics= "metrics_per_partition":REDACTED metrics=
+-- SQLNESS REPLACE (metrics=\{.*\}) metrics=REDACTED
+-- SQLNESS REPLACE (metrics=\[[^\]]*\]) metrics=REDACTED
+-- SQLNESS REPLACE (RoundRobinBatch.*) REDACTED
+-- SQLNESS REPLACE (-+) -
+-- SQLNESS REPLACE (\s\s+) _
+-- SQLNESS REPLACE "(file_id|time_range_start|time_range_end)":"[^"]+" "$1":"REDACTED"
+-- SQLNESS REPLACE ("[a-z_]+":"[0-9\.]+(ns|us|µs|ms|s)") "DURATION": REDACTED
+-- SQLNESS REPLACE "(size|flat_format)":\s*(\d+|true|false) "$1":REDACTED
+-- SQLNESS REPLACE ,\s*filter=.*?metrics=  metrics=
+-- SQLNESS REPLACE Total\s+rows:\s+\d+ Total rows: REDACTED
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE region=\d+\(\d+,\s+\d+\) region=REDACTED
+-- SQLNESS REPLACE ,\s"dyn_filters":\s\[.* REDACTED
+-- SQLNESS REPLACE "index_size":\d+ "index_size":REDACTED
+-- SQLNESS REPLACE "max_part_range":\s*\{[^}]*\} "max_part_range":REDACTED
+EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_fulltext_bloom WHERE matches_term(attrs.nested.message::STRING, 'absenttoken');
+
++-+-+-+
+| stage | node | plan_|
++-+-+-+
+| 0_| 0_|_CooperativeExec metrics=REDACTED_|
+|_|_|_MergeScanExec: REDACTED
+|_|_|_|
+| 1_| 0_|_FilterExec: MatchesConstTerm(CAST(json_get(attrs@1, $.nested.message, NULL) AS Utf8), term: "absenttoken", probes: ["absenttoken"]), projection=[ts@0] metrics=REDACTED_|
+|_|_|_RepartitionExec: partitioning=REDACTED
+|_|_|_UnorderedScan: region=REDACTED, {"partition_count":{"count":1, "mem_ranges":0, "files":1, "file_ranges":1}, "projection": ["ts", "attrs"], "filters": ["matches_term(CAST(json_get(attrs, Utf8(\"$.nested.message\"), Utf8View(NULL)) AS Utf8), Utf8(\"absenttoken\"))"], "time_range": "TimestampRange{{[#,#)}}", "file_summary": {"files":1,"rows":6,"row_groups":1,"size":REDACTED,"index_size":REDACTED}, "max_part_range":REDACTED, "json_target_types": {"attrs":{"nested":{"message":"String"}}}, "files": [{"file_id":"REDACTED","level":0,"time_range_start":"REDACTED","time_range_end":"REDACTED","rows":6,"size":REDACTED,"index_size":REDACTED}], "flat_format":REDACTED, "metrics_per_partition":{"rows_fulltext_filtered":6} metrics=REDACTED |
 |_|_|_|
 |_|_| Total rows: REDACTED_|
 +-+-+-+

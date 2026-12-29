@@ -940,9 +940,14 @@ impl SeriesFrameBuilder {
         &self.frame_schema
     }
 
+    /// Whether no rows are currently buffered.
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
     /// Emits the accumulated rows as one batch, or `None` when nothing is buffered.
     pub fn flush(&mut self) -> Result<Option<RecordBatch>> {
-        if self.rows.is_empty() {
+        if self.is_empty() {
             return Ok(None);
         }
         let batch = encode_rows(&self.frame_schema, self.shape, &self.rows)?;
@@ -3040,7 +3045,8 @@ impl SeriesFrameDecoder {
                     .checked_add(span.len())
                     .ok_or_else(|| err("grid span length overflow"))
             })?;
-            let metric = row_labels(names, labels, row, "null labels list", None)?;
+            let previous = rows.last().map(|(metric, _, _, _)| metric);
+            let metric = row_labels(names, labels, row, "null labels list", previous)?;
             let samples = payloads
                 .iter()
                 .map(|payload| payload.samples(row, positions))

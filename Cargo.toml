@@ -180,7 +180,7 @@ fst = "0.4.7"
 futures = "0.3"
 futures-util = "0.3"
 fxhash = "0.2"
-greptime-proto = { git = "https://github.com/GreptimeTeam/greptime-proto.git", rev = "990f007ff720714a161216a28afb9e1a6afa5374" }
+greptime-proto = { git = "https://github.com/GreptimeTeam/greptime-proto.git", rev = "c8c90d3c2d1028f7809ad6c2f43e54dbd9d31144" }
 h2 = "0.4"
 hashbrown = "0.16"
 headers = "0.4"
@@ -269,7 +269,7 @@ reqwest = { version = "0.13", default-features = false, features = [
     "multipart",
 ] }
 roaring = "0.10"
-rskafka = { git = "https://github.com/influxdata/rskafka.git", rev = "80f42eb15eb9419579a376bdf4411893a7da2728", features = [
+rskafka = { git = "https://github.com/influxdata/rskafka.git", rev = "2b282323635f51fee4ea76fe6f542e7b3eb07848", features = [
     "transport-tls",
 ] }
 rstest = "0.25"

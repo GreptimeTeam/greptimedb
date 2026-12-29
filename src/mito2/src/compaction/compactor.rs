@@ -668,6 +668,17 @@ impl CompactionContext {
     fn remote_write_context(&self) -> Option<Arc<RemoteWriteContext>> {
         let cache = self.cache_manager.remote_cache()?.clone();
         let cache_window_start = self.cache_window_start?;
+        if self.narthex {
+            // A delayed or legacy job may not authorize the current window. Do
+            // not substitute a new window for the one carried by the scheduler.
+            return RemoteWriteContext::for_narthex(
+                cache,
+                self.region_options.storage.clone(),
+                self.region_id,
+                self.time_window_size,
+            )
+            .filter(|ctx| ctx.cache_window_start == cache_window_start);
+        }
         if self.time_window_size <= 0 {
             return None;
         }

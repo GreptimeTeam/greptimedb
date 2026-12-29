@@ -46,6 +46,8 @@ use tokio::time::Instant;
 use crate::cache::columnar::NarthexCache;
 use crate::compaction::find_dynamic_options;
 use crate::compaction::format_panic_reason;
+#[cfg(feature = "enterprise")]
+use crate::compaction::progress::window_seconds;
 use crate::error::{
     CompactionCancelledSnafu, Error, InvalidRequestSnafu, RegionBusySnafu, RegionNotFoundSnafu,
     RegionStateSnafu, Result, SeriesIndexMergeExpiredSnafu, UnexpectedSnafu, WorkerStoppedSnafu,
@@ -65,6 +67,8 @@ use crate::schedule::remote_job_scheduler::{
 };
 use crate::schedule::{CancellableTaskState, RequestCancelResult};
 use crate::series_index::coverage::MERGE_BUCKET_SECONDS;
+#[cfg(feature = "enterprise")]
+use crate::series_index::remote::{merge_read_cache, merge_write_context};
 use crate::series_index::{
     DEFAULT_MERGE_FAN_IN, MERGE_FAN_IN_RANGE, SeriesIndexMergeInput, SeriesIndexMergeOutput,
     is_sparse_metric_metadata, validate_remote_removed,
@@ -2187,13 +2191,40 @@ async fn merge_local_series(
     let region_id = attempt.region.region_id;
     let layer = &attempt.region.access_layer;
     let id = RegionFileId::new(region_id, FileId::random());
+    // A shared local cache belongs to the worker, not to a region, so this merge adds the
+    // storage alias, window width and owner its own inputs and output route by. The width
+    // is the one the installed version uses, as for its memtable partitioning.
+    #[cfg(feature = "enterprise")]
+    let (cache, remote_write) = {
+        let time_window_size = window_seconds(attempt.region.version().compaction_time_window);
+        let storage_name = attempt.options.storage.clone();
+        (
+            merge_read_cache(
+                resources.merge_cache.clone(),
+                &resources.plugins,
+                storage_name.clone(),
+                time_window_size,
+                region_id,
+            ),
+            merge_write_context(
+                &resources.plugins,
+                storage_name,
+                region_id,
+                time_window_size,
+            ),
+        )
+    };
+    #[cfg(not(feature = "enterprise"))]
+    let cache = resources.merge_cache.clone();
     let result = narthex::merge_series(
         layer,
-        resources.merge_cache.as_ref(),
+        cache.as_ref(),
         attempt.metadata.clone(),
         &attempt.inputs,
         id.file_id(),
         attempt.scope.as_ref(),
+        #[cfg(feature = "enterprise")]
+        remote_write,
     )
     .await;
     let mut additions = Vec::new();

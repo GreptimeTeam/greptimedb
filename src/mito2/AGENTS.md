@@ -47,8 +47,16 @@ of one request to several regions (one message per worker) → worker loop
 writes SSTs via `access_layer.rs` and appends a `RegionEdit` to the manifest
 (`manifest/manager.rs`).
 
+A log store may ask for a size of an append (`LogStore::max_append_bytes`). The worker then splits
+the row writes of a round that exceed it into several batches, in request order.
+
 The worker keeps a submitted batch in flight (`InFlightWrites` in `worker/handle_write.rs`) until
-its WAL append completes. A round applies the completed writes at the front of the queue: it answers
+its WAL append has completed and its conversion, if one started, has ended. With an object store WAL,
+up to four batches of a worker at a time convert their logged row writes to bulk parts while they
+are in flight (`RegionWriteCtx::start_conversion`), except in `last_non_null` regions and regions
+whose memtable takes no bulk parts. A batch whose append has completed when it is queued, which is
+every batch in the `enqueued` mode, starts no conversion. A conversion writes to no memtable.
+A round applies the ready batches at the front of the queue: it answers
 the waiters of the `RegionWriteCtx`s that failed, then merges the others of each region, including
 those that skip the WAL, into one. Each of its waiters gets the result of its own write after the
 memtable writes finish.
@@ -101,14 +109,25 @@ pending. DDL cancellation retains its existing scheduling fence and priority.
 ## When you change X, also touch Y
 
 - **Remote cache** (`cache/remote_cache.rs`, compiled with the `enterprise`
-  feature only): a plugin may install a `RemoteCacheRef`. Scans then read Parquet data ranges from it after the local
-  write cache misses, each range-read batch querying the cache once for one
-  physical object, and fall back to the object store for the ranges it cannot
-  answer. A merge output is shared only when the picker authorized a window:
+  feature only): a plugin may install a `RemoteCacheRef`. Scans read Parquet
+  data ranges and Narthex part ranges from it after local write-cache misses,
+  each range-read batch querying the cache once per physical object, and fall
+  back to the object store for remaining misses. With shared reads, the first
+  batch that misses both caches on all non-empty ranges triggers an eligible
+  whole-file refill once per scan. Narthex uses absolute part offsets and the
+  logical file's inclusive time upper bound for routing. A normal or pre-encoded
+  Parquet flush shares files ending in the natural window captured at flush
+  start, and Narthex flush, series-index merge, and frontend ingestion share
+  parts in the natural TWCS window captured at write start; tail replay does not
+  share. Staged writes mirror the upload, never the local close, and each
+  Narthex part needs an accepted upload, matching final file window, and
+  matching byte count before `Finish`. Samples and Parquet compaction require a
+  picker-authorized window:
   `PickerOutput.cache_window_start` reaches `CompactionUnit` and
   `CompactionJob`, and only the remote whole-plan entry (`merge_ssts`) turns it
-  into a `RemoteWriteContext` that bypasses each `ParquetWriter` file to the
-  cache. Local unit execution, including a fallback after a rejected remote
+  into a `RemoteWriteContext`. Parquet follows the picker's active window;
+  Narthex requires the planned natural window to still be current at write start.
+  Local unit execution, including a fallback after a rejected remote
   submission, authorizes nothing. Read routing may report an unknown window as
   `0`, but a write authorization only matches a successfully aligned window.
   The writer checks the bypass budget before splitting the upload into chunks.
