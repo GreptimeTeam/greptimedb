@@ -901,7 +901,7 @@ mod tests {
     use crate::kv_backend::memory::MemoryKvBackend;
     use crate::kv_backend::{KvBackend, TxnService};
     use crate::peer::Peer;
-    use crate::rpc::router::Region;
+    use crate::rpc::router::{Region, RegionOwnership};
     use crate::rpc::store::PutRequest;
 
     #[test]
@@ -1041,6 +1041,7 @@ mod tests {
                     leader_state: None,
                     leader_down_since: None,
                     write_route_policy: None,
+                    ..Default::default()
                 },
                 RegionRoute {
                     region: Region {
@@ -1057,6 +1058,7 @@ mod tests {
                     leader_state: None,
                     leader_down_since: None,
                     write_route_policy: None,
+                    ..Default::default()
                 },
             ],
             max_region_number: 1,
@@ -1226,6 +1228,10 @@ mod tests {
         let kv = Arc::new(MemoryKvBackend::default());
         let table_route_storage = TableRouteStorage::new(kv.clone());
         let table_route_manager = TableRouteManager::new(kv.clone());
+        let ownership = RegionOwnership {
+            owner_term: 6,
+            leader_start_term: 5,
+        };
         let table_route_value = TableRouteValue::Physical(PhysicalTableRouteValue {
             region_routes: vec![RegionRoute {
                 leader_peer: Some(Peer {
@@ -1236,6 +1242,7 @@ mod tests {
                     id: 2,
                     addr: "old-follower".to_string(),
                 }],
+                ownership: Some(ownership),
                 ..Default::default()
             }],
             max_region_number: 0,
@@ -1293,6 +1300,7 @@ mod tests {
             "new-leader"
         );
         assert_eq!(region_route.follower_peers[0].addr, "new-follower");
+        assert_eq!(region_route.ownership, Some(ownership));
     }
 
     #[tokio::test]
