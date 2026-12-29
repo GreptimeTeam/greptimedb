@@ -18,7 +18,9 @@ use common_procedure::{Context as ProcedureContext, Status};
 use common_telemetry::info;
 use serde::{Deserialize, Serialize};
 use snafu::OptionExt;
-use store_api::metadata::RegionMetadata;
+use store_api::metadata::{ColumnMetadata, RegionMetadata};
+use store_api::metric_engine_consts::is_metric_engine;
+use store_api::storage::RegionId;
 use strum::AsRefStr;
 
 use crate::error::{self, MissingColumnIdsSnafu, Result};
@@ -26,7 +28,7 @@ use crate::reconciliation::reconcile_table::reconcile_regions::ReconcileRegions;
 use crate::reconciliation::reconcile_table::update_table_info::UpdateTableInfo;
 use crate::reconciliation::reconcile_table::{ReconcileTableContext, State, TableMetadataState};
 use crate::reconciliation::utils::{
-    ResolveColumnMetadataResult, build_reconciliation_column_metadata,
+    PartialRegionMetadata, ResolveColumnMetadataResult, build_reconciliation_column_metadata,
     check_column_metadatas_consistent, reorder_tag_columns, resolve_column_metadatas_with_latest,
     resolve_column_metadatas_with_metasrv,
 };
@@ -63,6 +65,58 @@ pub struct ResolveColumnMetadata {
 }
 
 impl ResolveColumnMetadata {
+    fn reconcile_regions(
+        &self,
+        ctx: &mut ReconcileTableContext,
+        columns: Vec<ColumnMetadata>,
+        region_ids: Vec<RegionId>,
+    ) -> Result<(Box<dyn State>, Status)> {
+        // Safety: fetched before resolving the columns.
+        let info = ctx.persistent_ctx.table_info_value.as_ref().unwrap();
+        if is_metric_engine(&info.table_info.meta.engine)
+            && ctx.volatile_ctx.supports_sync_columns_primary_key == Some(true)
+        {
+            // Split creates regions in table order. Keep the checkpoint in key order
+            // for older procedures, and send the two orders separately on the wire.
+            let meta = ctx.build_table_meta(&columns)?;
+            let mut ordered = columns.clone();
+            ordered.sort_by_key(|c| meta.schema.column_index_by_name(&c.column_schema.name));
+            let primary_key = meta
+                .primary_key_indices
+                .iter()
+                .map(|&i| meta.column_ids[i])
+                .collect::<Vec<_>>();
+            let target = PartialRegionMetadata {
+                column_metadatas: &ordered,
+                primary_key: &primary_key,
+                table_id: ctx.table_id(),
+            };
+            // The strategy already checked column invariants. Compare the final
+            // order too, including on the region selected by UseLatest.
+            let region_ids = self
+                .region_metadata
+                .iter()
+                .filter(|region| PartialRegionMetadata::from(*region) != target)
+                .map(|region| region.region_id)
+                .collect::<Vec<_>>();
+            ctx.volatile_ctx.table_meta = Some(meta);
+            if !region_ids.is_empty() {
+                let state = ReconcileRegions::new(columns, region_ids)
+                    .with_sync_columns(&ordered, primary_key)?;
+                return Ok((Box::new(state), Status::executing(true)));
+            }
+        } else if !region_ids.is_empty() {
+            return Ok((
+                Box::new(ReconcileRegions::new(columns, region_ids)),
+                Status::executing(true),
+            ));
+        }
+        Ok((
+            Box::new(UpdateTableInfo::new(info.clone(), columns)),
+            Status::executing(false),
+        ))
+    }
+
     pub fn new(strategy: ResolveStrategy, region_metadata: Vec<RegionMetadata>) -> Self {
         Self {
             strategy,
@@ -99,8 +153,7 @@ impl State for ResolveColumnMetadata {
             // comes from the stored `TableInfo`; see `build_table_meta_from_column_metadatas`.
             let column_metadatas =
                 reorder_tag_columns(&column_metadatas, &self.region_metadata[0].primary_key)?;
-            // Safety: fetched in the above.
-            let table_info_value = ctx.persistent_ctx.table_info_value.clone().unwrap();
+
             info!(
                 "Column metadatas are consistent for table: {}, table_id: {}.",
                 table_name, table_id
@@ -115,10 +168,7 @@ impl State for ResolveColumnMetadata {
             // Update metrics.
             ctx.mut_metrics().resolve_column_metadata_result =
                 Some(ResolveColumnMetadataResult::Consistent);
-            return Ok((
-                Box::new(UpdateTableInfo::new(table_info_value, column_metadatas)),
-                Status::executing(false),
-            ));
+            return self.reconcile_regions(ctx, column_metadatas, vec![]);
         };
 
         ctx.volatile_ctx
@@ -151,10 +201,7 @@ impl State for ResolveColumnMetadata {
                 let metrics = ctx.mut_metrics();
                 metrics.resolve_column_metadata_result =
                     Some(ResolveColumnMetadataResult::Inconsistent(self.strategy));
-                Ok((
-                    Box::new(ReconcileRegions::new(column_metadata, region_ids)),
-                    Status::executing(true),
-                ))
+                self.reconcile_regions(ctx, column_metadata, region_ids)
             }
             ResolveStrategy::UseLatest => {
                 let (column_metadatas, mut region_ids) =
@@ -181,10 +228,7 @@ impl State for ResolveColumnMetadata {
                 let metrics = ctx.mut_metrics();
                 metrics.resolve_column_metadata_result =
                     Some(ResolveColumnMetadataResult::Inconsistent(self.strategy));
-                Ok((
-                    Box::new(ReconcileRegions::new(column_metadatas, region_ids)),
-                    Status::executing(true),
-                ))
+                self.reconcile_regions(ctx, column_metadatas, region_ids)
             }
             ResolveStrategy::AbortOnConflict => {
                 let table_name = table_name.to_string();

@@ -248,6 +248,7 @@ impl PersistentContext {
 #[derive(Default)]
 pub(crate) struct VolatileContext {
     pub(crate) table_meta: Option<TableMeta>,
+    pub(crate) supports_sync_columns_primary_key: Option<bool>,
     pub(crate) metrics: ReconcileTableMetrics,
     result_summary: ReconcileTableResultSummary,
 }
@@ -703,6 +704,37 @@ mod tests {
                 "last_completed_phase": "resolve_column_metadata",
             })
         );
+    }
+
+    #[tokio::test]
+    async fn restored_metric_reconciliation_refreshes_leader_capabilities() {
+        let mut procedure = test_procedure(false);
+        let mut info = new_test_table_info_with_name(42, "metrics");
+        info.meta.engine = store_api::metric_engine_consts::METRIC_ENGINE_NAME.to_string();
+        info.meta.column_ids = vec![0, 1, 2];
+        let columns = build_column_metadata_from_table_info(
+            info.meta.schema.column_schemas(),
+            &info.meta.primary_key_indices,
+            &info.name_to_ids().unwrap(),
+        )
+        .unwrap();
+        procedure.context.persistent_ctx.table_info_value = Some(
+            DeserializedValueWithBytes::from_inner(TableInfoValue::new(info)),
+        );
+        procedure
+            .context
+            .volatile_ctx
+            .supports_sync_columns_primary_key = Some(true);
+        procedure.state = Box::new(ReconcileRegions::new(columns, vec![RegionId::new(42, 1)]));
+        let mut restored =
+            ReconcileTableProcedure::from_json(test_context(), &procedure.dump().unwrap()).unwrap();
+        let ctx = ProcedureContext {
+            procedure_id: ProcedureId::random(),
+            provider: Arc::new(MockContextProvider::default()),
+            event_context: None,
+        };
+        restored.execute(&ctx).await.unwrap();
+        assert_eq!(restored.state.name(), ReconciliationStart.name());
     }
 
     #[tokio::test]

@@ -14,32 +14,35 @@
 
 use std::collections::{HashMap, HashSet};
 
-use api::v1::column_def::try_as_column_def;
 use api::v1::region::region_request::Body;
 use api::v1::region::{
-    AlterRequest, RegionColumnDef, RegionRequest, RegionRequestHeader, SyncColumns, alter_request,
+    AlterRequest, RegionRequest, RegionRequestHeader, SyncColumns, alter_request,
 };
-use api::v1::{ColumnDef, SemanticType};
 use async_trait::async_trait;
 use common_procedure::{Context as ProcedureContext, Status};
 use common_telemetry::tracing_context::TracingContext;
 use futures::future;
 use serde::{Deserialize, Serialize};
-use snafu::{OptionExt, ResultExt};
+use snafu::OptionExt;
 use store_api::metadata::ColumnMetadata;
-use store_api::metric_engine_consts::TABLE_COLUMN_METADATA_EXTENSION_KEY;
+use store_api::metric_engine_consts::{TABLE_COLUMN_METADATA_EXTENSION_KEY, is_metric_engine};
 use store_api::storage::{ColumnId, RegionId};
 
+use crate::ddl::create_table::template::build_region_column_defs;
 use crate::ddl::utils::{add_peer_context_if_needed, extract_column_metadatas};
-use crate::error::{ConvertColumnDefSnafu, Result, UnexpectedSnafu};
+use crate::error::{Result, UnexpectedSnafu};
+use crate::reconciliation::reconcile_table::reconciliation_start::ReconciliationStart;
 use crate::reconciliation::reconcile_table::update_table_info::UpdateTableInfo;
 use crate::reconciliation::reconcile_table::{ReconcileTableContext, State};
+use crate::reconciliation::utils::reorder_tag_columns;
 use crate::rpc::router::{find_leaders, region_distribution};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ReconcileRegions {
     column_metadatas: Vec<ColumnMetadata>,
     region_ids: HashSet<RegionId>,
+    #[serde(skip)]
+    sync_columns: Option<SyncColumns>,
 }
 
 impl ReconcileRegions {
@@ -47,7 +50,20 @@ impl ReconcileRegions {
         Self {
             column_metadatas,
             region_ids: region_ids.into_iter().collect(),
+            sync_columns: None,
         }
+    }
+
+    pub(super) fn with_sync_columns(
+        mut self,
+        columns: &[ColumnMetadata],
+        primary_key: Vec<ColumnId>,
+    ) -> Result<Self> {
+        self.sync_columns = Some(SyncColumns {
+            column_defs: build_region_column_defs(columns)?,
+            primary_key,
+        });
+        Ok(self)
     }
 }
 
@@ -59,31 +75,24 @@ impl State for ReconcileRegions {
         ctx: &mut ReconcileTableContext,
         _procedure_ctx: &ProcedureContext,
     ) -> Result<(Box<dyn State>, Status)> {
-        let table_meta = ctx.build_table_meta(&self.column_metadatas)?;
-        ctx.volatile_ctx.table_meta = Some(table_meta);
+        if ctx.volatile_ctx.table_meta.is_none() {
+            let meta = ctx.build_table_meta(&self.column_metadatas)?;
+            // A restored procedure must check the current leaders' capabilities again.
+            if is_metric_engine(&meta.engine)
+                && ctx.volatile_ctx.supports_sync_columns_primary_key.is_none()
+            {
+                return Ok((Box::new(ReconciliationStart), Status::executing(false)));
+            }
+            ctx.volatile_ctx.table_meta = Some(meta);
+        }
         let table_id = ctx.table_id();
-
-        let primary_keys = self
-            .column_metadatas
-            .iter()
-            .filter(|c| c.semantic_type == SemanticType::Tag)
-            .map(|c| c.column_schema.name.clone())
-            .collect::<HashSet<_>>();
-        let column_defs = self
-            .column_metadatas
-            .iter()
-            .map(|c| {
-                let column_def = try_as_column_def(
-                    &c.column_schema,
-                    primary_keys.contains(&c.column_schema.name),
-                )
-                .context(ConvertColumnDefSnafu {
-                    column: &c.column_schema.name,
-                })?;
-
-                Ok((c.column_id, column_def))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let sync_columns = match &self.sync_columns {
+            Some(request) => request,
+            None => &SyncColumns {
+                column_defs: build_region_column_defs(&self.column_metadatas)?,
+                primary_key: vec![],
+            },
+        };
 
         // Sends sync column metadatas to datanode.
         // Safety: The physical table route is set in `ReconciliationStart` state.
@@ -109,7 +118,7 @@ impl State for ReconcileRegions {
                 let region_id = RegionId::new(ctx.persistent_ctx.table_id, region_id);
                 if self.region_ids.contains(&region_id) {
                     let requester = ctx.node_manager.datanode(peer).await;
-                    let request = make_alter_region_request(region_id, &column_defs);
+                    let request = make_alter_region_request(region_id, sync_columns);
                     let peer = peer.clone();
 
                     sync_column_tsks.push(async move {
@@ -145,6 +154,11 @@ impl State for ReconcileRegions {
             .result_summary
             .mark_region_phase_completed();
 
+        let column_metadatas = if sync_columns.primary_key.is_empty() {
+            column_metadatas
+        } else {
+            reorder_tag_columns(&column_metadatas, &sync_columns.primary_key)?
+        };
         // Rebuild the cached table metadata if SyncColumns returned a different schema.
         if column_metadatas != self.column_metadatas {
             ctx.volatile_ctx.table_meta = None;
@@ -162,11 +176,8 @@ impl State for ReconcileRegions {
 }
 
 /// Makes an alter region request to sync columns.
-fn make_alter_region_request(
-    region_id: RegionId,
-    column_defs: &[(ColumnId, ColumnDef)],
-) -> RegionRequest {
-    let kind = alter_request::Kind::SyncColumns(to_region_sync_columns(column_defs));
+fn make_alter_region_request(region_id: RegionId, sync_columns: &SyncColumns) -> RegionRequest {
+    let kind = alter_request::Kind::SyncColumns(sync_columns.clone());
 
     let alter_request = AlterRequest {
         region_id: region_id.as_u64(),
@@ -180,19 +191,5 @@ fn make_alter_region_request(
             ..Default::default()
         }),
         body: Some(Body::Alter(alter_request)),
-    }
-}
-
-fn to_region_sync_columns(column_defs: &[(ColumnId, ColumnDef)]) -> SyncColumns {
-    let region_column_defs = column_defs
-        .iter()
-        .map(|(column_id, column_def)| RegionColumnDef {
-            column_id: *column_id,
-            column_def: Some(column_def.clone()),
-        })
-        .collect::<Vec<_>>();
-
-    SyncColumns {
-        column_defs: region_column_defs,
     }
 }
