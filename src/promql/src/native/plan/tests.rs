@@ -665,7 +665,6 @@ fn binary_arithmetic_field_kind_accounts_for_fill() {
         );
     }
 
-    // A comparison over two kinds emits no sample whatever the fill says.
     assert_eq!(
         binary_output_field_kind(Histogram, Float, BinaryOp::Mul, false, left),
         None
@@ -681,9 +680,9 @@ fn binary_arithmetic_field_kind_accounts_for_fill() {
 }
 
 /// The kernel skips every mixed-kind comparison pair (`vector_match::elem_binop`), so the column is
-/// the empty float layout.
+/// the empty float layout. A mixed-kind division keeps a histogram only when it is the dividend.
 #[test]
-fn binary_comparison_names_a_mixed_pair_as_a_float() {
+fn binary_mixed_pair_kind_follows_the_operator_and_operand_order() {
     use super::binary_output_field_kind;
     use crate::extension_plan::FieldKind::{Float, Histogram};
 
@@ -729,21 +728,24 @@ fn binary_comparison_names_a_mixed_pair_as_a_float() {
         },
         output: histogram.output.clone(),
     };
-    for (left, right) in [(&histogram, &float), (&float, &histogram)] {
+    for (left, op, right, expected) in [
+        (&histogram, BinaryOp::Gt, &float, FieldKind::Float),
+        (&float, BinaryOp::Gt, &histogram, FieldKind::Float),
+        (&histogram, BinaryOp::Div, &float, FieldKind::Histogram),
+        (&float, BinaryOp::Div, &histogram, FieldKind::Float),
+    ] {
         let node = NativeNode {
             expr: NativeExpr::Binary {
                 left: Box::new(left.clone()),
                 right: Box::new(right.clone()),
-                matching: BinaryMatching {
-                    op: BinaryOp::Gt,
-                    ..add()
-                },
+                matching: BinaryMatching { op, ..add() },
             },
             output: histogram.output.clone(),
         };
         assert_eq!(
             node.output_field_kind(Some(FieldKind::Histogram)),
-            Some(FieldKind::Float)
+            Some(expected),
+            "{op:?}"
         );
     }
 }
