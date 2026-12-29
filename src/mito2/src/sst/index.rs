@@ -92,6 +92,7 @@ use crate::sst::file_purger::FilePurgerRef;
 use crate::sst::index::bloom_filter::creator::BloomFilterIndexer;
 #[cfg(test)]
 use crate::sst::index::fulltext_index::FULLTEXT_BLOOM_VERSION;
+use crate::sst::index::fulltext_index::FULLTEXT_NATIVE_VERSION;
 use crate::sst::index::handler::SkippedJsonPaths;
 use crate::sst::index::intermediate::IntermediateManager;
 #[cfg(feature = "testing")]
@@ -161,7 +162,7 @@ pub(crate) fn trigger_index_background_download(
             file_id.file_id(),
             FileType::Puffin(file_id.version),
         );
-        let remote_path = path_factory.build_index_file_path(file_id.file_id);
+        let remote_path = path_factory.build_index_file_path_with_version(*file_id);
         file_cache.maybe_download_background(
             index_key,
             remote_path,
@@ -178,16 +179,18 @@ pub struct CompletedEntry {
     pub target: IndexTarget,
     /// Registered index identity.
     pub kind: crate::sst::index::kind::IndexKind,
-    /// Fulltext bloom version published in column metadata. Extension format
+    /// Fulltext index format version published in column metadata. Extension format
     /// versions belong to their Puffin blob properties and are not published here.
     pub format_version: u32,
+    /// Whether the fulltext index records term positions.
+    pub fulltext_positions: bool,
 }
 
 impl CompletedEntry {
     fn fulltext_bloom_version(&self) -> Result<u8> {
         u8::try_from(self.format_version).map_err(|_| {
             InvalidConfigSnafu {
-                reason: format!("fulltext bloom version {} exceeds u8", self.format_version),
+                reason: format!("fulltext index version {} exceeds u8", self.format_version),
             }
             .build()
         })
@@ -273,6 +276,7 @@ impl IndexOutput {
                 }
                 if kind == IndexType::FulltextIndex {
                     metadata.fulltext_bloom_version = entry.fulltext_bloom_version()?;
+                    metadata.fulltext_positions = entry.fulltext_positions;
                 }
             }
         }
@@ -1347,6 +1351,17 @@ impl IndexBuildTask {
             IndexTarget::ColumnId(id) => (*id, None),
             IndexTarget::JsonPath(path) => (path.column_id(), Some(path.path())),
         };
+        // Only the native fulltext creator skips targets, and queries read a native
+        // target only from a native blob. A legacy Tantivy or a Bloom generation of the
+        // target is unusable, so the rebuild records the skip instead of keeping it.
+        if kind == IndexKind::Fulltext {
+            return source.indexes.iter().any(|index| {
+                index.column_id == column_id
+                    && index.json_path.as_deref() == json_path
+                    && index.created_indexes.contains(&index_type)
+                    && index.fulltext_bloom_version == FULLTEXT_NATIVE_VERSION
+            });
+        }
         let has_descriptors = source
             .indexes
             .iter()
@@ -1559,6 +1574,7 @@ impl IndexBuildTask {
                     UploadOptions {
                         op_type: OperationType::Compact,
                         write_buffer_size: crate::sst::DEFAULT_WRITE_BUFFER_SIZE,
+                        expected_size: None,
                     },
                 )
                 .await
@@ -2761,6 +2777,7 @@ mod tests {
                 return Err(provider_test_error());
             }
             let mut entries = vec![CompletedEntry {
+                fulltext_positions: false,
                 target: IndexTarget::ColumnId(0),
                 kind: kind::IndexKind::Extension(kind::ExtensionIndexKind::Hll),
                 format_version: 2,
@@ -3170,6 +3187,7 @@ mod tests {
         let path = vec!["name".to_string()];
         let output = IndexOutput {
             entries: vec![CompletedEntry {
+                fulltext_positions: false,
                 target: IndexTarget::new_json_path(1, path.clone()).unwrap(),
                 kind: kind::IndexKind::Inverted,
                 format_version: 0,
@@ -3208,6 +3226,7 @@ mod tests {
             .into_iter()
             .enumerate()
             .map(|(position, kind)| CompletedEntry {
+                fulltext_positions: false,
                 target: IndexTarget::ColumnId(if position == 6 { 2 } else { 1 }),
                 kind,
                 format_version: 0,
@@ -3243,21 +3262,25 @@ mod tests {
         let output = IndexOutput {
             entries: vec![
                 CompletedEntry {
+                    fulltext_positions: false,
                     target: IndexTarget::ColumnId(2),
                     kind: IndexKind::Bloom,
                     format_version: 0,
                 },
                 CompletedEntry {
+                    fulltext_positions: false,
                     target: IndexTarget::ColumnId(2),
                     kind: IndexKind::Fulltext,
                     format_version: u32::from(FULLTEXT_BLOOM_VERSION),
                 },
                 CompletedEntry {
+                    fulltext_positions: false,
                     target: IndexTarget::ColumnId(2),
                     kind: IndexKind::Inverted,
                     format_version: 0,
                 },
                 CompletedEntry {
+                    fulltext_positions: false,
                     target: IndexTarget::ColumnId(3),
                     kind: IndexKind::Fulltext,
                     format_version: 0,
@@ -3279,12 +3302,14 @@ mod tests {
             actual,
             vec![
                 ColumnIndexMetadata {
+                    fulltext_positions: false,
                     column_id: 2,
                     json_path: None,
                     created_indexes: expected_kinds.into(),
                     fulltext_bloom_version: FULLTEXT_BLOOM_VERSION,
                 },
                 ColumnIndexMetadata {
+                    fulltext_positions: false,
                     column_id: 3,
                     json_path: None,
                     created_indexes: vec![IndexType::FulltextIndex].into(),
@@ -3298,6 +3323,7 @@ mod tests {
     fn test_build_indexes_rejects_unrepresentable_fulltext_version() {
         let mut output = IndexOutput {
             entries: vec![CompletedEntry {
+                fulltext_positions: false,
                 target: IndexTarget::ColumnId(7),
                 kind: kind::IndexKind::Fulltext,
                 format_version: u8::MAX.into(),
@@ -3313,13 +3339,14 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("fulltext bloom version 256 exceeds u8")
+                .contains("fulltext index version 256 exceeds u8")
         );
     }
 
     #[test]
     fn test_completed_entry_validation() {
         let mut entry = CompletedEntry {
+            fulltext_positions: false,
             target: IndexTarget::ColumnId(1),
             kind: kind::IndexKind::Fulltext,
             format_version: u8::MAX.into(),
@@ -4233,6 +4260,7 @@ mod tests {
             );
         }
         file.indexes.push(ColumnIndexMetadata {
+            fulltext_positions: false,
             column_id: 0,
             json_path: Some(vec!["message".into()]),
             created_indexes: smallvec![IndexType::FulltextIndex],
@@ -4563,12 +4591,14 @@ mod tests {
             json_rebuild_task(&env, vec![json_hint("a")], IndexBuildType::Manual).await;
         let column = IndexTarget::ColumnId(1);
         let path = IndexTarget::new_json_path(1, vec!["a".into()]).unwrap();
-        let indexed = |json_path: Option<Vec<String>>| ColumnIndexMetadata {
+        let indexed_as = |json_path: Option<Vec<String>>, version| ColumnIndexMetadata {
             column_id: 1,
             json_path,
             created_indexes: smallvec![IndexType::FulltextIndex],
-            ..Default::default()
+            fulltext_bloom_version: version,
+            fulltext_positions: false,
         };
+        let indexed = |json_path| indexed_as(json_path, FULLTEXT_NATIVE_VERSION);
         let mut indexer = Indexer {
             skipped: vec![(IndexKind::Fulltext, column.clone())],
             ..Default::default()
@@ -4578,8 +4608,10 @@ mod tests {
             (vec![], false, false),
             (vec![indexed(Some(vec!["a".into()]))], true, false),
             (vec![indexed(None)], true, true),
-            // Legacy file-level descriptors may cover any target.
-            (vec![], true, true),
+            // Legacy Tantivy and Bloom generations cannot serve a native target.
+            (vec![indexed_as(None, 0)], true, false),
+            (vec![indexed_as(None, FULLTEXT_BLOOM_VERSION)], true, false),
+            (vec![], true, false),
         ] {
             let source = FileMeta {
                 indexes,
@@ -4930,6 +4962,7 @@ mod tests {
             file_meta
                 .indexes
                 .push(crate::sst::file::ColumnIndexMetadata {
+                    fulltext_positions: false,
                     column_id: metadata.column_metadatas[0].column_id,
                     json_path: None,
                     created_indexes: smallvec::smallvec![crate::sst::file::IndexType::HllIndex],
@@ -5675,5 +5708,61 @@ mod tests {
             scheduler.on_task_stopped(region_id, building_file_id);
             assert!(!scheduler.region_status.contains_key(&region_id));
         }
+    }
+
+    #[tokio::test]
+    async fn test_background_download_fetches_the_versioned_index() {
+        let local = common_test_util::temp_dir::create_temp_dir("");
+        let file_cache = Arc::new(crate::cache::file_cache::FileCache::new(
+            crate::cache::test_util::new_fs_store(local.path().to_str().unwrap()),
+            ReadableSize::mb(16),
+            None,
+            None,
+            true,
+        ));
+        let store = ObjectStore::new(Memory::default()).unwrap();
+        let path_factory = RegionFilePathFactory::new(
+            "table".to_string(),
+            store_api::region_request::PathType::Bare,
+        );
+        let index_id =
+            RegionIndexId::new(RegionFileId::new(RegionId::new(1, 1), FileId::random()), 2);
+        let v0 = vec![0u8; 64];
+        let v2 = vec![2u8; 32];
+        store
+            .write(&path_factory.build_index_file_path(index_id.file_id), v0)
+            .await
+            .unwrap();
+        store
+            .write(
+                &path_factory.build_index_file_path_with_version(index_id),
+                v2.clone(),
+            )
+            .await
+            .unwrap();
+
+        trigger_index_background_download(
+            Some(&file_cache),
+            &index_id,
+            Some(v2.len() as u64),
+            &path_factory,
+            &store,
+        );
+        let key = IndexKey::new(
+            index_id.region_id(),
+            index_id.file_id(),
+            FileType::Puffin(2),
+        );
+        let reader = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(reader) = file_cache.reader(key).await {
+                    break reader;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(v2, reader.read(..).await.unwrap().to_vec());
     }
 }

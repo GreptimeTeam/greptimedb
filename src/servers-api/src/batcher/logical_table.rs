@@ -14,6 +14,7 @@
 
 mod batch;
 mod batch_convert;
+mod ddl;
 mod flow_notifier;
 mod pending_worker;
 mod region_write;
@@ -38,21 +39,25 @@ use common_batcher::worker_registry::WorkerRegistry;
 use common_error::ext::BoxedError;
 use common_meta::cache::TableFlownodeSetCacheRef;
 use common_meta::node_manager::NodeManagerRef;
-use common_query::prelude::GREPTIME_PHYSICAL_TABLE;
 use common_query::{Output, WriteCompletion, WriteProgress};
+use common_time::TimeToLive;
 use common_time::timestamp::TimeUnit;
 use meter_core::data::MeterRecord;
 use meter_macros::write_meter;
+use operator::batcher::DdlBatcher;
+use operator::insert::is_bulk_logical_table;
 use operator::write_dispatcher::WriteDispatcherRef;
 use partition::manager::PartitionRuleManagerRef;
 use session::context::QueryContextRef;
 use snafu::ResultExt;
-use store_api::metric_engine_consts::{LOGICAL_TABLE_METADATA_KEY, METRIC_ENGINE_NAME};
-use tokio::sync::{Semaphore, broadcast, mpsc, oneshot};
+use store_api::mito_engine_options::TTL_KEY;
+use table::table_name::TableName;
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::batcher::flow_notifier::{FlowNotifier, start_flow_notification_worker};
 pub use crate::batcher::logical_table::batch::flush_batch_physical;
 pub use crate::batcher::logical_table::batch_convert::{RecordBatchWithTsIdx, TableBatch};
+use crate::batcher::logical_table::ddl::LogicalTableDdlHandler;
 use crate::batcher::logical_table::pending_worker::{
     PendingWorker, WorkerCommand, remove_worker_if_same_channel, start_worker,
 };
@@ -66,11 +71,10 @@ pub use crate::batcher::logical_table::tables::{
 use crate::batcher::pending_rows_batch_sync_enabled;
 use crate::error;
 use crate::error::{Error, Result};
+use crate::http::prom_store::physical_table_name;
 use crate::metrics::{
     FLOW_NOTIFICATION_DROPPED, PENDING_ROWS_BATCH_INGEST_STAGE_ELAPSED, PENDING_WORKERS,
 };
-
-const PHYSICAL_TABLE_KEY: &str = "physical_table";
 
 const WORKER_IDLE_TIMEOUT_MULTIPLIER: u32 = 3;
 
@@ -84,21 +88,18 @@ pub(crate) struct BatchKey {
 
 // Requests can share a batch only when their write target and WAL policy match.
 pub(crate) fn batch_key_from_ctx(ctx: &QueryContextRef) -> BatchKey {
-    let physical_table = ctx
-        .extension(PHYSICAL_TABLE_KEY)
-        .unwrap_or(GREPTIME_PHYSICAL_TABLE)
-        .to_string();
     BatchKey {
         catalog: ctx.current_catalog().to_string(),
         schema: ctx.current_schema(),
-        physical_table,
+        physical_table: physical_table_name(ctx).to_string(),
         skip_wal: ctx.skip_wal(),
     }
 }
 
-/// Prometheus remote write pending rows batcher.
+/// Shared pending rows batcher for Prometheus and OTLP logical tables.
 pub struct LogicalTablePendingRowsBatcher {
     workers: Arc<WorkerRegistry<BatchKey, WorkerCommand>>,
+    ddl_batcher: DdlBatcher<LogicalTableDdlHandler>,
     flush_interval: Duration,
     flush_policy: TimingFlushPolicy,
     partition_manager: PartitionRuleManagerRef,
@@ -135,10 +136,13 @@ impl LogicalTablePendingRowsBatcher {
         max_inflight_requests: usize,
         flow_notification_queue_capacity: NonZeroUsize,
     ) -> Option<Arc<Self>> {
-        if worker_channel_capacity == 0 || worker_channel_capacity > Semaphore::MAX_PERMITS {
-            return None;
-        }
-
+        let (shutdown, _) = broadcast::channel(1);
+        let ddl_batcher = DdlBatcher::try_new(
+            LogicalTableDdlHandler::new(catalog_manager.clone(), schema_alterer.clone()),
+            worker_channel_capacity,
+            worker_idle_timeout(flush_interval),
+            shutdown.clone(),
+        )?;
         let flush_policy = TimingFlushPolicy::try_new(flush_interval, max_batch_rows)?;
         let flush_limiter = FlushLimiter::try_new(max_concurrent_flushes)?;
 
@@ -148,7 +152,6 @@ impl LogicalTablePendingRowsBatcher {
             FLOW_NOTIFICATION_DROPPED.clone(),
         )?;
 
-        let (shutdown, _) = broadcast::channel(1);
         let pending_rows_batch_sync = pending_rows_batch_sync_enabled();
         let workers = Arc::new(WorkerRegistry::new());
         PENDING_WORKERS.set(0);
@@ -160,6 +163,7 @@ impl LogicalTablePendingRowsBatcher {
 
         Some(Arc::new(Self {
             workers,
+            ddl_batcher,
             flush_interval,
             flush_policy,
             partition_manager,
@@ -231,34 +235,36 @@ impl LogicalTablePendingRowsBatcher {
         // For missing tables, one request must not select two different
         // physical tables: the batcher would create the table through one
         // selection and flush its rows through the other's regions.
-        let mut missing_selections: HashMap<(String, String), String> = HashMap::new();
+        let mut missing_selections: HashMap<(String, String), &str> = HashMap::new();
         for (ctx, requests) in batches {
-            if !self.schema_alterer.auto_create_enabled(ctx) {
+            if !self.schema_alterer.auto_create_enabled(ctx)
+                || ctx.extension(TTL_KEY).is_some_and(|ttl| {
+                    !TimeToLive::from_humantime_or_str(ttl).is_ok_and(|ttl| !ttl.is_instant())
+                })
+            {
                 return false;
             }
-            let physical_table = batch_key_from_ctx(ctx).physical_table;
+            let physical_table = physical_table_name(ctx);
             let schema = ctx.current_schema();
-            for request in &requests.inserts {
-                if !checked.insert((
-                    schema.clone(),
-                    request.table_name.clone(),
-                    physical_table.clone(),
-                )) {
-                    continue;
-                }
-                let Ok(Some(table)) = self
-                    .catalog_manager
-                    .table(ctx.current_catalog(), &schema, &request.table_name, None)
-                    .await
-                else {
+            let names = requests
+                .inserts
+                .iter()
+                .filter(|request| {
+                    checked.insert((schema.clone(), request.table_name.clone(), physical_table))
+                })
+                .map(|request| TableName::new(ctx.current_catalog(), &schema, &request.table_name))
+                .collect::<Vec<_>>();
+            let Ok(tables) = self.catalog_manager.tables_by_names(&names, None).await else {
+                // An unknown binding must use ordinary insertion, which routes each destination.
+                return false;
+            };
+            for (name, table) in names.into_iter().zip(tables) {
+                let Some(table) = table else {
                     // New table: created on the selected physical table, but
                     // a conflicting selection within the same request cannot
                     // be batched.
                     if missing_selections
-                        .insert(
-                            (schema.clone(), request.table_name.clone()),
-                            physical_table.clone(),
-                        )
+                        .insert((name.schema_name, name.table_name), physical_table)
                         .is_some_and(|previous| previous != physical_table)
                     {
                         return false;
@@ -266,15 +272,7 @@ impl LogicalTablePendingRowsBatcher {
                     continue;
                 };
                 let info = table.table_info();
-                if info.meta.engine != METRIC_ENGINE_NAME
-                    || info
-                        .meta
-                        .options
-                        .extra_options
-                        .get(LOGICAL_TABLE_METADATA_KEY)
-                        .map(String::as_str)
-                        != Some(physical_table.as_str())
-                {
+                if !is_bulk_logical_table(&info, physical_table) {
                     return false;
                 }
             }
@@ -450,11 +448,6 @@ impl LogicalTablePendingRowsBatcher {
         tx: mpsc::Sender<WorkerCommand>,
         rx: mpsc::Receiver<WorkerCommand>,
     ) {
-        let worker_idle_timeout = self
-            .flush_interval
-            .checked_mul(WORKER_IDLE_TIMEOUT_MULTIPLIER)
-            .unwrap_or(self.flush_interval);
-
         start_worker(
             key,
             tx,
@@ -465,11 +458,17 @@ impl LogicalTablePendingRowsBatcher {
             self.write_dispatcher.clone(),
             self.catalog_manager.clone(),
             self.flow_notification_tx.clone(),
-            worker_idle_timeout,
+            worker_idle_timeout(self.flush_interval),
             self.flush_policy,
             self.flush_limiter.clone(),
         );
     }
+}
+
+fn worker_idle_timeout(flush_interval: Duration) -> Duration {
+    flush_interval
+        .checked_mul(WORKER_IDLE_TIMEOUT_MULTIPLIER)
+        .unwrap_or(flush_interval)
 }
 
 impl Drop for LogicalTablePendingRowsBatcher {
@@ -719,5 +718,170 @@ mod tests {
         let key = batch_key_from_ctx(&wal_ctx);
         assert_eq!(key, batch_key_from_ctx(&QueryContext::arc()));
         assert_ne!(key, batch_key_from_ctx(&skip_wal_ctx));
+    }
+
+    #[test]
+    fn test_batch_key_uses_selected_physical_table() {
+        use common_query::prelude::GREPTIME_PHYSICAL_TABLE;
+
+        use super::batch_key_from_ctx;
+        use crate::http::prom_store::PHYSICAL_TABLE_PARAM;
+
+        let mut ctx = QueryContext::with("greptime", "public");
+        assert_eq!(
+            batch_key_from_ctx(&Arc::new(ctx.clone())).physical_table,
+            GREPTIME_PHYSICAL_TABLE
+        );
+        ctx.set_extension(PHYSICAL_TABLE_PARAM, "custom_metrics");
+        assert_eq!(
+            batch_key_from_ctx(&Arc::new(ctx)).physical_table,
+            "custom_metrics"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_bulk_lookup_failure_falls_back_without_single_table_retries() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use catalog::information_schema::NoopInformationExtension;
+        use catalog::kvbackend::KvBackendCatalogManagerBuilder;
+        use common_meta::error::UnsupportedSnafu;
+        use common_meta::kv_backend::test_util::MockKvBackendBuilder;
+
+        let reads = Arc::new(AtomicUsize::new(0));
+        let single = reads.clone();
+        let batch = reads.clone();
+        let backend = MockKvBackendBuilder::default()
+            .range_fn(Arc::new(move |_| {
+                single.fetch_add(1, Ordering::Relaxed);
+                UnsupportedSnafu { operation: "range" }.fail()
+            }))
+            .batch_get_fn(Arc::new(move |_| {
+                batch.fetch_add(1, Ordering::Relaxed);
+                UnsupportedSnafu {
+                    operation: "batch_get",
+                }
+                .fail()
+            }))
+            .max_txn_ops(128)
+            .build()
+            .unwrap();
+        let backend = Arc::new(backend);
+        let registry = cache::build_datanode_layered_cache_registry(backend.clone());
+        let (mut batcher, _rx) = submission_batcher(false).await;
+        Arc::get_mut(&mut batcher).unwrap().catalog_manager = KvBackendCatalogManagerBuilder::new(
+            Arc::new(NoopInformationExtension),
+            backend,
+            Arc::new(registry),
+        )
+        .build();
+        let requests = RowInsertRequests {
+            inserts: (0..32)
+                .map(|i| RowInsertRequest {
+                    table_name: format!("cpu_{i}"),
+                    rows: None,
+                })
+                .collect(),
+        };
+        let accepted = batcher
+            .accepts_bulk_destinations(std::iter::once((&QueryContext::arc(), &requests)))
+            .await;
+        assert_eq!((false, 1), (accepted, reads.load(Ordering::Relaxed)));
+    }
+
+    #[tokio::test]
+    async fn test_accepts_bulk_destinations_rejects_instant_and_invalid_ttl() {
+        use catalog::RegisterTableRequest;
+        use catalog::memory::MemoryCatalogManager;
+        use common_query::prelude::GREPTIME_PHYSICAL_TABLE;
+        use common_time::TimeToLive;
+        use datatypes::prelude::ConcreteDataType;
+        use datatypes::schema::{ColumnSchema as DtColumnSchema, Schema as DtSchema};
+        use store_api::metric_engine_consts::{LOGICAL_TABLE_METADATA_KEY, METRIC_ENGINE_NAME};
+        use store_api::mito_engine_options::TTL_KEY;
+        use table::dist_table::DistTable;
+        use table::test_util::table_info::test_table_info;
+
+        let (batcher, _receiver) = submission_batcher(false).await;
+        let schema = DtSchema::try_new(vec![
+            DtColumnSchema::new(
+                "greptime_timestamp",
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                false,
+            )
+            .with_time_index(true),
+            DtColumnSchema::new("greptime_value", ConcreteDataType::float64_datatype(), true),
+        ])
+        .unwrap();
+        let mut instant_table =
+            test_table_info(2, "cpu_instant", "public", "greptime", Arc::new(schema));
+        instant_table.meta.engine = METRIC_ENGINE_NAME.into();
+        instant_table.meta.options.ttl = Some(TimeToLive::Instant);
+        instant_table.meta.options.extra_options.insert(
+            LOGICAL_TABLE_METADATA_KEY.into(),
+            GREPTIME_PHYSICAL_TABLE.into(),
+        );
+        batcher
+            .catalog_manager
+            .as_any()
+            .downcast_ref::<MemoryCatalogManager>()
+            .unwrap()
+            .register_table_sync(RegisterTableRequest {
+                catalog: "greptime".to_string(),
+                schema: "public".to_string(),
+                table_name: "cpu_instant".to_string(),
+                table_id: 2,
+                table: DistTable::table(Arc::new(instant_table)),
+            })
+            .unwrap();
+
+        let requests_for = |table_name: &str| RowInsertRequests {
+            inserts: vec![RowInsertRequest {
+                table_name: table_name.to_string(),
+                rows: None,
+            }],
+        };
+
+        let ctx_with_ttl = |ttl: Option<&str>| {
+            let mut ctx = QueryContext::with("greptime", "public");
+            if let Some(ttl) = ttl {
+                ctx.set_extension(TTL_KEY, ttl);
+            }
+            Arc::new(ctx)
+        };
+
+        let normal_ctx = ctx_with_ttl(None);
+        let retention_ctx = ctx_with_ttl(Some("30d"));
+        let instant_ctx = ctx_with_ttl(Some("instant"));
+        let invalid_ctx = ctx_with_ttl(Some("not-a-ttl"));
+
+        let normal_req = requests_for("cpu");
+        let instant_req = requests_for("cpu_instant");
+
+        assert!(
+            batcher
+                .accepts_bulk_destinations(std::iter::once((&normal_ctx, &normal_req)))
+                .await
+        );
+        assert!(
+            batcher
+                .accepts_bulk_destinations(std::iter::once((&retention_ctx, &normal_req)))
+                .await
+        );
+        assert!(
+            !batcher
+                .accepts_bulk_destinations(std::iter::once((&instant_ctx, &normal_req)))
+                .await
+        );
+        assert!(
+            !batcher
+                .accepts_bulk_destinations(std::iter::once((&invalid_ctx, &normal_req)))
+                .await
+        );
+        assert!(
+            !batcher
+                .accepts_bulk_destinations(std::iter::once((&normal_ctx, &instant_req)))
+                .await
+        );
     }
 }

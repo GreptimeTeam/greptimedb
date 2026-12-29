@@ -134,10 +134,12 @@ impl FulltextIndexer {
                 FulltextBackend::Tantivy => AltFulltextCreator::Native(
                     Some(NativeIndexBuilder::new(
                         options.case_sensitive,
+                        options.positions,
                         native_budget,
                         temp_file_provider,
                     )),
                     config,
+                    options.positions,
                 ),
                 FulltextBackend::Bloom => {
                     let creator = BloomFilterFulltextIndexCreator::new(
@@ -312,6 +314,14 @@ impl FulltextIndexer {
         self.creators
             .values()
             .filter(|c| matches!(c.inner, AltFulltextCreator::Skipped))
+            .map(|c| &c.target)
+    }
+
+    /// Returns the targets whose native index records term positions.
+    pub fn positioned_targets(&self) -> impl Iterator<Item = &IndexTarget> {
+        self.creators
+            .values()
+            .filter(|c| matches!(c.inner, AltFulltextCreator::Native(_, _, true)))
             .map(|c| &c.target)
     }
 
@@ -519,8 +529,9 @@ impl SingleCreator {
 #[allow(clippy::large_enum_variant)]
 enum AltFulltextCreator {
     /// `None` once finished. The config is published as a blob property for
-    /// index metadata listing.
-    Native(Option<NativeIndexBuilder>, Config),
+    /// index metadata listing. The flag tells whether the index records term
+    /// positions.
+    Native(Option<NativeIndexBuilder>, Config, bool),
     /// The target's data did not fit the native index; the file has no index for it.
     Skipped,
     Bloom(BloomFilterFulltextIndexCreator),
@@ -529,7 +540,7 @@ enum AltFulltextCreator {
 impl AltFulltextCreator {
     async fn push_text(&mut self, text: &str, target: &IndexTarget) -> Result<()> {
         match self {
-            Self::Native(slot, _) => {
+            Self::Native(slot, _, _) => {
                 let Some(builder) = slot else {
                     return Ok(());
                 };
@@ -554,7 +565,7 @@ impl AltFulltextCreator {
 
     fn memory_usage(&self) -> usize {
         match self {
-            Self::Native(builder, _) => builder.as_ref().map_or(0, |b| b.memory_usage()),
+            Self::Native(builder, _, _) => builder.as_ref().map_or(0, |b| b.memory_usage()),
             Self::Skipped => 0,
             Self::Bloom(creator) => creator.memory_usage(),
         }
@@ -568,7 +579,7 @@ impl AltFulltextCreator {
     ) -> Result<ByteCount> {
         let target_key = target.encode();
         match self {
-            Self::Native(slot, config) => {
+            Self::Native(slot, config, _) => {
                 let Some(builder) = slot else {
                     return Ok(0);
                 };
@@ -613,7 +624,7 @@ impl AltFulltextCreator {
 
     async fn abort(&mut self, target: &IndexTarget) {
         match self {
-            Self::Native(slot, _) => {
+            Self::Native(slot, _, _) => {
                 if let Some(mut builder) = slot.take()
                     && let Err(err) = builder.cleanup().await
                 {
@@ -648,7 +659,6 @@ mod tests {
     use datatypes::vectors::{Helper, UInt8Vector, UInt64Vector};
     use futures::FutureExt;
     use futures::future::BoxFuture;
-    use index::fulltext_index::search::RowId;
     use object_store::ObjectStore;
     use object_store::services::Memory;
     use puffin::puffin_manager::{PuffinManager, PuffinWriter};
@@ -1050,7 +1060,7 @@ mod tests {
     ) -> impl Fn(
         Vec<(ColumnId, Vec<(bool, &str)>)>,
         Option<BitVec>,
-    ) -> BoxFuture<'static, Option<BTreeSet<RowId>>> {
+    ) -> BoxFuture<'static, Option<BTreeSet<u32>>> {
         let (d, factory) = PuffinManagerFactory::new_for_test_async(prefix).await;
         let table_dir = "table0".to_string();
         let sst_file_id = FileId::random();
@@ -1127,7 +1137,7 @@ mod tests {
                 resp.map(|r| {
                     r.into_iter()
                         .filter(|(_, ranges)| !ranges.is_empty())
-                        .map(|(row_group_id, _)| row_group_id as RowId)
+                        .map(|(row_group_id, _)| row_group_id as u32)
                         .collect()
                 })
             }
@@ -1135,7 +1145,7 @@ mod tests {
         }
     }
 
-    fn rows(row_ids: impl IntoIterator<Item = RowId>) -> BTreeSet<RowId> {
+    fn rows(row_ids: impl IntoIterator<Item = u32>) -> BTreeSet<u32> {
         row_ids.into_iter().collect()
     }
 

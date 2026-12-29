@@ -46,6 +46,8 @@ use tokio::time::Instant;
 use crate::cache::columnar::NarthexCache;
 use crate::compaction::find_dynamic_options;
 use crate::compaction::format_panic_reason;
+#[cfg(feature = "enterprise")]
+use crate::compaction::progress::window_seconds;
 use crate::error::{
     CompactionCancelledSnafu, Error, InvalidRequestSnafu, RegionBusySnafu, RegionNotFoundSnafu,
     RegionStateSnafu, Result, SeriesIndexMergeExpiredSnafu, UnexpectedSnafu, WorkerStoppedSnafu,
@@ -65,6 +67,8 @@ use crate::schedule::remote_job_scheduler::{
 };
 use crate::schedule::{CancellableTaskState, RequestCancelResult};
 use crate::series_index::coverage::MERGE_BUCKET_SECONDS;
+#[cfg(feature = "enterprise")]
+use crate::series_index::remote::{merge_read_cache, merge_write_context};
 use crate::series_index::{
     DEFAULT_MERGE_FAN_IN, MERGE_FAN_IN_RANGE, SeriesIndexMergeInput, SeriesIndexMergeOutput,
     is_sparse_metric_metadata, validate_remote_removed,
@@ -736,6 +740,7 @@ struct MergeAttempt {
     /// Local execution slot reserved at scheduling time for a definitely-local attempt.
     local_permit: Option<OwnedSemaphorePermit>,
     state: CancellableTaskState,
+    started_at: Instant,
 }
 
 struct DriverCompletion {
@@ -1411,6 +1416,7 @@ impl SeriesIndexTask {
             remote_eligible,
             local_permit,
             state: task_state.clone(),
+            started_at: Instant::now(),
         };
         // Manual passes are exclusive: the new attempt owns the entire follow-up.
         // A background pass consumes its own trigger instead.
@@ -1954,6 +1960,12 @@ async fn run_attempt(
         return classify_live_error(error);
     }
     let region_id = attempt.region.region_id;
+    info!(
+        "Series index merge started, region: {region_id}, attempt: {}, input files: {}, input bytes: {}",
+        attempt.attempt_id,
+        attempt.inputs.len(),
+        attempt.inputs.iter().map(FileHandle::size).sum::<u64>(),
+    );
     let scheduler = resources.plugins.get::<RemoteJobSchedulerRef>();
     let supports_series = scheduler
         .as_ref()
@@ -2179,13 +2191,40 @@ async fn merge_local_series(
     let region_id = attempt.region.region_id;
     let layer = &attempt.region.access_layer;
     let id = RegionFileId::new(region_id, FileId::random());
+    // A shared local cache belongs to the worker, not to a region, so this merge adds the
+    // storage alias, window width and owner its own inputs and output route by. The width
+    // is the one the installed version uses, as for its memtable partitioning.
+    #[cfg(feature = "enterprise")]
+    let (cache, remote_write) = {
+        let time_window_size = window_seconds(attempt.region.version().compaction_time_window);
+        let storage_name = attempt.options.storage.clone();
+        (
+            merge_read_cache(
+                resources.merge_cache.clone(),
+                &resources.plugins,
+                storage_name.clone(),
+                time_window_size,
+                region_id,
+            ),
+            merge_write_context(
+                &resources.plugins,
+                storage_name,
+                region_id,
+                time_window_size,
+            ),
+        )
+    };
+    #[cfg(not(feature = "enterprise"))]
+    let cache = resources.merge_cache.clone();
     let result = narthex::merge_series(
         layer,
-        resources.merge_cache.as_ref(),
+        cache.as_ref(),
         attempt.metadata.clone(),
         &attempt.inputs,
         id.file_id(),
         attempt.scope.as_ref(),
+        #[cfg(feature = "enterprise")]
+        remote_write,
     )
     .await;
     let mut additions = Vec::new();
@@ -2244,6 +2283,8 @@ async fn publish_attempt(
     {
         return AttemptOutcome::Skipped(SeriesIndexMergeExpiredSnafu { region_id }.build());
     }
+    let merge_elapsed = attempt.started_at.elapsed();
+    let output_bytes: u64 = additions.iter().map(|file| file.file_size).sum();
     let edit = RegionEdit {
         series_indexes_to_add: additions.into_iter().map(Into::into).collect(),
         series_indexes_to_remove: attempt.inputs.iter().map(FileHandle::file_id).collect(),
@@ -2262,7 +2303,16 @@ async fn publish_attempt(
     )
     .await
     {
-        Ok(()) => AttemptOutcome::Published,
+        Ok(()) => {
+            info!(
+                "Series index merge finished, region: {region_id}, attempt: {}, remote: {}, input files: {}, output bytes: {output_bytes}, merge: {merge_elapsed:?}, total: {:?}",
+                attempt.attempt_id,
+                !cleanup_local,
+                attempt.inputs.len(),
+                attempt.started_at.elapsed(),
+            );
+            AttemptOutcome::Published
+        }
         Err(error) => classify_publish_error(error),
     }
 }
@@ -4423,7 +4473,18 @@ mod tests {
         );
 
         drop(busy);
-        task.try_schedule_ready(None);
+        // The pinned waiter can already own the released slot. Handle its grant as
+        // the event loop does instead of racing it for a second acquisition.
+        let slot = tokio::time::timeout(
+            Duration::from_secs(10),
+            recv_local_slot(&mut task.local_waiter),
+        )
+        .await
+        .expect("the waiter receives the released slot")
+        .expect("the local semaphore is open");
+        task.local_waiter = None;
+        let permit = task.reserved_dispatch.take();
+        task.schedule_ready(permit, Some(slot));
         assert!(
             !task.drivers.is_empty(),
             "a free local slot must dispatch a queued region"

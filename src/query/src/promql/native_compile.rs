@@ -191,8 +191,8 @@ fn data_free_value_field(stmt: &EvalStmt) -> Arc<str> {
                         }
                     }
                 }
-                // `topk` and friends take an expression parameter, whose groupings count too: an
-                // aggregate refuses to group by the field it folds.
+                // `topk` and friends take an expression parameter, whose groupings count too:
+                // a grouping label name must not collide with the synthetic value field.
                 if let Some(param) = &aggregate.param {
                     visit(param, targets);
                 }

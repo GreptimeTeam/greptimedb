@@ -34,14 +34,20 @@ use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode, Tre
 use datafusion_common::{DataFusionError, Result, ScalarValue};
 use datafusion_datasource::memory::MemorySourceConfig;
 use datafusion_execution::TaskContext;
-use datafusion_expr::AggregateUDF;
+use datafusion_expr::{AggregateUDF, Expr, Operator};
 use datafusion_physical_expr::aggregate::AggregateFunctionExpr;
-use datafusion_physical_expr::{EquivalenceProperties, PhysicalExpr};
+use datafusion_physical_expr::expressions::NotExpr;
+use datafusion_physical_expr::utils::split_disjunction;
+use datafusion_physical_expr::{
+    EquivalenceProperties, PhysicalExpr, ScalarFunctionExpr, split_conjunction,
+};
 use datafusion_physical_optimizer::PhysicalOptimizerRule;
 use datafusion_physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion_physical_plan::execution_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions};
 use datafusion_physical_plan::expressions::{Column, Literal};
+use datafusion_physical_plan::filter::FilterExec;
 use datafusion_physical_plan::projection::ProjectionExec;
+use datafusion_physical_plan::repartition::RepartitionExec;
 use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion_physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
@@ -51,7 +57,7 @@ use futures::{StreamExt, stream};
 use store_api::region_engine::{ExactValueStat, MetadataAggrStats};
 use store_api::storage::{ColumnId, StatAggrKind};
 
-use crate::table::scan::RegionScanExec;
+use crate::table::scan::{RegionScanExec, TermSelectionRule};
 
 /// Appends one synthesized partial-aggregate state batch from metadata to the
 /// partial states produced by a wrapped residual scan.
@@ -212,6 +218,189 @@ impl PartialStatAggrRule {
         }
         let scan = projection.input().downcast_ref::<RegionScanExec>()?;
         Some((scan, Some(projection)))
+    }
+
+    /// Returns the region scan under a filter that the scan's term count
+    /// answers: `[empty projection] -> filter -> [projection] -> scan`, where
+    /// the filter is exactly the `matches_term` leaves pushed into the scan
+    /// and every aggregate argument is a literal. The projection under the
+    /// filter is the one common subexpression elimination adds for a shared
+    /// `lower(column)`.
+    fn term_filtered_scan(aggregate: &AggregateExec) -> Option<&RegionScanExec> {
+        if aggregate
+            .aggr_expr()
+            .iter()
+            .any(|expr| expr.expressions().iter().any(|arg| !arg.is::<Literal>()))
+        {
+            return None;
+        }
+        let input = aggregate.input();
+        let child = match input.downcast_ref::<ProjectionExec>() {
+            Some(projection) if projection.expr().is_empty() => projection.input(),
+            _ => input,
+        };
+        let filter = child.downcast_ref::<FilterExec>()?;
+        if filter.fetch().is_some() {
+            return None;
+        }
+        let mut chain = Vec::new();
+        let mut plan = filter.input();
+        let scan = loop {
+            if let Some(scan) = plan.downcast_ref::<RegionScanExec>() {
+                break scan;
+            }
+            // Only row-preserving operators may sit between the filter and
+            // the scan.
+            if !plan.is::<ProjectionExec>() && !plan.is::<RepartitionExec>() {
+                return None;
+            }
+            chain.push(plan.as_ref());
+            let [child] = plan.children()[..] else {
+                return None;
+            };
+            plan = child;
+        };
+        Self::is_term_filter(scan, &chain, filter.predicate()).then_some(scan)
+    }
+
+    /// Whether `predicate` is the conjunction of the scan's term clauses with
+    /// nothing else: any other condition would be dropped with the filter.
+    /// Other pushed filters are applied by the scan itself.
+    fn is_term_filter(
+        scan: &RegionScanExec,
+        chain: &[&dyn ExecutionPlan],
+        predicate: &Arc<dyn PhysicalExpr>,
+    ) -> bool {
+        Self::term_filter_rest(&scan.request().filters, &scan.schema(), chain, predicate)
+            .is_some_and(|rest| rest.is_empty())
+    }
+
+    /// Matches each term clause of `filters`, a possibly negated disjunction
+    /// of `matches_term` calls, with its own conjunct of `predicate`, and
+    /// returns the other conjuncts. Clauses and the calls within one match in
+    /// any order. `schema` is the output of the scan `filters` were pushed to.
+    pub(crate) fn term_filter_rest<'a>(
+        filters: &[Expr],
+        schema: &SchemaRef,
+        chain: &[&dyn ExecutionPlan],
+        predicate: &'a Arc<dyn PhysicalExpr>,
+    ) -> Option<Vec<&'a Arc<dyn PhysicalExpr>>> {
+        let mut clauses = Vec::new();
+        for expr in filters {
+            for expr in datafusion_expr::utils::split_conjunction(expr) {
+                let (negated, expr) = match expr {
+                    Expr::Not(inner) => (true, inner.as_ref()),
+                    expr => (false, expr),
+                };
+                let calls: Option<Vec<_>> =
+                    datafusion_expr::utils::split_binary(expr, Operator::Or)
+                        .into_iter()
+                        .map(|expr| match expr {
+                            Expr::ScalarFunction(func) if func.name() == "matches_term" => {
+                                Some(func)
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                if let Some(calls) = calls {
+                    clauses.push((negated, calls));
+                }
+            }
+        }
+        match_clauses(&clauses, predicate, |func, leaf| {
+            Self::is_term_leaf(schema, chain, func, leaf)
+        })
+    }
+
+    /// Whether the physical `predicate` is the logical `func`, which must be
+    /// `matches_term(lower(column), literal)` on a scan column.
+    fn is_term_leaf(
+        schema: &SchemaRef,
+        chain: &[&dyn ExecutionPlan],
+        func: &datafusion_expr::expr::ScalarFunction,
+        predicate: &Arc<dyn PhysicalExpr>,
+    ) -> bool {
+        let [Expr::ScalarFunction(lower), Expr::Literal(term, _)] = func.args.as_slice() else {
+            return false;
+        };
+        let [Expr::Column(column)] = lower.args.as_slice() else {
+            return false;
+        };
+        let Some(physical) = predicate.downcast_ref::<ScalarFunctionExpr>() else {
+            return false;
+        };
+        let [arg, literal] = physical.args() else {
+            return false;
+        };
+        // `lower(column)` may be computed by a projection in the chain.
+        let Some((arg, level)) = Self::source_expr(arg, chain, 0) else {
+            return false;
+        };
+        let Some(physical_lower) = arg.downcast_ref::<ScalarFunctionExpr>() else {
+            return false;
+        };
+        let [field] = physical_lower.args() else {
+            return false;
+        };
+        let field = Self::source_expr(field, chain, level)
+            .filter(|(_, level)| *level == chain.len())
+            .and_then(|(field, _)| field.downcast_ref::<Column>());
+        func.name() == "matches_term"
+            && lower.name() == "lower"
+            && physical.fun() == func.func.as_ref()
+            && physical_lower.fun() == lower.func.as_ref()
+            && field.is_some_and(|field| {
+                field.name() == column.name
+                    && schema.index_of(&column.name).ok() == Some(field.index())
+            })
+            && literal
+                .downcast_ref::<Literal>()
+                .is_some_and(|literal| !literal.value().is_null() && literal.value() == term)
+    }
+
+    /// Follows `expr`, evaluated on the output of `chain[level]`, down the
+    /// chain while it is a column that a projection computes. Returns the
+    /// expression and the level whose output it is evaluated on; the chain's
+    /// length means the scan's output.
+    pub(crate) fn source_expr<'a>(
+        mut expr: &'a Arc<dyn PhysicalExpr>,
+        chain: &[&'a dyn ExecutionPlan],
+        mut level: usize,
+    ) -> Option<(&'a Arc<dyn PhysicalExpr>, usize)> {
+        while let Some(plan) = chain.get(level) {
+            if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
+                let Some(column) = expr.downcast_ref::<Column>() else {
+                    break;
+                };
+                let projected = projection.expr().get(column.index())?;
+                if projected.alias != column.name() {
+                    return None;
+                }
+                expr = &projected.expr;
+            }
+            level += 1;
+        }
+        Some((expr, level))
+    }
+
+    /// Replaces the region scan at the bottom of a single-child chain.
+    pub(crate) fn replace_scan(
+        plan: &Arc<dyn ExecutionPlan>,
+        residual: Arc<dyn ExecutionPlan>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        if plan.is::<RegionScanExec>() {
+            return Ok(residual);
+        }
+        let [child] = plan.children()[..] else {
+            return Err(DataFusionError::Internal(
+                "statistics split expects a single-child chain".to_string(),
+            ));
+        };
+        let child = Self::replace_scan(child, residual)?;
+        plan.clone().replace_children(
+            vec![child],
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )
     }
 
     fn resolve_arg(
@@ -401,7 +590,11 @@ impl PartialStatAggrRule {
         }
 
         let input = aggregate.input();
-        let Some((scan, projection)) = Self::region_scan(input) else {
+        let (scan, projection) = if let Some(scan) = Self::term_filtered_scan(aggregate) {
+            (scan, None)
+        } else if let Some(pair) = Self::region_scan(input) {
+            pair
+        } else {
             return Ok(Transformed::no(plan));
         };
 
@@ -428,15 +621,10 @@ impl PartialStatAggrRule {
                 return Ok(Transformed::no(plan));
             };
             debug_assert_eq!(taken_stats, split_stats);
-            let residual: Arc<dyn ExecutionPlan> = Arc::new(residual);
-            let residual_input = if input.is::<RegionScanExec>() {
-                residual
-            } else {
-                input.clone().replace_children(
-                    vec![residual],
-                    ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
-                )?
-            };
+            let residual_input = TermSelectionRule::select_residual(
+                Self::replace_scan(input, Arc::new(residual))?,
+                &scan.request().filters,
+            )?;
             let wrapped: Arc<dyn ExecutionPlan> = Arc::new(PartialStatAggrExec::try_new(
                 Self::partial(aggregate, residual_input)?,
                 state_batch,
@@ -488,6 +676,52 @@ impl PhysicalOptimizerRule for PartialStatAggrRule {
     fn schema_check(&self) -> bool {
         true
     }
+}
+
+/// Matches each of `clauses`, a possibly negated disjunction of leaves, with
+/// its own conjunct of `predicate` and returns the other conjuncts. Clauses
+/// and the leaves within one match in any order, but a leaf only matches
+/// within its own clause. Returns `None` if a clause has no match or no
+/// clause is positive.
+fn match_clauses<'a, L>(
+    clauses: &[(bool, Vec<L>)],
+    predicate: &'a Arc<dyn PhysicalExpr>,
+    leaf_matches: impl Fn(&L, &Arc<dyn PhysicalExpr>) -> bool,
+) -> Option<Vec<&'a Arc<dyn PhysicalExpr>>> {
+    if clauses.iter().all(|(negated, _)| *negated) {
+        return None;
+    }
+    let conjuncts = split_conjunction(predicate);
+    let mut used = vec![false; conjuncts.len()];
+    for (negated, leaves) in clauses {
+        let found = conjuncts.iter().enumerate().position(|(i, conjunct)| {
+            let clause = match conjunct.downcast_ref::<NotExpr>() {
+                Some(not) if *negated => not.arg(),
+                None if !negated => *conjunct,
+                _ => return false,
+            };
+            let disjuncts = split_disjunction(clause);
+            if used[i] || disjuncts.len() != leaves.len() {
+                return false;
+            }
+            let mut taken = vec![false; disjuncts.len()];
+            leaves.iter().all(|leaf| {
+                let found = disjuncts
+                    .iter()
+                    .enumerate()
+                    .position(|(j, expr)| !taken[j] && leaf_matches(leaf, expr));
+                found.map(|j| taken[j] = true).is_some()
+            })
+        })?;
+        used[found] = true;
+    }
+    Some(
+        conjuncts
+            .into_iter()
+            .zip(used)
+            .filter_map(|(conjunct, used)| (!used).then_some(conjunct))
+            .collect(),
+    )
 }
 
 #[cfg(test)]
@@ -618,6 +852,68 @@ mod tests {
             )
             .unwrap();
         assert_wrapped(replaced.as_ref(), 3);
+    }
+
+    #[test]
+    fn test_match_clauses_groups_leaves_by_clause() {
+        use datafusion_physical_expr::expressions::{BinaryExpr, not};
+
+        let leaf = |name: &str| -> Arc<dyn PhysicalExpr> { Arc::new(Column::new(name, 0)) };
+        let binary = |left, op, right| -> Arc<dyn PhysicalExpr> {
+            Arc::new(BinaryExpr::new(left, op, right))
+        };
+        let or = |left, right| binary(left, datafusion_expr::Operator::Or, right);
+        let and = |left, right| binary(left, datafusion_expr::Operator::And, right);
+        let rest = |clauses: &[(bool, Vec<&str>)], predicate: &Arc<dyn PhysicalExpr>| {
+            match_clauses(clauses, predicate, |name, expr| {
+                expr.downcast_ref::<Column>()
+                    .is_some_and(|column| column.name() == *name)
+            })
+            .map(|rest| {
+                rest.iter()
+                    .map(|expr| expr.downcast_ref::<Column>().unwrap().name().to_string())
+                    .collect::<Vec<_>>()
+            })
+        };
+        let matches = |clauses: &[(bool, Vec<&str>)], predicate: &Arc<dyn PhysicalExpr>| {
+            rest(clauses, predicate).is_some_and(|rest| rest.is_empty())
+        };
+        // (a OR b) AND c
+        let clauses = [(false, vec!["a", "b"]), (false, vec!["c"])];
+        assert!(matches(&clauses, &and(leaf("c"), or(leaf("b"), leaf("a")))));
+        // Same leaves, other clauses.
+        assert!(!matches(
+            &clauses,
+            &and(leaf("a"), or(leaf("b"), leaf("c")))
+        ));
+        assert!(!matches(
+            &clauses,
+            &or(leaf("a"), and(leaf("b"), leaf("c")))
+        ));
+        // Polarity is part of the clause.
+        let negated = [(false, vec!["a"]), (true, vec!["b", "c"])];
+        assert!(matches(
+            &negated,
+            &and(not(or(leaf("c"), leaf("b"))).unwrap(), leaf("a"))
+        ));
+        assert!(!matches(
+            &negated,
+            &and(
+                leaf("a"),
+                or(not(leaf("b")).unwrap(), not(leaf("c")).unwrap())
+            )
+        ));
+        // A posting complement would include NULL rows.
+        assert!(!matches(&[(true, vec!["a"])], &not(leaf("a")).unwrap()));
+        // Conjuncts outside the clauses are returned.
+        assert_eq!(
+            rest(
+                &clauses,
+                &and(and(leaf("x"), or(leaf("b"), leaf("a"))), leaf("c"))
+            ),
+            Some(vec!["x".to_string()])
+        );
+        assert_eq!(rest(&clauses, &and(leaf("x"), leaf("c"))), None);
     }
 
     #[tokio::test]

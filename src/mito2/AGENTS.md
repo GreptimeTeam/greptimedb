@@ -47,8 +47,18 @@ of one request to several regions (one message per worker) → worker loop
 writes SSTs via `access_layer.rs` and appends a `RegionEdit` to the manifest
 (`manifest/manager.rs`).
 
+A log store may ask for a size of an append (`LogStore::max_append_bytes`). The worker then splits
+the row writes of a round that exceed it into several batches, in request order.
+
 The worker keeps a submitted batch in flight (`InFlightWrites` in `worker/handle_write.rs`) until
-its WAL append completes. A round applies the completed writes at the front of the queue: it answers
+its WAL append has completed and its conversion, if one started, has ended. With an object store WAL,
+up to four batches of a worker at a time convert their logged row writes to bulk parts while they
+are in flight (`RegionWriteCtx::start_conversion`), except in `last_non_null` regions and regions
+whose memtable takes no bulk parts. Small writes of a region that are next to each other in one
+append share a part there under the rules of `group_writes`. A batch whose append has completed when
+it is queued, which is every batch in the `enqueued` mode, starts no conversion. A conversion writes
+to no memtable.
+A round applies the ready batches at the front of the queue: it answers
 the waiters of the `RegionWriteCtx`s that failed, then merges the others of each region, including
 those that skip the WAL, into one. Each of its waiters gets the result of its own write after the
 memtable writes finish.
@@ -66,8 +76,13 @@ and TSID first, then non-null labels in label-name order.
 
 ## Read path
 
-`MitoEngine::handle_query` (`engine.rs`) → `read/scan_region.rs` takes an
-immutable `Version` (`region/version.rs`) → scans memtables and Parquet SSTs
+`MitoEngine::handle_query` → `MitoEngine::read_snapshot` (`engine.rs`) pins
+the region version and samples its role under the version read lock.
+`RegionReadSnapshot::scan_region` checks the request's replica requirement
+against that role. Callers that check the role before collecting statistics
+or scanning must use the same snapshot for that operation.
+
+`read/scan_region.rs` scans memtables and Parquet SSTs
 (`sst/parquet.rs`) → merges (`read/`) and dedups by sequence → projected,
 filtered `RecordBatch` stream.
 
@@ -96,14 +111,25 @@ pending. DDL cancellation retains its existing scheduling fence and priority.
 ## When you change X, also touch Y
 
 - **Remote cache** (`cache/remote_cache.rs`, compiled with the `enterprise`
-  feature only): a plugin may install a `RemoteCacheRef`. Scans then read Parquet data ranges from it after the local
-  write cache misses, each range-read batch querying the cache once for one
-  physical object, and fall back to the object store for the ranges it cannot
-  answer. A merge output is shared only when the picker authorized a window:
+  feature only): a plugin may install a `RemoteCacheRef`. Scans read Parquet
+  data ranges and Narthex part ranges from it after local write-cache misses,
+  each range-read batch querying the cache once per physical object, and fall
+  back to the object store for remaining misses. With shared reads, the first
+  batch that misses both caches on all non-empty ranges triggers an eligible
+  whole-file refill once per scan. Narthex uses absolute part offsets and the
+  logical file's inclusive time upper bound for routing. A normal or pre-encoded
+  Parquet flush shares files ending in the natural window captured at flush
+  start, and Narthex flush, series-index merge, and frontend ingestion share
+  parts in the natural TWCS window captured at write start; tail replay does not
+  share. Staged writes mirror the upload, never the local close, and each
+  Narthex part needs an accepted upload, matching final file window, and
+  matching byte count before `Finish`. Samples and Parquet compaction require a
+  picker-authorized window:
   `PickerOutput.cache_window_start` reaches `CompactionUnit` and
   `CompactionJob`, and only the remote whole-plan entry (`merge_ssts`) turns it
-  into a `RemoteWriteContext` that bypasses each `ParquetWriter` file to the
-  cache. Local unit execution, including a fallback after a rejected remote
+  into a `RemoteWriteContext`. Parquet follows the picker's active window;
+  Narthex requires the planned natural window to still be current at write start.
+  Local unit execution, including a fallback after a rejected remote
   submission, authorizes nothing. Read routing may report an unknown window as
   `0`, but a write authorization only matches a successfully aligned window.
   The writer checks the bypass budget before splitting the upload into chunks.
@@ -116,6 +142,11 @@ pending. DDL cancellation retains its existing scheduling fence and priority.
   remains as inert plan metadata.
   `cache/window.rs` holds the alignment TWCS grouping and cache routing share.
   Without an installed plugin nothing changes.
+- **Local file cache** (`cache/local.rs`, `cache/file_cache.rs`): the directory lock must
+  cover every live reader and the initialization cleanup. A `Lease` must cover the open
+  descriptor and each blocking read that still uses it. An invalidation holds the name
+  reservation until its file and index entry are gone, so no replacement is published in
+  between.
 - **Manifest format** (`manifest/action.rs`): affects crash recovery and
   follower replay. `FileMeta::indexes` identifies whole columns and JSON paths.
   A missing `json_path` denotes a whole-column index. Keep it backward compatible.
@@ -215,6 +246,12 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   dropped its `WalEntryReceiver`, so nothing before that call may wait for another of them.
 - Sequence numbers are strictly increasing per region; dedup and snapshot reads
   depend on this. Do not change assignment lightly.
+- Files imported by a repartition take a sequence reserved below the newer rows of the target,
+  so those rows win dedup. A new region reserves it at creation, a reused region each time it
+  enters staging, so rows it took in a staging that a restart ended are below it. Files the
+  region already has keep their sequence. A region with `preserve_row_sequence` gives imported
+  files its next sequence instead: an exact sequence scan that continues from a checkpoint
+  taken before the import must still read them.
 - Manifest version is monotonic — never reset or skip it. Staging takes no version:
   its actions stay in memory (`manifest/manager.rs`) and are committed once, as the
   next version, when staging ends (`MitoRegion::end_staging_locked`).

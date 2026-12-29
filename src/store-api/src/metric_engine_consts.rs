@@ -158,3 +158,7 @@ pub fn is_metric_engine_option_key(key: &str) -> bool {
     ]
     .contains(&key)
 }
+
+/// Advertised in ListMetadata replies and set on logical CREATE requests whose
+/// column IDs belong to the shared physical table.
+pub const METRIC_ASSIGNED_COLUMN_IDS_KEY: &str = "greptime:metric_column_ids";

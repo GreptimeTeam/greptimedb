@@ -212,6 +212,8 @@ mod tests {
             options
                 .extra_options
                 .insert(PHYSICAL_TABLE_METADATA_KEY.to_string(), String::new());
+        } else {
+            options.extra_options.remove(PHYSICAL_TABLE_METADATA_KEY);
         }
         task
     }

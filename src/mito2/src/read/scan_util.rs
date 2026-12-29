@@ -1090,6 +1090,10 @@ columnar_metrics! {
             payload_cache_hits,
             payload_cache_misses,
             payload_reads,
+            prefetch_refused,
+            prefetch_released,
+            shared_times_decoded,
+            shared_times_reused,
         ],
         bytes: [
             fetched_bytes => "fetched",
@@ -1596,6 +1600,9 @@ const NUM_SERIES_THRESHOLD: u64 = 10240;
 /// Minimum batch size after splitting. The batch size is less than 60 because a series may only have
 /// 60 samples per hour.
 pub(crate) const BATCH_SIZE_THRESHOLD: u64 = 50;
+/// Minimum average rows per series for memtables to cause a split when no file does.
+/// Merging the tiny batches of shorter series costs more than merging their rows.
+const MIN_MEM_SPLIT_ROWS: usize = 8;
 /// Minimum estimated rows per series for compaction to split batches. Shorter series
 /// would make compaction write one small batch per series.
 pub(crate) const MIN_COMPACTION_SPLIT_ROWS: usize = DEFAULT_READ_BATCH_SIZE / 2;
@@ -1671,7 +1678,7 @@ pub(crate) fn should_split_flat_batches_for_merge(
         // We mainly consider file ranges because they have enough data for sampling.
         true
     } else if num_mem_series > 0
-        && num_mem_rows > 0
+        && num_mem_rows / num_mem_series >= MIN_MEM_SPLIT_ROWS
         && can_split_series(num_mem_rows as u64, num_mem_series as u64)
     {
         total_rows += num_mem_rows as u64;
@@ -1821,7 +1828,39 @@ pub(crate) fn new_filter_metrics(explain_verbose: bool) -> ReaderFilterMetrics {
     }
 }
 
-/// Scans file ranges at `index` using flat reader that returns RecordBatch.
+/// File ranges built for one file of a scan, not read yet.
+pub(crate) struct FlatFileRanges {
+    ranges: SmallVec<[FileRange; 2]>,
+    read_type: &'static str,
+    per_file_metrics: Option<HashMap<RegionFileId, FileScanMetrics>>,
+}
+
+impl FlatFileRanges {
+    /// Returns whether any row group to read may contain deletes.
+    pub(crate) fn may_contain_delete(&self) -> bool {
+        self.ranges.iter().any(FileRange::may_contain_delete)
+    }
+
+    /// Reads the ranges. `pre_merge_last_row` allows a `LastRow { after_merge: false }`
+    /// selector to pick the last row of each series in a row group before the merge.
+    pub(crate) fn into_stream(
+        self,
+        stream_ctx: Arc<StreamContext>,
+        part_metrics: PartitionMetrics,
+        pre_merge_last_row: bool,
+    ) -> BoxedRecordBatchStream {
+        Box::pin(build_flat_file_range_scan_stream(
+            stream_ctx,
+            part_metrics,
+            self.read_type,
+            self.ranges,
+            self.per_file_metrics,
+            pre_merge_last_row,
+        ))
+    }
+}
+
+/// Builds the file ranges at `index` for the flat reader.
 #[tracing::instrument(
     skip_all,
     fields(
@@ -1830,25 +1869,25 @@ pub(crate) fn new_filter_metrics(explain_verbose: bool) -> ReaderFilterMetrics {
         source = read_type
     )
 )]
-pub(crate) async fn scan_flat_file_ranges(
-    stream_ctx: Arc<StreamContext>,
-    part_metrics: PartitionMetrics,
+pub(crate) async fn build_flat_file_ranges(
+    stream_ctx: &StreamContext,
+    part_metrics: &PartitionMetrics,
     index: RowGroupIndex,
     read_type: &'static str,
-    partition_pruner: Arc<PartitionPruner>,
-) -> Result<BoxedRecordBatchStream> {
+    partition_pruner: &PartitionPruner,
+) -> Result<FlatFileRanges> {
     let mut reader_metrics = ReaderMetrics {
         filter_metrics: new_filter_metrics(part_metrics.explain_verbose()),
         ..Default::default()
     };
     let ranges = partition_pruner
-        .build_file_ranges(index, &part_metrics, &mut reader_metrics)
+        .build_file_ranges(index, part_metrics, &mut reader_metrics)
         .await?;
     part_metrics.inc_num_file_ranges(ranges.len());
     part_metrics.merge_reader_metrics(&reader_metrics, None);
 
     // Creates initial per-file metrics with build_part_cost.
-    let init_per_file_metrics = if part_metrics.explain_verbose() {
+    let per_file_metrics = if part_metrics.explain_verbose() {
         let file = stream_ctx.input.file_from_index(index);
         let file_id = file.file_id();
 
@@ -1865,13 +1904,31 @@ pub(crate) async fn scan_flat_file_ranges(
         None
     };
 
-    Ok(Box::pin(build_flat_file_range_scan_stream(
-        stream_ctx,
-        part_metrics,
-        read_type,
+    Ok(FlatFileRanges {
         ranges,
-        init_per_file_metrics,
-    )))
+        read_type,
+        per_file_metrics,
+    })
+}
+
+/// Scans file ranges at `index` using flat reader that returns RecordBatch.
+pub(crate) async fn scan_flat_file_ranges(
+    stream_ctx: Arc<StreamContext>,
+    part_metrics: PartitionMetrics,
+    index: RowGroupIndex,
+    read_type: &'static str,
+    partition_pruner: Arc<PartitionPruner>,
+) -> Result<BoxedRecordBatchStream> {
+    let ranges = build_flat_file_ranges(
+        &stream_ctx,
+        &part_metrics,
+        index,
+        read_type,
+        &partition_pruner,
+    )
+    .await?;
+    let pre_merge_last_row = stream_ctx.input.append_mode;
+    Ok(ranges.into_stream(stream_ctx, part_metrics, pre_merge_last_row))
 }
 
 /// Filters a flat-format record batch by the exact sequence range.
@@ -1950,6 +2007,7 @@ pub fn build_flat_file_range_scan_stream(
     read_type: &'static str,
     ranges: SmallVec<[FileRange; 2]>,
     mut per_file_metrics: Option<HashMap<RegionFileId, FileScanMetrics>>,
+    pre_merge_last_row: bool,
 ) -> impl Stream<Item = Result<RecordBatch>> {
     Box::pin(try_stream! {
         let fetch_metrics = if part_metrics.explain_verbose() {
@@ -1980,7 +2038,7 @@ pub fn build_flat_file_range_scan_stream(
                 .flat_reader_with_prefetched(
                     match stream_ctx.input.series_row_selector {
                         Some(TimeSeriesRowSelector::LastRow { after_merge: false })
-                            if stream_ctx.input.sequence_range.is_none() =>
+                            if pre_merge_last_row && stream_ctx.input.sequence_range.is_none() =>
                         {
                             stream_ctx.input.series_row_selector
                         }
@@ -2040,7 +2098,15 @@ pub(crate) async fn scan_flat_extension_range(
 ) -> Result<BoxedRecordBatchStream> {
     use snafu::ResultExt;
 
-    let range = context.input.extension_range(index.index);
+    let Some(crate::extension::ExtensionRange::Flat(range)) =
+        context.input.extension_range(index.index)
+    else {
+        return crate::error::InvalidRequestSnafu {
+            region_id: context.input.region_metadata().region_id,
+            reason: "expected a flat extension range",
+        }
+        .fail();
+    };
     let reader = range.flat_reader(context.as_ref(), options);
     let stream = reader
         .read(context.clone(), partition_metrics, index)
@@ -2553,6 +2619,41 @@ mod tests {
             Some(50),
             should_split_flat_batches_for_merge(&stream_ctx, &range_meta)
         );
+    }
+
+    #[tokio::test]
+    async fn test_should_split_flat_batches_for_merge_checks_memtable_rows_per_series() {
+        let file = new_test_file(SPLIT_ROW_THRESHOLD * 100, SPLIT_ROW_THRESHOLD);
+        for (memtables, files, expected) in [
+            // The average is over all rows and series: 2,399 and 2,400 rows in 300 series.
+            (vec![(1_000, 100), (1_399, 200)], vec![], None),
+            (vec![(1_000, 100), (1_400, 200)], vec![], Some(8)),
+            // Too many series.
+            (vec![(81_920, 10_240)], vec![], None),
+            // A file causes the split.
+            (vec![(1_000, 1_000)], vec![file], Some(100)),
+        ] {
+            let row_group_indices = (0..memtables.len() + files.len())
+                .map(|index| RowGroupIndex {
+                    index,
+                    row_group_index: 0,
+                })
+                .collect();
+            let mem_ranges = memtables
+                .iter()
+                .map(|(num_rows, num_series)| new_test_memtable(*num_rows, *num_series))
+                .collect();
+            let stream_ctx = new_test_stream_ctx(files, mem_ranges).await;
+
+            assert_eq!(
+                expected,
+                should_split_flat_batches_for_merge(
+                    &stream_ctx,
+                    &new_test_range_meta(row_group_indices)
+                ),
+                "memtables: {memtables:?}",
+            );
+        }
     }
 
     #[tokio::test]

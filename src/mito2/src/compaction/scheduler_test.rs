@@ -130,6 +130,7 @@ fn picker_output_with_files(
             filter_deleted: false,
             flushed_sequence: 0,
             output_time_range: None,
+            unselected_ranges: None,
         }],
         expired_ssts,
         ..Default::default()
@@ -1773,8 +1774,11 @@ mod remote_units {
         }
     }
 
+    #[rstest::rstest]
+    #[case::enter_staging(false)]
+    #[case::pause(true)]
     #[tokio::test]
-    async fn test_enter_staging_releases_uncommitted_remote_unit_before_callback() {
+    async fn test_uncommitted_remote_unit_is_released_before_callback(#[case] pause: bool) {
         let env = SchedulerEnv::new().await;
         let (tx, mut worker) = mpsc::channel(8);
         let mut scheduler = env.mock_compaction_scheduler(tx);
@@ -1800,6 +1804,20 @@ mod remote_units {
             .handle_compaction_pick_finished(pick, &manifest, schemas.clone())
             .await;
         let held = recv(jobs.recv()).await;
+        if pause {
+            let paused = pending_pause(&mut scheduler, id);
+            let (_, result, _) =
+                acknowledge_unit(&mut scheduler, &mut worker, id, &manifest, schemas).await;
+            assert_matches!(
+                result.unwrap_err().as_ref(),
+                Error::CompactionCancelled { .. }
+            );
+            let _guard = paused.wait().now_or_never().unwrap().unwrap();
+            assert!(!scheduler.is_compacting(id));
+            held.finish(Ok(RegionEdit::default())).await;
+            assert!(worker.try_recv().is_err());
+            return;
+        }
         let (reply, response) = oneshot::channel();
         scheduler
             .try_cancel_and_add_ddl(id, reply.into(), (), |_| {
@@ -4128,6 +4146,7 @@ async fn test_compaction_tasks_partial_memory_admission() {
             std::ops::Bound::Included(Timestamp::new_millisecond(start)),
             std::ops::Bound::Excluded(Timestamp::new_millisecond(end)),
         ))),
+        unselected_ranges: None,
     };
     prepared.picker_output.outputs = vec![
         output(rejected.clone(), 0, 2000),

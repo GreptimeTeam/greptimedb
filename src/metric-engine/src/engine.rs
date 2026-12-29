@@ -619,6 +619,16 @@ pub struct PutGroupResult {
 }
 
 impl MetricEngine {
+    /// Returns the role of the metadata region paired with a physical region.
+    pub fn metadata_region_role(&self, physical_region: RegionId) -> Option<RegionRole> {
+        if !self.inner.is_physical_region(physical_region) {
+            return None;
+        }
+        self.inner
+            .mito
+            .role(utils::to_metadata_region_id(physical_region))
+    }
+
     /// Pauses compaction on the metadata half of a physical metric region.
     pub async fn pause_metadata_compaction(
         &self,
@@ -743,7 +753,8 @@ pub(crate) fn validate_shared_column(
     proposed: &store_api::metadata::ColumnMetadata,
 ) -> crate::error::Result<()> {
     snafu::ensure!(
-        existing.column_schema.data_type == proposed.column_schema.data_type
+        (proposed.column_id == 0 || existing.column_id == proposed.column_id)
+            && existing.column_schema.data_type == proposed.column_schema.data_type
             && existing.semantic_type == proposed.semantic_type,
         crate::error::InvalidRequestSnafu {
             region_id,
@@ -797,9 +808,8 @@ impl MetricEngineInner {
 
     /// Adds columns to the physical region while holding its column-add lock.
     ///
-    /// Column ids are derived from the metadata of the physical region, so requests
-    /// on logical regions that share one physical region must not allocate ids at
-    /// the same time, otherwise two different columns could get one id.
+    /// The lock serializes validation against the installed schema with the Mito ALTER.
+    /// Legacy requests also allocate their IDs under this lock.
     async fn add_physical_columns(
         &self,
         physical_region_id: RegionId,
@@ -1747,6 +1757,53 @@ mod test {
 
         assert!(grant(Instant::now()));
         assert_eq!(engine.role(physical_region_id), Some(RegionRole::Leader));
+    }
+
+    #[rstest]
+    #[case::data_first(false)]
+    #[case::metadata_first(true)]
+    #[tokio::test]
+    async fn test_retry_catchup_after_partial_promotion(#[case] metadata_first: bool) {
+        let env = TestEnv::new().await;
+        env.init_metric_region().await;
+        let (engine, mito) = (env.metric(), env.mito());
+        mito.require_write_lease();
+        mito.renew_node_lease(Instant::now() + LEASE);
+        let id = env.default_physical_region_id();
+        engine
+            .set_region_role_state_gracefully(id, SettableRegionRoleState::Follower)
+            .await
+            .unwrap();
+        let request = RegionCatchupRequest {
+            set_writable: true,
+            candidate_lease_id: Some(7),
+            ..Default::default()
+        };
+        // Only one half of the first upgrade reached promotion before the reply was lost.
+        let first = if metadata_first {
+            utils::to_metadata_region_id(id)
+        } else {
+            utils::to_data_region_id(id)
+        };
+        mito.handle_request(first, RegionRequest::Catchup(request))
+            .await
+            .unwrap();
+        assert_eq!(Some(RegionRole::Leader), mito.role(first));
+        assert_eq!(Some(false), engine.is_confirmed_leader(id));
+
+        let mut results = engine
+            .handle_batch_catchup_requests(1, vec![(id, request)])
+            .await
+            .unwrap();
+        assert_eq!(1, results.len());
+        results.pop().unwrap().1.unwrap();
+        for region_id in [
+            utils::to_metadata_region_id(id),
+            utils::to_data_region_id(id),
+        ] {
+            assert_eq!(Some(RegionRole::Leader), mito.role(region_id));
+        }
+        assert_eq!(Some(false), engine.is_confirmed_leader(id));
     }
 
     #[tokio::test]

@@ -22,8 +22,8 @@ use store_api::storage::{MAX_REGION_SEQ, RegionId, RegionNumber};
 use table::metadata::TableId;
 
 use crate::error::{
-    InvalidMetadataSnafu, MetadataCorruptionSnafu, RegionNotFoundSnafu, Result, SerdeJsonSnafu,
-    TableRouteNotFoundSnafu, UnexpectedLogicalRouteTableSnafu,
+    InvalidMetadataSnafu, MetadataCorruptionSnafu, Result, SerdeJsonSnafu, TableRouteNotFoundSnafu,
+    UnexpectedLogicalRouteTableSnafu,
 };
 use crate::key::node_address::{NodeAddressKey, NodeAddressValue};
 use crate::key::txn_helper::TxnOpGetResponseSet;
@@ -150,6 +150,13 @@ pub struct LogicalTableRouteValue {
 }
 
 impl TableRouteValue {
+    fn physical_table_id(&self, table_id: TableId) -> TableId {
+        match self {
+            Self::Physical(_) => table_id,
+            Self::Logical(route) => route.physical_table_id(),
+        }
+    }
+
     /// Returns a [TableRouteValue::Physical] if `table_id` equals `physical_table_id`.
     /// Otherwise returns a [TableRouteValue::Logical].
     pub(crate) fn new(
@@ -415,10 +422,25 @@ impl TableRouteManager {
                 table_id: logical_or_physical_table_id,
             })?;
 
-        match table_route {
-            TableRouteValue::Physical(_) => Ok(logical_or_physical_table_id),
-            TableRouteValue::Logical(x) => Ok(x.physical_table_id()),
+        Ok(table_route.physical_table_id(logical_or_physical_table_id))
+    }
+
+    /// Resolves physical IDs in input order without loading region peer addresses.
+    /// Like [Self::get_physical_table_id], fails on the first missing route.
+    pub async fn batch_get_physical_table_ids(
+        &self,
+        table_ids: &[TableId],
+    ) -> Result<Vec<TableId>> {
+        const BATCH_SIZE: usize = 128;
+        let mut physical_ids = Vec::with_capacity(table_ids.len());
+        for ids in table_ids.chunks(BATCH_SIZE) {
+            let routes = self.storage.batch_get_inner(ids).await?;
+            for (&table_id, route) in ids.iter().zip(routes) {
+                let route = route.context(TableRouteNotFoundSnafu { table_id })?;
+                physical_ids.push(route.physical_table_id(table_id));
+            }
         }
+        Ok(physical_ids)
     }
 
     /// Returns the [TableRouteValue::Physical] recursively.
@@ -587,101 +609,6 @@ impl TableRouteManager {
                 .build_update_txn(table_id, current, &TableRouteValue::Physical(route))?;
         let response = self.storage.kv_backend.txn(txn).await?;
         Ok(response.succeeded.then_some(previous + 1))
-    }
-
-    /// Sets the staging state for a specific region.
-    ///
-    /// Returns a [TableRouteNotFound](crate::error::Error::TableRouteNotFound) Error if:
-    /// - the table does not exist
-    /// - the region is not found in the table
-    pub async fn set_region_staging_state(
-        &self,
-        region_id: store_api::storage::RegionId,
-        staging: bool,
-    ) -> Result<()> {
-        let table_id = region_id.table_id();
-
-        // Get current table route with raw bytes for CAS operation
-        let current_table_route = self
-            .storage
-            .get_with_raw_bytes(table_id)
-            .await?
-            .context(TableRouteNotFoundSnafu { table_id })?;
-
-        // Clone the current route value and update the specific region
-        let new_table_route = current_table_route.inner.clone();
-
-        // Only physical tables have region routes
-        ensure!(
-            new_table_route.is_physical(),
-            UnexpectedLogicalRouteTableSnafu {
-                err_msg: format!("Cannot set staging state for logical table {table_id}"),
-            }
-        );
-
-        let region_routes = new_table_route.region_routes()?.clone();
-        let mut updated_routes = region_routes.clone();
-
-        // Find and update the specific region
-        // TODO(ruihang): maybe update them in one transaction
-        let mut region_found = false;
-        for route in &mut updated_routes {
-            if route.region.id == region_id {
-                if staging {
-                    route.set_leader_staging();
-                } else {
-                    route.clear_leader_staging();
-                }
-                region_found = true;
-                break;
-            }
-        }
-
-        ensure!(region_found, RegionNotFoundSnafu { region_id });
-
-        // Create new table route with updated region routes
-        let updated_table_route = new_table_route.update(updated_routes)?;
-
-        // Execute atomic update
-        let (txn, _) =
-            self.storage
-                .build_update_txn(table_id, &current_table_route, &updated_table_route)?;
-
-        let result = self.storage.kv_backend.txn(txn).await?;
-
-        ensure!(
-            result.succeeded,
-            MetadataCorruptionSnafu {
-                err_msg: format!(
-                    "Failed to update staging state for region {}: CAS operation failed",
-                    region_id
-                ),
-            }
-        );
-
-        Ok(())
-    }
-
-    /// Checks if a specific region is in staging state.
-    ///
-    /// Returns false if the table/region doesn't exist.
-    pub async fn is_region_staging(&self, region_id: store_api::storage::RegionId) -> Result<bool> {
-        let table_id = region_id.table_id();
-
-        let table_route = self.storage.get(table_id).await?;
-
-        match table_route {
-            Some(route) if route.is_physical() => {
-                let region_routes = route.region_routes()?;
-                for route in region_routes {
-                    if route.region.id == region_id {
-                        return Ok(route.is_leader_staging());
-                    }
-                }
-                Ok(false)
-            }
-            _ => Ok(false),
-        }
     }
 
     /// Returns low-level APIs.
@@ -1216,6 +1143,24 @@ mod tests {
             let r = kv.txn(txn).await.unwrap();
             assert!(r.succeeded);
         }
+
+        let (txn, _) = table_route_storage
+            .build_create_txn(1026, &TableRouteValue::physical(vec![]))
+            .unwrap();
+        assert!(kv.txn(txn).await.unwrap().succeeded);
+        assert_eq!(
+            table_route_manager
+                .batch_get_physical_table_ids(&[1025, 1026, 1024, 1025])
+                .await
+                .unwrap(),
+            [1023, 1026, 1023, 1023]
+        );
+        assert!(matches!(
+            table_route_manager
+                .batch_get_physical_table_ids(&[1025, 9999, 8888])
+                .await,
+            Err(crate::error::Error::TableRouteNotFound { table_id: 9999, .. })
+        ));
 
         let results = table_route_storage
             .batch_get(&[9999, 1025, 8888, 1024])

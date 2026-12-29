@@ -34,7 +34,7 @@ use rstest::rstest;
 use rstest_reuse::apply;
 use store_api::region_engine::{
     RegionEngine, RegionRole, RemapManifestsRequest, SetRegionRoleStateResponse,
-    SettableRegionRoleState,
+    SettableRegionRoleState, SplitPhase,
 };
 use store_api::region_request::{
     EnterStagingRequest, RegionAlterRequest, RegionBuildIndexRequest, RegionCatchupRequest,
@@ -49,14 +49,14 @@ use crate::engine::MitoEngine;
 use crate::engine::basic_test::build_bulk_insert_request;
 use crate::engine::index_build_test::async_build_mode_config;
 use crate::engine::listener::{
-    CountingStallListener, EventListener, EventListenerRef, FlushCancellationListener,
-    WriteWalListener,
+    CompactionListener, CountingStallListener, EventListener, EventListenerRef,
+    FlushCancellationListener, WriteWalListener,
 };
 use crate::engine::object_store_wal_test::{CANDIDATE_LEASE_ID, wait_until};
 use crate::engine::open_test::open_region_with_backfilled_partition_expr;
 use crate::engine::pending_tail_test::add_field;
 use crate::engine::staging_test::{
-    enter_staging, first_file, float_range_expr, submit_staging_edit,
+    enter_staging, first_file, float_range_expr, split_export_request, submit_staging_edit,
 };
 use crate::error::Error;
 use crate::flush::FlushReason;
@@ -449,6 +449,7 @@ async fn test_local_remap_rechecks_lease_before_upload(#[case] expire: bool) {
     let request = RemapManifestsRequest {
         validate_only: false,
         use_remap_staging_blob: false,
+        split_phase: None,
         region_id: REGION_ID,
         input_regions: vec![REGION_ID],
         region_mapping: [(REGION_ID, vec![REGION_ID])].into(),
@@ -478,6 +479,45 @@ async fn test_local_remap_rechecks_lease_before_upload(#[case] expire: bool) {
         result.unwrap();
         assert_eq!(1, uploads.load(Ordering::Relaxed));
     }
+}
+
+/// A source whose Leader lease expired refuses the base of a split and keeps its compaction and
+/// checkpoints.
+#[tokio::test]
+async fn test_split_base_needs_leader_lease() {
+    let mut env = TestEnv::new().await;
+    let listener = Arc::new(CompactionListener::default());
+    let (engine, schema) =
+        create_region_with_config(&mut env, None, MitoConfig::default(), listener.clone()).await;
+    let deadline = Instant::now() + LEASE;
+    grant(&engine, RegionRole::Leader, deadline);
+    for start in [0, 3] {
+        put(&engine, REGION_ID, &schema, start)
+            .await
+            .unwrap()
+            .unwrap();
+        flush(&engine).await.unwrap();
+    }
+    let split = || engine.remap_manifests(split_export_request(REGION_ID, SplitPhase::Base));
+    let request = RegionRequest::Compact(Default::default());
+    let (compacted, ()) = tokio::join!(engine.handle_request(REGION_ID, request), async {
+        tokio::time::timeout(Duration::from_secs(5), listener.wait_handle_finished())
+            .await
+            .expect("no compaction ran");
+        engine.freeze_lease_clock(deadline);
+        let err = tokio::time::timeout(Duration::from_secs(5), split())
+            .await
+            .expect("the base was not refused")
+            .unwrap_err();
+        assert_eq!(StatusCode::RegionBusy, err.status_code(), "{err:?}");
+        let region = engine.get_region(REGION_ID).unwrap();
+        let manager = region.manifest_ctx.manifest_manager.read().await;
+        assert!(!manager.checkpointer().paused().load(Ordering::Relaxed));
+        grant(&engine, RegionRole::Leader, deadline + LEASE);
+        listener.wake();
+    });
+    compacted.unwrap();
+    split().await.unwrap();
 }
 
 #[tokio::test]
@@ -1902,7 +1942,9 @@ async fn test_deferred_work_waits_for_next_leader_lease() {
 
     grant_at(&engine, RegionRole::Leader, Instant::now(), None);
     listener.wait_for_ends(2).await;
-    listener.wait_for_backfill_persists(1).await;
+    // The refused index build is answered before the sweep of its batch, which may already find the
+    // lease and start the save. The end of the second wait then starts it again.
+    wait_until(|| listener.backfill_persists() >= 1).await;
 }
 
 /// A kept retry, which the missing-index pass cannot replace, survives a catchup that reopens

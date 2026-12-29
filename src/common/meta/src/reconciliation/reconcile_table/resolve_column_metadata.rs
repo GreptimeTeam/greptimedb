@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use async_trait::async_trait;
+use common_catalog::consts::METRIC_ENGINE;
 use common_procedure::{Context as ProcedureContext, Status};
 use common_telemetry::info;
 use serde::{Deserialize, Serialize};
@@ -89,6 +90,7 @@ impl State for ResolveColumnMetadata {
             .with_context(|| error::TableNotFoundSnafu {
                 table_name: table_name.to_string(),
             })?;
+        let is_metric = table_info_value.table_info.meta.engine == METRIC_ENGINE;
         ctx.persistent_ctx.table_info_value = Some(table_info_value);
 
         if let Some(column_metadatas) = check_column_metadatas_consistent(&self.region_metadata) {
@@ -155,8 +157,19 @@ impl State for ResolveColumnMetadata {
                 ))
             }
             ResolveStrategy::UseLatest => {
-                let (column_metadatas, region_ids) =
+                let (column_metadatas, mut region_ids) =
                     resolve_column_metadatas_with_latest(&self.region_metadata)?;
+                // The target follows primary key order. Even the latest metric
+                // region may store internal tags in a different order. Logical
+                // DDL compares the complete physical schemas across leaders.
+                if is_metric {
+                    region_ids.extend(
+                        self.region_metadata
+                            .iter()
+                            .filter(|region| region.column_metadatas != column_metadatas)
+                            .map(|region| region.region_id),
+                    );
+                }
 
                 ctx.volatile_ctx.result_summary.record_resolved_columns(
                     TableMetadataState::Inconsistent,
