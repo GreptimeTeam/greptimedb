@@ -15,18 +15,19 @@
 //! Standalone `RUSTC_WRAPPER` for tiered codegen and selective ThinLTO on release/nightly builds.
 //!
 //! Inspired by Databend's tiered ThinLTO build strategy:
-//! - Tier 1 (hot data-plane workspace crates): `-C opt-level=3 -C linker-plugin-lto`
+//! - Tier 1 (hot data-plane workspace crates): `-C opt-level=3` (+ `-C linker-plugin-lto` when
+//!   `GREPTIME_SELECTIVE_LTO=1`, default)
 //! - Tier 2 (hot third-party compute/storage libraries): `-C opt-level=3 -C lto=no -C embed-bitcode=no`
 //! - Tier 3 (cold control-plane, RPC, cloud SDKs, CLI): `-C opt-level=s -C lto=no -C embed-bitcode=no`
 //!
 //! Native ELF `.rlib` outputs from Tiers 2 and 3 skip LTO entirely and remain directly cacheable
 //! by `sccache` (chained via `GREPTIME_INNER_WRAPPER`), while Tier 1 bitcode is linked by
-//! `rust-lld` with `--thinlto-cache-dir` for fast incremental relinks.
+//! rustc's bundled `ld.lld` with `--thinlto-cache-dir` for fast incremental relinks.
 //!
 //! Compile once with:
-//!   `rustc -O scripts/build/rustc_wrapper.rs -o target/rustc-wrapper`
+//!   `rustc --edition 2024 -O scripts/build/rustc_wrapper.rs -o target/rustc-wrapper`
 //! Run unit tests with:
-//!   `rustc --test scripts/build/rustc_wrapper.rs -o /tmp/rustc-wrapper-test && /tmp/rustc-wrapper-test`
+//!   `rustc --edition 2024 --test scripts/build/rustc_wrapper.rs -o /tmp/rustc-wrapper-test && /tmp/rustc-wrapper-test`
 
 use std::env;
 use std::ffi::OsString;
@@ -36,7 +37,7 @@ use std::process::{Command, ExitCode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CrateTier {
-    /// Core data-plane workspace crates: `-C opt-level=3` + ThinLTO bitcode.
+    /// Core data-plane workspace crates: `-C opt-level=3` (+ ThinLTO bitcode when enabled).
     HotLto,
     /// Hot third-party libraries: `-C opt-level=3`, native ELF (no LTO bitcode).
     HotNative,
@@ -213,7 +214,7 @@ fn parse_invocation(args: &[String]) -> ParsedInvocation {
     info
 }
 
-fn should_strip_codegen_flag(flag: &str) -> bool {
+fn is_codegen_override_flag(flag: &str) -> bool {
     flag.starts_with("opt-level=")
         || flag == "lto"
         || flag.starts_with("lto=")
@@ -221,8 +222,15 @@ fn should_strip_codegen_flag(flag: &str) -> bool {
         || flag.starts_with("linker-plugin-lto")
 }
 
+fn is_linker_selection_flag(flag: &str) -> bool {
+    flag.strip_prefix("link-arg=")
+        .is_some_and(|arg| arg.starts_with("-fuse-ld=") || arg.starts_with("--ld-path="))
+}
+
 struct WrapperConfig {
     enabled: bool,
+    selective_lto: bool,
+    lld_path: Option<PathBuf>,
     thinlto_cache_dir: Option<PathBuf>,
     thinlto_jobs: Option<String>,
     cold_opt_level: String,
@@ -234,6 +242,13 @@ impl WrapperConfig {
         let enabled = env::var("GREPTIME_TIERED_BUILD")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
+        let selective_lto = env::var("GREPTIME_SELECTIVE_LTO")
+            .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
+            .unwrap_or(true);
+        let lld_path = env::var("GREPTIME_LLD_PATH")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
         let thinlto_cache_dir = env::var("GREPTIME_THINLTO_CACHE_DIR")
             .ok()
             .filter(|v| !v.is_empty())
@@ -253,6 +268,8 @@ impl WrapperConfig {
 
         Self {
             enabled,
+            selective_lto,
+            lld_path,
             thinlto_cache_dir,
             thinlto_jobs,
             cold_opt_level,
@@ -261,13 +278,13 @@ impl WrapperConfig {
     }
 }
 
-fn strip_conflicting_codegen_flags(args: &[String]) -> Vec<String> {
+fn strip_codegen_flags(args: &[String], should_strip: impl Fn(&str) -> bool) -> Vec<String> {
     let mut out = Vec::with_capacity(args.len() + 12);
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         if arg == "-C" {
             if let Some(next) = iter.next() {
-                if !should_strip_codegen_flag(next) {
+                if !should_strip(next) {
                     out.push(arg.clone());
                     out.push(next.clone());
                 }
@@ -276,10 +293,7 @@ fn strip_conflicting_codegen_flags(args: &[String]) -> Vec<String> {
             }
             continue;
         }
-        if arg
-            .strip_prefix("-C")
-            .is_some_and(should_strip_codegen_flag)
-        {
+        if arg.strip_prefix("-C").is_some_and(&should_strip) {
             continue;
         }
         out.push(arg.clone());
@@ -288,15 +302,20 @@ fn strip_conflicting_codegen_flags(args: &[String]) -> Vec<String> {
 }
 
 fn append_bin_flags(out: &mut Vec<String>, crate_name: &str, cfg: &WrapperConfig) {
+    out.extend(["-C".into(), "opt-level=3".into()]);
+    if !cfg.selective_lto {
+        out.extend(["-C".into(), "lto=no".into()]);
+        return;
+    }
+
     let is_main_lto_bin = cfg.lto_bins.iter().any(|b| b == crate_name);
-    out.extend([
-        "-C".into(),
-        "opt-level=3".into(),
-        "-C".into(),
-        "linker-plugin-lto".into(),
-        "-C".into(),
-        "link-arg=-fuse-ld=lld".into(),
-    ]);
+    out.extend(["-C".into(), "linker-plugin-lto".into()]);
+    if let Some(lld_path) = &cfg.lld_path {
+        out.push("-C".into());
+        out.push(format!("link-arg=--ld-path={}", lld_path.display()));
+    } else {
+        out.extend(["-C".into(), "link-arg=-fuse-ld=lld".into()]);
+    }
 
     if is_main_lto_bin {
         if let Some(cache_dir) = &cfg.thinlto_cache_dir {
@@ -320,7 +339,7 @@ fn append_bin_flags(out: &mut Vec<String>, crate_name: &str, cfg: &WrapperConfig
 
 fn append_lib_tier_flags(out: &mut Vec<String>, tier: CrateTier, cfg: &WrapperConfig) {
     match tier {
-        CrateTier::HotLto => out.extend([
+        CrateTier::HotLto if cfg.selective_lto => out.extend([
             "-C".into(),
             "opt-level=3".into(),
             "-C".into(),
@@ -328,7 +347,7 @@ fn append_lib_tier_flags(out: &mut Vec<String>, tier: CrateTier, cfg: &WrapperCo
             "-C".into(),
             "embed-bitcode=yes".into(),
         ]),
-        CrateTier::HotNative => out.extend([
+        CrateTier::HotLto | CrateTier::HotNative => out.extend([
             "-C".into(),
             "opt-level=3".into(),
             "-C".into(),
@@ -369,7 +388,13 @@ fn rewrite_args(args: &[String], cfg: &WrapperConfig) -> Vec<String> {
         return args.to_vec();
     }
 
-    let mut out = strip_conflicting_codegen_flags(args);
+    let mut out = if info.is_bin && cfg.selective_lto {
+        strip_codegen_flags(args, |flag| {
+            is_codegen_override_flag(flag) || is_linker_selection_flag(flag)
+        })
+    } else {
+        strip_codegen_flags(args, is_codegen_override_flag)
+    };
     if info.is_bin {
         append_bin_flags(&mut out, crate_name, cfg);
     } else {
@@ -421,6 +446,8 @@ mod tests {
     fn test_cfg() -> WrapperConfig {
         WrapperConfig {
             enabled: true,
+            selective_lto: true,
+            lld_path: Some(PathBuf::from("/rustlib/gcc-ld/ld.lld")),
             thinlto_cache_dir: Some(PathBuf::from("/tmp/thinlto-cache")),
             thinlto_jobs: Some("8".to_string()),
             cold_opt_level: "s".to_string(),
@@ -507,10 +534,17 @@ mod tests {
         assert!(hot_out.contains(&"opt-level=3".to_string()));
         assert!(hot_out.contains(&"linker-plugin-lto".to_string()));
         assert!(hot_out.contains(&"embed-bitcode=yes".to_string()));
+
+        let mut no_lto_cfg = test_cfg();
+        no_lto_cfg.selective_lto = false;
+        let hot_no_lto = rewrite_args(&hot_lto, &no_lto_cfg);
+        assert!(hot_no_lto.contains(&"opt-level=3".to_string()));
+        assert!(hot_no_lto.contains(&"lto=no".to_string()));
+        assert!(!hot_no_lto.contains(&"linker-plugin-lto".to_string()));
     }
 
     #[test]
-    fn test_bin_linking_and_auxiliary_lto_o0() {
+    fn test_bin_linking_strips_mold_and_uses_bundled_lld() {
         let cfg = test_cfg();
         let main_bin = vec![
             "--crate-name".into(),
@@ -522,9 +556,12 @@ mod tests {
             "opt-level=3".into(),
             "-C".into(),
             "lto=thin".into(),
+            "-C".into(),
+            "link-arg=--ld-path=/usr/local/bin/mold".into(),
         ];
         let main_out = rewrite_args(&main_bin, &cfg);
-        assert!(main_out.contains(&"link-arg=-fuse-ld=lld".to_string()));
+        assert!(!main_out.contains(&"link-arg=--ld-path=/usr/local/bin/mold".to_string()));
+        assert!(main_out.contains(&"link-arg=--ld-path=/rustlib/gcc-ld/ld.lld".to_string()));
         assert!(
             main_out.contains(&"link-arg=-Wl,--thinlto-cache-dir=/tmp/thinlto-cache".to_string())
         );
