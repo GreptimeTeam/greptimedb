@@ -79,16 +79,19 @@ impl PhysicalOptimizerRule for SeriesFrameOutput {
             ));
         }
 
-        let completion = plan
+        let fused = plan.downcast_ref::<promql::extension_plan::FusedSeriesExec>();
+        if plan
             .downcast_ref::<RawSeriesSourceExec>()
             .is_some_and(RawSeriesSourceExec::is_per_series_scan)
             || plan.downcast_ref::<SeriesRepartitionExec>().is_some()
-            || plan
-                .downcast_ref::<promql::extension_plan::FusedSeriesExec>()
-                .is_some_and(|fused| fused.has_partition_disjoint_identities());
-        if completion {
+            || fused.is_some_and(|root| root.has_partition_disjoint_identities())
+        {
             Ok(Arc::new(SeriesRepartitionExec::try_new_complete_disjoint(
                 plan, 1,
+            )?))
+        } else if fused.is_some_and(|root| root.may_repeat_bound_identities()) {
+            Ok(Arc::new(SeriesRepartitionExec::try_new_merge_until_eof(
+                plan,
             )?))
         } else {
             Ok(Arc::new(SeriesRepartitionExec::try_new(plan, 1)?))
@@ -340,6 +343,7 @@ mod tests {
     fn fused_rate_root_over(
         input: Arc<dyn ExecutionPlan>,
         labels: RawLabelSource,
+        metric_name: Option<Arc<str>>,
     ) -> Arc<dyn ExecutionPlan> {
         let grid = Arc::new(
             EvalGrid::try_new(GridSpec::try_new(0, 1_000, 2).expect("the grid is valid"))
@@ -387,9 +391,13 @@ mod tests {
             tree,
             FusedSeriesBinding {
                 grid,
-                metric_name: Some(Arc::from("cpu")),
+                tags: if metric_name.is_some() {
+                    vec!["host".to_string()]
+                } else {
+                    vec!["__name__".to_string(), "host".to_string()]
+                },
+                metric_name,
                 time_index: "time".to_string(),
-                tags: vec!["host".to_string()],
             },
             vec![LogicalPlan::EmptyRelation(EmptyRelation {
                 produce_one_row: false,
@@ -647,7 +655,8 @@ mod tests {
 
     #[test]
     fn a_fused_rate_root_over_a_per_series_scan_selects_complete_disjoint_router() {
-        let root = fused_rate_root_over(series_scan(2), per_series_labels());
+        let root =
+            fused_rate_root_over(series_scan(2), per_series_labels(), Some(Arc::from("cpu")));
         assert!(
             root.downcast_ref::<promql::extension_plan::FusedSeriesExec>()
                 .expect("the root is the fused node")
@@ -670,8 +679,46 @@ mod tests {
     }
 
     #[test]
+    fn a_fused_rate_root_over_a_shared_source_selects_merge_until_eof_router() {
+        let source = RawSeriesSource::try_new_with_bindings(
+            vec![(1, Arc::from("alpha")), (2, Arc::from("gamma"))],
+            vec!["__name__".to_string(), "host".to_string()],
+            vec!["value".to_string()],
+            LogicalPlan::EmptyRelation(EmptyRelation {
+                produce_one_row: false,
+                schema: Arc::new(DFSchema::try_from(raw_frame_schema()).unwrap()),
+            }),
+        )
+        .unwrap();
+        assert_eq!(2, source.bindings().len());
+        let source = source.to_per_series_execution_plan(series_scan(2)).unwrap();
+        assert!(
+            source
+                .downcast_ref::<RawSeriesSourceExec>()
+                .unwrap()
+                .is_per_series_scan()
+        );
+        let root = fused_rate_root_over(source, RawLabelSource::Explicit, None);
+        let root = EnsureCooperative::new()
+            .optimize(root, &ConfigOptions::default())
+            .unwrap();
+        assert_eq!(2, root.properties().output_partitioning().partition_count());
+
+        let exec = optimized(root).unwrap();
+        let router = exec.downcast_ref::<SeriesRepartitionExec>().unwrap();
+        assert_eq!(
+            promql::extension_plan::IdentityCompletion::MergeUntilEof,
+            router.identity_completion()
+        );
+    }
+
+    #[test]
     fn a_fused_rate_root_over_an_explicit_source_selects_merge_inputs_router() {
-        let root = fused_rate_root_over(raw_plan(2), RawLabelSource::Explicit);
+        let root = fused_rate_root_over(
+            raw_plan(2),
+            RawLabelSource::Explicit,
+            Some(Arc::from("cpu")),
+        );
         assert!(
             !root
                 .downcast_ref::<promql::extension_plan::FusedSeriesExec>()
