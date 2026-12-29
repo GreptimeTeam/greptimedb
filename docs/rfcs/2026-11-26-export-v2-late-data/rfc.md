@@ -201,13 +201,15 @@ sequenceDiagram
     Note over C: dirty files = sequence above W(r) or NULL, and not in K(r)<br/>plan = added range + dirty tables of dirty chunks + incompatible DDL changes
     C->>O: merged schema files in a new schema directory
     C->>O: manifest, record the plan as pending
-    loop each planned chunk
-        C->>S: COPY the planned tables with START_TIME and END_TIME
-        S->>O: data files in a new chunk directory
-        C->>O: copy the data of all other tables from the replaced chunk
-        C->>S: current definitions of the exported tables
-        Note over C: on a change, update the new schema files<br/>and extend the plan if kept data no longer fits
-        C->>O: manifest, record the chunk as exported in pending
+    loop until no planned chunk is left
+        loop each planned chunk
+            C->>S: COPY the planned tables with START_TIME and END_TIME
+            S->>O: data files in a new chunk directory
+            C->>O: copy the data of all other tables from the replaced chunk
+            C->>O: manifest, record the chunk as exported in pending
+        end
+        C->>S: current definitions of all tables
+        Note over C: on a change, extend the plan if kept data no longer fits<br/>and update the new schema files
     end
     C->>O: publish: one manifest write switches chunks, schema directory, range end and W(r)
     C->>O: delete replaced chunk directories and the old schema directory
@@ -498,34 +500,35 @@ and table name it was exported under.
   table when it runs, and `COPY DATABASE` also enumerates the tables of the
   schema then. A chunk can therefore hold a table that was created, or data
   written under a definition that changed, after the DDL of the run was staged.
-  Most often a Metric logical table gained a label. After a chunk is exported,
-  the CLI fetches the current definition of every table that was exported for it
-  and compares it with the staged DDL:
-  - A table that the staged DDL lacks is added. If the table has been dropped
-    by then, the export is retried under a new id. Its regions were not in
-    scope for the run, so the next run finds them without a watermark and
-    exports all of their files.
+  Most often a Metric logical table gained a label. When every planned chunk is
+  exported, the CLI reads the current definitions and compares them with the
+  staged DDL:
+  - A table that the staged DDL lacks is added. Its regions were not in scope
+    for the run, so the next run finds them without a watermark and exports all
+    of their files. If the table has been dropped by then, each chunk that holds
+    a file of it is written again without that file, from its earlier export.
   - After a compatible change, the staged DDL takes the current definition.
     Data exported before it stays importable.
   - After an incompatible change, the plan is extended and the staged DDL then
     takes the current definition. The table is exported again for every chunk
-    that holds its data: existing chunks, chunks that this run has exported or
-    is exporting, and the chunk just compared. An export that started before the
-    staged DDL changed can hold data of either definition.
+    that holds its data: existing chunks and chunks that this run has exported.
+  - `COPY DATABASE` skips a table that was dropped after the CLI read the
+    definitions. If the replaced chunk holds data of the table, the chunk is
+    exported again and carries that data over.
   - If a table has been dropped before it could be exported again after an
     incompatible change, its old data no longer fits the staged DDL and cannot
     be replaced. The CLI discards the pending run and plans a new one, which
     treats the table as dropped. The snapshot is not affected.
 
-  The physical table of a Metric logical table that was exported is compared the
-  same way. The CLI first writes the extended plan and newly dropped column
-  names to `pending`, then the staged schema files in dependency order, and only
-  then records the chunk as exported or exports it again. If it is interrupted
-  in between, the resumed run exports the chunk again and compares again. A run
-  is published only when no planned chunk is left, so the DDL and the chunks of
-  a published snapshot always fit together. A definition that changes twice
-  between an export and the comparison that follows it can hide the first
-  change; the CLI does not detect that.
+  The CLI then exports the chunks that were added to the plan and compares again,
+  until no planned chunk is left. A resumed run also compares before it exports
+  anything. The CLI first writes the extended plan and newly dropped column names
+  to `pending` and then the staged schema files. If it is interrupted in between,
+  the resumed run compares with the older schema files and finds the changes
+  again. A run is published only when no planned chunk is left, so the DDL and
+  the chunks of a published snapshot always fit together. A definition that
+  changes twice between two comparisons, during a run or between two runs, can
+  hide the first change; the CLI does not detect that.
 - **Dropped table.** Its definition stays in the DDL and its data stays in the
   snapshot. A chunk that is replaced because of another table carries it over.
 - **Renamed table.** A rename keeps the table id and region ids, but the
@@ -752,11 +755,11 @@ yet is the id of its latest export attempt.
    print the plan.
 4. For each planned chunk that is not recorded as exported: export and carry
    over its tables under the rules of [Replacing a chunk](#replacing-a-chunk),
-   then compare the definitions of the exported tables as described in
-   [Tables that appear, disappear or change](#tables-that-appear-disappear-or-change).
-   Then record the chunk as exported in `pending`. Chunks may be exported
-   concurrently under `--chunk-parallelism`; comparisons and manifest writes are
-   serialized.
+   then record the chunk as exported in `pending`. Chunks may be exported
+   concurrently under `--chunk-parallelism`; manifest writes are serialized.
+   Then compare the table definitions as described in
+   [Tables that appear, disappear or change](#tables-that-appear-disappear-or-change),
+   and repeat this step if that added chunks to the plan.
 5. When no planned chunk is left, publish the run in one manifest write: replace
    the chunks, set `schema_id`, the range end, `regions` and `dropped_columns`,
    drop the entries of regions that are no longer in scope, and clear `pending`.
@@ -769,7 +772,7 @@ run follows the same steps from an empty published state.
 A plan extension in step 4 can name a chunk that this run has already exported.
 That chunk returns to the plan under a new id for the affected tables, and its
 other tables are carried over from the earlier export. The directory of the
-earlier export is deleted once the new one is recorded as exported.
+earlier export is deleted after the run is published.
 
 A run interrupted before step 3 leaves at most a stray schema directory. A run
 interrupted later is finished by the next invocation without detecting again.
