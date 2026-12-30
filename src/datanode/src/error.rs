@@ -527,6 +527,9 @@ impl ErrorExt for Error {
         use Error::*;
 
         match self {
+            Self::DataFusion { error, .. } => {
+                common_query::error::datafusion_retry_hint::<Self>(error)
+            }
             Self::BatchWrite { source } => source.retry_hint(),
             RegionNotReady { .. } | RegionNotFound { .. } => RetryHint::RetryAfterRouteRefresh,
             RegionBusy { .. }
@@ -582,7 +585,7 @@ mod tests {
         .build();
         let err = DataFusionSnafu.into_error(DataFusionError::External(Box::new(source)));
         assert_eq!(err.status_code(), StatusCode::RegionNotFound);
-        assert_eq!(err.retry_hint(), RetryHint::NonRetryable);
+        assert_eq!(err.retry_hint(), RetryHint::RetryAfterRouteRefresh);
     }
 
     #[test]

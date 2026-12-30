@@ -1243,6 +1243,9 @@ impl ErrorExt for Error {
 
     fn retry_hint(&self) -> RetryHint {
         match self {
+            Self::BuildDfLogicalPlan { error, .. } => {
+                common_query::error::datafusion_retry_hint::<Self>(error)
+            }
             Error::ReadObject { error, .. } => retry_hint_from_opendal_error(error),
             Error::ReadParquetMetadata { .. }
             | Error::TableUnavailable { .. }

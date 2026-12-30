@@ -269,6 +269,8 @@ pub fn to_status_with_last_err(err: impl ErrorExt) -> tonic::Status {
     let code = err.status_code();
     if code.should_log_error() {
         common_telemetry::error!(err; "Failed to handle flow request");
+    } else {
+        common_telemetry::debug!("Failed to handle flow request, err: {:?}", err);
     }
     let (msg, last_err_msg) = if matches!(code, StatusCode::Internal | StatusCode::Unknown) {
         let msg = err.output_msg();
