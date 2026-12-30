@@ -746,3 +746,133 @@ async fn test_rows_at_time_index_limits_survive_restart(#[values(false, true)] f
         .unwrap();
     assert_eq!(expected, stored_tags(&engine, region_id).await[..]);
 }
+
+/// A legacy `Datetime` time index of the largest value is refused before the WAL append, like
+/// the timestamp types.
+#[tokio::test]
+async fn test_largest_datetime_time_index_is_refused_before_wal() {
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1, 1);
+    let request = CreateRequestBuilder::new()
+        .with_ts_type(ConcreteDataType::timestamp_microsecond_datatype())
+        .build();
+    let mut schema = rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    let time_index = schema
+        .iter_mut()
+        .find(|column| column.semantic_type == SemanticType::Timestamp as i32)
+        .unwrap();
+    time_index.datatype = ColumnDataType::Datetime as i32;
+    let put = |ts: i64| {
+        RegionRequest::Put(RegionPutRequest {
+            rows: Rows {
+                schema: schema.clone(),
+                rows: vec![row(vec![
+                    ValueData::StringValue(ts.to_string()),
+                    ValueData::F64Value(1.0),
+                    ValueData::DatetimeValue(ts),
+                ])],
+            },
+            hint: None,
+            skip_wal: false,
+            partition_expr_version: None,
+        })
+    };
+    engine.handle_request(region_id, put(1)).await.unwrap();
+    let last_entry_id = || {
+        engine
+            .find_region(region_id)
+            .unwrap()
+            .version_control
+            .current()
+            .last_entry_id
+    };
+    let entry_id_before_refused = last_entry_id();
+    let error = engine
+        .handle_request(region_id, put(i64::MAX))
+        .await
+        .unwrap_err();
+    assert_eq!(StatusCode::InvalidArguments, error.status_code());
+    assert_eq!(entry_id_before_refused, last_entry_id(), "{error:?}");
+    assert_eq!(vec!["1"], stored_tags(&engine, region_id).await);
+}
+
+/// An older release appended writes with the largest timestamp to the WAL before the memtable
+/// refused them. The replay skips such an entry and publishes its sequence.
+#[tokio::test]
+async fn test_replay_skips_wal_entry_with_largest_time_index() {
+    use api::v1::{Mutation, OpType, WalEntry};
+    use store_api::logstore::provider::Provider;
+
+    use crate::test_util::LogStoreImpl;
+    use crate::wal::Wal;
+
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1, 1);
+    let (table_dir, schema) = create_nanosecond_region(&engine, region_id).await;
+    let options = HashMap::from([("compaction.type".to_string(), "twcs".to_string())]);
+    engine
+        .handle_request(region_id, put(&schema, &[("acked", 1)]))
+        .await
+        .unwrap();
+
+    let version = engine
+        .find_region(region_id)
+        .unwrap()
+        .version_control
+        .current();
+    let sequence = version.committed_sequence + 1;
+    let RegionRequest::Put(refused) = put(&schema, &[("one", 2), ("max", i64::MAX)]) else {
+        unreachable!()
+    };
+    let entry = WalEntry {
+        mutations: vec![Mutation {
+            op_type: OpType::Put as i32,
+            sequence,
+            rows: Some(refused.rows),
+            write_hint: None,
+        }],
+        bulk_entries: vec![],
+    };
+    let LogStoreImpl::RaftEngine(log_store) = env.get_log_store().unwrap() else {
+        unreachable!()
+    };
+    let wal = Wal::new(log_store);
+    let mut writer = wal.writer();
+    writer
+        .add_entry(
+            region_id,
+            version.last_entry_id + 1,
+            &entry,
+            &Provider::raft_engine_provider(region_id.as_u64()),
+        )
+        .unwrap();
+    writer.write_to_wal().await.unwrap();
+
+    reopen_region(&engine, region_id, table_dir.clone(), true, options.clone()).await;
+    let replayed = engine
+        .find_region(region_id)
+        .unwrap()
+        .version_control
+        .current();
+    assert_eq!(
+        (sequence + 1, version.last_entry_id + 1),
+        (replayed.committed_sequence, replayed.last_entry_id)
+    );
+    assert_eq!(vec!["acked"], stored_tags(&engine, region_id).await);
+
+    engine
+        .handle_request(region_id, put(&schema, &[("after", 3)]))
+        .await
+        .unwrap();
+    reopen_region(&engine, region_id, table_dir, true, options).await;
+    assert_eq!(
+        vec!["acked", "after"],
+        stored_tags(&engine, region_id).await
+    );
+}
