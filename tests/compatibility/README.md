@@ -132,6 +132,16 @@ before the field existed ignores it, and that a route without it encodes as befo
 cargo nextest run -p common-meta -E 'test(test_region_route_ownership_compatibility)'
 ```
 
+## Authority Head fixtures
+
+The frozen [empty v2 Authority Head](meta/authority_head/v2_empty.json) and
+[published v2 Authority Head](meta/authority_head/v2_published.json) pin the object-store
+Authority Head v2 JSON encoding alongside the v1 election payload fixtures:
+
+```shell
+cargo nextest run -p common-meta -E 'test(test_head_v1_fixtures) | test(test_head_v2_fixtures)'
+```
+
 ## Object store WAL fixtures
 
 Frozen objects of the object store WAL are checked byte for byte by the format tests of

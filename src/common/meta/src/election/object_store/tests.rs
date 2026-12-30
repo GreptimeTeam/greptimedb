@@ -23,7 +23,10 @@ use object_store::layers::mock::{
 };
 
 use super::*;
-use crate::election::object_store::test_util::{Backend, ConflictMutation, store};
+use crate::election::object_store::head::{CommitTail, HEAD_FORMAT_VERSION_V2};
+use crate::election::object_store::test_util::{
+    ALT_SHA256, Backend, ConflictMutation, SAMPLE_SHA256, sample_tail, store,
+};
 
 #[tokio::test]
 async fn test_head_conditional_create() {
@@ -523,12 +526,26 @@ fn test_head_invalid_fields_and_version() {
     let mut invalid = value.clone();
     invalid["owner"]["incarnation_id"] = "invalid".into();
     assert!(AuthorityHead::decode(&serde_json::to_vec(&invalid).unwrap()).is_err());
+    for unsupported in [0_u32, 3] {
+        let mut unknown = value.clone();
+        unknown["format_version"] = unsupported.into();
+        assert!(matches!(
+            AuthorityHead::decode(&serde_json::to_vec(&unknown).unwrap()),
+            Err(crate::error::Error::AuthorityVersion { version, .. }) if version == unsupported
+        ));
+    }
     invalid = value;
-    invalid["format_version"] = 2.into();
-    assert!(AuthorityHead::decode(&serde_json::to_vec(&invalid).unwrap()).is_err());
+    invalid["format_version"] = HEAD_FORMAT_VERSION_V2.into();
+    assert!(matches!(
+        AuthorityHead::decode(&serde_json::to_vec(&invalid).unwrap()),
+        Err(crate::error::Error::AuthorityInvalidHead { .. })
+    ));
     let mut head = AuthorityHead::initial();
-    head.format_version = 2;
-    assert!(head.encode().is_err());
+    head.format_version = 3;
+    assert!(matches!(
+        head.encode(),
+        Err(crate::error::Error::AuthorityVersion { version: 3, .. })
+    ));
     assert!(AuthorityHead::decode(b"{").is_err());
 }
 
@@ -559,10 +576,24 @@ fn test_head_counter_overflow() {
 
 #[test]
 fn test_authority_error_status_codes() {
-    let mut head = AuthorityHead::initial();
-    head.format_version = 2;
+    let mut unsupported = AuthorityHead::initial();
+    unsupported.format_version = 3;
     assert_eq!(
-        head.encode().unwrap_err().status_code(),
+        unsupported.encode().unwrap_err().status_code(),
+        StatusCode::IllegalState
+    );
+    let mut incomplete_v2 = AuthorityHead::initial();
+    incomplete_v2.format_version = HEAD_FORMAT_VERSION_V2;
+    assert_eq!(
+        incomplete_v2.encode().unwrap_err().status_code(),
+        StatusCode::IllegalState
+    );
+    assert_eq!(
+        crate::error::AuthorityHistoryConflictSnafu {
+            reason: "conflicting batch"
+        }
+        .build()
+        .status_code(),
         StatusCode::IllegalState
     );
     assert_eq!(
@@ -692,4 +723,315 @@ async fn test_head_write_success_does_not_require_readback() {
         .await
         .unwrap();
     assert!(store.read_head().await.is_err());
+}
+
+const V2_EMPTY_FIXTURE: &[u8] =
+    include_bytes!("../../../../../../tests/compatibility/meta/authority_head/v2_empty.json");
+const V2_PUBLISHED_FIXTURE: &[u8] =
+    include_bytes!("../../../../../../tests/compatibility/meta/authority_head/v2_published.json");
+
+fn v1_unowned(epoch: u64, write_seq: u64) -> AuthorityHead {
+    let raw = format!(
+        r#"{{"format_version":1,"owner":null,"epoch":{epoch},"lease_deadline_ms":0,"write_seq":{write_seq}}}"#
+    );
+    AuthorityHead::decode(raw.as_bytes()).unwrap()
+}
+
+fn v2_owned(epoch: u64, write_seq: u64) -> AuthorityHead {
+    let mut head = v1_unowned(epoch, write_seq - 1).upgrade_to_v2().unwrap();
+    head.owner = AuthorityHead::decode(V2_PUBLISHED_FIXTURE).unwrap().owner;
+    head
+}
+
+#[test]
+fn test_head_v2_fixtures() {
+    let empty = AuthorityHead::decode(V2_EMPTY_FIXTURE).unwrap();
+    assert_eq!(empty, AuthorityHead::initial().upgrade_to_v2().unwrap());
+    assert_eq!(empty.commit_tail(), Some(&CommitTail::empty()));
+    assert_eq!(empty.encode().unwrap(), V2_EMPTY_FIXTURE);
+
+    let published = AuthorityHead::decode(V2_PUBLISHED_FIXTURE).unwrap();
+    assert_eq!((published.epoch(), published.write_seq()), (7, 19));
+    assert_eq!(
+        published.commit_tail(),
+        Some(&sample_tail(1, 7, 296, SAMPLE_SHA256))
+    );
+    assert_eq!(published.encode().unwrap(), V2_PUBLISHED_FIXTURE);
+    let pretty = serde_json::to_vec_pretty(&published).unwrap();
+    assert_eq!(AuthorityHead::decode(&pretty).unwrap(), published);
+}
+
+#[test]
+fn test_head_v2_invalid_payloads() {
+    use serde_json::{Value, json};
+
+    let v1: Value = serde_json::from_str(INITIAL).unwrap();
+    let empty: Value = serde_json::from_slice(V2_EMPTY_FIXTURE).unwrap();
+    let published: Value = serde_json::from_slice(V2_PUBLISHED_FIXTURE).unwrap();
+    let set = |base: &Value, pointer: &str, val: Value| {
+        let mut out = base.clone();
+        *out.pointer_mut(pointer).unwrap() = val;
+        out
+    };
+    let assert_illegal = |value: &Value| {
+        let err = AuthorityHead::decode(&serde_json::to_vec(value).unwrap()).unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::IllegalState, "{value}");
+    };
+
+    for base in [&empty, &published] {
+        for field in ["owner", "committed_sequence", "last_batch"] {
+            let mut missing = base.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert_illegal(&missing);
+        }
+    }
+    for field in ["sequence", "epoch", "length", "sha256"] {
+        let mut missing = published.clone();
+        missing["last_batch"].as_object_mut().unwrap().remove(field);
+        assert_illegal(&missing);
+        let ptr = format!("/last_batch/{field}");
+        assert_illegal(&set(&published, &ptr, Value::Null));
+        assert_illegal(&set(&published, &ptr, json!(true)));
+    }
+
+    let mut v1_with_seq = v1.clone();
+    v1_with_seq["committed_sequence"] = json!(0);
+    let mut v1_with_batch = v1;
+    v1_with_batch["last_batch"] = Value::Null;
+    let zero_both = set(
+        &set(&published, "/committed_sequence", json!(0)),
+        "/last_batch/sequence",
+        json!(0),
+    );
+    for invalid in [
+        v1_with_seq,
+        v1_with_batch,
+        set(&empty, "/committed_sequence", Value::Null),
+        set(&empty, "/committed_sequence", json!("0")),
+        set(&empty, "/last_batch", json!(0)),
+        set(&empty, "/committed_sequence", json!(1)),
+        set(&published, "/committed_sequence", json!(0)),
+        zero_both,
+        set(&published, "/committed_sequence", json!(2)),
+        set(&published, "/last_batch/epoch", json!(0)),
+        set(&published, "/last_batch/epoch", json!(8)),
+        set(&published, "/last_batch/length", json!(0)),
+        set(&published, "/last_batch/sha256", json!("104c")),
+        set(
+            &published,
+            "/last_batch/sha256",
+            json!(format!("{SAMPLE_SHA256}0")),
+        ),
+        set(&published, "/last_batch/sha256", json!("g".repeat(64))),
+        set(
+            &published,
+            "/last_batch/sha256",
+            json!(SAMPLE_SHA256.to_ascii_uppercase()),
+        ),
+    ] {
+        assert_illegal(&invalid);
+    }
+
+    let mut tampered = AuthorityHead::decode(V2_PUBLISHED_FIXTURE).unwrap();
+    tampered.format_version = HEAD_FORMAT_VERSION;
+    assert_eq!(
+        tampered.encode().unwrap_err().status_code(),
+        StatusCode::IllegalState
+    );
+}
+
+#[test]
+fn test_head_commit_history_progression() {
+    let v2 = |epoch, writes, seq, batch_epoch| {
+        v2_owned(epoch, writes)
+            .with_commit_tail_for_test(sample_tail(seq, batch_epoch, 296, SAMPLE_SHA256))
+            .unwrap()
+    };
+    let unowned = |mut head: AuthorityHead| {
+        head.owner = None;
+        head
+    };
+    let owned = v2(7, 20, 10, 5);
+    let resigned = unowned(owned.clone());
+    let v1 = v1_unowned(7, 20);
+    let mut owned_v1 = v1.clone();
+    owned_v1.owner = owned.owner.clone();
+
+    for (earlier, later) in [
+        (owned.clone(), owned.clone()),
+        (owned.clone(), unowned(v2(7, 21, 10, 5))),
+        (resigned.clone(), v2(9, 22, 10, 5)),
+        (v2_owned(7, 20), v2(7, 21, 1, 7)),
+        (owned.clone(), v2(7, 21, 11, 7)),
+        (owned.clone(), unowned(v2(7, 22, 11, 7))),
+        (resigned.clone(), v2(8, 22, 11, 8)),
+        (owned.clone(), v2(7, 25, 13, 7)),
+        (owned.clone(), v2(9, 25, 13, 8)),
+        (v1.clone(), v1.upgrade_to_v2().unwrap()),
+        (v1.clone(), v2(8, 23, 1, 8)),
+        (owned_v1.clone(), v2(9, 27, 3, 8)),
+        (v2(7, u64::MAX - 1, 10, 5), v2(7, u64::MAX, 11, 7)),
+    ] {
+        earlier
+            .check_commit_history(&later)
+            .unwrap_or_else(|reason| panic!("{earlier:?} -> {later:?}: {reason}"));
+    }
+
+    let conflicting = v2_owned(8, 21)
+        .with_commit_tail_for_test(sample_tail(10, 5, 296, ALT_SHA256))
+        .unwrap();
+    for (earlier, later) in [
+        (owned.clone(), v2(7, 21, 11, 6)),
+        (v2_owned(7, 20), v2(7, 21, 1, 6)),
+        (resigned, unowned(v2(7, 21, 11, 7))),
+        (unowned(v2_owned(7, 20)), unowned(v2(7, 21, 1, 7))),
+        (v1.clone(), v2(8, 23, 1, 7)),
+        (owned_v1, v2(8, 24, 1, 7)),
+        (owned.clone(), v2(8, 22, 9, 7)),
+        (owned.clone(), v2_owned(8, 21)),
+        (owned.clone(), conflicting),
+        (v2_owned(7, 20), v1_unowned(8, 22)),
+        // Equal write_seq cannot conceal a commit or even an empty format upgrade.
+        (owned.clone(), v2(7, 20, 11, 7)),
+        (v1.clone(), unowned(v2_owned(7, 20))),
+        // Commits, takeovers and upgrades cannot share a write.
+        (owned.clone(), v2(7, 21, 12, 7)),
+        (owned.clone(), v2(8, 21, 11, 8)),
+        (owned.clone(), v2(9, 24, 13, 9)),
+        (owned, v2(9, 21, 10, 5)),
+        (v1, v2(8, 22, 1, 8)),
+        (AuthorityHead::initial(), v2(1, u64::MAX, u64::MAX, 1)),
+        (v1_unowned(u64::MAX, 20), v2(u64::MAX, 23, 1, u64::MAX)),
+        (
+            unowned(v2_owned(u64::MAX, 20)),
+            v2(u64::MAX, 22, 1, u64::MAX),
+        ),
+    ] {
+        assert!(
+            earlier.check_commit_history(&later).is_err(),
+            "{earlier:?} -> {later:?}"
+        );
+    }
+}
+
+async fn put_raw_head(store: &HeadStore, head: &AuthorityHead) -> AuthorityState {
+    store
+        .operator
+        .write(&store.head_path, head.encode().unwrap())
+        .await
+        .unwrap();
+    store.read_head().await.unwrap()
+}
+
+#[tokio::test]
+async fn test_head_explicit_upgrade_to_v2() {
+    let backend = Backend::default();
+    let store = super::test_util::store(&backend);
+    let other_store = super::test_util::store(&backend);
+
+    let owned_state = put_raw_head(&store, &AuthorityHead::decode(OWNED.as_bytes()).unwrap()).await;
+    let writes_before = backend.data.lock().unwrap().writes;
+    assert!(matches!(
+        store.upgrade_head_to_v2(&owned_state).await,
+        Err(crate::error::Error::AuthorityRejected { .. })
+    ));
+    assert_eq!(backend.data.lock().unwrap().writes, writes_before);
+
+    let overflow_state = put_raw_head(&store, &v1_unowned(u64::MAX, u64::MAX)).await;
+    assert!(matches!(
+        store.upgrade_head_to_v2(&overflow_state).await,
+        Err(crate::error::Error::AuthorityOverflow {
+            counter: "write_seq",
+            ..
+        })
+    ));
+
+    let ready_state = put_raw_head(&store, &v1_unowned(3, 5)).await;
+    let writes_before = backend.data.lock().unwrap().writes;
+    assert!(other_store.upgrade_head_to_v2(&ready_state).await.is_err());
+    assert_eq!(backend.data.lock().unwrap().writes, writes_before);
+
+    backend.data.lock().unwrap().fail = Some("write");
+    let unknown = store.upgrade_head_to_v2(&ready_state).await.unwrap_err();
+    assert_eq!(unknown.retry_hint(), RetryHint::NonRetryable);
+    assert_eq!(backend.data.lock().unwrap().writes, writes_before + 1);
+    backend.data.lock().unwrap().fail = None;
+
+    backend.data.lock().unwrap().write_barrier = Some(Arc::new(tokio::sync::Barrier::new(2)));
+    let (left, right) = tokio::join!(
+        store.upgrade_head_to_v2(&ready_state),
+        store.upgrade_head_to_v2(&ready_state),
+    );
+    backend.data.lock().unwrap().write_barrier = None;
+    let loser = left
+        .err()
+        .xor(right.err())
+        .expect("expected one upgrade winner");
+    assert_eq!(
+        loser.authority_storage_error().unwrap().kind(),
+        ErrorKind::ConditionNotMatch
+    );
+
+    let upgraded = store.read_head().await.unwrap();
+    assert_eq!(upgraded.head().format_version, HEAD_FORMAT_VERSION_V2);
+    assert!(upgraded.head().owner.is_none());
+    assert_eq!(
+        (upgraded.head().epoch(), upgraded.head().write_seq()),
+        (3, 6)
+    );
+    assert_eq!(upgraded.head().commit_tail(), Some(&CommitTail::empty()));
+    assert!(
+        !store
+            .same_version(ready_state.metadata(), upgraded.metadata())
+            .unwrap()
+    );
+
+    let stale = store.upgrade_head_to_v2(&ready_state).await.unwrap_err();
+    assert_eq!(
+        stale.authority_storage_error().unwrap().kind(),
+        ErrorKind::ConditionNotMatch
+    );
+    assert!(matches!(
+        store.upgrade_head_to_v2(&upgraded).await,
+        Err(crate::error::Error::AuthorityRejected { .. })
+    ));
+}
+
+#[tokio::test]
+async fn test_head_replace_forbids_format_or_tail_changes() {
+    let backend = Backend::default();
+    let store = super::test_util::store(&backend);
+    let empty_v2 = v2_owned(7, 18);
+    let published_head = AuthorityHead::decode(V2_PUBLISHED_FIXTURE).unwrap();
+
+    let v1 = put_raw_head(&store, &AuthorityHead::initial()).await;
+    assert!(store.replace_head(&v1, &empty_v2).await.is_err());
+    assert_eq!(backend.data.lock().unwrap().writes, 1);
+
+    let empty_state = put_raw_head(&store, &empty_v2).await;
+    assert!(store.replace_head(&empty_state, v1.head()).await.is_err());
+    assert!(
+        store
+            .replace_head(&empty_state, &published_head)
+            .await
+            .is_err()
+    );
+    assert_eq!(backend.data.lock().unwrap().writes, 2);
+
+    let published = put_raw_head(&store, &published_head).await;
+    assert!(store.replace_head(&published, v1.head()).await.is_err());
+    for tail in [
+        CommitTail::empty(),
+        sample_tail(1, 7, 512, SAMPLE_SHA256),
+        sample_tail(2, 7, 296, SAMPLE_SHA256),
+    ] {
+        let next = published_head
+            .clone()
+            .with_next_write_seq()
+            .unwrap()
+            .with_commit_tail_for_test(tail)
+            .unwrap();
+        assert!(store.replace_head(&published, &next).await.is_err());
+    }
+    assert_eq!(backend.data.lock().unwrap().writes, 3);
 }

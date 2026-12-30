@@ -1051,6 +1051,23 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("Invalid Authority Head payload: {}", reason))]
+    AuthorityInvalidHead {
+        reason: &'static str,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
+        "Authority Head commit history conflict requires operator recovery: {}",
+        reason
+    ))]
+    AuthorityHistoryConflict {
+        reason: &'static str,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Authority Head counter overflow: {}", counter))]
     AuthorityOverflow {
         counter: &'static str,
@@ -1331,9 +1348,11 @@ impl ErrorExt for Error {
             | ElectionLeaderLeaseExpired { .. }
             | ElectionLeaderLeaseChanged { .. } => StatusCode::Internal,
 
-            AuthorityFormat { .. } | AuthorityVersion { .. } | AuthorityOverflow { .. } => {
-                StatusCode::IllegalState
-            }
+            AuthorityFormat { .. }
+            | AuthorityVersion { .. }
+            | AuthorityInvalidHead { .. }
+            | AuthorityHistoryConflict { .. }
+            | AuthorityOverflow { .. } => StatusCode::IllegalState,
             AuthorityReadHead { source, .. } => source.status_code(),
             AuthorityCapability { .. } | AuthorityProbe { .. } => StatusCode::Unsupported,
             ElectionCandidateStorage { .. }

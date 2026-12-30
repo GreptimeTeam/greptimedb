@@ -101,7 +101,7 @@ pub enum AuthorityStatus {
     Leader { epoch: u64, deadline: Instant },
     /// Stops admitting new writes for the term while resignation is resolved.
     Resigning { epoch: u64, deadline: Instant },
-    /// The official Head is missing and requires operator recovery.
+    /// The official Head is missing or has conflicting history and requires operator recovery.
     RecoveryRequired,
     /// Rejects new operations after shutdown begins.
     Closed,
@@ -417,6 +417,7 @@ struct Control {
     status: AuthorityStatus,
     resignation: Option<Resignation>,
     snapshot: Option<SnapshotFloor>,
+    pending_recovery_log: Option<&'static str>,
 }
 
 impl Control {
@@ -439,6 +440,42 @@ impl Control {
             self.status = AuthorityStatus::Follower;
         }
     }
+
+    fn enter_recovery(&mut self) -> bool {
+        if matches!(
+            self.status,
+            AuthorityStatus::Closed | AuthorityStatus::RecoveryRequired
+        ) {
+            return false;
+        }
+        self.status = AuthorityStatus::RecoveryRequired;
+        true
+    }
+
+    fn halt_on_history_conflict(&mut self, reason: &'static str) {
+        if self.enter_recovery() {
+            self.pending_recovery_log = Some(reason);
+        }
+    }
+
+    fn fail_history_conflict(&mut self, reason: &'static str) -> Error {
+        self.halt_on_history_conflict(reason);
+        error::AuthorityHistoryConflictSnafu { reason }.build()
+    }
+
+    pub(crate) fn validate_floor(
+        &mut self,
+        store: &HeadStore,
+        state: &AuthorityState,
+    ) -> Result<()> {
+        let Some(floor) = &self.snapshot else {
+            return Ok(());
+        };
+        if let Err(reason) = floor.check_commit_history(state.head()) {
+            return Err(self.fail_history_conflict(reason));
+        }
+        floor.validate_snapshot(store, state)
+    }
 }
 
 /// A confirmed PUT no longer has usable Metadata. Its base is retained solely
@@ -459,7 +496,16 @@ impl SnapshotFloor {
         }
     }
 
-    fn validate(&self, store: &HeadStore, state: &AuthorityState) -> Result<()> {
+    fn check_commit_history(&self, head: &AuthorityHead) -> std::result::Result<(), &'static str> {
+        let floor = self.head();
+        if head.write_seq() >= floor.write_seq() {
+            floor.check_commit_history(head)
+        } else {
+            head.check_commit_history(floor)
+        }
+    }
+
+    fn validate_snapshot(&self, store: &HeadStore, state: &AuthorityState) -> Result<()> {
         let head = state.head();
         let floor = self.head();
         if head.epoch() < floor.epoch()
@@ -501,8 +547,16 @@ impl Inner {
         let now = Instant::now();
         control.expire(now);
         let result = f(&mut control, now);
+        // Serialize publication with transitions so a stale status cannot overwrite shutdown.
         if control.status != before {
             self.status_tx.send_replace(control.status);
+        }
+        let recovery_reason = control.pending_recovery_log.take();
+        drop(control);
+        if let Some(reason) = recovery_reason {
+            common_telemetry::warn!(
+                "Authority entered operator recovery due to Head history conflict: {reason}"
+            );
         }
         result
     }
@@ -546,20 +600,10 @@ impl Inner {
             result = self.store.read_head() => result,
             _ = sleep_until(stop) => return Err(timeout("read")),
         };
-        if let Err(error @ Error::AuthorityMissing { .. }) = &result {
-            let entered_recovery = self.update(|control, _| {
-                if matches!(
-                    control.status,
-                    AuthorityStatus::Closed | AuthorityStatus::RecoveryRequired
-                ) {
-                    return false;
-                }
-                control.status = AuthorityStatus::RecoveryRequired;
-                true
-            });
-            if entered_recovery {
-                common_telemetry::warn!(error; "Authority entered operator recovery");
-            }
+        if let Err(error @ Error::AuthorityMissing { .. }) = &result
+            && self.update(|control, _| control.enter_recovery())
+        {
+            common_telemetry::warn!(error; "Authority entered operator recovery");
         }
         let state = result?;
         if Instant::now() >= stop {
@@ -572,18 +616,19 @@ impl Inner {
     fn observe(&self, admission: Admission, state: &AuthorityState) -> Result<()> {
         self.update(|control, _| {
             let head = state.head();
-            if let Some(floor) = &control.snapshot {
-                // A concurrent reader can observe a newer Head while this response
-                // is in flight. Historical evidence is usable for readback, but
-                // it cannot replace the floor or supply a new CAS condition.
-                if matches!(admission, Admission::Read)
-                    && head.write_seq() < floor.head().write_seq()
-                    && head.epoch() <= floor.head().epoch()
-                {
-                    return Ok(());
+            if let Some(floor) = &control.snapshot
+                && matches!(admission, Admission::Read)
+                && head.write_seq() < floor.head().write_seq()
+                && head.epoch() <= floor.head().epoch()
+            {
+                // A concurrent reader can observe an earlier Head while a newer one is
+                // already recorded. Keep the floor if history agrees; halt on contradiction.
+                if let Err(reason) = head.check_commit_history(floor.head()) {
+                    return Err(control.fail_history_conflict(reason));
                 }
-                floor.validate(&self.store, state)?;
+                return Ok(());
             }
+            control.validate_floor(&self.store, state)?;
             if let Some((epoch, _)) = control.status.term()
                 && head.epoch() >= epoch
                 && (head.epoch() != epoch || head.owner.as_ref() != Some(&self.identity))

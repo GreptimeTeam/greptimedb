@@ -216,9 +216,7 @@ impl Writer {
         next.lease_deadline_ms = self.inner.diagnostic_deadline();
         let put = self.inner.update(|control, now| {
             Admission::Takeover.check(control.status)?;
-            if let Some(floor) = &control.snapshot {
-                floor.validate(&self.inner.store, &base)?;
-            }
+            control.validate_floor(&self.inner.store, &base)?;
             Ok(Put {
                 admission: Admission::Takeover,
                 base,
@@ -355,9 +353,7 @@ impl Writer {
             {
                 return Err(rejected("Head is not owned by this term"));
             }
-            if let Some(floor) = &control.snapshot {
-                floor.validate(&self.inner.store, &base)?;
-            }
+            control.validate_floor(&self.inner.store, &base)?;
             precondition.check(base.head())?;
             let next = next?;
             let admission = if matches!(admission, Admission::ConditionalResign(_)) {
@@ -533,6 +529,14 @@ impl Writer {
 
     fn confirm(&self, put: &Put, direct: bool) -> bool {
         self.inner.update(|control, now| {
+            // A concurrent GET may have advanced the floor while the PUT was in flight.
+            // A conflict stops service even though the PUT is confirmed applied.
+            if let Some(floor) = &control.snapshot
+                && let Err(reason) = floor.check_commit_history(&put.next)
+            {
+                control.halt_on_history_conflict(reason);
+                return false;
+            }
             let current = control.snapshot.as_ref().map(SnapshotFloor::head);
             let still_current = current
                 .is_none_or(|head| head.write_seq() < put.next.write_seq() || head == &put.next);

@@ -119,14 +119,48 @@ impl HeadStore {
             .await
     }
 
-    /// Replaces the observed version. Term and owner checks belong to the authority.
-    /// Success confirms the PUT only; a subsequent [`Self::read_head`] reports its own result.
+    /// Replaces the observed version while keeping its format version and commit tail unchanged.
+    ///
+    /// Format upgrades from v1 to v2 must use [`Self::upgrade_head_to_v2`]. Term and owner checks
+    /// belong to the authority. Success confirms the PUT only; a subsequent [`Self::read_head`]
+    /// reports its own result.
     pub async fn replace_head(
         &self,
         expected: &AuthorityState,
         next: &AuthorityHead,
     ) -> Result<()> {
+        if expected.head().format_version != next.format_version {
+            return error::AuthorityRejectedSnafu {
+                reason: "Head format changes cannot use replace_head",
+            }
+            .fail();
+        }
+        if expected.head().commit_tail() != next.commit_tail() {
+            return error::AuthorityRejectedSnafu {
+                reason: "commit tail changes cannot use replace_head",
+            }
+            .fail();
+        }
         self.replace_at(&self.head_path, expected, next).await
+    }
+
+    /// Explicitly upgrades an unowned v1 Authority Head to v2 with an empty commit tail `(0, null)`.
+    ///
+    /// # Operational prerequisites
+    ///
+    /// Callers must ensure before invoking this method that:
+    /// - Every election participant in the namespace has already upgraded to a binary supporting Head v2.
+    /// - All pre-upgrade v1 writers have been stopped or fenced so none can overwrite the upgraded Head.
+    /// - `expected` comes from a single coherent [`Self::read_head`] call on this [`HeadStore`] instance
+    ///   with `format_version == 1` and `owner == null`.
+    ///
+    /// Preserves `epoch` and remaining election state, increments `write_seq` with overflow checking,
+    /// initializes the empty commit tail `(0, null)`, and conditionally replaces the observed version
+    /// via `if_not_changed`. Uncertain conditional writes are never retried automatically; read back
+    /// with [`Self::read_head`] to inspect the stored state.
+    pub async fn upgrade_head_to_v2(&self, expected: &AuthorityState) -> Result<()> {
+        let next = expected.head().upgrade_to_v2()?;
+        self.replace_at(&self.head_path, expected, &next).await
     }
 
     /// Compares opaque conditional identities. Equality does not resolve a timed-out write.
