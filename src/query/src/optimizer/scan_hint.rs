@@ -1129,6 +1129,7 @@ mod test {
     };
     use datafusion_expr::expr_fn::scalar_subquery;
     use datafusion_expr::{Extension, LogicalPlan, LogicalPlanBuilder, col, lit};
+    use datafusion_optimizer::OptimizerContext;
     use datatypes::arrow::datatypes::{DataType, Field, TimeUnit};
     use datatypes::data_type::ConcreteDataType;
     use datatypes::schema::ColumnSchema;
@@ -1576,7 +1577,10 @@ mod test {
     fn single_evaluation_sets_last_row_on_the_rewritten_scan() {
         let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
         let plan = instant_plan(provider.clone(), 1000);
-        let rewritten = ScanHintRule::optimize(plan).unwrap().data;
+        let rewritten = ScanHintRule
+            .rewrite(plan, &OptimizerContext::default())
+            .unwrap()
+            .data;
 
         assert_eq!(
             scan_requests(&rewritten)[0].series_row_selector,
