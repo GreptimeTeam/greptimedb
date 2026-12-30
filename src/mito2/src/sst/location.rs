@@ -86,7 +86,7 @@ pub(crate) fn sst_file_name(file_id: FileId) -> String {
 }
 
 /// File name of an index in its index dir. The initial index has version 0.
-pub(crate) fn index_file_name(file_id: FileId, version: IndexVersion) -> String {
+pub fn index_file_name(file_id: FileId, version: IndexVersion) -> String {
     if version == 0 {
         format!("{file_id}.puffin")
     } else {

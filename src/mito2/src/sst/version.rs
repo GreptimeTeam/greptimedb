@@ -137,6 +137,16 @@ impl SstVersion {
         self.levels.as_ref()
     }
 
+    /// Only the index generation referenced by this snapshot is immutable.
+    #[cfg(feature = "enterprise")]
+    pub(crate) fn published_index(&self, id: file::RegionIndexId) -> Option<&FileMeta> {
+        self.levels
+            .iter()
+            .filter_map(|level| level.files.get(&id.file_id()))
+            .map(FileHandle::meta_ref)
+            .find(|meta| meta.index_id() == id && meta.has_downloadable_index())
+    }
+
     /// Returns the current handle matching the selected file's identity in its immutable level.
     pub(crate) fn file_for_compaction(&self, selected: &FileHandle) -> Option<&FileHandle> {
         let current = self
@@ -606,6 +616,30 @@ mod tests {
             !old_reader.is_deleted(),
             "a reader that still holds the replaced object keeps it"
         );
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[test]
+    fn published_index_requires_the_snapshot_owner_and_generation() {
+        let mut version = SstVersion::new(crate::test_util::memtable_util::metadata_for_test());
+        let mut meta = FileMeta {
+            file_id: FileId::random(),
+            index_file_size: 64,
+            ..Default::default()
+        };
+        meta.available_indexes.push(file::IndexType::InvertedIndex);
+        let original = meta.index_id();
+        version.add_files(new_noop_file_purger(), [meta.clone()].into_iter());
+        let snapshot = version.clone();
+        meta.index_version = 1;
+        let next = meta.index_id();
+        assert!(snapshot.published_index(next).is_none());
+        version.add_files(new_noop_file_purger(), [meta.clone()].into_iter());
+        assert!(version.published_index(original).is_none());
+        assert!(snapshot.published_index(original).is_some());
+        assert_eq!(version.published_index(next), Some(&meta));
+        meta.region_id = RegionId::from_u64(meta.region_id.as_u64() + 1);
+        assert!(version.published_index(meta.index_id()).is_none());
     }
 
     #[test]

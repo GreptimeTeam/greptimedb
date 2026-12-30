@@ -14,10 +14,8 @@
 
 //! A cache for whole immutable data files on one local directory.
 //!
-//! It serves the data objects of the read path: a Parquet data file and every part of a Narthex
-//! samples or series index artifact, all in one budget. A `FileType::Puffin` index is not a data
-//! object, so a write of one fails with [`LocalFileError::UnsupportedType`] before a byte is
-//! staged. The cache keeps the write cache's layout: staged bytes live under `<root>/tmp/` and
+//! Parquet, versioned Puffin and Narthex parts share one budget.
+//! Staged bytes live under `<root>/tmp/` and
 //! published files under `<root>/cache/object/write/<region>.<file>.<type>`. A published file name
 //! is reversible, so [`LocalFileCache::new`] rebuilds the index from names and file lengths without
 //! reading any file content. The cache owns its directory: it refuses a second instance on the same
@@ -29,8 +27,9 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -41,6 +40,7 @@ use common_macro::stack_trace_debug;
 use common_runtime::runtime::RuntimeTrait;
 use common_telemetry::{info, warn};
 use futures::Stream;
+use moka::notification::RemovalCause;
 use object_store::{ATOMIC_WRITE_DIR, ErrorKind, ObjectStore};
 use snafu::{Location, OptionExt, ResultExt, Snafu};
 use tokio::sync::oneshot;
@@ -104,6 +104,38 @@ impl Debug for LocalFileCacheOptions {
     }
 }
 
+/// One generation leaving the index.
+///
+/// Age and hits are measured from publication or recovery to eviction, even when a reader still
+/// pins the file after the eviction.
+#[derive(Debug, Clone, Copy)]
+pub struct LocalFileEviction {
+    /// Key of the file whose index entry left.
+    pub key: FileCacheKey,
+    /// Object size in bytes that the generation charged.
+    pub size: u64,
+    /// Why the index dropped the entry.
+    pub cause: LocalFileEvictionCause,
+    /// Time from publication or recovery until eviction.
+    pub age: Duration,
+    /// Cache lookups recorded through [`LocalFileReader::record_hit`] before eviction.
+    ///
+    /// Opening and reading a file does not count by itself: a caller that never calls
+    /// `record_hit`, including one that only probes the cache, reports zero hits.
+    pub hits: u64,
+}
+
+/// Why an indexed file was removed. Replacing an index entry does not emit an eviction event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalFileEvictionCause {
+    /// The index exceeded its capacity and dropped the least recently used generation.
+    Capacity,
+    /// The entry expired after the configured idle time without a lookup.
+    Expired,
+    /// The entry was removed by an explicit index removal rather than by policy.
+    Explicit,
+}
+
 /// Disk accounting transitions of one cache instance.
 ///
 /// The calls describe the files of one instance for as long as it lives: a file reports
@@ -123,6 +155,9 @@ pub trait LocalFileCacheObserver: Send + Sync + 'static {
 
     /// The bytes of `key` left the disk.
     fn released(&self, key: FileCacheKey, size: u64);
+
+    /// The index dropped an entry. Disk release may occur much later.
+    fn evicted(&self, _event: LocalFileEviction) {}
 }
 
 /// Point-in-time usage of one [`LocalFileCache`].
@@ -147,11 +182,14 @@ pub struct LocalFileUsage {
 /// A cache of whole immutable data files over one local directory.
 ///
 /// Files are keyed by [`FileCacheKey`] alone: the physical region, the file id and the file type,
-/// which together identify one immutable object. A Parquet data file and each part of a Narthex
-/// samples or series index artifact are served; a Puffin index is rejected, and the bytes on disk
-/// are exactly the object bytes, so a file written here reads as the object it came from.
+/// which together identify one immutable object. The file type includes the
+/// Puffin version or the Narthex part number where applicable.
 ///
 /// Clones share the index, the disk budget and the directory lock.
+///
+/// Before downgrading to a data-only cache, stop the server and use a fresh directory or
+/// clear only its dedicated cache directory. Older versions ignore Puffin files during
+/// recovery, so they cannot account for or evict those files.
 #[derive(Clone, Debug)]
 pub struct LocalFileCache {
     inner: Arc<LocalCacheInner>,
@@ -253,7 +291,7 @@ impl LocalFileCache {
                 let state = Arc::new(ReaderState {
                     file,
                     size: len,
-                    _pin: handle_pin,
+                    pin: handle_pin,
                     _cache: inner,
                     #[cfg(test)]
                     gate: Mutex::new(None),
@@ -278,8 +316,7 @@ impl LocalFileCache {
     /// The returned writer owns the name until it publishes, discards or is dropped. An evicted
     /// file that a reader still holds releases its name immediately and keeps charging its bytes.
     ///
-    /// A key of a `FileType::Puffin` index, which is not a data object, fails with
-    /// [`LocalFileError::UnsupportedType`]. A key whose file exists, is being written, or is being
+    /// A key whose file exists, is being written, or is being
     /// invalidated fails with [`LocalFileError::Exists`], and a size hint the cache cannot hold
     /// fails with [`LocalFileError::TooLarge`].
     pub async fn writer(
@@ -424,7 +461,7 @@ async fn initialize(
             .context(StoreSnafu)?
     };
     let ledger = Arc::new(LocalLedger::new(options.observer, directory.clone()));
-    let cache = FileCache::new_data_only(store, options.capacity, options.ttl, ledger.clone());
+    let cache = FileCache::new_shared_budget(store, options.capacity, options.ttl, ledger.clone());
     cache.recover_files().await.context(StoreSnafu)?;
 
     let inner = Arc::new(LocalCacheInner {
@@ -711,7 +748,7 @@ struct ReaderState {
     file: File,
     size: u64,
     /// Keeps the generation charged, and its directory locked, while the handle is open.
-    _pin: LeasePin,
+    pin: LeasePin,
     _cache: Arc<LocalCacheInner>,
     /// Parks the next read inside its blocking task so a test can abandon it.
     #[cfg(test)]
@@ -811,6 +848,13 @@ pub struct LocalFileReader {
 }
 
 impl LocalFileReader {
+    /// Counts one cache lookup, independent of the number of slices or chunks.
+    /// A probe for a duplicate write must not count as a read. A generation evicted without any
+    /// call reports zero [`LocalFileEviction::hits`].
+    pub fn record_hit(&self) {
+        self.state.pin.lease().hits.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Length of the whole file.
     pub fn size(&self) -> u64 {
         self.state.size
@@ -1020,6 +1064,7 @@ struct LedgerState {
 enum LedgerEvent {
     Occupied(FileCacheKey, u64),
     Released(FileCacheKey, u64),
+    Evicted(LocalFileEviction),
 }
 
 /// One generation of a cached file.
@@ -1027,6 +1072,8 @@ struct Lease {
     key: FileCacheKey,
     size: u64,
     generation: u64,
+    inserted: Instant,
+    hits: AtomicU64,
     pins: Mutex<LeasePins>,
 }
 
@@ -1198,6 +1245,8 @@ impl LocalLedger {
                     key,
                     size,
                     generation,
+                    inserted: Instant::now(),
+                    hits: AtomicU64::new(0),
                     pins: Mutex::new(LeasePins::default()),
                 }),
             );
@@ -1207,14 +1256,6 @@ impl LocalLedger {
         };
         self.notify(LedgerEvent::Occupied(key, size));
         Some(generation)
-    }
-
-    /// Whether `generation` still owns `key`. A cache without a ledger owns every name.
-    fn owns(&self, key: FileCacheKey, generation: Option<u64>) -> bool {
-        let state = lock(&self.state);
-        state.leases.get(&key).is_some_and(|lease| {
-            generation.is_some_and(|generation| lease.generation == generation)
-        })
     }
 
     /// The file left the disk. The name is free; the bytes leave the budget with the last reader.
@@ -1326,6 +1367,7 @@ impl LocalLedger {
         match event {
             LedgerEvent::Occupied(key, size) => observer.occupied(key, size),
             LedgerEvent::Released(key, size) => observer.released(key, size),
+            LedgerEvent::Evicted(event) => observer.evicted(event),
         }
     }
 }
@@ -1336,8 +1378,31 @@ impl FileCacheLedger for LocalLedger {
         LocalLedger::occupied(self, key, size)
     }
 
-    fn owns(&self, key: FileCacheKey, generation: Option<u64>) -> bool {
-        LocalLedger::owns(self, key, generation)
+    fn evict(&self, key: FileCacheKey, generation: Option<u64>, cause: RemovalCause) -> bool {
+        let cause = match cause {
+            RemovalCause::Size => LocalFileEvictionCause::Capacity,
+            RemovalCause::Expired => LocalFileEvictionCause::Expired,
+            RemovalCause::Explicit => LocalFileEvictionCause::Explicit,
+            RemovalCause::Replaced => return false,
+        };
+        let event = {
+            let state = lock(&self.state);
+            let Some(lease) = state.leases.get(&key) else {
+                return false;
+            };
+            if Some(lease.generation) != generation {
+                return false;
+            }
+            LocalFileEviction {
+                key,
+                size: lease.size,
+                cause,
+                age: lease.inserted.elapsed(),
+                hits: lease.hits.load(Ordering::Relaxed),
+            }
+        };
+        self.notify(LedgerEvent::Evicted(event));
+        true
     }
 
     async fn remove_file(
@@ -2107,7 +2172,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn serves_every_data_object_and_rejects_a_puffin_index() {
+    async fn serves_data_and_versioned_puffin_indexes() {
         let dir = create_temp_dir("local-file-cache-types");
         let cache = open_cache(dir.path(), 1024 * 1024).await;
         for file_type in [
@@ -2121,14 +2186,12 @@ mod tests {
                 .unwrap();
         }
         for file_type in [FileType::Puffin(0), FileType::Puffin(42)] {
-            let object = key_of(9, file_type);
-            assert!(matches!(
-                cache.writer(object, None).await,
-                Err(LocalFileError::UnsupportedType { .. })
-            ));
+            write_file(&cache, key_of(9, file_type), b"index")
+                .await
+                .unwrap();
         }
         write_file(&cache, key(1, 9), b"parquet").await.unwrap();
-        assert_eq!(cache.usage().files, 5);
+        assert_eq!(cache.usage().files, 7);
     }
 
     #[tokio::test]
@@ -2159,10 +2222,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn recovery_indexes_every_part_and_ignores_a_puffin_index() {
+    async fn recovery_indexes_every_part_and_puffin_version() {
         let dir = create_temp_dir("local-file-cache-part-recovery");
         let objects = [
             (key(1, 31), &b"parquet"[..]),
+            (key_of(31, FileType::Puffin(0)), &b"original"[..]),
+            (key_of(31, FileType::Puffin(42)), &b"rebuilt"[..]),
             (key_of(31, FileType::Samples(0)), &b"tail"[..]),
             (key_of(31, FileType::Samples(1)), &b"more"[..]),
             (key_of(31, FileType::Series(0)), &b"catalog"[..]),
@@ -2173,14 +2238,9 @@ mod tests {
                 write_file(&cache, object, bytes).await.unwrap();
             }
         }
-        // A Puffin index that outlived the restart is not a data object.
-        let puffin = key_of(31, FileType::Puffin(0));
-        std::fs::write(path(dir.path(), puffin), b"index").unwrap();
-
         let cache = open_cache(dir.path(), 1024 * 1024).await;
 
         assert_eq!(cache.usage().files, objects.len() as u64);
-        assert!(path(dir.path(), puffin).exists());
         for (object, bytes) in objects {
             let mut reader = cache.open(object).await.unwrap().unwrap();
             assert_eq!(
@@ -2301,12 +2361,14 @@ mod tests {
     #[tokio::test]
     async fn expires_an_idle_file_and_releases_its_bytes() {
         let dir = create_temp_dir("local-file-cache-ttl");
+        let recorder = Arc::new(Recorder::default());
+        let ttl = Duration::from_millis(100);
         let cache = LocalFileCache::new(
             dir.path(),
             LocalFileCacheOptions {
                 capacity: ReadableSize(1024 * 1024),
-                ttl: Some(Duration::from_millis(100)),
-                observer: None,
+                ttl: Some(ttl),
+                observer: Some(recorder.clone()),
             },
         )
         .await
@@ -2319,6 +2381,15 @@ mod tests {
         assert!(!path(dir.path(), object).exists());
         assert!(cache.open(object).await.unwrap().is_none());
         assert_eq!(cache.usage().files, 0);
+
+        let evictions = recorder.evictions.lock().unwrap().clone();
+        assert_eq!(evictions.len(), 1);
+        let event = evictions[0];
+        assert_eq!(
+            (event.key, event.cause, event.size, event.hits),
+            (object, LocalFileEvictionCause::Expired, 4, 0)
+        );
+        assert!(event.age >= ttl, "{:?}", event.age);
     }
 
     #[tokio::test]
@@ -2418,6 +2489,7 @@ mod tests {
 
     #[derive(Default)]
     struct Recorder {
+        evictions: Mutex<Vec<LocalFileEviction>>,
         events: Mutex<Vec<String>>,
     }
 
@@ -2428,6 +2500,10 @@ mod tests {
     }
 
     impl LocalFileCacheObserver for Recorder {
+        fn evicted(&self, event: LocalFileEviction) {
+            self.evictions.lock().unwrap().push(event);
+        }
+
         fn occupied(&self, key: FileCacheKey, size: u64) {
             self.record(format!("occupied {} {size}", key.file_id));
         }
@@ -2555,6 +2631,7 @@ mod tests {
         writer.write(Bytes::from(vec![1; 400])).await.unwrap();
         writer.commit(400).await.unwrap();
         let mut reader = cache.open(first).await.unwrap().unwrap();
+        reader.record_hit();
         write_file(&cache, key(1, 2), &[2; 400]).await.unwrap();
         write_file(&cache, key(1, 3), &[3; 400]).await.unwrap();
 
@@ -2563,11 +2640,75 @@ mod tests {
         assert_eq!(events.len(), 3, "{events:?}");
         assert!(events.iter().all(|event| event.starts_with("occupied")));
 
+        wait_until(|| !recorder.evictions.lock().unwrap().is_empty()).await;
+        let evictions = recorder.evictions.lock().unwrap().clone();
+        assert_eq!(evictions.len(), 1);
+        let event = evictions[0];
+        assert_eq!(
+            (event.key, event.cause, event.size, event.hits),
+            (first, LocalFileEvictionCause::Capacity, 400, 1)
+        );
+
         // The evicted generation is released only after its reader closes.
         assert_eq!(reader.read_range(0..1).await.unwrap().as_ref(), &[1]);
         drop(reader);
         wait_until(|| recorder.events.lock().unwrap().len() == 4).await;
         let events = recorder.events.lock().unwrap().clone();
         assert_eq!(events[3], format!("released {} 400", first.file_id));
+    }
+
+    #[tokio::test]
+    async fn reports_explicit_evictions_with_zero_and_multiple_hits() {
+        let dir = create_temp_dir("local-file-cache-evict-explicit");
+        let recorder = Arc::new(Recorder::default());
+        let cache = LocalFileCache::new(
+            dir.path(),
+            LocalFileCacheOptions {
+                capacity: ReadableSize(1024 * 1024),
+                ttl: None,
+                observer: Some(recorder.clone()),
+            },
+        )
+        .await
+        .unwrap();
+        let unrecorded = key(1, 1);
+        let recorded = key(1, 2);
+        write_file(&cache, unrecorded, b"zero").await.unwrap();
+        write_file(&cache, recorded, b"three").await.unwrap();
+
+        // Opening and reading does not count as a hit; only `record_hit` does.
+        let mut reader = cache.open(unrecorded).await.unwrap().unwrap();
+        assert_eq!(reader.read_range(0..1).await.unwrap().as_ref(), b"z");
+        drop(reader);
+        let reader = cache.open(recorded).await.unwrap().unwrap();
+        for _ in 0..3 {
+            reader.record_hit();
+        }
+        drop(reader);
+
+        for object in [unrecorded, recorded] {
+            let pin = cache.inner.ledger.pin(object).unwrap();
+            cache.invalidate_generation(object, &pin).await;
+        }
+
+        wait_until(|| recorder.evictions.lock().unwrap().len() == 2).await;
+        let evictions = recorder.evictions.lock().unwrap().clone();
+        let zero = *evictions
+            .iter()
+            .find(|event| event.key == unrecorded)
+            .expect("an eviction event for the unrecorded file");
+        assert_eq!(
+            (zero.cause, zero.size, zero.hits),
+            (LocalFileEvictionCause::Explicit, 4, 0)
+        );
+        let multiple = *evictions
+            .iter()
+            .find(|event| event.key == recorded)
+            .expect("an eviction event for the recorded file");
+        assert_eq!(
+            (multiple.cause, multiple.size, multiple.hits),
+            (LocalFileEvictionCause::Explicit, 5, 3)
+        );
+        wait_until(|| cache.usage().files == 0).await;
     }
 }

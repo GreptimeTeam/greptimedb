@@ -99,8 +99,8 @@ use crate::sst::parquet::reader::MetadataCacheMetrics;
 use file_cache::IndexKey;
 pub use file_cache::{FileType, IndexKey as FileCacheKey};
 pub use local::{
-    LocalFileCache, LocalFileCacheObserver, LocalFileCacheOptions, LocalFileError, LocalFileReader,
-    LocalFileUsage, LocalFileWriter,
+    LocalFileCache, LocalFileCacheObserver, LocalFileCacheOptions, LocalFileError,
+    LocalFileEviction, LocalFileEvictionCause, LocalFileReader, LocalFileUsage, LocalFileWriter,
 };
 
 /// Finds a typed shared error through the range-reader I/O wrappers.
@@ -780,6 +780,16 @@ impl CacheStrategy {
         matches!(self, Self::EnableAll(_))
     }
 
+    /// Index appliers schedule a whole-file download before opening the reader.
+    /// Let read-through own that fill to avoid a competing download from storage.
+    pub(crate) fn download_index_on_miss(&self) -> bool {
+        #[cfg(feature = "enterprise")]
+        if self.read_through().is_some() {
+            return false;
+        }
+        self.download_on_miss()
+    }
+
     /// Returns the shared cache of immutable objects, if reads may use it.
     ///
     /// Every enabled strategy keeps it: queries and compaction read the same
@@ -788,11 +798,24 @@ impl CacheStrategy {
     #[cfg(feature = "enterprise")]
     pub(crate) fn remote_cache(&self) -> Option<&RemoteCacheRef> {
         match self {
-            CacheStrategy::EnableAll(cache_manager)
-            | CacheStrategy::Compaction(cache_manager)
-            | CacheStrategy::BulkOnce(cache_manager) => cache_manager.remote_cache(),
+            CacheStrategy::EnableAll(manager) => {
+                let cache = manager.remote_cache()?;
+                Some(cache.read_through().unwrap_or(cache))
+            }
+            CacheStrategy::Compaction(cache_manager) | CacheStrategy::BulkOnce(cache_manager) => {
+                cache_manager.remote_cache()
+            }
             CacheStrategy::Disabled => None,
         }
+    }
+
+    /// Only query reads of published objects may populate the shared cache.
+    #[cfg(feature = "enterprise")]
+    pub(crate) fn read_through(&self) -> Option<&RemoteCacheRef> {
+        let Self::EnableAll(manager) = self else {
+            return None;
+        };
+        manager.remote_cache()?.read_through()
     }
 
     /// Returns the runtime for CPU-bound SST metadata work for this request.

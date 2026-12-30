@@ -23,11 +23,13 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use common_error::ext::BoxedError;
 use common_time::Timestamp;
 use futures::stream::BoxStream;
 use store_api::storage::RegionId;
 
 use crate::cache::columnar::SliceKind;
+pub use crate::cache::remote_write::RemoteSstBypass;
 pub use crate::cache::window::route_window_start;
 use crate::sst::file::FileMeta;
 
@@ -98,7 +100,7 @@ pub enum WriteFrame {
 pub type BoxWriteFrameStream = BoxStream<'static, WriteFrame>;
 
 /// Stream of bytes returned by [RemoteCache::get_stream].
-pub type BoxBytesStream = BoxStream<'static, Bytes>;
+pub type BoxBytesStream = BoxStream<'static, Result<Bytes, BoxedError>>;
 
 /// Optional shared cache.
 ///
@@ -106,6 +108,12 @@ pub type BoxBytesStream = BoxStream<'static, Bytes>;
 /// dropping a write stream falls back to the object store.
 #[async_trait::async_trait]
 pub trait RemoteCache: Send + Sync + 'static {
+    /// Optional view for ordinary queries that allows server-side fills.
+    /// Compaction, one-off scans and writes keep the original cache-only handle.
+    fn read_through(&self) -> Option<&RemoteCacheRef> {
+        None
+    }
+
     /// Reads one slice.
     async fn get(&self, obj: &CacheObject<'_>, slice: &CacheSlice) -> Option<Bytes>;
 
@@ -121,7 +129,13 @@ pub trait RemoteCache: Send + Sync + 'static {
         prefetch: &[CacheSlice],
     ) -> Vec<Option<Bytes>>;
 
-    /// Reads one slice as a stream, for ranges too large for one response.
+    /// Reads a slice as a stream of non-empty chunks.
+    ///
+    /// Returns `None` on a cache miss or failure to open the stream.
+    /// On a hit, the chunks form a contiguous prefix of the requested slice.
+    /// An empty slice yields no chunks. Clean EOF means the entire slice was
+    /// delivered, even when the object size is unknown. Otherwise the stream
+    /// must yield an `Err` and terminate. All preceding chunks remain valid.
     async fn get_stream(&self, obj: &CacheObject<'_>, slice: &CacheSlice)
     -> Option<BoxBytesStream>;
 
@@ -237,6 +251,25 @@ pub struct RemoteReadTarget {
     pub cache: RemoteCacheRef,
     /// Identity of the object.
     pub object: RemoteObjectInfo,
+}
+
+impl RemoteReadTarget {
+    /// The Puffin reader has already converted blob offsets to file offsets.
+    pub(crate) async fn read_index_ranges(&self, ranges: &[Range<u64>]) -> Vec<Option<Bytes>> {
+        let pieces = ranges
+            .iter()
+            .map(|range| (SliceKind::Index, range.clone()))
+            .collect::<Vec<_>>();
+        read_slices(&self.cache, &self.object, &pieces).await
+    }
+
+    /// A Parquet tail range may contain both footer and offset index bytes.
+    pub(crate) async fn read_metadata_range(&self, range: Range<u64>) -> Option<Bytes> {
+        read_slices(&self.cache, &self.object, &[(SliceKind::Metadata, range)])
+            .await
+            .pop()
+            .flatten()
+    }
 }
 
 impl fmt::Debug for RemoteReadTarget {
@@ -355,7 +388,7 @@ pub(crate) async fn read_data_ranges(
     read_slices(cache, object, &pieces).await
 }
 
-/// Reads classified byte ranges of one Narthex part through the shared cache.
+/// Reads classified byte ranges of one physical object through the shared cache.
 ///
 /// Returns one slot per piece, in request order: `Some` when the cache answered
 /// with the exact number of bytes, `None` when the caller must read that piece
@@ -409,6 +442,7 @@ fn slice(kind: SliceKind, range: Range<u64>) -> CacheSlice {
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
+    use futures::StreamExt;
     use store_api::storage::RegionId;
 
     use super::*;
@@ -479,6 +513,24 @@ mod tests {
                 CacheSlice::Metadata(Some(4..20)),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn test_get_stream() {
+        let cache = InMemoryRemoteCache::default();
+        let object = test_remote_object("p", 4);
+        let obj = object.object();
+        let slice = CacheSlice::Data(Some(1..3));
+        assert!(cache.get_stream(&obj, &slice).await.is_none());
+
+        cache.insert(&object, Bytes::from_static(b"abcd"));
+        let mut stream = cache.get_stream(&obj, &slice).await.unwrap();
+        assert_eq!(stream.next().await.unwrap().unwrap(), &b"bc"[..]);
+        assert!(stream.next().await.is_none());
+
+        let empty = CacheSlice::Data(Some(2..2));
+        let mut stream = cache.get_stream(&obj, &empty).await.unwrap();
+        assert!(stream.next().await.is_none());
     }
 
     #[tokio::test]

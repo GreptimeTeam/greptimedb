@@ -112,16 +112,21 @@ pending. DDL cancellation retains its existing scheduling fence and priority.
 
 - **Remote cache** (`cache/remote_cache.rs`, compiled with the `enterprise`
   feature only): a plugin may install a `RemoteCacheRef`. Scans read Parquet
-  data ranges and Narthex part ranges from it after local write-cache misses,
-  each range-read batch querying the cache once per physical object, and fall
-  back to the object store for remaining misses. With shared reads, the first
-  batch that misses both caches on all non-empty ranges triggers an eligible
+  footer, offset index and data ranges, Narthex part ranges and Puffin indexes
+  after local misses, querying the cache once per physical object per range-read
+  batch and falling back to the object store. Only the Puffin version published
+  in the scan snapshot is eligible. Apply the scan policy before building index
+  appliers: ordinary queries may opt into read-through, while `BulkOnce` and
+  compaction use the cache-only handle. With shared reads, the first
+  data batch that misses both caches on all non-empty ranges triggers an eligible
   whole-file refill once per scan. Narthex uses absolute part offsets and the
   logical file's inclusive time upper bound for routing. A normal or pre-encoded
   Parquet flush shares files ending in the natural window captured at flush
   start, and Narthex flush, series-index merge, and frontend ingestion share
   parts in the natural TWCS window captured at write start; tail replay does not
-  share. Staged writes mirror the upload, never the local close, and each
+  share. Direct Parquet ingestion uses the input's inclusive upper bound and
+  checks the completed file against that window before publishing.
+  Staged writes mirror the upload, never the local close, and each
   Narthex part needs an accepted upload, matching final file window, and
   matching byte count before `Finish`. Samples and Parquet compaction require a
   picker-authorized window:
@@ -146,7 +151,7 @@ pending. DDL cancellation retains its existing scheduling fence and priority.
   cover every live reader and the initialization cleanup. A `Lease` must cover the open
   descriptor and each blocking read that still uses it. An invalidation holds the name
   reservation until its file and index entry are gone, so no replacement is published in
-  between.
+  between. See `LocalFileCache` for rollback to data-only versions.
 - **Manifest format** (`manifest/action.rs`): affects crash recovery and
   follower replay. `FileMeta::indexes` identifies whole columns and JSON paths.
   A missing `json_path` denotes a whole-column index. Keep it backward compatible.

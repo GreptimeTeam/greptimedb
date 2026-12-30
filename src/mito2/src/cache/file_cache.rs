@@ -91,8 +91,8 @@ struct FileCacheInner {
     downloads: Arc<Mutex<HashSet<IndexKey>>>,
     /// Exact disk accounting, present only for a cache that owns its directory.
     ledger: Option<Arc<dyn FileCacheLedger>>,
-    /// Whether the cache serves whole Parquet files only.
-    data_only: bool,
+    /// Whether all object types use one eviction budget.
+    shared_budget: bool,
 }
 
 /// Keeps a download registered until it finishes or is cancelled.
@@ -174,18 +174,11 @@ impl FileCacheIndex {
 impl FileCacheInner {
     /// Returns the memory index that holds `file_type`.
     ///
-    /// A data-only cache serves every data object it admits - a Parquet data file and each part
-    /// of a Narthex samples or series index artifact - from the one budget it was created with, so
-    /// they evict each other. The write cache keeps its own split, where a series index shares the
-    /// Puffin pool.
+    /// The standalone cache shares one budget across all immutable objects.
+    /// DN write caches keep separate data and index budgets.
     fn index(&self, file_type: FileType) -> &FileCacheIndex {
-        if self.data_only {
-            return match file_type {
-                FileType::Puffin(_) => &self.puffin_index,
-                FileType::Parquet | FileType::Samples(_) | FileType::Series(_) => {
-                    &self.parquet_index
-                }
-            };
+        if self.shared_budget {
+            return &self.parquet_index;
         }
         match file_type {
             FileType::Parquet | FileType::Samples(_) => &self.parquet_index,
@@ -227,12 +220,8 @@ impl FileCacheInner {
             let Some(key) = parse_index_key(entry.name()) else {
                 continue;
             };
-            if self.data_only && !key.file_type.is_data_object() {
-                warn!("Ignoring the cached file {} in a data-only cache", key);
-                continue;
-            }
             // A non-canonical spelling names another path than the one reads and deletes use.
-            if self.data_only && entry.name() != key.to_string() {
+            if self.shared_budget && entry.name() != key.to_string() {
                 warn!(
                     "Ignoring the non-canonical cache file name {}",
                     entry.name()
@@ -267,7 +256,7 @@ impl FileCacheInner {
                 continue;
             }
             let file_size = metadata.content_length();
-            if self.data_only && file_size == 0 {
+            if self.shared_budget && file_size == 0 {
                 // A zero-length file serves no range and would hold its name forever.
                 if let Err(error) = self.local_store.delete(entry.path()).await {
                     warn!(error; "Failed to remove the empty cached file {}", entry.path());
@@ -472,8 +461,9 @@ pub(crate) trait FileCacheLedger: std::fmt::Debug + Send + Sync {
     /// Charges a file that is entering the index and returns the generation that owns its name.
     fn occupied(&self, key: IndexKey, size: u64) -> Option<u64>;
 
-    /// Whether `generation` still owns the name of `key`.
-    fn owns(&self, key: IndexKey, generation: Option<u64>) -> bool;
+    /// Reports eviction only if this generation still owns the name.
+    /// A stale callback must never remove a newer file.
+    fn evict(&self, key: IndexKey, generation: Option<u64>, cause: RemovalCause) -> bool;
 
     /// Removes the file of one generation, keeping the directory until the removal ends.
     async fn remove_file(
@@ -578,7 +568,7 @@ impl FileCache {
             puffin_index,
             downloads: Arc::new(Mutex::new(HashSet::new())),
             ledger: None,
-            data_only: false,
+            shared_budget: false,
         });
 
         // Only create channel and spawn worker if background download is enabled
@@ -632,12 +622,9 @@ impl FileCache {
 
     /// Creates a cache that serves whole data files and owns an independent directory.
     ///
-    /// It admits the immutable objects of the read path - a Parquet data file and each part of a
-    /// Narthex samples or series index artifact - and holds them in one budget, so a part competes
-    /// for capacity with a Parquet file. A Puffin index has no capacity here, so a write of one is
-    /// rejected before a byte is staged. Background downloads stay out of this instance. The byte
-    /// gauge of the shared cache still follows the insertions and evictions here.
-    pub(crate) fn new_data_only(
+    /// All file types compete for one capacity. Background downloads are managed
+    /// by the cache server, which owns admission and publication.
+    pub(crate) fn new_shared_budget(
         local_store: ObjectStore,
         capacity: ReadableSize,
         ttl: Option<Duration>,
@@ -660,7 +647,7 @@ impl FileCache {
             &CACHE_BYTES,
         );
         info!(
-            "Initializing a data-only file cache with capacity {}",
+            "Initializing a shared-budget file cache with capacity {}",
             capacity
         );
         FileCache {
@@ -670,7 +657,7 @@ impl FileCache {
                 puffin_index,
                 downloads: Arc::new(Mutex::new(HashSet::new())),
                 ledger: Some(ledger),
-                data_only: true,
+                shared_budget: true,
             }),
             download_task_tx: None,
         }
@@ -717,7 +704,7 @@ impl FileCache {
                     // A stale entry can outlive its file: the name already belongs to a newer
                     // generation, whose own charge and deletion cover that path.
                     if let Some(ledger) = ledger.as_deref()
-                        && !ledger.owns(*key, value.generation)
+                        && !ledger.evict(*key, value.generation, cause)
                     {
                         return;
                     }
@@ -754,9 +741,6 @@ impl FileCache {
 
     /// Returns whether this cache serves files of `file_type`.
     pub(crate) fn is_file_type_enabled(&self, file_type: FileType) -> bool {
-        if self.inner.data_only {
-            return file_type.is_data_object();
-        }
         self.inner
             .index(file_type)
             .cache
@@ -1372,15 +1356,6 @@ impl fmt::Display for FileType {
 }
 
 impl FileType {
-    /// Whether this file type is a whole immutable data object of the read path.
-    ///
-    /// A data-only cache serves exactly these: Parquet data files and every part of a Narthex
-    /// samples or series index artifact. A Puffin index is a sidecar of a Parquet file, not a data
-    /// object, so it never enters one.
-    fn is_data_object(&self) -> bool {
-        matches!(self, Self::Parquet | Self::Samples(_) | Self::Series(_))
-    }
-
     /// Parses the file type from string.
     pub(crate) fn parse(s: &str) -> Option<FileType> {
         if let Some(part) = s.strip_suffix(".series") {

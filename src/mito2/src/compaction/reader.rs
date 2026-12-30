@@ -215,10 +215,14 @@ impl CompactionSstReaderBuilder<'_> {
         let file_path =
             file_handle.file_path(self.sst_layer.table_dir(), self.sst_layer.path_type());
         let file_size = file_handle.meta_ref().file_size;
-        let metadata = self
+        let reader = self
             .sst_layer
             .read_sst(file_handle.clone())
-            .cache(CacheStrategy::Compaction(self.cache.clone()))
+            .compaction(true)
+            .cache(CacheStrategy::Compaction(self.cache.clone()));
+        #[cfg(feature = "enterprise")]
+        let reader = reader.remote_read(self.remote_read.clone());
+        let metadata = reader
             .read_parquet_metadata(
                 &file_path,
                 file_size,

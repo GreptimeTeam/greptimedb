@@ -28,6 +28,8 @@ use puffin::puffin_manager::{BlobGuard, PuffinManager, PuffinReader};
 use snafu::ResultExt;
 
 use crate::access_layer::FilePathProvider;
+#[cfg(feature = "enterprise")]
+use crate::cache::remote_cache::{ObjectKind, RemoteCacheRef, RemoteReadContext, RemoteReadTarget};
 use crate::error::{PuffinInitStagerSnafu, PuffinPurgeStagerSnafu, Result};
 use crate::metrics::{
     INDEX_PUFFIN_FLUSH_OP_TOTAL, INDEX_PUFFIN_READ_BYTES_TOTAL, INDEX_PUFFIN_READ_OP_TOTAL,
@@ -35,6 +37,8 @@ use crate::metrics::{
 };
 use crate::sst::file::RegionIndexId;
 use crate::sst::index::store::{self, IndexObjectWriter, IndexWriteBuffer, InstrumentedStore};
+#[cfg(feature = "enterprise")]
+use crate::sst::version::SstVersionRef;
 
 type InstrumentedRangeReader = store::InstrumentedRangeReader<'static>;
 type InstrumentedAsyncWrite = store::InstrumentedAsyncWrite<'static, IndexObjectWriter>;
@@ -98,9 +102,33 @@ pub struct PuffinManagerFactory {
 
     write_buffer: IndexWriteBuffer,
     backend_scopes: Arc<BackendScopes>,
+    #[cfg(feature = "enterprise")]
+    query: Option<Arc<PublishedIndexes>>,
+}
+
+#[cfg(feature = "enterprise")]
+struct PublishedIndexes {
+    cache: RemoteCacheRef,
+    context: RemoteReadContext,
+    snapshot: SstVersionRef,
 }
 
 impl PuffinManagerFactory {
+    #[cfg(feature = "enterprise")]
+    pub(crate) fn with_remote_cache(
+        mut self,
+        cache: RemoteCacheRef,
+        context: RemoteReadContext,
+        snapshot: SstVersionRef,
+    ) -> Self {
+        self.query = Some(Arc::new(PublishedIndexes {
+            cache,
+            context,
+            snapshot,
+        }));
+        self
+    }
+
     /// Creates a new `PuffinManagerFactory` instance.
     pub async fn new(
         aux_path: impl AsRef<Path>,
@@ -121,6 +149,8 @@ impl PuffinManagerFactory {
             stager: Arc::new(stager),
             write_buffer: write_buffer_size.into(),
             backend_scopes: Arc::default(),
+            #[cfg(feature = "enterprise")]
+            query: None,
         })
     }
 
@@ -134,6 +164,11 @@ impl PuffinManagerFactory {
         let store = InstrumentedStore::new(store).with_write_buffer(self.write_buffer);
         let puffin_file_accessor =
             ObjectStorePuffinFileAccessor::new(store, Arc::new(path_provider), scope);
+        #[cfg(feature = "enterprise")]
+        let puffin_file_accessor = ObjectStorePuffinFileAccessor {
+            query: self.query.clone(),
+            ..puffin_file_accessor
+        };
         SstPuffinManager::new(self.stager.clone(), puffin_file_accessor)
     }
 
@@ -154,6 +189,8 @@ impl PuffinManagerFactory {
             path_provider: Arc::new(path_provider),
             cache_path_provider: origin.cache_path_provider.clone(),
             cache_scope: origin.cache_scope.clone(),
+            #[cfg(feature = "enterprise")]
+            query: None,
         };
         SstPuffinManager::new(self.stager.clone(), accessor)
     }
@@ -195,6 +232,8 @@ pub struct ObjectStorePuffinFileAccessor {
     path_provider: Arc<dyn FilePathProvider>,
     cache_path_provider: Arc<dyn FilePathProvider>,
     cache_scope: Arc<PuffinStorageScope>,
+    #[cfg(feature = "enterprise")]
+    query: Option<Arc<PublishedIndexes>>,
 }
 
 impl ObjectStorePuffinFileAccessor {
@@ -208,6 +247,8 @@ impl ObjectStorePuffinFileAccessor {
             cache_path_provider: path_provider.clone(),
             path_provider,
             cache_scope,
+            #[cfg(feature = "enterprise")]
+            query: None,
         }
     }
 
@@ -235,7 +276,8 @@ impl PuffinFileAccessor for ObjectStorePuffinFileAccessor {
         let file_path = self
             .path_provider
             .build_index_file_path_with_version(*handle);
-        self.object_store
+        let reader = self
+            .object_store
             .range_reader(
                 &file_path,
                 &INDEX_PUFFIN_READ_BYTES_TOTAL,
@@ -243,7 +285,22 @@ impl PuffinFileAccessor for ObjectStorePuffinFileAccessor {
             )
             .await
             .map_err(BoxedError::new)
-            .context(puffin_error::ExternalSnafu)
+            .context(puffin_error::ExternalSnafu)?;
+        #[cfg(feature = "enterprise")]
+        if let Some(query) = &self.query
+            && let Some(meta) = query.snapshot.published_index(*handle)
+        {
+            return Ok(reader.with_remote_index(RemoteReadTarget {
+                cache: query.cache.clone(),
+                object: query.context.object_for(
+                    meta,
+                    file_path,
+                    meta.index_file_size,
+                    ObjectKind::Puffin,
+                ),
+            }));
+        }
+        Ok(reader)
     }
 
     async fn writer(&self, handle: &RegionIndexId) -> PuffinResult<Self::Writer> {
@@ -409,6 +466,80 @@ mod tests {
                 .await
                 .unwrap()
         ));
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[tokio::test]
+    async fn test_remote_cache_reads_only_published_index_and_cached_replica_bypasses_it() {
+        use common_time::Timestamp;
+        use puffin::puffin_manager::file_accessor::PuffinFileAccessor;
+        use store_api::region_request::PathType;
+
+        use crate::access_layer::RegionFilePathFactory;
+        use crate::cache::remote_cache::{ObjectKind, RemoteReadContext};
+        use crate::cache::test_util::InMemoryRemoteCache;
+        use crate::sst::file::{FileMeta, IndexType};
+        use crate::sst::version::SstVersion;
+        use crate::test_util::memtable_util::metadata_for_test;
+        use crate::test_util::new_noop_file_purger;
+
+        let (_dir, factory) = PuffinManagerFactory::new_for_test_async("test_remote_index_").await;
+        let metadata = metadata_for_test();
+        let region_id = metadata.region_id;
+        let file_id = RegionFileId::new(region_id, FileId::random());
+        let old_id = RegionIndexId::new(file_id, 0);
+        let new_id = RegionIndexId::new(file_id, 1);
+        let paths = RegionFilePathFactory::new("table".to_string(), PathType::Bare);
+        let old_path = paths.build_index_file_path_with_version(old_id);
+        let new_path = paths.build_index_file_path_with_version(new_id);
+        let store = ObjectStore::new(Memory::default()).unwrap();
+        store.write(&old_path, "old").await.unwrap();
+        store.write(&new_path, "new").await.unwrap();
+
+        let mut meta = FileMeta {
+            region_id,
+            file_id: file_id.file_id(),
+            time_range: (Timestamp::new_second(0), Timestamp::new_second(60)),
+            index_file_size: 3,
+            index_version: 1,
+            ..Default::default()
+        };
+        meta.available_indexes.push(IndexType::InvertedIndex);
+        let mut snapshot = SstVersion::new(metadata);
+        snapshot.add_files(new_noop_file_purger(), [meta.clone()].into_iter());
+
+        let context = RemoteReadContext {
+            storage_name: None,
+            time_window_size: Some(60),
+            logical_region_id: Some(region_id),
+        };
+        let cache = Arc::new(InMemoryRemoteCache::default());
+        cache.insert(
+            &context.object_for(&meta, new_path.clone(), 3, ObjectKind::Puffin),
+            bytes::Bytes::from_static(b"hit"),
+        );
+        let factory = factory.with_remote_cache(cache.clone(), context, Arc::new(snapshot));
+        let manager = factory.build(store, paths);
+
+        let reader = manager.file_accessor().reader(&new_id).await.unwrap();
+        assert_eq!(&*reader.read(0..3).await.unwrap(), b"hit");
+        let published_queries = cache.queries();
+        assert_eq!(published_queries.len(), 1);
+        assert_eq!(published_queries[0].path, new_path);
+        assert_eq!(published_queries[0].object_kind, ObjectKind::Puffin);
+
+        let reader = manager.file_accessor().reader(&old_id).await.unwrap();
+        assert_eq!(&*reader.read(0..3).await.unwrap(), b"old");
+        assert_eq!(cache.queries(), published_queries);
+
+        let local_paths = RegionFilePathFactory::new("cached".to_string(), PathType::Bare);
+        let local_path = local_paths.build_index_file_path_with_version(new_id);
+        let local = ObjectStore::new(Memory::default()).unwrap();
+        local.write(&local_path, "loc").await.unwrap();
+        let cached = factory.build_cached(&manager, local, local_paths);
+        let reader = cached.file_accessor().reader(&new_id).await.unwrap();
+        assert_eq!(&*reader.read(0..3).await.unwrap(), b"loc");
+        assert_eq!(cache.queries(), published_queries);
     }
 
     #[tokio::test]

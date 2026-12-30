@@ -318,6 +318,8 @@ pub(crate) struct TermDecision {
     time_id: ColumnId,
     terms: TermFormula,
     access_layer: AccessLayerRef,
+    #[cfg(feature = "enterprise")]
+    remote_read: Option<Arc<crate::cache::remote_cache::RemoteReadContext>>,
     cache_strategy: CacheStrategy,
     /// Files with a native index on the column; the others are never proven.
     files: Vec<FileHandle>,
@@ -364,6 +366,8 @@ impl TermDecision {
             time_id: metadata.time_index_column().column_id,
             terms,
             access_layer: input.access_layer.clone(),
+            #[cfg(feature = "enterprise")]
+            remote_read: input.remote_read.clone(),
             cache_strategy: input.cache_strategy.clone(),
             rows: files
                 .iter()
@@ -400,10 +404,13 @@ impl TermDecision {
             .get_or_init(|| async {
                 // A proven or narrowed file is read with a row selection, which
                 // loads the page index, so the footer read here brings it along.
-                let footer = self
+                let reader = self
                     .access_layer
                     .read_sst(file.clone())
-                    .cache(self.cache_strategy.clone())
+                    .cache(self.cache_strategy.clone());
+                #[cfg(feature = "enterprise")]
+                let reader = reader.remote_read(self.remote_read.clone());
+                let footer = reader
                     .page_index_policy(PageIndexPolicy::Optional)
                     .read_statistics_with_miss()
                     .await;
@@ -889,10 +896,7 @@ fn file_evidence(
 ) -> BoxFuture<'static, Result<bool, ()>> {
     let time_id = input.region_metadata().time_index_column().column_id;
     let append_mode = input.append_mode;
-    let reader = input
-        .access_layer
-        .read_sst(file.clone())
-        .cache(input.cache_strategy.clone());
+    let reader = input.parquet_reader(&file);
     async move {
         let sst = reader.read_statistics().await.map_err(|e| {
             debug!(

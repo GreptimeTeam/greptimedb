@@ -17,7 +17,7 @@
 use std::collections::HashMap;
 
 use store_api::metric_engine_consts::{
-    MEMTABLE_PARTITION_TREE_PRIMARY_KEY_ENCODING,
+    DEFAULT_DATA_REGION_COMPACTION_TIME_WINDOW, MEMTABLE_PARTITION_TREE_PRIMARY_KEY_ENCODING,
     METRIC_ENGINE_INDEX_SKIPPING_INDEX_FALSE_POSITIVE_RATE_OPTION,
     METRIC_ENGINE_INDEX_SKIPPING_INDEX_FALSE_POSITIVE_RATE_OPTION_DEFAULT,
     METRIC_ENGINE_INDEX_SKIPPING_INDEX_GRANULARITY_OPTION,
@@ -39,9 +39,6 @@ use crate::error::{Error, ParseRegionOptionsSnafu, Result};
 /// Therefore, compared to the default seg row count of 1024, by adjusting it to a smaller
 /// value and appropriately increasing the size of the index, it results in an improved indexing effect.
 const SEG_ROW_COUNT_FOR_DATA_REGION: u32 = 256;
-
-/// The default compaction time window for Parquet data regions.
-const DEFAULT_DATA_REGION_COMPACTION_TIME_WINDOW: &str = "1d";
 
 /// The default compaction time window for Narthex data regions. A Narthex merge writes one SST
 /// whatever its size, so the window bounds how much data one merge can rewrite.

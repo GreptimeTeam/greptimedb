@@ -30,9 +30,9 @@ use store_api::storage::RegionId;
 use tokio::sync::{Semaphore, SemaphorePermit, mpsc};
 use tokio_util::sync::CancellationToken;
 
-#[cfg(test)]
-use crate::cache::remote_cache::RemoteCacheRef;
-use crate::cache::remote_cache::{ObjectKind, RemoteObjectInfo, RemoteWriteContext, WriteFrame};
+use crate::cache::remote_cache::{
+    ObjectKind, RemoteCacheRef, RemoteObjectInfo, RemoteWriteContext, WriteFrame,
+};
 use crate::cache::window::align_window_start;
 
 /// One queue slot per producer write, even for a segmented columnar buffer.
@@ -118,11 +118,11 @@ impl Drop for StreamSettled {
 static RESIDENT_SAMPLES: Semaphore = Semaphore::const_new(512 * 1024 * 1024);
 
 /// Bytes streamed bypass writes may leave retained by the shared cache at once,
-/// across every concurrent flush and compaction.
+/// across every concurrent flush, compaction and direct ingestion.
 static STREAMED_WRITES: Semaphore = Semaphore::const_new(512 * 1024 * 1024);
 
 /// One bypass stream of one physical SST.
-pub(crate) struct RemoteSstBypass {
+pub struct RemoteSstBypass {
     state: Mutex<BypassState>,
     /// Bytes the receiver has not taken yet.
     pending: Arc<AtomicUsize>,
@@ -135,6 +135,29 @@ pub(crate) struct RemoteSstBypass {
 }
 
 impl RemoteSstBypass {
+    /// Streams a direct Parquet upload using the input's inclusive upper bound.
+    /// Call [Self::finish] only after the object store accepts the file. Dropping
+    /// the last handle before then cancels the copy, including on upload errors.
+    pub fn for_ingest(
+        cache: RemoteCacheRef,
+        storage_name: Option<String>,
+        region_id: RegionId,
+        path: String,
+        time_window_size: i64,
+        expected_end: Timestamp,
+    ) -> Option<Arc<Self>> {
+        let ctx = RemoteWriteContext {
+            cache,
+            storage_name,
+            logical_region_id: region_id,
+            cache_window_start: align_window_start(expected_end, time_window_size)?,
+            time_window_size,
+            max_pending_bytes: 2 * crate::sst::DEFAULT_WRITE_BUFFER_SIZE.as_bytes() as usize,
+            queue_capacity: crate::cache::remote_cache::DEFAULT_BYPASS_QUEUE_CAPACITY,
+        };
+        Some(Self::open(&ctx, path, region_id))
+    }
+
     /// Opens a bypass for the output at `path`.
     ///
     /// The object is registered under the authorized window; a file
@@ -287,7 +310,7 @@ impl RemoteSstBypass {
     ///
     /// The parallel Parquet writer hands over a whole encoded row group before
     /// upload chunking, so each group must fit the byte budget on its own.
-    pub(crate) fn write(&self, bytes: &Bytes) {
+    pub fn write(&self, bytes: &Bytes) {
         self.write_buffer(bytes.clone().into());
     }
 
@@ -328,7 +351,7 @@ impl RemoteSstBypass {
     /// Completes the bypass when the output store accepted the whole file in
     /// the approved window. Every other case closes the stream without a
     /// [WriteFrame::Finish].
-    pub(crate) fn finish(&self, file_size: u64, file_time_end: Timestamp) {
+    pub fn finish(&self, file_size: u64, file_time_end: Timestamp) {
         let Ok(mut state) = self.state.lock() else {
             self.cancel.cancel();
             return;
@@ -546,6 +569,35 @@ mod tests {
             .map(|n| (format!("part-{n}.series"), Bytes::from(vec![n as u8; n])))
             .collect::<Vec<_>>();
         assert_eq!(published, expected);
+    }
+
+    #[tokio::test]
+    async fn ingestion_uses_the_input_window_and_checks_the_final_end() {
+        let cache = Arc::new(InMemoryRemoteCache::default());
+        let open = |path: &str, width| {
+            RemoteSstBypass::for_ingest(
+                cache.clone(),
+                Some("S3".into()),
+                cache_owner(),
+                path.into(),
+                width,
+                Timestamp::new_second(120),
+            )
+        };
+        assert!(open("invalid", 0).is_none());
+        let bypass = open("different", 60).unwrap();
+        bypass.write(&Bytes::from_static(b"file"));
+        bypass.finish(4, Timestamp::new_second(180));
+        cache.assert_nothing_published().await;
+
+        let bypass = open("ingest", 60).unwrap();
+        bypass.write(&Bytes::from_static(b"file"));
+        bypass.finish(4, Timestamp::new_second(179));
+        cache.wait_published(1).await;
+        assert_eq!(
+            cache.object(&object("ingest")).as_deref(),
+            Some(&b"file"[..])
+        );
     }
 
     #[tokio::test]
