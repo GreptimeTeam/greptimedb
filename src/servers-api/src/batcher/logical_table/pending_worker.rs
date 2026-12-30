@@ -23,7 +23,7 @@ use common_batcher::flush_policy::timing::TimingFlushPolicy;
 use common_batcher::pending_worker::PendingWorker as PendingCore;
 use common_batcher::worker_registry::WorkerRegistry;
 use common_query::WriteProgress;
-use common_telemetry::{debug, warn};
+use common_telemetry::debug;
 use operator::write_dispatcher::WriteDispatcherRef;
 use partition::manager::PartitionRuleManagerRef;
 use session::context::QueryContextRef;
@@ -31,6 +31,7 @@ use table::metadata::TableId;
 use tokio::sync::{OwnedSemaphorePermit, broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
+use crate::batcher::acquire_flush_permit;
 use crate::batcher::flow_notifier::FlowNotifier;
 use crate::batcher::logical_table::BatchKey;
 use crate::batcher::logical_table::batch::{self, Batch};
@@ -49,11 +50,6 @@ pub(in crate::batcher::logical_table) struct FlushWaiter {
         Option<session::write_progress::PendingWrite>,
     pub(in crate::batcher::logical_table) response_tx: oneshot::Sender<WriteProgress>,
     pub(in crate::batcher::logical_table) _permit: Arc<OwnedSemaphorePermit>,
-}
-
-#[derive(Clone)]
-pub(in crate::batcher::logical_table) struct PendingWorker {
-    pub(in crate::batcher::logical_table) tx: mpsc::Sender<WorkerCommand>,
 }
 
 /// Commands accepted by a logical-table batching worker.
@@ -215,8 +211,6 @@ pub(crate) fn start_worker(
     })
 }
 
-/// Spawns a flush under `flush_limiter`, or flushes inline if shutdown is active
-/// or arrives while waiting for a permit (closing `rx` before flushing inline).
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_flush(
     flush: Batch,
@@ -236,28 +230,7 @@ async fn dispatch_flush(
         catalog_manager.clone(),
         flow_notification_tx.clone(),
     );
-    if *shutting_down {
-        flush_task.await;
-        return;
-    }
-
-    let permit = tokio::select! {
-        biased;
-        _ = shutdown_rx.recv() => {
-            rx.close();
-            *shutting_down = true;
-            None
-        }
-        permit = flush_limiter.acquire() => match permit {
-            Ok(permit) => Some(permit),
-            Err(err) => {
-                warn!(err; "Flush semaphore closed, flushing inline");
-                None
-            }
-        }
-    };
-
-    match permit {
+    match acquire_flush_permit(flush_limiter, shutting_down, shutdown_rx, rx).await {
         Some(permit) => {
             tokio::spawn(async move {
                 let _permit = permit;

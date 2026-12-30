@@ -39,7 +39,7 @@ use common_batcher::worker_registry::WorkerRegistry;
 use common_error::ext::BoxedError;
 use common_meta::cache::TableFlownodeSetCacheRef;
 use common_meta::node_manager::NodeManagerRef;
-use common_query::{Output, WriteCompletion, WriteProgress};
+use common_query::{Output, WriteProgress};
 use common_time::TimeToLive;
 use common_time::timestamp::TimeUnit;
 use meter_core::data::MeterRecord;
@@ -52,15 +52,13 @@ use session::context::QueryContextRef;
 use snafu::ResultExt;
 use store_api::mito_engine_options::TTL_KEY;
 use table::table_name::TableName;
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, oneshot};
 
 use crate::batcher::flow_notifier::{FlowNotifier, start_flow_notification_worker};
 pub use crate::batcher::logical_table::batch::flush_batch_physical;
 pub use crate::batcher::logical_table::batch_convert::{RecordBatchWithTsIdx, TableBatch};
 use crate::batcher::logical_table::ddl::LogicalTableDdlHandler;
-use crate::batcher::logical_table::pending_worker::{
-    PendingWorker, WorkerCommand, remove_worker_if_same_channel, start_worker,
-};
+use crate::batcher::logical_table::pending_worker::{WorkerCommand, start_worker};
 pub use crate::batcher::logical_table::region_write::{
     PhysicalFlushCatalogProvider, PhysicalFlushPartitionProvider, PhysicalFlushWriteDispatcher,
     PhysicalTableMetadata,
@@ -68,15 +66,13 @@ pub use crate::batcher::logical_table::region_write::{
 pub use crate::batcher::logical_table::tables::{
     PendingRowsSchemaAlterer, PendingRowsSchemaAltererRef,
 };
-use crate::batcher::pending_rows_batch_sync_enabled;
+use crate::batcher::{pending_rows_batch_sync_enabled, submission_output, worker_idle_timeout};
 use crate::error;
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::http::prom_store::physical_table_name;
 use crate::metrics::{
     FLOW_NOTIFICATION_DROPPED, PENDING_ROWS_BATCH_INGEST_STAGE_ELAPSED, PENDING_WORKERS,
 };
-
-const WORKER_IDLE_TIMEOUT_MULTIPLIER: u32 = 3;
 
 #[derive(Debug, Clone, Hash, Eq, PartialEq)]
 pub(crate) struct BatchKey {
@@ -362,43 +358,20 @@ impl LogicalTablePendingRowsBatcher {
         let progress = ctx.write_progress().cloned();
 
         let batch_key = batch_key_from_ctx(&ctx);
-        let mut cmd = Some(WorkerCommand::Submit {
+        let command = WorkerCommand::Submit {
             _completion: progress.as_ref().map(|progress| progress.start()),
             table_batches,
             total_rows,
             ctx,
             response_tx,
             _permit: permit,
-        });
+        };
 
         {
             let _timer = PENDING_ROWS_BATCH_INGEST_STAGE_ELAPSED
                 .with_label_values(&["submit_send_to_worker"])
                 .start_timer();
-
-            for _ in 0..2 {
-                let worker = self.get_or_spawn_worker(batch_key.clone()).await;
-                let Some(worker_cmd) = cmd.take() else {
-                    break;
-                };
-
-                match worker.tx.send(worker_cmd).await {
-                    Ok(()) => break,
-                    Err(err) => {
-                        cmd = Some(err.0);
-                        remove_worker_if_same_channel(
-                            self.workers.as_ref(),
-                            &batch_key,
-                            &worker.tx,
-                        )
-                        .await;
-                    }
-                }
-            }
-
-            if cmd.is_some() {
-                return Err(Error::BatcherChannelClosed);
-            }
+            self.send_to_worker(&batch_key, command).await;
         }
 
         let completion = async move {
@@ -409,67 +382,42 @@ impl LogicalTablePendingRowsBatcher {
                 WriteProgress::failed(BoxedError::new(error::BatcherChannelClosedSnafu.build()))
             })
         };
-        let mut output = Output::new_with_affected_rows(total_rows);
-        if self.pending_rows_batch_sync && !confirmed {
-            completion
-                .await
-                .into_result()
-                .context(error::ExecuteGrpcQuerySnafu)?;
-        } else {
-            if let Some(progress) = progress {
-                progress.mark_accepted();
-            }
-            output
-                .meta
-                .write_completions
-                .push(WriteCompletion::with_progress(completion));
-        }
+        let output = submission_output(
+            total_rows,
+            completion,
+            progress,
+            self.pending_rows_batch_sync && !confirmed,
+        )
+        .await
+        .context(error::ExecuteGrpcQuerySnafu)?;
         Ok((output, prepared))
     }
-}
 
-impl LogicalTablePendingRowsBatcher {
-    async fn get_or_spawn_worker(&self, key: BatchKey) -> PendingWorker {
-        let (tx, receiver) = self
-            .workers
-            .get_or_create(key.clone(), self.worker_channel_capacity)
+    async fn send_to_worker(&self, key: &BatchKey, command: WorkerCommand) {
+        let mut started = false;
+        self.workers
+            .submit(key, self.worker_channel_capacity, command, |tx, rx| {
+                start_worker(
+                    key.clone(),
+                    tx,
+                    self.workers.clone(),
+                    rx,
+                    self.shutdown.clone(),
+                    self.partition_manager.clone(),
+                    self.write_dispatcher.clone(),
+                    self.catalog_manager.clone(),
+                    self.flow_notification_tx.clone(),
+                    worker_idle_timeout(self.flush_interval),
+                    self.flush_policy,
+                    self.flush_limiter.clone(),
+                );
+                started = true;
+            })
             .await;
-        if let Some(rx) = receiver {
-            self.spawn_worker(key, tx.clone(), rx);
+        if started {
             PENDING_WORKERS.set(self.workers.len().await as i64);
         }
-        PendingWorker { tx }
     }
-}
-
-impl LogicalTablePendingRowsBatcher {
-    fn spawn_worker(
-        &self,
-        key: BatchKey,
-        tx: mpsc::Sender<WorkerCommand>,
-        rx: mpsc::Receiver<WorkerCommand>,
-    ) {
-        start_worker(
-            key,
-            tx,
-            self.workers.clone(),
-            rx,
-            self.shutdown.clone(),
-            self.partition_manager.clone(),
-            self.write_dispatcher.clone(),
-            self.catalog_manager.clone(),
-            self.flow_notification_tx.clone(),
-            worker_idle_timeout(self.flush_interval),
-            self.flush_policy,
-            self.flush_limiter.clone(),
-        );
-    }
-}
-
-fn worker_idle_timeout(flush_interval: Duration) -> Duration {
-    flush_interval
-        .checked_mul(WORKER_IDLE_TIMEOUT_MULTIPLIER)
-        .unwrap_or(flush_interval)
 }
 
 impl Drop for LogicalTablePendingRowsBatcher {
