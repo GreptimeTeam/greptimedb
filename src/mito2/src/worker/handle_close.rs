@@ -62,7 +62,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             // below. The manifest lock lets a successful end of staging in progress finish first,
             // after which the region is already out of staging.
             let _manager = region.manifest_ctx.manifest_manager.write().await;
-            region.abort_staging();
+            region.state_control().abort_staging();
             // Edits queued behind a staged edit belong to the staging that has just ended.
             self.request_queue.reject_edits_as_not_found(region_id);
         }
@@ -83,13 +83,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             return;
         }
         if needs_flush && state.is_flushable() {
-            // A region that awaits its Leader lease holds rows that exist nowhere else only if
-            // it was written to, which happens only after it was routed to; a close, such as the
-            // one of a shutdown, must not drop them. It gives up the role as a downgrade does, so
-            // its flush commits under the downgrade's checks.
-            if region.state().is_normal_or_staging() && region.manifest_ctx.awaits_leader_lease() {
-                region.manifest_ctx.begin_downgrade(region_id);
-            }
+            region
+                .state_control()
+                .downgrade_for_close_if_awaiting_lease();
             info!("Region {} has pending data, waiting for flush", region_id);
             if self.flush_scheduler.is_flush_requested(region_id) {
                 self.attach_pending_closes_to_flush(

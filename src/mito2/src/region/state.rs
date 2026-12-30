@@ -204,6 +204,11 @@ pub(crate) enum Publication {
 }
 
 impl RegionState {
+    /// Returns whether this snapshot represents a follower.
+    pub(crate) fn is_follower(self) -> bool {
+        self == Self::Follower
+    }
+
     /// Preserves the historical region-info flag and the idle leader role transitions.
     pub(crate) fn is_normal_or_staging(self) -> bool {
         matches!(
@@ -505,7 +510,7 @@ pub(crate) enum RoleTransition {
     Refuse,
 }
 
-/// The role transition table of [super::ManifestContext::set_role].
+/// The role transition table of [super::RegionStateControl::set_role].
 /// A role notification cannot enter staging. EndStaging owns the decision
 /// until the commit result, lease and any concurrent downgrade are known.
 pub(crate) fn next_state(current: RegionState, role: RegionRole) -> RoleTransition {

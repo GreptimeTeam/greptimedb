@@ -2100,7 +2100,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 // drained its writes in flight before this request. This only
                 // changes a writable or staging leader, but always fences
                 // promotions issued before.
-                region.manifest_ctx.begin_downgrade(region_id);
+                region.state_control().begin_downgrade();
                 self.cancel_tail_replay(region_id);
             }
             #[cfg(feature = "hdfs-object-store")]

@@ -778,11 +778,12 @@ async fn assert_split_rejected(engine: &MitoEngine, request: RemapManifestsReque
 
 /// Applies a Leader lease that was sent just now.
 fn end_split_with_lease(engine: &MitoEngine) {
+    let now = Instant::now();
     engine
         .get_region(SPLIT_SOURCE)
         .unwrap()
-        .manifest_ctx
-        .promote_unless_downgrade_started_after(Instant::now(), SPLIT_SOURCE);
+        .state_control()
+        .apply_lease(RegionRole::Leader, now, now + Duration::from_secs(60), None);
 }
 
 /// Every target stages its own manifest, so that dropping the target also removes it.
@@ -1200,8 +1201,8 @@ async fn test_split_that_ended_fails_running_delta(#[case] expired: bool) {
             engine.freeze_lease_clock(deadline);
         } else {
             region
-                .manifest_ctx
-                .promote_unless_downgrade_started_after(sent, SPLIT_SOURCE);
+                .state_control()
+                .apply_lease(RegionRole::Leader, sent, deadline, None);
         }
         blocker.release();
     });
@@ -1605,10 +1606,10 @@ async fn test_remap_reads_committed_manifest_during_staged_edit(#[case] editing:
         )
         .await
         .unwrap();
-    let state = editing.then(|| region.begin_edit(true).unwrap());
+    let state = editing.then(|| region.state_control().begin_edit(true).unwrap());
     let result = engine.remap_manifests(request).await.unwrap();
     assert_eq!(result.manifest_paths.len(), 2);
     if let Some(state) = state {
-        region.finish_operation(state);
+        region.state_control().finish_operation(state);
     }
 }

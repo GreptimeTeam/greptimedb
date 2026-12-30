@@ -92,7 +92,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         }
 
         // Sets the region as writable.
-        region.finish_operation(LeaderState::ALTERING);
+        region
+            .state_control()
+            .finish_operation(LeaderState::ALTERING);
         // Sends the result.
         change_result.sender.send(change_result.result.map(|_| 0));
 
@@ -146,7 +148,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         };
         // A region that awaits its Leader lease keeps its memtable for that lease or for a
         // catchup again.
-        if region.manifest_ctx.awaits_leader_lease() || self.is_catching_up_or_reloading(&region) {
+        if region.state_control().awaits_leader_lease() || self.is_catching_up_or_reloading(&region)
+        {
             warn!(
                 "Region {region_id} awaits its Leader lease or is in a catchup or reload, refusing to sync its manifest"
             );
@@ -249,7 +252,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // A close may have abandoned the staging this edit belongs to, even if its flush failed.
         let mut import_sequence = None;
         if let Some(expected) = &request.staging_partition_expr {
-            let info = region.manifest_ctx.staging_partition_info();
+            let info = region.state_control().staging_partition_info();
             if info.as_ref().and_then(|info| info.partition_expr()) != Some(expected.as_str()) {
                 let state = region.state();
                 request.waiters.reply_with(|| {
@@ -305,7 +308,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             return RegionEditDispatch::Completed;
         }
 
-        let editing = match region.begin_edit(staging_binding.is_some()) {
+        let editing = match region.state_control().begin_edit(staging_binding.is_some()) {
             Ok(editing) => editing,
             Err(e) => {
                 let e = Arc::new(e);
@@ -412,7 +415,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // stops the manager and sets the mark under the manifest lock, so read both under it.
         let requires_reopen = edit_result.result.is_err() && {
             let manager = region.manifest_ctx.manifest_manager.read().await;
-            manager.is_stopped() && !region.manifest_ctx.is_reload_pending()
+            manager.is_stopped() && !region.state_control().is_reload_pending()
         };
         if let Err(error) = &edit_result.result
             && requires_reopen
@@ -470,7 +473,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             need_compaction
         };
         if let Some(editing) = edit_result.editing {
-            region.finish_operation(editing);
+            region.state_control().finish_operation(editing);
         }
 
         drop(apply);
@@ -510,7 +513,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     ) {
         // Marks the region as truncating.
         // This prevents the region from being accessed by other write requests.
-        if let Err(e) = region.begin_truncate() {
+        if let Err(e) = region.state_control().begin_truncate() {
             sender.send(Err(e));
             return;
         }
@@ -580,7 +583,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         discarded_bytes: u64,
         sender: OptionOutputTx,
     ) {
-        if let Err(e) = region.begin_truncate() {
+        if let Err(e) = region.state_control().begin_truncate() {
             sender.send(Err(e));
             return;
         }
@@ -643,7 +646,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         sender: OptionOutputTx,
     ) {
         // Marks the region as altering.
-        if let Err(e) = region.begin_alter() {
+        if let Err(e) = region.state_control().begin_alter() {
             sender.send(Err(e));
             return;
         }
@@ -1056,7 +1059,7 @@ mod tests {
                 ..Default::default()
             }
         };
-        let editing = region.begin_edit(false).unwrap();
+        let editing = region.state_control().begin_edit(false).unwrap();
         // Exercise persistence-side rejection, not the earlier worker admission guard.
         let error = edit_region(&region, &mut edit, editing).await.unwrap_err();
         assert!(matches!(error, crate::error::Error::InvalidRequest { .. }));

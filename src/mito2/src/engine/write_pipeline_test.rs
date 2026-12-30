@@ -1846,7 +1846,7 @@ async fn test_periodic_check_while_a_write_is_in_flight() {
     // The next check runs with an append held and a region that is still a leader while it is
     // being fenced, and the worker goes on submitting.
     time_provider.set_elapsed(0);
-    fenced.manifest_ctx.set_reload_pending();
+    fenced.state_control().set_reload_pending_for_test();
     log_store.hold_creates();
     let (paused, resume) = test_hooks::pause_after_round(&region);
     let held = put_range(&engine, region_id, &schema, 3, 4);
@@ -2184,7 +2184,7 @@ async fn test_staging_ends_with_write_in_flight() {
     let region = engine.get_region(region_id).unwrap();
     let before = region.metadata();
     enter_staging(&engine, region_id).await;
-    let staging = region.manifest_ctx.staging_partition_info().unwrap();
+    let staging = region.state_control().staging_partition_info().unwrap();
     let partition_expr = staging.partition_expr().unwrap().to_string();
     let file = first_file(&region).await;
     submit_staging_edit(&engine, region_id, file, partition_expr)
@@ -2273,8 +2273,8 @@ async fn test_deferred_lease_work_waits_for_inflight_write() {
     // The end of the wait and a write arrive in one batch.
     assert!(
         region
-            .manifest_ctx
-            .record_leader_lease(Instant::now())
+            .state_control()
+            .end_leader_lease_wait_for_test()
             .is_some()
     );
     let notify = WorkerRequest::Background {

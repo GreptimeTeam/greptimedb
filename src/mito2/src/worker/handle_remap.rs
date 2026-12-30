@@ -138,7 +138,7 @@ impl<S> RegionWorkerLoop<S> {
             return;
         }
 
-        let Some(staging_session) = region.staging_session() else {
+        let Some(staging_session_id) = region.state_control().staging_session_id_for_remap() else {
             let _ = sender.send(error::RegionBusySnafu { region_id }.fail());
             return;
         };
@@ -147,7 +147,7 @@ impl<S> RegionWorkerLoop<S> {
             let result = Self::fetch_and_remap_manifests(
                 region,
                 region_metadata_loader,
-                staging_session,
+                staging_session_id,
                 request.input_regions,
                 request.new_partition_exprs,
                 request.region_mapping,
@@ -201,7 +201,10 @@ impl<S> RegionWorkerLoop<S> {
             }
         );
         let pause = self.compaction_scheduler.pause_region(region_id)?;
-        let export = match region.begin_split_export(targets, pause.guard)? {
+        let export = match region
+            .state_control()
+            .begin_split_export(targets, pause.guard)?
+        {
             SplitBase::Started(export) => export,
             SplitBase::Exported(paths) => return Ok(Box::pin(async move { Ok(paths) })),
         };
@@ -211,7 +214,7 @@ impl<S> RegionWorkerLoop<S> {
         Ok(Box::pin(async move {
             let result = export_split_base(&region, &export, pause.idle, &loader).await;
             if result.is_err() {
-                region.abandon_split_export(&export);
+                region.state_control().abandon_split_export(&export);
             }
             result
         }))
@@ -223,7 +226,7 @@ impl<S> RegionWorkerLoop<S> {
         targets: &HashMap<RegionId, PartitionExpr>,
     ) -> Result<SplitExportFuture> {
         let region = self.get_region_for_action(region_id, RegionAction::SplitDelta)?;
-        let (export, base) = region.split_export_for_delta(targets)?;
+        let (export, base) = region.state_control().split_export_for_delta(targets)?;
         // Like a base, a delta that still runs answers no other request.
         let delta = export.delta_paths.clone().try_lock_owned();
         let mut delta = delta.ok().context(error::RegionBusySnafu { region_id })?;
@@ -254,7 +257,7 @@ impl<S> RegionWorkerLoop<S> {
     async fn fetch_and_remap_manifests(
         region: MitoRegionRef,
         region_metadata_loader: RegionMetadataLoader,
-        staging_session: u64,
+        staging_session_id: u64,
         input_regions: Vec<RegionId>,
         new_partition_exprs: HashMap<RegionId, PartitionExpr>,
         region_mapping: HashMap<RegionId, Vec<RegionId>>,
@@ -262,9 +265,9 @@ impl<S> RegionWorkerLoop<S> {
     ) -> Result<HashMap<RegionId, String>> {
         let now = Instant::now();
         let local = if input_regions == [region.region_id]
-            && region.manifest_ctx.has_valid_leader_lease()
+            && region.state_control().has_valid_leader_lease()
         {
-            local_remap_manifest(&region, staging_session, &new_partition_exprs).await
+            local_remap_manifest(&region, staging_session_id, &new_partition_exprs).await
         } else {
             None
         };
@@ -304,14 +307,14 @@ impl<S> RegionWorkerLoop<S> {
         let lock_wait = waiting.elapsed();
         // Staging may have ended while the mapper was building the targets.
         ensure!(
-            region.staging_session() == Some(staging_session),
+            region.state_control().staging_session_id_for_remap() == Some(staging_session_id),
             error::RegionBusySnafu {
                 region_id: region.region_id
             }
         );
         if let Some(version) = local_version {
             ensure!(
-                region.manifest_ctx.has_valid_leader_lease()
+                region.state_control().has_valid_leader_lease()
                     && manifest_manager
                         .committed_manifest_if_certain()
                         .is_some_and(|m| m.manifest_version == version),
@@ -354,15 +357,22 @@ async fn export_split_base(
     // An update that did not see the pause holds this lock until it registered its checkpoint, so
     // the barrier covers that one. Later updates start none.
     let manager = region.manifest_ctx.manifest_manager.read().await;
-    let checkpoint = region.split_checkpoint_barrier(export, &manager)?;
+    let checkpoint = region
+        .state_control()
+        .split_checkpoint_barrier(export, &manager)?;
     drop(manager);
     checkpoint.await;
     // Another base may have replaced this one during the waits.
-    region.ensure_split_base(export)?;
+    region
+        .state_control()
+        .ensure_can_finish_split_base(export)?;
 
     let base = split_source_manifest(region, loader).await?;
     let paths = stage_split(region, export, base.clone(), None).await?;
-    if let Err(e) = region.finish_split_base(export, base, paths.clone()) {
+    if let Err(e) = region
+        .state_control()
+        .finish_split_base(export, base, paths.clone())
+    {
         remove_split_blobs(region, &paths).await;
         return Err(e);
     }
@@ -380,7 +390,9 @@ async fn export_split_delta(
     let source = split_source_manifest(region, loader).await?;
     let paths = stage_split(region, export, source, Some(base)).await?;
     let manifest = region.manifest_ctx.manifest().await;
-    if !region.can_finish_split_delta(export) || manifest.manifest_version != installed_version {
+    if !region.state_control().can_finish_split_delta(export)
+        || manifest.manifest_version != installed_version
+    {
         remove_split_blobs(region, &paths).await;
         return error::RegionBusySnafu {
             region_id: region.region_id,
@@ -494,15 +506,15 @@ async fn current_manifest(
         .has_version_after(snapshot.manifest_version)
         .await
         .ok()?;
-    (!is_behind && region.manifest_ctx.has_valid_leader_lease()).then_some(snapshot)
+    (!is_behind && region.state_control().has_valid_leader_lease()).then_some(snapshot)
 }
 
 async fn local_remap_manifest(
     region: &MitoRegionRef,
-    session: u64,
+    staging_session_id: u64,
     targets: &HashMap<RegionId, PartitionExpr>,
 ) -> Option<Arc<RegionManifest>> {
-    let info = region.manifest_ctx.staging_partition_info()?;
+    let info = region.state_control().staging_partition_info()?;
     let target = targets
         .get(&region.region_id)
         .map(|expr| expr.as_json_str())
@@ -514,7 +526,8 @@ async fn local_remap_manifest(
 
     let manager = region.manifest_ctx.manifest_manager.read().await;
     let snapshot = current_manifest(region, manager).await?;
-    (region.staging_session() == Some(session)).then_some(snapshot)
+    (region.state_control().staging_session_id_for_remap() == Some(staging_session_id))
+        .then_some(snapshot)
 }
 
 /// Wait for every upload even on error so a retry cannot overlap an unfinished write.

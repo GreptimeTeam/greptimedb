@@ -56,7 +56,8 @@ use crate::manifest::action::RegionEdit;
 use crate::metrics::SERIES_INDEX_FAILURES_TOTAL;
 use crate::region::options::RegionOptions;
 use crate::region::{
-    LeaderState, MitoRegion, MitoRegionRef, RegionMapRef, RegionState, SeriesIndexPublishFailure,
+    LeaderState, MitoRegion, MitoRegionRef, RegionAction, RegionMapRef, RegionState,
+    SeriesIndexPublishFailure,
 };
 use crate::request::{
     BackgroundNotify, RegionEditOutcome, RegionEditResult, Waiters, WorkerRequest,
@@ -1124,6 +1125,14 @@ impl SeriesIndexTask {
             || !self.remote_merger()
     }
 
+    fn can_schedule_maintenance(region: &MitoRegion) -> bool {
+        let version = region.version();
+        version.options.sst_format == Some(FormatType::Narthex)
+            && !version.has_pending_tails()
+            && region.can_run_series_index_maintenance()
+            && !region.state_control().awaits_leader_lease()
+    }
+
     fn try_schedule_ready(&mut self, permit: Option<OwnedSemaphorePermit>) {
         // The reservation is not spare admission: it belongs to the region parked on the
         // local slot, so only the grant that slot produces may spend it.
@@ -1178,14 +1187,7 @@ impl SeriesIndexTask {
             let Some(reserved) = self.route_wake(&region, wake) else {
                 continue;
             };
-            let eligible = {
-                let version = region.version();
-                version.options.sst_format == Some(FormatType::Narthex)
-                    && !version.has_pending_tails()
-                    && region.can_run_series_index_maintenance()
-                    && !region.manifest_ctx.awaits_leader_lease()
-            };
-            if !eligible {
+            if !Self::can_schedule_maintenance(&region) {
                 self.planned.remove(&region_id);
                 // A queued manual request cannot wait for a region that may never become
                 // eligible again, so report why it cannot start.
@@ -1731,14 +1733,7 @@ impl SeriesIndexTask {
         let current = resources
             .regions
             .get_region_or_not_found(region.region_id)?;
-        ensure!(
-            current.can_run_series_index_maintenance(),
-            RegionStateSnafu {
-                region_id: region.region_id,
-                state: current.state(),
-                expect: RegionState::Leader(LeaderState::NORMAL),
-            }
-        );
+        current.check_action(RegionAction::SeriesIndex)?;
         ensure!(
             Arc::ptr_eq(&current, region),
             InvalidRequestSnafu {
@@ -1852,14 +1847,7 @@ impl SeriesIndexTask {
             if !self.resources.state.is_running() {
                 break;
             }
-            let eligible = {
-                let version = region.version();
-                version.options.sst_format == Some(FormatType::Narthex)
-                    && !version.has_pending_tails()
-                    && region.can_run_series_index_maintenance()
-                    && !region.manifest_ctx.awaits_leader_lease()
-            };
-            if !eligible {
+            if !Self::can_schedule_maintenance(&region) {
                 continue;
             }
             let region_id = region.region_id;
@@ -2495,14 +2483,7 @@ fn ensure_live_attempt(resources: &SeriesTaskResources, attempt: &MergeAttempt) 
             reason: "region instance was replaced during series-index merge",
         }
     );
-    ensure!(
-        current.can_run_series_index_maintenance(),
-        RegionStateSnafu {
-            region_id,
-            state: current.state(),
-            expect: RegionState::Leader(LeaderState::NORMAL),
-        }
-    );
+    current.check_action(RegionAction::SeriesIndex)?;
     let version = current.version();
     ensure!(
         version.metadata == attempt.metadata,
@@ -2940,9 +2921,9 @@ mod tests {
         let mut task = test_series_index_task(resources, receiver, Duration::from_secs(60));
 
         region
-            .manifest_ctx
-            .start_leader_lease_wait_for_test(region_id, None);
-        assert!(region.manifest_ctx.awaits_leader_lease());
+            .state_control()
+            .start_leader_lease_wait_for_test(None);
+        assert!(region.state_control().awaits_leader_lease());
         task.planned.entry(region_id).or_default();
         task.enqueue_ready(region_id, MaintenanceTrigger::Periodic);
         task.try_schedule_ready(None);
@@ -2950,10 +2931,8 @@ mod tests {
         assert!(task.planned.is_empty());
         assert!(task.drivers.is_empty());
 
-        region
-            .manifest_ctx
-            .record_leader_lease(std::time::Instant::now());
-        assert!(!region.manifest_ctx.awaits_leader_lease());
+        region.state_control().end_leader_lease_wait_for_test();
+        assert!(!region.state_control().awaits_leader_lease());
         task.enqueue_ready(region_id, MaintenanceTrigger::Periodic);
         task.try_schedule_ready(None);
         let completion = tokio::time::timeout(Duration::from_secs(10), task.drivers.next())
@@ -3981,12 +3960,12 @@ mod tests {
         assert!(version.ssts.series_indexes().contains_key(&merged.file_id));
 
         // Change only the state between publication and delivery of its result.
-        let operation = editing.then(|| region.begin_edit(false).unwrap());
+        let operation = editing.then(|| region.state_control().begin_edit(false).unwrap());
         assert!(region.can_run_series_index_maintenance());
         task.handle_completion(completion);
         reply.try_recv().unwrap().unwrap();
         if let Some(operation) = operation {
-            region.finish_operation(operation);
+            region.state_control().finish_operation(operation);
         }
         engine.stop().await.unwrap();
     }
