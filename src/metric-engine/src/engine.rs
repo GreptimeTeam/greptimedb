@@ -2307,6 +2307,97 @@ mod test {
     }
 
     #[tokio::test]
+    async fn test_batch_open_registered_region_recovery_failure_closes_and_cleans_state() {
+        let env = TestEnv::new().await;
+        env.init_metric_region().await;
+        let physical_region_id = env.default_physical_region_id();
+        let data_region_id = utils::to_data_region_id(physical_region_id);
+        let metadata_region_id = utils::to_metadata_region_id(physical_region_id);
+
+        let metric_engine = env.metric();
+        metric_engine
+            .handle_request(
+                physical_region_id,
+                RegionRequest::Flush(RegionFlushRequest::default()),
+            )
+            .await
+            .unwrap();
+
+        let metadata_region_dir = region_dir_from_table_dir(
+            &TestEnv::default_table_dir(),
+            physical_region_id,
+            PathType::Metadata,
+        );
+        let data_region_dir = region_dir_from_table_dir(
+            &TestEnv::default_table_dir(),
+            data_region_id,
+            PathType::Data,
+        );
+        let object_store = env.get_object_store().unwrap();
+        let list = object_store.list(&metadata_region_dir).await.unwrap();
+        let mut deleted_ssts = 0;
+        for entry in list {
+            if entry.metadata().is_dir() {
+                continue;
+            }
+            if entry.name().ends_with("parquet") {
+                info!("deleting {}", entry.path());
+                object_store.delete(entry.path()).await.unwrap();
+                deleted_ssts += 1;
+            }
+        }
+        assert!(deleted_ssts > 0);
+        assert!(
+            metric_engine
+                .inner
+                .state
+                .read()
+                .unwrap()
+                .exist_physical_region(data_region_id)
+        );
+
+        let responses = metric_engine
+            .handle_batch_open_requests(
+                1,
+                vec![(physical_region_id, open_default_physical_region_request())],
+            )
+            .await
+            .unwrap();
+        assert_eq!(responses.len(), 1);
+        let (region_id, response) = responses.into_iter().next().unwrap();
+        assert_eq!(region_id, physical_region_id);
+        let err = response.unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::StorageUnavailable);
+
+        let mito_engine = metric_engine.mito();
+        assert!(mito_engine.find_region(data_region_id).is_none());
+        assert!(mito_engine.find_region(metadata_region_id).is_none());
+        assert!(
+            !metric_engine
+                .inner
+                .state
+                .read()
+                .unwrap()
+                .exist_physical_region(data_region_id)
+        );
+
+        let clean_up_request = RegionCleanUpRequest {
+            engine: METRIC_ENGINE_NAME.to_string(),
+            table_dir: TestEnv::default_table_dir(),
+            path_type: PathType::Bare,
+            options: [(PHYSICAL_TABLE_METADATA_KEY.to_string(), String::new())]
+                .into_iter()
+                .collect(),
+        };
+        metric_engine
+            .handle_request(physical_region_id, RegionRequest::CleanUp(clean_up_request))
+            .await
+            .unwrap();
+        assert!(!object_store.exists(&metadata_region_dir).await.unwrap());
+        assert!(!object_store.exists(&data_region_dir).await.unwrap());
+    }
+
+    #[tokio::test]
     async fn test_catchup_regions() {
         common_telemetry::init_default_ut_logging();
         maybe_skip_kafka_log_store_integration_test!();

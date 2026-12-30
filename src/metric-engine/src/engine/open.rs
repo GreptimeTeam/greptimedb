@@ -115,14 +115,23 @@ impl MetricEngineInner {
     // as the manifest could reference files that have already been deleted
     // due to compaction operations performed by the region leader.
     async fn close_physical_region_on_recovery_failure(&self, physical_region_id: RegionId) {
+        let data_region_id = utils::to_data_region_id(physical_region_id);
+        let metadata_region_id = utils::to_metadata_region_id(physical_region_id);
         info!(
             "Closing metadata region {} and data region {} on metadata recovery failure",
-            utils::to_metadata_region_id(physical_region_id),
-            utils::to_data_region_id(physical_region_id)
+            metadata_region_id, data_region_id
         );
         if let Err(err) = self.close_physical_region(physical_region_id, false).await {
             error!(err; "Failed to close physical region {}", physical_region_id);
+            return;
         }
+        // Drops registered state only after both subregions are closed, so retries and cleanups
+        // do not observe a stale open entry in `MetricEngineState`.
+        let _ = self
+            .state
+            .write()
+            .unwrap()
+            .remove_physical_region(data_region_id);
     }
 
     pub(crate) async fn recover_physical_region_with_results(
@@ -186,7 +195,7 @@ impl MetricEngineInner {
             .recover_states(physical_region_id, physical_region_options)
             .await
         {
-            if rollback_if_unowned() {
+            if close_region_on_failure {
                 self.close_physical_region_on_recovery_failure(physical_region_id)
                     .await;
             }
