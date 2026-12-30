@@ -15,7 +15,7 @@
 use std::sync::Arc;
 
 use arrow::array::AsArray;
-use common_memory_manager::{MemoryAccount, TrackVec};
+use common_memory_manager::{CollectionInit, MemoryAccount, TrackVec};
 use datafusion::arrow::array::{Array, ArrayRef};
 use datafusion::common::cast::as_primitive_array;
 use datafusion::error::{DataFusionError, Result as DfResult};
@@ -41,20 +41,27 @@ pub struct JsonEncodePathAccumulator {
     lat: TrackVec<Option<f64>>,
     lng: TrackVec<Option<f64>>,
     timestamp: TrackVec<Option<i64>>,
-    // Dropped last, so it publishes the vectors' deallocations on the dropping thread.
     account: MemoryAccount,
 }
 
 impl Default for JsonEncodePathAccumulator {
     fn default() -> Self {
-        let account = MemoryAccount::default();
-        let allocator = account.allocator();
         Self {
-            lat: TrackVec::new_in(allocator),
-            lng: TrackVec::new_in(allocator),
-            timestamp: TrackVec::new_in(allocator),
-            account,
+            lat: TrackVec::new(),
+            lng: TrackVec::new(),
+            timestamp: TrackVec::new(),
+            account: MemoryAccount::default(),
         }
+    }
+}
+
+impl Drop for JsonEncodePathAccumulator {
+    fn drop(&mut self) {
+        self.account.measure(|| {
+            drop(std::mem::replace(&mut self.lat, TrackVec::new()));
+            drop(std::mem::replace(&mut self.lng, TrackVec::new()));
+            drop(std::mem::replace(&mut self.timestamp, TrackVec::new()));
+        });
     }
 }
 
@@ -128,30 +135,30 @@ impl DfAccumulator for JsonEncodePathAccumulator {
         let ts_array = as_primitive_array::<TimestampNanosecondType>(&values[2])?;
 
         let size = lat_array.len();
-        self.lat.reserve(size);
-        self.lng.reserve(size);
+        self.account.measure(|| {
+            self.lat.reserve(size);
+            self.lng.reserve(size);
 
-        for idx in 0..size {
-            self.lat.push(if lat_array.is_null(idx) {
-                None
-            } else {
-                Some(lat_array.value(idx))
-            });
+            for idx in 0..size {
+                self.lat.push(if lat_array.is_null(idx) {
+                    None
+                } else {
+                    Some(lat_array.value(idx))
+                });
 
-            self.lng.push(if lng_array.is_null(idx) {
-                None
-            } else {
-                Some(lng_array.value(idx))
-            });
+                self.lng.push(if lng_array.is_null(idx) {
+                    None
+                } else {
+                    Some(lng_array.value(idx))
+                });
 
-            self.timestamp.push(if ts_array.is_null(idx) {
-                None
-            } else {
-                Some(ts_array.value(idx))
-            });
-        }
-
-        self.account.publish();
+                self.timestamp.push(if ts_array.is_null(idx) {
+                    None
+                } else {
+                    Some(ts_array.value(idx))
+                });
+            }
+        });
         Ok(())
     }
 
@@ -230,29 +237,28 @@ impl DfAccumulator for JsonEncodePathAccumulator {
             )));
         }
 
-        let state = as_struct_array(&states[0])?;
-        let lat_lists = as_list_array(state.column(0))?;
-        let lng_lists = as_list_array(state.column(1))?;
-        let ts_lists = as_list_array(state.column(2))?;
-        let result = (0..state.len()).try_for_each(|row| {
-            if state.is_null(row) {
-                return Ok(());
-            }
-            let lat_list = lat_lists.value(row);
-            let lng_list = lng_lists.value(row);
-            let ts_list = ts_lists.value(row);
+        self.account.measure(|| -> DfResult<()> {
+            let state = as_struct_array(&states[0])?;
+            let lat_lists = as_list_array(state.column(0))?;
+            let lng_lists = as_list_array(state.column(1))?;
+            let ts_lists = as_list_array(state.column(2))?;
+            (0..state.len()).try_for_each(|row| {
+                if state.is_null(row) {
+                    return Ok(());
+                }
+                let lat_list = lat_lists.value(row);
+                let lng_list = lng_lists.value(row);
+                let ts_list = ts_lists.value(row);
 
-            self.lat
-                .extend(as_primitive_array::<Float64Type>(&lat_list)?);
-            self.lng
-                .extend(as_primitive_array::<Float64Type>(&lng_list)?);
-            self.timestamp
-                .extend(as_primitive_array::<Int64Type>(&ts_list)?);
-            Ok(())
-        });
-
-        self.account.publish();
-        result
+                self.lat
+                    .extend(as_primitive_array::<Float64Type>(&lat_list)?);
+                self.lng
+                    .extend(as_primitive_array::<Float64Type>(&lng_list)?);
+                self.timestamp
+                    .extend(as_primitive_array::<Int64Type>(&ts_list)?);
+                Ok(())
+            })
+        })
     }
 }
 
@@ -262,6 +268,34 @@ mod tests {
     use datafusion::scalar::ScalarValue;
 
     use super::*;
+
+    #[test]
+    fn failed_merge_keeps_the_partial_allocation_until_drop() {
+        let lat = ListArray::from_iter_primitive::<Float64Type, _, _>([Some([Some(1.0)])]);
+        let integers = ListArray::from_iter_primitive::<Int64Type, _, _>([Some([Some(2)])]);
+        // The second column has the wrong element type, after latitude has grown.
+        let state = StructArray::try_from(vec![
+            ("lat", Arc::new(lat) as ArrayRef),
+            ("lng", Arc::new(integers.clone()) as ArrayRef),
+            ("ts", Arc::new(integers) as ArrayRef),
+        ])
+        .unwrap();
+        let mut acc = JsonEncodePathAccumulator::new();
+        let account = acc.account.clone();
+        assert!(acc.merge_batch(&[Arc::new(state)]).is_err());
+        let bytes = acc.lat.capacity() * size_of::<Option<f64>>();
+        assert!(bytes > 0);
+        assert_eq!(account.requested(), bytes);
+        let outer = MemoryAccount::default();
+        let retained = outer.measure(|| {
+            let retained = TrackVec::<u8>::with_capacity(bytes);
+            drop(acc);
+            retained
+        });
+        assert_eq!(outer.requested(), retained.capacity());
+        assert_eq!(account.requested(), 0);
+        outer.measure(|| drop(retained));
+    }
 
     #[test]
     fn test_json_encode_path_basic() {

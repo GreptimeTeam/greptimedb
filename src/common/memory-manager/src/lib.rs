@@ -33,7 +33,7 @@ pub use error::{Error, Result};
 pub use granularity::PermitGranularity;
 pub use guard::MemoryGuard;
 pub use manager::{MemoryManager, MemoryMetrics};
-pub use memory_tracking::{MemoryAccount, TrackAlloc, TrackVec};
+pub use memory_tracking::{CollectionInit, MemoryAccount, TrackAlloc, TrackVec};
 pub use policy::{DEFAULT_MEMORY_WAIT_TIMEOUT, OnExhaustedPolicy};
 
 /// No-op metrics implementation for testing.

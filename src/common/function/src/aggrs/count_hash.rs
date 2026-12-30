@@ -161,7 +161,6 @@ pub struct CountHashGroupAccumulator {
     distinct_sets: Vec<hashbrown::HashSet<HashValueType, RandomState, TrackAlloc>>,
     random_state: RandomState,
     batch_hashes: Vec<HashValueType>,
-    // Allocator handles do not own the account, so this must be dropped last.
     account: MemoryAccount,
 }
 
@@ -188,11 +187,17 @@ impl CountHashGroupAccumulator {
 
     fn ensure_sets(&mut self, total_num_groups: usize) {
         if self.distinct_sets.len() < total_num_groups {
-            let allocator = self.account.allocator();
             self.distinct_sets.resize_with(total_num_groups, || {
-                hashbrown::HashSet::with_hasher_in(RandomState::default(), allocator)
+                hashbrown::HashSet::with_hasher_in(RandomState::default(), TrackAlloc)
             });
         }
+    }
+}
+
+impl Drop for CountHashGroupAccumulator {
+    fn drop(&mut self) {
+        self.account
+            .measure(|| drop(std::mem::take(&mut self.distinct_sets)));
     }
 }
 
@@ -220,61 +225,64 @@ impl GroupsAccumulator for CountHashGroupAccumulator {
         // that are not null and pass the filter
         let nulls = array.logical_nulls();
 
-        match (nulls.as_ref(), opt_filter) {
-            (None, None) => {
-                // No nulls, no filter - process all rows
-                for (row_idx, &group_idx) in group_indices.iter().enumerate() {
-                    self.distinct_sets[group_idx].insert(hashes[row_idx]);
-                }
-            }
-            (Some(nulls), None) => {
-                // Has nulls, no filter
-                for (row_idx, (&group_idx, is_valid)) in
-                    group_indices.iter().zip(nulls.iter()).enumerate()
-                {
-                    if is_valid {
+        self.account.measure(|| {
+            match (nulls.as_ref(), opt_filter) {
+                (None, None) => {
+                    // No nulls, no filter - process all rows
+                    for (row_idx, &group_idx) in group_indices.iter().enumerate() {
                         self.distinct_sets[group_idx].insert(hashes[row_idx]);
                     }
                 }
-            }
-            (None, Some(filter)) => {
-                // No nulls, has filter
-                for (row_idx, (&group_idx, filter_value)) in
-                    group_indices.iter().zip(filter.iter()).enumerate()
-                {
-                    if let Some(true) = filter_value {
-                        self.distinct_sets[group_idx].insert(hashes[row_idx]);
+                (Some(nulls), None) => {
+                    // Has nulls, no filter
+                    for (row_idx, (&group_idx, is_valid)) in
+                        group_indices.iter().zip(nulls.iter()).enumerate()
+                    {
+                        if is_valid {
+                            self.distinct_sets[group_idx].insert(hashes[row_idx]);
+                        }
                     }
                 }
-            }
-            (Some(nulls), Some(filter)) => {
-                // Has nulls and filter
-                let iter = filter
-                    .iter()
-                    .zip(group_indices.iter())
-                    .zip(nulls.iter())
-                    .enumerate();
+                (None, Some(filter)) => {
+                    // No nulls, has filter
+                    for (row_idx, (&group_idx, filter_value)) in
+                        group_indices.iter().zip(filter.iter()).enumerate()
+                    {
+                        if let Some(true) = filter_value {
+                            self.distinct_sets[group_idx].insert(hashes[row_idx]);
+                        }
+                    }
+                }
+                (Some(nulls), Some(filter)) => {
+                    // Has nulls and filter
+                    let iter = filter
+                        .iter()
+                        .zip(group_indices.iter())
+                        .zip(nulls.iter())
+                        .enumerate();
 
-                for (row_idx, ((filter_value, &group_idx), is_valid)) in iter {
-                    if is_valid && filter_value == Some(true) {
-                        self.distinct_sets[group_idx].insert(hashes[row_idx]);
+                    for (row_idx, ((filter_value, &group_idx), is_valid)) in iter {
+                        if is_valid && filter_value == Some(true) {
+                            self.distinct_sets[group_idx].insert(hashes[row_idx]);
+                        }
                     }
                 }
             }
-        }
+        });
 
-        self.account.publish();
         Ok(())
     }
 
     fn evaluate(&mut self, emit_to: EmitTo) -> Result<ArrayRef> {
-        let distinct_sets = emit_to.take_needed(&mut self.distinct_sets);
-        let counts = distinct_sets
-            .iter()
-            .map(|set| set.len() as i64)
-            .collect::<Vec<_>>();
-        drop(distinct_sets);
-        self.account.publish();
+        let counts = self.account.measure(|| {
+            let distinct_sets = emit_to.take_needed(&mut self.distinct_sets);
+            let counts = distinct_sets
+                .iter()
+                .map(|set| set.len() as i64)
+                .collect::<Vec<_>>();
+            drop(distinct_sets);
+            counts
+        });
         Ok(Arc::new(Int64Array::from(counts)))
     }
 
@@ -294,56 +302,60 @@ impl GroupsAccumulator for CountHashGroupAccumulator {
         let list_array = as_list_array(&values[0])?;
 
         // For each group in the incoming batch
-        for (i, &group_idx) in group_indices.iter().enumerate() {
-            if i < list_array.len() {
-                let inner_array = list_array.value(i);
-                let inner_array = inner_array.as_any().downcast_ref::<UInt64Array>().unwrap();
-                // Add each value to our set for this group
-                for j in 0..inner_array.len() {
-                    if !inner_array.is_null(j) {
-                        self.distinct_sets[group_idx].insert(inner_array.value(j));
+        self.account.measure(|| {
+            for (i, &group_idx) in group_indices.iter().enumerate() {
+                if i < list_array.len() {
+                    let inner_array = list_array.value(i);
+                    let inner_array = inner_array.as_any().downcast_ref::<UInt64Array>().unwrap();
+                    // Add each value to our set for this group
+                    for j in 0..inner_array.len() {
+                        if !inner_array.is_null(j) {
+                            self.distinct_sets[group_idx].insert(inner_array.value(j));
+                        }
                     }
                 }
             }
-        }
+        });
 
-        self.account.publish();
         Ok(())
     }
 
     fn state(&mut self, emit_to: EmitTo) -> Result<Vec<ArrayRef>> {
-        let distinct_sets = emit_to.take_needed(&mut self.distinct_sets);
+        let arrays = self.account.measure(|| {
+            let distinct_sets = emit_to.take_needed(&mut self.distinct_sets);
 
-        let mut offsets = Vec::with_capacity(distinct_sets.len() + 1);
-        offsets.push(0);
-        let mut curr_len = 0i32;
+            let mut offsets = Vec::with_capacity(distinct_sets.len() + 1);
+            offsets.push(0);
+            let mut curr_len = 0i32;
 
-        let data_array: ArrayRef = {
-            let mut value_iter = distinct_sets
-                .into_iter()
-                .flat_map(|set| {
-                    curr_len += set.len() as i32;
-                    offsets.push(curr_len);
-                    set.into_iter()
-                })
-                .peekable();
-            if value_iter.peek().is_none() {
-                arrow::array::new_empty_array(&DataType::UInt64) as _
-            } else {
-                Arc::new(UInt64Array::from_iter_values(value_iter))
-            }
-        };
-        self.account.publish();
-        let offset_buffer = OffsetBuffer::new(ScalarBuffer::from(offsets));
+            let data_array: ArrayRef = {
+                let mut value_iter = distinct_sets
+                    .into_iter()
+                    .flat_map(|set| {
+                        curr_len += set.len() as i32;
+                        offsets.push(curr_len);
+                        set.into_iter()
+                    })
+                    .peekable();
+                if value_iter.peek().is_none() {
+                    arrow::array::new_empty_array(&DataType::UInt64) as _
+                } else {
+                    Arc::new(UInt64Array::from_iter_values(value_iter))
+                }
+            };
+            let offset_buffer = OffsetBuffer::new(ScalarBuffer::from(offsets));
 
-        let list_array = ListArray::new(
-            Arc::new(Field::new_list_field(DataType::UInt64, true)),
-            offset_buffer,
-            data_array,
-            None,
-        );
+            let list_array = ListArray::new(
+                Arc::new(Field::new_list_field(DataType::UInt64, true)),
+                offset_buffer,
+                data_array,
+                None,
+            );
 
-        Ok(vec![Arc::new(list_array) as _])
+            vec![Arc::new(list_array) as _]
+        });
+
+        Ok(arrays)
     }
 
     fn convert_to_state(

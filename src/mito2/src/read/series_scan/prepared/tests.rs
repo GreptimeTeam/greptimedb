@@ -4596,6 +4596,25 @@ fn candidate_runs_charge_growth_before_allocating() {
 }
 
 #[test]
+fn sorted_candidates_release_slots_on_another_worker() {
+    use common_memory_manager::MemoryAccount;
+    use datafusion::execution::memory_pool::UnboundedMemoryPool;
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+    let reservation = MemoryConsumer::new("test").register(&pool);
+    let account = MemoryAccount::default();
+    let mut runs = candidates::CandidateRuns::new(account.clone());
+    runs.push(tsid_candidate(1), &reservation).unwrap();
+    let candidates = runs.into_sorted(&reservation).unwrap();
+    assert_eq!(account.requested(), size_of::<Candidate>());
+    std::thread::spawn(move || drop((candidates, reservation)))
+        .join()
+        .unwrap();
+    assert_eq!(account.requested(), 0);
+    assert_eq!(pool.reserved(), 0);
+}
+
+#[test]
 fn candidate_merge_denial_preserves_live_run_across_threads() {
     use common_memory_manager::MemoryAccount;
     use datafusion::execution::memory_pool::GreedyMemoryPool;

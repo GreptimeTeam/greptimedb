@@ -20,7 +20,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::vec::Vec as StdVec;
 
-use common_memory_manager::{MemoryAccount, TrackAlloc, TrackVec as Vec};
+use common_memory_manager::{CollectionInit, MemoryAccount, TrackAlloc, TrackVec as Vec};
 use common_query::prelude::{GREPTIME_TEMPORALITY_DELTA, OTLP_AGGREGATION_TEMPORALITY_LABEL};
 use common_query::prometheus::is_prometheus_stale_nan;
 use common_query::promql_annotations::PromqlAnnotationCollector;
@@ -219,11 +219,11 @@ struct BulkScratch {
 }
 
 impl BulkScratch {
-    fn new(allocator: TrackAlloc) -> Self {
+    fn new() -> Self {
         Self {
-            timestamps: Vec::new_in(allocator),
-            windows: Vec::new_in(allocator),
-            columns: Vec::new_in(allocator),
+            timestamps: Vec::new(),
+            windows: Vec::new(),
+            columns: Vec::new(),
         }
     }
 }
@@ -254,16 +254,16 @@ struct PendingBatch {
 }
 
 impl PendingBatch {
-    fn with_fields(fields: usize, allocator: TrackAlloc) -> Self {
+    fn with_fields(fields: usize) -> Self {
         use common_memory_manager::track_vec as vec;
 
         Self {
-            indices: Vec::new_in(allocator),
-            eval_ts: Vec::new_in(allocator),
-            spans: vec![in allocator; Vec::new_in(allocator); fields],
-            columns: vec![in allocator; Vec::new_in(allocator); fields],
-            ends: vec![in allocator; 0; fields],
-            positioned: vec![in allocator; false; fields],
+            indices: Vec::new(),
+            eval_ts: Vec::new(),
+            spans: vec![in TrackAlloc; Vec::new(); fields],
+            columns: vec![in TrackAlloc; Vec::new(); fields],
+            ends: vec![in TrackAlloc; 0; fields],
+            positioned: vec![in TrackAlloc; false; fields],
         }
     }
 
@@ -287,6 +287,12 @@ impl PendingBatch {
     fn reset_cursors(&mut self) {
         self.ends.fill(0);
         self.positioned.fill(false);
+    }
+}
+
+impl Default for PendingBatch {
+    fn default() -> Self {
+        Self::with_fields(0)
     }
 }
 
@@ -583,16 +589,16 @@ fn resets_between(resets: &[CounterReset], start: u64, end: u64) -> &[CounterRes
 }
 
 impl FieldSamples {
-    fn new(index_resets: bool, allocator: TrackAlloc) -> Self {
+    fn new(index_resets: bool) -> Self {
         Self {
-            timestamps: Vec::new_in(allocator),
+            timestamps: Vec::new(),
             windows: None,
-            values: Vec::new_in(allocator),
+            values: Vec::new(),
             head: 0,
-            histograms: Vec::new_in(allocator),
+            histograms: Vec::new(),
             histogram_head: 0,
             base: 0,
-            resets: Vec::new_in(allocator),
+            resets: Vec::new(),
             index_resets,
         }
     }
@@ -806,15 +812,14 @@ impl RangeEvaluator {
             eval_grid: Some(grid.clone()),
         });
         let account = MemoryAccount::default();
-        let allocator = account.allocator();
         let output = GridSeriesBuilder::try_new(output_schema.clone())?;
-        let mut fields = Vec::with_capacity_in(input.fields.len(), allocator);
-        fields.resize_with(input.fields.len(), || {
-            FieldSamples::new(index_resets, allocator)
+        let (fields, pending, row) = account.measure(|| {
+            let mut fields: Vec<FieldSamples> = Vec::with_capacity(input.fields.len());
+            fields.resize_with(input.fields.len(), || FieldSamples::new(index_resets));
+            let pending = PendingBatch::with_fields(fields.len());
+            let row: Vec<Option<GridSample>> = Vec::with_capacity(input.fields.len());
+            (fields, pending, row)
         });
-        let pending = PendingBatch::with_fields(fields.len(), allocator);
-        let row = Vec::with_capacity_in(input.fields.len(), allocator);
-        account.publish();
         Ok(Self {
             grid,
             window,
@@ -850,11 +855,11 @@ impl RangeEvaluator {
     /// Reads raw chunks whose timestamps are in `unit`.
     pub fn with_raw_time_unit(mut self, unit: RawTimeUnit) -> Self {
         self.raw_time_unit = unit;
-        for field in &mut self.fields {
-            field.windows =
-                (!unit.is_whole_millis()).then(|| Vec::new_in(*field.timestamps.allocator()));
-        }
-        self.account.publish();
+        self.account.measure(|| {
+            for field in &mut self.fields {
+                field.windows = (!unit.is_whole_millis()).then(Vec::new);
+            }
+        });
         self
     }
 
@@ -992,13 +997,11 @@ impl RangeEvaluator {
         &self.output_schema
     }
 
-    /// Runs one synchronous operator call and publishes the deltas it left on this thread, `Err`
-    /// included, so an account read from another thread sees the bytes the call retained or
-    /// released.
-    fn publish_after<T>(&mut self, work: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
-        let result = work(self);
-        self.account.publish();
-        result
+    /// Runs one synchronous operator call under this account, charging the bytes it retained or
+    /// released to it, `Err` included.
+    fn measured<T>(&mut self, work: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let account = self.account.clone();
+        account.measure(|| work(self))
     }
 
     /// Consumes the next chunk of the current series, or starts a new series.
@@ -1019,7 +1022,7 @@ impl RangeEvaluator {
         self.check_parameters()?;
         self.check_chunk(chunk)?;
         let ticks = chunk.time.as_buffer();
-        self.publish_after(|evaluator| {
+        self.measured(|evaluator| {
             let read_through = if evaluator.raw_time_unit == RawTimeUnit::Millisecond {
                 evaluator.ingest(ticks, None, evaluator.window.offset_ms, &chunk.fields, true)?;
                 i128::from(ticks[ticks.len() - 1]) + i128::from(evaluator.window.offset_ms)
@@ -1128,7 +1131,7 @@ impl RangeEvaluator {
                 }
             }
         }
-        self.publish_after(|evaluator| {
+        self.measured(|evaluator| {
             if let Some(last_ts) = last_ts {
                 evaluator.ingest(
                     &timestamps,
@@ -1360,9 +1363,7 @@ impl RangeEvaluator {
             }
             return Ok(());
         }
-        let scratch = self
-            .bulk_scratch
-            .get_or_insert_with(|| BulkScratch::new(self.account.allocator()));
+        let scratch = self.bulk_scratch.get_or_insert_with(BulkScratch::new);
         let BulkScratch {
             timestamps: shifted,
             windows: kept_windows,
@@ -1402,7 +1403,7 @@ impl RangeEvaluator {
             }
             Some(stale) => {
                 if compacted.len() != columns.len() {
-                    compacted.resize_with(columns.len(), || Vec::new_in(*shifted.allocator()));
+                    compacted.resize_with(columns.len(), Vec::new);
                 }
                 for (retained, values) in compacted.iter_mut().zip(columns) {
                     retained.clear();
@@ -1772,6 +1773,19 @@ impl RangeEvaluator {
             Replay::PerPoint => self.grid.spec().len as usize,
             Replay::Once | Replay::EveryPoint => 1,
         }
+    }
+}
+
+impl Drop for RangeEvaluator {
+    fn drop(&mut self) {
+        // Attribute the release of tracked buffers to this account, not to an enclosing
+        // measurement on the dropping thread.
+        self.account.measure(|| {
+            drop(std::mem::replace(&mut self.fields, Vec::new()));
+            drop(std::mem::replace(&mut self.row, Vec::new()));
+            drop(std::mem::take(&mut self.pending));
+            drop(self.bulk_scratch.take());
+        });
     }
 }
 

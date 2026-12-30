@@ -16,7 +16,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
-use common_memory_manager::MemoryAccount;
 use common_query::prometheus::PROMETHEUS_STALE_NAN_BITS;
 use datafusion::arrow::array::builder::NullBufferBuilder;
 use datafusion::arrow::array::{ArrayRef, Float64Array, TimestampMillisecondArray, UInt32Array};
@@ -107,13 +106,11 @@ fn expiration_probe_matches_full_search() {
 #[test]
 fn accumulate_positioning_comparison_counts() {
     fn count(samples: usize, points: usize, window_samples: usize, cadence: i64) -> u64 {
-        let account = MemoryAccount::default();
-        let allocator = account.allocator();
-        let mut field = FieldSamples::new(false, allocator);
+        let mut field = FieldSamples::new(false);
         field
             .timestamps
             .extend((0..samples as i64).map(|sample| sample * cadence));
-        let mut pending = PendingBatch::with_fields(1, allocator);
+        let mut pending = PendingBatch::with_fields(1);
         POSITION_COMPARISONS.with(|count| count.set(0));
         for point in 0..points {
             let eval_ts = point as i64 + window_samples as i64 - 1;
@@ -2814,10 +2811,8 @@ fn bulk_reset_index_matches_scalar_across_chunks_and_float_edge_cases() {
                     _ => (i % period) as f64,
                 })
                 .collect();
-            let account = MemoryAccount::default();
-            let allocator = account.allocator();
-            let mut scalar = FieldSamples::new(true, allocator);
-            let mut bulk = FieldSamples::new(true, allocator);
+            let mut scalar = FieldSamples::new(true);
+            let mut bulk = FieldSamples::new(true);
             for field in [&mut scalar, &mut bulk] {
                 field.base = 700;
                 field.push(-1, None, 90.0);

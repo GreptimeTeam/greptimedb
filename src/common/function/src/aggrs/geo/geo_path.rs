@@ -14,7 +14,7 @@
 
 use std::sync::Arc;
 
-use common_memory_manager::{MemoryAccount, TrackVec};
+use common_memory_manager::{CollectionInit, MemoryAccount, TrackVec};
 use datafusion::arrow::array::{Array, ArrayRef};
 use datafusion::common::cast::as_primitive_array;
 use datafusion::error::{DataFusionError, Result as DfResult};
@@ -41,20 +41,27 @@ pub struct GeoPathAccumulator {
     lat: TrackVec<Option<f64>>,
     lng: TrackVec<Option<f64>>,
     timestamp: TrackVec<Option<i64>>,
-    // Dropped last, so it publishes the vectors' deallocations on the dropping thread.
     account: MemoryAccount,
 }
 
 impl Default for GeoPathAccumulator {
     fn default() -> Self {
-        let account = MemoryAccount::default();
-        let allocator = account.allocator();
         Self {
-            lat: TrackVec::new_in(allocator),
-            lng: TrackVec::new_in(allocator),
-            timestamp: TrackVec::new_in(allocator),
-            account,
+            lat: TrackVec::new(),
+            lng: TrackVec::new(),
+            timestamp: TrackVec::new(),
+            account: MemoryAccount::default(),
         }
+    }
+}
+
+impl Drop for GeoPathAccumulator {
+    fn drop(&mut self) {
+        self.account.measure(|| {
+            drop(std::mem::replace(&mut self.lat, TrackVec::new()));
+            drop(std::mem::replace(&mut self.lng, TrackVec::new()));
+            drop(std::mem::replace(&mut self.timestamp, TrackVec::new()));
+        });
     }
 }
 
@@ -150,30 +157,30 @@ impl DfAccumulator for GeoPathAccumulator {
         let ts_array = as_primitive_array::<TimestampNanosecondType>(&values[2])?;
 
         let size = lat_array.len();
-        self.lat.reserve(size);
-        self.lng.reserve(size);
+        self.account.measure(|| {
+            self.lat.reserve(size);
+            self.lng.reserve(size);
 
-        for idx in 0..size {
-            self.lat.push(if lat_array.is_null(idx) {
-                None
-            } else {
-                Some(lat_array.value(idx))
-            });
+            for idx in 0..size {
+                self.lat.push(if lat_array.is_null(idx) {
+                    None
+                } else {
+                    Some(lat_array.value(idx))
+                });
 
-            self.lng.push(if lng_array.is_null(idx) {
-                None
-            } else {
-                Some(lng_array.value(idx))
-            });
+                self.lng.push(if lng_array.is_null(idx) {
+                    None
+                } else {
+                    Some(lng_array.value(idx))
+                });
 
-            self.timestamp.push(if ts_array.is_null(idx) {
-                None
-            } else {
-                Some(ts_array.value(idx))
-            });
-        }
-
-        self.account.publish();
+                self.timestamp.push(if ts_array.is_null(idx) {
+                    None
+                } else {
+                    Some(ts_array.value(idx))
+                });
+            }
+        });
         Ok(())
     }
 
@@ -259,29 +266,28 @@ impl DfAccumulator for GeoPathAccumulator {
             )));
         }
 
-        let state = as_struct_array(&states[0])?;
-        let lat_lists = as_list_array(state.column(0))?;
-        let lng_lists = as_list_array(state.column(1))?;
-        let ts_lists = as_list_array(state.column(2))?;
-        let result = (0..state.len()).try_for_each(|row| {
-            if state.is_null(row) {
-                return Ok(());
-            }
-            let lat_list = lat_lists.value(row);
-            let lng_list = lng_lists.value(row);
-            let ts_list = ts_lists.value(row);
+        self.account.measure(|| -> DfResult<()> {
+            let state = as_struct_array(&states[0])?;
+            let lat_lists = as_list_array(state.column(0))?;
+            let lng_lists = as_list_array(state.column(1))?;
+            let ts_lists = as_list_array(state.column(2))?;
+            (0..state.len()).try_for_each(|row| {
+                if state.is_null(row) {
+                    return Ok(());
+                }
+                let lat_list = lat_lists.value(row);
+                let lng_list = lng_lists.value(row);
+                let ts_list = ts_lists.value(row);
 
-            self.lat
-                .extend(as_primitive_array::<Float64Type>(&lat_list)?);
-            self.lng
-                .extend(as_primitive_array::<Float64Type>(&lng_list)?);
-            self.timestamp
-                .extend(as_primitive_array::<Int64Type>(&ts_list)?);
-            Ok(())
-        });
-
-        self.account.publish();
-        result
+                self.lat
+                    .extend(as_primitive_array::<Float64Type>(&lat_list)?);
+                self.lng
+                    .extend(as_primitive_array::<Float64Type>(&lng_list)?);
+                self.timestamp
+                    .extend(as_primitive_array::<Int64Type>(&ts_list)?);
+                Ok(())
+            })
+        })
     }
 }
 

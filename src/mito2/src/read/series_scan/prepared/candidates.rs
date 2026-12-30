@@ -16,7 +16,7 @@ use std::cmp::Ordering;
 use std::ops::Deref;
 use std::sync::Arc;
 
-use common_memory_manager::{MemoryAccount, TrackVec};
+use common_memory_manager::{CollectionInit, MemoryAccount, TrackVec};
 use datafusion::execution::memory_pool::MemoryReservation;
 use snafu::ResultExt;
 
@@ -48,6 +48,14 @@ pub(crate) struct CandidateRuns {
     account: MemoryAccount,
 }
 
+impl Drop for CandidateRuns {
+    fn drop(&mut self) {
+        let stack = std::mem::take(&mut self.stack);
+        let run = std::mem::replace(&mut self.run, TrackVec::new());
+        self.account.measure(|| drop((stack, run)));
+    }
+}
+
 impl Default for CandidateRuns {
     fn default() -> Self {
         Self::new(MemoryAccount::default())
@@ -56,7 +64,14 @@ impl Default for CandidateRuns {
 
 pub(super) struct CandidateSet {
     values: TrackVec<Candidate>,
-    _account: MemoryAccount,
+    account: MemoryAccount,
+}
+
+impl Drop for CandidateSet {
+    fn drop(&mut self) {
+        let values = std::mem::replace(&mut self.values, TrackVec::new());
+        self.account.measure(|| drop(values));
+    }
 }
 
 impl Deref for CandidateSet {
@@ -71,7 +86,7 @@ impl CandidateRuns {
     pub(super) fn new(account: MemoryAccount) -> Self {
         Self {
             stack: Vec::new(),
-            run: TrackVec::new_in(account.allocator()),
+            run: TrackVec::new(),
             last_input: None,
             run_unsorted: false,
             unsorted_runs: 0,
@@ -131,7 +146,7 @@ impl CandidateRuns {
             .context(ScanMemoryExhaustedSnafu)?;
         if additional > 0 {
             let before = self.account.requested();
-            self.run.reserve_exact(additional);
+            self.account.measure(|| self.run.reserve_exact(additional));
             self.reconcile(reservation, before + slot_bytes);
         }
         self.run.push(candidate);
@@ -145,8 +160,7 @@ impl CandidateRuns {
         }
         self.last_input = None;
         let before = self.account.requested();
-        let replacement = TrackVec::new_in(*self.run.allocator());
-        let mut run = std::mem::replace(&mut self.run, replacement);
+        let mut run = std::mem::replace(&mut self.run, TrackVec::new());
         if std::mem::take(&mut self.run_unsorted) {
             run.sort_unstable_by_key(|candidate| candidate.key);
             let mut released = 0;
@@ -158,10 +172,12 @@ impl CandidateRuns {
                 duplicate
             });
             reservation.shrink(released);
-            run.shrink_to_fit();
+            self.account.measure(|| run.shrink_to_fit());
         }
         if !run.is_empty() {
             self.stack.push((run, 0));
+        } else {
+            self.account.measure(|| drop(run));
         }
         self.reconcile(reservation, before);
         while let [.., (below, _), (top, _)] = self.stack.as_slice()
@@ -201,12 +217,16 @@ impl CandidateRuns {
         self.collapse(reservation)?;
         let before = self.account.requested();
         if let Some((run, _)) = self.stack.last_mut() {
-            run.shrink_to_fit();
+            self.account.measure(|| run.shrink_to_fit());
         }
         self.reconcile(reservation, before);
+        let values = match self.stack.pop() {
+            Some((run, _)) => run,
+            None => std::mem::replace(&mut self.run, TrackVec::new()),
+        };
         Ok(CandidateSet {
-            values: self.stack.pop().map(|(run, _)| run).unwrap_or(self.run),
-            _account: self.account,
+            values,
+            account: self.account.clone(),
         })
     }
 
@@ -220,7 +240,11 @@ impl CandidateRuns {
     /// Merges the two topmost runs. The output buffer is charged before it is allocated,
     /// while both inputs are still held.
     fn merge_top(&mut self, reservation: &MemoryReservation) -> Result<()> {
-        let (Some((top, _)), Some((below, _))) = (self.stack.pop(), self.stack.pop()) else {
+        let Some((top, _)) = self.stack.pop() else {
+            return Err(invalid("merging fewer than two candidate runs"));
+        };
+        let Some((below, _)) = self.stack.pop() else {
+            self.account.measure(|| drop(top));
             return Err(invalid("merging fewer than two candidate runs"));
         };
         let len = top.len() + below.len();
@@ -230,24 +254,26 @@ impl CandidateRuns {
             .try_grow(precharged)
             .context(ScanMemoryExhaustedSnafu)
         {
-            // The popped runs free here, so the release is published after they are gone.
-            drop((top, below));
-            self.account.publish();
+            // The popped runs free here, so the release settles before the error returns.
+            self.account.measure(|| drop((top, below)));
             return Err(error);
         }
-        let mut merged = TrackVec::with_capacity_in(len, *self.run.allocator());
-        let mut top = top.into_iter().peekable();
-        let mut below = below.into_iter().peekable();
-        while let (Some(a), Some(b)) = (below.peek(), top.peek()) {
-            let next = if a.key < b.key {
-                below.next()
-            } else {
-                top.next()
-            };
-            merged.extend(next);
-        }
-        merged.extend(below);
-        merged.extend(top);
+        let merged = self.account.measure(|| {
+            let mut merged = TrackVec::with_capacity(len);
+            let mut top = top.into_iter().peekable();
+            let mut below = below.into_iter().peekable();
+            while let (Some(a), Some(b)) = (below.peek(), top.peek()) {
+                let next = if a.key < b.key {
+                    below.next()
+                } else {
+                    top.next()
+                };
+                merged.extend(next);
+            }
+            merged.extend(below);
+            merged.extend(top);
+            merged
+        });
         self.stack.push((merged, 0));
         self.reconcile(reservation, before + precharged);
         Ok(())
