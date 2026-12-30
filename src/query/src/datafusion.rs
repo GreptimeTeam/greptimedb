@@ -6640,6 +6640,111 @@ mod tests {
             datafusion_expr::Expr::Column(remote_columns[0].clone()),
             remote_sort.expr[1].expr
         );
+
+        // A derived table's second column maps to the first column of the remote join.
+        let sorted = LogicalPlanBuilder::from(projected)
+            .alias("t")
+            .unwrap()
+            .sort_with_limit(vec![col("t.n").sort(true, true)], Some(5))
+            .unwrap()
+            .build()
+            .unwrap();
+        let materialized = query_engine
+            .maybe_materialize_broadcast(sorted.clone(), &ctx, Some(&stats))
+            .await
+            .unwrap();
+        assert_eq!(sorted.schema(), materialized.schema());
+        let LogicalPlan::SubqueryAlias(alias) = &materialized else {
+            panic!("{}", materialized.display_indent());
+        };
+        assert_eq!(alias.alias.table(), "t");
+        let broadcast = assert_materialized_broadcast(&materialized);
+        let LogicalPlan::Sort(remote) = broadcast.remote_input() else {
+            panic!("expected a local TopK below the alias");
+        };
+        assert_eq!(remote.fetch, Some(5));
+        assert_eq!(
+            remote.expr,
+            vec![
+                datafusion_expr::Expr::Column(remote.input.schema().columns()[0].clone())
+                    .sort(true, true)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_broadcast_local_topk_keeps_its_order_under_filter_without_outer_sort() {
+        use datafusion::physical_plan::displayable;
+        use datafusion::physical_plan::limit::GlobalLimitExec;
+
+        // Plan with more partitions than probe regions so the filter can repartition.
+        let catalog = dist_join_catalog_manager(
+            dist_join_test_routes(),
+            dist_join_reports(),
+            Arc::new(AtomicUsize::new(0)),
+        )
+        .await;
+        let engine = QueryEngineFactory::new_with_plugins(
+            catalog.clone(),
+            Some(catalog.partition_manager()),
+            Some(Arc::new(
+                crate::region_query::tests::PlanningOnlyRegionQueryHandler,
+            )),
+            None,
+            None,
+            None,
+            true,
+            Plugins::new(),
+            QueryOptions {
+                parallelism: 4,
+                ..Default::default()
+            },
+        )
+        .query_engine();
+        let query_engine = engine
+            .as_any()
+            .downcast_ref::<DatafusionQueryEngine>()
+            .unwrap();
+        let plan = LogicalPlanBuilder::from(merge_scan_join_plan(None))
+            .sort_with_limit(vec![col("probe.number").sort(true, false)], Some(20))
+            .unwrap()
+            .filter(col("probe.host").not_eq(lit("zzz")))
+            .unwrap()
+            .limit(6, Some(4))
+            .unwrap()
+            .build()
+            .unwrap();
+        let (ctx, stats) = broadcast_ctx(query_engine);
+        let materialized = query_engine
+            .maybe_materialize_broadcast(plan, &ctx, Some(&stats))
+            .await
+            .unwrap();
+        let state = ctx.state();
+        let physical = state
+            .query_planner()
+            .create_physical_plan(&materialized, state)
+            .await
+            .unwrap();
+        let text = displayable(physical.as_ref()).indent(true).to_string();
+        assert!(
+            text.contains("MergeSortExec") && text.contains("FilterExec"),
+            "{text}"
+        );
+
+        // Check the order *before* OFFSET: a sort above the limit cannot recover skipped rows.
+        let limit = physical
+            .downcast_ref::<GlobalLimitExec>()
+            .unwrap_or_else(|| panic!("{text}"));
+        assert_eq!(limit.skip(), 6);
+        let order = limit
+            .input()
+            .properties()
+            .output_ordering()
+            .unwrap_or_else(|| panic!("{text}"));
+        let key = order.first();
+        let column = key.expr.downcast_ref::<Column>().unwrap();
+        assert_eq!((column.name(), column.index()), ("number", 0));
+        assert!(!key.options.descending && !key.options.nulls_first);
     }
 
     /// An unsafe bounded sort keeps the original broadcast stage, without a local TopK in the

@@ -225,7 +225,16 @@ FROM (
 ) t
 ORDER BY p_key ASC, p_id DESC;
 
-
+-- Sort above a derived table with renamed columns, not below the alias.
+-- SQLNESS PROTOCOL MYSQL
+SELECT probe_id, build_id
+FROM (
+    SELECT p.p_id, b.b_id
+    FROM dist_join_probe p INNER JOIN dist_join_build b ON p.p_key = b.b_key
+    WHERE p.p_id < 200
+) AS joined(probe_id, build_id)
+ORDER BY probe_id, build_id
+LIMIT 3 OFFSET 4;
 
 -- A left outer join keeps the rows of the probe table, i.e. of the side the regions hold, so the
 -- build table is the side that is materialized and broadcast. The probe rows of key 30 and of the
