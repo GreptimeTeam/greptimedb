@@ -2383,18 +2383,33 @@ impl oio::List for HidingLister {
     }
 }
 
+#[rstest::rstest]
+#[case::parquet(false)]
+#[case::narthex(true)]
 #[tokio::test]
-async fn test_gc_retries_dropped_region_with_sst_written_after_listing() {
+async fn test_gc_retries_dropped_region_with_sst_written_after_listing(#[case] narthex: bool) {
     let file_id = FileId::random();
-    let name = location::sst_file_name(file_id);
+    let artifact_id = FileId::random();
+    let name = if narthex {
+        location::narthex_part_path("", 1, "samples")
+    } else {
+        location::sst_file_name(file_id)
+    };
     let hide = Arc::new(AtomicBool::new(true));
     let (hidden, hide_factory) = (name.clone(), hide.clone());
     let old = aged_timestamp();
     let is_old: AgePredicate = Arc::new(|_| true);
-    // The full listing lists the region root non-recursively; removing the directory lists recursively.
+    // Hide the late object only from the inventory, not the cleanup check.
     let mock_layer = MockLayerBuilder::default()
-        .lister_factory(Arc::new(move |_, args, inner| -> oio::Lister {
-            let inner: oio::Lister = if hide_factory.load(Ordering::Relaxed) && !args.recursive() {
+        .lister_factory(Arc::new(move |path, args, inner| -> oio::Lister {
+            let hide_object = if narthex {
+                args.recursive()
+                    && path.contains(&artifact_id.to_string())
+                    && hide_factory.swap(false, Ordering::Relaxed)
+            } else {
+                hide_factory.load(Ordering::Relaxed) && !args.recursive()
+            };
+            let inner: oio::Lister = if hide_object {
                 Box::new(HidingLister {
                     inner,
                     hidden: hidden.clone(),
@@ -2442,6 +2457,22 @@ async fn test_gc_retries_dropped_region_with_sst_written_after_listing() {
         .await
         .unwrap();
 
+    let path = if narthex {
+        let dir = location::narthex_samples_dir(&region_dir, artifact_id);
+        for i in 0..2 {
+            store
+                .write(
+                    &location::narthex_part_path(&dir, i, "samples"),
+                    Bytes::from_static(b"part"),
+                )
+                .await
+                .unwrap();
+        }
+        location::narthex_part_path(&dir, 1, "samples")
+    } else {
+        path
+    };
+
     for (hidden_from_listing, retry) in [(true, true), (false, false)] {
         hide.store(hidden_from_listing, Ordering::Relaxed);
         let worker = LocalGcWorker::try_new(
@@ -2457,6 +2488,10 @@ async fn test_gc_retries_dropped_region_with_sst_written_after_listing() {
         .await
         .unwrap();
         let report = worker.run().await.unwrap();
+        if narthex {
+            let deleted = if retry { file_id } else { artifact_id };
+            assert_eq!(report.deleted_files[&region_id], vec![deleted]);
+        }
         assert_eq!(report.need_retry_regions.contains(&region_id), retry);
         assert_eq!(report.processed_regions.contains(&region_id), !retry);
         assert_eq!(store.exists(&path).await.unwrap(), retry);

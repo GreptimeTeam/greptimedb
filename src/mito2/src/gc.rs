@@ -787,11 +787,15 @@ impl LocalGcWorker {
         let retry =
             hook_failed || dropped_files_deferred || narthex_cleanup_pending || dropped_dir_pending;
 
-        // Keep the deleted files in the report when only the dropped-region age
-        // or listing-after check defers the region: a later listing cannot recover
-        // their IDs. A snapshot change cleared the batch before deletion, and a
-        // failed hook leaves a live region's batch in its manifest to replay.
-        let report_deleted = !snapshot_changed && !hook_failed && !narthex_cleanup_pending;
+        // A later listing cannot recover deleted Parquet or index IDs. For a
+        // dropped region, keep reporting them even if a Narthex directory still
+        // has unjudged parts. The pending flag covers the whole Narthex batch,
+        // so we cannot tell which artifact IDs are safe to acknowledge.
+        if region.is_none() && narthex_cleanup_pending {
+            deletable_files.retain(|file| !matches!(file, RemovedFile::Narthex(_)));
+        }
+        let report_deleted =
+            !snapshot_changed && !hook_failed && (region.is_none() || !narthex_cleanup_pending);
 
         Ok(RegionGcOutcome {
             removed_files: if report_deleted {
