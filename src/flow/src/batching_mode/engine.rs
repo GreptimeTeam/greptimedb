@@ -716,10 +716,7 @@ impl BatchingEngine {
         } else {
             None
         };
-        // A flow created before its route was recorded carries no extension. Do not infer the
-        // route from the sink: a legacy `count_values("__name__", ...)` sink carries that column
-        // while a native `count_values("code", ...)` sink does not. Leaving the context untouched
-        // keeps an explicit route and otherwise lets the planner resolve the flownode default.
+        // Flows without a recorded route use the flownode default.
         let plan = if let Some(sink) = sink {
             sql_to_df_plan_for_sink(
                 query_ctx.clone(),
@@ -2413,11 +2410,6 @@ GROUP BY l.number, time_window
         engine.remove_flow_inner(12).await.unwrap();
     }
 
-    /// A restored flow with no recorded route keeps the persisted context: it must not guess one
-    /// from the sink. A legacy `count_values("__name__", ...)` sink carries `__name__`, while a
-    /// native `count_values("code", ...)` sink does not, so neither column decides the route. The
-    /// native case is the legacy-column sink this branch publishes; an older native sink with
-    /// expression-named columns has no marker and stays indistinguishable without a recorded route.
     #[tokio::test]
     async fn test_tql_flow_without_route_does_not_guess_the_route() {
         struct Case {

@@ -1,0 +1,123 @@
+CREATE TABLE flow_left (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING NOT NULL PRIMARY KEY);
+
+Affected Rows: 0
+
+CREATE TABLE flow_right (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING NOT NULL PRIMARY KEY);
+
+Affected Rows: 0
+
+INSERT INTO flow_left VALUES (0::Timestamp, 1, 'a');
+
+Affected Rows: 1
+
+INSERT INTO flow_right VALUES (0::Timestamp, 1, 'b');
+
+Affected Rows: 1
+
+-- Dropping the grouping key would overwrite one of the two series at each timestamp.
+CREATE FLOW unsafe_groups SINK TO grouped_sink EVAL INTERVAL '1m' AS
+TQL EVAL (now() - now(), now() - (now() - '5s'::interval), '5s') sum by (__name__) (flow_left or flow_right);
+
+Error: 3001(EngineExecuteQuery), Cannot drop `__name__` from a TQL flow: distinct series may overwrite each other in the sink
+
+-- Two selectors of the same metric still have a single name after the union.
+CREATE FLOW same_metric SINK TO same_metric_sink EVAL INTERVAL '1m' AS
+TQL EVAL (now() - now(), now() - (now() - '5s'::interval), '5s') sum by (__name__) (flow_left{host="a"} or flow_left{host="b"});
+
+Affected Rows: 0
+
+ADMIN FLUSH_FLOW('same_metric');
+
++---------------------------------+
+| ADMIN FLUSH_FLOW('same_metric') |
++---------------------------------+
+| 2                               |
++---------------------------------+
+
+SELECT * FROM same_metric_sink ORDER BY ts;
+
++---------------------+--------------------+
+| ts                  | sum(flow_left.val) |
++---------------------+--------------------+
+| 1970-01-01T00:00:00 | 1.0                |
+| 1970-01-01T00:00:05 | 1.0                |
++---------------------+--------------------+
+
+DROP FLOW same_metric;
+
+Affected Rows: 0
+
+DROP TABLE same_metric_sink;
+
+Affected Rows: 0
+
+-- A non-nullable tag and a calendar function both fit the nullable sink columns.
+CREATE FLOW calendar_flow SINK TO calendar_sink EVAL INTERVAL '1m' AS
+TQL EVAL (now() - now(), now() - (now() - '5s'::interval), '5s') hour(flow_left);
+
+Affected Rows: 0
+
+ADMIN FLUSH_FLOW('calendar_flow');
+
++-----------------------------------+
+| ADMIN FLUSH_FLOW('calendar_flow') |
++-----------------------------------+
+| 2                                 |
++-----------------------------------+
+
+SELECT * FROM calendar_sink ORDER BY ts;
+
++---------------------+-----------+------+
+| ts                  | hour(val) | host |
++---------------------+-----------+------+
+| 1970-01-01T00:00:00 | 0.0       | a    |
+| 1970-01-01T00:00:05 | 0.0       | a    |
++---------------------+-----------+------+
+
+DROP FLOW calendar_flow;
+
+Affected Rows: 0
+
+DROP TABLE calendar_sink;
+
+Affected Rows: 0
+
+CREATE FLOW count_cte_flow SINK TO count_cte_sink EVAL INTERVAL '1m' AS
+WITH q AS (TQL EVAL (now() - now(), now() - (now() - '5s'::interval), '5s') count(flow_left))
+SELECT * FROM q;
+
+Affected Rows: 0
+
+ADMIN FLUSH_FLOW('count_cte_flow');
+
++------------------------------------+
+| ADMIN FLUSH_FLOW('count_cte_flow') |
++------------------------------------+
+| 2                                  |
++------------------------------------+
+
+SELECT * FROM count_cte_sink ORDER BY ts;
+
++---------------------+----------------------+
+| ts                  | count(flow_left.val) |
++---------------------+----------------------+
+| 1970-01-01T00:00:00 | 1.0                  |
+| 1970-01-01T00:00:05 | 1.0                  |
++---------------------+----------------------+
+
+DROP FLOW count_cte_flow;
+
+Affected Rows: 0
+
+DROP TABLE count_cte_sink;
+
+Affected Rows: 0
+
+DROP TABLE flow_left;
+
+Affected Rows: 0
+
+DROP TABLE flow_right;
+
+Affected Rows: 0
+

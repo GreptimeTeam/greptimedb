@@ -3673,17 +3673,31 @@ async fn native_promql_tql_flow_sink_takes_the_route_it_was_created_with_impl() 
         native_desc, recreated_desc,
         "OR REPLACE keeps the sink the flow was created with"
     );
+    // Old sink rows alone must not satisfy the post-replacement check.
+    execute_all(
+        &instance,
+        "INSERT INTO route_src VALUES (now() - '30s'::interval, 3.0, '500')",
+        QueryContext::arc(),
+    )
+    .await;
     execute_all(
         &instance,
         "ADMIN FLUSH_FLOW('route_native')",
         QueryContext::arc(),
     )
     .await;
+    let replaced_rows = sink_rows("route_native_sink").await;
     assert_eq!(
-        native_rows,
-        sink_rows("route_native_sink").await,
-        "OR REPLACE keeps writing the existing sink"
+        vec![
+            (BTreeMap::from([("code".to_string(), "1".to_string())]), 2.0),
+            (BTreeMap::from([("code".to_string(), "3".to_string())]), 1.0),
+        ],
+        replaced_rows,
+        "OR REPLACE keeps writing the existing sink, including the sample inserted after it"
     );
+
+    // Keep scheduled native executions out of the legacy plan observer.
+    execute_all(&instance, "DROP FLOW route_native", QueryContext::arc()).await;
 
     // The same flow created on the existing route keeps its sink and flushes it from the existing
     // plan: the flush runs, yet no fused node does.
@@ -3722,7 +3736,7 @@ async fn native_promql_tql_flow_sink_takes_the_route_it_was_created_with_impl() 
         "both routes declare the sink's columns, names and order"
     );
     assert_eq!(
-        native_rows,
+        replaced_rows,
         sink_rows("route_legacy_sink").await,
         "both routes write the same labels and values"
     );

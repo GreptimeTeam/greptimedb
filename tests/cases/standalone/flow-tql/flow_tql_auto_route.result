@@ -1,0 +1,96 @@
+-- Without a request or session override, the selected route must survive restart.
+CREATE TABLE auto_phy (greptime_timestamp TIMESTAMP TIME INDEX, host STRING PRIMARY KEY, greptime_value DOUBLE)
+ENGINE=metric WITH ('physical_metric_table'='true', 'sst_format'='narthex');
+
+Affected Rows: 0
+
+CREATE TABLE auto_metric (greptime_timestamp TIMESTAMP TIME INDEX, host STRING PRIMARY KEY, greptime_value DOUBLE)
+ENGINE=metric WITH ('on_physical_table'='auto_phy');
+
+Affected Rows: 0
+
+CREATE FLOW auto_route SINK TO auto_sink EVAL INTERVAL '1m' AS
+TQL EVAL (now() - now(), now() - (now() - '5s'::interval), '5s') auto_metric;
+
+Affected Rows: 0
+
+-- Route inference must not reject an unused definition before the no-op check.
+CREATE FLOW IF NOT EXISTS auto_route SINK TO auto_sink EVAL INTERVAL '1m' AS
+TQL EVAL (now() - now(), now() - (now() + '15s'::interval), '5s') auto_metric;
+
+Affected Rows: 0
+
+INSERT INTO auto_metric (greptime_timestamp, host, greptime_value) VALUES (0, 'before', 1.0);
+
+Affected Rows: 1
+
+ADMIN FLUSH_TABLE('auto_phy');
+
++-------------------------------+
+| ADMIN FLUSH_TABLE('auto_phy') |
++-------------------------------+
+| 0                             |
++-------------------------------+
+
+ADMIN FLUSH_FLOW('auto_route');
+
++--------------------------------+
+| ADMIN FLUSH_FLOW('auto_route') |
++--------------------------------+
+| 2                              |
++--------------------------------+
+
+SELECT DISTINCT host FROM auto_sink ORDER BY host;
+
++--------+
+| host   |
++--------+
+| before |
++--------+
+
+-- SQLNESS ARG restart=true
+INSERT INTO auto_metric (greptime_timestamp, host, greptime_value) VALUES (0, 'after', 2.0);
+
+Affected Rows: 1
+
+ADMIN FLUSH_TABLE('auto_phy');
+
++-------------------------------+
+| ADMIN FLUSH_TABLE('auto_phy') |
++-------------------------------+
+| 0                             |
++-------------------------------+
+
+ADMIN FLUSH_FLOW('auto_route');
+
++--------------------------------+
+| ADMIN FLUSH_FLOW('auto_route') |
++--------------------------------+
+| 4                              |
++--------------------------------+
+
+SELECT DISTINCT host FROM auto_sink ORDER BY host;
+
++--------+
+| host   |
++--------+
+| after  |
+| before |
++--------+
+
+DROP FLOW auto_route;
+
+Affected Rows: 0
+
+DROP TABLE auto_sink;
+
+Affected Rows: 0
+
+DROP TABLE auto_metric;
+
+Affected Rows: 0
+
+DROP TABLE auto_phy;
+
+Affected Rows: 0
+
