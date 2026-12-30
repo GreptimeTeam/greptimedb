@@ -30,6 +30,7 @@ use auth::{
     PermissionChecker, PermissionCheckerRef, PermissionReq, PermissionResp, PermissionTableTarget,
     PermissionTableTargets,
 };
+use common_error::GREPTIME_DB_HEADER_ERROR_CODE;
 use common_error::ext::BoxedError;
 use common_grpc::flight::do_put::DoPutResponse;
 use common_meta::rpc::ddl::TriggerReason;
@@ -743,10 +744,17 @@ impl Instance {
 }
 
 fn map_flight_stream_error(e: tonic::Status) -> crate::error::Error {
-    // tonic reports a request message over `max_recv_message_size` as a headerless `OutOfRange`.
-    // The shared status mapping can't treat that as a client error, because clients also get
-    // `OutOfRange` when a response is too large.
-    if e.code() == tonic::Code::OutOfRange {
+    // tonic reports a request message over `max_recv_message_size` without our headers: as
+    // `OutOfRange` when it is too large on the wire, or `ResourceExhausted` when it is too large
+    // once decompressed. The shared status mapping can't treat these as client errors, because
+    // clients also get `OutOfRange` when a response is too large. Memory limiter errors are
+    // `ResourceExhausted` too, but carry our error code header.
+    let oversized = match e.code() {
+        tonic::Code::OutOfRange => true,
+        tonic::Code::ResourceExhausted => !e.metadata().contains_key(GREPTIME_DB_HEADER_ERROR_CODE),
+        _ => false,
+    };
+    if oversized {
         return IncompleteGrpcRequestSnafu {
             err_msg: format!("Stream error: {:?}", e),
         }
@@ -796,6 +804,13 @@ mod tests {
         let reason =
             "Error, decoded message length too large: found 2048 bytes, the limit is: 1024 bytes";
         let err = map_flight_stream_error(tonic::Status::out_of_range(reason));
+        assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+        assert_eq!(err.retry_hint(), RetryHint::NonRetryable);
+        assert!(err.output_msg().contains(reason));
+
+        let reason =
+            "Error decompressing: size limit, of 1024 bytes, exceeded while decompressing message";
+        let err = map_flight_stream_error(tonic::Status::resource_exhausted(reason));
         assert_eq!(err.status_code(), StatusCode::InvalidArguments);
         assert_eq!(err.retry_hint(), RetryHint::NonRetryable);
         assert!(err.output_msg().contains(reason));
