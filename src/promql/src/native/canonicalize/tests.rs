@@ -421,6 +421,12 @@ fn vector_operations_collect_aliasing_inputs() {
         let twice = merge_label_rewrites(&tree, &scan_tags(), &[]).unwrap();
         assert_eq!(1, merges(&twice), "{op:?}");
         assert_eq!(tree.to_string(), twice.to_string(), "{op:?}");
+
+        let distinct = passed(
+            vector_over(rewrite(selected(&out), "dst", "host"), op.clone()),
+            &scan_tags(),
+        );
+        assert_eq!(0, merges(&distinct), "{op:?}");
     }
 }
 
