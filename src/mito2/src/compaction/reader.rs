@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use arrow_schema::extension::EXTENSION_TYPE_METADATA_KEY;
@@ -52,6 +52,7 @@ use crate::read::stream::spawn_compact_stream;
 use crate::region::options::MergeMode;
 use crate::sst::file::{FileHandle, FileTimeRange};
 use crate::sst::parquet::flat_format::{sequence_column_index, time_index_column_index};
+use crate::sst::parquet::json_align;
 use crate::sst::parquet::reader::MetadataCacheMetrics;
 use crate::sst::parquet::{Json2RewriteTargets, Json2TargetLayout};
 use crate::sst::parquet::{decoded_input_size, row_group_size_for};
@@ -80,36 +81,65 @@ pub(crate) struct CompactionSstReaderBuilder<'a> {
     pub(crate) ignore_file_not_found: bool,
 }
 
+/// Decides once whether a compaction captures JSON2 remainder shapes.
+///
+/// Shapes are only safe where the whole compaction stays in the flat layout and no row is ever
+/// folded into another: `narthex` reads samples instead of flat Parquet, a primary-key output
+/// converts a different batch layout, and `append` mode is the only merge mode that never fills
+/// a field from an older version of the same row.
+fn capture_json2_shapes(append_mode: bool, flat_output: bool, narthex_format: bool) -> bool {
+    append_mode && flat_output && !narthex_format
+}
+
 impl CompactionSstReaderBuilder<'_> {
     /// Build a [FlatSource] that yields Arrow `RecordBatch`s from reading all the input SST files,
     /// for compaction. The schema of the [FlatSource] is unified.
+    ///
+    /// This test-only entry captures nothing: only a compaction that states its output layout
+    /// can decide that its rows keep their shapes.
     #[cfg(test)]
     pub(crate) async fn build_flat_sst_reader(self) -> Result<FlatSource> {
         let parquet_metadata = self.collect_parquet_metadata().await?;
-        self.build_flat_sst_reader_from(parquet_metadata).await
+        self.build_flat_sst_reader_from(parquet_metadata, false)
+            .await
     }
 
     /// Like [Self::build_flat_sst_reader], and also returns the output row group size for
     /// `configured` from the decoded value bytes that the input footers record.
+    ///
+    /// `flat_output` states whether the compaction writes the flat layout, which this read must
+    /// know before it decides whether its rows can carry JSON2 remainder shapes.
     pub(crate) async fn build_flat_sst_reader_and_row_group_size(
         self,
         configured: usize,
+        flat_output: bool,
     ) -> Result<(FlatSource, usize)> {
         let parquet_metadata = self.collect_parquet_metadata().await?;
         let (rows, bytes) = decoded_input_size(parquet_metadata.iter().map(Arc::as_ref));
-        let source = self.build_flat_sst_reader_from(parquet_metadata).await?;
+        let source = self
+            .build_flat_sst_reader_from(parquet_metadata, flat_output)
+            .await?;
         Ok((source, row_group_size_for(rows, bytes, configured)))
     }
 
     async fn build_flat_sst_reader_from(
         self,
         parquet_metadata: Vec<Arc<ParquetMetaData>>,
+        flat_output: bool,
     ) -> Result<FlatSource> {
         let plans = collect_json2_rewrite_plans_from_parquet(&self.metadata, &parquet_metadata)?;
-        let scan_input = self.build_scan_input(&parquet_metadata, &plans)?;
+        let capture_shape =
+            capture_json2_shapes(self.append_mode, flat_output, self.narthex_format);
+        let targets = json2_rewrite_targets(&self.metadata, &plans, capture_shape)?;
+        // The one shape decision of this compaction, applied to the source schema below.
+        let shaped_columns = shaped_columns(&self.metadata, &targets);
+        let scan_input = self.build_scan_input(&parquet_metadata, targets)?;
 
         let schema = scan_input.mapper.output_schema();
         let schema = rewrite_json2_schema(schema.arrow_schema(), &plans);
+        // Shapes are writer-internal: they stay in this stream to the shared SST writer, which
+        // strips them before the physical write, and no query reads this schema.
+        let schema = json_align::with_shaped_columns(schema, &shaped_columns);
 
         // Erase the nested scan future before embedding it in the compaction task.
         let stream = SeqScan::new(scan_input)
@@ -122,7 +152,7 @@ impl CompactionSstReaderBuilder<'_> {
     fn build_scan_input(
         self,
         parquet_metadata: &[Arc<ParquetMetaData>],
-        plans: &Json2RewritePlans,
+        targets: Json2RewriteTargets,
     ) -> Result<ScanInput> {
         let batch_size = estimate_batch_size(
             parquet_metadata
@@ -139,7 +169,6 @@ impl CompactionSstReaderBuilder<'_> {
             .collect::<Vec<_>>();
 
         let read_columns = ReadColumns::new(read_column_ids);
-        let targets = json2_rewrite_targets(&self.metadata, plans)?;
         let mapper = FlatProjectionMapper::new_with_json2_rewrite_targets(
             &self.metadata,
             projection,
@@ -240,10 +269,21 @@ impl CompactionSstReaderBuilder<'_> {
     }
 }
 
+/// Names of the JSON2 columns whose compaction rows carry remainder shapes.
+fn shaped_columns(metadata: &RegionMetadataRef, targets: &Json2RewriteTargets) -> HashSet<String> {
+    targets
+        .iter()
+        .filter(|(_, layout)| layout.capture_shape)
+        .filter_map(|(column_id, _)| metadata.column_by_id(*column_id))
+        .map(|column| column.column_schema.name.clone())
+        .collect()
+}
+
 /// Resolve shared physical layouts before constructing any per-file readers.
 pub(crate) fn json2_rewrite_targets(
     metadata: &RegionMetadataRef,
     plans: &Json2RewritePlans,
+    capture_shape: bool,
 ) -> Result<Json2RewriteTargets> {
     let mut json2_target_layouts = BTreeMap::new();
     for (name, plan) in plans {
@@ -263,6 +303,10 @@ pub(crate) fn json2_rewrite_targets(
             Json2TargetLayout {
                 extension_metadata,
                 target_layout: plan.target_layout.clone(),
+                capture_shape: capture_shape
+                    && column.semantic_type == api::v1::SemanticType::Field
+                    && column.column_schema.data_type.is_json2()
+                    && matches!(column.column_schema.path_index_options(), Ok(Some(_))),
             },
         );
     }
@@ -411,8 +455,11 @@ fn ts_to_lit(ts: Timestamp, ts_col_unit: TimeUnit) -> Result<Expr> {
 mod tests {
     use api::v1::Rows;
     use common_recordbatch::RecordBatches;
-    use datatypes::arrow::array::{ArrayRef, AsArray, TimestampMillisecondArray};
-    use datatypes::arrow::datatypes::TimestampMillisecondType;
+    use datatypes::arrow::array::{
+        Array, ArrayRef, AsArray, StructArray, TimestampMillisecondArray,
+    };
+    use datatypes::arrow::datatypes::{Field, SchemaRef, TimestampMillisecondType};
+    use datatypes::json::JsonSettings;
     use store_api::region_engine::RegionEngine;
     use store_api::region_request::{
         RegionCompactRequest, RegionCreateRequest, RegionFlushRequest, RegionRequest,
@@ -423,6 +470,337 @@ mod tests {
     use crate::test_util::{
         CreateRequestBuilder, TestEnv, build_rows_for_key, put_rows, rows_schema,
     };
+
+    #[test]
+    fn test_capture_json2_shapes_needs_append_flat_output_and_no_narthex() {
+        // Only an append compaction that writes flat SSTs captures shapes.
+        assert!(capture_json2_shapes(true, true, false));
+        for (append_mode, flat_output, narthex_format) in [
+            (false, true, false),
+            (true, false, false),
+            (true, true, true),
+            (false, false, true),
+            (false, false, false),
+        ] {
+            assert!(
+                !capture_json2_shapes(append_mode, flat_output, narthex_format),
+                "append: {append_mode}, flat output: {flat_output}, narthex: {narthex_format}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_json2_rewrite_targets_capture_only_indexed_columns() {
+        use api::v1::SemanticType;
+        use datatypes::extension::json::{Json2ExtensionType, JsonMetadata};
+        use datatypes::prelude::ConcreteDataType;
+        use datatypes::schema::{ColumnSchema, SkippingIndexOptions};
+        use datatypes::types::json_type::JsonNativeType;
+        use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder};
+
+        let json_column = |name: &str| {
+            let mut column = ColumnSchema::new(
+                name,
+                ConcreteDataType::json2(JsonNativeType::object()),
+                true,
+            );
+            column.with_extension_type(&Json2ExtensionType::new(Arc::new(JsonMetadata::new(
+                JsonSettings::default(),
+            ))));
+            column
+        };
+        let mut plain = json_column("plain");
+        plain
+            .set_skipping_options(&SkippingIndexOptions::default())
+            .unwrap();
+        let mut indexed = json_column("indexed");
+        indexed
+            .set_path_index_options(&SkippingIndexOptions::default())
+            .unwrap();
+        let mut malformed = json_column("malformed");
+        malformed.mut_metadata().insert(
+            datatypes::schema::PATH_INDEX_KEY.to_string(),
+            "invalid".to_string(),
+        );
+        let mut builder = RegionMetadataBuilder::new(RegionId::new(1024, 0));
+        for (column_schema, semantic_type, column_id) in [
+            (plain, SemanticType::Field, 42),
+            (
+                ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                ),
+                SemanticType::Timestamp,
+                7,
+            ),
+            (
+                ColumnSchema::new("ordinary", ConcreteDataType::int64_datatype(), true),
+                SemanticType::Field,
+                12,
+            ),
+            (indexed, SemanticType::Field, 99),
+            (malformed, SemanticType::Field, 3),
+        ] {
+            builder.push_column_metadata(ColumnMetadata {
+                column_schema,
+                semantic_type,
+                column_id,
+            });
+        }
+        let metadata = Arc::new(builder.build().unwrap());
+        let plans = crate::compaction::json2::collect_json2_rewrite_plans(&metadata, &[]).unwrap();
+
+        let targets = json2_rewrite_targets(&metadata, &plans, true).unwrap();
+        assert!(!targets[&42].capture_shape);
+        assert!(targets[&99].capture_shape);
+        assert!(!targets[&3].capture_shape);
+        assert!(!targets.contains_key(&12));
+        assert_eq!(
+            shaped_columns(&metadata, &targets),
+            HashSet::from(["indexed".to_string()])
+        );
+        let targets = json2_rewrite_targets(&metadata, &plans, false).unwrap();
+        assert!(targets.values().all(|target| !target.capture_shape));
+        assert!(shaped_columns(&metadata, &targets).is_empty());
+    }
+
+    fn json2_merge_metadata() -> RegionMetadataRef {
+        use api::v1::SemanticType;
+        use datatypes::extension::json::{Json2ExtensionType, JsonMetadata};
+        use datatypes::prelude::ConcreteDataType;
+        use datatypes::schema::ColumnSchema;
+        use datatypes::types::json_type::JsonNativeType;
+        use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder};
+
+        let mut column =
+            ColumnSchema::new("j", ConcreteDataType::json2(JsonNativeType::object()), true);
+        column.with_extension_type(&Json2ExtensionType::new(Arc::new(JsonMetadata::new(
+            JsonSettings::default(),
+        ))));
+        let mut builder = RegionMetadataBuilder::new(RegionId::new(1024, 0));
+        builder
+            .push_column_metadata(ColumnMetadata {
+                column_schema: column,
+                semantic_type: SemanticType::Field,
+                column_id: 0,
+            })
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                ),
+                semantic_type: SemanticType::Timestamp,
+                column_id: 1,
+            });
+        Arc::new(builder.build().unwrap())
+    }
+
+    /// One flat compaction source holding `rows` in `metadata`'s JSON2 column.
+    ///
+    /// `capture` builds the column the compaction rewrite produces: captured shapes for a
+    /// re-encoded source, or the all-unknown shape of a source that needed no re-encode.
+    fn json2_source_batch(
+        metadata: &RegionMetadataRef,
+        layout: &JsonSettings,
+        capture: bool,
+        rows: &[(i64, serde_json::Value)],
+    ) -> (RecordBatch, SchemaRef) {
+        use crate::sst::{FlatSchemaOptions, to_flat_sst_arrow_schema};
+        use api::v1::OpType;
+        use datatypes::arrow::array::{
+            BinaryArray, BinaryDictionaryBuilder, UInt8Array, UInt64Array,
+        };
+        use datatypes::arrow::datatypes::UInt32Type;
+        use datatypes::extension::json::Json2ExtensionType;
+        use datatypes::json::TypeHintMismatchPolicy;
+        use datatypes::types::json_type::JsonStringEncoding;
+        use datatypes::types::parse_string_to_jsonb;
+        use datatypes::vectors::json::array::{JsonArray, with_unknown_remainder_shape};
+
+        // A v1 JSONB column: the rewrite below encodes it into the compaction target layout.
+        let jsonb = rows
+            .iter()
+            .map(|(_, value)| {
+                let text = serde_json::to_string(value).unwrap();
+                Some(parse_string_to_jsonb(&text).unwrap())
+            })
+            .collect::<Vec<_>>();
+        let source: ArrayRef = Arc::new(BinaryArray::from_iter(
+            jsonb.iter().map(|value| value.as_deref()),
+        ));
+        let source_field = Field::new("j", source.data_type().clone(), true)
+            .with_extension_type(Json2ExtensionType::default());
+        let logical = JsonSettings::default();
+        let column = if capture {
+            JsonArray::from(&source)
+                .rewrite_with_string_encoding_and_shape(
+                    &source_field,
+                    &logical,
+                    layout,
+                    TypeHintMismatchPolicy::CoerceOrNull,
+                    JsonStringEncoding::Utf8View,
+                )
+                .unwrap()
+                .expect("expected a captured remainder shape")
+        } else {
+            let encoded = JsonArray::from(&source)
+                .rewrite_to_v2(&source_field, &logical, layout)
+                .unwrap();
+            with_unknown_remainder_shape(&encoded).expect("expected a JSON2 value struct")
+        };
+
+        let mut options = FlatSchemaOptions::default();
+        options
+            .concretized_json_types
+            .insert("j".to_string(), column.data_type().clone());
+        let schema = to_flat_sst_arrow_schema(metadata, &options);
+        let mut keys = BinaryDictionaryBuilder::<UInt32Type>::new();
+        for _ in rows {
+            keys.append(b"series").unwrap();
+        }
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                column,
+                Arc::new(TimestampMillisecondArray::from_iter_values(
+                    rows.iter().map(|(ts, _)| *ts),
+                )),
+                Arc::new(keys.finish()),
+                Arc::new(UInt64Array::from_value(1, rows.len())),
+                Arc::new(UInt8Array::from_value(OpType::Put as u8, rows.len())),
+            ],
+        )
+        .unwrap();
+        (batch, schema)
+    }
+
+    #[tokio::test]
+    async fn test_merge_interleaves_captured_and_unknown_json2_shapes() {
+        use crate::read::BoxedRecordBatchStream;
+        use crate::read::flat_merge::FlatMergeReader;
+        use crate::sst::index::json_path::{BatchPathTerms, PathTermsStats, row_terms};
+        use datatypes::vectors::json::array::JsonArray;
+        use datatypes::vectors::json::{remainder_shape, strip_remainder_shapes};
+
+        let metadata = json2_merge_metadata();
+        let layout = JsonSettings::try_new(vec![], Some(0)).unwrap();
+
+        // The two sources have different shape dictionaries and different values: the first
+        // re-encoded its rows into the target layout, the second reused its layout untouched.
+        let (captured, schema) = json2_source_batch(
+            &metadata,
+            &layout,
+            true,
+            &[
+                (1, serde_json::json!({"extra": {"leaf": [1, true]}})),
+                (3, serde_json::json!({"other": {"flag": false}})),
+            ],
+        );
+        let (unknown, unknown_schema) = json2_source_batch(
+            &metadata,
+            &layout,
+            false,
+            &[
+                (2, serde_json::json!({"extra": {"leaf": [2, false]}})),
+                (4, serde_json::json!({"other": {"flag": true}})),
+            ],
+        );
+        assert_eq!(schema, unknown_schema);
+
+        let sources: Vec<BoxedRecordBatchStream> = vec![
+            Box::pin(futures::stream::iter(Some(Ok(captured)))),
+            Box::pin(futures::stream::iter(Some(Ok(unknown)))),
+        ];
+        let reader = FlatMergeReader::new(schema.clone(), sources, 1024, None)
+            .await
+            .unwrap();
+        let mut stream = Box::pin(reader.into_stream());
+        let mut batches = Vec::new();
+        while let Some(batch) = stream.next().await {
+            let batch = batch.unwrap();
+            assert_eq!(schema, batch.schema());
+            assert!(batch.num_rows() > 0, "the merge yields no empty batch");
+            batches.push(batch);
+        }
+        // `batch_size` is only a hint: the merge flushes its buffered rows as soon as the hot
+        // window narrows to one node, so a source's batch transition can end an output batch
+        // early. The merged rows and their order are the contract, not where they are split.
+        let expected = [
+            serde_json::json!({"extra": {"leaf": [1, true]}}),
+            serde_json::json!({"extra": {"leaf": [2, false]}}),
+            serde_json::json!({"other": {"flag": false}}),
+            serde_json::json!({"other": {"flag": true}}),
+        ];
+        assert_eq!(
+            expected.len(),
+            batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+            "every row of both sources is merged"
+        );
+
+        let mut shape_nulls = Vec::new();
+        let mut timestamps = Vec::new();
+        let mut stats = PathTermsStats::default();
+        for merged in &batches {
+            let first_row = shape_nulls.len();
+
+            let root = merged
+                .column(0)
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .unwrap();
+            let shape = remainder_shape(root).expect("expected a shape child");
+            shape_nulls.extend((0..root.len()).map(|row| shape.is_null(row)));
+            timestamps.extend(
+                merged
+                    .column_by_name("ts")
+                    .expect("time index column")
+                    .as_primitive::<TimestampMillisecondType>()
+                    .iter()
+                    .map(|ts| ts.expect("the time index is not null")),
+            );
+
+            // The captured shape answers exactly like the Variant walk, row by row.
+            let mut terms = BatchPathTerms::new(root, 0, root.len()).unwrap();
+            for row in 0..root.len() {
+                let shaped_terms = terms.terms(row).cloned();
+                assert_eq!(
+                    &row_terms(root, row),
+                    &shaped_terms,
+                    "row {}",
+                    first_row + row
+                );
+            }
+            stats += terms.stats();
+
+            // Every merged row still decodes to the value of the row its source wrote.
+            let stripped = strip_remainder_shapes((*merged).clone()).unwrap();
+            let decoded = JsonArray::from(stripped.column(0))
+                .project_to_v2(
+                    stripped.schema_ref().field(0),
+                    &datatypes::arrow::datatypes::DataType::Binary,
+                )
+                .unwrap();
+            for row in 0..decoded.len() {
+                assert_eq!(
+                    &expected[first_row + row],
+                    &JsonArray::from(&decoded).try_get_value(row).unwrap(),
+                    "row {}",
+                    first_row + row
+                );
+            }
+        }
+
+        // Rows of the captured source keep their own shape through the interleave; rows of the
+        // other source stay unknown so their consumers keep walking the Variant remainder.
+        assert_eq!(vec![false, true, false, true], shape_nulls);
+        assert_eq!(vec![1, 2, 3, 4], timestamps);
+        assert_eq!(4, stats.rows);
+        assert_eq!(2, stats.shaped_rows);
+        assert_eq!(2, stats.fallback_rows);
+        assert_eq!(0, stats.unknown_rows);
+    }
 
     fn rename_time_index_column(
         mut request: RegionCreateRequest,
@@ -790,7 +1168,7 @@ mod tests {
             narthex_format: false,
             ignore_file_not_found: false,
         }
-        .build_flat_sst_reader_and_row_group_size(102_400)
+        .build_flat_sst_reader_and_row_group_size(102_400, true)
         .await
         .unwrap();
         // 128 MiB of 64 KiB rows.

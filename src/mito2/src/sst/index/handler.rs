@@ -31,6 +31,7 @@ use crate::read::Batch;
 use crate::region::options::IndexOptions;
 use crate::sst::file::{ColumnIndexMetadata, FileHandle, FileMeta, RegionIndexId};
 use crate::sst::index::intermediate::IntermediateManager;
+use crate::sst::index::json_path::PathTermsStats;
 use crate::sst::index::kind::IndexKind;
 use crate::sst::index::puffin_manager::{SstPuffinManager, SstPuffinWriter};
 use crate::sst::index::{CompletedEntry, IndexBuildType};
@@ -182,6 +183,19 @@ pub trait IndexCreator: Send {
     /// Borrows array data; cloning shared array handles is allowed.
     async fn update_flat(&mut self, batch: &RecordBatch) -> Result<(), BoxedError>;
 
+    /// Borrows a flat batch and the same batch without the writer-internal JSON2
+    /// remainder shapes.
+    ///
+    /// A creator that indexes a JSON2 path set reads `batch`; every other creator,
+    /// including extensions, reads `clean`. The default reads `clean` only.
+    async fn update_flat_with_shapes(
+        &mut self,
+        _batch: &RecordBatch,
+        clean: &RecordBatch,
+    ) -> Result<(), BoxedError> {
+        self.update_flat(clean).await
+    }
+
     /// Writes completed entries. Publication waits for the engine to close Puffin.
     /// The creator is dropped afterward, including on error, without calling its
     /// `abort` method; implementations must finalize their own temporary resources.
@@ -195,6 +209,12 @@ pub trait IndexCreator: Send {
 
     /// Estimated retained memory, not exact allocator or process RSS accounting.
     fn memory_usage(&self) -> usize;
+
+    /// Counters of the JSON2 path terms this creator read from flat batches since it
+    /// was built. Zero for creators that do not index a JSON2 path set.
+    fn json_path_term_stats(&self) -> PathTermsStats {
+        PathTermsStats::default()
+    }
 
     /// Targets needed when preparing the shared dense primary-key decoder.
     fn indexed_targets(&self) -> Vec<IndexTarget> {

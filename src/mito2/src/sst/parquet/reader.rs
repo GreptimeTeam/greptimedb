@@ -94,7 +94,9 @@ use crate::sst::parquet::file_range::{
 };
 use crate::sst::parquet::flat_format::{FlatReadFormat, primary_key_column_index};
 use crate::sst::parquet::format::{INTERNAL_COLUMN_NUM, need_override_sequence};
-use crate::sst::parquet::json_align::{AlignMode, JsonSchemaAligner, ProjectedRecordBatchStream};
+use crate::sst::parquet::json_align::{
+    self, AlignMode, JsonSchemaAligner, ProjectedRecordBatchStream,
+};
 use crate::sst::parquet::json_leaf::{
     BindingMode, JsonFilterBinding, JsonLeafBindings, bind_json_predicate, predicate_has_json_get,
 };
@@ -149,7 +151,14 @@ fn apply_json2_rewrite_targets(
             continue;
         };
         let mut field = field.as_ref().clone();
-        field.set_data_type(json2_physical_data_type(&layout.target_layout));
+        let target = json2_physical_data_type(&layout.target_layout);
+        // The shaped type asks the aligner to capture a shape, or use an unknown one
+        // when the source needs no re-encoding.
+        field.set_data_type(if layout.capture_shape {
+            json_align::shaped_layout(target)
+        } else {
+            target
+        });
 
         let mut metadata = field.metadata().clone();
         metadata.insert(
@@ -3537,6 +3546,8 @@ mod tests {
     use datatypes::schema::ColumnSchema;
     use datatypes::types::json_type::{JsonNativeType, JsonObjectType};
     use datatypes::vectors::json::array::JsonArray;
+    use datatypes::vectors::json::remainder_shape;
+    use index::json_path::{Directory, Edge};
     use object_store::layers::mock::MockLayerBuilder;
     use object_store::services::Memory;
     use parquet::arrow::ArrowWriter;
@@ -3555,6 +3566,8 @@ mod tests {
     use crate::cache::CacheManager;
     use crate::cache::test_util::{GatedStorageReader, parquet_file_data_with_region_metadata};
     use crate::read::read_columns::JsonReadTarget;
+    use crate::sst::index::json_path::PathIndexBuilder;
+    use crate::sst::parquet::json_align::shaped_layout;
     use crate::sst::parquet::metadata::MetadataLoader;
     use crate::sst::parquet::prefilter::{
         build_reader_filter_plan, eval_simple_filter_mask, evaluate_physical_mask,
@@ -3564,6 +3577,7 @@ mod tests {
         ParquetReadColumn, ParquetReadColumns, find_leaf_index,
     };
     use crate::sst::parquet::row_group::ParquetFetchMetrics;
+    use crate::sst::{FlatSchemaOptions, to_flat_sst_arrow_schema};
     use crate::test_util::sst_util::{
         new_json2_record_batch_with_settings, new_record_batch_with_custom_sequence,
         sst_file_handle, sst_region_metadata,
@@ -5405,6 +5419,174 @@ mod tests {
             let messages = decoded.column(0).as_struct()["message"].as_string_view();
             assert_eq!(messages.value(0), text);
             assert_eq!(messages.value(1), "short");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_compaction_json2_read_captures_remainder_shapes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // The file keeps every path in its Variant remainder; the compaction target promotes
+        // `a`, so the read re-encodes both rows and can capture their remainder shapes.
+        let source_settings = JsonSettings::try_new(vec![], Some(0))?;
+        let values = [
+            serde_json::json!({"a": 1, "nested": {"y": true}}),
+            serde_json::json!({"a": 2, "nested": {"y": false}}),
+        ];
+        let mut column_schema =
+            ColumnSchema::new("j", ConcreteDataType::json2(JsonNativeType::object()), true);
+        column_schema.with_extension_type(&Json2ExtensionType::new(Arc::new(JsonMetadata::new(
+            source_settings.clone(),
+        ))));
+        let mut metadata = RegionMetadataBuilder::new(RegionId::new(1024, 0));
+        metadata
+            .push_column_metadata(ColumnMetadata {
+                column_schema: column_schema.clone(),
+                semantic_type: SemanticType::Field,
+                column_id: 0,
+            })
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                ),
+                semantic_type: SemanticType::Timestamp,
+                column_id: 1,
+            });
+        let metadata = Arc::new(metadata.build()?);
+
+        let mut builder = column_schema.create_mutable_vector(values.len());
+        for value in &values {
+            let encoded = source_settings.encode(value.clone())?;
+            builder.try_push_value_ref(&encoded.as_value_ref())?;
+        }
+        let physical = builder.to_vector().to_arrow_array();
+        let mut options = FlatSchemaOptions::default();
+        options
+            .concretized_json_types
+            .insert("j".to_string(), physical.data_type().clone());
+        let mut keys = BinaryDictionaryBuilder::<UInt32Type>::new();
+        keys.append(b"series")?;
+        keys.append(b"series")?;
+        let batch = RecordBatch::try_new(
+            to_flat_sst_arrow_schema(&metadata, &options),
+            vec![
+                physical,
+                Arc::new(TimestampMillisecondArray::from(vec![1, 2])),
+                Arc::new(keys.finish()),
+                Arc::new(UInt64Array::from_value(1, 2)),
+                Arc::new(UInt8Array::from_value(OpType::Put as u8, 2)),
+            ],
+        )?;
+        let props = WriterProperties::builder()
+            .set_key_value_metadata(Some(vec![KeyValue::new(
+                PARQUET_METADATA_KEY.to_string(),
+                metadata.to_json()?,
+            )]))
+            .build();
+        let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props))?;
+        writer.write(&batch)?;
+        let store = ObjectStore::new(Memory::default())?;
+        let handle = sst_file_handle(1, 2);
+        let path = handle.file_path("json2", PathType::Bare);
+        store.write(&path, writer.into_inner()?).await?;
+
+        let target_layout = JsonSettings::try_new(
+            vec![JsonTypeHint {
+                path: vec!["a".to_string()],
+                data_type: ConcreteDataType::int64_datatype(),
+                inverted_index: false,
+                skipping_index: None,
+                fulltext_index: None,
+            }],
+            Some(0),
+        )?;
+        let targets = |target_layout: &JsonSettings, capture_shape| {
+            let targets: Json2RewriteTargets = Arc::new(BTreeMap::from([(
+                0,
+                Json2TargetLayout {
+                    extension_metadata: serde_json::to_string(&JsonMetadata::new(
+                        source_settings.clone(),
+                    ))
+                    .unwrap(),
+                    target_layout: target_layout.clone(),
+                    capture_shape,
+                },
+            )]));
+            targets
+        };
+        // Re-encoding captures shapes; an unchanged source layout gets unknown shapes instead.
+        for (target, capture, has_captured_shapes) in [
+            (target_layout.clone(), false, false),
+            (target_layout.clone(), true, true),
+            (source_settings.clone(), true, false),
+        ] {
+            let mut reader = ParquetReaderBuilder::new(
+                "json2".into(),
+                PathType::Bare,
+                handle.clone(),
+                store.clone(),
+            )
+            .compaction(true)
+            .json2_rewrite_targets(targets(&target, capture))
+            .build()
+            .await?
+            .ok_or("missing SST reader")?;
+            let decoded = reader.next_record_batch().await?.ok_or("missing batch")?;
+            let plain_type = json2_physical_data_type(&target);
+            let expected = if capture {
+                shaped_layout(plain_type)
+            } else {
+                plain_type
+            };
+            assert_eq!(
+                &expected,
+                decoded.schema_ref().field_with_name("j")?.data_type(),
+                "target: {target:?}, capture: {capture}"
+            );
+
+            let column = decoded.column_by_name("j").ok_or("missing column")?;
+            let root = column.as_any().downcast_ref::<StructArray>().unwrap();
+            assert_eq!(values.len(), root.len());
+            let shapes = remainder_shape(root);
+            assert_eq!(shapes.is_some(), capture);
+            if let Some(shapes) = shapes {
+                assert_eq!(
+                    if has_captured_shapes { 0 } else { root.len() },
+                    shapes.null_count()
+                );
+            }
+            let mut fast = PathIndexBuilder::new(0, 1, None).unwrap();
+            let (complete, stats) = fast.push_rows(root, root.len());
+            assert!(complete);
+            let mut reference = PathIndexBuilder::new(0, 1, None).unwrap();
+            for row in 0..root.len() {
+                reference.push_row(root, row).expect("expected known paths");
+            }
+            let fast_blob = fast.finish().unwrap();
+            let reference_blob = reference.finish().unwrap();
+            let fast = Directory::parse(&fast_blob, 0, root.len() as u64).unwrap();
+            let reference = Directory::parse(&reference_blob, 0, root.len() as u64).unwrap();
+            for path in [
+                vec![Edge::Field("nested")],
+                vec![Edge::Field("nested"), Edge::Field("y")],
+                vec![Edge::Field("missing")],
+            ] {
+                assert_eq!(fast.lookup(&path), reference.lookup(&path));
+            }
+            assert_eq!(
+                Some(std::iter::once(0..root.len() as u64).collect()),
+                fast.lookup(&[Edge::Field("nested"), Edge::Field("y")])
+            );
+            if has_captured_shapes {
+                assert_eq!(values.len(), stats.shaped_rows);
+                assert_eq!(0, stats.fallback_rows);
+                assert!(stats.shape_bytes > 0);
+            } else {
+                assert_eq!(0, stats.shaped_rows);
+                assert_eq!(values.len(), stats.fallback_rows);
+            }
         }
         Ok(())
     }
@@ -8754,6 +8936,7 @@ mod tests {
                 ))
                 .unwrap(),
                 target_layout: JsonSettings::default(),
+                capture_shape: false,
             },
         )]));
         let rewritten =
@@ -9108,6 +9291,7 @@ mod tests {
                 ))
                 .unwrap(),
                 target_layout: JsonSettings::default(),
+                capture_shape: false,
             },
         )]));
         let mut metrics = ReaderMetrics::default();
@@ -10382,6 +10566,7 @@ mod tests {
         let rewrite = Arc::new(BTreeMap::from([(
             0,
             Json2TargetLayout {
+                capture_shape: false,
                 extension_metadata: serde_json::to_string(&JsonMetadata::new(
                     JsonSettings::default(),
                 ))

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow::buffer::NullBuffer;
@@ -33,6 +34,10 @@ use parquet_variant_json::VariantToJson;
 use serde_json::Value;
 use snafu::{OptionExt, ResultExt};
 
+use super::{
+    JSON2_INTERNAL_METADATA_KEY, REMAINDER_SHAPE_FIELD_NAME, REMAINDER_SHAPE_METADATA_VALUE,
+    remainder_shape, with_remainder_shape,
+};
 use crate::arrow_array::{
     binary_array_value, cast_string_array, is_string_dictionary, string_array_value,
     string_array_value_at_index,
@@ -49,7 +54,9 @@ use crate::json::value::decode_json_variant;
 use crate::json::{JsonSettings, TypeHintMismatchPolicy, coerce_json_value_to_type};
 use crate::types::json_type::JsonStringEncoding;
 use crate::vectors::MutableVector;
-use crate::vectors::json::builder::{JsonVectorBuilder, json2_physical_data_type_with_strings};
+use crate::vectors::json::builder::{
+    JsonVectorBuilder, enable_json2_remainder_shape_capture, json2_physical_data_type_with_strings,
+};
 use crate::vectors::json::variant::variant_to_json_values;
 
 pub struct JsonArray<'a> {
@@ -444,24 +451,96 @@ impl JsonArray<'_> {
         strings: JsonStringEncoding,
     ) -> Result<ArrayRef> {
         let is_v2 = json2_remainder_field(field)?.is_some();
+        if let Some(array) = self.reuse_target_layout(is_v2, target_layout, strings)? {
+            return Ok(array);
+        }
+
+        self.build_rewritten(
+            is_v2,
+            logical_settings,
+            target_layout,
+            policy,
+            strings,
+            false,
+        )
+    }
+
+    /// Rewrites the layout and, in the same encoding pass, captures the remainder shape of every
+    /// re-encoded row.
+    ///
+    /// Returns `None` when the array already has the target layout, is all null, or only needs its
+    /// strings cast to views. Those rows are never re-encoded to capture a shape, so the caller
+    /// supplies an all-unknown shape instead and keeps the rows on the Variant walk.
+    pub fn rewrite_with_string_encoding_and_shape(
+        &self,
+        field: &Field,
+        logical_settings: &JsonSettings,
+        target_layout: &JsonSettings,
+        policy: TypeHintMismatchPolicy,
+        strings: JsonStringEncoding,
+    ) -> Result<Option<ArrayRef>> {
+        let is_v2 = json2_remainder_field(field)?.is_some();
+        if self
+            .reuse_target_layout(is_v2, target_layout, strings)?
+            .is_some()
+        {
+            return Ok(None);
+        }
+
+        let array = self.build_rewritten(
+            is_v2,
+            logical_settings,
+            target_layout,
+            policy,
+            strings,
+            true,
+        )?;
+        Ok(carries_remainder_shape(&array).then_some(array))
+    }
+
+    /// Returns the array when it already has the target physical layout.
+    fn reuse_target_layout(
+        &self,
+        is_v2: bool,
+        target_layout: &JsonSettings,
+        strings: JsonStringEncoding,
+    ) -> Result<Option<ArrayRef>> {
         let target = json2_physical_data_type_with_strings(target_layout, strings);
         let source = self.inner.data_type();
         if source == &DataType::Null {
-            return Ok(new_null_array(&target, self.inner.len()));
+            return Ok(Some(new_null_array(&target, self.inner.len())));
         }
-        if is_v2 {
-            if source == &target {
-                return Ok(self.inner.clone());
-            }
-            if strings == JsonStringEncoding::Utf8View
-                && json2_string_type(source, &DataType::Utf8View).as_ref() == Some(&target)
-            {
-                return cast(self.inner.as_ref(), &target).context(ArrowComputeSnafu);
-            }
+        if !is_v2 {
+            return Ok(None);
+        }
+        if source == &target {
+            return Ok(Some(self.inner.clone()));
+        }
+        if strings == JsonStringEncoding::Utf8View
+            && json2_string_type(source, &DataType::Utf8View).as_ref() == Some(&target)
+        {
+            return cast(self.inner.as_ref(), &target)
+                .context(ArrowComputeSnafu)
+                .map(Some);
         }
 
+        Ok(None)
+    }
+
+    fn build_rewritten(
+        &self,
+        is_v2: bool,
+        logical_settings: &JsonSettings,
+        target_layout: &JsonSettings,
+        policy: TypeHintMismatchPolicy,
+        strings: JsonStringEncoding,
+        capture_shape: bool,
+    ) -> Result<ArrayRef> {
         let mut builder =
             JsonVectorBuilder::with_settings(target_layout, self.inner.len(), strings);
+        if capture_shape {
+            enable_json2_remainder_shape_capture(&mut builder, self.inner.len());
+        }
         self.visit_rows(is_v2, |value| {
             if value.is_null() {
                 builder.push_null();
@@ -505,6 +584,9 @@ impl JsonArray<'_> {
             vec![None; structs.len()]
         };
         let mut path = Vec::new();
+        // Only the trailing, fully marked shape child is writer-internal. A user field that
+        // shares its name is user data.
+        let shape_index = remainder_shape(structs).map(|_| structs.num_columns() - 1);
 
         for (i, remainder) in remainders.iter_mut().enumerate() {
             if structs.is_null(i) {
@@ -523,8 +605,10 @@ impl JsonArray<'_> {
                 }
             };
 
-            for (child, column) in structs.fields().iter().zip(structs.columns()) {
-                if child.name() == JSON2_REMAINDER_FIELD_NAME {
+            for (index, (child, column)) in
+                structs.fields().iter().zip(structs.columns()).enumerate()
+            {
+                if child.name() == JSON2_REMAINDER_FIELD_NAME || Some(index) == shape_index {
                     continue;
                 }
                 let mut value = JsonArray::from(column).try_get_value(i)?;
@@ -734,6 +818,64 @@ fn append_object_keys<'a>(
     Ok(())
 }
 
+/// Arrow type of the writer-internal remainder-shape child of a JSON2 value struct.
+fn remainder_shape_data_type() -> DataType {
+    DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Binary))
+}
+
+/// Field of the writer-internal remainder-shape child, marked for its consumers.
+fn remainder_shape_field() -> Field {
+    Field::new(
+        REMAINDER_SHAPE_FIELD_NAME,
+        remainder_shape_data_type(),
+        true,
+    )
+    .with_metadata(HashMap::from([(
+        JSON2_INTERNAL_METADATA_KEY.to_string(),
+        REMAINDER_SHAPE_METADATA_VALUE.to_string(),
+    )]))
+}
+
+/// Returns `data_type` with an appended remainder-shape child when it is a JSON2 value struct.
+///
+/// A shaped value struct keeps every original child, so a reader that walks the explicit fields
+/// and the Variant remainder sees the same value with or without the shape.
+pub fn with_remainder_shape_child(data_type: &DataType) -> Option<DataType> {
+    let DataType::Struct(fields) = data_type else {
+        return None;
+    };
+    if !fields
+        .iter()
+        .any(|field| field.name() == JSON2_REMAINDER_FIELD_NAME)
+    {
+        return None;
+    }
+    let mut fields = fields.iter().cloned().collect::<Vec<_>>();
+    fields.push(Arc::new(remainder_shape_field()));
+    Some(DataType::Struct(fields.into()))
+}
+
+/// Appends an all-unknown remainder-shape child to a JSON2 value struct, so every row keeps
+/// falling back to its Variant remainder.
+///
+/// Returns `None` when `array` is not a struct, and `array` itself when it already carries a
+/// marked shape.
+pub fn with_unknown_remainder_shape(array: &ArrayRef) -> Option<ArrayRef> {
+    let structs = array.as_any().downcast_ref::<StructArray>()?;
+    if remainder_shape(structs).is_some() {
+        return Some(array.clone());
+    }
+    let shape = new_null_array(&remainder_shape_data_type(), structs.len());
+    Some(Arc::new(with_remainder_shape(structs, shape)))
+}
+
+fn carries_remainder_shape(array: &ArrayRef) -> bool {
+    array
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .is_some_and(|structs| remainder_shape(structs).is_some())
+}
+
 fn merge_explicit_value(
     remainder: &mut serde_json::Map<String, Value>,
     key: String,
@@ -802,13 +944,13 @@ impl<'a> From<&'a ArrayRef> for JsonArray<'a> {
 mod test {
     use std::sync::Arc;
 
-    use arrow_array::types::Int64Type;
+    use arrow_array::types::{Int64Type, UInt32Type};
     use arrow_array::{
         BinaryArray, BooleanArray, DictionaryArray, Float32Array, Float64Array, Int8Array,
-        Int16Array, Int32Array, Int64Array, StringArray, UInt8Array, UInt16Array, UInt32Array,
-        UInt64Array,
+        Int16Array, Int32Array, Int64Array, ListArray, RecordBatch, StringArray, UInt8Array,
+        UInt16Array, UInt32Array, UInt64Array,
     };
-    use arrow_schema::{Field, Fields, TimeUnit};
+    use arrow_schema::{Field, Fields, Schema, TimeUnit};
     use serde_json::json;
 
     use super::*;
@@ -818,6 +960,7 @@ mod test {
     use crate::types::json_type::JsonNativeType;
     use crate::value::ValueRef;
     use crate::vectors::json::variant::{json_values_to_variant, variant_field};
+    use crate::vectors::json::{strip_remainder_shapes, stripped_remainder_shapes};
 
     #[test]
     fn dictionary_view_preserves_null_values_and_keys() -> Result<()> {
@@ -852,6 +995,294 @@ mod test {
         }
         let numbers = DataType::Dictionary(Box::new(DataType::UInt16), Box::new(DataType::Int64));
         assert!(!is_string_dictionary(&numbers));
+        Ok(())
+    }
+
+    fn kind_settings() -> JsonSettings {
+        JsonSettings::try_new(
+            vec![JsonTypeHint {
+                path: vec!["kind".to_string()],
+                data_type: ConcreteDataType::string_datatype(),
+                inverted_index: false,
+                skipping_index: None,
+                fulltext_index: None,
+            }],
+            Some(0),
+        )
+        .unwrap()
+    }
+
+    /// Builds a JSON2 v2 array by encoding `values` with `settings`.
+    fn json2_array(
+        settings: &JsonSettings,
+        strings: JsonStringEncoding,
+        values: &[Value],
+    ) -> ArrayRef {
+        let mut builder = JsonVectorBuilder::with_settings(settings, values.len(), strings);
+        for value in values {
+            if value.is_null() {
+                builder.push_null();
+                continue;
+            }
+            let encoded = settings.encode(value.clone()).unwrap();
+            builder.try_push_value_ref(&encoded.as_value_ref()).unwrap();
+        }
+        builder.try_build().unwrap().to_arrow_array()
+    }
+
+    fn json2_field(name: &str, array: &ArrayRef, settings: &JsonSettings) -> Field {
+        let extension = Json2ExtensionType::new(Arc::new(JsonMetadata::new(settings.clone())));
+        Field::new(name, array.data_type().clone(), true).with_extension_type(extension)
+    }
+
+    fn shape_of(array: &ArrayRef) -> &DictionaryArray<UInt32Type> {
+        remainder_shape(array.as_struct()).expect("expected a marked shape child")
+    }
+
+    #[test]
+    fn test_rewrite_with_shape_matches_plain_rewrite() -> Result<()> {
+        let target = kind_settings();
+        let dynamic = JsonSettings::try_new(vec![], Some(0))?;
+        let values = [
+            json!({"kind": "access", "extra": {"leaf": [1, true]}}),
+            json!({"kind": null, "count": 2}),
+            Value::Null,
+        ];
+        let source = json2_array(&dynamic, JsonStringEncoding::Utf8View, &values);
+        let source_field = json2_field("j", &source, &dynamic);
+        let plain = JsonArray::from(&source).rewrite_with_string_encoding(
+            &source_field,
+            &dynamic,
+            &target,
+            TypeHintMismatchPolicy::CoerceOrNull,
+            JsonStringEncoding::Utf8View,
+        )?;
+        let shaped = JsonArray::from(&source)
+            .rewrite_with_string_encoding_and_shape(
+                &source_field,
+                &dynamic,
+                &target,
+                TypeHintMismatchPolicy::CoerceOrNull,
+                JsonStringEncoding::Utf8View,
+            )?
+            .expect("expected a captured remainder shape");
+
+        assert_eq!(
+            with_remainder_shape_child(plain.data_type()).unwrap(),
+            *shaped.data_type()
+        );
+        // The encoding pass itself is unchanged: the marked shape child is only appended.
+        let plain_structs = plain.as_struct();
+        let shaped_structs = shaped.as_struct();
+        let shape_index = shaped_structs.num_columns() - 1;
+        assert_eq!(
+            &plain_structs.fields()[..],
+            &shaped_structs.fields()[..shape_index]
+        );
+        assert_eq!(
+            plain_structs.columns(),
+            &shaped_structs.columns()[..shape_index]
+        );
+
+        let shape = shape_of(&shaped);
+        assert_eq!(values.len(), shape.len());
+        assert!(!shape.is_null(0));
+        assert!(!shape.is_null(1));
+        // A SQL null row has no remainder, so it carries no shape and its consumers walk.
+        assert!(shape.is_null(2));
+        let shape_values = shape
+            .values()
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .unwrap();
+        assert!(!shape_values.value(shape.key(0).unwrap()).is_empty());
+        assert!(!shape_values.value(shape.key(1).unwrap()).is_empty());
+
+        // Stripping the shape keeps the plain rewrite's values.
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![json2_field("j", &shaped, &dynamic)])),
+            vec![shaped.clone()],
+        )
+        .unwrap();
+        let stripped = strip_remainder_shapes(batch).unwrap();
+        assert_eq!(plain.data_type(), stripped.column(0).data_type());
+        assert_eq!(
+            JsonArray::from(&plain).json2_values()?,
+            JsonArray::from(stripped.column(0)).json2_values()?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_dictionary_strings_rewrite_with_shape() -> Result<()> {
+        let settings = kind_settings();
+        let dynamic = JsonSettings::try_new(vec![], Some(0))?;
+        let values = [
+            json!({"kind": "access", "extra": {"leaf": 1}}),
+            json!({"kind": null, "extra": [true]}),
+            json!({"extra": {"leaf": 2}}),
+            Value::Null,
+        ];
+        let original = json2_array(&settings, JsonStringEncoding::Utf8View, &values);
+        let structs = original.as_struct();
+        let index = structs
+            .fields()
+            .iter()
+            .position(|field| field.name() == "kind")
+            .unwrap();
+        let keys = Int32Array::from(vec![Some(0), Some(1), None, Some(0)]);
+        let dictionary: ArrayRef = Arc::new(
+            DictionaryArray::try_new(
+                keys,
+                Arc::new(StringArray::from(vec![Some("access"), None])),
+            )
+            .context(ArrowComputeSnafu)?,
+        );
+        let mut fields = structs.fields().to_vec();
+        fields[index] = Arc::new(
+            fields[index]
+                .as_ref()
+                .clone()
+                .with_data_type(dictionary.data_type().clone()),
+        );
+        let mut columns = structs.columns().to_vec();
+        columns[index] = dictionary;
+        let source: ArrayRef = Arc::new(
+            StructArray::try_new(fields.into(), columns, structs.nulls().cloned())
+                .context(ArrowComputeSnafu)?,
+        );
+        let field = json2_field("j", &source, &settings);
+        let expected = JsonArray::from(&original).json2_values()?;
+        assert_eq!(expected, JsonArray::from(&source).json2_values()?);
+
+        let target =
+            DataType::Struct(vec![Arc::new(Field::new("kind", DataType::Utf8View, true))].into());
+        let projected = JsonArray::from(&source).project_to_v2(&field, &target)?;
+        let original_field = json2_field("j", &original, &settings);
+        let original_projected =
+            JsonArray::from(&original).project_to_v2(&original_field, &target)?;
+        assert_eq!(original_projected.as_ref(), projected.as_ref());
+
+        let plain = JsonArray::from(&source).rewrite_with_string_encoding(
+            &field,
+            &settings,
+            &dynamic,
+            TypeHintMismatchPolicy::CoerceOrNull,
+            JsonStringEncoding::Utf8View,
+        )?;
+        let shaped = JsonArray::from(&source)
+            .rewrite_with_string_encoding_and_shape(
+                &field,
+                &settings,
+                &dynamic,
+                TypeHintMismatchPolicy::CoerceOrNull,
+                JsonStringEncoding::Utf8View,
+            )?
+            .expect("expected a captured remainder shape");
+        assert_eq!(expected, JsonArray::from(&plain).json2_values()?);
+        assert_eq!(expected, JsonArray::from(&shaped).json2_values()?);
+        assert!(!shape_of(&shaped).is_null(0));
+        assert!(shape_of(&shaped).is_null(3));
+        Ok(())
+    }
+
+    #[test]
+    fn test_rewrite_with_shape_never_reencodes_a_matching_layout() -> Result<()> {
+        let target = kind_settings();
+        let values = [json!({"kind": "access", "extra": 1})];
+
+        let matching = json2_array(&target, JsonStringEncoding::Utf8View, &values);
+        assert_eq!(
+            json2_physical_data_type_with_strings(&target, JsonStringEncoding::Utf8View),
+            *matching.data_type()
+        );
+        let matching_field = json2_field("j", &matching, &target);
+        assert!(
+            JsonArray::from(&matching)
+                .rewrite_with_string_encoding_and_shape(
+                    &matching_field,
+                    &target,
+                    &target,
+                    TypeHintMismatchPolicy::CoerceOrNull,
+                    JsonStringEncoding::Utf8View,
+                )?
+                .is_none()
+        );
+
+        let utf8 = json2_array(&target, JsonStringEncoding::Utf8, &values);
+        assert_eq!(
+            json2_physical_data_type_with_strings(&target, JsonStringEncoding::Utf8),
+            *utf8.data_type()
+        );
+        let utf8_field = json2_field("j", &utf8, &target);
+        let cast = JsonArray::from(&utf8).rewrite_with_string_encoding(
+            &utf8_field,
+            &target,
+            &target,
+            TypeHintMismatchPolicy::CoerceOrNull,
+            JsonStringEncoding::Utf8View,
+        )?;
+        assert_eq!(
+            json2_physical_data_type_with_strings(&target, JsonStringEncoding::Utf8View),
+            *cast.data_type()
+        );
+        assert!(
+            JsonArray::from(&utf8)
+                .rewrite_with_string_encoding_and_shape(
+                    &utf8_field,
+                    &target,
+                    &target,
+                    TypeHintMismatchPolicy::CoerceOrNull,
+                    JsonStringEncoding::Utf8View,
+                )?
+                .is_none()
+        );
+
+        let nulls: ArrayRef = new_null_array(&DataType::Null, 3);
+        let null_field = Field::new("j", DataType::Null, true)
+            .with_extension_type(Json2ExtensionType::default());
+        assert!(
+            JsonArray::from(&nulls)
+                .rewrite_with_string_encoding_and_shape(
+                    &null_field,
+                    &target,
+                    &target,
+                    TypeHintMismatchPolicy::CoerceOrNull,
+                    JsonStringEncoding::Utf8View,
+                )?
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_unknown_remainder_shape_matches_the_captured_child() -> Result<()> {
+        let settings = JsonSettings::try_new(vec![], Some(0))?;
+        let values = [json!({"leaf": 1}), json!({"leaf": [true, null]})];
+        let array = json2_array(&settings, JsonStringEncoding::Utf8View, &values);
+        let unknown = with_unknown_remainder_shape(&array).expect("expected a struct array");
+
+        assert_eq!(
+            with_remainder_shape_child(array.data_type()).unwrap(),
+            *unknown.data_type()
+        );
+        let shape = shape_of(&unknown);
+        assert_eq!(array.len(), shape.len());
+        assert_eq!(array.len(), shape.null_count());
+
+        // A writer-internal child stays recognizable, so a second call does not stack another.
+        let again = with_unknown_remainder_shape(&unknown).unwrap();
+        assert_eq!(unknown.data_type(), again.data_type());
+
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![json2_field("j", &unknown, &settings)])),
+            vec![unknown],
+        )
+        .unwrap();
+        assert!(stripped_remainder_shapes(&batch).unwrap().is_some());
+
+        let integers: ArrayRef = Arc::new(Int64Array::from(vec![1]));
+        assert!(with_unknown_remainder_shape(&integers).is_none());
         Ok(())
     }
 
@@ -1420,6 +1851,89 @@ mod test {
         );
         let projected = JsonArray::from(&array).project_to_v2(&field, field.data_type())?;
         assert!(Arc::ptr_eq(&array, &projected));
+        Ok(())
+    }
+
+    #[test]
+    fn test_trailing_shape_is_not_user_data() -> Result<()> {
+        let settings = JsonSettings::try_new(
+            vec![JsonTypeHint {
+                path: vec![REMAINDER_SHAPE_FIELD_NAME.to_string()],
+                data_type: ConcreteDataType::string_datatype(),
+                inverted_index: false,
+                skipping_index: None,
+                fulltext_index: None,
+            }],
+            Some(0),
+        )?;
+        let values = [
+            json!({"__remainder_shape": "mine", "a": 1}),
+            json!({"a": {"b": 2}}),
+        ];
+        // The same builder without shape capture is the control of every read path below.
+        let unshaped = json2_array(&settings, JsonStringEncoding::Utf8View, &values);
+        assert!(remainder_shape(unshaped.as_struct()).is_none());
+        let unshaped_field = json2_field("j", &unshaped, &settings);
+
+        let mut builder =
+            JsonVectorBuilder::with_settings(&settings, values.len(), JsonStringEncoding::Utf8View);
+        enable_json2_remainder_shape_capture(&mut builder, values.len());
+        for value in &values {
+            let encoded = settings.encode(value.clone())?;
+            builder.try_push_value_ref(&encoded.as_value_ref())?;
+        }
+        let shaped = builder.try_build()?.to_arrow_array();
+        assert!(remainder_shape(shaped.as_struct()).is_some());
+        let field = json2_field("j", &shaped, &settings);
+
+        // Encoding fills the declared type hint path, so the row without the key reads back an
+        // explicit JSON null instead of a missing path.
+        let expected = vec![
+            json!({"__remainder_shape": "mine", "a": 1}),
+            json!({"__remainder_shape": null, "a": {"b": 2}}),
+        ];
+        assert_eq!(expected, JsonArray::from(&unshaped).json2_values()?);
+
+        // The marked shape is the writer's even though its name is a legal user path.
+        assert_eq!(expected, JsonArray::from(&shaped).json2_values()?);
+
+        // Re-encoding a shaped array must not walk the shape dictionary as JSON.
+        let rewritten = JsonArray::from(&shaped).rewrite_with_string_encoding(
+            &field,
+            &settings,
+            &settings,
+            TypeHintMismatchPolicy::CoerceOrNull,
+            JsonStringEncoding::Utf8View,
+        )?;
+        assert!(remainder_shape(rewritten.as_struct()).is_none());
+        assert_eq!(expected, JsonArray::from(&rewritten).json2_values()?);
+
+        // The query projection reads the same rows, including the same-named user field.
+        let target = DataType::Struct(
+            vec![
+                Arc::new(Field::new(
+                    REMAINDER_SHAPE_FIELD_NAME,
+                    DataType::Utf8View,
+                    true,
+                )),
+                Arc::new(Field::new("a", DataType::Int64, true)),
+            ]
+            .into(),
+        );
+        let projected = JsonArray::from(&shaped).project_to_v2(&field, &target)?;
+        let unshaped_projected =
+            JsonArray::from(&unshaped).project_to_v2(&unshaped_field, &target)?;
+        assert_eq!(
+            json!({"__remainder_shape": "mine", "a": 1}),
+            JsonArray::from(&projected).try_get_value(0)?
+        );
+        for row in 0..values.len() {
+            assert_eq!(
+                JsonArray::from(&unshaped_projected).try_get_value(row)?,
+                JsonArray::from(&projected).try_get_value(row)?,
+                "the shape child must not change row {row}"
+            );
+        }
         Ok(())
     }
 

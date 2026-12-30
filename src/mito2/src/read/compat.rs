@@ -684,8 +684,8 @@ mod tests {
     use datatypes::types::json_type::JsonNativeType;
     use datatypes::types::parse_string_to_jsonb;
     use datatypes::value::ValueRef;
-    use datatypes::vectors::json::array::JsonArray;
-    use datatypes::vectors::json::json2_physical_data_type;
+    use datatypes::vectors::json::array::{JsonArray, with_unknown_remainder_shape};
+    use datatypes::vectors::json::{json2_physical_data_type, remainder_shape};
     use mito_codec::row_converter::{
         DensePrimaryKeyCodec, PrimaryKeyCodecExt, SparsePrimaryKeyCodec,
     };
@@ -698,6 +698,7 @@ mod tests {
     use crate::read::flat_projection::FlatProjectionMapper;
     use crate::read::read_columns::ReadColumns;
     use crate::sst::parquet::flat_format::FlatReadFormat;
+    use crate::sst::parquet::json_align::shaped_layout;
     use crate::sst::parquet::{Json2RewriteTargets, Json2TargetLayout};
     use crate::sst::{FlatSchemaOptions, to_flat_sst_arrow_schema};
     use crate::test_util;
@@ -1732,123 +1733,168 @@ mod tests {
     #[test]
     fn test_compaction_json2_uses_target_fields()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use crate::sst::index::json_path::BatchPathTerms;
+        use datatypes::vectors::json::strip_remainder_shapes;
+
         let (metadata, batch) = test_util::sst_util::new_json2_record_batch()?;
         let logical_settings = JsonSettings::default();
         let layout = JsonSettings::try_new(vec![], Some(0))?;
-        let targets: Json2RewriteTargets = Arc::new(BTreeMap::from([(
-            0,
-            Json2TargetLayout {
-                extension_metadata: serde_json::to_string(&JsonMetadata::new(
-                    logical_settings.clone(),
-                ))?,
-                target_layout: layout.clone(),
-            },
-        )]));
-        // Model the existing Rewrite output; the compatibility layer only selects or fills arrays.
-        let json = JsonArray::from(batch.column(0)).rewrite_to_v2(
-            batch.schema_ref().field(0),
-            &logical_settings,
-            &layout,
-        )?;
-        let mut fields = batch.schema_ref().fields().to_vec();
-        fields[0] = Arc::new(
-            fields[0]
-                .as_ref()
-                .clone()
-                .with_data_type(json.data_type().clone()),
-        );
-        let mut columns = batch.columns().to_vec();
-        columns[0] = json;
-        let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?;
-        for encoding in [PrimaryKeyEncoding::Dense, PrimaryKeyEncoding::Sparse] {
-            let batch = if encoding == PrimaryKeyEncoding::Sparse {
-                let mut key = Vec::new();
-                SparsePrimaryKeyCodec::schemaless().encode_internal(42, 7, &mut key)?;
-                let mut columns = batch.columns().to_vec();
-                columns[primary_key_column_index(batch.num_columns())] =
-                    build_flat_test_pk_array(&[&key, &key]);
-                RecordBatch::try_new(batch.schema(), columns)?
-            } else {
-                batch.clone()
-            };
-            for missing_json in [false, true] {
-                let source = if missing_json {
-                    new_metadata(
-                        &[(
-                            1,
-                            SemanticType::Timestamp,
-                            ConcreteDataType::timestamp_millisecond_datatype(),
-                        )],
-                        &[],
-                    )
-                } else {
-                    metadata.as_ref().clone()
-                };
-                let actual = Arc::new(if encoding == PrimaryKeyEncoding::Sparse {
-                    with_sparse_encoding(source)
-                } else {
-                    source
-                });
-                let expected = if encoding == PrimaryKeyEncoding::Sparse {
-                    with_sparse_encoding(metadata.as_ref().clone())
-                } else {
-                    metadata.as_ref().clone()
-                };
-                let mut builder = RegionMetadataBuilder::from_existing(expected);
-                builder.push_column_metadata(ColumnMetadata {
-                    column_schema: ColumnSchema::new(
-                        "added",
-                        ConcreteDataType::int64_datatype(),
-                        true,
-                    )
-                    .with_default_constraint(Some(
-                        ColumnDefaultConstraint::Value(Value::Int64(42)),
+        let plain_layout = json2_physical_data_type(&layout);
+        for capture_shape in [false, true] {
+            let targets: Json2RewriteTargets = Arc::new(BTreeMap::from([(
+                0,
+                Json2TargetLayout {
+                    extension_metadata: serde_json::to_string(&JsonMetadata::new(
+                        logical_settings.clone(),
                     ))?,
-                    semantic_type: SemanticType::Field,
-                    column_id: 2,
-                });
-                let expected = Arc::new(builder.build()?);
-                let read_columns = ReadColumns::new([0, 1, 2]);
-                let mapper = FlatProjectionMapper::new_with_json2_rewrite_targets(
-                    &expected,
-                    vec![0, 1, expected.column_index_by_id(2).unwrap()],
-                    read_columns.clone(),
-                    &targets,
-                )?;
-                let read_format = FlatReadFormat::new(actual, read_columns, None, "test", true)?;
-                let compat = FlatCompatBatch::try_new(&mapper, &read_format, true)?
-                    .ok_or("missing columns require compatibility")?;
-                let input = if missing_json {
-                    batch.project(&[1, 2, 3, 4])?
+                    target_layout: layout.clone(),
+                    capture_shape,
+                },
+            )]));
+            let capture_layout = if capture_shape {
+                shaped_layout(plain_layout.clone())
+            } else {
+                plain_layout.clone()
+            };
+            // Model the existing Rewrite output; the compatibility layer only selects or fills
+            // arrays. A capturing rewrite of a matching layout attaches an all-unknown shape.
+            let json = JsonArray::from(batch.column(0)).rewrite_to_v2(
+                batch.schema_ref().field(0),
+                &logical_settings,
+                &layout,
+            )?;
+            let json = if capture_shape {
+                with_unknown_remainder_shape(&json).ok_or("expected a JSON2 value struct")?
+            } else {
+                json
+            };
+            let mut fields = batch.schema_ref().fields().to_vec();
+            fields[0] = Arc::new(
+                fields[0]
+                    .as_ref()
+                    .clone()
+                    .with_data_type(json.data_type().clone()),
+            );
+            let mut columns = batch.columns().to_vec();
+            columns[0] = json.clone();
+            let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?;
+            for encoding in [PrimaryKeyEncoding::Dense, PrimaryKeyEncoding::Sparse] {
+                let batch = if encoding == PrimaryKeyEncoding::Sparse {
+                    let mut key = Vec::new();
+                    SparsePrimaryKeyCodec::schemaless().encode_internal(42, 7, &mut key)?;
+                    let mut columns = batch.columns().to_vec();
+                    columns[primary_key_column_index(batch.num_columns())] =
+                        build_flat_test_pk_array(&[&key, &key]);
+                    RecordBatch::try_new(batch.schema(), columns)?
                 } else {
                     batch.clone()
                 };
-                let output = compat.compat(input)?;
-                assert_eq!(
-                    output.column(0).data_type(),
-                    &json2_physical_data_type(&layout)
-                );
-                assert_eq!(
-                    output.column(0).null_count(),
-                    if missing_json { 2 } else { 0 }
-                );
-                let defaults = output
-                    .column(1)
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
-                    .ok_or("expected int64 defaults")?;
-                assert_eq!(defaults.values().as_ref(), &[42, 42]);
-                if !missing_json {
-                    let jsonb = JsonArray::from(output.column(0)).project_to_v2(
-                        output.schema_ref().field(0),
-                        &datatypes::arrow::datatypes::DataType::Binary,
+                for missing_json in [false, true] {
+                    let source = if missing_json {
+                        new_metadata(
+                            &[(
+                                1,
+                                SemanticType::Timestamp,
+                                ConcreteDataType::timestamp_millisecond_datatype(),
+                            )],
+                            &[],
+                        )
+                    } else {
+                        metadata.as_ref().clone()
+                    };
+                    let actual = Arc::new(if encoding == PrimaryKeyEncoding::Sparse {
+                        with_sparse_encoding(source)
+                    } else {
+                        source
+                    });
+                    let expected = if encoding == PrimaryKeyEncoding::Sparse {
+                        with_sparse_encoding(metadata.as_ref().clone())
+                    } else {
+                        metadata.as_ref().clone()
+                    };
+                    let mut builder = RegionMetadataBuilder::from_existing(expected);
+                    builder.push_column_metadata(ColumnMetadata {
+                        column_schema: ColumnSchema::new(
+                            "added",
+                            ConcreteDataType::int64_datatype(),
+                            true,
+                        )
+                        .with_default_constraint(Some(
+                            ColumnDefaultConstraint::Value(Value::Int64(42)),
+                        ))?,
+                        semantic_type: SemanticType::Field,
+                        column_id: 2,
+                    });
+                    let expected = Arc::new(builder.build()?);
+                    let read_columns = ReadColumns::new([0, 1, 2]);
+                    let mapper = FlatProjectionMapper::new_with_json2_rewrite_targets(
+                        &expected,
+                        vec![0, 1, expected.column_index_by_id(2).unwrap()],
+                        read_columns.clone(),
+                        &targets,
                     )?;
-                    let jsonb = jsonb
+                    let read_format =
+                        FlatReadFormat::new(actual, read_columns, None, "test", true)?;
+                    let compat = FlatCompatBatch::try_new(&mapper, &read_format, true)?
+                        .ok_or("missing columns require compatibility")?;
+                    let input = if missing_json {
+                        batch.project(&[1, 2, 3, 4])?
+                    } else {
+                        batch.clone()
+                    };
+                    let output = compat.compat(input)?;
+                    assert_eq!(output.column(0).data_type(), &capture_layout);
+                    assert_eq!(
+                        output.column(0).null_count(),
+                        if missing_json { 2 } else { 0 }
+                    );
+                    let defaults = output
+                        .column(1)
                         .as_any()
-                        .downcast_ref::<BinaryArray>()
-                        .ok_or("expected JSONB")?;
-                    assert_eq!(jsonb.value(0), parse_string_to_jsonb(r#"{"a":1}"#)?);
-                    assert_eq!(jsonb.value(1), parse_string_to_jsonb(r#"{"a":2}"#)?);
+                        .downcast_ref::<Int64Array>()
+                        .ok_or("expected int64 defaults")?;
+                    assert_eq!(defaults.values().as_ref(), &[42, 42]);
+
+                    let structs = output
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<datatypes::arrow::array::StructArray>()
+                        .ok_or("expected a JSON2 value struct")?;
+                    // Whatever the source, every source keeps the same column type, and rows no
+                    // rewrite re-encoded carry no shape, so consumers keep walking.
+                    let shape = remainder_shape(structs);
+                    assert_eq!(capture_shape, shape.is_some());
+                    if let Some(shape) = shape {
+                        assert_eq!(2, shape.null_count());
+                        let mut terms = BatchPathTerms::new(structs, 0, structs.len())
+                            .ok_or("expected a JSON2 remainder column")?;
+                        for row in 0..structs.len() {
+                            assert!(terms.terms(row).is_some());
+                        }
+                        let stats = terms.stats();
+                        assert_eq!(0, stats.shaped_rows);
+                    }
+
+                    if missing_json {
+                        // The filled column is a null value struct with no shape at all.
+                        assert!(!capture_shape || structs.is_null(0));
+                    } else {
+                        if capture_shape {
+                            // A shaped column the aligning reader produced passes through.
+                            assert!(Arc::ptr_eq(&json, output.column(0)));
+                        }
+                        let stripped = strip_remainder_shapes(output.clone())?;
+                        let jsonb = JsonArray::from(stripped.column(0)).project_to_v2(
+                            stripped.schema_ref().field(0),
+                            &datatypes::arrow::datatypes::DataType::Binary,
+                        )?;
+                        let jsonb = jsonb
+                            .as_any()
+                            .downcast_ref::<BinaryArray>()
+                            .ok_or("expected JSONB")?;
+                        assert_eq!(jsonb.value(0), parse_string_to_jsonb(r#"{"a":1}"#)?);
+                        assert_eq!(jsonb.value(1), parse_string_to_jsonb(r#"{"a":2}"#)?);
+                    }
                 }
             }
         }

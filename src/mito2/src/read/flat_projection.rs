@@ -42,6 +42,7 @@ use crate::read::read_columns::{JsonReadTarget, JsonTargetTypes, ReadColumns};
 use crate::sst::parquet::Json2RewriteTargets;
 use crate::sst::parquet::flat_format::sst_column_id_indices;
 use crate::sst::parquet::format::FormatProjection;
+use crate::sst::parquet::json_align;
 use crate::sst::{
     FlatSchemaOptions, internal_fields, tag_maybe_to_dictionary_field, to_flat_sst_arrow_schema,
     with_field_id,
@@ -501,7 +502,14 @@ pub(crate) fn compute_input_arrow_schema(
     for (column_id, data_type) in batch_schema {
         let data_type = json2_rewrite_targets
             .get(column_id)
-            .map(|x| json2_physical_data_type(&x.target_layout))
+            .map(|x| {
+                let target = json2_physical_data_type(&x.target_layout);
+                if x.capture_shape {
+                    json_align::shaped_layout(target)
+                } else {
+                    target
+                }
+            })
             .unwrap_or_else(|| data_type.as_arrow_type());
 
         let column_metadata = metadata.column_by_id(*column_id).unwrap();
@@ -539,7 +547,14 @@ mod tests {
     use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder};
     use store_api::storage::RegionId;
 
+    use std::collections::BTreeMap;
+
     use super::*;
+    use crate::sst::parquet::Json2TargetLayout;
+    use crate::sst::parquet::json_align::shaped_layout;
+    use datatypes::extension::json::{Json2ExtensionType, JsonMetadata};
+    use datatypes::json::JsonSettings;
+    use datatypes::types::json_type::JsonNativeType;
 
     #[test]
     fn test_json2_root_hint_uses_output_type_before_merge()
@@ -580,6 +595,92 @@ mod tests {
                 .field_with_name("j")?
                 .data_type(),
             input.field_with_name("j")?.data_type(),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_json2_rewrite_target_shapes_the_input_schema()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let logical_settings = JsonSettings::default();
+        let target_layout = JsonSettings::try_new(vec![], Some(0))?;
+        let extension =
+            Json2ExtensionType::new(Arc::new(JsonMetadata::new(logical_settings.clone())));
+        let mut column =
+            ColumnSchema::new("j", ConcreteDataType::json2(JsonNativeType::object()), true);
+        column.with_extension_type(&extension);
+
+        let mut builder = RegionMetadataBuilder::new(RegionId::new(1024, 0));
+        builder
+            .push_column_metadata(ColumnMetadata {
+                column_schema: column,
+                semantic_type: SemanticType::Field,
+                column_id: 0,
+            })
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                ),
+                semantic_type: SemanticType::Timestamp,
+                column_id: 1,
+            });
+        let metadata = Arc::new(builder.build()?);
+
+        let targets = |capture_shape| {
+            let targets: Json2RewriteTargets = Arc::new(BTreeMap::from([(
+                0,
+                Json2TargetLayout {
+                    extension_metadata: serde_json::to_string(&JsonMetadata::new(
+                        logical_settings.clone(),
+                    ))
+                    .unwrap(),
+                    target_layout: target_layout.clone(),
+                    capture_shape,
+                },
+            )]));
+            targets
+        };
+        let mapper = |capture_shape| {
+            FlatProjectionMapper::new_with_json2_rewrite_targets(
+                &metadata,
+                vec![0, 1],
+                ReadColumns::new([0, 1]),
+                &targets(capture_shape),
+            )
+            .unwrap()
+        };
+
+        let plain = mapper(false);
+        let plain_type = plain
+            .input_arrow_schema(false)
+            .field_with_name("j")?
+            .data_type()
+            .clone();
+        assert_eq!(json2_physical_data_type(&target_layout), plain_type);
+        assert_eq!(
+            plain_type,
+            *plain
+                .input_arrow_schema(true)
+                .field_with_name("j")?
+                .data_type()
+        );
+
+        let shaped = mapper(true);
+        let shaped_type = shaped
+            .input_arrow_schema(false)
+            .field_with_name("j")?
+            .data_type()
+            .clone();
+        assert_eq!(shaped_layout(plain_type), shaped_type);
+        // The compaction merge schema must agree with the shaped source schema.
+        assert_eq!(
+            shaped_type,
+            *shaped
+                .input_arrow_schema(true)
+                .field_with_name("j")?
+                .data_type()
         );
         Ok(())
     }

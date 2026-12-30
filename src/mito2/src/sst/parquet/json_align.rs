@@ -15,7 +15,7 @@
 //! Shared JSON2 conversion for Parquet streams and in-memory query batches.
 //! Query types must agree before merge/dedup; compaction Rewrite retains physical layouts.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -29,12 +29,15 @@ use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::extension::json::{JsonMetadata, is_json2_extension_type, json2_remainder_field};
 use datatypes::json::{JsonSettings, TypeHintMismatchPolicy};
 use datatypes::schema::{STRING_DICTIONARY_TYPE, replace_single_json_leaf};
-use datatypes::vectors::json::array::JsonArray;
+use datatypes::types::json_type::JsonStringEncoding;
+use datatypes::vectors::json::array::{
+    JsonArray, with_remainder_shape_child, with_unknown_remainder_shape,
+};
 use datatypes::vectors::json::json2_physical_data_type;
 use futures::Stream;
 use futures::stream::BoxStream;
 use serde_json::from_str;
-use snafu::{ResultExt, ensure};
+use snafu::{OptionExt, ResultExt, ensure};
 
 use crate::error::{
     CastColumnSnafu, ComputeArrowSnafu, DataTypeMismatchSnafu, NewRecordBatchSnafu, Result,
@@ -44,6 +47,45 @@ use crate::read::read_columns::JSON_KEY_PROJECTION;
 use crate::sst::parquet::Json2TargetLayout;
 
 pub(crate) type ProjectedRecordBatchStream = BoxStream<'static, Result<RecordBatch>>;
+
+/// Returns `target` with the writer-internal remainder-shape child appended.
+///
+/// A column without a Variant remainder, such as a JSON2 column whose root is a scalar, keeps
+/// its layout: there is no remainder to describe.
+pub(crate) fn shaped_layout(target: DataType) -> DataType {
+    with_remainder_shape_child(&target).unwrap_or(target)
+}
+
+/// Returns `schema` with the remainder-shape child appended to the JSON2 columns in `columns`.
+///
+/// The compaction entry decides which columns capture shapes; this only applies that decision
+/// to one schema, so the rewritten batches, the merge schema and the source schema agree.
+pub(crate) fn with_shaped_columns(schema: SchemaRef, columns: &HashSet<String>) -> SchemaRef {
+    if columns.is_empty() {
+        return schema;
+    }
+
+    let mut changed = false;
+    let mut fields = None;
+    for (index, field) in schema.fields().iter().enumerate() {
+        if !columns.contains(field.name()) || !is_json2_extension_type(field) {
+            continue;
+        }
+        let data_type = shaped_layout(field.data_type().clone());
+        if &data_type == field.data_type() {
+            continue;
+        }
+        changed = true;
+        fields.get_or_insert_with(|| schema.fields().to_vec())[index] =
+            Arc::new(field.as_ref().clone().with_data_type(data_type));
+    }
+    match fields {
+        Some(fields) if changed => {
+            Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
+        }
+        _ => schema,
+    }
+}
 
 /// Specifies how JSON columns in a record batch are aligned.
 #[derive(Debug)]
@@ -403,14 +445,48 @@ fn rewrite_array(
     source_field: &Field,
     settings: &RewriteSettings,
 ) -> Result<ArrayRef> {
-    JsonArray::from(source_array)
-        .rewrite_to_v2_with_type_hint_mismatch_policy(
+    if !settings.capture_shape {
+        return JsonArray::from(source_array)
+            .rewrite_to_v2_with_type_hint_mismatch_policy(
+                source_field,
+                &settings.logical_settings,
+                &settings.target_layout,
+                TypeHintMismatchPolicy::CoerceOrNull,
+            )
+            .context(DataTypeMismatchSnafu);
+    }
+
+    let shaped = JsonArray::from(source_array)
+        .rewrite_with_string_encoding_and_shape(
             source_field,
             &settings.logical_settings,
             &settings.target_layout,
             TypeHintMismatchPolicy::CoerceOrNull,
+            JsonStringEncoding::Utf8View,
         )
-        .context(DataTypeMismatchSnafu)
+        .context(DataTypeMismatchSnafu)?;
+    let array = match shaped {
+        Some(array) => array,
+        // An array the rewrite did not need to re-encode keeps an all-unknown shape, so every
+        // source of the compaction agrees on the column type and those rows stay on the walk.
+        None => {
+            let plain = JsonArray::from(source_array)
+                .rewrite_to_v2_with_type_hint_mismatch_policy(
+                    source_field,
+                    &settings.logical_settings,
+                    &settings.target_layout,
+                    TypeHintMismatchPolicy::CoerceOrNull,
+                )
+                .context(DataTypeMismatchSnafu)?;
+            with_unknown_remainder_shape(&plain).with_context(|| UnexpectedSnafu {
+                reason: format!(
+                    "JSON2 rewrite output of column '{}' is not a value struct",
+                    source_field.name()
+                ),
+            })?
+        }
+    };
+    Ok(array)
 }
 
 /// Resolved settings for rewriting one JSON2 column to a target physical layout.
@@ -424,6 +500,8 @@ struct RewriteSettings {
     logical_settings: JsonSettings,
     /// Settings defining the physical Arrow layout of the rewritten column.
     target_layout: JsonSettings,
+    /// Whether the output field expects a remainder shape, which makes the rewrite capture one.
+    capture_shape: bool,
 }
 
 impl TryFrom<&Json2TargetLayout> for RewriteSettings {
@@ -439,6 +517,7 @@ impl TryFrom<&Json2TargetLayout> for RewriteSettings {
         Ok(Self {
             logical_settings: metadata.into_json_settings(),
             target_layout: layout.target_layout.clone(),
+            capture_shape: layout.capture_shape,
         })
     }
 }
@@ -458,9 +537,16 @@ fn resolve_align_mode(mode: AlignMode, output_schema: &Schema) -> Result<Resolve
             }
             .build()
         })?;
+        let target = json2_physical_data_type(&settings.target_layout);
+        // The target carries the one shape decision of the compaction, so a capturing column
+        // must be shaped here and a plain one must not.
+        let expected = if settings.capture_shape {
+            shaped_layout(target)
+        } else {
+            target
+        };
         ensure!(
-            is_json2_extension_type(field)
-                && field.data_type() == &json2_physical_data_type(&settings.target_layout),
+            is_json2_extension_type(field) && field.data_type() == &expected,
             UnexpectedSnafu {
                 reason: format!(
                     "JSON2 rewrite layout for column '{name}' does not match output field"
@@ -481,6 +567,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::sst::index::json_path::{BatchPathTerms, PathTerms, PathTermsStats, row_terms};
     use crate::test_util;
     use datatypes::arrow::array::{
         Array, ArrayRef, AsArray, BinaryArray, Int64Array, StringArray, StringViewArray,
@@ -492,7 +579,154 @@ mod tests {
     use datatypes::json::JsonTypeHint;
     use datatypes::prelude::ConcreteDataType;
     use datatypes::types::parse_string_to_jsonb;
+    use datatypes::vectors::json::remainder_shape;
     use futures::{StreamExt, stream};
+
+    /// Path terms of every row of `root`, taken from the captured shape where a row has one.
+    fn shaped_path_terms(root: &StructArray) -> (Vec<Option<PathTerms>>, PathTermsStats) {
+        let mut terms = BatchPathTerms::new(root, 0, root.len()).expect("expected a JSON2 column");
+        let rows = (0..root.len())
+            .map(|row| terms.terms(row).cloned())
+            .collect();
+        let stats = terms.stats();
+        (rows, stats)
+    }
+
+    fn json2_target(
+        logical_settings: &JsonSettings,
+        target_layout: &JsonSettings,
+        capture_shape: bool,
+    ) -> HashMap<String, Json2TargetLayout> {
+        HashMap::from([(
+            "j".to_string(),
+            Json2TargetLayout {
+                extension_metadata: serde_json::to_string(&JsonMetadata::new(
+                    logical_settings.clone(),
+                ))
+                .unwrap(),
+                target_layout: target_layout.clone(),
+                capture_shape,
+            },
+        )])
+    }
+
+    #[test]
+    fn test_with_shaped_columns_appends_the_marked_child() {
+        let target_type =
+            json2_physical_data_type(&JsonSettings::try_new(vec![], Some(0)).unwrap());
+        let plain = schema([
+            Field::new("j", target_type.clone(), true)
+                .with_extension_type(Json2ExtensionType::default()),
+            Field::new("ts", DataType::Int64, true),
+        ]);
+        let shaped = with_shaped_columns(plain.clone(), &HashSet::from(["j".to_string()]));
+
+        assert_eq!(&shaped_layout(target_type), shaped.field(0).data_type());
+        assert_eq!(plain.field(0).metadata(), shaped.field(0).metadata());
+        assert_eq!(plain.field(1), shaped.field(1));
+
+        // Only the columns the compaction decided to capture are shaped.
+        let undecided = with_shaped_columns(plain.clone(), &HashSet::from(["other".to_string()]));
+        assert!(Arc::ptr_eq(&undecided, &plain));
+        assert!(Arc::ptr_eq(
+            &with_shaped_columns(plain.clone(), &HashSet::new()),
+            &plain
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_rewrite_aligner_shapes_only_reencoded_sources() {
+        let logical_settings = JsonSettings::try_new(vec![], Some(0)).unwrap();
+        let target_layout = JsonSettings::try_new(
+            vec![JsonTypeHint {
+                path: vec!["kind".to_string()],
+                data_type: ConcreteDataType::string_datatype(),
+                inverted_index: false,
+                skipping_index: None,
+                fulltext_index: None,
+            }],
+            Some(0),
+        )
+        .unwrap();
+        let target_type = json2_physical_data_type(&target_layout);
+        let output_schema = schema([Field::new("j", shaped_layout(target_type.clone()), true)
+            .with_extension_type(Json2ExtensionType::default())]);
+
+        // A v1 source that needs the target encoding, and a v2 source already in the target
+        // layout: both streams must produce the same schema, with a shape only where one exists.
+        let v1_values = [
+            Some(parse_string_to_jsonb(r#"{"kind":"access","extra":{"leaf":[1,true]}}"#).unwrap()),
+            None,
+            Some(parse_string_to_jsonb(r#"{"kind":"write","extra":{"leaf":[2,false]}}"#).unwrap()),
+        ];
+        let v1 = Arc::new(BinaryArray::from_iter(
+            v1_values.iter().map(|value| value.as_deref()),
+        )) as ArrayRef;
+        let v1_field = Field::new("j", DataType::Binary, true)
+            .with_extension_type(Json2ExtensionType::default());
+        let passthrough_array = JsonArray::from(&v1)
+            .rewrite_to_v2(&v1_field, &logical_settings, &target_layout)
+            .unwrap();
+        assert_eq!(&target_type, passthrough_array.data_type());
+        let passthrough_field = Field::new("j", target_type.clone(), true)
+            .with_extension_type(Json2ExtensionType::default());
+
+        let mut aligner = JsonSchemaAligner::new(
+            stream::iter([
+                RecordBatch::try_new(schema([v1_field]), vec![v1]).unwrap(),
+                RecordBatch::try_new(schema([passthrough_field]), vec![passthrough_array]).unwrap(),
+            ])
+            .map(Ok),
+            vec![true],
+            output_schema.clone(),
+            AlignMode::Rewrite {
+                columns: json2_target(&logical_settings, &target_layout, true),
+            },
+        )
+        .unwrap();
+
+        let reencoded = aligner.next().await.unwrap().unwrap();
+        assert_eq!(output_schema, reencoded.schema());
+        let root = reencoded
+            .column(0)
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .unwrap();
+        let shape = remainder_shape(root).expect("expected a captured shape");
+        assert!(!shape.is_null(0));
+        // A SQL null row has no remainder and therefore no shape.
+        assert!(shape.is_null(1));
+        assert!(!shape.is_null(2));
+
+        let (rows, stats) = shaped_path_terms(root);
+        assert_eq!(2, stats.shaped_rows);
+        assert_eq!(0, stats.fallback_rows);
+        assert_eq!(1, stats.empty_rows);
+        assert!(stats.shape_bytes > 0);
+        // The captured shape answers exactly like walking the Variant remainder.
+        for (row, shaped_terms) in rows.iter().enumerate() {
+            assert_eq!(&row_terms(root, row), shaped_terms);
+        }
+
+        let passed_through = aligner.next().await.unwrap().unwrap();
+        assert_eq!(output_schema, passed_through.schema());
+        let root = passed_through
+            .column(0)
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .unwrap();
+        let shape = remainder_shape(root).expect("expected an all-unknown shape");
+        assert_eq!(root.len(), shape.null_count());
+
+        let (rows, stats) = shaped_path_terms(root);
+        assert_eq!(0, stats.shaped_rows);
+        // The null row has no remainder at all; the other rows walk their Variant remainder.
+        assert_eq!(1, stats.empty_rows);
+        assert_eq!(2, stats.fallback_rows);
+        for (row, shaped_terms) in rows.iter().enumerate() {
+            assert_eq!(&row_terms(root, row), shaped_terms);
+        }
+    }
 
     #[test]
     fn test_aligner_resolves_json2_rewrite_settings()
@@ -506,6 +740,7 @@ mod tests {
                     logical_settings.clone(),
                 ))?,
                 target_layout: target_layout.clone(),
+                capture_shape: false,
             },
         )]);
         let aligner = JsonSchemaAligner::new(
@@ -991,6 +1226,7 @@ mod tests {
                         ))
                         .unwrap(),
                         target_layout: target_layout.clone(),
+                        capture_shape: false,
                     },
                 )
             })
@@ -1050,6 +1286,7 @@ mod tests {
                 extension_metadata: serde_json::to_string(&JsonMetadata::new(settings.clone()))
                     .unwrap(),
                 target_layout: settings,
+                capture_shape: false,
             },
         )]);
         let mut aligner = JsonSchemaAligner::new(
@@ -1092,6 +1329,7 @@ mod tests {
                 ))
                 .unwrap(),
                 target_layout: JsonSettings::try_new(vec![], Some(0)).unwrap(),
+                capture_shape: false,
             },
         )]);
         let result = JsonSchemaAligner::new(

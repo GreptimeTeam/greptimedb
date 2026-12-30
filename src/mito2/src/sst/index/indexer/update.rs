@@ -59,8 +59,8 @@ impl Indexer {
         }
     }
 
-    pub(crate) async fn do_update_flat(&mut self, batch: &RecordBatch) {
-        if batch.num_rows() == 0 {
+    pub(crate) async fn do_update_flat(&mut self, batch: &RecordBatch, clean: &RecordBatch) {
+        if clean.num_rows() == 0 {
             return;
         }
         let mut position = 0;
@@ -69,7 +69,12 @@ impl Indexer {
                 position += 1;
                 continue;
             }
-            match self.creators[position].creator.update_flat(batch).await {
+            // Only path-set creators read the writer-internal JSON2 remainder shapes.
+            match self.creators[position]
+                .creator
+                .update_flat_with_shapes(batch, clean)
+                .await
+            {
                 Ok(()) => position += 1,
                 Err(err) => {
                     let builtin = self.creators[position].is_builtin();

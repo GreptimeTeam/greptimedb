@@ -18,10 +18,11 @@ use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef, StructArray};
-use arrow_schema::DataType;
+use arrow_schema::{ArrowError, DataType};
 use parquet_variant_compute::VariantArrayBuilder;
 use snafu::{ResultExt, ensure};
 
+use super::variant::ShapedVariantBuilder;
 use crate::data_type::ConcreteDataType;
 use crate::error::{
     ArrowComputeSnafu, Result, TryFromValueSnafu, UnexpectedSnafu, UnimplementedSnafu,
@@ -65,7 +66,7 @@ enum JsonVectorBuilderState {
         /// Builder for values selected by the explicit type hints.
         explicit: StructVectorBuilder,
         /// Builder for all values outside the explicit type hints.
-        remainder: VariantArrayBuilder,
+        remainder: RemainderBuilder,
     },
     AutoExpanding {
         /// Paths declared by type hints and always stored as dedicated Struct fields.
@@ -74,7 +75,57 @@ enum JsonVectorBuilderState {
         max_auto_expanded_paths: u32,
         /// Buffered values used to infer auto-expanded paths before building the vector.
         values: Vec<JsonVariant>,
+        /// Whether to encode each row's path shape next to its remainder.
+        capture_shape: bool,
     },
+}
+
+enum RemainderBuilder {
+    Standard(VariantArrayBuilder),
+    Shaped(ShapedVariantBuilder),
+}
+
+impl RemainderBuilder {
+    fn new(capacity: usize, capture_shape: bool) -> Self {
+        if capture_shape {
+            Self::Shaped(ShapedVariantBuilder::new(capacity))
+        } else {
+            Self::Standard(VariantArrayBuilder::new(capacity))
+        }
+    }
+
+    fn append_null(&mut self) {
+        match self {
+            Self::Standard(builder) => builder.append_null(),
+            Self::Shaped(builder) => builder.append_null(),
+        }
+    }
+
+    fn append_ref(&mut self, value: &JsonVariantRef<'_>) -> std::result::Result<(), ArrowError> {
+        match self {
+            Self::Standard(builder) => append_json_variant_ref(builder, value),
+            Self::Shaped(builder) => builder.append_ref(value),
+        }
+    }
+
+    fn append(&mut self, value: &JsonVariant) -> std::result::Result<(), ArrowError> {
+        match self {
+            Self::Standard(builder) => append_json_variant(builder, value),
+            Self::Shaped(builder) => builder.append(value),
+        }
+    }
+
+    fn build(self) -> (ArrayRef, Option<ArrayRef>) {
+        match self {
+            Self::Standard(builder) => (ArrayRef::from(builder.build()), None),
+            Self::Shaped(builder) => builder.build(),
+        }
+    }
+
+    fn take_and_reset(&mut self) -> (ArrayRef, Option<ArrayRef>) {
+        let capture_shape = matches!(self, Self::Shaped(_));
+        std::mem::replace(self, Self::new(0, capture_shape)).build()
+    }
 }
 
 impl JsonVectorBuilderState {
@@ -86,6 +137,7 @@ impl JsonVectorBuilderState {
                 explicit_type,
                 max_auto_expanded_paths,
                 values,
+                ..
             } => infer_expanded_type(explicit_type, *max_auto_expanded_paths, values),
         }
     }
@@ -108,17 +160,18 @@ impl JsonVectorBuilderState {
                 remainder,
                 ..
             } => {
-                let remainder = std::mem::replace(remainder, VariantArrayBuilder::new(0)).build();
-                finish_vector(explicit.to_vector(), ArrayRef::from(remainder))
+                let (remainder, shape) = remainder.take_and_reset();
+                finish_vector(explicit.to_vector(), remainder, shape)
             }
             Self::AutoExpanding {
                 explicit_type,
                 max_auto_expanded_paths,
                 values,
+                capture_shape,
             } => {
                 let expanded_type =
                     infer_expanded_type(explicit_type, *max_auto_expanded_paths, values);
-                build_with_remainder(values, &expanded_type, strings)
+                build_with_remainder(values, &expanded_type, strings, *capture_shape)
             }
         }
     }
@@ -136,10 +189,12 @@ impl JsonVectorBuilderState {
                 explicit_type,
                 max_auto_expanded_paths,
                 values,
+                capture_shape,
             } => Self::AutoExpanding {
                 explicit_type: explicit_type.clone(),
                 max_auto_expanded_paths: *max_auto_expanded_paths,
                 values: values.clone(),
+                capture_shape: *capture_shape,
             },
             // Only TimeSeriesMemtable requires a non-consuming snapshot, while JSON2 targets
             // BulkMemtable. We've tried our best to support it above, but if this match arm does
@@ -196,7 +251,7 @@ impl JsonVectorBuilderState {
                     let (value, rest) =
                         split_to_explicit_ref(value.variant(), explicit_type, struct_type)?;
                     explicit.push_struct_value_ref(value)?;
-                    append_json_variant_ref(remainder, &rest).context(ArrowComputeSnafu)?;
+                    remainder.append_ref(&rest).context(ArrowComputeSnafu)?;
                 }
             }
             Self::AutoExpanding { values, .. } => {
@@ -295,7 +350,7 @@ impl JsonVectorBuilder {
                     capacity,
                 ),
                 struct_type,
-                remainder: VariantArrayBuilder::new(capacity),
+                remainder: RemainderBuilder::new(capacity, false),
             }
         } else {
             JsonVectorBuilderState::AutoExpanding {
@@ -304,6 +359,7 @@ impl JsonVectorBuilder {
                     .max_auto_expanded_paths()
                     .unwrap_or(JSON2_DEFAULT_MAX_AUTO_EXPANDED_PATHS),
                 values: Vec::with_capacity(capacity),
+                capture_shape: false,
             }
         };
         Self { state, strings }
@@ -311,6 +367,27 @@ impl JsonVectorBuilder {
 
     pub(crate) fn try_build(&mut self) -> Result<VectorRef> {
         self.state.try_build(self.strings)
+    }
+}
+
+/// Enables remainder shape capture on an empty JSON2 v2 builder.
+pub fn enable_json2_remainder_shape_capture(builder: &mut dyn MutableVector, capacity: usize) {
+    let Some(builder) = builder.as_mut_any().downcast_mut::<JsonVectorBuilder>() else {
+        return;
+    };
+    if !builder.is_empty() {
+        return;
+    }
+    match &mut builder.state {
+        JsonVectorBuilderState::Legacy { .. } => {}
+        JsonVectorBuilderState::ExplicitOnly { remainder, .. } => {
+            if matches!(remainder, RemainderBuilder::Standard(_)) {
+                *remainder = RemainderBuilder::new(capacity, true);
+            }
+        }
+        JsonVectorBuilderState::AutoExpanding { capture_shape, .. } => {
+            *capture_shape = true;
+        }
     }
 }
 
@@ -333,19 +410,22 @@ fn build_with_remainder(
     values: &mut Vec<JsonVariant>,
     expanded_type: &JsonNativeType,
     strings: JsonStringEncoding,
+    capture_shape: bool,
 ) -> Result<VectorRef> {
-    let mut remainder = VariantArrayBuilder::new(values.len());
+    let mut remainder = RemainderBuilder::new(values.len(), capture_shape);
     let explicit = build_explicit(values, expanded_type, strings, true, |value| {
         if matches!(value, JsonVariant::Null) {
             remainder.append_null();
             return Ok(None);
         }
         let (value, rest) = split_to_explicit(value, expanded_type)?;
-        append_json_variant(&mut remainder, &JsonVariant::Object(rest))
+        remainder
+            .append(&JsonVariant::Object(rest))
             .context(ArrowComputeSnafu)?;
         Ok(Some(value))
     })?;
-    finish_vector(explicit, ArrayRef::from(remainder.build()))
+    let (remainder, shape) = remainder.build();
+    finish_vector(explicit, remainder, shape)
 }
 
 fn build_explicit(
@@ -380,7 +460,11 @@ fn build_explicit(
     Ok(builder.to_vector())
 }
 
-fn finish_vector(explicit: VectorRef, remainder: ArrayRef) -> Result<VectorRef> {
+fn finish_vector(
+    explicit: VectorRef,
+    remainder: ArrayRef,
+    shape: Option<ArrayRef>,
+) -> Result<VectorRef> {
     let explicit = explicit.to_arrow_array();
     let explicit = explicit.as_struct();
     let mut children = explicit
@@ -395,12 +479,12 @@ fn finish_vector(explicit: VectorRef, remainder: ArrayRef) -> Result<VectorRef> 
         .collect::<Vec<_>>();
     children.sort_unstable_by(|(x, _), (y, _)| x.name().cmp(y.name()));
     let (fields, columns): (Vec<_>, Vec<ArrayRef>) = children.into_iter().unzip();
-    let array: ArrayRef = Arc::new(StructArray::new(
-        fields.into(),
-        columns,
-        explicit.nulls().cloned(),
-    ));
-    Helper::try_into_vector(array)
+    let array = StructArray::new(fields.into(), columns, explicit.nulls().cloned());
+    let array = match shape {
+        Some(shape) if shape.len() == array.len() => super::with_remainder_shape(&array, shape),
+        _ => array,
+    };
+    Helper::try_into_vector(Arc::new(array) as ArrayRef)
 }
 
 fn infer_expanded_type(
@@ -948,7 +1032,8 @@ mod tests {
     use std::sync::Arc;
 
     use arrow_array::cast::AsArray;
-    use arrow_schema::Field;
+    use arrow_array::{RecordBatch, UInt32Array};
+    use arrow_schema::{Field, Schema};
     use common_base::bytes::Bytes;
     use serde_json::json;
 
@@ -960,6 +1045,7 @@ mod tests {
     use crate::types::StructField;
     use crate::types::json_type::JsonObjectType;
     use crate::value::{ListValue, StructValue, Value, ValueRef};
+    use crate::vectors::NullVectorBuilder;
     use crate::vectors::json::array::JsonArray;
     use crate::vectors::json::variant::variant_to_json_values;
 
@@ -1571,6 +1657,261 @@ mod tests {
                 struct_type,
             ))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_remainder_shape_capture_and_reset() -> Result<()> {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<JsonVectorBuilder>();
+
+        for budget in [0, 1] {
+            let settings = JsonSettings::try_new(
+                vec![JsonTypeHint {
+                    path: vec!["hint".to_string()],
+                    data_type: ConcreteDataType::string_datatype(),
+                    inverted_index: false,
+                    skipping_index: None,
+                    fulltext_index: None,
+                }],
+                Some(budget),
+            )?;
+            let values = [
+                Value::Null,
+                settings.encode(json!({
+                    "hint": "one", "selected": 1,
+                    "extra": {"leaf": [1, true, null]}
+                }))?,
+                settings.encode(json!({
+                    "hint": "two", "selected": 2,
+                    "extra": {"leaf": [2, false, null]}
+                }))?,
+                settings.encode(json!({"hint": null, "selected": 3, "extra": null}))?,
+                Value::Json(Box::new(crate::json::value::JsonValue::null())),
+            ];
+            let mut baseline = JsonVectorBuilder::with_settings(
+                &settings,
+                values.len(),
+                JsonStringEncoding::Utf8View,
+            );
+            let mut captured = JsonVectorBuilder::with_settings(
+                &settings,
+                values.len(),
+                JsonStringEncoding::Utf8View,
+            );
+            enable_json2_remainder_shape_capture(&mut captured, values.len());
+            enable_json2_remainder_shape_capture(&mut captured, values.len());
+            for value in &values {
+                baseline.try_push_value_ref(&value.as_value_ref())?;
+                captured.try_push_value_ref(&value.as_value_ref())?;
+            }
+
+            if budget == 1 {
+                let snapshot = captured.to_vector_cloned().to_arrow_array();
+                assert!(super::super::remainder_shape(snapshot.as_struct()).is_some());
+                assert_eq!(captured.len(), values.len());
+            }
+
+            let original = baseline.to_vector().to_arrow_array();
+            let array = captured.to_vector().to_arrow_array();
+            assert_eq!(baseline.len(), 0);
+            assert_eq!(captured.len(), 0);
+            assert!(super::super::remainder_shape(original.as_struct()).is_none());
+            let structs = array.as_struct();
+            let shape = super::super::remainder_shape(structs).unwrap();
+            assert_eq!(shape.len(), values.len());
+            assert!(shape.is_null(0));
+            assert!(shape.is_null(4));
+            let shape_values = shape.values().as_binary::<i32>();
+            assert_eq!(
+                shape_values.value(shape.key(1).unwrap()),
+                shape_values.value(shape.key(2).unwrap())
+            );
+            assert_ne!(
+                shape_values.value(shape.key(1).unwrap()),
+                shape_values.value(shape.key(3).unwrap())
+            );
+            let remainder = structs.column_by_name(JSON2_REMAINDER_FIELD_NAME).unwrap();
+            let expected_remainder = if budget == 0 {
+                vec![
+                    None,
+                    Some(json!({"selected": 1, "extra": {"leaf": [1, true, null]}})),
+                    Some(json!({"selected": 2, "extra": {"leaf": [2, false, null]}})),
+                    Some(json!({"hint": null, "selected": 3, "extra": null})),
+                    None,
+                ]
+            } else {
+                vec![
+                    None,
+                    Some(json!({"extra": {"leaf": [1, true, null]}})),
+                    Some(json!({"extra": {"leaf": [2, false, null]}})),
+                    Some(json!({"hint": null, "extra": null})),
+                    None,
+                ]
+            };
+            assert_eq!(variant_to_json_values(remainder)?, expected_remainder);
+            let fields = structs.fields();
+            let names = fields[..fields.len() - 1]
+                .iter()
+                .map(|field| field.name())
+                .collect::<Vec<_>>();
+            assert!(names.windows(2).all(|pair| pair[0] <= pair[1]));
+
+            let field = Field::new("data", array.data_type().clone(), true).with_extension_type(
+                Json2ExtensionType::new(Arc::new(JsonMetadata::new(settings.clone()))),
+            );
+            let batch = RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![array])
+                .context(ArrowComputeSnafu)?;
+            assert!(super::super::remainder_shape_bytes(&batch) > 0);
+            let stripped =
+                super::super::strip_remainder_shapes(batch).context(ArrowComputeSnafu)?;
+            assert_eq!(stripped.column(0).as_ref(), original.as_ref());
+            assert!(super::super::remainder_shape(stripped.column(0).as_struct()).is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_remainder_shape_all_empty_and_mixed_after_split() -> Result<()> {
+        let hint = || JsonTypeHint {
+            path: vec!["hint".to_string()],
+            data_type: ConcreteDataType::int64_datatype(),
+            inverted_index: false,
+            skipping_index: None,
+            fulltext_index: None,
+        };
+        for (budget, hinted) in [(0, true), (1, true), (1, false)] {
+            let hints = if hinted { vec![hint()] } else { vec![] };
+            let settings = JsonSettings::try_new(hints, Some(budget))?;
+            let rows = [
+                Value::Null,
+                settings.encode(json!({"hint": 0}))?,
+                settings.encode(json!({"hint": 1}))?,
+                Value::Json(Box::new(crate::json::value::JsonValue::null())),
+                settings.encode(json!({"hint": 3}))?,
+                settings.encode(json!({"hint": null}))?,
+                settings.encode(json!({"hint": 4}))?,
+                settings.encode(json!({"hint": 5, "extra": {}}))?,
+                settings.encode(json!({"hint": 6, "extra": []}))?,
+                Value::Null,
+                settings.encode(json!({"hint": 2}))?,
+            ];
+            let mut baseline = JsonVectorBuilder::with_settings(
+                &settings,
+                rows.len(),
+                JsonStringEncoding::Utf8View,
+            );
+            let mut captured = JsonVectorBuilder::with_settings(
+                &settings,
+                rows.len(),
+                JsonStringEncoding::Utf8View,
+            );
+            enable_json2_remainder_shape_capture(&mut captured, rows.len());
+
+            for mixed in [false, true, false] {
+                let input = if mixed { &rows[..] } else { &rows[..5] };
+                for value in input {
+                    baseline.try_push_value_ref(&value.as_value_ref())?;
+                    captured.try_push_value_ref(&value.as_value_ref())?;
+                }
+                if budget == 1 {
+                    let snapshot = captured.to_vector_cloned().to_arrow_array();
+                    assert_eq!(
+                        super::super::remainder_shape(snapshot.as_struct()).is_some(),
+                        mixed
+                    );
+                    assert_eq!(captured.len(), input.len());
+                }
+                let original = baseline.to_vector().to_arrow_array();
+                let actual = captured.to_vector().to_arrow_array();
+                assert!(super::super::remainder_shape(original.as_struct()).is_none());
+                let root = actual.as_struct();
+                let shape = super::super::remainder_shape(root);
+                let remainder = root.column_by_name(JSON2_REMAINDER_FIELD_NAME).unwrap();
+                let baseline_remainder = original
+                    .as_struct()
+                    .column_by_name(JSON2_REMAINDER_FIELD_NAME)
+                    .unwrap();
+                assert_eq!(
+                    variant_to_json_values(remainder)?,
+                    variant_to_json_values(baseline_remainder)?
+                );
+                assert_eq!(shape.is_some(), mixed);
+                if let Some(shape) = shape {
+                    let expected = [
+                        None,
+                        Some(&[0][..]),
+                        Some(&[0][..]),
+                        None,
+                        Some(&[0][..]),
+                        Some(&[2, 1, 0, 0][..]),
+                        Some(&[0][..]),
+                        Some(&[2, 1, 0, 0][..]),
+                        Some(&[2, 1, 0, 0][..]),
+                        None,
+                        Some(&[0][..]),
+                    ];
+                    let values = shape.values().as_binary::<i32>();
+                    assert_eq!(shape.len(), input.len());
+                    for (row, expected) in expected.into_iter().enumerate() {
+                        assert_eq!(shape.key(row).map(|key| values.value(key)), expected);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_remainder_shape_capture_noops() -> Result<()> {
+        let mut other = NullVectorBuilder::default();
+        enable_json2_remainder_shape_capture(&mut other, 1);
+        other.push_null();
+        assert_eq!(other.to_vector().len(), 1);
+
+        let mut legacy =
+            JsonVectorBuilder::new(JsonNativeType::Null, 1, JsonStringEncoding::Utf8View);
+        enable_json2_remainder_shape_capture(&mut legacy, 1);
+        let value = Value::Json(Box::new(json!({"x": 1}).into()));
+        legacy.try_push_value_ref(&value.as_value_ref())?;
+        let array = legacy.to_vector().to_arrow_array();
+        assert!(super::super::remainder_shape(array.as_struct()).is_none());
+
+        for budget in [0, 1] {
+            let settings = JsonSettings::try_new(vec![], Some(budget))?;
+            let mut builder =
+                JsonVectorBuilder::with_settings(&settings, 1, JsonStringEncoding::Utf8View);
+            let value = settings.encode(json!({"x": 1}))?;
+            builder.try_push_value_ref(&value.as_value_ref())?;
+            enable_json2_remainder_shape_capture(&mut builder, 1);
+            let array = builder.to_vector().to_arrow_array();
+            assert!(super::super::remainder_shape(array.as_struct()).is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_remainder_shape_wrong_length_is_ignored() -> Result<()> {
+        let settings = JsonSettings::try_new(vec![], Some(0))?;
+        let explicit_type = explicit_type(&settings);
+        let mut values = vec![JsonVariant::Object(Default::default())];
+        let explicit = build_explicit(
+            &mut values,
+            &explicit_type,
+            JsonStringEncoding::Utf8View,
+            true,
+            |value| match value {
+                JsonVariant::Object(value) => Ok(Some(value)),
+                _ => unreachable!(),
+            },
+        )?;
+        let mut remainder = VariantArrayBuilder::new(1);
+        append_json_variant(&mut remainder, &JsonVariant::from([("x", 1i64)]))
+            .context(ArrowComputeSnafu)?;
+        let remainder = ArrayRef::from(remainder.build());
+        let shape: ArrayRef = Arc::new(UInt32Array::from(vec![0, 1]));
+        let array = finish_vector(explicit, remainder.clone(), Some(shape))?.to_arrow_array();
+        assert!(super::super::remainder_shape(array.as_struct()).is_none());
         Ok(())
     }
 }

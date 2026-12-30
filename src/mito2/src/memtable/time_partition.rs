@@ -343,6 +343,7 @@ impl TimePartitions {
             // Always store primary keys for bulk mode.
             true,
         );
+        converter.enable_indexed_json2_remainder_shape_capture();
         for kvs in mutations {
             converter.append_key_values(kvs)?;
         }
@@ -385,6 +386,9 @@ impl TimePartitions {
 
     /// Writes a bulk part.
     pub fn write_bulk(&self, part: BulkPart) -> Result<()> {
+        // Bulk parts arrive from clients and from the WAL, so a marked shape here is not the
+        // writer's and must not reach a memtable, its encoding or a flush.
+        let part = part.without_remainder_shapes()?;
         // Convert the bulk part if bulk_schema is Some
         let part = if let Some(bulk_schema) = &self.bulk_schema {
             let converted = crate::memtable::bulk::part::convert_bulk_part(
@@ -938,19 +942,295 @@ struct PartitionToWrite<'a> {
 mod tests {
     use std::sync::Arc;
 
-    use api::v1::SemanticType;
-    use datatypes::arrow::array::{ArrayRef, StringArray, TimestampMillisecondArray};
-    use datatypes::arrow::datatypes::{DataType, Field, Schema};
+    use api::helper::encode_json_value;
+    use api::v1::value::ValueData;
+    use api::v1::{ArrowIpc, Mutation, OpType, Row, Rows, SemanticType};
+    use datatypes::arrow::array::{
+        ArrayRef, BinaryArray, DictionaryArray, StringArray, StringViewArray, StructArray,
+        TimestampMillisecondArray, UInt32Array,
+    };
+    use datatypes::arrow::datatypes::{DataType, Field, Schema, UInt32Type};
     use datatypes::arrow::record_batch::RecordBatch;
+    use datatypes::extension::json::{Json2ExtensionType, JsonMetadata};
+    use datatypes::json::value::JsonValue;
+    use datatypes::json::{JsonSettings, JsonTypeHint};
     use datatypes::prelude::ConcreteDataType;
-    use datatypes::schema::ColumnSchema;
-    use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder};
+    use datatypes::schema::{ColumnSchema, SkippingIndexOptions};
+    use datatypes::types::json_type::JsonNativeType;
+    use serde_json::json;
+    use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder, RegionMetadataRef};
     use store_api::storage::SequenceNumber;
 
     use super::*;
+    use crate::memtable::bulk::BulkMemtableBuilder;
     use crate::memtable::time_series::TimeSeriesMemtableBuilder;
     use crate::memtable::{IterBuilder, RangesOptions};
+    use crate::region::options::MergeMode;
     use crate::test_util::memtable_util::{self, collect_iter_timestamps};
+
+    #[test]
+    fn test_convert_mutations_captures_only_indexed_json2_fields() {
+        let json_column = |name: &str| {
+            let mut column = ColumnSchema::new(
+                name,
+                ConcreteDataType::json2(JsonNativeType::object()),
+                true,
+            );
+            column.with_extension_type(&Json2ExtensionType::new(Arc::new(JsonMetadata::new(
+                JsonSettings::try_new(vec![], Some(0)).unwrap(),
+            ))));
+            column
+        };
+        let mut plain = json_column("plain");
+        plain
+            .set_skipping_options(&SkippingIndexOptions::default())
+            .unwrap();
+        let mut indexed = json_column("indexed");
+        indexed
+            .set_path_index_options(&SkippingIndexOptions::default())
+            .unwrap();
+        let mut malformed = json_column("malformed");
+        malformed.mut_metadata().insert(
+            datatypes::schema::PATH_INDEX_KEY.to_string(),
+            "invalid".to_string(),
+        );
+        let ordinary = ColumnSchema::new("ordinary", ConcreteDataType::int64_datatype(), true);
+
+        // Deliberately interleave the time index and ordinary field with JSON2 columns.
+        let mut builder = RegionMetadataBuilder::new(0.into());
+        for (column_schema, semantic_type, column_id) in [
+            (plain, SemanticType::Field, 42),
+            (
+                ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                ),
+                SemanticType::Timestamp,
+                7,
+            ),
+            (ordinary, SemanticType::Field, 12),
+            (indexed, SemanticType::Field, 99),
+            (malformed, SemanticType::Field, 3),
+        ] {
+            builder.push_column_metadata(ColumnMetadata {
+                column_schema,
+                semantic_type,
+                column_id,
+            });
+        }
+        builder.primary_key(vec![]);
+        let metadata = Arc::new(builder.build().unwrap());
+        let json_value = |value| api::v1::Value {
+            value_data: Some(ValueData::JsonValue(encode_json_value(JsonValue::from(
+                value,
+            )))),
+        };
+        let rows = vec![
+            Row {
+                values: vec![
+                    json_value(json!({"plain": 1})),
+                    api::v1::Value {
+                        value_data: Some(ValueData::TimestampMillisecondValue(1000)),
+                    },
+                    api::v1::Value {
+                        value_data: Some(ValueData::I64Value(9)),
+                    },
+                    json_value(json!({"indexed": {"leaf": true}})),
+                    json_value(json!({"malformed": 1})),
+                ],
+            },
+            Row {
+                values: vec![
+                    json_value(json!({"plain": 2})),
+                    api::v1::Value {
+                        value_data: Some(ValueData::TimestampMillisecondValue(2000)),
+                    },
+                    api::v1::Value {
+                        value_data: Some(ValueData::I64Value(10)),
+                    },
+                    api::v1::Value { value_data: None },
+                    json_value(json!({"malformed": 2})),
+                ],
+            },
+        ];
+        let mut schema = memtable_util::region_metadata_to_row_schema(&metadata);
+        schema.reverse();
+        let rows = rows
+            .into_iter()
+            .map(|mut row| {
+                row.values.reverse();
+                row
+            })
+            .collect();
+        let mutation = Mutation {
+            op_type: OpType::Put as i32,
+            sequence: 1,
+            rows: Some(Rows { schema, rows }),
+            write_hint: None,
+        };
+        let kvs = KeyValues::new(&metadata, mutation).unwrap();
+        let partitions = TimePartitions::new(
+            metadata,
+            Arc::new(BulkMemtableBuilder::new(None, true, MergeMode::LastRow)),
+            0,
+            None,
+        );
+        let part = partitions.convert_mutations(&[kvs]).unwrap();
+        for (name, expected) in [("plain", false), ("indexed", true), ("malformed", false)] {
+            let root = part
+                .batch
+                .column_by_name(name)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .unwrap();
+            let shape = datatypes::vectors::json::remainder_shape(root);
+            assert_eq!(shape.is_some(), expected, "column {name}");
+            if let Some(shape) = shape {
+                assert!(shape.key(0).is_some());
+                assert!(shape.key(1).is_none());
+            }
+        }
+        assert_eq!(
+            part.batch.column_by_name("ordinary").unwrap().data_type(),
+            &DataType::Int64
+        );
+    }
+
+    #[test]
+    fn test_write_bulk_drops_a_forged_shape_and_keeps_a_same_named_field() {
+        const SHAPE_FIELD: &str = "__remainder_shape";
+        let settings = JsonSettings::try_new(
+            vec![JsonTypeHint {
+                path: vec![SHAPE_FIELD.to_string()],
+                data_type: ConcreteDataType::string_datatype(),
+                inverted_index: false,
+                skipping_index: None,
+                fulltext_index: None,
+            }],
+            Some(0),
+        )
+        .unwrap();
+        let mut data_column = ColumnSchema::new(
+            "data",
+            ConcreteDataType::json2(JsonNativeType::object()),
+            true,
+        );
+        data_column.with_extension_type(&Json2ExtensionType::new(Arc::new(JsonMetadata::new(
+            settings.clone(),
+        ))));
+        let mut metadata_builder = RegionMetadataBuilder::new(0.into());
+        metadata_builder
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                ),
+                semantic_type: SemanticType::Timestamp,
+                column_id: 0,
+            })
+            .push_column_metadata(ColumnMetadata {
+                column_schema: data_column.clone(),
+                semantic_type: SemanticType::Field,
+                column_id: 1,
+            })
+            .primary_key(vec![]);
+        let metadata: RegionMetadataRef = Arc::new(metadata_builder.build().unwrap());
+
+        // A client builds a JSON2 value struct that ends in a fully marked shape dictionary.
+        let mut builder = data_column.create_mutable_vector(1);
+        datatypes::vectors::json::enable_json2_remainder_shape_capture(builder.as_mut(), 1);
+        let value = settings
+            .encode(json!({SHAPE_FIELD: "mine", "a": 1}))
+            .unwrap();
+        builder.try_push_value_ref(&value.as_value_ref()).unwrap();
+        let data = builder.to_vector().to_arrow_array();
+        let structs = data.as_any().downcast_ref::<StructArray>().unwrap();
+        let shape = DictionaryArray::<UInt32Type>::try_new(
+            UInt32Array::from(vec![Some(0)]),
+            Arc::new(BinaryArray::from(vec![Some(b"forged".as_slice())])),
+        )
+        .unwrap();
+        let data = Arc::new(datatypes::vectors::json::with_remainder_shape(
+            structs,
+            Arc::new(shape),
+        )) as ArrayRef;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "ts",
+                DataType::Timestamp(arrow::datatypes::TimeUnit::Millisecond, None),
+                false,
+            ),
+            Field::new("data", data.data_type().clone(), true).with_extension_type(
+                Json2ExtensionType::new(Arc::new(JsonMetadata::new(settings))),
+            ),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(TimestampMillisecondArray::from(vec![1000])) as ArrayRef,
+                data,
+            ],
+        )
+        .unwrap();
+        let part = BulkPart {
+            batch,
+            max_timestamp: 1000,
+            min_timestamp: 1000,
+            sequence: 1,
+            min_sequence: 1,
+            timestamp_index: 0,
+            raw_data: Some(ArrowIpc::default()),
+        };
+
+        let builder = Arc::new(BulkMemtableBuilder::new(None, true, MergeMode::LastRow));
+        let partitions = TimePartitions::new(metadata, builder, 0, None);
+        partitions.write_bulk(part).unwrap();
+
+        let mut memtables = Vec::new();
+        partitions.list_memtables(&mut memtables);
+        let ranges = memtables[0]
+            .ranges(None, RangesOptions::for_flush())
+            .unwrap();
+        assert_eq!(1, ranges.ranges.len());
+        let range = ranges.ranges.values().next().unwrap();
+        let hint = range.record_batch_schema_hint().unwrap();
+        assert_eq!(
+            hint,
+            datatypes::vectors::json::strip_remainder_shape_schema(&hint),
+            "a forged shape must not reach a flush"
+        );
+
+        let batch = range
+            .build_record_batch_iter(None, None)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let data = batch
+            .column_by_name("data")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .unwrap();
+        assert_eq!(
+            vec![Some(json!({"a": 1}))],
+            datatypes::vectors::json::variant::variant_to_json_values(
+                data.column_by_name(datatypes::extension::json::JSON2_REMAINDER_FIELD_NAME)
+                    .unwrap()
+            )
+            .unwrap()
+        );
+        let user_field = data
+            .column_by_name(SHAPE_FIELD)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringViewArray>()
+            .unwrap();
+        assert_eq!("mine", user_field.value(0));
+    }
 
     #[test]
     fn test_no_duration() {

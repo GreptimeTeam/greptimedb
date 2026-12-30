@@ -64,6 +64,7 @@ pub struct BloomFilterIndexer {
     /// Path-set targets, which write one dedicated JSON path blob each and never a Bloom
     /// blob. A builder that gives up leaves its target without a blob.
     path_builders: HashMap<IndexTarget, json_path::PathIndexBuilder>,
+    json_path_term_stats: json_path::PathTermsStats,
 
     skipped_targets: Vec<IndexTarget>,
 
@@ -167,6 +168,7 @@ impl BloomFilterIndexer {
         let indexer = Self {
             creators,
             path_builders,
+            json_path_term_stats: Default::default(),
             skipped_targets,
             temp_file_provider,
             codec,
@@ -251,13 +253,21 @@ impl BloomFilterIndexer {
 
     /// Updates the bloom filter index with the given flat format RecordBatch.
     pub async fn update_flat(&mut self, batch: &RecordBatch) -> Result<()> {
+        self.update_flat_with_shapes(batch, batch).await
+    }
+
+    pub(crate) async fn update_flat_with_shapes(
+        &mut self,
+        batch: &RecordBatch,
+        clean: &RecordBatch,
+    ) -> Result<()> {
         ensure!(!self.aborted, OperateAbortedIndexSnafu);
 
         if (self.creators.is_empty() && self.path_builders.is_empty()) || batch.num_rows() == 0 {
             return Ok(());
         }
 
-        if let Err(update_err) = self.do_update_flat(batch).await {
+        if let Err(update_err) = self.do_update_flat(batch, clean).await {
             // clean up garbage if failed to update
             if let Err(err) = self.do_cleanup().await {
                 if cfg!(any(test, feature = "test")) {
@@ -327,8 +337,12 @@ impl BloomFilterIndexer {
                 .field_col_value(*column_id)
                 .map(|values| values.data.to_arrow_array());
             // A batch without rows registers no path and is no unknown one either.
-            if n > 0 && !Self::push_path_rows(builder, root.as_ref(), n) {
-                skipped.push(target.clone());
+            if n > 0 {
+                let (complete, stats) = Self::push_path_rows_with_stats(builder, root.as_ref(), n);
+                self.json_path_term_stats += stats;
+                if !complete {
+                    skipped.push(target.clone());
+                }
             }
         }
 
@@ -406,7 +420,7 @@ impl BloomFilterIndexer {
         Ok(())
     }
 
-    async fn do_update_flat(&mut self, batch: &RecordBatch) -> Result<()> {
+    async fn do_update_flat(&mut self, shaped: &RecordBatch, batch: &RecordBatch) -> Result<()> {
         let mut guard = self.stats.record_update();
 
         let n = batch.num_rows();
@@ -424,8 +438,10 @@ impl BloomFilterIndexer {
             let root = self
                 .metadata
                 .column_by_id(*column_id)
-                .and_then(|column| batch.column_by_name(&column.column_schema.name));
-            if !Self::push_path_rows(builder, root, n) {
+                .and_then(|column| shaped.column_by_name(&column.column_schema.name));
+            let (complete, stats) = Self::push_path_rows_with_stats(builder, root, n);
+            self.json_path_term_stats += stats;
+            if !complete {
                 skipped.push(target.clone());
             }
         }
@@ -516,18 +532,34 @@ impl BloomFilterIndexer {
     ///
     /// `false` means the column must be given up: the root is missing or of another shape,
     /// a row is unknown, or the memory budget is spent.
+    #[cfg(test)]
     fn push_path_rows(
         builder: &mut json_path::PathIndexBuilder,
         root: Option<&ArrayRef>,
         row_count: usize,
     ) -> bool {
+        Self::push_path_rows_with_stats(builder, root, row_count).0
+    }
+
+    fn push_path_rows_with_stats(
+        builder: &mut json_path::PathIndexBuilder,
+        root: Option<&ArrayRef>,
+        row_count: usize,
+    ) -> (bool, json_path::PathTermsStats) {
         let Some(root) = root.and_then(|array| array.as_any().downcast_ref::<StructArray>()) else {
-            return false;
+            return (
+                false,
+                json_path::PathTermsStats {
+                    rows: row_count,
+                    ..Default::default()
+                },
+            );
         };
-        if root.len() != row_count {
-            return false;
-        }
-        (0..row_count).all(|row| builder.push_row(root, row).is_some())
+        builder.push_rows(root, row_count)
+    }
+
+    pub(crate) fn json_path_term_stats(&self) -> json_path::PathTermsStats {
+        self.json_path_term_stats
     }
 
     /// Gives up one path-set column: dropping the builder leaves no blob to publish for it.
