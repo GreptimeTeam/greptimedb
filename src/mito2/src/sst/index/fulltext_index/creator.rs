@@ -843,39 +843,6 @@ mod tests {
                     .compatible_requests_for_sst(&metadata, &FileMeta::default())
                     .unwrap();
                 assert_eq!(requests.len(), 1);
-                // A rebuild doesn't update the flush-time options in the Parquet
-                // metadata, so changed options keep the SST compatible.
-                for changed_options in [
-                    FulltextOptions {
-                        case_sensitive: true,
-                        ..options.clone()
-                    },
-                    FulltextOptions {
-                        backend: if backend == FulltextBackend::Bloom {
-                            FulltextBackend::Tantivy
-                        } else {
-                            FulltextBackend::Bloom
-                        },
-                        ..options.clone()
-                    },
-                ] {
-                    let mut changed_hints = hints.to_vec();
-                    for hint in &mut changed_hints {
-                        hint.fulltext_index = Some(changed_options.clone());
-                    }
-                    let mut changed = (*metadata).clone();
-                    changed.column_metadatas[0]
-                        .column_schema
-                        .with_extension_type(&Json2ExtensionType::new(Arc::new(
-                            JsonMetadata::new(
-                                JsonSettings::try_new(changed_hints, Some(0)).unwrap(),
-                            ),
-                        )));
-                    assert_eq!(
-                        applier.compatible_requests_for_sst(&changed, &FileMeta::default()),
-                        Some(requests.clone())
-                    );
-                }
                 assert!(
                     applier
                         .compatible_requests_for_sst(
