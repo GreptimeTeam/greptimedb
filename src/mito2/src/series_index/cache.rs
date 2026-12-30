@@ -1147,21 +1147,21 @@ impl SeriesSelection {
         }
         let bounds = filter.bounds();
         // Track which items need probing (distinct in-bucket series runs) vs
-        // items that continue the preceding series decision.
+        // items that continue the preceding in-bucket series decision.
         let mut probe_ids = Vec::with_capacity(items.len());
         // For each item in `items`: `Some(pos)` means its decision comes from
         // `probe_out[pos]` (possibly shared by consecutive runs of the same id),
         // `None` means it stays `WriteTight` or inherited `self.last`.
         let mut item_probe_pos: Vec<Option<usize>> = vec![None; items.len()];
-        let mut prev_id = self.last.map(|(id, _)| id);
-        let mut prev_from_probe: Option<usize> = None;
+        let mut last_in_bucket_id = self.last.map(|(id, _)| id);
+        let mut last_in_bucket_probe_pos: Option<usize> = None;
 
         for (idx, &(id, range)) in items.iter().enumerate() {
             if !bounds.contains(range) {
                 continue;
             }
-            if prev_id == Some(id) {
-                if let Some(pos) = prev_from_probe {
+            if last_in_bucket_id == Some(id) {
+                if let Some(pos) = last_in_bucket_probe_pos {
                     item_probe_pos[idx] = Some(pos);
                 } else if let Some((_, decision)) = self.last {
                     out[idx] = decision;
@@ -1171,8 +1171,8 @@ impl SeriesSelection {
             let pos = probe_ids.len();
             probe_ids.push(id);
             item_probe_pos[idx] = Some(pos);
-            prev_id = Some(id);
-            prev_from_probe = Some(pos);
+            last_in_bucket_id = Some(id);
+            last_in_bucket_probe_pos = Some(pos);
         }
 
         if probe_ids.is_empty() {
