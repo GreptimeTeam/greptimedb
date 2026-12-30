@@ -1429,14 +1429,22 @@ mod tests {
                 needs_router,
                 "disjoint={disjoint}: {analyzed}"
             );
-            if let Some(router) = child.downcast_ref::<SeriesRepartitionExec>() {
-                // A router by the raw primary key reconciles interleaved frames into contiguous
-                // series; the ordering below it is whatever the region's read declared.
-                assert!(matches!(
-                    series_frame_ordering(router.children()[0].schema().as_ref()).unwrap(),
-                    SeriesOrdering::Contiguous | SeriesOrdering::Interleaved
-                ));
+            // The routers reconcile interleaved frames into contiguous series; below them, only a
+            // merge over regions not proven disjoint declares its frames interleaved.
+            let mut merge = child;
+            while merge.downcast_ref::<MergeScanExec>().is_none() {
+                merge = merge.children()[0];
             }
+            let expected = if disjoint {
+                SeriesOrdering::Contiguous
+            } else {
+                SeriesOrdering::Interleaved
+            };
+            assert_eq!(
+                series_frame_ordering(merge.schema().as_ref()).unwrap(),
+                expected,
+                "disjoint={disjoint}"
+            );
             assert_eq!(
                 series_frame_ordering(child.schema().as_ref()).unwrap(),
                 SeriesOrdering::Contiguous

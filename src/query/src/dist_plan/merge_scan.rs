@@ -5093,10 +5093,12 @@ mod tests {
         }
     }
 
-    /// Exercise the distributed analyzer's real recovery projection with the pinned physical
-    /// planner. This documents the declaration that the query planner must repair at Fused input.
+    /// The analyzer expands a raw source into a merge scan that still declares contiguous series,
+    /// and the physical planner adds no node above it: a merge over regions whose series are not
+    /// proven disjoint declares the frames interleaved itself, which is what a fused consumer has
+    /// to reconcile.
     #[tokio::test]
-    async fn analyzer_recovery_projection_stamps_logical_raw_ordering() {
+    async fn analyzed_raw_source_plans_as_an_interleaved_merge_scan() {
         use crate::dist_plan::DistPlannerAnalyzer;
         use crate::optimizer::test_util::mock_table_provider;
         use common_query::series_frame::series_frame_ordering;
@@ -5161,9 +5163,6 @@ mod tests {
                 .unwrap(),
             ),
         });
-        // The analyzer expands a raw source into a merge scan. The recovery projection the Fused
-        // planner repairs is the one the physical planner derives from the source's own frame
-        // schema, not an extra analyzer node.
         let analyzed = DistPlannerAnalyzer::default()
             .analyze(raw, &ConfigOptions::default())
             .unwrap();
@@ -5181,18 +5180,11 @@ mod tests {
             .create_physical_plan(&analyzed, &state)
             .await
             .unwrap();
-        // The analyzer hands the raw frame boundary to the physical planner unchanged: no recovery
-        // projection is inserted, so the merge scan's own declaration is what a fused consumer
-        // sees.
         let merge = physical
             .downcast_ref::<MergeScanExec>()
             .expect("the analyzed raw source plans as the merge scan itself");
         assert_eq!(
             series_frame_ordering(merge.schema().as_ref()).unwrap(),
-            SeriesOrdering::Interleaved
-        );
-        assert_eq!(
-            series_frame_ordering(physical.schema().as_ref()).unwrap(),
             SeriesOrdering::Interleaved
         );
     }
