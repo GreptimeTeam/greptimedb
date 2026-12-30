@@ -66,7 +66,9 @@ pub use crate::batcher::logical_table::region_write::{
 pub use crate::batcher::logical_table::tables::{
     PendingRowsSchemaAlterer, PendingRowsSchemaAltererRef,
 };
-use crate::batcher::{pending_rows_batch_sync_enabled, submission_output, worker_idle_timeout};
+use crate::batcher::{
+    build_submission_output, pending_rows_batch_sync_enabled, worker_idle_timeout,
+};
 use crate::error;
 use crate::error::Result;
 use crate::http::prom_store::physical_table_name;
@@ -382,7 +384,7 @@ impl LogicalTablePendingRowsBatcher {
                 WriteProgress::failed(BoxedError::new(error::BatcherChannelClosedSnafu.build()))
             })
         };
-        let output = submission_output(
+        let output = build_submission_output(
             total_rows,
             completion,
             progress,

@@ -51,6 +51,23 @@ pub fn pending_rows_batch_sync_enabled() -> bool {
         .unwrap_or(true)
 }
 
+/// Ingestion protocols that can opt into pending-row batching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BatchingProtocol {
+    Prom,
+    Influxdb,
+    Opentsdb,
+    Otlp,
+    Logs,
+    Loki,
+    Splunk,
+    Elasticsearch,
+    HttpSql,
+    Mysql,
+    Postgres,
+}
+
 const WORKER_IDLE_TIMEOUT_MULTIPLIER: u32 = 3;
 
 /// How long a batching worker waits without submissions before it retires.
@@ -63,7 +80,7 @@ fn worker_idle_timeout(flush_interval: Duration) -> Duration {
 /// Builds the response of an admitted submission. With `wait_for_flush` it
 /// returns after storage; otherwise the request is acknowledged at admission
 /// and the output carries the completion.
-async fn submission_output(
+async fn build_submission_output(
     total_rows: usize,
     completion: impl Future<Output = WriteProgress> + Send + 'static,
     progress: Option<Arc<session::write_progress::WriteProgress>>,
@@ -113,23 +130,6 @@ async fn acquire_flush_permit<T>(
             }
         }
     }
-}
-
-/// Ingestion protocols that can opt into pending-row batching.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BatchingProtocol {
-    Prom,
-    Influxdb,
-    Opentsdb,
-    Otlp,
-    Logs,
-    Loki,
-    Splunk,
-    Elasticsearch,
-    HttpSql,
-    Mysql,
-    Postgres,
 }
 
 #[cfg(test)]

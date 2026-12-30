@@ -44,7 +44,9 @@ use crate::batcher::table::flow_notifier::FlowNotifier;
 use crate::batcher::table::metrics::PENDING_WORKERS;
 use crate::batcher::table::pending_batch::PendingBatch;
 use crate::batcher::table::pending_worker::{WorkerCommand, start_worker};
-use crate::batcher::{pending_rows_batch_sync_enabled, submission_output, worker_idle_timeout};
+use crate::batcher::{
+    build_submission_output, pending_rows_batch_sync_enabled, worker_idle_timeout,
+};
 use crate::request_memory_limiter::ServerMemoryLimiter;
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -221,7 +223,7 @@ impl PendingRowsBatcher for TablePendingRowsBatcher {
                 UnexpectedSnafu { violated: "batch worker stopped before acknowledging its write; storage outcome unknown".to_string() }.build()
             )))
         };
-        submission_output(
+        build_submission_output(
             total_rows,
             completion,
             progress,
