@@ -279,8 +279,13 @@ impl FlightCraft for GreptimeRequestHandler {
     ) -> TonicResult<Response<TonicStream<PutResult>>> {
         let (headers, extensions, stream) = request.into_parts();
 
-        let limiter = extensions.get::<ServerMemoryLimiter>().cloned();
         let decode_reservation = extensions.get::<PreDecodeMemoryReservation>().cloned();
+        // Handlers drop each batch before polling the next, so the reservation
+        // covers the decoded batch and replaces the per-message charge.
+        let limiter = decode_reservation
+            .is_none()
+            .then(|| extensions.get::<ServerMemoryLimiter>().cloned())
+            .flatten();
 
         let mut query_ctx =
             context_auth::create_query_context_from_grpc_metadata(&headers, &extensions)?;
@@ -299,7 +304,7 @@ impl FlightCraft for GreptimeRequestHandler {
             limiter,
         )
         .await?;
-        stream.decode_reservation = decode_reservation;
+        stream._decode_reservation = decode_reservation;
         let response = self
             .put_record_batches(stream, query_ctx)
             .and_then(|response| {
@@ -372,10 +377,8 @@ pub struct PutRecordBatchRequestStream {
     schema_name: String,
     limiter: Option<ServerMemoryLimiter>,
     /// Tonic decompresses every later message of a compressed DoPut while this stream
-    /// polls, after `do_put` has returned and dropped the request extensions. Handlers
-    /// drop each batch before polling the next, so the reservation covers the decoded
-    /// batch too and replaces the per-message charge.
-    decode_reservation: Option<PreDecodeMemoryReservation>,
+    /// polls, after `do_put` has returned and dropped the request extensions.
+    _decode_reservation: Option<PreDecodeMemoryReservation>,
     // Client now lazily sends schema data so we cannot eagerly wait for it.
     // Instead, we need to decode while receiving record batches.
     state: StreamState,
@@ -405,7 +408,7 @@ impl PutRecordBatchRequestStream {
             catalog,
             schema_name: schema,
             limiter,
-            decode_reservation: None,
+            _decode_reservation: None,
             state: StreamState::Init,
         })
     }
@@ -463,11 +466,7 @@ impl Stream for PutRecordBatchRequestStream {
 
             match poll {
                 Some(Ok(flight_data)) => {
-                    let limiter = if self.decode_reservation.is_some() {
-                        None
-                    } else {
-                        self.limiter.clone()
-                    };
+                    let limiter = self.limiter.clone();
 
                     match &mut self.state {
                         StreamState::Init => {
