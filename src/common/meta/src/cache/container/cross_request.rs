@@ -23,7 +23,7 @@ use futures::FutureExt;
 use futures::channel::oneshot;
 use futures::future::BoxFuture;
 use snafu::OptionExt;
-use tokio::sync::Semaphore;
+use tokio::sync::Notify;
 
 use crate::cache::Initializer;
 use crate::error::{self, Error, Result};
@@ -46,7 +46,8 @@ pub(crate) struct CrossRequestBatchLoader<K, V> {
     point: Initializer<K, V>,
     batch: CrossRequestBatchInitializer<K, V>,
     state: Mutex<State<K, V>>,
-    slots: Semaphore,
+    space: Notify,
+    capacity: usize,
     concurrency: usize,
 }
 
@@ -82,7 +83,8 @@ impl<K: Send + 'static, V: Send + 'static> CrossRequestBatchLoader<K, V> {
                 queue: VecDeque::new(),
                 workers: 0,
             }),
-            slots: Semaphore::new(2 * BATCH_SIZE * concurrency),
+            space: Notify::new(),
+            capacity: 2 * BATCH_SIZE * concurrency,
             concurrency,
         })
     }
@@ -146,19 +148,31 @@ impl<K: Send + 'static, V: Send + 'static> CrossRequestBatchLoader<K, V> {
         }
     }
 
+    // A paused caller must not reserve queue space. Registration and the
+    // capacity check share the lock so a concurrent drain cannot skip a waiter.
+    async fn wait_for_space(&self) -> MutexGuard<'_, State<K, V>> {
+        loop {
+            let space = {
+                let state = self.state();
+                if state.queue.len() < self.capacity {
+                    return state;
+                }
+                self.space.notified()
+            };
+            space.await;
+        }
+    }
+
     async fn enqueue(
         self: &Arc<Self>,
         mut requests: impl ExactSizeIterator<Item = (K, BatchReply<V>)>,
     ) {
         while requests.len() > 0 {
-            let count = requests.len().min(BATCH_SIZE);
-            // The semaphore is private and never closed.
-            let Ok(permits) = self.slots.acquire_many(count as u32).await else {
-                return;
-            };
-            let mut state = self.state();
+            let mut state = self.wait_for_space().await;
+            let before = state.queue.len();
+            // Large requests make progress even when only a few slots are free.
+            let count = requests.len().min(BATCH_SIZE).min(self.capacity - before);
             state.queue.extend(requests.by_ref().take(count));
-            permits.forget();
             if state.workers < self.concurrency {
                 state.workers += 1;
                 common_runtime::spawn_global(self.clone().drain());
@@ -168,6 +182,7 @@ impl<K: Send + 'static, V: Send + 'static> CrossRequestBatchLoader<K, V> {
 
     async fn drain(self: Arc<Self>) {
         loop {
+            let notify;
             let (keys, replies): (Vec<_>, Vec<_>) = {
                 let mut state = self.state();
                 let count = state.queue.len().min(BATCH_SIZE);
@@ -175,20 +190,23 @@ impl<K: Send + 'static, V: Send + 'static> CrossRequestBatchLoader<K, V> {
                     state.workers -= 1;
                     return;
                 }
-                self.slots.add_permits(count);
+                notify = state.queue.len() == self.capacity;
                 state
                     .queue
                     .drain(..count)
                     .filter(|(_, reply)| !reply.is_canceled())
                     .unzip()
             };
+            if notify {
+                self.space.notify_waiters();
+            }
             if !keys.is_empty() {
                 self.load_batch(keys, replies).await;
             }
         }
     }
 
-    async fn load_batch(&self, keys: Vec<K>, replies: Vec<BatchReply<V>>) {
+    async fn load_batch(&self, keys: Vec<K>, mut replies: Vec<BatchReply<V>>) {
         let load = async {
             if let [key] = keys.as_slice() {
                 Ok(vec![(self.point)(key).await])
@@ -196,16 +214,24 @@ impl<K: Send + 'static, V: Send + 'static> CrossRequestBatchLoader<K, V> {
                 (self.batch)(keys).await
             }
         };
+        // A shared read remains useful until the last receiver leaves.
+        let cancelled = async {
+            for reply in &mut replies {
+                reply.cancellation().await;
+            }
+        };
         // A panicking initializer must not strand the worker slot or its waiters.
-        let result = std::panic::AssertUnwindSafe(load)
-            .catch_unwind()
-            .await
-            .unwrap_or_else(|_| {
-                error::UnexpectedSnafu {
-                    err_msg: "Cache batch initializer panicked",
-                }
-                .fail()
-            });
+        let result = tokio::select! {
+            biased;
+            result = std::panic::AssertUnwindSafe(load).catch_unwind() => result,
+            _ = cancelled => return,
+        }
+        .unwrap_or_else(|_| {
+            error::UnexpectedSnafu {
+                err_msg: "Cache batch initializer panicked",
+            }
+            .fail()
+        });
         match result {
             Ok(values) => {
                 for (reply, value) in replies.into_iter().zip(values) {

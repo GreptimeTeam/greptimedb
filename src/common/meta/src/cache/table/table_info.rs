@@ -53,7 +53,7 @@ pub fn new_table_info_cache(
                         .collect())
                 })
             }),
-            super::DEFAULT_BATCH_CONCURRENCY,
+            crate::cache::table::DEFAULT_BATCH_CONCURRENCY,
         )
 }
 

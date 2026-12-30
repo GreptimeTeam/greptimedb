@@ -45,7 +45,7 @@ pub fn new_table_name_cache_with_concurrency(
     kv_backend: KvBackendRef,
     concurrency: Option<NonZeroU16>,
 ) -> TableNameCache {
-    let concurrency = concurrency.unwrap_or(super::DEFAULT_BATCH_CONCURRENCY);
+    let concurrency = concurrency.unwrap_or(crate::cache::table::DEFAULT_BATCH_CONCURRENCY);
     let table_name_manager = Arc::new(TableNameManager::new(kv_backend));
     let init = init_factory(table_name_manager.clone());
 

@@ -396,28 +396,6 @@ pub trait MetadataValue {
     fn try_as_raw_value(&self) -> Result<Vec<u8>>;
 }
 
-/// Restores input order, including missing and repeated keys. Only the KV read
-/// can fail the whole batch. Each caller receives its own decode result.
-async fn batch_get_results<T: MetadataValue>(
-    backend: &KvBackendRef,
-    keys: Vec<Vec<u8>>,
-) -> Result<impl Iterator<Item = Result<Option<T>>> + use<T>> {
-    let response = backend
-        .batch_get(BatchGetRequest { keys: keys.clone() })
-        .await?;
-    let values = response
-        .kvs
-        .into_iter()
-        .map(|kv| (kv.key, kv.value))
-        .collect::<HashMap<_, _>>();
-    Ok(keys.into_iter().map(move |key| {
-        values
-            .get(&key)
-            .map(|v| T::try_from_raw_value(v))
-            .transpose()
-    }))
-}
-
 pub type TableMetadataManagerRef = Arc<TableMetadataManager>;
 
 pub struct TableMetadataManager {
@@ -1990,6 +1968,28 @@ impl_metadata_value! {
 impl_optional_metadata_value! {
     CatalogNameValue,
     SchemaNameValue
+}
+
+/// Restores input order, including missing and repeated keys. Only the KV read
+/// can fail the whole batch. Each caller receives its own decode result.
+async fn batch_get_results<T: MetadataValue>(
+    backend: &KvBackendRef,
+    keys: Vec<Vec<u8>>,
+) -> Result<impl Iterator<Item = Result<Option<T>>> + use<T>> {
+    let response = backend
+        .batch_get(BatchGetRequest { keys: keys.clone() })
+        .await?;
+    let values = response
+        .kvs
+        .into_iter()
+        .map(|kv| (kv.key, kv.value))
+        .collect::<HashMap<_, _>>();
+    Ok(keys.into_iter().map(move |key| {
+        values
+            .get(&key)
+            .map(|v| T::try_from_raw_value(v))
+            .transpose()
+    }))
 }
 
 #[cfg(test)]

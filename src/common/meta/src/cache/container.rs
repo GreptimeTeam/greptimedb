@@ -958,8 +958,18 @@ mod tests {
         assert!(futures::poll!(&mut queued).is_pending());
         let mut blocked = Box::pin(cache.get(257));
         assert!(futures::poll!(&mut blocked).is_pending());
-        // Keep the receiver alive without polling again. A mistakenly admitted
-        // key would otherwise be skipped as cancelled by the worker.
+        // The parked senders need all 256 slots. They stay alive but unpolled
+        // while the sentinel below must still make progress.
+        let excess = (259..=514).collect::<Vec<_>>();
+        let mut parked = excess
+            .chunks(128)
+            .map(|chunk| Box::pin(cache.get_many(chunk)))
+            .collect::<Vec<_>>();
+        for read in &mut parked {
+            assert!(futures::poll!(read).is_pending());
+        }
+        let mut sentinel = Box::pin(cache.get(258));
+        assert!(futures::poll!(&mut sentinel).is_pending());
         let mut duplicate = Box::pin(cache.get(0));
         assert!(futures::poll!(&mut duplicate).is_pending());
         release.send(Ok(())).unwrap();
@@ -971,7 +981,6 @@ mod tests {
         let (batch, release) = batches.recv().await.unwrap();
         assert_eq!(batch.len(), 128);
         seen.extend(batch);
-        let mut sentinel = Box::pin(cache.get(258));
         assert!(futures::poll!(&mut sentinel).is_pending());
         release.send(Ok(())).unwrap();
         let (batch, release) = tokio::time::timeout(Duration::from_secs(5), batches.recv())
@@ -980,6 +989,7 @@ mod tests {
             .unwrap();
         assert_eq!(batch, [258]);
         drop(blocked);
+        drop(parked);
         release.send(Ok(())).unwrap();
         assert_eq!(sentinel.await.unwrap(), Some(258));
         seen.sort_unstable();
@@ -988,6 +998,40 @@ mod tests {
             queued.await.unwrap(),
             keys.into_iter().map(Some).collect::<Vec<_>>()
         );
+    }
+
+    #[tokio::test]
+    async fn test_cross_request_batch_uses_partial_queue_space() {
+        let (cache, mut batches) = cross_request_batch_cache(1);
+        let mut first = Box::pin(cache.get(0));
+        assert!(futures::poll!(&mut first).is_pending());
+        let (_, release) = batches.recv().await.unwrap();
+        let keys = (1..=255).collect::<Vec<_>>();
+        let mut queued = Box::pin(cache.get_many(&keys));
+        assert!(futures::poll!(&mut queued).is_pending());
+        // A batch can use the last slot instead of repeatedly losing it to singletons.
+        let mut waiting = Box::pin(cache.get_many(&[256, 257]));
+        assert!(futures::poll!(&mut waiting).is_pending());
+        release.send(Ok(())).unwrap();
+        assert_eq!(first.await.unwrap(), Some(0));
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            let (batch, release) = batches.recv().await.unwrap();
+            assert_eq!(batch.len(), 128);
+            seen.extend(batch);
+            release.send(Ok(())).unwrap();
+        }
+        assert_eq!(
+            queued.await.unwrap(),
+            keys.into_iter().map(Some).collect::<Vec<_>>()
+        );
+        assert!(futures::poll!(&mut waiting).is_pending());
+        let (batch, release) = batches.recv().await.unwrap();
+        seen.extend(batch);
+        release.send(Ok(())).unwrap();
+        assert_eq!(waiting.await.unwrap(), [Some(256), Some(257)]);
+        seen.sort_unstable();
+        assert_eq!(seen, (1..=257).collect::<Vec<_>>());
     }
 
     #[tokio::test]
@@ -1044,5 +1088,43 @@ mod tests {
         assert_eq!(queued.await.unwrap(), Some(3));
         invalidate.await.unwrap();
         assert!(!cache.contains_key(&3));
+    }
+
+    #[tokio::test]
+    async fn test_cross_request_batch_dropped_worker_callers() {
+        for drop_both in [false, true] {
+            let (cache, mut batches) = cross_request_batch_cache(1);
+            let mut first = Box::pin(cache.get(0));
+            assert!(futures::poll!(&mut first).is_pending());
+            let (_, release) = batches.recv().await.unwrap();
+            let mut cancelled = Box::pin(cache.get(1));
+            let mut other = Box::pin(cache.get(2));
+            assert!(futures::poll!(&mut cancelled).is_pending());
+            assert!(futures::poll!(&mut other).is_pending());
+            release.send(Ok(())).unwrap();
+            assert_eq!(first.await.unwrap(), Some(0));
+            let (keys, mut active) = batches.recv().await.unwrap();
+            assert_eq!(keys, [1, 2]);
+            drop(cancelled);
+            if drop_both {
+                let mut waiting = Box::pin(cache.get(3));
+                assert!(futures::poll!(&mut waiting).is_pending());
+                drop(other);
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    active.closed().await;
+                    let (keys, release) = batches.recv().await.unwrap();
+                    assert_eq!(keys, [3]);
+                    release.send(Ok(())).unwrap();
+                    assert_eq!(waiting.await.unwrap(), Some(3));
+                })
+                .await
+                .unwrap();
+                assert!(!cache.contains_key(&2));
+            } else {
+                active.send(Ok(())).unwrap();
+                assert_eq!(other.await.unwrap(), Some(2));
+            }
+            assert!(!cache.contains_key(&1));
+        }
     }
 }

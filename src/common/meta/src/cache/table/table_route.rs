@@ -54,7 +54,7 @@ pub fn new_table_route_cache(
                         .collect())
                 })
             }),
-            super::DEFAULT_BATCH_CONCURRENCY,
+            crate::cache::table::DEFAULT_BATCH_CONCURRENCY,
         )
 }
 

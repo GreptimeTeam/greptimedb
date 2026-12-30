@@ -237,7 +237,7 @@ impl TableNameManager {
             .into_iter()
             .map(|key| key.to_bytes())
             .collect::<Vec<_>>();
-        super::batch_get_results(&self.kv_backend, raw_keys).await
+        crate::key::batch_get_results(&self.kv_backend, raw_keys).await
     }
 
     pub async fn exists(&self, key: TableNameKey<'_>) -> Result<bool> {
