@@ -274,6 +274,8 @@ impl FulltextIndexApplier {
                 Some(path.path()),
                 data_type(path.column_id()).is_some_and(ConcreteDataType::is_json2),
             ),
+            // JSON path-set targets are not fulltext index targets.
+            IndexTarget::JsonPathSet(_) => return false,
         };
         // A recorded format version tells the blob type without reading the
         // Puffin file, which a missing blob would download for nothing. Version
