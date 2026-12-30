@@ -2700,7 +2700,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&spill_dir);
     }
 
-    /// Sums the spill metrics of every `SortExec` of `plan`.
     fn sum_sort_spill_metrics(plan: &Arc<dyn ExecutionPlan>) -> (usize, usize, usize) {
         let own = if plan.name().starts_with("SortExec")
             && let Some(m) = plan.metrics()

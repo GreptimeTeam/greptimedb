@@ -5697,6 +5697,10 @@ mod tests {
                 advertised_schema.arrow_schema(),
                 inner_batch.schema_ref()
             ));
+            assert_eq!(
+                accepted,
+                advertised_schema.arrow_schema() == inner_batch.schema_ref()
+            );
             let batch = RecordBatch::from_df_record_batch(advertised_schema.clone(), inner_batch);
             assert!(Arc::ptr_eq(
                 advertised_schema.arrow_schema(),
