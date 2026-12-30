@@ -440,7 +440,7 @@ pub(crate) fn decode_footer(
     let count = reader.u32("footer")? as usize;
     let expected_len = count
         .checked_mul(version.footer_entry_len())
-        .and_then(|len| len.checked_add(4))
+        .and_then(|len| len.checked_add(FOOTER_COUNT_LEN))
         .with_context(|| CorruptedWalObjectSnafu {
             reason: format!("footer declares {count} entries, which overflows its length"),
         })?;
@@ -693,7 +693,7 @@ pub(crate) fn decode_releases(payload: &[u8]) -> Result<Vec<Release>> {
 
 /// Lower bound on the length of an object: header, a footer holding only its
 /// entry count and the trailer.
-pub(crate) const MIN_OBJECT_LEN: usize = HEADER_LEN + 4 + TRAILER_LEN;
+pub(crate) const MIN_OBJECT_LEN: usize = HEADER_LEN + FOOTER_COUNT_LEN + TRAILER_LEN;
 
 /// Locates the footer inside an object of `object_len` bytes from its trailer.
 /// The footer must follow the header and end where the trailer starts.

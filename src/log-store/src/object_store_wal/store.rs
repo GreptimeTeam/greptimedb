@@ -196,11 +196,10 @@ pub struct ObjectStoreLogStore {
     /// The storage the prefix is read from, as configured, for messages.
     storage: String,
     ack_mode: AckMode,
-    /// Whether the prefix held no object when the store opened.
-    found_empty: bool,
     /// The sequence above the newest object holding entries that recovery
-    /// indexed, zero when it indexed none.
-    history_end: u64,
+    /// indexed, zero when it indexed none, or `None` when the prefix held no
+    /// object.
+    history_end: Option<u64>,
     started_regions: StartedRegions,
     io: Arc<dyn WalObjectIo>,
     catalog: Arc<RwLock<ObjectCatalog>>,
@@ -439,8 +438,7 @@ impl ObjectStoreLogStore {
                 ),
             }
         );
-        let found_empty = next_object_seq == 0;
-        let history_end = sequence_floor(catalog.max_entry_id());
+        let history_end = (next_object_seq > 0).then(|| sequence_floor(catalog.max_entry_id()));
         // Only a recovery that succeeded is reported, so that the objects
         // counted and the time measured are those of the same recoveries.
         METRIC_OBJECT_STORE_WAL_RECOVERED_OBJECTS_TOTAL.inc_by(recovered_objects);
@@ -600,7 +598,6 @@ impl ObjectStoreLogStore {
             node_readers,
             storage,
             ack_mode: config.ack_mode,
-            found_empty,
             history_end,
             started_regions,
             io,
@@ -632,8 +629,7 @@ impl ObjectStoreLogStore {
     }
 
     fn durable_entry_id_of(&self, region_id: RegionId) -> EntryId {
-        let catalog = self.catalog.read().unwrap_or_else(PoisonError::into_inner);
-        catalog.region_max_entry_id(region_id).unwrap_or(0)
+        durable_entry_id(&self.catalog, region_id)
     }
 
     /// Fences the creates of sealed batches and the deletes of garbage
@@ -1020,7 +1016,6 @@ impl ObjectStoreLogStore {
             &self.catalog.read().unwrap_or_else(PoisonError::into_inner),
             region_id,
             entry_id,
-            self.found_empty,
             self.history_end,
         )
     }
@@ -1064,6 +1059,31 @@ fn injected_create_failure(io: &dyn WalObjectIo, object_seq: u64) -> Result<PutR
         operation: "write",
         path: io.object_path(object_seq),
     })
+}
+
+/// Returns the largest entry id of `region_id` in a durable object, or zero
+/// without one.
+fn durable_entry_id(catalog: &RwLock<ObjectCatalog>, region_id: RegionId) -> EntryId {
+    catalog
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .region_max_entry_id(region_id)
+        .unwrap_or(0)
+}
+
+/// Returns the watermark that a release of `region_id` through `entry_id`
+/// records. In the `enqueued` mode it stops at the durable entry id: a crash
+/// replays an entry that is not durable yet, and hiding it would skip it.
+fn release_watermark(
+    ack_mode: AckMode,
+    catalog: &RwLock<ObjectCatalog>,
+    region_id: RegionId,
+    entry_id: EntryId,
+) -> EntryId {
+    match ack_mode {
+        AckMode::Durable => entry_id,
+        AckMode::Enqueued => entry_id.min(durable_entry_id(catalog, region_id)),
+    }
 }
 
 /// Records the obsolete watermark of `region_id`, which never moves down, in
@@ -1435,10 +1455,7 @@ impl LogStore for ObjectStoreLogStore {
         entry_id: EntryId,
     ) -> Result<()> {
         self.check_region(provider, region_id)?;
-        let watermark = match self.ack_mode {
-            AckMode::Durable => entry_id,
-            AckMode::Enqueued => entry_id.min(self.durable_entry_id_of(region_id)),
-        };
+        let watermark = release_watermark(self.ack_mode, &self.catalog, region_id, entry_id);
         let (response_tx, response_rx) = oneshot::channel();
         let command = Command::Obsolete {
             region_id,
@@ -1567,7 +1584,7 @@ impl LogStore for ObjectStoreLogStore {
             return self.check_terminal();
         };
         if !self.config.accept_missing_history {
-            if self.found_empty {
+            if self.history_end.is_none() {
                 self.withdraw_start().await;
             }
             return MissingWalHistorySnafu {
@@ -2927,8 +2944,7 @@ impl Actor {
             // can never be on the chain. A caller of the `durable` mode
             // retries the append itself; after stop began a failure drops the
             // `enqueued` backlog.
-            Err(error @ Error::WalObjectStore { .. }) => self.roll_back(Arc::new(error)),
-            Err(error @ Error::StaleWalObject { .. }) if self.ack_mode == AckMode::Durable => {
+            Err(error @ (Error::WalObjectStore { .. } | Error::StaleWalObject { .. })) => {
                 self.roll_back(Arc::new(error))
             }
             Err(error) => {
@@ -3315,11 +3331,7 @@ impl Actor {
             let _ = response.send(Err(shared(&error)));
             return;
         }
-        let durable = {
-            let catalog = self.catalog.read().unwrap_or_else(PoisonError::into_inner);
-            catalog.region_max_entry_id(region_id).unwrap_or(0)
-        };
-        if entry_id <= durable {
+        if entry_id <= durable_entry_id(&self.catalog, region_id) {
             let _ = response.send(Ok(()));
             return;
         }
@@ -3449,18 +3461,9 @@ impl Actor {
             return Ok(());
         }
         self.raise_sequence_floor(region_id, entry_id)?;
-        // Like obsolete, preserve entries that are not durable at admission.
-        // Keep the original sequence floor so a reopen cannot reuse their ids.
-        let watermark = match self.ack_mode {
-            AckMode::Durable => entry_id,
-            AckMode::Enqueued => entry_id.min(
-                self.catalog
-                    .read()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .region_max_entry_id(region_id)
-                    .unwrap_or(0),
-            ),
-        };
+        // The watermark may stop below `entry_id`. The floor above does not, so
+        // a reopen cannot reuse the ids in between.
+        let watermark = release_watermark(self.ack_mode, &self.catalog, region_id, entry_id);
         record_obsolete(&self.catalog, region_id, watermark);
         self.keep_release(Release {
             region_id,

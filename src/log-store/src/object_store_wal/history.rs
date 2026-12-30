@@ -21,13 +21,14 @@ use crate::object_store_wal::batch::sequence_floor;
 use crate::object_store_wal::catalog::ObjectCatalog;
 
 /// Returns why the observed prefix cannot contain history through `entry_id`.
+/// `history_end` is the sequence above its newest object holding entries, zero
+/// without one, or `None` if it held no object at all.
 /// Local histories started on this instance are handled by the caller.
 pub(crate) fn missing_history(
     catalog: &ObjectCatalog,
     region_id: RegionId,
     entry_id: EntryId,
-    found_empty: bool,
-    history_end: u64,
+    history_end: Option<u64>,
 ) -> Option<String> {
     if catalog
         .region_max_entry_id(region_id)
@@ -35,9 +36,9 @@ pub(crate) fn missing_history(
     {
         return None;
     }
-    if found_empty {
+    let Some(history_end) = history_end else {
         return Some("the prefix held no object when the prefix was listed".to_string());
-    }
+    };
     let sequence_floor = sequence_floor(entry_id);
     (sequence_floor > history_end).then(|| {
             let held = match history_end {
