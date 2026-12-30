@@ -76,7 +76,6 @@ impl CreateLogicalTablesProcedure {
                 physical_columns: vec![],
                 column_ids: MetricColumnIds::default(),
                 physical_partition_columns: vec![],
-                physical_table_version: None,
             },
         }
     }
@@ -348,14 +347,6 @@ pub struct CreateTablesData {
     /// Procedures persisted before engine identity columns were filtered may store them
     /// here, so the merge re-checks the names instead of trusting this list.
     physical_partition_columns: Vec<String>,
-    /// Version of the physical table info observed during preparation.
-    ///
-    /// A recovered attempt can find the catalog already updated by a previous
-    /// attempt that crashed before invalidating caches. Comparing against this
-    /// baseline keeps that final invalidation visible without repeating the CAS.
-    /// Procedures persisted before this field conservatively keep invalidating.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    physical_table_version: Option<u64>,
 }
 
 impl CreateTablesData {

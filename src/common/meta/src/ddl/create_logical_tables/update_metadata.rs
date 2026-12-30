@@ -65,13 +65,8 @@ impl CreateLogicalTablesProcedure {
         if new_table_info == physical_table_info.table_info
             && column_ids_verified == physical_table_info.column_ids_verified
         {
-            // A catalog that changed since preparation may have been committed
-            // by an earlier attempt that did not finish cache invalidation.
-            let catalog_changed = self
-                .data
-                .physical_table_version
-                .is_none_or(|version| version != physical_table_info.version());
-            return Ok(catalog_changed.then_some(physical_table_name));
+            // An earlier attempt may have committed the update before invalidating caches.
+            return Ok(Some(physical_table_name));
         }
 
         let mut value = physical_table_info.update(new_table_info);

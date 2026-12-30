@@ -48,10 +48,11 @@ use crate::ddl::test_util::datanode_handler::{
 };
 use crate::ddl::test_util::region_metadata::build_region_metadata;
 use crate::ddl::test_util::{
-    assert_column_name, create_default_schema, create_physical_table,
+    FailOnceInvalidator, assert_column_name, create_default_schema, create_physical_table,
     create_physical_table_metadata, get_raw_table_info, test_column_metadatas,
     test_create_logical_table_task, test_create_physical_table_task,
 };
+use crate::ddl::utils::raw_table_info::build_new_physical_table_info;
 use crate::error::{Error, Result};
 use crate::key::table_route::{PhysicalTableRouteValue, TableRouteValue};
 use crate::kv_backend::memory::MemoryKvBackend;
@@ -353,8 +354,8 @@ async fn test_physical_cache_invalidation_after_logical_create_attempt() {
             test_column_metadatas(&["cpu", "host"]),
         ));
         let mut ddl = new_ddl_context(Arc::new(MockDatanodeManager::new(handler)));
-        let id = crate::ddl::test_util::create_physical_table(&ddl, "phy").await;
-        let invalidator = Arc::new(crate::ddl::test_util::FailOnceInvalidator::default());
+        let id = create_physical_table(&ddl, "phy").await;
+        let invalidator = Arc::new(FailOnceInvalidator::default());
         ddl.cache_invalidator = invalidator.clone();
         let mut procedure = CreateLogicalTablesProcedure::new(
             vec![test_create_logical_table_task("foo")],
@@ -403,15 +404,12 @@ async fn test_create_metadata_skips_unchanged_physical_catalog() {
     let handler =
         DatanodeWatcher::new(tx).with_handler(make_creates_request_handler(columns.clone()));
     let mut ddl = new_ddl_context(Arc::new(MockDatanodeManager::new(handler)));
-    let id = crate::ddl::test_util::create_physical_table(&ddl, "phy").await;
+    let id = create_physical_table(&ddl, "phy").await;
 
     // A previous logical CREATE installed every requested tag on the physical catalog.
     let manager = ddl.table_metadata_manager.clone();
     let current = manager.table_info_manager().get(id).await.unwrap().unwrap();
-    let new_table_info = crate::ddl::utils::raw_table_info::build_new_physical_table_info(
-        current.table_info.clone(),
-        &columns,
-    );
+    let new_table_info = build_new_physical_table_info(current.table_info.clone(), &columns);
     let mut value = current.update(new_table_info);
     value.column_ids_verified = true;
     manager
@@ -419,10 +417,7 @@ async fn test_create_metadata_skips_unchanged_physical_catalog() {
         .await
         .unwrap();
     let before = manager.table_info_manager().get(id).await.unwrap().unwrap();
-    let before_version = before.version();
-    let before_table_info = before.table_info.clone();
-
-    let invalidator = Arc::new(crate::ddl::test_util::FailOnceInvalidator::default());
+    let invalidator = Arc::new(FailOnceInvalidator::default());
     ddl.cache_invalidator = invalidator.clone();
     let mut procedure = CreateLogicalTablesProcedure::new(
         vec![test_create_logical_table_task("foo")],
@@ -432,54 +427,13 @@ async fn test_create_metadata_skips_unchanged_physical_catalog() {
     let ctx = new_test_procedure_context();
     procedure.on_prepare().await.unwrap();
     procedure.execute(&ctx).await.unwrap();
-    let status = procedure.execute(&ctx).await.unwrap();
-    assert_matches!(status, Status::Done { .. });
-
-    assert_eq!(invalidator.calls.load(Ordering::Relaxed), 0);
-    let after = manager.table_info_manager().get(id).await.unwrap().unwrap();
-    assert_eq!(after.version(), before_version);
-    assert_eq!(after.table_info, before_table_info);
-    assert_eq!(get_raw_table_info(&ddl, id + 1).await.name, "foo");
-}
-
-#[tokio::test]
-async fn test_create_metadata_recovery_keeps_invalidation_without_catalog_cas() {
-    let columns = test_column_metadatas(&["cpu", "host"]);
-    let (tx, _rx) = mpsc::channel(8);
-    let handler = DatanodeWatcher::new(tx).with_handler(make_creates_request_handler(columns));
-    let mut ddl = new_ddl_context(Arc::new(MockDatanodeManager::new(handler)));
-    let id = crate::ddl::test_util::create_physical_table(&ddl, "phy").await;
-    let invalidator = Arc::new(crate::ddl::test_util::FailOnceInvalidator::default());
-    ddl.cache_invalidator = invalidator.clone();
-    let manager = ddl.table_metadata_manager.clone();
-    let mut procedure = CreateLogicalTablesProcedure::new(
-        vec![test_create_logical_table_task("foo")],
-        id,
-        ddl.clone(),
-    );
-    let ctx = new_test_procedure_context();
-    procedure.on_prepare().await.unwrap();
-    procedure.execute(&ctx).await.unwrap();
-
-    let checkpoint = procedure.dump().unwrap();
-
-    // The first metadata attempt commits the physical update and logical
-    // metadata, then fails to invalidate caches.
+    // Even on a CAS skip, a replay must invalidate the physical cache.
     let err = procedure.execute(&ctx).await.unwrap_err();
     assert!(!err.is_retry_later());
     assert_eq!(invalidator.calls.load(Ordering::Relaxed), 1);
-    let after_update = manager.table_info_manager().get(id).await.unwrap().unwrap();
-    let version = after_update.version();
-    assert_eq!(after_update.table_info.meta.next_column_id, 4);
-    assert!(after_update.column_ids_verified);
-
-    // Resume the checkpoint from before the catalog commit, not the in-memory attempt.
-    let mut procedure = CreateLogicalTablesProcedure::from_json(&checkpoint, ddl.clone()).unwrap();
-    let status = procedure.execute(&ctx).await.unwrap();
-    assert_matches!(status, Status::Done { .. });
-    assert_eq!(invalidator.calls.load(Ordering::Relaxed), 2);
-    let after_retry = manager.table_info_manager().get(id).await.unwrap().unwrap();
-    assert_eq!(after_retry.version(), version);
+    let after = manager.table_info_manager().get(id).await.unwrap().unwrap();
+    assert_eq!(after.into_inner(), before.into_inner());
+    assert_eq!(get_raw_table_info(&ddl, id + 1).await.name, "foo");
 }
 
 #[tokio::test]
@@ -1068,7 +1022,7 @@ async fn test_on_create_metadata_bounds_drains_and_replays_chunks() {
     let mut ddl =
         new_ddl_context_with_kv_backend(Arc::new(MockDatanodeManager::new(handler)), kv_backend);
     let physical_table_id = create_physical_table(&ddl, "phy_table").await;
-    let invalidator = Arc::new(crate::ddl::test_util::FailOnceInvalidator::default());
+    let invalidator = Arc::new(FailOnceInvalidator::default());
     ddl.cache_invalidator = invalidator.clone();
     let tasks = (0..task_count)
         .map(|i| test_create_logical_table_task(&format!("logical_{i}")))

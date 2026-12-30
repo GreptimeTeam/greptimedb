@@ -98,11 +98,6 @@ impl TableInfoValue {
         }
     }
 
-    /// Returns the version incremented by each catalog update.
-    pub(crate) fn version(&self) -> u64 {
-        self.version
-    }
-
     pub fn update(&self, new_table_info: TableInfo) -> Self {
         Self {
             table_info: new_table_info,
