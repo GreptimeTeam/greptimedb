@@ -224,7 +224,12 @@ fn statement_to_query(statement: &SqlParserStatement, sole_statement_sql: Option
         return statement.to_string();
     }
     // sqlparser keeps only the words of a SHOW it does not know, e.g. `SHOW FLOWS LIKE 'f%'` loses the pattern.
-    if let SqlParserStatement::ShowVariable { .. } = statement
+    // Only a SHOW with a filter needs the original text: a plain variable SHOW
+    // is rebuilt without comments, which the `^SHOW` fixture pattern relies on.
+    if let SqlParserStatement::ShowVariable { variable } = statement
+        && variable.iter().any(|word| {
+            word.value.eq_ignore_ascii_case("like") || word.value.eq_ignore_ascii_case("where")
+        })
         && let Some(sql) = sole_statement_sql
     {
         return sql.to_string();
@@ -1233,6 +1238,20 @@ mod tests {
                 "{sql} -> {query}"
             );
         }
+    }
+
+    #[test]
+    fn test_show_variable_with_comment_still_matches_fixture() {
+        let sql = "/* c */ SHOW client_encoding";
+        let statement = PostgresCompatibilityParser::new()
+            .parse(sql)
+            .unwrap()
+            .remove(0);
+        let query = statement_to_query(&statement, Some(sql));
+        assert!(
+            fixtures::process(&query, session::context::QueryContext::arc()).is_some(),
+            "{sql} -> {query}"
+        );
     }
 
     #[test]
