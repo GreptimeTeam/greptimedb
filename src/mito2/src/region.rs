@@ -3745,6 +3745,15 @@ impl RegionMap {
         regions.get(&region_id).cloned()
     }
 
+    /// Returns whether `region` is the instance registered under its region id, which it no longer
+    /// is once it was removed or replaced.
+    pub(crate) fn is_registered(&self, region: &MitoRegionRef) -> bool {
+        let regions = self.regions.read().unwrap();
+        regions
+            .get(&region.region_id)
+            .is_some_and(|registered| Arc::ptr_eq(registered, region))
+    }
+
     /// Gets a region or reports a missing instance.
     pub(crate) fn get_region_or_not_found(&self, region_id: RegionId) -> Result<MitoRegionRef> {
         self.get_region(region_id)

@@ -78,7 +78,7 @@ use crate::manifest::action::{
     WalRecoveryEdit,
 };
 use crate::manifest::storage::delta_file;
-use crate::region::catchup::TakeoverPrepared;
+use crate::region::catchup::{CatchupPreparation, TakeoverPrepared};
 use crate::region::opener::RegionLoadCacheTask;
 use crate::region::version::VersionRef;
 use crate::region::{LeaderState, MitoRegion, RegionState};
@@ -4486,8 +4486,7 @@ impl TestRegion {
         let (request, response) = WorkerRequest::new_catchup_region_request(
             self.region_id,
             takeover_request(Some(CANDIDATE_LEASE_ID)),
-            None,
-            Some(Ok(prepared)),
+            CatchupPreparation::Takeover(Ok(prepared)),
         );
         let workers = &self.engine.inner.workers;
         workers
@@ -4824,15 +4823,15 @@ async fn test_takeover_after_skip_wal_changed(#[case] skip_wal: bool) {
     region.write_handed_over_remote_rows().await;
     region.set_skip_wal(!skip_wal).await;
     let requests = [(region.region_id, takeover_request(Some(CANDIDATE_LEASE_ID)))];
-    let prepared = region
+    let preparation = region
         .engine
         .inner
         .prepare_takeovers(1, &requests)
         .await
-        .pop()
-        .unwrap()
-        .unwrap()
-        .unwrap();
+        .pop();
+    let Some(CatchupPreparation::Takeover(Ok(prepared))) = preparation else {
+        panic!("the takeover is not prepared: {preparation:?}");
+    };
     region.set_skip_wal(skip_wal).await;
     region
         .engine
