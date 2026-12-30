@@ -404,6 +404,7 @@ impl InvertedIndexApplier {
             let compatible = match target {
                 IndexTarget::ColumnId(_) => actual.as_ref().is_none_or(|ty| ty == expected),
                 IndexTarget::JsonPath(_) => actual.as_ref() == Some(expected),
+                IndexTarget::JsonPathSet(_) => false,
             };
             if !compatible {
                 has_type_mismatch = true;
@@ -463,6 +464,7 @@ fn index_target_data_type(
                 .map(|col| col.column_schema.data_type.clone());
         }
         IndexTarget::JsonPath(target) => target,
+        IndexTarget::JsonPathSet(_) => return None,
     };
     let col = metadata.column_by_id(target.column_id())?;
     let extension = col
@@ -558,6 +560,40 @@ mod tests {
             .plan_for_sst(&mock_region_metadata())
             .unwrap();
         assert!(plan.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_plan_for_sst_excludes_path_set_predicates() {
+        let (_d, puffin_manager_factory) =
+            PuffinManagerFactory::new_for_test_async("test_inverted_path_set_plan_").await;
+        let object_store = ObjectStore::new(Memory::default()).unwrap();
+        let path_set = IndexTarget::JsonPathSet(1);
+        let column = IndexTarget::ColumnId(1);
+        let predicate = Predicate::RegexMatch(RegexMatchPredicate {
+            pattern: "foo".to_string(),
+        });
+        let applier = InvertedIndexApplier::new(
+            "table_dir".to_string(),
+            PathType::Bare,
+            object_store,
+            puffin_manager_factory,
+            BTreeMap::from([
+                (column.clone(), vec![predicate.clone()]),
+                (path_set.clone(), vec![predicate.clone()]),
+            ]),
+            BTreeMap::from([
+                (column.clone(), ConcreteDataType::string_datatype()),
+                (path_set.clone(), ConcreteDataType::string_datatype()),
+            ]),
+        )
+        .unwrap();
+        let metadata = mock_region_metadata();
+        assert_eq!(index_target_data_type(&metadata, &path_set), None);
+        let plan = applier.plan_for_sst(&metadata).unwrap().unwrap();
+        assert_eq!(
+            plan.predicate_key,
+            PredicateKey::new_inverted(Arc::new(BTreeMap::from([(column, vec![predicate])])))
+        );
     }
 
     #[tokio::test]

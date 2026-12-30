@@ -78,6 +78,8 @@ const HLL: &str = "HLL";
 const KLL: &str = "KLL";
 #[cfg(feature = "enterprise")]
 const MG: &str = "MG";
+const JSON_PATH: &str = "JSON_PATH";
+const CONSTRAINT_NAME_PATH_INDEX: &str = "PATHS INDEX";
 const SECONDARY_INDEX_SEQ: i64 = 1;
 
 /// The `information_schema.statistics` table provides index metadata in a
@@ -392,6 +394,21 @@ impl InformationSchemaStatisticsBuilder {
                             );
                         }
                     }
+                    if let Ok(Some(_)) = column.path_index_options() {
+                        let index_name =
+                            column_index_name(CONSTRAINT_NAME_PATH_INDEX, &column.name);
+                        self.add_statistics(
+                            &predicates,
+                            &schema_name,
+                            table_name,
+                            1,
+                            &index_name,
+                            SECONDARY_INDEX_SEQ,
+                            column,
+                            JSON_PATH,
+                            JSON_PATH,
+                        );
+                    }
                 }
             }
         }
@@ -505,17 +522,87 @@ impl DfPartitionStream for InformationSchemaStatistics {
     }
 }
 
-#[cfg(all(test, feature = "enterprise"))]
+#[cfg(test)]
 mod tests {
     use arrow::array::AsArray;
     use common_catalog::consts::DEFAULT_CATALOG_NAME;
     use datafusion::prelude::{col, lit};
+    #[cfg(feature = "enterprise")]
     use store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME;
     use table::test_util::MemTable;
 
     use super::*;
     use crate::memory::MemoryCatalogManager;
 
+    #[tokio::test]
+    async fn test_json_paths_statistics_hides_backend() {
+        use datatypes::schema::SkippingIndexOptions;
+        use datatypes::types::json_type::JsonNativeType;
+
+        let paths = ColumnSchema::new(
+            "payload",
+            ConcreteDataType::json2(JsonNativeType::object()),
+            true,
+        )
+        .with_path_index_options(SkippingIndexOptions::default())
+        .unwrap();
+        let skipping = ColumnSchema::new("plain", ConcreteDataType::string_datatype(), true)
+            .with_skipping_options(SkippingIndexOptions::default())
+            .unwrap();
+        let inverted = ColumnSchema::new("tag", ConcreteDataType::string_datatype(), true)
+            .with_inverted_index(true);
+        let schema = Arc::new(Schema::new(vec![paths, skipping, inverted]));
+        let table = MemTable::table("logs", RecordBatch::new_empty(schema));
+        let manager: Arc<dyn CatalogManager> = MemoryCatalogManager::new_with_table(table);
+        let statistics = InformationSchemaStatistics::with_query_ctx(
+            DEFAULT_CATALOG_NAME.to_string(),
+            Arc::downgrade(&manager),
+            None,
+        );
+        for (filter, expected) in [
+            (
+                col(TABLE_NAME).eq(lit("logs")),
+                vec![
+                    ["payload", "PATHS_INDEX_payload", "JSON_PATH", "JSON_PATH"],
+                    [
+                        "plain",
+                        "SKIPPING_INDEX_plain",
+                        "SKIPPING",
+                        PUFFIN_INDEX_TYPE_BLOOM_FILTER,
+                    ],
+                    [
+                        "tag",
+                        "INVERTED_INDEX_tag",
+                        "INVERTED",
+                        PUFFIN_INDEX_TYPE_INVERTED,
+                    ],
+                ],
+            ),
+            (
+                col(GREPTIME_INDEX_TYPE).eq(lit("JSON_PATH")),
+                vec![["payload", "PATHS_INDEX_payload", "JSON_PATH", "JSON_PATH"]],
+            ),
+        ] {
+            let batch = statistics
+                .builder()
+                .make_statistics(Some(ScanRequest {
+                    filters: vec![filter],
+                    ..Default::default()
+                }))
+                .await
+                .unwrap();
+            let strings = |name| batch.column_by_name(name).unwrap().as_string::<i32>();
+            let rows = (0..batch.num_rows())
+                .map(|i| {
+                    [COLUMN_NAME, INDEX_NAME, INDEX_TYPE, GREPTIME_INDEX_TYPE]
+                        .map(|name| strings(name).value(i))
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(rows, expected);
+        }
+    }
+
+    #[cfg(feature = "enterprise")]
     #[tokio::test]
     async fn test_sketch_index_statistics() {
         let value = ColumnSchema::new("val", ConcreteDataType::uint64_datatype(), false)

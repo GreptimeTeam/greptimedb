@@ -76,6 +76,14 @@ pub enum Error {
         source: datatypes::error::Error,
     },
 
+    #[snafu(display("Invalid path index options for column {column}"))]
+    InvalidColumnPathIndex {
+        column: String,
+        #[snafu(implicit)]
+        location: Location,
+        source: datatypes::error::Error,
+    },
+
     #[snafu(display("Failed to serialize JSON"))]
     SerializeJson {
         #[snafu(source)]
@@ -136,6 +144,7 @@ impl ErrorExt for Error {
             | Error::InvalidColumnDefaultConstraint { source, .. }
             | Error::InvalidColumnCompression { source, .. }
             | Error::InvalidColumnFulltext { source, .. }
+            | Error::InvalidColumnPathIndex { source, .. }
             | Error::InvalidJsonNativeType { source, .. } => source.status_code(),
         }
     }

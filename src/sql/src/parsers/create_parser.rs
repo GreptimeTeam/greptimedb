@@ -679,6 +679,29 @@ impl<'a> ParserContext<'a> {
             }
         }
 
+        for column in &columns {
+            if column.extensions.path_index_options.is_some() {
+                ensure!(
+                    !column
+                        .options()
+                        .iter()
+                        .any(|option| matches!(option.option, ColumnOption::PrimaryKey(..)))
+                        && !constraints.iter().any(|constraint| match constraint {
+                            TableConstraint::PrimaryKey { columns } => columns
+                                .iter()
+                                .any(|ident| ident.value == column.name().value),
+                            TableConstraint::TimeIndex { column: ident } => {
+                                ident.value == column.name().value
+                            }
+                        }),
+                    InvalidColumnOptionSnafu {
+                        name: column.name().to_string(),
+                        msg: "PATHS INDEX is only supported on JSON2 field columns",
+                    }
+                );
+            }
+        }
+
         Ok((columns, constraints))
     }
 
@@ -787,15 +810,13 @@ impl<'a> ParserContext<'a> {
         };
         let parser = &mut self.parser;
 
-        let mut extensions = ColumnExtensions::default();
-
-        let data_type =
-            if let Some((data_type, options)) = json::parse_json2_type_and_options(parser)? {
-                extensions.json2_options = options;
-                data_type
-            } else {
-                parser.parse_data_type().context(SyntaxSnafu)?
-            };
+        let (data_type, mut extensions) = match parse_json2_type_and_options(parser)? {
+            Some(parsed) => parsed,
+            None => (
+                parser.parse_data_type().context(SyntaxSnafu)?,
+                ColumnExtensions::default(),
+            ),
+        };
 
         let mut options = vec![];
         loop {

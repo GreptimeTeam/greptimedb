@@ -306,6 +306,7 @@ fn file_meta_from_sst_info(
         max_row_group_decoded_size: info.max_row_group_decoded_size,
         available_indexes: Default::default(),
         indexes: Default::default(),
+        json_path_set_bloom_columns: Vec::new(),
         json_path_index_skips: Vec::new(),
         index_file_size: 0,
         index_version: 0,

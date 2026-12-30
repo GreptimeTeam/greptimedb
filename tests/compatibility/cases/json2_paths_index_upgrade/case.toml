@@ -1,0 +1,8 @@
+name = "json2_paths_index_upgrade"
+reason = "Read JSON2 SSTs without path indexes from released binaries and compare their results with a new table containing the same rows and an explicit paths index."
+introduced_by = "JSON2 PATHS INDEX"
+topologies = ["distributed", "standalone"]
+from_range = ["=v1.2.1", "=v1.3.3"]
+to_range = [">=v1.4.0"]
+features = ["json2", "table", "metadata", "index", "read"]
+owner = "storage"

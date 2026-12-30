@@ -211,3 +211,56 @@ pub trait IndexCreator: Send {
         false
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use object_store::ObjectStore;
+    use object_store::services::Memory;
+    use store_api::region_request::PathType;
+    use store_api::storage::{FileId, RegionId};
+
+    use super::*;
+    use crate::access_layer::RegionFilePathFactory;
+    use crate::sst::file::RegionFileId;
+    use crate::sst::index::puffin_manager::PuffinManagerFactory;
+    use crate::test_util::sst_util;
+
+    #[tokio::test]
+    async fn test_path_set_not_excluded_by_path_preflight() {
+        let (dir, factory) = PuffinManagerFactory::new_for_test_async("path_set_preflight").await;
+        let store = ObjectStore::new(Memory::default()).unwrap();
+        let manager = factory.build(
+            store,
+            RegionFilePathFactory::new("table0".into(), PathType::Bare),
+        );
+        let intermediate = IntermediateManager::init_fs(dir.path().to_string_lossy())
+            .await
+            .unwrap();
+        let metadata = Arc::new(sst_util::sst_region_metadata());
+        let path = IndexTarget::new_json_path(7, vec!["missing".into()]).unwrap();
+        let IndexTarget::JsonPath(path_value) = &path else {
+            panic!("expected JSON path target");
+        };
+        let skipped =
+            SkippedJsonPaths::from([(IndexKind::Bloom, BTreeSet::from([path_value.clone()]))]);
+        let context = BuildContext {
+            metadata: &metadata,
+            output: RegionIndexId::new(RegionFileId::new(RegionId::new(1, 1), FileId::random()), 0),
+            puffin_manager: &manager,
+            intermediate_manager: &intermediate,
+            inputs: &[],
+            input_puffin_manager: &manager,
+            can_merge_inputs: false,
+            memory_limit: None,
+            row_group_size: None,
+            output_rows: None,
+            skipped_json_paths: &skipped,
+        };
+        assert!(context.should_skip(IndexKind::Bloom, &path));
+        assert!(!context.should_skip(IndexKind::Fulltext, &path));
+        assert!(!context.should_skip(IndexKind::Bloom, &IndexTarget::JsonPathSet(7)));
+        assert!(!context.should_skip(IndexKind::Bloom, &IndexTarget::ColumnId(7)));
+    }
+}

@@ -28,6 +28,7 @@ use std::time::Instant;
 use api::v1::SemanticType;
 use async_stream::try_stream;
 use common_error::ext::BoxedError;
+use common_query::json_get::JsonPathSegment;
 use common_recordbatch::adapter::RegionQueryStatCounters;
 use common_recordbatch::filter::SimpleFilterEvaluator;
 use common_recordbatch::{QueryMemoryTracker, SendableRecordBatchStream};
@@ -104,6 +105,7 @@ use crate::sst::index::fulltext_index::applier::FulltextIndexApplierRef;
 use crate::sst::index::fulltext_index::applier::builder::FulltextIndexApplierBuilder;
 use crate::sst::index::inverted_index::applier::InvertedIndexApplierRef;
 use crate::sst::index::inverted_index::applier::builder::InvertedIndexApplierBuilder;
+use crate::sst::index::json_path::{PathCondition, required_paths};
 use crate::sst::parquet::Json2RewriteTargets;
 use crate::sst::parquet::file_range::PreFilterMode;
 use crate::sst::parquet::reader::{ReaderMetrics, TermFileMetrics};
@@ -658,6 +660,16 @@ impl ScanRegion {
         let read_col_ids =
             self.build_read_col_ids(self.request.projection.as_deref(), &predicate)?;
         let read_cols = self.build_read_columns(&read_col_ids)?;
+        let path_condition = if !self.ignore_bloom_filter
+            && metadata.field_columns().any(|column| {
+                column.column_schema.data_type.is_json2()
+                    && matches!(column.column_schema.path_index_options(), Ok(Some(_)))
+            }) {
+            required_paths(&self.request.filters, metadata)
+                .filter(|condition| path_condition_execution_safe(condition, metadata, &read_cols))
+        } else {
+            None
+        };
 
         // The mapper always computes projected column ids as the schema of SSTs may change.
         let projection = self
@@ -793,8 +805,8 @@ impl ScanRegion {
             self.build_invereted_index_applier(&field_filters),
         ];
         let bloom_filter_appliers = [
-            self.build_bloom_filter_applier(&non_field_filters),
-            self.build_bloom_filter_applier(&field_filters),
+            self.build_bloom_filter_applier(&non_field_filters, None),
+            self.build_bloom_filter_applier(&field_filters, path_condition),
         ];
         let fulltext_index_appliers = [
             self.build_fulltext_index_applier(&non_field_filters),
@@ -1232,7 +1244,11 @@ impl ScanRegion {
     }
 
     /// Use the latest schema to build the bloom filter index applier.
-    fn build_bloom_filter_applier(&self, filters: &[Expr]) -> Option<BloomFilterIndexApplierRef> {
+    fn build_bloom_filter_applier(
+        &self,
+        filters: &[Expr],
+        path_condition: Option<PathCondition>,
+    ) -> Option<BloomFilterIndexApplierRef> {
         if self.ignore_bloom_filter {
             return None;
         }
@@ -1251,6 +1267,7 @@ impl ScanRegion {
         .with_file_cache(file_cache, self.cache_strategy.download_on_miss())
         .with_bloom_filter_index_cache(bloom_filter_index_cache)
         .with_puffin_metadata_cache(puffin_metadata_cache)
+        .with_path_condition(path_condition)
         .build(filters)
         .inspect_err(|err| warn!(err; "Failed to build bloom filter index applier"))
         .ok()
@@ -1282,6 +1299,50 @@ impl ScanRegion {
         .ok()
         .flatten()
         .map(Arc::new)
+    }
+}
+
+fn path_condition_execution_safe(
+    condition: &PathCondition,
+    metadata: &RegionMetadata,
+    read_cols: &ReadColumns,
+) -> bool {
+    match condition {
+        PathCondition::Path {
+            column, segments, ..
+        } => {
+            let Some(column) = metadata.column_by_name(column) else {
+                return false;
+            };
+            let Some(mut target) = read_cols.json_target_type(column.column_id) else {
+                return false;
+            };
+            if matches!(target, JsonNativeType::Variant) {
+                return true;
+            }
+            if segments
+                .iter()
+                .any(|segment| matches!(segment, JsonPathSegment::Array))
+            {
+                return false;
+            }
+            for segment in segments {
+                match (target, segment) {
+                    (JsonNativeType::Variant, _) => return true,
+                    (JsonNativeType::Object(fields), JsonPathSegment::Key(key)) => {
+                        let Some(field) = fields.get(key) else {
+                            return true;
+                        };
+                        target = field;
+                    }
+                    _ => return false,
+                }
+            }
+            true
+        }
+        PathCondition::And(children) | PathCondition::Or(children) => children
+            .iter()
+            .all(|child| path_condition_execution_safe(child, metadata, read_cols)),
     }
 }
 
@@ -3580,6 +3641,79 @@ mod tests {
     use crate::sst::file::FileMeta;
     use crate::test_util::memtable_util::metadata_with_primary_key;
     use crate::test_util::scheduler_util::SchedulerEnv;
+
+    #[test]
+    fn test_path_condition_execution_safety() {
+        let mut builder = RegionMetadataBuilder::new(RegionId::new(1, 2));
+        builder
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                ),
+                semantic_type: SemanticType::Timestamp,
+                column_id: 1,
+            })
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "j",
+                    ConcreteDataType::json2(JsonNativeType::object()),
+                    true,
+                ),
+                semantic_type: SemanticType::Field,
+                column_id: 2,
+            });
+        let metadata = builder.build().unwrap();
+        let key = |s: &str| JsonPathSegment::Key(s.to_string());
+        let path = |segments| PathCondition::Path {
+            column: "j".into(),
+            segments,
+            term: vec![],
+        };
+        let safe = path(vec![key("safe")]);
+        let array = path(vec![key("a"), JsonPathSegment::Array, key("id")]);
+        let nested = path(vec![key("a"), key("b")]);
+        let bracket_key = path(vec![key("a[0]")]);
+        let cols =
+            |target| ReadColumns::new([2]).with_json_target_types(BTreeMap::from([(2, target)]));
+        let variant = cols(JsonNativeType::Variant);
+        assert!(path_condition_execution_safe(&array, &metadata, &variant));
+        let object = cols(JsonNativeType::Object(JsonObjectType::from([
+            ("a".into(), JsonNativeType::i64()),
+            ("safe".into(), JsonNativeType::String),
+            ("a[0]".into(), JsonNativeType::String),
+        ])));
+        assert!(path_condition_execution_safe(
+            &bracket_key,
+            &metadata,
+            &object
+        ));
+        assert!(!path_condition_execution_safe(
+            &PathCondition::And(vec![safe.clone(), array]),
+            &metadata,
+            &object
+        ));
+        assert!(!path_condition_execution_safe(
+            &PathCondition::And(vec![safe.clone(), nested.clone()]),
+            &metadata,
+            &object
+        ));
+        let nested_object = cols(JsonNativeType::Object(JsonObjectType::from([(
+            "a".into(),
+            JsonNativeType::Object(JsonObjectType::from([("b".into(), JsonNativeType::i64())])),
+        )])));
+        assert!(path_condition_execution_safe(
+            &nested,
+            &metadata,
+            &nested_object
+        ));
+        assert!(!path_condition_execution_safe(
+            &safe,
+            &metadata,
+            &ReadColumns::new([2])
+        ));
+    }
 
     #[test]
     fn test_explain_json_type_nested_array() {

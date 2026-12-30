@@ -146,8 +146,11 @@ impl IndexCreator for BloomFilterIndexer {
         if bytes == 0 {
             return Ok(Vec::new());
         }
+        // A path index can only learn while serializing that it cannot afford its blob.
+        let skipped: Vec<_> = Self::skipped_targets(self).cloned().collect();
         Ok(targets
             .into_iter()
+            .filter(|target| !skipped.contains(target))
             .map(|target| CompletedEntry {
                 fulltext_positions: false,
                 target,
@@ -159,6 +162,10 @@ impl IndexCreator for BloomFilterIndexer {
 
     async fn abort(&mut self) -> Result<(), BoxedError> {
         Self::abort(self).await.map_err(BoxedError::new)
+    }
+
+    fn skipped_targets(&self) -> Vec<IndexTarget> {
+        Self::skipped_targets(self).cloned().collect()
     }
 
     fn memory_usage(&self) -> usize {

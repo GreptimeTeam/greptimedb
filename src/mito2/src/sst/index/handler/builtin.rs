@@ -70,13 +70,13 @@ fn json_path_indexes<'a>(
 ) -> Box<dyn Iterator<Item = (IndexKind, &'a JsonPathTarget)> + 'a> {
     Box::new(targets.filter_map(move |target| match target {
         IndexTarget::JsonPath(path) => Some((kind, path)),
-        IndexTarget::ColumnId(_) => None,
+        IndexTarget::ColumnId(_) | IndexTarget::JsonPathSet(_) => None,
     }))
 }
 
 fn target_column_id(target: &IndexTarget) -> store_api::storage::ColumnId {
     match target {
-        IndexTarget::ColumnId(id) => *id,
+        IndexTarget::ColumnId(id) | IndexTarget::JsonPathSet(id) => *id,
         IndexTarget::JsonPath(path) => path.column_id(),
     }
 }
@@ -104,6 +104,28 @@ mod tests {
     use crate::region::options::IndexOptions;
     use crate::sst::index::IndexBuildType;
     use crate::test_util::sst_util;
+
+    #[test]
+    fn test_path_set_uses_root_column_but_is_not_preflighted_as_a_hint() {
+        let column = IndexTarget::ColumnId(7);
+        let path = IndexTarget::new_json_path(7, vec!["field".into()]).unwrap();
+        let path_set = IndexTarget::JsonPathSet(7);
+        let targets = [column, path.clone(), path_set];
+
+        assert_eq!(target_column_id(&targets[0]), 7);
+        assert_eq!(target_column_id(&targets[1]), 7);
+        assert_eq!(target_column_id(&targets[2]), 7);
+        assert_eq!(
+            json_path_indexes(IndexKind::Bloom, targets.iter()).collect::<Vec<_>>(),
+            vec![(
+                IndexKind::Bloom,
+                match &path {
+                    IndexTarget::JsonPath(path) => path,
+                    _ => panic!("expected JSON path target"),
+                },
+            )]
+        );
+    }
 
     #[test]
     fn test_builtin_validation_preserves_build_time_option_errors() {

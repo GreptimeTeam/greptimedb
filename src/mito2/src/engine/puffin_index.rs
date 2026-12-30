@@ -22,6 +22,7 @@ use index::bitmap::BitmapType;
 use index::bloom_filter::reader::{BloomFilterReader, BloomFilterReaderImpl};
 use index::fulltext_index::Config as FulltextConfig;
 use index::inverted_index::format::reader::{InvertedIndexBlobReader, InvertedIndexReader};
+use index::json_path;
 use index::target::IndexTarget;
 use puffin::blob_metadata::BlobMetadata;
 use puffin::puffin_manager::file_key::PuffinFileKey;
@@ -54,6 +55,11 @@ const TARGET_TYPE_UNKNOWN: &str = "unknown";
 const TARGET_TYPE_COLUMN: &str = "column";
 
 const TARGET_TYPE_JSON_PATH: &str = "json_path";
+
+const TARGET_TYPE_JSON_PATH_SET: &str = "json_path_set";
+
+/// Index type of the dedicated JSON path blob; `store_api` names no constant for it.
+const PUFFIN_INDEX_TYPE_JSON_PATH: &str = "json_path";
 
 pub(crate) struct IndexEntryContext<'a> {
     pub(crate) table_dir: &'a str,
@@ -180,6 +186,11 @@ pub(crate) async fn collect_index_entries_from_puffin(
                 .await;
                 entries.append(&mut inverted_entries);
             }
+            Some(BlobIndexTypeTargetKey::JsonPath { version, column_id }) => {
+                let entry =
+                    build_json_path_entry(&reader, blob, version, column_id, &context).await;
+                entries.push(entry);
+            }
             None => {}
         }
     }
@@ -286,6 +297,163 @@ fn build_inverted_entries(
     entries
 }
 
+/// One entry for the dedicated JSON path blob of a column.
+async fn build_json_path_entry(
+    reader: &SstPuffinReader,
+    blob: &BlobMetadata,
+    version: u8,
+    column_id: ColumnId,
+    context: &IndexEntryContext<'_>,
+) -> IndexMetaEntry {
+    let geometry = read_json_path_geometry(reader, blob, version, column_id, context).await;
+    json_path_entry(context, column_id, blob.length, geometry)
+}
+
+/// Reads only the header of a JSON path blob: it states the geometry, and the sections
+/// behind it are needed by queries, not by this table.
+async fn read_json_path_geometry(
+    reader: &SstPuffinReader,
+    blob: &BlobMetadata,
+    version: u8,
+    column_id: ColumnId,
+    context: &IndexEntryContext<'_>,
+) -> JsonPathGeometry {
+    if version != json_path::FORMAT_VERSION {
+        // Another layout: the name still tells the version and the column, nothing
+        // in the body can be read without knowing that layout.
+        return JsonPathGeometry::UnsupportedVersion(version);
+    }
+    if blob.length < json_path::HEADER_LEN as i64 {
+        warn!(
+            "JSON path index blob is shorter than its header, table_dir: {}, file_id: {}, blob: {}",
+            context.table_dir, context.file.file_id, blob.blob_type
+        );
+        return JsonPathGeometry::Unknown(version);
+    }
+
+    let header = match reader.blob(&blob.blob_type).await {
+        Ok(guard) => match guard.reader().await {
+            Ok(blob_reader) => match blob_reader.read(0..json_path::HEADER_LEN as u64).await {
+                Ok(header) => json_path::parse_blob_header(&header),
+                Err(err) => {
+                    warn!(
+                        err;
+                        "Failed to read JSON path index header, table_dir: {}, file_id: {}, blob: {}",
+                        context.table_dir,
+                        context.file.file_id,
+                        blob.blob_type
+                    );
+                    None
+                }
+            },
+            Err(err) => {
+                warn!(
+                    err;
+                    "Failed to open JSON path index blob reader, table_dir: {}, file_id: {}, blob: {}",
+                    context.table_dir,
+                    context.file.file_id,
+                    blob.blob_type
+                );
+                None
+            }
+        },
+        Err(err) => {
+            warn!(
+                err;
+                "Failed to open JSON path index blob, table_dir: {}, file_id: {}, blob: {}",
+                context.table_dir,
+                context.file.file_id,
+                blob.blob_type
+            );
+            None
+        }
+    };
+
+    match header {
+        Some(header) if header.column_id != column_id => {
+            warn!(
+                "JSON path index header names column {}, the blob name names column {}, table_dir: {}, file_id: {}, blob: {}",
+                header.column_id,
+                column_id,
+                context.table_dir,
+                context.file.file_id,
+                blob.blob_type
+            );
+            JsonPathGeometry::Unknown(version)
+        }
+        Some(header) => JsonPathGeometry::Known(header),
+        None => JsonPathGeometry::Unknown(version),
+    }
+}
+
+fn json_path_entry(
+    context: &IndexEntryContext<'_>,
+    column_id: ColumnId,
+    blob_length: i64,
+    geometry: JsonPathGeometry,
+) -> IndexMetaEntry {
+    // Puffin lengths are signed: a negative one is corruption, not a huge blob.
+    let (blob_size, geometry) = match u64::try_from(blob_length) {
+        Ok(blob_size) => (blob_size, geometry),
+        Err(_) => (0, JsonPathGeometry::InvalidLength(geometry.version())),
+    };
+    let target_key = IndexTarget::JsonPathSet(column_id).encode();
+    let (target_type, target_json) = decode_target_info(&target_key);
+    let meta_json = Some(json!({ "json_path": geometry.as_json() }).to_string());
+    build_index_entry(
+        context,
+        PUFFIN_INDEX_TYPE_JSON_PATH,
+        target_type,
+        target_key,
+        target_json,
+        blob_size,
+        meta_json,
+    )
+}
+
+/// What the header of a JSON path index blob said about the blob.
+enum JsonPathGeometry {
+    /// A header this build understands and that agrees with the blob name.
+    Known(json_path::BlobHeader),
+    /// A blob layout this build does not know: only the version it declares is known.
+    UnsupportedVersion(u8),
+    /// The header is missing or contradicts the blob name: no geometry is reported.
+    Unknown(u8),
+    /// The blob declares a negative length, so not even a header can be read.
+    InvalidLength(u8),
+}
+
+impl JsonPathGeometry {
+    fn version(&self) -> u8 {
+        match self {
+            Self::Known(header) => header.format_version,
+            Self::UnsupportedVersion(version) => *version,
+            Self::Unknown(version) => *version,
+            Self::InvalidLength(version) => *version,
+        }
+    }
+
+    fn as_json(&self) -> Value {
+        match self {
+            Self::Known(header) => json!({
+                "format_version": header.format_version,
+                "granularity": header.granularity,
+                "segment_count": header.segment_count,
+                "total_rows": header.total_rows,
+            }),
+            Self::UnsupportedVersion(version) => json!({ "format_version": version }),
+            Self::Unknown(version) => json!({
+                "format_version": version,
+                "error": "failed_to_verify_header",
+            }),
+            Self::InvalidLength(version) => json!({
+                "format_version": version,
+                "error": "invalid_blob_length",
+            }),
+        }
+    }
+}
+
 async fn try_read_bloom_meta(
     reader: &SstPuffinReader,
     file_key: &PuffinFileKey<RegionIndexId>,
@@ -372,7 +540,11 @@ fn decode_target_info(target_key: &str) -> (String, String) {
             json!({ "json_path": { "column": target.column_id(), "path": target.path() } })
                 .to_string(),
         ),
-        _ => (
+        Ok(IndexTarget::JsonPathSet(id)) => (
+            TARGET_TYPE_JSON_PATH_SET.to_string(),
+            json!({ "json_path_set": { "column": id } }).to_string(),
+        ),
+        Err(_) => (
             TARGET_TYPE_UNKNOWN.to_string(),
             json!({ "error": "failed_to_decode" }).to_string(),
         ),
@@ -453,6 +625,11 @@ enum BlobIndexTypeTargetKey<'a> {
     /// Target key and index type of a fulltext blob without bloom metadata.
     FulltextOther(&'a str, &'static str),
     Inverted,
+    /// Format version and column of a dedicated JSON path blob.
+    JsonPath {
+        version: u8,
+        column_id: ColumnId,
+    },
 }
 
 impl<'a> BlobIndexTypeTargetKey<'a> {
@@ -487,6 +664,8 @@ impl<'a> BlobIndexTypeTargetKey<'a> {
             ))
         } else if blob_type == INVERTED_BLOB_TYPE {
             Some(BlobIndexTypeTargetKey::Inverted)
+        } else if let Some((version, column_id)) = json_path::parse_blob_name(blob_type) {
+            Some(BlobIndexTypeTargetKey::JsonPath { version, column_id })
         } else {
             None
         }
@@ -530,5 +709,201 @@ fn build_index_entry(
         max_ts: context.file.time_range.1,
         num_parts: 1,
         num_series: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use common_time::Timestamp;
+    use index::json_path::Builder;
+    use store_api::storage::FileId;
+
+    use super::*;
+
+    fn test_file() -> FileMeta {
+        FileMeta {
+            region_id: RegionId::new(22, 1),
+            file_id: FileId::from_bytes([42; 16]),
+            index_file_size: 2000,
+            time_range: (
+                Timestamp::new_millisecond(10),
+                Timestamp::new_millisecond(20),
+            ),
+            ..Default::default()
+        }
+    }
+
+    fn test_context(file: &FileMeta) -> IndexEntryContext<'_> {
+        IndexEntryContext {
+            table_dir: "test/",
+            index_file_path: "test/index/index.puffin",
+            region_id: RegionId::with_group_and_seq(11, 3, 5),
+            file,
+            node_id: Some(42),
+        }
+    }
+
+    #[test]
+    fn test_json_path_blob_type_separates_version_from_column() {
+        let name = json_path::blob_name(17);
+        assert_eq!(name, "greptime-json-path-index-v1-17");
+        assert_eq!(
+            json_path::parse_blob_name(&name),
+            Some((json_path::FORMAT_VERSION, 17))
+        );
+        assert_eq!(
+            json_path::parse_blob_name("greptime-json-path-index-v1"),
+            None
+        );
+        assert_eq!(json_path::parse_blob_name("json-path-set-v1-17"), None);
+        assert!(matches!(
+            BlobIndexTypeTargetKey::from_blob_type(&name),
+            Some(BlobIndexTypeTargetKey::JsonPath { version, column_id })
+                if version == json_path::FORMAT_VERSION && column_id == 17
+        ));
+    }
+
+    #[test]
+    fn test_json_path_entry_reports_column_and_header_geometry() {
+        let blob = Builder::new(17, 4, 1 << 20)
+            .expect("builder")
+            .finish()
+            .expect("blob");
+        let header = json_path::parse_blob_header(&blob[..json_path::HEADER_LEN]).expect("header");
+        assert_eq!(header.column_id, 17);
+        assert_eq!(header.granularity, 4);
+        assert_eq!(header.total_rows, 0);
+        assert_eq!(header.segment_count, 0);
+
+        let file = test_file();
+        let entry = json_path_entry(
+            &test_context(&file),
+            17,
+            blob.len() as i64,
+            JsonPathGeometry::Known(header),
+        );
+        assert_eq!(entry.index_type, PUFFIN_INDEX_TYPE_JSON_PATH);
+        assert_eq!(entry.target_type, TARGET_TYPE_JSON_PATH_SET);
+        assert_eq!(entry.target_key, "json-path-set-v1-17");
+        assert_eq!(entry.target_json, r#"{"json_path_set":{"column":17}}"#);
+        assert_eq!(entry.table_dir, "test/");
+        assert_eq!(entry.index_file_path, "test/index/index.puffin");
+        let region_id = RegionId::with_group_and_seq(11, 3, 5);
+        assert_eq!(entry.region_id, region_id);
+        assert_eq!(entry.table_id, 11);
+        assert_eq!(entry.region_number, region_id.region_number());
+        assert_eq!(entry.region_group, 3);
+        assert_eq!(entry.region_sequence, 5);
+        assert_eq!(entry.file_id, file.file_id.to_string());
+        assert_eq!(entry.index_file_size, Some(2000));
+        assert_eq!(entry.node_id, Some(42));
+        assert_eq!(entry.min_ts, file.time_range.0);
+        assert_eq!(entry.max_ts, file.time_range.1);
+        assert_eq!(entry.num_parts, 1);
+        assert_eq!(entry.num_series, None);
+        assert_eq!(entry.blob_size, Some(blob.len() as u64));
+        let meta: Value = serde_json::from_str(entry.meta_json.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            meta,
+            json!({
+                "json_path": {
+                    "format_version": 1,
+                    "granularity": 4,
+                    "segment_count": 0,
+                    "total_rows": 0,
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn test_json_path_entry_reports_no_geometry_it_cannot_verify() {
+        let file = test_file();
+        let entry = json_path_entry(
+            &test_context(&file),
+            9,
+            160,
+            JsonPathGeometry::Unknown(json_path::FORMAT_VERSION),
+        );
+        assert_eq!(entry.index_type, PUFFIN_INDEX_TYPE_JSON_PATH);
+        assert_eq!(entry.target_key, "json-path-set-v1-9");
+        assert_eq!(entry.blob_size, Some(160));
+        let meta: Value = serde_json::from_str(entry.meta_json.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            meta,
+            json!({
+                "json_path": {
+                    "format_version": 1,
+                    "error": "failed_to_verify_header",
+                }
+            })
+        );
+
+        let entry = json_path_entry(
+            &test_context(&file),
+            9,
+            160,
+            JsonPathGeometry::UnsupportedVersion(2),
+        );
+        let meta: Value = serde_json::from_str(entry.meta_json.as_deref().unwrap()).unwrap();
+        assert_eq!(meta, json!({ "json_path": { "format_version": 2 } }));
+    }
+
+    #[test]
+    fn test_json_path_negative_length_keeps_target_without_geometry() {
+        let blob = Builder::new(9, 4, 1 << 20)
+            .expect("builder")
+            .finish()
+            .expect("blob");
+        let header = json_path::parse_blob_header(&blob[..json_path::HEADER_LEN]).expect("header");
+        let invalid_length = json!({
+            "json_path": {
+                "format_version": 1,
+                "error": "invalid_blob_length",
+            }
+        });
+
+        // A header that would otherwise be reported is dropped, not truncated to 0.
+        let file = test_file();
+        let entry = json_path_entry(&test_context(&file), 9, -1, JsonPathGeometry::Known(header));
+        assert_eq!(entry.index_type, PUFFIN_INDEX_TYPE_JSON_PATH);
+        assert_eq!(entry.target_type, TARGET_TYPE_JSON_PATH_SET);
+        assert_eq!(entry.target_key, "json-path-set-v1-9");
+        assert_eq!(entry.target_json, r#"{"json_path_set":{"column":9}}"#);
+        assert_eq!(entry.blob_size, Some(0));
+        let meta: Value = serde_json::from_str(entry.meta_json.as_deref().unwrap()).unwrap();
+        assert_eq!(meta, invalid_length);
+
+        // The production path reaches the conversion with an unreadable header.
+        let entry = json_path_entry(
+            &test_context(&file),
+            9,
+            -1,
+            JsonPathGeometry::Unknown(json_path::FORMAT_VERSION),
+        );
+        assert_eq!(entry.blob_size, Some(0));
+        let meta: Value = serde_json::from_str(entry.meta_json.as_deref().unwrap()).unwrap();
+        assert_eq!(meta, invalid_length);
+    }
+
+    #[test]
+    fn test_decode_json_path_set_target() {
+        let target = IndexTarget::JsonPathSet(17);
+        let key = target.encode();
+        assert_eq!(
+            decode_target_info(&key),
+            (
+                "json_path_set".to_string(),
+                r#"{"json_path_set":{"column":17}}"#.to_string(),
+            )
+        );
+        assert_eq!(decode_column_id(&key), None);
+        assert_eq!(
+            decode_target_info("not-a-valid-target"),
+            (
+                "unknown".to_string(),
+                r#"{"error":"failed_to_decode"}"#.to_string(),
+            )
+        );
     }
 }

@@ -1,0 +1,182 @@
+-- This table and its SST were written before PATHS INDEX existed.
+SHOW CREATE TABLE paths_legacy;
+
++--------------+---------------------------------------------+
+| Table        | Create Table                                |
++--------------+---------------------------------------------+
+| paths_legacy | CREATE TABLE IF NOT EXISTS "paths_legacy" ( |
+|              |   "ts" TIMESTAMP(3) NOT NULL,               |
+|              |   "j" JSON2(                                |
+|              |     max_auto_expanded_paths = 0             |
+|              |   ) NULL,                                   |
+|              |   TIME INDEX ("ts")                         |
+|              | )                                           |
+|              |                                             |
+|              | ENGINE=mito                                 |
+|              | WITH(                                       |
+|              |   append_mode = 'true',                     |
+|              |   sst_format = 'flat'                       |
+|              | )                                           |
++--------------+---------------------------------------------+
+
+SELECT ts, j.service.name AS name FROM paths_legacy ORDER BY ts;
+
++-------------------------+--------+
+| ts                      | name   |
++-------------------------+--------+
+| 1970-01-01T00:00:00.001 | api    |
+| 1970-01-01T00:00:00.002 | worker |
+| 1970-01-01T00:00:00.003 | api    |
+| 1970-01-01T00:00:00.004 |        |
+| 1970-01-01T00:00:00.005 |        |
+| 1970-01-01T00:00:00.006 |        |
+| 1970-01-01T00:00:00.007 |        |
++-------------------------+--------+
+
+SELECT ts FROM paths_legacy WHERE j.service.name = 'api' ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.003 |
++-------------------------+
+
+SELECT ts FROM paths_legacy WHERE j.service.name IS NOT NULL ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.002 |
+| 1970-01-01T00:00:00.003 |
++-------------------------+
+
+SELECT ts FROM paths_legacy WHERE j.service.name IS NULL ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.004 |
+| 1970-01-01T00:00:00.005 |
+| 1970-01-01T00:00:00.006 |
+| 1970-01-01T00:00:00.007 |
++-------------------------+
+
+-- Same rows and JSON2 layout settings; only the explicit index differs.
+CREATE TABLE paths_indexed (
+    ts TIMESTAMP TIME INDEX,
+    j JSON2(max_auto_expanded_paths = 0, PATHS INDEX WITH (granularity='2'))
+) WITH ('append_mode' = 'true', 'sst_format' = 'flat');
+
+Affected Rows: 0
+
+INSERT INTO paths_indexed VALUES
+    (1, '{"service":{"name":"api"},"status":200}'),
+    (2, '{"service":{"name":"worker"},"status":500}'),
+    (3, '{"service":{"name":"api"}}'),
+    (4, '{"status":200}'),
+    (5, '{}'),
+    (6, NULL),
+    (7, '{"service":{"name":null}}');
+
+Affected Rows: 7
+
+ADMIN FLUSH_TABLE('paths_indexed');
+
++------------------------------------+
+| ADMIN FLUSH_TABLE('paths_indexed') |
++------------------------------------+
+| 0                                  |
++------------------------------------+
+
+-- SQLNESS ARG restart=true
+SHOW CREATE TABLE paths_indexed;
+
++---------------+----------------------------------------------+
+| Table         | Create Table                                 |
++---------------+----------------------------------------------+
+| paths_indexed | CREATE TABLE IF NOT EXISTS "paths_indexed" ( |
+|               |   "ts" TIMESTAMP(3) NOT NULL,                |
+|               |   "j" JSON2(                                 |
+|               |     max_auto_expanded_paths = 0,             |
+|               |     PATHS INDEX WITH (granularity = '2')     |
+|               |   ) NULL,                                    |
+|               |   TIME INDEX ("ts")                          |
+|               | )                                            |
+|               |                                              |
+|               | ENGINE=mito                                  |
+|               | WITH(                                        |
+|               |   append_mode = 'true',                      |
+|               |   sst_format = 'flat'                        |
+|               | )                                            |
++---------------+----------------------------------------------+
+
+-- Only the new table should have a dedicated path-set blob.
+SELECT COUNT(*) AS legacy_path_index_blobs
+FROM information_schema.ssts_index_meta
+WHERE table_id = (SELECT table_id FROM information_schema.tables
+                  WHERE table_schema = 'json2_paths_index_upgrade' AND table_name = 'paths_legacy')
+  AND index_type = 'json_path' AND target_type = 'json_path_set';
+
++-------------------------+
+| legacy_path_index_blobs |
++-------------------------+
+| 0                       |
++-------------------------+
+
+SELECT COUNT(*) AS indexed_path_index_blobs
+FROM information_schema.ssts_index_meta
+WHERE table_id = (SELECT table_id FROM information_schema.tables
+                  WHERE table_schema = 'json2_paths_index_upgrade' AND table_name = 'paths_indexed')
+  AND index_type = 'json_path' AND target_type = 'json_path_set';
+
++--------------------------+
+| indexed_path_index_blobs |
++--------------------------+
+| 1                        |
++--------------------------+
+
+SELECT ts, j.service.name AS name FROM paths_indexed ORDER BY ts;
+
++-------------------------+--------+
+| ts                      | name   |
++-------------------------+--------+
+| 1970-01-01T00:00:00.001 | api    |
+| 1970-01-01T00:00:00.002 | worker |
+| 1970-01-01T00:00:00.003 | api    |
+| 1970-01-01T00:00:00.004 |        |
+| 1970-01-01T00:00:00.005 |        |
+| 1970-01-01T00:00:00.006 |        |
+| 1970-01-01T00:00:00.007 |        |
++-------------------------+--------+
+
+SELECT ts FROM paths_indexed WHERE j.service.name = 'api' ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.003 |
++-------------------------+
+
+SELECT ts FROM paths_indexed WHERE j.service.name IS NOT NULL ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.002 |
+| 1970-01-01T00:00:00.003 |
++-------------------------+
+
+SELECT ts FROM paths_indexed WHERE j.service.name IS NULL ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.004 |
+| 1970-01-01T00:00:00.005 |
+| 1970-01-01T00:00:00.006 |
+| 1970-01-01T00:00:00.007 |
++-------------------------+

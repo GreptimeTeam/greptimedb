@@ -206,17 +206,38 @@ macro_rules! handle_index_error {
     };
 }
 
-/// Whether every row group but the last has the row count of the first.
+/// Whether non-last groups have the first group's positive size, and the last
+/// group has a positive size no greater than the first's.
 fn has_uniform_row_groups(parquet_meta: &ParquetMetaData) -> bool {
     let row_groups = parquet_meta.row_groups();
-    let Some((_, init)) = row_groups.split_last() else {
+    let Some((last, init)) = row_groups.split_last() else {
         return true;
     };
-    init.iter()
-        .all(|row_group| row_group.num_rows() == row_groups[0].num_rows())
-        && row_groups
-            .last()
-            .is_some_and(|last| last.num_rows() <= row_groups[0].num_rows())
+    let first_size = row_groups[0].num_rows();
+    first_size > 0
+        && init.iter().all(|group| group.num_rows() == first_size)
+        && last.num_rows() > 0
+        && last.num_rows() <= first_size
+}
+
+/// Selects complete nonempty groups using their footer lengths.
+fn full_row_groups_from_footer(
+    parquet_meta: &ParquetMetaData,
+    row_group_ids: impl IntoIterator<Item = usize>,
+) -> RowGroupSelection {
+    let mut max_size = 0;
+    let ranges = row_group_ids
+        .into_iter()
+        .filter_map(|id| {
+            let len = parquet_meta.row_group(id).num_rows() as usize;
+            if len == 0 {
+                return None;
+            }
+            max_size = max_size.max(len);
+            Some((id, std::iter::once(0..len).collect()))
+        })
+        .collect();
+    RowGroupSelection::from_row_ranges(ranges, max_size)
 }
 
 /// Selects `rows`, offsets in the file, in the row groups `kept` holds, or in
@@ -733,6 +754,7 @@ impl ParquetReaderBuilder {
                 &parquet_meta,
                 predicate,
                 json_leaf_bindings,
+                file_schema,
                 &mut metrics.filter_metrics,
             )
             .await;
@@ -1237,6 +1259,7 @@ impl ParquetReaderBuilder {
         parquet_meta: &ParquetMetaData,
         predicate: Option<&Predicate>,
         bindings: Option<&JsonLeafBindings>,
+        file_schema: &ArrowSchema,
         metrics: &mut ReaderFilterMetrics,
     ) -> RowGroupSelection {
         let num_row_groups = parquet_meta.num_row_groups();
@@ -1245,9 +1268,17 @@ impl ParquetReaderBuilder {
             return RowGroupSelection::default();
         }
 
-        // Let's assume that the number of rows in the first row group
-        // can represent the `row_group_size` of the Parquet file.
-        let row_group_size = parquet_meta.row_group(0).num_rows() as usize;
+        let nonuniform = !has_uniform_row_groups(parquet_meta);
+        let row_group_size = if nonuniform {
+            parquet_meta
+                .row_groups()
+                .iter()
+                .map(|group| group.num_rows() as usize)
+                .max()
+                .unwrap_or(0)
+        } else {
+            parquet_meta.row_group(0).num_rows() as usize
+        };
         if row_group_size == 0 {
             return RowGroupSelection::default();
         }
@@ -1257,14 +1288,6 @@ impl ParquetReaderBuilder {
 
         // Compute skip_fields once for all pruning operations
         let skip_fields = self.pre_filter_mode.skip_fields();
-
-        // Min-max pruning sizes every row group like the first, so it can't
-        // tell which proven rows a row group holds otherwise.
-        if let Some(rows) = self.exact_rows()
-            && !has_uniform_row_groups(parquet_meta)
-        {
-            return exact_row_selection(rows, parquet_meta);
-        }
 
         let mut output = self
             .row_groups_by_minmax(
@@ -1279,6 +1302,31 @@ impl ParquetReaderBuilder {
             )
             .await;
         if output.is_empty() {
+            return output;
+        }
+
+        if nonuniform {
+            if let Some(rows) = self.exact_rows() {
+                let proven = exact_row_selection(rows, parquet_meta);
+                apply_selection_and_update_metrics(
+                    &mut output,
+                    &proven,
+                    metrics,
+                    INDEX_TYPE_FULLTEXT,
+                );
+            }
+            if !output.is_empty() {
+                self.prune_row_groups_by_path_index(
+                    read_format.metadata(),
+                    parquet_meta,
+                    file_schema,
+                    &mut output,
+                    metrics,
+                    skip_fields,
+                )
+                .await;
+            }
+            // The remaining index conversions assume uniform row groups.
             return output;
         }
 
@@ -1319,6 +1367,7 @@ impl ParquetReaderBuilder {
             read_format.metadata(),
             row_group_size,
             parquet_meta,
+            file_schema,
             &mut output,
             metrics,
             skip_fields,
@@ -1440,16 +1489,21 @@ impl ParquetReaderBuilder {
         pruned
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn prune_row_groups_by_bloom_filter(
         &self,
         sst_metadata: &RegionMetadataRef,
         row_group_size: usize,
         parquet_meta: &ParquetMetaData,
+        file_schema: &ArrowSchema,
         output: &mut RowGroupSelection,
         metrics: &mut ReaderFilterMetrics,
         skip_fields: bool,
     ) -> bool {
-        if !self.file_handle.meta_ref().bloom_filter_index_available() {
+        let file_meta = self.file_handle.meta_ref();
+        if !file_meta.bloom_filter_index_available()
+            && file_meta.json_path_set_bloom_columns.is_empty()
+        {
             return false;
         }
 
@@ -1530,6 +1584,64 @@ impl ParquetReaderBuilder {
             pruned = true;
         }
         pruned
+            | self
+                .prune_row_groups_by_path_index(
+                    sst_metadata,
+                    parquet_meta,
+                    file_schema,
+                    output,
+                    metrics,
+                    skip_fields,
+                )
+                .await
+    }
+
+    async fn prune_row_groups_by_path_index(
+        &self,
+        sst_metadata: &RegionMetadataRef,
+        parquet_meta: &ParquetMetaData,
+        file_schema: &ArrowSchema,
+        output: &mut RowGroupSelection,
+        metrics: &mut ReaderFilterMetrics,
+        skip_fields: bool,
+    ) -> bool {
+        if !skip_fields
+            && let Some(index_applier) = &self.bloom_filter_index_appliers[1]
+            && index_applier.has_path_condition()
+        {
+            let file_meta = self.file_handle.meta_ref();
+            let row_groups = parquet_meta.row_groups().iter().enumerate().map(|(i, rg)| {
+                (
+                    rg.num_rows() as usize,
+                    output.contains_non_empty_row_group(i),
+                )
+            });
+            if let Some(ranges) = index_applier
+                .apply_paths(
+                    self.file_handle.index_id(),
+                    Some(file_meta.index_file_size()),
+                    sst_metadata,
+                    parquet_meta.file_metadata().schema_descr(),
+                    file_schema,
+                    &file_meta.json_path_set_bloom_columns,
+                    row_groups,
+                    metrics.bloom_filter_apply_metrics.as_mut(),
+                )
+                .await
+            {
+                // Path ranges use each row group's actual length, which may exceed the first.
+                let max_row_group_size = parquet_meta
+                    .row_groups()
+                    .iter()
+                    .map(|group| group.num_rows() as usize)
+                    .max()
+                    .unwrap_or(0);
+                let selection = RowGroupSelection::from_row_ranges(ranges, max_row_group_size);
+                apply_selection_and_update_metrics(output, &selection, metrics, INDEX_TYPE_BLOOM);
+                return true;
+            }
+        }
+        false
     }
 
     async fn prune_row_groups_by_fulltext_bloom(
@@ -1636,7 +1748,11 @@ impl ParquetReaderBuilder {
         bindings: Option<&JsonLeafBindings>,
     ) -> RowGroupSelection {
         let Some(predicate) = predicate else {
-            return RowGroupSelection::new(row_group_size, total_row_count);
+            return if has_uniform_row_groups(parquet_meta) {
+                RowGroupSelection::new(row_group_size, total_row_count)
+            } else {
+                full_row_groups_from_footer(parquet_meta, 0..parquet_meta.num_row_groups())
+            };
         };
 
         let file_id = self.file_handle.file_id().file_id();
@@ -1720,13 +1836,15 @@ impl ParquetReaderBuilder {
         // in the SST doesn't have the same column id as the column in the expected metadata,
         // we will get a None statistics for that column.
         let mask = predicate.prune_with_stats(&stats, &prune_schema);
-        let output = RowGroupSelection::from_full_row_group_ids(
-            mask.iter()
-                .enumerate()
-                .filter_map(|(row_group, keep)| keep.then_some(row_group)),
-            row_group_size,
-            total_row_count,
-        );
+        let kept = mask
+            .iter()
+            .enumerate()
+            .filter_map(|(row_group, keep)| keep.then_some(row_group));
+        let output = if has_uniform_row_groups(parquet_meta) {
+            RowGroupSelection::from_full_row_group_ids(kept, row_group_size, total_row_count)
+        } else {
+            full_row_groups_from_footer(parquet_meta, kept)
+        };
 
         metrics.rg_minmax_filtered += parquet_meta
             .num_row_groups()
@@ -5404,6 +5522,694 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn test_path_bloom_reader_respects_skip_fields() {
+        use datatypes::extension::json::JSON2_REMAINDER_FIELD_NAME;
+        use datatypes::schema::SkippingIndexOptions;
+        use datatypes::types::json_type::JsonNativeType;
+        use parquet::variant::json_to_variant;
+        use puffin::puffin_manager::{PuffinManager, PuffinWriter};
+
+        use crate::access_layer::RegionFilePathFactory;
+        use crate::sst::file::{FileMeta, IndexType, RegionFileId, RegionIndexId};
+        use crate::sst::index::bloom_filter::applier::BloomFilterIndexApplierBuilder;
+        use crate::sst::index::bloom_filter::creator::BloomFilterIndexer;
+        use crate::sst::index::bloom_filter::creator::tests::{
+            mock_object_store, mock_region_metadata, new_intm_mgr,
+        };
+        use crate::sst::index::json_path::required_paths;
+        use crate::sst::index::puffin_manager::PuffinManagerFactory;
+        use crate::test_util::new_noop_file_purger;
+
+        let (dir, factory) = PuffinManagerFactory::new_for_test_async("path_bloom_reader_").await;
+        let mut metadata = (*mock_region_metadata()).clone();
+        let column = &mut metadata.column_metadatas[2].column_schema;
+        column.data_type = ConcreteDataType::json2(JsonNativeType::object());
+        column.unset_skipping_options().unwrap();
+        column
+            .set_path_index_options(
+                &SkippingIndexOptions::new(1, 0.01, Default::default()).unwrap(),
+            )
+            .unwrap();
+        let metadata = Arc::new(metadata);
+        let json: ArrayRef = Arc::new(StringArray::from(vec![
+            Some(r#"{"a":1}"#),
+            Some("{}"),
+            Some("{}"),
+            Some(r#"{"a":2}"#),
+        ]));
+        let variant = json_to_variant(&json).unwrap();
+        let root: ArrayRef = Arc::new(StructArray::new(
+            vec![Arc::new(
+                variant
+                    .field(JSON2_REMAINDER_FIELD_NAME)
+                    .with_nullable(true),
+            )]
+            .into(),
+            vec![Arc::new(variant.into_inner())],
+            None,
+        ));
+        let field = Field::new("field_u64", root.data_type().clone(), true)
+            .with_extension_type(Json2ExtensionType::default());
+        let file_schema = Arc::new(Schema::new(vec![field]));
+        let batch = RecordBatch::try_new(file_schema.clone(), vec![root]).unwrap();
+        let mut bytes = Vec::new();
+        let mut parquet_writer =
+            ArrowWriter::try_new(&mut bytes, file_schema.clone(), None).unwrap();
+        parquet_writer.write(&batch.slice(0, 1)).unwrap();
+        parquet_writer.flush().unwrap();
+        parquet_writer.write(&batch.slice(1, 3)).unwrap();
+        parquet_writer.close().unwrap();
+        let parquet_meta = ParquetMetaDataReader::new()
+            .parse_and_finish(&bytes::Bytes::from(bytes))
+            .unwrap();
+        let decoded_schema = parquet_to_arrow_schema(
+            parquet_meta.file_metadata().schema_descr(),
+            parquet_meta.file_metadata().key_value_metadata(),
+        )
+        .unwrap();
+
+        let file_id = FileId::random();
+        let mut indexer = BloomFilterIndexer::new(
+            file_id,
+            &metadata,
+            new_intm_mgr(dir.path().to_string_lossy()).await,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        indexer.update_flat(&batch).await.unwrap();
+        let object_store = mock_object_store();
+        let manager = factory.build(
+            object_store.clone(),
+            RegionFilePathFactory::new("path_reader".into(), PathType::Bare),
+        );
+        let index_id = RegionIndexId::new(RegionFileId::new(metadata.region_id, file_id), 0);
+        let mut writer = manager.writer(&index_id).await.unwrap();
+        indexer.finish(&mut writer).await.unwrap();
+        let index_file_size = writer.finish().await.unwrap();
+        let expr = Expr::ScalarFunction(ScalarFunction::new_udf(
+            JsonGetWithType::udf(),
+            vec![col("field_u64"), lit("$.a")],
+        ))
+        .is_not_null();
+        let condition = required_paths(&[expr], &metadata).unwrap();
+        let applier = BloomFilterIndexApplierBuilder::new(
+            "path_reader".into(),
+            PathType::Bare,
+            object_store.clone(),
+            &metadata,
+            factory,
+        )
+        .with_path_condition(Some(condition))
+        .build(&[])
+        .unwrap()
+        .unwrap();
+        let file = FileHandle::new(
+            FileMeta {
+                region_id: metadata.region_id,
+                file_id,
+                available_indexes: smallvec::smallvec![IndexType::BloomFilterIndex],
+                json_path_set_bloom_columns: vec![3],
+                index_file_size,
+                ..Default::default()
+            },
+            new_noop_file_purger(),
+        );
+        let builder =
+            ParquetReaderBuilder::new("path_reader".into(), PathType::Bare, file, object_store)
+                .bloom_filter_index_appliers([None, Some(Arc::new(applier))]);
+        for (skip_fields, expected_rows) in [(true, 4), (false, 2)] {
+            let mut output = exact_row_selection(&RoaringBitmap::from_iter(0..4), &parquet_meta);
+            let mut metrics = ReaderFilterMetrics::default();
+            builder
+                .prune_row_groups_by_path_index(
+                    &metadata,
+                    &parquet_meta,
+                    &decoded_schema,
+                    &mut output,
+                    &mut metrics,
+                    skip_fields,
+                )
+                .await;
+            assert_eq!(output.row_count(), expected_rows);
+            if !skip_fields {
+                assert_eq!(output.get(1).unwrap().row_count(), 1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_path_index_reader_handles_nonuniform_row_groups() {
+        use datatypes::extension::json::JSON2_REMAINDER_FIELD_NAME;
+        use datatypes::schema::SkippingIndexOptions;
+        use parquet::variant::json_to_variant;
+        use puffin::puffin_manager::{PuffinManager, PuffinWriter};
+
+        use crate::access_layer::RegionFilePathFactory;
+        use crate::sst::file::{FileMeta, IndexType, RegionFileId, RegionIndexId};
+        use crate::sst::index::bloom_filter::applier::BloomFilterIndexApplierBuilder;
+        use crate::sst::index::bloom_filter::creator::BloomFilterIndexer;
+        use crate::sst::index::bloom_filter::creator::tests::{mock_object_store, new_intm_mgr};
+        use crate::sst::index::json_path::required_paths;
+        use crate::sst::index::puffin_manager::PuffinManagerFactory;
+        use crate::test_util::new_noop_file_purger;
+
+        let (dir, factory) = PuffinManagerFactory::new_for_test_async("path_nonuniform_").await;
+        let mut json_schema =
+            ColumnSchema::new("j", ConcreteDataType::json2(JsonNativeType::object()), true);
+        json_schema.with_extension_type(&Json2ExtensionType::default());
+        json_schema
+            .set_path_index_options(
+                &SkippingIndexOptions::new(1, 0.01, Default::default()).unwrap(),
+            )
+            .unwrap();
+        let mut region_builder = RegionMetadataBuilder::new(RegionId::new(1, 2));
+        region_builder
+            .push_column_metadata(ColumnMetadata {
+                column_schema: json_schema,
+                semantic_type: SemanticType::Field,
+                column_id: 0,
+            })
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                ),
+                semantic_type: SemanticType::Timestamp,
+                column_id: 1,
+            });
+        let metadata = Arc::new(region_builder.build().unwrap());
+        let object_store = mock_object_store();
+        let table_dir = "path_nonuniform";
+
+        for lengths in [[3, 5, 2], [5, 3, 2], [3, 3, 2]] {
+            let hits = [0, lengths[0] + lengths[1] - 1, lengths[0] + lengths[1]];
+            let json: ArrayRef = Arc::new(StringArray::from(
+                (0..lengths.iter().sum())
+                    .map(|row| {
+                        if hits.contains(&row) {
+                            r#"{"a":1}"#
+                        } else {
+                            "{}"
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            ));
+            let variant = json_to_variant(&json).unwrap();
+            let root: ArrayRef = Arc::new(StructArray::new(
+                vec![Arc::new(
+                    variant
+                        .field(JSON2_REMAINDER_FIELD_NAME)
+                        .with_nullable(true),
+                )]
+                .into(),
+                vec![Arc::new(variant.into_inner())],
+                None,
+            ));
+            let mut options = crate::sst::FlatSchemaOptions::default();
+            options
+                .concretized_json_types
+                .insert("j".into(), root.data_type().clone());
+            let schema = crate::sst::to_flat_sst_arrow_schema(&metadata, &options);
+            let rows = lengths.iter().sum::<usize>();
+            let columns = schema
+                .fields()
+                .iter()
+                .map(|field| match field.name().as_str() {
+                    "j" => root.clone(),
+                    "ts" => Arc::new(TimestampMillisecondArray::from_iter_values(0..rows as i64))
+                        as ArrayRef,
+                    "__primary_key" => json_leaf_dictionary_pk(rows),
+                    "__sequence" => Arc::new(UInt64Array::from_value(1, rows)) as ArrayRef,
+                    "__op_type" => {
+                        Arc::new(UInt8Array::from_value(OpType::Put as u8, rows)) as ArrayRef
+                    }
+                    other => panic!("unexpected column {other}"),
+                })
+                .collect();
+            let batch = RecordBatch::try_new(schema, columns).unwrap();
+            let props = WriterProperties::builder()
+                .set_key_value_metadata(Some(vec![KeyValue::new(
+                    PARQUET_METADATA_KEY.to_string(),
+                    metadata.to_json().unwrap(),
+                )]))
+                .build();
+            let mut bytes = Vec::new();
+            let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), Some(props)).unwrap();
+            let mut offset = 0;
+            for &len in &lengths {
+                writer.write(&batch.slice(offset, len)).unwrap();
+                writer.flush().unwrap();
+                offset += len;
+            }
+            writer.close().unwrap();
+            let file_size = bytes.len() as u64;
+            let file_id = FileId::random();
+            let index_id = RegionIndexId::new(RegionFileId::new(metadata.region_id, file_id), 0);
+            let manager = factory.build(
+                object_store.clone(),
+                RegionFilePathFactory::new(table_dir.into(), PathType::Bare),
+            );
+            let mut indexer = BloomFilterIndexer::new(
+                file_id,
+                &metadata,
+                new_intm_mgr(dir.path().to_string_lossy()).await,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+            indexer.update_flat(&batch).await.unwrap();
+            let mut writer = manager.writer(&index_id).await.unwrap();
+            indexer.finish(&mut writer).await.unwrap();
+            let index_file_size = writer.finish().await.unwrap();
+            let file = FileHandle::new(
+                FileMeta {
+                    region_id: metadata.region_id,
+                    file_id,
+                    file_size,
+                    index_file_size,
+                    available_indexes: smallvec::smallvec![IndexType::BloomFilterIndex],
+                    json_path_set_bloom_columns: vec![0],
+                    ..Default::default()
+                },
+                new_noop_file_purger(),
+            );
+            let file_path = file.file_path(table_dir, PathType::Bare);
+            object_store.write(&file_path, bytes).await.unwrap();
+            let expr = Expr::ScalarFunction(ScalarFunction::new_udf(
+                JsonGetWithType::udf(),
+                vec![col("j"), lit("$.a")],
+            ))
+            .is_not_null();
+            let condition = required_paths(std::slice::from_ref(&expr), &metadata).unwrap();
+            let applier = BloomFilterIndexApplierBuilder::new(
+                table_dir.into(),
+                PathType::Bare,
+                object_store.clone(),
+                &metadata,
+                factory.clone(),
+            )
+            .with_path_condition(Some(condition))
+            .build(&[])
+            .unwrap()
+            .unwrap();
+            let projection = ReadColumns::new([0, 1])
+                .with_json_target_types(BTreeMap::from([(0, JsonNativeType::Variant)]));
+            let applier = Arc::new(applier);
+            let make_builder = |file| {
+                ParquetReaderBuilder::new(
+                    table_dir.into(),
+                    PathType::Bare,
+                    file,
+                    object_store.clone(),
+                )
+                .expected_metadata(Some(metadata.clone()))
+                .projection(Some(projection.clone()))
+                .predicate(Some(Predicate::new(vec![expr.clone()])))
+                .enable_predicate_prefilter(false)
+                .bloom_filter_index_appliers([None, Some(applier.clone())])
+            };
+            let builder = make_builder(file);
+            if lengths == [5, 3, 2] {
+                let proven = make_builder(builder.file_handle.clone()).proven_rows(Some(
+                    ProvenRows::Exact(Arc::new(RoaringBitmap::from_iter([1, 8]))),
+                ));
+                let mut reader = proven.build().await.unwrap().unwrap();
+                let mut batches = Vec::new();
+                while let Some(batch) = reader.next_record_batch().await.unwrap() {
+                    batches.push(batch);
+                }
+                assert_eq!(json_leaf_row_timestamps(&batches), vec![8]);
+            }
+            let mut reader = builder.build().await.unwrap().unwrap();
+            let mut batches = Vec::new();
+            while let Some(batch) = reader.next_record_batch().await.unwrap() {
+                batches.push(batch);
+            }
+            assert_eq!(
+                json_leaf_row_timestamps(&batches),
+                hits.map(|row| row as i64),
+                "row groups {lengths:?}"
+            );
+
+            if lengths == [3, 5, 2] {
+                // An absent or unreadable index must retain all rows, as must skip-fields.
+                for (indexed, skip_fields) in [(false, false), (true, true), (true, false)] {
+                    let mut file_meta = builder.file_handle.meta_ref().clone();
+                    if !indexed {
+                        file_meta.json_path_set_bloom_columns.clear();
+                        file_meta.available_indexes.clear();
+                    } else if !skip_fields {
+                        file_meta.index_version += 1; // No Puffin exists at this version.
+                    }
+                    let mut fallback =
+                        make_builder(FileHandle::new(file_meta, new_noop_file_purger()));
+                    if skip_fields {
+                        fallback.pre_filter_mode = PreFilterMode::SkipFields;
+                    }
+                    let mut reader = fallback.build().await.unwrap().unwrap();
+                    let mut batches = Vec::new();
+                    while let Some(batch) = reader.next_record_batch().await.unwrap() {
+                        batches.push(batch);
+                    }
+                    assert_eq!(
+                        json_leaf_row_timestamps(&batches),
+                        (0..rows as i64).collect::<Vec<_>>()
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_reader_nonuniform_without_path_condition_and_empty_group() {
+        use datatypes::extension::json::JSON2_REMAINDER_FIELD_NAME;
+        use datatypes::schema::SkippingIndexOptions;
+        use parquet::arrow::arrow_writer::compute_leaves;
+        use parquet::variant::json_to_variant;
+        use puffin::puffin_manager::{PuffinManager, PuffinWriter};
+
+        use crate::access_layer::RegionFilePathFactory;
+        use crate::sst::file::{FileMeta, IndexType, RegionFileId, RegionIndexId};
+        use crate::sst::index::bloom_filter::applier::BloomFilterIndexApplierBuilder;
+        use crate::sst::index::bloom_filter::creator::BloomFilterIndexer;
+        use crate::sst::index::bloom_filter::creator::tests::{mock_object_store, new_intm_mgr};
+        use crate::sst::index::json_path::required_paths;
+        use crate::sst::index::puffin_manager::PuffinManagerFactory;
+        use crate::test_util::new_noop_file_purger;
+        use crate::test_util::sst_util::new_primary_key;
+
+        let (dir, factory) = PuffinManagerFactory::new_for_test_async("nonuniform_no_path_").await;
+        let mut json_schema =
+            ColumnSchema::new("j", ConcreteDataType::json2(JsonNativeType::object()), true);
+        json_schema.with_extension_type(&Json2ExtensionType::default());
+        json_schema
+            .set_path_index_options(
+                &SkippingIndexOptions::new(1, 0.01, Default::default()).unwrap(),
+            )
+            .unwrap();
+        let mut tag_schema = ColumnSchema::new("tag", ConcreteDataType::string_datatype(), true);
+        tag_schema
+            .set_skipping_options(&SkippingIndexOptions::new(1, 0.01, Default::default()).unwrap())
+            .unwrap();
+        let mut region = RegionMetadataBuilder::new(RegionId::new(1, 2));
+        region
+            .push_column_metadata(ColumnMetadata {
+                column_schema: tag_schema,
+                semantic_type: SemanticType::Tag,
+                column_id: 0,
+            })
+            .push_column_metadata(ColumnMetadata {
+                column_schema: json_schema,
+                semantic_type: SemanticType::Field,
+                column_id: 1,
+            })
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                ),
+                semantic_type: SemanticType::Timestamp,
+                column_id: 2,
+            })
+            .primary_key(vec![0]);
+        let metadata = Arc::new(region.build().unwrap());
+        let object_store = mock_object_store();
+        let table_dir = "nonuniform_no_path";
+        let cache = CacheStrategy::EnableAll(Arc::new(
+            CacheManager::builder()
+                .index_result_cache_size(1024 * 1024)
+                .build(),
+        ));
+        for lengths in [
+            &[5, 3, 2][..],
+            &[3, 5, 2],
+            &[0, 3],
+            &[3, 0, 2],
+            &[3, 2, 0],
+            &[3, 3, 2],
+        ] {
+            let rows = lengths.iter().sum::<usize>();
+            let json: ArrayRef = Arc::new(StringArray::from(vec![r#"{"a":1}"#; rows]));
+            let variant = json_to_variant(&json).unwrap();
+            let root: ArrayRef = Arc::new(StructArray::new(
+                vec![Arc::new(
+                    variant
+                        .field(JSON2_REMAINDER_FIELD_NAME)
+                        .with_nullable(true),
+                )]
+                .into(),
+                vec![Arc::new(variant.into_inner())],
+                None,
+            ));
+            let mut options = crate::sst::FlatSchemaOptions::default();
+            options
+                .concretized_json_types
+                .insert("j".into(), root.data_type().clone());
+            let schema = crate::sst::to_flat_sst_arrow_schema(&metadata, &options);
+            let mut tags = StringDictionaryBuilder::<UInt32Type>::new();
+            let mut keys = BinaryDictionaryBuilder::<UInt32Type>::new();
+            let pk = new_primary_key(&["x"]);
+            for _ in 0..rows {
+                tags.append_value("x");
+                keys.append(&pk).unwrap();
+            }
+            let tags: ArrayRef = Arc::new(tags.finish());
+            let keys: ArrayRef = Arc::new(keys.finish());
+            let columns = schema
+                .fields()
+                .iter()
+                .map(|field| match field.name().as_str() {
+                    "tag" => tags.clone(),
+                    "j" => root.clone(),
+                    "ts" => Arc::new(TimestampMillisecondArray::from_iter_values(0..rows as i64))
+                        as ArrayRef,
+                    "__primary_key" => keys.clone(),
+                    "__sequence" => Arc::new(UInt64Array::from_value(1, rows)) as ArrayRef,
+                    "__op_type" => {
+                        Arc::new(UInt8Array::from_value(OpType::Put as u8, rows)) as ArrayRef
+                    }
+                    other => panic!("unexpected column {other}"),
+                })
+                .collect();
+            let batch = RecordBatch::try_new(schema, columns).unwrap();
+            let props = WriterProperties::builder()
+                .set_statistics_enabled(EnabledStatistics::Chunk)
+                .set_key_value_metadata(Some(vec![KeyValue::new(
+                    PARQUET_METADATA_KEY.to_string(),
+                    metadata.to_json().unwrap(),
+                )]))
+                .build();
+            let mut bytes = Vec::new();
+            let writer = ArrowWriter::try_new(&mut bytes, batch.schema(), Some(props)).unwrap();
+            let (mut writer, group_factory) = writer.into_serialized_writer().unwrap();
+            let mut offset = 0;
+            for (id, &len) in lengths.iter().enumerate() {
+                let group = batch.slice(offset, len);
+                let mut columns = group_factory.create_column_writers(id).unwrap().into_iter();
+                let mut row_group = writer.next_row_group().unwrap();
+                for (field, array) in group.schema().fields().iter().zip(group.columns()) {
+                    for leaf in compute_leaves(field, array).unwrap() {
+                        let mut column = columns.next().unwrap();
+                        column.write(&leaf).unwrap();
+                        column
+                            .close()
+                            .unwrap()
+                            .append_to_row_group(&mut row_group)
+                            .unwrap();
+                    }
+                }
+                assert!(columns.next().is_none());
+                row_group.close().unwrap();
+                offset += len;
+            }
+            let parquet_meta = writer.close().unwrap();
+            assert_eq!(
+                parquet_meta
+                    .row_groups()
+                    .iter()
+                    .map(|group| group.num_rows() as usize)
+                    .collect::<Vec<_>>(),
+                lengths
+            );
+            let file_size = bytes.len() as u64;
+            let file_id = FileId::random();
+            let index_id = RegionIndexId::new(RegionFileId::new(metadata.region_id, file_id), 0);
+            let manager = factory.build(
+                object_store.clone(),
+                RegionFilePathFactory::new(table_dir.into(), PathType::Bare),
+            );
+            let mut indexer = BloomFilterIndexer::new(
+                file_id,
+                &metadata,
+                new_intm_mgr(dir.path().to_string_lossy()).await,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+            indexer.update_flat(&batch).await.unwrap();
+            let mut index_writer = manager.writer(&index_id).await.unwrap();
+            indexer.finish(&mut index_writer).await.unwrap();
+            let index_file_size = index_writer.finish().await.unwrap();
+            let file = FileHandle::new(
+                FileMeta {
+                    region_id: metadata.region_id,
+                    file_id,
+                    file_size,
+                    index_file_size,
+                    available_indexes: smallvec::smallvec![IndexType::BloomFilterIndex],
+                    json_path_set_bloom_columns: vec![1],
+                    ..Default::default()
+                },
+                new_noop_file_purger(),
+            );
+            let file_path = file.file_path(table_dir, PathType::Bare);
+            object_store.write(&file_path, bytes).await.unwrap();
+            let path_expr = Expr::ScalarFunction(ScalarFunction::new_udf(
+                JsonGetWithType::udf(),
+                vec![col("j"), lit("$.a")],
+            ))
+            .is_not_null();
+            let tag_expr = col("tag").eq(lit("x"));
+            let expr = path_expr.and(tag_expr.clone());
+            assert!(required_paths(std::slice::from_ref(&expr), &metadata).is_none());
+            let applier = Arc::new(
+                BloomFilterIndexApplierBuilder::new(
+                    table_dir.into(),
+                    PathType::Bare,
+                    object_store.clone(),
+                    &metadata,
+                    factory.clone(),
+                )
+                .with_path_condition(None)
+                .build(std::slice::from_ref(&tag_expr))
+                .unwrap()
+                .unwrap(),
+            );
+            assert!(!applier.has_path_condition());
+            let projection = ReadColumns::new([0, 1, 2])
+                .with_json_target_types(BTreeMap::from([(1, JsonNativeType::Variant)]));
+            let make_builder = || {
+                ParquetReaderBuilder::new(
+                    table_dir.into(),
+                    PathType::Bare,
+                    file.clone(),
+                    object_store.clone(),
+                )
+                .expected_metadata(Some(metadata.clone()))
+                .projection(Some(projection.clone()))
+                .predicate(Some(Predicate::new(vec![expr.clone()])))
+                .cache(cache.clone())
+                .enable_predicate_prefilter(false)
+            };
+            for with_applier in [false, true] {
+                for exact in [false, true] {
+                    let mut reader_builder = make_builder();
+                    if with_applier {
+                        reader_builder = reader_builder
+                            .bloom_filter_index_appliers([None, Some(applier.clone())]);
+                    }
+                    if exact {
+                        reader_builder = reader_builder.proven_rows(Some(ProvenRows::Exact(
+                            Arc::new(RoaringBitmap::from_iter([rows as u32 - 1])),
+                        )));
+                    }
+                    let mut reader = reader_builder.build().await.unwrap().unwrap();
+                    let mut batches = Vec::new();
+                    while let Some(batch) = reader.next_record_batch().await.unwrap() {
+                        batches.push(batch);
+                    }
+                    let expected = if exact {
+                        vec![rows as i64 - 1]
+                    } else {
+                        (0..rows as i64).collect()
+                    };
+                    assert_eq!(
+                        json_leaf_row_timestamps(&batches),
+                        expected,
+                        "groups {lengths:?}, applier {with_applier}, exact {exact}"
+                    );
+                }
+            }
+            if !has_uniform_row_groups(&parquet_meta) {
+                // Nonuniform files ignore old index results even when an applier is present.
+                let absent = col("tag").eq(lit("not-present"));
+                let absent_applier = Arc::new(
+                    BloomFilterIndexApplierBuilder::new(
+                        table_dir.into(),
+                        PathType::Bare,
+                        object_store.clone(),
+                        &metadata,
+                        factory.clone(),
+                    )
+                    .build(&[absent])
+                    .unwrap()
+                    .unwrap(),
+                );
+                let builder = make_builder()
+                    .predicate(None)
+                    .bloom_filter_index_appliers([None, Some(absent_applier)]);
+                let mut metrics = ReaderMetrics::default();
+                let (_, selection) = builder
+                    .build_reader_input(&mut metrics)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(selection.row_count(), rows);
+                assert_eq!(metrics.filter_metrics.rows_bloom_filtered, 0);
+            }
+            // Statistics select the last nonempty group using its true row count,
+            // even when the minmax cache is warm.
+            let lower = rows as i64 - *lengths.iter().rev().find(|&&len| len > 0).unwrap() as i64;
+            let time_predicate = Predicate::new(vec![
+                col("ts").gt_eq(lit(ScalarValue::TimestampMillisecond(Some(lower), None))),
+            ]);
+            for expected_hits in [0, 1] {
+                for exact in [false, true] {
+                    let mut builder = make_builder().predicate(Some(time_predicate.clone()));
+                    if exact {
+                        builder = builder.proven_rows(Some(ProvenRows::Exact(Arc::new(
+                            RoaringBitmap::from_iter([0, rows as u32 - 1]),
+                        ))));
+                    }
+                    let mut metrics = ReaderMetrics::default();
+                    let (_, selection) = builder
+                        .build_reader_input(&mut metrics)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let expected_rows = if exact && lower > 0 {
+                        1
+                    } else if exact && rows > 1 {
+                        2
+                    } else {
+                        rows - lower as usize
+                    };
+                    assert_eq!(selection.row_count(), expected_rows);
+                    assert_eq!(selection.row_group_count(), 1);
+                    assert_eq!(
+                        metrics.filter_metrics.minmax_cache_hit,
+                        (expected_hits + usize::from(exact)).min(1)
+                    );
+                }
+            }
+            // No predicate must also use the footer, not the first group's size.
+            let builder = make_builder().predicate(None);
+            let mut reader = builder.build().await.unwrap().unwrap();
+            let mut batches = Vec::new();
+            while let Some(batch) = reader.next_record_batch().await.unwrap() {
+                batches.push(batch);
+            }
+            assert_eq!(
+                json_leaf_row_timestamps(&batches),
+                (0..rows as i64).collect::<Vec<_>>()
+            );
+        }
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn test_minmax_predicate_key_not_built_when_index_result_cache_disabled() {
         #[derive(Eq, PartialEq, Hash)]
@@ -6631,6 +7437,55 @@ mod tests {
     }
 
     #[test]
+    fn test_has_uniform_row_groups() {
+        let parquet_meta = parquet_meta_with_row_groups(&[3, 3, 2]);
+        let synthetic = |lens: &[i64]| {
+            use parquet::file::metadata::FileMetaData;
+            let file = parquet_meta.file_metadata();
+            let groups = lens
+                .iter()
+                .map(|&len| {
+                    parquet_meta
+                        .row_group(0)
+                        .clone()
+                        .into_builder()
+                        .set_num_rows(len)
+                        .build()
+                        .unwrap()
+                })
+                .collect();
+            let file = FileMetaData::new(
+                file.version(),
+                lens.iter().sum(),
+                None,
+                None,
+                file.schema_descr_ptr(),
+                None,
+            );
+            ParquetMetaData::new(file, groups)
+        };
+        for (lens, expected) in [
+            (&[][..], true),
+            (&[3][..], true),
+            (&[3, 3, 2][..], true),
+            (&[3, 3, 3][..], true),
+            (&[5, 3, 2][..], false),
+            (&[3, 5, 2][..], false),
+            (&[3, 4][..], false),
+            (&[0, 3][..], false),
+            (&[3, 0, 2][..], false),
+            (&[3, 0][..], false),
+            (&[0][..], false),
+        ] {
+            assert_eq!(
+                has_uniform_row_groups(&synthetic(lens)),
+                expected,
+                "{lens:?}"
+            );
+        }
+    }
+
+    #[test]
     fn test_selected_proven_offsets_stay_in_selection() {
         let rows: RoaringBitmap = [10, 11, 13, 15, 17].into_iter().collect();
         // Row group of 8 rows at file offset 10; the selection ends at row 6,
@@ -6680,8 +7535,7 @@ mod tests {
             ]
         );
 
-        // Sized by a larger first row group, min-max pruning sees two row
-        // groups, so the reader selects without it.
+        // File offsets must use the true group boundaries when the first is larger.
         let parquet_meta = parquet_meta_with_row_groups(&[5, 3, 2]);
         assert!(!has_uniform_row_groups(&parquet_meta));
         let selection = exact_row_selection(&RoaringBitmap::from_iter([9]), &parquet_meta);

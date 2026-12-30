@@ -14,7 +14,7 @@
 
 use datatypes::extension::json::JSON2_REMAINDER_FIELD_NAME;
 use datatypes::json::JSON2_MAX_STRUCTURED_DEPTH;
-use datatypes::schema::FulltextOptions;
+use datatypes::schema::{FulltextOptions, SkippingIndexOptions};
 use snafu::{ResultExt, ensure};
 use sqlparser::ast::{DataType, ExactNumberInfo, ObjectName};
 use sqlparser::dialect::keywords::Keyword;
@@ -26,7 +26,7 @@ use crate::dialect::GreptimeDbDialect;
 use crate::error::{InvalidSqlSnafu, Result, SyntaxSnafu};
 use crate::parsers::create_parser::{INVERTED, SKIPPING};
 use crate::statements::OptionMap;
-use crate::statements::create::{Json2Options, JsonTypeHint};
+use crate::statements::create::{ColumnExtensions, Json2Options, JsonTypeHint};
 
 const JSON2_TYPE_NAME: &str = "JSON2";
 const MAX_AUTO_EXPANDED_PATHS: &str = "max_auto_expanded_paths";
@@ -52,7 +52,7 @@ pub fn parse_json2_type_hint_path(path: &str) -> Result<Vec<String>> {
 
 pub(crate) fn parse_json2_type_and_options(
     parser: &mut Parser<'_>,
-) -> Result<Option<(DataType, Option<Json2Options>)>> {
+) -> Result<Option<(DataType, ColumnExtensions)>> {
     let token = parser.peek_token();
     let Token::Word(word) = &token.token else {
         return Ok(None);
@@ -64,22 +64,32 @@ pub(crate) fn parse_json2_type_and_options(
 
     parser.next_token();
     let data_type = DataType::Custom(ObjectName::from(vec![Ident::new(JSON2_TYPE_NAME)]), vec![]);
-    let options = if parser.consume_token(&Token::LParen) {
+    let (options, path_index_options) = if parser.consume_token(&Token::LParen) {
         parse_json2_options(parser)?
     } else {
-        None
+        (None, None)
     };
 
-    Ok(Some((data_type, options)))
+    Ok(Some((
+        data_type,
+        ColumnExtensions {
+            json2_options: options,
+            path_index_options,
+            ..Default::default()
+        },
+    )))
 }
 
-fn parse_json2_options(parser: &mut Parser<'_>) -> Result<Option<Json2Options>> {
+fn parse_json2_options(
+    parser: &mut Parser<'_>,
+) -> Result<(Option<Json2Options>, Option<SkippingIndexOptions>)> {
     if parser.consume_token(&Token::RParen) {
-        return Ok(None);
+        return Ok((None, None));
     }
 
     let mut max_auto_expanded_paths = None;
     let mut type_hints = Vec::new();
+    let mut path_index_options = None;
     loop {
         let token = parser.peek_token();
         let is_max_auto_expanded_paths = matches!(
@@ -88,7 +98,57 @@ fn parse_json2_options(parser: &mut Parser<'_>) -> Result<Option<Json2Options>> 
                 if word.quote_style.is_none()
                     && word.value.eq_ignore_ascii_case(MAX_AUTO_EXPANDED_PATHS)
         );
-        if is_max_auto_expanded_paths {
+        let is_paths_index = matches!(
+            (&token.token, &parser.peek_nth_token(1).token),
+            (Token::Word(paths), Token::Word(index))
+                if paths.quote_style.is_none()
+                    && paths.value.eq_ignore_ascii_case("PATHS")
+                    && index.quote_style.is_none()
+                    && index.value.eq_ignore_ascii_case("INDEX")
+        );
+        if is_paths_index {
+            ensure!(
+                path_index_options.is_none(),
+                InvalidSqlSnafu {
+                    msg: "duplicated PATHS INDEX option",
+                }
+            );
+            parser.next_token();
+            parser.next_token();
+            let mut granularity = None;
+            for option in parser.parse_options(Keyword::WITH).context(SyntaxSnafu)? {
+                let (key, value) = crate::util::parse_option_string(option)?;
+                ensure!(
+                    key == "granularity",
+                    InvalidSqlSnafu {
+                        msg: format!("invalid PATHS INDEX option: {key}"),
+                    }
+                );
+                ensure!(
+                    granularity.is_none(),
+                    InvalidSqlSnafu {
+                        msg: "duplicated PATHS INDEX option: granularity",
+                    }
+                );
+                granularity = Some(
+                    value
+                        .as_string()
+                        .and_then(|v| v.parse::<u32>().ok())
+                        .filter(|&v| v > 0)
+                        .ok_or_else(|| {
+                            InvalidSqlSnafu {
+                                msg: "PATHS INDEX granularity must be a positive integer",
+                            }
+                            .build()
+                        })?,
+                );
+            }
+            let mut options = SkippingIndexOptions::default();
+            if let Some(granularity) = granularity {
+                options.granularity = granularity;
+            }
+            path_index_options = Some(options);
+        } else if is_max_auto_expanded_paths {
             parser.next_token();
             ensure!(
                 max_auto_expanded_paths.is_none(),
@@ -131,10 +191,12 @@ fn parse_json2_options(parser: &mut Parser<'_>) -> Result<Option<Json2Options>> 
         }
     }
 
-    Ok(Some(Json2Options {
-        max_auto_expanded_paths,
-        type_hints,
-    }))
+    let options =
+        (max_auto_expanded_paths.is_some() || !type_hints.is_empty()).then_some(Json2Options {
+            max_auto_expanded_paths,
+            type_hints,
+        });
+    Ok((options, path_index_options))
 }
 
 fn parse_json2_type_hint(parser: &mut Parser<'_>) -> Result<JsonTypeHint> {

@@ -36,6 +36,7 @@ use crate::cache::index::bloom_filter_index::BloomFilterIndexCacheRef;
 use crate::error::{ColumnNotFoundSnafu, ConvertValueSnafu, EncodeSnafu, Result};
 use crate::sst::index::bloom_filter::applier::BloomFilterIndexApplier;
 use crate::sst::index::column::{json_index_target, skipping_target_data_type};
+use crate::sst::index::json_path::PathCondition;
 use crate::sst::index::puffin_manager::PuffinManagerFactory;
 
 pub struct BloomFilterIndexApplierBuilder<'a> {
@@ -49,6 +50,7 @@ pub struct BloomFilterIndexApplierBuilder<'a> {
     puffin_metadata_cache: Option<PuffinMetadataCacheRef>,
     bloom_filter_index_cache: Option<BloomFilterIndexCacheRef>,
     predicates: BTreeMap<IndexTarget, Vec<InListPredicate>>,
+    path_condition: Option<PathCondition>,
 }
 
 impl<'a> BloomFilterIndexApplierBuilder<'a> {
@@ -70,6 +72,7 @@ impl<'a> BloomFilterIndexApplierBuilder<'a> {
             puffin_metadata_cache: None,
             bloom_filter_index_cache: None,
             predicates: BTreeMap::default(),
+            path_condition: None,
         }
     }
 
@@ -99,17 +102,34 @@ impl<'a> BloomFilterIndexApplierBuilder<'a> {
         self
     }
 
+    pub(crate) fn with_path_condition(mut self, condition: Option<PathCondition>) -> Self {
+        self.path_condition = condition;
+        self
+    }
+
     /// Builds the applier with given filter expressions
     pub fn build(mut self, exprs: &[Expr]) -> Result<Option<BloomFilterIndexApplier>> {
         for expr in exprs {
             self.traverse_and_collect(expr);
         }
 
-        if self.predicates.is_empty() {
+        if self.predicates.is_empty() && self.path_condition.is_none() {
             return Ok(None);
         }
 
         let expected_predicate_target_types = self.expected_predicate_target_types();
+        let path_columns = if self.path_condition.is_some() {
+            self.metadata
+                .field_columns()
+                .filter(|col| {
+                    col.column_schema.data_type.is_json2()
+                        && matches!(col.column_schema.path_index_options(), Ok(Some(_)))
+                })
+                .map(|col| (col.column_schema.name.clone(), col.column_id))
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
         let applier = BloomFilterIndexApplier::new(
             self.table_dir,
             self.path_type,
@@ -120,7 +140,8 @@ impl<'a> BloomFilterIndexApplierBuilder<'a> {
         )
         .with_file_cache(self.file_cache, self.download_on_miss)
         .with_puffin_metadata_cache(self.puffin_metadata_cache)
-        .with_bloom_filter_cache(self.bloom_filter_index_cache);
+        .with_bloom_filter_cache(self.bloom_filter_index_cache)
+        .with_path_condition(self.path_condition, path_columns);
 
         Ok(Some(applier))
     }
