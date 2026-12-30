@@ -582,8 +582,9 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Failed to read parquet file metadata"))]
+    #[snafu(display("Failed to read parquet file metadata in path: {}", path))]
     ReadParquetMetadata {
+        path: String,
         #[snafu(source)]
         error: parquet::errors::ParquetError,
         #[snafu(implicit)]
@@ -1176,9 +1177,14 @@ impl ErrorExt for Error {
             | Error::SplitDelete { source, .. }
             | Error::FindRegionLeader { source, .. } => source.status_code(),
             Error::UnrecognizedTableOption { .. } => StatusCode::InvalidArguments,
-            Error::ReadObject { .. }
-            | Error::ReadParquetMetadata { .. }
-            | Error::ReadOrc { .. } => StatusCode::StorageUnavailable,
+            Error::ReadObject { .. } | Error::ReadOrc { .. } => StatusCode::StorageUnavailable,
+            Error::ReadParquetMetadata { error, .. } => {
+                if parquet_metadata_io_retry_hint(error).is_some() {
+                    StatusCode::StorageUnavailable
+                } else {
+                    StatusCode::InvalidArguments
+                }
+            }
             Error::ListObjects { source, .. } | Error::BuildBackend { source, .. } => {
                 source.status_code()
             }
@@ -1238,9 +1244,10 @@ impl ErrorExt for Error {
     fn retry_hint(&self) -> RetryHint {
         match self {
             Error::ReadObject { error, .. } => retry_hint_from_opendal_error(error),
-            Error::ReadParquetMetadata { .. }
-            | Error::TableUnavailable { .. }
-            | Error::WriteRejected { .. } => RetryHint::Retryable,
+            Error::ReadParquetMetadata { error, .. } => {
+                parquet_metadata_io_retry_hint(error).unwrap_or(RetryHint::NonRetryable)
+            }
+            Error::TableUnavailable { .. } | Error::WriteRejected { .. } => RetryHint::Retryable,
             Error::InvalidateTableCache { source, .. }
             | Error::ExecuteDdl { source, .. }
             | Error::RequestInserts { source, .. }
@@ -1306,6 +1313,33 @@ impl ErrorExt for Error {
     }
 }
 
+fn parquet_metadata_io_retry_hint(error: &parquet::errors::ParquetError) -> Option<RetryHint> {
+    let parquet::errors::ParquetError::External(inner) = error else {
+        return None;
+    };
+    if let Some(err) = inner.downcast_ref::<object_store::Error>() {
+        return Some(retry_hint_from_opendal_error(err));
+    }
+    if let Some(io_err) = inner.downcast_ref::<std::io::Error>() {
+        if let Some(err) = io_err
+            .get_ref()
+            .and_then(|err| err.downcast_ref::<object_store::Error>())
+        {
+            return Some(retry_hint_from_opendal_error(err));
+        }
+        if matches!(
+            io_err.kind(),
+            std::io::ErrorKind::InvalidInput
+                | std::io::ErrorKind::InvalidData
+                | std::io::ErrorKind::UnexpectedEof
+        ) {
+            return None;
+        }
+        return Some(common_error::ext::retry_hint_from_io_error(io_err));
+    }
+    None
+}
+
 fn admin_external_error(error: &DataFusionError) -> Option<&BoxedError> {
     match error {
         DataFusionError::External(error) => error.downcast_ref::<BoxedError>(),
@@ -1337,5 +1371,89 @@ mod tests {
 
         assert_eq!(StatusCode::TableUnavailable, error.status_code());
         assert_eq!(RetryHint::Retryable, error.retry_hint());
+    }
+
+    #[test]
+    fn read_parquet_metadata_classifies_invalid_vs_io_errors() {
+        let invalid = Error::ReadParquetMetadata {
+            path: "bad.parquet".to_string(),
+            error: parquet::errors::ParquetError::General("corrupt footer".to_string()),
+            location: snafu::location!(),
+        };
+        assert!(invalid.to_string().contains("bad.parquet"));
+        assert_eq!(StatusCode::InvalidArguments, invalid.status_code());
+        assert_eq!(RetryHint::NonRetryable, invalid.retry_hint());
+
+        let io_err = Error::ReadParquetMetadata {
+            path: "remote.parquet".to_string(),
+            error: parquet::errors::ParquetError::External(Box::new(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timeout",
+            ))),
+            location: snafu::location!(),
+        };
+        assert!(io_err.to_string().contains("remote.parquet"));
+        assert_eq!(StatusCode::StorageUnavailable, io_err.status_code());
+        assert_eq!(RetryHint::Retryable, io_err.retry_hint());
+
+        for kind in [
+            std::io::ErrorKind::InvalidInput,
+            std::io::ErrorKind::InvalidData,
+            std::io::ErrorKind::UnexpectedEof,
+        ] {
+            let bad_shape = Error::ReadParquetMetadata {
+                path: "short.parquet".to_string(),
+                error: parquet::errors::ParquetError::External(Box::new(std::io::Error::new(
+                    kind,
+                    "bad parquet",
+                ))),
+                location: snafu::location!(),
+            };
+            assert_eq!(StatusCode::InvalidArguments, bad_shape.status_code());
+            assert_eq!(RetryHint::NonRetryable, bad_shape.retry_hint());
+        }
+
+        let perm = Error::ReadParquetMetadata {
+            path: "denied.parquet".to_string(),
+            error: parquet::errors::ParquetError::External(Box::new(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "denied",
+            ))),
+            location: snafu::location!(),
+        };
+        assert_eq!(StatusCode::StorageUnavailable, perm.status_code());
+        assert_eq!(RetryHint::NonRetryable, perm.retry_hint());
+
+        let opendal_tmp = Error::ReadParquetMetadata {
+            path: "tmp.parquet".to_string(),
+            error: parquet::errors::ParquetError::External(Box::new(
+                object_store::Error::new(object_store::ErrorKind::Unexpected, "transient")
+                    .set_temporary(),
+            )),
+            location: snafu::location!(),
+        };
+        assert_eq!(StatusCode::StorageUnavailable, opendal_tmp.status_code());
+        assert_eq!(RetryHint::Retryable, opendal_tmp.retry_hint());
+
+        let wrapped_perm = Error::ReadParquetMetadata {
+            path: "missing.parquet".to_string(),
+            error: parquet::errors::ParquetError::External(Box::new(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                object_store::Error::new(object_store::ErrorKind::NotFound, "missing"),
+            ))),
+            location: snafu::location!(),
+        };
+        assert_eq!(StatusCode::StorageUnavailable, wrapped_perm.status_code());
+        assert_eq!(RetryHint::NonRetryable, wrapped_perm.retry_hint());
+
+        let non_io_ext = Error::ReadParquetMetadata {
+            path: "utf8.parquet".to_string(),
+            error: parquet::errors::ParquetError::External(Box::new(
+                std::str::from_utf8(&[0xff]).unwrap_err(),
+            )),
+            location: snafu::location!(),
+        };
+        assert_eq!(StatusCode::InvalidArguments, non_io_ext.status_code());
+        assert_eq!(RetryHint::NonRetryable, non_io_ext.retry_hint());
     }
 }

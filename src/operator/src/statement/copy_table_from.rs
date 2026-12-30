@@ -220,7 +220,7 @@ impl StatementExecutor {
                     .compat();
                 let metadata = ArrowReaderMetadata::load_async(&mut reader, Default::default())
                     .await
-                    .context(error::ReadParquetMetadataSnafu)?;
+                    .context(error::ReadParquetMetadataSnafu { path: &path })?;
 
                 Ok(FileMetadata::Parquet {
                     schema: metadata.schema().clone(),
@@ -449,6 +449,7 @@ impl StatementExecutor {
         R: datafusion::parquet::arrow::async_reader::AsyncFileReader + Send + Unpin + 'static,
     >(
         &self,
+        path: &str,
         reader: R,
         table: table::TableRef,
         expected_rows: u64,
@@ -458,7 +459,7 @@ impl StatementExecutor {
     ) -> Result<()> {
         let builder = tokio::select! {
             _ = cancellation.cancelled() => return error::PackedImportCancelledSnafu.fail(),
-            result = ParquetRecordBatchStreamBuilder::new(reader) => result.context(error::ReadParquetMetadataSnafu)?,
+            result = ParquetRecordBatchStreamBuilder::new(reader) => result.context(error::ReadParquetMetadataSnafu { path })?,
         };
         let table_schema = table.schema().arrow_schema().clone();
         let (file_projection, table_projection, _) =
@@ -2122,5 +2123,43 @@ mod tests {
             reader_schema.field(2).data_type(),
             table_schema.field(2).data_type()
         );
+    }
+
+    #[tokio::test]
+    async fn test_collect_metadata_rejects_non_parquet_file() {
+        use common_error::ext::{ErrorExt, RetryHint};
+        use common_error::status_code::StatusCode;
+        use object_store::ObjectStore;
+        use object_store::services::Fs;
+
+        use crate::statement::ddl::tests::database_ddl_fixture;
+
+        let dir = common_test_util::temp_dir::create_temp_dir("test_invalid_parquet");
+        let builder = Fs::default().root(dir.path().to_str().unwrap());
+        let object_store = ObjectStore::new(builder).unwrap();
+
+        let (executor, _, _) = database_ddl_fixture().await;
+        let cases: &[(&str, &[u8])] = &[
+            ("not_parquet.parquet", b"a,b\n1,2\n"),
+            ("empty.parquet", b""),
+            ("short.parquet", b"a,b\n"),
+            ("bad_footer.parquet", b"0000\x99\x00\x00\x00PAR1"),
+        ];
+        for (name, bytes) in cases {
+            object_store.write(name, bytes.to_vec()).await.unwrap();
+            let err = executor
+                .collect_metadata(
+                    &object_store,
+                    Format::Parquet(Default::default()),
+                    (*name).to_string(),
+                )
+                .await
+                .err()
+                .expect("non-parquet file must fail");
+
+            assert!(err.to_string().contains(name), "{name}: {err}");
+            assert_eq!(err.status_code(), StatusCode::InvalidArguments, "{name}");
+            assert_eq!(err.retry_hint(), RetryHint::NonRetryable, "{name}");
+        }
     }
 }

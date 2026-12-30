@@ -197,8 +197,9 @@ impl StatementExecutor {
                             entry.offset,
                             entry.length,
                         )
-                        .context(error::ReadParquetMetadataSnafu)?;
+                        .context(error::ReadParquetMetadataSnafu { path: &object.path })?;
                         self.copy_indexed_parquet(
+                            &object.path,
                             reader,
                             table,
                             entry.row_count,
@@ -223,6 +224,7 @@ impl StatementExecutor {
                             .context(error::ReadObjectSnafu { path: &object.path })?
                             .compat();
                         self.copy_indexed_parquet(
+                            &object.path,
                             reader,
                             table,
                             entry.row_count,
