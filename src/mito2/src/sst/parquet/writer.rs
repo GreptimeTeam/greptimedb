@@ -69,10 +69,10 @@ use crate::sst::parquet::format::{PrimaryKeyArray, PrimaryKeyWriteFormat};
 use crate::sst::parquet::metadata::deduped_sst_marker;
 use crate::sst::parquet::parallel_writer::ParallelArrowWriter;
 use crate::sst::parquet::{
-    COLUMN_INDEX_TRUNCATE_LENGTH, PARQUET_METADATA_KEY, RowGroupValueBytes, SstInfo, WriteOptions,
-    apply_column_compression, apply_float_field_encoding, apply_internal_column_encoding,
-    large_value_fields, max_row_group_decoded_size, max_row_group_uncompressed_size,
-    skip_statistics,
+    COLUMN_INDEX_TRUNCATE_LENGTH, Json2NanFree, PARQUET_METADATA_KEY, RowGroupValueBytes, SstInfo,
+    WriteOptions, apply_column_compression, apply_float_field_encoding,
+    apply_internal_column_encoding, large_value_fields, max_row_group_decoded_size,
+    max_row_group_uncompressed_size, skip_statistics,
 };
 use crate::sst::upload::{self, UploadError};
 use crate::sst::{
@@ -245,6 +245,8 @@ pub struct ParquetWriter<'a, F: WriterFactory, I: IndexerBuilder, P: FilePathPro
     large_value_columns: Vec<String>,
     /// Decoded value bytes per row group of the current file.
     row_group_value_bytes: Option<RowGroupValueBytes>,
+    /// Optional NaN-free evidence for the JSON2 V2 paths of the current file.
+    json2_nan_free: Option<Json2NanFree>,
     /// Authorization of a bypass to the shared cache, when the caller has one.
     #[cfg(feature = "enterprise")]
     remote_write: Option<Arc<RemoteWriteContext>>,
@@ -460,6 +462,7 @@ where
             cancellation: None,
             large_value_columns: Vec::new(),
             row_group_value_bytes: None,
+            json2_nan_free: None,
             #[cfg(feature = "enterprise")]
             remote_write: None,
             #[cfg(feature = "enterprise")]
@@ -547,6 +550,13 @@ where
                 .unwrap_or_default()
             {
                 writer.append_key_value_metadata(kv);
+            }
+            if let Some(evidence) = self
+                .json2_nan_free
+                .take()
+                .and_then(|tracker| tracker.into_key_value(writer.flushed_row_groups()))
+            {
+                writer.append_key_value_metadata(evidence);
             }
             if let Some(marker) = deduped_sst_marker(dedup_mode, writer.flushed_row_groups()) {
                 writer.append_key_value_metadata(marker);
@@ -777,6 +787,9 @@ where
             if let Some(value_bytes) = &mut self.row_group_value_bytes {
                 value_bytes.update(&arrow_batch);
             }
+            if let Some(nan_free) = &mut self.json2_nan_free {
+                nan_free.update(&arrow_batch);
+            }
             self.metrics.write_batch += start.elapsed();
 
             self.check_cancelled()?;
@@ -811,6 +824,7 @@ where
 
     /// Joins encoders before dropping the writer and deleting its failed output.
     async fn abort_current_file(&mut self) {
+        self.json2_nan_free = None;
         #[cfg(feature = "enterprise")]
         if let Some(bypass) = self.bypass.take() {
             bypass.abandon();
@@ -856,6 +870,7 @@ where
             let props_builder =
                 skip_statistics(props_builder, &mem::take(&mut self.large_value_columns));
             self.row_group_value_bytes = Some(RowGroupValueBytes::new(opts.row_group_size));
+            self.json2_nan_free = Json2NanFree::new(schema, opts.row_group_size);
             let props_builder = apply_float_field_encoding(
                 props_builder,
                 &self.metadata,
@@ -1102,8 +1117,19 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use std::time::Duration;
 
+    use api::v1::SemanticType;
     use common_base::readable_size::ReadableSize;
     use common_runtime::runtime::{BuilderBuild, RuntimeTrait};
+    use datatypes::arrow::array::{Array, Float32Array, Float64Array, StructArray};
+    use datatypes::arrow::buffer::NullBuffer;
+    use datatypes::arrow::datatypes::{Field, Fields, Schema};
+    use datatypes::extension::json::{
+        JSON2_REMAINDER_FIELD_NAME, Json2ExtensionType, JsonMetadata,
+    };
+    use datatypes::json::JsonSettings;
+    use datatypes::prelude::ConcreteDataType;
+    use datatypes::types::json_type::JsonNativeType;
+    use datatypes::vectors::json::variant::variant_field;
     use object_store::layers::mock::{
         Metadata, MockLayerBuilder, ObservedWriter, WriterObservations, oio,
     };
@@ -1111,7 +1137,11 @@ mod tests {
     use object_store::{Buffer, Error as ObjectStoreError, ErrorKind, Result as ObjectStoreResult};
     use parquet::arrow::ArrowWriter;
     use parquet::errors::ParquetError;
+    use parquet::file::metadata::ParquetMetaDataReader;
+    use parquet::variant::{VariantArrayBuilder, VariantBuilderExt};
+    use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder};
     use store_api::region_request::PathType;
+    use store_api::storage::ColumnSchema;
     use tokio::sync::oneshot;
     use tokio::time::timeout;
 
@@ -1125,6 +1155,7 @@ mod tests {
     use crate::cache::test_util::{InMemoryRemoteCache, finished_size};
     use crate::compaction::memory_manager::new_compaction_memory_manager;
     use crate::sst::FormatType;
+    use crate::sst::parquet::JSON2_NAN_FREE_KEY;
     use crate::sst::parquet::tests::NoopIndexBuilder;
     use crate::test_util::TestEnv;
     #[cfg(feature = "enterprise")]
@@ -1132,6 +1163,457 @@ mod tests {
         build_test_binary_test_region_metadata, new_record_batch_with_binary_values,
     };
     use crate::test_util::sst_util::{new_record_batch_by_range, sst_region_metadata};
+
+    fn nan_test_metadata() -> RegionMetadataRef {
+        let original = sst_region_metadata();
+        let mut builder = RegionMetadataBuilder::new(original.region_id);
+        for mut column in original.column_metadatas {
+            if column.column_schema.name == "field_0" {
+                let mut json = ColumnSchema::new(
+                    "field_0",
+                    ConcreteDataType::json2(JsonNativeType::object()),
+                    true,
+                );
+                json.with_extension_type(&Json2ExtensionType::new(Arc::new(JsonMetadata::new(
+                    JsonSettings::default(),
+                ))));
+                column.column_schema = json;
+            }
+            builder.push_column_metadata(column);
+        }
+        builder.push_column_metadata(ColumnMetadata {
+            column_schema: ColumnSchema::new(
+                "ordinary",
+                ConcreteDataType::float64_datatype(),
+                true,
+            ),
+            semantic_type: SemanticType::Field,
+            column_id: 4,
+        });
+        builder.primary_key(original.primary_key);
+        Arc::new(builder.build().unwrap())
+    }
+
+    fn nan_test_batch(
+        metadata: &RegionMetadataRef,
+        tags: &[&str],
+        start: usize,
+        floats: &[f64],
+        nested: &[f32],
+    ) -> RecordBatch {
+        assert_eq!(floats.len(), nested.len());
+        let rows = floats.len();
+        let base = new_record_batch_by_range(tags, start, start + rows);
+        let nested_field = Arc::new(Field::new("deep", DataType::Float32, true));
+        let nested_array = StructArray::new(
+            Fields::from(vec![nested_field]),
+            vec![Arc::new(Float32Array::from(nested.to_vec()))],
+            Some(NullBuffer::from(
+                (0..rows).map(|i| start + i != 4).collect::<Vec<_>>(),
+            )),
+        );
+        // A NaN inside the remainder is not a materialized object path.
+        let mut remainder_builder = VariantArrayBuilder::new(rows);
+        for _ in 0..rows {
+            remainder_builder.append_value(f64::NAN);
+        }
+        let remainder = ArrayRef::from(remainder_builder.build());
+        let fields = Fields::from(vec![
+            Arc::new(variant_field(JSON2_REMAINDER_FIELD_NAME, true)),
+            Arc::new(Field::new("direct", DataType::Float64, true)),
+            Arc::new(Field::new("nested", nested_array.data_type().clone(), true)),
+        ]);
+        let json: ArrayRef = Arc::new(StructArray::new(
+            fields,
+            vec![
+                remainder,
+                Arc::new(Float64Array::from(floats.to_vec())),
+                Arc::new(nested_array),
+            ],
+            None,
+        ));
+        let mut options = FlatSchemaOptions::default();
+        options
+            .concretized_json_types
+            .insert("field_0".to_string(), json.data_type().clone());
+        let schema = crate::sst::to_flat_sst_arrow_schema(metadata, &options);
+        let mut columns = base.columns().to_vec();
+        columns[2] = json;
+        // NaNs in ordinary columns must not affect JSON2 evidence.
+        columns.insert(3, Arc::new(Float64Array::from(vec![f64::NAN; rows])));
+        RecordBatch::try_new(schema, columns).unwrap()
+    }
+
+    fn nan_evidence(metadata: &ParquetMetaData) -> Option<&str> {
+        metadata
+            .file_metadata()
+            .key_value_metadata()?
+            .iter()
+            .find(|kv| kv.key == JSON2_NAN_FREE_KEY)?
+            .value
+            .as_deref()
+    }
+
+    #[test]
+    fn test_bulk_encode_record_batch_iter_json2_nan_evidence() {
+        let metadata = nan_test_metadata();
+        let batch = nan_test_batch(
+            &metadata,
+            &["a", "a"],
+            0,
+            &[0.0, 1.0, f64::NAN, 3.0, 4.0],
+            &[0.0; 5],
+        );
+        let batches = [batch.slice(0, 2), batch.slice(2, 2), batch.slice(4, 1)];
+        let encoded = crate::memtable::BulkPartEncoder::new(metadata, 3)
+            .unwrap()
+            .encode_record_batch_iter(
+                Box::new(batches.into_iter().map(Ok)),
+                batch.schema(),
+                0,
+                4,
+                1000..=1000,
+                &mut Default::default(),
+            )
+            .unwrap()
+            .unwrap();
+        let footer = ParquetMetaDataReader::new()
+            .parse_and_finish(encoded.data().unwrap())
+            .unwrap();
+        assert_eq!(
+            footer
+                .row_groups()
+                .iter()
+                .map(|group| group.num_rows())
+                .collect::<Vec<_>>(),
+            [3, 2]
+        );
+        assert_eq!(nan_evidence(&footer), Some("01"));
+        assert_eq!(
+            footer
+                .file_metadata()
+                .key_value_metadata()
+                .unwrap()
+                .iter()
+                .filter(|kv| kv.key == JSON2_NAN_FREE_KEY)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn test_bulk_json2_nan_evidence_requires_output_schema() {
+        let metadata = nan_test_metadata();
+        let batch = nan_test_batch(&metadata, &["a", "a"], 0, &[0.0; 2], &[0.0; 2]);
+        let mut fields = batch.schema_ref().fields().to_vec();
+        fields[2] = Arc::new(fields[2].as_ref().clone().with_extension_type(
+            Json2ExtensionType::new(Arc::new(JsonMetadata::new_v1(JsonSettings::default()))),
+        ));
+        let legacy = RecordBatch::try_new(
+            Arc::new(Schema::new_with_metadata(
+                fields,
+                batch.schema_ref().metadata().clone(),
+            )),
+            batch.columns().to_vec(),
+        )
+        .unwrap();
+        for (schema, batches) in [
+            (batch.schema(), [legacy.slice(0, 1), batch.slice(1, 1)]),
+            (legacy.schema(), [batch.slice(0, 1), legacy.slice(1, 1)]),
+        ] {
+            let encoded = crate::memtable::BulkPartEncoder::new(metadata.clone(), 2)
+                .unwrap()
+                .encode_record_batch_iter(
+                    Box::new(batches.into_iter().map(Ok)),
+                    schema,
+                    0,
+                    1,
+                    1000..=1000,
+                    &mut Default::default(),
+                )
+                .unwrap()
+                .unwrap();
+            let footer = ParquetMetaDataReader::new()
+                .parse_and_finish(encoded.data().unwrap())
+                .unwrap();
+            assert_eq!(footer.row_group(0).num_rows(), 2);
+            assert_eq!(nan_evidence(&footer), None);
+        }
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_json2_nan_evidence_writer(#[values(1, 2)] parallelism: usize) {
+        let metadata = nan_test_metadata();
+        let floats = [
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -f64::NAN,
+            3.0,
+            4.0,
+            5.0,
+            6.0,
+            f64::NAN,
+            8.0,
+            9.0,
+        ];
+        let nested = [1.0, 2.0, 3.0, 4.0, f32::NAN, 6.0, 7.0, 8.0, 9.0, 10.0];
+        let full = nan_test_batch(&metadata, &["a", "a"], 0, &floats, &nested);
+        // The first boundary cuts across batches; the first group contains only infinities.
+        let batches = vec![full.slice(0, 1), full.slice(1, 4), full.slice(5, 5)];
+        let store = ObjectStore::new(Memory::default()).unwrap();
+        let paths = RegionFilePathFactory::new(String::new(), PathType::Bare);
+        let mut metrics = Metrics::new(WriteType::Compaction);
+        let mut writer = ParquetWriter::new_with_object_store(
+            store.clone(),
+            metadata.clone(),
+            IndexConfig::default(),
+            NoopIndexBuilder,
+            paths.clone(),
+            &mut metrics,
+        )
+        .await;
+        let source = FlatSource::new_iter(full.schema(), Box::new(batches.into_iter().map(Ok)));
+        let opts = WriteOptions {
+            row_group_size: 2,
+            encode_parallelism: parallelism,
+            ..Default::default()
+        };
+        let ssts = writer.write_all_flat(source, None, &opts).await.unwrap();
+        assert_eq!(ssts.len(), 1);
+        let path =
+            paths.build_sst_file_path(RegionFileId::new(metadata.region_id, ssts[0].file_id));
+        let bytes = store.read(&path).await.unwrap().to_bytes();
+        let footer = ParquetMetaDataReader::new()
+            .parse_and_finish(&bytes)
+            .unwrap();
+        assert_eq!(footer.num_row_groups(), 5);
+        assert!(
+            footer
+                .row_groups()
+                .iter()
+                .all(|group| group.num_rows() == 2)
+        );
+        assert_eq!(nan_evidence(&footer), Some("10001"));
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_no_json2_nan_evidence_for_ordinary_fields(#[values(1, 2)] parallelism: usize) {
+        let batch = new_record_batch_by_range(&["a", "a"], 0, 3);
+        let metadata = Arc::new(sst_region_metadata());
+        let store = ObjectStore::new(Memory::default()).unwrap();
+        let paths = RegionFilePathFactory::new(String::new(), PathType::Bare);
+        let mut metrics = Metrics::new(WriteType::Compaction);
+        let mut writer = ParquetWriter::new_with_object_store(
+            store.clone(),
+            metadata.clone(),
+            IndexConfig::default(),
+            NoopIndexBuilder,
+            paths.clone(),
+            &mut metrics,
+        )
+        .await;
+        let source = FlatSource::new_iter(batch.schema(), Box::new([Ok(batch)].into_iter()));
+        let opts = WriteOptions {
+            row_group_size: 2,
+            encode_parallelism: parallelism,
+            ..Default::default()
+        };
+        let ssts = writer.write_all_flat(source, None, &opts).await.unwrap();
+        assert_eq!(ssts.len(), 1);
+        let path =
+            paths.build_sst_file_path(RegionFileId::new(metadata.region_id, ssts[0].file_id));
+        let bytes = store.read(&path).await.unwrap().to_bytes();
+        let footer = ParquetMetaDataReader::new()
+            .parse_and_finish(&bytes)
+            .unwrap();
+        assert_eq!(nan_evidence(&footer), None);
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_json2_nan_evidence_resets_on_rollover(#[values(1, 2)] parallelism: usize) {
+        use rand::rngs::StdRng;
+        use rand::{RngCore, SeedableRng};
+
+        const ROW_GROUP_ROWS: usize = 4096;
+        let metadata = nan_test_metadata();
+        let mut rng = StdRng::seed_from_u64(42);
+        // Low-compressibility finite values make the first group exceed Parquet's
+        // buffered writer, so the size limit is observed before the series changes.
+        let mut first_floats: Vec<_> = (0..2 * ROW_GROUP_ROWS)
+            .map(|_| {
+                f64::from_bits(0x3ff0_0000_0000_0000 | (rng.next_u64() & 0x000f_ffff_ffff_ffff))
+            })
+            .collect();
+        first_floats[0] = -f64::NAN;
+        let batches = vec![
+            // Two full groups let the parallel encoder upload the first one.
+            nan_test_batch(
+                &metadata,
+                &["a", "a"],
+                0,
+                &first_floats,
+                &vec![0.0; 2 * ROW_GROUP_ROWS],
+            ),
+            nan_test_batch(&metadata, &["a", "a"], 2 * ROW_GROUP_ROWS, &[3.0], &[0.0]),
+            nan_test_batch(
+                &metadata,
+                &["b", "b"],
+                2 * ROW_GROUP_ROWS + 1,
+                &vec![1.0; ROW_GROUP_ROWS + 1],
+                &vec![0.0; ROW_GROUP_ROWS + 1],
+            ),
+        ];
+        let store = ObjectStore::new(Memory::default()).unwrap();
+        let paths = RegionFilePathFactory::new(String::new(), PathType::Bare);
+        let mut metrics = Metrics::new(WriteType::Compaction);
+        let mut writer = ParquetWriter::new_with_object_store(
+            store.clone(),
+            metadata.clone(),
+            IndexConfig::default(),
+            NoopIndexBuilder,
+            paths.clone(),
+            &mut metrics,
+        )
+        .await;
+        let source =
+            FlatSource::new_iter(batches[0].schema(), Box::new(batches.into_iter().map(Ok)));
+        let opts = WriteOptions {
+            row_group_size: ROW_GROUP_ROWS,
+            max_file_size: Some(1),
+            encode_parallelism: parallelism,
+            ..Default::default()
+        };
+        let ssts = writer.write_all_flat(source, None, &opts).await.unwrap();
+        assert_eq!(ssts.len(), 2);
+        assert_ne!(ssts[0].file_id, ssts[1].file_id);
+        for (index, (sst, (expected, rows))) in ssts
+            .iter()
+            .zip([
+                ("011", vec![ROW_GROUP_ROWS as i64, ROW_GROUP_ROWS as i64, 1]),
+                ("11", vec![ROW_GROUP_ROWS as i64, 1]),
+            ])
+            .enumerate()
+        {
+            let path =
+                paths.build_sst_file_path(RegionFileId::new(metadata.region_id, sst.file_id));
+            let bytes = store.read(&path).await.unwrap().to_bytes();
+            let footer = ParquetMetaDataReader::new()
+                .parse_and_finish(&bytes)
+                .unwrap();
+            if index == 0 {
+                assert!(footer.row_group(0).compressed_size() > 8 * 1024);
+            }
+            assert_eq!(
+                footer
+                    .row_groups()
+                    .iter()
+                    .map(|g| g.num_rows())
+                    .collect::<Vec<_>>(),
+                rows
+            );
+            assert_eq!(nan_evidence(&footer), Some(expected));
+        }
+    }
+
+    #[test]
+    fn test_json2_nan_evidence_requires_matching_row_groups() {
+        let metadata = nan_test_metadata();
+        let batch = nan_test_batch(&metadata, &["a", "a"], 0, &[0.0; 5], &[0.0; 5]);
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(3))
+            .build();
+        let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
+        let mut tracker = Json2NanFree::new(batch.schema_ref(), 3).unwrap();
+        // Same total rows and group count, but different boundaries ([3, 2] vs [2, 3]).
+        writer.write(&batch.slice(0, 2)).unwrap();
+        writer.flush().unwrap();
+        writer.write(&batch.slice(2, 3)).unwrap();
+        writer.flush().unwrap();
+        tracker.update(&batch);
+        assert_eq!(writer.flushed_row_groups().len(), 2);
+        assert!(
+            tracker
+                .into_key_value(writer.flushed_row_groups())
+                .is_none()
+        );
+
+        let mut tracker = Json2NanFree::new(batch.schema_ref(), 2).unwrap();
+        tracker.update(&batch);
+        assert!(
+            tracker
+                .into_key_value(writer.flushed_row_groups())
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn test_json2_nan_evidence_is_optional() {
+        let metadata = nan_test_metadata();
+        let batch = nan_test_batch(&metadata, &["a", "a"], 0, &[0.0; 2], &[0.0; 2]);
+        let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.flush().unwrap();
+        let groups = writer.flushed_row_groups();
+
+        let ordinary = new_record_batch_by_range(&["a", "a"], 0, 2);
+        assert!(Json2NanFree::new(ordinary.schema_ref(), 2).is_none());
+
+        let structs = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .unwrap();
+        let remainder_only: ArrayRef = Arc::new(StructArray::new(
+            Fields::from(vec![structs.fields()[0].clone()]),
+            vec![structs.column(0).clone()],
+            None,
+        ));
+        let mut fields = batch.schema().fields().to_vec();
+        fields[2] = Arc::new(
+            fields[2]
+                .as_ref()
+                .clone()
+                .with_data_type(remainder_only.data_type().clone()),
+        );
+        let mut columns = batch.columns().to_vec();
+        columns[2] = remainder_only;
+        let remainder_only = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
+        assert!(Json2NanFree::new(remainder_only.schema_ref(), 2).is_none());
+
+        let mut fields = batch.schema().fields().to_vec();
+        fields[2] = Arc::new(fields[2].as_ref().clone().with_data_type(DataType::Struct(
+            Fields::from(vec![
+                structs.fields()[0].clone(),
+                Arc::new(Field::new("integer", DataType::Int64, true)),
+            ]),
+        )));
+        assert!(Json2NanFree::new(&Arc::new(Schema::new(fields)), 2).is_none());
+
+        let mut fields = batch.schema().fields().to_vec();
+        let json = fields[2]
+            .as_ref()
+            .clone()
+            .with_extension_type(Json2ExtensionType::new(Arc::new(JsonMetadata::new_v1(
+                JsonSettings::default(),
+            ))));
+        fields[2] = Arc::new(json);
+        let legacy =
+            RecordBatch::try_new(Arc::new(Schema::new(fields)), batch.columns().to_vec()).unwrap();
+        assert!(Json2NanFree::new(legacy.schema_ref(), 2).is_none());
+
+        let mut tracker = Json2NanFree::new(batch.schema_ref(), 2).unwrap();
+        tracker.update(&batch.slice(0, 1));
+        tracker.update(&legacy.slice(1, 1));
+        assert!(tracker.into_key_value(groups).is_none());
+
+        // The first non-empty batch must match the output schema too.
+        let mut tracker = Json2NanFree::new(batch.schema_ref(), 2).unwrap();
+        tracker.update(&legacy);
+        assert!(tracker.into_key_value(groups).is_none());
+    }
 
     struct GatedObjectStoreWriter {
         inner: oio::Writer,

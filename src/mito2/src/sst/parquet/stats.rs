@@ -21,12 +21,17 @@ use std::sync::Arc;
 use api::v1::SemanticType;
 use datafusion_common::pruning::PruningStatistics;
 use datafusion_common::{Column, ScalarValue};
-use datatypes::arrow::array::{ArrayRef, BooleanArray, UInt64Array};
+use datatypes::arrow::array::{
+    ArrayRef, BooleanArray, Float32Array, Float64Array, UInt64Array, new_null_array,
+};
+use datatypes::arrow::datatypes::DataType as ArrowDataType;
 use datatypes::data_type::{ConcreteDataType, DataType};
-use parquet::file::metadata::RowGroupMetaData;
+use parquet::file::metadata::{KeyValue, ParquetMetaData, RowGroupMetaData};
+use parquet::file::statistics::Statistics;
 use store_api::metadata::RegionMetadataRef;
 use store_api::storage::ColumnId;
 
+use crate::sst::parquet::JSON2_NAN_FREE_KEY;
 use crate::sst::parquet::flat_format::FlatReadFormat;
 use crate::sst::parquet::format::{StatValues, leaf_null_counts, leaf_values_by_type};
 use crate::sst::parquet::json_leaf::{JsonLeafBinding, JsonLeafBindings};
@@ -46,9 +51,11 @@ pub(crate) struct RowGroupPruningStats<'a, T> {
     skip_fields: bool,
     /// Optional file-local JSON2 leaf bindings to read leaf statistics.
     bindings: Option<&'a JsonLeafBindings>,
+    /// Validated footer evidence indexed by the full file row-group order.
+    json2_nan_free: Option<&'a [u8]>,
 }
 
-impl<'a, T> RowGroupPruningStats<'a, T> {
+impl<'a, T: Borrow<RowGroupMetaData>> RowGroupPruningStats<'a, T> {
     /// Creates a new statistics to prune specific `row_groups`.
     pub(crate) fn new(
         row_groups: &'a [T],
@@ -62,11 +69,39 @@ impl<'a, T> RowGroupPruningStats<'a, T> {
             expected_metadata,
             skip_fields,
             bindings: None,
+            json2_nan_free: None,
         }
     }
 
     /// Attaches the file-local JSON2 leaf bindings of the pruning predicate.
-    pub(crate) fn with_bindings(mut self, bindings: &'a JsonLeafBindings) -> Self {
+    pub(crate) fn with_bindings(
+        mut self,
+        bindings: &'a JsonLeafBindings,
+        parquet_meta: &'a ParquetMetaData,
+    ) -> Self {
+        let has_float = bindings.bindings().iter().any(|binding| {
+            matches!(
+                binding.leaf_type(),
+                ArrowDataType::Float32 | ArrowDataType::Float64
+            )
+        });
+        // The marker uses full-file positions, never positions within a reordered subset.
+        if has_float
+            && self.row_groups.len() == parquet_meta.num_row_groups()
+            && self
+                .row_groups
+                .iter()
+                .zip(parquet_meta.row_groups())
+                .all(|(group, expected)| std::ptr::eq(group.borrow(), expected))
+        {
+            self.json2_nan_free = json2_nan_free_evidence(
+                parquet_meta
+                    .file_metadata()
+                    .key_value_metadata()
+                    .map(Vec::as_slice),
+                parquet_meta.num_row_groups(),
+            );
+        }
         self.bindings = Some(bindings);
         self
     }
@@ -168,6 +203,55 @@ impl<'a, T> RowGroupPruningStats<'a, T> {
 }
 
 impl<T: Borrow<RowGroupMetaData>> RowGroupPruningStats<'_, T> {
+    /// Parquet min/max can omit NaNs, which participate in DataFusion's float ordering.
+    fn json_leaf_values(&self, binding: &JsonLeafBinding, is_min: bool) -> Option<ArrayRef> {
+        let data_type = binding.leaf_type();
+        if matches!(data_type, ArrowDataType::Float32 | ArrowDataType::Float64)
+            && self.json2_nan_free.is_none()
+        {
+            return Some(new_null_array(data_type, self.row_groups.len()));
+        }
+        match data_type {
+            ArrowDataType::Float32 => Some(Arc::new(Float32Array::from_iter(
+                self.row_groups.iter().enumerate().map(|(index, group)| {
+                    if self.json2_nan_free?.get(index) != Some(&b'1') {
+                        return None;
+                    }
+                    let Statistics::Float(stats) =
+                        group.borrow().column(binding.leaf_index()).statistics()?
+                    else {
+                        return None;
+                    };
+                    let value = if is_min {
+                        stats.min_opt()
+                    } else {
+                        stats.max_opt()
+                    };
+                    value.copied().filter(|value| !value.is_nan())
+                }),
+            ))),
+            ArrowDataType::Float64 => Some(Arc::new(Float64Array::from_iter(
+                self.row_groups.iter().enumerate().map(|(index, group)| {
+                    if self.json2_nan_free?.get(index) != Some(&b'1') {
+                        return None;
+                    }
+                    let Statistics::Double(stats) =
+                        group.borrow().column(binding.leaf_index()).statistics()?
+                    else {
+                        return None;
+                    };
+                    let value = if is_min {
+                        stats.min_opt()
+                    } else {
+                        stats.max_opt()
+                    };
+                    value.copied().filter(|value| !value.is_nan())
+                }),
+            ))),
+            _ => leaf_values_by_type(self.row_groups, data_type, binding.leaf_index(), is_min),
+        }
+    }
+
     /// Returns the null count of all row groups for `column` according to the metadata.
     fn compat_null_count(&self, column: &str) -> Option<ArrayRef> {
         let metadata = self.expected_metadata.as_ref()?;
@@ -190,12 +274,7 @@ impl<T: Borrow<RowGroupMetaData>> RowGroupPruningStats<'_, T> {
 impl<T: Borrow<RowGroupMetaData>> PruningStatistics for RowGroupPruningStats<'_, T> {
     fn min_values(&self, column: &Column) -> Option<ArrayRef> {
         if let Some(binding) = self.binding(&column.name) {
-            return leaf_values_by_type(
-                self.row_groups,
-                binding.leaf_type(),
-                binding.leaf_index(),
-                true,
-            );
+            return self.json_leaf_values(binding, true);
         }
         let column_id = self.column_id_to_prune(&column.name)?;
         match self.read_format.min_values(self.row_groups, column_id) {
@@ -207,12 +286,7 @@ impl<T: Borrow<RowGroupMetaData>> PruningStatistics for RowGroupPruningStats<'_,
 
     fn max_values(&self, column: &Column) -> Option<ArrayRef> {
         if let Some(binding) = self.binding(&column.name) {
-            return leaf_values_by_type(
-                self.row_groups,
-                binding.leaf_type(),
-                binding.leaf_index(),
-                false,
-            );
+            return self.json_leaf_values(binding, false);
         }
         let column_id = self.column_id_to_prune(&column.name)?;
         match self.read_format.max_values(self.row_groups, column_id) {
@@ -250,6 +324,21 @@ impl<T: Borrow<RowGroupMetaData>> PruningStatistics for RowGroupPruningStats<'_,
         // TODO(LFC): Impl it.
         None
     }
+}
+
+/// Validates the entire marker before trusting any of its row-group bits.
+fn json2_nan_free_evidence(metadata: Option<&[KeyValue]>, groups: usize) -> Option<&[u8]> {
+    let mut markers = metadata?
+        .iter()
+        .filter(|entry| entry.key == JSON2_NAN_FREE_KEY);
+    let value = markers.next()?.value.as_deref()?.as_bytes();
+    if markers.next().is_some()
+        || value.len() != groups
+        || !value.iter().all(|bit| matches!(bit, b'0' | b'1'))
+    {
+        return None;
+    }
+    Some(value)
 }
 
 /// Returns whether casting values from `from` to `to` keeps their order, so cast min/max
@@ -444,6 +533,124 @@ mod tests {
             false,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn test_json2_nan_free_evidence_requires_valid_unique_full_marker() {
+        let kv = |value: Option<&str>| KeyValue {
+            key: JSON2_NAN_FREE_KEY.to_string(),
+            value: value.map(str::to_string),
+        };
+        assert_eq!(None, json2_nan_free_evidence(None, 3));
+        assert_eq!(None, json2_nan_free_evidence(Some(&[]), 3));
+        assert_eq!(None, json2_nan_free_evidence(Some(&[kv(None)]), 3));
+        assert_eq!(None, json2_nan_free_evidence(Some(&[kv(Some("01"))]), 3));
+        assert_eq!(None, json2_nan_free_evidence(Some(&[kv(Some("0111"))]), 3));
+        assert_eq!(None, json2_nan_free_evidence(Some(&[kv(Some("01x"))]), 3));
+        assert_eq!(None, json2_nan_free_evidence(Some(&[kv(Some("01é"))]), 3));
+        assert_eq!(
+            None,
+            json2_nan_free_evidence(Some(&[kv(Some("011")), kv(Some("011"))]), 3)
+        );
+        let entries = [
+            KeyValue {
+                key: "unrelated".to_string(),
+                value: Some("anything".to_string()),
+            },
+            kv(Some("011")),
+        ];
+        assert_eq!(
+            Some(&b"011"[..]),
+            json2_nan_free_evidence(Some(&entries), 3)
+        );
+    }
+
+    #[test]
+    fn test_json2_float_stats_use_evidence_for_each_full_file_group() {
+        let metadata: RegionMetadataRef =
+            Arc::new(sst_region_metadata_with_encoding(PrimaryKeyEncoding::Dense));
+        let read_format = read_format_for(&metadata);
+        for (data_type, physical_type) in [
+            (ArrowDataType::Float32, PhysicalType::FLOAT),
+            (ArrowDataType::Float64, PhysicalType::DOUBLE),
+        ] {
+            let field = Arc::new(
+                Type::primitive_type_builder("f", physical_type)
+                    .build()
+                    .unwrap(),
+            );
+            let schema = Arc::new(SchemaDescriptor::new(Arc::new(
+                Type::group_type_builder("schema")
+                    .with_fields(vec![field])
+                    .build()
+                    .unwrap(),
+            )));
+            let groups = (0..3)
+                .map(|group| {
+                    let statistics = match data_type {
+                        ArrowDataType::Float32 => {
+                            let bound = if group == 2 { f32::NAN } else { 1.25 };
+                            Statistics::float(Some(bound), Some(bound), None, Some(1), true)
+                        }
+                        ArrowDataType::Float64 => {
+                            let bound = if group == 2 { f64::NAN } else { 1.25 };
+                            Statistics::double(Some(bound), Some(bound), None, Some(1), true)
+                        }
+                        _ => unreachable!(),
+                    };
+                    let chunk = ColumnChunkMetaData::builder(schema.column(0))
+                        .set_statistics(statistics)
+                        .build()
+                        .unwrap();
+                    RowGroupMetaData::builder(schema.clone())
+                        .set_num_rows(2)
+                        .set_total_byte_size(0)
+                        .set_column_metadata(vec![chunk])
+                        .build()
+                        .unwrap()
+                })
+                .collect::<Vec<_>>();
+            let binding = JsonLeafBinding {
+                synthetic_name: "f".to_string(),
+                root_column_name: "j".to_string(),
+                root_column_id: 0,
+                path: vec!["f".to_string()],
+                leaf_index: 0,
+                leaf_type: data_type.clone(),
+            };
+            let mut stats = RowGroupPruningStats::new(&groups, &read_format, None, false);
+            for evidence in [None, Some(&b"011"[..]), Some(&b"111"[..])] {
+                stats.json2_nan_free = evidence;
+                for is_min in [true, false] {
+                    let values = stats.json_leaf_values(&binding, is_min).unwrap();
+                    assert_eq!(&data_type, values.data_type());
+                    assert_eq!(evidence != Some(&b"111"[..]), values.is_null(0));
+                    assert_eq!(evidence.is_none(), values.is_null(1));
+                    assert!(values.is_null(2));
+                    match data_type {
+                        ArrowDataType::Float32 => {
+                            let values = values.as_any().downcast_ref::<Float32Array>().unwrap();
+                            if evidence.is_some() {
+                                assert_eq!(1.25, values.value(1));
+                            }
+                        }
+                        ArrowDataType::Float64 => {
+                            let values = values.as_any().downcast_ref::<Float64Array>().unwrap();
+                            if evidence.is_some() {
+                                assert_eq!(1.25, values.value(1));
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                let nulls = leaf_null_counts(&groups, 0).unwrap();
+                let nulls = nulls.as_any().downcast_ref::<UInt64Array>().unwrap();
+                assert_eq!(
+                    vec![Some(1), Some(1), Some(1)],
+                    nulls.iter().collect::<Vec<_>>()
+                );
+            }
+        }
     }
 
     #[test]

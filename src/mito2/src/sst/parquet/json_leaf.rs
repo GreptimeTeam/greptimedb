@@ -38,6 +38,7 @@ use datatypes::extension::json::{
     JSON2_REMAINDER_FIELD_NAME, Json2PhysicalLayout, is_json2_extension_type,
 };
 use datatypes::types::json_type::JsonNativeType;
+use parquet::arrow::ProjectionMask;
 use parquet::schema::types::SchemaDescriptor;
 use parquet::variant::VariantType;
 use store_api::metadata::{ColumnMetadata, RegionMetadata, RegionMetadataRef};
@@ -45,9 +46,7 @@ use store_api::storage::ColumnId;
 use table::predicate::Predicate;
 
 use crate::sst::parquet::flat_format::FlatReadFormat;
-use crate::sst::parquet::read_columns::{
-    build_projection_plan, find_json_leaf_index, find_remainder_leaves,
-};
+use crate::sst::parquet::read_columns::{find_json_leaf_index, find_remainder_leaves};
 
 /// One proven JSON2 path access bound to one physical scalar leaf.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -153,13 +152,15 @@ pub(crate) struct BoundJsonLeafPredicate {
 }
 
 /// Rewrites `predicate` into a file-local bound predicate, or returns `None` if no subtree
-/// is provably equivalent to a materialized scalar leaf.
+/// is provably equivalent to a materialized scalar leaf. `projection` must be the mask used
+/// to read the output batch.
 pub(crate) fn bind_json_leaf_predicate(
     predicate: &Predicate,
     sst_meta: &RegionMetadataRef,
     expected_meta: Option<&RegionMetadata>,
     read_format: &FlatReadFormat,
     parquet_schema: &SchemaDescriptor,
+    projection: &ProjectionMask,
 ) -> Option<BoundJsonLeafPredicate> {
     if !read_format.batch_has_raw_pk_columns() {
         return None;
@@ -179,6 +180,7 @@ pub(crate) fn bind_json_leaf_predicate(
         read_format,
         arrow_schema,
         parquet_schema,
+        projection,
         bindings: Vec::new(),
         by_key: HashMap::new(),
         by_name: HashMap::new(),
@@ -220,6 +222,7 @@ struct BindingBuilder<'a> {
     read_format: &'a FlatReadFormat,
     arrow_schema: &'a SchemaRef,
     parquet_schema: &'a SchemaDescriptor,
+    projection: &'a ProjectionMask,
     bindings: Vec<JsonLeafBinding>,
     by_key: HashMap<(ColumnId, Vec<String>, ArrowDataType), usize>,
     by_name: HashMap<String, usize>,
@@ -268,13 +271,13 @@ impl BindingBuilder<'_> {
         }
 
         let (root_index, root_field) = self.arrow_schema.column_with_name(&root_name)?;
-        if self
-            .parquet_schema
-            .root_schema()
-            .get_fields()
-            .get(root_index)?
-            .name()
-            != root_name
+        let root_fields = self.parquet_schema.root_schema().get_fields();
+        if root_fields.get(root_index)?.name() != root_name
+            || root_fields
+                .iter()
+                .filter(|field| field.name() == root_name)
+                .count()
+                != 1
         {
             return None;
         }
@@ -316,18 +319,11 @@ impl BindingBuilder<'_> {
             let Some(JsonNativeType::Object(_)) = target else {
                 return None;
             };
-            let remainder_leaves =
-                prove_remainder_leaves(self.parquet_schema, root_index, root_field)?;
-            let plan = build_projection_plan(
-                self.read_format.parquet_read_columns(),
-                self.parquet_schema,
-                self.arrow_schema,
-            )
-            .ok()?;
-            if !plan.mask.leaf_included(leaf_index)
+            let remainder_leaves = find_remainder_leaves(self.parquet_schema, root_index);
+            if !self.projection.leaf_included(leaf_index)
                 || remainder_leaves
                     .iter()
-                    .any(|index| plan.mask.leaf_included(*index))
+                    .any(|index| self.projection.leaf_included(*index))
             {
                 return None;
             }
@@ -423,115 +419,6 @@ fn resolve_leaf_field<'a>(root_field: &'a Field, path: &[String]) -> Option<&'a 
 
 fn is_variant_field(field: &Field) -> bool {
     field.extension_type_name() == Some(VariantType::NAME)
-}
-
-fn prove_remainder_leaves(
-    schema: &SchemaDescriptor,
-    root_index: usize,
-    root_field: &Field,
-) -> Option<Vec<usize>> {
-    let ArrowDataType::Struct(fields) = root_field.data_type() else {
-        return None;
-    };
-    let mut remainders = fields
-        .iter()
-        .filter(|field| field.name() == JSON2_REMAINDER_FIELD_NAME);
-    let remainder = remainders.next()?;
-    if remainders.next().is_some()
-        || !remainder.is_nullable()
-        || remainder.try_extension_type::<VariantType>().is_err()
-    {
-        return None;
-    }
-    let ArrowDataType::Struct(children) = remainder.data_type() else {
-        return None;
-    };
-    if children.len() != 2
-        || children.iter().any(|field| {
-            field.is_nullable()
-                || !matches!(
-                    field.data_type(),
-                    ArrowDataType::Binary | ArrowDataType::LargeBinary | ArrowDataType::BinaryView
-                )
-        })
-        || !["metadata", "value"].iter().all(|name| {
-            children
-                .iter()
-                .filter(|field| field.name() == *name)
-                .count()
-                == 1
-        })
-    {
-        return None;
-    }
-
-    let root_fields = schema.root_schema().get_fields();
-    let root = root_fields.get(root_index)?;
-    if !root.is_group()
-        || root.name() != root_field.name()
-        || root_fields
-            .iter()
-            .filter(|field| field.name() == root_field.name())
-            .count()
-            != 1
-    {
-        return None;
-    }
-    let mut remainders = root
-        .get_fields()
-        .iter()
-        .filter(|field| field.name() == JSON2_REMAINDER_FIELD_NAME);
-    let remainder = remainders.next()?;
-    if remainders.next().is_some()
-        || !remainder.is_group()
-        || remainder.get_basic_info().repetition() != parquet::basic::Repetition::OPTIONAL
-        || !matches!(
-            remainder.get_basic_info().logical_type_ref(),
-            Some(parquet::basic::LogicalType::Variant(_))
-        )
-    {
-        return None;
-    }
-    let children = remainder.get_fields();
-    if children.len() != 2
-        || children.iter().any(|field| {
-            !field.is_primitive()
-                || field.get_basic_info().repetition() != parquet::basic::Repetition::REQUIRED
-        })
-        || !["metadata", "value"].iter().all(|name| {
-            children
-                .iter()
-                .filter(|field| field.name() == *name)
-                .count()
-                == 1
-        })
-    {
-        return None;
-    }
-
-    let leaves = find_remainder_leaves(schema, root_index);
-    if leaves.len() != 2
-        || leaves.iter().any(|index| {
-            let column = schema.column(*index);
-            let path = column.path().parts();
-            path.len() != 3
-                || path[0] != *root_field.name()
-                || path[1] != JSON2_REMAINDER_FIELD_NAME
-                || !["metadata", "value"].contains(&path[2].as_str())
-                || column.max_rep_level() != 0
-                || column.physical_type() != parquet::basic::Type::BYTE_ARRAY
-        })
-        || !["metadata", "value"].iter().all(|name| {
-            leaves
-                .iter()
-                .filter(|index| schema.column(**index).path().parts()[2] == *name)
-                .count()
-                == 1
-        })
-    {
-        return None;
-    }
-    Some(leaves)
 }
 
 fn leaf_matches_read_target(
