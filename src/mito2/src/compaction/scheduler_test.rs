@@ -85,7 +85,7 @@ async fn begin_pick_result(
     SchemaMetadataManagerRef,
 ) {
     let region_ctx = env
-        .mock_manifest_context(version_control.current().version.metadata.clone())
+        .mock_region_context(version_control.current().version.metadata.clone())
         .await;
     let (schema_metadata_manager, _kv_backend) = mock_schema_metadata_manager();
     assert!(
@@ -433,7 +433,7 @@ async fn test_pick_history_survives_cycles_but_not_region_replacement() {
             .promoted_since_for_test(key, later)
     );
     let manifest = env
-        .mock_manifest_context(version.current().version.metadata.clone())
+        .mock_region_context(version.current().version.metadata.clone())
         .await;
     let (schemas, _) = mock_schema_metadata_manager();
     let mut request = scheduler.region_status[&id].new_compaction_request(
@@ -476,7 +476,7 @@ async fn test_empty_plan_prunes_history_but_failed_plan_preserves_it(#[case] fai
     let version = Arc::new(VersionControlBuilder::new().build());
     let id = version.region_id();
     let manifest = env
-        .mock_manifest_context(version.current().version.metadata.clone())
+        .mock_region_context(version.current().version.metadata.clone())
         .await;
     let (schemas, _) = mock_schema_metadata_manager();
     scheduler.register_region(&version, &env.access_layer, &Default::default());
@@ -552,7 +552,7 @@ async fn test_resident_region_ddl_handoff_and_late_replies() {
     let version = Arc::new(VersionControlBuilder::new().build());
     let id = version.region_id();
     let manifest = env
-        .mock_manifest_context(version.current().version.metadata.clone())
+        .mock_region_context(version.current().version.metadata.clone())
         .await;
     let (schemas, _) = mock_schema_metadata_manager();
     scheduler.register_region(&version, &env.access_layer, &Default::default());
@@ -694,7 +694,7 @@ async fn test_schedule_empty() {
     let (output_tx, output_rx) = oneshot::channel();
     let waiter = OptionOutputTx::from(output_tx);
     let region_ctx = env
-        .mock_manifest_context(version_control.current().version.metadata.clone())
+        .mock_region_context(version_control.current().version.metadata.clone())
         .await;
     let scheduled = scheduler
         .schedule_manual_compaction(
@@ -774,7 +774,7 @@ async fn test_schedule_compaction_returns_true_when_task_scheduled() {
             .build(),
     );
     let region_ctx = env
-        .mock_manifest_context(version_control.current().version.metadata.clone())
+        .mock_region_context(version_control.current().version.metadata.clone())
         .await;
     let (schema_metadata_manager, kv_backend) = mock_schema_metadata_manager();
     schema_metadata_manager
@@ -819,7 +819,7 @@ async fn test_planning_followup_reports_automatic_schedule() {
     let region_id = builder.region_id();
     let version_control = Arc::new(builder.build());
     let region_ctx = env
-        .mock_manifest_context(version_control.current().version.metadata.clone())
+        .mock_region_context(version_control.current().version.metadata.clone())
         .await;
     let (schema_metadata_manager, _kv_backend) = mock_schema_metadata_manager();
     let mut status =
@@ -852,7 +852,7 @@ async fn test_planning_panic_notifies_and_returns_region_to_idle() {
     let region_id = builder.region_id();
     let version_control = Arc::new(builder.build());
     let region_ctx = env
-        .mock_manifest_context(version_control.current().version.metadata.clone())
+        .mock_region_context(version_control.current().version.metadata.clone())
         .await;
     let (schema_metadata_manager, _kv_backend) = mock_schema_metadata_manager();
     let (waiter_tx, waiter_rx) = oneshot::channel();
@@ -891,7 +891,7 @@ async fn test_ddl_fence_prevents_repeated_regular_followups() {
     let region_id = builder.region_id();
     let version_control = Arc::new(builder.build());
     let region_ctx = env
-        .mock_manifest_context(version_control.current().version.metadata.clone())
+        .mock_region_context(version_control.current().version.metadata.clone())
         .await;
     let (schema_metadata_manager, _kv_backend) = mock_schema_metadata_manager();
     let mut status =
@@ -1626,7 +1626,7 @@ mod remote_units {
         let version = Arc::new(builder.build());
         let id = version.region_id();
         let manifest = env
-            .mock_manifest_context(version.current().version.metadata.clone())
+            .mock_region_context(version.current().version.metadata.clone())
             .await;
         let (schemas, _kv) = mock_schema_metadata_manager();
         scheduler.register_region(&version, &env.access_layer, &Default::default());
@@ -1889,7 +1889,7 @@ mod remote_units {
         let version = Arc::new(builder.build());
         let id = version.region_id();
         let manifest = env
-            .mock_manifest_context(version.current().version.metadata.clone())
+            .mock_region_context(version.current().version.metadata.clone())
             .await;
         let (schemas, kv_backend) = mock_schema_metadata_manager();
         let mut value = SchemaNameValue::default();
@@ -2026,7 +2026,7 @@ async fn test_stale_plan_execution_does_not_affect_replacement_status() {
         .metadata
         .region_id;
     let region_ctx = env
-        .mock_manifest_context(
+        .mock_region_context(
             replacement_version_control
                 .current()
                 .version
@@ -2089,7 +2089,7 @@ async fn test_schedule_compaction_skips_task_exceeding_memory_limit() {
             .build(),
     );
     let region_ctx = env
-        .mock_manifest_context(version_control.current().version.metadata.clone())
+        .mock_region_context(version_control.current().version.metadata.clone())
         .await;
     let (schema_metadata_manager, kv_backend) = mock_schema_metadata_manager();
     schema_metadata_manager
@@ -2175,7 +2175,7 @@ async fn test_execution_finished_drains_until_no_plan() {
             .build(),
     );
     let region_ctx = env
-        .mock_manifest_context(version_control.current().version.metadata.clone())
+        .mock_region_context(version_control.current().version.metadata.clone())
         .await;
     let scheduled = scheduler
         .schedule_automatic_compaction(
@@ -2289,7 +2289,7 @@ async fn test_execution_finished_without_progress_keeps_idle_status() {
             .build(),
     );
     let region_ctx = env
-        .mock_manifest_context(version_control.current().version.metadata.clone())
+        .mock_region_context(version_control.current().version.metadata.clone())
         .await;
     let scheduled = scheduler
         .schedule_automatic_compaction(
@@ -2359,7 +2359,7 @@ async fn test_time_range_compaction_when_compaction_in_progress() {
     }
     let version_control = Arc::new(builder.build());
     let region_ctx = env
-        .mock_manifest_context(version_control.current().version.metadata.clone())
+        .mock_region_context(version_control.current().version.metadata.clone())
         .await;
 
     let file_metas: Vec<_> = version_control.current().version.ssts.levels()[0]
@@ -2466,7 +2466,7 @@ async fn test_automatic_compaction_merges_with_manual_compaction() {
     let region_id = builder.region_id();
     let version_control = Arc::new(builder.build());
     let region_ctx = env
-        .mock_manifest_context(version_control.current().version.metadata.clone())
+        .mock_region_context(version_control.current().version.metadata.clone())
         .await;
     let (schema_metadata_manager, _kv_backend) = mock_schema_metadata_manager();
 
@@ -2507,7 +2507,7 @@ async fn test_manual_compaction_rejects_another_manual_compaction() {
     let region_id = builder.region_id();
     let version_control = Arc::new(builder.build());
     let region_ctx = env
-        .mock_manifest_context(version_control.current().version.metadata.clone())
+        .mock_region_context(version_control.current().version.metadata.clone())
         .await;
     let (schema_metadata_manager, _kv_backend) = mock_schema_metadata_manager();
 
@@ -2581,7 +2581,7 @@ async fn test_ranged_compaction_stops_without_followup() {
     let region_id = builder.region_id();
     let version_control = Arc::new(builder.build());
     let region_ctx = env
-        .mock_manifest_context(version_control.current().version.metadata.clone())
+        .mock_region_context(version_control.current().version.metadata.clone())
         .await;
     let (schema_metadata_manager, kv_backend) = mock_schema_metadata_manager();
     let mut schema_value = SchemaNameValue::default();
@@ -2673,7 +2673,7 @@ async fn test_automatic_trigger_during_execution_clears_continuation_scope() {
     let region_id = builder.region_id();
     let version_control = Arc::new(builder.build());
     let region_ctx = env
-        .mock_manifest_context(version_control.current().version.metadata.clone())
+        .mock_region_context(version_control.current().version.metadata.clone())
         .await;
     let (schema_metadata_manager, kv_backend) = mock_schema_metadata_manager();
     let mut schema_value = SchemaNameValue::default();
@@ -2777,7 +2777,7 @@ async fn test_automatic_planning_prepares_independent_windows_up_to_global_capac
     let region_id = builder.region_id();
     let version_control = Arc::new(builder.build());
     let region_ctx = env
-        .mock_manifest_context(version_control.current().version.metadata.clone())
+        .mock_region_context(version_control.current().version.metadata.clone())
         .await;
     let (schema_metadata_manager, kv_backend) = mock_schema_metadata_manager();
     let mut schema_value = SchemaNameValue::default();
@@ -2915,12 +2915,12 @@ async fn test_compaction_bypass_in_staging_mode(#[case] state: LeaderState) {
     let (tx, _rx) = mpsc::channel(4);
     let mut scheduler = env.mock_compaction_scheduler(tx);
 
-    // Create version control and manifest context for staging mode
+    // Create version control and region context for staging mode
     let builder = VersionControlBuilder::new();
     let version_control = Arc::new(builder.build());
 
-    // Create staging manifest context using the same pattern as SchedulerEnv
-    let staging_manifest_ctx = {
+    // Create staging region context using the same pattern as SchedulerEnv
+    let staging_region_ctx = {
         let manager = RegionManifestManager::new(
             version_control.current().version.metadata.clone(),
             0,
@@ -2958,7 +2958,7 @@ async fn test_compaction_bypass_in_staging_mode(#[case] state: LeaderState) {
             &version_control,
             &env.access_layer,
             OptionOutputTx::new(Some(OutputTx::new(tx))),
-            &staging_manifest_ctx,
+            &staging_region_ctx,
             schema_metadata_manager,
             1,
             None,
@@ -3101,7 +3101,7 @@ async fn test_pause_compaction_drains_active_cycle_and_blocks_new_triggers(#[cas
     let version = compactable_version();
     let id = version.region_id();
     let manifest = env
-        .mock_manifest_context(version.current().version.metadata.clone())
+        .mock_region_context(version.current().version.metadata.clone())
         .await;
     let (schemas, _) = mock_schema_metadata_manager();
     scheduler.register_region(&version, &env.access_layer, &Default::default());
@@ -3180,7 +3180,7 @@ async fn test_pending_ddl_fences_later_compaction_triggers() {
     let version_control = Arc::new(builder.build());
     let region_id = builder.region_id();
     let region_ctx = env
-        .mock_manifest_context(version_control.current().version.metadata.clone())
+        .mock_region_context(version_control.current().version.metadata.clone())
         .await;
     let (schema_metadata_manager, _kv_backend) = mock_schema_metadata_manager();
 
@@ -3378,8 +3378,8 @@ async fn test_on_compaction_cancelled_returns_pending_ddl_requests() {
     let builder = VersionControlBuilder::new();
     let version_control = Arc::new(builder.build());
     let region_id = builder.region_id();
-    let _manifest_ctx = env
-        .mock_manifest_context(version_control.current().version.metadata.clone())
+    let _region_ctx = env
+        .mock_region_context(version_control.current().version.metadata.clone())
         .await;
     let (_schema_metadata_manager, _kv_backend) = mock_schema_metadata_manager();
 
@@ -3420,8 +3420,8 @@ async fn test_on_compaction_cancelled_prioritizes_pending_ddls_over_pending_comp
     let builder = VersionControlBuilder::new();
     let version_control = Arc::new(builder.build());
     let region_id = builder.region_id();
-    let _manifest_ctx = env
-        .mock_manifest_context(version_control.current().version.metadata.clone())
+    let _region_ctx = env
+        .mock_region_context(version_control.current().version.metadata.clone())
         .await;
     let (_schema_metadata_manager, _kv_backend) = mock_schema_metadata_manager();
 
@@ -3613,7 +3613,7 @@ async fn test_on_compaction_finished_returns_pending_ddl_requests(
     let version_control = Arc::new(builder.build());
     let region_id = builder.region_id();
     let region_ctx = env
-        .mock_manifest_context(version_control.current().version.metadata.clone())
+        .mock_region_context(version_control.current().version.metadata.clone())
         .await;
     let (schema_metadata_manager, _kv_backend) = mock_schema_metadata_manager();
 
@@ -3659,7 +3659,7 @@ async fn test_planning_terminal_prioritizes_pending_ddl_over_automatic_followup(
     let version_control = Arc::new(builder.build());
     let region_id = builder.region_id();
     let region_ctx = env
-        .mock_manifest_context(version_control.current().version.metadata.clone())
+        .mock_region_context(version_control.current().version.metadata.clone())
         .await;
     let (schema_metadata_manager, _kv_backend) = mock_schema_metadata_manager();
 
@@ -3714,7 +3714,7 @@ async fn test_on_compaction_finished_dispatches_pending_ddl_before_chained_regul
     let version_control = Arc::new(builder.build());
     let region_id = builder.region_id();
     let region_ctx = env
-        .mock_manifest_context(version_control.current().version.metadata.clone())
+        .mock_region_context(version_control.current().version.metadata.clone())
         .await;
     let (schema_metadata_manager, _kv_backend) = mock_schema_metadata_manager();
 
@@ -3759,7 +3759,7 @@ async fn test_on_compaction_finished_returns_empty_when_region_absent() {
     let region_id = builder.region_id();
     let version_control = Arc::new(builder.build());
     let region_ctx = env
-        .mock_manifest_context(version_control.current().version.metadata.clone())
+        .mock_region_context(version_control.current().version.metadata.clone())
         .await;
     let (schema_metadata_manager, _kv_backend) = mock_schema_metadata_manager();
 
@@ -3790,7 +3790,7 @@ async fn test_on_compaction_finished_ddl_bypasses_failing_manual_scheduler() {
     );
     let region_id = builder.region_id();
     let region_ctx = env
-        .mock_manifest_context(version_control.current().version.metadata.clone())
+        .mock_region_context(version_control.current().version.metadata.clone())
         .await;
     let (schema_metadata_manager, _kv_backend) = mock_schema_metadata_manager();
 
@@ -3903,7 +3903,7 @@ async fn test_disable_compaction_scheduling(#[case] options: Options) {
     let region_id = version_control.region_id();
     scheduler.register_region(&version_control, &env.access_layer, &Default::default());
     let region_ctx = env
-        .mock_manifest_context(version_control.current().version.metadata.clone())
+        .mock_region_context(version_control.current().version.metadata.clone())
         .await;
     let (schemas, _kv_backend) = mock_schema_metadata_manager();
 
@@ -4300,7 +4300,7 @@ async fn test_compaction_tasks_linear_local_publication(#[case] reject_after_fir
     let version = Arc::new(builder.build());
     let region_id = version.region_id();
     let manifest = env
-        .mock_manifest_context(version.current().version.metadata.clone())
+        .mock_region_context(version.current().version.metadata.clone())
         .await;
     let (schemas, _kv_backend) = mock_schema_metadata_manager();
     let (waiter_tx, waiter_rx) = oneshot::channel();
@@ -4447,7 +4447,7 @@ async fn test_finishing_compaction_of_blocked_region_starts_nothing(
     let version_control = Arc::new(builder.build());
     let region_id = builder.region_id();
     let region_ctx = env
-        .mock_manifest_context(version_control.current().version.metadata.clone())
+        .mock_region_context(version_control.current().version.metadata.clone())
         .await;
     let (schema_metadata_manager, _kv_backend) = mock_schema_metadata_manager();
     let (waiter_tx, mut waiter_rx) = oneshot::channel();

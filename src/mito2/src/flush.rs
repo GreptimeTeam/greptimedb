@@ -64,7 +64,7 @@ use crate::read::flat_dedup::{FlatDedupIterator, FlatLastNonNull, FlatLastRow};
 use crate::read::flat_merge::FlatMergeIterator;
 use crate::region::options::{IndexOptions, MergeMode, RegionOptions};
 use crate::region::version::{VersionControlData, VersionControlRef, VersionRef};
-use crate::region::{RegionContextRef, MitoRegion, parse_partition_expr};
+use crate::region::{MitoRegion, RegionContextRef, parse_partition_expr};
 use crate::request::{
     BackgroundNotify, DdlWaiter, FlushFailed, FlushFinished, OnFailure, OptionOutputTx, OutputTx,
     SenderBulkRequest, SenderWriteRequest, WorkerRequest, WorkerRequestWithTime,
@@ -2704,7 +2704,7 @@ mod tests {
         let version_control = Arc::new(builder.build());
         let (output_tx, output_rx) = oneshot::channel();
         let region_ctx = env
-            .mock_manifest_context(version_control.current().version.metadata.clone())
+            .mock_region_context(version_control.current().version.metadata.clone())
             .await;
         let mut task = new_test_flush_task(
             &env,
@@ -2736,7 +2736,7 @@ mod tests {
         let version_data = version_control.current();
         write_rows_to_version(&version_data.version, "host0", 0, 10);
         let region_ctx = env
-            .mock_manifest_context(version_data.version.metadata.clone())
+            .mock_region_context(version_data.version.metadata.clone())
             .await;
         let (output_tx, output_rx) = oneshot::channel();
         let mut task = new_test_flush_task(
@@ -2767,7 +2767,7 @@ mod tests {
         let builder = VersionControlBuilder::new();
         let version_control = Arc::new(builder.build());
         let region_ctx = env
-            .mock_manifest_context(version_control.current().version.metadata.clone())
+            .mock_region_context(version_control.current().version.metadata.clone())
             .await;
         let task = new_test_flush_task(
             &env,
@@ -2816,7 +2816,7 @@ mod tests {
         let version_control = builder.build();
         let version_data = version_control.current();
         let region_ctx = env
-            .mock_manifest_context(version_data.version.metadata.clone())
+            .mock_region_context(version_data.version.metadata.clone())
             .await;
         let mut task = new_test_flush_task(&env, region_id, FlushReason::Closing, tx, region_ctx);
         let (output_tx, mut output_rx) = oneshot::channel();
@@ -2851,7 +2851,7 @@ mod tests {
         let builder = VersionControlBuilder::new();
         let version_control = Arc::new(builder.build());
         let region_ctx = env
-            .mock_manifest_context(version_control.current().version.metadata.clone())
+            .mock_region_context(version_control.current().version.metadata.clone())
             .await;
         let task = new_test_flush_task(
             &env,
@@ -3483,7 +3483,7 @@ mod tests {
         let version_data = version_control.current();
         write_rows_to_version(&version_data.version, "host0", 0, 10);
         let region_ctx = env
-            .mock_manifest_context(version_data.version.metadata.clone())
+            .mock_region_context(version_data.version.metadata.clone())
             .await;
         // Creates 3 tasks.
         let mut tasks: Vec<_> = (0..3)
@@ -3951,7 +3951,7 @@ mod tests {
         let version_data = version_control.current();
         write_rows_to_version(&version_data.version, "host0", 0, 10);
         let region_ctx = env
-            .mock_manifest_context(version_data.version.metadata.clone())
+            .mock_region_context(version_data.version.metadata.clone())
             .await;
         // Creates 2 tasks.
         let mut tasks: Vec<_> = (0..2)
@@ -4033,7 +4033,7 @@ mod tests {
         let version_data = version_control.current();
         write_rows_to_version(&version_data.version, "host0", 0, 10);
         let region_ctx = env
-            .mock_manifest_context(version_data.version.metadata.clone())
+            .mock_region_context(version_data.version.metadata.clone())
             .await;
 
         let task = new_test_flush_task(

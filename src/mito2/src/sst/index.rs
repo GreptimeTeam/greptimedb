@@ -75,9 +75,7 @@ use crate::metrics::{
 use crate::read::Batch;
 use crate::region::options::IndexOptions;
 use crate::region::version::VersionControlRef;
-use crate::region::{
-    IndexBuildSource, IndexPublication, IndexPublicationStale, RegionContextRef,
-};
+use crate::region::{IndexBuildSource, IndexPublication, IndexPublicationStale, RegionContextRef};
 use crate::request::{
     BackgroundNotify, BuildIndexRequest, IndexBuildFinished, IndexBuildStopped, WorkerRequest,
     WorkerRequestWithTime,
@@ -3689,7 +3687,7 @@ mod tests {
         let (result_tx, mut result_rx) = mpsc::channel::<Result<IndexBuildOutcome>>(4);
         let mut scheduler = env.mock_index_build_scheduler(4);
         let metadata = Arc::new(sst_region_metadata());
-        let region_ctx = env.mock_manifest_context(metadata.clone()).await;
+        let region_ctx = env.mock_region_context(metadata.clone()).await;
         let file_purger = Arc::new(NoopFilePurger {});
         let files = HashMap::new();
         let version_control =
@@ -3763,7 +3761,7 @@ mod tests {
             .partition_expr_json(Some(partition_expr.as_json_str().unwrap()))
             .bump_version();
         let target_metadata = Arc::new(target_builder.build().unwrap());
-        let region_ctx = env.mock_manifest_context(target_metadata.clone()).await;
+        let region_ctx = env.mock_region_context(target_metadata.clone()).await;
         let region_id = target_metadata.region_id;
         let file_purger = Arc::new(NoopFilePurger {});
         let sst_info = mock_sst_file(source_metadata.clone(), &env, IndexBuildMode::Async).await;
@@ -3886,7 +3884,7 @@ mod tests {
         let env = SchedulerEnv::new().await;
         let mut scheduler = env.mock_index_build_scheduler(4);
         let metadata = Arc::new(sst_region_metadata());
-        let region_ctx = env.mock_manifest_context(metadata.clone()).await;
+        let region_ctx = env.mock_region_context(metadata.clone()).await;
         let file_purger = Arc::new(NoopFilePurger {});
         let region_id = metadata.region_id;
         let sst_info = mock_sst_file(metadata.clone(), &env, build_mode.clone()).await;
@@ -3995,7 +3993,7 @@ mod tests {
     async fn test_rebuild_metadata_refresh_retains_sst_lifetime(#[case] unknown_rows: bool) {
         let env = SchedulerEnv::new().await;
         let metadata = Arc::new(sst_region_metadata());
-        let region_ctx = env.mock_manifest_context(metadata.clone()).await;
+        let region_ctx = env.mock_region_context(metadata.clone()).await;
         let purger = Arc::new(RecordingRebuildPurger::default());
         let info = mock_sst_file(metadata.clone(), &env, IndexBuildMode::Async).await;
         let meta = FileMeta {
@@ -4081,7 +4079,7 @@ mod tests {
                 }
             }
             let metadata = Arc::new(metadata);
-            let region_ctx = env.mock_manifest_context(metadata.clone()).await;
+            let region_ctx = env.mock_region_context(metadata.clone()).await;
             let file_purger = Arc::new(NoopFilePurger {});
             let info = mock_sst_file(metadata.clone(), &env, IndexBuildMode::Async).await;
             let file_meta = FileMeta {
@@ -4376,7 +4374,7 @@ mod tests {
         }
 
         set_json_hints(&mut metadata, target_hints);
-        let region_ctx = env.mock_manifest_context(metadata.clone()).await;
+        let region_ctx = env.mock_region_context(metadata.clone()).await;
         seed_manifest_file(&region_ctx, &file).await;
         let purger = Arc::new(NoopFilePurger);
         let version = mock_version_control(
@@ -4667,7 +4665,7 @@ mod tests {
             }
             let metadata = Arc::new(metadata);
             let region_id = metadata.region_id;
-            let region_ctx = env.mock_manifest_context(metadata.clone()).await;
+            let region_ctx = env.mock_region_context(metadata.clone()).await;
             let file_purger = Arc::new(NoopFilePurger {});
             let info = mock_sst_file(metadata.clone(), &env, IndexBuildMode::Async).await;
             let initial = FileMeta {
@@ -4945,7 +4943,7 @@ mod tests {
         });
         let region_id = metadata.region_id;
         let metadata = Arc::new(metadata);
-        let region_ctx = env.mock_manifest_context(metadata.clone()).await;
+        let region_ctx = env.mock_region_context(metadata.clone()).await;
         let file_purger = Arc::new(NoopFilePurger {});
         let sst_info = mock_sst_file(metadata.clone(), &env, IndexBuildMode::Async).await;
         let mut file_meta = FileMeta {
@@ -5120,7 +5118,7 @@ mod tests {
         let env = SchedulerEnv::new().await;
         let mut scheduler = env.mock_index_build_scheduler(4);
         let metadata = Arc::new(sst_region_metadata());
-        let region_ctx = env.mock_manifest_context(metadata.clone()).await;
+        let region_ctx = env.mock_region_context(metadata.clone()).await;
         let file_purger = Arc::new(NoopFilePurger {});
         let region_id = metadata.region_id;
 
@@ -5233,7 +5231,7 @@ mod tests {
     ) -> (IndexBuildTask, mpsc::Receiver<Result<IndexBuildOutcome>>) {
         let metadata = Arc::new(sst_region_metadata());
         let schema_version = metadata.schema_version;
-        let region_ctx = env.mock_manifest_context(metadata.clone()).await;
+        let region_ctx = env.mock_region_context(metadata.clone()).await;
         let file_purger = Arc::new(NoopFilePurger {});
         let indexer_builder = mock_indexer_builder(metadata.clone(), env);
         let (tx, _rx) = mpsc::channel(4);

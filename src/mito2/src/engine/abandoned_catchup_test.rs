@@ -112,10 +112,7 @@ async fn create_region(env: &mut TestEnv, conditional: bool) -> (MitoEngine, Vec
         (engine, schema)
     };
     let region = engine.get_region(region_id).unwrap();
-    assert_eq!(
-        conditional,
-        region.region_ctx.is_conditional_publication()
-    );
+    assert_eq!(conditional, region.region_ctx.is_conditional_publication());
     (engine, schema)
 }
 

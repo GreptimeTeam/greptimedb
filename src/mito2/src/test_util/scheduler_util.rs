@@ -139,8 +139,8 @@ impl SchedulerEnv {
         IndexBuildScheduler::new(scheduler, files_limit)
     }
 
-    /// Creates a new manifest context.
-    pub(crate) async fn mock_manifest_context(
+    /// Creates a new region context.
+    pub(crate) async fn mock_region_context(
         &self,
         metadata: RegionMetadataRef,
     ) -> RegionContextRef {

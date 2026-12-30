@@ -1826,14 +1826,7 @@ async fn test_apply_staging_manifest_retries_failed_commit(#[case] landed: bool)
     let err = receiver.await.unwrap().unwrap_err();
     assert_eq!(RetryHint::Retryable, err.retry_hint());
     assert!(region.is_staging());
-    assert!(
-        !region
-            .region_ctx
-            .manifest_manager
-            .read()
-            .await
-            .is_stopped()
-    );
+    assert!(!region.region_ctx.manifest_manager.read().await.is_stopped());
 
     // The retry writes the same delta at the next version.
     engine.handle_request(region_id, apply()).await.unwrap();

@@ -289,7 +289,7 @@ pub(crate) async fn test_compaction_region_in(
 ) -> CompactionRegion {
     let mut metadata = crate::test_util::memtable_util::metadata_for_test();
     Arc::make_mut(&mut metadata).region_id = RegionId::new(1, 1);
-    let region_ctx = env.mock_manifest_context(metadata.clone()).await;
+    let region_ctx = env.mock_region_context(metadata.clone()).await;
     CompactionRegion {
         base: CompactionRegionBase {
             region_id: metadata.region_id,

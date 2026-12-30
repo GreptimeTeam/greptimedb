@@ -70,8 +70,8 @@ use crate::metrics::{CACHE_FILL_DOWNLOADED_FILES, CACHE_FILL_PENDING_FILES};
 use crate::region::options::RegionOptions;
 use crate::region::version::{Version, VersionBuilder, VersionControl, VersionControlRef};
 use crate::region::{
-    LeaderState, RegionContext, ManifestStats, MitoRegion, MitoRegionRef, RegionState,
-    RegionStats, StorageStatsSnapshot,
+    LeaderState, ManifestStats, MitoRegion, MitoRegionRef, RegionContext, RegionState, RegionStats,
+    StorageStatsSnapshot,
 };
 use crate::region_write_ctx::{RegionWriteCtx, WriteSource};
 use crate::request::OptionOutputTx;

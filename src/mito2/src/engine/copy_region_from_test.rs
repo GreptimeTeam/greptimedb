@@ -1319,12 +1319,7 @@ async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: boo
             .unwrap();
         let result = copy().await.unwrap();
         assert!(result.copied_file_ids.contains(&sample.file_id().file_id()));
-        let copied = engine
-            .get_region(next)
-            .unwrap()
-            .region_ctx
-            .manifest()
-            .await;
+        let copied = engine.get_region(next).unwrap().region_ctx.manifest().await;
         assert_eq!(copied.series_indexes[&index_id].region_id, next);
     }
     if remap {

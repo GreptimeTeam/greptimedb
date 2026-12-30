@@ -1063,18 +1063,8 @@ mod tests {
         // Exercise persistence-side rejection, not the earlier worker admission guard.
         let error = edit_region(&region, &mut edit, editing).await.unwrap_err();
         assert!(matches!(error, crate::error::Error::InvalidRequest { .. }));
-        assert_eq!(
-            manifest_version,
-            region.region_ctx.manifest_version().await
-        );
-        assert!(
-            !region
-                .region_ctx
-                .manifest_manager
-                .read()
-                .await
-                .is_stopped()
-        );
+        assert_eq!(manifest_version, region.region_ctx.manifest_version().await);
+        assert!(!region.region_ctx.manifest_manager.read().await.is_stopped());
         assert!(
             region
                 .version()

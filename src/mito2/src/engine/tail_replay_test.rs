@@ -2556,11 +2556,7 @@ async fn test_failed_replay_reloads_region_after_failed_commit() {
     );
     assert_eq!(
         next,
-        old.region_ctx
-            .manifest_manager
-            .read()
-            .await
-            .last_version()
+        old.region_ctx.manifest_manager.read().await.last_version()
     );
 
     // Another writer then publishes that version, clearing the tails.
@@ -3890,14 +3886,7 @@ async fn test_migration_replays_pre_alter_skip_wal_rows(
     .unwrap();
     listener.hold_from(0);
     wait_until(|| !region.version().has_pending_tails()).await;
-    assert!(
-        region
-            .region_ctx
-            .manifest()
-            .await
-            .pending_tails
-            .is_empty()
-    );
+    assert!(region.region_ctx.manifest().await.pending_tails.is_empty());
     assert_eq!(rows, count_rows(&dest, id).await);
 
     dest.handle_request(id, set_skip_wal_request(false))

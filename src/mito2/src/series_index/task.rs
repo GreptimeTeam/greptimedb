@@ -4378,7 +4378,7 @@ mod tests {
 
     /// Publishes one series-index entry per `(start, end, size)` in seconds and bytes.
     ///
-    /// The edit goes through the manifest context directly, so the worker never wakes
+    /// The edit goes through the region context directly, so the worker never wakes
     /// its own maintenance task and the seeded indexes stay untouched.
     async fn seed_series_indexes(
         region: &MitoRegionRef,

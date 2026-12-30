@@ -358,10 +358,7 @@ async fn test_engine_rejects_json2_primary_key_format_change(
         region.region_ctx.manifest().await.sst_format
     );
     if !write_before_alter {
-        assert_eq!(
-            manifest_version,
-            region.region_ctx.manifest_version().await
-        );
+        assert_eq!(manifest_version, region.region_ctx.manifest_version().await);
     }
     put_rows(&engine, region_id, json_rows(2)).await;
     let batches = RecordBatches::try_collect(

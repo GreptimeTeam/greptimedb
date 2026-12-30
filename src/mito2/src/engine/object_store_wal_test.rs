@@ -1730,14 +1730,7 @@ async fn test_catchup_commit_conflict_keeps_the_region_a_follower() {
     assert!(error.retry_hint().is_retryable(), "{error:?}");
     assert!(region.is_follower());
     assert!(!region.state_control().is_reload_pending());
-    assert!(
-        !region
-            .region_ctx
-            .manifest_manager
-            .read()
-            .await
-            .is_stopped()
-    );
+    assert!(!region.region_ctx.manifest_manager.read().await.is_stopped());
 
     let catchup = RegionRequest::Catchup(RegionCatchupRequest {
         set_writable: true,
