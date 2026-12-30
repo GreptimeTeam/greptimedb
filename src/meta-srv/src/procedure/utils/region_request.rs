@@ -234,7 +234,7 @@ mod tests {
         let subscriber = tracing_subscriber::registry().with(tracing_opentelemetry::layer());
         tracing::subscriber::with_default(subscriber, || {
             let parent = TracingContext::from_json(
-                r#"{"traceparent":"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"}"#,
+                r#"{"traceparent":"00-4bf92f3577b34da6a3ce929d0e0e4736-1234567890123456-01"}"#,
             );
             let _span = parent
                 .attach(tracing::info_span!("region_request"))
