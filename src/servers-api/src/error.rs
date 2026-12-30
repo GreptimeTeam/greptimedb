@@ -655,9 +655,10 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Failed to handle otel-arrow request, error message: {}", err_msg))]
+    #[snafu(display("Failed to handle OTel Arrow request"))]
     HandleOtelArrowRequest {
-        err_msg: String,
+        #[snafu(source)]
+        error: otel_arrow_rust::error::Error,
         #[snafu(implicit)]
         location: Location,
     },

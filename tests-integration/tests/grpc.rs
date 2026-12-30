@@ -37,6 +37,7 @@ use base64::prelude::{BASE64_STANDARD, Engine as _};
 use catalog::process_manager::{ProcessManager, ProcessManagerRef};
 use client::{Client, DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, Database, OutputData};
 use common_catalog::consts::{DEFAULT_PRIVATE_SCHEMA_NAME, MITO_ENGINE};
+use common_error::{GREPTIME_DB_HEADER_ERROR_CODE, GREPTIME_DB_HEADER_ERROR_RETRY_HINT};
 use common_event_recorder::DEFAULT_EVENTS_TABLE_NAME;
 use common_frontend::slow_query_event::SLOW_QUERY_TABLE_NAME;
 use common_grpc::channel_manager::ClientTlsOption;
@@ -145,6 +146,7 @@ macro_rules! grpc_tests {
                 test_private_system_tables_auto_create_table_with_global_disabled,
                 test_private_system_tables_bypass_auto_create_hint,
                 test_otel_arrow_auth,
+                test_otel_arrow_terminal_error_is_non_retryable,
                 test_otel_arrow_delta_histogram,
                 test_otel_arrow_exponential_histogram,
                 test_insert_and_select,
@@ -990,50 +992,106 @@ pub async fn test_otel_arrow_auth(store_type: StorageType) {
         let error = response.unwrap_err();
         assert_eq!(error.code(), tonic::Code::Unauthenticated);
     }
-    // test auth
-    {
-        let records = batch_arrow_records.clone();
-        let stream = futures::stream::once(async { records });
+    for authorization in [
+        basic_auth("greptime_user", "greptime_pwd"),
+        basic_auth_credentials("greptime_user", "greptime_pwd"),
+    ] {
+        let stream = futures::stream::iter([batch_arrow_records.clone()]);
         let mut request = Request::new(stream);
         request.metadata_mut().insert(
             "authorization",
-            MetadataValue::try_from(basic_auth("greptime_user", "greptime_pwd")).unwrap(),
+            MetadataValue::try_from(authorization).unwrap(),
         );
-        let response = client.arrow_metrics(request).await;
-        assert!(response.is_ok());
-
-        let mut response_stream = response.unwrap().into_inner();
-        let resp = response_stream.message().await;
-        assert!(resp.is_err());
-        let error = resp.unwrap_err();
-        assert_eq!(
-            error.message(),
-            "Failed to handle otel-arrow request, error message: Batch is empty"
-        );
-    }
-    // test old auth
-    {
-        let stream = futures::stream::once(async { batch_arrow_records });
-        let mut request = Request::new(stream);
-        request.metadata_mut().insert(
-            "authorization",
-            MetadataValue::try_from(basic_auth_credentials("greptime_user", "greptime_pwd"))
-                .unwrap(),
-        );
-        let response = client.arrow_metrics(request).await;
-        assert!(response.is_ok());
-
-        let mut response_stream = response.unwrap().into_inner();
-        let resp = response_stream.message().await;
-        assert!(resp.is_err());
-        let error = resp.unwrap_err();
-        assert_eq!(
-            error.message(),
-            "Failed to handle otel-arrow request, error message: Batch is empty"
+        let mut response = client.arrow_metrics(request).await.unwrap().into_inner();
+        assert_otel_arrow_terminal_error(
+            &response.message().await.unwrap_err(),
+            tonic::Code::InvalidArgument,
+            "1004",
+            "Invalid OTLP metric input: empty OTel Arrow batch",
         );
     }
 
     let _ = fe_grpc_server.shutdown().await;
+}
+
+pub async fn test_otel_arrow_terminal_error_is_non_retryable(store_type: StorageType) {
+    use servers::interceptor::{
+        OpenTelemetryProtocolInterceptor, OpenTelemetryProtocolInterceptorRef,
+    };
+    use tokio_stream::wrappers::ReceiverStream;
+
+    struct RejectWrites(ServerMemoryLimiter);
+
+    impl OpenTelemetryProtocolInterceptor for RejectWrites {
+        type Error = servers::error::Error;
+
+        fn pre_execute(&self, _: session::context::QueryContextRef) -> servers::error::Result<()> {
+            self.0.check_request_fits(2048, 0)
+        }
+    }
+
+    let (db, server) = setup_grpc_server(store_type, "otel_arrow_terminal_error").await;
+    let mut client =
+        ArrowMetricsServiceClient::connect(format!("http://{}", server.bind_addr().unwrap()))
+            .await
+            .unwrap();
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    tx.send(gauge_arrow_batch(20, false)).await.unwrap();
+    let mut response = client
+        .arrow_metrics(ReceiverStream::new(rx))
+        .await
+        .unwrap()
+        .into_inner();
+    let first = response.message().await.unwrap().unwrap();
+    assert_eq!(first.batch_id, 20);
+    assert_eq!(first.status_code, ArrowStatusCode::Ok as i32);
+
+    // Fail the next write with a normally retryable error after batch 20 was acknowledged.
+    let limiter = ServerMemoryLimiter::new(1024, OnExhaustedPolicy::Fail);
+    db.fe_instance()
+        .plugins()
+        .insert::<OpenTelemetryProtocolInterceptorRef<servers::error::Error>>(Arc::new(
+            RejectWrites(limiter),
+        ));
+    tx.send(gauge_arrow_batch(21, false)).await.unwrap();
+    let second = response.message().await.unwrap_err();
+
+    // A single batch can also fail after some writes have been applied.
+    let mut single = client
+        .arrow_metrics(futures::stream::iter([gauge_arrow_batch(22, false)]))
+        .await
+        .unwrap()
+        .into_inner();
+    for error in [second, single.message().await.unwrap_err()] {
+        assert_otel_arrow_terminal_error(
+            &error,
+            tonic::Code::ResourceExhausted,
+            "6001",
+            "Memory limit exceeded: requested 2048 bytes, limit 1024 bytes",
+        );
+    }
+    server.shutdown().await.unwrap();
+}
+
+fn assert_otel_arrow_terminal_error(
+    error: &tonic::Status,
+    grpc_code: tonic::Code,
+    code: &str,
+    message: &str,
+) {
+    assert_eq!(error.code(), grpc_code);
+    assert_eq!(error.message(), message);
+    assert_eq!(
+        error.metadata().get(GREPTIME_DB_HEADER_ERROR_CODE).unwrap(),
+        code
+    );
+    assert_eq!(
+        error
+            .metadata()
+            .get(GREPTIME_DB_HEADER_ERROR_RETRY_HINT)
+            .unwrap(),
+        "non_retryable"
+    );
 }
 
 // The pinned otel-arrow Producer cannot hash List-typed bucket schemas yet, so
