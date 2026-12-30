@@ -23,6 +23,7 @@ use bytes::Bytes;
 use common_base::range_read::{Metadata, RangeReader};
 use common_base::term_token::{extract_like_probes, extract_regex_probes, extract_term_probes};
 use common_telemetry::{tracing, warn};
+use datatypes::data_type::ConcreteDataType;
 use datatypes::schema::{FulltextBackend, FulltextOptions};
 use index::bloom_filter::applier::{BloomFilterApplier, InListPredicate};
 use index::bloom_filter::reader::{BloomFilterReadMetrics, BloomFilterReaderImpl};
@@ -50,10 +51,12 @@ use crate::error::{
     PuffinReadBlobSnafu, Result,
 };
 use crate::metrics::INDEX_APPLY_ELAPSED;
-use crate::sst::file::RegionIndexId;
+use crate::sst::file::{FileMeta, IndexType, RegionIndexId};
 use crate::sst::index::column::fulltext_target_options;
 use crate::sst::index::fulltext_index::applier::builder::{FulltextRequest, OrBranchLeaf};
-use crate::sst::index::fulltext_index::{INDEX_BLOB_TYPE_BLOOM, INDEX_BLOB_TYPE_NATIVE};
+use crate::sst::index::fulltext_index::{
+    FULLTEXT_NATIVE_VERSION, INDEX_BLOB_TYPE_BLOOM, INDEX_BLOB_TYPE_NATIVE,
+};
 use crate::sst::index::puffin_manager::{
     PuffinManagerFactory, SstPuffinBlob, SstPuffinManager, SstPuffinReader,
 };
@@ -186,23 +189,25 @@ impl FulltextIndexApplier {
         }
     }
 
-    /// Keeps ordinary string columns and JSON paths with compatible saved fulltext settings.
+    /// Keeps the targets whose column in this SST has the type the index needs
+    /// and whose recorded index, if any, has the expected backend.
     /// Returns `None` when no compatible request remains for this SST.
     pub fn compatible_requests_for_sst(
         &self,
         metadata: &RegionMetadata,
+        file: &FileMeta,
     ) -> Option<Arc<BTreeMap<IndexTarget, FulltextRequest>>> {
         if self
             .requests
             .keys()
-            .all(|target| self.is_target_compatible(metadata, target))
+            .all(|target| self.is_target_compatible(metadata, file, target))
         {
             return Some(self.requests.clone());
         }
         let requests: BTreeMap<_, _> = self
             .requests
             .iter()
-            .filter(|(target, _)| self.is_target_compatible(metadata, target))
+            .filter(|(target, _)| self.is_target_compatible(metadata, file, target))
             .map(|(target, request)| (target.clone(), request.clone()))
             .collect();
         if requests.is_empty() {
@@ -241,27 +246,47 @@ impl FulltextIndexApplier {
         self
     }
 
-    fn is_target_compatible(&self, metadata: &RegionMetadata, target: &IndexTarget) -> bool {
+    fn is_target_compatible(
+        &self,
+        metadata: &RegionMetadata,
+        file: &FileMeta,
+        target: &IndexTarget,
+    ) -> bool {
         let Some(expected) = self.expected_options.get(target) else {
             return false;
         };
-        if let IndexTarget::ColumnId(id) = target {
-            // Rebuilding an ordinary column's index does not update Parquet metadata.
-            // Check only its type here; index readers use the actual blob's config.
-            return metadata
-                .column_by_id(*id)
-                .is_some_and(|column| column.column_schema.data_type.is_string());
-        }
-        let Some(actual) = fulltext_target_options(metadata, target)
-            .inspect_err(|err| warn!(err; "Failed to resolve SST fulltext options for {target:?}"))
-            .ok()
-            .flatten()
-        else {
-            return false;
+        // A rebuild doesn't update the Parquet metadata, so check only the
+        // column type here. The expected backend picks the blob, and index
+        // readers use that blob's own config.
+        let data_type = |id| {
+            metadata
+                .column_by_id(id)
+                .map(|column| &column.column_schema.data_type)
         };
-        // JSON path hints can change backend and case sensitivity. Neither index
-        // depends on the analyzer.
-        expected.backend == actual.backend && expected.case_sensitive == actual.case_sensitive
+        let (column_id, json_path, type_ok) = match target {
+            IndexTarget::ColumnId(id) => (
+                *id,
+                None,
+                data_type(*id).is_some_and(ConcreteDataType::is_string),
+            ),
+            IndexTarget::JsonPath(path) => (
+                path.column_id(),
+                Some(path.path()),
+                data_type(path.column_id()).is_some_and(ConcreteDataType::is_json2),
+            ),
+        };
+        // A recorded format version tells the blob type without reading the
+        // Puffin file, which a missing blob would download for nothing. Version
+        // 0 is not recorded, so the blob is probed.
+        let other_backend = file.indexes.iter().any(|index| {
+            index.column_id == column_id
+                && index.json_path.as_deref() == json_path
+                && index.created_indexes.contains(&IndexType::FulltextIndex)
+                && index.fulltext_bloom_version != 0
+                && (index.fulltext_bloom_version == FULLTEXT_NATIVE_VERSION)
+                    != (expected.backend == FulltextBackend::Tantivy)
+        });
+        type_ok && !other_backend
     }
 }
 
@@ -1047,7 +1072,8 @@ mod tests {
     use store_api::storage::RegionId;
 
     use super::*;
-    use crate::cache::index::result_cache::PredicateKey;
+    use crate::sst::file::ColumnIndexMetadata;
+    use crate::sst::index::fulltext_index::FULLTEXT_BLOOM_VERSION;
     use crate::sst::index::fulltext_index::applier::builder::{
         FulltextLike, FulltextRegex, FulltextTerm, OrBranch,
     };
@@ -1253,7 +1279,9 @@ mod tests {
                 factory.clone(),
                 &metadata,
             );
-            let unchanged = applier.compatible_requests_for_sst(&metadata).unwrap();
+            let unchanged = applier
+                .compatible_requests_for_sst(&metadata, &FileMeta::default())
+                .unwrap();
             assert!(Arc::ptr_eq(&unchanged, &applier.requests));
             for name in [
                 "granularity",
@@ -1281,23 +1309,55 @@ mod tests {
                     "missing" => {}
                     _ => unreachable!(),
                 }
-                let compatible = matches!(name, "granularity" | "false_positive_rate" | "analyzer");
+                // A rebuild after the change leaves the SST's Parquet metadata
+                // as flushed, so its options don't decide which index applies.
                 let sst = json_metadata((name != "missing").then_some(changed));
-                let requests = applier.compatible_requests_for_sst(&sst).unwrap();
-                assert!(requests.contains_key(&ordinary));
-                assert!(requests.contains_key(&other));
-                assert_eq!(
-                    requests.contains_key(&path),
-                    compatible,
+                let requests = applier
+                    .compatible_requests_for_sst(&sst, &FileMeta::default())
+                    .unwrap();
+                assert!(
+                    Arc::ptr_eq(&requests, &applier.requests),
                     "{backend:?}, {name}"
                 );
-                assert_eq!(Arc::ptr_eq(&requests, &applier.requests), compatible);
-                assert_eq!(
-                    PredicateKey::new_fulltext(requests)
-                        == PredicateKey::new_fulltext(applier.requests.clone()),
-                    compatible,
-                );
             }
+            let mut not_json = metadata.clone();
+            not_json.column_metadatas[2].column_schema.data_type =
+                ConcreteDataType::string_datatype();
+            let requests = applier
+                .compatible_requests_for_sst(&not_json, &FileMeta::default())
+                .unwrap();
+            assert_eq!(requests.keys().collect::<Vec<_>>(), [&ordinary]);
+            // A path recorded with the other backend's format is skipped without
+            // probing its blob; an unrecorded version is still probed.
+            let recorded = |version| FileMeta {
+                indexes: vec![ColumnIndexMetadata {
+                    column_id: 3,
+                    json_path: Some(vec!["message".into()]),
+                    created_indexes: vec![IndexType::FulltextIndex].into(),
+                    fulltext_bloom_version: version,
+                    fulltext_positions: false,
+                }],
+                ..Default::default()
+            };
+            let (same, other_version) = if backend == FulltextBackend::Bloom {
+                (FULLTEXT_BLOOM_VERSION, FULLTEXT_NATIVE_VERSION)
+            } else {
+                (FULLTEXT_NATIVE_VERSION, FULLTEXT_BLOOM_VERSION)
+            };
+            for version in [0, same] {
+                let requests = applier
+                    .compatible_requests_for_sst(&metadata, &recorded(version))
+                    .unwrap();
+                assert!(Arc::ptr_eq(&requests, &applier.requests));
+            }
+            let requests = applier
+                .compatible_requests_for_sst(&metadata, &recorded(other_version))
+                .unwrap();
+            assert_eq!(
+                requests.keys().collect::<Vec<_>>(),
+                [&ordinary, &other],
+                "{backend:?}"
+            );
             // An unresolved query-side target must not become compatible merely
             // because the expected options map has no entry for it.
             let applier = FulltextIndexApplier::new(
@@ -1308,7 +1368,11 @@ mod tests {
                 factory.clone(),
                 &metadata,
             );
-            assert!(applier.compatible_requests_for_sst(&metadata).is_none());
+            assert!(
+                applier
+                    .compatible_requests_for_sst(&metadata, &FileMeta::default())
+                    .is_none()
+            );
             // Missing current options are also fail-closed even if the SST has them.
             let applier = FulltextIndexApplier::new(
                 "test".into(),
@@ -1318,7 +1382,11 @@ mod tests {
                 factory.clone(),
                 &json_metadata(None),
             );
-            assert!(applier.compatible_requests_for_sst(&metadata).is_none());
+            assert!(
+                applier
+                    .compatible_requests_for_sst(&metadata, &FileMeta::default())
+                    .is_none()
+            );
         }
     }
 
@@ -1334,18 +1402,32 @@ mod tests {
             factory,
             &metadata,
         );
-        assert!(applier.compatible_requests_for_sst(&metadata).is_some());
         assert!(
             applier
-                .compatible_requests_for_sst(&mock_metadata_with_fulltext(FulltextBackend::Tantivy))
+                .compatible_requests_for_sst(&metadata, &FileMeta::default())
+                .is_some()
+        );
+        assert!(
+            applier
+                .compatible_requests_for_sst(
+                    &mock_metadata_with_fulltext(FulltextBackend::Tantivy),
+                    &FileMeta::default()
+                )
                 .is_some()
         );
         let mut non_string = metadata.clone();
         non_string.column_metadatas[0].column_schema.data_type = ConcreteDataType::int64_datatype();
-        assert!(applier.compatible_requests_for_sst(&non_string).is_none());
         assert!(
             applier
-                .compatible_requests_for_sst(&mock_metadata_without_fulltext())
+                .compatible_requests_for_sst(&non_string, &FileMeta::default())
+                .is_none()
+        );
+        assert!(
+            applier
+                .compatible_requests_for_sst(
+                    &mock_metadata_without_fulltext(),
+                    &FileMeta::default()
+                )
                 .is_some()
         );
         let mut disabled = metadata.clone();
@@ -1356,7 +1438,11 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        assert!(applier.compatible_requests_for_sst(&disabled).is_some());
+        assert!(
+            applier
+                .compatible_requests_for_sst(&disabled, &FileMeta::default())
+                .is_some()
+        );
     }
 
     /// A `matches_term`, `LIKE` or `~` predicate on `col`, or on `lower(col)` when

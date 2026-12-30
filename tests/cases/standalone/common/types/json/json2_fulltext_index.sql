@@ -245,6 +245,30 @@ ALTER TABLE json2_fulltext_evolution MODIFY COLUMN j JSON2(max_auto_expanded_pat
 INSERT INTO json2_fulltext_evolution VALUES (3, '{"message":"错误 日志 error"}');
 ADMIN FLUSH_TABLE('json2_fulltext_evolution');
 SELECT ts FROM json2_fulltext_evolution WHERE matches_term(j.message, 'error') ORDER BY ts;
+-- The rebuild replaces the Bloom index of the file at ts 2 with a native one. The file at
+-- ts 1 was written before the path had a hint and stays without an index. Only the file
+-- at ts 3 has the term, so the one filtered row comes from the rebuilt index.
+ADMIN BUILD_INDEX('json2_fulltext_evolution');
+SELECT min_ts, index_type FROM information_schema.ssts_index_meta WHERE table_id = (SELECT table_id FROM information_schema.tables WHERE table_name = 'json2_fulltext_evolution') ORDER BY min_ts;
+SELECT ts FROM json2_fulltext_evolution WHERE matches_term(j.message, '错误') ORDER BY ts;
+-- SQLNESS REPLACE "metrics_per_partition":.*("rows_fulltext_filtered":\d+).*metrics= "metrics_per_partition":{$1} metrics=
+-- SQLNESS REPLACE "metrics_per_partition":\s*\[.*metrics= "metrics_per_partition":REDACTED metrics=
+-- SQLNESS REPLACE (metrics=\{.*\}) metrics=REDACTED
+-- SQLNESS REPLACE (metrics=\[[^\]]*\]) metrics=REDACTED
+-- SQLNESS REPLACE (RoundRobinBatch.*) REDACTED
+-- SQLNESS REPLACE (-+) -
+-- SQLNESS REPLACE (\s\s+) _
+-- SQLNESS REPLACE "(file_id|time_range_start|time_range_end)":"[^"]+" "$1":"REDACTED"
+-- SQLNESS REPLACE ("[a-z_]+":"[0-9\.]+(ns|us|µs|ms|s)") "DURATION": REDACTED
+-- SQLNESS REPLACE "(size|flat_format)":\s*(\d+|true|false) "$1":REDACTED
+-- SQLNESS REPLACE ,\s*filter=.*?metrics=  metrics=
+-- SQLNESS REPLACE Total\s+rows:\s+\d+ Total rows: REDACTED
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE region=\d+\(\d+,\s+\d+\) region=REDACTED
+-- SQLNESS REPLACE ,\s"dyn_filters":\s\[.* REDACTED
+-- SQLNESS REPLACE "index_size":\d+ "index_size":REDACTED
+-- SQLNESS REPLACE "max_part_range":\s*\{[^}]*\} "max_part_range":REDACTED
+EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_fulltext_evolution WHERE matches_term(j.message, '错误');
 -- SQLNESS ARG restart=true
 SHOW CREATE TABLE json2_fulltext_evolution;
 SELECT ts FROM json2_fulltext_evolution WHERE matches_term(j.message, 'error') ORDER BY ts;
