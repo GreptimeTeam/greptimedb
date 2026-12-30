@@ -177,13 +177,14 @@ impl LeaderDeadline {
     }
 }
 
-/// How long a node stays out of the campaign after a late lease write: its last lease
-/// expires, then every other candidate runs a campaign round.
+/// How long a node stays out of the campaign after a late lease write. Its last lease
+/// expires within one TTL, and the other candidates, polling every half TTL, get at least
+/// two rounds after that.
 ///
 /// A node whose writes keep finishing late never acts as the leader, but its valid lease
 /// (and the PostgreSQL lock) would keep a healthy candidate from taking over.
 fn late_lease_write_backoff(meta_lease_ttl: Duration) -> Duration {
-    meta_lease_ttl + meta_lease_ttl / 2
+    meta_lease_ttl * 2
 }
 
 /// Calls `step_down` when the leader deadline passes, even while the campaign round is

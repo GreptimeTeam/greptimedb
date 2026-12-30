@@ -242,13 +242,18 @@ impl ElectionPgClient {
     }
 
     async fn reset_client(&mut self) -> Result<()> {
+        self.close_session();
+        self.maybe_init_client().await
+    }
+
+    /// Ends the session, which releases its advisory locks.
+    fn close_session(&mut self) {
         if let Some(client) = self.current.take() {
             // Remove the connection from deadpool and drop it,
             // forcing TCP close and backend termination.
             let inner = deadpool::managed::Object::<deadpool_postgres::Manager>::take(client);
             drop(inner);
         }
-        self.maybe_init_client().await
     }
 
     async fn maybe_init_client(&mut self) -> Result<()> {
@@ -869,15 +874,19 @@ impl PgElection {
         Ok(())
     }
 
-    /// Releases the lock after a lease write finished past its deadline, so another
+    /// Gives up the lock after a lease write finished past its deadline, so another
     /// candidate can take over, and stays out of the campaign meanwhile.
     ///
     /// Deleting the key is safe: holding the lock, the lease is our own, and its deadline
-    /// has passed, so we do not act on it.
+    /// has passed, so we do not act on it. Closing the session releases the lock even if
+    /// the step-down failed, and keeps the server from ending an idle session during the
+    /// back-off.
     async fn yield_after_late_lease_write(&self) -> Result<()> {
-        self.step_down().await?;
+        let stepped_down = self.step_down().await;
+        self.pg_client.write().await.close_session();
         tokio::time::sleep(late_lease_write_backoff(self.meta_lease_ttl)).await;
-        Ok(())
+        self.maybe_init_client().await?;
+        stepped_down
     }
 
     fn notify_elected(&self) {
@@ -2163,6 +2172,7 @@ mod tests {
         assert!(!try_lock(&b).await);
 
         // A row lock held by another session holds A's renewal past its 1.9s deadline.
+        // B must take over while A backs off for 4s.
         let mut cfg = Config::new();
         cfg.url = Some(env::var("GT_POSTGRES_ENDPOINTS").unwrap());
         let blocker = cfg
@@ -2180,11 +2190,11 @@ mod tests {
             .await
             .unwrap();
         let release = async {
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            tokio::time::sleep(Duration::from_secs(3)).await;
             blocker.batch_execute("COMMIT").await.unwrap();
         };
         let take_over = async {
-            tokio::time::timeout(Duration::from_secs(4), async {
+            tokio::time::timeout(Duration::from_secs(6), async {
                 while !try_lock(&b).await {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
