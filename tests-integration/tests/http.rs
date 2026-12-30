@@ -21559,7 +21559,7 @@ pub async fn test_elasticsearch_custom_time_index(store_type: StorageType) {
             HeaderName::from_static("content-type"),
             HeaderValue::from_static("application/json"),
         )],
-        "/v1/elasticsearch/_bulk?ignore_errors=false&custom_time_index=%40timestamp%3Bdatestr%3B%25%2B",
+        "/v1/elasticsearch/_bulk?custom_time_index=%40timestamp%3Bdatestr%3B%25%2B",
         body.as_bytes().to_vec(),
         false,
     )
@@ -21577,6 +21577,63 @@ pub async fn test_elasticsearch_custom_time_index(store_type: StorageType) {
         expected,
     )
     .await;
+
+    // A table created without the parameter keeps `greptime_timestamp` as its time index
+    // and `@timestamp` as a string; writing to it with the parameter must report the failure.
+    let old = r#"
+        {"create":{"_index":"es_ingest_time"}}
+        {"@timestamp":"2001-09-09T01:46:40.000Z","msg":"old"}
+    "#;
+    let headers = || {
+        vec![(
+            HeaderName::from_static("content-type"),
+            HeaderValue::from_static("application/json"),
+        )]
+    };
+    let res = send_req(
+        &client,
+        headers(),
+        "/v1/elasticsearch/_bulk",
+        old.as_bytes().to_vec(),
+        false,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, res.status());
+    let res = send_req(
+        &client,
+        headers(),
+        "/v1/elasticsearch/_bulk?custom_time_index=%40timestamp%3Bdatestr%3B%25%2B",
+        old.as_bytes().to_vec(),
+        false,
+    )
+    .await;
+    assert_ne!(StatusCode::OK, res.status());
+    let response: Value = serde_json::from_str(&res.text().await).unwrap();
+    assert_eq!(response["errors"], json!(true), "{response}");
+
+    let bad_time = r#"
+        {"create":{"_index":"es_event_time"}}
+        {"@timestamp":"not a date","msg":"bad"}
+    "#;
+    let res = send_req(
+        &client,
+        headers(),
+        "/v1/elasticsearch/_bulk?custom_time_index=%40timestamp%3Bdatestr%3B%25%2B",
+        bad_time.as_bytes().to_vec(),
+        false,
+    )
+    .await;
+    assert_eq!(StatusCode::BAD_REQUEST, res.status());
+
+    let res = send_req(
+        &client,
+        headers(),
+        "/v1/elasticsearch/_bulk?msg_field=msg&custom_time_index=%40timestamp%3Bdatestr%3B%25%2B",
+        body.as_bytes().to_vec(),
+        false,
+    )
+    .await;
+    assert_eq!(StatusCode::BAD_REQUEST, res.status());
 
     guard.remove_all().await;
 }

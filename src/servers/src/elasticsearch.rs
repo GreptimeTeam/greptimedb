@@ -41,6 +41,7 @@ use table::requests::{
 };
 use vrl::value::Value as VrlValue;
 
+use crate::http::HttpResponse;
 use crate::http::event::{
     LogIngesterQueryParams, LogState, PipelineIngestRequest,
     extract_pipeline_params_map_from_headers, ingest_logs_inner,
@@ -185,6 +186,21 @@ async fn do_handle_bulk_api(
     };
     let pipeline_version = params.version.as_deref().or(header_version.as_deref());
 
+    // `msg_field` replaces each document with that field's value, so the time field the
+    // index names is gone unless the message itself carries it.
+    if params.msg_field.is_some() && params.custom_time_index.is_some() {
+        return (
+            StatusCode::BAD_REQUEST,
+            elasticsearch_headers(),
+            axum::Json(write_bulk_response(
+                start.elapsed().as_millis() as i64,
+                0,
+                StatusCode::BAD_REQUEST.as_u16() as u32,
+                "custom_time_index cannot be combined with msg_field",
+            )),
+        );
+    }
+
     // Read the ndjson payload and convert it to a vector of Value.
     let requests = match parse_bulk_request(&payload, &index, &params.msg_field) {
         Ok(requests) => requests,
@@ -219,7 +235,7 @@ async fn do_handle_bulk_api(
     };
     let pipeline_params =
         GreptimePipelineParams::from_map(extract_pipeline_params_map_from_headers(&headers));
-    if let Err(e) = ingest_logs_inner(
+    match ingest_logs_inner(
         log_state.log_handler,
         pipeline,
         requests,
@@ -228,8 +244,17 @@ async fn do_handle_bulk_api(
     )
     .await
     {
-        error!(e; "Failed to ingest logs");
-        return bulk_error_response(start, &e);
+        Err(e) => {
+            error!(e; "Failed to ingest logs");
+            return bulk_error_response(start, &e);
+        }
+        // Insert failures come back as `Ok(HttpResponse::Error)`.
+        Ok(HttpResponse::Error(resp)) => {
+            let code = common_error::status_code::StatusCode::from_u32(resp.code())
+                .unwrap_or(common_error::status_code::StatusCode::Unknown);
+            return bulk_failure_response(start, code, resp.error());
+        }
+        Ok(_) => {}
     }
 
     // Record the number of documents ingested.
@@ -300,9 +325,17 @@ fn bulk_error_response(
     start: Instant,
     error: &impl ErrorExt,
 ) -> (StatusCode, HeaderMap, axum::Json<Value>) {
+    bulk_failure_response(start, error.status_code(), &error.output_msg())
+}
+
+fn bulk_failure_response(
+    start: Instant,
+    code: common_error::status_code::StatusCode,
+    reason: &str,
+) -> (StatusCode, HeaderMap, axum::Json<Value>) {
     // Elasticsearch clients inspect `items[].create.status`, so report the
     // HTTP status rather than GreptimeDB's internal status code.
-    let http_status = status_code_to_http_status(&error.status_code());
+    let http_status = status_code_to_http_status(&code);
     (
         http_status,
         elasticsearch_headers(),
@@ -310,7 +343,7 @@ fn bulk_error_response(
             start.elapsed().as_millis() as i64,
             0,
             http_status.as_u16() as u32,
-            error.output_msg().as_str(),
+            reason,
         )),
     )
 }

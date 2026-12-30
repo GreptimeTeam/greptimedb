@@ -27,7 +27,7 @@ use util::to_pipeline_version;
 use vrl::value::Value as VrlValue;
 
 use crate::error::{
-    CastTypeSnafu, InvalidCustomTimeIndexSnafu, InvalidTimestampSnafu, PipelineMissingSnafu, Result,
+    InvalidCustomTimeIndexSnafu, InvalidTimestampSnafu, PipelineMissingSnafu, Result,
 };
 use crate::etl::value::{MS_RESOLUTION, NS_RESOLUTION, S_RESOLUTION, US_RESOLUTION};
 use crate::table::PipelineTable;
@@ -366,7 +366,7 @@ fn if_ignore_errors(ignore_errors: bool, unit: TimeUnit, msg: String) -> Result<
             Timestamp::current_time(unit).value(),
         ))
     } else {
-        CastTypeSnafu { msg }.fail()
+        InvalidTimestampSnafu { input: msg }.fail()
     }
 }
 
