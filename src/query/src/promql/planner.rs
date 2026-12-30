@@ -2596,8 +2596,13 @@ impl PromPlanner {
             ANALYZE_NODE_NAME
             | ANALYZE_VERBOSE_NODE_NAME
             | EXPLAIN_NODE_NAME
-            | EXPLAIN_VERBOSE_NODE_NAME => {
-                self.try_plan_native_fused(&children[0], query_engine_state)
+            | EXPLAIN_VERBOSE_NODE_NAME
+                if self.native_fused =>
+            {
+                // The child of a wrapper is planned the way a statement root is, so an alias below
+                // it publishes the native answer in the layout `apply_alias` gives it. With the
+                // route off nothing is asked and the existing plan answers as it always has.
+                self.try_plan_native_statement(&children[0], query_engine_state)
                     .await?
             }
             _ => None,

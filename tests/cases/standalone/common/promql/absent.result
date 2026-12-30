@@ -117,6 +117,44 @@ tql eval (0, 15, '5s') sum(t{job="job2"});
 | 1970-01-01T00:00:15 | 20.0       |
 +---------------------+------------+
 
+-- Use the same MySQL session for SET and the aliased queries.
+-- SQLNESS PROTOCOL MYSQL
+SET query.experimental_native_promql = true;
+
+affected_rows: 0
+
+-- SQLNESS PROTOCOL MYSQL
+tql eval (0, 0, '1s') absent(t{job="job3",instance=~".+"}) AS v;
+
++---+------+---------------------+
+| v | job  | ts                  |
++---+------+---------------------+
+| 1 | job3 | 1970-01-01 00:00:00 |
++---+------+---------------------+
+
+-- SQLNESS PROTOCOL MYSQL
+tql eval (0, 0, '1s') absent(rate(t{job="job3"}[5m])) AS v;
+
++---+---------------------+
+| v | ts                  |
++---+---------------------+
+| 1 | 1970-01-01 00:00:00 |
++---+---------------------+
+
+-- SQLNESS PROTOCOL MYSQL
+tql eval (0, 0, '1s') absent(t{job="job3"}) == 1 AS v;
+
++---+------+---------------------+
+| v | job  | ts                  |
++---+------+---------------------+
+| 1 | job3 | 1970-01-01 00:00:00 |
++---+------+---------------------+
+
+-- SQLNESS PROTOCOL MYSQL
+SET query.experimental_native_promql = false;
+
+affected_rows: 0
+
 -- ABSENT is not supported for aggregation functions for now
 -- tql eval (0, 15, '5s') absent(sum(t{job="job2"}));
 -- tql eval (0, 15, '5s') absent(sum(t{job="job3"}));

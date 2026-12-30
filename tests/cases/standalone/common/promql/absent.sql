@@ -43,6 +43,22 @@ tql eval (0, 15, '5s') absent(t{job=~"nonexistent_job1", job!="nonexistent_job2"
 -- SQLNESS SORT_RESULT 3 1
 tql eval (0, 15, '5s') sum(t{job="job2"});
 
+-- Use the same MySQL session for SET and the aliased queries.
+-- SQLNESS PROTOCOL MYSQL
+SET query.experimental_native_promql = true;
+
+-- SQLNESS PROTOCOL MYSQL
+tql eval (0, 0, '1s') absent(t{job="job3",instance=~".+"}) AS v;
+
+-- SQLNESS PROTOCOL MYSQL
+tql eval (0, 0, '1s') absent(rate(t{job="job3"}[5m])) AS v;
+
+-- SQLNESS PROTOCOL MYSQL
+tql eval (0, 0, '1s') absent(t{job="job3"}) == 1 AS v;
+
+-- SQLNESS PROTOCOL MYSQL
+SET query.experimental_native_promql = false;
+
 -- ABSENT is not supported for aggregation functions for now
 -- tql eval (0, 15, '5s') absent(sum(t{job="job2"}));
 -- tql eval (0, 15, '5s') absent(sum(t{job="job3"}));

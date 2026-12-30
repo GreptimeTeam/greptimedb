@@ -4863,29 +4863,33 @@ async fn native_aliased_absent_rejects_multiple_value_fields() {
     }
 }
 
-/// A computed argument keeps the existing alias time-index selection.
+/// Preserve the time index chosen for a binary expression, but only publish native labels.
 #[tokio::test]
-async fn native_aliased_absent_over_binary_keeps_legacy_time_index() {
+async fn native_aliased_absent_uses_native_labels_and_existing_time_index() {
     let state = build_query_engine_state();
-    let provider = || native_tables_provider(&[("m1", &[], "t1", "v1"), ("m2", &[], "t2", "v2")]);
-    let stmt =
-        QueryLanguageParser::apply_alias_extension(operator_eval_stmt("absent(m1 + m2)"), "v");
-    let native = PromPlanner::stmt_to_plan_with_annotations(provider(), &stmt, &state, None, true)
-        .await
-        .unwrap();
-    let legacy = PromPlanner::stmt_to_plan_with_annotations(provider(), &stmt, &state, None, false)
-        .await
-        .unwrap();
-    let names = |plan: &LogicalPlan| {
-        plan.schema()
+    for (query, expected) in [
+        ("absent(m1 + m2)", vec!["v", "t2"]),
+        (r#"absent(m{a="x"}) == 1"#, vec!["v", "a", "ts"]),
+        (r#"absent(rate(m{a="x"}[5m]))"#, vec!["v", "ts"]),
+    ] {
+        let stmt = QueryLanguageParser::apply_alias_extension(operator_eval_stmt(query), "v");
+        let provider = native_tables_provider(&[
+            ("m1", &[], "t1", "v1"),
+            ("m2", &[], "t2", "v2"),
+            ("m", &["a", "rack"], "ts", "val"),
+        ]);
+        let plan = PromPlanner::stmt_to_plan_with_annotations(provider, &stmt, &state, None, true)
+            .await
+            .unwrap();
+        assert!(find_fused_series(&plan).is_some(), "`{query}`: {plan}");
+        let columns = plan
+            .schema()
             .fields()
             .iter()
-            .map(|field| field.name().clone())
-            .collect::<Vec<_>>()
-    };
-    assert!(find_fused_series(&native).is_some(), "{native}");
-    assert_eq!(vec!["v", "t2"], names(&legacy));
-    assert_eq!(names(&legacy), names(&native));
+            .map(|field| field.name().as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(expected, columns, "`{query}`: {plan}");
+    }
 }
 
 /// A matcher named after the grid column does not make a missing table fall back.
@@ -4933,6 +4937,31 @@ async fn native_absent_over_a_missing_table_names_its_grid_beside_a_time_label()
     let (_, batches) = execute(plan, &build_query_engine_state()).await;
     assert_eq!(1, batch_rows(&batches), "`{query}`: {batches:?}");
     assert_eq!(vec![1.0], numeric_values(&batches, &value), "`{query}`");
+
+    // Legacy's synthetic column names must not displace matcher labels in an aliased answer.
+    for (query, expected) in [
+        (query, vec!["v", "time", "native_time_0"]),
+        (r#"absent(missing{value="x"})"#, vec!["v", "value", "time"]),
+        (r#"absent(missing{value=""})"#, vec!["v", "time"]),
+    ] {
+        let stmt = QueryLanguageParser::apply_alias_extension(operator_eval_stmt(query), "v");
+        let plan = PromPlanner::stmt_to_plan_with_annotations(
+            named_missing_table_provider().await,
+            &stmt,
+            &build_query_engine_state(),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        let columns = plan
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(expected, columns, "`{query}` AS v: {plan:?}");
+    }
 }
 
 /// A field selection over a missing table is empty, so a `__field__` matcher answers the empty

@@ -36,7 +36,7 @@ use common_query::series_frame::frame_schema_with;
 use common_telemetry::debug;
 use datafusion::arrow::datatypes::{DataType as ArrowDataType, TimeUnit as ArrowTimeUnit};
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion::common::{Column, DFSchema, DFSchemaRef, TableReference};
+use datafusion::common::{Column, DFSchema, DFSchemaRef, SchemaError, TableReference};
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::TableSource;
 use datafusion::logical_expr::{
@@ -78,7 +78,7 @@ use promql_parser::parser::{
     EvalStmt, Expr as PromExpr, MatrixSelector, ParenExpr, SubqueryExpr, VectorSelector,
 };
 use session::context::{MetricDiscoveryScope, QueryContextRef};
-use snafu::{OptionExt, ResultExt, ensure};
+use snafu::ResultExt;
 use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME, LOGICAL_TABLE_METADATA_KEY,
     METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY, is_metric_engine_internal_column,
@@ -88,13 +88,13 @@ use table::metadata::TableInfo;
 use crate::dist_plan::requires_single_region_route;
 use crate::parser::AliasExpr;
 use crate::promql::error::{
-    DataFusionPlanningSnafu, NativeDeclinedSnafu, Result, TimeIndexNotFoundSnafu,
-    UnsupportedExprSnafu,
+    DataFusionPlanningSnafu, Error as PromqlError, NativeDeclinedSnafu, Result,
+    TimeIndexNotFoundSnafu, UnsupportedExprSnafu,
 };
 use crate::promql::native_compile::{
     CompiledInput, CompiledInputOrigin, CompiledTree, InfoInput, bind_evaluated_binary,
     bind_evaluated_broadcast, compile_selectors_with_grid, compile_statement_with_grid, info_input,
-    statement_grid, subquery_child_grid, unparen,
+    statement_grid, subquery_child_grid,
 };
 use crate::promql::planner::{
     DB_COLUMN_MATCHER, DEFAULT_FIELD_COLUMN, DEFAULT_TIME_INDEX_COLUMN, FIELD_COLUMN_MATCHER,
@@ -1255,8 +1255,8 @@ impl PromPlanner {
     ///
     /// An alias is not a PromQL shape: it renames the answer's one value column. So the aliased
     /// expression is offered, and its rows are laid out the way the existing planner's
-    /// `apply_alias` publishes them - the value under the alias, then the labels, then the time
-    /// index - which a flow sinking the answer into a table relies on.
+    /// `apply_alias` publishes them - the value under the alias, then the labels the answer
+    /// carries, then the time index - which a flow sinking the answer into a table relies on.
     pub(super) async fn try_plan_native_statement(
         &mut self,
         prom_expr: &PromExpr,
@@ -1284,12 +1284,6 @@ impl PromPlanner {
             // and offers what it wraps below.
             return Ok(None);
         };
-        // Keep the alias until Native knows both the matcher-derived labels and the table key order.
-        if self.native_fused && is_direct_absent(&alias.expr) {
-            return self
-                .try_plan_native_fused(prom_expr, query_engine_state)
-                .await;
-        }
         let statement_ctx = self.ctx.clone();
         let Some(plan) = self
             .try_plan_native_fused(&alias.expr, query_engine_state)
@@ -1297,54 +1291,24 @@ impl PromPlanner {
         else {
             return Ok(None);
         };
-        // The label order of the existing layout is a by-product of planning the whole expression
-        // (`ctx.tag_columns`), not a rule that can be read off its shape: `by(...)` keeps the order
-        // it names, `topk by(...)` keeps its input's, `count_values` appends its label, and a wrapper
-        // keeps whatever it wraps. So the existing planner is asked, with the native route off so
-        // that it does not answer itself.
-        let native_ctx = std::mem::replace(&mut self.ctx, statement_ctx.clone());
+        // Planning the whole expression preserves label order (e.g. `by` vs `topk by`)
+        // and the time column name. Its input tags are not necessarily output labels:
+        // `absent` only publishes labels from equality matchers on a selector.
+        let native_ctx = std::mem::replace(&mut self.ctx, statement_ctx);
         let native_fused = std::mem::replace(&mut self.native_fused, false);
-        let existing = self
+        let planned = self
             .prom_expr_to_plan(&alias.expr, query_engine_state)
-            .await
-            .map(|_| {
-                (
-                    std::mem::take(&mut self.ctx.field_columns),
-                    std::mem::take(&mut self.ctx.tag_columns),
-                    self.ctx.time_index_column.take(),
-                )
-            });
+            .await;
         self.native_fused = native_fused;
-        self.ctx = native_ctx;
-        let (fields, labels, time) = existing?;
-        ensure!(
-            fields.len() == 1,
-            UnsupportedExprSnafu {
-                name: "alias on multi-value result"
+        let existing = std::mem::replace(&mut self.ctx, native_ctx);
+        let (labels, time) = match planned {
+            Ok(_) => (existing.tag_columns, existing.time_index_column),
+            Err(error) if is_layout_collision(&error, &existing.selector_matcher) => {
+                (Vec::new(), None)
             }
-        );
-        let time = time.context(TimeIndexNotFoundSnafu {
-            table: statement_ctx.table_name.clone().unwrap_or_default(),
-        })?;
-        match aliased_rows(plan, &alias.alias, &labels, &time)? {
-            Some(plan) => Ok(Some(plan)),
-            None => {
-                // The existing plan reports a different label set, so this route cannot publish the
-                // alias in that layout, and a statement it was offered is not planned another way.
-                self.ctx = statement_ctx;
-                let reason = "alias_labels_differ_from_existing_plan";
-                debug!("Native PromQL route declined this expression ({reason})");
-                crate::metrics::NATIVE_PROMQL_DECLINED_TOTAL
-                    .with_label_values(&[reason])
-                    .inc();
-                #[cfg(test)]
-                REPORTED_DECLINE.with(|reported| reported.set(Some(reason)));
-                Err(NativeDeclinedSnafu {
-                    reason: reason.to_string(),
-                }
-                .build())
-            }
-        }
+            Err(error) => return Err(error),
+        };
+        aliased_rows(plan, &alias.alias, &labels, time.as_deref()).map(Some)
     }
 
     /// Plans `prom_expr` natively, or fails with the cause it recorded; `Ok(None)` means the route
@@ -1732,15 +1696,6 @@ impl PromPlanner {
         query_engine_state: &QueryEngineState,
         format: FusedOutputFormat,
     ) -> Result<Option<NativePlanned>> {
-        let alias = match prom_expr {
-            PromExpr::Extension(extension) if format == FusedOutputFormat::PlainRows => extension
-                .expr
-                .as_any()
-                .downcast_ref::<AliasExpr>()
-                .filter(|alias| is_direct_absent(&alias.expr)),
-            _ => None,
-        };
-        let prom_expr = alias.map_or(prom_expr, |alias| &alias.expr);
         // 1. Statement: the evaluation grid, effective expression, and selector occurrences.
         // The whole expression, even when a subquery root compiles only its inner one.
         let expression = prom_expr.to_string();
@@ -2348,41 +2303,6 @@ impl PromPlanner {
         ) else {
             return Ok(None);
         };
-        let alias_labels = if let Some(alias) = alias {
-            ensure!(
-                root_fields.len() == 1,
-                UnsupportedExprSnafu {
-                    name: "alias on multi-value result"
-                }
-            );
-            let mut labels = output_tags.clone();
-            labels.retain(|label| label != METRIC_NAME);
-            labels.sort_by_key(|label| {
-                tags.iter()
-                    .position(|tag| tag == label)
-                    .unwrap_or(tags.len())
-            });
-            Some((&alias.alias, labels))
-        } else {
-            None
-        };
-        let finish = |plan, frame_metadata, time: String, grid| {
-            let plan = if let Some((alias, labels)) = &alias_labels {
-                let Some(plan) = aliased_rows(plan, alias, labels, &time)? else {
-                    return Ok(declined("alias_labels_differ_from_existing_plan"));
-                };
-                plan
-            } else {
-                plan
-            };
-            Ok(Some(native_planned(
-                plan,
-                frame_metadata,
-                root_kind,
-                time,
-                grid,
-            )))
-        };
 
         let mut children = children;
         let mut source_tags = source_tags;
@@ -2432,7 +2352,13 @@ impl PromPlanner {
                 expression_field_names,
             )
         {
-            return finish(plan, frame_metadata, time, grid);
+            return Ok(Some(native_planned(
+                plan,
+                frame_metadata,
+                root_kind,
+                time,
+                grid,
+            )));
         }
         if !regional_pair_placed
             && (required_placement
@@ -2471,7 +2397,13 @@ impl PromPlanner {
                 PromPlanner::segmented_root_schema,
             );
             if let Some(plan) = plan {
-                return finish(plan, frame_metadata, time, grid);
+                return Ok(Some(native_planned(
+                    plan,
+                    frame_metadata,
+                    root_kind,
+                    time,
+                    grid,
+                )));
             }
             // One bare scan does not prove its region holds every contribution a cross-series
             // consumer needs; a per-source input reads frames from every region above the merge.
@@ -2521,7 +2453,13 @@ impl PromPlanner {
             let Some(plan) = plan else {
                 return Ok(declined("evaluated_frame_stages_unavailable"));
             };
-            return finish(plan, frame_metadata, time, grid);
+            return Ok(Some(native_planned(
+                plan,
+                frame_metadata,
+                root_kind,
+                time,
+                grid,
+            )));
         }
         // `RawSeriesSource` children carry their own metric and labels.
         let (tags, metric) = if per_source_inputs {
@@ -2547,7 +2485,13 @@ impl PromPlanner {
         let plan = LogicalPlan::Extension(Extension {
             node: Arc::new(node),
         });
-        finish(plan, frame_metadata, time, grid)
+        Ok(Some(native_planned(
+            plan,
+            frame_metadata,
+            root_kind,
+            time,
+            grid,
+        )))
     }
 
     /// Plans a statement that reads no selector on its evaluation grid.
@@ -3723,69 +3667,81 @@ fn root_matrix_selector(expr: &PromExpr) -> Option<&MatrixSelector> {
     }
 }
 
-/// Whether an alias names an absent operation directly over a selector.
-fn is_direct_absent(expr: &PromExpr) -> bool {
-    let PromExpr::Call(call) = unparen(expr) else {
+/// Legacy `absent` projects equality matchers even when they duplicate a synthetic
+/// `time` or `value` column. Native may omit the label entirely for an empty matcher.
+fn is_layout_collision(error: &PromqlError, matchers: &[Matcher]) -> bool {
+    let PromqlError::DataFusionPlanning { error, .. } = error else {
         return false;
     };
-    let [argument] = call.args.args.as_slice() else {
+    let DataFusionError::SchemaError(source, _) = error.find_root() else {
         return false;
     };
-    matches!(
-        (call.func.name, unparen(argument)),
-        ("absent", PromExpr::VectorSelector(_)) | ("absent_over_time", PromExpr::MatrixSelector(_))
-    )
+    let SchemaError::DuplicateUnqualifiedField { name } = source.as_ref() else {
+        return false;
+    };
+    matchers
+        .iter()
+        .any(|matcher| matcher.op == MatchOp::Equal && &matcher.name == name)
 }
 
-/// Projects a native rows answer into the layout of an aliased statement: the value column under
-/// `alias`, then `labels` in the order the existing planner reports them, then the time index under
-/// the existing planner's name `time`.
-///
-/// A rows layout is the time index, the value columns, the labels as strings and the metric name
-/// last; the existing planner publishes no metric name for an alias. `None` when the answer's labels
-/// are not exactly `labels`, as a layout with a label missing or added is not the existing one.
+/// Project the value, native labels in the existing order, then the time index.
+/// Labels absent from the existing layout follow in native order.
 fn aliased_rows(
     plan: LogicalPlan,
     alias: &str,
     labels: &[String],
-    time: &str,
-) -> Result<Option<LogicalPlan>> {
+    time: Option<&str>,
+) -> Result<LogicalPlan> {
     let mut columns = plan
         .schema()
         .iter()
         .filter(|(_, field)| field.name() != METRIC_NAME)
-        .map(|(qualifier, field)| Column::from((qualifier, field)));
-    let Some(native_time) = columns.next() else {
+        .map(|(qualifier, field)| {
+            (
+                Column::from((qualifier, field)),
+                field.data_type() == &ArrowDataType::Utf8,
+            )
+        });
+    let Some((native_time, _)) = columns.next() else {
         return Err(DataFusionError::Plan(
             "a native rows answer has no time index".to_string(),
         ))
         .context(DataFusionPlanningSnafu);
     };
-    let (label_columns, values): (Vec<_>, Vec<_>) =
-        columns.partition(|column| labels.contains(&column.name));
-    // An answer column that is not one of `labels` is a value or a label the existing plan lacks,
-    // so anything but one such column is a layout the existing plan does not report.
+    // Only a label is published as a string, so the remaining columns are the value columns.
+    let (mut label_columns, values): (Vec<_>, Vec<_>) =
+        columns.partition(|(_, is_label)| *is_label);
     let [value] = values.as_slice() else {
-        return Ok(None);
+        return UnsupportedExprSnafu {
+            name: "alias on multi-value result",
+        }
+        .fail();
     };
-    let Some(label_columns) = labels
-        .iter()
-        .map(|label| label_columns.iter().find(|column| &column.name == label))
-        .collect::<Option<Vec<_>>>()
-    else {
-        return Ok(None);
+    // The labels the existing plan reports keep its order; the others follow in the answer's.
+    let order = |name: &str| {
+        labels
+            .iter()
+            .position(|label| label == name)
+            .unwrap_or(labels.len())
     };
-    let projection = std::iter::once(DfExpr::Column(value.clone()).alias(alias))
+    label_columns.sort_by_key(|(column, _)| order(&column.name));
+    // A label named after the existing index leaves the answer's own name, which the rows layout
+    // already keeps apart.
+    let time = match time {
+        Some(time) if !label_columns.iter().any(|(column, _)| column.name == time) => time,
+        _ => native_time.name.as_str(),
+    }
+    .to_string();
+    let projection = std::iter::once(DfExpr::Column(value.0.clone()).alias(alias))
         .chain(
             label_columns
                 .into_iter()
-                .map(|column| DfExpr::Column(column.clone())),
+                .map(|(column, _)| DfExpr::Column(column)),
         )
         .chain(std::iter::once(DfExpr::Column(native_time).alias(time)));
     LogicalPlanBuilder::from(plan)
         .project(projection)
         .and_then(LogicalPlanBuilder::build)
-        .map(Some)
         .context(DataFusionPlanningSnafu)
 }
 

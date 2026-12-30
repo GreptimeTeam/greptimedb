@@ -18175,6 +18175,13 @@ async fn native_promql_answers_an_aliased_statement_in_the_existing_layout() {
         );
     }
 
+    let explain = r#"TQL EXPLAIN (0, 0, '1s') absent(alias_metric{k="missing"}) == 1 AS v"#;
+    let text = native_output_text(native_tql_output(&instance, explain, true).await).await;
+    assert!(
+        text.contains("FusedSeries") && text.contains(" AS v"),
+        "{text}"
+    );
+
     // Equality matchers supply absent's labels; regex matchers do not.
     let missing_rows = [0, 5000]
         .into_iter()
