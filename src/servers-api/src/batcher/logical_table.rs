@@ -497,8 +497,11 @@ mod tests {
     use common_query::prelude::greptime_timestamp;
     use session::context::QueryContext;
 
+    use crate::batcher::flow_notifier::FlowNotifier;
     use crate::batcher::logical_table::batch_convert::{RecordBatchWithTsIdx, TableBatch};
-    use crate::batcher::logical_table::flow_notifier::extract_timestamps;
+    use crate::batcher::logical_table::flow_notifier::{
+        enqueue_flow_notifications, extract_timestamps,
+    };
     use crate::batcher::logical_table::pending_worker::WorkerCommand;
     use crate::batcher::logical_table::test_util::{mock_tag_batch, submission_batcher};
     use crate::error;
@@ -619,6 +622,29 @@ mod tests {
     }
 
     #[test]
+    fn test_full_queue_does_not_count_null_timestamps_as_drops() {
+        let dropped = prometheus::IntCounterVec::new(
+            prometheus::Opts::new("test_drops", "Dropped notifications"),
+            &["reason"],
+        )
+        .unwrap();
+        let (tx, rx) = FlowNotifier::try_new(1, dropped.clone()).unwrap();
+        let batch = mock_timestamp_batch(vec![Some(42)]);
+        let table = |batch| TableBatch {
+            table_name: "cpu".to_string(),
+            table_id: 42,
+            batches: vec![batch],
+            row_count: 1,
+        };
+        let accepted = table(batch.clone());
+        let rejected = table(batch);
+        let batch = mock_timestamp_batch(vec![None]);
+        enqueue_flow_notifications(vec![accepted, table(batch), rejected], &tx);
+        assert_eq!(rx.len(), 1);
+        assert_eq!(dropped.with_label_values(&["full"]).get(), 1);
+    }
+
+    #[test]
     fn test_extract_timestamps_omits_nulls_and_retains_order() {
         let table_batch = TableBatch {
             table_name: "cpu".to_string(),
@@ -631,6 +657,22 @@ mod tests {
         };
 
         assert_eq!(vec![1000, 3000, 5000], extract_timestamps(&table_batch));
+
+        let single = TableBatch {
+            batches: vec![mock_timestamp_batch(vec![
+                Some(1),
+                None,
+                Some(3),
+                Some(4),
+                Some(5),
+                Some(6),
+                Some(7),
+                Some(8),
+            ])],
+            row_count: 8,
+            ..table_batch
+        };
+        assert_eq!(extract_timestamps(&single), [1, 3, 4, 5, 6, 7, 8]);
     }
 
     #[test]
