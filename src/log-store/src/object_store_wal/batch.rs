@@ -52,9 +52,6 @@ pub fn entry_id(object_seq: u64, position: u64) -> EntryId {
 
 /// Returns the smallest object sequence whose entry ids are all greater than
 /// `entry_id`. Zero names no entry, so it needs no floor.
-///
-/// An id assigned under the earlier contiguous scheme carries no object
-/// information, but the floor keeps every new id above it just the same.
 pub(crate) fn sequence_floor(entry_id: EntryId) -> u64 {
     if entry_id == 0 {
         0
@@ -231,7 +228,6 @@ mod tests {
         assert_eq!(1, sequence_floor(POSITION_LIMIT - 1));
         assert_eq!(2, sequence_floor(entry_id(1, 1)));
         assert_eq!(8, sequence_floor(entry_id(7, POSITION_LIMIT - 1)));
-        // A contiguous id well past the first object is placed by its high bits.
         assert_eq!(5, sequence_floor(5_000_000));
         assert_eq!(OBJECT_SEQ_LIMIT, sequence_floor(u64::MAX));
     }

@@ -20,6 +20,7 @@ use common_telemetry::tracing_context::TracingContext;
 use futures::future::join_all;
 use snafu::ResultExt;
 use store_api::metadata::RegionMetadata;
+use store_api::metric_engine_consts::SYNC_COLUMNS_PRIMARY_KEY_EXTENSION_KEY;
 use store_api::storage::{RegionId, TableId};
 
 use crate::ddl::utils::add_peer_context_if_needed;
@@ -45,9 +46,23 @@ impl RegionMetadataLister {
         region_routes: &[RegionRoute],
     ) -> Result<Vec<Option<RegionMetadata>>> {
         Ok(self
-            .list_with_metric_column_id_support(table_id, region_routes)
+            .list_with_sync_columns_primary_key_support(table_id, region_routes)
             .await?
             .0)
+    }
+
+    /// Lists region metadata and reports whether every leader supports an explicit `SyncColumns` key.
+    pub(crate) async fn list_with_sync_columns_primary_key_support(
+        &self,
+        table_id: TableId,
+        region_routes: &[RegionRoute],
+    ) -> Result<(Vec<Option<RegionMetadata>>, bool)> {
+        self.list_with_capability(
+            table_id,
+            region_routes,
+            SYNC_COLUMNS_PRIMARY_KEY_EXTENSION_KEY,
+        )
+        .await
     }
 
     /// Returns region metadata and whether every leader accepts assigned metric column IDs.
@@ -55,6 +70,20 @@ impl RegionMetadataLister {
         &self,
         table_id: TableId,
         region_routes: &[RegionRoute],
+    ) -> Result<(Vec<Option<RegionMetadata>>, bool)> {
+        self.list_with_capability(
+            table_id,
+            region_routes,
+            store_api::metric_engine_consts::METRIC_ASSIGNED_COLUMN_IDS_KEY,
+        )
+        .await
+    }
+
+    async fn list_with_capability(
+        &self,
+        table_id: TableId,
+        region_routes: &[RegionRoute],
+        capability: &str,
     ) -> Result<(Vec<Option<RegionMetadata>>, bool)> {
         let region_distribution = region_distribution(region_routes);
         let leaders = find_leaders(region_routes)
@@ -97,10 +126,9 @@ impl RegionMetadataLister {
             .await
             .into_iter()
             .collect::<Result<Vec<_>>>()?;
-        let supports_assigned_column_ids = results.iter().all(|r| {
-            r.extensions
-                .contains_key(store_api::metric_engine_consts::METRIC_ASSIGNED_COLUMN_IDS_KEY)
-        });
+        let supported = results
+            .iter()
+            .all(|r| r.extensions.contains_key(capability));
 
         let mut output = Vec::with_capacity(total_num_region);
         for result in results {
@@ -109,7 +137,7 @@ impl RegionMetadataLister {
             output.extend(region_metadatas);
         }
 
-        Ok((output, supports_assigned_column_ids))
+        Ok((output, supported))
     }
 
     fn build_list_metadata_request(region_ids: Vec<u64>) -> RegionRequest {
@@ -157,7 +185,7 @@ mod tests {
         }
     }
 
-    fn empty_list_metadata_handler(_peer: Peer, request: RegionRequest) -> Result<RegionResponse> {
+    fn empty_list_metadata_handler(peer: Peer, request: RegionRequest) -> Result<RegionResponse> {
         let Some(Body::ListMetadata(req)) = request.body else {
             unreachable!()
         };
@@ -167,9 +195,14 @@ mod tests {
             output.push(None);
         }
 
-        Ok(RegionResponse::from_metadata(
-            serde_json::to_vec(&output).unwrap(),
-        ))
+        let mut response = RegionResponse::from_metadata(serde_json::to_vec(&output).unwrap());
+        if peer.id == 1 {
+            response.extensions.insert(
+                store_api::metric_engine_consts::SYNC_COLUMNS_PRIMARY_KEY_EXTENSION_KEY.to_string(),
+                vec![],
+            );
+        }
+        Ok(response)
     }
 
     #[tokio::test]
@@ -186,6 +219,7 @@ mod tests {
                 leader_state: None,
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             },
             RegionRoute {
                 region: Region::new_test(RegionId::new(1024, 2)),
@@ -194,6 +228,7 @@ mod tests {
                 leader_state: None,
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             },
             RegionRoute {
                 region: Region::new_test(RegionId::new(1024, 3)),
@@ -202,9 +237,14 @@ mod tests {
                 leader_state: None,
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             },
         ];
-        let region_metadatas = lister.list(1024, &region_routes).await.unwrap();
+        let (region_metadatas, supports_sync_columns_primary_key) = lister
+            .list_with_sync_columns_primary_key_support(1024, &region_routes)
+            .await
+            .unwrap();
+        assert!(!supports_sync_columns_primary_key);
         assert_eq!(region_metadatas.len(), 3);
 
         let mut requests = vec![];
@@ -241,6 +281,7 @@ mod tests {
                 leader_state: None,
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             },
             RegionRoute {
                 region: Region::new_test(RegionId::new(1024, 1)),
@@ -249,6 +290,7 @@ mod tests {
                 leader_state: None,
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             },
         ];
         let region_metadatas = lister.list(1024, &region_routes).await.unwrap();

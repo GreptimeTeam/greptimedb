@@ -16,31 +16,22 @@ use std::any::Any;
 use std::collections::HashSet;
 use std::time::Duration;
 
-use api::v1::meta::MailboxMessage;
-use common_meta::RegionIdent;
-use common_meta::instruction::{
-    Instruction, InstructionReply, OpenRegion, OpenRegionReason, SimpleReply,
-};
-use common_meta::key::datanode_table::RegionInfo;
+use common_meta::instruction::{OpenRegion, OpenRegionReason, SimpleReply};
 use common_procedure::{Context as ProcedureContext, Status};
-use common_telemetry::info;
-use common_telemetry::tracing_context::TracingContext;
 use futures::future::join_all;
 use serde::{Deserialize, Serialize};
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::metric_engine_consts::METRIC_ENGINE_NAME;
-use store_api::region_request::RegionRequirements;
 use store_api::storage::RegionId;
 use tokio::time::Instant;
 
 use crate::error::{self, Result};
-use crate::handler::HeartbeatMailbox;
 use crate::procedure::region_migration::flush_leader_region::PreFlushRegion;
-use crate::procedure::region_migration::{Context, RegionMigrationTriggerReason, State, utils};
+use crate::procedure::region_migration::{Context, RegionMigrationTriggerReason, State};
 use crate::procedure::utils::{
-    MetadataCompactionLease, MetadataCompactionPause, instruction_error_result,
+    Deadline, MetadataCompactionLease, MetadataCompactionPause, RegionRequest,
+    instruction_error_result, open_region,
 };
-use crate::service::mailbox::Channel;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct OpenCandidateRegion;
@@ -54,11 +45,9 @@ impl State for OpenCandidateRegion {
         procedure_ctx: &ProcedureContext,
     ) -> Result<(Box<dyn State>, Status)> {
         let trigger_reason = ctx.trigger_reason(procedure_ctx.event_context.as_ref());
-        let instruction = self
-            .build_open_region_instruction(ctx, trigger_reason)
-            .await?;
+        let regions = self.build_open_regions(ctx, trigger_reason).await?;
         let now = Instant::now();
-        let result = self.open_candidate_region(ctx, instruction, now).await;
+        let result = self.open_candidate_region(ctx, regions, now).await;
         ctx.update_operations_elapsed(now);
         ctx.update_open_candidate_region_elapsed(now);
         if result.as_ref().err().is_none_or(|err| err.is_retryable())
@@ -80,58 +69,43 @@ impl State for OpenCandidateRegion {
 }
 
 impl OpenCandidateRegion {
-    /// Builds open region instructions
+    /// Builds the batch for the candidate.
     ///
     /// Abort(non-retry):
     /// - Datanode Table is not found.
-    async fn build_open_region_instruction(
+    async fn build_open_regions(
         &self,
         ctx: &mut Context,
         trigger_reason: RegionMigrationTriggerReason,
-    ) -> Result<Instruction> {
+    ) -> Result<Vec<OpenRegion>> {
         let region_ids = ctx.persistent_ctx.region_ids.clone();
         let from_peer_id = ctx.persistent_ctx.from_peer.id;
         let to_peer_id = ctx.persistent_ctx.to_peer.id;
+
         let reason = match trigger_reason {
             RegionMigrationTriggerReason::Failover => OpenRegionReason::RegionFailover,
             _ => OpenRegionReason::RegionMigration,
         };
         let datanode_table_values = ctx.get_from_peer_datanode_table_values().await?;
-        let mut open_regions = Vec::with_capacity(region_ids.len());
+        let mut regions = Vec::with_capacity(region_ids.len());
 
         for region_id in region_ids {
             let table_id = region_id.table_id();
-            let region_number = region_id.region_number();
+
             let datanode_table_value = datanode_table_values.get(&table_id).context(
                 error::DatanodeTableNotFoundSnafu {
                     table_id,
                     datanode_id: from_peer_id,
                 },
             )?;
-            let RegionInfo {
-                region_storage_path,
-                region_options,
-                region_wal_options,
-                engine,
-            } = datanode_table_value.region_info.clone();
-
-            open_regions.push(OpenRegion::new(
-                RegionIdent {
-                    datanode_id: to_peer_id,
-                    table_id,
-                    region_number,
-                    engine,
-                },
-                &region_storage_path,
-                region_options,
-                region_wal_options,
-                true,
-                Some(reason),
-                RegionRequirements::object_storage(),
+            regions.push(open_region(
+                to_peer_id,
+                region_id,
+                &datanode_table_value.region_info,
+                reason,
             ));
         }
-
-        Ok(Instruction::OpenRegions(open_regions))
+        Ok(regions)
     }
 
     /// Opens the candidate region.
@@ -151,7 +125,7 @@ impl OpenCandidateRegion {
     async fn open_candidate_region(
         &self,
         ctx: &mut Context,
-        open_instruction: Instruction,
+        regions: Vec<OpenRegion>,
         start: Instant,
     ) -> Result<()> {
         let pc = &ctx.persistent_ctx;
@@ -197,7 +171,7 @@ impl OpenCandidateRegion {
                         downgrading.insert(region_route.region.id);
                     }
                     ensure!(
-                        !utils::has_peer_conflict(region_route, candidate.id),
+                        !region_route.is_follower(candidate.id),
                         error::MigrationAbortSnafu {
                             reason: format!(
                                 "The candidate peer {} is already a follower of region {}",
@@ -209,18 +183,8 @@ impl OpenCandidateRegion {
             }
         }
 
-        let tracing_ctx = TracingContext::from_current_span();
-        let msg = MailboxMessage::json_message(
-            &format!("Open candidate regions: {:?}", region_ids),
-            &format!("Metasrv@{}", ctx.server_addr()),
-            &format!("Datanode-{}@{}", candidate.id, candidate.addr),
-            common_time::util::current_time_millis(),
-            &open_instruction,
-            Some(tracing_ctx.to_w3c()),
-        )
-        .with_context(|_| error::SerializeToJsonSnafu {
-            input: open_instruction.to_string(),
-        })?;
+        let (request, regions) =
+            RegionRequest::open_candidate(ctx.server_addr(), candidate, region_ids, regions)?;
 
         let operation_timeout =
             ctx.next_operation_timeout()
@@ -228,92 +192,67 @@ impl OpenCandidateRegion {
                     operation: "Open candidate region",
                 })?;
         // Route lookup, pause and open all consume the same attempt budget.
-        let remaining = || {
-            operation_timeout
-                .checked_sub(start.elapsed())
-                .filter(|remaining| !remaining.is_zero())
-                .context(error::ExceededDeadlineSnafu {
-                    operation: "Open candidate region",
-                })
-        };
-        let leases =
-            Self::pause_metadata_compaction(ctx, open_instruction, &downgrading, remaining()?)
-                .await?;
-
-        let ch = Channel::Datanode(candidate.id);
+        let deadline = Deadline::new(start, operation_timeout);
+        let leases = Self::pause_metadata_compaction(
+            ctx,
+            regions,
+            &downgrading,
+            deadline.remaining_for("Open candidate region")?,
+        )
+        .await?;
         let now = Instant::now();
-        let receiver = ctx.mailbox.send(&ch, msg, remaining()?).await?;
-
-        match receiver.await {
-            Ok(msg) => {
-                let reply = HeartbeatMailbox::json_reply(&msg)?;
-                info!(
-                    "Received open region reply: {:?}, region: {:?}, elapsed: {:?}",
-                    reply,
-                    region_ids,
-                    now.elapsed()
-                );
-                let InstructionReply::OpenRegions(SimpleReply { result, error }) = reply else {
-                    return error::UnexpectedInstructionReplySnafu {
-                        mailbox_message: msg.to_string(),
-                        reason: "expect open region reply",
-                    }
-                    .fail();
-                };
-
-                if result {
-                    // After a timeout or recovery, a previous open may still be scanning
-                    // metadata. Leave the renewed pauses to expire on the source.
-                    if first_attempt {
-                        let remaining = operation_timeout.saturating_sub(start.elapsed());
-                        join_all(leases.into_iter().map(|lease| {
-                            lease.release(&ctx.mailbox, ctx.server_addr(), &pc.from_peer, remaining)
-                        }))
-                        .await;
-                    }
-                    Ok(())
-                } else if let Some(error) = error {
-                    instruction_error_result(
-                        &error,
-                        format!(
-                            "Region {region_ids:?} is not opened by datanode {:?}, error: {error:?}, elapsed: {:?}",
-                            candidate,
-                            now.elapsed()
-                        ),
-                    )
-                } else {
-                    error::UnexpectedSnafu {
-                        violated: format!(
-                            "Region {region_ids:?} is not opened by datanode {:?}, but error is absent, elapsed: {:?}",
-                            candidate,
-                            now.elapsed()
-                        ),
-                    }
-                    .fail()
-                }
+        let SimpleReply { result, error } = request
+            .send(&ctx.mailbox, deadline.remaining_for("Open candidate region")?)
+            .await
+            .map_err(|err| match err {
+                error::Error::MailboxTimeout { .. } => error::RetryLaterSnafu {
+                    reason: format!(
+                        "Mailbox received timeout for open candidate region {region_ids:?} on datanode {:?}, elapsed: {:?}",
+                        candidate,
+                        now.elapsed()
+                    ),
+                }.build(),
+                err => err,
+            })?;
+        if result {
+            // After a timeout or recovery, a previous open may still be scanning
+            // metadata. Leave the renewed pauses to expire on the source.
+            if first_attempt {
+                let remaining = deadline.remaining();
+                join_all(leases.into_iter().map(|lease| {
+                    lease.release(&ctx.mailbox, ctx.server_addr(), &pc.from_peer, remaining)
+                }))
+                .await;
             }
-            Err(error::Error::MailboxTimeout { .. }) => {
-                let reason = format!(
-                    "Mailbox received timeout for open candidate region {region_ids:?} on datanode {:?}, elapsed: {:?}",
+            Ok(())
+        } else if let Some(error) = error {
+            instruction_error_result(
+                &error,
+                format!(
+                    "Region {region_ids:?} is not opened by datanode {:?}, error: {error:?}, elapsed: {:?}",
                     candidate,
                     now.elapsed()
-                );
-                error::RetryLaterSnafu { reason }.fail()
+                ),
+            )
+        } else {
+            error::UnexpectedSnafu {
+                violated: format!(
+                    "Region {region_ids:?} is not opened by datanode {:?}, but error is absent, elapsed: {:?}",
+                    candidate,
+                    now.elapsed()
+                ),
             }
-            Err(e) => Err(e),
+            .fail()
         }
     }
 
     async fn pause_metadata_compaction(
         ctx: &Context,
-        open_instruction: Instruction,
+        regions: Vec<OpenRegion>,
         downgrading: &HashSet<RegionId>,
         remaining: Duration,
     ) -> Result<Vec<MetadataCompactionLease>> {
         let source = &ctx.persistent_ctx.from_peer;
-        let Some(regions) = open_instruction.into_open_regions() else {
-            return Ok(Vec::new());
-        };
         // Dropping a pending receiver on the first error fails the heartbeat
         // carrying its acknowledgement, so the whole batch drains first.
         let pauses = join_all(
@@ -364,41 +303,42 @@ mod tests {
     use common_error::ext::RetryHint;
     use common_error::status_code::StatusCode;
     use common_meta::DatanodeId;
-    use common_meta::instruction::InstructionError;
+    use common_meta::instruction::{Instruction, InstructionError, InstructionReply};
+    use common_meta::key::datanode_table::RegionInfo;
     use common_meta::key::table_route::TableRouteValue;
     use common_meta::key::test_utils::new_test_table_info;
     use common_meta::peer::Peer;
     use common_meta::rpc::router::{Region, RegionRoute};
     use store_api::region_engine::RegionRole;
+    use store_api::region_request::RegionRequirements;
 
     use super::*;
     use crate::error::Error;
+    use crate::handler::HeartbeatMailbox;
     use crate::procedure::region_migration::test_util::{self, TestingEnv, new_procedure_context};
     use crate::procedure::region_migration::{ContextFactory, PersistentContext};
     use crate::procedure::test_util::{
         new_close_region_reply, new_open_region_reply, new_open_region_reply_with_error,
         send_mock_reply,
     };
+    use crate::service::mailbox::Channel;
 
     fn new_persistent_context() -> PersistentContext {
         test_util::new_persistent_context(1, 2, RegionId::new(1024, 1))
     }
 
-    fn new_mock_open_instruction(datanode_id: DatanodeId, region_id: RegionId) -> Instruction {
-        Instruction::OpenRegions(vec![OpenRegion::new(
-            RegionIdent {
-                datanode_id,
-                table_id: region_id.table_id(),
-                region_number: region_id.region_number(),
+    fn new_mock_open_regions(datanode_id: DatanodeId, region_id: RegionId) -> Vec<OpenRegion> {
+        vec![open_region(
+            datanode_id,
+            region_id,
+            &RegionInfo {
                 engine: MITO2_ENGINE.to_string(),
+                region_storage_path: "/bar/foo/region/".to_string(),
+                region_options: Default::default(),
+                region_wal_options: Default::default(),
             },
-            "/bar/foo/region/",
-            Default::default(),
-            Default::default(),
-            true,
-            Some(OpenRegionReason::RegionMigration),
-            RegionRequirements::object_storage(),
-        )])
+            OpenRegionReason::RegionMigration,
+        )]
     }
 
     #[tokio::test]
@@ -409,7 +349,7 @@ mod tests {
         let mut ctx = env.context_factory().new_context(persistent_context);
 
         let err = state
-            .build_open_region_instruction(&mut ctx, RegionMigrationTriggerReason::Unknown)
+            .build_open_regions(&mut ctx, RegionMigrationTriggerReason::Unknown)
             .await
             .unwrap_err();
 
@@ -418,7 +358,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_build_open_region_instruction_reason() {
+    async fn test_build_open_regions_reason() {
         let state = OpenCandidateRegion;
         let persistent_context = new_persistent_context();
         let from_peer_id = persistent_context.from_peer.id;
@@ -443,33 +383,25 @@ mod tests {
         let mut ctx = env
             .context_factory()
             .new_context(persistent_context.clone());
-        let instruction = state
-            .build_open_region_instruction(&mut ctx, RegionMigrationTriggerReason::Unknown)
+        let regions = state
+            .build_open_regions(&mut ctx, RegionMigrationTriggerReason::Unknown)
             .await
             .unwrap();
-        let open_regions = instruction.into_open_regions().unwrap();
-        assert_eq!(
-            Some(OpenRegionReason::RegionMigration),
-            open_regions[0].reason
-        );
+        assert_eq!(Some(OpenRegionReason::RegionMigration), regions[0].reason);
         assert_eq!(
             RegionRequirements::object_storage(),
-            open_regions[0].requirements
+            regions[0].requirements
         );
 
         let mut ctx = env.context_factory().new_context(persistent_context);
-        let instruction = state
-            .build_open_region_instruction(&mut ctx, RegionMigrationTriggerReason::Failover)
+        let regions = state
+            .build_open_regions(&mut ctx, RegionMigrationTriggerReason::Failover)
             .await
             .unwrap();
-        let open_regions = instruction.into_open_regions().unwrap();
-        assert_eq!(
-            Some(OpenRegionReason::RegionFailover),
-            open_regions[0].reason
-        );
+        assert_eq!(Some(OpenRegionReason::RegionFailover), regions[0].reason);
         assert_eq!(
             RegionRequirements::object_storage(),
-            open_regions[0].requirements
+            regions[0].requirements
         );
     }
 
@@ -484,9 +416,9 @@ mod tests {
         let env = TestingEnv::new();
         let mut ctx = env.context_factory().new_context(persistent_context);
 
-        let open_instruction = new_mock_open_instruction(to_peer_id, region_id);
+        let regions = new_mock_open_regions(to_peer_id, region_id);
         let err = state
-            .open_candidate_region(&mut ctx, open_instruction, Instant::now())
+            .open_candidate_region(&mut ctx, regions, Instant::now())
             .await
             .unwrap_err();
 
@@ -510,9 +442,9 @@ mod tests {
             .register_with_role(to_peer_id, region_id, RegionRole::Follower)
             .unwrap();
 
-        let open_instruction = new_mock_open_instruction(to_peer_id, region_id);
+        let regions = new_mock_open_regions(to_peer_id, region_id);
         let err = state
-            .open_candidate_region(&mut ctx, open_instruction, Instant::now())
+            .open_candidate_region(&mut ctx, regions, Instant::now())
             .await
             .unwrap_err();
 
@@ -548,12 +480,12 @@ mod tests {
             .await;
 
         // The first attempt sends the open instruction, which times out.
-        let open_instruction = state
-            .build_open_region_instruction(&mut ctx, RegionMigrationTriggerReason::Unknown)
+        let regions = state
+            .build_open_regions(&mut ctx, RegionMigrationTriggerReason::Unknown)
             .await
             .unwrap();
         let (result, _) = tokio::join!(
-            state.open_candidate_region(&mut ctx, open_instruction, Instant::now()),
+            state.open_candidate_region(&mut ctx, regions, Instant::now()),
             async {
                 let response = rx.recv().await.unwrap().unwrap();
                 let id = response.mailbox_message.unwrap().id;
@@ -587,12 +519,12 @@ mod tests {
             .await
             .unwrap();
         assert!(!ctx.volatile_ctx.opening_region_guards.is_empty());
-        let open_instruction = state
-            .build_open_region_instruction(&mut ctx, RegionMigrationTriggerReason::Unknown)
+        let regions = state
+            .build_open_regions(&mut ctx, RegionMigrationTriggerReason::Unknown)
             .await
             .unwrap();
         let err = state
-            .open_candidate_region(&mut ctx, open_instruction, Instant::now())
+            .open_candidate_region(&mut ctx, regions, Instant::now())
             .await
             .unwrap_err();
         assert_matches!(err, Error::MigrationAbort { .. });
@@ -601,12 +533,12 @@ mod tests {
 
         // A first attempt, as after a recovery, registers the regions again before it aborts.
         ctx.volatile_ctx.opening_region_guards.clear();
-        let open_instruction = state
-            .build_open_region_instruction(&mut ctx, RegionMigrationTriggerReason::Unknown)
+        let regions = state
+            .build_open_regions(&mut ctx, RegionMigrationTriggerReason::Unknown)
             .await
             .unwrap();
         let err = state
-            .open_candidate_region(&mut ctx, open_instruction, Instant::now())
+            .open_candidate_region(&mut ctx, regions, Instant::now())
             .await
             .unwrap_err();
         assert_matches!(err, Error::MigrationAbort { .. });
@@ -637,9 +569,9 @@ mod tests {
         // Sends an incorrect reply.
         send_mock_reply(mailbox, rx, |id| Ok(new_close_region_reply(id)));
 
-        let open_instruction = new_mock_open_instruction(to_peer_id, region_id);
+        let regions = new_mock_open_regions(to_peer_id, region_id);
         let err = state
-            .open_candidate_region(&mut ctx, open_instruction, Instant::now())
+            .open_candidate_region(&mut ctx, regions, Instant::now())
             .await
             .unwrap_err();
 
@@ -672,9 +604,9 @@ mod tests {
             Err(error::MailboxTimeoutSnafu { id }.build())
         });
 
-        let open_instruction = new_mock_open_instruction(to_peer_id, region_id);
+        let regions = new_mock_open_regions(to_peer_id, region_id);
         let err = state
-            .open_candidate_region(&mut ctx, open_instruction, Instant::now())
+            .open_candidate_region(&mut ctx, regions, Instant::now())
             .await
             .unwrap_err();
 
@@ -714,9 +646,9 @@ mod tests {
             ))
         });
 
-        let open_instruction = new_mock_open_instruction(to_peer_id, region_id);
+        let regions = new_mock_open_regions(to_peer_id, region_id);
         let err = state
-            .open_candidate_region(&mut ctx, open_instruction, Instant::now())
+            .open_candidate_region(&mut ctx, regions, Instant::now())
             .await
             .unwrap_err();
 
@@ -755,9 +687,9 @@ mod tests {
             ))
         });
 
-        let open_instruction = new_mock_open_instruction(to_peer_id, region_id);
+        let regions = new_mock_open_regions(to_peer_id, region_id);
         let err = state
-            .open_candidate_region(&mut ctx, open_instruction, Instant::now())
+            .open_candidate_region(&mut ctx, regions, Instant::now())
             .await
             .unwrap_err();
 
@@ -788,9 +720,9 @@ mod tests {
             Ok(new_open_region_reply_with_error(id, false, None))
         });
 
-        let open_instruction = new_mock_open_instruction(to_peer_id, region_id);
+        let regions = new_mock_open_regions(to_peer_id, region_id);
         let err = state
-            .open_candidate_region(&mut ctx, open_instruction, Instant::now())
+            .open_candidate_region(&mut ctx, regions, Instant::now())
             .await
             .unwrap_err();
 
@@ -864,14 +796,14 @@ mod tests {
             };
             let mut state = OpenCandidateRegion;
             if case == "route_deadline" {
-                let instruction = state
-                    .build_open_region_instruction(&mut ctx, RegionMigrationTriggerReason::Unknown)
+                let regions = state
+                    .build_open_regions(&mut ctx, RegionMigrationTriggerReason::Unknown)
                     .await
                     .unwrap();
                 let start = Instant::now();
                 tokio::time::advance(budget).await;
                 let result = tokio::select! {
-                    result = state.open_candidate_region(&mut ctx, instruction, start) => result,
+                    result = state.open_candidate_region(&mut ctx, regions, start) => result,
                     _ = source_rx.recv() => panic!("pause sent after the deadline"),
                     _ = target_rx.recv() => panic!("open sent after the deadline"),
                 };

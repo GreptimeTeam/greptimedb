@@ -496,6 +496,9 @@ mod test {
             ("0.0004999999", 0),
             ("1969-12-31T23:59:59.9999Z", -1),
             ("1970-01-01T00:00:00.0009Z", 0),
+            ("00", 0),
+            ("1435781451.781", 1_435_781_451_781),
+            ("2015-07-01T20:10:51.781Z", 1_435_781_451_781),
         ] {
             let result = QueryLanguageParser::parse_promql_timestamp(input).unwrap();
             assert_eq!(
@@ -507,41 +510,7 @@ mod test {
     }
 
     #[test]
-    fn parse_promql_timestamp() {
-        let cases = vec![
-            (
-                "1435781451.781",
-                SystemTime::UNIX_EPOCH
-                    .checked_add(Duration::from_secs_f64(1435781451.781))
-                    .unwrap(),
-            ),
-            ("0.000", SystemTime::UNIX_EPOCH),
-            ("00", SystemTime::UNIX_EPOCH),
-            (
-                "2015-07-01T20:10:51.781Z",
-                SystemTime::UNIX_EPOCH
-                    .checked_add(Duration::from_secs_f64(1435781451.781))
-                    .unwrap(),
-            ),
-            ("1970-01-01T00:00:00.000Z", SystemTime::UNIX_EPOCH),
-        ];
-
-        for (input, expected) in cases {
-            let result = QueryLanguageParser::parse_promql_timestamp(input).unwrap();
-
-            let result = result
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap()
-                .as_millis();
-            let expected = expected
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap()
-                .as_millis();
-
-            // assert difference < 0.1 second
-            assert!(result.abs_diff(expected) < 100);
-        }
-
+    fn parse_promql_timestamp_rejects_overflow() {
         // i64::MAX + 1
         let timestamp = "9223372036854775808.000";
         let result = QueryLanguageParser::parse_promql_timestamp(timestamp);

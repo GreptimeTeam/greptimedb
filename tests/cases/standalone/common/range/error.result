@@ -121,6 +121,15 @@ SELECT ts, min(val) RANGE '5s' FROM tmp ALIGN '5s' BY (1);
 
 Error: 1004(InvalidArguments), Cannot find time index column in table fields:[tmp.ts, tmp.val], metadata:{}
 
+-- 2.9 align/range above i64::MAX ms
+SELECT min(val) RANGE '5s' FROM host ALIGN '300000000y';
+
+Error: 3000(PlanQuery), Error during planning: RANGE and ALIGN must be between 1 and 9223372036854775807 ms, got 9460800000000000000 ms
+
+SELECT min(val) RANGE '300000000y' FROM host ALIGN '250000000y';
+
+Error: 3000(PlanQuery), Error during planning: RANGE and ALIGN must be between 1 and 9223372036854775807 ms, got 9460800000000000000 ms
+
 DROP TABLE host;
 
 Affected Rows: 0
