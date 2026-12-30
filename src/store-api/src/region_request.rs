@@ -72,6 +72,10 @@ use crate::mito_engine_options::{
 use crate::path_utils::table_dir;
 use crate::storage::{ColumnId, RegionId};
 
+/// Option of a region create request that makes the region the target of a private split: it rejects
+/// writes until it becomes a Leader. It is not stored in the options of the region.
+pub const PRIVATE_SPLIT_OPTION: &str = "repartition.private_split";
+
 /// The type of path to generate.
 #[derive(Debug, Clone, Copy, PartialEq, TryFromPrimitive)]
 #[repr(u8)]
@@ -2357,10 +2361,11 @@ impl EnterStagingRequest {
 /// In practice, this means:
 /// - The `partition_expr` identifies the staging partition expression that the manifest
 ///   was generated for.
-/// - `central_region_id` specifies which region holds the staging blob storage
-///   where the manifest was written during the `remap_manifests` operation.
-/// - `manifest_path` is the relative path within the central region's staging
-///   blob storage to fetch the generated manifest.
+/// - `central_region_id` specifies the region that generated the manifest during the
+///   `remap_manifests` operation.
+/// - `manifest_path` is the relative path to the manifest within a staging blob storage: that
+///   of the central region, or that of the region that receives this request if it is the
+///   target of a private split.
 ///
 /// It should typically be called **after** the staging region has been
 /// initialized by [`EnterStagingRequest`] and the new file layout has been
@@ -2368,14 +2373,11 @@ impl EnterStagingRequest {
 ///
 /// The target of a private split imports the manifests of [`SplitPhase`](crate::region_engine::SplitPhase)
 /// with this request, first the base and then the delta, and keeps rejecting writes after both.
-/// Those manifests are in the blob storage of the target, and `central_region_id` is the region
-/// that exported them.
 #[derive(Debug, Clone)]
 pub struct ApplyStagingManifestRequest {
     /// The partition expression of the staging region.
     pub partition_expr: String,
-    /// The region that generated the manifest. It stores the manifest in its staging blob storage,
-    /// except for a private split.
+    /// The region that generated the manifest.
     pub central_region_id: RegionId,
     /// The relative path to the manifest within the staging blob storage that holds it.
     pub manifest_path: String,

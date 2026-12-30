@@ -36,7 +36,8 @@ impl InstructionHandler for ApplyPrivateSplitManifestsHandler {
         requests: Self::Instruction,
     ) -> Option<InstructionReply> {
         Some(InstructionReply::ApplyPrivateSplitManifests(
-            ApplyStagingManifestsHandler::apply_all(ctx, requests, true).await,
+            ApplyStagingManifestsHandler::apply_all(ctx, requests, ImportTarget::PrivateSplit)
+                .await,
         ))
     }
 }
@@ -51,21 +52,28 @@ impl InstructionHandler for ApplyStagingManifestsHandler {
         requests: Self::Instruction,
     ) -> Option<InstructionReply> {
         Some(InstructionReply::ApplyStagingManifests(
-            Self::apply_all(ctx, requests, false).await,
+            Self::apply_all(ctx, requests, ImportTarget::StagingLeader).await,
         ))
     }
+}
+
+/// Kind of region that an instruction imports its manifests into.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ImportTarget {
+    StagingLeader,
+    PrivateSplit,
 }
 
 impl ApplyStagingManifestsHandler {
     async fn apply_all(
         ctx: &HandlerContext,
         requests: Vec<ApplyStagingManifest>,
-        private_split: bool,
+        target: ImportTarget,
     ) -> ApplyStagingManifestsReply {
         let results = join_all(
             requests
                 .into_iter()
-                .map(|request| Self::handle_apply_staging_manifest(ctx, request, private_split)),
+                .map(|request| Self::handle_apply_staging_manifest(ctx, request, target)),
         )
         .await;
         ApplyStagingManifestsReply::new(results)
@@ -74,8 +82,9 @@ impl ApplyStagingManifestsHandler {
     async fn handle_apply_staging_manifest(
         ctx: &HandlerContext,
         request: ApplyStagingManifest,
-        private_split: bool,
+        target: ImportTarget,
     ) -> ApplyStagingManifestReply {
+        let private_split = target == ImportTarget::PrivateSplit;
         let ApplyStagingManifest {
             region_id,
             ref partition_expr,
@@ -157,9 +166,7 @@ mod tests {
     use std::sync::Arc;
 
     use api::v1::Rows;
-    use common_meta::instruction::{
-        Instruction, PRIVATE_SPLIT_OPTION, RemapManifest, SPLIT_BASE_PREFIX,
-    };
+    use common_meta::instruction::{Instruction, RemapManifest, SPLIT_BASE_PREFIX};
     use common_meta::kv_backend::memory::MemoryKvBackend;
     use datatypes::value::Value;
     use mito2::config::MitoConfig;
@@ -170,7 +177,9 @@ mod tests {
     use partition::expr::{PartitionExpr, col};
     use store_api::path_utils::table_dir;
     use store_api::region_engine::{RegionEngine, RegionRole, SplitPhase};
-    use store_api::region_request::{EnterStagingRequest, StagingPartitionDirective};
+    use store_api::region_request::{
+        EnterStagingRequest, PRIVATE_SPLIT_OPTION, StagingPartitionDirective,
+    };
     use store_api::storage::RegionId;
 
     use super::*;

@@ -22,7 +22,6 @@ use api::v1::Rows;
 use api::v1::region::{StrictWindow, compact_request};
 use common_error::ext::{BoxedError, ErrorExt, RetryHint};
 use common_function::utils::partition_expr_version;
-use common_meta::instruction;
 use common_recordbatch::RecordBatches;
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datatypes::arrow::array::{AsArray, UInt64Array};
@@ -37,9 +36,9 @@ use store_api::region_engine::{
     SettableRegionRoleState, SplitPhase,
 };
 use store_api::region_request::{
-    ApplyStagingManifestRequest, EnterStagingRequest, PathType, RegionCloseRequest,
-    RegionCompactRequest, RegionCreateRequest, RegionFlushRequest, RegionPutRequest, RegionRequest,
-    StagingPartitionDirective,
+    ApplyStagingManifestRequest, EnterStagingRequest, PRIVATE_SPLIT_OPTION, PathType,
+    RegionCloseRequest, RegionCompactRequest, RegionCreateRequest, RegionFlushRequest,
+    RegionPutRequest, RegionRequest, StagingPartitionDirective,
 };
 use store_api::storage::{FileId, RegionId, TimeSeriesDistribution};
 
@@ -211,12 +210,13 @@ fn private_split_config() -> MitoConfig {
     config
 }
 
-fn assert_rejected(result: std::result::Result<RegionResponse, BoxedError>) {
-    let error = result.unwrap_err();
-    assert_matches!(
-        error.into_inner().as_any().downcast_ref::<Error>().unwrap(),
-        Error::InvalidRequest { .. }
-    );
+/// Returns the reason of the rejection.
+fn assert_rejected(result: std::result::Result<RegionResponse, BoxedError>) -> String {
+    let error = result.unwrap_err().into_inner();
+    match error.as_any().downcast_ref::<Error>() {
+        Some(Error::InvalidRequest { reason, .. }) => reason.clone(),
+        _ => panic!("unexpected error: {error:?}"),
+    }
 }
 
 /// Splits `source` by tag at `m`, and at `t` for a third target.
@@ -243,7 +243,7 @@ async fn prepare_private_pass<const N: usize>(
                 request.partition_expr_json = Some(expr.clone());
                 request
                     .options
-                    .insert(instruction::PRIVATE_SPLIT_OPTION.into(), "true".into());
+                    .insert(PRIVATE_SPLIT_OPTION.into(), "true".into());
                 engine
                     .handle_request(target, RegionRequest::Create(request))
                     .await
@@ -430,14 +430,16 @@ async fn test_private_split_orders_overwrites_and_deletes(#[values(false, true)]
     // Lose the first reply. Apply only the paths returned by the retry.
     engine.remap_manifests(delta.clone()).await.unwrap();
     let [delta_left, delta_right] = remap_private_pass(&engine, targets, delta).await;
-    assert_rejected(apply(right, delta_right.clone()).await);
+    let reason = assert_rejected(apply(right, delta_right.clone()).await);
+    assert!(reason.contains("nothing"), "{reason}");
     apply(right, base_right).await.unwrap();
     apply(right, delta_right.clone()).await.unwrap();
     apply(left, delta_left.clone()).await.unwrap();
     let region = engine.get_region(left).unwrap();
     let version = region.region_ctx.manifest_version().await;
     apply(left, delta_left.clone()).await.unwrap();
-    assert_rejected(apply(left, base_left).await);
+    let reason = assert_rejected(apply(left, base_left).await);
+    assert!(reason.ends_with(&delta_left.manifest_path), "{reason}");
     assert_eq!(version, region.region_ctx.manifest_version().await);
     drop(region);
 
@@ -503,8 +505,9 @@ async fn test_private_split_orders_overwrites_and_deletes(#[values(false, true)]
         .metadata()
         .partition_expr
         .clone();
-    let option = instruction::PRIVATE_SPLIT_OPTION;
-    again.options.insert(option.into(), "true".into());
+    again
+        .options
+        .insert(PRIVATE_SPLIT_OPTION.into(), "true".into());
     let create_again = async || {
         let request = RegionRequest::Create(again.clone());
         engine.handle_request(right, request).await
@@ -615,7 +618,7 @@ async fn test_private_split_target_must_be_new() {
     let mut private = create.clone();
     private
         .options
-        .insert(instruction::PRIVATE_SPLIT_OPTION.into(), "true".into());
+        .insert(PRIVATE_SPLIT_OPTION.into(), "true".into());
     let requests = [create.clone(), private.clone()];
     // Neither region changed its manifest after its creation.
     for (id, request) in [RegionId::new(1, 1), RegionId::new(1, 2)]
@@ -638,7 +641,7 @@ async fn test_private_split_target_must_be_new() {
 async fn test_private_split_requires_gc() {
     let id = RegionId::new(1, 1);
     let create = CreateRequestBuilder::new()
-        .insert_option(instruction::PRIVATE_SPLIT_OPTION, "true")
+        .insert_option(PRIVATE_SPLIT_OPTION, "true")
         .build();
     // GC leaves the files of a metadata region to the region.
     let mut metadata = create.clone();

@@ -14,12 +14,11 @@
 
 //! Handling create request.
 
-use common_meta::instruction::PRIVATE_SPLIT_OPTION;
 use common_telemetry::info;
 use snafu::ensure;
 use store_api::logstore::LogStore;
 use store_api::metadata::RegionMetadataBuilder;
-use store_api::region_request::{AffectedRows, RegionCreateRequest};
+use store_api::region_request::{AffectedRows, PRIVATE_SPLIT_OPTION, RegionCreateRequest};
 use store_api::storage::RegionId;
 
 use crate::error::{InvalidRegionOptionsSnafu, InvalidRequestSnafu, Result};

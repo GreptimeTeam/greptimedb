@@ -1003,9 +1003,6 @@ impl Display for RemapManifest {
     }
 }
 
-/// Option of a region create request that makes the region the target of a private split: it rejects
-/// writes until it becomes a Leader. It is not stored in the options of the region.
-pub const PRIVATE_SPLIT_OPTION: &str = "repartition.private_split";
 /// Prefix of the manifest paths that a datanode returns for [`SplitPhase::Base`].
 pub const SPLIT_BASE_PREFIX: &str = "split-base-";
 /// Prefix of the manifest paths that a datanode returns for [`SplitPhase::Delta`].

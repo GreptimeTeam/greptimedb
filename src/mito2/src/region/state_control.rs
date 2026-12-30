@@ -400,18 +400,24 @@ impl RegionStateControl {
             reason: "Region is not the target of a private split",
         })?;
         match (&split.last_import, phase) {
-            (Some((last, imported)), _) if *last == phase && imported == path => Ok(false),
+            (Some(last), _) if last.phase == phase && last.path == path => Ok(false),
             (None, SplitPhase::Base) => Ok(true),
-            (Some((SplitPhase::Base, base)), SplitPhase::Delta)
-                if base.starts_with(&split_manifest_prefix(SplitPhase::Base, source)) =>
+            (Some(last), SplitPhase::Delta)
+                if last.phase == SplitPhase::Base
+                    && last
+                        .path
+                        .starts_with(&split_manifest_prefix(SplitPhase::Base, source)) =>
             {
                 Ok(true)
             }
-            (last, _) => InvalidRequestSnafu {
-                region_id,
-                reason: format!("Cannot import {path} after {last:?}"),
+            (last, _) => {
+                let last = last.as_ref().map_or("nothing", |last| last.path.as_str());
+                InvalidRequestSnafu {
+                    region_id,
+                    reason: format!("Cannot import {path}, the last import is {last}"),
+                }
+                .fail()
             }
-            .fail(),
         }
     }
 
@@ -419,7 +425,7 @@ impl RegionStateControl {
     pub(crate) fn record_split_import(&self, phase: SplitPhase, path: String) {
         let mut fence = self.promotion_fence.lock().unwrap();
         if let Some(split) = &mut fence.private_split {
-            split.last_import = Some((phase, path));
+            split.last_import = Some(SplitImport { phase, path });
         }
     }
 
@@ -1136,8 +1142,13 @@ struct PromotionOutcome {
 #[derive(Debug)]
 struct PrivateSplit {
     staging_session_id: u64,
-    /// Phase and path of the manifest that it imported last.
-    last_import: Option<(SplitPhase, String)>,
+    last_import: Option<SplitImport>,
+}
+
+#[derive(Debug)]
+struct SplitImport {
+    phase: SplitPhase,
+    path: String,
 }
 
 /// Per-instance checks for Leader leases and catchup promotions.
