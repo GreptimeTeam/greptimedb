@@ -1,0 +1,120 @@
+-- The SST written by the old binary has an older bloom blob, or none that queries read.
+SELECT meta_json LIKE '%"bloom_version":3%' AS is_current, count(*) AS ssts
+FROM information_schema.ssts_index_meta
+WHERE table_id = (SELECT table_id FROM information_schema.tables WHERE table_name = 't_fulltext_bloom_cjk')
+  AND index_type = 'fulltext_bloom'
+GROUP BY is_current
+ORDER BY is_current;
+
++------------+------+
+| is_current | ssts |
++------------+------+
+| false      | 1    |
++------------+------+
+
+SELECT ts, msg FROM t_fulltext_bloom_cjk WHERE msg @@ 'エラー' ORDER BY ts;
+
++-------------------------+----------------------+
+| ts                      | msg                  |
++-------------------------+----------------------+
+| 1970-01-01T00:00:00.001 | サーバーエラー発生   |
+| 1970-01-01T00:00:00.002 | エラーが発生しました |
++-------------------------+----------------------+
+
+SELECT ts, msg FROM t_fulltext_bloom_cjk WHERE msg @@ '発生し' ORDER BY ts;
+
++-------------------------+----------------------+
+| ts                      | msg                  |
++-------------------------+----------------------+
+| 1970-01-01T00:00:00.002 | エラーが発生しました |
++-------------------------+----------------------+
+
+SELECT ts, msg FROM t_fulltext_bloom_cjk WHERE msg @@ '오류' ORDER BY ts;
+
++-------------------------+---------------------+
+| ts                      | msg                 |
++-------------------------+---------------------+
+| 1970-01-01T00:00:00.003 | 오류가 발생했습니다 |
++-------------------------+---------------------+
+
+SELECT ts, msg FROM t_fulltext_bloom_cjk WHERE msg @@ 'José' ORDER BY ts;
+
++-------------------------+------------------------+
+| ts                      | msg                    |
++-------------------------+------------------------+
+| 1970-01-01T00:00:00.004 | ユーザーJoséがログイン |
++-------------------------+------------------------+
+
+SELECT ts, msg FROM t_fulltext_bloom_cjk WHERE msg LIKE '%ーエラ%' ORDER BY ts;
+
++-------------------------+--------------------+
+| ts                      | msg                |
++-------------------------+--------------------+
+| 1970-01-01T00:00:00.001 | サーバーエラー発生 |
++-------------------------+--------------------+
+
+SELECT ts, msg FROM t_fulltext_bloom_cjk WHERE msg @@ '日志' ORDER BY ts;
+
++-------------------------+------------+
+| ts                      | msg        |
++-------------------------+------------+
+| 1970-01-01T00:00:00.005 | error 日志 |
++-------------------------+------------+
+
+-- Rebuilds the old SST's index with the current bloom version.
+ADMIN BUILD_INDEX('t_fulltext_bloom_cjk');
+
++-------------------------------------------+
+| ADMIN BUILD_INDEX('t_fulltext_bloom_cjk') |
++-------------------------------------------+
+| 0                                         |
++-------------------------------------------+
+
+-- SQLNESS SLEEP 2s
+SELECT meta_json LIKE '%"bloom_version":3%' AS is_current, count(*) AS ssts
+FROM information_schema.ssts_index_meta
+WHERE table_id = (SELECT table_id FROM information_schema.tables WHERE table_name = 't_fulltext_bloom_cjk')
+  AND index_type = 'fulltext_bloom'
+GROUP BY is_current
+ORDER BY is_current;
+
++------------+------+
+| is_current | ssts |
++------------+------+
+| true       | 1    |
++------------+------+
+
+SELECT ts, msg FROM t_fulltext_bloom_cjk WHERE msg @@ 'エラー' ORDER BY ts;
+
++-------------------------+----------------------+
+| ts                      | msg                  |
++-------------------------+----------------------+
+| 1970-01-01T00:00:00.001 | サーバーエラー発生   |
+| 1970-01-01T00:00:00.002 | エラーが発生しました |
++-------------------------+----------------------+
+
+SELECT ts, msg FROM t_fulltext_bloom_cjk WHERE msg @@ '오류' ORDER BY ts;
+
++-------------------------+---------------------+
+| ts                      | msg                 |
++-------------------------+---------------------+
+| 1970-01-01T00:00:00.003 | 오류가 발생했습니다 |
++-------------------------+---------------------+
+
+SELECT ts, msg FROM t_fulltext_bloom_cjk WHERE msg @@ 'José' ORDER BY ts;
+
++-------------------------+------------------------+
+| ts                      | msg                    |
++-------------------------+------------------------+
+| 1970-01-01T00:00:00.004 | ユーザーJoséがログイン |
++-------------------------+------------------------+
+
+-- The rebuilt blob prunes the rows without the Hangul bigram.
+-- SQLNESS REPLACE (?s).*("rows_fulltext_filtered":\d+).* ${1}
+EXPLAIN ANALYZE VERBOSE SELECT ts, msg FROM t_fulltext_bloom_cjk WHERE msg @@ '오류';
+
+"rows_fulltext_filtered":4
+
+DROP TABLE t_fulltext_bloom_cjk;
+
+Affected Rows: 0

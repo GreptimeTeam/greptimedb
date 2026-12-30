@@ -61,7 +61,7 @@
 //! occurrence in a row stores it as is, later ones as the delta from the
 //! previous occurrence. The separator id names the text between the token and
 //! the next one:
-//! [`SEPARATOR_OVERLAP`] for overlapping Han bigrams, [`SEPARATOR_UNKNOWN`] for
+//! [`SEPARATOR_OVERLAP`] for overlapping CJK bigrams, [`SEPARATOR_UNKNOWN`] for
 //! the last token of a row and for text longer than [`MAX_SEPARATOR_BYTES`] or
 //! beyond the dictionary, otherwise the dictionary index plus
 //! [`SEPARATOR_FIRST_ID`]. Positions of the packed terms of a block are a

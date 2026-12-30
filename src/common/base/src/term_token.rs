@@ -32,9 +32,10 @@ use regex_syntax::hir::{Hir, HirKind, Look, LookSet};
 pub enum CharClass {
     /// `[0-9A-Za-z]`.
     AsciiWord,
-    /// Characters of the Han script, alphanumeric or not.
-    Han,
-    /// Non-ASCII alphanumerics outside the Han script, such as `é` or `д`.
+    /// Characters of the Han, Hiragana, Katakana and Hangul scripts, alphanumeric
+    /// or not, and the marks that belong to kana words (see [`is_cjk`]).
+    Cjk,
+    /// Non-ASCII alphanumerics outside [`CharClass::Cjk`], such as `é` or `д`.
     UnicodeWord,
     /// Everything else, including `_`.
     Other,
@@ -45,8 +46,8 @@ pub enum CharClass {
 pub fn classify_char(c: char) -> CharClass {
     if c.is_ascii_alphanumeric() {
         CharClass::AsciiWord
-    } else if is_han(c) {
-        CharClass::Han
+    } else if is_cjk(c) {
+        CharClass::Cjk
     } else if c.is_alphanumeric() {
         CharClass::UnicodeWord
     } else {
@@ -54,11 +55,29 @@ pub fn classify_char(c: char) -> CharClass {
     }
 }
 
-static HAN_SCRIPT_DATA: CodePointMapDataBorrowed<'static, Script> =
-    CodePointMapData::<Script>::new();
+static SCRIPT_DATA: CodePointMapDataBorrowed<'static, Script> = CodePointMapData::<Script>::new();
 
-fn is_han(c: char) -> bool {
-    HAN_SCRIPT_DATA.get(c) == Script::Han
+/// Whether `c` belongs to a CJK script. The prolonged sound marks, voiced sound
+/// marks and kana repeat marks have the Common or Inherited script but are part
+/// of kana words, as in `サーバー`, so they don't split them.
+fn is_cjk(c: char) -> bool {
+    matches!(
+        SCRIPT_DATA.get(c),
+        Script::Han | Script::Hiragana | Script::Katakana | Script::Hangul
+    ) || matches!(
+        c,
+        '\u{3031}'..='\u{3035}' | '\u{3099}'..='\u{309C}' | '\u{30FC}' | '\u{FF70}' | '\u{FF9E}' | '\u{FF9F}'
+    )
+}
+
+/// Whether a bloom blob written before kana and Hangul were [`CharClass::Cjk`]
+/// stores `probe` as a token wherever the current [`tokenize`] does. Those blobs
+/// put kana and Hangul in [`CharClass::UnicodeWord`], so a run of them merged
+/// with the non-ASCII letters next to it; ASCII and Han runs split the same way.
+pub fn is_token_before_cjk_bigrams(probe: &str) -> bool {
+    probe
+        .chars()
+        .all(|c| c.is_ascii() || SCRIPT_DATA.get(c) == Script::Han)
 }
 
 /// Returns whether lowercasing `text` as a whole can produce tokens that lowercasing
@@ -72,16 +91,16 @@ pub fn has_irregular_lowercase(text: &str) -> bool {
 
 /// Returns the tokens the fulltext bloom index stores for `text`.
 ///
-/// A token is a maximal run of ASCII alphanumerics or of non-Han alphanumerics;
-/// `_` and other symbols only separate tokens. A run of Han characters is
-/// emitted as its bigrams, or as itself when it has a single character, since
-/// `matches_term` matches Han terms as plain substrings.
+/// A token is a maximal run of ASCII alphanumerics or of other non-CJK
+/// alphanumerics; `_` and other symbols only separate tokens. A run of CJK
+/// characters is emitted as its bigrams, or as itself when it has a single
+/// character, since `matches_term` matches CJK terms as plain substrings.
 pub fn tokenize(text: &str) -> Vec<&str> {
     let mut tokens = Vec::new();
     for_each_word_run(text, |class, range| {
         let run = &text[range];
-        if class == CharClass::Han {
-            push_han_tokens(run, &mut tokens);
+        if class == CharClass::Cjk {
+            push_cjk_tokens(run, &mut tokens);
         } else {
             tokens.push(run);
         }
@@ -130,7 +149,7 @@ fn for_each_word_run(text: &str, mut f: impl FnMut(CharClass, Range<usize>)) {
     }
 }
 
-fn push_han_tokens<'a>(run: &'a str, tokens: &mut Vec<&'a str>) {
+fn push_cjk_tokens<'a>(run: &'a str, tokens: &mut Vec<&'a str>) {
     let mut starts = run.char_indices().map(|(i, _)| i).skip(1);
     let Some(mut second) = starts.next() else {
         tokens.push(run);
@@ -147,10 +166,10 @@ fn push_han_tokens<'a>(run: &'a str, tokens: &mut Vec<&'a str>) {
 /// Returns tokens that every text satisfying `matches_term(text, term)` contains,
 /// as produced by [`tokenize`].
 pub fn extract_term_probes(term: &str) -> Vec<String> {
-    // Non-Han terms only match between word boundaries that `tokenize` also
-    // splits at, so their edge runs are whole tokens. Han-containing terms match
+    // Non-CJK terms only match between word boundaries that `tokenize` also
+    // splits at, so their edge runs are whole tokens. CJK-containing terms match
     // as plain substrings and give no such guarantee at their edges.
-    let bounded = !term.chars().any(|c| classify_char(c) == CharClass::Han);
+    let bounded = !term.chars().any(|c| classify_char(c) == CharClass::Cjk);
     let mut probes = Vec::new();
     push_literal_probes(term, bounded, bounded, &mut probes);
     probes
@@ -407,10 +426,10 @@ fn push_literal_probes(
         let whole =
             (range.start > 0 || left_bounded) && (range.end < literal.len() || right_bounded);
         let run = &literal[range];
-        if class == CharClass::Han && run.chars().nth(1).is_some() {
+        if class == CharClass::Cjk && run.chars().nth(1).is_some() {
             // Bigrams inside the run occur in every text containing it.
             let mut tokens = Vec::new();
-            push_han_tokens(run, &mut tokens);
+            push_cjk_tokens(run, &mut tokens);
             probes.extend(tokens.into_iter().map(str::to_string));
         } else if whole {
             probes.push(run.to_string());
@@ -423,16 +442,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn han_detection_uses_script_not_all_cjk() {
-        assert!(is_han('汉'));
-        assert!(is_han('\u{30000}'));
-        assert!(!is_han('あ'));
-        assert!(!is_han('한'));
+    fn cjk_detection_covers_kana_words_but_not_punctuation() {
+        for c in [
+            '汉',
+            '\u{30000}',
+            'あ',
+            'ア',
+            'ｱ',
+            'ー',
+            'ｰ',
+            'ﾞ',
+            '\u{3099}',
+            '한',
+            'ㄱ',
+        ] {
+            assert!(is_cjk(c), "U+{:04X}", c as u32);
+        }
+        for c in ['、', '。', '・', '「', '　', 'é', 'д', 'a'] {
+            assert!(!is_cjk(c), "U+{:04X}", c as u32);
+        }
     }
 
     #[test]
     fn test_script_tokenizer() {
-        let cases: [(&str, &[&str]); 7] = [
+        let cases: [(&str, &[&str]); 10] = [
             ("hello_world __x__", &["hello", "world", "x"]),
             ("trace_id=abc", &["trace", "id", "abc"]),
             ("错误error日志", &["错误", "error", "日志"]),
@@ -440,6 +473,14 @@ mod tests {
             ("用户user-123登录", &["用户", "user", "123", "登录"]),
             ("中国农业银行", &["中国", "国农", "农业", "业银", "银行"]),
             ("Größe日x", &["Gr", "öß", "e", "日", "x"]),
+            (
+                "サーバーエラー発生",
+                &[
+                    "サー", "ーバ", "バー", "ーエ", "エラ", "ラー", "ー発", "発生",
+                ],
+            ),
+            ("오류가 발생", &["오류", "류가", "발생"]),
+            ("José・テスト。", &["Jos", "é", "テス", "スト"]),
         ];
         for (text, expected) in cases {
             assert_eq!(tokenize(text), expected, "text: {text}");
@@ -458,7 +499,7 @@ mod tests {
 
     #[test]
     fn test_term_probes() {
-        let cases: [(&str, &[&str]); 8] = [
+        let cases: [(&str, &[&str]); 10] = [
             ("world", &["world"]),
             ("hello world", &["hello", "world"]),
             ("/start", &["start"]),
@@ -469,9 +510,23 @@ mod tests {
             ("农", &[]),
             ("机号1888", &["机号"]),
             ("x错误y日z", &["错误", "y", "日"]),
+            // Kana and Hangul runs are split like Han runs, across scripts.
+            ("エラー", &["エラ", "ラー"]),
+            ("発生した", &["発生", "生し", "した"]),
         ];
         for (term, expected) in cases {
             assert_eq!(extract_term_probes(term), expected, "term: {term}");
+        }
+    }
+
+    #[test]
+    fn test_tokens_before_cjk_bigrams() {
+        for probe in ["error", "a1", "错误", "日"] {
+            assert!(is_token_before_cjk_bigrams(probe), "{probe}");
+        }
+        // Those blobs stored `Joséテスト` as `Jos` and `éテスト`.
+        for probe in ["é", "テス", "生し", "오류", "ー"] {
+            assert!(!is_token_before_cjk_bigrams(probe), "{probe}");
         }
     }
 

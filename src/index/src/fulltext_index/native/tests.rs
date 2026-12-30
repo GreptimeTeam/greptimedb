@@ -463,13 +463,13 @@ async fn phrase_matches_like_matches_term_with(
     }
 }
 
-/// A phrase with Han characters matches as a plain substring, so one that
-/// starts and ends with two Han characters is the run of tokens between its
+/// A phrase with CJK characters matches as a plain substring, so one that
+/// starts and ends with two CJK characters is the run of tokens between its
 /// edge bigrams.
 #[tokio::test]
-async fn han_phrase_matches_like_matches_term() {
+async fn cjk_phrase_matches_like_matches_term() {
     let pieces = [
-        "中", "文", "字", "典", " ", "，", "a", "b7", "テス", "-", "Ab",
+        "中", "文", "字", "典", "テ", "ー", "한", " ", "，", "a", "b7", "é", "-", "Ab",
     ];
     let mut state = 0x2545f4914f6cdd1du64;
     let mut next = |n: usize| {
@@ -482,7 +482,7 @@ async fn han_phrase_matches_like_matches_term() {
         .map(|_| (0..next(10)).map(|_| pieces[next(pieces.len())]).collect())
         .collect();
     let mut writer = NativeIndexWriter::with_positions(false, MAX_TERM_BUDGET);
-    // Every word with two rows passes the pair bounds, Han bigrams included,
+    // Every word with two rows passes the pair bounds, CJK bigrams included,
     // but the writer only builds pairs of ASCII words.
     writer.common_terms = usize::MAX;
     writer.pair_min_rows = 2;
@@ -493,19 +493,20 @@ async fn han_phrase_matches_like_matches_term() {
     let mut reader = NativeIndexReader::open(&blob, texts.len()).await.unwrap();
     reader.max_walk_per_candidate = u64::MAX;
 
-    let han = |c: char| "中文字典".contains(c);
-    let has_han_edges = |phrase: &str| {
+    let cjk = |c: char| "中文字典テー한".contains(c);
+    let has_cjk_edges = |phrase: &str| {
         let chars: Vec<char> = phrase.chars().collect();
         chars.len() >= 2
-            && han(chars[0])
-            && han(chars[1])
-            && han(chars[chars.len() - 1])
-            && han(chars[chars.len() - 2])
+            && cjk(chars[0])
+            && cjk(chars[1])
+            && cjk(chars[chars.len() - 1])
+            && cjk(chars[chars.len() - 2])
     };
     let mut phrases = vec![
         "中文".to_string(),
         "中文字".to_string(),
         "文字典中".to_string(),
+        "テー中文".to_string(),
     ];
     for text in &texts {
         let chars: Vec<char> = text.to_lowercase().chars().collect();
@@ -513,7 +514,7 @@ async fn han_phrase_matches_like_matches_term() {
             let start = next(chars.len() + 1);
             let end = start + next(chars.len() - start + 1);
             let phrase: String = chars[start..end].iter().collect();
-            if has_han_edges(&phrase) {
+            if has_cjk_edges(&phrase) {
                 phrases.push(phrase);
             }
         }
@@ -532,9 +533,9 @@ async fn han_phrase_matches_like_matches_term() {
             "{phrase}"
         );
     }
-    // A single Han character at an edge may be part of a longer run, and an
+    // A single CJK character at an edge may be part of a longer run, and an
     // ASCII edge may be part of a longer word.
-    for undecided in ["中", "中a", "a中文", "中文字b7", "テス中文"] {
+    for undecided in ["中", "中a", "a中文", "中文字b7", "é中文"] {
         assert_eq!(reader.phrase(undecided).await.unwrap(), None, "{undecided}");
     }
 }

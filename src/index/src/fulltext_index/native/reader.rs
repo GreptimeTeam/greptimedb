@@ -126,7 +126,7 @@ impl PairBounds {
 struct Phrase<'p> {
     words: Vec<&'p str>,
     /// The text between each two adjacent words, empty between the
-    /// overlapping bigrams of a Han run.
+    /// overlapping bigrams of a CJK run.
     gaps: Vec<&'p str>,
     /// The separator id of each of `gaps`, or `None` if one is missing from
     /// the dictionary but may still occur in a row.
@@ -208,16 +208,16 @@ impl<'p> Phrase<'p> {
 
 /// Whether the edges of `phrase` are whole tokens of every text `matches_term`
 /// finds it in. An ASCII phrase matches between word boundaries, so its edges
-/// must be alphanumeric. A phrase with Han characters matches as a substring,
-/// so it must start and end with two Han characters, whose bigrams are tokens.
+/// must be alphanumeric. A phrase with CJK characters matches as a substring,
+/// so it must start and end with two CJK characters, whose bigrams are tokens.
 pub fn has_whole_edge_tokens(phrase: &str) -> bool {
     if phrase.is_ascii() {
         let alphanumeric = |c: Option<u8>| c.is_some_and(|c| c.is_ascii_alphanumeric());
         return alphanumeric(phrase.bytes().next()) && alphanumeric(phrase.bytes().last());
     }
-    let han = |c: Option<char>| c.is_some_and(|c| classify_char(c) == CharClass::Han);
+    let cjk = |c: Option<char>| c.is_some_and(|c| classify_char(c) == CharClass::Cjk);
     let (mut head, mut tail) = (phrase.chars(), phrase.chars().rev());
-    han(head.next()) && han(head.next()) && han(tail.next()) && han(tail.next())
+    cjk(head.next()) && cjk(head.next()) && cjk(tail.next()) && cjk(tail.next())
 }
 
 /// The candidate rows of a phrase, by how they are decided.

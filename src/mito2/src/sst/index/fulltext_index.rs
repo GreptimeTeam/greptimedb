@@ -33,8 +33,20 @@ pub(crate) const FULLTEXT_NATIVE_VERSION: u8 = 1;
 /// don't find the blob and scan without pruning.
 pub(crate) const INDEX_BLOB_TYPE_BLOOM: &str = "greptime-fulltext-index-bloom-v2";
 /// Version of the bloom blobs stored under [`INDEX_BLOB_TYPE_BLOOM`], recorded in the
-/// manifest so that `ADMIN BUILD_INDEX` can find SSTs with older blobs.
-pub(crate) const FULLTEXT_BLOOM_VERSION: u8 = 2;
+/// manifest so that `ADMIN BUILD_INDEX` can find SSTs with older blobs. Version 3
+/// splits kana and Hangul runs into bigrams. Queries tell version 2 blobs apart by
+/// their `Config::cjk_bigrams` and only probe the tokens both versions store.
+pub(crate) const FULLTEXT_BLOOM_VERSION: u8 = 3;
+/// Version of a blob stored under [`INDEX_BLOB_TYPE_BLOOM`]. Versions 2 and 3
+/// share the key; only version 3 records `cjk_bigrams` in its config.
+pub(crate) fn bloom_blob_version(config: &Config) -> u8 {
+    if config.cjk_bigrams {
+        FULLTEXT_BLOOM_VERSION
+    } else {
+        2
+    }
+}
+
 // `is_index_consistent_with_region` accepts a newer Bloom version but needs the
 // exact native one, so every Bloom version must stay above it.
 const _: () = assert!(FULLTEXT_BLOOM_VERSION > FULLTEXT_NATIVE_VERSION);
@@ -49,5 +61,6 @@ fn fulltext_config(options: &FulltextOptions) -> Config {
             FulltextAnalyzer::Chinese => Analyzer::Chinese,
         },
         case_sensitive: options.case_sensitive,
+        cjk_bigrams: true,
     }
 }

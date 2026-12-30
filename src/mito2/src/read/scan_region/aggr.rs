@@ -2395,6 +2395,8 @@ mod tests {
             terms(&[&["a", "b", "c"]], &["d", "e"])
         );
         assert_eq!(parse(vec![term("k0", "中文")]), terms(&[&["中文"]], &[]));
+        assert_eq!(parse(vec![term("k0", "エラ")]), terms(&[&["エラ"]], &[]));
+        assert_eq!(parse(vec![term("k0", "오류")]), terms(&[&["오류"]], &[]));
         assert_eq!(parse(vec![col("k0").eq(lit("x"))]), Some(None));
         for filters in [
             // The complement of a posting also holds NULL text.
@@ -2409,10 +2411,11 @@ mod tests {
             vec![term("k0", "a b-")],
             vec![term("k0", "-a")],
             vec![term("k0", "naïve x")],
-            // A term with Han characters matches as a substring, so an edge
+            // A term with CJK characters matches as a substring, so an edge
             // may be part of a longer token.
             vec![term("k0", "中")],
             vec![term("k0", "a中文")],
+            vec![term("k0", "エ")],
             // A phrase needs positions.
             vec![term("k0", "a"), term("k0", "a b")],
             vec![term("k0", "a"), not(term("k0", "a_b"))],

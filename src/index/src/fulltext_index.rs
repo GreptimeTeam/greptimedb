@@ -32,6 +32,11 @@ pub struct Config {
 
     /// Whether the index should be case-sensitive.
     pub case_sensitive: bool,
+
+    /// Whether kana and Hangul runs are split into bigrams like Han runs. Blobs
+    /// written before don't record it and read as `false`.
+    #[serde(default)]
+    pub cjk_bigrams: bool,
 }
 
 /// Analyzer to use for tokenization.

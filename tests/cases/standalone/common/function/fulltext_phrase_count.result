@@ -322,7 +322,7 @@ DROP TABLE ft_phrase_plain;
 
 Affected Rows: 0
 
--- Terms with Han characters match as substrings. Two Han characters and
+-- Terms with CJK characters match as substrings. Two CJK characters and
 -- phrases that start and end with two of them are decided by the postings.
 CREATE TABLE ft_han_idx (
     host STRING PRIMARY KEY, ts TIMESTAMP TIME INDEX, msg STRING FULLTEXT INDEX WITH (backend = 'inverted', positions = 'true')
@@ -336,9 +336,9 @@ CREATE TABLE ft_han_plain (
 
 Affected Rows: 0
 
-INSERT INTO ft_han_idx VALUES ('a', 1, '登录手机号18888888888的动态key'), ('a', 2, '手机，号码'), ('b', 3, '旧手机'), ('b', 4, '手'), ('a', 5, 'iPhone手机'), ('b', 6, '手机号码 手机'), ('a', 7, NULL);
+INSERT INTO ft_han_idx VALUES ('a', 1, '登录手机号18888888888的动态key'), ('a', 2, '手机，号码'), ('b', 3, '旧手机'), ('b', 4, '手'), ('a', 5, 'iPhone手机'), ('b', 6, '手机号码 手机'), ('a', 7, NULL), ('a', 8, 'サーバーエラー発生'), ('b', 9, 'エラ'), ('a', 10, '오류가 발생'), ('b', 11, 'ユーザーJoséがログイン');
 
-Affected Rows: 7
+Affected Rows: 11
 
 ADMIN FLUSH_TABLE('ft_han_idx');
 
@@ -348,9 +348,9 @@ ADMIN FLUSH_TABLE('ft_han_idx');
 | 0                               |
 +---------------------------------+
 
-INSERT INTO ft_han_plain VALUES ('a', 1, '登录手机号18888888888的动态key'), ('a', 2, '手机，号码'), ('b', 3, '旧手机'), ('b', 4, '手'), ('a', 5, 'iPhone手机'), ('b', 6, '手机号码 手机'), ('a', 7, NULL);
+INSERT INTO ft_han_plain VALUES ('a', 1, '登录手机号18888888888的动态key'), ('a', 2, '手机，号码'), ('b', 3, '旧手机'), ('b', 4, '手'), ('a', 5, 'iPhone手机'), ('b', 6, '手机号码 手机'), ('a', 7, NULL), ('a', 8, 'サーバーエラー発生'), ('b', 9, 'エラ'), ('a', 10, '오류가 발생'), ('b', 11, 'ユーザーJoséがログイン');
 
-Affected Rows: 7
+Affected Rows: 11
 
 SELECT count(*) FROM ft_han_idx WHERE matches_term(lower(msg), '手机');
 
@@ -422,6 +422,94 @@ SELECT count(*) FROM ft_han_plain WHERE matches_term(lower(msg), '手');
 EXPLAIN ANALYZE VERBOSE SELECT count(*) FROM ft_han_idx WHERE matches_term(lower(msg), '手机号');
 
 "term_count":{"files_proven":1, "rows_proven":2, "files_undecided":0}
+
+-- Kana and Hangul are split like Han characters.
+SELECT host, ts FROM ft_han_idx WHERE matches_term(lower(msg), 'エラ') ORDER BY host, ts;
+
++------+-------------------------+
+| host | ts                      |
++------+-------------------------+
+| a    | 1970-01-01T00:00:00.008 |
+| b    | 1970-01-01T00:00:00.009 |
++------+-------------------------+
+
+SELECT host, ts FROM ft_han_plain WHERE matches_term(lower(msg), 'エラ') ORDER BY host, ts;
+
++------+-------------------------+
+| host | ts                      |
++------+-------------------------+
+| a    | 1970-01-01T00:00:00.008 |
+| b    | 1970-01-01T00:00:00.009 |
++------+-------------------------+
+
+SELECT count(*) FROM ft_han_idx WHERE matches_term(lower(msg), 'エラー');
+
++----------+
+| count(*) |
++----------+
+| 1        |
++----------+
+
+SELECT count(*) FROM ft_han_plain WHERE matches_term(lower(msg), 'エラー');
+
++----------+
+| count(*) |
++----------+
+| 1        |
++----------+
+
+SELECT count(*) FROM ft_han_idx WHERE matches_term(lower(msg), '오류');
+
++----------+
+| count(*) |
++----------+
+| 1        |
++----------+
+
+SELECT count(*) FROM ft_han_plain WHERE matches_term(lower(msg), '오류');
+
++----------+
+| count(*) |
++----------+
+| 1        |
++----------+
+
+SELECT count(*) FROM ft_han_idx WHERE matches_term(lower(msg), '류가 발생');
+
++----------+
+| count(*) |
++----------+
+| 1        |
++----------+
+
+SELECT count(*) FROM ft_han_plain WHERE matches_term(lower(msg), '류가 발생');
+
++----------+
+| count(*) |
++----------+
+| 1        |
++----------+
+
+SELECT host, ts FROM ft_han_idx WHERE matches_term(lower(msg), 'josé') ORDER BY host, ts;
+
++------+-------------------------+
+| host | ts                      |
++------+-------------------------+
+| b    | 1970-01-01T00:00:00.011 |
++------+-------------------------+
+
+SELECT host, ts FROM ft_han_plain WHERE matches_term(lower(msg), 'josé') ORDER BY host, ts;
+
++------+-------------------------+
+| host | ts                      |
++------+-------------------------+
+| b    | 1970-01-01T00:00:00.011 |
++------+-------------------------+
+
+-- SQLNESS REPLACE (?s).*("term_count":\{[^}]*\}).* ${1}
+EXPLAIN ANALYZE VERBOSE SELECT count(*) FROM ft_han_idx WHERE matches_term(lower(msg), 'エラー');
+
+"term_count":{"files_proven":1, "rows_proven":1, "files_undecided":0}
 
 DROP TABLE ft_han_idx;
 

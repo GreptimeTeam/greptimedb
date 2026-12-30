@@ -22,7 +22,8 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use common_base::range_read::{Metadata, RangeReader};
 use common_base::term_token::{
-    extract_like_probes, extract_regex_probes, extract_term_probes, tokenize,
+    extract_like_probes, extract_regex_probes, extract_term_probes, is_token_before_cjk_bigrams,
+    tokenize,
 };
 use common_telemetry::{tracing, warn};
 use datatypes::schema::{FulltextBackend, FulltextOptions};
@@ -620,6 +621,7 @@ impl FulltextIndexApplier {
         });
         let config = Config {
             case_sensitive: reader.case_sensitive(),
+            cjk_bigrams: true,
             ..Default::default()
         };
         let predicates = Self::request_to_predicates(&request, &config);
@@ -706,14 +708,15 @@ impl FulltextIndexApplier {
     fn request_to_predicates(request: &FulltextRequest, config: &Config) -> Vec<InListPredicate> {
         // Probes of a lowercased column come from lowercased text and are indexed as is;
         // a case-sensitive index has no tokens of the lowercased text.
+        // A blob without CJK bigrams has its own tokens for kana and Hangul.
         let probes = |col_lowered: bool, probes: Vec<String>| -> Vec<Vec<u8>> {
+            let probes = probes
+                .into_iter()
+                .filter(|p| config.cjk_bigrams || is_token_before_cjk_bigrams(p));
             match (col_lowered, config.case_sensitive) {
                 (true, true) => vec![],
-                (false, false) => probes
-                    .iter()
-                    .map(|p| p.to_lowercase().into_bytes())
-                    .collect(),
-                _ => probes.into_iter().map(String::into_bytes).collect(),
+                (false, false) => probes.map(|p| p.to_lowercase().into_bytes()).collect(),
+                _ => probes.map(String::into_bytes).collect(),
             }
         };
         let term_probes = request
@@ -1025,7 +1028,7 @@ impl IndexSource {
 }
 
 /// Whether `term`, a lowercase `matches_term` term, is one native token
-/// rather than a phrase: ASCII alphanumerics, or two Han characters, which
+/// rather than a phrase: ASCII alphanumerics, or two CJK characters, which
 /// `matches_term` finds as a substring wherever the index has their bigram.
 pub(crate) fn is_native_token(term: &str) -> bool {
     has_whole_edge_tokens(term) && tokenize(term).len() == 1
@@ -1195,13 +1198,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_native_han_terms() {
+    async fn test_native_cjk_terms() {
         let rows = [
             "登录手机号18888888888的动态key",
             "手机，号码",
             "旧手机",
             "手",
             "iphone手机",
+            "サーバーエラー発生",
+            "エラ",
+            "오류가 발생",
         ];
         let blob = |positions| {
             let mut writer = if positions {
@@ -1226,22 +1232,35 @@ mod tests {
                 .filter(|&row| finder.find(rows[row as usize]))
                 .collect::<Vec<_>>()
         };
-        // Two Han characters are a bigram of every text that has them.
+        // Two CJK characters are a bigram of every text that has them.
         let (lowered, positioned) = (blob(false), blob(true));
-        assert_eq!(term_rows(&lowered, "手机").await, Some(matching("手机")));
-        assert_eq!(matching("手机"), vec![0, 1, 2, 4]);
-        // Longer Han terms need the positions of their bigrams.
+        for (term, expected) in [
+            ("手机", vec![0, 1, 2, 4]),
+            ("エラ", vec![5, 6]),
+            ("오류", vec![7]),
+        ] {
+            assert_eq!(matching(term), expected, "{term}");
+            assert_eq!(term_rows(&lowered, term).await, Some(expected), "{term}");
+        }
+        // Longer CJK terms need the positions of their bigrams.
         assert_eq!(term_rows(&lowered, "手机号").await, None);
-        for term in ["手机号", "录手机号", "手机，号码"] {
+        for term in [
+            "手机号",
+            "录手机号",
+            "手机，号码",
+            "エラー",
+            "ラー発",
+            "류가 발생",
+        ] {
             assert_eq!(
                 term_rows(&positioned, term).await,
                 Some(matching(term)),
                 "{term}"
             );
         }
-        // An edge that is a single Han character or not Han may be part of a
+        // An edge that is a single CJK character or not CJK may be part of a
         // longer token.
-        for term in ["手", "e手机", "手机号1"] {
+        for term in ["手", "e手机", "手机号1", "エ"] {
             assert_eq!(term_rows(&positioned, term).await, None, "{term}");
         }
     }
@@ -1480,6 +1499,7 @@ mod tests {
                 let config = Config {
                     analyzer: Analyzer::English,
                     case_sensitive,
+                    cjk_bigrams: true,
                 };
                 let tokens = tokenizer::Analyzer::new(Box::new(ScriptTokenizer), case_sensitive)
                     .analyze_text(text)
@@ -1527,7 +1547,7 @@ mod tests {
                 Predicate::Term("18888888888"),
                 true,
             ),
-            // The ASCII edge of a Han term may continue in the text.
+            // The ASCII edge of a CJK term may continue in the text.
             (
                 "登录手机号18888888888的动态key",
                 Predicate::Term("机号1888"),
@@ -1591,6 +1611,9 @@ mod tests {
             ("\u{130}stanbul", Predicate::LowerTerm("stanbul"), true),
             ("ΟΔΟΣ.x", Predicate::LowerTerm("οδοσ"), true),
             ("错误Ошибка日志", Predicate::LowerTerm("ошибка"), true),
+            ("ユーザーJoséがログイン", Predicate::LowerTerm("josé"), true),
+            ("サーバーエラー発生", Predicate::LowerTerm("エラー"), true),
+            ("오류가 발생", Predicate::LowerTerm("오류"), true),
         ];
         for (text, predicate, has_probes) in cases.into_iter().chain(lowered_cases) {
             assert!(predicate.eval(text), "case doesn't match: {text:?}");
@@ -1607,8 +1630,8 @@ mod tests {
         // Word characters of every class, separators, LIKE metacharacters, and
         // characters whose lowercase changes length or class.
         const ALPHABET: &[char] = &[
-            'a', 'b', 'A', '1', '_', '-', ' ', '.', '%', '\\', '错', '误', 'é', 'Д', '\u{212A}',
-            '\u{130}', 'Σ',
+            'a', 'b', 'A', '1', '_', '-', ' ', '.', '%', '\\', '错', '误', 'エ', 'ー', '오', 'é',
+            'Д', '\u{212A}', '\u{130}', 'Σ',
         ];
         let mut rng = StdRng::seed_from_u64(42);
         let random_char = |rng: &mut StdRng| ALPHABET[rng.random_range(0..ALPHABET.len())];
@@ -1901,6 +1924,7 @@ mod tests {
         Config {
             analyzer: Analyzer::English,
             case_sensitive,
+            cjk_bigrams: true,
         }
     }
 
@@ -1921,6 +1945,45 @@ mod tests {
             .collect::<Vec<_>>();
         lists.sort();
         lists
+    }
+
+    #[test]
+    fn test_request_to_predicates_keeps_tokens_of_blobs_without_cjk_bigrams() {
+        let term = |term: &str| FulltextTerm {
+            col_lowered: true,
+            term: term.into(),
+        };
+        let request = FulltextRequest {
+            terms: ["エラー", "josé", "错误", "error"].map(term).into(),
+            // A branch left without probes keeps the whole disjunction.
+            or_groups: vec![vec![term_branch("오류", true), term_branch("warn", true)]],
+            ..Default::default()
+        };
+        let probes = |cjk_bigrams| {
+            let config = Config {
+                cjk_bigrams,
+                ..test_config(false)
+            };
+            predicate_lists(&request, &config)
+                .into_iter()
+                .map(|list| {
+                    list.into_iter()
+                        .map(|probe| String::from_utf8(probe).unwrap())
+                        .collect::<Vec<_>>()
+                        .join("|")
+                })
+                .collect::<BTreeSet<_>>()
+        };
+        assert_eq!(
+            probes(true),
+            ["error", "jos", "é", "エラ", "ラー", "错误", "warn|오류"]
+                .map(String::from)
+                .into()
+        );
+        assert_eq!(
+            probes(false),
+            ["error", "jos", "错误"].map(String::from).into()
+        );
     }
 
     #[test]
