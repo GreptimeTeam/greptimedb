@@ -385,6 +385,10 @@ impl ErrorExt for Error {
 
     fn retry_hint(&self) -> RetryHint {
         match self {
+            Error::ListNodes { source, .. }
+            | Error::ListProcedures { source, .. }
+            | Error::ListRegionStats { source, .. }
+            | Error::ListFlowStats { source, .. } => source.retry_hint(),
             // Only propagate cache read failures, not arbitrary metadata mutations.
             Error::GetTableCache { source, .. }
             | Error::GetViewCache { source, .. }
@@ -410,13 +414,36 @@ impl From<Error> for DataFusionError {
 #[cfg(test)]
 mod tests {
     use snafu::GenerateImplicitData;
+    use snafu::IntoError;
 
     use super::*;
 
     #[test]
+    fn test_cluster_info_read_retry_hint() {
+        use common_error::mock::MockError;
+
+        for hint in [RetryHint::NonRetryable, RetryHint::Retryable] {
+            let source = || {
+                BoxedError::new(
+                    MockError::new(StatusCode::StorageUnavailable).with_retry_hint(hint),
+                )
+            };
+            for read in [
+                ListNodesSnafu.into_error(source()),
+                ListProceduresSnafu.into_error(source()),
+                ListRegionStatsSnafu.into_error(source()),
+                ListFlowStatsSnafu.into_error(source()),
+            ] {
+                assert_eq!(read.status_code(), StatusCode::StorageUnavailable);
+                assert_eq!(read.retry_hint(), hint);
+            }
+        }
+    }
+
+    #[test]
     fn test_metadata_cache_read_retry_hint() {
         use common_meta::error::Error as MetaError;
-        use snafu::IntoError;
+
         let source = || common_meta::error::NoLeaderSnafu { table_id: 42_u32 }.build();
         let cache = || MetaError::GetCache {
             error: source().into(),
