@@ -1,0 +1,19 @@
+.github/workflows/general-logs.yml
+  s_2eb14a32105e6c::t_019f1467b6860f 11,13
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "7759773aa3951adffa1c4eea28eadae339e817b2",
+  "prompts": {},
+  "sessions": {
+    "s_2eb14a32105e6c": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2994e-ec98-7e91-8fed-37805abbc76b",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
