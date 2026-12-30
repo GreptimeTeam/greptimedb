@@ -2807,10 +2807,18 @@ async fn test_merged_flush_allows_region_edits() {
     }
 }
 
+#[rstest::rstest]
+#[case::edit_completion(false)]
+#[case::follower_alter(true)]
 #[tokio::test]
-async fn test_deferred_flush_queue_is_bounded_and_drains_after_role_change() {
+async fn test_deferred_flush_queue_is_bounded_and_drains_after_role_change(
+    #[case] submit_alter: bool,
+) {
+    use store_api::region_request::{
+        AlterKind, RegionAlterRequest, RegionFlushReason, RegionFlushRequest, SetRegionOption,
+    };
+
     use crate::request::DdlRequest;
-    use store_api::region_request::{RegionFlushReason, RegionFlushRequest};
 
     let mut env = TestEnv::new().await;
     let engine = env
@@ -2865,6 +2873,23 @@ async fn test_deferred_flush_queue_is_bounded_and_drains_after_role_change() {
     engine
         .set_region_role(region_id, RegionRole::Follower)
         .unwrap();
+
+    if submit_alter {
+        // A full queue must not mask the role error for a leader-only ALTER.
+        let alter = RegionAlterRequest {
+            kind: AlterKind::SetRegionOptions {
+                options: vec![SetRegionOption::Ttl(None)],
+            },
+        };
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            engine.handle_request(region_id, RegionRequest::Alter(alter)),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(StatusCode::RegionNotReady, err.status_code());
+    }
     drop(guard);
     assert!(
         tokio::time::timeout(Duration::from_secs(5), edit)

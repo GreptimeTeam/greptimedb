@@ -38,7 +38,7 @@ use crate::request::{
 use crate::sst::file;
 use crate::sst::index::IndexBuildType;
 use crate::worker::handle_manifest::RegionEditDispatch;
-use crate::worker::{RegionWorkerLoop, handle_close};
+use crate::worker::{RegionWorkerLoop, handle_alter, handle_close};
 
 /// Maximum number of pending DDL requests per region.
 pub(crate) const MAX_PENDING_DDLS_PER_REGION: usize = 128;
@@ -642,6 +642,16 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             DdlRequest::Compact(_) => RegionAction::Compact,
             DdlRequest::BuildIndex(_) => RegionAction::BuildIndex,
             DdlRequest::Truncate(_) => RegionAction::Truncate,
+            DdlRequest::Alter(request) if state.is_follower() => {
+                // Standalone skip-WAL changes keep their order across demotion.
+                // The handler rejects other ALTERs immediately on a follower.
+                if handle_alter::skip_wal_value(&request.kind).is_some()
+                    && self.has_pending_work(id)
+                {
+                    return Admission::Enqueue;
+                }
+                return Admission::Proceed;
+            }
             DdlRequest::Alter(_) => RegionAction::Alter,
             DdlRequest::Flush(_) => RegionAction::Flush,
             DdlRequest::ApplyStagingManifest(_) => RegionAction::ApplyStaging,
@@ -687,14 +697,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             | DdlRequest::Open(_)
             | DdlRequest::OfflineCleanup(_) => return Admission::Proceed,
         };
-        // The handler checks follower skip-WAL changes and the catchup fence.
-        // They still queue behind earlier DDL, including ALTERs admitted before demotion.
-        let admission = if action == RegionAction::Alter && state.is_follower() {
-            Admission::Proceed
-        } else {
-            state.admission(id, action)
-        };
-        match admission {
+        match state.admission(id, action) {
             Admission::Proceed if action == RegionAction::Drop || self.has_pending_work(id) => {
                 Admission::Enqueue
             }

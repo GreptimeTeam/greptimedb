@@ -454,6 +454,17 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     }
 }
 
+/// Returns the requested value when the ALTER changes only `skip_wal`.
+pub(crate) fn skip_wal_value(kind: &AlterKind) -> Option<bool> {
+    let AlterKind::SetRegionOptions { options } = kind else {
+        return None;
+    };
+    let [SetRegionOption::SkipWal(skip_wal)] = options.as_slice() else {
+        return None;
+    };
+    Some(*skip_wal)
+}
+
 /// Returns true if `kind` only changes region options or only adds nullable columns
 /// without a default value, which rows replayed from a pending tail can lack.
 fn is_allowed_with_pending_tails(kind: &AlterKind) -> bool {
@@ -465,16 +476,6 @@ fn is_allowed_with_pending_tails(kind: &AlterKind) -> bool {
         AlterKind::SetRegionOptions { .. } | AlterKind::UnsetRegionOptions { .. } => true,
         _ => false,
     }
-}
-
-fn skip_wal_value(kind: &AlterKind) -> Option<bool> {
-    let AlterKind::SetRegionOptions { options } = kind else {
-        return None;
-    };
-    let [SetRegionOption::SkipWal(skip_wal)] = options.as_slice() else {
-        return None;
-    };
-    Some(*skip_wal)
 }
 
 fn validate_skip_wal_change(
