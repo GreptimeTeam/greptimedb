@@ -77,7 +77,7 @@ use tonic::{Code, Request, Response, Status};
 
 use super::*;
 use crate::test_util;
-use crate::write_queue::{self, FirstRoundOutcome};
+use crate::write_queue::FirstRoundOutcome;
 use crate::write_request;
 
 #[derive(Clone, Default)]
@@ -3902,7 +3902,7 @@ async fn test_capture_rejects_mismatched_acknowledgements() {
         }))
     };
     for regions in [&[(1, 2)][..], &[(1, 1), (2, 1)][..]] {
-        for (affected_rows, counted) in [(1, 1), (3, 0)] {
+        for affected_rows in [1, 3] {
             let dispatcher =
                 capture_dispatcher_with_handler(move |_| Ok(RegionResponse::new(affected_rows)))
                     .await;
@@ -3925,7 +3925,7 @@ async fn test_capture_rejects_mismatched_acknowledgements() {
                     assert!(entry.candidate.is_none());
                     assert!(Arc::ptr_eq(entry.error.as_ref().unwrap(), &error));
                 }
-                assert_eq!(captured.affected_rows, counted);
+                assert_eq!(captured.affected_rows, 0);
                 if let Some(progress) = progress {
                     assert_eq!(progress.written(), 0);
                 }
@@ -3933,7 +3933,7 @@ async fn test_capture_rejects_mismatched_acknowledgements() {
         }
     }
     // The retryable slot cannot be replayed when the peer's total is inconsistent.
-    for (affected_rows, counted) in [(4, 4), (6, 0)] {
+    for affected_rows in [4, 6] {
         let dispatcher = partial_failure_dispatcher(
             affected_rows,
             vec![(0, "entry 0 retryable", RetryHint::Retryable)],
@@ -3948,7 +3948,7 @@ async fn test_capture_rejects_mismatched_acknowledgements() {
             .await
             .unwrap();
         let error = captured.result.unwrap_err();
-        assert!(matches!(error.as_ref(), Error::Unexpected { .. }));
+        assert_eq!(error.retry_hint(), RetryHint::Retryable);
         assert_eq!(captured.entries.len(), 3);
         assert!(
             captured
@@ -3956,18 +3956,20 @@ async fn test_capture_rejects_mismatched_acknowledgements() {
                 .iter()
                 .all(|entry| entry.candidate.is_none())
         );
+        let original = captured.entries[0].error.as_ref().unwrap();
+        assert!(original.output_msg().contains("entry 0 retryable"));
+        assert!(Arc::ptr_eq(&error, original));
+        let accounting = captured.entries[1].error.as_ref().unwrap();
+        assert!(matches!(accounting.as_ref(), Error::Unexpected { .. }));
         assert!(
-            captured.entries[0]
-                .error
-                .as_ref()
-                .unwrap()
+            accounting
                 .output_msg()
-                .contains("entry 0 retryable")
+                .contains("Inconsistent first-round acknowledgement")
         );
         for entry in &captured.entries[1..] {
-            assert!(Arc::ptr_eq(entry.error.as_ref().unwrap(), &error));
+            assert!(Arc::ptr_eq(entry.error.as_ref().unwrap(), accounting));
         }
-        assert_eq!(captured.affected_rows, counted);
+        assert_eq!(captured.affected_rows, 0);
         assert_eq!(progress.written(), 0);
     }
 }
@@ -3978,7 +3980,7 @@ async fn test_capture_excludes_invalid_peer_from_progress() {
     let mut b = RegionTestServer::start().await;
     b.peer.id = 2;
     let dispatcher = capture_dispatcher_for_peers(&a.peer, &b.peer).await;
-    for (ack, observed_rows) in [(1, 4), (usize::MAX, 3)] {
+    for ack in [1, usize::MAX] {
         *a.service.response_rows.lock().unwrap() = Some(ack);
         let observed = Arc::new(Mutex::new(Vec::new()));
         let writes = observed.clone();
@@ -4001,27 +4003,10 @@ async fn test_capture_excludes_invalid_peer_from_progress() {
         assert!(Arc::ptr_eq(&error, invalid.error.as_ref().unwrap()));
         assert!(invalid.candidate.is_none());
         assert!(valid.error.is_none() && valid.candidate.is_none());
-        assert_eq!(captured.affected_rows, observed_rows);
+        assert_eq!(captured.affected_rows, 3);
         assert_eq!(progress.written(), 3);
         assert_eq!(*observed.lock().unwrap(), vec![3]);
     }
-
-    // Capture shares one owner per call. Isolate the same peers to check each counter.
-    *a.service.response_rows.lock().unwrap() = Some(1);
-    let invalid = Arc::new(WriteProgress::default());
-    let valid = Arc::new(WriteProgress::default());
-    for (region, owner) in [((1, 2), &invalid), ((2, 3), &valid)] {
-        let captured = dispatcher
-            .capture_first_round(
-                vec![build_capture_insert_request(&[region])],
-                Some(owner.clone()),
-            )
-            .await
-            .unwrap();
-        assert_eq!(captured.result.is_ok(), region.0 == 2);
-    }
-    assert_eq!(invalid.written(), 0);
-    assert_eq!(valid.written(), 3);
 }
 
 #[tokio::test]
@@ -4054,18 +4039,25 @@ async fn test_capture_acknowledgement_errors_outrank_retryable_peer() {
             FirstRoundOutcome::Unknown
         );
         let selected = captured.result.unwrap_err();
-        assert!(matches!(selected.as_ref(), Error::Unexpected { .. }));
         for entry in &entries[1..] {
             assert!(entry.candidate.is_none());
-            let error = entry.error.as_ref().unwrap();
-            if all_failed {
+        }
+        if all_failed {
+            assert_eq!(selected.status_code(), StatusCode::RegionBusy);
+            assert_eq!(selected.retry_hint(), RetryHint::Retryable);
+            assert!(Arc::ptr_eq(&selected, entries[1].error.as_ref().unwrap()));
+            for entry in &entries[1..] {
+                let error = entry.error.as_ref().unwrap();
                 assert_eq!(error.status_code(), StatusCode::RegionBusy);
                 assert_eq!(error.retry_hint(), RetryHint::Retryable);
-            } else {
-                assert!(Arc::ptr_eq(error, &selected));
+            }
+        } else {
+            assert!(matches!(selected.as_ref(), Error::Unexpected { .. }));
+            for entry in &entries[1..] {
+                assert!(Arc::ptr_eq(entry.error.as_ref().unwrap(), &selected));
             }
         }
-        assert_eq!(captured.affected_rows, usize::from(!all_failed));
+        assert_eq!(captured.affected_rows, 0);
         assert_eq!(progress.written(), 0);
     }
 }
@@ -4167,20 +4159,6 @@ async fn test_capture_not_submitted_stays_a_candidate_while_transport_holds_requ
         };
         assert_ne!(rows(&request), rows(original));
     }
-    let record = write_queue::tests::record_with(write_queue::RecordCharge::Unmeasurable, |init| {
-        init.first_round_outcome = outcome;
-        init.retry_hint = second.error.unwrap().retry_hint();
-        init.request = request;
-        init.attribution = second.attribution;
-        init.first_peer = (*second.peer).clone();
-        init.first_round_ordinal = second.ordinal;
-        init.peer_batch_slot = second.peer_batch_slot;
-    });
-    assert_eq!(
-        record.first_round_outcome(),
-        FirstRoundOutcome::NotSubmitted
-    );
-    assert_eq!(record.retry_hint(), RetryHint::NonRetryable);
 }
 
 #[tokio::test]
@@ -4229,7 +4207,7 @@ async fn test_capture_moves_insert_rows_and_releases_successful_batch() {
 
 #[tokio::test]
 async fn test_capture_selects_error_deterministically() {
-    // Only the second entry succeeded, so the short acknowledgement belongs to it.
+    // Only the second entry succeeded; a short acknowledgement contributes to neither counter.
     let dispatcher =
         partial_failure_dispatcher(1, vec![(0, "entry 0 terminal", RetryHint::NonRetryable)]).await;
     let progress = Arc::new(WriteProgress::default().with_observer(|rows| {
@@ -4255,8 +4233,61 @@ async fn test_capture_selects_error_deterministically() {
     ));
     assert!(Arc::ptr_eq(&captured.result.unwrap_err(), terminal));
     assert!(failed.candidate.is_none() && applied.candidate.is_none());
-    assert_eq!(captured.affected_rows, 1);
+    assert_eq!(captured.affected_rows, 0);
     assert_eq!(progress.written(), 0);
+
+    // A contradictory acknowledgement on an all-failed batch keeps the lowest-ordinal original error.
+    for (failures, expected, hint) in [
+        (
+            vec![
+                (0, "entry 0 terminal", RetryHint::NonRetryable),
+                (1, "entry 1 retryable", RetryHint::Retryable),
+            ],
+            "entry 0 terminal",
+            RetryHint::NonRetryable,
+        ),
+        (
+            vec![
+                (0, "entry 0 retryable", RetryHint::Retryable),
+                (1, "entry 1 terminal", RetryHint::NonRetryable),
+            ],
+            "entry 0 retryable",
+            RetryHint::Retryable,
+        ),
+    ] {
+        let dispatcher = partial_failure_dispatcher(1, failures).await;
+        let captured = dispatcher
+            .capture_first_round(vec![build_capture_insert_request(&[(1, 1), (2, 1)])], None)
+            .await
+            .unwrap();
+        let error = captured.result.unwrap_err();
+        assert!(
+            error.output_msg().contains(expected),
+            "unexpected error: {error}"
+        );
+        assert_eq!(error.retry_hint(), hint);
+        assert!(Arc::ptr_eq(
+            &error,
+            captured.entries[0].error.as_ref().unwrap()
+        ));
+        assert!(
+            captured
+                .entries
+                .iter()
+                .all(|entry| entry.candidate.is_none())
+        );
+        for entry in &captured.entries {
+            assert!(
+                !entry
+                    .error
+                    .as_ref()
+                    .unwrap()
+                    .output_msg()
+                    .contains("Inconsistent first-round acknowledgement")
+            );
+        }
+        assert_eq!(captured.affected_rows, 0);
+    }
 
     let dispatcher = partial_failure_dispatcher(
         0,

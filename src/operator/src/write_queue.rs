@@ -180,8 +180,6 @@ mod settlement;
 mod state;
 
 pub(crate) use self::record::FirstRoundOutcome;
-#[cfg(test)]
-pub(crate) use self::record::RecordCharge;
 
 #[cfg(test)]
 pub(crate) mod tests;

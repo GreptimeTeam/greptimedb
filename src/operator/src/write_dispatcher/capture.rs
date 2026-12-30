@@ -22,11 +22,11 @@ use api::v1::region::{
     InsertRequest, InsertRequests, RegionRequest, RegionRequestHeader, region_request::Body,
 };
 use common_error::ext::{BoxedError, ErrorExt, SubmissionDisposition};
-use common_meta::error::{BatchRequestSnafu, Error, ExternalSnafu, Result, UnexpectedSnafu};
+use common_meta::error::{Error, ExternalSnafu, Result, UnexpectedSnafu};
 use common_meta::peer::PeerRef;
 use futures::future;
 use session::write_progress::WriteProgress;
-use snafu::{IntoError, OptionExt, ResultExt, ensure};
+use snafu::ResultExt;
 use store_api::storage::RegionId;
 
 use crate::write_dispatcher::{WriteAttribution, WriteDispatcher, get_peer, split_request};
@@ -51,7 +51,7 @@ pub(crate) struct FirstRoundEntry {
 pub(crate) struct CapturedFirstRound {
     pub(crate) result: std::result::Result<RegionResponse, Arc<Error>>,
     pub(crate) entries: Vec<FirstRoundEntry>,
-    /// Acknowledged rows within the bounds of the reported successful inserts.
+    /// Rows from exactly acknowledged successful inserts.
     pub(crate) affected_rows: usize,
 }
 
@@ -201,7 +201,6 @@ impl WriteDispatcher {
         .await;
 
         let mut response = RegionResponse::new(0);
-        let mut all_failed_error = None;
         for (indices, result) in results {
             let (affected_rows, extensions, retry_request) = match result {
                 Ok(reply) => (reply.affected_rows, reply.extensions, None),
@@ -225,7 +224,7 @@ impl WriteDispatcher {
                         } else {
                             error.is_retryable().then_some(FirstRoundOutcome::Unknown)
                         };
-                    let error = Arc::new(BatchRequestSnafu.into_error(Arc::new(error)));
+                    let error = Arc::new(error);
                     for &index in &indices {
                         entries[index].error = Some(error.clone());
                     }
@@ -241,53 +240,55 @@ impl WriteDispatcher {
                 }
             };
             response.extensions.extend(extensions);
-            if let Err(error) = record_acknowledgement(
-                &entries,
-                &indices,
-                affected_rows,
-                &mut response.affected_rows,
-                progress.as_deref(),
-            ) {
-                let error = Arc::new(error);
-                // Only an all-failed batch has no successful entry to own the mismatch.
-                if indices.iter().all(|&index| entries[index].error.is_some()) {
-                    all_failed_error.get_or_insert((indices[0], error));
+            let expected = indices
+                .iter()
+                .filter(|&&index| entries[index].error.is_none())
+                .try_fold(0usize, |sum, &index| {
+                    Ok::<_, Error>(sum + entries[index].attribution.try_row_count()?)
+                });
+            let error = match expected {
+                Ok(expected) if expected == affected_rows => {
+                    response.affected_rows += affected_rows;
+                    if let Some(progress) = progress.as_deref() {
+                        progress.add_written(affected_rows);
+                    }
+                    if let Some(request) = retry_request {
+                        for (index, original) in indices
+                            .into_iter()
+                            .zip(split_request(Arc::unwrap_or_clone(request)))
+                        {
+                            if entries[index]
+                                .error
+                                .as_ref()
+                                .is_some_and(|error| error.is_retryable())
+                            {
+                                entries[index].candidate =
+                                    Some((FirstRoundOutcome::RetryableFailure, original));
+                            }
+                        }
+                    }
                     continue;
                 }
-                for index in indices {
-                    entries[index].error.get_or_insert_with(|| error.clone());
+                Ok(expected) => UnexpectedSnafu {
+                    err_msg: format!(
+                        "Inconsistent first-round acknowledgement: expected {expected} rows, got {affected_rows}"
+                    ),
                 }
-            } else if let Some(request) = retry_request {
-                for (index, original) in indices
-                    .into_iter()
-                    .zip(split_request(Arc::unwrap_or_clone(request)))
-                {
-                    if entries[index]
-                        .error
-                        .as_ref()
-                        .is_some_and(|error| error.is_retryable())
-                    {
-                        entries[index].candidate =
-                            Some((FirstRoundOutcome::RetryableFailure, original));
-                    }
-                }
+                .build(),
+                Err(error) => error,
+            };
+            let error = Arc::new(error);
+            for index in indices {
+                entries[index].error.get_or_insert_with(|| error.clone());
             }
         }
         let affected_rows = response.affected_rows;
-        // An all-failed batch's contradictory acknowledgement wins a tie at its first slot.
-        let selected = all_failed_error
-            .as_ref()
-            .map(|(index, error)| ((false, *index), error))
-            .into_iter()
-            .chain(entries.iter().enumerate().filter_map(|(index, entry)| {
+        let selected = entries
+            .iter()
+            .filter_map(|entry| {
                 let error = entry.error.as_ref()?;
-                let candidate = entry.candidate.is_some();
-                // Retryable failures rejected by a mismatch are diagnostic only.
-                if !candidate && error.is_retryable() {
-                    return None;
-                }
-                Some(((candidate, index), error))
-            }))
+                Some(((entry.candidate.is_some(), entry.ordinal), error))
+            })
             .min_by_key(|(key, _)| *key);
         CapturedFirstRound {
             result: selected.map_or(Ok(response), |(_, error)| Err(error.clone())),
@@ -295,41 +296,4 @@ impl WriteDispatcher {
             affected_rows,
         }
     }
-}
-
-/// Full and partial responses acknowledge only the slots without a server error.
-fn record_acknowledgement(
-    entries: &[FirstRoundEntry],
-    indices: &[usize],
-    acknowledged: usize,
-    total: &mut usize,
-    progress: Option<&WriteProgress>,
-) -> Result<()> {
-    let expected = indices
-        .iter()
-        .filter(|&&index| entries[index].error.is_none())
-        .try_fold(0usize, |sum, &index| {
-            let rows = entries[index].attribution.try_row_count()?;
-            sum.checked_add(rows).context(UnexpectedSnafu {
-                err_msg: "First-round insert row count overflow",
-            })
-        })?;
-    // Preserve a short count in the aggregate, but only exact counts advance progress.
-    if acknowledged <= expected {
-        *total = total.checked_add(acknowledged).context(UnexpectedSnafu {
-            err_msg: "First-round acknowledgement overflow",
-        })?;
-    }
-    ensure!(
-        acknowledged == expected,
-        UnexpectedSnafu {
-            err_msg: format!(
-                "Inconsistent first-round acknowledgement: expected {expected} rows, got {acknowledged}"
-            ),
-        }
-    );
-    if let Some(progress) = progress {
-        progress.add_written(acknowledged);
-    }
-    Ok(())
 }
