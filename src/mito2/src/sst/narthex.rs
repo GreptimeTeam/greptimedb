@@ -1472,6 +1472,20 @@ pub async fn read_narthex_keys(
     metadata: RegionMetadataRef,
     partition: Option<crate::sst::file::PartitionExprRef>,
 ) -> Result<futures::stream::BoxStream<'static, Result<Vec<u8>>>> {
+    let keys = read_narthex_keys_with_bounds(store, region_dir, file, metadata, partition).await?;
+    Ok(Box::pin(keys.map_ok(|(key, _)| key)))
+}
+
+/// Like [`read_narthex_keys`], with inclusive time bounds for each series.
+/// Bounds are rounded outwards and fall back to the file range for older indexes.
+pub async fn read_narthex_keys_with_bounds(
+    store: ObjectStore,
+    region_dir: &str,
+    file: FileMeta,
+    metadata: RegionMetadataRef,
+    partition: Option<crate::sst::file::PartitionExprRef>,
+) -> Result<futures::stream::BoxStream<'static, Result<(Vec<u8>, crate::sst::file::FileTimeRange)>>>
+{
     let bounds = file.time_range;
     let handle = FileHandle::new(file, Arc::new(crate::sst::file_purger::NoopFilePurger));
     let mut reader = ColumnarReader::open_cached(store, handle, region_dir, None).await?;
@@ -1479,7 +1493,7 @@ pub async fn read_narthex_keys(
     Ok(Box::pin(
         reader
             .read_partition_keys(bounds, partition)
-            .map_ok(|(key, ..)| key.bytes().to_vec()),
+            .map_ok(|(key, _, min, max)| (key.bytes().to_vec(), (min, max))),
     ))
 }
 
