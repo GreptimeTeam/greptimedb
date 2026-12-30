@@ -33,10 +33,11 @@ use crate::series_index::columnar::reader::{Decoded, DecodedProjection};
 use crate::sst::index::fulltext_index::applier::builder::{
     FulltextLike, FulltextRegex, FulltextRequest, FulltextTerm, OrBranch, OrBranchLeaf,
 };
-use crate::sst::parquet::json_leaf::JsonLeafBinding;
+use crate::sst::parquet::json_leaf::JsonFilterBinding;
 use crate::sst::parquet::row_selection::RowGroupSelection;
 
 const INDEX_RESULT_TYPE: &str = "index_result";
+const UNDECIDED_TERMS_TYPE: &str = "index_result_undecided_terms";
 const SERIES_COLUMN_TYPE: &str = "index_result_series_column";
 const SERIES_BLOCK_TYPE: &str = "index_result_series_block";
 
@@ -51,6 +52,8 @@ pub(crate) struct SeriesIndexKey {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum IndexResultKey {
     Parquet(PredicateKey, FileId),
+    /// Term filters, by their hash, that the native postings of a file can't decide.
+    UndecidedTerms(FileId, u64),
     SeriesColumn(SeriesIndexKey),
     SeriesBlock(SeriesIndexKey),
 }
@@ -59,6 +62,7 @@ impl IndexResultKey {
     fn metric_type(&self) -> &'static str {
         match self {
             Self::Parquet(..) => INDEX_RESULT_TYPE,
+            Self::UndecidedTerms(..) => UNDECIDED_TERMS_TYPE,
             Self::SeriesColumn(_) => SERIES_COLUMN_TYPE,
             Self::SeriesBlock(_) => SERIES_BLOCK_TYPE,
         }
@@ -67,6 +71,7 @@ impl IndexResultKey {
 
 enum IndexResultValue {
     Parquet(Arc<RowGroupSelection>),
+    UndecidedTerms,
     SeriesColumn(Arc<Decoded>),
     SeriesBlock(Arc<DecodedProjection>),
 }
@@ -160,6 +165,25 @@ impl IndexResultCache {
         Some(result.clone())
     }
 
+    /// Records that the native postings of `file_id` can't decide the term
+    /// filters hashed to `terms`.
+    pub(crate) async fn put_undecided_terms(&self, file_id: FileId, terms: u64) {
+        let key = IndexResultKey::UndecidedTerms(file_id, terms);
+        let entry = IndexResultEntry::new(
+            &key,
+            IndexResultValue::UndecidedTerms,
+            ENTRY_OVERHEAD as u32,
+        );
+        self.cache.insert(key, entry).await;
+    }
+
+    /// Whether [`Self::put_undecided_terms`] recorded `terms` for `file_id`.
+    pub(crate) async fn has_undecided_terms(&self, file_id: FileId, terms: u64) -> bool {
+        self.lookup(&IndexResultKey::UndecidedTerms(file_id, terms))
+            .await
+            .is_some()
+    }
+
     /// Loads a decoded column in the calling scan and shares it with concurrent readers.
     pub(crate) async fn load_series_column(
         &self,
@@ -215,11 +239,11 @@ impl IndexResultCache {
         self.cache.run_pending_tasks().await;
     }
 
-    /// Removes cached Parquet results for the given file.
+    /// Removes cached results for the given file.
     pub fn invalidate_file(&self, file_id: FileId) {
         self.cache
             .invalidate_if(move |key, _| {
-                matches!(key, IndexResultKey::Parquet(_, cached) if *cached == file_id)
+                matches!(key, IndexResultKey::Parquet(_, cached) | IndexResultKey::UndecidedTerms(cached, _) if *cached == file_id)
             })
             .expect("cache should support invalidation closures");
     }
@@ -315,7 +339,7 @@ impl PredicateKey {
     /// Creates a new min-max pruning key for a predicate with bound JSON2 leaf columns.
     pub(crate) fn new_minmax_with_bindings(
         exprs: Arc<Vec<Expr>>,
-        bindings: Arc<[JsonLeafBinding]>,
+        bindings: Arc<[JsonFilterBinding]>,
         schema_version: u64,
         skip_fields: bool,
     ) -> Self {
@@ -470,7 +494,8 @@ impl InvertedIndexKey {
 #[derive(Debug, Clone, Default)]
 pub struct MinMaxKey {
     exprs: Arc<Vec<Expr>>,
-    bindings: Arc<[JsonLeafBinding]>,
+    /// Bindings of materialized leaves the predicate was rewritten to.
+    bindings: Arc<[JsonFilterBinding]>,
     schema_version: u64,
     skip_fields: bool,
     mem_usage: usize,
@@ -503,7 +528,7 @@ impl MinMaxKey {
 
     pub(crate) fn new_with_bindings(
         exprs: Arc<Vec<Expr>>,
-        bindings: Arc<[JsonLeafBinding]>,
+        bindings: Arc<[JsonFilterBinding]>,
         schema_version: u64,
         skip_fields: bool,
     ) -> Self {
@@ -524,7 +549,7 @@ impl MinMaxKey {
             .expect("size calculation is infallible");
         }
         for binding in bindings.iter() {
-            mem_usage += size_of::<JsonLeafBinding>()
+            mem_usage += size_of::<JsonFilterBinding>()
                 + binding.synthetic_name.capacity()
                 + binding.root_column_name.capacity()
                 + binding.path.capacity() * size_of::<String>()
@@ -552,6 +577,7 @@ mod tests {
     use index::inverted_index::search::predicate::Range;
 
     use super::*;
+    use crate::sst::parquet::json_leaf::JsonFilterSource;
 
     #[tokio::test]
     async fn test_inverted_cache_separates_json_paths() {
@@ -630,20 +656,20 @@ mod tests {
         use std::hash::{Hash, Hasher};
 
         let exprs = || Arc::new(vec![col("__json_leaf_0").eq(lit(1_i64))]);
-        let base_binding = || JsonLeafBinding {
+        let base_binding = || JsonFilterBinding {
             synthetic_name: "__json_leaf_0".to_string(),
             root_column_name: "code".to_string(),
             root_column_id: 0,
             path: vec!["code".to_string()],
-            leaf_index: 3,
             leaf_type: ArrowDataType::Int64,
+            source: JsonFilterSource::Materialized { leaf_index: 3 },
         };
-        let key = |bindings: Vec<JsonLeafBinding>| {
+        let key = |bindings: Vec<JsonFilterBinding>| {
             PredicateKey::new_minmax_with_bindings(exprs(), bindings.into(), 0, false)
         };
         let plain = PredicateKey::new_minmax(exprs(), 0, false);
         let bound = key(vec![base_binding()]);
-        let shared: Arc<[JsonLeafBinding]> = vec![base_binding()].into();
+        let shared: Arc<[JsonFilterBinding]> = vec![base_binding()].into();
         let shared_key = PredicateKey::new_minmax_with_bindings(exprs(), shared.clone(), 0, false);
         let PredicateKey::MinMax(shared_key) = shared_key else {
             unreachable!();
@@ -652,27 +678,27 @@ mod tests {
 
         assert_ne!(plain, bound);
         for binding in [
-            JsonLeafBinding {
-                leaf_index: 4,
+            JsonFilterBinding {
+                source: JsonFilterSource::Materialized { leaf_index: 4 },
                 ..base_binding()
             },
-            JsonLeafBinding {
+            JsonFilterBinding {
                 leaf_type: ArrowDataType::Utf8View,
                 ..base_binding()
             },
-            JsonLeafBinding {
+            JsonFilterBinding {
                 path: vec!["other".to_string()],
                 ..base_binding()
             },
-            JsonLeafBinding {
+            JsonFilterBinding {
                 root_column_name: "other".to_string(),
                 ..base_binding()
             },
-            JsonLeafBinding {
+            JsonFilterBinding {
                 root_column_id: 1,
                 ..base_binding()
             },
-            JsonLeafBinding {
+            JsonFilterBinding {
                 synthetic_name: "__json_leaf_1".to_string(),
                 ..base_binding()
             },

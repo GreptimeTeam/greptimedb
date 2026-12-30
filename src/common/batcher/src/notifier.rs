@@ -18,7 +18,7 @@ use std::num::NonZeroUsize;
 use futures::{StreamExt, stream};
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::mpsc::{self, Receiver, Sender};
+use tokio::sync::mpsc::{self, Permit, Receiver, Sender};
 
 /// Best-effort notification admission, independent of the write result.
 ///
@@ -48,6 +48,11 @@ impl<T> Notifier<T> {
     /// Configured queue capacity, independent of its current occupancy.
     pub fn max_capacity(&self) -> usize {
         self.sender.max_capacity()
+    }
+
+    /// Reserves a slot before constructing an expensive notification, without waiting.
+    pub fn try_reserve(&self) -> Result<Permit<'_, T>, TrySendError<()>> {
+        self.sender.try_reserve()
     }
 
     /// Never waits for delivery. Returns the payload on a full or closed queue

@@ -430,7 +430,7 @@ async fn test_gc_reclaims_obsolete_index_after_readers_and_linger_release(
     };
     for meta in [env.meta.clone(), current_meta] {
         env.region
-            .manifest_ctx
+            .region_ctx
             .update_committed(
                 LeaderState::NORMAL,
                 RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
@@ -533,7 +533,7 @@ async fn test_gc_worker_ignores_dropping_marker_file() {
         .unwrap();
 
     let region = engine.get_region(region_id).unwrap();
-    let manifest = region.manifest_ctx.manifest().await;
+    let manifest = region.region_ctx.manifest().await;
     let marker_path = object_store::util::join_path(
         &region.access_layer.build_region_dir(region_id),
         DROPPING_MARKER_FILE,
@@ -620,7 +620,7 @@ async fn test_on_region_gc_fires_on_full_listing_without_deleted_files() {
 
     // No truncate: there are no removed files to reclaim this pass.
     let region = engine.get_region(region_id).unwrap();
-    let version = region.manifest_ctx.manifest().await.manifest_version;
+    let version = region.region_ctx.manifest().await.manifest_version;
     let regions = BTreeMap::from([(region_id, Some(region.clone()))]);
     let file_ref_manifest = file_refs_manifest(region_id, version);
 
@@ -706,7 +706,7 @@ async fn test_on_region_gc_failure_routes_region_to_retry() {
         .unwrap();
 
     let region = engine.get_region(region_id).unwrap();
-    let version = region.manifest_ctx.manifest().await.manifest_version;
+    let version = region.region_ctx.manifest().await.manifest_version;
     let regions = BTreeMap::from([(region_id, Some(region.clone()))]);
     let file_ref_manifest = file_refs_manifest(region_id, version);
 
@@ -801,9 +801,9 @@ async fn test_full_listing_gc_skips_region(#[case] cause: &str) {
     let region = engine.get_region(region_id).unwrap();
     let run_gc = async |full_file_listing, mismatch| {
         let mut file_ref_manifest =
-            file_refs_manifest(region_id, region.manifest_ctx.manifest_version().await);
+            file_refs_manifest(region_id, region.region_ctx.manifest_version().await);
         if mismatch {
-            let version = region.manifest_ctx.manifest_version().await;
+            let version = region.region_ctx.manifest_version().await;
             file_ref_manifest
                 .manifest_version
                 .insert(region_id, version + 1);
@@ -825,8 +825,8 @@ async fn test_full_listing_gc_skips_region(#[case] cause: &str) {
     match cause {
         "pending_tails" => set_pending_tails(&engine, region_id, vec![tail(1, 0, 1)]).await,
         "newer_manifest" => {
-            let store = region.manifest_ctx.manifest_manager.read().await.store();
-            let version = region.manifest_ctx.manifest_version().await;
+            let store = region.region_ctx.manifest_manager.read().await.store();
+            let version = region.region_ctx.manifest_version().await;
             let path = gen_path(
                 store.manifest_dir(),
                 &delta_file(version + 1),
@@ -876,13 +876,13 @@ async fn test_fast_gc_ignores_uncertain_manifest_response() {
     let (file, path) = write_and_remove_sst(&engine, &region, b"admitted SST").await;
     faults.lose_next_response();
     region
-        .manifest_ctx
+        .region_ctx
         .update_committed(LeaderState::NORMAL, crate::test_util::nop_action())
         .await
         .unwrap_err();
     assert!(
         region
-            .manifest_ctx
+            .region_ctx
             .manifest_manager
             .read()
             .await
@@ -890,7 +890,7 @@ async fn test_fast_gc_ignores_uncertain_manifest_response() {
             .is_none()
     );
 
-    let version = region.manifest_ctx.manifest_version().await;
+    let version = region.region_ctx.manifest_version().await;
     let file_ref_manifest = file_refs_manifest(region_id, version);
     for pass in 0..2 {
         let worker = create_gc_worker(
@@ -934,13 +934,13 @@ async fn test_fast_gc_ignores_uncertain_manifest_response() {
     // A later committed manifest update still leaves the uncertainty flag set,
     // and fast GC must keep draining acknowledged removals instead of retrying.
     region
-        .manifest_ctx
+        .region_ctx
         .update_committed(LeaderState::NORMAL, crate::test_util::nop_action())
         .await
         .unwrap();
     assert!(
         region
-            .manifest_ctx
+            .region_ctx
             .manifest_manager
             .read()
             .await
@@ -949,7 +949,7 @@ async fn test_fast_gc_ignores_uncertain_manifest_response() {
         "may_have_unapplied_manifest_update survives later committed writes"
     );
     let (file2, path2) = write_and_remove_sst(&engine, &region, b"second admitted SST").await;
-    let version = region.manifest_ctx.manifest_version().await;
+    let version = region.region_ctx.manifest_version().await;
     let file_ref_manifest = file_refs_manifest(region_id, version);
     for pass in 0..2 {
         let worker = create_gc_worker(
@@ -999,28 +999,21 @@ async fn test_fast_gc_defers_when_manifest_manager_is_stopped() {
     let region_id = RegionId::new(1, 1);
     let region = create_test_region(&engine, region_id).await;
     let (_file, path) = write_and_remove_sst(&engine, &region, b"removed SST").await;
-    let version = region.manifest_ctx.manifest_version().await;
+    let version = region.region_ctx.manifest_version().await;
     let file_ref_manifest = file_refs_manifest(region_id, version);
 
     region
-        .manifest_ctx
+        .region_ctx
         .manifest_manager
         .write()
         .await
         .stop()
         .await;
     assert!(matches!(region.state(), RegionState::Leader(_)));
-    assert!(
-        region
-            .manifest_ctx
-            .manifest_manager
-            .read()
-            .await
-            .is_stopped()
-    );
+    assert!(region.region_ctx.manifest_manager.read().await.is_stopped());
     assert_eq!(
         version,
-        region.manifest_ctx.manifest_version().await,
+        region.region_ctx.manifest_version().await,
         "stopping the manager must not change the installed manifest version"
     );
 
@@ -1064,7 +1057,7 @@ async fn test_gc_defers_deletion_when_manifest_changes_during_listing() {
     // Make the file a recently removed candidate so the pass would delete it.
     let (file, path) = write_and_remove_sst(&engine, &region, b"admitted SST").await;
 
-    let version = region.manifest_ctx.manifest_version().await;
+    let version = region.region_ctx.manifest_version().await;
     let file_ref_manifest = file_refs_manifest(region_id, version);
     let regions = BTreeMap::from([(region_id, Some(region.clone()))]);
     let worker = create_gc_worker(&engine, regions, &file_ref_manifest, true).await;
@@ -1125,7 +1118,7 @@ async fn test_full_listing_gc_defers_when_manifest_is_uncertain() {
         sample_paths,
         ..
     } = prepare_encoded_narthex_flush(&engine, region_id).await;
-    let version = region.manifest_ctx.manifest_version().await;
+    let version = region.region_ctx.manifest_version().await;
     let file_ref_manifest = file_refs_manifest(region_id, version);
 
     faults.lose_next_response();
@@ -1136,9 +1129,9 @@ async fn test_full_listing_gc_defers_when_manifest_is_uncertain() {
             .is_err(),
         "the flush must fail after its manifest delta lands"
     );
-    assert_eq!(version, region.manifest_ctx.manifest_version().await);
+    assert_eq!(version, region.region_ctx.manifest_version().await);
     {
-        let manager = region.manifest_ctx.manifest_manager.read().await;
+        let manager = region.region_ctx.manifest_manager.read().await;
         assert!(
             manager.committed_manifest_if_certain().is_none(),
             "the lost manifest response must leave the installed manifest uncertain"
@@ -1175,7 +1168,7 @@ async fn test_full_listing_gc_defers_when_manifest_is_uncertain() {
     for path in &artifact_paths {
         let file_id = location::parse_narthex_file_id(path).unwrap();
         let registered = region
-            .manifest_ctx
+            .region_ctx
             .write_guard_registry
             .is_registered(file_id);
         assert_eq!(path.ends_with(".samples"), registered, "{path}");
@@ -1191,7 +1184,7 @@ async fn test_full_listing_gc_defers_when_manifest_is_uncertain() {
     // Read and decode the persisted manifest delta that storage accepted even
     // though its response was lost, proving it references these samples parts.
     let persisted_narthex_paths = {
-        let manager = region.manifest_ctx.manifest_manager.read().await;
+        let manager = region.region_ctx.manifest_manager.read().await;
         let store = manager.store();
         let deltas = store
             .delta_storage()
@@ -1336,7 +1329,7 @@ async fn test_gc_defers_deletion_when_manifest_becomes_uncertain_during_listing(
         .write(&unknown_path, Bytes::from_static(b"orphan SST"))
         .await
         .unwrap();
-    let version = region.manifest_ctx.manifest_version().await;
+    let version = region.region_ctx.manifest_version().await;
     let file_ref_manifest = file_refs_manifest(region_id, version);
     let worker = create_gc_worker(
         &engine,
@@ -1358,7 +1351,7 @@ async fn test_gc_defers_deletion_when_manifest_becomes_uncertain_during_listing(
         );
         assert!(
             region
-                .manifest_ctx
+                .region_ctx
                 .manifest_manager
                 .read()
                 .await
@@ -1547,7 +1540,7 @@ async fn narthex_gc_candidates(
     }
 
     let protected = RemovedFile::Narthex(FileId::random());
-    let mut manager = region.manifest_ctx.manifest_manager.write().await;
+    let mut manager = region.region_ctx.manifest_manager.write().await;
     let mut manifest = (*manager.manifest()).clone();
     manifest.removed_files.add_removed_files(files.clone(), 0);
     manifest
@@ -1560,7 +1553,7 @@ async fn narthex_gc_candidates(
 
 async fn narthex_gc_run_candidates(region: &MitoRegionRef) -> (Vec<RemovedFile>, Vec<String>) {
     let (files, paths, protected) = narthex_gc_candidates(region).await;
-    let mut manager = region.manifest_ctx.manifest_manager.write().await;
+    let mut manager = region.region_ctx.manifest_manager.write().await;
     let mut manifest = (*manager.manifest()).clone();
     manifest.removed_files.clear_deleted_files(vec![protected]);
     manager.set_manifest(Arc::new(manifest));
@@ -1605,7 +1598,7 @@ impl RegionHook for ChangeOnFirstBatch {
                     ..Default::default()
                 };
                 self.region
-                    .manifest_ctx
+                    .region_ctx
                     .update_committed(
                         LeaderState::NORMAL,
                         RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
@@ -1620,7 +1613,7 @@ impl RegionHook for ChangeOnFirstBatch {
             }
             BetweenBatches::Stop => {
                 self.region
-                    .manifest_ctx
+                    .region_ctx
                     .manifest_manager
                     .write()
                     .await
@@ -1645,7 +1638,7 @@ async fn test_narthex_gc_rechecks_each_batch(
     let mut env = IndexGcTestEnv::new(false).await;
     let region = &env.region;
     let (files, paths, _) = narthex_gc_candidates(region).await;
-    let version = region.manifest_ctx.manifest_version().await;
+    let version = region.region_ctx.manifest_version().await;
     let later = files[2].file_id();
     env.worker.hook = Some(Arc::new(ChangeOnFirstBatch {
         region: region.clone(),
@@ -1661,7 +1654,7 @@ async fn test_narthex_gc_rechecks_each_batch(
     assert!(!result.completed);
     assert!(!result.extension_cleanup_failed);
     assert_eq!(result.removed_files, files[..2]);
-    let current = region.manifest_ctx.manifest().await;
+    let current = region.region_ctx.manifest().await;
     if matches!(change, BetweenBatches::Republish) {
         assert!(current.series_indexes.contains_key(&later));
     }
@@ -1691,7 +1684,7 @@ async fn test_narthex_gc_batch_progress_on_late_failure() {
     let region = &env.region;
     let layer = &region.access_layer;
     let (files, paths, protected) = narthex_gc_candidates(region).await;
-    let version = region.manifest_ctx.manifest_version().await;
+    let version = region.region_ctx.manifest_version().await;
     let hook = Arc::new(GcCountingHook {
         fail_on_call: 2,
         ..Default::default()
@@ -1706,7 +1699,7 @@ async fn test_narthex_gc_batch_progress_on_late_failure() {
     assert!(result.extension_cleanup_failed);
     assert!(!result.completed);
     assert_eq!(result.removed_files, files[..2]);
-    let current = region.manifest_ctx.manifest_manager.read().await.manifest();
+    let current = region.region_ctx.manifest_manager.read().await.manifest();
     assert_eq!(
         current.removed_files.removed_files[0].files,
         files[2..].iter().cloned().collect::<HashSet<_>>()
@@ -1725,7 +1718,7 @@ async fn test_narthex_gc_batch_progress_on_late_failure() {
     assert_eq!(result.removed_files, files[2..]);
     assert_eq!(hook.gc_calls.load(Ordering::Relaxed), 4);
     assert!(!layer.object_store().exists(&paths[4]).await.unwrap());
-    let current = region.manifest_ctx.manifest_manager.read().await.manifest();
+    let current = region.region_ctx.manifest_manager.read().await.manifest();
     assert_eq!(current.removed_files.removed_files.len(), 1);
     assert_eq!(
         current.removed_files.removed_files[0].files,
@@ -1749,7 +1742,7 @@ async fn setup_fast_narthex_gc_run(
     let region_id = region.region_id();
     let layer = region.access_layer.clone();
     let (files, paths) = narthex_gc_run_candidates(&region).await;
-    let version = region.manifest_ctx.manifest_version().await;
+    let version = region.region_ctx.manifest_version().await;
     env.worker
         .file_ref_manifest
         .manifest_version
@@ -1794,7 +1787,7 @@ async fn assert_fast_narthex_gc_run_prefix(
 
     let current = run
         .region
-        .manifest_ctx
+        .region_ctx
         .manifest_manager
         .read()
         .await
@@ -1838,7 +1831,7 @@ async fn test_fast_narthex_gc_run_reports_acknowledged_prefix_and_retries() {
     let report = env.worker.run().await.unwrap();
     let (_, expected_remaining, _) = assert_fast_narthex_gc_run_prefix(&run, report, 1).await;
 
-    let version = run.region.manifest_ctx.manifest_version().await;
+    let version = run.region.region_ctx.manifest_version().await;
     let refs = file_refs_manifest(run.region_id, version);
     let mut worker = create_gc_worker(
         &env.engine,
@@ -1871,7 +1864,7 @@ async fn test_fast_narthex_gc_run_reports_acknowledged_prefix_and_retries() {
     }
     let current = run
         .region
-        .manifest_ctx
+        .region_ctx
         .manifest_manager
         .read()
         .await
@@ -2975,7 +2968,7 @@ impl WriteGuardGcEnv {
             .await;
         let region_id = RegionId::new(5, 1);
         let region = create_test_region(&engine, region_id).await;
-        let version = region.manifest_ctx.manifest().await.manifest_version;
+        let version = region.region_ctx.manifest().await.manifest_version;
         let file_ref_manifest = file_refs_manifest(region_id, version);
         let worker = create_gc_worker(
             &engine,
@@ -3017,7 +3010,7 @@ impl WriteGuardGcEnv {
             self.region.access_layer.clone(),
             Some(self.engine.cache_manager()),
         )
-        .with_write_guard(self.region.manifest_ctx.write_guard_registry.clone())
+        .with_write_guard(self.region.region_ctx.write_guard_registry.clone())
     }
 
     async fn run_gc(&self) -> crate::gc::RegionGcOutcome {
@@ -3079,7 +3072,7 @@ async fn test_gc_keeps_in_flight_narthex_and_same_id_puffin() {
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     assert!(
         env.region
-            .manifest_ctx
+            .region_ctx
             .write_guard_registry
             .is_registered(in_flight),
         "the write has not published its artifact"
@@ -3124,7 +3117,7 @@ async fn test_gc_keeps_in_flight_narthex_and_same_id_puffin() {
     uncommitted.disarm_cleanup();
     assert!(
         !env.region
-            .manifest_ctx
+            .region_ctx
             .write_guard_registry
             .is_registered(in_flight)
     );
@@ -3393,8 +3386,8 @@ async fn test_encoded_flush_retry_gap_keeps_reused_samples_alive() {
         sample_paths,
         ..
     } = prepare_encoded_narthex_flush(&engine, region_id).await;
-    let registry = region.manifest_ctx.write_guard_registry.clone();
-    let manifest_version = region.manifest_ctx.manifest_version().await;
+    let registry = region.region_ctx.write_guard_registry.clone();
+    let manifest_version = region.region_ctx.manifest_version().await;
     let file_ref_manifest = file_refs_manifest(region_id, manifest_version);
     let region_dir = region.access_layer.build_region_dir(region_id);
     *samples_dir.lock().unwrap() = location::narthex_samples_dir(&region_dir, file_id)
@@ -3458,7 +3451,7 @@ async fn test_encoded_flush_retry_gap_keeps_reused_samples_alive() {
         "the failed attempt cleanup must remove its uploaded part"
     );
     {
-        let manager = region.manifest_ctx.manifest_manager.read().await;
+        let manager = region.region_ctx.manifest_manager.read().await;
         assert_eq!(manifest_version, manager.manifest().manifest_version);
         assert!(
             manager.committed_manifest_if_certain().is_some(),
@@ -3548,7 +3541,7 @@ async fn test_encoded_flush_retry_gap_keeps_reused_samples_alive() {
         "the retry must publish the original encoded file ID"
     );
     let committed_narthex_paths: Vec<String> = {
-        let manager = region.manifest_ctx.manifest_manager.read().await;
+        let manager = region.region_ctx.manifest_manager.read().await;
         let file = manager.manifest().files.get(&file_id).cloned().unwrap();
         file.narthex_objects(&region_dir)
             .unwrap()
@@ -3602,7 +3595,7 @@ async fn test_encoded_flush_guard_releases_for_reclamation_after_owner_drops() {
         sample_paths,
         puffin_path,
     } = prepare_encoded_narthex_flush(&engine, region_id).await;
-    let registry = region.manifest_ctx.write_guard_registry.clone();
+    let registry = region.region_ctx.write_guard_registry.clone();
     let access_layer = region.access_layer.clone();
 
     assert!(
@@ -3653,7 +3646,7 @@ async fn test_encoded_flush_guard_releases_for_reclamation_after_owner_drops() {
     // Age all listed objects past `unknown_file_lingering_time` so the unguarded
     // control object is deleted in this pass while guarded objects survive.
     tokio::time::sleep(UNKNOWN_FILE_TTL + std::time::Duration::from_millis(10)).await;
-    let manifest_version = region.manifest_ctx.manifest_version().await;
+    let manifest_version = region.region_ctx.manifest_version().await;
     let file_ref_manifest = file_refs_manifest(region_id, manifest_version);
     let protected_worker = LocalGcWorker::try_new(
         access_layer.clone(),

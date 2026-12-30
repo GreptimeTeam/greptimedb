@@ -23,7 +23,7 @@ use common_batcher::flush_policy::timing::TimingFlushPolicy;
 use common_batcher::pending_worker::PendingWorker as PendingCore;
 use common_batcher::worker_registry::WorkerRegistry;
 use common_query::WriteProgress;
-use common_telemetry::{debug, warn};
+use common_telemetry::debug;
 use operator::write_dispatcher::WriteDispatcherRef;
 use partition::manager::PartitionRuleManagerRef;
 use session::context::QueryContextRef;
@@ -31,6 +31,7 @@ use table::metadata::TableId;
 use tokio::sync::{OwnedSemaphorePermit, broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
+use crate::batcher::acquire_flush_permit;
 use crate::batcher::flow_notifier::FlowNotifier;
 use crate::batcher::logical_table::BatchKey;
 use crate::batcher::logical_table::batch::{self, Batch};
@@ -49,11 +50,6 @@ pub(in crate::batcher::logical_table) struct FlushWaiter {
         Option<session::write_progress::PendingWrite>,
     pub(in crate::batcher::logical_table) response_tx: oneshot::Sender<WriteProgress>,
     pub(in crate::batcher::logical_table) _permit: Arc<OwnedSemaphorePermit>,
-}
-
-#[derive(Clone)]
-pub(in crate::batcher::logical_table) struct PendingWorker {
-    pub(in crate::batcher::logical_table) tx: mpsc::Sender<WorkerCommand>,
 }
 
 /// Commands accepted by a logical-table batching worker.
@@ -211,12 +207,12 @@ pub(crate) fn start_worker(
             }
         }
 
-        remove_worker_if_same_channel(workers.as_ref(), &key, &worker_tx).await;
+        if workers.remove_if_same(&key, &worker_tx).await {
+            PENDING_WORKERS.set(workers.len().await as i64);
+        }
     })
 }
 
-/// Spawns a flush under `flush_limiter`, or flushes inline if shutdown is active
-/// or arrives while waiting for a permit (closing `rx` before flushing inline).
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_flush(
     flush: Batch,
@@ -236,28 +232,7 @@ async fn dispatch_flush(
         catalog_manager.clone(),
         flow_notification_tx.clone(),
     );
-    if *shutting_down {
-        flush_task.await;
-        return;
-    }
-
-    let permit = tokio::select! {
-        biased;
-        _ = shutdown_rx.recv() => {
-            rx.close();
-            *shutting_down = true;
-            None
-        }
-        permit = flush_limiter.acquire() => match permit {
-            Ok(permit) => Some(permit),
-            Err(err) => {
-                warn!(err; "Flush semaphore closed, flushing inline");
-                None
-            }
-        }
-    };
-
-    match permit {
+    match acquire_flush_permit(flush_limiter, shutting_down, shutdown_rx, rx).await {
         Some(permit) => {
             tokio::spawn(async move {
                 let _permit = permit;
@@ -265,19 +240,6 @@ async fn dispatch_flush(
             });
         }
         None => flush_task.await,
-    }
-}
-
-pub(in crate::batcher::logical_table) async fn remove_worker_if_same_channel(
-    workers: &WorkerRegistry<BatchKey, WorkerCommand>,
-    key: &BatchKey,
-    worker_tx: &mpsc::Sender<WorkerCommand>,
-) -> bool {
-    if workers.remove_if_same(key, worker_tx).await {
-        PENDING_WORKERS.set(workers.len().await as i64);
-        true
-    } else {
-        false
     }
 }
 
@@ -348,8 +310,8 @@ mod tests {
     use crate::batcher::logical_table::BatchKey;
     use crate::batcher::logical_table::batch_convert::TableBatch;
     use crate::batcher::logical_table::pending_worker::{
-        FlushWaiter, PendingBatch, WorkerCommand, drain_batch, remove_worker_if_same_channel,
-        should_close_worker_on_idle_timeout, start_worker,
+        FlushWaiter, PendingBatch, WorkerCommand, drain_batch, should_close_worker_on_idle_timeout,
+        start_worker,
     };
     use crate::batcher::logical_table::test_util::{
         ConcurrentMockNodeManager, mock_aligned_tag_batch,
@@ -475,44 +437,6 @@ mod tests {
         assert_eq!(43, pending_batch.tables[&43].table_id);
         assert_eq!("cpu", pending_batch.tables[&42].table_name);
         assert_eq!("cpu", pending_batch.tables[&43].table_name);
-    }
-
-    #[tokio::test]
-    async fn test_remove_worker_if_same_channel_removes_matching_entry() {
-        let workers = WorkerRegistry::new();
-        let key = BatchKey {
-            catalog: "greptime".to_string(),
-            schema: "public".to_string(),
-            physical_table: "phy".to_string(),
-            skip_wal: false,
-        };
-
-        let (tx, _rx) = mpsc::channel::<WorkerCommand>(1);
-        workers.get_or_insert_with(key.clone(), || tx.clone()).await;
-
-        assert!(remove_worker_if_same_channel(&workers, &key, &tx).await);
-        assert!(workers.is_empty().await);
-    }
-
-    #[tokio::test]
-    async fn test_remove_worker_if_same_channel_keeps_newer_entry() {
-        let workers = WorkerRegistry::new();
-        let key = BatchKey {
-            catalog: "greptime".to_string(),
-            schema: "public".to_string(),
-            physical_table: "phy".to_string(),
-            skip_wal: false,
-        };
-
-        let (stale_tx, _stale_rx) = mpsc::channel::<WorkerCommand>(1);
-        let (fresh_tx, _fresh_rx) = mpsc::channel::<WorkerCommand>(1);
-        workers
-            .get_or_insert_with(key.clone(), || fresh_tx.clone())
-            .await;
-
-        assert!(!remove_worker_if_same_channel(&workers, &key, &stale_tx).await);
-        assert!(workers.get(&key).await.is_some());
-        assert!(workers.get(&key).await.unwrap().same_channel(&fresh_tx));
     }
 
     #[test]

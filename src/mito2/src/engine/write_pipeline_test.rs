@@ -56,11 +56,12 @@ use crate::engine::listener::{
     EventListener, EventListenerRef, FlushCancellationListener, FlushListener,
 };
 use crate::engine::object_store_wal_test::{
-    count_rows, create_region, fence, new_log_store, scan_rows, stored_entry_ids, wait_until,
-    wal_config, wal_options,
+    count_rows, create_region, fence, new_log_store, scan_rows, sorted_lines, stored_entry_ids,
+    wait_until, wal_config, wal_options,
 };
 use crate::engine::row_selector_test::scan_last_row;
 use crate::engine::staging_test::{enter_staging, first_file, submit_staging_edit};
+use crate::memtable::bulk::part::UNORDERED_PART_THRESHOLD;
 use crate::metrics::{WRITE_APPLY_BATCHES, WRITE_ROWS_TOTAL, WRITE_STAGE_ELAPSED};
 use crate::region::MitoRegionRef;
 use crate::region_write_ctx::test_hooks::{
@@ -554,10 +555,12 @@ async fn test_failed_append_of_a_split_round() {
     assert_eq!(2, last_entry_id(&region));
 }
 
-/// An ALTER that arrives between two writes of a round waits for all appends of the round, so
-/// they all apply to the schema they were prepared for.
+/// ALTER waits for every preceding append in the round. A later write waits for ALTER.
+#[rstest::rstest]
+#[case::between_writes(1)]
+#[case::after_both_writes(2)]
 #[tokio::test]
-async fn test_alter_waits_for_all_appends_of_its_round() {
+async fn test_alter_waits_for_preceding_appends(#[case] writes_before_alter: usize) {
     let mut env = TestEnv::with_prefix("pipeline-split-alter").await;
     let (engine, log_store) = new_splitting_engine(&mut env, MitoConfig::default(), 1, None).await;
     let region_id = RegionId::new(1, 1);
@@ -566,20 +569,27 @@ async fn test_alter_waits_for_all_appends_of_its_round() {
 
     log_store.hold_creates();
     let put = |i| put_request(rows_of(&schema, build_rows(i, i + 1)), false);
-    let requests = vec![put(0), add_tag_request(), put(1)];
+    let mut requests = vec![put(0), put(1)];
+    requests.insert(writes_before_alter, add_tag_request());
     let (mut results, start) = queue_round(&engine, region_id, requests).await;
     let drain = test_hooks::drain_started(&region);
     start.send(()).unwrap();
     wait_drain(drain).await;
-    // Both appends are submitted, and the schema is still the old one.
-    wait_parked(&log_store, 2).await;
+    // Only writes before ALTER are in flight under the old schema.
+    wait_parked(&log_store, writes_before_alter).await;
+    let bytes = (0..writes_before_alter)
+        .map(|i| estimated_size(build_rows(i, i + 1)) as usize)
+        .sum::<usize>();
+    assert_eq!(bytes, region.region_stats.inflight_write_bytes());
     assert_eq!(3, region.metadata().column_metadatas.len());
     for result in &mut results {
         assert_eq!(TryRecvError::Empty, result.try_recv().unwrap_err());
     }
 
     log_store.release_creates();
-    for (result, rows) in results.into_iter().zip([1, 0, 1]) {
+    let mut expected_rows = [1, 1, 1];
+    expected_rows[writes_before_alter] = 0;
+    for (result, rows) in results.into_iter().zip(expected_rows) {
         assert_eq!(rows, wait_answered(result).await);
     }
     let expected = "\
@@ -594,49 +604,150 @@ async fn test_alter_waits_for_all_appends_of_its_round() {
     assert_eq!(expected, scan_rows(&engine, region_id).await);
 }
 
+/// The worker takes the writes as one batch, so they convert into one part.
+#[tokio::test]
+async fn test_small_writes_converted_together_keep_the_last_value() {
+    let mut env = TestEnv::with_prefix("pipeline-small-writes").await;
+    let (engine, log_store) = new_engine(&mut env, MitoConfig::default()).await;
+    let region_id = RegionId::new(1, 1);
+    let (table_dir, schema) = create_region(&engine, region_id).await;
+    let region = engine.get_region(region_id).unwrap();
+    let worker = engine.inner.workers.worker(region_id);
+
+    let put_row = |key, value| {
+        put_request(
+            rows_of(&schema, build_rows_for_key(key, 7, 8, value)),
+            false,
+        )
+    };
+    let mut keys = schema.clone();
+    keys.retain(|column| column.semantic_type != SemanticType::Field as i32);
+    let delete_rows = |key, start, end| {
+        RegionRequest::Delete(RegionDeleteRequest {
+            rows: rows_of(&keys, build_delete_rows_for_key(key, start, end)),
+            hint: None,
+            partition_expr_version: None,
+        })
+    };
+    let delete_row = |key| delete_rows(key, 7, 8);
+    let num_filler_rows = UNORDERED_PART_THRESHOLD - 1;
+    let requests = [
+        put_row("a", 1),
+        put_row("b", 2),
+        put_row("a", 3),
+        put_row("b", 4),
+        delete_row("a"),
+        put_row("a", 5),
+        put_row("c", 6),
+        delete_row("c"),
+        // Deletes nothing. With its rows the shared part has too many for the memtable to buffer.
+        delete_rows("d", 1000, 1000 + num_filler_rows),
+    ];
+    log_store.hold_creates();
+    let (paused, resume) = test_hooks::pause_after_round(&region);
+    let mut writes = vec![put_range(&engine, region_id, &schema, 0, 1)];
+    assert_eq!(1, wait_paused(paused).await);
+    for (i, request) in requests.into_iter().enumerate() {
+        writes.push(send_request(&engine, region_id, request));
+        wait_until(|| worker.queued_requests() == i + 1).await;
+    }
+    let (paused, resume_second) = test_hooks::pause_after_round(&region);
+    resume.send(()).unwrap();
+    assert_eq!(2, wait_paused(paused).await);
+    resume_second.send(()).unwrap();
+    log_store.release_creates();
+    let filler = writes.pop().unwrap();
+    for write in writes {
+        assert_eq!(1, wait_written(write).await);
+    }
+    assert_eq!(num_filler_rows, wait_written(filler).await);
+
+    let committed_sequence = region.version_control.committed_sequence();
+    assert_eq!(9 + num_filler_rows as u64, committed_sequence);
+    // The memtable buffers the first write and has the shared part. It would buffer all writes if
+    // each had its own part.
+    let memtables = region.version().memtables.list_memtables();
+    let num_ranges = memtables.iter().map(|memtable| memtable.stats().num_ranges);
+    assert_eq!(vec![2], num_ranges.collect::<Vec<_>>());
+    let table = "\
++-------+---------+---------------------+
+| tag_0 | field_0 | ts                  |
++-------+---------+---------------------+
+| 0     | 0.0     | 1970-01-01T00:00:00 |
+| a     | 5.0     | 1970-01-01T00:00:07 |
+| b     | 4.0     | 1970-01-01T00:00:07 |
++-------+---------+---------------------+";
+    let expected = sorted_lines(table);
+    let written = scan_rows(&engine, region_id).await;
+    assert_eq!(expected, sorted_lines(&written));
+    reopen_region(&engine, region_id, table_dir, true, wal_options()).await;
+    let replayed = scan_rows(&engine, region_id).await;
+    assert_eq!(expected, sorted_lines(&replayed));
+}
+
 /// A scan picks the last row of a file before the merge only if nothing may delete it. After a
 /// converted delete of that row it must return the older one.
 #[tokio::test]
 async fn test_last_row_after_a_converted_delete() {
     const DAY: usize = 86_400;
-    let mut env = TestEnv::with_prefix("pipeline-converted-delete").await;
-    let (engine, log_store) = new_engine(&mut env, MitoConfig::default()).await;
-    let region_id = RegionId::new(1, 1);
-    let (_, schema) = create_region(&engine, region_id).await;
-    let region = engine.get_region(region_id).unwrap();
-    let put_key = |key, start, end| rows_of(&schema, build_rows_for_key(key, start, end, 1));
-    put_rows(&engine, region_id, put_key("a", 1, 3)).await;
-    put_rows(&engine, region_id, put_key("b", DAY + 1, DAY + 3)).await;
-    flush_region(&engine, region_id, None).await;
+    for is_shared in [false, true] {
+        let mut env = TestEnv::with_prefix("pipeline-converted-delete").await;
+        let (engine, log_store) = new_engine(&mut env, MitoConfig::default()).await;
+        let region_id = RegionId::new(1, 1);
+        let (_, schema) = create_region(&engine, region_id).await;
+        let region = engine.get_region(region_id).unwrap();
+        let put_key = |key, start, end| rows_of(&schema, build_rows_for_key(key, start, end, 1));
+        put_rows(&engine, region_id, put_key("a", 1, 3)).await;
+        put_rows(&engine, region_id, put_key("b", DAY + 1, DAY + 3)).await;
+        flush_region(&engine, region_id, None).await;
 
-    // The rows of the delete go to two time partitions.
-    let rows = [
-        build_delete_rows_for_key("a", 2, 3),
-        build_delete_rows_for_key("b", DAY + 2, DAY + 3),
-    ]
-    .concat();
-    let mut keys = schema.clone();
-    keys.retain(|column| column.semantic_type != SemanticType::Field as i32);
-    let delete = RegionRequest::Delete(RegionDeleteRequest {
-        rows: rows_of(&keys, rows),
-        hint: None,
-        partition_expr_version: None,
-    });
-    log_store.hold_creates();
-    let mut barrier = arm_conversion_barrier(region_id, region.version_control.clone());
-    let write = send_to_worker(&engine, &region, delete).await;
-    wait_conversion(&mut barrier).await;
-    barrier.release();
-    log_store.release_creates();
-    assert_eq!(2, wait_answered(write).await);
+        let mut keys = schema.clone();
+        keys.retain(|column| column.semantic_type != SemanticType::Field as i32);
+        let delete = |rows| {
+            RegionRequest::Delete(RegionDeleteRequest {
+                rows: rows_of(&keys, rows),
+                hint: None,
+                partition_expr_version: None,
+            })
+        };
+        let delete_b = build_delete_rows_for_key("b", DAY + 2, DAY + 3);
+        let (requests, num_rows, expected) = if is_shared {
+            // The delete is neither the first nor the last write of the shared part.
+            let put = |key| put_request(put_key(key, DAY + 2, DAY + 3), false);
+            let expected = vec![
+                "| a     | 2.0     | 1970-01-01T00:00:02 |",
+                "| b     | 1.0     | 1970-01-02T00:00:01 |",
+                "| c     | 1.0     | 1970-01-02T00:00:02 |",
+                "| d     | 1.0     | 1970-01-02T00:00:02 |",
+            ];
+            (vec![put("c"), delete(delete_b), put("d")], 1, expected)
+        } else {
+            // The rows of the delete go to two time partitions.
+            let rows = [build_delete_rows_for_key("a", 2, 3), delete_b].concat();
+            let expected = vec![
+                "| a     | 1.0     | 1970-01-01T00:00:01 |",
+                "| b     | 1.0     | 1970-01-02T00:00:01 |",
+            ];
+            (vec![delete(rows)], 2, expected)
+        };
 
-    let table = scan_last_row(&engine, region_id, Vec::new()).await;
-    let last_rows = table.lines().filter(|line| line.contains("1970"));
-    let expected = vec![
-        "| a     | 1.0     | 1970-01-01T00:00:01 |",
-        "| b     | 1.0     | 1970-01-02T00:00:01 |",
-    ];
-    assert_eq!(expected, last_rows.collect::<Vec<_>>());
+        log_store.hold_creates();
+        let mut barrier = arm_conversion_barrier(region_id, region.version_control.clone());
+        // The worker takes the requests as one batch.
+        let (writes, resume) = queue_round(&engine, region_id, requests).await;
+        resume.send(()).unwrap();
+        wait_conversion(&mut barrier).await;
+        barrier.release();
+        log_store.release_creates();
+        for write in writes {
+            assert_eq!(num_rows, wait_answered(write).await);
+        }
+
+        let table = scan_last_row(&engine, region_id, Vec::new()).await;
+        let last_rows = table.lines().filter(|line| line.contains("1970"));
+        let last_rows = last_rows.collect::<Vec<_>>();
+        assert_eq!(expected, last_rows, "is_shared: {is_shared}");
+    }
 }
 
 /// The rows still go to the memtable, but the client must not take the write as done.
@@ -1564,6 +1675,61 @@ async fn test_stop_waits_for_inflight_write() {
     stop.await.unwrap().unwrap();
 }
 
+/// Only a flush of the written region separates the two writes into distinct WAL entries.
+#[rstest::rstest]
+#[case::same_region(true)]
+#[case::other_region(false)]
+#[tokio::test]
+async fn test_write_batch_across_flush(#[case] same_region: bool) {
+    let mut env = TestEnv::with_prefix("pipeline-flush-order").await;
+    let engine = env
+        .create_engine(MitoConfig {
+            num_workers: 1,
+            ..Default::default()
+        })
+        .await;
+    let id = RegionId::new(1, 1);
+    let other = RegionId::new(1, 2);
+    let create = CreateRequestBuilder::new().build();
+    let schema = rows_schema(&create);
+    for region_id in [id, other] {
+        engine
+            .handle_request(region_id, RegionRequest::Create(create.clone()))
+            .await
+            .unwrap();
+    }
+    let region = engine.get_region(id).unwrap();
+    let target = engine
+        .get_region(if same_region { id } else { other })
+        .unwrap();
+    // Hold the worker so all three requests arrive in the same batch.
+    let (paused, resume) = test_hooks::pause_after_round(&region);
+    let warmup = put_range(&engine, id, &schema, 0, 1);
+    assert_eq!(0, wait_paused(paused).await);
+    let before = last_entry_id(&region);
+    let write = |i| put_request(rows_of(&schema, build_rows(i, i + 1)), false);
+    let first = send_to_worker(&engine, &region, write(1)).await;
+    let flush = send_to_worker(
+        &engine,
+        &target,
+        RegionRequest::Flush(RegionFlushRequest::default()),
+    )
+    .await;
+    let second = send_to_worker(&engine, &region, write(2)).await;
+    resume.send(()).unwrap();
+
+    assert_eq!(1, wait_written(warmup).await);
+    assert_eq!(1, wait_answered(first).await);
+    assert_eq!(0, wait_answered(flush).await);
+    assert_eq!(1, wait_answered(second).await);
+    assert_eq!(before + 1 + u64::from(same_region), last_entry_id(&region));
+    assert_eq!(
+        if same_region { before + 1 } else { 0 },
+        region.version().flushed_entry_id
+    );
+    assert_eq!(3, count_rows(&engine, id).await);
+}
+
 /// The writes of a batch with a DDL request are answered before the DDL runs.
 #[tokio::test]
 async fn test_writes_of_a_batch_precede_its_ddl() {
@@ -1680,7 +1846,7 @@ async fn test_periodic_check_while_a_write_is_in_flight() {
     // The next check runs with an append held and a region that is still a leader while it is
     // being fenced, and the worker goes on submitting.
     time_provider.set_elapsed(0);
-    fenced.manifest_ctx.set_reload_pending();
+    fenced.state_control().set_reload_pending_for_test();
     log_store.hold_creates();
     let (paused, resume) = test_hooks::pause_after_round(&region);
     let held = put_range(&engine, region_id, &schema, 3, 4);
@@ -2018,7 +2184,7 @@ async fn test_staging_ends_with_write_in_flight() {
     let region = engine.get_region(region_id).unwrap();
     let before = region.metadata();
     enter_staging(&engine, region_id).await;
-    let staging = region.manifest_ctx.staging_partition_info().unwrap();
+    let staging = region.state_control().staging_partition_info().unwrap();
     let partition_expr = staging.partition_expr().unwrap().to_string();
     let file = first_file(&region).await;
     submit_staging_edit(&engine, region_id, file, partition_expr)
@@ -2026,7 +2192,7 @@ async fn test_staging_ends_with_write_in_flight() {
         .unwrap();
 
     // The end of staging waits for the manifest lock until the write is in flight.
-    let manifest = &region.manifest_ctx.manifest_manager;
+    let manifest = &region.region_ctx.manifest_manager;
     let locked = manifest.read().await;
     let role_engine = engine.clone();
     let role = SettableRegionRoleState::Leader;
@@ -2107,8 +2273,8 @@ async fn test_deferred_lease_work_waits_for_inflight_write() {
     // The end of the wait and a write arrive in one batch.
     assert!(
         region
-            .manifest_ctx
-            .record_leader_lease(Instant::now())
+            .state_control()
+            .end_leader_lease_wait_for_test()
             .is_some()
     );
     let notify = WorkerRequest::Background {

@@ -36,7 +36,7 @@ use crate::compaction::task::{CompactionLocation, CompactionTask};
 use crate::compaction::unit::CompactionUnit;
 use crate::error::{self, Error, Result};
 use crate::metrics::{COMPACTION_MEMORY_REJECTED, INFLIGHT_COMPACTION_COUNT};
-use crate::region::ManifestContextRef;
+use crate::region::RegionContextRef;
 use crate::request::{
     BackgroundNotify, CompactionUnitNotification, WorkerRequest, WorkerRequestWithTime,
 };
@@ -379,7 +379,7 @@ impl CompactionScheduler {
             retired_units: 0,
         };
         let context = CompactionContext::try_from(&region)?;
-        let write_guard = region.manifest_ctx.write_guard_registry.clone();
+        let write_guard = region.region_ctx.write_guard_registry.clone();
         let estimated_memory: Vec<_> = units
             .iter()
             .map(|unit| region.estimated_memory_bytes(unit))
@@ -534,7 +534,7 @@ impl CompactionScheduler {
         &mut self,
         region_id: RegionId,
         id: u64,
-        manifest: &ManifestContextRef,
+        manifest: &RegionContextRef,
         schemas: SchemaMetadataManagerRef,
     ) -> CompactionTransition {
         let Some(local) = self.batch_mut(region_id) else {
@@ -562,7 +562,7 @@ impl CompactionScheduler {
     pub(super) async fn finish_units(
         &mut self,
         region_id: RegionId,
-        manifest: &ManifestContextRef,
+        manifest: &RegionContextRef,
         schemas: SchemaMetadataManagerRef,
     ) -> CompactionTransition {
         let Some(local) = self.batch_mut(region_id) else {

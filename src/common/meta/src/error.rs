@@ -1605,6 +1605,22 @@ impl Error {
         matches!(self, Error::RetryLater { .. })
     }
 
+    /// Preserves the retry policy when the procedure can safely release its poisons.
+    pub(crate) fn with_clean_poisons(self) -> Self {
+        if self.retry_hint().is_retryable() {
+            Self::RetryLater {
+                source: BoxedError::new(self),
+                clean_poisons: true,
+            }
+        } else {
+            Self::AbortProcedure {
+                source: BoxedError::new(self),
+                clean_poisons: true,
+                location: snafu::location!(),
+            }
+        }
+    }
+
     /// Determine whether it needs to clean poisons.
     pub fn need_clean_poisons(&self) -> bool {
         matches!(

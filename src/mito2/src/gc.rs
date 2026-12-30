@@ -416,9 +416,7 @@ impl LocalGcWorker {
         let tmp_ref_files = self.read_tmp_ref_files().await?;
         for (region_id, region) in &self.regions {
             let per_region_time = std::time::Instant::now();
-            if region.as_ref().map(|r| r.manifest_ctx.current_state())
-                == Some(RegionState::Follower)
-            {
+            if region.as_ref().is_some_and(|r| r.is_follower()) {
                 return UnexpectedSnafu {
                     reason: format!(
                         "Region {} is in Follower state, should not run GC on follower regions",
@@ -555,7 +553,7 @@ impl LocalGcWorker {
         );
 
         let manifest = if let Some(region) = &region {
-            let manager = region.manifest_ctx.manifest_manager.read().await;
+            let manager = region.region_ctx.manifest_manager.read().await;
             let manifest = manager.manifest();
             // If the manifest version does not match, skip GC for this region to avoid deleting files that are still in use.
             let file_ref_manifest_version = self
@@ -643,7 +641,7 @@ impl LocalGcWorker {
         if let Some(region) = &region
             && !all_entries.is_empty()
         {
-            let active_ids = region.manifest_ctx.write_guard_registry.active_file_ids();
+            let active_ids = region.region_ctx.write_guard_registry.active_file_ids();
             if !active_ids.is_empty() {
                 all_entries.retain(|entry| !is_write_guarded_entry(entry, &active_ids));
             }
@@ -749,7 +747,7 @@ impl LocalGcWorker {
                 Self::snapshot_changed(region, snapshot.manifest_version).await
                     || self.full_file_listing
                         && region
-                            .manifest_ctx
+                            .region_ctx
                             .manifest_manager
                             .read()
                             .await
@@ -852,7 +850,7 @@ impl LocalGcWorker {
     }
 
     async fn snapshot_changed(region: &MitoRegionRef, version: ManifestVersion) -> bool {
-        let manager = region.manifest_ctx.manifest_manager.read().await;
+        let manager = region.region_ctx.manifest_manager.read().await;
         // Fast GC only uses files tracked by the installed manifest, so an
         // uncertain response flag alone does not change that snapshot. A stopped
         // manager, on the other hand, may hide a newer manifest on storage or a
@@ -1145,7 +1143,7 @@ impl LocalGcWorker {
             region.region_id()
         );
 
-        let mut manager = region.manifest_ctx.manifest_manager.write().await;
+        let mut manager = region.region_ctx.manifest_manager.write().await;
         let cnt = deleted_files.len();
         manager.clear_deleted_files(deleted_files);
         debug!(

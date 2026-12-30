@@ -30,10 +30,10 @@ impl UpdateMetadata {
     /// - TableRoute is not found.
     ///
     /// Retry:
-    /// - Failed to update [TableRouteValue](common_meta::key::table_region::TableRegionValue).
+    /// - Failed to update [TableRouteValue](common_meta::key::table_route::TableRouteValue).
     /// - Failed to retrieve the metadata of table.
     ///
-    /// About the failure of updating the [TableRouteValue](common_meta::key::table_region::TableRegionValue):
+    /// About the failure of updating the [TableRouteValue](common_meta::key::table_route::TableRouteValue):
     ///
     /// - There may be another [RegionMigrationProcedure](crate::procedure::region_migration::RegionMigrationProcedure)
     ///   that is executed concurrently for **other region**.
@@ -99,7 +99,7 @@ mod tests {
     use common_meta::key::test_utils::new_test_table_info;
     use common_meta::peer::Peer;
     use common_meta::rpc::ddl::DropTableTask;
-    use common_meta::rpc::router::{Region, RegionRoute};
+    use common_meta::rpc::router::{Region, RegionOwnership, RegionRoute};
     use common_meta::test_util::{MockDatanodeManager, new_ddl_context_with_kv_backend};
     use common_procedure::Procedure;
     use common_procedure_test::MockContextProvider;
@@ -194,13 +194,21 @@ mod tests {
         let table_id = ctx.persistent_ctx.region_ids[0].table_id();
 
         let table_info = new_test_table_info(1024);
-        let region_routes = vec![RegionRoute {
-            region: Region::new_test(RegionId::new(1024, 1)),
-            leader_peer: Some(from_peer.clone()),
-            ..Default::default()
-        }];
+        let ownership = RegionOwnership {
+            owner_term: 1 << 60,
+            leader_start_term: 5,
+        };
+        // The second region is not migrated.
+        let region_routes = [1, 2]
+            .map(|region_number| RegionRoute {
+                region: Region::new_test(RegionId::new(1024, region_number)),
+                leader_peer: Some(from_peer.clone()),
+                ownership: Some(ownership),
+                ..Default::default()
+            })
+            .to_vec();
 
-        env.create_physical_table_metadata(table_info, region_routes)
+        env.create_physical_table_metadata(table_info, region_routes.clone())
             .await;
 
         let table_metadata_manager = env.table_metadata_manager();
@@ -221,7 +229,37 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        assert!(latest_table_route.region_routes().unwrap()[0].is_leader_downgrading());
+        let latest_region_routes = latest_table_route.region_routes().unwrap();
+        assert!(latest_region_routes[0].is_leader_downgrading());
+        assert_eq!(
+            latest_region_routes[0].ownership,
+            Some(RegionOwnership {
+                owner_term: ownership.owner_term + 1,
+                ..ownership
+            })
+        );
+        assert_eq!(latest_region_routes[1], region_routes[1]);
+
+        // Another migration target gets its own term, although the leader is already downgrading.
+        ctx.persistent_ctx.to_peer = Peer::empty(3);
+        UpdateMetadata::Downgrade
+            .next(&mut ctx, &procedure_ctx)
+            .await
+            .unwrap();
+        let latest_table_route = table_metadata_manager
+            .table_route_manager()
+            .table_route_storage()
+            .get(table_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            latest_table_route.region_routes().unwrap()[0].ownership,
+            Some(RegionOwnership {
+                owner_term: ownership.owner_term + 2,
+                ..ownership
+            })
+        );
     }
 
     #[tokio::test]

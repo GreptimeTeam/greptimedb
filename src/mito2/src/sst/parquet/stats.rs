@@ -29,7 +29,7 @@ use store_api::storage::ColumnId;
 
 use crate::sst::parquet::flat_format::FlatReadFormat;
 use crate::sst::parquet::format::{StatValues, leaf_null_counts, leaf_values_by_type};
-use crate::sst::parquet::json_leaf::{JsonLeafBinding, JsonLeafBindings};
+use crate::sst::parquet::json_leaf::{JsonFilterBinding, JsonLeafBindings};
 
 /// Statistics for pruning row groups.
 pub(crate) struct RowGroupPruningStats<'a, T> {
@@ -72,7 +72,7 @@ impl<'a, T> RowGroupPruningStats<'a, T> {
     }
 
     /// Returns the binding for a rewritten internal column name.
-    fn binding(&self, name: &str) -> Option<&JsonLeafBinding> {
+    fn binding(&self, name: &str) -> Option<&JsonFilterBinding> {
         self.bindings?.by_name(name)
     }
 
@@ -193,7 +193,7 @@ impl<T: Borrow<RowGroupMetaData>> PruningStatistics for RowGroupPruningStats<'_,
             return leaf_values_by_type(
                 self.row_groups,
                 binding.leaf_type(),
-                binding.leaf_index(),
+                binding.leaf_index()?,
                 true,
             );
         }
@@ -210,7 +210,7 @@ impl<T: Borrow<RowGroupMetaData>> PruningStatistics for RowGroupPruningStats<'_,
             return leaf_values_by_type(
                 self.row_groups,
                 binding.leaf_type(),
-                binding.leaf_index(),
+                binding.leaf_index()?,
                 false,
             );
         }
@@ -228,7 +228,7 @@ impl<T: Borrow<RowGroupMetaData>> PruningStatistics for RowGroupPruningStats<'_,
 
     fn null_counts(&self, column: &Column) -> Option<ArrayRef> {
         if let Some(binding) = self.binding(&column.name) {
-            return leaf_null_counts(self.row_groups, binding.leaf_index());
+            return leaf_null_counts(self.row_groups, binding.leaf_index()?);
         }
         let column_id = self.column_id_to_prune(&column.name)?;
         match self.read_format.null_counts(self.row_groups, column_id) {

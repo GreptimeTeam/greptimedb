@@ -124,21 +124,6 @@ impl MetasrvWalConfig {
     }
 }
 
-impl From<MetasrvWalConfig> for DatanodeWalConfig {
-    fn from(config: MetasrvWalConfig) -> Self {
-        match config {
-            MetasrvWalConfig::RaftEngine => Self::RaftEngine(RaftEngineConfig::default()),
-            #[cfg(feature = "enterprise")]
-            MetasrvWalConfig::ObjectStore(config) => Self::ObjectStore(config),
-            MetasrvWalConfig::Kafka(config) => Self::Kafka(DatanodeKafkaConfig {
-                connection: config.connection,
-                kafka_topic: config.kafka_topic,
-                ..Default::default()
-            }),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -167,11 +152,7 @@ max_batch_bytes = "4MB"
         {
             let config: MetasrvWalConfig = toml::from_str(input).unwrap();
             let datanode: DatanodeWalConfig = toml::from_str(input).unwrap();
-            assert_eq!(
-                MetasrvWalConfig::try_from(datanode.clone()).unwrap(),
-                config
-            );
-            assert_eq!(DatanodeWalConfig::from(config.clone()), datanode);
+            assert_eq!(MetasrvWalConfig::try_from(datanode).unwrap(), config);
             assert!(!config.enable_active_wal_pruning());
             assert!(config.remote_wal_options().is_none());
             assert_eq!(
@@ -336,6 +317,7 @@ max_batch_bytes = "4MB"
         assert_eq!(config.durable_batch_wait, Duration::from_micros(6250));
         assert!(config.durable_batch_wait_adaptive);
         assert_eq!(config.max_batch_bytes, ReadableSize::mb(8));
+        assert_eq!(config.max_in_flight_creates, 16);
         assert!(config.compress_segments);
         assert_eq!(config.ack_mode, AckMode::Durable);
         assert_eq!(config.max_unpersisted_bytes, ReadableSize::mb(64));
@@ -356,6 +338,7 @@ max_batch_bytes = "4MB"
             durable_batch_wait = "12500us"
             durable_batch_wait_adaptive = false
             max_batch_bytes = "4MB"
+            max_in_flight_creates = 4
             compress_segments = false
             ack_mode = "enqueued"
             max_unpersisted_bytes = "32MB"
@@ -371,6 +354,7 @@ max_batch_bytes = "4MB"
             durable_batch_wait: Duration::from_micros(12500),
             durable_batch_wait_adaptive: false,
             max_batch_bytes: ReadableSize::mb(4),
+            max_in_flight_creates: 4,
             compress_segments: false,
             ack_mode: AckMode::Enqueued,
             max_unpersisted_bytes: ReadableSize::mb(32),

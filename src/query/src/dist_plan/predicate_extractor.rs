@@ -20,6 +20,7 @@ use std::collections::HashSet;
 
 use common_telemetry::debug;
 use datafusion_common::Result as DfResult;
+use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_expr::utils::{expr_to_columns, split_conjunction};
 use datafusion_expr::{Expr, LogicalPlan, Operator};
 use datatypes::value::Value;
@@ -32,6 +33,31 @@ pub(crate) const MAX_IN_LIST_VALUES: usize = 1024;
 pub struct PredicateExtractor;
 
 impl PredicateExtractor {
+    /// Pricing needs every conjunct to concern partition columns. Ordinary pruning
+    /// can salvage one useful conjunct from a mixed predicate and ignore the rest.
+    pub(crate) fn is_partition_predicate(expr: &Expr, columns: &HashSet<String>) -> bool {
+        if columns.is_empty() {
+            return false;
+        }
+        // Reject expressions referencing non-partition columns before `convert` allocates
+        // or expands a large `IN` list.
+        let mut only_partition_columns = true;
+        let _ = expr.apply(|node| {
+            if let Expr::Column(col) = node
+                && !columns.contains(&col.name)
+            {
+                only_partition_columns = false;
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        });
+        if !only_partition_columns {
+            return false;
+        }
+        DataFusionExprConverter::convert(expr)
+            .is_ok_and(|e| ExpressionChecker::expr_only_involves_partition_columns(&e, columns))
+    }
+
     /// Extracts partition constraints that apply to the underlying table scan.
     pub fn extract_partition_expressions(
         plan: &LogicalPlan,
@@ -1737,5 +1763,85 @@ mod tests {
             ),
         ];
         check_partition_expressions(cases);
+    }
+
+    #[test]
+    fn test_is_partition_predicate() {
+        let columns = HashSet::from(["user_id".to_string()]);
+        let large_list = (0..MAX_IN_LIST_VALUES as i64).map(lit).collect::<Vec<_>>();
+        let oversized_list = (0..=MAX_IN_LIST_VALUES as i64).map(lit).collect::<Vec<_>>();
+
+        assert!(!PredicateExtractor::is_partition_predicate(
+            &col("value").in_list(large_list.clone(), false),
+            &columns,
+        ));
+        assert!(PredicateExtractor::is_partition_predicate(
+            &col("user_id").in_list(large_list, false),
+            &columns,
+        ));
+        for negated in [false, true] {
+            let expr = col("user_id").in_list(oversized_list.clone(), negated);
+            assert!(!PredicateExtractor::is_partition_predicate(&expr, &columns));
+            let non_partition_expr = col("value").in_list(oversized_list.clone(), negated);
+            assert!(!PredicateExtractor::is_partition_predicate(
+                &non_partition_expr,
+                &columns,
+            ));
+        }
+
+        let unsupported_cast = Expr::Cast(datafusion_expr::Cast::new(
+            Box::new(lit(1i64)),
+            DataType::Decimal256(10, 2),
+        ));
+        let valid_cast = Expr::Cast(datafusion_expr::Cast::new(
+            Box::new(lit("12")),
+            DataType::Int64,
+        ));
+        let column_cast = Expr::Cast(datafusion_expr::Cast::new(
+            Box::new(col("user_id")),
+            DataType::Int64,
+        ));
+        let cases = [
+            (lit(1i64).eq(lit(1i64)), true),
+            (col("user_id").in_list(vec![], false), false),
+            (
+                col("user_id").in_list(vec![lit(1i64), col("value")], false),
+                false,
+            ),
+            (
+                col("user_id").in_list(vec![lit(1i64), unsupported_cast], false),
+                false,
+            ),
+            (col("user_id").eq(valid_cast), true),
+            (column_cast.eq(lit(1i64)), false),
+            (col("user_id").between(lit(1i64), lit(10i64)), true),
+            (col("user_id").between(lit(1i64), col("value")), false),
+            (!col("user_id").is_null(), true),
+            (
+                !col("user_id").in_list(vec![lit(1i64), lit(2i64)], false),
+                true,
+            ),
+            (
+                Expr::Not(Box::new(
+                    col("user_id").in_list(vec![lit(1i64), lit(2i64)], false),
+                )),
+                false,
+            ),
+        ];
+        for (expr, expected) in cases {
+            assert_eq!(
+                expected,
+                PredicateExtractor::is_partition_predicate(&expr, &columns),
+                "predicate mismatch for {expr}"
+            );
+        }
+        assert!(!PredicateExtractor::is_partition_predicate(
+            &col("user_id").eq(lit(1i64)),
+            &HashSet::new(),
+        ));
+        assert!(!PredicateExtractor::is_partition_predicate(
+            &lit(1i64).eq(lit(1i64)),
+            &HashSet::new(),
+        ));
     }
 }

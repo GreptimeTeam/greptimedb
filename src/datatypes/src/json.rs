@@ -117,9 +117,10 @@ impl JsonTypeHint {
 /// Specifies how encoding handles a value that does not match its JSON2 type hint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TypeHintMismatchPolicy {
-    /// Returns an error for a type hint mismatch.
+    /// Rejects type mismatches and fills missing hinted paths with JSON null on insert.
     Reject,
-    /// Coerces to the hint type, encoding unconvertible values as null.
+    /// Coerces existing values to the hint type, encoding unconvertible values as null.
+    /// Rewrites preserve missing paths, even for hints added after the row was written.
     CoerceOrNull,
 }
 
@@ -421,7 +422,7 @@ fn insert_missing_type_hint(
     let is_leaf = depth + 1 == hint.path.len();
 
     if is_leaf {
-        if !object.contains_key(key) {
+        if policy == TypeHintMismatchPolicy::Reject && !object.contains_key(key) {
             object.insert(key.clone(), JsonValue::null().into_variant());
         }
         return Ok(());
@@ -445,6 +446,7 @@ fn insert_missing_type_hint(
             }
             .fail(),
         },
+        Entry::Vacant(_) if policy == TypeHintMismatchPolicy::CoerceOrNull => Ok(()),
         Entry::Vacant(entry) => {
             let mut child = BTreeMap::new();
             insert_missing_type_hint(&mut child, field_context, hint, depth + 1, policy)?;

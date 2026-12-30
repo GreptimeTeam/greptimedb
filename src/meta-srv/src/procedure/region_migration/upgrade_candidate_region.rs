@@ -16,7 +16,6 @@ use std::any::Any;
 use std::collections::HashSet;
 use std::time::Duration;
 
-use api::v1::meta::MailboxMessage;
 use common_meta::instruction::{
     Instruction, InstructionReply, UpgradeRegion, UpgradeRegionReply, UpgradeRegionsReply,
 };
@@ -27,7 +26,7 @@ use common_telemetry::tracing_context::TracingContext;
 use common_telemetry::{error, info};
 use common_wal::options::WalOptions;
 use serde::{Deserialize, Serialize};
-use snafu::{OptionExt, ResultExt, ensure};
+use snafu::{OptionExt, ensure};
 use store_api::metric_engine_consts::METRIC_ENGINE_NAME;
 use store_api::storage::RegionId;
 use tokio::time::{Instant, sleep};
@@ -263,18 +262,13 @@ impl UpgradeCandidateRegion {
 
         let candidate = &ctx.persistent_ctx.to_peer;
 
-        let tracing_ctx = TracingContext::from_current_span();
-        let msg = MailboxMessage::json_message(
+        let msg = crate::procedure::utils::build_message(
+            ctx.server_addr(),
+            candidate,
             &format!("Upgrade candidate regions: {:?}", region_ids),
-            &format!("Metasrv@{}", ctx.server_addr()),
-            &format!("Datanode-{}@{}", candidate.id, candidate.addr),
-            common_time::util::current_time_millis(),
             &upgrade_instruction,
-            Some(tracing_ctx.to_w3c()),
-        )
-        .with_context(|_| error::SerializeToJsonSnafu {
-            input: upgrade_instruction.to_string(),
-        })?;
+            Some(TracingContext::from_current_span()),
+        )?;
 
         let ch = Channel::Datanode(candidate.id);
         let receiver = ctx.mailbox.send(&ch, msg, operation_timeout).await?;
@@ -378,6 +372,7 @@ mod tests {
     use std::assert_matches;
     use std::collections::HashMap;
 
+    use api::v1::meta::MailboxMessage;
     use common_meta::instruction::InstructionError;
     use common_meta::key::table_route::TableRouteValue;
     use common_meta::key::test_utils::new_test_table_info;

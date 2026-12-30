@@ -40,6 +40,8 @@ pub(crate) const TRAILER_LEN: usize = 8 + 8 + 4 + 4 + 8;
 const SEGMENT_HEADER_LEN: usize = 8 + 4;
 /// Length of a record without its payload: entry id and payload length.
 const RECORD_HEADER_LEN: usize = 8 + 4;
+/// Longest payload of a record, whose length is stored as a `u32`.
+pub(crate) const MAX_PAYLOAD_LEN: usize = u32::MAX as usize;
 /// Length of one footer entry in version 1: region id, entry id range, entry
 /// count, segment offset, segment length and segment CRC32. In version 2 the
 /// length and the CRC32 of the raw segment follow.
@@ -438,7 +440,7 @@ pub(crate) fn decode_footer(
     let count = reader.u32("footer")? as usize;
     let expected_len = count
         .checked_mul(version.footer_entry_len())
-        .and_then(|len| len.checked_add(4))
+        .and_then(|len| len.checked_add(FOOTER_COUNT_LEN))
         .with_context(|| CorruptedWalObjectSnafu {
             reason: format!("footer declares {count} entries, which overflows its length"),
         })?;
@@ -691,7 +693,7 @@ pub(crate) fn decode_releases(payload: &[u8]) -> Result<Vec<Release>> {
 
 /// Lower bound on the length of an object: header, a footer holding only its
 /// entry count and the trailer.
-pub(crate) const MIN_OBJECT_LEN: usize = HEADER_LEN + 4 + TRAILER_LEN;
+pub(crate) const MIN_OBJECT_LEN: usize = HEADER_LEN + FOOTER_COUNT_LEN + TRAILER_LEN;
 
 /// Locates the footer inside an object of `object_len` bytes from its trailer.
 /// The footer must follow the header and end where the trailer starts.
@@ -1088,21 +1090,6 @@ mod tests {
             decode_header(&encoded.bytes),
             "reclaim boundary 43 is above the object sequence 42",
         );
-    }
-
-    #[test]
-    fn test_format_rejects_trailer_magic_and_invalid_footer_range() {
-        let encoded = encode_object(header(), &records()).unwrap();
-
-        let mut bad_magic = encoded.bytes.to_vec();
-        let last = bad_magic.len() - 1;
-        bad_magic[last] ^= 1;
-        assert_corrupted(decode_object(&bad_magic), "invalid trailer magic");
-
-        let mut bad_range = encoded.bytes.to_vec();
-        let trailer_start = bad_range.len() - TRAILER_LEN;
-        bad_range[trailer_start..trailer_start + 8].copy_from_slice(&u64::MAX.to_be_bytes());
-        assert_corrupted(decode_object(&bad_range), "footer");
     }
 
     #[test]

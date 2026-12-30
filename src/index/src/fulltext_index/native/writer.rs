@@ -645,7 +645,7 @@ impl PairBuilder<'_> {
         &self.separators[(u32::from(id) - SEPARATOR_FIRST_ID) as usize]
     }
 
-    /// Whether pairs may have this term. Only ASCII phrases are looked up.
+    /// Whether pairs may have this term. Only pairs of ASCII words are indexed.
     fn pairs_term(&self, term: &str, rows: &RoaringBitmap) -> bool {
         rows.len() >= u64::from(self.pair_rows) && term.is_ascii()
     }

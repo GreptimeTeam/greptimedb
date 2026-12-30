@@ -30,7 +30,7 @@ pub fn to_meta_query_context(
         current_catalog: query_context.current_catalog().to_string(),
         current_schema: query_context.current_schema().clone(),
         timezone: query_context.timezone().to_string(),
-        extensions: query_context.extensions(),
+        extensions: query_context.remote_extensions(),
         channel: query_context.channel() as u8,
         snapshot_seqs: query_context.snapshots(),
         sst_min_sequences: query_context.sst_min_sequences(),
@@ -150,6 +150,51 @@ mod tests {
         assert_eq!(
             executor_context.event_input.unwrap().reason,
             TriggerReason::Manual
+        );
+    }
+
+    #[test]
+    fn test_meta_query_context_strips_frontend_only_join_options() {
+        const JOIN_SCAN_BOUNDS: &str = "query.experimental_enable_join_scan_bounds";
+
+        let session_ctx = QueryContextBuilder::default()
+            .current_catalog("c1".to_string())
+            .current_schema("s1".to_string())
+            .set_extension("flow.return_region_seq".to_string(), "true".to_string())
+            .build();
+        session_ctx
+            .configuration_parameter()
+            .set_query_option(JOIN_SCAN_BOUNDS, "true")
+            .unwrap();
+        session_ctx
+            .configuration_parameter()
+            .set_query_option("query.enable_remote_dynamic_filter_pushdown", "false")
+            .unwrap();
+        let snapshot = Arc::new(session_ctx.query_option_snapshot().unwrap());
+        assert_eq!(snapshot.extension(JOIN_SCAN_BOUNDS), Some("true"));
+
+        let meta_ctx = to_meta_query_context(snapshot);
+        assert!(
+            !meta_ctx
+                .extensions
+                .keys()
+                .any(|key| session::query_options::is_frontend_only_query_option(key)),
+            "unexpected frontend-only option in meta QueryContext: {:?}",
+            meta_ctx.extensions
+        );
+        assert_eq!(
+            meta_ctx
+                .extensions
+                .get("flow.return_region_seq")
+                .map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            meta_ctx
+                .extensions
+                .get("query.enable_remote_dynamic_filter_pushdown")
+                .map(String::as_str),
+            Some("false")
         );
     }
 }

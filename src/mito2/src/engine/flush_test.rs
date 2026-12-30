@@ -219,7 +219,7 @@ async fn direct_narthex_flush_manifest_failure(
         &region.access_layer.build_region_dir(id),
         file_id,
     );
-    let before = region.manifest_ctx.manifest().await;
+    let before = region.region_ctx.manifest().await;
     armed.store(true, Ordering::SeqCst);
     let result = engine
         .handle_request(id, RegionRequest::Flush(RegionFlushRequest::default()))
@@ -227,7 +227,7 @@ async fn direct_narthex_flush_manifest_failure(
     assert!(!armed.load(Ordering::SeqCst));
     let landed = matches!(failure, ManifestWriteFailure::AfterWrite);
     assert!(result.is_err());
-    let after = region.manifest_ctx.manifest().await;
+    let after = region.region_ctx.manifest().await;
     assert_eq!(after.manifest_version, before.manifest_version);
     assert!(after.series_indexes.is_empty());
     assert_eq!(before.flushed_entry_id, after.flushed_entry_id);
@@ -911,7 +911,7 @@ async fn test_ingested_parquet_bytes() {
             let manifest = engine
                 .get_region(region_id)
                 .unwrap()
-                .manifest_ctx
+                .region_ctx
                 .manifest()
                 .await;
             let parquet_bytes: u64 = manifest.files.values().map(|file| file.file_size).sum();
@@ -926,7 +926,7 @@ async fn test_ingested_parquet_bytes() {
         let file = engine
             .get_region(region_id)
             .unwrap()
-            .manifest_ctx
+            .region_ctx
             .manifest()
             .await
             .files
@@ -2374,7 +2374,7 @@ async fn test_topic_latest_entry_id_of_promoted_follower(factory: Option<LogStor
     flush_region(&engine, region_id, None).await;
     let leader = engine.get_region(region_id).unwrap();
     let flushed_entry_id = leader.version().flushed_entry_id;
-    let manifest_version = leader.manifest_ctx.manifest_version().await;
+    let manifest_version = leader.region_ctx.manifest_version().await;
     follower_engine
         .sync_region(
             region_id,
@@ -2925,7 +2925,7 @@ async fn test_bulk_encoded_flush_proves_row_sequences() {
     let manifest = engine
         .get_region(region_id)
         .unwrap()
-        .manifest_ctx
+        .region_ctx
         .manifest()
         .await;
     assert_eq!(
@@ -3299,7 +3299,7 @@ async fn test_flush_manifest_time_range_covers_delete_tombstones(
         assert_eq!(new_ids.len(), 1, "expected one newly flushed SST");
         let file_id = new_ids[0];
 
-        let manifest = region.manifest_ctx.manifest().await;
+        let manifest = region.region_ctx.manifest().await;
         let entries: HashMap<String, (Timestamp, Timestamp)> = engine
             .all_ssts_from_manifest()
             .await
@@ -3518,7 +3518,7 @@ async fn test_flush_manifest_time_range_covers_delete_tombstones(
     let after_reopen: HashMap<FileId, (Timestamp, Timestamp)> = engine
         .get_region(region_id)
         .unwrap()
-        .manifest_ctx
+        .region_ctx
         .manifest()
         .await
         .files
