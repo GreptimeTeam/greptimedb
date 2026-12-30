@@ -15,7 +15,6 @@
 //! Logical-table and ordinary-table batching implementations.
 
 mod flow_notifier;
-mod flow_sender;
 pub mod logical_table;
 pub mod table;
 
