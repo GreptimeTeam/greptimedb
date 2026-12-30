@@ -1,0 +1,44 @@
+src/common/event-recorder/src/error.rs
+  s_c46c7c7f917381::t_084bec3030e5fb 77-78
+  s_c46c7c7f917381::t_6bc1b36eb20d14 58,66-68,70-75,79-80
+  s_c46c7c7f917381::t_8ab6e42727bc2a 69,76,81-82
+  s_c46c7c7f917381::t_494d1bb0ef44b4 83-84
+src/servers-api/src/batcher/logical_table/batch.rs
+  s_c46c7c7f917381::t_db33e7a675762d 246-249
+  s_4032a06b2dd919::t_fe715af397303d 21,250,252-253,392-393,850-851
+src/servers-api/src/batcher/logical_table/pending_worker.rs
+  s_c46c7c7f917381::t_18b24e11dcdab6 335-336,340,961-962
+  s_4032a06b2dd919::t_a63fcc73265c9a 963
+src/operator/src/error.rs
+  s_4032a06b2dd919::t_6c3613d906197f 135
+src/operator/src/insert.rs
+  s_4032a06b2dd919::t_ae35a791ff8a2f 5623-5626
+src/servers-api/src/error.rs
+  s_4032a06b2dd919::t_23b19b4eb4f203 74,418-423,813
+src/servers/tests/http/opentsdb_test.rs
+  s_4032a06b2dd919::t_c48a7088bacd4a 127-130
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "0d8156820f7cc298baa38e6a472fff0f9d0ecace",
+  "prompts": {},
+  "sessions": {
+    "s_4032a06b2dd919": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c1c8-102f-7621-a32d-77fe1addd3b0",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    },
+    "s_c46c7c7f917381": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2bb49-02de-79f3-a7d9-13d226c38c38",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
