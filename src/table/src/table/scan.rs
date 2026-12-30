@@ -528,7 +528,7 @@ impl RegionScanExec {
         }
         let span = region_scan_span(context, partition);
         let _enter = span.enter();
-        let scanner = self.scanner.lock().unwrap();
+        let scanner = self.scanner.read().unwrap();
         let schema = scanner.schema();
         let mut stream =
             scanner.scan_dictionary_counts(path, self.explain_verbose, &self.metric, partition)?;
