@@ -2041,11 +2041,12 @@ mod tests {
     use api::v1::{BulkWalEntry, Mutation, Row, Rows, SemanticType};
     use common_error::ext::WhateverResult;
     use datatypes::arrow::array::{
-        Array, ArrayRef, AsArray, LargeStringArray, StructArray, UInt32Array, new_null_array,
+        Array, ArrayRef, AsArray, LargeStringArray, StructArray, UInt32Array, UInt64Array,
+        new_null_array,
     };
     use datatypes::arrow::compute::{cast, take_record_batch};
     use datatypes::arrow::datatypes::{
-        DataType as ArrowDataType, Field, Schema, TimestampMillisecondType, UInt64Type,
+        DataType as ArrowDataType, Field, Float64Type, Schema, TimestampMillisecondType, UInt64Type,
     };
     use datatypes::data_type::ConcreteDataType;
     use datatypes::extension::json::{
@@ -2547,7 +2548,6 @@ mod tests {
 
         let predicate = PredicateGroup::new(&metadata, &[])?;
         let ranges = memtable.ranges(None, RangesOptions::default().with_predicate(predicate))?;
-        // Reads leave the buffered layouts alone.
         assert_eq!(2, memtable.parts.read().unwrap().unordered_part.num_parts());
         let range = ranges.ranges.values().next().unwrap();
         let batch = range.build_record_batch_iter(None, None)?.next().unwrap()?;
@@ -4389,6 +4389,61 @@ mod tests {
         }
         write("e", 9000, 9);
         assert_eq!(2, buffered().len());
+    }
+
+    #[test]
+    fn test_reads_between_writes_keep_the_order_of_equal_rows() {
+        let read_values = |memtable: &BulkMemtable| {
+            let ranges = memtable.ranges(None, RangesOptions::default()).unwrap();
+            assert_eq!(1, ranges.ranges.len());
+            ranges.ranges[&0]
+                .build_record_batch_iter(None, None)
+                .unwrap()
+                .flat_map(|batch| {
+                    let values = batch.unwrap().column_by_name("v1").unwrap().clone();
+                    values.as_primitive::<Float64Type>().values().to_vec()
+                })
+                .collect::<Vec<_>>()
+        };
+        let run = |read_between: bool| {
+            let memtable = BulkMemtable::new(
+                1008,
+                BulkMemtableConfig::default(),
+                metadata_for_test(),
+                None,
+                None,
+                false,
+                MergeMode::LastRow,
+            );
+            let write = |timestamps: Vec<i64>, values: Vec<f64>, sequence: u64| {
+                let values = values.into_iter().map(Some).collect();
+                let mut part =
+                    create_bulk_part_with_converter("k", 1, timestamps, values, sequence).unwrap();
+                // Rows of an external bulk write share one sequence.
+                let mut columns = part.batch.columns().to_vec();
+                let index = sequence_column_index(columns.len());
+                columns[index] = Arc::new(UInt64Array::from(vec![sequence; part.num_rows()]));
+                part.batch = RecordBatch::try_new(part.batch.schema(), columns).unwrap();
+                part.sequence = sequence;
+                memtable.write_bulk(part).unwrap();
+            };
+            // The converter puts the later of the two rows at timestamp 13 first.
+            let mut timestamps: Vec<_> = (2..24).collect();
+            let mut values: Vec<_> = (0..22).map(f64::from).collect();
+            timestamps.insert(12, 13);
+            values.insert(12, 999.0);
+            write(timestamps, values, 1);
+            write(vec![0], vec![-1.0], 24);
+            if read_between {
+                read_values(&memtable);
+            }
+            write(vec![1], vec![-2.0], 25);
+            read_values(&memtable)
+        };
+
+        let values = run(false);
+        assert_eq!(&[999.0, 11.0], &values[13..15]);
+        assert_eq!(values, run(true));
     }
 
     #[test]
