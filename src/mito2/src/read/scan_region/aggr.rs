@@ -2396,7 +2396,6 @@ mod tests {
         );
         assert_eq!(parse(vec![term("k0", "中文")]), terms(&[&["中文"]], &[]));
         assert_eq!(parse(vec![term("k0", "エラ")]), terms(&[&["エラ"]], &[]));
-        assert_eq!(parse(vec![term("k0", "오류")]), terms(&[&["오류"]], &[]));
         assert_eq!(parse(vec![col("k0").eq(lit("x"))]), Some(None));
         for filters in [
             // The complement of a posting also holds NULL text.

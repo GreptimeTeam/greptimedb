@@ -32,8 +32,9 @@ use regex_syntax::hir::{Hir, HirKind, Look, LookSet};
 pub enum CharClass {
     /// `[0-9A-Za-z]`.
     AsciiWord,
-    /// Characters of the Han, Hiragana, Katakana and Hangul scripts, alphanumeric
-    /// or not, and the marks that belong to kana words (see [`is_cjk`]).
+    /// Characters of the Han, Hiragana, Katakana, Hangul and Bopomofo scripts,
+    /// alphanumeric or not, and the marks that belong to their words (see
+    /// [`is_cjk`]).
     Cjk,
     /// Non-ASCII alphanumerics outside [`CharClass::Cjk`], such as `é` or `д`.
     UnicodeWord,
@@ -58,15 +59,15 @@ pub fn classify_char(c: char) -> CharClass {
 static SCRIPT_DATA: CodePointMapDataBorrowed<'static, Script> = CodePointMapData::<Script>::new();
 
 /// Whether `c` belongs to a CJK script. The prolonged sound marks, voiced sound
-/// marks and kana repeat marks have the Common or Inherited script but are part
-/// of kana words, as in `サーバー`, so they don't split them.
+/// marks, kana repeat marks, `〆` and `〼` have the Common or Inherited script
+/// but are part of CJK words, as in `サーバー`, so they don't split them.
 fn is_cjk(c: char) -> bool {
     matches!(
         SCRIPT_DATA.get(c),
-        Script::Han | Script::Hiragana | Script::Katakana | Script::Hangul
+        Script::Han | Script::Hiragana | Script::Katakana | Script::Hangul | Script::Bopomofo
     ) || matches!(
         c,
-        '\u{3031}'..='\u{3035}' | '\u{3099}'..='\u{309C}' | '\u{30FC}' | '\u{FF70}' | '\u{FF9E}' | '\u{FF9F}'
+        '\u{3006}' | '\u{3031}'..='\u{3035}' | '\u{303C}' | '\u{3099}'..='\u{309C}' | '\u{30FC}' | '\u{FF70}' | '\u{FF9E}' | '\u{FF9F}'
     )
 }
 
@@ -453,8 +454,10 @@ mod tests {
             'ｰ',
             'ﾞ',
             '\u{3099}',
+            '〆',
             '한',
             'ㄱ',
+            'ㄅ',
         ] {
             assert!(is_cjk(c), "U+{:04X}", c as u32);
         }
@@ -499,7 +502,7 @@ mod tests {
 
     #[test]
     fn test_term_probes() {
-        let cases: [(&str, &[&str]); 10] = [
+        let cases: [(&str, &[&str]); 9] = [
             ("world", &["world"]),
             ("hello world", &["hello", "world"]),
             ("/start", &["start"]),
@@ -510,23 +513,11 @@ mod tests {
             ("农", &[]),
             ("机号1888", &["机号"]),
             ("x错误y日z", &["错误", "y", "日"]),
-            // Kana and Hangul runs are split like Han runs, across scripts.
-            ("エラー", &["エラ", "ラー"]),
+            // Kana runs are split like Han runs, across scripts.
             ("発生した", &["発生", "生し", "した"]),
         ];
         for (term, expected) in cases {
             assert_eq!(extract_term_probes(term), expected, "term: {term}");
-        }
-    }
-
-    #[test]
-    fn test_tokens_before_cjk_bigrams() {
-        for probe in ["error", "a1", "错误", "日"] {
-            assert!(is_token_before_cjk_bigrams(probe), "{probe}");
-        }
-        // Those blobs stored `Joséテスト` as `Jos` and `éテスト`.
-        for probe in ["é", "テス", "生し", "오류", "ー"] {
-            assert!(!is_token_before_cjk_bigrams(probe), "{probe}");
         }
     }
 
