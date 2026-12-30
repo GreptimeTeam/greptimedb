@@ -57,6 +57,19 @@ impl MemtableVersion {
         }
     }
 
+    /// The worker drains writes before ALTER, so the new writer inherits the
+    /// existing partitions and their skip-WAL state at the same boundary.
+    pub(crate) fn with_added_tags(&self, metadata: &RegionMetadataRef) -> Self {
+        let mut next = self.clone();
+        next.mutable = Arc::new(MutableMemtables::new(
+            self.mutable.partitions.with_added_tags(metadata),
+        ));
+        if self.mutable.has_skip_wal_writes() {
+            next.mutable.mark_skip_wal_writes();
+        }
+        next
+    }
+
     /// Returns whether current memtables may contain skip-WAL writes.
     pub(crate) fn has_skip_wal_writes(&self) -> bool {
         // A write marks the mutable memtables before it installs rows, so one that installed none

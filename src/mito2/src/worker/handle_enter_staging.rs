@@ -23,7 +23,7 @@ use crate::error::{RegionNotFoundSnafu, Result, StagingPartitionExprMismatchSnaf
 use crate::flush::FlushReason;
 use crate::manifest::action::{RegionMetaAction, RegionMetaActionList, RegionPartitionExprChange};
 use crate::region::opener::ensure_object_store_requirements;
-use crate::region::{MitoRegionRef, StagingPartitionInfo, StagingReentry};
+use crate::region::{MitoRegionRef, RegionAction, StagingPartitionInfo, StagingReentry};
 use crate::request::{
     BackgroundNotify, DdlRequest, EnterStagingResult, OptionOutputTx, SenderDdlRequest,
     WorkerRequest, WorkerRequestWithTime,
@@ -35,14 +35,18 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         &mut self,
         region_id: RegionId,
         request: EnterStagingRequest,
-        mut sender: OptionOutputTx,
+        sender: OptionOutputTx,
     ) {
         let EnterStagingRequest {
             partition_directive,
             requirements,
         } = request;
-        let Some(region) = self.regions.writable_region_or(region_id, &mut sender) else {
-            return;
+        let region = match self.get_region_for_action(region_id, RegionAction::EnterStaging) {
+            Ok(region) => region,
+            Err(error) => {
+                sender.send(Err(error));
+                return;
+            }
         };
 
         if let Err(e) = ensure_object_store_requirements(
@@ -54,7 +58,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             return;
         }
 
-        match region.reenter_staging(&partition_directive) {
+        match region.state_control().reenter_staging(&partition_directive) {
             StagingReentry::Refreshed => {
                 sender.send(Ok(0));
                 return;
@@ -78,32 +82,24 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // Rows in the memtable need a flush first, which a region that awaits its Leader lease
         // cannot commit.
         if !region.version().memtables.is_empty()
-            && let Err(e) = region
-                .manifest_ctx
-                .ensure_leader_lease_or_downgrading(region_id)
+            && let Err(e) = region.state_control().ensure_leader_lease_or_downgrading()
         {
             sender.send(Err(e));
             return;
         }
 
         // Retain the compaction fence while the DDL later waits for flush.
-        let (sender, partition_directive) = match self.compaction_scheduler.try_cancel_and_add_ddl(
-            region_id,
-            sender,
-            partition_directive,
-            |partition_directive| {
-                DdlRequest::EnterStaging(EnterStagingRequest {
+        if self.compaction_scheduler.is_compacting(region_id) {
+            self.wait_for_compaction(SenderDdlRequest {
+                region_id,
+                sender,
+                request: DdlRequest::EnterStaging(EnterStagingRequest {
                     partition_directive,
                     requirements,
-                })
-            },
-        ) {
-            Ok(()) => {
-                self.listener.on_compaction_cancel_requested(region_id);
-                return;
-            }
-            Err(request) => request,
-        };
+                }),
+            });
+            return;
+        }
 
         let version = region.version();
         if !version.memtables.is_empty() {
@@ -127,15 +123,14 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             }
 
             // Safety: We have requested flush.
-            self.flush_scheduler
-                .add_ddl_request_to_pending(SenderDdlRequest {
-                    region_id,
-                    sender,
-                    request: DdlRequest::EnterStaging(EnterStagingRequest {
-                        partition_directive: partition_directive.clone(),
-                        requirements,
-                    }),
-                });
+            self.wait_for_flush(SenderDdlRequest {
+                region_id,
+                sender,
+                request: DdlRequest::EnterStaging(EnterStagingRequest {
+                    partition_directive: partition_directive.clone(),
+                    requirements,
+                }),
+            });
 
             return;
         }
@@ -206,7 +201,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         partition_directive: StagingPartitionDirective,
         sender: OptionOutputTx,
     ) {
-        if let Err(e) = region.set_entering_staging() {
+        if let Err(e) = region.state_control().begin_staging_entry() {
             sender.send(Err(e));
             return;
         }
@@ -244,6 +239,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             let notify = WorkerRequest::Background {
                 region_id: region.region_id,
                 notify: BackgroundNotify::EnterStaging(EnterStagingResult {
+                    origin: region.manifest_ctx.clone(),
                     region_id: region.region_id,
                     sender,
                     result,
@@ -289,7 +285,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             Ok(()) => {
                 let directive = enter_staging_result.partition_directive;
                 region
-                    .finish_entering_staging(StagingPartitionInfo::from_partition_directive(
+                    .finish_staging_entry(StagingPartitionInfo::from_partition_directive(
                         directive.clone(),
                     ))
                     .inspect(|_| {
@@ -300,7 +296,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     })
             }
             Err(e) => {
-                region.cancel_entering_staging();
+                region.state_control().cancel_staging_entry();
                 Err(e)
             }
         };

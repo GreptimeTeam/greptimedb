@@ -953,7 +953,7 @@ async fn test_stale_commit_on_deleted_delta_name_conflicts(
     assert!(entry_ids.contains(&last_entry_id), "{entry_ids:?}");
 
     if awaiting_leader_lease {
-        assert!(region.manifest_ctx.awaits_leader_lease());
+        assert!(region.state_control().awaits_leader_lease());
         // A lease that ends the wait during the write does not lift the check.
         old_leader
             .set_region_role_with_lease(
@@ -964,7 +964,7 @@ async fn test_stale_commit_on_deleted_delta_name_conflicts(
                 None,
             )
             .unwrap();
-        assert!(!region.manifest_ctx.awaits_leader_lease());
+        assert!(!region.state_control().awaits_leader_lease());
     } else {
         old_leader.freeze_lease_clock(deadline);
     }
@@ -1271,7 +1271,7 @@ async fn stage_file_edit(engine: &MitoEngine, region: &MitoRegionRef) {
         .await
         .unwrap();
     let partition_expr = region
-        .manifest_ctx
+        .state_control()
         .staging_partition_info()
         .unwrap()
         .partition_expr()
@@ -1388,7 +1388,7 @@ async fn test_commit_after_deadline_sends_nothing(
     );
     assert!(!store.exists(&delta).await.unwrap());
     assert_eq!(ssts, count_ssts(&store, &region_dir).await);
-    assert!(!region.manifest_ctx.is_reload_pending());
+    assert!(!region.state_control().is_reload_pending());
     assert!(region.is_writable());
 }
 
@@ -1415,7 +1415,7 @@ async fn test_staging_save_after_deadline_sends_nothing() {
     let manager = region.manifest_ctx.manifest_manager.read().await;
     assert!(manager.staged_actions().is_none());
     drop(manager);
-    assert!(!region.manifest_ctx.is_reload_pending());
+    assert!(!region.state_control().is_reload_pending());
     assert!(region.is_writable());
 }
 
@@ -1448,7 +1448,7 @@ async fn test_end_of_staging_after_deadline_sends_nothing() {
     );
     assert!(!store.exists(&delta).await.unwrap());
     assert!(region.is_follower());
-    assert!(!region.manifest_ctx.is_reload_pending());
+    assert!(!region.state_control().is_reload_pending());
     // The staged edit leaves with staging.
     assert!(region.manifest_ctx.staging_manifest().await.is_none());
 }
@@ -1475,7 +1475,7 @@ async fn test_lease_on_fenced_region_only_extends_deadline() {
     let (engine, _log_store, _, _, deadline) = create_leased_region(&mut env, region_id).await;
     let region = engine.get_region(region_id).unwrap();
     fence(&region).await;
-    let fenced_deadline = region.manifest_ctx.leader_deadline.get();
+    let fenced_deadline = region.state_control().leader_deadline();
 
     let later = deadline + Duration::from_secs(10);
     let promoted = engine
@@ -1483,7 +1483,7 @@ async fn test_lease_on_fenced_region_only_extends_deadline() {
         .unwrap();
 
     assert!(!promoted);
-    assert!(region.manifest_ctx.leader_deadline.get() > fenced_deadline);
+    assert!(region.state_control().leader_deadline() > fenced_deadline);
     assert!(region.is_follower());
 }
 
@@ -1730,7 +1730,7 @@ async fn test_catchup_commit_conflict_keeps_the_region_a_follower() {
         .unwrap();
     assert!(error.retry_hint().is_retryable(), "{error:?}");
     assert!(region.is_follower());
-    assert!(!region.manifest_ctx.is_reload_pending());
+    assert!(!region.state_control().is_reload_pending());
     assert!(
         !region
             .manifest_ctx
@@ -2051,12 +2051,12 @@ async fn test_conflict_reloads_region() {
     let old = flush_into_conflict(&engine, &env, &table_dir, region_id).await;
 
     assert!(old.manifest_ctx.manifest_manager.read().await.is_stopped());
-    assert!(old.manifest_ctx.is_reload_pending());
+    assert!(old.state_control().is_reload_pending());
     assert!(old.is_follower());
     wait_until(|| is_replaced(&engine, &old)).await;
     let region = engine.get_region(region_id).unwrap();
     assert!(region.is_follower());
-    assert!(!region.manifest_ctx.is_reload_pending());
+    assert!(!region.state_control().is_reload_pending());
     assert_eq!(
         old.version_control.current().last_sequence,
         region.version_control.current().last_sequence
@@ -2114,7 +2114,7 @@ async fn test_conflicting_backfill_asks_for_reload() {
 
     crate::worker::persist_backfilled_metadata_and_notify_if_fenced(&sender, &region).await;
 
-    assert!(region.manifest_ctx.is_reload_pending());
+    assert!(region.state_control().is_reload_pending());
     let request = receiver.try_recv().unwrap().request;
     assert!(matches!(
         request,
@@ -2123,6 +2123,92 @@ async fn test_conflicting_backfill_asks_for_reload() {
             notify: BackgroundNotify::RegionFenced,
         } if notified == region_id
     ));
+}
+
+/// A fenced instance replies to queued requests even when its reload waits
+/// indefinitely. Close still checks whether the caller requires a flush.
+#[rstest]
+#[case::drop(RegionRequest::Drop(RegionDropRequest {
+    fast_path: false,
+    force: false,
+    partial_drop: false,
+}), StatusCode::RegionBusy)]
+#[case::close(RegionRequest::Close(RegionCloseRequest { flush_on_close: true }), StatusCode::RegionNotReady)]
+#[case::flush(
+    RegionRequest::Flush(RegionFlushRequest::default()),
+    StatusCode::RegionNotFound
+)]
+#[tokio::test]
+async fn test_fenced_region_replies_before_reload(
+    #[case] request: RegionRequest,
+    #[case] expected: StatusCode,
+) {
+    use super::edit_region_test::{test_region_edit, wait_until_region_is_in_editing};
+
+    let mut env = TestEnv::with_prefix("fenced-region-requests").await;
+    let (engine, log_store) = env
+        .create_engine_with_object_store_wal(
+            MitoConfig {
+                num_workers: 1,
+                ..Default::default()
+            },
+            &held_wal_config(),
+        )
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let (table_dir, schema, _) = create_leased_region_on(&engine, region_id).await;
+    put_range(&engine, region_id, &schema, 0, 3).await;
+    let region = engine.get_region(region_id).unwrap();
+    let region_dir = region_dir_from_table_dir(&table_dir, region_id, PathType::Bare);
+    publish_delta(
+        &env.get_object_store().unwrap(),
+        &region_dir,
+        next_manifest_version(&region).await,
+        encode_delta(nop_action()).await,
+    )
+    .await;
+
+    let guard = region.manifest_ctx.manifest_manager.write().await;
+    let edit = {
+        let engine = engine.clone();
+        tokio::spawn(async move {
+            engine
+                .edit_region(region_id, test_region_edit(region_id, FileId::random()))
+                .await
+        })
+    };
+    wait_until_region_is_in_editing(&region).await;
+    let (request, mut reply) =
+        WorkerRequest::try_from_region_request(region_id, request, None).unwrap();
+    engine
+        .inner
+        .workers
+        .submit_to_worker(region_id, request)
+        .await
+        .unwrap();
+    // A close of an absent region on the same worker acknowledges receipt.
+    close_region(&engine, RegionId::new(1, 2)).await;
+    assert!(matches!(
+        reply.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    drop(guard);
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        edit.await.unwrap().unwrap_err();
+        log_store.wait_for_durability_waits(1).await.unwrap();
+        assert!(region.state_control().is_reload_pending());
+        let error = reply.await.unwrap().unwrap_err();
+        assert_eq!(expected, error.status_code(), "{error:?}");
+        assert!(engine.is_region_exists(region_id));
+        close_region(&engine, region_id).await;
+        assert!(!engine.is_region_exists(region_id));
+    })
+    .await
+    .unwrap();
+    log_store.seal_open_batch().await.unwrap();
+    wait_until(|| !engine.is_region_catching_up(region_id)).await;
+    assert!(!engine.is_region_exists(region_id));
 }
 
 /// A manifest sync and a follower's skip-WAL change are refused while the reload runs, which
@@ -2469,7 +2555,7 @@ async fn test_catchup_abandoned_after_its_commit_still_promotes(#[case] handover
     hook.release.notify_one();
 
     wait_until(|| {
-        !region.manifest_ctx.is_catching_up() && !engine.is_region_catching_up(region_id)
+        !region.state_control().is_catching_up() && !engine.is_region_catching_up(region_id)
     })
     .await;
     assert!(Arc::ptr_eq(&region, &engine.get_region(region_id).unwrap()));
@@ -2659,7 +2745,7 @@ async fn test_reload_ignores_edit_of_replaced_instance() {
     fence(&old).await;
     notify_fenced(&engine, region_id).await;
     wait_until(|| is_replaced(&engine, &old)).await;
-    // The swap rejects it as a close does, not as an edit sent to a Follower.
+    // The fenced instance rejects the queued edit with the same error as a close.
     let error = queued.await.unwrap().unwrap_err();
     assert_eq!(StatusCode::RegionNotFound, error.status_code());
 
@@ -2792,7 +2878,7 @@ async fn test_failed_reload_waits_for_backstop() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(reads, delta_reads.load(Ordering::Relaxed));
     assert!(!is_replaced(&engine, &old));
-    assert!(old.manifest_ctx.is_reload_pending());
+    assert!(old.state_control().is_reload_pending());
 
     publish_delta(&store, &region_dir, 1, encode_delta(nop_action()).await).await;
     let interval = CHECK_REGION_INTERVAL.as_millis() as i64;

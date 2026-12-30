@@ -17,14 +17,13 @@
 use std::any::Any;
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use api::v1::SemanticType;
 use async_trait::async_trait;
 use catalog_api::error::Result as CatalogResult;
 use catalog_api::{CatalogManager, CatalogManagerRef};
-use common_catalog::consts::FILE_ENGINE;
-use common_catalog::consts::RELATIONAL_ENGINE;
+use common_catalog::consts::{FILE_ENGINE, MITO_ENGINE, RELATIONAL_ENGINE};
 use common_recordbatch::OrderOption;
 use common_recordbatch::filter::SimpleFilterEvaluator;
 use datafusion::catalog::{CatalogProvider, CatalogProviderList, SchemaProvider, Session};
@@ -33,9 +32,9 @@ use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::projection::ProjectionExec;
-use datafusion_common::DataFusionError;
+use datafusion_common::{DataFusionError, Result as DfResult, internal_datafusion_err};
 use datafusion_expr::{Expr, TableProviderFilterPushDown, TableType};
-use datatypes::arrow::datatypes::SchemaRef;
+use datatypes::arrow::datatypes::{DataType as ArrowDataType, SchemaRef};
 use datatypes::data_type::DataType;
 use datatypes::types::json_type::JsonNativeType;
 use futures::stream::BoxStream;
@@ -46,11 +45,12 @@ use store_api::metadata::RegionMetadataRef;
 use store_api::metric_engine_consts::is_metric_engine;
 use store_api::region_engine::RegionEngineRef;
 use store_api::storage::{
-    MetadataAggrHint, MetadataTagScan, RegionId, ReplicaRequirement, ScanRequest,
-    TimeSeriesDistribution, TimeSeriesRowSelector,
+    JsonKeyProjection, MetadataAggrHint, MetadataTagScan, RegionId, ReplicaRequirement,
+    ScanRequest, TimeSeriesDistribution, TimeSeriesRowSelector, TimeTopK,
 };
 use table::TableRef;
 use table::metadata::{TableId, TableInfoRef};
+use table::table::adapter::ScanTypeHintTarget;
 use table::table::adapter::{dictionary_encode_string_columns, supports_pk_dictionary_encoding};
 use table::table::scan::RegionScanExec;
 
@@ -165,7 +165,23 @@ impl fmt::Debug for DummyTableProvider {
     }
 }
 
+impl ScanTypeHintTarget for DummyTableProvider {
+    fn with_json_type_hint(&self, types: HashMap<String, JsonNativeType>) -> DfResult<bool> {
+        Ok(self.lock_request()?.set_json_type_hint(types))
+    }
+
+    fn with_physical_type_hint(&self, name: String, ty: ArrowDataType) -> DfResult<bool> {
+        Ok(self.lock_request()?.set_physical_type_hint(name, ty))
+    }
+}
+
 impl DummyTableProvider {
+    fn lock_request(&self) -> DfResult<MutexGuard<'_, ScanRequest>> {
+        self.scan_request
+            .lock()
+            .map_err(|_| internal_datafusion_err!("Scan request lock is poisoned"))
+    }
+
     /// Adds the time index to a scan that the slice aggregate cache may rewrite but whose
     /// projection drops it, since the cache groups rows by time slice. Returns the original
     /// projection, which the caller restores on top of the scan.
@@ -390,19 +406,32 @@ impl DummyTableProvider {
     ///
     /// The optimizer may attach different hints to scans that share the same
     /// catalog provider, so the per-scan request must not share its mutex.
-    pub fn clone_for_scan(&self) -> Self {
-        Self {
-            scan_request: Arc::new(Mutex::new(self.scan_request.lock().unwrap().clone())),
+    pub fn clone_for_scan(&self) -> DfResult<Self> {
+        Ok(Self {
+            scan_request: Arc::new(Mutex::new(self.lock_request()?.clone())),
             ..self.clone()
+        })
+    }
+
+    pub(crate) fn for_json_keys(
+        &self,
+        name: String,
+        projection: JsonKeyProjection,
+    ) -> DfResult<Option<Self>> {
+        if self.engine.name() != MITO_ENGINE {
+            return Ok(None);
         }
+        let provider = self.clone_for_scan()?;
+        {
+            let mut request = provider.lock_request()?;
+            request.json_type_hint.remove(&name);
+            request.json_key_projections.insert(name, projection);
+        }
+        Ok(Some(provider))
     }
 
     pub fn with_sequence(&self, sequence: u64) {
         self.scan_request.lock().unwrap().memtable_max_sequence = Some(sequence);
-    }
-
-    pub(crate) fn with_json_type_hint(&self, hint: HashMap<String, JsonNativeType>) {
-        self.scan_request.lock().unwrap().json_type_hint = hint;
     }
 
     /// Whether this Mito-backed scan still needs a metadata-aggregation hint.
@@ -425,6 +454,29 @@ impl DummyTableProvider {
         if self.metadata_aggr_hint_allowed() && !hint.is_empty() {
             self.scan_request.lock().unwrap().metadata_aggr_hint = Some(hint);
         }
+    }
+
+    /// Whether this Mito scan may still be asked to select term filter rows.
+    /// A time-index Top-K hint takes precedence: splitting the scan would
+    /// hide it from the Top-K scan optimizations.
+    pub(crate) fn needs_select_term_rows(&self) -> bool {
+        let request = self.scan_request.lock().unwrap();
+        self.engine.name() == MITO_ENGINE
+            && !request.select_term_rows
+            && request.time_topk.is_none()
+    }
+
+    pub(crate) fn with_select_term_rows(&self) {
+        self.scan_request.lock().unwrap().select_term_rows = true;
+    }
+
+    /// Whether this Mito scan may still be told about a time-index Top-K.
+    pub(crate) fn needs_time_topk(&self) -> bool {
+        self.engine.name() == MITO_ENGINE && self.scan_request.lock().unwrap().time_topk.is_none()
+    }
+
+    pub(crate) fn with_time_topk(&self, topk: TimeTopK) {
+        self.scan_request.lock().unwrap().time_topk = Some(topk);
     }
 
     fn metadata_aggr_hint_allowed(&self) -> bool {

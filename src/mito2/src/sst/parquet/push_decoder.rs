@@ -35,6 +35,7 @@ use parquet::DecodeResult;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, RowSelection};
 use parquet::arrow::push_decoder::ParquetPushDecoderBuilder;
+use parquet::file::metadata::ColumnChunkMetaData;
 use snafu::{IntoError, OptionExt, ResultExt, ensure};
 
 use crate::cache::CacheStrategy;
@@ -46,8 +47,46 @@ use crate::error::{
 };
 use crate::metrics::{READ_AHEAD_BYTES, READ_STAGE_ELAPSED, READ_STAGE_FETCH_PAGES};
 use crate::sst::byte_range;
+#[cfg(feature = "enterprise")]
+use crate::sst::file::FileHandle;
 use crate::sst::file::RegionFileId;
+use crate::sst::parquet::dictionary_count;
+#[cfg(feature = "enterprise")]
+use crate::sst::parquet::row_group::compute_total_range_size_with_gap;
 use crate::sst::parquet::row_group::{ParquetFetchMetrics, compute_total_range_size};
+
+/// Shares one best-effort refill across all row groups and read-ahead fetches of a file scan.
+#[cfg(feature = "enterprise")]
+pub(crate) struct ParquetRefill {
+    pin: FileHandle,
+    queued: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(feature = "enterprise")]
+impl ParquetRefill {
+    pub(crate) fn new(pin: FileHandle) -> Self {
+        Self {
+            pin,
+            queued: false.into(),
+        }
+    }
+
+    fn queue_once(&self, fetcher: &SstParquetRangeFetcher, key: IndexKey) {
+        let Some(cache) = fetcher.cache_strategy.write_cache() else {
+            return;
+        };
+        if self.queued.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        cache.file_cache().queue_download(
+            key,
+            fetcher.file_path.clone(),
+            fetcher.object_store.clone(),
+            self.pin.meta_ref().file_size,
+            Some(self.pin.clone()),
+        );
+    }
+}
 
 /// Fetches parquet byte ranges through Greptime's cache hierarchy.
 ///
@@ -71,10 +110,12 @@ pub struct SstParquetRangeFetcher {
     /// Shared quota for decoding this fetcher's row group.
     memory_tracker: Option<QueryMemoryTracker>,
     /// Bytes of the decoder's first fetch, read ahead of it.
-    prefetched: Option<PrefetchedRanges>,
+    prefetched: Option<FirstFetch>,
     /// Object this file occupies in the shared cache, when reads may use it.
     #[cfg(feature = "enterprise")]
     remote: Option<RemoteReadTarget>,
+    #[cfg(feature = "enterprise")]
+    local_refill: Option<Arc<ParquetRefill>>,
 }
 
 impl SstParquetRangeFetcher {
@@ -98,18 +139,25 @@ impl SstParquetRangeFetcher {
             prefetched: None,
             #[cfg(feature = "enterprise")]
             remote: None,
+            #[cfg(feature = "enterprise")]
+            local_refill: None,
         }
     }
 
     /// Reads data ranges from the shared cache before the object store.
     #[cfg(feature = "enterprise")]
-    pub(crate) fn with_remote_read(mut self, remote: Option<RemoteReadTarget>) -> Self {
+    pub(crate) fn with_remote_read(
+        mut self,
+        remote: Option<RemoteReadTarget>,
+        local_refill: Option<Arc<ParquetRefill>>,
+    ) -> Self {
         self.remote = remote;
+        self.local_refill = local_refill;
         self
     }
 
     /// Serves the decoder's first fetch from `prefetched` when it covers the same ranges.
-    pub(crate) fn with_prefetched(mut self, prefetched: Option<PrefetchedRanges>) -> Self {
+    pub(crate) fn with_prefetched(mut self, prefetched: Option<FirstFetch>) -> Self {
         self.prefetched = prefetched;
         self
     }
@@ -158,6 +206,68 @@ impl SstParquetRangeFetcher {
             })
             .await
             .copied()
+    }
+
+    /// Leave the original read-ahead or the already fetched chunk for Arrow on a miss.
+    pub(crate) async fn dictionary_counts(
+        mut self,
+        column: &ColumnChunkMetaData,
+        rows: i64,
+        first: &mut Option<FirstFetch>,
+    ) -> Result<Option<store_api::region_engine::DictionaryCounts>> {
+        let Some(range) = dictionary_count::chunk_range(column, rows) else {
+            return Ok(None);
+        };
+        let size = usize::try_from(column.uncompressed_size())
+            .ok()
+            .context(UnexpectedSnafu {
+                reason: "Invalid dictionary column size",
+            })?;
+        let reservation = self
+            .memory_tracker
+            .as_ref()
+            .map(|tracker| tracker.reserve(size))
+            .transpose()
+            .context(crate::error::RecordBatchSnafu)?;
+        self.prefetched = first.take();
+        let bytes = self
+            .fetch_ranges(std::slice::from_ref(&range))
+            .await?
+            .pop()
+            .context(UnexpectedSnafu {
+                reason: "Missing dictionary column bytes",
+            })?;
+        let counts = dictionary_count::count(column, bytes.clone(), rows as usize).context(
+            ReadParquetSnafu {
+                path: &self.file_path,
+            },
+        )?;
+        if counts.is_none() {
+            *first = Some(FirstFetch::Chunk {
+                range,
+                bytes,
+                reservation,
+            });
+        }
+        Ok(counts)
+    }
+
+    /// Consume the first prefetched read only if it covers exactly these ranges.
+    async fn fetch_ranges(&mut self, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
+        match self.prefetched.take() {
+            Some(FirstFetch::Ahead(read)) => {
+                if let Some(bytes) = read.bytes_of(ranges, self.fetch_metrics.as_ref()).await {
+                    return Ok(bytes);
+                }
+            }
+            Some(FirstFetch::Chunk { range, bytes, .. })
+                if ranges == std::slice::from_ref(&range) =>
+            {
+                return Ok(vec![bytes]);
+            }
+            _ => {}
+        }
+        self.fetch_bytes_with_cache(ranges).await
     }
 
     /// Fetches decoder ranges through fixed-size pages and the existing local/remote hierarchy.
@@ -222,6 +332,19 @@ impl SstParquetRangeFetcher {
         }
         Ok(output)
     }
+}
+
+/// Bytes available to the decoder before its first storage request.
+pub(crate) enum FirstFetch {
+    /// The consumer accounts for the read when it takes the bytes.
+    Ahead(PrefetchedRanges),
+    /// A dictionary probe already accounted for this chunk, including any read-ahead.
+    Chunk {
+        range: Range<u64>,
+        bytes: Bytes,
+        // The probe and the fallback decoder have the same single-column projection.
+        reservation: Option<QueryMemoryReservation>,
+    },
 }
 
 /// Bytes of a row group's first fetch, read ahead of its decoder. The read runs once;
@@ -445,9 +568,6 @@ impl ParquetRangeReader<'_> {
             return Ok(data);
         }
 
-        // Pass only misses to OpenDAL, but keep the usual merge gap to save
-        // requests. A merged read can span a cache hit between two misses;
-        // count those bytes below and keep the cached result for that slot.
         #[cfg(feature = "enterprise")]
         if let Some(target) = fetcher.remote.as_ref() {
             let mut shared = read_data_ranges(&target.cache, &target.object, ranges).await;
@@ -458,21 +578,26 @@ impl ParquetRangeReader<'_> {
                 .map(|(_, range)| range.clone())
                 .collect::<Vec<_>>();
             if !missing.is_empty() {
+                // Empty placeholders are not hits. On a partial hit, don't merge
+                // misses across bytes the shared cache already served.
+                let gap = if shared.iter().flatten().any(|bytes| !bytes.is_empty()) {
+                    0
+                } else {
+                    if let Some(refill) = &fetcher.local_refill {
+                        refill.queue_once(fetcher, key);
+                    }
+                    byte_range::MERGE_GAP
+                };
                 let _timer = READ_STAGE_ELAPSED
                     .with_label_values(&["cache_miss_read"])
                     .start_timer();
                 let start = self.remote.as_ref().map(|_| Instant::now());
-                let data = byte_range::fetch(
-                    &fetcher.object_store,
-                    &fetcher.file_path,
-                    &missing,
-                    byte_range::MERGE_GAP,
-                )
-                .await
-                .context(OpenDalSnafu)?;
+                let data =
+                    byte_range::fetch(&fetcher.object_store, &fetcher.file_path, &missing, gap)
+                        .await
+                        .context(OpenDalSnafu)?;
                 if let (Some(metrics), Some(start)) = (&self.remote, start) {
-                    // Report the merged fetch size, like an uncached read does.
-                    let merged = compute_total_range_size(&missing).1;
+                    let merged = compute_total_range_size_with_gap(&missing, gap).1;
                     metrics.lock().unwrap().record(missing.len(), merged, start);
                 }
                 let mut fetched = data.into_iter();
@@ -584,27 +709,17 @@ pub fn build_sst_parquet_record_batch_stream(
         .context(ReadParquetSnafu { path: &file_path })?;
 
     Ok(async_stream::try_stream! {
-        let _reservation = if let Some(tracker) = &fetcher.memory_tracker {
-            Some(tracker.reserve(uncompressed_bytes)
-                .context(crate::error::RecordBatchSnafu)?)
-        } else {
-            None
+        let _reservation = match &mut fetcher.prefetched {
+            Some(FirstFetch::Chunk { reservation, .. }) => reservation.take(),
+            _ => fetcher.memory_tracker.as_ref()
+                .map(|tracker| tracker.reserve(uncompressed_bytes))
+                .transpose()
+                .context(crate::error::RecordBatchSnafu)?,
         };
         loop {
             match decoder.try_decode().context(ReadParquetSnafu { path: &file_path })? {
                 DecodeResult::NeedsData(ranges) => {
-                    let prefetched = match fetcher.prefetched.take() {
-                        Some(prefetched) => {
-                            prefetched
-                                .bytes_of(&ranges, fetcher.fetch_metrics.as_ref())
-                                .await
-                        }
-                        None => None,
-                    };
-                    let data = match prefetched {
-                        Some(data) => data,
-                        None => fetcher.fetch_bytes_with_cache(&ranges).await?,
-                    };
+                    let data = fetcher.fetch_ranges(&ranges).await?;
                     decoder.push_ranges(ranges, data)
                         .context(ReadParquetSnafu { path: &file_path })?;
                 }
@@ -632,6 +747,89 @@ mod tests {
             PrefetchedRanges::charge_of(&[0..10, 100..200], None),
             compute_total_range_size(&[0..10, 100..200]).0
         );
+    }
+
+    #[tokio::test]
+    async fn dictionary_fallback_reuses_chunk_and_accounts_for_one_read() {
+        use datatypes::arrow::array::StringArray;
+        use object_store::services::Memory;
+        use parquet::arrow::ArrowWriter;
+        use parquet::arrow::arrow_reader::ArrowReaderOptions;
+
+        let values = StringArray::from_iter_values((0..257).map(|i| i.to_string()));
+        let batch = RecordBatch::try_from_iter_with_nullable([(
+            "key",
+            Arc::new(values) as datatypes::arrow::array::ArrayRef,
+            true,
+        )])
+        .unwrap();
+        let mut data = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut data, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        let metadata = ArrowReaderMetadata::try_new(
+            Arc::new(writer.close().unwrap()),
+            ArrowReaderOptions::new(),
+        )
+        .unwrap();
+        let column = metadata.metadata().row_group(0).column(0);
+        let range = dictionary_count::chunk_range(column, 257).unwrap();
+        let id = RegionFileId::new(
+            store_api::storage::RegionId::new(1, 1),
+            store_api::storage::FileId::random(),
+        );
+        let budget = (column.uncompressed_size() as usize).div_ceil(1024) * 1024;
+        let tracker = QueryMemoryTracker::builder(budget).build();
+        for ahead in [false, true] {
+            let store = ObjectStore::new(Memory::default()).unwrap();
+            let path = "dictionary.parquet";
+            store.write(path, data.clone()).await.unwrap();
+            let metrics = ParquetFetchMetrics::default();
+            let fetcher = || {
+                SstParquetRangeFetcher::new(
+                    id,
+                    path.into(),
+                    store.clone(),
+                    CacheStrategy::Disabled,
+                    Some(metrics.clone()),
+                )
+                .with_memory_tracker(Some(tracker.clone()))
+            };
+            let mut first = ahead.then(|| {
+                FirstFetch::Ahead(PrefetchedRanges::new(
+                    fetcher(),
+                    vec![range.clone()],
+                    range.end - range.start,
+                    None,
+                ))
+            });
+            assert!(
+                fetcher()
+                    .dictionary_counts(column, 257, &mut first)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(tracker.current(), budget);
+            // Any second storage request now fails, even without read-ahead.
+            store.delete(path).await.unwrap();
+            let mut stream = build_sst_parquet_record_batch_stream(
+                metadata.clone(),
+                0,
+                None,
+                ProjectionMask::all(),
+                fetcher().with_prefetched(first),
+                path.into(),
+                1024,
+            )
+            .unwrap();
+            assert_eq!(batch, stream.next().await.unwrap().unwrap());
+            assert_eq!(tracker.current(), budget);
+            assert!(stream.next().await.is_none());
+            assert_eq!(tracker.current(), 0);
+            let measured = metrics.data.lock().unwrap();
+            assert_eq!(measured.pages_to_fetch_store, 1);
+            assert_eq!(measured.page_size_needed, range.end - range.start);
+        }
     }
 
     #[tokio::test]
@@ -832,13 +1030,12 @@ mod tests {
 
     #[cfg(feature = "enterprise")]
     #[rstest::rstest]
-    #[case::cached_prefix(0..8, 1, 8..12)]
-    #[case::cached_middle(4..8, 2, 0..12)]
+    #[case::cached_prefix(0..8, vec![(8, Some(4))])]
+    #[case::cached_middle(4..8, vec![(0, Some(4)), (8, Some(4))])]
     #[tokio::test]
-    async fn test_shared_cache_misses_account_for_merged_store_reads(
+    async fn test_shared_cache_partial_hit_reads_only_missing_ranges(
         #[case] cached: Range<u64>,
-        #[case] misses: usize,
-        #[case] store_read: Range<u64>,
+        #[case] expected: Vec<(u64, Option<u64>)>,
     ) {
         use object_store::layers::mock;
         use object_store::services::Memory;
@@ -924,7 +1121,7 @@ mod tests {
             CacheStrategy::Disabled,
             Some(metrics.clone()),
         )
-        .with_remote_read(Some(RemoteReadTarget { cache, object }));
+        .with_remote_read(Some(RemoteReadTarget { cache, object }), None);
 
         assert_eq!(
             fetcher
@@ -937,15 +1134,13 @@ mod tests {
                 Bytes::from_static(b"ijkl"),
             ]
         );
-        let bytes = store_read.end - store_read.start;
-        assert_eq!(
-            recorded.lock().unwrap().as_slice(),
-            &[(store_read.start, Some(bytes))]
-        );
+        let mut reads = recorded.lock().unwrap().clone();
+        reads.sort_unstable();
+        assert_eq!(reads, expected);
         {
             let data = metrics.data.lock().unwrap();
-            assert_eq!(data.pages_to_fetch_store, misses);
-            assert_eq!(data.page_size_to_fetch_store, bytes);
+            assert_eq!(data.pages_to_fetch_store, expected.len());
+            assert_eq!(data.page_size_to_fetch_store, expected.len() as u64 * 4);
         }
 
         // With the object gone, a request the cache can answer still succeeds.
@@ -957,6 +1152,78 @@ mod tests {
                 .unwrap(),
             vec![Bytes::from_static(b"EFGH")]
         );
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[tokio::test]
+    async fn test_partial_hit_leaves_local_refill_for_a_later_full_miss() {
+        use common_base::readable_size::ReadableSize;
+        use object_store::services::Memory;
+        use store_api::storage::FileId;
+
+        use crate::cache::CacheManager;
+        use crate::cache::test_util::{InMemoryRemoteCache, test_remote_object};
+        use crate::sst::file::FileMeta;
+        use crate::test_util::{TestEnv, new_noop_file_purger};
+
+        let env = TestEnv::new().await;
+        let local = ObjectStore::new(Memory::default()).unwrap();
+        let write_cache = env.create_write_cache(local, ReadableSize::mb(64)).await;
+        let disk = write_cache.file_cache();
+        let store = ObjectStore::new(Memory::default()).unwrap();
+        let object = test_remote_object("remote.parquet", 8);
+        let bytes = Bytes::from_static(b"abcdefgh");
+        store.write(&object.path, bytes.clone()).await.unwrap();
+        let cache = Arc::new(InMemoryRemoteCache::default());
+        cache.insert(&object, bytes);
+        cache.limit_reads_to(0..4);
+        let pin = FileHandle::new(
+            FileMeta {
+                region_id: object.physical_region_id,
+                file_id: FileId::random(),
+                file_size: object.file_size,
+                ..Default::default()
+            },
+            new_noop_file_purger(),
+        );
+        let id = pin.file_id();
+        let key = IndexKey::new(id.region_id(), id.file_id(), FileType::Parquet);
+        let refill = Arc::new(ParquetRefill::new(pin));
+        let manager = CacheManager::builder()
+            .write_cache(Some(write_cache))
+            .remote_cache(Some(cache.clone()))
+            .build();
+        let fetcher = SstParquetRangeFetcher::new(
+            id,
+            object.path.clone(),
+            store,
+            CacheStrategy::EnableAll(Arc::new(manager)),
+            None,
+        )
+        .with_remote_read(
+            Some(RemoteReadTarget {
+                cache: cache.clone(),
+                object,
+            }),
+            Some(refill.clone()),
+        );
+        let ranges = [0..4, 4..8, 8..8];
+        let expected = fetcher.fetch_bytes_with_cache(&ranges).await.unwrap();
+        assert!(!refill.queued.load(Ordering::Relaxed));
+
+        // The empty placeholder must not suppress a full miss in the next batch.
+        cache.stop_answering();
+        assert_eq!(
+            fetcher.fetch_bytes_with_cache(&ranges).await.unwrap(),
+            expected
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !disk.contains_key(&key) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -1351,6 +1618,19 @@ mod tests {
                 } else {
                     assert!(matches!(error, Error::OpenDal { .. }));
                     baseline = Some(semantics);
+                }
+                #[cfg(feature = "enterprise")]
+                {
+                    use common_error::ext::RetryHint;
+                    use common_error::status_code::StatusCode;
+
+                    let mapped = error.into_extension_scan_error(RegionId::new(1, 1));
+                    let expected = if kind == object_store::ErrorKind::NotFound {
+                        (StatusCode::RegionNotReady, RetryHint::Retryable)
+                    } else {
+                        (semantics.0, semantics.1)
+                    };
+                    assert_eq!((mapped.status_code(), mapped.retry_hint()), expected);
                 }
                 // Failed shared loads must not poison the cache.
                 fail.store(false, Ordering::Relaxed);

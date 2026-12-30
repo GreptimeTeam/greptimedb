@@ -27,9 +27,7 @@ use std::time::Instant;
 use api::v1::{OpType, SemanticType};
 use common_error::ext::BoxedError;
 use common_recordbatch::filter::SimpleFilterEvaluator;
-use datafusion::execution::memory_pool::{
-    MemoryConsumer, MemoryPool, MemoryReservation, UnboundedMemoryPool,
-};
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion_common::tree_node::TreeNode;
 use datafusion_expr::{Expr, utils::split_conjunction};
 use datatypes::arrow::array::{
@@ -41,13 +39,14 @@ use datatypes::arrow::compute::{cast, filter_record_batch, max, min, take_record
 use datatypes::arrow::datatypes::{DataType, Schema, SchemaRef, TimeUnit, UInt32Type};
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::series::raw::{RawSeriesChunk, SeriesIdentity};
-use datatypes::series::{SeriesLabelBatch, SeriesLabels, SeriesOrdering};
+use datatypes::series::{LocalLabels, SeriesLabelBatch, SeriesLabels, SeriesOrdering};
 use datatypes::value::Value;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 #[cfg(test)]
 use mito_codec::row_converter::SparsePrimaryKeyCodec;
 use snafu::{IntoError, ResultExt};
+use store_api::memory_pool::is_unbounded;
 use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME,
 };
@@ -421,15 +420,9 @@ impl PreparedData {
         let preparation_metrics = &mut reporter.data;
         let _timer = columnar_timer(&mut preparation_metrics.columnar_prepare_wall);
         preparation_metrics.prepare_executions = 1;
-        let started = Instant::now();
+        let preparation_start = Instant::now();
         let input = &context.input;
         let metadata = input.region_metadata();
-        let (samples, mut series) =
-            narthex::open_sources(&context, &ranges, Some(&metrics), &scan_pool).await?;
-        let preparation_start = started;
-        preparation_metrics.columnar_prepare_coverage += started.elapsed();
-        preparation_metrics.prepare_sample_readers = samples.len() as u64;
-        preparation_metrics.prepare_series_indexes = series.len() as u64;
         let reservation = MemoryConsumer::new("ColumnarPreparedSource").register(&scan_pool);
         let started = Instant::now();
         let mut raw = raw;
@@ -476,6 +469,19 @@ impl PreparedData {
         }
         let needs_tag_values =
             batch_output || sample_schema.is_none() || sample_partition.is_some();
+        let started = Instant::now();
+        let (samples, mut series) = narthex::open_sources(
+            &context,
+            &ranges,
+            &required,
+            &conjuncts,
+            Some(&metrics),
+            &scan_pool,
+        )
+        .await?;
+        preparation_metrics.columnar_prepare_coverage += started.elapsed();
+        preparation_metrics.prepare_sample_readers = samples.len() as u64;
+        preparation_metrics.prepare_series_indexes = series.len() as u64;
         let mut retained_rows = 0_usize;
         let mut has_large_tag = false;
         let mut candidates = candidates::CandidateRuns::default();
@@ -485,7 +491,10 @@ impl PreparedData {
          -> Result<_> {
             let started = Instant::now();
             let schema = reader.schema();
-            format::validate_series_schema(&schema, metadata)?;
+            // Memtable schemas come from this scan's metadata and hold only the needed tags.
+            if index_range.is_some() {
+                format::validate_series_schema(&schema, metadata)?;
+            }
             let (mut request, accepted) = series_read_request(&schema, &conjuncts);
             request.metrics = Some(metrics.clone());
             let mut projected = required.clone();
@@ -632,8 +641,11 @@ impl PreparedData {
                 read_ahead.push_back((next_tags, next_filters, None, elapsed, head));
             }
             loop {
-                let timer =
-                    columnar_timer(&mut preparation_metrics.columnar_prepare_discovery_wall);
+                let timer = columnar_timer(if index_range.is_some() {
+                    &mut preparation_metrics.columnar_prepare_index_discovery_wall
+                } else {
+                    &mut preparation_metrics.columnar_prepare_mem_discovery_wall
+                });
                 let batch = if let Some((task, _abort, _permit)) = head.take() {
                     let (batch, stream) = task.await.context(crate::error::JoinSnafu)?;
                     batches = Some(stream);
@@ -1345,8 +1357,7 @@ impl PreparedData {
                         .is_none_or(|column| column.semantic_type != SemanticType::Tag)
                 }) || (explicit_labels
                     // Tagged pages can reserve more memory than the per-series path.
-                    // A wrapper may report an infinite limit but enforce a parent budget.
-                    && scan_pool.is::<UnboundedMemoryPool>()
+                    && is_unbounded(scan_pool.as_ref())
                     && output_keeps_tag_dictionary(&context)
                     && !has_large_tag));
             let mut filtered_selection: Option<MemoryReservation> = None;
@@ -1532,7 +1543,7 @@ impl PreparedData {
                         (0..samples.len()).map(|_| None).collect();
                     // Only this pool cannot deny later reads while buffered siblings
                     // are live. Other pools must be able to retry before any output.
-                    let unbounded = scan_pool.as_ref().is::<UnboundedMemoryPool>();
+                    let unbounded = is_unbounded(scan_pool.as_ref());
                     let mut remaining = selection.clone();
                     let buffer_reservation = Arc::new(
                         MemoryConsumer::new("ColumnarCrossSourceTail").register(&scan_pool),
@@ -1762,6 +1773,7 @@ impl PreparedSeriesSource for ColumnarPreparedSource {
             let mut pending: Option<RawSeriesChunk> = None;
             // Output is ordered by ID. Some candidates have no visible samples.
             let mut remaining = &candidates[range];
+            let mut local_labels = LocalLabels::default();
             let mut attach = |mut chunk: RawSeriesChunk| {
                 let SeriesIdentity::Metric(id) = chunk.identity else {
                     return Err(BoxedError::new(invalid("expected metric identity")));
@@ -1771,8 +1783,9 @@ impl PreparedSeriesSource for ColumnarPreparedSource {
                 }
                 let candidate = remaining.first().filter(|c| c.key == id)
                     .ok_or_else(|| BoxedError::new(invalid("unknown merged series identity")))?;
-                chunk.metric = Some(candidate.metric.clone()
-                    .ok_or_else(|| BoxedError::new(invalid("missing series labels")))?);
+                let metric = candidate.metric.as_ref()
+                    .ok_or_else(|| BoxedError::new(invalid("missing series labels")))?;
+                chunk.metric = Some(local_labels.localize(metric));
                 Ok(chunk)
             };
             while let Some(item) = output.try_next().await.map_err(BoxedError::new)? {

@@ -172,8 +172,21 @@ impl FileCacheIndex {
 }
 
 impl FileCacheInner {
-    /// Returns the appropriate memory index for the given file type.
+    /// Returns the memory index that holds `file_type`.
+    ///
+    /// A data-only cache serves every data object it admits - a Parquet data file and each part
+    /// of a Narthex samples or series index artifact - from the one budget it was created with, so
+    /// they evict each other. The write cache keeps its own split, where a series index shares the
+    /// Puffin pool.
     fn index(&self, file_type: FileType) -> &FileCacheIndex {
+        if self.data_only {
+            return match file_type {
+                FileType::Puffin(_) => &self.puffin_index,
+                FileType::Parquet | FileType::Samples(_) | FileType::Series(_) => {
+                    &self.parquet_index
+                }
+            };
+        }
         match file_type {
             FileType::Parquet | FileType::Samples(_) => &self.parquet_index,
             FileType::Puffin(_) | FileType::Series(_) => &self.puffin_index,
@@ -214,7 +227,7 @@ impl FileCacheInner {
             let Some(key) = parse_index_key(entry.name()) else {
                 continue;
             };
-            if self.data_only && key.file_type != FileType::Parquet {
+            if self.data_only && !key.file_type.is_data_object() {
                 warn!("Ignoring the cached file {} in a data-only cache", key);
                 continue;
             }
@@ -224,6 +237,16 @@ impl FileCacheInner {
                     "Ignoring the non-canonical cache file name {}",
                     entry.name()
                 );
+                continue;
+            }
+            // Older binaries cached the bytes of version 0 under the legacy name of a later
+            // version. This binary never writes that name, so it is stale at any age.
+            if matches!(key.file_type, FileType::Puffin(version) if version > 0)
+                && key.to_string() != entry.name()
+            {
+                if let Err(error) = self.local_store.delete(entry.path()).await {
+                    warn!(error; "Failed to delete stale cached index {}", entry.path());
+                }
                 continue;
             }
 
@@ -609,9 +632,11 @@ impl FileCache {
 
     /// Creates a cache that serves whole data files and owns an independent directory.
     ///
-    /// Only Parquet files are admitted: every other file type has no capacity, so a write of that
-    /// type is rejected before a byte is staged. Background downloads stay out of this instance.
-    /// The byte gauge of the shared cache still follows the insertions and evictions here.
+    /// It admits the immutable objects of the read path - a Parquet data file and each part of a
+    /// Narthex samples or series index artifact - and holds them in one budget, so a part competes
+    /// for capacity with a Parquet file. A Puffin index has no capacity here, so a write of one is
+    /// rejected before a byte is staged. Background downloads stay out of this instance. The byte
+    /// gauge of the shared cache still follows the insertions and evictions here.
     pub(crate) fn new_data_only(
         local_store: ObjectStore,
         capacity: ReadableSize,
@@ -730,7 +755,7 @@ impl FileCache {
     /// Returns whether this cache serves files of `file_type`.
     pub(crate) fn is_file_type_enabled(&self, file_type: FileType) -> bool {
         if self.inner.data_only {
-            return file_type == FileType::Parquet;
+            return file_type.is_data_object();
         }
         self.inner
             .index(file_type)
@@ -1339,12 +1364,23 @@ impl fmt::Display for FileType {
             FileType::Samples(part) => write!(f, "{part}.samples"),
             FileType::Series(part) => write!(f, "{part}.series"),
             FileType::Parquet => write!(f, "parquet"),
-            FileType::Puffin(version) => write!(f, "{}.puffin", version),
+            FileType::Puffin(0) => write!(f, "0.puffin"),
+            // Distinct from the legacy `{version}.puffin`, see `FileCacheInner::recover`.
+            FileType::Puffin(version) => write!(f, "v{version}.puffin"),
         }
     }
 }
 
 impl FileType {
+    /// Whether this file type is a whole immutable data object of the read path.
+    ///
+    /// A data-only cache serves exactly these: Parquet data files and every part of a Narthex
+    /// samples or series index artifact. A Puffin index is a sidecar of a Parquet file, not a data
+    /// object, so it never enters one.
+    fn is_data_object(&self) -> bool {
+        matches!(self, Self::Parquet | Self::Samples(_) | Self::Series(_))
+    }
+
     /// Parses the file type from string.
     pub(crate) fn parse(s: &str) -> Option<FileType> {
         if let Some(part) = s.strip_suffix(".series") {
@@ -1352,6 +1388,13 @@ impl FileType {
         }
         if let Some(part) = s.strip_suffix(".samples") {
             return part.parse().ok().map(Self::Samples);
+        }
+        if let Some(version) = s.strip_prefix('v').and_then(|s| s.strip_suffix(".puffin")) {
+            return version
+                .parse()
+                .ok()
+                .filter(|version| *version > 0)
+                .map(Self::Puffin);
         }
         crate::sst::location::SstObjectType::parse(s).map(Self::from)
     }
@@ -1615,6 +1658,54 @@ mod tests {
         cache.recover(true, None).await;
         assert!(cache.contains_key(&at_cutoff));
         assert!(cache.contains_key(&new));
+    }
+
+    #[tokio::test]
+    async fn test_file_cache_recover_drops_legacy_index_versions() {
+        let dir = create_temp_dir("");
+        let store = new_fs_store(dir.path().to_str().unwrap());
+        let region = RegionId::new(2000, 0);
+        let file_id = FileId::random();
+        let v0 = IndexKey::new(region, file_id, FileType::Puffin(0));
+        let v2 = IndexKey::new(region, file_id, FileType::Puffin(2));
+        let legacy_v2 = format!("{FILE_DIR}{}.{file_id}.2.puffin", region.as_u64());
+        let cache = FileCache::new(store.clone(), ReadableSize::mb(10), None, None, false);
+        let past = SystemTime::now() - Duration::from_secs(60);
+        for path in [cache.cache_file_path(v0), legacy_v2.clone()] {
+            store.write(&path, b"data".as_slice()).await.unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(dir.path().join(path))
+                .unwrap()
+                .set_modified(past)
+                .unwrap();
+        }
+        // A legacy entry written right before the restart is still dropped by the
+        // async recovery, which skips recently modified files.
+        let fresh_legacy_v3 = format!("{FILE_DIR}{}.{file_id}.3.puffin", region.as_u64());
+        store
+            .write(&fresh_legacy_v3, b"data".as_slice())
+            .await
+            .unwrap();
+
+        cache
+            .inner
+            .recover(Some(SystemTime::now() - Duration::from_secs(2)))
+            .await
+            .unwrap();
+        assert!(cache.contains_key(&v0));
+        assert!(!cache.contains_key(&v2));
+        assert!(!store.exists(&legacy_v2).await.unwrap());
+        assert!(!store.exists(&fresh_legacy_v3).await.unwrap());
+
+        store
+            .write(&cache.cache_file_path(v2), b"data".as_slice())
+            .await
+            .unwrap();
+        let cache = FileCache::new(store.clone(), ReadableSize::mb(10), None, None, false);
+        cache.recover(true, None).await;
+        assert!(cache.contains_key(&v0));
+        assert!(cache.contains_key(&v2));
     }
 
     #[cfg(unix)]
@@ -2084,6 +2175,12 @@ mod tests {
             IndexKey::new(region_id, file_id, FileType::Puffin(42)),
             parse_index_key("5299989643269.3368731b-a556-42b8-a5df-9c31ce155095.42.puffin")
                 .unwrap()
+        );
+        let v42 = IndexKey::new(region_id, file_id, FileType::Puffin(42));
+        assert_eq!(v42, parse_index_key(&v42.to_string()).unwrap());
+        assert!(
+            parse_index_key("5299989643269.3368731b-a556-42b8-a5df-9c31ce155095.v0.puffin")
+                .is_none()
         );
         assert!(parse_index_key("").is_none());
         assert!(parse_index_key(".").is_none());

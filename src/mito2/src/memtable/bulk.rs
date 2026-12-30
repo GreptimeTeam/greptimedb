@@ -192,6 +192,8 @@ struct CollectedParts {
 /// All parts in a bulk memtable.
 #[derive(Default)]
 struct BulkParts {
+    /// Latest tag dictionary, if extended after memtable creation.
+    narthex_metadata: Option<RegionMetadataRef>,
     /// Unordered small parts.
     unordered_part: UnorderedPart,
     /// All parts (raw and encoded).
@@ -487,6 +489,7 @@ pub struct BulkMemtable {
     compacting: Arc<AtomicBool>,
     /// Whether an ambiguous flush may have published this memtable's encoded SSTs.
     possibly_flushed: AtomicBool,
+    has_delete: AtomicBool,
     /// Whether the append mode is enabled
     append_mode: bool,
     /// Mode to handle duplicate rows while merging
@@ -520,6 +523,10 @@ impl Memtable for BulkMemtable {
 
     fn is_possibly_flushed(&self) -> bool {
         self.possibly_flushed.load(Ordering::Relaxed)
+    }
+
+    fn mark_delete(&self) {
+        self.has_delete.store(true, Ordering::SeqCst);
     }
 
     fn write(&self, _kvs: &KeyValues) -> Result<()> {
@@ -616,7 +623,7 @@ impl Memtable for BulkMemtable {
 
         // TODO(yingwen): Filter ranges by sequence.
         let context = Arc::new(BulkIterContext::new_with_pre_filter_mode(
-            self.metadata.clone(),
+            options.metadata.unwrap_or_else(|| self.metadata.clone()),
             projection,
             predicate.predicate().cloned(),
             options.for_flush,
@@ -627,6 +634,9 @@ impl Memtable for BulkMemtable {
         // Adds ranges for regular parts and encoded parts
         {
             let bulk_parts = self.parts.read().unwrap();
+            // Loaded under the parts lock: a delete in these parts was marked before it was
+            // installed.
+            let put_only = !self.has_delete.load(Ordering::SeqCst);
             let has_fixed_rows = self.append_mode && sequence.is_none();
             let pk_codec: Option<Arc<dyn PrimaryKeyCodec>> = (has_fixed_rows
                 && self.metadata.primary_key_encoding == PrimaryKeyEncoding::Dense)
@@ -655,11 +665,12 @@ impl Memtable for BulkMemtable {
                     if part.num_rows() == 0 {
                         continue;
                     }
-                    let part_stats = part.stats_with_sizes(
+                    let mut part_stats = part.stats_with_sizes(
                         &self.metadata,
                         tracked.memory.retained,
                         tracked.memory.decoded,
                     );
+                    part_stats.put_only = put_only;
                     let captured = part_stats.time_range;
                     let range = MemtableRange::new(
                         Arc::new(MemtableRangeContext::new(
@@ -687,7 +698,7 @@ impl Memtable for BulkMemtable {
                     bulk_parts.unordered_part.to_bulk_part(&self.metadata)?
             {
                 // Sorting a single part returns its original batch.
-                let part_stats = match bulk_parts.unordered_part.parts() {
+                let mut part_stats = match bulk_parts.unordered_part.parts() {
                     [one] => unordered_bulk_part.stats_with_sizes(
                         &self.metadata,
                         one.memory.retained,
@@ -695,6 +706,7 @@ impl Memtable for BulkMemtable {
                     ),
                     _ => unordered_bulk_part.to_memtable_stats(&self.metadata),
                 };
+                part_stats.put_only = put_only;
                 let captured = part_stats.time_range;
                 let matches_region_partition = has_fixed_rows
                     && predicate.region_partition_expr().is_some_and(|expr| {
@@ -746,9 +758,10 @@ impl Memtable for BulkMemtable {
                     continue;
                 }
 
-                let part_stats = part_wrapper
+                let mut part_stats = part_wrapper
                     .part
                     .to_memtable_stats(&self.metadata, &part_wrapper.charge);
+                part_stats.put_only = put_only;
                 let charges = vec![part_wrapper.charge.clone()];
                 let captured = part_stats.time_range;
                 let matches_region_partition = has_fixed_rows
@@ -844,6 +857,7 @@ impl Memtable for BulkMemtable {
                 max_sequence: 0,
                 min_sequence: 0,
                 series_count: 0,
+                put_only: false,
             };
         }
 
@@ -867,6 +881,7 @@ impl Memtable for BulkMemtable {
             max_sequence: self.max_sequence.load(Ordering::Relaxed),
             min_sequence: self.min_sequence.load(Ordering::Relaxed),
             series_count: self.estimated_series_count(),
+            put_only: !self.has_delete.load(Ordering::SeqCst),
         }
     }
 
@@ -879,6 +894,15 @@ impl Memtable for BulkMemtable {
 
     fn fork(&self, id: MemtableId, metadata: &RegionMetadataRef) -> MemtableRef {
         self.fork_inner(id, metadata)
+    }
+
+    fn update_narthex_tags(&self, metadata: &RegionMetadataRef) {
+        debug_assert!(self.narthex_format);
+        let mut parts = self
+            .parts
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        parts.narthex_metadata = Some(metadata.clone());
     }
 
     fn compact(&self, for_flush: bool) -> Result<()> {
@@ -974,6 +998,7 @@ impl BulkMemtable {
             compact_dispatcher,
             compacting: Arc::new(AtomicBool::new(false)),
             possibly_flushed: AtomicBool::new(false),
+            has_delete: AtomicBool::new(false),
             append_mode,
             merge_mode,
             row_group_size,
@@ -1551,13 +1576,17 @@ impl MemtableCompactor {
     ) -> Result<()> {
         let start = Instant::now();
 
-        let collected = {
+        // A queued task may predate an ADD. Capture the dictionary and the parts
+        // under the same lock so a new key is never encoded with old ordinals.
+        let (metadata, collected) = {
             let mut parts = bulk_parts.write().unwrap();
-            parts.collect_parts_to_merge(
+            let metadata = parts.narthex_metadata.as_ref().unwrap_or(metadata).clone();
+            let collected = parts.collect_parts_to_merge(
                 self.config.merge_threshold,
                 self.config.max_merge_groups,
                 self.config.encode_bytes_threshold,
-            )
+            );
+            (metadata, collected)
         };
 
         if collected.groups.is_empty() {
@@ -1588,7 +1617,7 @@ impl MemtableCompactor {
             .map(|group| {
                 Self::merge_parts_group(
                     group,
-                    metadata,
+                    &metadata,
                     dedup,
                     merge_mode,
                     encode_row_threshold,

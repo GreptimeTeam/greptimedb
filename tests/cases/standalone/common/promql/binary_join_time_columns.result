@@ -1,0 +1,62 @@
+CREATE TABLE failed_tasks (
+    event_ts TIMESTAMP TIME INDEX,
+    job STRING PRIMARY KEY,
+    val DOUBLE
+);
+
+Affected Rows: 0
+
+CREATE TABLE total_tasks (
+    ts TIMESTAMP TIME INDEX,
+    job STRING PRIMARY KEY,
+    val DOUBLE
+);
+
+Affected Rows: 0
+
+INSERT INTO failed_tasks VALUES
+    (0, 'api', 2), (5000, 'api', 4),
+    (0, 'batch', 6), (5000, 'batch', 8);
+
+Affected Rows: 4
+
+INSERT INTO total_tasks VALUES
+    (0, 'api', 4), (5000, 'api', 16),
+    (0, 'batch', 8), (5000, 'batch', 2);
+
+Affected Rows: 4
+
+-- The job label sorts between event_ts and ts. Pair job with job and time with time.
+-- SQLNESS SORT_RESULT 2 1
+TQL EVAL (0, 5, '5s') failed_tasks / total_tasks;
+
++-------+---------------------+------------------------------------+
+| job   | ts                  | failed_tasks.val / total_tasks.val |
++-------+---------------------+------------------------------------+
+| api   | 1970-01-01T00:00:00 | 0.5                                |
+| api   | 1970-01-01T00:00:05 | 0.25                               |
+| batch | 1970-01-01T00:00:00 | 0.75                               |
+| batch | 1970-01-01T00:00:05 | 4.0                                |
++-------+---------------------+------------------------------------+
+
+-- Reusing failed_tasks selects the binary-island planner. It must match the same rows.
+-- SQLNESS SORT_RESULT 2 1
+TQL EVAL (0, 5, '5s') failed_tasks / (failed_tasks + total_tasks);
+
++-------+---------------------+-------------------------------------------------------+
+| job   | event_ts            | failed_tasks.val / failed_tasks.val + total_tasks.val |
++-------+---------------------+-------------------------------------------------------+
+| api   | 1970-01-01T00:00:00 | 0.3333333333333333                                    |
+| api   | 1970-01-01T00:00:05 | 0.2                                                   |
+| batch | 1970-01-01T00:00:00 | 0.42857142857142855                                   |
+| batch | 1970-01-01T00:00:05 | 0.8                                                   |
++-------+---------------------+-------------------------------------------------------+
+
+DROP TABLE total_tasks;
+
+Affected Rows: 0
+
+DROP TABLE failed_tasks;
+
+Affected Rows: 0
+

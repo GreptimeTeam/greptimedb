@@ -16,7 +16,7 @@ use common_meta::instruction::{
     ApplyStagingManifest, ApplyStagingManifestReply, ApplyStagingManifestsReply, InstructionError,
     InstructionReply,
 };
-use common_telemetry::{error, warn};
+use common_telemetry::error;
 use futures::future::join_all;
 use store_api::region_request::{ApplyStagingManifestRequest, RegionRequest};
 
@@ -61,25 +61,17 @@ impl ApplyStagingManifestsHandler {
             partition_expr,
             manifest_path
         );
-        let Some(leader) = ctx.region_server.is_region_leader(region_id) else {
-            warn!("Region: {} is not found", region_id);
-            return ApplyStagingManifestReply {
-                region_id,
-                exists: false,
-                ready: false,
-                error: None,
-            };
-        };
-        if !leader {
-            warn!("Region: {} is not leader", region_id);
-            return ApplyStagingManifestReply {
-                region_id,
-                exists: true,
-                ready: false,
-                error: Some(InstructionError::legacy_internal_retryable(
-                    "Region is not leader",
-                )),
-            };
+        if let Err(reply) =
+            ctx.check_region_leader(region_id, "Region is not leader", |exists, error| {
+                ApplyStagingManifestReply {
+                    region_id,
+                    ready: false,
+                    exists,
+                    error,
+                }
+            })
+        {
+            return reply;
         }
 
         match ctx
@@ -248,6 +240,7 @@ mod tests {
                 RemapManifest {
                     validate_only: false,
                     use_remap_staging_blob: false,
+                    split_phase: None,
                     region_id,
                     input_regions: vec![region_id, region_id2],
                     region_mapping: HashMap::from([

@@ -61,9 +61,8 @@ use crate::engine::object_store_wal_test::{
     CANDIDATE_LEASE_ID, is_replaced, next_manifest_version, scan_rows, wait_until,
 };
 use crate::engine::pending_tail_test::set_pending_tails;
-use crate::manifest::action::{
-    PendingTail, RegionEdit, RegionMetaAction, RegionMetaActionList, UptoKind,
-};
+use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList};
+use crate::region::catchup::CatchupPreparation;
 use crate::region::{LeaderState, MitoRegionRef, RegionState};
 use crate::request::WorkerRequest;
 use crate::sst::location::region_dir_from_table_dir;
@@ -94,6 +93,7 @@ fn store_config(ack_mode: AckMode) -> ObjectStoreWalConfig {
         storage_provider: String::new(),
         prefix: ROOT.to_string(),
         flush_interval: Duration::from_secs(3600),
+        durable_batch_wait: Duration::from_secs(3600),
         max_batch_bytes: ReadableSize(u64::MAX),
         ack_mode,
         ..Default::default()
@@ -1012,6 +1012,7 @@ async fn test_catchups_that_hand_nothing_over() {
     let mut env = TestEnv::with_prefix("object-store-wal-no-handoff").await;
     let config = ObjectStoreWalConfig {
         flush_interval: Duration::from_millis(10),
+        durable_batch_wait: Duration::from_millis(10),
         ..store_config(AckMode::Durable)
     };
     let open_store = |object_store: ObjectStore| {
@@ -1103,6 +1104,7 @@ async fn test_catchup_with_reported_entry_id_hands_the_region_over() {
     // Seals on its own, as a datanode's store does.
     let config = ObjectStoreWalConfig {
         flush_interval: Duration::from_millis(10),
+        durable_batch_wait: Duration::from_millis(10),
         ..store_config(AckMode::Durable)
     };
     let open_store = |object_store: ObjectStore| {
@@ -1791,7 +1793,7 @@ async fn test_leader_lease_during_durability_wait_does_not_promote(#[case] wait_
     // The demoted instance stays registered while the catchup runs.
     assert!(Arc::ptr_eq(waiting, &region(engine, REGION_A)));
     assert!(waiting.is_follower());
-    assert!(waiting.manifest_ctx.awaits_leader_lease());
+    assert!(waiting.state_control().awaits_leader_lease());
     engine
         .set_region_role_with_lease(
             REGION_A,
@@ -1802,7 +1804,7 @@ async fn test_leader_lease_during_durability_wait_does_not_promote(#[case] wait_
         )
         .unwrap();
     assert!(waiting.is_follower());
-    assert!(waiting.manifest_ctx.awaits_leader_lease());
+    assert!(waiting.state_control().awaits_leader_lease());
     let error = catchup_result(spawn_catchup(engine, true, None))
         .await
         .unwrap_err();
@@ -1835,7 +1837,7 @@ async fn test_leader_lease_during_durability_wait_does_not_promote(#[case] wait_
         assert!(!Arc::ptr_eq(waiting, &caught_up));
         assert!(caught_up.is_writable());
         // The leases held back during the wait end no wait: the catchup's promotion starts one.
-        assert!(caught_up.manifest_ctx.awaits_leader_lease());
+        assert!(caught_up.state_control().awaits_leader_lease());
     }
     assert_eq!(3, memtable_rows(engine).await);
 }
@@ -2108,8 +2110,7 @@ async fn test_catchup_again_failed_replay_keeps_rows(#[case] empty_replay: bool)
                 candidate_lease_id: Some(CANDIDATE_LEASE_ID),
                 ..Default::default()
             },
-            Some(WalEntryReceiver::new(entry_receiver, start_sender)),
-            None,
+            CatchupPreparation::SharedRead(WalEntryReceiver::new(entry_receiver, start_sender)),
         );
         // The replay reads no entry.
         entry_sender.send(WalDelivery::End).await.unwrap();
@@ -3139,12 +3140,11 @@ async fn test_wal_pressure_flushes_blockers_across_workers(
     let lease_deadline = std::time::Instant::now() + Duration::from_secs(600);
     if awaiting_leader_lease {
         region(&engine, REGION_B)
-            .manifest_ctx
-            .leader_deadline
-            .extend(lease_deadline);
+            .state_control()
+            .extend_leader_deadline(lease_deadline);
         region_a
-            .manifest_ctx
-            .start_leader_lease_wait_for_test(REGION_A, None);
+            .state_control()
+            .start_leader_lease_wait_for_test(None);
     }
     clock.set_now(now + 240_000);
     if state != RegionState::Leader(LeaderState::NORMAL) || awaiting_leader_lease {
@@ -3262,12 +3262,7 @@ async fn test_wal_pressure_skips_regions_capped_by_own_tails(
             .await;
     }
     assert_eq!(vec![REGION_A], store.flush_candidates());
-    let tail = PendingTail {
-        node_id,
-        after,
-        upto: latest(&store, REGION_A),
-        upto_kind: UptoKind::Reported,
-    };
+    let tail = tail(node_id, after, latest(&store, REGION_A));
     set_pending_tails(&engine, REGION_A, vec![tail]).await;
 
     clock.set_now(now + 120_000);
