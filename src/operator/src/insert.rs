@@ -44,7 +44,7 @@ use catalog::CatalogManagerRef;
 use client::{OutputData, OutputMeta};
 use common_base::readable_size::ReadableSize;
 use common_catalog::consts::{
-    DEFAULT_PRIVATE_SCHEMA_NAME, PARENT_SPAN_ID_COLUMN, SERVICE_NAME_COLUMN, SPAN_ID_COLUMN,
+    DEFAULT_PRIVATE_SCHEMA_NAME, PARENT_SPAN_ID_COLUMN, SPAN_ID_COLUMN, SPAN_NAME_COLUMN,
     TIMESTAMP_END_COLUMN, TRACE_ID_COLUMN, TRACE_TABLE_NAME, TRACE_TABLE_NAME_SESSION_KEY,
     default_engine, is_ddl_reserved_table, metrics_exemplar_table_name,
     metrics_native_histogram_table_name, trace_operations_table_name, trace_services_table_name,
@@ -229,7 +229,11 @@ impl Inserter {
         ctx: &QueryContextRef,
         physical_table: &str,
     ) -> Result<bool> {
-        if self.auto_create_disabled_reason(ctx)?.is_some() || ctx.extension(TTL_KEY).is_some() {
+        if self.auto_create_disabled_reason(ctx)?.is_some()
+            || ctx
+                .extension(TTL_KEY)
+                .is_some_and(|ttl| !is_retention_ttl(ttl))
+        {
             return Ok(false);
         }
         let schema = ctx.current_schema();
@@ -2455,7 +2459,7 @@ impl Inserter {
                         // - parent_span_id: when searching root span
                         // - span_name: when searching certain types of span
                         let index_columns =
-                            [TRACE_ID_COLUMN, PARENT_SPAN_ID_COLUMN, SERVICE_NAME_COLUMN];
+                            [TRACE_ID_COLUMN, PARENT_SPAN_ID_COLUMN, SPAN_NAME_COLUMN];
                         for index_column in index_columns {
                             if let Some(col) = create_table
                                 .column_defs
@@ -6586,6 +6590,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_metric_batching_ttl_hints() {
+        let (inserter, _, _, _, _) = make_ddl_test_harness(&[], true).await;
+        let requests = RowInsertRequests {
+            inserts: vec![prom_float_request("cpu", &[("host", "a")])],
+        };
+        for (ttl, eligible) in [("7d", true), ("instant", false), ("not_a_ttl", false)] {
+            let mut ctx = default_ctx().fork();
+            ctx.set_extension(TTL_KEY, ttl);
+            assert_eq!(
+                inserter
+                    .can_batch_metric_rows(&requests, &Arc::new(ctx), "physical")
+                    .await
+                    .unwrap(),
+                eligible,
+                "{ttl}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn test_logical_batcher_eligibility() {
         use catalog::RegisterTableRequest;
         use catalog::memory::MemoryCatalogManager;
@@ -9001,6 +9025,43 @@ mod tests {
             catalog,
             kv_backend,
         )
+    }
+
+    #[tokio::test]
+    async fn test_trace_auto_create_skipping_indexes() {
+        let (inserter, executor, ddl, _, _) = make_ddl_test_harness(&[], true).await;
+        let schema = vec![
+            time_index_column_schema("timestamp", ColumnDataType::TimestampNanosecond),
+            api::v1::helper::tag_column_schema("service_name", ColumnDataType::String),
+            field_column_schema("trace_id", ColumnDataType::String),
+            field_column_schema("parent_span_id", ColumnDataType::String),
+            field_column_schema("span_name", ColumnDataType::String),
+        ];
+        // The recorder captures physical DDL without publishing it to the catalog.
+        let result = inserter
+            .ensure_trace_table_on_demand(TRACE_TABLE_NAME, schema, true, &default_ctx(), &executor)
+            .await;
+        assert!(
+            matches!(result, Err(crate::error::Error::TableNotFound { .. })),
+            "{result:?}"
+        );
+        let requests = ddl.requests.lock().unwrap();
+        let common_meta::rpc::ddl::DdlTask::CreateTable(task) = &requests[0].task else {
+            panic!("expected a create table task");
+        };
+        for name in ["trace_id", "parent_span_id", "span_name", "service_name"] {
+            let column = task
+                .create_table
+                .column_defs
+                .iter()
+                .find(|c| c.name == name)
+                .unwrap();
+            assert_eq!(
+                api::v1::column_def::contains_skipping(&column.options),
+                name != "service_name",
+                "{name}"
+            );
+        }
     }
 
     #[tokio::test]

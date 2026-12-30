@@ -44,7 +44,16 @@ pub const READ_PREFERENCE_EXTENSION_KEY: &str = "query.read_preference";
 pub const EXPERIMENTAL_NARTHEX_EXTENSION_KEY: &str = "experimental_narthex";
 /// Read policy of the region scans in an internal query. Datanodes treat it as advisory.
 pub const SCAN_READ_POLICY_EXTENSION_KEY: &str = "internal.scan_read_policy";
-pub const RESERVED_EXTENSION_KEYS: [&str; 8] = [
+
+/// Mirrors `table::requests::TABLE_DATA_MODEL` without depending on table.
+const TABLE_DATA_MODEL: &str = "table_data_model";
+/// Mirrors `table::requests::OTLP_METRIC_COMPAT_KEY` without depending on table.
+const OTLP_METRIC_COMPAT_KEY: &str = "otlp_metric_compat";
+
+pub const RESERVED_EXTENSION_KEYS: [&str; 11] = [
+    TABLE_DATA_MODEL,
+    OTLP_METRIC_COMPAT_KEY,
+    common_catalog::consts::TRACE_TABLE_NAME_SESSION_KEY,
     REMOTE_QUERY_ID_EXTENSION_KEY,
     INITIAL_REMOTE_DYN_FILTER_REGISTRATIONS_EXTENSION_KEY,
     SUPPORT_FLIGHT_METRICS_BEFORE_BATCH_EXTENSION_KEY,
@@ -67,7 +76,9 @@ pub const HINT_KEYS: [&str; 7] = [
 ];
 
 pub fn is_reserved_extension_key(key: &str) -> bool {
-    RESERVED_EXTENSION_KEYS.contains(&key)
+    key.starts_with("greptime.internal.")
+        || key.starts_with("greptime.semantic.")
+        || RESERVED_EXTENSION_KEYS.contains(&key)
 }
 
 #[cfg(test)]
@@ -89,6 +100,19 @@ mod tests {
         assert!(is_reserved_extension_key(READ_PREFERENCE_EXTENSION_KEY));
         assert!(is_reserved_extension_key(PROMETHEUS_METADATA_LABEL_QUERY));
         assert!(is_reserved_extension_key(SCAN_READ_POLICY_EXTENSION_KEY));
-        assert!(!is_reserved_extension_key(READ_PREFERENCE_HINT));
+        for key in [
+            "table_data_model",
+            "otlp_metric_compat",
+            "trace_table_name",
+            "greptime.internal.semantic.per_table_index",
+            "greptime.semantic.pipeline",
+            "greptime.semantic.signal_type",
+            "greptime.semantic.entity.service.id",
+        ] {
+            assert!(is_reserved_extension_key(key), "{key}");
+        }
+        for key in ["ttl", "auto_create_table", READ_PREFERENCE_HINT] {
+            assert!(!is_reserved_extension_key(key), "{key}");
+        }
     }
 }

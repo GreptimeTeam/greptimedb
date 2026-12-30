@@ -37,14 +37,14 @@ use pipeline::{
     ContextReq, GreptimePipelineParams, PipelineContext, PipelineWay, SchemaInfo, SelectInfo,
 };
 use session::context::QueryContextRef;
-use snafu::ensure;
+use snafu::{OptionExt, ensure};
 use table::requests::TABLE_DATA_MODEL_LOG_V1;
 use vrl::prelude::NotNan;
 use vrl::value::{KeyString, Value as VrlValue};
 
 use crate::error::{
     Error, IncompatibleSchemaSnafu, InvalidParameterSnafu, NotSupportedSnafu, Result,
-    UnsupportedJsonDataTypeForTagSnafu,
+    TimestampOverflowSnafu, UnsupportedJsonDataTypeForTagSnafu,
 };
 use crate::http::event::PipelineIngestRequest;
 use crate::otlp::coerce::{coerce_value_data, is_supported_signed_to_unsigned_coercion};
@@ -459,16 +459,23 @@ fn build_otlp_build_in_row(
     log_attr: &JsonbValue,
     service_name: Option<String>,
     parse_ctx: &ParseContext,
-) -> Row {
+) -> Result<Row> {
+    let checked_nanos = |value: u64, field: &str| {
+        i64::try_from(value)
+            .ok()
+            .context(TimestampOverflowSnafu { error: field })
+    };
     let ts = if log.time_unix_nano != 0 {
-        log.time_unix_nano
+        checked_nanos(log.time_unix_nano, "log.time_unix_nano")?
+    } else if log.observed_time_unix_nano != 0 {
+        checked_nanos(log.observed_time_unix_nano, "log.observed_time_unix_nano")?
     } else {
-        log.observed_time_unix_nano
+        parse_ctx.receive_time_nanos
     };
 
     let mut row = vec![
         GreptimeValue {
-            value_data: Some(ValueData::TimestampNanosecondValue(ts as i64)),
+            value_data: Some(ValueData::TimestampNanosecondValue(ts)),
         },
         GreptimeValue {
             value_data: Some(ValueData::StringValue(bytes_to_hex_string(&log.trace_id))),
@@ -527,13 +534,16 @@ fn build_otlp_build_in_row(
                     .then_some(ValueData::StringValue(log.event_name)),
             },
             GreptimeValue {
-                value_data: (log.observed_time_unix_nano != 0).then_some(
-                    ValueData::TimestampNanosecondValue(log.observed_time_unix_nano as i64),
-                ),
+                value_data: (log.observed_time_unix_nano != 0)
+                    .then(|| {
+                        checked_nanos(log.observed_time_unix_nano, "log.observed_time_unix_nano")
+                    })
+                    .transpose()?
+                    .map(ValueData::TimestampNanosecondValue),
             },
         ]);
     }
-    Row { values: row }
+    Ok(Row { values: row })
 }
 
 /// Reads a `service_name` value the request asked to extract from `attrs`, with
@@ -997,6 +1007,7 @@ fn parse_resource(
 }
 
 struct ParseContext<'a> {
+    receive_time_nanos: i64,
     // input selected keys
     select_info: Box<SelectInfo>,
     v1_schema: bool,
@@ -1034,6 +1045,7 @@ impl<'a> ParseContext<'a> {
     ) -> ParseContext<'a> {
         let len = select_info.keys.len();
         ParseContext {
+            receive_time_nanos: Timestamp::current_time(TimeUnit::Nanosecond).value(),
             select_info,
             v1_schema,
             extract_service_name,
@@ -1101,7 +1113,7 @@ fn parse_log(log_records: Vec<LogRecord>, parse_ctx: &mut ParseContext) -> Resul
         } else {
             None
         };
-        let mut row = build_otlp_build_in_row(log, &log_attr, service_name, parse_ctx);
+        let mut row = build_otlp_build_in_row(log, &log_attr, service_name, parse_ctx)?;
 
         let log_values = extract_field_from_attr_and_combine_schema(
             &parse_ctx.select_info,
@@ -1313,6 +1325,45 @@ mod tests {
             .iter()
             .position(|schema| schema.column_name == name)
             .unwrap()
+    }
+
+    fn parse_timestamps(time: u64, observed: u64) -> Result<Rows> {
+        let mut request = request_with_log_attrs(vec![]);
+        let log = &mut request.resource_logs[0].scope_logs[0].log_records[0];
+        log.time_unix_nano = time;
+        log.observed_time_unix_nano = observed;
+        parse_with_select(request, "", None)
+    }
+
+    #[test]
+    fn test_log_timestamp_fallback() {
+        let now = || Timestamp::current_time(TimeUnit::Nanosecond).value();
+        let before = now();
+        let rows = parse_timestamps(0, 0).unwrap();
+        let Some(ValueData::TimestampNanosecondValue(ts)) = value_at(&rows, 0, "timestamp") else {
+            panic!("missing receive timestamp");
+        };
+        assert!((before..=now()).contains(&ts));
+        assert_eq!(None, value_at(&rows, 0, "observed_timestamp"));
+
+        let rows = parse_timestamps(0, 123).unwrap();
+        for column in ["timestamp", "observed_timestamp"] {
+            assert_eq!(
+                Some(ValueData::TimestampNanosecondValue(123)),
+                value_at(&rows, 0, column)
+            );
+        }
+    }
+
+    #[test]
+    fn test_log_timestamp_overflow() {
+        let overflow = i64::MAX as u64 + 1;
+        for (time, observed) in [(overflow, 0), (0, overflow), (1, overflow)] {
+            assert!(matches!(
+                parse_timestamps(time, observed),
+                Err(Error::TimestampOverflow { .. })
+            ));
+        }
     }
 
     #[test]
