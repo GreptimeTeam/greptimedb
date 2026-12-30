@@ -129,7 +129,8 @@ impl DrainDatanodeCursor {
             };
             self.region_group = group;
         }
-        utils::ensure_drain_deadline(ctx)
+        utils::ensure_drain_deadline(ctx)?;
+        Ok(())
     }
 
     /// Selects destinations within the current group and prepares complete migration batches.
@@ -293,13 +294,13 @@ mod tests {
         .expect("the deadline should elapse");
     }
 
-    struct EmptyDiscovery {
+    struct FailingDiscovery {
         deadline_ms: i64,
         calls: AtomicUsize,
     }
 
     #[async_trait::async_trait]
-    impl PeerDiscovery for EmptyDiscovery {
+    impl PeerDiscovery for FailingDiscovery {
         async fn active_frontends(&self) -> MetaResult<Vec<NodeInfo>> {
             unreachable!()
         }
@@ -312,7 +313,7 @@ mod tests {
             if call == 1 {
                 wait_until_deadline(self.deadline_ms).await;
             }
-            Ok(vec![])
+            common_meta::error::ElectionNoLeaderSnafu.fail()
         }
 
         async fn active_flownodes(
@@ -602,6 +603,90 @@ mod tests {
         assert_migrated_regions(&ctx, 0, 0);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn test_cursor_waits_for_datanode_heartbeats() {
+        struct RecoveringDiscovery {
+            nodes: Vec<NodeInfo>,
+            calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl PeerDiscovery for RecoveringDiscovery {
+            async fn active_frontends(&self) -> MetaResult<Vec<NodeInfo>> {
+                unreachable!()
+            }
+
+            async fn active_datanodes(
+                &self,
+                _filter: Option<for<'a> fn(&'a NodeWorkloads) -> bool>,
+            ) -> MetaResult<Vec<NodeInfo>> {
+                // First no heartbeats, then only the excluded source, then a destination.
+                let call = self.calls.fetch_add(1, Ordering::Relaxed);
+                Ok(self.nodes[..call.min(2)].to_vec())
+            }
+
+            async fn active_flownodes(
+                &self,
+                _filter: Option<for<'a> fn(&'a NodeWorkloads) -> bool>,
+            ) -> MetaResult<Vec<NodeInfo>> {
+                unreachable!()
+            }
+        }
+
+        let env = TestEnv::new().await;
+        let region = RegionId::new(1024, 1);
+        env.create_table(vec![leader_region(region, 1)]).await;
+        let mut ctx = env.context(new_persistent_context(
+            None,
+            DrainDatanodeStrategy::FailFast,
+        ));
+        let mut nodes = ctx
+            .selector_ctx
+            .peer_discovery
+            .active_datanodes(None)
+            .await
+            .unwrap();
+        nodes.sort_by_key(|node| node.peer.id);
+        let discovery = Arc::new(RecoveringDiscovery {
+            nodes,
+            calls: AtomicUsize::new(0),
+        });
+        ctx.selector_ctx.peer_discovery = discovery.clone();
+
+        let (state, _) = DrainDatanodeCursor::default()
+            .next(&mut ctx, &TestingEnv::procedure_context())
+            .await
+            .unwrap();
+        assert_eq!(vec![region], dispatch_regions(state.as_ref()));
+        assert_eq!(3, discovery.calls.load(Ordering::Relaxed));
+        assert_eq!(1, ctx.volatile_ctx.rescan_round);
+        assert!(ctx.volatile_ctx.failed_regions.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_cursor_does_not_wait_on_discovery_error() {
+        let env = TestEnv::new().await;
+        env.create_table(vec![leader_region(RegionId::new(1024, 1), 1)])
+            .await;
+        let mut ctx = env.context(new_persistent_context(
+            None,
+            DrainDatanodeStrategy::FailFast,
+        ));
+        let discovery = Arc::new(FailingDiscovery {
+            deadline_ms: 0,
+            calls: AtomicUsize::new(0),
+        });
+        ctx.selector_ctx.peer_discovery = discovery.clone();
+        let start = tokio::time::Instant::now();
+        let error = DrainDatanodeCursor::default()
+            .next(&mut ctx, &TestingEnv::procedure_context())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, error::Error::ListActiveDatanodes { .. }));
+        assert_eq!(1, discovery.calls.load(Ordering::Relaxed));
+        assert!(start.elapsed().is_zero());
+    }
+
     #[tokio::test]
     async fn test_cursor_checks_deadline_after_preparation_failures() {
         let env = TestEnv::new().await;
@@ -611,7 +696,7 @@ mod tests {
         let mut persistent = new_persistent_context(None, DrainDatanodeStrategy::TryAll);
         persistent.parallelism = 1;
         persistent.deadline_ms = current_time_millis() + 1000;
-        let discovery = Arc::new(EmptyDiscovery {
+        let discovery = Arc::new(FailingDiscovery {
             deadline_ms: persistent.deadline_ms,
             calls: AtomicUsize::new(0),
         });
