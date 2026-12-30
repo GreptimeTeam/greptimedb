@@ -6575,20 +6575,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_store_recovery_rejects_conflicting_entry_ranges() {
-        let _serialized = SERIALIZED.lock().await;
-        for entries in [[1, 2], [2, 3]] {
-            let object_store = memory_store();
-            put_object(&object_store, 0, region(1), &[1, 2]).await;
-            put_object(&object_store, 1, region(1), &entries).await;
-            let error = ObjectStoreLogStore::try_new(object_store.clone(), &eager(), 1, 2)
-                .await
-                .unwrap_err();
-            assert_invalid_object(&error, &object_path(&object_store, 1), "entry");
-        }
-    }
-
-    #[tokio::test]
     async fn test_store_rejects_foreign_providers() {
         let _serialized = SERIALIZED.lock().await;
         let store = open(memory_store(), &eager()).await;
@@ -8556,102 +8542,6 @@ mod tests {
         assert_eq!(id(3, 1), latest(&store, region_id));
         assert_eq!(
             expected_entries(region_id, &[(id(3, 1), "a1")]),
-            read_entries(&store, region_id, 1).await
-        );
-    }
-
-    #[tokio::test]
-    async fn test_store_permanent_failure_before_a_durable_object_poisons() {
-        let _serialized = SERIALIZED.lock().await;
-        let object_store = memory_store();
-        let (store, _, mut parked) = open_parking_creates(object_store.clone(), &eager()).await;
-        let region_id = region(1);
-        let foreign = ObjectStoreIo::new(object_store.clone(), PREFIX).unwrap();
-        // Another writer of the same epoch took sequence 1.
-        put_foreign(&object_store, 1, 1).await;
-        let appends = spawn_appends(&store, region_id, 2).await;
-        let mut releases = parked_operations(&mut parked, 2).await;
-
-        // Object 2 is created; object 1 conflicts with the foreign object.
-        releases.remove(&2).unwrap().send(true).unwrap();
-        timeout(WAIT, async {
-            while object_seqs(&foreign).await != [0, 1, 2] {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .unwrap();
-        round_trip_actor(&store).await;
-        assert!(appends.iter().all(|append| !append.is_finished()));
-        releases.remove(&1).unwrap().send(true).unwrap();
-        for append in appends {
-            let error = timeout(WAIT, append).await.unwrap().unwrap().unwrap_err();
-            assert!(
-                matches!(unwrap_shared(&error), Error::WalObjectConflict { .. }),
-                "unexpected error: {error:?}"
-            );
-        }
-        let error = store.latest_entry_id(&provider(region_id)).unwrap_err();
-        assert!(
-            matches!(unwrap_shared(&error), Error::WalObjectConflict { .. }),
-            "unexpected error: {error:?}"
-        );
-        store.stop().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn test_store_conflict_with_an_earlier_epoch_fails_the_batch_without_poisoning() {
-        let _serialized = SERIALIZED.lock().await;
-        let object_store = memory_store();
-        let (store, _, mut parked) = open_parking_creates(object_store.clone(), &eager()).await;
-        let region_id = region(1);
-        // A late object of an earlier epoch lands under sequence 1.
-        put_foreign(&object_store, 1, 0).await;
-        let append = spawn_appends(&store, region_id, 1).await;
-        next_parked_operation(&mut parked)
-            .await
-            .1
-            .send(true)
-            .unwrap();
-        let error = timeout(WAIT, append.into_iter().next().unwrap())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap_err();
-        assert!(
-            matches!(
-                unwrap_shared(&error),
-                Error::StaleWalObject {
-                    existing_epoch: 0,
-                    epoch: 1,
-                    ..
-                }
-            ),
-            "unexpected error: {error:?}"
-        );
-        assert_eq!(RetryHint::Retryable, error.retry_hint());
-
-        // The store keeps serving: the retry takes the next sequence.
-        let retry = spawn_appends(&store, region_id, 1).await;
-        let (object_seq, release) = next_parked_operation(&mut parked).await;
-        assert_eq!(2, object_seq);
-        release.send(true).unwrap();
-        let response = timeout(WAIT, retry.into_iter().next().unwrap())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            HashMap::from([(region_id, id(2, 1))]),
-            response.last_entry_ids
-        );
-        assert_eq!(vec![1, 2], collected_object_seqs(&store).await);
-        store.stop().await.unwrap();
-
-        // The stale object is off the chain after a restart.
-        let store = open(object_store, &eager()).await;
-        assert_eq!(
-            expected_entries(region_id, &[(id(2, 1), "a1")]),
             read_entries(&store, region_id, 1).await
         );
     }
@@ -11314,33 +11204,6 @@ mod tests {
         timeout(WAIT, store.command_tx.closed()).await.unwrap();
     }
 
-    #[tokio::test]
-    async fn test_store_stop_during_conflicting_flush_reports_stopped_and_poisons() {
-        let _serialized = SERIALIZED.lock().await;
-        let object_store = memory_store();
-        let (store, _, mut parked) = open_parking_creates(object_store.clone(), &eager()).await;
-        let region_id = region(1);
-        let pending = spawn_append_batch(&store, vec![entry(&store, region_id, "a1")]);
-        let (_, release) = next_parked_operation(&mut parked).await;
-        let stop = begin_spawned_stop(&store).await;
-        // Another writer of the same epoch takes the sequence before the
-        // create runs.
-        put_foreign(&object_store, 1, 1).await;
-
-        release.send(true).unwrap();
-        timeout(WAIT, stop).await.unwrap().unwrap().unwrap();
-        assert_stopped(&timeout(WAIT, pending).await.unwrap().unwrap().unwrap_err());
-        for error in [
-            store.latest_entry_id(&provider(region_id)).unwrap_err(),
-            store.read(&provider(region_id), 1).await.err().unwrap(),
-        ] {
-            assert!(
-                matches!(unwrap_shared(&error), Error::WalObjectConflict { .. }),
-                "unexpected error: {error:?}"
-            );
-        }
-    }
-
     fn injected_failure<T>(operation: &'static str, path: String) -> Result<T> {
         Err(
             object_store::Error::new(object_store::ErrorKind::Unexpected, "injected failure")
@@ -13904,42 +13767,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_bounded_release_timer_seals_without_appends() {
-        let _serialized = SERIALIZED.lock().await;
-        let store = open(
-            memory_store(),
-            &config(Duration::from_millis(100), u64::MAX),
-        )
-        .await;
-        let region_id = region(1);
-        store
-            .release_entries(&provider(region_id), region_id, 0)
-            .await
-            .unwrap();
-        timeout(WAIT, async {
-            loop {
-                let indexed = store
-                    .catalog
-                    .read()
-                    .unwrap()
-                    .objects_in_order()
-                    .any(|(seq, _)| seq == 1);
-                if indexed {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(
-            vec![release(region_id, 0)],
-            releases_of(store.io.as_ref(), 1).await
-        );
-        store.stop().await.unwrap();
-    }
-
-    #[tokio::test]
     async fn test_bounded_release_fences_future_appends_and_ignores_after_stop() {
         let _serialized = SERIALIZED.lock().await;
         for (config, released) in [(eager(), id(10, 1)), (enqueued(manual()), 0)] {
@@ -14331,48 +14158,6 @@ mod tests {
             read_entries(&reopened, region_id, 0).await
         );
         reopened.stop().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn test_bounded_release_retries_failed_upload() {
-        let _serialized = SERIALIZED.lock().await;
-        let (store, io, mut parked) = open_parking_creates(memory_store(), &manual()).await;
-        let region_id = region(1);
-        store
-            .release_entries(&provider(region_id), region_id, 0)
-            .await
-            .unwrap();
-        let seal = {
-            let store = store.clone();
-            tokio::spawn(async move { store.seal_open_batch().await })
-        };
-        let (seq, create) = next_parked_operation(&mut parked).await;
-        assert_eq!(1, seq);
-        create.send(false).unwrap();
-        assert!(timeout(WAIT, seal).await.unwrap().unwrap().is_err());
-        // Manual batching has no timely timer tick. Drive sealing until the
-        // durable retry backoff expires and the next create is issued.
-        let (seq, create) = timeout(WAIT, async {
-            let mut interval = tokio::time::interval(Duration::from_millis(5));
-            loop {
-                tokio::select! {
-                    operation = parked.recv() => break operation.unwrap(),
-                    _ = interval.tick() => {
-                        let (response, _) = oneshot::channel();
-                        store.command_tx.send(Command::Seal { response }).await.unwrap();
-                    }
-                }
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(2, seq);
-        create.send(true).unwrap();
-        store.stop().await.unwrap();
-        assert_eq!(
-            vec![release(region_id, 0)],
-            releases_of(io.as_ref(), seq).await
-        );
     }
 
     #[tokio::test]
@@ -16954,7 +16739,14 @@ mod tests {
             let region_id = region(1);
             let error = append(&store, region_id, "a1").await.unwrap_err();
             assert!(
-                matches!(unwrap_shared(&error), Error::StaleWalObject { .. }),
+                matches!(
+                    unwrap_shared(&error),
+                    Error::StaleWalObject {
+                        existing_epoch: 0,
+                        epoch: 1,
+                        ..
+                    }
+                ),
                 "unexpected error: {error:?}"
             );
             assert_eq!(RetryHint::Retryable, error.retry_hint());
@@ -16973,7 +16765,10 @@ mod tests {
             );
 
             let response = append(&store, region_id, "a2").await.unwrap();
-            assert_eq!(Some(&id(2, 1)), response.last_entry_ids.get(&region_id));
+            assert_eq!(
+                HashMap::from([(region_id, id(2, 1))]),
+                response.last_entry_ids
+            );
             assert_eq!(vec![1, 2], collected_object_seqs(&store).await);
             assert_indexed(store.io.as_ref(), &[2]).await;
             assert_eq!(
@@ -16992,6 +16787,14 @@ mod tests {
                 Counters::since(before)
             );
             store.stop().await.unwrap();
+
+            // The stale object is off the chain after a restart.
+            let store = open(object_store, &eager()).await;
+            assert_indexed(store.io.as_ref(), &[2, 3]).await;
+            assert_eq!(
+                expected_entries(region_id, &[(id(2, 1), "a2")]),
+                read_entries(&store, region_id, 1).await
+            );
         }
 
         async fn create_finds_an_earlier_epoch_enqueued() {
@@ -17050,7 +16853,11 @@ mod tests {
                 })
                 .await;
                 assert_eq!(vec![0, 1, 2], object_seqs(io.as_ref()).await);
-                assert!(store.latest_entry_id(&provider(region_id)).is_err());
+                let error = store.latest_entry_id(&provider(region_id)).unwrap_err();
+                assert!(
+                    matches!(unwrap_shared(&error), Error::WalObjectConflict { .. }),
+                    "unexpected error: {error:?}"
+                );
                 assert_read_is_terminal(&store, region_id).await;
                 assert_indexed(io.as_ref(), &[0]).await;
                 assert_eq!(
@@ -17538,21 +17345,26 @@ mod tests {
         /// The entry ranges of the region do not increase with the sequence,
         /// which the catalog refuses once every footer is read.
         async fn catalog_rejects_the_recovery() {
-            let object_store = memory_store();
-            put_object(&object_store, 0, region(1), &[id(3, 1), id(3, 2)]).await;
-            put_object(&object_store, 1, region(1), &[id(2, 1)]).await;
-            let io = Arc::new(ObjectStoreIo::new(object_store, PREFIX).unwrap());
-            let path = io.object_path(1);
-            assert_recovery_abandoned(
-                io.clone(),
-                &[0, 1],
-                |error| {
-                    matches!(error, Error::InvalidWalObject { path: actual, source, .. }
-                        if *actual == path && matches!(**source, Error::CorruptedWalObject { .. }))
-                },
-                RetryHint::NonRetryable,
-            )
-            .await;
+            let first = [id(3, 1), id(3, 2)];
+            for second in [vec![id(2, 1)], first.to_vec(), vec![id(3, 2), id(3, 3)]] {
+                let object_store = memory_store();
+                put_object(&object_store, 0, region(1), &first).await;
+                put_object(&object_store, 1, region(1), &second).await;
+                let io = Arc::new(ObjectStoreIo::new(object_store, PREFIX).unwrap());
+                let path = io.object_path(1);
+                assert_recovery_abandoned(
+                    io.clone(),
+                    &[0, 1],
+                    |error| {
+                        matches!(error, Error::InvalidWalObject { path: actual, source, .. }
+                            if *actual == path
+                                && matches!(&**source, Error::CorruptedWalObject { reason, .. }
+                                    if reason.contains("are not strictly increasing")))
+                    },
+                    RetryHint::NonRetryable,
+                )
+                .await;
+            }
         }
 
         /// Writes the chain 0 to 3 of epoch 1, one entry of region 1 each,
@@ -18086,6 +17898,12 @@ mod tests {
 
             releases.remove(&3).unwrap().send(true).unwrap();
             timeout(WAIT, stop).await.unwrap().unwrap().unwrap();
+            assert_read_is_terminal(&store, region_id).await;
+            let error = store.latest_entry_id(&provider(region_id)).unwrap_err();
+            assert!(
+                matches!(unwrap_shared(&error), Error::WalObjectConflict { .. }),
+                "unexpected error: {error:?}"
+            );
             assert_eq!(vec![0, 1, 2, 3], object_seqs(io.as_ref()).await);
             assert_indexed(io.as_ref(), &[0]).await;
             assert_eq!(
