@@ -1323,11 +1323,6 @@ impl ErrorExt for Error {
             IllegalServerState { code, .. } if *code == ErrorCode::NotLeader as i32 => {
                 StatusCode::NotLeader
             }
-            IllegalServerState { code, .. }
-                if *code == ErrorCode::NotEnoughAvailableDatanodes as i32 =>
-            {
-                StatusCode::RuntimeResourcesExhausted
-            }
             IllegalServerState { .. }
             | EtcdTxnOpResponse { .. }
             | EtcdFailed { .. }
@@ -1517,6 +1512,9 @@ impl ErrorExt for Error {
                 RetryHint::RetryAfterRouteRefresh => RetryHint::RetryAfterRouteRefresh,
                 RetryHint::Retryable | RetryHint::NonRetryable => RetryHint::Retryable,
             },
+            IllegalServerState { code, .. } if *code == ErrorCode::NotLeader as i32 => {
+                RetryHint::Retryable
+            }
             NoLeader { .. }
             | ElectionNoLeader { .. }
             | ElectionLeaderLeaseExpired { .. }
@@ -1551,7 +1549,7 @@ impl ErrorExt for Error {
             Table { source, .. } => source.retry_hint(),
             ConvertAlterTableRequest { source, .. } => source.retry_hint(),
             ConvertColumnDef { source, .. } => source.retry_hint(),
-            GetCache { error } => error.retry_hint(),
+            GetCache { error } | GetKvCache { error } => error.retry_hint(),
             #[cfg(feature = "pg_kvbackend")]
             PostgresExecution { error, .. } | PostgresTransaction { error, .. } => {
                 retry_hint_from_postgres_error(error)
@@ -1732,7 +1730,7 @@ mod retry_hint_tests {
             };
             let kv = Error::GetKvCache { error };
             assert_eq!(cache.retry_hint(), RetryHint::Retryable);
-            assert_eq!(kv.retry_hint(), RetryHint::NonRetryable);
+            assert_eq!(kv.retry_hint(), RetryHint::Retryable);
             for err in [cache, kv] {
                 assert_eq!(err.status_code(), code);
                 let expected = match code {

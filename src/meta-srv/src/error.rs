@@ -613,13 +613,6 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Mailbox already closed: {id}"))]
-    MailboxClosed {
-        id: u64,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
     #[snafu(display("Mailbox timeout: {id}"))]
     MailboxTimeout {
         id: u64,
@@ -1077,7 +1070,6 @@ impl ErrorExt for Error {
             | Error::InvalidHttpBody { .. }
             | Error::ResponseHeaderNotFound { .. }
             | Error::SendShutdownSignal { .. }
-            | Error::MailboxClosed { .. }
             | Error::MailboxReceiver { .. }
             | Error::StartGrpc { .. }
             | Error::PublishMessage { .. }
@@ -1215,6 +1207,7 @@ impl ErrorExt for Error {
 
     fn retry_hint(&self) -> RetryHint {
         match self {
+            Error::BatchGet { source, .. } | Error::Range { source, .. } => source.retry_hint(),
             Error::RetryLater { .. }
             | Error::RetryLaterWithSource { .. }
             | Error::RepartitionPendingTails { .. }

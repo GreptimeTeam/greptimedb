@@ -197,31 +197,21 @@ pub async fn sql(
         .map(|s| s.to_lowercase())
         .map(|s| Epoch::parse(s.as_str()).unwrap_or(Epoch::Millisecond));
 
-    let result = if let Some(sql) = &sql {
-        if need_validate_schema
-            && let Some((status, msg)) =
-                validate_schema(sql_handler.clone(), query_ctx.clone()).await
-        {
-            Err((status, msg))
-        } else {
-            Ok(sql_handler.do_query(sql, query_ctx.clone()).await)
-        }
-    } else {
-        Err((
-            StatusCode::InvalidArguments,
-            "sql parameter is required.".to_string(),
-        ))
+    let Some(sql) = &sql else {
+        return HttpResponse::Error(
+            ErrorResponse::from_error_message(
+                StatusCode::InvalidArguments,
+                "sql parameter is required.".to_string(),
+            )
+            .with_execution_time(start.elapsed().as_millis() as u64),
+        );
     };
-
-    let outputs = match result {
-        Err((status, msg)) => {
-            return HttpResponse::Error(
-                ErrorResponse::from_error_message(status, msg)
-                    .with_execution_time(start.elapsed().as_millis() as u64),
-            );
-        }
-        Ok(outputs) => outputs,
-    };
+    if need_validate_schema
+        && let Some(error) = validate_schema(sql_handler.clone(), query_ctx.clone()).await
+    {
+        return HttpResponse::Error(error.with_execution_time(start.elapsed().as_millis() as u64));
+    }
+    let outputs = sql_handler.do_query(sql, query_ctx.clone()).await;
 
     let outputs = match query_params.limit {
         Some(limit)
@@ -305,9 +295,8 @@ pub async fn create_logical_tables(
     }
     query_ctx.set_channel(Channel::HttpSql);
     let query_ctx = Arc::new(query_ctx);
-    if let Some((status, msg)) = validate_schema(state.sql_handler.clone(), query_ctx.clone()).await
-    {
-        return HttpResponse::Error(ErrorResponse::from_error_message(status, msg));
+    if let Some(error) = validate_schema(state.sql_handler.clone(), query_ctx.clone()).await {
+        return HttpResponse::Error(error);
     }
     let outputs = match state
         .sql_handler
@@ -458,9 +447,9 @@ pub async fn sql_analyze_stream(
         .into_response();
     };
     if need_validate_schema
-        && let Some((status, msg)) = validate_schema(sql_handler.clone(), query_ctx.clone()).await
+        && let Some(error) = validate_schema(sql_handler.clone(), query_ctx.clone()).await
     {
-        return ErrorResponse::from_error_message(status, msg)
+        return error
             .with_execution_time(start.elapsed().as_millis() as u64)
             .into_response();
     }
@@ -967,11 +956,8 @@ pub async fn promql(
         .with_label_values(&[db.as_str()])
         .start_timer();
 
-    let resp = if let Some((status, msg)) =
-        validate_schema(sql_handler.clone(), query_ctx.clone()).await
-    {
-        let resp = ErrorResponse::from_error_message(status, msg);
-        HttpResponse::Error(resp)
+    let resp = if let Some(error) = validate_schema(sql_handler.clone(), query_ctx.clone()).await {
+        HttpResponse::Error(error)
     } else {
         let format = params
             .format
@@ -1138,24 +1124,23 @@ async fn resolve_sql_database(
             Ok(false)
         }
         Ok(false) => Ok(false),
-        Err(error) => {
-            let (code, message) =
-                schema_check_error(&build_db_string(&catalog, DEFAULT_SCHEMA_NAME), error);
-            Err(ErrorResponse::from_error_message(code, message))
-        }
+        Err(error) => Err(schema_check_error(
+            &build_db_string(&catalog, DEFAULT_SCHEMA_NAME),
+            error,
+        )),
     }
 }
 
 async fn validate_schema(
     sql_handler: ServerSqlQueryHandlerRef,
     query_ctx: QueryContextRef,
-) -> Option<(StatusCode, String)> {
+) -> Option<ErrorResponse> {
     match sql_handler
         .is_valid_schema(query_ctx.current_catalog(), &query_ctx.current_schema())
         .await
     {
         Ok(true) => None,
-        Ok(false) => Some((
+        Ok(false) => Some(ErrorResponse::from_error_message(
             StatusCode::DatabaseNotFound,
             format!("Database not found: {}", query_ctx.get_db_string()),
         )),
@@ -1163,13 +1148,9 @@ async fn validate_schema(
     }
 }
 
-fn schema_check_error(db: &str, error: servers_api::error::Error) -> (StatusCode, String) {
-    // A catalog lookup can fail with a remote message containing backend addresses.
-    log_error_if_necessary(&error);
-    (
-        error.status_code(),
-        format!("Error checking database: {db}"),
-    )
+fn schema_check_error(db: &str, error: servers_api::error::Error) -> ErrorResponse {
+    // The source may contain backend addresses. Preserve its classification only.
+    ErrorResponse::from_error_with_message(error, format!("Error checking database: {db}"))
 }
 
 pub async fn index() -> axum::response::Html<String> {
@@ -1214,6 +1195,21 @@ pub(crate) mod tests {
     use super::*;
     use crate::http::authorize::tests::ScopedUserProvider;
     use crate::query_handler::sql::SqlQueryHandler;
+
+    #[test]
+    fn schema_check_preserves_retry_hint_without_backend_details() {
+        use common_error::ext::RetryHint;
+        use common_error::mock::MockError;
+        for hint in [RetryHint::Retryable, RetryHint::NonRetryable] {
+            let source = MockError::new(StatusCode::StorageUnavailable).with_retry_hint(hint);
+            let error =
+                servers_api::error::CheckDatabaseValiditySnafu.into_error(BoxedError::new(source));
+            let response = schema_check_error("public", error);
+            assert_eq!(response.code(), StatusCode::StorageUnavailable as u32);
+            assert_eq!(response.error(), "Error checking database: public");
+            assert_eq!(response.retry_hint(), hint);
+        }
+    }
 
     #[derive(Default)]
     pub(crate) struct TestSqlQueryHandler {

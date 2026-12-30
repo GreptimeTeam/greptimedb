@@ -48,7 +48,7 @@ use publish_heartbeat_handler::PublishHeartbeatHandler;
 use region_lease_handler::RegionLeaseHandler;
 use remap_flow_peer_handler::RemapFlowPeerHandler;
 use response_header_handler::ResponseHeaderHandler;
-use snafu::{OptionExt, ResultExt, ensure};
+use snafu::{OptionExt, ResultExt};
 use store_api::storage::RegionId;
 use tokio::sync::mpsc::Sender;
 use tokio::sync::{Notify, OwnedMutexGuard, RwLock, oneshot, watch};
@@ -671,13 +671,12 @@ impl Mailbox for HeartbeatMailbox {
 
         let _ = self.timeouts.remove(&id);
 
-        if let Some((_, tx)) = self.senders.remove(&id) {
-            if tx.send(maybe_msg).is_ok() {
-                return Ok(());
-            }
-            // A reconnect can wake the waiter before its reply arrives on the new stream.
-            ensure!(is_reply, error::MailboxClosedSnafu { id });
+        if let Some((_, tx)) = self.senders.remove(&id)
+            && tx.send(maybe_msg).is_ok()
+        {
+            return Ok(());
         }
+        // A reconnect can wake the waiter before its reply arrives on the new stream.
         if is_reply {
             warn!(
                 message_id = id,
@@ -1054,17 +1053,6 @@ mod tests {
     async fn test_mailbox_timeout() {
         let (_mailbox, receiver) = push_msg_via_mailbox().await;
         assert_matches!(receiver.await, Err(error::Error::MailboxTimeout { .. }));
-    }
-
-    #[tokio::test]
-    async fn test_mailbox_timeout_after_receiver_dropped() {
-        let (mailbox, receiver) = push_msg_via_mailbox().await;
-        let id = receiver.message_id();
-        drop(receiver);
-        let result = mailbox
-            .on_recv(id, error::MailboxTimeoutSnafu { id }.fail())
-            .await;
-        assert_matches!(result, Err(error::Error::MailboxClosed { .. }));
     }
 
     async fn push_msg_via_mailbox() -> (MailboxRef, MailboxReceiver) {

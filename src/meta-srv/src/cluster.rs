@@ -540,11 +540,13 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.status_code(), StatusCode::NotLeader);
+        assert!(err.retry_hint().is_retryable());
         assert!(!super::need_retry(&err));
 
         let err = follower.range(RangeRequest::default()).await.unwrap_err();
         assert_eq!(err.status_code(), StatusCode::Internal);
         assert_eq!(err.output_msg(), "Internal error: 1003");
+        assert!(!err.retry_hint().is_retryable());
         assert!(!super::need_retry(&err));
     }
 
