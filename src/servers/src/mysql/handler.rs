@@ -669,11 +669,7 @@ impl<W: AsyncWrite + Send + Sync + Unpin> AsyncMysqlShim<W> for MysqlInstanceShi
                             return Ok(());
                         }
                         Err(e) => {
-                            let kind = if writer::is_no_database_selected(&e) {
-                                ErrorKind::ER_NO_DB_ERROR
-                            } else {
-                                ErrorKind::ER_SP_BADSTATEMENT
-                            };
+                            let kind = writer::map_text_prepare_error_kind(&e);
                             writer.error(kind, e.output_msg().as_bytes()).await?;
                             return Ok(());
                         }
@@ -1276,10 +1272,32 @@ mod tests {
         shim.save_plan(plan(), "stmt".into()).unwrap();
         shim.save_plan(plan(), "stmt".into()).unwrap();
         let err = shim.save_plan(plan(), "other".into()).unwrap_err();
+        assert_eq!(
+            writer::map_text_prepare_error_kind(&err),
+            ErrorKind::ER_OUT_OF_RESOURCES
+        );
         assert_eq!(err.status_code(), StatusCode::RuntimeResourcesExhausted);
         assert_eq!(
             err.output_msg(),
             "Prepared statement cache is full, max capacity: 1"
+        );
+    }
+
+    #[test]
+    fn test_text_prepare_error_kind() {
+        let no_db = error::Error::DescribeStatement {
+            source: common_error::ext::BoxedError::new(
+                session::SessionError::NoDatabaseSelected {},
+            ),
+        };
+        assert_eq!(
+            writer::map_text_prepare_error_kind(&no_db),
+            ErrorKind::ER_NO_DB_ERROR
+        );
+        let invalid = check_parameter_count(1, 2).unwrap_err();
+        assert_eq!(
+            writer::map_text_prepare_error_kind(&invalid),
+            ErrorKind::ER_SP_BADSTATEMENT
         );
     }
 
