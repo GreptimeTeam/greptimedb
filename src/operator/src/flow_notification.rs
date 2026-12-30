@@ -147,6 +147,8 @@ pub(crate) async fn send_to_peer(
     peer: &Peer,
     requests: DirtyWindowRequests,
 ) -> bool {
+    let sample_table_id = requests.requests.first().map(|request| request.table_id);
+    let request_count = requests.requests.len();
     if let Err(err) = node_manager
         .flownode(peer)
         .await
@@ -156,6 +158,8 @@ pub(crate) async fn send_to_peer(
         if let Some(events) = NOTIFICATION_FAILURE_LOG.claim() {
             error!(
                 err;
+                sample_table_id,
+                request_count,
                 "Failed to mark flow windows dirty on flownode {} ({}), {} notification failures since last report",
                 peer.id, peer.addr, events
             );
