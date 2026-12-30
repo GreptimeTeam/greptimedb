@@ -55,7 +55,7 @@ const MAX_CONVERSIONS: usize = 4;
 /// Each request still checks the directive and partition version before enqueueing.
 fn new_region_write_ctx(region: MitoRegionRef, lease_now: Option<u64>) -> Result<RegionWriteCtx> {
     let region_id = region.region_id;
-    let leader_deadline = region.manifest_ctx.leader_deadline.get();
+    let leader_deadline = region.state_control().leader_deadline();
     ensure!(
         lease_now.is_none_or(|now| now < leader_deadline),
         RegionLeaseExpiredSnafu { region_id }
@@ -891,7 +891,7 @@ impl<S> RegionWorkerLoop<S> {
         for (region_id, region_ctx) in region_ctxs.iter_mut() {
             // A Leader grant may have extended the deadline while the write was in flight.
             let expired = region_ctx.lease.as_ref().is_some_and(|(region, deadline)| {
-                now >= *deadline && now >= region.manifest_ctx.leader_deadline.get()
+                now >= *deadline && now >= region.state_control().leader_deadline()
             });
             if !expired || region_ctx.is_failed() {
                 continue;

@@ -1427,9 +1427,7 @@ async fn test_split_base_pauses_checkpoints(
     assert_eq!(publishing, checkpoint != 0);
 
     let promote = |sent_at| {
-        region
-            .manifest_ctx
-            .promote_unless_downgrade_started_after(sent_at, region_id);
+        region.state_control().apply_leader_lease(sent_at);
     };
     promote(sent_before_base);
     let now = std::time::Instant::now();
@@ -2682,7 +2680,7 @@ async fn test_writes_wait_while_staging_ends(#[case] downgrade: bool) {
     assert!(region.version().memtables.is_empty());
 
     if downgrade {
-        region.manifest_ctx.begin_downgrade();
+        region.state_control().begin_downgrade();
     }
     region
         .manifest_ctx

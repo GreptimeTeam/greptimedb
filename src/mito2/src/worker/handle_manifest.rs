@@ -148,7 +148,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         };
         // A region that awaits its Leader lease keeps its memtable for that lease or for a
         // catchup again.
-        if region.manifest_ctx.awaits_leader_lease() || self.is_catching_up_or_reloading(&region) {
+        if region.state_control().awaits_leader_lease() || self.is_catching_up_or_reloading(&region)
+        {
             warn!(
                 "Region {region_id} awaits its Leader lease or is in a catchup or reload, refusing to sync its manifest"
             );
@@ -414,7 +415,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // stops the manager and sets the mark under the manifest lock, so read both under it.
         let requires_reopen = edit_result.result.is_err() && {
             let manager = region.manifest_ctx.manifest_manager.read().await;
-            manager.is_stopped() && !region.manifest_ctx.is_reload_pending()
+            manager.is_stopped() && !region.state_control().is_reload_pending()
         };
         if let Err(error) = &edit_result.result
             && requires_reopen

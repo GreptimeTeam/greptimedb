@@ -262,7 +262,7 @@ impl<S> RegionWorkerLoop<S> {
     ) -> Result<HashMap<RegionId, String>> {
         let now = Instant::now();
         let local = if input_regions == [region.region_id]
-            && region.manifest_ctx.has_valid_leader_lease()
+            && region.state_control().has_valid_leader_lease()
         {
             local_remap_manifest(&region, staging_session, &new_partition_exprs).await
         } else {
@@ -311,7 +311,7 @@ impl<S> RegionWorkerLoop<S> {
         );
         if let Some(version) = local_version {
             ensure!(
-                region.manifest_ctx.has_valid_leader_lease()
+                region.state_control().has_valid_leader_lease()
                     && manifest_manager
                         .committed_manifest_if_certain()
                         .is_some_and(|m| m.manifest_version == version),
@@ -494,7 +494,7 @@ async fn current_manifest(
         .has_version_after(snapshot.manifest_version)
         .await
         .ok()?;
-    (!is_behind && region.manifest_ctx.has_valid_leader_lease()).then_some(snapshot)
+    (!is_behind && region.state_control().has_valid_leader_lease()).then_some(snapshot)
 }
 
 async fn local_remap_manifest(

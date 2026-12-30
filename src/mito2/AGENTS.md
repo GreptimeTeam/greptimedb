@@ -443,7 +443,7 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   returns `RegionBusy` if the region is still a leader (e.g. Editing or Downgrading).
   On a Follower it asks the tail replay to end and proceeds as for a region with no pending
   promotion. A Follower lease carrying a `candidate_lease_id` leaves a waiting region alone
-  (`ManifestContext::demote_candidate`); other Follower leases demote it.
+  (`RegionStateControl::demote_candidate`); other Follower leases demote it.
 - The latest lease each region received (`GrantedLeases` in `lease.rs`) lives outside the
   region instance, so a reopen during catchup keeps it. Every path that removes a region from
   a worker's region map must also remove its record and its deferred lease work:

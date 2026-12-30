@@ -14,33 +14,92 @@
 
 //! Synchronous state transitions for one region instance.
 
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use common_telemetry::{info, warn};
+use snafu::ensure;
 use store_api::region_engine::RegionRole;
 use store_api::region_request::StagingPartitionDirective;
 use store_api::storage::RegionId;
 
-use crate::error::{RegionStateSnafu, Result};
+use crate::error::{RegionLeaseNotReceivedSnafu, RegionStateSnafu, Result};
+use crate::lease::{Deadline, NodeLease, lease_nanos};
 use crate::region::state::{self, AtomicRegionState, RoleTransition};
-use crate::region::{LeaderState, RegionState, StagingPartitionInfo};
+use crate::region::{LeaderState, PromotionFence, RegionState, SplitExport, StagingPartitionInfo};
 
-/// Owns the role, active operation and staging directive of one open region.
+/// Owns the state and promotion fence of one open region. Callers perform
+/// manifest I/O outside the fence and report its result to this instance.
 #[derive(Debug)]
 pub(crate) struct RegionStateControl {
     region_id: RegionId,
     /// Role, leader mode and active operation, sampled together before a manifest update.
     state: AtomicRegionState,
+    /// Serializes lease and catchup promotion checks with their role changes.
+    pub(super) promotion_fence: Mutex<PromotionFence>,
+    /// Pauses checkpoints during a split export so staging entry need not wait for one
+    /// while writes are blocked. A Leader lease checks this flag before taking the fence to end an export.
+    pub(super) checkpoints_paused: Arc<AtomicBool>,
+    /// Time of the last unconfirmed catchup promotion in [Deadline] units, or zero.
+    /// While set, replay retains the unread part of another node's listed tails.
+    catchup_promoted_at: AtomicU64,
+    /// Local write deadline extended by Leader and StagingLeader leases.
+    leader_deadline: Deadline,
+    /// The clock of [`Self::leader_deadline`].
+    pub(super) node_lease: Arc<NodeLease>,
     /// Staged partition information. The committed metadata remains unchanged during staging.
     staging_partition_info: Mutex<Option<StagingPartitionInfo>>,
 }
 
+/// Result of applying a role grant to this instance. The engine delivers worker notifications.
+pub(crate) struct LeaseOutcome {
+    /// Whether the Leader grant passed the promotion fence.
+    /// An accepted grant may leave the region's role unchanged.
+    pub(crate) applied: bool,
+    /// Time spent waiting for the Leader lease if this grant ended the wait.
+    pub(crate) wait_duration: Option<Duration>,
+    /// The state replaced by the grant, if any.
+    pub(crate) replaced_state: Option<RegionState>,
+}
+
+/// How a new catchup relates to the promotion still awaiting its Leader lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AwaitedPromotion {
+    /// The region awaits no Leader lease.
+    NoPendingPromotion,
+    /// The catchup carries the candidate lease ID recorded by the pending promotion.
+    SameMigration,
+    /// The candidate lease ID differs or is missing. Recovery after a metasrv leader
+    /// change can assign a new ID to the same migration.
+    OtherOrUnknownMigration,
+}
+
 impl RegionStateControl {
     /// Initializes the state of a newly opened region.
-    pub(crate) fn new(region_id: RegionId, state: RegionState) -> Self {
+    pub(crate) fn new(
+        region_id: RegionId,
+        state: RegionState,
+        node_lease: Arc<NodeLease>,
+        checkpoints_paused: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             region_id,
             state: AtomicRegionState::new(state),
+            promotion_fence: Mutex::new(PromotionFence {
+                downgrade_started_at: Instant::now(),
+                staging_started_at: Instant::now(),
+                staging_session: 0,
+                split_export: None,
+                reload_pending: false,
+                catching_up: false,
+                stopped: false,
+                promotion_candidate_lease_id: None,
+            }),
+            checkpoints_paused,
+            catchup_promoted_at: AtomicU64::new(0),
+            leader_deadline: Deadline::default(),
+            node_lease,
             staging_partition_info: Mutex::new(None),
         }
     }
@@ -218,12 +277,207 @@ impl RegionStateControl {
         }
     }
 
+    /// Records the start of a downgrade and requests the Downgrading role.
+    pub(crate) fn begin_downgrade(&self) {
+        let mut fence = self.promotion_fence.lock().unwrap();
+        fence.downgrade_started_at = Instant::now();
+        self.set_role(RegionRole::DowngradingLeader);
+    }
+
+    /// Fences promotions from heartbeats sent before the worker installed this replacement.
+    /// A downgrade during reload or catchup would have updated only the old instance.
+    pub(crate) fn ignore_earlier_promotions(&self) {
+        self.promotion_fence.lock().unwrap().downgrade_started_at = Instant::now();
+    }
+
+    /// Blocks lease and catchup promotions before requesting demotion.
+    /// An in-flight staging commit resolves the role after the manifest write.
+    pub(crate) fn fence_for_reload(&self) {
+        self.promotion_fence.lock().unwrap().reload_pending = true;
+        self.set_role(RegionRole::Follower);
+    }
+
+    /// Returns whether the region is waiting for a reload after [Self::fence_for_reload].
+    pub(crate) fn is_reload_pending(&self) -> bool {
+        self.promotion_fence.lock().unwrap().reload_pending
+    }
+
+    /// Blocks lease and catchup promotions before replay cancellation.
+    pub(crate) fn mark_stopped(&self) {
+        self.promotion_fence.lock().unwrap().stopped = true;
+    }
+
+    /// Returns whether the region was stopped, so no catchup promotes it.
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.promotion_fence.lock().unwrap().stopped
+    }
+
+    /// Starts catchup unless a writable leader no longer awaits its Leader lease.
+    /// Returns `None` when skipped, otherwise [AwaitedPromotion] identifies a migration retry.
+    ///
+    /// Starting catchup demotes a writable leader and fences earlier grants. Leader leases
+    /// cannot promote the region or end its wait until the caller invokes
+    /// [Self::promote_after_catchup] or [Self::end_catchup].
+    pub(crate) fn begin_catchup(
+        &self,
+        candidate_lease_id: Option<u64>,
+    ) -> Option<AwaitedPromotion> {
+        let mut fence = self.promotion_fence.lock().unwrap();
+        let writable = self.current_state().is_normal_or_staging();
+        let awaits_leader_lease = self.awaits_leader_lease();
+        if writable && !awaits_leader_lease {
+            return None;
+        }
+        fence.catching_up = true;
+        if writable {
+            fence.downgrade_started_at = Instant::now();
+            self.set_role(RegionRole::Follower);
+        }
+        // Registration generates a random nonzero candidate lease id. A matching id signals a
+        // retry of the migration whose catchup promoted the region.
+        Some(if !awaits_leader_lease {
+            AwaitedPromotion::NoPendingPromotion
+        } else if candidate_lease_id.is_some()
+            && candidate_lease_id == fence.promotion_candidate_lease_id
+        {
+            AwaitedPromotion::SameMigration
+        } else {
+            AwaitedPromotion::OtherOrUnknownMigration
+        })
+    }
+
+    /// Ends catchup and attempts promotion, recording the candidate lease ID on success.
+    /// A stopped instance or one waiting for a reload cannot be promoted.
+    pub(crate) fn promote_after_catchup(&self, candidate_lease_id: Option<u64>) -> bool {
+        let mut fence = self.promotion_fence.lock().unwrap();
+        fence.catching_up = false;
+        let applied = self.try_promote(&fence, true).applied;
+        if applied {
+            fence.promotion_candidate_lease_id = candidate_lease_id;
+        }
+        applied
+    }
+
+    /// Ends catchup without promotion so a later Leader lease can promote the region.
+    pub(crate) fn end_catchup(&self) {
+        self.promotion_fence.lock().unwrap().catching_up = false;
+    }
+
+    /// Returns whether a catchup runs on this instance, see [Self::begin_catchup]. An instance a
+    /// catchup replaced keeps the flag set, so it is read on the registered instance.
+    pub(crate) fn is_catching_up(&self) -> bool {
+        self.promotion_fence.lock().unwrap().catching_up
+    }
+
+    /// Seeds the deadline from the node lease before the first Leader grant.
+    pub(crate) fn seed_leader_deadline(&self) {
+        self.node_lease.seed(&self.leader_deadline);
+    }
+
+    /// Extends the local write deadline without changing the role.
+    pub(crate) fn extend_leader_deadline(&self, deadline: Instant) {
+        self.leader_deadline.extend(deadline);
+    }
+
+    /// Returns the write deadline in nanoseconds since the lease epoch, or zero if unset.
+    /// The value uses the same clock as [NodeLease::now].
+    pub(crate) fn leader_deadline(&self) -> u64 {
+        self.leader_deadline.get()
+    }
+
+    /// Returns whether an upgrade can treat the region as a leader without another catchup.
+    /// Reads the role and lease wait under the same fence as catchup and lease confirmation.
+    pub(crate) fn is_confirmed_leader(&self) -> bool {
+        let _fence = self.promotion_fence.lock().unwrap();
+        self.current_state() != RegionState::Follower && !self.awaits_leader_lease()
+    }
+
+    /// Returns whether a catchup promotion still needs a qualifying lease or direct promotion.
+    /// Tail replay tracks this even when writes need no lease and [Self::is_confirmed_leader]
+    /// already returns true.
+    pub(crate) fn has_unconfirmed_catchup_promotion(&self) -> bool {
+        self.catchup_promoted_at.load(Ordering::Relaxed) != 0
+    }
+
+    /// Returns whether the region, on a node whose writes need a lease, still waits for the
+    /// Leader or StagingLeader lease that follows its catchup promotion, whatever its role is
+    /// now. Until that lease nothing confirms that it owns the region, even if the route already
+    /// points to it, so it commits nothing but replayed tails and what it commits while
+    /// downgrading, and starts no work that only such a commit could finish.
+    pub(crate) fn awaits_leader_lease(&self) -> bool {
+        self.node_lease.is_enabled() && self.has_unconfirmed_catchup_promotion()
+    }
+
+    /// Returns whether the region holds a current Leader lease or does not require one.
+    pub(crate) fn has_valid_leader_lease(&self) -> bool {
+        !self.node_lease.is_enabled() || !self.must_verify_commit()
+    }
+
+    /// Returns whether the region's Leader deadline has passed. No deadline counts as passed.
+    pub(crate) fn is_leader_lease_expired(&self) -> bool {
+        self.node_lease.now() >= self.leader_deadline.get()
+    }
+
+    /// Returns whether a commit, once written, checks that no checkpoint covers its version: a
+    /// region past its Leader deadline may no longer hold the region, and one that [awaits its
+    /// Leader lease](Self::awaits_leader_lease) may not hold it yet, so either may have written a
+    /// version name that checkpoint cleanup freed.
+    pub(crate) fn must_verify_commit(&self) -> bool {
+        self.is_leader_lease_expired() || self.awaits_leader_lease()
+    }
+
+    /// Fails a manifest commit of a region that [awaits its Leader lease](Self::awaits_leader_lease),
+    /// unless the region is downgrading: a downgrade is asked only of the leader in the route.
+    /// A commit calls it under the manifest lock before it sends anything; a request that would
+    /// flush first calls it before it schedules the flush, and an index build before it starts.
+    /// It reads atomics only.
+    pub(crate) fn ensure_leader_lease_or_downgrading(&self) -> Result<()> {
+        ensure!(
+            !self.is_commit_blocked_by_lease_wait(),
+            RegionLeaseNotReceivedSnafu {
+                region_id: self.region_id
+            }
+        );
+        Ok(())
+    }
+
+    /// Returns whether [Self::ensure_leader_lease_or_downgrading] fails.
+    pub(crate) fn is_commit_blocked_by_lease_wait(&self) -> bool {
+        self.awaits_leader_lease()
+            && self.current_state() != RegionState::Leader(LeaderState::DOWNGRADING)
+    }
+
     /// Writes a role state directly for tests, bypassing the CAS transition table.
     #[cfg(test)]
     pub(crate) fn store_state_for_test(&self, state: RegionState) {
         self.state.store(state);
     }
 
+    /// Simulates the interval between blocking promotions and requesting a demotion.
+    #[cfg(test)]
+    pub(crate) fn set_reload_pending_for_test(&self) {
+        self.promotion_fence.lock().unwrap().reload_pending = true;
+    }
+
+    /// Makes the region wait for its Leader lease as a catchup on a node whose writes need a lease
+    /// does, without a catchup: it keeps the memtable and enables the node lease the engine
+    /// shares.
+    #[cfg(test)]
+    pub(crate) fn start_leader_lease_wait_for_test(&self, candidate_lease_id: Option<u64>) {
+        self.node_lease.enable();
+        self.leader_deadline
+            .extend(Instant::now() + Duration::from_secs(60));
+        assert!(self.promote_after_catchup(candidate_lease_id));
+        assert!(self.awaits_leader_lease());
+    }
+
+    /// Simulates the Leader lease that ends a wait without notifying the worker.
+    #[cfg(test)]
+    pub(crate) fn end_leader_lease_wait_for_test(&self) -> Option<Duration> {
+        self.record_leader_lease(Instant::now())
+    }
+
+    /// Changes the state only if the region still has the expected leader state.
     pub(super) fn compare_exchange_state(
         &self,
         expect: LeaderState,
@@ -257,6 +511,140 @@ impl RegionStateControl {
     fn lock_staging_partition_info(&self) -> MutexGuard<'_, Option<StagingPartitionInfo>> {
         self.staging_partition_info.lock().unwrap()
     }
+
+    /// A grant predating a downgrade or staging entry, or received during catchup,
+    /// cannot promote the region or end its wait.
+    pub(crate) fn apply_leader_lease(&self, sent_at: Instant) -> LeaseOutcome {
+        // A heartbeat sent before the export started says nothing about it.
+        if self.end_split_export(|export| sent_at >= export.started_at) {
+            info!(
+                "Ended the abandoned split export of region {}",
+                self.region_id
+            );
+        }
+        // After the export check, a normal leader with no outstanding promotion can return.
+        // Other grants must serialize with catchup demotion or a staging transition.
+        if self.current_state() == RegionState::Leader(LeaderState::NORMAL)
+            && !self.has_unconfirmed_catchup_promotion()
+        {
+            return LeaseOutcome {
+                applied: true,
+                wait_duration: None,
+                replaced_state: None,
+            };
+        }
+        let fence = self.promotion_fence.lock().unwrap();
+        if sent_at < fence.downgrade_started_at
+            || sent_at < fence.staging_started_at
+            || fence.catching_up
+        {
+            return LeaseOutcome {
+                applied: false,
+                wait_duration: None,
+                replaced_state: None,
+            };
+        }
+        let wait_duration = self.record_leader_lease(sent_at);
+        let promotion = self.try_promote(&fence, false);
+        LeaseOutcome {
+            applied: promotion.applied,
+            wait_duration,
+            replaced_state: promotion.replaced_state,
+        }
+    }
+
+    /// Records a StagingLeader lease as [Self::record_leader_lease] does, unless a catchup runs on
+    /// the region.
+    pub(crate) fn record_staging_leader_lease(&self, sent_at: Instant) -> Option<Duration> {
+        let fence = self.promotion_fence.lock().unwrap();
+        if fence.catching_up {
+            return None;
+        }
+        self.record_leader_lease(sent_at)
+    }
+
+    /// Records a Leader lease for a heartbeat sent at `sent_at`. A StagingLeader lease also
+    /// counts on a node whose writes require a lease. A direct promotion uses the current time.
+    ///
+    /// A heartbeat sent before the last catchup promotion cannot confirm it. Only the lease
+    /// that ends a [wait](Self::awaits_leader_lease) returns its duration.
+    pub(crate) fn record_leader_lease(&self, sent_at: Instant) -> Option<Duration> {
+        let promoted_at = self.catchup_promoted_at.load(Ordering::Relaxed);
+        if promoted_at == 0 || lease_nanos(sent_at) < promoted_at {
+            return None;
+        }
+        self.end_leader_lease_wait(promoted_at)
+    }
+
+    /// Ends the wait of the catchup promotion at `promoted_at` if no other lease ended it since
+    /// it was read, and returns what [Self::record_leader_lease] returns for the lease that ends it.
+    fn end_leader_lease_wait(&self, promoted_at: u64) -> Option<Duration> {
+        self.catchup_promoted_at
+            .compare_exchange(promoted_at, 0, Ordering::Relaxed, Ordering::Relaxed)
+            .ok()?;
+        self.node_lease
+            .is_enabled()
+            .then(|| Duration::from_nanos(lease_nanos(Instant::now()).saturating_sub(promoted_at)))
+    }
+
+    /// Demotes the region to a follower for a lease the metasrv granted to it as the candidate of
+    /// a migration, unless the region [awaits its Leader lease](Self::awaits_leader_lease) (a
+    /// catchup of the migration promoted it, and the route switch that follows grants that lease;
+    /// after a rollback, the lease may belong to the next migration, whose catchup carries its
+    /// own candidate lease id, see [Self::begin_catchup]). Returns the state this call replaced,
+    /// None if it left the state unchanged.
+    ///
+    /// It holds the lock of [Self::promote_after_catchup], so a promotion is either seen or
+    /// happens after the demotion.
+    pub(crate) fn demote_candidate(&self) -> Option<RegionState> {
+        let _fence = self.promotion_fence.lock().unwrap();
+        if self.awaits_leader_lease() {
+            return None;
+        }
+        self.set_role(RegionRole::Follower)
+    }
+
+    /// Attempts promotion under the caller-held fence unless this instance is stopped or
+    /// waiting for a reload.
+    fn try_promote(&self, fence: &PromotionFence, by_catchup: bool) -> PromotionOutcome {
+        if fence.reload_pending || fence.stopped {
+            return PromotionOutcome {
+                applied: false,
+                replaced_state: None,
+            };
+        }
+        if by_catchup {
+            // Before the role, so a lease that finds the region writable compares with it.
+            self.catchup_promoted_at
+                .store(lease_nanos(Instant::now()).max(1), Ordering::Relaxed);
+        }
+        PromotionOutcome {
+            applied: true,
+            replaced_state: self.set_role(RegionRole::Leader),
+        }
+    }
+
+    /// Ends the current split export if `matches`: compaction and checkpoints may run again.
+    pub(super) fn end_split_export(&self, matches: impl FnOnce(&Arc<SplitExport>) -> bool) -> bool {
+        if !self.checkpoints_paused.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut fence = self.promotion_fence.lock().unwrap();
+        let ended = fence.split_export.take_if(|(export, _)| matches(export));
+        if ended.is_some() {
+            self.checkpoints_paused.store(false, Ordering::Release);
+        }
+        drop(fence);
+        ended.is_some()
+    }
+}
+
+/// Result of a promotion attempt under the fence.
+struct PromotionOutcome {
+    /// Whether the promotion passed the fence, even if the role was unchanged.
+    applied: bool,
+    /// The state the promotion replaced, as [RegionStateControl::set_role] returns it.
+    replaced_state: Option<RegionState>,
 }
 
 #[cfg(test)]
@@ -395,6 +783,166 @@ mod tests {
         RegionStateControl::new(
             RegionId::new(1024, 0),
             RegionState::Leader(LeaderState::NORMAL),
+            Arc::new(NodeLease::default()),
+            Default::default(),
         )
+    }
+
+    #[test]
+    fn test_normal_leader_fast_path_skips_promotion_fence() {
+        let state_control = Arc::new(normal_leader());
+        let _promotion_fence = state_control.promotion_fence.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let lease_recipient = state_control.clone();
+        std::thread::spawn(move || {
+            let sent_at = Instant::now();
+            tx.send(lease_recipient.apply_leader_lease(sent_at).applied)
+                .unwrap();
+        });
+        assert!(rx.recv_timeout(Duration::from_secs(10)).unwrap());
+    }
+
+    /// Makes the test region a writable leader that awaits its Leader lease.
+    fn start_leader_lease_wait(state_control: &RegionStateControl) {
+        state_control.set_role(RegionRole::Follower);
+        state_control.start_leader_lease_wait_for_test(None);
+        assert!(state_control.current_state().is_normal_or_staging());
+        assert!(state_control.awaits_leader_lease());
+    }
+
+    /// Runs `f` on another thread while this thread holds the fence lock, checks that `f` waits
+    /// for the lock, then runs `under_lock` before it releases the lock and returns what `f` returns.
+    fn run_blocked_on_fence<T: Send + 'static>(
+        state_control: &Arc<RegionStateControl>,
+        f: impl FnOnce(&RegionStateControl) -> T + Send + 'static,
+        under_lock: impl FnOnce(&mut PromotionFence),
+    ) -> T {
+        let mut fence = state_control.promotion_fence.lock().unwrap();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let blocked = state_control.clone();
+        std::thread::spawn(move || {
+            ready_tx.send(()).unwrap();
+            tx.send(f(&blocked)).unwrap();
+        });
+        ready_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+        under_lock(&mut fence);
+        drop(fence);
+        rx.recv_timeout(Duration::from_secs(10)).unwrap()
+    }
+
+    /// A Leader lease of a writable leader that awaits it takes the fence lock, so it cannot end
+    /// the wait between a catchup's flag and its demotion.
+    #[test]
+    fn test_pending_leader_lease_waits_for_catchup_demotion() {
+        let state_control = Arc::new(normal_leader());
+        start_leader_lease_wait(&state_control);
+        let sent_at = Instant::now();
+        let outcome = run_blocked_on_fence(
+            &state_control,
+            move |state_control| state_control.apply_leader_lease(sent_at),
+            // What a catchup does under the lock.
+            |fence| {
+                fence.catching_up = true;
+                state_control.set_role(RegionRole::Follower);
+            },
+        );
+        assert!(!outcome.applied);
+        assert!(outcome.wait_duration.is_none());
+        assert!(state_control.awaits_leader_lease());
+    }
+
+    /// A candidate lease reads the wait for a Leader lease under the fence lock, so it does not
+    /// demote a region that a catchup promotes meanwhile.
+    #[test]
+    fn test_candidate_demotion_sees_catchup_promotion_under_fence() {
+        let state_control = Arc::new(normal_leader());
+        state_control.node_lease.enable();
+        // A writable leader, so a demotion that misses the fence returns Some and fails below.
+        assert!(state_control.current_state().is_normal_or_staging());
+        assert!(!state_control.awaits_leader_lease());
+        let replaced_state = run_blocked_on_fence(
+            &state_control,
+            RegionStateControl::demote_candidate,
+            // What a catchup's promotion does under the lock.
+            |fence| assert!(state_control.try_promote(fence, true).applied),
+        );
+        assert_eq!(None, replaced_state);
+        assert!(state_control.awaits_leader_lease());
+        assert_eq!(
+            state_control.current_state(),
+            RegionState::Leader(LeaderState::NORMAL)
+        );
+    }
+
+    /// The readiness of an upgrade reads the role and the wait for a Leader lease under the fence
+    /// lock, so it sees a change of both made under that lock as a whole.
+    #[test]
+    fn test_confirmed_leader_read_waits_for_fence_lock() {
+        let state_control = Arc::new(normal_leader());
+        start_leader_lease_wait(&state_control);
+        // A lease ends the wait under the lock; a read made before it would answer false.
+        let confirmed = run_blocked_on_fence(
+            &state_control,
+            RegionStateControl::is_confirmed_leader,
+            |_| {
+                state_control
+                    .catchup_promoted_at
+                    .store(0, Ordering::Relaxed)
+            },
+        );
+        assert!(confirmed);
+    }
+
+    #[test]
+    fn test_awaiting_leader_lease_requires_verification() {
+        let state_control = normal_leader();
+        state_control.node_lease.enable();
+        state_control
+            .leader_deadline
+            .extend(Instant::now() + Duration::from_secs(60));
+        assert!(!state_control.must_verify_commit());
+
+        state_control.set_role(RegionRole::Follower);
+        assert!(state_control.promote_after_catchup(None));
+        assert!(state_control.must_verify_commit());
+
+        std::thread::sleep(Duration::from_millis(1));
+        state_control.record_leader_lease(Instant::now());
+        assert!(!state_control.must_verify_commit());
+    }
+
+    #[test]
+    fn test_earlier_heartbeat_cannot_confirm_catchup_promotion() {
+        let state_control = normal_leader();
+        let sent_before = Instant::now();
+        state_control.set_role(RegionRole::Follower);
+        std::thread::sleep(Duration::from_millis(1));
+        assert!(state_control.promote_after_catchup(None));
+
+        assert!(state_control.apply_leader_lease(sent_before).applied);
+        assert!(state_control.has_unconfirmed_catchup_promotion());
+        // This node requires confirmation for tail replay only.
+        assert!(!state_control.awaits_leader_lease());
+        assert!(state_control.is_confirmed_leader());
+        let sent_after = Instant::now();
+        assert!(state_control.apply_leader_lease(sent_after).applied);
+        assert!(!state_control.has_unconfirmed_catchup_promotion());
+    }
+
+    /// Of the leases that apply together, only the one that ends the wait reports it.
+    #[test]
+    fn test_lease_wait_duration_is_reported_once() {
+        let state_control = normal_leader();
+        state_control.start_leader_lease_wait_for_test(None);
+        // Two leases that read the same wait before either ends it.
+        let promoted_at = state_control.catchup_promoted_at.load(Ordering::Relaxed);
+
+        assert!(state_control.end_leader_lease_wait(promoted_at).is_some());
+        assert!(state_control.end_leader_lease_wait(promoted_at).is_none());
+        assert!(!state_control.awaits_leader_lease());
+        // A lease that reads the wait after it ended.
+        assert!(state_control.record_leader_lease(Instant::now()).is_none());
     }
 }

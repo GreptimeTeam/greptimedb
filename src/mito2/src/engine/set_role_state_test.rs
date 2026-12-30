@@ -1737,7 +1737,7 @@ async fn test_abandoned_downgrade_is_checked_under_the_manifest_lock() {
     // rollback, may arrive only after the change is dropped.
     let (region_id, before_pickup) = (region.region_id, Instant::now());
     tick_past(before_pickup);
-    region.manifest_ctx.begin_downgrade();
+    region.state_control().begin_downgrade();
     let after_pickup = Instant::now();
     tick_past(after_pickup);
     let mut under_lock = None;

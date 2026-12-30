@@ -192,10 +192,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             }));
         if !version.memtables.is_empty() && !live_add {
             // A region that awaits its Leader lease cannot commit the flush.
-            if let Err(e) = region
-                .manifest_ctx
-                .ensure_leader_lease_or_downgrading(region_id)
-            {
+            if let Err(e) = region.state_control().ensure_leader_lease_or_downgrading() {
                 sender.send(Err(e));
                 return;
             }

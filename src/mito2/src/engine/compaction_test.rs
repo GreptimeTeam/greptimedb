@@ -2315,7 +2315,7 @@ async fn test_remote_manifest_failure_fences_only_ambiguous_writes(
         .await
         .unwrap_err();
     assert!(stale.may_have_persisted_manifest_update());
-    assert!(!manifest.is_reload_pending());
+    assert!(!manifest.state_control.is_reload_pending());
 
     armed.store(true, Ordering::SeqCst);
     let error = manifest
@@ -2324,7 +2324,7 @@ async fn test_remote_manifest_failure_fences_only_ambiguous_writes(
         .unwrap_err();
     let ambiguous = matches!(failure, ManifestWriteFailure::AfterWrite);
     assert_eq!(ambiguous, error.may_have_persisted_manifest_update());
-    assert_eq!(ambiguous, manifest.is_reload_pending());
+    assert_eq!(ambiguous, manifest.state_control.is_reload_pending());
     let store = {
         let manager = manifest.manifest_manager.read().await;
         assert!(!manager.is_conditional_publication());

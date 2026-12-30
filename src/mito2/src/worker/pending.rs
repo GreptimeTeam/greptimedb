@@ -720,7 +720,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             let dropping = front.is_drop();
             let region = self.regions.get_region(region_id);
             if let Some(region) = &region {
-                if region.manifest_ctx.is_reload_pending() {
+                if region.state_control().is_reload_pending() {
                     if region.is_follower() {
                         self.retire_fenced_requests(region_id).await;
                     }

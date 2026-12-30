@@ -217,12 +217,15 @@ impl<S: LogStore> TailReplayTask<S> {
                 return Err(e);
             }
         };
-        let lease_received = self.region.manifest_ctx.leader_lease_received();
+        let unconfirmed_promotion = self
+            .region
+            .state_control()
+            .has_unconfirmed_catchup_promotion();
         let remaining = tails
             .iter()
             .zip(&last_entry_ids)
             .filter_map(|(tail, last_entry_id)| {
-                self.remaining_tail(tail, *last_entry_id, lease_received)
+                self.remaining_tail(tail, *last_entry_id, unconfirmed_promotion)
             })
             .collect::<Vec<_>>();
         if !files.samples.is_empty() || remaining != tails {
@@ -270,9 +273,9 @@ impl<S: LogStore> TailReplayTask<S> {
         &self,
         tail: &PendingTail,
         last_entry_id: Option<EntryId>,
-        lease_received: bool,
+        unconfirmed_promotion: bool,
     ) -> Option<PendingTail> {
-        if lease_received
+        if !unconfirmed_promotion
             || tail.upto_kind == UptoKind::Reported
             || Some(tail.node_id) == self.node_id
         {
@@ -420,7 +423,11 @@ impl<S: LogStore> TailReplayTask<S> {
         );
         while self.region.can_replay_tails() {
             self.listener.on_tail_lease_check(region_id);
-            if self.region.manifest_ctx.leader_lease_received() {
+            if !self
+                .region
+                .state_control()
+                .has_unconfirmed_catchup_promotion()
+            {
                 return true;
             }
             if !self.sleep(LEASE_CHECK_INTERVAL).await {

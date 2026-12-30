@@ -781,8 +781,8 @@ fn end_split_with_lease(engine: &MitoEngine) {
     engine
         .get_region(SPLIT_SOURCE)
         .unwrap()
-        .manifest_ctx
-        .promote_unless_downgrade_started_after(Instant::now(), SPLIT_SOURCE);
+        .state_control()
+        .apply_leader_lease(Instant::now());
 }
 
 /// Every target stages its own manifest, so that dropping the target also removes it.
@@ -1199,9 +1199,7 @@ async fn test_split_that_ended_fails_running_delta(#[case] expired: bool) {
         if expired {
             engine.freeze_lease_clock(deadline);
         } else {
-            region
-                .manifest_ctx
-                .promote_unless_downgrade_started_after(sent, SPLIT_SOURCE);
+            region.state_control().apply_leader_lease(sent);
         }
         blocker.release();
     });

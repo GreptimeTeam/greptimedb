@@ -1183,7 +1183,7 @@ impl SeriesIndexTask {
                 version.options.sst_format == Some(FormatType::Narthex)
                     && !version.has_pending_tails()
                     && region.can_run_series_index_maintenance()
-                    && !region.manifest_ctx.awaits_leader_lease()
+                    && !region.state_control().awaits_leader_lease()
             };
             if !eligible {
                 self.planned.remove(&region_id);
@@ -1857,7 +1857,7 @@ impl SeriesIndexTask {
                 version.options.sst_format == Some(FormatType::Narthex)
                     && !version.has_pending_tails()
                     && region.can_run_series_index_maintenance()
-                    && !region.manifest_ctx.awaits_leader_lease()
+                    && !region.state_control().awaits_leader_lease()
             };
             if !eligible {
                 continue;
@@ -2939,8 +2939,10 @@ mod tests {
         });
         let mut task = test_series_index_task(resources, receiver, Duration::from_secs(60));
 
-        region.manifest_ctx.start_leader_lease_wait_for_test(None);
-        assert!(region.manifest_ctx.awaits_leader_lease());
+        region
+            .state_control()
+            .start_leader_lease_wait_for_test(None);
+        assert!(region.state_control().awaits_leader_lease());
         task.planned.entry(region_id).or_default();
         task.enqueue_ready(region_id, MaintenanceTrigger::Periodic);
         task.try_schedule_ready(None);
@@ -2948,10 +2950,8 @@ mod tests {
         assert!(task.planned.is_empty());
         assert!(task.drivers.is_empty());
 
-        region
-            .manifest_ctx
-            .record_leader_lease(std::time::Instant::now());
-        assert!(!region.manifest_ctx.awaits_leader_lease());
+        region.state_control().end_leader_lease_wait_for_test();
+        assert!(!region.state_control().awaits_leader_lease());
         task.enqueue_ready(region_id, MaintenanceTrigger::Periodic);
         task.try_schedule_ready(None);
         let completion = tokio::time::timeout(Duration::from_secs(10), task.drivers.next())

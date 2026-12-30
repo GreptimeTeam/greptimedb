@@ -260,7 +260,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 
             // A region that awaits its Leader lease cannot commit a flush yet, so it rejects the
             // writes it would stall, from its write buffer on: only the lease would release them.
-            if region.manifest_ctx.awaits_leader_lease() {
+            if region.state_control().awaits_leader_lease() {
                 if status.should_stall || status.should_reject {
                     pressure.rejected_region_ids.insert(region_id);
                 }
@@ -418,7 +418,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 
         // A staging region must keep its WAL until staging ends, and a region that awaits its
         // Leader lease cannot commit a flush before it is downgraded, so they flush nothing.
-        if region.is_staging() || region.manifest_ctx.refuses_commits_awaiting_leader_lease() {
+        if region.is_staging() || region.state_control().is_commit_blocked_by_lease_wait() {
             sender.send(match request.reason {
                 // These only ask to advance the flushed position, which can wait.
                 Some(RegionFlushReason::RegionMigration | RegionFlushReason::RemoteWalPrune) => {
