@@ -960,6 +960,9 @@ mod tests {
             .expect("the empty catalog should make the flush fail");
         assert_eq!(result.affected_rows, 0);
         assert_eq!(err.status_code(), StatusCode::TableNotFound);
-        assert_eq!(err.output_msg(), "Physical table not found");
+        assert_eq!(
+            err.output_msg(),
+            "Cannot find requested table: greptime.public.greptime_physical_table"
+        );
     }
 }
