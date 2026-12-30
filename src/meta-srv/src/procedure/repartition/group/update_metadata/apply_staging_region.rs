@@ -217,7 +217,7 @@ mod tests {
         let group_id = Uuid::new_v4();
         let table_id = 1024;
         let default_region_id = RegionId::new(table_id, 1);
-        let region_routes = vec![
+        let mut region_routes = vec![
             RegionRoute {
                 region: Region {
                     id: default_region_id,
@@ -237,6 +237,7 @@ mod tests {
                 ..Default::default()
             },
         ];
+        region_routes[1].set_ignore_all_writes();
         let source_region = SourceRegionDescriptor::Default {
             region_id: default_region_id,
         };
@@ -272,6 +273,7 @@ mod tests {
             range_expr("x", 10, 20).as_json_str().unwrap()
         );
         assert!(new_region_routes[1].is_leader_staging());
+        assert!(!new_region_routes[1].is_ignore_all_writes());
     }
 
     #[test]

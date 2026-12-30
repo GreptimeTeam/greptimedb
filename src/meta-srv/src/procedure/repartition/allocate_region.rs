@@ -329,16 +329,19 @@ impl AllocateRegion {
 
     fn generate_region_routes(
         region_routes: &[RegionRoute],
-        new_allocated_region_ids: &[RegionRoute],
+        allocated_routes: &[RegionRoute],
     ) -> Vec<RegionRoute> {
         let region_ids = region_routes
             .iter()
             .map(|r| r.region.id)
             .collect::<HashSet<_>>();
         let mut new_region_routes = region_routes.to_vec();
-        for new_allocated_region_id in new_allocated_region_ids {
-            if !region_ids.contains(&new_allocated_region_id.region.id) {
-                new_region_routes.push(new_allocated_region_id.clone());
+        for route in allocated_routes {
+            if !region_ids.contains(&route.region.id) {
+                // ApplyStaging enables the target when it replaces the source bounds.
+                let mut target = route.clone();
+                target.set_ignore_all_writes();
+                new_region_routes.push(target);
             }
         }
         new_region_routes
@@ -1075,14 +1078,20 @@ mod tests {
         let regions = current_parent_region_routes(&ctx)
             .await
             .into_iter()
-            .map(|route| (route.region.id, route.ownership))
+            .map(|route| {
+                (
+                    route.region.id,
+                    route.ownership,
+                    route.is_ignore_all_writes(),
+                )
+            })
             .collect::<Vec<_>>();
         assert_eq!(
             regions,
             vec![
-                (RegionId::new(table_id, 1), ownership),
-                (RegionId::new(table_id, 2), None),
-                (RegionId::new(table_id, 3), None),
+                (RegionId::new(table_id, 1), ownership, false),
+                (RegionId::new(table_id, 2), None, false),
+                (RegionId::new(table_id, 3), None, true),
             ]
         );
     }
