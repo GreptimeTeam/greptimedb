@@ -17,6 +17,7 @@ use std::hint::black_box;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::Json;
 use axum::response::IntoResponse;
 use common_query::Output;
 use common_recordbatch::{RecordBatch, RecordBatches};
@@ -223,24 +224,12 @@ fn bench_prometheus_into_response(c: &mut Criterion) {
                 BatchSize::PerIteration,
             );
         });
-        // The fixture is a success response with empty metrics and no status
-        // override, so the derived body and JSON response tuple are equivalent.
-        group.bench_function(format!("serde_to_vec/{shape}"), |b| {
+        // Control arm: the same value through the `axum::Json` response path
+        // this replaces.
+        group.bench_function(format!("axum_json/{shape}"), |b| {
             b.iter_batched(
                 || matrix_response(shape),
-                |response| {
-                    let body = serde_json::to_vec(&response).unwrap();
-                    black_box(
-                        (
-                            [(
-                                axum::http::header::CONTENT_TYPE,
-                                axum::http::HeaderValue::from_static("application/json"),
-                            )],
-                            body,
-                        )
-                            .into_response(),
-                    )
-                },
+                |response| black_box(Json(response).into_response()),
                 BatchSize::PerIteration,
             );
         });
