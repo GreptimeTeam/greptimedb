@@ -563,7 +563,7 @@ impl BloomFilterIndexer {
             return false;
         }
         let start = builder.consume_prefix(row_count);
-        (start..row_count).all(|row| builder.push_row(root, row).is_some())
+        start == row_count || builder.push_rows(root, start..row_count).is_some()
     }
 
     /// Gives up one path-set column: dropping the builder leaves no blob to publish for it.

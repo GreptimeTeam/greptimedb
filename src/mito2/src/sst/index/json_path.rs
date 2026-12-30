@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod scan;
+
 use arrow_schema::DataType;
 use common_base::range_read::RangeReader;
 use common_query::json_get::{self, JsonPathSegment};
@@ -21,7 +23,9 @@ use datatypes::arrow::array::{Array, BinaryArray, BinaryViewArray, LargeBinaryAr
 use datatypes::data_type::DataType as _;
 use datatypes::extension::json::JSON2_REMAINDER_FIELD_NAME;
 use index::json_path::{AbandonReason, Builder, Directory, Edge};
-use parquet::variant::{Variant, VariantType};
+#[cfg(test)]
+use parquet::variant::Variant;
+use parquet::variant::VariantType;
 use puffin::puffin_manager::{PuffinManager, PuffinReader};
 #[cfg(test)]
 use std::collections::HashSet;
@@ -179,39 +183,39 @@ impl PathIndexBuilder {
         consumed
     }
 
-    /// Registers the paths of one row and advances the row count, which keeps the segment
-    /// numbers of empty, object-free and null rows.
-    ///
-    /// `None` means the row is unknown or the budget is spent: the caller must then give up
-    /// the whole column, because none of its absent paths is provable any more.
-    pub(crate) fn push_row(&mut self, root: &StructArray, row: usize) -> Option<()> {
-        if row >= root.len() {
+    /// Resolve Arrow columns once per batch. A row without a key still advances
+    /// the segment position. Unknown structure invalidates the entire column.
+    pub(crate) fn push_rows(
+        &mut self,
+        root: &StructArray,
+        rows: std::ops::Range<usize>,
+    ) -> Option<()> {
+        if rows.end > root.len() {
             return None;
         }
-        // The writer produced these bytes, but parquet-variant 59.2 panics on a truncated or
-        // shredded remainder even while reading the root and the value header: its only
-        // fallible parsing validates the whole value recursively. Unwind the shallow walk
-        // instead of revalidating every row; this is not a guard against stack exhaustion.
-        let registered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let remainder = remainder_root(root)?;
-            if root.is_null(row) || remainder.is_null(row) {
-                return Some(());
+        let remainder = remainder_root(root)?;
+        let metadata = remainder.column_by_name("metadata")?.as_ref();
+        let value = remainder.column_by_name("value")?.as_ref();
+        let mut cache = EdgeCache([None; EDGE_CACHE_SLOTS]);
+        let mut dictionaries = scan::MetadataCache::default();
+        for row in rows {
+            if !root.is_null(row) && !remainder.is_null(row) {
+                scan::scan(
+                    binary_value(metadata, row)?,
+                    binary_value(value, row)?,
+                    &mut self.builder,
+                    &mut cache,
+                    &mut dictionaries,
+                )?;
             }
-            let metadata = binary_value(remainder.column_by_name("metadata")?.as_ref(), row)?;
-            let value = binary_value(remainder.column_by_name("value")?.as_ref(), row)?;
-            if metadata.is_empty() || value.is_empty() {
-                return None;
-            }
-            let value = Variant::new(metadata, value);
-            if !matches!(&value, Variant::Object(_)) {
-                return None;
-            }
-            let mut visits = 0;
-            register_value(value, 0, 0, &mut visits, &mut self.builder)
-        }))
-        .ok()?;
-        registered?;
-        self.builder.finish_row().then_some(())
+            self.builder.finish_row().then_some(())?;
+        }
+        Some(())
+    }
+
+    #[cfg(test)]
+    fn push_row(&mut self, root: &StructArray, row: usize) -> Option<()> {
+        self.push_rows(root, row..row.checked_add(1)?)
     }
 
     /// Returns the serialized index. Without it the caller writes no blob and publishes
@@ -248,41 +252,60 @@ impl PathIndexBuilder {
     }
 }
 
-/// Registers the object keys and array elements below `node` as the walk reaches them, so a
-/// row never builds a full path.
-fn register_value(
-    value: Variant<'_, '_>,
+const EDGE_CACHE_BITS: u32 = 6;
+const EDGE_CACHE_SLOTS: usize = 1 << EDGE_CACHE_BITS;
+
+/// Direct-mapped hints for edges already registered in this batch. Dictionary
+/// ids are local to a Variant and only select a slot: the name, parent and
+/// segment must all match before we can skip registration.
+struct EdgeCache<'a>([Option<SeenEdge<'a>>; EDGE_CACHE_SLOTS]);
+
+#[derive(Clone, Copy)]
+struct SeenEdge<'a> {
+    name: &'a str,
+    parent: u32,
+    segment: u32,
     node: u32,
-    depth: usize,
-    visits: &mut usize,
-    builder: &mut Builder,
-) -> Option<()> {
-    if depth > MAX_PATH_DEPTH {
-        return None;
-    }
-    *visits = visits.checked_add(1)?;
-    if *visits > MAX_ROW_VISITS {
-        return None;
-    }
-    match value {
-        Variant::Object(object) => {
-            for (name, child) in object.iter() {
-                let child_node = builder.child(node, Edge::Field(name))?;
-                register_value(child, child_node, depth + 1, visits, builder)?;
-            }
+}
+
+impl<'a> EdgeCache<'a> {
+    fn field(
+        &mut self,
+        builder: &mut Builder,
+        parent: u32,
+        id: usize,
+        name: &'a str,
+    ) -> Option<u32> {
+        let segment = builder.current_segment()?;
+        let slot = &mut self.0[edge_slot(parent, id)];
+        if let Some(hit) = slot
+            && hit.parent == parent
+            && hit.segment == segment
+            && hit.name == name
+        {
+            return Some(hit.node);
         }
-        Variant::List(list) => {
-            if list.is_empty() {
-                return Some(());
-            }
-            let element = builder.child(node, Edge::ArrayElement)?;
-            for child in list.iter() {
-                register_value(child, element, depth + 1, visits, builder)?;
-            }
-        }
-        _ => {}
+        let node = builder.child(parent, Edge::Field(name))?;
+        *slot = Some(SeenEdge {
+            name,
+            parent,
+            segment,
+            node,
+        });
+        Some(node)
     }
-    Some(())
+}
+
+/// Selects the [`EdgeCache`] slot of one field edge.
+///
+/// Dictionary ids and parent node ids both start at zero and grow sequentially,
+/// so `id ^ parent` maps common pairs such as the root's second field and the
+/// first field of node one to the same slot. Hashing the two halves together
+/// disperses them; the cache still verifies the full key on every hit.
+fn edge_slot(parent: u32, id: usize) -> usize {
+    let key = (u64::from(parent) << 32) | u64::from(id as u32);
+    let mixed = key.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (mixed >> (64 - EDGE_CACHE_BITS)) as usize
 }
 
 /// The encoded-term reference the tests compare a written blob against; the writer
@@ -590,7 +613,7 @@ mod tests {
         StructArray::new(vec![field].into(), vec![Arc::new(variant)], None)
     }
 
-    fn root_from_parts(metadata: &[u8], value: &[u8]) -> StructArray {
+    fn root_from_rows(rows: &[(&[u8], &[u8])]) -> StructArray {
         let fields = arrow_schema::Fields::from(vec![
             Arc::new(arrow_schema::Field::new(
                 "metadata",
@@ -603,11 +626,18 @@ mod tests {
                 false,
             )),
         ]);
+        let metadata: Vec<Option<&[u8]>> =
+            rows.iter().map(|(metadata, _)| Some(*metadata)).collect();
+        let value: Vec<Option<&[u8]>> = rows.iter().map(|(_, value)| Some(*value)).collect();
         let columns: Vec<ArrayRef> = vec![
-            Arc::new(BinaryViewArray::from(vec![Some(metadata)])),
-            Arc::new(BinaryViewArray::from(vec![Some(value)])),
+            Arc::new(BinaryViewArray::from(metadata)),
+            Arc::new(BinaryViewArray::from(value)),
         ];
         root_from_variant(StructArray::new(fields, columns, None))
+    }
+
+    fn root_from_parts(metadata: &[u8], value: &[u8]) -> StructArray {
+        root_from_rows(&[(metadata, value)])
     }
 
     fn get(path: &str) -> Expr {
@@ -863,7 +893,169 @@ mod tests {
             root_from_parts(&[0x01, 0x01, 0x00, 0x01, b'a'], &value)
         };
         assert_eq!(row_terms(&chain(3), 0), Some(terms(&["a", "a.a", "a.a.a"])));
-        assert_eq!(row_terms(&chain(100_000), 0), None);
+        let deep = chain(100_000);
+        assert_eq!(row_terms(&deep, 0), None);
+        assert!(
+            PathIndexBuilder::new(3, 1, None)
+                .unwrap()
+                .push_row(&deep, 0)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn structural_scan_matches_variant_walk_for_wide_objects_and_lists() {
+        use index::json_path::Edge::{ArrayElement, Field};
+
+        // Cross the one-byte element count, field id and offset boundaries.
+        let fields = (0..300)
+            .rev()
+            .map(|i| format!(r#""field{i}":{{"leaf":[null,true,1.5]}}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let list = (0..300)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let json = format!(
+            r#"{{{fields},"list":[{list},{{"tail":"{}"}}]}}"#,
+            "x".repeat(1024)
+        );
+        let data = root(vec![Some(&json)], None);
+        let expected = row_terms(&data, 0).unwrap();
+        let mut builder = PathIndexBuilder::new(3, 1, None).unwrap();
+        builder.push_rows(&data, 0..1).unwrap();
+        let blob = builder.finish().unwrap();
+        let directory = Directory::parse(&blob, 3, 1).unwrap();
+        let check = |edges: &[Edge<'_>]| {
+            let mut key = Vec::new();
+            for edge in edges {
+                match edge {
+                    Field(name) => append_key(&mut key, name).unwrap(),
+                    ArrayElement => append_array(&mut key).unwrap(),
+                }
+            }
+            assert_eq!(
+                expected.contains(&key),
+                !directory.lookup(edges).unwrap().is_empty()
+            );
+        };
+        for i in 0..=300 {
+            let name = format!("field{i}");
+            check(&[Field(&name)]);
+            check(&[Field(&name), Field("leaf"), ArrayElement]);
+        }
+        check(&[Field("list"), ArrayElement, Field("tail")]);
+    }
+
+    #[test]
+    fn batch_cache_distinguishes_names_parents_and_segments() {
+        let data = root(
+            vec![
+                Some(r#"{"a":{"x":1},"b":{"x":2}}"#),
+                Some(r#"{"z":{"y":true}}"#),
+                Some(r#"{"z":{"y":null}}"#),
+                Some(r#"{"a":{"x":[]}}"#),
+                Some(r#"{"a":{"x":[{"k":0},null,{"k":1}]}}"#),
+            ],
+            None,
+        );
+        let mut batch = PathIndexBuilder::new(3, 2, None).unwrap();
+        batch.push_rows(&data, 0..data.len()).unwrap();
+        let blob = batch.finish().unwrap();
+        let directory = Directory::parse(&blob, 3, 5).unwrap();
+        let has = |path: &[Edge<'_>], row| {
+            directory
+                .lookup(path)
+                .unwrap()
+                .iter()
+                .any(|range| range.contains(&row))
+        };
+        use index::json_path::Edge::{ArrayElement, Field};
+        assert!(has(&[Field("a"), Field("x")], 0));
+        assert!(has(&[Field("b"), Field("x")], 0));
+        assert!(has(&[Field("z"), Field("y")], 1));
+        assert!(has(&[Field("z"), Field("y")], 2));
+        assert!(!has(&[Field("a"), Field("x"), ArrayElement], 3));
+        assert!(has(&[Field("a"), Field("x"), ArrayElement, Field("k")], 4));
+    }
+
+    #[test]
+    fn batch_reuses_only_equal_validated_dictionaries() {
+        // Both dictionaries store field id 0 under a different name: equal
+        // bytes within a pair should reuse the validated dictionary, while a
+        // dictionary switch must resolve the new name rather than reuse the old.
+        const A: &[u8] = &[0x01, 0x01, 0x00, 0x01, b'a'];
+        const B: &[u8] = &[0x01, 0x01, 0x00, 0x01, b'b'];
+        // An object with one field id 0 whose value is Variant null.
+        const VALUE: &[u8] = &[0x02, 0x01, 0x00, 0x00, 0x01, 0x00];
+
+        let data = root_from_rows(&[(A, VALUE), (A, VALUE), (B, VALUE), (B, VALUE)]);
+        let mut builder = PathIndexBuilder::new(3, 1, None).unwrap();
+        builder.push_rows(&data, 0..4).unwrap();
+        let blob = builder.finish().unwrap();
+        let directory = Directory::parse(&blob, 3, 4).unwrap();
+        assert_eq!(
+            directory.lookup(&[Edge::Field("a")]).unwrap(),
+            std::iter::once(0..2).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            directory.lookup(&[Edge::Field("b")]).unwrap(),
+            std::iter::once(2..4).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn malformed_metadata_is_rejected_with_a_cached_dictionary() {
+        const VALID: &[u8] = &[0x01, 0x01, 0x00, 0x01, b'a'];
+        // An object with one field id 0 whose value is Variant null.
+        const VALUE: &[u8] = &[0x02, 0x01, 0x00, 0x00, 0x01, 0x00];
+        let malformed: [&[u8]; 4] = [
+            // Unsupported metadata version.
+            &[0xff],
+            // Missing the final offset and the string bytes.
+            &[0x01, 0x01, 0x00],
+            // Shallow parsing accepts the offsets, but full validation
+            // rejects the non-UTF-8 dictionary entry.
+            &[0x01, 0x01, 0x00, 0x01, 0xff],
+            // Offsets are not strictly increasing.
+            &[0x01, 0x02, 0x00, 0x01, 0x01, b'a', b'b'],
+        ];
+        for metadata in malformed {
+            // A malformed row after a valid cached dictionary still fails.
+            let data = root_from_rows(&[(VALID, VALUE), (metadata, VALUE)]);
+            let mut builder = PathIndexBuilder::new(3, 1, None).unwrap();
+            assert!(builder.push_rows(&data, 0..2).is_none(), "{metadata:?}");
+            // A malformed first row never reaches the cache.
+            let data = root_from_rows(&[(metadata, VALUE)]);
+            let mut builder = PathIndexBuilder::new(3, 1, None).unwrap();
+            assert!(builder.push_rows(&data, 0..1).is_none(), "{metadata:?}");
+        }
+    }
+
+    #[test]
+    fn edge_cache_slots_disperse_parent_and_field_ids() {
+        // These pairs shared a slot under `id ^ parent`.
+        assert_ne!(edge_slot(0, 1), edge_slot(1, 0));
+        assert_ne!(edge_slot(0, 0), edge_slot(1, 1));
+        let slots = (0..8u32)
+            .flat_map(|parent| (0..8usize).map(move |id| edge_slot(parent, id)))
+            .collect::<HashSet<_>>();
+        assert!(slots.len() >= 24, "{}", slots.len());
+    }
+
+    #[test]
+    fn edge_cache_checks_full_key_under_slot_reuse() {
+        let mut builder = Builder::new(3, 1, usize::MAX).unwrap();
+        let mut cache = EdgeCache([None; EDGE_CACHE_SLOTS]);
+        let root_a = cache.field(&mut builder, 0, 1, "a").unwrap();
+        let nested_b = cache.field(&mut builder, root_a, 0, "b").unwrap();
+        assert_ne!(root_a, nested_b);
+        // Same parent and id, different name, must not hit the cached "a".
+        let root_c = cache.field(&mut builder, 0, 1, "c").unwrap();
+        assert_ne!(root_c, root_a);
+        assert_eq!(cache.field(&mut builder, 0, 1, "a").unwrap(), root_a);
+        assert_eq!(cache.field(&mut builder, root_a, 0, "b").unwrap(), nested_b);
     }
 
     #[test]
