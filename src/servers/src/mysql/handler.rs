@@ -1149,7 +1149,7 @@ mod tests {
             _: Statement,
             _: QueryContextRef,
         ) -> Result<Option<DescribeResult>> {
-            unimplemented!()
+            Ok(None)
         }
 
         async fn is_valid_schema(&self, _: &str, schema: &str) -> Result<bool> {
@@ -1480,14 +1480,17 @@ mod tests {
         let mut shim = create_shim();
         let query_ctx = QueryContext::arc();
         let stmt_key = "test_non_federated".to_string();
+        let query = "SELECT * FROM t WHERE a = ?";
 
-        let result = shim
-            .do_prepare("SET NAMES utf8", query_ctx.clone(), stmt_key.clone())
-            .await;
+        let (params, columns) = shim
+            .do_prepare(query, query_ctx.clone(), stmt_key.clone())
+            .await
+            .unwrap();
 
-        assert!(result.is_ok());
+        assert_eq!(params.len(), 1);
+        assert!(columns.is_empty());
         let plan = shim.plan(&stmt_key).unwrap();
-        assert!(matches!(plan, SqlPlan::Shortcut(_)));
+        assert!(matches!(plan, SqlPlan::Statement(_, q) if q == query));
     }
 
     #[tokio::test]
