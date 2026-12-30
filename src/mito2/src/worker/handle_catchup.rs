@@ -95,7 +95,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             return;
         };
 
-        if region.state().is_normal_or_staging() && !region.state_control().awaits_leader_lease() {
+        if region.state_control().can_skip_catchup() {
             debug!("Region {region_id} is writable, skip catchup");
             sender.send(Ok(0));
             return;
@@ -317,9 +317,6 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                         region.state_control().end_catchup();
                         false
                     } else {
-                        // The region takes writes under the node lease until its next Leader
-                        // grant.
-                        region.state_control().seed_leader_deadline();
                         region
                             .state_control()
                             .promote_after_catchup(request.candidate_lease_id)
@@ -539,13 +536,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             hook.fire().await;
         }
         info!("Region {region_id} is caught up again into a new instance");
-        let promoted = set_writable && {
-            // The region takes writes under the node lease until its next Leader grant.
-            replacement.state_control().seed_leader_deadline();
-            replacement
+        let promoted = set_writable
+            && replacement
                 .state_control()
-                .promote_after_catchup(candidate_lease_id)
-        };
+                .promote_after_catchup(candidate_lease_id);
         let finish = self.catchup_finish(replacement, sender);
         common_runtime::spawn_global(async move {
             finish.run(promoted).await;
@@ -588,8 +582,6 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         region
             .version_control
             .apply_edit(Some(edit), &[], region.file_purger.clone());
-        // The region takes writes under the node lease until its next Leader grant.
-        region.state_control().seed_leader_deadline();
         let promoted = region
             .state_control()
             .promote_after_catchup(candidate_lease_id);

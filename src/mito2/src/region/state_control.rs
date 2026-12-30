@@ -28,7 +28,8 @@ use store_api::storage::RegionId;
 
 use crate::compaction::CompactionGuard;
 use crate::error::{
-    InvalidRequestSnafu, RegionBusySnafu, RegionLeaseNotReceivedSnafu, RegionStateSnafu, Result,
+    InvalidRequestSnafu, RegionBusySnafu, RegionLeaseNotReceivedSnafu, RegionStateSnafu,
+    RegionStoppedSnafu, Result,
 };
 use crate::lease::{Deadline, NodeLease, lease_nanos};
 use crate::manifest::action::RegionManifest;
@@ -466,6 +467,14 @@ impl RegionStateControl {
         self.set_role(RegionRole::DowngradingLeader);
     }
 
+    /// Lets a closing leader flush rows accepted before its first Leader lease.
+    /// Giving up the role lets the flush commit under the downgrade checks.
+    pub(crate) fn downgrade_for_close_if_awaiting_lease(&self) {
+        if self.current_state().is_normal_or_staging() && self.awaits_leader_lease() {
+            self.begin_downgrade();
+        }
+    }
+
     /// Fences promotions from heartbeats sent before the worker installed this replacement.
     /// A downgrade during reload or catchup would have updated only the old instance.
     pub(crate) fn ignore_earlier_promotions(&self) {
@@ -492,6 +501,12 @@ impl RegionStateControl {
     /// Returns whether the region was stopped, so no catchup promotes it.
     pub(crate) fn is_stopped(&self) -> bool {
         self.promotion_fence.lock().unwrap().stopped
+    }
+
+    /// Returns whether the worker can skip catchup before checking for a busy region.
+    /// [Self::begin_catchup] checks again under the promotion fence.
+    pub(crate) fn can_skip_catchup(&self) -> bool {
+        self.current_state().is_normal_or_staging() && !self.awaits_leader_lease()
     }
 
     /// Starts catchup unless a writable leader no longer awaits its Leader lease.
@@ -528,9 +543,29 @@ impl RegionStateControl {
         })
     }
 
+    /// Checks the follower under the manifest write lock before a conditional catchup commit.
+    pub(crate) fn ensure_can_commit_catchup(&self) -> Result<()> {
+        let region_id = self.region_id;
+        let state = self.current_state();
+        ensure!(
+            state == RegionState::Follower,
+            RegionStateSnafu {
+                region_id,
+                state,
+                expect: RegionState::Follower,
+            }
+        );
+        ensure!(!self.is_reload_pending(), RegionBusySnafu { region_id });
+        // A stop marks the region before it waits for the manifest write lock.
+        ensure!(!self.is_stopped(), RegionStoppedSnafu { region_id });
+        Ok(())
+    }
+
     /// Ends catchup and attempts promotion, recording the candidate lease ID on success.
     /// A stopped instance or one waiting for a reload cannot be promoted.
     pub(crate) fn promote_after_catchup(&self, candidate_lease_id: Option<u64>) -> bool {
+        // The region can take writes under the node lease until its first Leader grant.
+        self.seed_leader_deadline();
         let mut fence = self.promotion_fence.lock().unwrap();
         fence.catching_up = false;
         let applied = self.try_promote(&fence, true).applied;

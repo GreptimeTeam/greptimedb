@@ -2559,24 +2559,7 @@ impl ManifestContext {
         abandoned: impl FnOnce() -> bool,
     ) -> Result<PendingManifestHook> {
         let region_id = manager.manifest().metadata.region_id;
-        let state = self.state_control.current_state();
-        ensure!(
-            state == RegionState::Follower,
-            RegionStateSnafu {
-                region_id,
-                state,
-                expect: RegionState::Follower,
-            }
-        );
-        ensure!(
-            !self.state_control.is_reload_pending(),
-            RegionBusySnafu { region_id }
-        );
-        // A stop marks the region before it waits for this lock to stop the manager.
-        ensure!(
-            !self.state_control.is_stopped(),
-            RegionStoppedSnafu { region_id }
-        );
+        self.state_control.ensure_can_commit_catchup()?;
         // The migration may have rolled back since the caller of the catchup gave up.
         ensure!(!abandoned(), CatchupAbandonedSnafu { region_id });
         let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit));
