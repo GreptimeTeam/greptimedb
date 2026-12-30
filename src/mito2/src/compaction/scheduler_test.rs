@@ -46,7 +46,9 @@ use crate::error::InvalidSchedulerStateSnafu;
 use crate::manifest::manager::{RegionManifestManager, RegionManifestOptions};
 use crate::metrics::COMPACTION_MEMORY_REJECTED;
 use crate::region::{LeaderState, ManifestContext, RegionState};
-use crate::request::{BackgroundNotify, CompactionUnitNotification, OutputTx, WorkerRequest};
+use crate::request::{
+    BackgroundNotify, CompactionUnitNotification, DdlWaitKind, OutputTx, WorkerRequest,
+};
 use crate::schedule::CancellableTaskState;
 use crate::schedule::scheduler::{Job, Scheduler};
 use crate::sst::FormatType;
@@ -573,7 +575,7 @@ async fn test_resident_region_ddl_handoff_and_late_replies() {
     assert_eq!(2, ddls.len());
     assert!(!scheduler.is_compacting(id));
     assert!(scheduler.region_status[&id].has_ddl());
-    assert!(scheduler.region_status[&id].pending_ddl_requests.is_empty());
+    assert!(scheduler.region_status[&id].ddl_waiters.is_empty());
     assert!(
         !scheduler
             .schedule_automatic_compaction(
@@ -1296,7 +1298,11 @@ async fn test_cancelled_queued_unit_releases_fenced_ddl(
         [first, second]
     });
 
-    let expected_ddl = std::mem::discriminant(&ddl_request);
+    let expected_ddl = if matches!(ddl_request, DdlRequest::Truncate(_)) {
+        DdlWaitKind::Truncate
+    } else {
+        DdlWaitKind::EnterStaging
+    };
     let (ddl_tx, mut ddl_rx) = oneshot::channel();
     assert!(
         scheduler
@@ -1340,7 +1346,7 @@ async fn test_cancelled_queued_unit_releases_fenced_ddl(
     assert_eq!(1, ddls.len());
     let ddl = ddls.pop().unwrap();
     assert_eq!(region_id, ddl.region_id);
-    assert_eq!(expected_ddl, std::mem::discriminant(&ddl.request));
+    assert_eq!(expected_ddl, ddl.kind());
     assert_matches!(ddl_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty));
     ddl.sender.send(Ok(0));
     assert_eq!(
@@ -1827,7 +1833,8 @@ mod remote_units {
                 })
             })
             .unwrap();
-        assert!(scheduler.blocks_region_edits(id));
+        assert!(scheduler.has_pending_ddls(id));
+        assert!(!scheduler.is_executing_ddl(id));
         let (_, result, next) =
             acknowledge_unit(&mut scheduler, &mut worker, id, &manifest, schemas).await;
         assert_matches!(
@@ -1837,6 +1844,7 @@ mod remote_units {
         let CompactionTransition::DdlReady(mut ddls) = next else {
             panic!("staging should not wait for the remote result")
         };
+        assert!(scheduler.is_executing_ddl(id));
         assert_eq!(1, ddls.len());
         assert!(
             held.job
@@ -1851,7 +1859,8 @@ mod remote_units {
         scheduler.on_ddl_complete(id, generation, index);
         response.await.unwrap().unwrap();
         held.finish(Ok(RegionEdit::default())).await;
-        assert!(!scheduler.blocks_region_edits(id));
+        assert!(!scheduler.has_pending_ddls(id));
+        assert!(!scheduler.is_executing_ddl(id));
         assert!(!scheduler.is_compacting(id));
         assert!(worker.try_recv().is_err());
     }
@@ -4456,7 +4465,9 @@ async fn test_finishing_compaction_of_blocked_region_starts_nothing(
         .task_id
         .clone();
     if awaiting_leader_lease {
-        manifest_ctx.start_leader_lease_wait_for_test(region_id, None);
+        manifest_ctx
+            .state_control
+            .start_leader_lease_wait_for_test(None);
     } else {
         version_control.apply_edit(
             Some(pending_tails_edit(vec![tail(1, 0, 1)])),

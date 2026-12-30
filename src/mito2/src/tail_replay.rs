@@ -36,7 +36,6 @@ use crate::error::{
 use crate::flush::{FlushedSsts, MemtableSstWriter};
 use crate::manifest::action::{
     PendingTail, RegionEdit, RegionMetaAction, RegionMetaActionList, UptoKind, WalRecoveryEdit,
-    cap_wal_release,
 };
 use crate::memtable::time_partition::TimePartitions;
 use crate::metrics::TAIL_REPLAY_FAILURE_TOTAL;
@@ -46,7 +45,7 @@ use crate::region::{MitoRegion, MitoRegionRef, TailPublication, TailsEditor};
 use crate::request::{BackgroundNotify, WorkerRequest, WorkerRequestWithTime};
 use crate::schedule::CancellableTaskState;
 use crate::sst::file::{FileMeta, UncommittedSsts};
-use crate::wal::{EntryId, Wal, WalEntryStream};
+use crate::wal::{EntryId, Wal, WalEntryStream, WalRelease};
 use crate::worker::WorkerListener;
 
 /// Memtable usage at which replayed rows are written to SSTs at the latest.
@@ -81,19 +80,19 @@ pub(crate) async fn release_wal_to_replay_start<S: LogStore>(
     wal: &Wal<S>,
     node_id: Option<u64>,
 ) {
-    let entry_id = {
+    let release = {
         let manifest = region.manifest_ctx.manifest().await;
-        cap_wal_release(
+        WalRelease::keeping_tails(
             &manifest.pending_tails,
             node_id,
             manifest.wal_replay_start(node_id),
         )
     };
     if let Err(e) = wal
-        .obsolete(region.region_id, entry_id, &region.provider)
+        .obsolete(region.region_id, release, &region.provider)
         .await
     {
-        error!(e; "Failed to release the WAL of region {} up to entry {}", region.region_id, entry_id);
+        error!(e; "Failed to release the WAL of region {} up to entry {}", region.region_id, release.upto());
     }
 }
 
@@ -217,12 +216,15 @@ impl<S: LogStore> TailReplayTask<S> {
                 return Err(e);
             }
         };
-        let lease_received = self.region.manifest_ctx.leader_lease_received();
+        let unconfirmed_promotion = self
+            .region
+            .state_control()
+            .has_unconfirmed_catchup_promotion();
         let remaining = tails
             .iter()
             .zip(&last_entry_ids)
             .filter_map(|(tail, last_entry_id)| {
-                self.remaining_tail(tail, *last_entry_id, lease_received)
+                self.remaining_tail(tail, *last_entry_id, unconfirmed_promotion)
             })
             .collect::<Vec<_>>();
         if !files.samples.is_empty() || remaining != tails {
@@ -270,9 +272,9 @@ impl<S: LogStore> TailReplayTask<S> {
         &self,
         tail: &PendingTail,
         last_entry_id: Option<EntryId>,
-        lease_received: bool,
+        unconfirmed_promotion: bool,
     ) -> Option<PendingTail> {
-        if lease_received
+        if !unconfirmed_promotion
             || tail.upto_kind == UptoKind::Reported
             || Some(tail.node_id) == self.node_id
         {
@@ -420,7 +422,11 @@ impl<S: LogStore> TailReplayTask<S> {
         );
         while self.region.can_replay_tails() {
             self.listener.on_tail_lease_check(region_id);
-            if self.region.manifest_ctx.leader_lease_received() {
+            if !self
+                .region
+                .state_control()
+                .has_unconfirmed_catchup_promotion()
+            {
                 return true;
             }
             if !self.sleep(LEASE_CHECK_INTERVAL).await {

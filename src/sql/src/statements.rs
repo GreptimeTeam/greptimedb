@@ -336,8 +336,8 @@ pub fn sql_data_type_to_concrete_data_type(data_type: &SqlDataType) -> Result<Co
                     Ok(ConcreteDataType::vector_datatype(dim))
                 }
                 JSON2_TYPE_NAME if args.is_empty() => {
-                    // Currently, JSON2 is not inferred as any native type initially.
-                    // TODO(fys): infer it later from type hints.
+                    // Null leaves the native type unresolved in the table schema. Path hints
+                    // live in column metadata, so each scan can request its own projection.
                     let format = JsonFormat::Json2(Arc::new(JsonNativeType::Null));
                     Ok(ConcreteDataType::Json(JsonType::new(format)))
                 }
@@ -785,6 +785,10 @@ mod tests {
                 None,
             )?)?;
         let schema = column_to_schema(&hinted, "ts", None)?;
+        assert_eq!(
+            ConcreteDataType::json2(JsonNativeType::Null),
+            schema.data_type
+        );
         let metadata: serde_json::Value =
             serde_json::from_str(schema.metadata().get("ARROW:extension:metadata").unwrap())?;
         assert_eq!(

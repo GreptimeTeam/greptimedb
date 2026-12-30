@@ -51,6 +51,8 @@ use common_time::util::current_time_millis;
 use common_wal::options::{KafkaWalOptions, WalOptions};
 use store_api::logstore::EntryId;
 use store_api::storage::RegionId;
+#[cfg(test)]
+use store_api::storage::RegionNumber;
 use tokio::sync::mpsc::{Receiver, Sender};
 
 use crate::error::Result;
@@ -358,6 +360,17 @@ pub fn new_sync_region_reply_with_error(
         )),
         header: None,
     }
+}
+
+/// Builds Kafka WAL options for regions sharing one topic.
+#[cfg(test)]
+pub fn test_region_wal_options(region_numbers: &[RegionNumber]) -> RegionWalOptions {
+    let wal_options = WalOptions::Kafka(KafkaWalOptions::new("test_topic".to_string()));
+
+    region_numbers
+        .iter()
+        .map(|region_number| (*region_number, wal_options.clone()))
+        .collect()
 }
 
 /// Mock the test data for WAL pruning.

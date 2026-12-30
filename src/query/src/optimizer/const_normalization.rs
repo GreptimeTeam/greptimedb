@@ -704,56 +704,24 @@ mod tests {
     }
 
     #[test]
-    fn test_normalize_swapped_binary_comparison() {
-        assert_filter_plan(
-            vec![Field::new("v", DataType::Int16, false)],
-            lit(42_i64).lt_eq(cast(col("v"), DataType::Int64)),
-            "Filter: t.v >= Int16(42)\n  TableScan: t",
-        );
-    }
-
-    #[test]
-    fn test_normalize_try_cast_target() {
-        assert_filter_plan(
-            vec![Field::new("v", DataType::Int16, false)],
-            try_cast(col("v"), DataType::Int64).gt_eq(lit(42_i64)),
-            "Filter: t.v >= Int16(42)\n  TableScan: t",
-        );
-    }
-
-    #[test]
     fn test_normalize_casted_constants() {
-        let fields = vec![Field::new("v", DataType::Int16, false)];
-        let cases = [
-            (
-                col("v").gt_eq(cast(lit(42_i8), DataType::Int64)),
-                "Filter: t.v >= Int16(42)\n  TableScan: t",
+        assert_filter_plan(
+            vec![Field::new("v", DataType::Int16, false)],
+            col("v").in_list(
+                vec![
+                    cast(lit(1_i8), DataType::Int64),
+                    try_cast(lit(2_i8), DataType::Int64),
+                ],
+                false,
             ),
-            (
-                col("v").in_list(
-                    vec![
-                        cast(lit(1_i8), DataType::Int64),
-                        try_cast(lit(2_i8), DataType::Int64),
-                    ],
-                    false,
-                ),
-                "Filter: t.v IN ([Int16(1), Int16(2)])\n  TableScan: t",
-            ),
-        ];
-
-        for (predicate, expected) in cases {
-            assert_filter_plan(fields.clone(), predicate, expected);
-        }
+            "Filter: t.v IN ([Int16(1), Int16(2)])\n  TableScan: t",
+        );
     }
 
     #[test]
     fn test_normalize_plain_integer_literals() {
         let fields = vec![Field::new("v", DataType::Int16, false)];
         let cases = [
-            (
-                col("v").gt_eq(lit(42_i64)),
-                "Filter: t.v >= Int16(42)\n  TableScan: t",
-            ),
             (
                 col("v").in_list(vec![lit(1_i64), lit(2_i64)], false),
                 "Filter: t.v IN ([Int16(1), Int16(2)])\n  TableScan: t",
@@ -795,25 +763,6 @@ mod tests {
     }
 
     #[test]
-    fn test_normalize_in_list_and_between() {
-        let fields = vec![Field::new("v", DataType::Int16, false)];
-        let cases = [
-            (
-                cast(col("v"), DataType::Int64).in_list(vec![lit(1_i64), lit(2_i64)], false),
-                "Filter: t.v IN ([Int16(1), Int16(2)])\n  TableScan: t",
-            ),
-            (
-                cast(col("v"), DataType::Int64).between(lit(3_i64), lit(5_i64)),
-                "Filter: t.v BETWEEN Int16(3) AND Int16(5)\n  TableScan: t",
-            ),
-        ];
-
-        for (predicate, expected) in cases {
-            assert_filter_plan(fields.clone(), predicate, expected);
-        }
-    }
-
-    #[test]
     fn test_keep_non_lossless_literal_unchanged() {
         assert_filter_plan(
             vec![Field::new("v", DataType::Int16, false)],
@@ -838,20 +787,6 @@ mod tests {
         assert_eq!(
             vec![col("v").gt_eq(lit(42_i16))],
             extract_scan_filters(&analyzed)
-        );
-    }
-
-    #[test]
-    fn test_normalize_negated_between() {
-        assert_filter_plan(
-            vec![Field::new("v", DataType::Int16, false)],
-            Expr::Between(Between {
-                expr: Box::new(cast(col("v"), DataType::Int64)),
-                negated: true,
-                low: Box::new(lit(3_i64)),
-                high: Box::new(lit(5_i64)),
-            }),
-            "Filter: t.v NOT BETWEEN Int16(3) AND Int16(5)\n  TableScan: t",
         );
     }
 

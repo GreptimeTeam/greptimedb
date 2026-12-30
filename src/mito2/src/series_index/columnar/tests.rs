@@ -3436,12 +3436,44 @@ async fn series_merge_reuses_only_query_warmed_payload_pages() {
 
         for warm in [false, false, true] {
             if warm {
-                reader
-                    .read(request(&["tag_0"]))
-                    .unwrap()
-                    .try_collect::<Vec<_>>()
-                    .await
-                    .unwrap();
+                for cold in [true, false] {
+                    let metrics = crate::read::scan_util::PartitionMetrics::new(
+                        meta.region_id,
+                        0,
+                        "test",
+                        std::time::Instant::now(),
+                        true,
+                        &Default::default(),
+                    );
+                    let mut req = request(&["tag_0"]);
+                    req.metrics = Some(metrics.clone());
+                    reads.clear();
+                    let mut stream = reader.read(req).unwrap();
+                    assert!(stream.try_next().await.unwrap().is_some());
+                    // A partial consumer must publish completed fetches on drop.
+                    drop(stream);
+                    let report: serde_json::Value =
+                        serde_json::from_str(&format!("{metrics:?}")).unwrap();
+                    let io = &report["metrics"]["narthex_metrics"];
+                    let counts = &io["counts"];
+                    assert_eq!(
+                        cold,
+                        counts["series_payload_cache_misses"].is_number(),
+                        "{report}"
+                    );
+                    assert_eq!(
+                        !cold,
+                        counts["series_payload_cache_hits"].is_number(),
+                        "{report}"
+                    );
+                    assert_eq!(cold, io["bytes"]["series_store"].is_number(), "{report}");
+                    assert_eq!(
+                        cold,
+                        io["elapsed"]["series_store_fetch_elapsed"].is_string()
+                    );
+                    assert_eq!(cold, !reads.take().is_empty());
+                    assert!(io["bytes"]["samples_store"].is_null());
+                }
             }
             reads.clear();
             let merged = merge_input(&layer).await.unwrap();
@@ -3573,7 +3605,15 @@ async fn series_merge_batches_misses_across_file_cache_eviction(
         for start in [0, edge] {
             local_reads.clear();
             remote_reads.clear();
+            let mut merge = merge.clone();
+            let io = crate::read::scan_util::SourceIoRef::default();
+            merge.reader = merge.reader.with_io(Some(io.clone()));
             let (result, fetched) = merge.read_payload(start..size).await.unwrap();
+            let io = io.lock().unwrap();
+            assert_eq!(io.write_cache.bytes, if resident { fetched } else { 0 });
+            assert_eq!(io.store.bytes, if resident { 0 } else { fetched });
+            assert_eq!(io.page_hits > 0, !resident || start == 0);
+            assert_eq!(io.page_misses > 0, !resident || start == 0);
             assert!(
                 result.as_ref() == &bytes[start as usize..],
                 "wrong payload from {start} with resident={resident}"

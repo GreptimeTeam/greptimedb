@@ -420,15 +420,9 @@ impl PreparedData {
         let preparation_metrics = &mut reporter.data;
         let _timer = columnar_timer(&mut preparation_metrics.columnar_prepare_wall);
         preparation_metrics.prepare_executions = 1;
-        let started = Instant::now();
+        let preparation_start = Instant::now();
         let input = &context.input;
         let metadata = input.region_metadata();
-        let (samples, mut series) =
-            narthex::open_sources(&context, &ranges, Some(&metrics), &scan_pool).await?;
-        let preparation_start = started;
-        preparation_metrics.columnar_prepare_coverage += started.elapsed();
-        preparation_metrics.prepare_sample_readers = samples.len() as u64;
-        preparation_metrics.prepare_series_indexes = series.len() as u64;
         let reservation = MemoryConsumer::new("ColumnarPreparedSource").register(&scan_pool);
         let started = Instant::now();
         let mut raw = raw;
@@ -475,6 +469,19 @@ impl PreparedData {
         }
         let needs_tag_values =
             batch_output || sample_schema.is_none() || sample_partition.is_some();
+        let started = Instant::now();
+        let (samples, mut series) = narthex::open_sources(
+            &context,
+            &ranges,
+            &required,
+            &conjuncts,
+            Some(&metrics),
+            &scan_pool,
+        )
+        .await?;
+        preparation_metrics.columnar_prepare_coverage += started.elapsed();
+        preparation_metrics.prepare_sample_readers = samples.len() as u64;
+        preparation_metrics.prepare_series_indexes = series.len() as u64;
         let mut retained_rows = 0_usize;
         let mut has_large_tag = false;
         let mut candidates = candidates::CandidateRuns::default();
@@ -484,7 +491,10 @@ impl PreparedData {
          -> Result<_> {
             let started = Instant::now();
             let schema = reader.schema();
-            format::validate_series_schema(&schema, metadata)?;
+            // Memtable schemas come from this scan's metadata and hold only the needed tags.
+            if index_range.is_some() {
+                format::validate_series_schema(&schema, metadata)?;
+            }
             let (mut request, accepted) = series_read_request(&schema, &conjuncts);
             request.metrics = Some(metrics.clone());
             let mut projected = required.clone();
@@ -631,8 +641,11 @@ impl PreparedData {
                 read_ahead.push_back((next_tags, next_filters, None, elapsed, head));
             }
             loop {
-                let timer =
-                    columnar_timer(&mut preparation_metrics.columnar_prepare_discovery_wall);
+                let timer = columnar_timer(if index_range.is_some() {
+                    &mut preparation_metrics.columnar_prepare_index_discovery_wall
+                } else {
+                    &mut preparation_metrics.columnar_prepare_mem_discovery_wall
+                });
                 let batch = if let Some((task, _abort, _permit)) = head.take() {
                     let (batch, stream) = task.await.context(crate::error::JoinSnafu)?;
                     batches = Some(stream);

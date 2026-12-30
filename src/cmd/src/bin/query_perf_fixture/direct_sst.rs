@@ -526,6 +526,7 @@ pub(super) async fn run_direct_sst(args: DirectArgs) {
         pending_tails: Default::default(),
         series_indexes: Default::default(),
         handoff_floors: Default::default(),
+        owner: None,
     };
     let checkpoint = RegionCheckpoint {
         last_version: args.checkpoint_version,
