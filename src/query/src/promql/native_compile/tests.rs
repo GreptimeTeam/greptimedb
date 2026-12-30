@@ -3060,6 +3060,30 @@ fn empty_subquery_grid_binds_its_body_to_a_typed_empty_input() {
     );
 }
 
+#[test]
+fn empty_subquery_preserves_mixed_sample_capability() {
+    use promql::native::plan::MixedInputOutput::{Float, Mixed};
+    for (body, expected) in [
+        ("x", Some(Mixed)),
+        ("count(x)", Some(Float)),
+        ("sum(x)", None),
+    ] {
+        let query = format!("last_over_time({body}[6s:30s] @ 58)");
+        let compiled = compile_selectors(
+            &eval_stmt(&query),
+            &|_| Ok(raw_schema()),
+            SeriesOrdering::KeyThenTime,
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            compiled.inputs[0].origin,
+            CompiledInputOrigin::TypedEmpty { .. }
+        ));
+        assert_eq!(compiled.mixed_input_output(), expected, "{query}");
+    }
+}
+
 /// A zero-point subquery window answers nothing at any offset or anchor; `or` takes its other
 /// operand and `absent_over_time` answers 1.
 #[test]

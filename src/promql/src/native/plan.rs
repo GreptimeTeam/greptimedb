@@ -583,6 +583,62 @@ impl NativeNode {
             NativeExpr::ParameterizedMap { input, .. } => kind_of(input),
         }
     }
+
+    /// Infers the output assuming a single field that may contain either sample kind.
+    /// Even a float-producing operator must first prove its input can process mixed samples.
+    pub fn mixed_input_output(&self) -> Option<MixedInputOutput> {
+        self.mixed_input_output_from(MixedInputOutput::Mixed)
+    }
+
+    /// A folded subquery may already have reduced its mixed input to floats.
+    pub fn mixed_input_output_from(&self, source: MixedInputOutput) -> Option<MixedInputOutput> {
+        use MixedInputOutput::Float;
+
+        match &self.expr {
+            NativeExpr::Input(bound) => bound
+                .output
+                .samples()
+                .is_some_and(|schema| schema.fields.len() == 1)
+                .then_some(source),
+            NativeExpr::Instant { input, op } => {
+                let kind = input.mixed_input_output_from(source)?;
+                Some(if op.value.reports_samples() {
+                    kind
+                } else {
+                    Float
+                })
+            }
+            NativeExpr::Timestamp { input } => input.mixed_input_output_from(source).map(|_| Float),
+            NativeExpr::Window { input, op } => {
+                let kind = input.mixed_input_output_from(source)?;
+                Some(if op.function.yields_histograms() {
+                    kind
+                } else {
+                    Float
+                })
+            }
+            NativeExpr::Merge { input } => input.mixed_input_output_from(source),
+            NativeExpr::Map { input, op }
+                if op.ops.iter().all(|op| matches!(op, MapOp::Label(_))) =>
+            {
+                input.mixed_input_output_from(source)
+            }
+            // These folds only test presence, not the sample payload.
+            NativeExpr::Aggregate { input, op }
+                if matches!(op.kind, AggregateKind::Count | AggregateKind::Group) =>
+            {
+                input.mixed_input_output_from(source).map(|_| Float)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Sample kinds a supported operator can publish from a mixed field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MixedInputOutput {
+    Mixed,
+    Float,
 }
 
 /// The kind an aggregate's output column carries, which follows its state binding rather than its

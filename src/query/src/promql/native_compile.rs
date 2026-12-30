@@ -43,8 +43,8 @@ use promql::map_label::LabelRewrite;
 use promql::map_time::DateFunction;
 use promql::native::plan::{
     AggregateKind, AggregateStage, BoundAggregate, BoundInput, BoundInstant, BoundMap, BoundScalar,
-    BoundSetOp, BoundVectorOp, BoundWindow, Grouping, InstantValue, MapOp, NativeExpr, NativeNode,
-    NativeTree, NativeType, ParameterizedOp, fused_output_tags,
+    BoundSetOp, BoundVectorOp, BoundWindow, Grouping, InstantValue, MapOp, MixedInputOutput,
+    NativeExpr, NativeNode, NativeTree, NativeType, ParameterizedOp, fused_output_tags,
 };
 use promql::range_eval::{RangeFunction, RangeWindow, subquery_grid};
 use promql::select::{LabelMatcher, MatchOp, SortOrder, absent_labels};
@@ -122,6 +122,7 @@ pub enum CompiledInputOrigin {
     TypedEmpty {
         layout_binding: Option<usize>,
         output_kind: Option<FieldKind>,
+        mixed_output: Option<MixedInputOutput>,
         tags: Option<Vec<String>>,
     },
 }
@@ -141,6 +142,24 @@ pub struct CompiledInput {
 pub struct CompiledTree {
     pub tree: NativeTree,
     pub inputs: Arc<[CompiledInput]>,
+}
+
+impl CompiledTree {
+    pub(crate) fn mixed_input_output(&self) -> Option<MixedInputOutput> {
+        mixed_input_output(self.tree.root(), &self.inputs)
+    }
+}
+
+// Mixed discovery binds exactly one selector. Preserve a folded body's result, including
+// a refusal, rather than treating every empty subquery as a new raw selector.
+fn mixed_input_output(node: &NativeNode, inputs: &[CompiledInput]) -> Option<MixedInputOutput> {
+    let [input] = inputs else { return None };
+    match &input.origin {
+        CompiledInputOrigin::Selector { .. } => node.mixed_input_output(),
+        CompiledInputOrigin::TypedEmpty { mixed_output, .. } => {
+            node.mixed_input_output_from((*mixed_output)?)
+        }
+    }
 }
 
 /// Compiles a single-selector `stmt` into a tree that reads `input`, bound as floats.
@@ -1907,6 +1926,7 @@ fn typed_empty_subquery_body(
     };
     let body = compile_expr(&body_context, expr)?;
     let output_kind = body_context.output_field_kind(&body);
+    let mixed_output = mixed_input_output(&body, &layout_inputs.borrow());
     let layout_end = context.bindings_seen.get();
     let NativeType::Samples(body_schema) = &body.output else {
         return Err(DataFusionError::Internal(
@@ -1936,6 +1956,7 @@ fn typed_empty_subquery_body(
         origin: CompiledInputOrigin::TypedEmpty {
             layout_binding: (layout_start < layout_end).then_some(layout_start),
             output_kind,
+            mixed_output,
             tags,
         },
         schema: Arc::clone(&schema),

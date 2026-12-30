@@ -116,8 +116,8 @@ use crate::native::execute::{InputId, NativeExecutionState, NativeExecutor};
 use crate::native::metrics::{NodeMetric, NodeMetricsSnapshot, is_node_metric};
 use crate::native::plan::{
     AggregateKind, AggregateStage, AggregateStateSchema, BoundAggregate, BoundInput, BoundInstant,
-    BoundMap, BoundScalar, BoundVectorOp, BoundWindow, Grouping, InstantValue, MapOp, NativeExpr,
-    NativeNode, NativeTree, NativeType, ParameterizedOp,
+    BoundMap, BoundScalar, BoundVectorOp, BoundWindow, Grouping, InstantValue, MapOp,
+    MixedInputOutput, NativeExpr, NativeNode, NativeTree, NativeType, ParameterizedOp,
 };
 use crate::native::state::{StateChunk, state_bytes};
 use crate::range_eval::{RangeFunction, RangeWindow};
@@ -4089,10 +4089,14 @@ fn instant_selecting(
     }
 }
 
+/// A field whose rows may carry either kind is published as two mutually exclusive value columns,
+/// by the sink alone: every operator above it keeps one field.
 #[test]
-fn mixed_selector_rows_split_one_field_only_at_the_plain_sink() {
-    let expr = r#"{__name__=~"a|b"}"#;
-    let tags = vec![NAME.to_string()];
+fn a_mixed_field_splits_into_two_columns_only_at_the_plain_sink() {
+    let expr = "mixed";
+    // A window and a merge report the tags they publish, and a mixed layout needs no name column
+    // among them.
+    let tags = vec![JOB.to_string()];
     let schema = crate::native::segment::mixed_selector_schema(expr, &tags, TIME).unwrap();
     let samples = Samples::try_from_chunks(vec![
         Samples::from_float(Float64Array::from(vec![Some(2.0), None])),
@@ -4100,24 +4104,24 @@ fn mixed_selector_rows_split_one_field_only_at_the_plain_sink() {
     ])
     .unwrap();
     let fields = SeriesFields::one(samples);
-    for value in [
-        InstantValue::Row,
-        InstantValue::MatrixRows,
-        InstantValue::Sample,
-    ] {
-        let tree = NativeTree::try_new(instant_selecting(0, &grid(), 0, value)).unwrap();
-        let output = super::classify_plain_output(schema.inner(), &tree, &tags, TIME, expr);
-        if value == InstantValue::Sample {
-            assert!(output.is_err());
-            continue;
-        }
-        assert!(super::classify_plain_output(schema.inner(), &tree, &tags, TIME, "wrong").is_err());
+    let mixed_trees = [
+        // A discovery's rows: the selection reports the sample it selected.
+        NativeTree::try_new(instant_selecting(0, &grid(), 0, InstantValue::Row)).unwrap(),
+        NativeTree::try_new(instant_selecting(0, &grid(), 0, InstantValue::MatrixRows)).unwrap(),
+        // A window that answers with a histogram keeps each row's kind.
+        window_tree_of(RangeFunction::SumOverTime),
+        // So does collecting the fragments of those rows.
+        canonical_rate_tree_of(raw_schema()),
+    ];
+    for tree in &mixed_trees {
+        let output = super::classify_plain_output(schema.inner(), tree, &tags, TIME, expr)
+            .expect("a mixed field has two value columns to publish");
         let batch = super::samples_to_record_batch(
-            &output.unwrap(),
+            &output,
             &tags,
             schema.inner(),
             ScalarBuffer::from(vec![0, 1, 2]),
-            &metric(&[], Some(METRIC)),
+            &metric(&[(JOB, "api")], Some(METRIC)),
             &fields,
         )
         .unwrap();
@@ -4129,9 +4133,38 @@ fn mixed_selector_rows_split_one_field_only_at_the_plain_sink() {
                 .downcast_ref::<Float64Array>()
                 .unwrap()
         );
+        // The histogram row is the other projection, so it leaves one null per row it misses.
         assert_eq!(batch.column(2).null_count(), 2);
         assert!(batch.column(2).is_valid(2));
+        let job = batch
+            .column(3)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!("api", job.value(2));
     }
+
+    let counted = window_tree_of(RangeFunction::CountOverTime);
+    assert_eq!(
+        Some(MixedInputOutput::Float),
+        counted.root().mixed_input_output()
+    );
+    assert!(super::classify_plain_output(schema.inner(), &counted, &tags, TIME, expr).is_err());
+
+    // A float output cannot hide a sum that requires a single input kind.
+    let sum = aggregate_tree();
+    let timestamp = NativeNode {
+        expr: NativeExpr::Timestamp {
+            input: Box::new(sum.root().clone()),
+        },
+        output: sum.root().output.clone(),
+    };
+    assert_eq!(None, timestamp.mixed_input_output());
+    // The layout names its value columns after the expression, so another expression's is no match.
+    assert!(
+        super::classify_plain_output(schema.inner(), &mixed_trees[0], &tags, TIME, "other")
+            .is_err()
+    );
 }
 
 /// `info(up, {version}) + clamp_min(up, scalar(threshold))`.

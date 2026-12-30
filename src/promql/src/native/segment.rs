@@ -1010,7 +1010,7 @@ pub fn fused_output_schema(
     )
 }
 
-/// A bare discovery has one logical field but can return either sample kind on each row.
+/// A single logical field with separate nullable float and histogram columns at the row sink.
 pub fn mixed_selector_schema(
     expression: &str,
     tags: &[String],

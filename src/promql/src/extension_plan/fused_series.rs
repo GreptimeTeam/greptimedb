@@ -116,7 +116,7 @@ use crate::native::execute::{InputId, NativeExecutionState, NativeExecutor, Sour
 use crate::native::metrics::{NodeMetrics, NodeMetricsSnapshot};
 use crate::native::plan::{
     AggregateStage, AggregateStateSchema, BoundInput, BoundMap, Grouping, InstantValue, MapOp,
-    NativeExpr, NativeNode, NativeTree, NativeType, isolated_candidate_ranking,
+    MixedInputOutput, NativeExpr, NativeNode, NativeTree, NativeType, isolated_candidate_ranking,
     reads_across_series,
 };
 use crate::native::state::{StateChunk, state_row_from_frame_row};
@@ -1885,16 +1885,12 @@ fn classify_plain_output(
 ) -> DataFusionResult<Vec<OutputColumn>> {
     match &tree.root().output {
         NativeType::Samples(series) => {
-            if series.fields.len() == 1
-                && schema.fields().len() == tags.len() + 3
-                && tags.iter().any(|tag| tag == METRIC_NAME)
-                && let NativeExpr::Instant { input, op } = &tree.root().expr
-                && matches!(op.value, InstantValue::Row | InstantValue::MatrixRows)
-                && let NativeExpr::Input(bound) = &input.expr
-                && bound
-                    .output
-                    .samples()
-                    .is_some_and(|s| s.eval_grid.is_none())
+            // A field whose rows may carry either kind has no single value column: it is published
+            // as the two mutually exclusive columns of the mixed layout. `Mixed` only permits that
+            // layout - a tree over one declared kind reports it too - and the length check keeps an
+            // ordinary single-field layout from naming one.
+            if schema.fields().len() == tags.len() + 3
+                && tree.root().mixed_input_output() == Some(MixedInputOutput::Mixed)
                 && crate::native::segment::mixed_selector_schema(promql, tags, time)?.inner()
                     == schema
             {

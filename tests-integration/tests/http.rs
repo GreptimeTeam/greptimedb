@@ -6735,11 +6735,12 @@ async fn test_prometheus_native_bare_selector_float_and_histogram() {
     .build()
     .await;
     let client = prom_client(&instance).await;
+    // `job` tells the float series from the histogram: `rate` below drops the name, not the labels.
     prom_write(
         &client,
         "/v1/prometheus/write?physical_table=float_phy",
         vec![
-            prom_series("mixed_float", &[("job", "api")], 7.5, 3000),
+            prom_series("mixed_float", &[("job", "float")], 7.5, 3000),
             prom_series("mixed_float2", &[("job", "api")], 8.5, 3000),
         ],
     )
@@ -6748,7 +6749,7 @@ async fn test_prometheus_native_bare_selector_float_and_histogram() {
         &client,
         &[
             (prom_store::METRIC_NAME_LABEL, "mixed_hist"),
-            ("job", "api"),
+            ("job", "hist"),
         ],
         3000,
         5,
@@ -6799,14 +6800,14 @@ async fn test_prometheus_native_bare_selector_float_and_histogram() {
             [0, "0.7071067811865476", "1", "2"],
             [0, "1", "1.4142135623730951", "3"]
         ]});
-        for (name, key, value) in [
-            ("mixed_float", "value", json!("7.5")),
-            ("mixed_float2", "value", json!("8.5")),
-            ("mixed_hist", "histogram", histogram),
-            ("mixed_same", "value", json!("9.5")),
-            ("mixed_same2", "value", json!("10.5")),
+        for (name, key, value, job) in [
+            ("mixed_float", "value", json!("7.5"), "float"),
+            ("mixed_float2", "value", json!("8.5"), "api"),
+            ("mixed_hist", "histogram", histogram, "hist"),
+            ("mixed_same", "value", json!("9.5"), "api"),
+            ("mixed_same2", "value", json!("10.5"), "api"),
         ] {
-            let mut series = json!({"metric": {"__name__": name, "job": "api"}});
+            let mut series = json!({"metric": {"__name__": name, "job": job}});
             if vector {
                 series[key] = json!([times[0], value]);
             } else {
@@ -6841,6 +6842,72 @@ async fn test_prometheus_native_bare_selector_float_and_histogram() {
             }
         }
     }
+
+    prom_write(
+        &client,
+        "/v1/prometheus/write?physical_table=float_phy",
+        vec![prom_series("mixed_float", &[("job", "float")], 17.5, 6000)],
+    )
+    .await;
+    write_native_histogram(
+        &client,
+        &[
+            (prom_store::METRIC_NAME_LABEL, "mixed_hist"),
+            ("job", "hist"),
+        ],
+        6000,
+        9,
+        18.0,
+    )
+    .await;
+
+    // The samples span 3s and end at evaluation time. Extrapolating half an interval
+    // at the start gives a factor of 1.5 / 300 for both counters and each bucket.
+    let expected_rate = json!({
+        "resultType": "vector",
+        "result": [
+            {"metric": {"job": "float"}, "value": [6.0, "0.05"]},
+            {
+                "metric": {"job": "hist"},
+                "histogram": [6.0, {
+                    "count": "0.02",
+                    "sum": "0.04",
+                    "buckets": [
+                        [0, "0.7071067811865476", "1", "0.01"],
+                        [0, "1", "1.4142135623730951", "0.01"]
+                    ]
+                }]
+            }
+        ]
+    });
+    let path = format!(
+        "/v1/prometheus/api/v1/query?query={}&time=6",
+        encode(r#"rate({__name__=~"mixed_float|mixed_hist"}[5m])"#)
+    );
+    observer.take_promql_executions();
+    for hint in [None, Some(NATIVE)] {
+        let mut data = query_json(&client, &path, hint).await;
+        data["result"]
+            .as_array_mut()
+            .unwrap()
+            .sort_by_key(|s| s["metric"]["job"].to_string());
+        assert_eq!(data, expected_rate, "{path} {hint:?}");
+        observer.assert_native_scans(2, &format!("{path} {hint:?}"));
+    }
+
+    // `count` folds the same mixed selector into one float group: the two series it read.
+    let expected_count = json!({
+        "resultType": "vector",
+        "result": [{"metric": {}, "value": [6.0, "2.0"]}]
+    });
+    let count_path = format!(
+        "/v1/prometheus/api/v1/query?query={}&time=6",
+        encode(r#"count({__name__=~"mixed_float|mixed_hist"})"#)
+    );
+    observer.take_promql_executions();
+    let data = query_json(&client, &count_path, None).await;
+    assert_eq!(data, expected_count, "{count_path}");
+    observer.assert_native_scans(2, &count_path);
     instance.guard.remove_all().await;
 }
 

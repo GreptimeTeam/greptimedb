@@ -56,7 +56,7 @@ use promql::extension_plan::{
     matching_operands_drop_key,
 };
 use promql::native::plan::{
-    BoundInput, InstantValue, NativeExpr, NativeNode, NativeTree, NativeType,
+    BoundInput, InstantValue, MixedInputOutput, NativeExpr, NativeNode, NativeTree, NativeType,
     binary_output_field_kind, fused_output_tags, native_tree_failure, native_tree_supported,
     pointwise_input, uniform_field_kind,
 };
@@ -189,7 +189,7 @@ struct PreparedInputs {
     regional_groups: HashMap<usize, (DiscoveredScanGroup, Matchers, Vec<AlternativeGroup>)>,
     logical_ids_differ: bool,
     statement_kind: Option<FieldKind>,
-    mixed_rows: bool,
+    mixed_input: bool,
 }
 
 /// One selector occurrence as the compiler binds it.
@@ -1841,22 +1841,15 @@ impl PromPlanner {
 
         // 2. Input preparation: one input per selector occurrence, plus its row filters and the
         // layouts of the empty inputs.
-        let mut root = prom_expr;
-        while let PromExpr::Paren(paren) = root {
-            root = &paren.expr;
-        }
-        let allow_mixed = format == FusedOutputFormat::PlainRows
-            && selectors.len() == 1
-            && matches!(
-                root,
-                PromExpr::VectorSelector(_) | PromExpr::MatrixSelector(_)
-            );
+        // A discovered input can carry both kinds in one field. Check the bound operators
+        // after compilation, before choosing a row schema or splitting aggregate state.
+        let allow_mixed = format == FusedOutputFormat::PlainRows && selectors.len() == 1;
         let Some(PreparedInputs {
             mut inputs,
             logical_ids_differ,
             statement_kind,
             regional_groups,
-            mixed_rows,
+            mixed_input,
         }) = self
             .prepare_selector_inputs(&selectors, allow_mixed)
             .await?
@@ -2019,6 +2012,19 @@ impl PromPlanner {
             },
             Some(FieldKind::Float) | None => FieldKind::Float,
         };
+        let mixed_rows = if mixed_input {
+            match compiled.mixed_input_output() {
+                Some(MixedInputOutput::Mixed) => true,
+                Some(MixedInputOutput::Float) => false,
+                None => {
+                    return Ok(declined(
+                        "this expression cannot combine float samples and native histograms",
+                    ));
+                }
+            }
+        } else {
+            false
+        };
         let plain_schema = |fields: &[String], tags: &[String], time: &str| {
             if mixed_rows {
                 segment::mixed_selector_schema(&expression, tags, time)
@@ -2126,7 +2132,7 @@ impl PromPlanner {
                 .samples()
                 .is_some_and(|schema| schema.eval_grid.is_none())
         });
-        let split = if required_placement && single_input && reads_raw_series {
+        let split = if !mixed_input && required_placement && single_input && reads_raw_series {
             FusedSeries::split_aggregate(&tree, &time)
         } else {
             Ok(None)
@@ -2433,7 +2439,8 @@ impl PromPlanner {
         } else {
             tags.clone()
         };
-        if selectors.len() == 1
+        if !mixed_input
+            && selectors.len() == 1
             && matches!(&tree.root().expr, NativeExpr::Merge { input }
                 if (pointwise_operand(input) || placed_prefix)
                     && canonical_local_prefix(input)
@@ -2460,7 +2467,7 @@ impl PromPlanner {
                 grid,
             )));
         }
-        if !mixed_rows
+        if !mixed_input
             && !regional_pair_placed
             && (required_placement
                 || matches!(locality, InputLocality::SinglePartition)
@@ -2738,7 +2745,7 @@ impl PromPlanner {
             let mut regional_groups = HashMap::new();
             let mut logical_scan_id: Option<u32> = None;
             let mut logical_ids_differ = false;
-            let mut mixed_rows = false;
+            let mut mixed_input = false;
             // Only a bare discovery can publish both kinds without a typed consumer.
             let mut statement_kind: Option<FieldKind> = None;
             for selector in selectors {
@@ -2784,7 +2791,7 @@ impl PromPlanner {
                         else {
                             return Ok(None);
                         };
-                        mixed_rows = statement_kind.is_none();
+                        mixed_input = statement_kind.is_none();
                         if let Some(group) = regional {
                             regional_groups.insert(
                                 prepared.len(),
@@ -2813,7 +2820,7 @@ impl PromPlanner {
                 regional_groups,
                 logical_ids_differ,
                 statement_kind,
-                mixed_rows,
+                mixed_input,
             }))
         }
         .await;
@@ -3288,7 +3295,7 @@ impl PromPlanner {
                         .samples()
                         .is_some_and(|schema| schema.eval_grid.is_none())
                         && input.output_field_kind_by_source(source_kind)
-                            == Some(FieldKind::Histogram)
+                            != Some(FieldKind::Float)
                         && input
                             .inputs()
                             .into_iter()
