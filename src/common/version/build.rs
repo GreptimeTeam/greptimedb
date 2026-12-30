@@ -15,6 +15,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Once;
 use std::{env, fs, io};
 
 const SHADOW_FILE_NAME: &str = "shadow.rs";
@@ -345,6 +346,8 @@ fn git_stdout(workspace_root: &Path, args: &[&str]) -> Option<String> {
         .map(|stdout| stdout.trim().to_string())
 }
 
+static MISSING_GIT_WARNING: Once = Once::new();
+
 fn git_stdout_bytes(workspace_root: &Path, args: &[&str]) -> Option<Vec<u8>> {
     match Command::new("git")
         .arg("-C")
@@ -353,12 +356,35 @@ fn git_stdout_bytes(workspace_root: &Path, args: &[&str]) -> Option<Vec<u8>> {
         .output()
     {
         Ok(output) if output.status.success() => Some(output.stdout),
-        Ok(_) => None,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let message = stderr
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join(" | ");
+            if !message.is_empty() {
+                cargo_warning(format!(
+                    "git {args:?} failed at {} ({}): {message}. Git-derived build info may be unavailable.",
+                    workspace_root.display(),
+                    output.status
+                ));
+            }
+            None
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            MISSING_GIT_WARNING.call_once(|| {
+                cargo_warning(format!(
+                    "git binary not found in PATH while {} contains .git. Git-derived build info will be unavailable.",
+                    workspace_root.display()
+                ));
+            });
+            None
+        }
         Err(err) => {
             cargo_warning(format!(
-                "Failed to run git {:?} at {}: {err}. Git-derived build info may be unavailable.",
-                args,
+                "Failed to run git {args:?} at {}: {err}. Git-derived build info may be unavailable.",
                 workspace_root.display()
             ));
             None
