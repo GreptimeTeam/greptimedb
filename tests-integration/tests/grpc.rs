@@ -36,7 +36,7 @@ use auth::user_provider_from_option;
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use catalog::process_manager::{ProcessManager, ProcessManagerRef};
 use client::{Client, DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, Database, OutputData};
-use common_catalog::consts::{DEFAULT_PRIVATE_SCHEMA_NAME, METRICS_EXEMPLARS_TABLE, MITO_ENGINE};
+use common_catalog::consts::{DEFAULT_PRIVATE_SCHEMA_NAME, MITO_ENGINE};
 use common_event_recorder::DEFAULT_EVENTS_TABLE_NAME;
 use common_frontend::slow_query_event::SLOW_QUERY_TABLE_NAME;
 use common_grpc::channel_manager::ClientTlsOption;
@@ -1968,6 +1968,22 @@ async fn test_grpc_json2_row_inserts(distributed: bool) {
     env.shutdown().await;
 }
 
+#[tokio::test]
+async fn test_grpc_rejects_metric_column_ids_marker() {
+    use store_api::metric_engine_consts::METRIC_ASSIGNED_COLUMN_IDS_KEY;
+
+    let (_instance, server) = setup_grpc_server(StorageType::File, "grpc_metric_column_ids").await;
+    let client = Client::with_urls(vec![server.bind_addr().unwrap().to_string()]);
+    let db = Database::new(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, client);
+    let mut create = testing_create_expr();
+    create
+        .table_options
+        .insert(METRIC_ASSIGNED_COLUMN_IDS_KEY.into(), "true".into());
+    let err = db.create(create).await.unwrap_err().to_string();
+    assert!(err.contains(METRIC_ASSIGNED_COLUMN_IDS_KEY), "{err}");
+    server.shutdown().await.unwrap();
+}
+
 #[cfg(not(feature = "enterprise"))]
 #[tokio::test]
 async fn test_grpc_sketch_options_in_default_build() {
@@ -3229,7 +3245,12 @@ async fn test_exemplar_otel_arrow_skips_non_metric_source(distributed: bool) {
     assert!(
         frontend
             .catalog_manager()
-            .table("greptime", "public", METRICS_EXEMPLARS_TABLE, None)
+            .table(
+                "greptime",
+                "public",
+                "greptime_physical_table_metrics_exemplar",
+                None
+            )
             .await
             .unwrap()
             .is_none()

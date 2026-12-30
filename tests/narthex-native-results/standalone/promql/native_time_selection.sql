@@ -1,8 +1,5 @@
--- A copy of tests/cases/standalone/common/promql/native_time_selection.sql that differs
--- only in the `-- SQLNESS REPLACE` lines before each `TQL ANALYZE VERBOSE`. The native
--- route reports, per plan node, how long the node computed and how much memory it
--- reserved, and both change from run to run; the mainline plan carries neither. Keep
--- this file in step with the mainline one.
+-- A copy of tests/cases/standalone/common/promql/native_time_selection.sql with native directives.
+-- REPLACE masks variable runtime metrics in native TQL ANALYZE VERBOSE output.
 -- Regression coverage for instant and range selection on native microsecond and
 -- nanosecond time indexes.
 
@@ -49,9 +46,8 @@ TQL EXPLAIN (1, 1, '1s', '1ms') native_time_us{series="exact"};
 -- SQLNESS REPLACE (\s\s+) _
 -- SQLNESS REPLACE (peers.*) REDACTED
 -- SQLNESS REPLACE region=\d+\(\d+,\s+\d+\) region=REDACTED
--- SQLNESS REPLACE (flat_format.*) REDACTED
+-- SQLNESS REPLACE "time_range":.*("metrics_per_partition":\s*\[)\{"partition":\d+,.*\}\]\} $1"REDACTED"]}
 -- SQLNESS REPLACE (elapsed_compute.*) REDACTED
--- SQLNESS REPLACE \\?"(dyn_filters|time_range|file_summary|max_part_range)\\?":.* "$1":REDACTED
 -- SQLNESS REPLACE (self_compute_time_ns|peak_reserved_bytes):\s[0-9.]+[a-zA-Z]* \1: <normalized>
 TQL ANALYZE VERBOSE (1, 1, '1s', '1ms') native_time_us{series="exact"};
 
@@ -141,9 +137,8 @@ TQL EXPLAIN (1, 1, '1s', '1ms') native_time_ns{series="exact"};
 -- SQLNESS REPLACE (\s\s+) _
 -- SQLNESS REPLACE (peers.*) REDACTED
 -- SQLNESS REPLACE region=\d+\(\d+,\s+\d+\) region=REDACTED
--- SQLNESS REPLACE (flat_format.*) REDACTED
+-- SQLNESS REPLACE "time_range":.*("metrics_per_partition":\s*\[)\{"partition":\d+,.*\}\]\} $1"REDACTED"]}
 -- SQLNESS REPLACE (elapsed_compute.*) REDACTED
--- SQLNESS REPLACE \\?"(dyn_filters|time_range|file_summary|max_part_range)\\?":.* "$1":REDACTED
 -- SQLNESS REPLACE (self_compute_time_ns|peak_reserved_bytes):\s[0-9.]+[a-zA-Z]* \1: <normalized>
 TQL ANALYZE VERBOSE (1, 1, '1s', '1ms') native_time_ns{series="exact"};
 
@@ -213,9 +208,8 @@ TQL EXPLAIN (0, 0, '1s', '2d') native_time_ns_lower_overflow{series="exact"} off
 -- SQLNESS REPLACE (\s\s+) _
 -- SQLNESS REPLACE (peers.*) REDACTED
 -- SQLNESS REPLACE region=\d+\(\d+,\s+\d+\) region=REDACTED
--- SQLNESS REPLACE (flat_format.*) REDACTED
+-- SQLNESS REPLACE "time_range":.*("metrics_per_partition":\s*\[)\{"partition":\d+,.*\}\]\} $1"REDACTED"]}
 -- SQLNESS REPLACE (elapsed_compute.*) REDACTED
--- SQLNESS REPLACE \\?"(dyn_filters|time_range|file_summary|max_part_range)\\?":.* "$1":REDACTED
 -- SQLNESS REPLACE (self_compute_time_ns|peak_reserved_bytes):\s[0-9.]+[a-zA-Z]* \1: <normalized>
 TQL ANALYZE VERBOSE (0, 0, '1s', '2d') native_time_ns_lower_overflow{series="exact"} offset 106750d;
 

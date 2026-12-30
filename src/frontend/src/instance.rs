@@ -386,7 +386,7 @@ impl Instance {
         let query_ctx = if matches!(&stmt, Statement::SetVariables(_)) {
             query_ctx
         } else {
-            Arc::new(
+            let snapshot = Arc::new(
                 query_ctx
                     .query_option_snapshot()
                     .map_err(|error| {
@@ -396,7 +396,19 @@ impl Instance {
                         .build()
                     })
                     .context(PlanStatementSnafu)?,
-            )
+            );
+            if !matches!(&stmt, Statement::Explain(e) if e.analyze)
+                && !matches!(&stmt, Statement::Tql(Tql::Analyze(_)))
+            {
+                snapshot.clear_explain_options();
+            }
+            if !matches!(
+                &stmt,
+                Statement::Explain(_) | Statement::Tql(Tql::Explain(_) | Tql::Analyze(_))
+            ) {
+                snapshot.clear_explain_format();
+            }
+            snapshot
         };
 
         let query_interceptor = self.plugins.get::<SqlQueryInterceptorRef<Error>>();
@@ -1140,6 +1152,28 @@ impl Instance {
     ) -> Result<Output> {
         ensure!(!self.is_suspended(), error::SuspendedSnafu);
         let query_ctx = self.attach_flow_memory_scope(query_ctx)?;
+        let query_ctx = Arc::new(
+            query_ctx
+                .query_option_snapshot()
+                .map_err(|error| {
+                    query::error::InvalidQueryContextExtensionSnafu {
+                        reason: error.to_string(),
+                    }
+                    .build()
+                })
+                .context(PlanStatementSnafu)?,
+        );
+        if !matches!(&plan, LogicalPlan::Analyze(_)) {
+            query_ctx.clear_explain_options();
+        }
+        if !matches!(&plan, LogicalPlan::Explain(_) | LogicalPlan::Analyze(_))
+            && !matches!(
+                &stmt,
+                Some(Statement::Explain(_) | Statement::Tql(Tql::Explain(_) | Tql::Analyze(_)))
+            )
+        {
+            query_ctx.clear_explain_format();
+        }
         if let Some(stmt) = &stmt {
             self.check_unselected_database(stmt, &query_ctx).await?;
         } else if matches!(
@@ -1158,20 +1192,28 @@ impl Instance {
 
         query_interceptor.pre_execute(stmt.as_ref(), Some(&plan), query_ctx.clone())?;
 
-        // TQL EXPLAIN/ANALYZE formats are consumed from the query context at
-        // execution time (see `optimize_physical_plan`); re-apply the side
-        // effect of `plan_tql` that was lost when the plan was built during
-        // Describe. `explain_format` is per-query state, so this never
-        // overwrites anything.
-        if let Some(Statement::Tql(tql)) = &stmt {
-            let format = match tql {
-                Tql::Explain(explain) => explain.format.as_ref(),
-                Tql::Analyze(analyze) => analyze.format.as_ref(),
-                Tql::Eval(_) => None,
-            };
-            if let Some(format) = format {
-                query_ctx.set_explain_format(format.to_string());
+        // SQL EXPLAIN and TQL EXPLAIN/ANALYZE formats are consumed from the
+        // query context at execution time (see `optimize_physical_plan`);
+        // re-apply the side effect of planning that was lost when the plan was
+        // built during Describe. `explain_format` is per-query state, so this
+        // never overwrites anything.
+        match &stmt {
+            Some(Statement::Explain(explain)) => {
+                if let Some(format) = explain.format() {
+                    query_ctx.set_explain_format(format.to_string());
+                }
             }
+            Some(Statement::Tql(tql)) => {
+                let format = match tql {
+                    Tql::Explain(explain) => explain.format.as_ref(),
+                    Tql::Analyze(analyze) => analyze.format.as_ref(),
+                    Tql::Eval(_) => None,
+                };
+                if let Some(format) = format {
+                    query_ctx.set_explain_format(format.to_string());
+                }
+            }
+            _ => {}
         }
 
         let query = stmt
@@ -7133,19 +7175,159 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_exemplar_physical_target_and_missing_schema() -> TestResult<()> {
+        use servers::exemplar::query::Query as ExemplarQuery;
+
+        let plugins = Plugins::new();
+        plugins.insert::<PermissionCheckerRef>(Arc::new(RejectUnresolvedPermissionChecker));
+        let instance = test_instance_with_plugins(
+            test_physical_table(1024, "physical_metric")?,
+            test_table(1025, "target")?,
+            plugins,
+        )
+        .await?;
+        let query = async |schema: &str| {
+            let query = ExemplarQuery::parse("physical_metric".into(), "0", "1", schema).unwrap();
+            instance.query_exemplars(query, QueryContext::arc()).await
+        };
+        assert_eq!(
+            query("public").await.unwrap_err().status_code(),
+            StatusCode::PermissionDenied
+        );
+        assert!(query("missing").await.unwrap().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_pre_write_exemplars_empty_physical_table() -> TestResult<()> {
+        use std::collections::BTreeMap;
+        use std::sync::Mutex;
+
+        use operator::insert::{Exemplar, ExemplarBatch};
+        use servers_api::http::prom_store::PHYSICAL_TABLE_PARAM;
+
+        struct RecordingChecker {
+            seen: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl PermissionChecker for RecordingChecker {
+            fn check_permission(
+                &self,
+                _user_info: UserInfoRef,
+                _req: PermissionReq,
+            ) -> auth::error::Result<PermissionResp> {
+                Ok(PermissionResp::Allow)
+            }
+
+            fn check_permission_with_table_targets(
+                &self,
+                _user_info: UserInfoRef,
+                _req: PermissionReq,
+                targets: PermissionTableTargets,
+                _current_schema: Option<&str>,
+            ) -> auth::error::Result<PermissionResp> {
+                let PermissionTableTargets::Resolved(targets) = targets else {
+                    return Ok(PermissionResp::Reject);
+                };
+                let mut seen = self.seen.lock().unwrap();
+                let mut denied = false;
+                for target in targets {
+                    if target.table == "denied" {
+                        denied = true;
+                    }
+                    seen.push(target.table);
+                }
+                Ok(if denied {
+                    PermissionResp::Reject
+                } else {
+                    PermissionResp::Allow
+                })
+            }
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let plugins = Plugins::new();
+        plugins.insert::<PermissionCheckerRef>(Arc::new(RecordingChecker { seen: seen.clone() }));
+        let instance = test_instance_with_plugins(
+            test_physical_table(1024, "physical_metric")?,
+            test_logical_table(1025, "target")?,
+            plugins,
+        )
+        .await?;
+
+        let mut ctx = QueryContext::with("greptime", "public");
+        ctx.set_extension(PHYSICAL_TABLE_PARAM, "");
+        let ctx = Arc::new(ctx);
+
+        let batch = |metric: &str| {
+            ExemplarBatch::try_new(vec![Exemplar {
+                metric: metric.into(),
+                series_labels: Arc::new(BTreeMap::new()),
+                timestamp: 1,
+                value: 1.0,
+                labels: BTreeMap::new(),
+            }])
+            .unwrap()
+        };
+
+        // Existing logical metric routes to its physical backing's exemplar table.
+        PromStoreProtocolHandler::pre_write_exemplars(&instance, &batch("target"), ctx.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            std::mem::take(&mut *seen.lock().unwrap()),
+            vec![
+                "target".to_string(),
+                "physical_metric_metrics_exemplar".to_string()
+            ]
+        );
+
+        // Unauthorized missing metric fails permission check without passing `_metrics_exemplar`.
+        let err =
+            PromStoreProtocolHandler::pre_write_exemplars(&instance, &batch("denied"), ctx.clone())
+                .await
+                .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::PermissionDenied);
+        assert_eq!(
+            std::mem::take(&mut *seen.lock().unwrap()),
+            vec!["denied".to_string()]
+        );
+
+        // Authorized missing metric fails with InvalidTableName without passing `_metrics_exemplar`.
+        let err = PromStoreProtocolHandler::pre_write_exemplars(
+            &instance,
+            &batch("missing"),
+            ctx.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+        assert!(
+            err.output_msg().contains("Invalid table name"),
+            "{}",
+            err.output_msg()
+        );
+        assert_eq!(
+            std::mem::take(&mut *seen.lock().unwrap()),
+            vec!["missing".to_string()]
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_exemplar_slow_query() -> TestResult<()> {
-        use common_catalog::consts::METRICS_EXEMPLARS_TABLE;
         use servers::exemplar::query::Query as ExemplarQuery;
 
         for invalid_destination in [false, true] {
             let table_name = if invalid_destination {
-                METRICS_EXEMPLARS_TABLE
+                "physical_metric_metrics_exemplar"
             } else {
                 "source"
             };
             let mut instance = test_instance_with_tables(
                 test_table(1024, table_name)?,
-                test_table(1025, "target")?,
+                test_logical_table(1025, "target")?,
             )
             .await?;
             let recorder = Arc::new(RecordingSlowQueryEventRecorder::default());
@@ -7161,17 +7343,20 @@ mod tests {
                 instance.slow_query_options.enable = enabled;
                 instance.slow_query_options.threshold = threshold;
                 let query =
-                    ExemplarQuery::parse("source".into(), "-0.001", "0.001", "public").unwrap();
+                    ExemplarQuery::parse("target".into(), "-0.001", "0.001", "public").unwrap();
                 let result = instance.query_exemplars(query, QueryContext::arc()).await;
                 if invalid_destination {
-                    assert!(result.is_err());
+                    assert_eq!(
+                        result.unwrap_err().status_code(),
+                        StatusCode::InvalidArguments
+                    );
                 } else {
                     assert!(result.unwrap().is_empty());
                 }
 
                 let queries = std::mem::take(&mut *recorder.queries.lock().unwrap());
                 let expected = if should_record {
-                    vec!["query_exemplars(source, start_ns=-1000000, end_ns=1999999)"]
+                    vec!["query_exemplars(target, start_ns=-1000000, end_ns=1999999)"]
                 } else {
                     vec![]
                 };

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Protocol-independent building blocks for timing-based batching.
+//! Protocol-independent building blocks for batching.
 //!
 //! Payload preparation, grouping keys, write execution and request completion
 //! remain the caller's responsibility.

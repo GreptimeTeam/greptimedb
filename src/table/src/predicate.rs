@@ -308,6 +308,11 @@ impl Predicate {
         &self.exprs
     }
 
+    /// Returns the shared logical exprs.
+    pub fn shared_exprs(&self) -> Arc<Vec<Expr>> {
+        Arc::clone(&self.exprs)
+    }
+
     /// Returns the dynamic filter physical exprs. Notice this return a live dynamic filters which
     /// can change during query execution.
     ///
@@ -2466,6 +2471,17 @@ mod tests {
         let stats = RowGroupPruningStatistics::new(row_groups, &schema);
         let res = arrow_predicate.prune_with_stats(&stats, &arrow_schema);
         assert_eq!(expect, res);
+    }
+
+    #[test]
+    fn test_shared_exprs_reuse_static_expressions() {
+        let exprs = vec![col("a").eq(lit(1_i32))];
+        let predicate = Predicate::new(exprs.clone());
+        let shared = predicate.shared_exprs();
+        let shared_again = predicate.shared_exprs();
+        assert!(Arc::ptr_eq(&shared, &shared_again));
+        assert_eq!(predicate.exprs(), shared.as_slice());
+        assert_eq!(shared.as_slice(), exprs.as_slice());
     }
 
     #[test]

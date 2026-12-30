@@ -17,11 +17,12 @@
 use std::str::FromStr;
 use std::sync::Arc;
 
+use api::v1::SemanticType;
 use common_base::readable_size::ReadableSize;
 use common_telemetry::tracing::warn;
 use common_telemetry::{error, info};
 use humantime_serde::re::humantime;
-use snafu::{ResultExt, ensure};
+use snafu::{OptionExt, ResultExt, ensure};
 use store_api::logstore::LogStore;
 use store_api::logstore::provider::Provider;
 use store_api::metadata::{
@@ -37,10 +38,10 @@ use crate::error::{InvalidMetadataSnafu, InvalidRegionRequestSnafu, RegionBusySn
 use crate::flush::FlushReason;
 use crate::manifest::action::RegionChange;
 use crate::memtable::ensure_json2_uses_flat_format;
-use crate::region::MitoRegionRef;
 use crate::region::options::CompactionOptions::Twcs;
-use crate::region::options::{RegionOptions, TwcsOptions};
+use crate::region::options::{RegionOptions, TwcsOptions, is_valid_compaction_time_window};
 use crate::region::version::VersionRef;
+use crate::region::{MitoRegionRef, RegionAction};
 use crate::request::{DdlRequest, OptionOutputTx, SenderDdlRequest};
 use crate::sst::FormatType;
 use crate::worker::RegionWorkerLoop;
@@ -53,23 +54,23 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         sender: OptionOutputTx,
     ) {
         let requested_skip_wal = skip_wal_value(&request.kind);
-        let (region, follower_skip_wal) = match self.regions.writable_non_staging_region(region_id)
-        {
-            Ok(region) => (region, None),
-            Err(_) if requested_skip_wal.is_some() => {
-                match self.regions.follower_region(region_id) {
-                    Ok(region) => (region, requested_skip_wal),
-                    Err(e) => {
-                        sender.send(Err(e));
-                        return;
+        let (region, follower_skip_wal) =
+            match self.get_region_for_action(region_id, RegionAction::Alter) {
+                Ok(region) => (region, None),
+                Err(_) if requested_skip_wal.is_some() => {
+                    match self.regions.follower_region(region_id) {
+                        Ok(region) => (region, requested_skip_wal),
+                        Err(e) => {
+                            sender.send(Err(e));
+                            return;
+                        }
                     }
                 }
-            }
-            Err(e) => {
-                sender.send(Err(e));
-                return;
-            }
-        };
+                Err(e) => {
+                    sender.send(Err(e));
+                    return;
+                }
+            };
 
         info!("Try to alter region: {}, request: {:?}", region_id, request);
 
@@ -152,7 +153,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         #[cfg(feature = "enterprise")]
         let request = {
             let mut request = request;
-            if let AlterKind::SyncColumns { column_metadatas } = &mut request.kind {
+            if let AlterKind::SyncColumns {
+                column_metadatas, ..
+            } = &mut request.kind
+            {
                 let width = version
                     .metadata
                     .time_index_column()
@@ -175,8 +179,18 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             return;
         }
 
-        // Checks whether we can alter the region directly.
-        if !version.memtables.is_empty() {
+        // Sparse keys carry column IDs, so adding nullable tags changes neither the
+        // stored batch layout nor existing keys. Leave an outstanding flush alone.
+        let live_add = version.options.sst_format == Some(FormatType::Narthex)
+            && version.memtables.immutables().is_empty()
+            && !self.flush_scheduler.is_flush_requested(region_id)
+            && matches!(&request.kind, AlterKind::AddColumns { columns } if columns.iter().all(|c| {
+                let col = &c.column_metadata;
+                col.semantic_type == SemanticType::Tag
+                    && col.column_schema.is_nullable()
+                    && col.column_schema.default_constraint().is_none()
+            }));
+        if !version.memtables.is_empty() && !live_add {
             // A region that awaits its Leader lease cannot commit the flush.
             if let Err(e) = region
                 .manifest_ctx
@@ -201,12 +215,11 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             }
 
             // Safety: We have requested flush.
-            self.flush_scheduler
-                .add_ddl_request_to_pending(SenderDdlRequest {
-                    region_id,
-                    sender,
-                    request: DdlRequest::Alter(request),
-                });
+            self.wait_for_flush(SenderDdlRequest {
+                region_id,
+                sender,
+                request: DdlRequest::Alter(request),
+            });
 
             return;
         }
@@ -216,12 +229,11 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             region_id, version.metadata, version.options, request,
         );
         log_time_index_widening_overflow(region.region_id, &version, &request);
-        self.handle_alter_region_with_empty_memtable(region, version, request, new_options, sender);
+        self.persist_region_alter(region, version, request, new_options, sender);
     }
 
-    // TODO(yingwen): Optional new options and sst format.
-    /// Handles region metadata and format changes when the region memtable is empty.
-    fn handle_alter_region_with_empty_memtable(
+    /// Validate and persist the schema before publishing it to readers and writers.
+    fn persist_region_alter(
         &mut self,
         region: MitoRegionRef,
         version: VersionRef,
@@ -283,13 +295,6 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                         region.region_id, current_options.write_buffer_size, new_write_buffer_size
                     );
                     current_options.write_buffer_size = new_write_buffer_size;
-                    current_options.validate().map_err(|e| {
-                        store_api::metadata::InvalidRegionRequestSnafu {
-                            region_id: region.region_id,
-                            err: e.to_string(),
-                        }
-                        .build()
-                    })?;
                 }
                 SetRegionOption::Ttl(new_ttl) => {
                     info!(
@@ -344,6 +349,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                                 err: "Only allow changing append_mode from false to true",
                             }
                         );
+                        current_options.append_mode = new_append_mode;
                         // Clear merge_mode since it's incompatible with append_mode.
                         current_options.merge_mode = None;
                         all_options_altered = false;
@@ -672,10 +678,11 @@ fn set_twcs_options(
             let window = if value.is_empty() {
                 default_option.time_window
             } else {
-                Some(
-                    humantime::parse_duration(value)
-                        .map_err(|_| InvalidSetRegionOptionRequestSnafu { key, value }.build())?,
-                )
+                let window = humantime::parse_duration(value)
+                    .ok()
+                    .filter(|window| is_valid_compaction_time_window(*window))
+                    .context(InvalidSetRegionOptionRequestSnafu { key, value })?;
+                Some(window)
             };
             log_option_update(region_id, key, options.time_window, window);
             options.time_window = window;

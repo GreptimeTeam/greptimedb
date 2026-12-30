@@ -49,7 +49,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     /// Starts reloading the region from its manifest and this node's WAL if a manifest version
     /// conflict or a failed tail replay round that found a newer manifest fenced it, and no
     /// catchup or reload of it runs.
-    pub(crate) fn maybe_reload_region(&mut self, region_id: RegionId) {
+    pub(crate) async fn maybe_reload_region(&mut self, region_id: RegionId) {
         let Some(region) = self.regions.get_region(region_id) else {
             return;
         };
@@ -58,6 +58,11 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         }
         if !region.is_follower() {
             warn_reload_refused(&region);
+            return;
+        }
+        // A fence outside the worker can start a reload without a queue dispatch.
+        self.retire_fenced_requests(region_id).await;
+        if !self.regions.is_region_exists(region_id) {
             return;
         }
         // The worker drained its writes in flight before it got here and a Follower takes no
@@ -129,8 +134,6 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // Leases apply through the shared region map, so only those from heartbeats sent after
         // the replacement may promote the new instance.
         region.manifest_ctx.ignore_earlier_promotions();
-        // Requests waiting for the old instance are rejected as a close rejects them.
-        self.reject_region_requests_as_not_found(region_id);
         self.register_region(region);
         info!("Region {region_id} is reloaded");
     }

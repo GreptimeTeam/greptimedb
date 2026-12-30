@@ -16,18 +16,24 @@
 //! `GREPTIMEDB_<UPPERCASE_CACHE_NAME>_MAX_ENTRIES` (for example,
 //! `GREPTIMEDB_TABLE_INFO_CACHE_MAX_ENTRIES`). Missing, invalid or zero
 //! values keep the default of 65,536 entries per cache.
+//!
+//! `GREPTIMEDB_TABLE_NAME_CACHE_MAX_INFLIGHT_BATCHES` limits concurrent backend
+//! reads per table name cache. It accepts integers from 1 to 65,535 and defaults
+//! to 8 when unset or invalid.
 
 pub mod error;
 
 use std::hash::Hash;
+use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::time::Duration;
 
 use catalog::kvbackend::new_table_cache;
 use common_meta::cache::{
     CacheRegistry, CacheRegistryBuilder, LayeredCacheRegistry, LayeredCacheRegistryBuilder,
-    new_flow_info_cache, new_schema_cache, new_table_flownode_set_cache, new_table_info_cache,
-    new_table_name_cache, new_table_route_cache, new_table_schema_cache, new_view_info_cache,
+    TableNameCacheRef, new_flow_info_cache, new_schema_cache, new_table_flownode_set_cache,
+    new_table_info_cache, new_table_name_cache_with_concurrency, new_table_route_cache,
+    new_table_schema_cache, new_view_info_cache,
 };
 use common_meta::kv_backend::KvBackendRef;
 use moka::future::{Cache, CacheBuilder};
@@ -77,12 +83,7 @@ pub fn build_datanode_layered_cache_registry(kv_backend: KvBackendRef) -> Layere
         kv_backend.clone(),
     ));
 
-    let cache = default_cache(TABLE_NAME_CACHE_NAME);
-    let table_name_cache = Arc::new(new_table_name_cache(
-        TABLE_NAME_CACHE_NAME.to_string(),
-        cache,
-        kv_backend.clone(),
-    ));
+    let table_name_cache = build_table_name_cache(kv_backend.clone());
 
     let cache = default_cache(TABLE_ROUTE_CACHE_NAME);
     let table_route_cache = Arc::new(new_table_route_cache(
@@ -135,12 +136,7 @@ pub fn build_fundamental_cache_registry(kv_backend: KvBackendRef) -> CacheRegist
     ));
 
     // Builds table name cache
-    let cache = default_cache(TABLE_NAME_CACHE_NAME);
-    let table_name_cache = Arc::new(new_table_name_cache(
-        TABLE_NAME_CACHE_NAME.to_string(),
-        cache,
-        kv_backend.clone(),
-    ));
+    let table_name_cache = build_table_name_cache(kv_backend.clone());
 
     // Builds table route cache
     let cache = default_cache(TABLE_ROUTE_CACHE_NAME);
@@ -233,6 +229,20 @@ pub fn with_default_composite_cache_registry(
     Ok(builder.add_cache_registry(registry))
 }
 
+fn build_table_name_cache(kv_backend: KvBackendRef) -> TableNameCacheRef {
+    let concurrency = std::env::var("GREPTIMEDB_TABLE_NAME_CACHE_MAX_INFLIGHT_BATCHES").ok();
+    Arc::new(new_table_name_cache_with_concurrency(
+        TABLE_NAME_CACHE_NAME.to_string(),
+        default_cache(TABLE_NAME_CACHE_NAME),
+        kv_backend,
+        parse_max_inflight_batches(concurrency.as_deref()),
+    ))
+}
+
+fn parse_max_inflight_batches(value: Option<&str>) -> Option<NonZeroU16> {
+    value.and_then(|value| value.parse().ok())
+}
+
 fn default_cache<K: Send + Sync + Hash + Eq + 'static, V: Send + Sync + Clone + 'static>(
     name: &str,
 ) -> Cache<K, V> {
@@ -257,6 +267,15 @@ fn parse_cache_capacity(value: Option<&str>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_parse_max_inflight_batches() {
+        for value in [None, Some(""), Some("0"), Some("invalid"), Some("65536")] {
+            assert_eq!(parse_max_inflight_batches(value), None);
+        }
+        assert_eq!(parse_max_inflight_batches(Some("1")), Some(NonZeroU16::MIN));
+        assert_eq!(parse_max_inflight_batches(Some("16")), NonZeroU16::new(16));
+    }
 
     #[test]
     fn test_parse_cache_capacity() {

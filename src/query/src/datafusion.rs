@@ -46,6 +46,7 @@ use datafusion::execution::SessionStateBuilder;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::analyze::AnalyzeExec;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+use datafusion_common::format::ExplainFormat;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{DFSchemaRef, ResolvedTableReference};
 use datafusion_expr::{
@@ -1273,8 +1274,11 @@ impl DatafusionQueryEngine {
 
         // skip optimize AnalyzeExec plan
         let optimized_plan = if let Some(analyze_plan) = plan.downcast_ref::<AnalyzeExec>() {
-            let format = if let Some(format) = ctx.query_ctx().explain_format()
-                && format.to_lowercase() == "json"
+            let format = if matches!(analyze_plan.format(), ExplainFormat::PostgresJSON)
+                || ctx
+                    .query_ctx()
+                    .explain_format()
+                    .is_some_and(|format| format.eq_ignore_ascii_case("json"))
             {
                 AnalyzeFormat::JSON
             } else {
@@ -1880,6 +1884,13 @@ impl QueryExecutor for DatafusionQueryEngine {
                 Ok(Box::pin(EmptyRecordBatchStream::new(schema)))
             }
             1 => {
+                let precomputed_estimated_rows = (query_ctx.is_explain_analyze()
+                    && plan.downcast_ref::<DistAnalyzeExec>().is_none())
+                .then(|| {
+                    Arc::from(common_recordbatch::adapter::collect_plan_estimated_rows(
+                        plan.as_ref(),
+                    ))
+                });
                 let df_stream = plan.execute(0, task_ctx)?;
                 let mut stream = RecordBatchStreamAdapter::try_new_with_span(df_stream, span)
                     .context(error::ConvertDfRecordBatchStreamSnafu)
@@ -1888,6 +1899,7 @@ impl QueryExecutor for DatafusionQueryEngine {
                 stream.set_metrics2(plan.clone());
                 stream.set_query_load_region_id(query_load_region_id(plan));
                 stream.set_query_stat_counters(query_stat_counters(plan));
+                stream.set_estimated_rows(precomputed_estimated_rows);
                 stream.set_explain_verbose(explain_verbose);
                 let stream = OnDone::new(Box::pin(stream), move || {
                     let exec_cost = exec_timer.stop_and_record();
@@ -1905,6 +1917,13 @@ impl QueryExecutor for DatafusionQueryEngine {
                 ))
             }
             _ => {
+                let precomputed_estimated_rows = (query_ctx.is_explain_analyze()
+                    && plan.downcast_ref::<DistAnalyzeExec>().is_none())
+                .then(|| {
+                    Arc::from(common_recordbatch::adapter::collect_plan_estimated_rows(
+                        plan.as_ref(),
+                    ))
+                });
                 // merge into a single partition
                 let merged_plan = CoalescePartitionsExec::new(plan.clone());
                 // CoalescePartitionsExec must produce a single partition
@@ -1923,6 +1942,7 @@ impl QueryExecutor for DatafusionQueryEngine {
                 stream.set_metrics2(plan.clone());
                 stream.set_query_load_region_id(query_load_region_id(plan));
                 stream.set_query_stat_counters(query_stat_counters(plan));
+                stream.set_estimated_rows(precomputed_estimated_rows);
                 stream.set_explain_verbose(explain_verbose);
                 let stream = OnDone::new(Box::pin(stream), move || {
                     let exec_cost = exec_timer.stop_and_record();
@@ -6412,6 +6432,203 @@ mod tests {
             _args: ScalarFunctionArgs,
         ) -> datafusion_common::Result<ColumnarValue> {
             unimplemented!("the test only plans the async UDF")
+        }
+    }
+
+    async fn create_numbers_test_engine() -> QueryEngineRef {
+        let catalog_list = catalog::memory::MemoryCatalogManager::with_default_setup();
+        catalog_list
+            .register_table_sync(RegisterTableRequest {
+                catalog: DEFAULT_CATALOG_NAME.to_string(),
+                schema: DEFAULT_SCHEMA_NAME.to_string(),
+                table_name: NUMBERS_TABLE_NAME.to_string(),
+                table_id: NUMBERS_TABLE_ID,
+                table: NumbersTable::table(NUMBERS_TABLE_ID),
+            })
+            .unwrap();
+        QueryEngineFactory::new(
+            catalog_list,
+            None,
+            None,
+            None,
+            None,
+            false,
+            QueryOptions::default(),
+        )
+        .query_engine()
+    }
+
+    #[tokio::test]
+    async fn test_explain_analyze_verbose_format_json_and_invalid_format_rejection() {
+        let engine = create_numbers_test_engine().await;
+        let query_ctx = QueryContext::arc();
+
+        // 1. EXPLAIN ANALYZE VERBOSE FORMAT JSON succeeds and emits estimated_rows after elapsed_compute
+        let stmt = QueryLanguageParser::parse_sql(
+            "EXPLAIN ANALYZE VERBOSE FORMAT JSON SELECT number FROM numbers LIMIT 5",
+            &query_ctx,
+        )
+        .unwrap();
+        let stmt_ctx = Arc::new(query_ctx.query_option_snapshot().unwrap());
+        let plan = engine
+            .planner()
+            .plan(&stmt, stmt_ctx.clone())
+            .await
+            .unwrap();
+        let output = engine.execute(plan, stmt_ctx).await.unwrap();
+        let common_query::OutputData::Stream(stream) = output.data else {
+            panic!("expected stream output");
+        };
+        let batches = util::collect(stream).await.unwrap();
+        assert_eq!(batches.len(), 1);
+        let plan_col = batches[0]
+            .column_by_name("plan")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<datatypes::arrow::array::StringArray>()
+            .unwrap();
+        let stage_0_json = plan_col.value(0);
+        assert!(
+            stage_0_json.contains(r#""estimated_rows":{"rows":5,"precision":"exact"}"#)
+                || stage_0_json.contains(r#""estimated_rows":{"rows":5,"precision":"inexact"}"#),
+            "expected limit estimated_rows in verbose JSON: {stage_0_json}"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(stage_0_json).unwrap();
+        assert!(parsed.get("estimated_rows").is_some());
+
+        // 2. Illegal EXPLAIN ANALYZE format is rejected at planning time
+        let bad_analyze = QueryLanguageParser::parse_sql(
+            "EXPLAIN ANALYZE FORMAT GRAPHVIZ SELECT number FROM numbers",
+            &query_ctx,
+        )
+        .unwrap();
+        let err = engine
+            .planner()
+            .plan(
+                &bad_analyze,
+                Arc::new(query_ctx.query_option_snapshot().unwrap()),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            common_error::ext::ErrorExt::output_msg(&err).contains("expected TEXT or JSON"),
+            "unexpected error: {err:?}"
+        );
+
+        // 3. Static EXPLAIN VERBOSE with FORMAT remains rejected
+        let bad_static = QueryLanguageParser::parse_sql(
+            "EXPLAIN VERBOSE FORMAT JSON SELECT number FROM numbers",
+            &query_ctx,
+        )
+        .unwrap();
+        let err = engine
+            .planner()
+            .plan(
+                &bad_static,
+                Arc::new(query_ctx.query_option_snapshot().unwrap()),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            common_error::ext::ErrorExt::output_msg(&err)
+                .contains("EXPLAIN VERBOSE with FORMAT is not supported"),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_nested_explain_analyze_rejected_without_clobbering_explain_format() {
+        let engine = create_numbers_test_engine().await;
+        for sql in [
+            "EXPLAIN ANALYZE VERBOSE EXPLAIN ANALYZE FORMAT TEXT SELECT number FROM numbers",
+            "EXPLAIN EXPLAIN ANALYZE FORMAT TEXT SELECT number FROM numbers",
+            "EXPLAIN ANALYZE EXPLAIN SELECT number FROM numbers",
+        ] {
+            let query_ctx = QueryContext::arc();
+            query_ctx.set_explain_format("JSON".to_string());
+            let stmt = QueryLanguageParser::parse_sql(sql, &query_ctx).unwrap();
+            let err = engine
+                .planner()
+                .plan(&stmt, query_ctx.clone())
+                .await
+                .unwrap_err();
+            assert!(
+                common_error::ext::ErrorExt::output_msg(&err)
+                    .contains("Nested EXPLAINs are not supported"),
+                "sql={sql}, unexpected error: {err:?}"
+            );
+            assert_eq!(
+                query_ctx.explain_format().as_deref(),
+                Some("JSON"),
+                "sql={sql} must not overwrite outer explain_format"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_estimated_rows_snapshot_runs_only_for_explain_analyze() {
+        use common_recordbatch::DfRecordBatch;
+        use common_recordbatch::adapter::EstimatedRows;
+        use datafusion::physical_plan::limit::GlobalLimitExec;
+
+        use crate::test_util::MockInputExec;
+
+        let engine = create_numbers_test_engine().await;
+        let df_engine = engine
+            .as_any()
+            .downcast_ref::<DatafusionQueryEngine>()
+            .unwrap();
+        let batch = DfRecordBatch::try_from_iter([(
+            "number",
+            Arc::new(UInt64Array::from_iter_values(0..5)) as ArrayRef,
+        )])
+        .unwrap();
+        let schema = batch.schema();
+        let input = Arc::new(MockInputExec::new(vec![vec![batch]], schema));
+        let plan: Arc<dyn ExecutionPlan> =
+            Arc::new(GlobalLimitExec::new(input.clone(), 0, Some(5)));
+
+        let ctx = df_engine.engine_context(QueryContext::arc()).unwrap();
+        let stream = df_engine.execute_stream(&ctx, &plan).unwrap();
+        let rows = util::collect(stream).await.unwrap();
+        assert_eq!(rows[0].num_rows(), 5);
+        assert_eq!(input.statistics_calls(), 0);
+
+        for verbose in [false, true] {
+            let query_ctx = QueryContextBuilder::default()
+                .explain_options(Some(api::v1::ExplainOptions { verbose }))
+                .build();
+            let ctx = df_engine.engine_context(Arc::new(query_ctx)).unwrap();
+
+            // Stage 0 owns its snapshot. The stream adapter must not take another one.
+            let analyze: Arc<dyn ExecutionPlan> = Arc::new(DistAnalyzeExec::new(
+                plan.clone(),
+                verbose,
+                AnalyzeFormat::JSON,
+            ));
+            let before = input.statistics_calls();
+            let stream = df_engine.execute_stream(&ctx, &analyze).unwrap();
+            assert_eq!(input.statistics_calls(), before + 1);
+            util::collect(stream).await.unwrap();
+            assert_eq!(input.statistics_calls(), before + 1);
+
+            // On Stage 1 a consumer can stop immediately after the first batch.
+            let before = input.statistics_calls();
+            let mut stream = df_engine.execute_stream(&ctx, &plan).unwrap();
+            assert_eq!(input.statistics_calls(), before + 1);
+            let expected = Some(EstimatedRows::Inexact(5));
+            assert_eq!(
+                stream.metrics().unwrap().plan_metrics[0].estimated_rows,
+                expected
+            );
+            assert_eq!(stream.next().await.unwrap().unwrap().num_rows(), 5);
+            let partial = stream.metrics().unwrap();
+            assert_eq!(partial.plan_metrics[0].estimated_rows, expected);
+            assert_eq!(input.statistics_calls(), before + 1);
+            assert!(stream.next().await.is_none());
+            let terminal = stream.metrics().unwrap();
+            assert_eq!(terminal.plan_metrics[0].estimated_rows, expected);
+            assert_eq!(input.statistics_calls(), before + 1);
         }
     }
 }

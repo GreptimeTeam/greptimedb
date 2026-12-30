@@ -21,7 +21,7 @@ use common_error::ext::{ErrorExt, RetryHint};
 use common_error::status_code::StatusCode;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use snafu::ResultExt as _;
-use store_api::region_engine::SyncRegionFromRequest;
+use store_api::region_engine::{SplitPhase, SyncRegionFromRequest};
 use store_api::region_request::{RegionFlushReason, RegionRequirements};
 use store_api::storage::{FileId, FileRef, FileRefsManifest, GcReport, RegionId, RegionNumber};
 use strum::Display;
@@ -979,21 +979,34 @@ pub struct RemapManifest {
     /// Use `RemapStagingBlob` only when all staging peers advertised support.
     #[serde(default, skip_serializing_if = "store_api::is_false")]
     pub use_remap_staging_blob: bool,
+    /// Exports the region to new regions that are not in the route yet.
+    ///
+    /// A datanode that predates this field ignores it. It fails `Base`, because the region is not
+    /// staging, but answers `Delta` like an ordinary remap, with paths that lack
+    /// [`SPLIT_DELTA_PREFIX`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_phase: Option<SplitPhase>,
 }
 
 impl Display for RemapManifest {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "RemapManifest(region_id={}, input_regions={:?}, region_mapping={:?}, new_partition_exprs={:?}, validate_only={})",
+            "RemapManifest(region_id={}, input_regions={:?}, region_mapping={:?}, new_partition_exprs={:?}, validate_only={}, split_phase={:?})",
             self.region_id,
             self.input_regions,
             self.region_mapping,
             self.new_partition_exprs,
-            self.validate_only
+            self.validate_only,
+            self.split_phase
         )
     }
 }
+
+/// Prefix of the manifest paths that a datanode returns for [`SplitPhase::Base`].
+pub const SPLIT_BASE_PREFIX: &str = "split-base-";
+/// Prefix of the manifest paths that a datanode returns for [`SplitPhase::Delta`].
+pub const SPLIT_DELTA_PREFIX: &str = "split-delta-";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ApplyStagingManifest {
@@ -1506,6 +1519,57 @@ mod tests {
             panic!("expected remap request");
         };
         assert!(!remap.use_remap_staging_blob);
+        assert_eq!(remap.split_phase, None);
+    }
+
+    #[test]
+    fn test_remap_manifest_split_phase_wire() {
+        /// The layout before `split_phase`.
+        #[derive(Deserialize)]
+        struct LegacyRemapManifest {
+            region_id: RegionId,
+            input_regions: Vec<RegionId>,
+            region_mapping: HashMap<RegionId, Vec<RegionId>>,
+            new_partition_exprs: HashMap<RegionId, String>,
+            #[serde(default)]
+            validate_only: bool,
+            #[serde(default)]
+            use_remap_staging_blob: bool,
+        }
+
+        let wire: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../tests/compatibility/wire/remap_manifest_split_phase/requests.json"
+        ))
+        .unwrap();
+        let requests: Vec<Instruction> = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&requests).unwrap(), wire);
+        let phases = [None, Some(SplitPhase::Base), Some(SplitPhase::Delta)];
+        assert_eq!(requests.len(), phases.len());
+        for (i, (request, phase)) in requests.into_iter().zip(phases).enumerate() {
+            let Instruction::RemapManifest(request) = request else {
+                panic!("expected remap manifest instruction");
+            };
+            assert_eq!(request.split_phase, phase);
+            let legacy: LegacyRemapManifest =
+                serde_json::from_value(wire[i]["RemapManifest"].clone()).unwrap();
+            // An older datanode reads every other field and takes the request for a plain remap.
+            let plain = RemapManifest {
+                region_id: legacy.region_id,
+                input_regions: legacy.input_regions,
+                region_mapping: legacy.region_mapping,
+                new_partition_exprs: legacy.new_partition_exprs,
+                validate_only: legacy.validate_only,
+                use_remap_staging_blob: legacy.use_remap_staging_blob,
+                split_phase: None,
+            };
+            assert_eq!(
+                plain,
+                RemapManifest {
+                    split_phase: None,
+                    ..request
+                }
+            );
+        }
     }
 
     #[test]
@@ -1525,6 +1589,7 @@ mod tests {
             )]),
             validate_only: true,
             use_remap_staging_blob: false,
+            split_phase: None,
         }))
         .unwrap();
         wire["RemapManifest"]
@@ -1549,6 +1614,7 @@ mod tests {
             new_partition_exprs: HashMap::new(),
             validate_only: true,
             use_remap_staging_blob: false,
+            split_phase: None,
         }))
         .unwrap();
         assert_eq!(

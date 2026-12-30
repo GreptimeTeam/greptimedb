@@ -577,6 +577,11 @@ pub struct TwcsOptions {
 
 with_prefix!(prefix_twcs "compaction.twcs.");
 
+/// Memtables split writes into partitions of whole seconds of this window.
+pub(crate) fn is_valid_compaction_time_window(window: Duration) -> bool {
+    window >= Duration::from_secs(1)
+}
+
 impl TwcsOptions {
     /// Returns time window in second resolution.
     pub fn time_window_seconds(&self) -> Option<i64> {

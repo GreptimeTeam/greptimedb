@@ -104,6 +104,13 @@ pub enum Error {
     #[snafu(display("Logical table export cancelled"))]
     LogicalTableExportCancelled {},
 
+    #[snafu(display("Table unavailable: {reason}"))]
+    TableUnavailable {
+        reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Unexpected, violated: {}", violated))]
     Unexpected {
         violated: String,
@@ -643,6 +650,18 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display(
+        "CSV header in path: {} matches no column of the table, header columns: {:?}. If the first row is data rather than column names, set HEADERS='false'",
+        path,
+        header_columns
+    ))]
+    CsvHeaderNoMatchingColumns {
+        path: String,
+        header_columns: Vec<String>,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Failed to project schema"))]
     ProjectSchema {
         #[snafu(source)]
@@ -1064,6 +1083,7 @@ impl ErrorExt for Error {
             | Error::BuildRegex { .. }
             | Error::InvalidSchema { .. }
             | Error::CsvHeaderMismatch { .. }
+            | Error::CsvHeaderNoMatchingColumns { .. }
             | Error::ProjectSchema { .. }
             | Error::UnsupportedFormat { .. }
             | Error::ColumnNoneDefaultValue { .. }
@@ -1130,6 +1150,7 @@ impl ErrorExt for Error {
             Error::ViewNotFound { .. }
             | Error::ViewInfoNotFound { .. }
             | Error::TableNotFound { .. } => StatusCode::TableNotFound,
+            Error::TableUnavailable { .. } => StatusCode::TableUnavailable,
             Error::FlowNotFound { .. } => StatusCode::FlowNotFound,
             Error::JoinTask { .. } => StatusCode::Internal,
             Error::BuildParquetRecordBatchStream { .. }
@@ -1217,7 +1238,9 @@ impl ErrorExt for Error {
     fn retry_hint(&self) -> RetryHint {
         match self {
             Error::ReadObject { error, .. } => retry_hint_from_opendal_error(error),
-            Error::ReadParquetMetadata { .. } | Error::WriteRejected { .. } => RetryHint::Retryable,
+            Error::ReadParquetMetadata { .. }
+            | Error::TableUnavailable { .. }
+            | Error::WriteRejected { .. } => RetryHint::Retryable,
             Error::InvalidateTableCache { source, .. }
             | Error::ExecuteDdl { source, .. }
             | Error::RequestInserts { source, .. }
