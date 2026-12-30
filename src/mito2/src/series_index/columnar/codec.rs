@@ -46,7 +46,7 @@ pub(crate) fn compress(bytes: &[u8], compression: Compression, level: i32) -> Re
 }
 
 /// Appends one column or page without copying a temporary compressed frame.
-pub(super) fn compress_into(
+pub(crate) fn compress_into(
     bytes: &[u8],
     compression: Compression,
     level: i32,
@@ -360,7 +360,7 @@ pub(crate) fn encode_integers(values: &[u64]) -> Vec<u8> {
     out
 }
 
-pub(super) fn encode_integers_into(values: &[u64], out: &mut Vec<u8>) {
+pub(crate) fn encode_integers_into(values: &[u64], out: &mut Vec<u8>) {
     out.clear();
     out.reserve(values.len());
     let mut previous = 0u64;
