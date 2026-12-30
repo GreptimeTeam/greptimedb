@@ -30,7 +30,8 @@ use table::table::adapter::DfTableProviderAdapter;
 
 /// Prefers the time index over primary keys for unfiltered row counts.
 /// A filter or grouping key that reads input columns lets the aggregate
-/// count rows without adding the time index to the scan.
+/// count rows without adding the time index to the scan. Grouped aggregates
+/// reuse the time index when a grouping key or aggregate already needs it.
 ///
 /// [`CountWildcardRule`]: datafusion::optimizer::analyzer::CountWildcardRule
 #[derive(Debug)]
@@ -124,7 +125,19 @@ impl CountWildcardToTimeIndexRule {
         let groups_by_column = matches!(plan, LogicalPlan::Aggregate(agg)
             if agg.group_expr.iter().any(Expr::any_column_refs));
         let can_count_rows = finder.simple_input && (finder.has_filter || groups_by_column);
-        (Self::checked_time_index(plan, finder), can_count_rows)
+        let time_index = Self::checked_time_index(plan, finder);
+        if can_count_rows
+            && let (LogicalPlan::Aggregate(agg), Some(ts)) = (plan, &time_index)
+            && !agg.group_expr.is_empty()
+            && agg
+                .group_expr
+                .iter()
+                .chain(&agg.aggr_expr)
+                .any(|expr| expr.column_refs().contains(ts))
+        {
+            return (time_index, false);
+        }
+        (time_index, can_count_rows)
     }
 
     fn checked_time_index(plan: &LogicalPlan, finder: TimeIndexFinder) -> Option<Column> {
@@ -406,6 +419,25 @@ mod test {
         let key = datafusion_expr::cast(col("payload"), arrow_schema::DataType::Utf8);
         assert_count_argument_literal_one(&analyze(vec![lit(1), key.alias("k")])?);
         assert_count_argument_column(&analyze(vec![lit(1)])?, "source", "ts");
+        Ok(())
+    }
+
+    #[test]
+    fn grouped_count_reuses_time_index() -> DataFusionResult<()> {
+        let minute =
+            datafusion_functions::datetime::date_trunc().call(vec![lit("minute"), col("ts")]);
+        for (groups, aggregates) in [
+            (vec![col("ts")], vec![count_all()]),
+            (vec![minute], vec![count_all()]),
+            (vec![col("payload"), col("ts")], vec![count_all()]),
+            (vec![col("payload")], vec![count_all(), max(col("ts"))]),
+        ] {
+            let plan = LogicalPlanBuilder::from(source_plan("source"))
+                .aggregate(groups, aggregates)?
+                .build()?;
+            let plan = CountWildcardToTimeIndexRule.analyze(plan, &Default::default())?;
+            assert_count_argument_column(&plan, "source", "ts");
+        }
         Ok(())
     }
 
@@ -704,7 +736,6 @@ mod test {
         let LogicalPlan::Aggregate(aggregate) = plan else {
             panic!("expected aggregate plan, got {plan:?}");
         };
-        assert_eq!(1, aggregate.aggr_expr.len());
         let expr = unwrap_aliases(&aggregate.aggr_expr[0]);
         let Expr::AggregateFunction(count) = expr else {
             panic!("expected count aggregate, got {:?}", aggregate.aggr_expr[0]);
