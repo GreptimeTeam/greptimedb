@@ -184,7 +184,7 @@ use crate::error::{
 #[cfg(feature = "enterprise")]
 use crate::extension::BoxedExtensionRangeProviderFactory;
 use crate::gc::GcLimiterRef;
-use crate::manifest::action::{RegionEdit, WalRecoveryEdit, cap_wal_release};
+use crate::manifest::action::{RegionEdit, WalRecoveryEdit};
 use crate::memtable::MemtableStats;
 use crate::metrics::{
     HANDLE_REQUEST_ELAPSED, SCAN_MEMORY_EXHAUSTED_TOTAL, SCAN_MEMORY_USAGE_BYTES,
@@ -211,7 +211,7 @@ use crate::wal::entry_distributor::{
     DEFAULT_ENTRY_RECEIVER_BUFFER_SIZE, WalSource, build_wal_entry_distributor_and_receivers,
 };
 use crate::wal::raw_entry_reader::{LogStoreRawEntryReader, RawEntryReader};
-use crate::wal::{DurabilityBarrierFactory, Wal};
+use crate::wal::{DurabilityBarrierFactory, Wal, WalRelease};
 use crate::worker::WorkerGroup;
 
 pub const MITO_ENGINE_NAME: &str = "mito";
@@ -540,8 +540,9 @@ impl MitoEngine {
         )
         .load_manifest(&region_dir, &options)
         .await?;
-        Ok(manifest
-            .map(|manifest| cap_wal_release(&manifest.pending_tails, Some(node_id), entry_id)))
+        Ok(manifest.map(|manifest| {
+            WalRelease::keeping_tails(&manifest.pending_tails, Some(node_id), entry_id).upto()
+        }))
     }
 
     pub fn puffin_manager_factory(&self) -> &PuffinManagerFactory {

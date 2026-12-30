@@ -20,10 +20,10 @@ use store_api::region_request::{RegionCloseRequest, RegionFlushReason, RegionFlu
 use store_api::storage::RegionId;
 
 use crate::error::FlushableRegionStateSnafu;
-use crate::manifest::action::cap_wal_release;
 use crate::metrics::WAL_RELEASE_ADMISSION_FAILURE_TOTAL;
 use crate::region::MitoRegionRef;
 use crate::request::{DdlRequest, OptionOutputTx, SenderDdlRequest};
+use crate::wal::WalRelease;
 use crate::worker::RegionWorkerLoop;
 
 impl<S: LogStore> RegionWorkerLoop<S> {
@@ -136,14 +136,14 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         };
         self.remove_region(region_id).await;
         let version = region.version();
-        let release_entry_id = cap_wal_release(
+        let release = WalRelease::keeping_tails(
             &version.pending_tails,
             self.file_ref_manager.node_id(),
             version.flushed_entry_id,
         );
         if let Err(error) = self
             .wal
-            .release_entries(region_id, release_entry_id, &region.provider)
+            .release_entries(region_id, release, &region.provider)
             .await
         {
             WAL_RELEASE_ADMISSION_FAILURE_TOTAL.inc();

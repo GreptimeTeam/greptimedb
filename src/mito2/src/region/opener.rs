@@ -61,7 +61,7 @@ use crate::error::{
     StaleLogEntrySnafu,
 };
 use crate::lease::NodeLease;
-use crate::manifest::action::{RegionManifest, cap_wal_release};
+use crate::manifest::action::RegionManifest;
 use crate::manifest::manager::{RegionManifestManager, RegionManifestOptions};
 use crate::memtable::bulk::part::BulkPart;
 use crate::memtable::time_partition::TimePartitions;
@@ -91,7 +91,7 @@ use crate::sst::parquet::reader::MetadataCacheMetrics;
 use crate::sst::version::SstStatistics;
 use crate::time_provider::TimeProviderRef;
 use crate::wal::entry_reader::WalEntryReader;
-use crate::wal::{EntryId, Wal};
+use crate::wal::{EntryId, Wal, WalRelease};
 
 const PARQUET_META_PRELOAD_CONCURRENCY: usize = 8;
 
@@ -676,7 +676,7 @@ impl RegionOpener {
                 wal_entry_reader,
                 region_id,
                 replay_start,
-                cap_wal_release(&manifest.pending_tails, node_id, replay_start),
+                WalRelease::keeping_tails(&manifest.pending_tails, node_id, replay_start),
                 &version_control,
                 config.allow_stale_entries,
                 on_region_opened,
@@ -1014,20 +1014,20 @@ pub(crate) async fn check_wal_history<S: LogStore>(
 }
 
 /// Replays the mutations from WAL and inserts mutations to memtable of given region,
-/// then releases the WAL up to `release_entry_id`.
+/// then releases the WAL as `release` says.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn replay_memtable<F>(
     provider: &Provider,
     mut wal_entry_reader: Box<dyn WalEntryReader>,
     region_id: RegionId,
     flushed_entry_id: EntryId,
-    release_entry_id: EntryId,
+    release: WalRelease,
     version_control: &VersionControlRef,
     allow_stale_entries: bool,
     on_region_opened: F,
 ) -> Result<EntryId>
 where
-    F: FnOnce(RegionId, EntryId, &Provider) -> BoxFuture<Result<()>> + Send,
+    F: FnOnce(RegionId, WalRelease, &Provider) -> BoxFuture<Result<()>> + Send,
 {
     let now = Instant::now();
     let mut rows_replayed = 0;
@@ -1060,7 +1060,7 @@ where
 
     // TODO(weny): We need to update `flushed_entry_id` in the region manifest
     // to avoid reading potentially incomplete entries in the future.
-    (on_region_opened)(region_id, release_entry_id, provider).await?;
+    (on_region_opened)(region_id, release, provider).await?;
 
     let series_count = version_control.current().series_count();
     info!(

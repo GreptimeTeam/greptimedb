@@ -276,10 +276,9 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
 - Pending tails (`RegionManifest::pending_tails`) are WAL ranges a region still has
   to recover; the flushed entry id never prunes them. Opening a region replays its
   WAL after `RegionManifest::wal_replay_start`, and so does a catchup's replay. The WAL
-  releases at open, after a flush, on close, after a catchup's replay and after a handover
-  stay below this node's tails (`cap_wal_release`), and so does the bound
-  `wal_release_bound` returns; truncate, drop and offline cleanup
-  release without that cap. Handoff floors are dropped once the flushed entry id reaches them, in
+  releases stay below this node's tails (`WalRelease::keeping_tails`), and so does the bound
+  `wal_release_bound` returns; drop and offline cleanup release without that cap. Handoff
+  floors are dropped once the flushed entry id reaches them, in
   `RegionManifestBuilder::try_build`. While a
   region has pending tails, scans and memtable/SST stats fail with
   `RegionPendingTails`, and so do truncate, entering staging, a repartition flush,
