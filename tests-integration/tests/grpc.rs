@@ -1035,6 +1035,27 @@ pub async fn test_otel_arrow_terminal_error_is_non_retryable(store_type: Storage
         ArrowMetricsServiceClient::connect(format!("http://{}", server.bind_addr().unwrap()))
             .await
             .unwrap();
+    // Reusing a schema exercises the record reader after its initial schema was accepted.
+    let first = gauge_arrow_batch(18, false);
+    let mut truncated = first.clone();
+    truncated.batch_id = 19;
+    truncated.arrow_payloads[0].record.truncate(4);
+    let mut stream = client
+        .arrow_metrics(futures::stream::iter([first, truncated]))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        stream.message().await.unwrap().unwrap().status_code,
+        ArrowStatusCode::Ok as i32
+    );
+    assert_otel_arrow_terminal_error(
+        &stream.message().await.unwrap_err(),
+        tonic::Code::InvalidArgument,
+        "1004",
+        "Invalid OTLP metric input: truncated Arrow IPC stream",
+    );
+
     let (tx, rx) = tokio::sync::mpsc::channel(1);
     tx.send(gauge_arrow_batch(20, false)).await.unwrap();
     let mut response = client

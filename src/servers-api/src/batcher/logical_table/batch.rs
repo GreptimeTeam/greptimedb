@@ -18,7 +18,7 @@ use std::time::Instant;
 use catalog::CatalogManagerRef;
 use common_error::ext::BoxedError;
 use common_query::WriteProgress;
-use common_telemetry::{debug, warn};
+use common_telemetry::debug;
 use mito_codec::tsid::TsidHash;
 use operator::write_dispatcher::TrackedWrite;
 use operator::write_dispatcher::WriteDispatcherRef;
@@ -243,14 +243,10 @@ async fn flush_batch_physical_tracked(
                 ctx.as_ref(),
             )
             .await?
-            .with_context(|| {
-                warn!(
-                    "Physical table {}.{}.{} not found during logical table flush",
-                    ctx.current_catalog(),
-                    ctx.current_schema(),
-                    physical_table_name
-                );
-                error::PhysicalTableNotFoundSnafu
+            .with_context(|| error::TableNotFoundSnafu {
+                catalog: ctx.current_catalog(),
+                schema: ctx.current_schema(),
+                table: physical_table_name,
             })?
     };
 
@@ -848,7 +844,10 @@ mod tests {
         .unwrap_err();
 
         assert_eq!(err.status_code(), StatusCode::TableNotFound);
-        assert_eq!(err.output_msg(), "Physical table not found");
+        assert_eq!(
+            err.output_msg(),
+            "Cannot find requested table: greptime.public.missing_phy"
+        );
         assert_eq!(0, partition_calls.load(Ordering::SeqCst));
         assert_eq!(0, dispatcher.writes.load(Ordering::SeqCst));
     }

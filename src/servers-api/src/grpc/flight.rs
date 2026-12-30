@@ -532,7 +532,8 @@ impl Stream for PutRecordBatchRequestStream {
                                 ) {
                                     Ok(metadata) => Some(metadata),
                                     Err(e) => {
-                                        return Poll::Ready(Some(Err(Status::invalid_argument(
+                                        return Poll::Ready(Some(Err(invalid_put_request(
+                                            Code::InvalidArgument,
                                             format!("Invalid DoPut metadata JSON: {e}"),
                                         ))));
                                     }
@@ -624,16 +625,19 @@ fn extract_json_metadata<T: serde::de::DeserializeOwned>(
         return Ok(None);
     };
 
-    let value = value
-        .to_str()
-        .map_err(|e| error::Error::InvalidGrpcMetadata {
+    let value = value.to_str().map_err(|e| {
+        InvalidParameterSnafu {
             reason: format!("Invalid {key} metadata value: {e}"),
-        })?;
+        }
+        .build()
+    })?;
 
-    let parsed =
-        serde_json::from_str::<T>(value).map_err(|e| error::Error::InvalidGrpcMetadata {
+    let parsed = serde_json::from_str::<T>(value).map_err(|e| {
+        InvalidParameterSnafu {
             reason: format!("Invalid {key} metadata JSON: {e}"),
-        })?;
+        }
+        .build()
+    })?;
     Ok(Some(parsed))
 }
 
@@ -837,7 +841,8 @@ mod tests {
                     .collect::<Vec<_>>()
             );
         };
-        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert_flight_rejection(status, Code::InvalidArgument, StatusCode::InvalidArguments);
+        assert!(status.message().starts_with("Invalid DoPut metadata JSON:"));
     }
 
     #[tokio::test]
@@ -946,7 +951,7 @@ mod tests {
         for (value, expected) in [
             (
                 "not-json",
-                "Invalid x-greptime-flow-extensions metadata JSON:",
+                "Invalid request parameter: Invalid x-greptime-flow-extensions metadata JSON:",
             ),
             (
                 r#"[["flow.incremental_mode","invalid"]]"#,

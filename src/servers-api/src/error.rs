@@ -331,9 +331,6 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("{reason}"))]
-    InvalidGrpcMetadata { reason: String },
-
     #[snafu(display("Invalid Flight ticket"))]
     InvalidFlightTicket {
         #[snafu(source)]
@@ -411,12 +408,6 @@ pub enum Error {
         catalog: String,
         schema: String,
         table: String,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display("Physical table not found"))]
-    PhysicalTableNotFound {
         #[snafu(implicit)]
         location: Location,
     },
@@ -773,7 +764,6 @@ impl ErrorExt for Error {
             | DecompressZstdPromRemoteRequest { .. }
             | DecompressedBodyTooLarge { .. }
             | InvalidPromRemoteRequest { .. }
-            | InvalidGrpcMetadata { .. }
             | InvalidFlightTicket { .. }
             | InvalidPrepareStatement { .. }
             | InferParameterTypes { .. }
@@ -811,7 +801,7 @@ impl ErrorExt for Error {
             | InvalidBase64Value { .. }
             | InvalidAuthHeaderInvalidUtf8Value { .. } => StatusCode::InvalidAuthHeader,
 
-            TableNotFound { .. } | PhysicalTableNotFound { .. } => StatusCode::TableNotFound,
+            TableNotFound { .. } => StatusCode::TableNotFound,
 
             #[cfg(feature = "mem-prof")]
             DumpProfileData { source, .. } => source.status_code(),
@@ -867,6 +857,9 @@ impl ErrorExt for Error {
     fn retry_hint(&self) -> RetryHint {
         use Error::*;
         match self {
+            Self::DataFusion { error, .. } => {
+                common_query::error::datafusion_retry_hint::<Self>(error)
+            }
             ExecuteQuery { source, .. }
             | ExecutePlan { source, .. }
             | ExecuteGrpcQuery { source, .. }
@@ -1037,6 +1030,16 @@ mod tests {
                 "{code}"
             );
         }
+    }
+
+    #[test]
+    fn datafusion_preserves_external_retry_hint() {
+        use snafu::IntoError;
+        let source = MockError::new(StatusCode::RegionNotFound)
+            .with_retry_hint(RetryHint::RetryAfterRouteRefresh);
+        let error = DataFusionSnafu
+            .into_error(DataFusionError::External(Box::new(BoxedError::new(source))));
+        assert_eq!(error.retry_hint(), RetryHint::RetryAfterRouteRefresh);
     }
 
     #[test]

@@ -37,7 +37,7 @@ use common_meta::rpc::procedure::{
     GcTableRequest as MetaGcTableRequest,
 };
 use common_procedure::ProcedureContext;
-use servers::error::InvalidGrpcMetadataSnafu;
+use servers::error::InvalidParameterSnafu;
 use snafu::{OptionExt, ResultExt};
 use store_api::storage::RegionId;
 use table::table_reference::TableReference;
@@ -381,10 +381,10 @@ fn restore_create_database_creator(
     task: &mut DdlTask,
     query_context: &mut QueryContext,
 ) -> servers::error::Result<()> {
-    let invalid_metadata = || InvalidGrpcMetadataSnafu {
+    let invalid_metadata = || InvalidParameterSnafu {
         reason: "Invalid internal creator metadata",
     };
-    let untrusted_context = || InvalidGrpcMetadataSnafu {
+    let untrusted_context = || InvalidParameterSnafu {
         reason: "Untrusted create-database creator context",
     };
     let forwarded = query_context
@@ -740,8 +740,8 @@ mod tests {
             assert!(
                 matches!(
                     status.message(),
-                    "Invalid internal creator metadata"
-                        | "Untrusted create-database creator context"
+                    "Invalid request parameter: Invalid internal creator metadata"
+                        | "Invalid request parameter: Untrusted create-database creator context"
                 ),
                 "{name}"
             );

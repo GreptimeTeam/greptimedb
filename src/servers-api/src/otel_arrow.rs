@@ -104,14 +104,14 @@ fn decode_error(err: OtelArrowError) -> error::Error {
     let reason = match &err {
         OtelArrowError::EmptyBatch { .. } => "empty OTel Arrow batch",
         OtelArrowError::UnsupportedPayloadType { .. } => "unsupported OTel Arrow payload type",
-        OtelArrowError::BuildStreamReader {
-            source: ArrowError::IpcError(_) | ArrowError::ParseError(_),
-            ..
-        } => "invalid Arrow IPC stream",
-        OtelArrowError::BuildStreamReader {
-            source: ArrowError::IoError(_, e),
-            ..
-        } if e.kind() == std::io::ErrorKind::UnexpectedEof => "truncated Arrow IPC stream",
+        OtelArrowError::BuildStreamReader { source, .. }
+        | OtelArrowError::ReadRecordBatch { source, .. } => match source {
+            ArrowError::IpcError(_) | ArrowError::ParseError(_) => "invalid Arrow IPC stream",
+            ArrowError::IoError(_, e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                "truncated Arrow IPC stream"
+            }
+            _ => return error::HandleOtelArrowRequestSnafu.into_error(err),
+        },
         _ => return error::HandleOtelArrowRequestSnafu.into_error(err),
     };
     error::InvalidOtlpMetricInputSnafu { reason }.build()

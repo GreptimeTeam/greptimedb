@@ -165,6 +165,17 @@ pub async fn check_auth(
                 StatusCode::UserNotFound | StatusCode::UserPasswordMismatch => {
                     StatusCode::UserPasswordMismatch
                 }
+                StatusCode::InvalidArguments
+                    if matches!(
+                        error,
+                        crate::error::Error::Auth {
+                            source: auth::error::Error::IllegalParam { .. },
+                            ..
+                        }
+                    ) =>
+                {
+                    StatusCode::UserPasswordMismatch
+                }
                 _ => StatusCode::Internal,
             };
             return Err(with_error_metadata(
@@ -359,6 +370,13 @@ mod tests {
                 let Password::PlainText(pwd) = password else {
                     unreachable!()
                 };
+                if username == "config" {
+                    return auth::error::InvalidConfigSnafu {
+                        value: "private",
+                        msg: "invalid config",
+                    }
+                    .fail();
+                }
                 if username == "backend" {
                     return auth::error::InternalStateSnafu {
                         msg: "private provider details",
@@ -368,7 +386,14 @@ mod tests {
                 if username != "analyst" {
                     return auth::error::UserNotFoundSnafu { username }.fail();
                 }
-                if common_base::secrets::ExposeSecret::expose_secret(&pwd) == "pwd" {
+                let password = common_base::secrets::ExposeSecret::expose_secret(&pwd);
+                if password.is_empty() {
+                    return auth::error::IllegalParamSnafu {
+                        msg: "blank password",
+                    }
+                    .fail();
+                }
+                if password == "pwd" {
                     Ok(auth::userinfo_by_name(Some(username.to_string())))
                 } else {
                     auth::error::UserPasswordMismatchSnafu {
@@ -417,8 +442,11 @@ mod tests {
         // Unknown user and wrong password must be indistinguishable.
         for (credentials, code) in [
             ("Basic YW5hbHlzdDp3cm9uZw==", "7002"),
+            ("Basic YW5hbHlzdDo=", "7002"),
+            ("Basic dW5rbm93bjo=", "7002"),
             ("Basic dW5rbm93bjp3cm9uZw==", "7002"),
             ("Basic YmFja2VuZDpwd2Q=", "1003"),
+            ("Basic Y29uZmlnOnB3ZA==", "1003"),
         ] {
             let mut headers = MetadataMap::new();
             headers.insert(
@@ -432,6 +460,12 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.code(), tonic::Code::Unauthenticated);
             assert_eq!(err.message(), "auth failed");
+            assert_eq!(
+                err.metadata()
+                    .get(common_error::GREPTIME_DB_HEADER_ERROR_RETRY_HINT)
+                    .unwrap(),
+                RetryHint::NonRetryable.as_str()
+            );
             assert_eq!(
                 err.metadata()
                     .get(common_error::GREPTIME_DB_HEADER_ERROR_CODE)
