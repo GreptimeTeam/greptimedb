@@ -80,7 +80,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     ///
     /// A catchup that nobody waits for any more when it would commit fails instead: the
     /// migration may have rolled back since. Without conditional manifest publication the check
-    /// runs once in [`crate::region::ManifestContext::commit_catchup`], before the steps that
+    /// runs once in [`crate::region::RegionContext::commit_catchup`], before the steps that
     /// make the region writable.
     pub(crate) async fn handle_catchup_request(
         &mut self,

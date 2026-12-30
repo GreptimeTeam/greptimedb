@@ -1416,7 +1416,7 @@ pub(crate) enum BackgroundNotify {
     ApplyStagingFinished(MitoRegionRef),
     /// The region left [LeaderState::ENDING_STAGING](crate::region::LeaderState::ENDING_STAGING),
     /// so writes stalled meanwhile can be handled. The sender is notified once they are.
-    StagingEnded(crate::region::ManifestContextRef, oneshot::Sender<()>),
+    StagingEnded(crate::region::RegionContextRef, oneshot::Sender<()>),
     /// Copy region result.
     CopyRegionFromFinished(CopyRegionFromFinished),
     /// A commit outside the worker fenced the region until it is reloaded.
@@ -1522,7 +1522,7 @@ impl BackgroundNotify {
 /// Notifies a flush job is finished.
 #[derive(Debug)]
 pub(crate) struct FlushFinished {
-    pub(crate) origin: crate::region::ManifestContextRef,
+    pub(crate) origin: crate::region::RegionContextRef,
     /// Region id.
     pub(crate) region_id: RegionId,
     /// Reason to flush.
@@ -1568,7 +1568,7 @@ impl OnFailure for FlushFinished {
 /// Notifies a flush job is failed.
 #[derive(Debug)]
 pub(crate) struct FlushFailed {
-    pub(crate) origin: crate::region::ManifestContextRef,
+    pub(crate) origin: crate::region::RegionContextRef,
     /// The error source of the failure.
     pub(crate) err: Arc<Error>,
     /// Flush result senders.
@@ -1667,7 +1667,7 @@ pub(crate) struct CompactionFailed {
 /// Notifies the truncate result of a region.
 #[derive(Debug)]
 pub(crate) struct TruncateResult {
-    pub(crate) origin: crate::region::ManifestContextRef,
+    pub(crate) origin: crate::region::RegionContextRef,
     /// Region id.
     pub(crate) region_id: RegionId,
     /// Result sender.
@@ -1680,7 +1680,7 @@ pub(crate) struct TruncateResult {
 /// Notifies the result of discarding unflushed data from a region.
 #[derive(Debug)]
 pub(crate) struct DiscardUnflushedResult {
-    pub(crate) origin: crate::region::ManifestContextRef,
+    pub(crate) origin: crate::region::RegionContextRef,
     /// Region id.
     pub(crate) region_id: RegionId,
     /// Result sender.
@@ -1700,7 +1700,7 @@ pub(crate) struct DiscardUnflushedResult {
 /// Notifies the region the result of writing region change action.
 #[derive(Debug)]
 pub(crate) struct RegionChangeResult {
-    pub(crate) origin: crate::region::ManifestContextRef,
+    pub(crate) origin: crate::region::RegionContextRef,
     /// Region id.
     pub(crate) region_id: RegionId,
     /// The new region metadata to apply.
@@ -1718,7 +1718,7 @@ pub(crate) struct RegionChangeResult {
 /// Notifies the region the result of entering staging.
 #[derive(Debug)]
 pub(crate) struct EnterStagingResult {
-    pub(crate) origin: crate::region::ManifestContextRef,
+    pub(crate) origin: crate::region::RegionContextRef,
     /// Region id.
     pub(crate) region_id: RegionId,
     /// The new staging partition directive to apply.

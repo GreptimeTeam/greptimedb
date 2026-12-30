@@ -54,7 +54,7 @@ use crate::error::{
     CompactionCancelledSnafu, Error, ManualCompactionAlreadyRunningSnafu, RegionClosedSnafu,
     RegionDroppedSnafu, RegionTruncatedSnafu, Result, UnsupportedOperationSnafu,
 };
-use crate::region::ManifestContextRef;
+use crate::region::RegionContextRef;
 use crate::region::version::VersionControlRef;
 #[cfg(test)]
 use crate::request::{DdlRequest, SenderDdlRequest};
@@ -299,7 +299,7 @@ impl CompactionScheduler {
         compact_options: compact_request::Options,
         version_control: &VersionControlRef,
         access_layer: &AccessLayerRef,
-        manifest_ctx: &ManifestContextRef,
+        manifest_ctx: &RegionContextRef,
         schema_metadata_manager: SchemaMetadataManagerRef,
     ) -> Result<bool> {
         self.schedule_compaction(
@@ -339,7 +339,7 @@ impl CompactionScheduler {
         version_control: &VersionControlRef,
         access_layer: &AccessLayerRef,
         waiter: OptionOutputTx,
-        manifest_ctx: &ManifestContextRef,
+        manifest_ctx: &RegionContextRef,
         schema_metadata_manager: SchemaMetadataManagerRef,
         max_parallelism: usize,
         time_range: Option<TimestampRange>,
@@ -374,7 +374,7 @@ impl CompactionScheduler {
     pub(crate) async fn handle_compaction_pick_finished(
         &mut self,
         finished: CompactionPickFinished,
-        manifest_ctx: &ManifestContextRef,
+        manifest_ctx: &RegionContextRef,
         schema_metadata_manager: SchemaMetadataManagerRef,
     ) -> CompactionTransition {
         self.handle_compaction_pick_finished_inner(finished, manifest_ctx, schema_metadata_manager)
@@ -422,7 +422,7 @@ impl CompactionScheduler {
         &mut self,
         region_id: RegionId,
         execution: &CompactionExecution,
-        manifest_ctx: &ManifestContextRef,
+        manifest_ctx: &RegionContextRef,
         schema_metadata_manager: SchemaMetadataManagerRef,
         made_progress: bool,
     ) -> CompactionTransition {
@@ -570,7 +570,7 @@ impl CompactionScheduler {
         version_control: &VersionControlRef,
         access_layer: &AccessLayerRef,
         waiter: OptionOutputTx,
-        manifest_ctx: &ManifestContextRef,
+        manifest_ctx: &RegionContextRef,
         schema_metadata_manager: SchemaMetadataManagerRef,
         max_parallelism: usize,
         time_range: Option<TimestampRange>,
@@ -687,7 +687,7 @@ impl CompactionScheduler {
     fn handle_pending_compaction_request(
         &mut self,
         region_id: RegionId,
-        manifest_ctx: &ManifestContextRef,
+        manifest_ctx: &RegionContextRef,
         schema_metadata_manager: SchemaMetadataManagerRef,
     ) -> bool {
         let Some(status) = self.region_status.get_mut(&region_id) else {
@@ -754,7 +754,7 @@ impl CompactionScheduler {
     async fn on_compaction_finished(
         &mut self,
         region_id: RegionId,
-        manifest_ctx: &ManifestContextRef,
+        manifest_ctx: &RegionContextRef,
         schema_metadata_manager: SchemaMetadataManagerRef,
         made_progress: bool,
     ) -> CompactionTransition {
@@ -795,7 +795,7 @@ impl CompactionScheduler {
     fn schedule_automatic_followup(
         &mut self,
         region_id: RegionId,
-        manifest_ctx: &ManifestContextRef,
+        manifest_ctx: &RegionContextRef,
         schema_metadata_manager: SchemaMetadataManagerRef,
     ) -> bool {
         if self.disable_compaction {
@@ -903,7 +903,7 @@ impl CompactionScheduler {
     fn finish_cancelled_compaction(
         &mut self,
         region_id: RegionId,
-        manifest: &ManifestContextRef,
+        manifest: &RegionContextRef,
         schemas: SchemaMetadataManagerRef,
     ) -> CompactionTransition {
         if let Some(status) = self.region_status.get_mut(&region_id)

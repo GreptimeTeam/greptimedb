@@ -67,7 +67,7 @@ use crate::manifest::manager::{
 };
 use crate::region::options::{MergeMode, RegionOptions};
 use crate::region::version::VersionRef;
-use crate::region::{LeaderState, ManifestContext, RegionState};
+use crate::region::{LeaderState, RegionContext, RegionState};
 use crate::schedule::scheduler::LocalScheduler;
 use crate::series_index::SeriesIndexMergeRegion;
 use crate::sst::FormatType;
@@ -137,7 +137,7 @@ pub struct CompactionRegionBase {
     pub(crate) region_metadata: RegionMetadataRef,
     /// Access layer to get the table path and path type.
     pub access_layer: AccessLayerRef,
-    pub(crate) manifest_ctx: Arc<ManifestContext>,
+    pub(crate) manifest_ctx: Arc<RegionContext>,
     pub(crate) plugins: Plugins,
 }
 
@@ -148,7 +148,7 @@ impl CompactionRegionBase {
         engine_config: Arc<MitoConfig>,
         region_metadata: RegionMetadataRef,
         access_layer: AccessLayerRef,
-        manifest_ctx: Arc<ManifestContext>,
+        manifest_ctx: Arc<RegionContext>,
         plugins: Plugins,
     ) -> Self {
         Self {
@@ -212,7 +212,7 @@ pub struct CompactionContext {
     region_metadata: RegionMetadataRef,
     pub(crate) cache_manager: CacheManagerRef,
     pub(crate) access_layer: AccessLayerRef,
-    manifest_ctx: Arc<ManifestContext>,
+    manifest_ctx: Arc<RegionContext>,
     plugins: Plugins,
     index_plan: Arc<IndexBuildPlan>,
     index_registry: Arc<IndexRegistry>,
@@ -444,7 +444,7 @@ impl CompactionRegionOpener {
         let (access_layer, manifest_manager, region_metadata, region_options) =
             self.open_manifest(req).await?;
         let hook: Option<RegionHookRef> = req.plugins.get();
-        let manifest_ctx = Arc::new(ManifestContext::new(
+        let manifest_ctx = Arc::new(RegionContext::new(
             manifest_manager,
             RegionState::Leader(LeaderState::NORMAL),
             hook,
@@ -473,7 +473,7 @@ impl CompactionRegionOpener {
         let manifest = manifest_manager.manifest();
         let compaction_time_window = manifest.compaction_time_window;
         let hook: Option<RegionHookRef> = req.plugins.get();
-        let manifest_ctx = Arc::new(ManifestContext::new(
+        let manifest_ctx = Arc::new(RegionContext::new(
             manifest_manager,
             RegionState::Leader(LeaderState::NORMAL),
             hook,

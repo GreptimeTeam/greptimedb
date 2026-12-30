@@ -64,7 +64,7 @@ use crate::read::flat_dedup::{FlatDedupIterator, FlatLastNonNull, FlatLastRow};
 use crate::read::flat_merge::FlatMergeIterator;
 use crate::region::options::{IndexOptions, MergeMode, RegionOptions};
 use crate::region::version::{VersionControlData, VersionControlRef, VersionRef};
-use crate::region::{ManifestContextRef, MitoRegion, parse_partition_expr};
+use crate::region::{RegionContextRef, MitoRegion, parse_partition_expr};
 use crate::request::{
     BackgroundNotify, DdlWaiter, FlushFailed, FlushFinished, OnFailure, OptionOutputTx, OutputTx,
     SenderBulkRequest, SenderWriteRequest, WorkerRequest, WorkerRequestWithTime,
@@ -315,7 +315,7 @@ pub(crate) struct RegionFlushTask {
     /// Request sender to notify the worker.
     pub(crate) request_sender: mpsc::Sender<WorkerRequestWithTime>,
     pub(crate) listener: WorkerListener,
-    pub(crate) manifest_ctx: ManifestContextRef,
+    pub(crate) manifest_ctx: RegionContextRef,
     /// Writes the immutable memtables to SSTs.
     pub(crate) sst_writer: MemtableSstWriter,
     /// Waits until the WAL is durable through the entry id the flush records.
@@ -2512,7 +2512,7 @@ mod tests {
         region_id: RegionId,
         reason: FlushReason,
         request_sender: mpsc::Sender<WorkerRequestWithTime>,
-        manifest_ctx: ManifestContextRef,
+        manifest_ctx: RegionContextRef,
     ) -> RegionFlushTask {
         RegionFlushTask {
             region_id,

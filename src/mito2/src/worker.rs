@@ -1867,7 +1867,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     async fn handle_background_notify(&mut self, region_id: RegionId, notify: BackgroundNotify) {
         // A close or replacement may have retired the task while its notification
         // was in the channel. Never release a successor's dependency by region id.
-        let stale = |origin: &crate::region::ManifestContextRef| {
+        let stale = |origin: &crate::region::RegionContextRef| {
             !self
                 .regions
                 .get_region(region_id)

@@ -76,7 +76,7 @@ use crate::read::Batch;
 use crate::region::options::IndexOptions;
 use crate::region::version::VersionControlRef;
 use crate::region::{
-    IndexBuildSource, IndexPublication, IndexPublicationStale, ManifestContextRef,
+    IndexBuildSource, IndexPublication, IndexPublicationStale, RegionContextRef,
 };
 use crate::request::{
     BackgroundNotify, BuildIndexRequest, IndexBuildFinished, IndexBuildStopped, WorkerRequest,
@@ -855,7 +855,7 @@ pub struct IndexBuildTask {
     pub reason: IndexBuildType,
     pub access_layer: AccessLayerRef,
     pub(crate) listener: WorkerListener,
-    pub(crate) manifest_ctx: ManifestContextRef,
+    pub(crate) manifest_ctx: RegionContextRef,
     pub write_cache: Option<WriteCacheRef>,
     pub cache_manager: Option<CacheManagerRef>,
     pub file_purger: FilePurgerRef,
@@ -2100,7 +2100,7 @@ mod tests {
         }
     }
 
-    async fn seed_manifest_file(manifest_ctx: &ManifestContextRef, file_meta: &FileMeta) {
+    async fn seed_manifest_file(manifest_ctx: &RegionContextRef, file_meta: &FileMeta) {
         manifest_ctx
             .update_committed(
                 LeaderState::NORMAL,

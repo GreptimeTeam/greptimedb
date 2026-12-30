@@ -34,7 +34,7 @@ use crate::config::MitoConfig;
 use crate::error::Result;
 use crate::flush::FlushScheduler;
 use crate::manifest::manager::{RegionManifestManager, RegionManifestOptions};
-use crate::region::{LeaderState, ManifestContext, ManifestContextRef, RegionState};
+use crate::region::{LeaderState, RegionContext, RegionContextRef, RegionState};
 use crate::request::WorkerRequestWithTime;
 use crate::schedule::scheduler::{Job, LocalScheduler, Scheduler, SchedulerRef};
 use crate::sst::FormatType;
@@ -143,8 +143,8 @@ impl SchedulerEnv {
     pub(crate) async fn mock_manifest_context(
         &self,
         metadata: RegionMetadataRef,
-    ) -> ManifestContextRef {
-        Arc::new(ManifestContext::new(
+    ) -> RegionContextRef {
+        Arc::new(RegionContext::new(
             RegionManifestManager::new(
                 metadata,
                 0,

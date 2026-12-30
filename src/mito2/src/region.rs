@@ -138,7 +138,7 @@ pub struct MitoRegion {
     /// SSTs accessor for this region.
     pub(crate) access_layer: AccessLayerRef,
     /// Context to maintain manifest for this region.
-    pub(crate) manifest_ctx: ManifestContextRef,
+    pub(crate) manifest_ctx: RegionContextRef,
     /// SST file purger.
     pub(crate) file_purger: FilePurgerRef,
     /// The provider of log store.
@@ -1770,7 +1770,7 @@ impl IndexBuildSource {
 
 /// Context to update the region manifest.
 #[derive(Debug)]
-pub(crate) struct ManifestContext {
+pub(crate) struct RegionContext {
     /// Manager to maintain manifest for this region. Logical writes go through
     /// [`update_locked`](Self::update_locked) (or an [`update_manifest`](Self::update_manifest)
     /// variant; a replay of pending tails makes the same write unchecked, and the end of staging
@@ -1809,14 +1809,14 @@ pub(crate) enum SeriesIndexPublishFailure {
     CommitAttemptFailed(Error),
 }
 
-impl ManifestContext {
+impl RegionContext {
     pub(crate) fn new(
         manager: RegionManifestManager,
         state: RegionState,
         hook: Option<RegionHookRef>,
         node_lease: Arc<NodeLease>,
     ) -> Self {
-        ManifestContext {
+        RegionContext {
             conditional_publication: manager.is_conditional_publication(),
             file_metadata_interner: manager.file_metadata_interner().clone(),
             state_control: RegionStateControl::new(
@@ -2861,7 +2861,7 @@ impl ManifestContext {
     }
 }
 
-pub(crate) type ManifestContextRef = Arc<ManifestContext>;
+pub(crate) type RegionContextRef = Arc<RegionContext>;
 
 /// Regions indexed by ids.
 #[derive(Debug, Default)]
@@ -3209,7 +3209,7 @@ mod tests {
     use crate::manifest::storage::staging::staging_manifest_path;
 
     use crate::region::{
-        IndexBuildSource, IndexPublication, IndexPublicationStale, LeaderState, ManifestContext,
+        IndexBuildSource, IndexPublication, IndexPublicationStale, LeaderState, RegionContext,
         ManifestStats, MitoRegion, RegionAction, RegionState, RegionStats, TailPublication,
         TailsEditor,
     };
@@ -3393,7 +3393,7 @@ mod tests {
         .await
         .unwrap();
 
-        let manifest_ctx = Arc::new(ManifestContext::new(
+        let manifest_ctx = Arc::new(RegionContext::new(
             manager,
             RegionState::Leader(LeaderState::NORMAL),
             None,
@@ -4419,7 +4419,7 @@ mod tests {
             )
             .await
             .unwrap();
-            Arc::new(ManifestContext::new(
+            Arc::new(RegionContext::new(
                 manager,
                 RegionState::Leader(LeaderState::STAGING),
                 None,
@@ -4492,7 +4492,7 @@ mod tests {
         .await
         .unwrap();
 
-        let manifest_ctx = Arc::new(ManifestContext::new(
+        let manifest_ctx = Arc::new(RegionContext::new(
             manager,
             RegionState::Leader(LeaderState::NORMAL),
             None,

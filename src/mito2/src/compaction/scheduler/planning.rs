@@ -46,7 +46,7 @@ use crate::error::{CompactRegionSnafu, Error, RemoteCompactionSnafu, Result, Une
 use crate::metrics::{
     COMPACTION_MEMORY_REJECTED, COMPACTION_STAGE_ELAPSED, INFLIGHT_COMPACTION_COUNT,
 };
-use crate::region::ManifestContextRef;
+use crate::region::RegionContextRef;
 use crate::region::options::{MergeMode, RegionOptions};
 use crate::request::{BackgroundNotify, OutputTx, WorkerRequest, WorkerRequestWithTime};
 use crate::schedule::remote_job_scheduler::{
@@ -68,7 +68,7 @@ pub struct CompactionRequest {
     /// Start time of compaction task.
     pub(crate) start_time: Instant,
     pub(crate) cache_manager: CacheManagerRef,
-    pub(crate) manifest_ctx: ManifestContextRef,
+    pub(crate) manifest_ctx: RegionContextRef,
     pub(crate) listener: WorkerListener,
     pub(crate) schema_metadata_manager: SchemaMetadataManagerRef,
     pub(crate) max_parallelism: usize,
@@ -176,7 +176,7 @@ impl CompactionScheduler {
     pub(super) fn schedule_l0_refill(
         &mut self,
         region_id: RegionId,
-        manifest: &ManifestContextRef,
+        manifest: &RegionContextRef,
         schemas: SchemaMetadataManagerRef,
     ) {
         let Some(status) = self.region_status.get_mut(&region_id) else {
@@ -441,7 +441,7 @@ impl CompactionScheduler {
     pub(super) async fn handle_compaction_pick_finished_inner(
         &mut self,
         finished: CompactionPickFinished,
-        manifest_ctx: &ManifestContextRef,
+        manifest_ctx: &RegionContextRef,
         schema_metadata_manager: SchemaMetadataManagerRef,
     ) -> CompactionTransition {
         let region_id = finished.region_id;
@@ -637,7 +637,7 @@ impl CompactionScheduler {
         &mut self,
         region_id: RegionId,
         err: Option<Arc<Error>>,
-        manifest_ctx: &ManifestContextRef,
+        manifest_ctx: &RegionContextRef,
         schema_metadata_manager: SchemaMetadataManagerRef,
     ) -> CompactionTransition {
         let Some(status) = self.region_status.get_mut(&region_id) else {

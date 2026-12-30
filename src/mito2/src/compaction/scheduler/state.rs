@@ -39,7 +39,7 @@ use crate::config::MitoConfig;
 use crate::error::{
     CompactRegionSnafu, CompactionCancelledSnafu, Error, ManualCompactionOverrideSnafu, Result,
 };
-use crate::region::ManifestContextRef;
+use crate::region::RegionContextRef;
 use crate::region::version::VersionControlRef;
 use crate::request::{
     DdlWaiter, OptionOutputTx, OutputTx, PauseCompactionResponse, WorkerRequestWithTime,
@@ -739,7 +739,7 @@ impl CompactionStatus {
         request_sender: Sender<WorkerRequestWithTime>,
         engine_config: Arc<MitoConfig>,
         cache_manager: CacheManagerRef,
-        manifest_ctx: &ManifestContextRef,
+        manifest_ctx: &RegionContextRef,
         listener: WorkerListener,
         schema_metadata_manager: SchemaMetadataManagerRef,
         max_parallelism: usize,

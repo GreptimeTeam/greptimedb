@@ -45,7 +45,7 @@ use crate::config::MitoConfig;
 use crate::error::InvalidSchedulerStateSnafu;
 use crate::manifest::manager::{RegionManifestManager, RegionManifestOptions};
 use crate::metrics::COMPACTION_MEMORY_REJECTED;
-use crate::region::{LeaderState, ManifestContext, RegionState};
+use crate::region::{LeaderState, RegionContext, RegionState};
 use crate::request::{
     BackgroundNotify, CompactionUnitNotification, DdlWaitKind, OutputTx, WorkerRequest,
 };
@@ -81,7 +81,7 @@ async fn begin_pick_result(
     version_control: &VersionControlRef,
 ) -> (
     CompactionPickFinished,
-    ManifestContextRef,
+    RegionContextRef,
     SchemaMetadataManagerRef,
 ) {
     let manifest_ctx = env
@@ -1460,7 +1460,7 @@ mod remote_units {
         scheduler: &mut CompactionScheduler,
         worker: &mut mpsc::Receiver<WorkerRequestWithTime>,
         id: RegionId,
-        manifest: &ManifestContextRef,
+        manifest: &RegionContextRef,
         schemas: SchemaMetadataManagerRef,
     ) -> (u64, Result<RegionEdit, Arc<Error>>, CompactionTransition) {
         let CompactionUnitNotification::Finished {
@@ -2940,7 +2940,7 @@ async fn test_compaction_bypass_in_staging_mode(#[case] state: LeaderState) {
         )
         .await
         .unwrap();
-        Arc::new(ManifestContext::new(
+        Arc::new(RegionContext::new(
             manager,
             RegionState::Leader(state),
             None,
