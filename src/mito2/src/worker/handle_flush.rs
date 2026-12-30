@@ -28,11 +28,11 @@ use store_api::storage::RegionId;
 use crate::config::{IndexBuildMode, MitoConfig};
 use crate::error::{FlushRegionSnafu, RegionBusySnafu, RegionNotFoundSnafu, Result};
 use crate::flush::{FlushReason, MemtableSstWriter, RegionFlushTask};
-use crate::manifest::action::cap_wal_release;
 use crate::region::version::VersionRef;
 use crate::region::{Admission, MitoRegion, MitoRegionRef, RegionAction};
 use crate::request::{BuildIndexRequest, FlushFailed, FlushFinished, OnFailure, OptionOutputTx};
 use crate::sst::index::IndexBuildType;
+use crate::wal::WalRelease;
 use crate::worker::RegionWorkerLoop;
 
 #[derive(Debug, Default)]
@@ -572,18 +572,19 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         self.update_topic_latest_entry_id(&region);
 
         // Delete wal.
-        let obsolete_entry_id = cap_wal_release(
+        let release = WalRelease::keeping_tails(
             &region.version().pending_tails,
             self.file_ref_manager.node_id(),
             request.flushed_entry_id,
         );
         info!(
             "Region {} flush finished, tries to bump wal to {}",
-            region_id, obsolete_entry_id
+            region_id,
+            release.upto()
         );
         if let Err(e) = self
             .wal
-            .obsolete(region_id, obsolete_entry_id, &region.provider)
+            .obsolete(region_id, release, &region.provider)
             .await
         {
             let err = Arc::new(e);

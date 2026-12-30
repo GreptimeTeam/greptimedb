@@ -34,6 +34,7 @@ use crate::error::{OpenDalSnafu, Result};
 use crate::region::{MitoRegionRef, RegionAction, RegionMapRef};
 use crate::request::OptionOutputTx;
 use crate::sst::index::intermediate::IntermediateManager;
+use crate::wal::WalRelease;
 use crate::worker::{DROPPING_MARKER_FILE, RegionWorkerLoop};
 
 const GC_TASK_INTERVAL_SEC: u64 = 5 * 60; // 5 minutes
@@ -124,7 +125,7 @@ where
             .wal
             .obsolete(
                 region_id,
-                region.version_control.current().last_entry_id,
+                WalRelease::discarding_tails(region.version_control.current().last_entry_id),
                 &region.provider,
             )
             .await
