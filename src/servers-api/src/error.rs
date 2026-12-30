@@ -824,7 +824,11 @@ impl ErrorExt for Error {
 
             ConvertScalarValue { source, .. } => source.status_code(),
 
-            ToJson { .. } | DataFusion { .. } => StatusCode::Internal,
+            ToJson { .. } => StatusCode::Internal,
+            DataFusion { error, .. } => common_query::error::datafusion_status_code::<Self>(
+                error,
+                Some(StatusCode::Internal),
+            ),
 
             ConvertSqlValue { source, .. } => source.status_code(),
 
@@ -1021,33 +1025,42 @@ mod tests {
     }
 
     #[test]
-    fn collect_recordbatch_preserves_poll_stream_status_in_tonic_status() {
+    fn datafusion_and_collect_recordbatch_preserve_tonic_status() {
         for (code, expected) in [
             (StatusCode::RequestOutdated, "5001"),
             (StatusCode::SchemaTypeMismatch, "1011"),
         ] {
-            let error = Error::CollectRecordbatch {
-                source: common_recordbatch::error::Error::PollStream {
-                    error: DataFusionError::External(Box::new(BoxedError::new(PlainError::new(
-                        "neutral error".to_string(),
-                        code,
-                    )))),
+            let source = || {
+                DataFusionError::External(Box::new(BoxedError::new(PlainError::new(
+                    "neutral error".to_string(),
+                    code,
+                ))))
+            };
+            for error in [
+                Error::DataFusion {
+                    error: source(),
                     location: Location::default(),
                 },
-                location: Location::default(),
-            };
-
-            let status: tonic::Status = error.into();
-            assert_eq!(status.code(), tonic::Code::InvalidArgument);
-            assert_eq!(
-                status
-                    .metadata()
-                    .get(GREPTIME_DB_HEADER_ERROR_CODE)
-                    .unwrap()
-                    .to_str()
-                    .unwrap(),
-                expected,
-            );
+                Error::CollectRecordbatch {
+                    source: common_recordbatch::error::Error::PollStream {
+                        error: source(),
+                        location: Location::default(),
+                    },
+                    location: Location::default(),
+                },
+            ] {
+                let status: tonic::Status = error.into();
+                assert_eq!(status.code(), tonic::Code::InvalidArgument);
+                assert_eq!(
+                    status
+                        .metadata()
+                        .get(GREPTIME_DB_HEADER_ERROR_CODE)
+                        .unwrap()
+                        .to_str()
+                        .unwrap(),
+                    expected,
+                );
+            }
         }
     }
 
