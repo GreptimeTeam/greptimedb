@@ -594,6 +594,33 @@ fn an_unknown_parent_abandons_the_build() {
 }
 
 #[test]
+fn reusing_a_parent_from_another_segment_abandons_the_build() {
+    let mut builder = Builder::new(COLUMN, 1, BUDGET).expect("builder");
+    let parent = builder.child(0, Edge::Field("a")).expect("parent in row 0");
+    assert!(builder.finish_row());
+    // Reusing row 0's node in row 1 would record `b` in segment 1 while `a`
+    // stays in segment 0.
+    assert!(builder.child(parent, Edge::Field("b")).is_none());
+    assert_eq!(builder.abandoned(), Some(AbandonReason::InvalidParent));
+    assert!(!builder.finish_row());
+    assert!(builder.finish().is_none());
+}
+
+#[test]
+fn a_parent_reported_again_in_the_next_segment_is_accepted() {
+    let mut builder = Builder::new(COLUMN, 1, BUDGET).expect("builder");
+    let parent = builder.child(0, Edge::Field("a")).expect("parent in row 0");
+    assert!(builder.finish_row());
+    let next_parent = builder.child(0, Edge::Field("a")).expect("parent in row 1");
+    assert_eq!(next_parent, parent);
+    assert!(builder.child(next_parent, Edge::Field("b")).is_some());
+    assert!(builder.finish_row());
+    let outcome = builder.into_outcome();
+    assert_eq!(outcome.stats.abandoned, None);
+    assert!(outcome.blob.is_some());
+}
+
+#[test]
 fn memory_usage_grows_with_the_trie() {
     let mut builder = Builder::new(COLUMN, 4, BUDGET).expect("builder");
     let empty = builder.memory_usage();
@@ -604,6 +631,30 @@ fn memory_usage_grows_with_the_trie() {
     let used = builder.memory_usage();
     assert!(used > empty);
     assert!(used < BUDGET);
+}
+
+#[test]
+fn a_sparse_roaring_posting_fits_a_megabyte_budget() {
+    const ROWS: u32 = 2_097_152;
+    let mut builder = Builder::new(COLUMN, 1, BUDGET).expect("builder");
+    for row in 0..ROWS {
+        if row % 32 == 0 {
+            assert!(builder.child(0, Edge::Field("a")).is_some(), "row {row}");
+        }
+        assert!(builder.finish_row(), "row {row}");
+    }
+    let outcome = builder.into_outcome();
+    assert_eq!(outcome.stats.abandoned, None);
+    assert!(outcome.stats.peak_memory <= outcome.stats.budget);
+    let blob = outcome.blob.expect("blob");
+    let stats = inspect(&blob).expect("inspect");
+    assert_eq!(stats.posting_kinds[format::POSTING_ROARING as usize], 1);
+    let directory = Directory::parse(&blob, COLUMN, u64::from(ROWS)).expect("parse");
+    let ranges = directory.lookup(&[Edge::Field("a")]).expect("lookup");
+    assert_eq!(ranges.len(), (ROWS / 32) as usize);
+    let last = u64::from(ROWS - 32);
+    assert_eq!(ranges.first(), Some(&(0..1u64)));
+    assert_eq!(ranges.last(), Some(&(last..last + 1)));
 }
 
 #[test]
@@ -999,6 +1050,18 @@ fn append_directory_is_abandoned_when_the_budget_cannot_hold_its_postings() {
     assert_eq!(outcome.stats.abandoned, Some(AbandonReason::BudgetExceeded));
     assert!(outcome.stats.peak_memory > outcome.stats.budget);
     assert!(outcome.blob.is_none());
+}
+
+#[test]
+fn append_directory_releases_postings_when_capacity_growth_exceeds_budget() {
+    // 1,025 entries fit the budget, but the next allocation holds 2,048.
+    let blob = Corpus::new(1, vec![vec![field("a")]; 1_025]).blob();
+    let directory = Directory::parse(&blob, COLUMN, 1_025).expect("parse");
+    let mut builder = Builder::new(COLUMN, 1, 6 * 1024).expect("builder");
+    assert!(!builder.append_directory(&directory));
+    assert_eq!(builder.abandoned(), Some(AbandonReason::BudgetExceeded));
+    assert_eq!(builder.memory_usage(), std::mem::size_of::<Builder>());
+    assert!(builder.into_outcome().blob.is_none());
 }
 
 #[test]
