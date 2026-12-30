@@ -928,6 +928,8 @@ struct NarthexPlan {
     discovered_rows: OnceLock<Count>,
     series: OnceLock<NarthexSeriesSummary>,
     samples: OnceLock<NarthexSamplesSummary>,
+    samples_fetch: OnceLock<Time>,
+    samples_decode: OnceLock<Time>,
 }
 
 /// Series index figures summed over the readers of one partition.
@@ -1354,9 +1356,29 @@ impl SamplesReadMetrics {
         observe_elapsed("columnar_sample_adapt", self.columnar_sample_adapt);
     }
 
-    /// Reports the sample figures of one reader. A reader that measured neither registers nothing,
-    /// so a partition with no sample work shows no sample figure.
+    /// Only block readers request column ranges, including on cache hits. IPC group reads
+    /// include directories and read-ahead and overlap the payload timer. Select one per
+    /// stream before summing; neither covers part opening or columnar metadata pages.
     fn report_summary(&self, partition: &PartitionMetrics) {
+        let fetch = if self.column_ranges > 0 {
+            self.columnar_payload_fetch_wall
+        } else {
+            self.ipc_group_range_wall
+        };
+        if !fetch.is_zero() || !self.columnar_decode.is_zero() {
+            let plan = partition.narthex();
+            partition.add_narthex_time(
+                &plan.samples_fetch,
+                "narthex_samples_range_fetch_elapsed",
+                fetch,
+            );
+            // Sample batch decode excludes IPC key decoding and downstream adaptation.
+            partition.add_narthex_time(
+                &plan.samples_decode,
+                "narthex_samples_batch_decode_elapsed",
+                self.columnar_decode,
+            );
+        }
         if self.decoded_rows == 0 && self.output_rows == 0 {
             return;
         }
@@ -1614,12 +1636,15 @@ impl PartitionMetrics {
                 .counter("narthex_prepare_discovered_rows", self.0.partition)
         });
         rows.add(discovered_rows as usize);
-        if !discovery.is_zero() {
-            let time = plan.discovery.get_or_init(|| {
-                MetricBuilder::new(&self.0.metrics_set)
-                    .subset_time("narthex_discovery_elapsed", self.0.partition)
-            });
-            time.add_duration(discovery);
+        self.add_narthex_time(&plan.discovery, "narthex_discovery_elapsed", discovery);
+    }
+
+    fn add_narthex_time(&self, slot: &OnceLock<Time>, name: &'static str, elapsed: Duration) {
+        if !elapsed.is_zero() {
+            slot.get_or_init(|| {
+                MetricBuilder::new(&self.0.metrics_set).subset_time(name, self.0.partition)
+            })
+            .add_duration(elapsed);
         }
     }
 
@@ -2709,6 +2734,59 @@ mod tests {
              narthex_series_payload_fetched_bytes=2500,narthex_series_rows_examined=25,\
              narthex_series_rows_output=25",
             narthex_summary(&set)
+        );
+    }
+
+    #[test]
+    fn test_narthex_sample_stages_report_one_fetch_path() {
+        // IPC payload timing overlaps group reads and can also include slicing cached bytes.
+        let set = ExecutionPlanMetricsSet::new();
+        let metrics = narthex_partition(0, false, &set);
+        let mut ipc = SamplesReadMetrics::for_scan(Some(&metrics));
+        ipc.data.decoded_rows = 4;
+        ipc.data.output_rows = 4;
+        ipc.data.ipc_group_range_wall = Duration::from_millis(3);
+        ipc.data.columnar_payload_fetch_wall = Duration::from_millis(7);
+        ipc.data.columnar_decode = Duration::from_millis(2);
+        // Key assembly and adaptation are not sample batch decoding.
+        ipc.data.columnar_ipc_key_and_batch = Duration::from_millis(11);
+        ipc.data.columnar_sample_adapt = Duration::from_millis(5);
+        drop(ipc);
+        assert_eq!(
+            "narthex_samples_batch_decode_elapsed=2000000,narthex_samples_decoded_rows=4,\
+             narthex_samples_output_rows=4,narthex_samples_range_fetch_elapsed=3000000",
+            narthex_summary(&set)
+        );
+
+        // A columnar reader reports its payload fetch instead, and the second stream adds its own
+        // work time: the summary sums stream work, not the query's wall clock.
+        let other = narthex_partition(1, false, &set);
+        let mut columnar = SamplesReadMetrics::for_scan(Some(&other));
+        columnar.data.decoded_rows = 6;
+        columnar.data.output_rows = 2;
+        columnar.data.column_ranges = 2;
+        columnar.data.columnar_payload_fetch_wall = Duration::from_millis(5);
+        columnar.data.columnar_decode = Duration::from_millis(1);
+        drop(columnar);
+        assert_eq!(
+            "narthex_samples_batch_decode_elapsed=3000000,narthex_samples_decoded_rows=10,\
+             narthex_samples_output_rows=6,narthex_samples_range_fetch_elapsed=8000000",
+            narthex_summary(&set)
+        );
+    }
+
+    #[test]
+    fn test_narthex_sample_stages_show_a_fetch_only_reader_without_its_rows() {
+        // A stream that only fetched has no decode and no row of its own, yet its fetch time is
+        // visible and it adds no row figure.
+        let only_fetch = ExecutionPlanMetricsSet::new();
+        let partition = narthex_partition(0, false, &only_fetch);
+        let mut fetch = SamplesReadMetrics::for_scan(Some(&partition));
+        fetch.data.ipc_group_range_wall = Duration::from_millis(9);
+        drop(fetch);
+        assert_eq!(
+            "narthex_samples_range_fetch_elapsed=9000000",
+            narthex_summary(&only_fetch)
         );
     }
 
