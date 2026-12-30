@@ -50,7 +50,6 @@ use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_expr::Expr;
 use datatypes::arrow::buffer::BooleanBuffer;
 use datatypes::arrow::record_batch::RecordBatch;
-use datatypes::types::json_type::JsonNativeType;
 use datatypes::value::Value;
 use datatypes::vectors::VectorRef;
 use index::bloom_filter_index::{BloomFilterIndexCache, BloomFilterIndexCacheRef};
@@ -91,7 +90,7 @@ use crate::metrics::{
 };
 use crate::read::Batch;
 use crate::read::range_cache::RangeScanCacheKey;
-use crate::read::read_columns::JsonTargetTypes;
+use crate::read::read_columns::{JsonReadTarget, JsonTargetTypes};
 use crate::sst::file::{RegionFileId, RegionIndexId};
 use crate::sst::parquet::PARQUET_METADATA_KEY;
 use crate::sst::parquet::read_columns::ParquetReadColumns;
@@ -2240,7 +2239,7 @@ impl SelectorResultValue {
             SelectorResult::Flat(batches) => batches.iter().map(record_batch_estimated_size).sum(),
         };
         result_size
-            + self.json_target_types.len() * (size_of::<ColumnId>() + size_of::<JsonNativeType>())
+            + self.json_target_types.len() * (size_of::<ColumnId>() + size_of::<JsonReadTarget>())
     }
 }
 

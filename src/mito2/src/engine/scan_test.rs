@@ -61,7 +61,8 @@ use store_api::region_request::{
 };
 use store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
 use store_api::storage::{
-    FileId, RegionId, ScanReadPolicy, ScanRequest, TimeSeriesDistribution, TimeSeriesRowSelector,
+    FileId, JsonKeyProjection, RegionId, ScanReadPolicy, ScanRequest, TimeSeriesDistribution,
+    TimeSeriesRowSelector,
 };
 use table::table::scan::RegionScanExec;
 
@@ -1935,6 +1936,104 @@ async fn test_json2_mixed_subject_compaction_preserves_values() -> WhateverResul
             vec![json!("first"), json!(null), json!("last"), json!("42")],
             cids
         );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_json_key_projection_memtable_and_sst() -> WhateverResult<()> {
+    let mut request = CreateRequestBuilder::new()
+        .field_datatype(ConcreteDataType::json2(JsonNativeType::object()))
+        .insert_option("append_mode", "true")
+        .insert_option("memtable.type", "bulk")
+        .build();
+    let settings = JsonSettings::try_new(vec![], Some(1))?;
+    request.column_metadatas[1]
+        .column_schema
+        .with_extension_type(&Json2ExtensionType::new(Arc::new(JsonMetadata::new(
+            settings,
+        ))));
+    let schema = test_util::rows_schema(&request);
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1031, 0);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await?;
+
+    let docs = [
+        json!({"agent.id": "A", "keys": "user", "paths": {"a": {"x":1, "y":null}}, "paths.a":{"literal":1}, "z": null}),
+        json!({"agent.id": "B", "nested": {"b": true}}),
+    ];
+    for (i, doc) in docs.iter().enumerate() {
+        if i == 1 {
+            test_util::flush_region(&engine, region_id, None).await;
+        }
+        test_util::put_rows(
+            &engine,
+            region_id,
+            Rows {
+                schema: schema.clone(),
+                rows: vec![row(vec![
+                    ValueData::StringValue("tag".to_string()),
+                    ValueData::JsonValue(encode_json_value(JsonValue::from(doc.clone()))),
+                    ValueData::TimestampMillisecondValue(i as i64),
+                ])],
+            },
+        )
+        .await;
+        for (path, names) in [
+            (vec![], Some(vec!["agent.id", "keys"])),
+            (vec![], None),
+            (vec![], Some(vec![])),
+            (vec!["paths", "a"], Some(vec!["agent.id"])),
+            (vec!["paths.a"], Some(vec!["agent.id"])),
+            (vec!["nested"], Some(vec!["agent.id"])),
+            (vec![], Some(vec!["agent.id"])),
+        ] {
+            let mut scan = ScanRequest {
+                projection: Some(vec![1]),
+                ..Default::default()
+            };
+            if let Some(names) = &names {
+                scan.json_key_projections.insert(
+                    "field_0".into(),
+                    JsonKeyProjection {
+                        path: path.iter().map(|s| s.to_string()).collect(),
+                        strings: names.iter().map(|s| s.to_string()).collect(),
+                    },
+                );
+            }
+            let scanner = engine.scanner(region_id, scan).await?;
+            let batches = RecordBatches::try_collect(scanner.scan().await?).await?;
+            let mut actual = Vec::new();
+            for batch in batches.iter() {
+                let array = batch.column(0);
+                for j in 0..batch.num_rows() {
+                    actual.push(JsonArray::from(array).try_get_value(j)?);
+                }
+            }
+            let expected = docs[..=i]
+                .iter()
+                .map(|doc| {
+                    let Some(names) = &names else {
+                        return doc.clone();
+                    };
+                    let selected = path.iter().fold(doc, |v, &segment| &v[segment]);
+                    let mut result =
+                        json!({"keys": selected.as_object().map(|obj| obj.keys().collect::<Vec<_>>())});
+                    for &name in names {
+                        result["paths"][name] = doc[name].clone();
+                    }
+                    result
+                })
+                .collect::<Vec<_>>();
+            // Append scans can return the memtable and SST in either order.
+            assert_eq!(actual.len(), expected.len());
+            for value in expected {
+                assert!(actual.contains(&value), "missing {value} in {actual:?}");
+            }
+        }
     }
     Ok(())
 }

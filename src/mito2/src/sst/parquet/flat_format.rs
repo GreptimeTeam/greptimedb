@@ -386,20 +386,22 @@ impl FlatReadFormat {
             .project(projection)
             .context(ComputeArrowSnafu)?;
         let mut fields = schema.fields.to_vec();
-        let mut set_type = |id, ty| {
+        for (&id, target) in self.json_target_types().iter() {
+            if !self.read_cols.physical_field_overrides.contains_key(&id)
+                && let Some(index) = self.parquet_projected_index_by_id(id)
+                && let Some(field) = fields.get_mut(index)
+            {
+                let field = Arc::make_mut(field);
+                field.set_data_type(target.output_type().as_arrow_type());
+                target.mark_projection(field);
+            }
+        }
+        for (&id, override_field) in self.read_cols.physical_field_overrides.iter() {
             if let Some(index) = self.parquet_projected_index_by_id(id)
                 && let Some(field) = fields.get_mut(index)
             {
-                Arc::make_mut(field).set_data_type(ty);
+                Arc::make_mut(field).set_data_type(override_field.data_type().clone());
             }
-        };
-        for (&id, target) in self.json_target_types().iter() {
-            if !self.read_cols.physical_field_overrides.contains_key(&id) {
-                set_type(id, ConcreteDataType::json2(target.clone()).as_arrow_type());
-            }
-        }
-        for (&id, field) in self.read_cols.physical_field_overrides.iter() {
-            set_type(id, field.data_type().clone());
         }
         schema.fields = fields.into();
         Ok(Arc::new(schema))

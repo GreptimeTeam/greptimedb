@@ -468,7 +468,8 @@ impl BindingBuilder<'_> {
         let target = self
             .read_format
             .json_target_types()
-            .get(&call.root_column_id);
+            .get(&call.root_column_id)
+            .map(|target| target.source_type());
         if !leaf_matches_read_target(target, &call.path, &leaf_type) {
             return None;
         }
@@ -491,7 +492,8 @@ impl BindingBuilder<'_> {
         let target = self
             .read_format
             .json_target_types()
-            .get(&call.root_column_id)?;
+            .get(&call.root_column_id)?
+            .source_type();
         let intermediate_type = match target {
             JsonNativeType::Variant => None,
             JsonNativeType::Object(_) => {

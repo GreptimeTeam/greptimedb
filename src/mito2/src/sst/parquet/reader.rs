@@ -3425,16 +3425,18 @@ mod tests {
     use parquet::arrow::arrow_reader::RowSelector;
     use parquet::file::metadata::{KeyValue, ParquetMetaDataReader};
     use parquet::file::properties::{EnabledStatistics, WriterProperties};
+    use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use store_api::codec::PrimaryKeyEncoding;
     use store_api::metadata::{ColumnMetadata, RegionMetadata, RegionMetadataBuilder};
     use store_api::region_request::PathType;
-    use store_api::storage::RegionId;
+    use store_api::storage::{JsonKeyProjection, RegionId};
     use table::predicate::Predicate;
 
     use super::*;
     use crate::cache::CacheManager;
     use crate::cache::test_util::{GatedStorageReader, parquet_file_data_with_region_metadata};
+    use crate::read::read_columns::JsonReadTarget;
     use crate::sst::parquet::metadata::MetadataLoader;
     use crate::sst::parquet::prefilter::{
         build_reader_filter_plan, eval_simple_filter_mask, evaluate_physical_mask,
@@ -8870,6 +8872,55 @@ mod tests {
             &[0, 4],
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn test_json_key_projection_preserves_leaf_prefilter() -> WhateverResult<()> {
+        let sst = two_json_leaf_no_stats_sst().await;
+        let read_cols = two_json_leaf_read_columns(&sst).with_json_targets(BTreeMap::from([
+            (
+                0,
+                JsonReadTarget::ObjectKeys(JsonKeyProjection {
+                    strings: ["region".into(), "note".into()].into(),
+                    ..Default::default()
+                }),
+            ),
+            (1, JsonReadTarget::Value(JsonNativeType::Variant)),
+        ]));
+        let region = two_json_leaf_index(&sst, &["j", "region"]);
+        let status = two_json_leaf_index(&sst, &["j", "status"]);
+        let metadata = two_json_remainder_leaf(&sst, "j", "metadata");
+        let value = two_json_remainder_leaf(&sst, "j", "value");
+        let predicate = Predicate::new(vec![
+            json_leaf_s("region").eq(lit(ScalarValue::Utf8View(Some("us-east".into())))),
+            json_leaf_s("note").eq(lit(ScalarValue::Utf8View(Some("a0".into())))),
+        ]);
+        assert_two_json_prefilter(
+            &sst,
+            predicate.clone(),
+            read_cols.clone(),
+            &[region, metadata, value],
+            &[status],
+        )
+        .await;
+
+        let batches = read_json_leaf_batches(&sst, Some(predicate), read_cols).await;
+        assert_eq!(json_leaf_row_timestamps(&batches), vec![0]);
+        for batch in batches {
+            let projected = JsonArray::from(batch.column(0)).try_get_value(0)?;
+            assert_eq!(
+                projected,
+                json!({
+                    "keys": ["note", "num", "region", "status"],
+                    "paths": {"note": "a0", "region": "us-east"}
+                })
+            );
+            assert_eq!(
+                JsonArray::from(batch.column(1)).try_get_value(0)?["note"],
+                "b0"
+            );
+        }
+        Ok(())
     }
 
     #[tokio::test]
