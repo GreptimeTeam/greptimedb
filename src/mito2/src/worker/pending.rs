@@ -647,7 +647,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             DdlRequest::Truncate(_) => RegionAction::Truncate,
             // A follower can apply an in-memory skip-WAL change. The handler
             // checks the option and the catchup fence.
-            DdlRequest::Alter(_) if region.is_follower() => return Admission::Proceed,
+            DdlRequest::Alter(_) if state.is_follower() => return Admission::Proceed,
             DdlRequest::Alter(_) => RegionAction::Alter,
             DdlRequest::Flush(_) => RegionAction::Flush,
             DdlRequest::ApplyStagingManifest(_) => RegionAction::ApplyStaging,
@@ -679,7 +679,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     }
                     return Admission::Proceed;
                 }
-                if !region.in_staging_session()
+                if !state.in_staging_session()
                     && (handle_close::close_needs_flush(&region, request)
                         || self.request_queue.has_close(id))
                     && (state.blocks_ddl() || self.has_pending_work(id))

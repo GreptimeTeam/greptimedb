@@ -204,6 +204,11 @@ pub(crate) enum Publication {
 }
 
 impl RegionState {
+    /// Returns whether this snapshot represents a follower.
+    pub(crate) fn is_follower(self) -> bool {
+        self == Self::Follower
+    }
+
     /// Preserves the historical region-info flag and the idle leader role transitions.
     pub(crate) fn is_normal_or_staging(self) -> bool {
         matches!(

@@ -756,7 +756,7 @@ impl MitoRegion {
 
     /// Returns whether the region is readonly.
     pub fn is_follower(&self) -> bool {
-        self.state() == RegionState::Follower
+        self.state().is_follower()
     }
 
     /// Returns the state control shared with background manifest writers.
