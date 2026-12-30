@@ -223,7 +223,7 @@ pub(super) fn spawn_mock_datanode(mailbox: MailboxRef, mut rx: MockHeartbeatRece
 }
 
 /// Returns the reply of `message`, or `None` if the instruction needs no reply.
-fn mock_instruction_reply(message: &MailboxMessage) -> Option<MailboxMessage> {
+pub(crate) fn mock_instruction_reply(message: &MailboxMessage) -> Option<MailboxMessage> {
     let Some(Payload::Json(payload)) = message.payload.as_ref() else {
         panic!("unexpected mailbox payload of message {}", message.id);
     };

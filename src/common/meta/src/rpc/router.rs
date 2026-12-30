@@ -18,6 +18,7 @@ use common_time::util::current_time_millis;
 use derive_builder::Builder;
 use serde::ser::SerializeSeq;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+pub use store_api::region_engine::RegionOwnership;
 use store_api::region_engine::RegionRole;
 use store_api::storage::{RegionId, RegionNumber};
 use strum::AsRefStr;
@@ -191,16 +192,6 @@ pub struct RegionRoute {
     #[builder(setter(into, strip_option), default)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ownership: Option<RegionOwnership>,
-}
-
-/// The ownership term of a region and the first term of its current leader.
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
-pub struct RegionOwnership {
-    /// The last term issued for the region: to the migration target when the leader was marked as
-    /// downgrading, to the leader when that mark was cleared or replaced by staging.
-    pub owner_term: u64,
-    /// The term from which the current leader has led without a break.
-    pub leader_start_term: u64,
 }
 
 impl RegionRouteBuilder {

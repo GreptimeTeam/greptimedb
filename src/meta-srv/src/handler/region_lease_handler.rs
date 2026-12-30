@@ -42,9 +42,9 @@ pub type CustomizedRegionLeaseRenewerRef = Arc<dyn CustomizedRegionLeaseRenewer>
 pub trait CustomizedRegionLeaseRenewer: Send + Sync {
     /// Returns the leases to grant for the renewed `regions`.
     ///
-    /// The handler sets the `candidate_lease_id` of each returned lease from the entry of
-    /// `regions` with the same region id, or to `None` if there is no such entry. The value set
-    /// by the renewer is ignored.
+    /// The handler sets the `candidate_lease_id` and `ownership` of each returned lease from the
+    /// entry of `regions` with the same region id, or to `None` if there is no such entry. The
+    /// values set by the renewer are ignored.
     fn renew(
         &self,
         ctx: &mut Context,
@@ -99,22 +99,23 @@ impl HeartbeatHandler for RegionLeaseHandler {
                 renewed,
             }) => {
                 let renewed = if let Some(renewer) = &self.customized_region_lease_renewer {
-                    let candidate_lease_ids = renewed
+                    let handler_fields = renewed
                         .iter()
-                        .filter_map(|(region_id, region_lease_info)| {
-                            region_lease_info
-                                .candidate_lease_id
-                                .map(|candidate_lease_id| (*region_id, candidate_lease_id))
+                        .map(|(region_id, info)| {
+                            (*region_id, (info.candidate_lease_id, info.ownership))
                         })
                         .collect::<HashMap<_, _>>();
                     renewer
                         .renew(ctx, renewed)
                         .into_iter()
                         .map(|region| {
+                            let (candidate_lease_id, ownership) = handler_fields
+                                .get(&region.region_id)
+                                .copied()
+                                .unwrap_or_default();
                             GrantedRegion {
-                                candidate_lease_id: candidate_lease_ids
-                                    .get(&region.region_id)
-                                    .copied(),
+                                candidate_lease_id,
+                                ownership,
                                 ..region
                             }
                             .into()
@@ -162,7 +163,7 @@ mod test {
     use common_meta::peer::Peer;
     use common_meta::region_keeper::MemoryRegionKeeper;
     use common_meta::rpc::router::{LeaderState, Region, RegionRoute};
-    use store_api::region_engine::RegionRole;
+    use store_api::region_engine::{RegionOwnership, RegionRole};
     use store_api::storage::RegionId;
 
     use super::*;
@@ -353,7 +354,7 @@ mod test {
     }
 
     /// Grants every renewed region except `skipped`, plus `extra`, which is not in the heartbeat.
-    /// Each lease has a candidate lease id the handler must not keep.
+    /// Each lease has a candidate lease id and an ownership the handler must not keep.
     struct StubRegionLeaseRenewer {
         skipped: RegionId,
         extra: RegionId,
@@ -372,6 +373,10 @@ mod test {
                 .chain([(self.extra, RegionRole::Follower)])
                 .map(|(region_id, role)| GrantedRegion {
                     candidate_lease_id: Some(u64::MAX),
+                    ownership: Some(RegionOwnership {
+                        owner_term: u64::MAX,
+                        leader_start_term: u64::MAX,
+                    }),
                     ..GrantedRegion::new(region_id, role)
                 })
                 .collect()
@@ -379,7 +384,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn test_customized_renewer_leases_carry_candidate_lease_id() {
+    async fn test_customized_renewer_leases_carry_candidate_lease_id_and_ownership() {
         let table_id = 10;
         let region_id = RegionId::new(table_id, 1);
         let candidate_region_id = RegionId::new(table_id, 2);
@@ -387,18 +392,35 @@ mod test {
         let extra_region_id = RegionId::new(table_id, 4);
         let leader_peer = Peer::empty(1);
         let follower_peer = Peer::empty(2);
+        let ownership = RegionOwnership {
+            owner_term: 7,
+            leader_start_term: 5,
+        };
+        let candidate_ownership = RegionOwnership {
+            owner_term: 8,
+            leader_start_term: 6,
+        };
 
         let keeper = new_test_keeper();
         let table_metadata_manager = keeper.table_metadata_manager();
         table_metadata_manager
             .create_table_metadata(
                 new_test_table_info(table_id),
-                TableRouteValue::physical(vec![RegionRoute {
-                    region: Region::new_test(region_id),
-                    leader_peer: Some(leader_peer),
-                    follower_peers: vec![follower_peer.clone()],
-                    ..Default::default()
-                }]),
+                TableRouteValue::physical(vec![
+                    RegionRoute {
+                        region: Region::new_test(region_id),
+                        leader_peer: Some(leader_peer.clone()),
+                        follower_peers: vec![follower_peer.clone()],
+                        ownership: Some(ownership),
+                        ..Default::default()
+                    },
+                    RegionRoute {
+                        region: Region::new_test(candidate_region_id),
+                        leader_peer: Some(leader_peer),
+                        ownership: Some(candidate_ownership),
+                        ..Default::default()
+                    },
+                ]),
                 HashMap::default(),
             )
             .await
@@ -442,9 +464,13 @@ mod test {
         assert_region_lease(
             acc,
             vec![
-                GrantedRegion::new(region_id, RegionRole::Follower),
+                GrantedRegion {
+                    ownership: Some(ownership),
+                    ..GrantedRegion::new(region_id, RegionRole::Follower)
+                },
                 GrantedRegion {
                     candidate_lease_id: Some(candidate_guard.candidate_lease_id().unwrap()),
+                    ownership: Some(candidate_ownership),
                     ..GrantedRegion::new(candidate_region_id, RegionRole::Follower)
                 },
                 GrantedRegion::new(extra_region_id, RegionRole::Follower),
@@ -465,6 +491,10 @@ mod test {
         let follower_peer = Peer::empty(datanode_id + 1);
         let table_info = new_test_table_info(table_id);
 
+        let ownership = RegionOwnership {
+            owner_term: 7,
+            leader_start_term: 5,
+        };
         let region_routes = vec![
             RegionRoute {
                 region: Region::new_test(region_id),
@@ -473,7 +503,7 @@ mod test {
                 leader_state: Some(LeaderState::Downgrading),
                 leader_down_since: Some(1),
                 write_route_policy: None,
-                ..Default::default()
+                ownership: Some(ownership),
             },
             RegionRoute {
                 region: Region::new_test(another_region_id),
@@ -527,7 +557,10 @@ mod test {
         assert_region_lease(
             acc,
             vec![
-                GrantedRegion::new(region_id, RegionRole::DowngradingLeader),
+                GrantedRegion {
+                    ownership: Some(ownership),
+                    ..GrantedRegion::new(region_id, RegionRole::DowngradingLeader)
+                },
                 GrantedRegion::new(another_region_id, RegionRole::Leader),
             ],
         );

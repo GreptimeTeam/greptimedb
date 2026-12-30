@@ -347,6 +347,10 @@ pub struct VolatileContext {
     leader_region_last_entry_ids: HashMap<RegionId, u64>,
     /// The last_entry_ids of leader metadata regions (Only used for metric engine).
     leader_region_metadata_last_entry_ids: HashMap<RegionId, u64>,
+    /// The terms in the routes after the migration marked them as downgrading, which issued a new
+    /// term for each region. The route switch keeps them, and no other procedure issues a term
+    /// for a region that the migration has locked. A region without a term is absent.
+    owner_terms: HashMap<RegionId, u64>,
     /// The regions whose upgrade reply from the candidate has been accepted. A retry of the
     /// upgrade does not send them again.
     upgraded_regions: HashSet<RegionId>,
@@ -1064,7 +1068,8 @@ impl Procedure for RegionMigrationProcedure {
 #[cfg(test)]
 mod tests {
     use std::assert_matches;
-    use std::sync::Arc;
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
 
     use common_meta::distributed_time_constants::default_distributed_time_constants;
     use common_meta::instruction::Instruction;
@@ -1076,8 +1081,10 @@ mod tests {
 
     use super::*;
     use crate::handler::HeartbeatMailbox;
+    use crate::procedure::drain_datanode::mock_instruction_reply;
     use crate::procedure::region_migration::open_candidate_region::OpenCandidateRegion;
     use crate::procedure::region_migration::test_util::*;
+    use crate::procedure::region_migration::upgrade_candidate_region::UpgradeCandidateRegion;
     use crate::procedure::test_util::{
         new_downgrade_region_reply, new_flush_region_reply_for_region, new_open_region_reply,
         new_upgrade_region_reply,
@@ -1570,6 +1577,164 @@ mod tests {
         .unwrap();
 
         assert!(procedure.state.as_any().is::<RegionMigrationStart>());
+    }
+
+    /// The kind of an instruction and the owner terms it carries.
+    type SentOwnerTerms = (&'static str, BTreeMap<RegionId, Option<u64>>);
+
+    /// Returns the owner terms of `instruction` if a migration sends them in its kind.
+    fn sent_owner_terms(instruction: Instruction) -> Option<SentOwnerTerms> {
+        let (kind, owner_terms) = match instruction {
+            Instruction::OpenRegions(regions) => (
+                "open",
+                regions
+                    .iter()
+                    .map(|region| (region.region_ident.get_region_id(), region.owner_term))
+                    .collect(),
+            ),
+            Instruction::DowngradeRegions(regions) => (
+                "downgrade",
+                regions
+                    .iter()
+                    .map(|region| (region.region_id, region.owner_term))
+                    .collect(),
+            ),
+            Instruction::UpgradeRegions(regions) => (
+                "upgrade",
+                regions
+                    .iter()
+                    .map(|region| (region.region_id, region.owner_term))
+                    .collect(),
+            ),
+            Instruction::CloseRegions(regions) => (
+                "close",
+                regions
+                    .iter()
+                    .map(|region| (region.region_ident.get_region_id(), region.owner_term))
+                    .collect(),
+            ),
+            _ => return None,
+        };
+        Some((kind, owner_terms))
+    }
+
+    /// Migrates a batch of two regions with different terms from peer 1 to peer 2, and stops after
+    /// the downgrade instruction. Then `retry` creates the next procedure, which finds the routes
+    /// downgrading and runs to the end.
+    async fn migrate_twice_and_check_owner_terms(
+        retry: impl FnOnce(&TestingEnv, RegionMigrationProcedure) -> RegionMigrationProcedure,
+    ) {
+        let mut env = TestingEnv::new();
+        let region_ids = [RegionId::new(1024, 1), RegionId::new(1025, 1)];
+        // The clock is behind both terms, so each new term exceeds the last one by 1.
+        let first_terms = [1 << 60, 1 << 61];
+        for (region_id, owner_term) in region_ids.into_iter().zip(first_terms) {
+            let table_id = region_id.table_id();
+            env.create_physical_table_metadata(
+                new_test_table_info_with_name(table_id, &format!("table_{table_id}")),
+                vec![RegionRoute {
+                    region: Region::new_test(region_id),
+                    leader_peer: Some(Peer::empty(1)),
+                    ownership: Some(RegionOwnership {
+                        owner_term,
+                        leader_start_term: 5,
+                    }),
+                    ..Default::default()
+                }],
+            )
+            .await;
+        }
+        let expected = |kind, issued| {
+            let terms = first_terms.map(|term| Some(term + issued));
+            (kind, region_ids.into_iter().zip(terms).collect())
+        };
+
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        for datanode_id in [1, 2, 3] {
+            let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+            let mailbox_ctx = env.mailbox_context();
+            mailbox_ctx
+                .insert_heartbeat_response_receiver(Channel::Datanode(datanode_id), tx)
+                .await;
+            let mailbox = mailbox_ctx.mailbox().clone();
+            let sent = sent.clone();
+            common_runtime::spawn_global(async move {
+                while let Some(Ok(response)) = rx.recv().await {
+                    let message = response.mailbox_message.unwrap();
+                    let instruction = HeartbeatMailbox::json_instruction(&message).unwrap();
+                    sent.lock().unwrap().extend(sent_owner_terms(instruction));
+                    if let Some(reply) = mock_instruction_reply(&message) {
+                        mailbox.on_recv(message.id, Ok(reply)).await.unwrap();
+                    }
+                }
+            });
+        }
+
+        let mut persistent_ctx = new_persistent_context();
+        persistent_ctx.region_ids = region_ids.to_vec();
+        let mut procedure =
+            RegionMigrationProcedure::new(persistent_ctx, env.context_factory(), vec![]);
+        let procedure_ctx = new_procedure_context();
+        while !procedure.state.as_any().is::<UpgradeCandidateRegion>() {
+            procedure.execute(&procedure_ctx).await.unwrap();
+        }
+        assert_eq!(
+            std::mem::take(&mut *sent.lock().unwrap()),
+            vec![expected("open", 0), expected("downgrade", 1)]
+        );
+
+        let mut procedure = retry(&env, procedure);
+        let to_peer = procedure.context.persistent_ctx.to_peer.clone();
+        while !procedure.execute(&procedure_ctx).await.unwrap().is_done() {}
+        assert_eq!(
+            *sent.lock().unwrap(),
+            vec![
+                expected("open", 1),
+                expected("downgrade", 2),
+                expected("upgrade", 2),
+                expected("close", 2),
+            ]
+        );
+        for (region_id, first_term) in region_ids.into_iter().zip(first_terms) {
+            let table_route = env
+                .table_metadata_manager()
+                .table_route_manager()
+                .table_route_storage()
+                .get(region_id.table_id())
+                .await
+                .unwrap()
+                .unwrap();
+            let region_route = &table_route.region_routes().unwrap()[0];
+            assert_eq!(region_route.leader_peer, Some(to_peer.clone()));
+            assert_eq!(
+                region_route.ownership,
+                Some(RegionOwnership {
+                    owner_term: first_term + 2,
+                    leader_start_term: first_term + 2,
+                })
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_recovered_procedure_sends_owner_terms_it_issues_again() {
+        migrate_twice_and_check_owner_terms(|env, procedure| {
+            let persisted = procedure.dump().unwrap();
+            drop(procedure);
+            RegionMigrationProcedure::from_json(&persisted, env.context_factory(), env.tracker())
+                .unwrap()
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_migration_of_downgrading_leader_sends_its_own_owner_terms() {
+        migrate_twice_and_check_owner_terms(|env, procedure| {
+            let mut persistent_ctx = procedure.context.persistent_ctx();
+            persistent_ctx.to_peer = Peer::empty(3);
+            RegionMigrationProcedure::new(persistent_ctx, env.context_factory(), vec![])
+        })
+        .await;
     }
 
     #[tokio::test]

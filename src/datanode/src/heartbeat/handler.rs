@@ -374,7 +374,8 @@ mod tests {
         HeartbeatMailbox, IncomingMessage, MailboxRef, MessageMeta,
     };
     use common_meta::instruction::{
-        DowngradeRegion, EnterStagingRegion, OpenRegion, StagingPartitionDirective, UpgradeRegion,
+        CloseRegion, DowngradeRegion, EnterStagingRegion, OpenRegion, StagingPartitionDirective,
+        UpgradeRegion,
     };
     use common_meta::kv_backend::memory::MemoryKvBackend;
     use mito2::config::MitoConfig;
@@ -454,6 +455,7 @@ mod tests {
         let instruction = Instruction::DowngradeRegions(vec![DowngradeRegion {
             region_id: RegionId::new(2048, 1),
             flush_timeout: Some(Duration::from_secs(1)),
+            owner_term: None,
         }]);
         assert!(
             heartbeat_handler.is_acceptable(&heartbeat_env.create_handler_ctx((
@@ -491,11 +493,14 @@ mod tests {
     }
 
     fn close_region_instruction(region_id: RegionId) -> Instruction {
-        Instruction::CloseRegions(vec![RegionIdent {
-            table_id: region_id.table_id(),
-            region_number: region_id.region_number(),
-            datanode_id: 2,
-            engine: MITO_ENGINE_NAME.to_string(),
+        Instruction::CloseRegions(vec![CloseRegion {
+            region_ident: RegionIdent {
+                table_id: region_id.table_id(),
+                region_number: region_id.region_number(),
+                datanode_id: 2,
+                engine: MITO_ENGINE_NAME.to_string(),
+            },
+            owner_term: None,
         }])
     }
 
@@ -685,6 +690,7 @@ mod tests {
             let instruction = Instruction::DowngradeRegions(vec![DowngradeRegion {
                 region_id,
                 flush_timeout: Some(Duration::from_secs(1)),
+                owner_term: None,
             }]);
 
             let mut ctx = heartbeat_env.create_handler_ctx((meta, Default::default(), instruction));
@@ -704,6 +710,7 @@ mod tests {
         let instruction = Instruction::DowngradeRegions(vec![DowngradeRegion {
             region_id: RegionId::new(2048, 1),
             flush_timeout: Some(Duration::from_secs(1)),
+            owner_term: None,
         }]);
         let mut ctx = heartbeat_env.create_handler_ctx((meta, Default::default(), instruction));
         let control = heartbeat_handler.handle(&mut ctx).await.unwrap();

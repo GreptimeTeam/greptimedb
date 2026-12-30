@@ -43,6 +43,7 @@ impl InstructionHandler for OpenRegionsHandler {
                     skip_wal_replay,
                     reason,
                     requirements,
+                    owner_term: _,
                 } = open_region;
                 let region_id = RegionId::new(region_ident.table_id, region_ident.region_number);
                 info!(

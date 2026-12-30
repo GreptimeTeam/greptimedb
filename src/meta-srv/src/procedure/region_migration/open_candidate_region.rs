@@ -27,7 +27,7 @@ use tokio::time::Instant;
 
 use crate::error::{self, Result};
 use crate::procedure::region_migration::flush_leader_region::PreFlushRegion;
-use crate::procedure::region_migration::{Context, RegionMigrationTriggerReason, State};
+use crate::procedure::region_migration::{Context, RegionMigrationTriggerReason, State, utils};
 use crate::procedure::utils::{
     Deadline, MetadataCompactionLease, MetadataCompactionPause, RegionRequest,
     instruction_error_result, open_region,
@@ -125,7 +125,7 @@ impl OpenCandidateRegion {
     async fn open_candidate_region(
         &self,
         ctx: &mut Context,
-        regions: Vec<OpenRegion>,
+        mut regions: Vec<OpenRegion>,
         start: Instant,
     ) -> Result<()> {
         let pc = &ctx.persistent_ctx;
@@ -180,6 +180,11 @@ impl OpenCandidateRegion {
                         }
                     );
                 }
+            }
+            let owner_terms = utils::owner_terms(&table_routes, region_ids);
+            for region in &mut regions {
+                let region_id = region.region_ident.get_region_id();
+                region.owner_term = owner_terms.get(&region_id).copied();
             }
         }
 

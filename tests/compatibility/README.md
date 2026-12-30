@@ -43,6 +43,14 @@ as before the field existed:
 cargo nextest run -p store-api -E 'test(test_legacy_granted_region_wire)'
 ```
 
+The [owner term fixtures](wire/owner_term/README.md) check the encoding of a lease with the
+ownership of its region, and that migration instructions without an owner term decode and encode
+as before the field existed:
+
+```shell
+cargo nextest run -p store-api -p common-meta -E 'test(test_granted_region_ownership_wire) | test(test_instruction_owner_term_wire)'
+```
+
 The [legacy sketch rank fixture](wire/sketch_rank/README.md) checks that a query
 without a transform decodes as the identity transform and re-encodes to the same bytes.
 

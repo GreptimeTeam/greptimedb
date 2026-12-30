@@ -33,7 +33,7 @@ use crate::error::{self, Result};
 use crate::handler::HeartbeatMailbox;
 use crate::procedure::region_migration::update_metadata::UpdateMetadata;
 use crate::procedure::region_migration::upgrade_candidate_region::UpgradeCandidateRegion;
-use crate::procedure::region_migration::{Context, State};
+use crate::procedure::region_migration::{Context, State, utils};
 use crate::procedure::utils::instruction_error_result;
 use crate::service::mailbox::Channel;
 
@@ -66,6 +66,9 @@ impl State for DowngradeLeaderRegion {
         // Ensures the `leader_region_lease_deadline` must exist after recovering.
         ctx.volatile_ctx
             .set_leader_region_lease_deadline(default_distributed_time_constants().region_lease);
+        let table_routes = ctx.get_table_route_values().await?;
+        ctx.volatile_ctx.owner_terms =
+            utils::owner_terms(&table_routes, &ctx.persistent_ctx.region_ids);
 
         match self.downgrade_region_with_retry(ctx).await {
             Ok(_) => {
@@ -136,6 +139,7 @@ impl DowngradeLeaderRegion {
             downgrade_regions.push(DowngradeRegion {
                 region_id: *region_id,
                 flush_timeout: Some(flush_timeout),
+                owner_term: ctx.volatile_ctx.owner_terms.get(region_id).copied(),
             });
         }
 

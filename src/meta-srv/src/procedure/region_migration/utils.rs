@@ -16,7 +16,8 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::time::Duration;
 
-use common_meta::key::TableMetadataManagerRef;
+use common_meta::key::table_route::TableRouteValue;
+use common_meta::key::{DeserializedValueWithBytes, TableMetadataManagerRef};
 use common_meta::peer::Peer;
 use common_meta::rpc::router::RegionRoute;
 use snafu::{OptionExt, ResultExt};
@@ -116,6 +117,21 @@ impl RegionMigrationTaskBatch {
         }
         table_regions
     }
+}
+
+/// Returns the owner terms in the routes of `region_ids`. A region without a term is absent.
+pub(crate) fn owner_terms(
+    table_routes: &HashMap<TableId, DeserializedValueWithBytes<TableRouteValue>>,
+    region_ids: &[RegionId],
+) -> HashMap<RegionId, u64> {
+    region_ids
+        .iter()
+        .filter_map(|region_id| {
+            let table_route = table_routes.get(&region_id.table_id())?;
+            let region_route = table_route.region_route(*region_id).ok()??;
+            Some((*region_id, region_route.ownership?.owner_term))
+        })
+        .collect()
 }
 
 /// Classifies regions during migration batch construction.

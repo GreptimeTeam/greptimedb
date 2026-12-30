@@ -22,7 +22,7 @@ use common_meta::region_keeper::{MemoryRegionKeeperRef, OperatingRegion};
 use common_meta::rpc::router::RegionRoute;
 use common_telemetry::{debug, info, warn};
 use snafu::ResultExt;
-use store_api::region_engine::{GrantedRegion, RegionRole};
+use store_api::region_engine::{GrantedRegion, RegionOwnership, RegionRole};
 use store_api::storage::{RegionId, TableId};
 
 use crate::error::{self, Result};
@@ -131,6 +131,8 @@ pub struct RegionLeaseInfo {
     /// The candidate lease id of the region migration that registered this region as its
     /// target, if the lease is granted because of that registration and the table route exists.
     pub candidate_lease_id: Option<u64>,
+    /// The terms in the region route, if the route exists and stores them.
+    pub ownership: Option<RegionOwnership>,
 }
 
 impl RegionLeaseInfo {
@@ -141,6 +143,7 @@ impl RegionLeaseInfo {
             is_operating: true,
             role,
             candidate_lease_id: None,
+            ownership: None,
         }
     }
 }
@@ -152,6 +155,7 @@ impl From<(RegionId, RegionRole)> for RegionLeaseInfo {
             is_operating: false,
             role,
             candidate_lease_id: None,
+            ownership: None,
         }
     }
 }
@@ -160,6 +164,7 @@ impl From<RegionLeaseInfo> for GrantedRegion {
     fn from(value: RegionLeaseInfo) -> Self {
         GrantedRegion {
             candidate_lease_id: value.candidate_lease_id,
+            ownership: value.ownership,
             ..GrantedRegion::new(value.region_id, value.role)
         }
     }
@@ -201,13 +206,18 @@ impl RegionLeaseKeeper {
         reported_role: RegionRole,
     ) -> Option<RegionLeaseInfo> {
         let table_route = table_metadata.get(&region_id.table_id());
+        let region_route =
+            table_route.and_then(|table_route| table_route.region_route(region_id).ok().flatten());
+        let ownership = region_route.as_ref().and_then(|route| route.ownership);
         // First try to renew via region route
-        if let Some(table_route) = table_route
-            && let Ok(Some(region_route)) = table_route.region_route(region_id)
+        if let Some(region_route) = &region_route
             && let Some(region_lease) =
-                renew_region_lease_via_region_route(&region_route, datanode_id, region_id)
+                renew_region_lease_via_region_route(region_route, datanode_id, region_id)
         {
-            return Some(RegionLeaseInfo::from(region_lease));
+            return Some(RegionLeaseInfo {
+                ownership,
+                ..RegionLeaseInfo::from(region_lease)
+            });
         }
         // Then try to renew via operating regions, which covers the opening region without region route in metadata.
         if let Some(region_lease_info) = renew_region_lease_via_operating_regions(
@@ -217,7 +227,10 @@ impl RegionLeaseKeeper {
             reported_role,
             table_route.is_some(),
         ) {
-            return Some(region_lease_info);
+            return Some(RegionLeaseInfo {
+                ownership,
+                ..region_lease_info
+            });
         }
 
         warn!(
@@ -310,8 +323,8 @@ mod tests {
     use common_meta::kv_backend::memory::MemoryKvBackend;
     use common_meta::peer::Peer;
     use common_meta::region_keeper::{MemoryRegionKeeper, OperatingRegion, OperatingRegionGuard};
-    use common_meta::rpc::router::{LeaderState, Region, RegionRouteBuilder};
-    use store_api::region_engine::RegionRole;
+    use common_meta::rpc::router::{LeaderState, Region, RegionRoute, RegionRouteBuilder};
+    use store_api::region_engine::{RegionOwnership, RegionRole};
     use store_api::storage::RegionId;
     use table::metadata::TableInfo;
 
@@ -988,6 +1001,120 @@ mod tests {
                 region_id,
                 RegionLeaseInfo::from((region_id, RegionRole::Leader))
             )])
+        );
+    }
+
+    #[tokio::test]
+    async fn test_renew_region_leases_carry_ownership_of_route() {
+        let region_id = RegionId::new(2048, 1);
+        let ownership = RegionOwnership {
+            owner_term: 7,
+            leader_start_term: 5,
+        };
+        let leader_states = [
+            None,
+            Some(LeaderState::Downgrading),
+            Some(LeaderState::Staging),
+        ];
+        for (leader_state, ownership) in leader_states
+            .into_iter()
+            .flat_map(|state| [(state, Some(ownership)), (state, None)])
+        {
+            let keeper = new_test_keeper();
+            keeper
+                .table_metadata_manager()
+                .create_table_metadata(
+                    new_test_table_info(region_id.table_id()),
+                    TableRouteValue::physical(vec![RegionRoute {
+                        region: Region::new_test(region_id),
+                        leader_peer: Some(Peer::empty(1)),
+                        follower_peers: vec![Peer::empty(2)],
+                        leader_state,
+                        ownership,
+                        ..Default::default()
+                    }]),
+                    HashMap::default(),
+                )
+                .await
+                .unwrap();
+            let _guard = keeper
+                .memory_region_keeper
+                .register_candidate_region(3, region_id)
+                .unwrap();
+
+            // The leader, a follower and the target of a migration.
+            for datanode_id in [1, 2, 3] {
+                let RenewRegionLeasesResponse { renewed, .. } = keeper
+                    .renew_region_leases(datanode_id, &[(region_id, RegionRole::Follower)])
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    renewed[&region_id].ownership, ownership,
+                    "datanode {datanode_id}, {leader_state:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_downgrading_leader_lease_carries_owner_term_of_migration_target() {
+        let region_id = RegionId::new(2048, 1);
+        let table_id = region_id.table_id();
+        let (leader, target) = (1, 2);
+        let keeper = new_test_keeper();
+        let manager = keeper.table_metadata_manager();
+        manager
+            .create_table_metadata(
+                new_test_table_info(table_id),
+                TableRouteValue::physical(vec![RegionRoute {
+                    region: Region::new_test(region_id),
+                    leader_peer: Some(Peer::empty(leader)),
+                    ownership: Some(RegionOwnership {
+                        owner_term: 5,
+                        leader_start_term: 5,
+                    }),
+                    ..Default::default()
+                }]),
+                HashMap::default(),
+            )
+            .await
+            .unwrap();
+        let _guard = keeper
+            .memory_region_keeper
+            .register_candidate_region(target, region_id)
+            .unwrap();
+        let table_route = manager
+            .table_route_manager()
+            .table_route_storage()
+            .get_with_raw_bytes(table_id)
+            .await
+            .unwrap()
+            .unwrap();
+        manager
+            .update_leader_region_status(table_id, &table_route, |_| {
+                Some(Some(LeaderState::Downgrading))
+            })
+            .await
+            .unwrap();
+
+        let mut leases = Vec::new();
+        for datanode_id in [leader, target] {
+            let RenewRegionLeasesResponse { renewed, .. } = keeper
+                .renew_region_leases(datanode_id, &[(region_id, RegionRole::Follower)])
+                .await
+                .unwrap();
+            leases.push((renewed[&region_id].role, renewed[&region_id].ownership));
+        }
+        let target_terms = leases[1].1.unwrap();
+        // The mark issued a new term to the target. The leader still leads since term 5.
+        assert!(target_terms.owner_term > 5);
+        assert_eq!(target_terms.leader_start_term, 5);
+        assert_eq!(
+            leases,
+            vec![
+                (RegionRole::DowngradingLeader, Some(target_terms)),
+                (RegionRole::Follower, Some(target_terms)),
+            ]
         );
     }
 

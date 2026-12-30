@@ -179,6 +179,7 @@ impl UpgradeCandidateRegion {
                 replay_entry_id: checkpoint.map(|c| c.entry_id),
                 metadata_replay_entry_id: checkpoint.and_then(|c| c.metadata_entry_id),
                 candidate_lease_id,
+                owner_term: ctx.volatile_ctx.owner_terms.get(&region_id).copied(),
             });
         }
 

@@ -12,12 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use common_meta::RegionIdent;
-use common_meta::instruction::{InstructionError, InstructionReply, SimpleReply};
+use common_meta::instruction::{CloseRegion, InstructionError, InstructionReply, SimpleReply};
 use common_telemetry::warn;
 use futures::future::join_all;
 use store_api::region_request::{RegionCloseRequest, RegionRequest};
-use store_api::storage::RegionId;
 
 use crate::error;
 use crate::heartbeat::handler::{HandlerContext, InstructionHandler};
@@ -26,16 +24,16 @@ use crate::heartbeat::handler::{HandlerContext, InstructionHandler};
 pub struct CloseRegionsHandler;
 
 impl InstructionHandler for CloseRegionsHandler {
-    type Instruction = Vec<RegionIdent>;
+    type Instruction = Vec<CloseRegion>;
 
     async fn handle(
         &self,
         ctx: &HandlerContext,
-        region_idents: Self::Instruction,
+        close_regions: Self::Instruction,
     ) -> Option<InstructionReply> {
-        let region_ids = region_idents
+        let region_ids = close_regions
             .into_iter()
-            .map(|region_ident| RegionId::new(region_ident.table_id, region_ident.region_number))
+            .map(|close_region| close_region.region_ident.get_region_id())
             .collect::<Vec<_>>();
 
         let futs = region_ids.iter().map(|region_id| {
@@ -85,7 +83,7 @@ mod tests {
     use common_meta::RegionIdent;
     use common_meta::heartbeat::handler::{HandleControl, HeartbeatResponseHandler};
     use common_meta::heartbeat::mailbox::MessageMeta;
-    use common_meta::instruction::Instruction;
+    use common_meta::instruction::{CloseRegion, Instruction};
     use common_meta::kv_backend::memory::MemoryKvBackend;
     use mito2::config::MitoConfig;
     use mito2::engine::MITO_ENGINE_NAME;
@@ -98,17 +96,20 @@ mod tests {
     use crate::tests::mock_region_server;
 
     fn close_regions_instruction(region_ids: impl IntoIterator<Item = RegionId>) -> Instruction {
-        let region_idents = region_ids
+        let close_regions = region_ids
             .into_iter()
-            .map(|region_id| RegionIdent {
-                table_id: region_id.table_id(),
-                region_number: region_id.region_number(),
-                datanode_id: 2,
-                engine: MITO_ENGINE_NAME.to_string(),
+            .map(|region_id| CloseRegion {
+                region_ident: RegionIdent {
+                    table_id: region_id.table_id(),
+                    region_number: region_id.region_number(),
+                    datanode_id: 2,
+                    engine: MITO_ENGINE_NAME.to_string(),
+                },
+                owner_term: None,
             })
             .collect();
 
-        Instruction::CloseRegions(region_idents)
+        Instruction::CloseRegions(close_regions)
     }
 
     #[tokio::test]
