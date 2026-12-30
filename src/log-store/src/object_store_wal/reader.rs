@@ -425,7 +425,7 @@ impl ObjectStoreWalReader {
         }
         if matches!(upper, WalReadUpperBound::Listed(_))
             && let Some(reason) =
-                history::missing_history(&catalog, region_id, after, false, history_end)
+                history::missing_history(&catalog, region_id, after, Some(history_end))
         {
             return MissingSourceWalHistorySnafu {
                 region_id,
