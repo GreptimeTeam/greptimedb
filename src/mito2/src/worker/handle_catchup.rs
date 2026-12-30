@@ -19,7 +19,6 @@ use std::sync::Arc;
 
 use common_telemetry::{debug, error, info, warn};
 use futures::try_join;
-use snafu::OptionExt;
 use store_api::ManifestVersion;
 use store_api::logstore::LogStore;
 use store_api::region_engine::SettableRegionRoleState;
@@ -31,7 +30,8 @@ use crate::config::IndexBuildMode;
 use crate::error::{self, Result};
 use crate::manifest::action::RegionEdit;
 use crate::region::catchup::{
-    CandidateLease, RegionCatchupTask, TakeoverPrepared, hand_over, takeover_source,
+    CandidateLease, CatchupPreparation, RegionCatchupTask, TakeoverPrepared, hand_over,
+    takeover_source,
 };
 use crate::region::opener::{RegionOpener, maybe_preload_caches};
 use crate::region::{
@@ -70,13 +70,13 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     /// acknowledged are durable.
     ///
     /// A catchup that makes such a region writable and names its source but no reported entry is a
-    /// takeover. `takeover` carries what the engine prepared for it (see [TakeoverPrepared]): the
+    /// takeover. `preparation` carries what the engine prepared for it (see [TakeoverPrepared]): the
     /// manifest version it began from, when that read returned, the listed bound of the source's
-    /// WAL and the candidate lease id; or the error of the preparation, which the worker answers
-    /// unless it skips the catchup of a region that is writable and awaits no Leader lease. The
-    /// takeover waits for a lease of its candidate, while it replays or hands the region over up
-    /// to that bound, before it commits (see [hand_over]). For any other catchup `takeover` is
-    /// None, and a takeover without it fails.
+    /// WAL and the candidate lease id; or the error of the preparation. The worker answers that
+    /// error, or `InvalidRequest` if the engine prepared nothing, as for a takeover sent to the
+    /// worker directly, unless it skips the catchup of a region that is writable and awaits no
+    /// Leader lease. The takeover waits for a lease of its candidate, while it replays or hands
+    /// the region over up to that bound, before it commits (see [hand_over]).
     ///
     /// A catchup that nobody waits for any more when it would commit fails instead: the
     /// migration may have rolled back since. Without conditional manifest publication the check
@@ -86,8 +86,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         &mut self,
         region_id: RegionId,
         request: RegionCatchupRequest,
-        entry_receiver: Option<WalEntryReceiver>,
-        takeover: Option<Result<TakeoverPrepared>>,
+        preparation: CatchupPreparation,
         sender: OptionOutputTx,
     ) {
         let Some(region) = self.regions.get_region(region_id) else {
@@ -119,10 +118,19 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             sender.send(Ok(0));
             return;
         };
-        let takeover = match takeover_source(&request, &region)
-            .map(|_| check_takeover(region_id, takeover))
-            .transpose()
-        {
+        let (entry_receiver, takeover) = match (takeover_source(&request, &region), preparation) {
+            (Some(_), CatchupPreparation::Takeover(prepared)) => (None, Some(prepared)),
+            (Some(_), _) => {
+                let error = error::InvalidRequestSnafu {
+                    region_id,
+                    reason: "a takeover must be prepared by the engine",
+                };
+                (None, Some(error.fail()))
+            }
+            (None, CatchupPreparation::SharedRead(entry_receiver)) => (Some(entry_receiver), None),
+            (None, _) => (None, None),
+        };
+        let takeover = match takeover.transpose() {
             Ok(takeover) => takeover,
             Err(e) => {
                 region.manifest_ctx.end_catchup();
@@ -445,10 +453,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             takeover,
             sender,
         } = caught_up;
-        let registered = self
-            .regions
-            .get_region(region_id)
-            .is_some_and(|registered| Arc::ptr_eq(&registered, &old));
+        let registered = self.regions.is_registered(&old);
         // Commits of the old instance wait until the replacement is registered.
         let manager = old.manifest_ctx.manifest_manager.read().await;
         let unchanged = !old.manifest_ctx.is_reload_pending()
@@ -565,10 +570,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             candidate_lease_id,
             sender,
         } = handed_over;
-        let registered = self
-            .regions
-            .get_region(region_id)
-            .is_some_and(|registered| Arc::ptr_eq(&registered, &region));
+        let registered = self.regions.is_registered(&region);
         if !registered || region.manifest_ctx.is_stopped() {
             warn!("Region {region_id} was replaced or stopped before its handover applied");
             region.manifest_ctx.end_catchup();
@@ -919,19 +921,6 @@ impl<S> RegionWorkerLoop<S> {
             DeferredLeaseWork::default()
         })
     }
-}
-
-/// Returns what the engine prepared for the takeover of `region_id`. `None` means the engine prepared
-/// nothing, as for a catchup sent to the worker directly, and fails with `InvalidRequest`;
-/// `Some(Err(e))` fails with the error of the preparation.
-fn check_takeover(
-    region_id: RegionId,
-    takeover: Option<Result<TakeoverPrepared>>,
-) -> Result<TakeoverPrepared> {
-    takeover.with_context(|| error::InvalidRequestSnafu {
-        region_id,
-        reason: "a takeover must be prepared by the engine",
-    })?
 }
 
 /// The catchup a region is reopened for.

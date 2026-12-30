@@ -1785,15 +1785,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     .await;
                 return;
             }
-            DdlRequest::Catchup((req, wal_entry_receiver, takeover)) => {
-                self.handle_catchup_request(
-                    ddl.region_id,
-                    req,
-                    wal_entry_receiver,
-                    takeover,
-                    ddl.sender,
-                )
-                .await;
+            DdlRequest::Catchup((req, preparation)) => {
+                self.handle_catchup_request(ddl.region_id, req, preparation, ddl.sender)
+                    .await;
                 return;
             }
             DdlRequest::EnterStaging(req) => {

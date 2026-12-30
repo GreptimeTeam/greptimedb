@@ -64,7 +64,7 @@ use crate::manifest::action::{PendingTail, RegionEdit, TruncateKind};
 use crate::memtable::MemtableId;
 use crate::memtable::bulk::part::BulkPart;
 use crate::metrics::COMPACTION_ELAPSED_TOTAL;
-use crate::region::catchup::TakeoverPrepared;
+use crate::region::catchup::{CatchupPreparation, TakeoverPrepared};
 use crate::region::options::RegionOptions;
 use crate::region::{LeaderState, MitoRegionRef};
 use crate::sst::file::{FileMeta, FileMetaRef};
@@ -1013,14 +1013,13 @@ impl WorkerRequest {
     pub(crate) fn new_catchup_region_request(
         region_id: RegionId,
         request: RegionCatchupRequest,
-        entry_receiver: Option<WalEntryReceiver>,
-        takeover: Option<Result<TakeoverPrepared>>,
+        preparation: CatchupPreparation,
     ) -> (WorkerRequest, Receiver<Result<AffectedRows>>) {
         let (sender, receiver) = oneshot::channel();
         let worker_request = WorkerRequest::Ddl(SenderDdlRequest {
             region_id,
             sender: sender.into(),
-            request: DdlRequest::Catchup((request, entry_receiver, takeover)),
+            request: DdlRequest::Catchup((request, preparation)),
         });
         (worker_request, receiver)
     }
@@ -1127,7 +1126,7 @@ impl WorkerRequest {
             RegionRequest::Catchup(v) => WorkerRequest::Ddl(SenderDdlRequest {
                 region_id,
                 sender: sender.into(),
-                request: DdlRequest::Catchup((v, None, None)),
+                request: DdlRequest::Catchup((v, CatchupPreparation::Nothing)),
             }),
             RegionRequest::EnterStaging(v) => WorkerRequest::Ddl(SenderDdlRequest {
                 region_id,
@@ -1270,13 +1269,7 @@ pub(crate) enum DdlRequest {
     Compact(RegionCompactRequest),
     BuildIndex(RegionBuildIndexRequest),
     Truncate(RegionTruncateRequest),
-    Catchup(
-        (
-            RegionCatchupRequest,
-            Option<WalEntryReceiver>,
-            Option<Result<TakeoverPrepared>>,
-        ),
-    ),
+    Catchup((RegionCatchupRequest, CatchupPreparation)),
     EnterStaging(EnterStagingRequest),
     ApplyStagingManifest(ApplyStagingManifestRequest),
 }
