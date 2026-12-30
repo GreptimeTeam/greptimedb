@@ -1220,6 +1220,7 @@ async fn retrieve_series_from_query_result(
 
     match result.data {
         OutputData::RecordBatches(batches) => {
+            response_memory::charge_batches(&batches).context(CollectRecordbatchSnafu)?;
             record_batches_to_series(batches, series, &target.table, &tag_columns)
         }
         OutputData::Stream(stream) => {
@@ -1248,7 +1249,10 @@ async fn retrieve_labels_name_from_query_result(
 ) -> Result<()> {
     let result = result?;
     match result.data {
-        OutputData::RecordBatches(batches) => record_batches_to_labels_name(batches, labels),
+        OutputData::RecordBatches(batches) => {
+            response_memory::charge_batches(&batches).context(CollectRecordbatchSnafu)?;
+            record_batches_to_labels_name(batches, labels)
+        }
         OutputData::Stream(stream) => {
             let batches = response_memory::collect_batches(stream)
                 .await

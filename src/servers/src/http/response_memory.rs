@@ -22,7 +22,8 @@
 //! *estimated* memory of its share of the response as soon as it is collected, so an oversized
 //! query fails while it is still producing batches, before the expensive conversion starts. The
 //! charge is returned once the response is serialized; bodies already serialized and waiting for
-//! a slow client are not covered.
+//! a slow client are not covered. Neither are Prometheus remote read, whose result is collected by
+//! the frontend, and the `EXPLAIN ANALYZE` stream.
 //!
 //! The per-request account travels in a task local set by [`response_memory_middleware`]: every
 //! response format has its own collection code, called from many handlers.
@@ -91,7 +92,11 @@ impl ResponseMemoryLimiter {
         }
     }
 
+    /// Returns `None` without a limit, so that nothing is estimated.
     fn open_account(&self) -> Option<ResponseMemoryAccount> {
+        if self.manager.limit_bytes() == 0 {
+            return None;
+        }
         // Reserving zero bytes never fails.
         self.manager
             .try_acquire(0)
@@ -157,10 +162,20 @@ pub(crate) fn charge_arrow(batch: &RecordBatch) -> Result<()> {
     charge(|| batch.logical_slice_memory_size().saturating_mul(2))
 }
 
-/// Charges what the `json` format adds to rows already charged: it copies them twice more, as maps
-/// from the name of the column to the value.
+/// Charges several batches that will be turned into rows of JSON values.
+pub(crate) fn charge_batches(batches: &RecordBatches) -> Result<()> {
+    batches.iter().try_for_each(charge_rows)
+}
+
+/// Charges what the `json` format adds to rows already charged: it moves the values of each row to
+/// a map from the name of the column, and repeats the names in the body.
 pub(crate) fn charge_objects(records: &HttpRecordsOutput) -> Result<()> {
     charge(|| objects_memory_size(records))
+}
+
+/// Charges an estimate made by the caller.
+pub(crate) fn charge_bytes(bytes: usize) -> Result<()> {
+    charge(|| bytes)
 }
 
 /// Collects a stream whose batches will be turned into rows of JSON values.
@@ -183,12 +198,15 @@ pub(crate) async fn collect_batches(stream: SendableRecordBatchStream) -> Result
 /// by doubling.
 const CELL_SIZE: usize = size_of::<Value>() + 2 * 20;
 
-/// Entries of a full B-tree node, and of one that comes from splitting another in two.
-const NODE_CAPACITY: usize = 11;
-const HALF_NODE_CAPACITY: usize = NODE_CAPACITY / 2;
+/// A byte of a binary cell, `VECTOR` included: a JSON number of its own, and up to 3 digits and a
+/// comma in the body buffer.
+const BINARY_BYTE_SIZE: usize = size_of::<Value>() + 2 * 4;
+
+/// Entries of the smallest map of a JSON object.
+const OBJECT_CAPACITY: usize = 11;
 
 /// The smallest map of a JSON object: a B-tree node, always with room for all its entries.
-const OBJECT_SIZE: usize = NODE_CAPACITY * (size_of::<String>() + size_of::<Value>());
+const OBJECT_SIZE: usize = OBJECT_CAPACITY * (size_of::<String>() + size_of::<Value>());
 
 /// Estimates the memory of the rows and the serialized body a batch becomes.
 fn rows_memory_size(batch: &RecordBatch) -> usize {
@@ -207,47 +225,17 @@ fn rows_memory_size(batch: &RecordBatch) -> usize {
         )
 }
 
-/// Estimates the memory of the two copies as maps, and of the column names in the body.
+/// Estimates the memory of one map per row, and of the column names in it and in the body.
 fn objects_memory_size(records: &HttpRecordsOutput) -> usize {
-    // One map is built at once and the other one entry by entry, splitting its nodes.
-    let columns = records.num_cols();
-    let nodes = columns.div_ceil(NODE_CAPACITY) + columns.div_ceil(HALF_NODE_CAPACITY);
+    let maps = records.num_cols().div_ceil(OBJECT_CAPACITY);
     let names: usize = records
         .schema()
         .column_schemas
         .iter()
-        .map(|column| 4 * column.name.len().max(16))
+        .map(|column| 3 * column.name.len())
         .sum();
-    let row_size = 2 * size_of::<Value>() + nodes * OBJECT_SIZE + names;
-
-    records
-        .rows()
-        .iter()
-        .flatten()
-        .map(|value| 2 * heap_size(value))
-        .fold(
-            records.num_rows().saturating_mul(row_size),
-            usize::saturating_add,
-        )
-}
-
-/// What a JSON value has outside of itself.
-fn heap_size(value: &Value) -> usize {
-    match value {
-        Value::Null | Value::Bool(_) | Value::Number(_) => 0,
-        Value::String(text) => text.len(),
-        Value::Array(items) => items
-            .iter()
-            .map(|item| size_of::<Value>() + heap_size(item))
-            .sum(),
-        Value::Object(map) => {
-            let entries: usize = map
-                .iter()
-                .map(|(name, item)| name.len() + heap_size(item))
-                .sum();
-            map.len().div_ceil(HALF_NODE_CAPACITY) * OBJECT_SIZE + entries
-        }
-    }
+    let row_size = size_of::<Value>() + maps * OBJECT_SIZE + names;
+    records.num_rows().saturating_mul(row_size)
 }
 
 /// What the cells of a column take beyond [`CELL_SIZE`].
@@ -263,8 +251,13 @@ fn variable_memory_size(array: &dyn Array, is_json: bool) -> usize {
         );
     }
 
-    // A text lives in its value and in the body.
-    text_len(array).saturating_mul(3)
+    match array.data_type() {
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => {
+            text_len(array).saturating_mul(BINARY_BYTE_SIZE)
+        }
+        // A text lives in its value and in the body.
+        _ => text_len(array).saturating_mul(3),
+    }
 }
 
 /// Total bytes of the values of a text or binary array, repeated as many times as they appear.
@@ -299,18 +292,33 @@ fn offsets_len<T: Copy + TryInto<usize>>(offsets: &[T]) -> usize {
     at(offsets.last()).saturating_sub(at(offsets.first()))
 }
 
+/// Runs `future` as a request with an account of `limit` bytes. Returns what it charged too.
+#[cfg(test)]
+pub(crate) async fn with_limit<F: Future>(limit: u64, future: F) -> (F::Output, u64) {
+    let account = ResponseMemoryLimiter::new(ReadableSize(limit))
+        .open_account()
+        .unwrap();
+    ACCOUNT
+        .scope(account, async {
+            let output = future.await;
+            let used = ACCOUNT.with(|account| account.guard.lock().unwrap().granted_bytes());
+            (output, used)
+        })
+        .await
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use common_recordbatch::RecordBatchStreamWrapper;
     use common_recordbatch::error::Error;
+    use common_recordbatch::{DfRecordBatch, RecordBatchStreamWrapper};
     use datatypes::arrow::array::{DictionaryArray, StringArray, UInt32Array};
     use datatypes::arrow::datatypes::UInt32Type;
     use datatypes::prelude::{ConcreteDataType, VectorRef};
     use datatypes::schema::{ColumnSchema, Schema};
-    use datatypes::vectors::{Float64Vector, StringVector};
+    use datatypes::vectors::{BinaryVector, Float64Vector, StringVector};
     use futures::{StreamExt, stream};
 
     use super::*;
@@ -384,12 +392,8 @@ mod tests {
         let (stream, _) = counted_stream(number_batch(1024), 10);
         assert_eq!(10, collect(stream).await.unwrap().len());
 
-        let limiter = ResponseMemoryLimiter::default();
-        let (stream, _) = counted_stream(number_batch(1024), 10);
-        let result = ACCOUNT
-            .scope(limiter.open_account().unwrap(), collect(stream))
-            .await;
-        assert_eq!(10, result.unwrap().len());
+        // No account, so nothing is estimated.
+        assert!(ResponseMemoryLimiter::default().open_account().is_none());
     }
 
     #[test]
@@ -407,14 +411,60 @@ mod tests {
     }
 
     #[test]
-    fn test_json_objects_cost_more_than_their_rows() {
+    fn test_json_objects_are_one_map_per_row() {
         let batch = number_batch(100);
-        let rows = rows_memory_size(&batch);
         let records = HttpRecordsOutput::try_new(batch.schema.clone(), vec![batch]).unwrap();
-        // Two maps per row, each one with at least a node.
         let objects = objects_memory_size(&records);
-        assert!(objects >= 100 * 2 * OBJECT_SIZE, "{objects}");
-        assert!(objects > rows);
+        assert!(
+            (100 * OBJECT_SIZE..100 * 2 * OBJECT_SIZE).contains(&objects),
+            "{objects}"
+        );
+
+        // The text is moved to the map, not copied.
+        let schema = Arc::new(Schema::new(vec![ColumnSchema::new(
+            "price",
+            ConcreteDataType::string_datatype(),
+            false,
+        )]));
+        let text = "x".repeat(1000);
+        let column: VectorRef = Arc::new(StringVector::from(vec![text.as_str(); 100]));
+        let batch = RecordBatch::new(schema.clone(), vec![column]).unwrap();
+        let records = HttpRecordsOutput::try_new(schema, vec![batch]).unwrap();
+        assert_eq!(objects, objects_memory_size(&records));
+    }
+
+    #[test]
+    fn test_binary_estimate_covers_the_array_of_numbers() {
+        let (rows, dim) = (10, 128);
+        for data_type in [
+            ConcreteDataType::binary_datatype(),
+            ConcreteDataType::vector_datatype(dim as u32),
+        ] {
+            let schema = Arc::new(Schema::new(vec![ColumnSchema::new(
+                "embedding",
+                data_type,
+                false,
+            )]));
+            let bytes = vec![200u8; dim * size_of::<f32>()];
+            let column: VectorRef = Arc::new(BinaryVector::from(vec![bytes.clone(); rows]));
+            let batch = DfRecordBatch::try_new(
+                schema.arrow_schema().clone(),
+                vec![column.to_arrow_array()],
+            )
+            .unwrap();
+            let batch = RecordBatch::from_df_record_batch(schema.clone(), batch);
+            let estimate = rows_memory_size(&batch);
+
+            let records = HttpRecordsOutput::try_new(schema, vec![batch]).unwrap();
+            assert_eq!(bytes.len(), records.rows()[0][0].as_array().unwrap().len());
+            let values = rows * bytes.len() * size_of::<Value>();
+            let body = serde_json::to_vec(records.rows()).unwrap().len();
+            assert!(estimate >= values + body, "{estimate} < {values} + {body}");
+            assert!(
+                estimate <= (values + 2 * body) * 11 / 10,
+                "{estimate} is too much for {values} + {body}"
+            );
+        }
     }
 
     #[test]

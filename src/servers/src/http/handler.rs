@@ -882,7 +882,7 @@ pub async fn from_output(
                     results.push(GreptimeQueryOutput::Records(http_record_output))
                 }
                 OutputData::RecordBatches(rbs) => {
-                    if let Err(err) = rbs.iter().try_for_each(response_memory::charge_rows) {
+                    if let Err(err) = response_memory::charge_batches(&rbs) {
                         return Err(ErrorResponse::from_error(err));
                     }
                     match HttpRecordsOutput::try_new(rbs.schema(), rbs.take()) {

@@ -356,13 +356,11 @@ impl PrometheusJsonResponse {
         // Tag order matters, e.g., after sorc and sort_desc, the output order must be kept.
         let mut buffer = IndexMap::<Vec<(String, String)>, PromSeriesSamples>::new();
 
-        response_memory::charge_rows(&first_batch).context(CollectRecordbatchSnafu)?;
         merge_batch(&mut buffer, &layout, &first_batch, metric_name.as_deref())?;
         // Release the batch before polling the next one.
         drop(first_batch);
 
         while let Some(batch) = stream.try_next().await.context(CollectRecordbatchSnafu)? {
-            response_memory::charge_rows(&batch).context(CollectRecordbatchSnafu)?;
             merge_batch(&mut buffer, &layout, &batch, metric_name.as_deref())?;
         }
 
@@ -506,7 +504,46 @@ impl Equivalent<Vec<(String, String)>> for SeriesKeyLookup<'_> {
     }
 }
 
-/// Merge the rows of one batch into the per-series sample buffer.
+/// Memory of a float sample in the response: its slot in a buffer that grows by doubling, and
+/// about 32 characters, `[1700000000.123,"0.123456789"],`, in a body that does too.
+const SAMPLE_SIZE: usize = 2 * size_of::<(f64, PromSampleValue)>() + 2 * 32;
+
+/// Memory of a series besides its labels and samples: its entry in the buffer, which grows by
+/// doubling, and in the result.
+const SERIES_SIZE: usize = 2
+    * (size_of::<u64>() + size_of::<Vec<(String, String)>>() + size_of::<PromSeriesSamples>())
+    + size_of::<PromSeriesMatrix>();
+
+/// Estimates the memory of a native histogram sample in the response: its slot, its strings, and
+/// its share of the body.
+fn histogram_memory_size(histogram: &PromNativeHistogram) -> usize {
+    let bucket_text = histogram
+        .buckets
+        .iter()
+        .map(|(_, lower, upper, count)| lower.len() + upper.len() + count.len())
+        .sum::<usize>();
+    let text = histogram.count.len() + histogram.sum.len() + bucket_text;
+    // The punctuation of a bucket, `[0,"","",""],`, and of the sample around them.
+    let punctuation = 16 * histogram.buckets.len() + 64;
+    2 * size_of::<(f64, PromNativeHistogram)>()
+        + size_of_val(histogram.buckets.as_slice())
+        + text
+        + 2 * (text + punctuation)
+}
+
+/// Estimates the memory of the labels of a series: in the key of the buffer, in the map of the
+/// result, whose nodes may be half empty, and in the body.
+fn labels_memory_size(labels: &[(&str, &str)]) -> usize {
+    labels
+        .iter()
+        .map(|(name, value)| {
+            3 * size_of::<(String, String)>() + 3 * (name.len() + value.len()) + 2 * 6
+        })
+        .sum()
+}
+
+/// Merge the rows of one batch into the per-series sample buffer, and charge what they add to the
+/// response: the samples, and the labels of the series that are new.
 fn merge_batch(
     buffer: &mut IndexMap<Vec<(String, String)>, PromSeriesSamples>,
     layout: &ColumnLayout,
@@ -571,6 +608,9 @@ fn merge_batch(
     } else {
         Either::Right((0..batch.num_rows()).map(|row| row..row + 1))
     };
+
+    // What this batch adds to the response.
+    let mut added_bytes = 0;
 
     // assemble rows
     for run in label_runs {
@@ -643,6 +683,7 @@ fn merge_batch(
                             .map(|(name, value)| (name.to_string(), value.to_string()))
                             .collect::<Vec<_>>();
                         entry.insert_hashed_nocheck(hash, key, PromSeriesSamples::default());
+                        added_bytes += SERIES_SIZE + labels_memory_size(&tags);
                     }
                     run_entry_index = Some(index);
                     index
@@ -650,10 +691,12 @@ fn merge_batch(
             };
             let samples = &mut buffer[entry_index];
             if let Some((timestamp_millis, histogram)) = histogram {
+                added_bytes += histogram_memory_size(&histogram);
                 samples
                     .histograms
                     .push((timestamp_millis as f64 / 1000.0, histogram));
             } else if let Some((timestamp_millis, value)) = value {
+                added_bytes += SAMPLE_SIZE;
                 samples.values.push((
                     timestamp_millis as f64 / 1000.0,
                     PromSampleValue::Number(value),
@@ -661,7 +704,7 @@ fn merge_batch(
             }
         }
     }
-    Ok(())
+    response_memory::charge_bytes(added_bytes).context(CollectRecordbatchSnafu)
 }
 
 /// Assemble the per-series samples of `buffer` into the data of a Prometheus
@@ -973,6 +1016,101 @@ mod tests {
                 (7_000, 3.0),
             ]
         );
+    }
+
+    /// Batches of one series each, with `labels` labels of 20 bytes.
+    fn labeled_batches(series: usize, rows: usize, labels: usize) -> RecordBatches {
+        let mut columns = vec![
+            ColumnSchema::new(
+                "timestamp",
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                false,
+            ),
+            ColumnSchema::new("value", ConcreteDataType::float64_datatype(), false),
+        ];
+        columns.extend((0..labels).map(|i| {
+            ColumnSchema::new(
+                format!("label_{i}"),
+                ConcreteDataType::string_datatype(),
+                false,
+            )
+        }));
+        let schema = Arc::new(Schema::new(columns));
+        let batches = (0..series)
+            .map(|series| {
+                let mut vectors: Vec<VectorRef> = vec![
+                    Arc::new(TimestampMillisecondVector::from_values(0..rows as i64)),
+                    Arc::new(Float64Vector::from_values((0..rows).map(|i| i as f64))),
+                ];
+                let label = format!("{series:020}");
+                vectors.extend((0..labels).map(|_| {
+                    Arc::new(StringVector::from(vec![label.as_str(); rows])) as VectorRef
+                }));
+                RecordBatch::new(schema.clone(), vectors).unwrap()
+            })
+            .collect();
+        RecordBatches::try_new(schema, batches).unwrap()
+    }
+
+    /// The response of a range query run under a limit, and what it was charged.
+    async fn limited_response(limit: u64, output: Output) -> (PrometheusJsonResponse, u64) {
+        response_memory::with_limit(
+            limit,
+            PrometheusJsonResponse::from_query_result(Ok(output), None, ValueType::Matrix, None),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn labels_are_charged_once_per_series() {
+        let limit = 1 << 30;
+        let charged = async |series, rows, labels| {
+            let output = Output::new_with_record_batches(labeled_batches(series, rows, labels));
+            let (response, bytes) = limited_response(limit, output).await;
+            assert_eq!("success", response.status);
+            bytes
+        };
+
+        // Ten labels cost the same with ten thousand samples as with one, up to the rounding of
+        // the pool.
+        let few_samples = charged(1, 1, 10).await - charged(1, 1, 0).await;
+        let many_samples = charged(1, 10_000, 10).await - charged(1, 10_000, 0).await;
+        assert!(few_samples.abs_diff(many_samples) <= 2048);
+
+        let per_sample = charged(1, 10_000, 10).await / 10_000;
+        assert!((64..256).contains(&per_sample), "{per_sample}");
+
+        // Every new series brings its own labels.
+        assert!(charged(100, 1, 10).await > 50 * few_samples);
+    }
+
+    #[tokio::test]
+    async fn collected_and_streamed_results_have_the_same_limit() {
+        // The rollup cache answers with collected batches, the engine with a stream.
+        let outputs = || {
+            let batches = labeled_batches(10, 1000, 10);
+            [
+                Output::new_with_stream(batches.as_stream()),
+                Output::new_with_record_batches(batches),
+            ]
+        };
+
+        let mut charged = Vec::new();
+        for output in outputs() {
+            let (response, bytes) = limited_response(1 << 30, output).await;
+            assert_eq!("success", response.status);
+            charged.push(bytes);
+        }
+        assert_eq!(charged[0], charged[1]);
+
+        for output in outputs() {
+            let (response, _) = limited_response(charged[0] / 2, output).await;
+            assert_eq!(
+                Some(StatusCode::RuntimeResourcesExhausted),
+                response.status_code
+            );
+            assert_eq!(PrometheusResponse::None, response.data);
+        }
     }
 
     #[tokio::test]

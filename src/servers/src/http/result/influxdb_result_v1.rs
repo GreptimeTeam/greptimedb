@@ -161,8 +161,7 @@ impl InfluxdbV1Response {
                             }
                         }
                         OutputData::RecordBatches(rbs) => {
-                            if let Err(err) = rbs.iter().try_for_each(response_memory::charge_rows)
-                            {
+                            if let Err(err) = response_memory::charge_batches(&rbs) {
                                 return HttpResponse::Error(ErrorResponse::from_error(err));
                             }
                             match InfluxdbRecordsOutput::try_from((epoch, rbs.take())) {

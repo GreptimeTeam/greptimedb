@@ -52,6 +52,7 @@ pub struct HttpOptions {
 
     /// Limit of the estimated memory of all the query responses being built at the same time.
     /// A query whose response does not fit fails. Set to 0 to disable the limit.
+    /// Prometheus remote read and the `EXPLAIN ANALYZE` stream are not covered.
     pub response_memory_limit: ReadableSize,
 
     pub cors_allowed_origins: Vec<String>,
