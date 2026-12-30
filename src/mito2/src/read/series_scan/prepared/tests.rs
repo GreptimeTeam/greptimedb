@@ -13,12 +13,14 @@
 // limitations under the License.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use api::v1::helper::row;
 use api::v1::value::ValueData;
 use api::v1::{ColumnDataType, ColumnSchema, Rows};
+use datafusion::execution::memory_pool::{MemoryPool, MemoryReservation};
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion_expr::{col, ident, lit};
 use datatypes::arrow_array::string_array_value_at_index;
@@ -28,10 +30,10 @@ use datatypes::series::raw::RawSeriesChunk;
 use datatypes::series::samples::SampleRef;
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::region_engine::{
-    BoundTag, PrepareRequest, QueryScanContext, RegionEngine, RegionScanner,
+    BoundTag, PrepareRequest, QueryScanContext, RegionEngine, RegionScanner, RegionScannerRef,
 };
 use store_api::region_request::{RegionDeleteRequest, RegionPutRequest, RegionRequest};
-use store_api::storage::{ScanRequest, TimeSeriesDistribution, TimeSeriesRowSelector};
+use store_api::storage::{RegionId, ScanRequest, TimeSeriesDistribution, TimeSeriesRowSelector};
 
 use super::*;
 use crate::config::MitoConfig;
@@ -327,6 +329,15 @@ fn verbose_metrics(scanner: &dyn RegionScanner) -> Vec<serde_json::Value> {
     let text = display.to_string();
     let (_, metrics) = text.split_once("\"metrics_per_partition\": ").unwrap();
     serde_json::from_str(metrics.strip_suffix('}').unwrap()).unwrap()
+}
+
+fn plan_metric(metrics: &ExecutionPlanMetricsSet, name: &str) -> usize {
+    metrics
+        .clone_inner()
+        .iter()
+        .find(|metric| metric.value().name() == name)
+        .map(|metric| metric.value().as_usize())
+        .unwrap_or_else(|| panic!("plan metric {name} is not registered"))
 }
 
 fn narthex_metric(reported: &[serde_json::Value], group: &str, name: &str) -> u64 {
@@ -1102,6 +1113,210 @@ async fn all_raw_samples(
     }
     collected.sort_unstable_by_key(|(time, _)| *time);
     collected
+}
+
+#[derive(Debug)]
+struct CandidateReservationPool {
+    current: AtomicUsize,
+    peak: AtomicUsize,
+    positive_growth: AtomicUsize,
+    released: tokio::sync::Notify,
+    label_bytes: AtomicUsize,
+    labels_released: tokio::sync::Notify,
+}
+
+impl std::fmt::Display for CandidateReservationPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("candidate-reservation-test")
+    }
+}
+
+impl CandidateReservationPool {
+    fn new() -> Self {
+        Self {
+            current: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+            positive_growth: AtomicUsize::new(0),
+            released: tokio::sync::Notify::new(),
+            label_bytes: AtomicUsize::new(0),
+            labels_released: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn account_grow(&self, reservation: &MemoryReservation, amount: usize) {
+        match reservation.consumer().name() {
+            "ColumnarPreparedSource" => {
+                let current = self.current.fetch_add(amount, Ordering::Relaxed) + amount;
+                self.peak.fetch_max(current, Ordering::Relaxed);
+                self.positive_growth.fetch_add(amount, Ordering::Relaxed);
+            }
+            "ColumnarSeriesLabelBatch" => {
+                self.label_bytes.fetch_add(amount, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl MemoryPool for CandidateReservationPool {
+    fn name(&self) -> &str {
+        "candidate-reservation-test"
+    }
+
+    fn grow(&self, reservation: &MemoryReservation, additional: usize) {
+        self.account_grow(reservation, additional);
+    }
+
+    fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
+        match reservation.consumer().name() {
+            "ColumnarPreparedSource" => {
+                self.current.fetch_sub(shrink, Ordering::Relaxed);
+                self.released.notify_one();
+            }
+            "ColumnarSeriesLabelBatch" => {
+                self.label_bytes.fetch_sub(shrink, Ordering::Relaxed);
+                self.labels_released.notify_one();
+            }
+            _ => {}
+        }
+    }
+
+    fn try_grow(
+        &self,
+        reservation: &MemoryReservation,
+        additional: usize,
+    ) -> datafusion::common::Result<()> {
+        self.account_grow(reservation, additional);
+        Ok(())
+    }
+
+    fn reserved(&self) -> usize {
+        self.current.load(Ordering::Relaxed)
+    }
+}
+
+async fn wait_for_candidates_released(pool: &CandidateReservationPool) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while pool.current.load(Ordering::Relaxed) != 0 {
+            pool.released.notified().await;
+        }
+    })
+    .await
+    .expect("candidate reservations must be released");
+}
+
+async fn wait_for_labels_released(pool: &CandidateReservationPool) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while pool.label_bytes.load(Ordering::Relaxed) != 0 {
+            pool.labels_released.notified().await;
+        }
+    })
+    .await
+    .expect("label reservations must be released");
+}
+
+#[tokio::test]
+async fn narthex_single_partition_streams_windows_and_cancels_after_first_chunk() {
+    const SERIES: u64 = 20_000;
+    let (_env, engine, region) = narthex_region(
+        "prepared-window-streaming",
+        store_api::storage::RegionId::new(94, 0),
+        false,
+    )
+    .await;
+    write_narthex_series(&engine, &region, SERIES, &[]).await;
+    assert_eq!(1, region.version().ssts.series_indexes().len());
+    let expected = prepared_raw_chunks(&engine, region.region_id).await;
+    assert_eq!(SERIES as usize, expected.len());
+    assert!(expected.iter().all(|chunk| chunk.is_last));
+    assert_ne!(
+        expected.first().unwrap().metric.as_ref().unwrap().tags(),
+        expected.last().unwrap().metric.as_ref().unwrap().tags()
+    );
+
+    let scan = engine
+        .handle_query(
+            region.region_id,
+            ScanRequest {
+                distribution: Some(TimeSeriesDistribution::PerSeries),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(1, scan.properties().num_partitions());
+    let binding = labels(scan.metadata());
+    let pool = Arc::new(CandidateReservationPool::new());
+    let ctx = QueryScanContext {
+        memory_pool: pool.clone(),
+        ..Default::default()
+    };
+    let metrics = ExecutionPlanMetricsSet::new();
+    let mut stream = scan
+        .scan_series_partition(&ctx, &metrics, 0, &binding)
+        .unwrap()
+        .unwrap();
+    assert_eq!(SeriesOrdering::KeyThenTime, stream.ordering());
+    assert!(same_labels(stream.label_source(), &binding));
+    let first = tokio::time::timeout(Duration::from_secs(30), stream.try_next())
+        .await
+        .expect("the first window must not deadlock")
+        .unwrap()
+        .expect("the first window must yield a chunk");
+    assert!(first.is_last);
+    assert_eq!(expected[0].identity, first.identity);
+    assert_eq!(
+        expected[0].metric.as_ref().unwrap().tags(),
+        first.metric.as_ref().unwrap().tags()
+    );
+    let full_candidate_slots = SERIES as usize * size_of::<Candidate>();
+    let growth = pool.positive_growth.load(Ordering::Relaxed);
+    assert!(growth > 0 && growth < full_candidate_slots);
+    assert!(pool.peak.load(Ordering::Relaxed) < full_candidate_slots);
+    assert!(plan_metric(&metrics, "narthex_prepare_early_windows") > 0);
+    assert!((1..=4096).contains(&plan_metric(&metrics, "narthex_prepare_window_max_series")));
+    drop(stream);
+    drop(scan);
+    wait_for_candidates_released(&pool).await;
+    assert!(pool.label_bytes.load(Ordering::Relaxed) > 0);
+    assert_eq!(
+        expected[0].metric.as_ref().unwrap().tags(),
+        first.metric.as_ref().unwrap().tags()
+    );
+    drop(first);
+    wait_for_labels_released(&pool).await;
+
+    let scan = engine
+        .handle_query(
+            region.region_id,
+            ScanRequest {
+                distribution: Some(TimeSeriesDistribution::PerSeries),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let binding = labels(scan.metadata());
+    let metrics = ExecutionPlanMetricsSet::new();
+    let actual = scan
+        .scan_series_partition(&QueryScanContext::default(), &metrics, 0, &binding)
+        .unwrap()
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert!(plan_metric(&metrics, "narthex_prepare_early_windows") > 0);
+    assert_eq!(rows(&expected), rows(&actual));
+    assert_eq!(expected.len(), actual.len());
+    for (expected, actual) in expected.iter().zip(&actual) {
+        assert_eq!(expected.identity, actual.identity);
+        assert_eq!(
+            expected.metric.as_ref().unwrap().tags(),
+            actual.metric.as_ref().unwrap().tags()
+        );
+        assert_eq!(expected.is_last, actual.is_last);
+    }
+    engine.stop().await.unwrap();
 }
 
 #[tokio::test]
@@ -2336,23 +2551,25 @@ async fn residual_conjuncts_still_filter_discovered_series() {
                 .unwrap();
         let scanner = SeriesScan::new(input);
         let binding = labels(scanner.metadata());
+        let ctx = QueryScanContext::default();
+        let metrics = ExecutionPlanMetricsSet::new();
         let stream = scanner
-            .scan_series_partition(
-                &QueryScanContext::default(),
-                &ExecutionPlanMetricsSet::new(),
-                0,
-                &binding,
-            )
+            .scan_series_partition(&ctx, &metrics, 0, &binding)
             .unwrap()
             .unwrap();
         let chunks = stream.try_collect::<Vec<_>>().await.unwrap();
-        {
-            let prepared = scanner.prepared.source.get().unwrap().as_ref().unwrap();
-            // `tag_0 = 'a'` matches both series; only the residual drops `tag_1 = 'x'`.
-            assert_eq!(1, prepared.candidates.len());
-            assert_eq!(2, prepared.candidates[0].key.tsid);
-        }
         assert_eq!(vec![(3000, 2.0)], samples(&chunks));
+        // Streamed windows are transient, so discovery is asserted on an explicit
+        // materialization of the same binding instead of the shared cell.
+        scanner
+            .prepare_series(&ctx, &metrics, &binding)
+            .await
+            .unwrap()
+            .expect("materialized preparation must exist");
+        let prepared = scanner.prepared.source.get().unwrap().as_ref().unwrap();
+        // `tag_0 = 'a'` matches both series; only the residual drops `tag_1 = 'x'`.
+        assert_eq!(1, prepared.candidates.len());
+        assert_eq!(2, prepared.candidates[0].key.tsid);
     }
     engine.stop().await.unwrap();
 }
@@ -2449,13 +2666,10 @@ async fn identity_merge_preserves_tag_and_mixed_predicates(#[case] last_non_null
             let schema = scanner.raw_series_schema(&binding).unwrap().unwrap();
             let explicit = scanner.raw_series_has_explicit_labels(&binding).unwrap();
             assert!(explicit);
+            let ctx = QueryScanContext::default();
+            let metrics = ExecutionPlanMetricsSet::new();
             let stream = scanner
-                .scan_series_partition(
-                    &QueryScanContext::default(),
-                    &ExecutionPlanMetricsSet::new(),
-                    0,
-                    &binding,
-                )
+                .scan_series_partition(&ctx, &metrics, 0, &binding)
                 .unwrap()
                 .unwrap();
             assert_eq!(schema.as_ref(), stream.schema().as_ref());
@@ -2473,22 +2687,27 @@ async fn identity_merge_preserves_tag_and_mixed_predicates(#[case] last_non_null
                     .iter()
                     .all(|chunk| chunk.metric.is_some() == explicit)
             );
-            {
-                let prepared = scanner
-                    .prepared
-                    .source
-                    .get()
-                    .expect("columnar source must be prepared");
-                assert_eq!(
-                    identity_only,
-                    prepared.as_ref().unwrap().sample_schema.is_some()
-                );
-            }
             if predicate == col("tag_0").is_null().or(col("tag_0").eq(lit(""))) {
                 assert!(chunks.is_empty());
             } else {
                 assert_eq!(samples(&chunks), vec![(1000, 1.0), (2000, 1.0)]);
             }
+            // Streamed windows are transient, so the shared cell fills only on an explicit
+            // materialization, whose sample schema is asserted apart from the stream.
+            scanner
+                .prepare_series(&ctx, &metrics, &binding)
+                .await
+                .unwrap()
+                .expect("materialized preparation must exist");
+            let prepared = scanner
+                .prepared
+                .source
+                .get()
+                .expect("columnar source must be prepared");
+            assert_eq!(
+                identity_only,
+                prepared.as_ref().unwrap().sample_schema.is_some()
+            );
         }
     }
     engine.stop().await.unwrap();
@@ -4576,6 +4795,314 @@ fn candidate_runs_match_a_set_across_many_readers() {
             .collect();
         assert_eq!(collect_candidates(&readers), expected, "round {round}");
     }
+}
+
+type SeriesFacts = (
+    Option<String>,
+    Vec<datatypes::series::Label>,
+    Vec<(i64, f64)>,
+);
+
+fn series_facts(chunks: &[RawSeriesChunk]) -> BTreeMap<Vec<u8>, SeriesFacts> {
+    let mut facts: BTreeMap<Vec<u8>, SeriesFacts> = BTreeMap::new();
+    let mut previous: Option<(Vec<u8>, bool)> = None;
+    for chunk in chunks {
+        let id = id_bytes(chunk);
+        if let Some((previous_id, closed)) = &previous {
+            if previous_id == &id {
+                assert!(!closed, "a closed series must not have another chunk");
+            } else {
+                assert!(previous_id < &id, "series must be in key order");
+                assert!(*closed, "the previous series must end at its last chunk");
+            }
+        }
+        previous = Some((id.clone(), chunk.is_last));
+        let metric = chunk.metric.as_ref().expect("raw chunks carry labels");
+        let entry = facts.entry(id).or_insert_with(|| {
+            (
+                metric.name().map(str::to_owned),
+                metric.tags().to_vec(),
+                Vec::new(),
+            )
+        });
+        assert_eq!(entry.0.as_deref(), metric.name());
+        assert!(entry.1.iter().eq(metric.tags()));
+        for index in 0..chunk.time.len() {
+            let SampleRef::Float(value) = chunk.fields.get(0).unwrap().sample(index) else {
+                panic!("expected float sample");
+            };
+            let time = chunk.time.timestamp(index).unwrap();
+            if let Some((last, _)) = entry.2.last() {
+                assert!(*last < time, "samples must be in time order");
+            }
+            entry.2.push((time, value));
+        }
+    }
+    if let Some((_, closed)) = previous {
+        assert!(closed, "the last series must be closed");
+    }
+    facts
+}
+
+async fn write_narthex_series(
+    engine: &MitoEngine,
+    region: &MitoRegionRef,
+    series: u64,
+    extra: &[u64],
+) {
+    let metadata = region.metadata();
+    let key = new_sparse_primary_key(&["a", "x"], &metadata, 10, 0);
+    let RegionRequest::Put(mut put) = crate::test_util::sparse_metric_put(key, 1_000, Some(1.0))
+    else {
+        unreachable!();
+    };
+    let template = put.rows.rows[0].clone();
+    put.rows.rows.clear();
+    put.rows.rows.reserve(series as usize + extra.len());
+    for tsid in 0..series {
+        let host = format!("host-{tsid:05}");
+        let samples = std::iter::once((tsid as i64 + 1_000, tsid as f64 + 1.0)).chain(
+            extra
+                .iter()
+                .position(|candidate| *candidate == tsid)
+                .map(|index| (50_000 + index as i64, tsid as f64 + 100.0)),
+        );
+        for (time, value) in samples {
+            let mut row = template.clone();
+            row.values[0].value_data = Some(ValueData::BinaryValue(new_sparse_primary_key(
+                &[&host, "x"],
+                &metadata,
+                10,
+                tsid,
+            )));
+            row.values[1].value_data = Some(ValueData::TimestampMillisecondValue(time));
+            row.values[2].value_data = Some(ValueData::F64Value(value));
+            put.rows.rows.push(row);
+        }
+    }
+    engine
+        .handle_request(region.region_id, RegionRequest::Put(put))
+        .await
+        .unwrap();
+    flush_region(engine, region.region_id, None).await;
+}
+
+#[tokio::test]
+async fn narthex_multi_partition_streams_windows_with_one_discovery() {
+    const SERIES: u64 = 20_000;
+    const PARTITIONS: usize = 24;
+    let (_env, engine, region) = narthex_region(
+        "narthex-24-stream",
+        store_api::storage::RegionId::new(81, 0),
+        false,
+    )
+    .await;
+    write_narthex_series(&engine, &region, SERIES, &[4_095, 4_096, 8_191, 8_192]).await;
+    assert_eq!(1, region.version().ssts.series_indexes().len());
+    let reference = series_facts(&prepared_raw_chunks(&engine, region.region_id).await);
+    assert_eq!(SERIES as usize, reference.len());
+    assert_eq!(
+        SERIES as usize + 4,
+        reference.values().map(|facts| facts.2.len()).sum::<usize>()
+    );
+    assert_ne!(
+        reference.first_key_value().unwrap().1.1,
+        reference.last_key_value().unwrap().1.1
+    );
+
+    let mut scan = engine
+        .handle_query(
+            region.region_id,
+            ScanRequest {
+                distribution: Some(TimeSeriesDistribution::PerSeries),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let binding = labels(scan.metadata());
+    let ranges = scan
+        .properties()
+        .partitions
+        .iter()
+        .flatten()
+        .copied()
+        .collect::<Vec<_>>();
+    assert!(!ranges.is_empty());
+    let mut groups = vec![Vec::new(); PARTITIONS];
+    for (index, range) in ranges.into_iter().enumerate() {
+        groups[(PARTITIONS - 1 + index) % PARTITIONS].push(range);
+    }
+    scan.prepare(
+        PrepareRequest::default()
+            .with_ranges(groups)
+            .with_target_partitions(PARTITIONS),
+    )
+    .unwrap();
+    assert_eq!(PARTITIONS, scan.properties().num_partitions());
+    let ctx = QueryScanContext {
+        explain_verbose: true,
+        ..Default::default()
+    };
+    let metrics = ExecutionPlanMetricsSet::new();
+    let streams = (0..PARTITIONS)
+        .map(|partition| {
+            let stream = scan
+                .scan_series_partition(&ctx, &metrics, partition, &binding)
+                .unwrap()
+                .expect("the narthex region streams raw series");
+            assert_eq!(SeriesOrdering::KeyThenTime, stream.ordering());
+            assert!(same_labels(stream.label_source(), &binding));
+            stream
+        })
+        .collect::<Vec<_>>();
+    let outputs = tokio::time::timeout(
+        Duration::from_secs(120),
+        futures::future::try_join_all(
+            streams
+                .into_iter()
+                .map(|stream| stream.try_collect::<Vec<_>>()),
+        ),
+    )
+    .await
+    .expect("24 streaming partitions must not deadlock")
+    .unwrap();
+    assert_eq!(PARTITIONS, outputs.len());
+    assert!(outputs.iter().filter(|chunks| !chunks.is_empty()).count() > 1);
+    let mut actual = BTreeMap::new();
+    for chunks in &outputs {
+        for (id, facts) in series_facts(chunks) {
+            assert!(
+                actual.insert(id, facts).is_none(),
+                "a series must not cross partitions"
+            );
+        }
+    }
+    assert_eq!(reference, actual);
+    let output_partitions: usize = metrics
+        .clone_inner()
+        .iter()
+        .filter(|metric| metric.value().name() == "narthex_prepare_window_partitions")
+        .map(|metric| metric.value().as_usize())
+        .sum();
+    assert_eq!(PARTITIONS, output_partitions);
+    assert_eq!(
+        1,
+        narthex_count(&verbose_metrics(scan.as_ref()), "prepare_executions")
+    );
+    engine.stop().await.unwrap();
+}
+
+const TWO_PARTITION_SERIES: u64 = 64;
+
+/// Opens the two-partition shared window execution of a flushed Narthex region.
+async fn two_partition_scan(name: &str) -> (TestEnv, MitoEngine, RegionScannerRef, RawLabelSource) {
+    let (env, engine, region) = narthex_region(name, RegionId::new(94, 0), false).await;
+    write_narthex_series(&engine, &region, TWO_PARTITION_SERIES, &[]).await;
+    assert_eq!(1, region.version().ssts.series_indexes().len());
+    let request = ScanRequest {
+        distribution: Some(TimeSeriesDistribution::PerSeries),
+        ..Default::default()
+    };
+    let mut scan = engine
+        .handle_query(region.region_id, request)
+        .await
+        .unwrap();
+    let binding = labels(scan.metadata());
+    let ranges = scan.properties().partitions[0].clone();
+    scan.prepare(
+        PrepareRequest::default()
+            .with_ranges(vec![ranges, Vec::new()])
+            .with_target_partitions(2),
+    )
+    .unwrap();
+    assert_eq!(2, scan.properties().num_partitions());
+    (env, engine, scan, binding)
+}
+
+fn raw_stream(
+    scan: &dyn RegionScanner,
+    ctx: &QueryScanContext,
+    metrics: &ExecutionPlanMetricsSet,
+    partition: usize,
+    binding: &RawLabelSource,
+) -> SendableRawSeriesStream {
+    scan.scan_series_partition(ctx, metrics, partition, binding)
+        .unwrap()
+        .expect("the narthex region streams raw series")
+}
+
+/// A claim dropped after delivering part of its multi-series range loses the rest of that range,
+/// so the surviving partition must see an incomplete execution, not a normal end of stream.
+#[tokio::test]
+async fn narthex_two_partition_dropped_range_fails_the_survivor() {
+    let (_env, engine, scan, binding) = two_partition_scan("two-partition-dropped-range").await;
+    let ctx = QueryScanContext::default();
+    let metrics = ExecutionPlanMetricsSet::new();
+
+    let mut dropped = raw_stream(scan.as_ref(), &ctx, &metrics, 0, &binding);
+    let first = tokio::time::timeout(Duration::from_secs(30), dropped.try_next())
+        .await
+        .expect("must not hang")
+        .expect("must not fail")
+        .expect("must claim a series range");
+    assert!(first.is_last);
+    let windowed = plan_metric(&metrics, "narthex_prepare_window_partitions");
+    assert_eq!(1, windowed);
+    // The sibling claims before the drop; releasing the only claim would cancel the execution.
+    let mut survivor = raw_stream(scan.as_ref(), &ctx, &metrics, 1, &binding);
+    drop(first);
+    drop(dropped);
+
+    let rest = tokio::time::timeout(Duration::from_secs(30), survivor.try_next())
+        .await
+        .expect("must not hang")
+        .expect("must not fail")
+        .expect("the survivor must read the rest of the window");
+    drop(rest);
+    let outcome = tokio::time::timeout(Duration::from_secs(30), survivor.try_collect::<Vec<_>>())
+        .await
+        .expect("must not hang");
+    let Err(error) = outcome else {
+        panic!("a dropped range must not end the survivor with a normal end of stream");
+    };
+    let message = error.to_string();
+    assert!(message.contains("incomplete"), "unexpected: {message}");
+    engine.stop().await.unwrap();
+}
+
+/// Every polled partition records its own first poll, an empty one included; a claim reports none
+/// only until it is polled.
+#[tokio::test]
+async fn narthex_two_partition_empty_sibling_reports_first_poll() {
+    let (_env, engine, scan, binding) = two_partition_scan("two-partition-first-poll").await;
+    let ctx = QueryScanContext {
+        explain_verbose: true,
+        ..Default::default()
+    };
+    let metrics = ExecutionPlanMetricsSet::new();
+
+    let drained = raw_stream(scan.as_ref(), &ctx, &metrics, 0, &binding);
+    let chunks = tokio::time::timeout(Duration::from_secs(30), drained.try_collect::<Vec<_>>())
+        .await
+        .expect("must not hang")
+        .expect("must not fail");
+    assert_eq!(TWO_PARTITION_SERIES as usize, chunks.len());
+
+    let mut sibling = raw_stream(scan.as_ref(), &ctx, &metrics, 1, &binding);
+    let unpolled = verbose_metrics(scan.as_ref());
+    let unpolled_sibling = unpolled[1]["metrics"]["first_poll"].as_str();
+    assert_eq!(Some("0ns"), unpolled_sibling, "not polled yet");
+    let next = tokio::time::timeout(Duration::from_secs(30), sibling.try_next())
+        .await
+        .expect("must not hang")
+        .expect("must not fail");
+    assert!(next.is_none(), "the sibling has nothing left");
+    let polled = verbose_metrics(scan.as_ref());
+    assert_ne!(Some("0ns"), polled[0]["metrics"]["first_poll"].as_str());
+    let polled_sibling = polled[1]["metrics"]["first_poll"].as_str().unwrap();
+    assert_ne!("0ns", polled_sibling);
+    engine.stop().await.unwrap();
 }
 
 /// Denies one consumer of the cross-source witness path while buffered tail inputs are live.

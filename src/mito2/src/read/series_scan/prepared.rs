@@ -21,13 +21,16 @@ mod tests;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use api::v1::{OpType, SemanticType};
 use common_error::ext::BoxedError;
 use common_recordbatch::filter::SimpleFilterEvaluator;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
+use datafusion::physical_plan::metrics::{
+    Count, ExecutionPlanMetricsSet, Gauge, MetricBuilder, Time,
+};
 use datafusion_common::tree_node::TreeNode;
 use datafusion_expr::{Expr, utils::split_conjunction};
 use datatypes::arrow::array::{
@@ -41,8 +44,9 @@ use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::series::raw::{RawSeriesChunk, SeriesIdentity};
 use datatypes::series::{LocalLabels, SeriesLabelBatch, SeriesLabels, SeriesOrdering};
 use datatypes::value::Value;
+use futures::future::{BoxFuture, Shared};
 use futures::stream::BoxStream;
-use futures::{StreamExt, TryStreamExt};
+use futures::{FutureExt, StreamExt, TryStreamExt};
 #[cfg(test)]
 use mito_codec::row_converter::SparsePrimaryKeyCodec;
 use snafu::{IntoError, ResultExt};
@@ -390,6 +394,488 @@ const INDEX_READ_AHEAD: usize = 8;
 /// Index readers carry time bounds and precede memtable readers.
 pub(crate) type SeriesDiscovery = VecDeque<(Box<dyn FormatReader>, Option<FileTimeRange>)>;
 
+fn eligible(reader: &dyn FormatReader) -> bool {
+    reader.supports_ordered_series()
+}
+
+/// Plan-level metrics shared by every output partition of one streamed window execution.
+pub(crate) struct WindowPlanMetrics {
+    pub(crate) early_windows: Count,
+    pub(crate) first_chunk_ns: Time,
+    pub(crate) window_max_series: Gauge,
+}
+
+impl WindowPlanMetrics {
+    pub(crate) fn new(metrics_set: &ExecutionPlanMetricsSet, partition: usize) -> Self {
+        Self {
+            early_windows: MetricBuilder::new(metrics_set)
+                .counter("narthex_prepare_early_windows", partition),
+            first_chunk_ns: MetricBuilder::new(metrics_set)
+                .subset_time("narthex_prepare_first_chunk_ns", partition),
+            window_max_series: MetricBuilder::new(metrics_set)
+                .gauge("narthex_prepare_window_max_series", partition),
+        }
+    }
+}
+
+/// One contiguous run of complete series inside a shared discovery window.
+pub(crate) struct WindowSeriesChunk {
+    source: Arc<ColumnarPreparedSource>,
+    range: Range<usize>,
+    parent: Arc<SharedWindows>,
+    completed: bool,
+}
+
+impl WindowSeriesChunk {
+    /// Reads this chunk with its output and sample metrics charged to `metrics`.
+    pub(crate) fn read_series(
+        &self,
+        metrics: PartitionMetrics,
+    ) -> std::result::Result<SendableRawSeriesStream, BoxedError> {
+        let source = ColumnarPreparedSource {
+            data: self.source.data.clone(),
+            metrics,
+        };
+        PreparedSeriesSource::read_series(&source, self.range.clone())
+    }
+
+    /// Marks the chunk completely consumed; a chunk dropped earlier loses data.
+    pub(crate) fn mark_complete(&mut self) {
+        if !self.completed {
+            self.completed = true;
+            let mut state = self.parent.state.lock().unwrap();
+            state.unfinished_chunks = state.unfinished_chunks.saturating_sub(1);
+        }
+    }
+}
+
+impl Drop for WindowSeriesChunk {
+    fn drop(&mut self) {
+        if !self.completed {
+            let mut state = self.parent.state.lock().unwrap();
+            state.incomplete = true;
+            state.unfinished_chunks = state.unfinished_chunks.saturating_sub(1);
+            if state.active == 0 {
+                state.canceled = true;
+            }
+        }
+    }
+}
+
+/// The terminal state shared by every consumer of one window stream.
+enum WindowTerminal {
+    Completed,
+    Failed(Arc<Error>),
+    Closed,
+}
+
+type WindowReceiver = tokio::sync::mpsc::Receiver<Arc<ColumnarPreparedSource>>;
+type WindowProducer = tokio::task::JoinHandle<Result<Arc<ColumnarPreparedSource>>>;
+type WindowFetchFuture = Shared<BoxFuture<'static, ()>>;
+
+struct WindowState {
+    window: Option<Arc<ColumnarPreparedSource>>,
+    next_ordinal: usize,
+    receiver: Option<WindowReceiver>,
+    producer: Option<WindowProducer>,
+    producer_abort: Option<tokio::task::AbortHandle>,
+    terminal: Option<WindowTerminal>,
+    fetch: Option<WindowFetchFuture>,
+    pending_start: Option<WindowStart>,
+    active: usize,
+    unfinished_chunks: usize,
+    canceled: bool,
+    incomplete: bool,
+    plan: Option<WindowPlanMetrics>,
+    started: Option<Instant>,
+    first_chunk: bool,
+}
+
+struct WindowStart {
+    context: Arc<StreamContext>,
+    ranges: Vec<PartitionRange>,
+    labels: RawLabelSource,
+    raw: RawScanPreparation,
+    scan_pool: Arc<dyn MemoryPool>,
+}
+
+/// Shared discovery that hands complete, ordered series chunks to output partitions on demand.
+///
+/// The producer starts on the first poll, not when the stream is constructed. Claiming a chunk
+/// and releasing the last claim share one synchronous state lock, so cancellation cannot race
+/// with a claim and turn into a normal end of stream.
+pub(crate) struct SharedWindows {
+    state: Mutex<WindowState>,
+    partitions: usize,
+}
+
+/// A claimed consumer of [`SharedWindows`]; dropping it releases the execution once no claim
+/// remains.
+pub(crate) struct WindowClaim {
+    shared: Arc<SharedWindows>,
+    metrics: PartitionMetrics,
+    metrics_set: ExecutionPlanMetricsSet,
+    partition: usize,
+}
+
+fn set_terminal_if_none(state: &mut WindowState, terminal: WindowTerminal) {
+    if state.terminal.is_none() {
+        state.terminal = Some(terminal);
+    }
+}
+
+fn release_window_state(state: &mut WindowState) -> bool {
+    let unread = state
+        .window
+        .as_ref()
+        .is_some_and(|window| state.next_ordinal < window.num_series());
+    let canceled = match state.terminal.as_ref() {
+        None | Some(WindowTerminal::Closed) => true,
+        Some(WindowTerminal::Completed) | Some(WindowTerminal::Failed(_)) => {
+            unread || state.incomplete
+        }
+    };
+    set_terminal_if_none(state, WindowTerminal::Closed);
+    canceled
+}
+
+fn start_window_fetch(
+    shared: &Arc<SharedWindows>,
+    state: &mut WindowState,
+) -> Option<WindowFetchFuture> {
+    let mut receiver = state.receiver.take()?;
+    let Some(producer) = state.producer.take() else {
+        state.receiver = Some(receiver);
+        return None;
+    };
+    let weak = Arc::downgrade(shared);
+    Some(
+        async move {
+            if let Some(source) = receiver.recv().await {
+                if let Some(shared) = weak.upgrade() {
+                    let fetch = {
+                        let mut state = shared.state.lock().unwrap();
+                        if state.fetch.is_some() && !state.canceled && state.terminal.is_none() {
+                            if let Some(plan) = &state.plan {
+                                plan.early_windows.add(1);
+                                plan.window_max_series.set_max(source.num_series());
+                            }
+                            state.window = Some(source);
+                            state.next_ordinal = 0;
+                            state.receiver = Some(receiver);
+                            state.producer = Some(producer);
+                            state.fetch.take()
+                        } else {
+                            None
+                        }
+                    };
+                    drop(fetch);
+                }
+            } else {
+                drop(receiver);
+                let result = producer.await;
+                if let Some(shared) = weak.upgrade() {
+                    let mut empty_source = None;
+                    let (fetch, abort) = {
+                        let mut state = shared.state.lock().unwrap();
+                        if state.fetch.is_some() && !state.canceled && state.terminal.is_none() {
+                            match result {
+                                Ok(Ok(source)) => {
+                                    if let Some(plan) = &state.plan {
+                                        plan.window_max_series.set_max(source.num_series());
+                                    }
+                                    if source.num_series() > 0 {
+                                        state.window = Some(source);
+                                        state.next_ordinal = 0;
+                                    } else {
+                                        empty_source = Some(source);
+                                    }
+                                    state.terminal = Some(WindowTerminal::Completed);
+                                }
+                                Ok(Err(error)) => {
+                                    state.terminal = Some(WindowTerminal::Failed(Arc::new(error)));
+                                }
+                                Err(error) if error.is_cancelled() => {
+                                    state.terminal = Some(WindowTerminal::Closed);
+                                }
+                                Err(error) => {
+                                    state.terminal = Some(WindowTerminal::Failed(Arc::new(
+                                        crate::error::JoinSnafu.into_error(error),
+                                    )));
+                                }
+                            }
+                            (state.fetch.take(), state.producer_abort.take())
+                        } else {
+                            (None, None)
+                        }
+                    };
+                    drop((fetch, abort, empty_source));
+                }
+            }
+        }
+        .boxed()
+        .shared(),
+    )
+}
+
+impl SharedWindows {
+    pub(crate) fn new(
+        context: Arc<StreamContext>,
+        ranges: Vec<PartitionRange>,
+        labels: RawLabelSource,
+        raw: RawScanPreparation,
+        scan_pool: Arc<dyn MemoryPool>,
+        partitions: usize,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(WindowState {
+                window: None,
+                next_ordinal: 0,
+                receiver: None,
+                producer: None,
+                producer_abort: None,
+                terminal: None,
+                fetch: None,
+                pending_start: Some(WindowStart {
+                    context,
+                    ranges,
+                    labels,
+                    raw,
+                    scan_pool,
+                }),
+                active: 0,
+                unfinished_chunks: 0,
+                canceled: false,
+                incomplete: false,
+                plan: None,
+                started: None,
+                first_chunk: false,
+            }),
+            partitions: partitions.max(1),
+        })
+    }
+
+    pub(crate) fn try_claim(
+        self: &Arc<Self>,
+        metrics: PartitionMetrics,
+        metrics_set: ExecutionPlanMetricsSet,
+        partition: usize,
+    ) -> std::result::Result<WindowClaim, BoxedError> {
+        let mut state = self.state.lock().unwrap();
+        if state.canceled {
+            return Err(BoxedError::new(invalid(
+                "streamed scan was canceled before its execution completed",
+            )));
+        }
+        state.active += 1;
+        drop(state);
+        Ok(WindowClaim {
+            shared: Arc::clone(self),
+            metrics,
+            metrics_set,
+            partition,
+        })
+    }
+
+    fn ensure_started(
+        &self,
+        state: &mut WindowState,
+        metrics: &PartitionMetrics,
+        metrics_set: &ExecutionPlanMetricsSet,
+        partition: usize,
+    ) {
+        let Some(start) = state.pending_start.take() else {
+            return;
+        };
+        state.started = Some(Instant::now());
+        state.plan = Some(WindowPlanMetrics::new(metrics_set, partition));
+        let (sender, receiver) = tokio::sync::mpsc::channel::<Arc<ColumnarPreparedSource>>(1);
+        let producer = common_runtime::spawn_query(prepare_windows_source(
+            start.context,
+            start.ranges,
+            start.labels,
+            start.raw,
+            metrics.clone(),
+            start.scan_pool,
+            Some(sender),
+        ));
+        state.producer_abort = Some(producer.abort_handle());
+        state.receiver = Some(receiver);
+        state.producer = Some(producer);
+    }
+}
+
+impl WindowClaim {
+    /// Claims the next complete-series chunk, waits for discovery, or reports completion/error.
+    pub(crate) async fn next_chunk(
+        &self,
+    ) -> std::result::Result<Option<WindowSeriesChunk>, BoxedError> {
+        let shared = &self.shared;
+        let mut fairness_yield = true;
+        loop {
+            if fairness_yield {
+                let contended = { shared.state.lock().unwrap().active > 1 };
+                if contended {
+                    fairness_yield = false;
+                    tokio::task::yield_now().await;
+                }
+            }
+            let wait = {
+                let mut state = shared.state.lock().unwrap();
+                shared.ensure_started(&mut state, &self.metrics, &self.metrics_set, self.partition);
+                if let Some(source) = &state.window {
+                    let total = source.num_series();
+                    if state.next_ordinal < total {
+                        let source = Arc::clone(source);
+                        let start = state.next_ordinal;
+                        let chunk = total.div_ceil(shared.partitions).max(1);
+                        let end = start.saturating_add(chunk).min(total);
+                        state.next_ordinal = end;
+                        state.unfinished_chunks += 1;
+                        drop(state);
+                        return Ok(Some(WindowSeriesChunk {
+                            source,
+                            range: start..end,
+                            parent: Arc::clone(shared),
+                            completed: false,
+                        }));
+                    }
+                    let exhausted = state.window.take();
+                    state.next_ordinal = 0;
+                    drop(state);
+                    drop(exhausted);
+                    continue;
+                }
+                match state.terminal.as_ref() {
+                    Some(WindowTerminal::Failed(error)) => {
+                        return Err(BoxedError::new(
+                            crate::error::ScanSeriesSnafu.into_error(error.clone()),
+                        ));
+                    }
+                    Some(WindowTerminal::Closed) => {
+                        return Err(BoxedError::new(
+                            InvalidRecordBatchSnafu {
+                                reason: "streamed scan was canceled before its execution completed",
+                            }
+                            .build(),
+                        ));
+                    }
+                    Some(WindowTerminal::Completed) => {
+                        if state.incomplete {
+                            return Err(BoxedError::new(
+                                InvalidRecordBatchSnafu {
+                                    reason: "lost a claimed series range, execution incomplete",
+                                }
+                                .build(),
+                            ));
+                        }
+                        return Ok(None);
+                    }
+                    None => {}
+                }
+                match state.fetch.as_ref() {
+                    Some(fetch) => fetch.clone(),
+                    None => {
+                        let Some(fetch) = start_window_fetch(shared, &mut state) else {
+                            set_terminal_if_none(&mut state, WindowTerminal::Closed);
+                            continue;
+                        };
+                        state.fetch = Some(fetch.clone());
+                        fetch
+                    }
+                }
+            };
+            wait.await;
+        }
+    }
+
+    /// Records the first yielded chunk of the whole execution once.
+    pub(crate) fn record_first_chunk(&self) {
+        let mut state = self.shared.state.lock().unwrap();
+        if !state.first_chunk {
+            state.first_chunk = true;
+            if let (Some(started), Some(plan)) = (state.started, &state.plan) {
+                plan.first_chunk_ns.add_duration(started.elapsed());
+            }
+        }
+    }
+}
+
+impl Drop for WindowClaim {
+    fn drop(&mut self) {
+        let (abort, receiver, producer, fetch, window, pending_start) = {
+            let mut state = self.shared.state.lock().unwrap();
+            state.active = state.active.saturating_sub(1);
+            if state.active > 0 {
+                return;
+            }
+            let canceled = release_window_state(&mut state) || state.unfinished_chunks > 0;
+            state.canceled |= canceled;
+            state.next_ordinal = 0;
+            (
+                state.producer_abort.take(),
+                state.receiver.take(),
+                state.producer.take(),
+                state.fetch.take(),
+                state.window.take(),
+                state.pending_start.take(),
+            )
+        };
+        if let Some(abort) = abort {
+            abort.abort();
+        }
+        drop((receiver, producer, fetch, window, pending_start));
+    }
+}
+
+async fn prepare_windows_source(
+    context: Arc<StreamContext>,
+    ranges: Vec<PartitionRange>,
+    labels: RawLabelSource,
+    raw: RawScanPreparation,
+    metrics: PartitionMetrics,
+    scan_pool: Arc<dyn MemoryPool>,
+    sender: Option<tokio::sync::mpsc::Sender<Arc<ColumnarPreparedSource>>>,
+) -> Result<Arc<ColumnarPreparedSource>> {
+    metrics.on_first_poll();
+    let source = PreparedData::prepare_inner(
+        context,
+        ranges,
+        labels,
+        raw,
+        metrics.clone(),
+        scan_pool,
+        sender,
+    )
+    .await?;
+    Ok(Arc::new(ColumnarPreparedSource {
+        data: Arc::new(source),
+        metrics,
+    }))
+}
+
+pub(super) async fn prepare_windows(
+    context: Arc<StreamContext>,
+    ranges: Vec<PartitionRange>,
+    labels: RawLabelSource,
+    raw: RawScanPreparation,
+    metrics: PartitionMetrics,
+    scan_pool: Arc<dyn MemoryPool>,
+    sender: tokio::sync::mpsc::Sender<Arc<ColumnarPreparedSource>>,
+) -> Result<Arc<dyn PreparedSeriesSource>> {
+    let source: Arc<dyn PreparedSeriesSource> = prepare_windows_source(
+        context,
+        ranges,
+        labels,
+        raw,
+        metrics,
+        scan_pool,
+        Some(sender),
+    )
+    .await?;
+    Ok(source)
+}
+
 impl PreparedData {
     async fn prepare(
         context: Arc<StreamContext>,
@@ -402,7 +888,7 @@ impl PreparedData {
         // Direct preparation can overflow a caller's default stack during catalog discovery,
         // as exercised by the Narthex physical COPY test in debug builds.
         let task = common_runtime::spawn_query(async move {
-            Self::prepare_inner(context, ranges, labels, raw, metrics, scan_pool).await
+            Self::prepare_inner(context, ranges, labels, raw, metrics, scan_pool, None).await
         });
         let _abort = crate::read::stream::AbortOnDrop(task.abort_handle());
         task.await.context(crate::error::JoinSnafu)?
@@ -415,6 +901,7 @@ impl PreparedData {
         raw: RawScanPreparation,
         metrics: PartitionMetrics,
         scan_pool: Arc<dyn MemoryPool>,
+        sender: Option<tokio::sync::mpsc::Sender<Arc<ColumnarPreparedSource>>>,
     ) -> Result<Self> {
         let mut reporter = PreparationMetrics::for_scan(Some(&metrics));
         let preparation_metrics = &mut reporter.data;
@@ -425,11 +912,17 @@ impl PreparedData {
         let metadata = input.region_metadata();
         let (samples, mut series) =
             narthex::open_sources(&context, &ranges, Some(&metrics), &scan_pool).await?;
+        let ordered_window_source = series.len() == 1
+            && series.front().is_some_and(|(reader, index_range)| {
+                index_range.is_some() && eligible(reader.as_ref())
+            });
+        let window_sender = sender.filter(|_| ordered_window_source);
         let preparation_start = started;
+        let mut sender_wait = Duration::ZERO;
         preparation_metrics.columnar_prepare_coverage += started.elapsed();
         preparation_metrics.prepare_sample_readers = samples.len() as u64;
         preparation_metrics.prepare_series_indexes = series.len() as u64;
-        let reservation = MemoryConsumer::new("ColumnarPreparedSource").register(&scan_pool);
+        let mut reservation = MemoryConsumer::new("ColumnarPreparedSource").register(&scan_pool);
         let started = Instant::now();
         let mut raw = raw;
         let batch_output = matches!(labels, RawLabelSource::Explicit);
@@ -475,9 +968,33 @@ impl PreparedData {
         }
         let needs_tag_values =
             batch_output || sample_schema.is_none() || sample_partition.is_some();
+        let raw = Arc::new(raw);
+        let samples = Arc::new(samples);
+        let sample_partition = sample_partition.map(Arc::new);
+        let prepared_data = |candidates: Vec<Candidate>,
+                             reservation: MemoryReservation,
+                             has_large_tag: bool| Self {
+            context: context.clone(),
+            labels: labels.clone(),
+            raw: raw.clone(),
+            sample_schema: sample_schema.clone(),
+            merge_field_start,
+            dedup_append_raw,
+            sample_partition: sample_partition.clone(),
+            has_large_tag,
+            candidates: Arc::new(candidates),
+            samples: samples.clone(),
+            scan_pool: scan_pool.clone(),
+            reservation: Arc::new(reservation),
+        };
         let mut retained_rows = 0_usize;
+        // A window is emitted before the rows after it are known, so the flag only accumulates.
         let mut has_large_tag = false;
         let mut candidates = candidates::CandidateRuns::default();
+        let mut window_last_id = None;
+        let mut unique_series_total = 0_u64;
+        let mut unsorted_runs_total = 0_u64;
+        const WINDOW_CANDIDATES: usize = 4096;
         let prepare_reader = |reader: &dyn FormatReader,
                               index_range: Option<FileTimeRange>,
                               discovered_ids: Option<Arc<[MetricSeriesId]>>|
@@ -658,6 +1175,7 @@ impl PreparedData {
                 preparation_metrics.columnar_prepare_residual += started.elapsed();
                 preparation_metrics.prepare_selected_rows += batch.num_rows() as u64;
                 let started = Instant::now();
+                let sender_wait_snapshot = sender_wait;
                 let mut duplicate_rows = 0_u64;
                 let table = batch
                     .column_by_name(DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
@@ -686,12 +1204,25 @@ impl PreparedData {
                     })
                     .collect::<Result<Vec<_>>>()?;
                 let mut fresh = Vec::new();
+                let mut ordered_last = window_last_id;
                 for row in 0..batch.num_rows() {
                     let id = MetricSeriesId {
                         table_id: table.value(row),
                         tsid: tsid.value(row),
                     };
-                    if candidates.contains(id) {
+                    // Streamed windows are handed out in delivery order, so the ordered reader
+                    // must never return a series below the previous window's last series.
+                    if window_sender.is_some() {
+                        if ordered_last.is_some_and(|previous| id < previous) {
+                            return Err(invalid(
+                                "ordered series window reader returned decreasing series ids",
+                            ));
+                        }
+                        ordered_last = Some(id);
+                    }
+                    if (window_sender.is_some() && window_last_id == Some(id))
+                        || candidates.contains(id)
+                    {
                         duplicate_rows += 1;
                     } else {
                         fresh.push((id, row));
@@ -748,6 +1279,38 @@ impl PreparedData {
                 let mut tag_values = 0_u64;
                 let mut batch_series = 0_u64;
                 for (retained_row, (id, row)) in fresh.into_iter().enumerate() {
+                    if let Some(sender) = &window_sender
+                        && candidates.len() >= WINDOW_CANDIDATES
+                        && window_last_id.is_some_and(|previous| previous != id)
+                    {
+                        let sort_started = Instant::now();
+                        let mut completed = std::mem::take(&mut candidates);
+                        let window_reservation = std::mem::replace(
+                            &mut reservation,
+                            MemoryConsumer::new("ColumnarPreparedSource").register(&scan_pool),
+                        );
+                        completed.finish_run(&window_reservation)?;
+                        unique_series_total += completed.len() as u64;
+                        unsorted_runs_total += completed.unsorted_runs();
+                        let window_candidates = completed.into_sorted(&window_reservation)?;
+                        preparation_metrics.columnar_prepare_sort += sort_started.elapsed();
+                        let source = Arc::new(ColumnarPreparedSource {
+                            data: Arc::new(prepared_data(
+                                window_candidates,
+                                window_reservation,
+                                has_large_tag,
+                            )),
+                            metrics: metrics.clone(),
+                        });
+                        let wait_started = Instant::now();
+                        let sent = sender
+                            .send(source)
+                            .await
+                            .map_err(|_| invalid("prepared series window receiver closed"));
+                        let waited = wait_started.elapsed();
+                        sender_wait += waited;
+                        sent?;
+                    }
                     let mut values = HashMap::new();
                     if sample_schema.is_none() || batch_output {
                         values.reserve(tag_arrays.len());
@@ -792,6 +1355,7 @@ impl PreparedData {
                     } else {
                         None
                     };
+                    window_last_id = Some(id);
                     let candidate = Candidate {
                         key: id,
                         tags: values,
@@ -802,7 +1366,9 @@ impl PreparedData {
                 preparation_metrics.prepare_tag_values += tag_values;
                 preparation_metrics.prepare_duplicate_rows += duplicate_rows;
                 preparation_metrics.prepare_batch_series += batch_series;
-                preparation_metrics.columnar_prepare_candidates += started.elapsed();
+                preparation_metrics.columnar_prepare_candidates += started
+                    .elapsed()
+                    .saturating_sub(sender_wait.saturating_sub(sender_wait_snapshot));
             }
         }
         // Every reader is done, so release the snapshot before the last merges are charged.
@@ -810,26 +1376,15 @@ impl PreparedData {
         drop(discovered_id_reservation);
         let started = Instant::now();
         candidates.finish_run(&reservation)?;
-        preparation_metrics.prepare_unsorted_runs = candidates.unsorted_runs();
-        preparation_metrics.prepare_unique_series = candidates.len() as u64;
-        preparation_metrics.prepare_retained_rows = retained_rows as u64;
+        unique_series_total += candidates.len() as u64;
+        unsorted_runs_total += candidates.unsorted_runs();
         let candidates = candidates.into_sorted(&reservation)?;
         preparation_metrics.columnar_prepare_sort += started.elapsed();
-        metrics.record_prepared_discovery(preparation_start.elapsed());
-        Ok(Self {
-            context,
-            labels,
-            raw: Arc::new(raw),
-            sample_schema,
-            merge_field_start,
-            dedup_append_raw,
-            sample_partition: sample_partition.map(Arc::new),
-            has_large_tag,
-            candidates: Arc::new(candidates),
-            samples: Arc::new(samples),
-            scan_pool,
-            reservation: Arc::new(reservation),
-        })
+        preparation_metrics.prepare_unsorted_runs = unsorted_runs_total;
+        preparation_metrics.prepare_unique_series = unique_series_total;
+        preparation_metrics.prepare_retained_rows = retained_rows as u64;
+        metrics.record_prepared_discovery(preparation_start.elapsed().saturating_sub(sender_wait));
+        Ok(prepared_data(candidates, reservation, has_large_tag))
     }
 }
 
@@ -1805,15 +2360,18 @@ impl PreparedSeriesSource for ColumnarPreparedSource {
                 yield attach(last)?;
             }
         };
+        let chunks: BoxStream<'static, std::result::Result<RawSeriesChunk, BoxedError>> =
+            Box::pin(chunks);
+        let chunks = measure_output(
+            std::future::ready(Ok(chunks)),
+            self.metrics.clone(),
+            |chunk| chunk.time.len(),
+        );
         Ok(raw::from_stream(
             self.data.raw.schema.clone(),
             self.data.labels.clone(),
             SeriesOrdering::KeyThenTime,
-            measure_output(
-                std::future::ready(Ok(Box::pin(chunks))),
-                self.metrics.clone(),
-                |chunk| chunk.time.len(),
-            ),
+            chunks,
         ))
     }
 }
@@ -2552,10 +3110,25 @@ impl SamplePartitionFilter {
 }
 
 /// Flush completed work even when a limit drops the stream before EOF.
-struct OutputMetrics {
+pub(super) struct OutputMetrics {
     partition: PartitionMetrics,
     local: ScannerMetrics,
     eof: bool,
+}
+
+impl OutputMetrics {
+    pub(super) fn start(partition: PartitionMetrics) -> Self {
+        partition.start_prepared_output();
+        Self {
+            partition,
+            local: ScannerMetrics::default(),
+            eof: false,
+        }
+    }
+
+    pub(super) fn mark_eof(&mut self) {
+        self.eof = true;
+    }
 }
 
 impl Drop for OutputMetrics {
@@ -2572,12 +3145,7 @@ fn measure_output<T: Send + 'static, E: Send + 'static, S>(
 where
     S: futures::Stream<Item = std::result::Result<T, E>> + Send + Unpin + 'static,
 {
-    partition.start_prepared_output();
-    let metrics = OutputMetrics {
-        partition,
-        local: ScannerMetrics::default(),
-        eof: false,
-    };
+    let metrics = OutputMetrics::start(partition);
     Box::pin(async_stream::stream! {
         let mut metrics = metrics;
         metrics.partition.on_first_poll();

@@ -461,6 +461,7 @@ async fn aggregation_projection_and_independent_reads() {
     )
     .await;
     let reader = format.reader(store.clone(), handle.clone()).await.unwrap();
+    assert!(reader.supports_ordered_series());
     assert_eq!(reader.schema().fields().len(), 5);
     assert!(reader.schema().index_of("__series_min_ts").is_err());
     let req = request(&[TABLE_ID_COLUMN, TSID_COLUMN, ROW_COUNT_COLUMN, "tag_0"]);
@@ -477,6 +478,23 @@ async fn aggregation_projection_and_independent_reads() {
         "both series scans share one zstd context for pages and column chunks"
     );
     assert_eq!(one.iter().map(|b| b.num_rows()).sum::<usize>(), 3);
+    let ids: Vec<_> = one
+        .iter()
+        .flat_map(|batch| {
+            let tables = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<UInt32Array>()
+                .unwrap();
+            let tsids = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .unwrap();
+            (0..batch.num_rows()).map(move |row| (tables.value(row), tsids.value(row)))
+        })
+        .collect();
+    assert_eq!(ids, [(1, 10), (1, 20), (2, 10)]);
     assert_eq!(
         one[0]
             .column(2)
