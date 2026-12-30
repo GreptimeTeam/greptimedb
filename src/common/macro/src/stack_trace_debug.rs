@@ -75,16 +75,49 @@ fn build_send_sync_impl(item_enum: &ItemEnum) -> TokenStream2 {
 
         match &variant.fields {
             Fields::Named(fields) => {
-                let idents: Vec<&Ident> = fields
+                let bindings: Vec<TokenStream2> = fields
                     .named
                     .iter()
-                    .filter_map(|f| f.ident.as_ref())
+                    .enumerate()
+                    .filter_map(|(i, f)| {
+                        let field_ident = f.ident.as_ref()?;
+                        let local_ident = format_ident!("__field_{i}", span = f.span());
+                        let field_cfgs: Vec<&Attribute> = f
+                            .attrs
+                            .iter()
+                            .filter(|attr| attr.path().is_ident("cfg"))
+                            .collect();
+                        Some(quote_spanned! {
+                            f.span() =>
+                            #(#field_cfgs)*
+                            #field_ident: #local_ident
+                        })
+                    })
+                    .collect();
+                let checks: Vec<TokenStream2> = fields
+                    .named
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, f)| {
+                        f.ident.as_ref()?;
+                        let local_ident = format_ident!("__field_{i}", span = f.span());
+                        let field_cfgs: Vec<&Attribute> = f
+                            .attrs
+                            .iter()
+                            .filter(|attr| attr.path().is_ident("cfg"))
+                            .collect();
+                        Some(quote_spanned! {
+                            f.span() =>
+                            #(#field_cfgs)*
+                            __stack_trace_debug_assert::send_sync(#local_ident);
+                        })
+                    })
                     .collect();
                 quote_spanned! {
                     variant.span() =>
                     #(#cfgs)*
-                    #enum_name::#v_ident { #(#idents),* } => {
-                        #(__assert_send_sync(#idents);)*
+                    #enum_name::#v_ident { #(#bindings),* } => {
+                        #(#checks)*
                     }
                 }
             }
@@ -96,7 +129,7 @@ fn build_send_sync_impl(item_enum: &ItemEnum) -> TokenStream2 {
                     variant.span() =>
                     #(#cfgs)*
                     #enum_name::#v_ident(#(#idents),*) => {
-                        #(__assert_send_sync(#idents);)*
+                        #(__stack_trace_debug_assert::send_sync(#idents);)*
                     }
                 }
             }
@@ -110,8 +143,10 @@ fn build_send_sync_impl(item_enum: &ItemEnum) -> TokenStream2 {
 
     quote! {
         const _: fn(&#enum_name) = |__err| {
-            #[inline]
-            fn __assert_send_sync<T: ::core::marker::Send + ::core::marker::Sync>(_: &T) {}
+            mod __stack_trace_debug_assert {
+                #[inline]
+                pub fn send_sync<T: ::core::marker::Send + ::core::marker::Sync>(_: &T) {}
+            }
             #[allow(unreachable_code, unused_variables)]
             match __err {
                 #(#arms)*
