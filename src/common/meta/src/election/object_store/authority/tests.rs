@@ -1527,7 +1527,7 @@ async fn delayed_reads_distinguish_valid_history_from_floor_regression() {
 #[tokio::test(start_paused = true)]
 async fn history_conflict_halts_service_on_read_and_writer_paths() {
     let tail_2 = sample_tail(2, 2, 296, SAMPLE_SHA256);
-    // Exercise both Observed (`via_read = true` on `head()`) and Applied (`via_read = false` on `renew()`) floors.
+    // A read establishes an Observed floor, while a renewal establishes an Applied floor.
     for (via_read, bad_tail) in [
         (true, sample_tail(2, 2, 296, ALT_SHA256)),
         (false, sample_tail(3, 1, 296, ALT_SHA256)),

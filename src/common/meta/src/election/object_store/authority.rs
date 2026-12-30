@@ -417,7 +417,7 @@ struct Control {
     status: AuthorityStatus,
     resignation: Option<Resignation>,
     snapshot: Option<SnapshotFloor>,
-    pending_recovery_log: Option<&'static str>,
+    pending_recovery_reason: Option<&'static str>,
 }
 
 impl Control {
@@ -454,7 +454,7 @@ impl Control {
 
     fn halt_on_history_conflict(&mut self, reason: &'static str) {
         if self.enter_recovery() {
-            self.pending_recovery_log = Some(reason);
+            self.pending_recovery_reason = Some(reason);
         }
     }
 
@@ -463,11 +463,7 @@ impl Control {
         error::AuthorityHistoryConflictSnafu { reason }.build()
     }
 
-    pub(crate) fn validate_floor(
-        &mut self,
-        store: &HeadStore,
-        state: &AuthorityState,
-    ) -> Result<()> {
+    fn validate_floor(&mut self, store: &HeadStore, state: &AuthorityState) -> Result<()> {
         let Some(floor) = &self.snapshot else {
             return Ok(());
         };
@@ -547,11 +543,11 @@ impl Inner {
         let now = Instant::now();
         control.expire(now);
         let result = f(&mut control, now);
-        // Serialize publication with transitions so a stale status cannot overwrite shutdown.
+        // Publishing under the lock prevents stale updates from overwriting Closed.
         if control.status != before {
             self.status_tx.send_replace(control.status);
         }
-        let recovery_reason = control.pending_recovery_log.take();
+        let recovery_reason = control.pending_recovery_reason.take();
         drop(control);
         if let Some(reason) = recovery_reason {
             common_telemetry::warn!(
@@ -621,8 +617,8 @@ impl Inner {
                 && head.write_seq() < floor.head().write_seq()
                 && head.epoch() <= floor.head().epoch()
             {
-                // A concurrent reader can observe an earlier Head while a newer one is
-                // already recorded. Keep the floor if history agrees; halt on contradiction.
+                // A delayed read can return an earlier Head. Compatible history leaves
+                // the floor unchanged, while conflicting history halts service.
                 if let Err(reason) = head.check_commit_history(floor.head()) {
                     return Err(control.fail_history_conflict(reason));
                 }

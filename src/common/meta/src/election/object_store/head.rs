@@ -54,8 +54,8 @@ pub(crate) struct BatchRef {
 impl BatchRef {
     /// Creates a validated reference to an immutable WAL batch object.
     pub(crate) fn new(sequence: u64, epoch: u64, length: u64, sha256: String) -> Result<Self> {
-        // Enforce non-zero coordinates/length and canonical lowercase hex once at construction
-        // so invalid references cannot exist in memory and PartialEq matches canonical digests.
+        // Construction requires non-zero sequence, epoch, and length. Lowercase hexadecimal
+        // encoding gives each SHA-256 digest a single representation for equality checks.
         let invalid = if sequence == 0 {
             Some("last_batch sequence must be non-zero")
         } else if epoch == 0 {
