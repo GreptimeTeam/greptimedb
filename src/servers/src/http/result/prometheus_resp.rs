@@ -23,7 +23,6 @@ use arrow::buffer::BooleanBuffer;
 use arrow::compute::kernels::cmp::distinct;
 use arrow::datatypes::{Float64Type, TimestampMillisecondType};
 use arrow_schema::DataType;
-use axum::Json;
 use axum::http::HeaderValue;
 use axum::response::{IntoResponse, Response};
 use common_error::ext::ErrorExt;
@@ -162,33 +161,21 @@ impl IntoResponse for PrometheusJsonResponse {
 
         let http_code = self.status_code.map(|c| status_code_to_http_status(&c));
 
-        // Serialize large matrices directly into a Vec instead of Axum’s BytesMut writer.
-        let matrix = matches!(
-            &self.data,
-            PrometheusResponse::PromData(PromData {
-                result: PromQueryResult::Matrix(_),
-                ..
-            })
-        );
-
-        let mut resp = if matrix {
-            match serde_json::to_vec(&self) {
-                Ok(body) => (
-                    [(
-                        axum::http::header::CONTENT_TYPE,
-                        HeaderValue::from_static("application/json"),
-                    )],
-                    body,
-                )
-                    .into_response(),
-                Err(err) => (
-                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                    err.to_string(),
-                )
-                    .into_response(),
-            }
-        } else {
-            Json(self).into_response()
+        // Keep Serde's encoding but write into a Vec instead of Axum's BytesMut writer.
+        let mut resp = match serde_json::to_vec(&self) {
+            Ok(body) => (
+                [(
+                    axum::http::header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                )],
+                body,
+            )
+                .into_response(),
+            Err(err) => (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                err.to_string(),
+            )
+                .into_response(),
         };
 
         if let Some(http_code) = http_code {
@@ -820,6 +807,7 @@ mod tests {
     use std::sync::Arc;
 
     use arrow::array::StringViewArray;
+    use axum::Json;
     use axum::body::to_bytes;
     use axum::http;
     use common_query::native_histogram::{
@@ -2411,34 +2399,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn matrix_http_preserves_json_body_status_and_metrics() {
-        let mut response =
-            PrometheusJsonResponse::success(PrometheusResponse::PromData(PromData {
-                result_type: "matrix".to_string(),
-                result: PromQueryResult::Matrix(vec![PromSeriesMatrix {
-                    metric: BTreeMap::from([("host".to_string(), "a\"b".to_string())]),
-                    values: vec![(1.25, PromSampleValue::Number(f64::INFINITY))],
-                    histograms: Vec::new(),
-                }]),
-            }));
-        response.status_code = Some(StatusCode::InvalidArguments);
-        response
-            .resp_metrics
-            .insert("plan".to_string(), Value::from(7));
-        let expected = Json(&response).into_response();
-        let actual = response.into_response();
-        assert_eq!(actual.status(), http::StatusCode::BAD_REQUEST);
-        assert_eq!(
-            actual.headers()[&GREPTIME_DB_HEADER_METRICS],
-            r#"{"plan":7}"#
-        );
-        assert_eq!(
-            actual.headers()[http::header::CONTENT_TYPE],
-            expected.headers()[http::header::CONTENT_TYPE]
-        );
-        assert_eq!(
-            to_bytes(actual.into_body(), usize::MAX).await.unwrap(),
-            to_bytes(expected.into_body(), usize::MAX).await.unwrap()
-        );
+    async fn http_preserves_json_body_status_and_metrics() {
+        let matrix = PrometheusJsonResponse::success(PrometheusResponse::PromData(PromData {
+            result_type: "matrix".to_string(),
+            result: PromQueryResult::Matrix(vec![PromSeriesMatrix {
+                metric: BTreeMap::from([("host".to_string(), "a\"b".to_string())]),
+                values: vec![(1.25, PromSampleValue::Number(f64::INFINITY))],
+                histograms: Vec::new(),
+            }]),
+        }));
+        let error = PrometheusJsonResponse::error(StatusCode::InvalidArguments, "bad query");
+        for (mut response, status) in [
+            (matrix, http::StatusCode::OK),
+            (error, http::StatusCode::BAD_REQUEST),
+        ] {
+            response
+                .resp_metrics
+                .insert("plan".to_string(), Value::from(7));
+            let expected = Json(&response).into_response();
+            let actual = response.into_response();
+            assert_eq!(actual.status(), status);
+            assert_eq!(
+                actual.headers()[&GREPTIME_DB_HEADER_METRICS],
+                r#"{"plan":7}"#
+            );
+            assert_eq!(
+                actual.headers()[http::header::CONTENT_TYPE],
+                expected.headers()[http::header::CONTENT_TYPE]
+            );
+            assert_eq!(
+                to_bytes(actual.into_body(), usize::MAX).await.unwrap(),
+                to_bytes(expected.into_body(), usize::MAX).await.unwrap()
+            );
+        }
     }
 }

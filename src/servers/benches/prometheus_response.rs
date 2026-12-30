@@ -111,7 +111,7 @@ fn input(
 
 /// Builds a fresh response directly on a real epoch-millisecond grid so only
 /// `into_response` is timed.
-fn matrix_response(shape: &str) -> PrometheusJsonResponse {
+fn matrix_response() -> PrometheusJsonResponse {
     let series = (0..SERIES)
         .map(|index| {
             let mut metric = BTreeMap::from([("__name__".to_string(), "metric".to_string())]);
@@ -121,12 +121,9 @@ fn matrix_response(shape: &str) -> PrometheusJsonResponse {
                     format!("label-{label}-series-{index:04}"),
                 );
             }
-            let offset = i64::from(shape == "first_series_offset" && index == 0);
-            let sparse = shape == "sparse" && index > 0;
             let values = (0..POINTS)
-                .filter(|position| !sparse || !(POINTS / 4..3 * POINTS / 4).contains(position))
                 .map(|position| {
-                    let millis = EPOCH_MILLIS + (position as i64 + offset) * STEP_MILLIS;
+                    let millis = EPOCH_MILLIS + position as i64 * STEP_MILLIS;
                     (
                         millis as f64 / 1000.0,
                         PromSampleValue::Number((position % 1000) as f64 * 0.25),
@@ -211,29 +208,23 @@ fn bench_prometheus_into_response(c: &mut Criterion) {
     group.sample_size(20);
     group.warm_up_time(Duration::from_millis(500));
     group.measurement_time(Duration::from_secs(2));
-    for shape in ["aligned", "first_series_offset", "sparse"] {
-        let row_count = match shape {
-            "sparse" => POINTS + (SERIES - 1) * (POINTS / 2),
-            _ => SERIES * POINTS,
-        };
-        group.throughput(Throughput::Elements(row_count as u64));
-        group.bench_function(shape, |b| {
-            b.iter_batched(
-                || matrix_response(shape),
-                |response| black_box(response.into_response()),
-                BatchSize::PerIteration,
-            );
-        });
-        // Control arm: the same value through the `axum::Json` response path
-        // this replaces.
-        group.bench_function(format!("axum_json/{shape}"), |b| {
-            b.iter_batched(
-                || matrix_response(shape),
-                |response| black_box(Json(response).into_response()),
-                BatchSize::PerIteration,
-            );
-        });
-    }
+    group.throughput(Throughput::Elements((SERIES * POINTS) as u64));
+    group.bench_function("to_vec", |b| {
+        b.iter_batched(
+            matrix_response,
+            |response| black_box(response.into_response()),
+            BatchSize::PerIteration,
+        );
+    });
+    // Control arm: the same value through the `axum::Json` response path
+    // this replaces.
+    group.bench_function("axum_json", |b| {
+        b.iter_batched(
+            matrix_response,
+            |response| black_box(Json(response).into_response()),
+            BatchSize::PerIteration,
+        );
+    });
     group.finish();
 }
 
