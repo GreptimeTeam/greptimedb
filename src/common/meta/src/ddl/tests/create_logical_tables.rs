@@ -622,6 +622,7 @@ async fn test_on_submit_create_request() {
         leader_state: None,
         leader_down_since: None,
         write_route_policy: None,
+        ..Default::default()
     }];
     create_physical_table_task.set_table_id(table_id);
     create_physical_table_metadata(

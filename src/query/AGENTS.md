@@ -28,8 +28,8 @@ side effects live in `operator`.
   phase in one request; the initial registration budget applies to all of them
   together (`dist_plan/dyn_filter_bridge.rs`).
 - `CountWildcardToTimeIndexRule` (`optimizer/count_wildcard.rs`) keeps `count(1)`
-  only for an aggregate over filters, projections, and aliases of one scan;
-  elsewhere it counts the time index. `COUNT(DISTINCT *)` counts distinct time
+  for simple single-table aggregates with filters or grouping keys that
+  reference input columns. `COUNT(DISTINCT *)` counts distinct time
   index values: `CountDistinctWildcardPlanner` plans it with
   `CountDistinctWildcard` (common-query), and `plan_sql` resolves that before
   returning, since substrait encoding (`CREATE VIEW`) keeps only the function

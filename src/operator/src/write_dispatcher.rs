@@ -12,6 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "consumed by the write-queue admission and replay stages"
+    )
+)]
+pub(crate) mod capture;
 mod options;
 mod progress;
 #[cfg(test)]

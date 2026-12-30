@@ -25,8 +25,11 @@ use store_api::region_request::{RegionFlushRequest, RegionRequest};
 use store_api::storage::{RegionId, ScanRequest};
 
 use crate::config::MitoConfig;
+use crate::engine::pending_tail_test::commit_edit;
 use crate::error::Error;
-use crate::test_util::{CreateRequestBuilder, TestEnv, build_rows, put_rows, rows_schema};
+use crate::test_util::{
+    CreateRequestBuilder, TestEnv, build_rows, owner_edit, put_rows, rows_schema,
+};
 
 /// A physical copy relabels the bytes under a new creator, so the target inherits no proof of the
 /// numbers inside them: the copy states nothing about the numbering it carries.
@@ -280,6 +283,7 @@ async fn test_engine_copy_region_from_with_format(flat_format: bool, with_index:
         )
         .await
         .unwrap();
+    commit_edit(&engine, source_region_id, owner_edit()).await;
 
     // Creates a target region and enters staging mode
     let target_region_id = RegionId::new(1, 2);
@@ -305,6 +309,7 @@ async fn test_engine_copy_region_from_with_format(flat_format: bool, with_index:
         .manifest_ctx
         .manifest()
         .await;
+    assert_eq!(manifest.owner, None);
     assert!(!manifest.files.is_empty());
     for meta in manifest.files.values() {
         assert_eq!(meta.region_id, target_region_id);

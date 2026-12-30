@@ -15,8 +15,6 @@
 //! Starting, applying and ending background replays of pending WAL tails, and discarding
 //! pending tails without replaying them.
 
-use std::sync::Arc;
-
 use common_telemetry::{error, info, warn};
 use store_api::logstore::LogStore;
 use store_api::storage::RegionId;
@@ -28,7 +26,7 @@ use crate::manifest::action::{
     PendingTail, RegionEdit, RegionMetaAction, RegionMetaActionList, WalRecoveryEdit,
 };
 use crate::region::{
-    LeaderState, MitoRegion, MitoRegionRef, RegionState, TailPublication, TailsEditor,
+    LeaderState, MitoRegion, MitoRegionRef, RegionAction, RegionState, TailPublication, TailsEditor,
 };
 use crate::request::{BackgroundNotify, BuildIndexRequest, OptionOutputTx, WorkerRequestWithTime};
 use crate::schedule::CancellableTaskState;
@@ -111,7 +109,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         node_id: u64,
         sender: OptionOutputTx,
     ) {
-        let region = match self.regions.writable_non_staging_region(region_id) {
+        let region = match self.get_region_for_action(region_id, RegionAction::DiscardTails) {
             Ok(region) => region,
             Err(e) => {
                 sender.send(Err(e));
@@ -232,8 +230,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         edit: RegionEdit,
         tails: &[PendingTail],
     ) {
-        let registered = self.regions.get_region(region_id);
-        if !registered.is_some_and(|registered| Arc::ptr_eq(&registered, region)) {
+        if !self.regions.is_registered(region) {
             info!("Region {region_id} changed after its tails were published");
             return;
         }
@@ -263,8 +260,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     /// Cancels the tail replay of the region unless `region`, the instance a role change made
     /// unable to replay, was replaced since.
     pub(crate) fn handle_region_cannot_replay(&self, region_id: RegionId, region: MitoRegionRef) {
-        let registered = self.regions.get_region(region_id);
-        if registered.is_some_and(|registered| Arc::ptr_eq(&registered, &region)) {
+        if self.regions.is_registered(&region) {
             self.cancel_tail_replay(region_id);
         }
     }

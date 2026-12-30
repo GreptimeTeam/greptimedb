@@ -161,6 +161,15 @@ pub fn build_primary_key_codec(region_metadata: &RegionMetadata) -> Arc<dyn Prim
     build_primary_key_codec_with_fields(region_metadata.primary_key_encoding, fields)
 }
 
+/// Builds a codec for callers that only read encoded keys. Sparse keys carry their column ids, so
+/// it holds no per-tag state and is cheap to build for each scan.
+pub fn build_primary_key_read_codec(region_metadata: &RegionMetadata) -> Arc<dyn PrimaryKeyCodec> {
+    match region_metadata.primary_key_encoding {
+        PrimaryKeyEncoding::Dense => build_primary_key_codec(region_metadata),
+        PrimaryKeyEncoding::Sparse => Arc::new(SparsePrimaryKeyCodec::schemaless()),
+    }
+}
+
 /// Builds a primary key codec from region metadata.
 pub fn build_primary_key_codec_with_fields(
     encoding: PrimaryKeyEncoding,

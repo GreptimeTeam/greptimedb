@@ -444,7 +444,7 @@ create_topic_timeout = "30s"
 ## Warning: Kafka has a default limit of 1MB per message in a topic.
 ## Defaults to `8MB` when the provider is `experimental_object_store`.
 ## **It's only used when the provider is `kafka` or `experimental_object_store`**.
-max_batch_bytes = "1MB"
+#+ max_batch_bytes = "1MB"
 
 ## The consumer wait timeout.
 ## **It's only used when the provider is `kafka`**.

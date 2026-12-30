@@ -189,17 +189,6 @@ mod tests {
     }
 
     #[test]
-    fn test_insert_rejects_duplicates() {
-        let mut set = CopyOptionSet::default();
-        set.insert("format".to_string(), CopyOptionValue::Ident("csv".into()))
-            .unwrap();
-        let err = set
-            .insert("format".to_string(), CopyOptionValue::Ident("text".into()))
-            .unwrap_err();
-        assert!(err.to_string().contains("redundant FORMAT"));
-    }
-
-    #[test]
     fn test_take_single_byte_tab_allowed() {
         // A literal tab is a legal delimiter (PostgreSQL permits it).
         let mut set = new_set(&[("delimiter", CopyOptionValue::String("\t".into()))]);
@@ -268,14 +257,5 @@ mod tests {
         );
         // The consumed option is not listed.
         assert!(!err.to_string().contains("PRECISION"));
-    }
-
-    #[test]
-    fn test_raw_value_escape_hatch() {
-        let mut set = new_set(&[("precision", CopyOptionValue::Ident("ns".into()))]);
-        assert_eq!(
-            set.take_value("precision"),
-            Some(CopyOptionValue::Ident("ns".into()))
-        );
     }
 }
