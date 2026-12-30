@@ -152,12 +152,21 @@ async fn do_handle_bulk_api(
         .start_timer();
 
     // If pipeline_name is not provided, use the internal pipeline.
-    let pipeline_name = params.pipeline_name.as_deref().unwrap_or_else(|| {
-        headers
-            .get(GREPTIME_PIPELINE_NAME_HEADER_NAME)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or(GREPTIME_INTERNAL_IDENTITY_PIPELINE_NAME)
-    });
+    let header_pipeline_name = if params.pipeline_name.is_none() {
+        match string_value_from_header(&headers, &[GREPTIME_PIPELINE_NAME_HEADER_NAME]) {
+            Ok(name) => name,
+            Err((status, reason)) => {
+                return bulk_status_error_response(start, status, &reason);
+            }
+        }
+    } else {
+        None
+    };
+    let pipeline_name = params
+        .pipeline_name
+        .as_deref()
+        .or(header_pipeline_name.as_deref())
+        .unwrap_or(GREPTIME_INTERNAL_IDENTITY_PIPELINE_NAME);
 
     // The pipeline version can be selected with the `version` query parameter or the
     // `x-greptime-pipeline-version` header; the query parameter takes precedence, consistent
@@ -168,16 +177,7 @@ async fn do_handle_bulk_api(
         match string_value_from_header(&headers, &[GREPTIME_PIPELINE_VERSION_HEADER_NAME]) {
             Ok(version) => version,
             Err((status, reason)) => {
-                return (
-                    status,
-                    elasticsearch_headers(),
-                    axum::Json(write_bulk_response(
-                        start.elapsed().as_millis() as i64,
-                        0,
-                        status.as_u16() as u32,
-                        reason.as_str(),
-                    )),
-                );
+                return bulk_status_error_response(start, status, &reason);
             }
         }
     } else {
@@ -212,8 +212,13 @@ async fn do_handle_bulk_api(
             return bulk_error_response(start, &e);
         }
     };
-    let pipeline_params =
-        GreptimePipelineParams::from_map(extract_pipeline_params_map_from_headers(&headers));
+    let pipeline_params_map = match extract_pipeline_params_map_from_headers(&headers) {
+        Ok(map) => map,
+        Err((status, reason)) => {
+            return bulk_status_error_response(start, status, &reason);
+        }
+    };
+    let pipeline_params = GreptimePipelineParams::from_map(pipeline_params_map);
     if let Err(e) = ingest_logs_inner(
         log_state.log_handler,
         pipeline,
@@ -291,6 +296,23 @@ fn write_bulk_response(took_ms: i64, n: usize, status_code: u32, error_reason: &
 }
 
 /// Builds the response of a bulk request that failed as a whole.
+fn bulk_status_error_response(
+    start: Instant,
+    status: StatusCode,
+    reason: &str,
+) -> (StatusCode, HeaderMap, axum::Json<Value>) {
+    (
+        status,
+        elasticsearch_headers(),
+        axum::Json(write_bulk_response(
+            start.elapsed().as_millis() as i64,
+            0,
+            status.as_u16() as u32,
+            reason,
+        )),
+    )
+}
+
 fn bulk_error_response(
     start: Instant,
     error: &impl ErrorExt,
@@ -298,16 +320,7 @@ fn bulk_error_response(
     // Elasticsearch clients inspect `items[].create.status`, so report the
     // HTTP status rather than GreptimeDB's internal status code.
     let http_status = status_code_to_http_status(&error.status_code());
-    (
-        http_status,
-        elasticsearch_headers(),
-        axum::Json(write_bulk_response(
-            start.elapsed().as_millis() as i64,
-            0,
-            http_status.as_u16() as u32,
-            error.output_msg().as_str(),
-        )),
-    )
+    bulk_status_error_response(start, http_status, error.output_msg().as_str())
 }
 
 /// Returns the headers for every response of Elasticsearch API.
@@ -633,6 +646,47 @@ mod tests {
             } else {
                 assert!(requests.is_err());
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_bulk_api_rejects_non_utf8_pipeline_headers() {
+        use crate::http::event::tests::test_log_state;
+        use crate::http::header::constants::GREPTIME_PIPELINE_PARAMS_HEADER;
+
+        let payload = "{\"create\":{\"_index\":\"logs\"}}\n{\"msg\":\"hi\"}\n".to_string();
+
+        for header_name in [
+            GREPTIME_PIPELINE_NAME_HEADER_NAME,
+            GREPTIME_PIPELINE_PARAMS_HEADER,
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header_name, HeaderValue::from_bytes(b"\xff").unwrap());
+
+            let resp = do_handle_bulk_api(
+                test_log_state(),
+                Some("logs".to_string()),
+                LogIngesterQueryParams::default(),
+                QueryContext::with("greptime", "public"),
+                headers,
+                payload.clone(),
+            )
+            .await
+            .into_response();
+
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "header {header_name}"
+            );
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body_str = String::from_utf8(body.to_vec()).unwrap();
+            assert!(
+                body_str.contains(&format!("`{header_name}` header is not valid UTF-8")),
+                "unexpected body for {header_name}: {body_str}"
+            );
         }
     }
 }

@@ -55,6 +55,7 @@ use table::table_reference::TableReference;
 use vrl::value::{KeyString, Value as VrlValue};
 
 use crate::http::HttpResponse;
+use crate::http::extractor::string_value_from_header;
 use crate::http::header::constants::{
     GREPTIME_LOG_PIPELINE_NAME_HEADER_NAME, GREPTIME_PIPELINE_NAME_HEADER_NAME,
     GREPTIME_PIPELINE_PARAMS_HEADER,
@@ -706,12 +707,11 @@ pub async fn pipeline_dryrun(
 
 pub(crate) fn extract_pipeline_params_map_from_headers(
     headers: &HeaderMap,
-) -> ahash::HashMap<String, String> {
-    GreptimePipelineParams::parse_header_str_to_map(
-        headers
-            .get(GREPTIME_PIPELINE_PARAMS_HEADER)
-            .and_then(|v| v.to_str().ok()),
-    )
+) -> std::result::Result<ahash::HashMap<String, String>, (StatusCode, String)> {
+    let header = string_value_from_header(headers, &[GREPTIME_PIPELINE_PARAMS_HEADER])?;
+    Ok(GreptimePipelineParams::parse_header_str_to_map(
+        header.as_deref(),
+    ))
 }
 
 /// Extracts the pipeline name from the request headers.
@@ -721,20 +721,21 @@ pub(crate) fn extract_pipeline_params_map_from_headers(
 /// log ingestion endpoints. If both are present, the non-deprecated
 /// `x-greptime-pipeline-name` takes precedence. Empty header values are ignored so that
 /// they fall back to the `pipeline_name` query parameter.
-fn pipeline_name_from_headers(headers: &HeaderMap) -> Option<String> {
-    [
+fn pipeline_name_from_headers(headers: &HeaderMap) -> Result<Option<String>> {
+    for name in [
         GREPTIME_PIPELINE_NAME_HEADER_NAME,
         GREPTIME_LOG_PIPELINE_NAME_HEADER_NAME,
-    ]
-    .iter()
-    .find_map(|name| {
-        headers
-            .get(*name)
-            .and_then(|value| value.to_str().ok())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(ToString::to_string)
-    })
+    ] {
+        if let Some(value) = string_value_from_header(headers, &[name])
+            .map_err(|(_, reason)| InvalidParameterSnafu { reason }.build())?
+        {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return Ok(Some(trimmed.to_string()));
+            }
+        }
+    }
+    Ok(None)
 }
 
 #[axum_macros::debug_handler]
@@ -769,7 +770,7 @@ pub async fn log_ingester(
     // A pipeline name supplied via header takes precedence over the query parameter,
     // consistent with how other pipeline options (e.g. `x-greptime-pipeline-params`)
     // outrank their query-parameter counterparts.
-    let pipeline_name = pipeline_name_from_headers(&headers)
+    let pipeline_name = pipeline_name_from_headers(&headers)?
         .or(query_params.pipeline_name)
         .context(InvalidParameterSnafu {
             reason: "pipeline_name is required",
@@ -793,7 +794,8 @@ pub async fn log_ingester(
         .as_ref()
         .pre_pipeline(value, query_ctx.clone())?;
 
-    let mut pipeline_params_map = extract_pipeline_params_map_from_headers(&headers);
+    let mut pipeline_params_map = extract_pipeline_params_map_from_headers(&headers)
+        .map_err(|(_, reason)| InvalidParameterSnafu { reason }.build())?;
     if !pipeline_params_map.contains_key(GREPTIME_PIPELINE_SKIP_ERROR_KEY) && skip_error {
         pipeline_params_map.insert(GREPTIME_PIPELINE_SKIP_ERROR_KEY.to_string(), "true".into());
     }
@@ -1101,11 +1103,153 @@ pub struct LogState {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 
     use prometheus::Opts;
 
     use super::*;
+
+    pub(crate) fn test_log_state() -> LogState {
+        use api::v1::RowInsertRequests;
+        use async_trait::async_trait;
+        use common_query::Output;
+        use datatypes::timestamp::TimestampNanosecond;
+        use pipeline::{Pipeline, PipelineInfo, PipelineOptions, PipelineVersion};
+        use servers_api::query_handler::PipelineHandler;
+        use session::context::QueryContextRef;
+        use table::TableRef;
+
+        struct DummyPipelineHandler(PipelineOptions);
+
+        #[async_trait]
+        impl PipelineHandler for DummyPipelineHandler {
+            async fn insert(&self, _: RowInsertRequests, _: QueryContextRef) -> Result<Output> {
+                unreachable!("handler should not be called on invalid pipeline header")
+            }
+
+            async fn insert_all(
+                &self,
+                _: Vec<(QueryContextRef, RowInsertRequests)>,
+            ) -> Result<Vec<Result<Output>>> {
+                unreachable!("handler should not be called on invalid pipeline header")
+            }
+
+            fn check_pipeline_query_permission(
+                &self,
+                _: &QueryContextRef,
+                _: Option<&str>,
+            ) -> Result<()> {
+                unreachable!("handler should not be called on invalid pipeline header")
+            }
+
+            async fn get_pipeline(
+                &self,
+                _: &str,
+                _: PipelineVersion,
+                _: QueryContextRef,
+            ) -> Result<Arc<Pipeline>> {
+                unreachable!("handler should not be called on invalid pipeline header")
+            }
+
+            async fn insert_pipeline(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: QueryContextRef,
+            ) -> Result<PipelineInfo> {
+                unreachable!("handler should not be called on invalid pipeline header")
+            }
+
+            async fn delete_pipeline(
+                &self,
+                _: &str,
+                _: PipelineVersion,
+                _: QueryContextRef,
+            ) -> Result<Option<()>> {
+                unreachable!("handler should not be called on invalid pipeline header")
+            }
+
+            async fn get_table(
+                &self,
+                _: &str,
+                _: &QueryContext,
+            ) -> catalog::error::Result<Option<TableRef>> {
+                unreachable!("handler should not be called on invalid pipeline header")
+            }
+
+            async fn get_pipeline_str(
+                &self,
+                _: &str,
+                _: PipelineVersion,
+                _: QueryContextRef,
+            ) -> Result<(String, TimestampNanosecond)> {
+                unreachable!("handler should not be called on invalid pipeline header")
+            }
+
+            fn build_pipeline(&self, _: &str) -> Result<Pipeline> {
+                unreachable!("handler should not be called on invalid pipeline header")
+            }
+
+            fn pipeline_options(&self) -> &PipelineOptions {
+                &self.0
+            }
+        }
+
+        LogState {
+            log_handler: Arc::new(DummyPipelineHandler(PipelineOptions::default())),
+            log_validator: None,
+            ingest_interceptor: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_log_ingester_rejects_non_utf8_pipeline_headers() {
+        use axum::http::HeaderValue;
+        use pipeline::GREPTIME_INTERNAL_IDENTITY_PIPELINE_NAME;
+
+        for header_name in [
+            GREPTIME_PIPELINE_NAME_HEADER_NAME,
+            GREPTIME_LOG_PIPELINE_NAME_HEADER_NAME,
+            GREPTIME_PIPELINE_PARAMS_HEADER,
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header_name, HeaderValue::from_bytes(b"\xff").unwrap());
+
+            let params = LogIngesterQueryParams {
+                table: Some("logs".to_string()),
+                pipeline_name: Some(GREPTIME_INTERNAL_IDENTITY_PIPELINE_NAME.to_string()),
+                ..Default::default()
+            };
+
+            let err = log_ingester(
+                State(test_log_state()),
+                Query(params),
+                Extension(QueryContext::with("greptime", "public")),
+                TypedHeader(ContentType::json()),
+                headers,
+                Bytes::from_static(br#"{"msg":"hi"}"#),
+            )
+            .await
+            .unwrap_err();
+
+            assert!(
+                matches!(err, Error::InvalidParameter { .. }),
+                "expected InvalidParameter for {header_name}, got {err:?}"
+            );
+            assert_eq!(
+                status_code_to_http_status(&err.status_code()),
+                StatusCode::BAD_REQUEST,
+                "expected 400 Bad Request for {header_name}"
+            );
+            assert!(
+                err.output_msg()
+                    .contains(&format!("`{header_name}` header is not valid UTF-8")),
+                "unexpected error for {header_name}: {}",
+                err.output_msg()
+            );
+        }
+    }
 
     #[test]
     fn test_check_data_valid() {
