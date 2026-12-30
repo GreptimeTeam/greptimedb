@@ -87,27 +87,24 @@ async fn create_metric_export_source_tables(
         table(instance, &names[1]).await,
         table(instance, &names[2]).await,
     ];
-    let renamed = format!("renamed_{physical}");
-    sql(
-        instance,
-        &format!("ALTER TABLE {physical} RENAME {renamed}"),
-    )
-    .await;
-    (names, tables, renamed)
+    (names, tables, physical.to_string())
 }
 
 async fn roundtrip(instance: &Arc<Instance>) {
     let destination = tempfile::tempdir_in(common_test_util::find_workspace_path(".")).unwrap();
     for (physical, encoding) in [("phy", "dense"), ("other_phy", "sparse")] {
-        let (names, tables, renamed) =
+        let (names, tables, physical_name) =
             create_metric_export_source_tables(instance, physical, encoding).await;
-        let unit = LogicalTableExport::try_new(table(instance, &renamed).await, &tables).unwrap();
+        let unit =
+            LogicalTableExport::try_new(table(instance, &physical_name).await, &tables).unwrap();
         let range =
             TimestampRange::new(Timestamp::new_millisecond(2), Timestamp::new_millisecond(4))
                 .unwrap();
         sql(instance, &format!("CREATE TABLE target_{physical} (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING PRIMARY KEY) ENGINE=metric WITH (physical_metric_table='')")).await;
-        let mut limits = LogicalTableExportLimits::default();
-        limits.writer.row_group_rows = 1;
+        let limits = LogicalTableExportLimits {
+            row_group_rows: 1,
+            ..Default::default()
+        };
         for partitions in [1, 2, 4] {
             let directory = destination.path().join(format!("{physical}_{partitions}"));
             let mut ctx = QueryContext::with("greptime", "public");
@@ -185,6 +182,57 @@ async fn roundtrip(instance: &Arc<Instance>) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn copy_table_to_csv_respects_limit() {
+    let standalone = GreptimeDbStandaloneBuilder::new("copy_table_to_csv_limit")
+        .build()
+        .await;
+    let instance = standalone.fe_instance();
+    let destination = tempfile::tempdir_in(common_test_util::find_workspace_path(".")).unwrap();
+    sql(
+        instance,
+        "CREATE TABLE copy_source (ts TIMESTAMP TIME INDEX)",
+    )
+    .await;
+    sql(
+        instance,
+        "INSERT INTO copy_source VALUES (1000), (2000), (3000)",
+    )
+    .await;
+
+    for (name, filter, limit, expected_rows) in [
+        ("all", "", "", 3),
+        (
+            "limited",
+            ", start_time='1970-01-01T00:00:02Z'",
+            "LIMIT 1",
+            1,
+        ),
+        ("empty", "", "LIMIT 0", 0),
+        ("large", "", "LIMIT 18446744073709551615", 3),
+    ] {
+        let path = destination.path().join(format!("{name}.csv"));
+        let uri = url::Url::from_file_path(&path).unwrap();
+        let output = sql(
+            instance,
+            &format!(
+                "COPY copy_source TO '{uri}' WITH (FORMAT='csv', timestamp_format='%S'{filter}) {limit}"
+            ),
+        )
+        .await;
+        assert!(matches!(output.data, OutputData::AffectedRows(rows) if rows == expected_rows));
+        let csv = std::fs::read_to_string(path).unwrap();
+        let mut lines = csv.lines();
+        if expected_rows > 0 || !csv.is_empty() {
+            assert_eq!(lines.next(), Some("ts"));
+        }
+        if name == "limited" {
+            assert!(matches!(csv.lines().nth(1), Some("02" | "03")));
+        }
+        assert_eq!(lines.count(), expected_rows);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn physical_export_standalone_roundtrip() {
     common_telemetry::init_default_ut_logging();
     let standalone = GreptimeDbStandaloneBuilder::new("physical_export")
@@ -210,6 +258,355 @@ async fn physical_export_distributed_roundtrip() {
     roundtrip(cluster.fe_instance()).await;
 }
 
+/// Exports more regions than the query has partitions, so that the rows of all tables
+/// arrive interleaved.
+#[tokio::test(flavor = "multi_thread")]
+async fn multi_region_export_returns_current_rows() {
+    const TABLES: usize = 7;
+    const HOSTS: usize = 40;
+    let cluster = GreptimeDbClusterBuilder::new("multi_region_export")
+        .await
+        .with_datanodes(3)
+        .with_real_datanode_grpc_addr(true)
+        .with_frontend_real_datanode_grpc(true)
+        .with_local_file_access(
+            common_datasource::object_store::LocalFileAccess::sandboxed(
+                common_test_util::find_workspace_path("."),
+            )
+            .unwrap(),
+        )
+        .build(false)
+        .await;
+    let instance = cluster.fe_instance();
+    let partitions = "(host < 'h05', host >= 'h05' AND host < 'h10', host >= 'h10' AND host < 'h15', \
+        host >= 'h15' AND host < 'h20', host >= 'h20' AND host < 'h25', host >= 'h25' AND host < 'h30', \
+        host >= 'h30' AND host < 'h35', host >= 'h35')";
+    sql(instance, &format!("CREATE TABLE phy (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING PRIMARY KEY) PARTITION ON COLUMNS (host) {partitions} ENGINE=metric WITH (physical_metric_table='')")).await;
+    for schema in ["files", "packed"] {
+        sql(instance, &format!("CREATE DATABASE {schema}")).await;
+        sql(instance, &format!("CREATE TABLE {schema}.phy (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING PRIMARY KEY) ENGINE=metric WITH (physical_metric_table='')")).await;
+    }
+    for index in 0..TABLES {
+        for schema in ["public", "files", "packed"] {
+            sql(instance, &format!("CREATE TABLE {schema}.t{index} (host STRING, tag_{index} STRING, val DOUBLE, ts TIMESTAMP TIME INDEX, PRIMARY KEY(host, tag_{index})) ENGINE=metric WITH (on_physical_table='phy')")).await;
+        }
+    }
+    // The last table stays empty. Newer files and the memtable overwrite and delete
+    // rows of older files.
+    let mut expected_rows = 0;
+    for index in 0..TABLES - 1 {
+        let columns = format!("host, tag_{index}, val, ts");
+        for (value, step) in [("1.5", 1), ("NULL", 2)] {
+            let rows = (0..HOSTS)
+                .step_by(step)
+                .flat_map(|host| {
+                    (0..5).map(move |ts| format!("('h{host:02}', 'tag-{ts}', {value}, {ts})"))
+                })
+                .collect::<Vec<_>>();
+            let rows = rows.join(", ");
+            sql(
+                instance,
+                &format!("INSERT INTO t{index} ({columns}) VALUES {rows}"),
+            )
+            .await;
+            sql(instance, "ADMIN flush_table('phy')").await;
+        }
+        sql(
+            instance,
+            &format!(
+                "INSERT INTO t{index} ({columns}) SELECT host, tag_{index}, 'NaN'::DOUBLE, ts FROM t{index} WHERE ts = 3"
+            ),
+        )
+        .await;
+        sql(
+            instance,
+            &format!("DELETE FROM t{index} WHERE host = 'h{index:02}'"),
+        )
+        .await;
+        expected_rows += (HOSTS - 1) * 5;
+    }
+
+    let destination = tempfile::tempdir_in(common_test_util::find_workspace_path(".")).unwrap();
+    let mut ctx = QueryContext::with("greptime", "public");
+    ctx.set_extension(query::datafusion::QUERY_PARALLELISM_HINT, "2".to_string());
+    let ctx = Arc::new(ctx);
+    let names = (0..TABLES).map(|t| format!("t{t}")).collect::<Vec<_>>();
+    let request = |name: &str, packed: bool| {
+        let mut request = database_export_request(&destination.path().join(name));
+        request.time_range = None;
+        if packed {
+            request
+                .with
+                .insert("metric_data_layout".into(), "packed".into());
+        }
+        request
+    };
+
+    // Cancel each layout deterministically once a Flight DoGet scan reaches a datanode;
+    // cancelled runs must abort without publishing pack-index.json and leave later runs clean.
+    let rpc_stats = cluster
+        .datanode_rpc_stats
+        .values()
+        .next()
+        .expect("real datanode gRPC records Flight DoGet stats")
+        .clone();
+    for packed in [false, true] {
+        let name = format!("cancelled_{packed}");
+        let token = CancellationToken::new();
+        let (scan_entered, release_scan) = rpc_stats.hold_next_do_get();
+        let export = instance.export_database_for_test(
+            request(&name, packed),
+            Some(&names),
+            &token,
+            ctx.clone(),
+        );
+        tokio::pin!(export);
+        tokio::select! {
+            _ = scan_entered.notified() => {}
+            result = &mut export => {
+                panic!("{name}: export finished before DoGet reached datanode: {result:?}");
+            }
+        }
+        token.cancel();
+        release_scan.notify_one();
+        let result = export.await;
+        assert!(
+            matches!(
+                result,
+                Err(frontend::error::Error::TableOperation {
+                    source: operator::error::Error::DatabaseExportCancelled { .. },
+                    ..
+                })
+            ),
+            "{name}: expected DatabaseExportCancelled, got {result:?}"
+        );
+        let index = common_datasource::packed_snapshot::PACK_INDEX_FILE;
+        assert!(!destination.path().join(name).join(index).exists());
+    }
+
+    for (schema, layout) in [("files", ""), ("packed", ", metric_data_layout='packed'")] {
+        let summary = instance
+            .export_database_for_test(
+                request(schema, !layout.is_empty()),
+                Some(&names),
+                &CancellationToken::new(),
+                ctx.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(summary.rows, expected_rows);
+        let directory = destination.path().join(schema);
+        sql(
+            instance,
+            &format!(
+                "COPY DATABASE {schema} FROM '{}/' WITH (FORMAT='parquet'{layout})",
+                directory.display()
+            ),
+        )
+        .await;
+        for name in &names {
+            let rows = |schema: &str| format!("SELECT * FROM {schema}.{name} ORDER BY host, ts");
+            let expected = values(instance, &rows("public")).await;
+            let restored = values(instance, &rows(schema)).await;
+            assert_eq!(format!("{restored:?}"), format!("{expected:?}"));
+        }
+    }
+}
+
+/// The table watermark of a bulk scan must never exceed a table that still has rows.
+async fn bulk_scan_reports_passed_tables(instance: &Arc<Instance>) {
+    const TABLES: u32 = 12;
+    sql(instance, "CREATE TABLE phy (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING PRIMARY KEY) PARTITION ON COLUMNS (host) (host < 'm', host >= 'm') ENGINE=metric WITH (physical_metric_table='')").await;
+    let mut ids = Vec::new();
+    for index in 0..TABLES {
+        sql(instance, &format!("CREATE TABLE t{index} (host STRING PRIMARY KEY, val DOUBLE, ts TIMESTAMP TIME INDEX) ENGINE=metric WITH (on_physical_table='phy')")).await;
+        ids.push(
+            table(instance, &format!("t{index}"))
+                .await
+                .table_info()
+                .table_id(),
+        );
+    }
+    // Every file has one table and its own time range, and later files have the tables
+    // with smaller ids. The memtable has rows of all tables.
+    for index in (0..TABLES).rev() {
+        for host in ['a', 'z'] {
+            sql(instance, &format!("INSERT INTO t{index} (host, val, ts) SELECT concat('{host}', value::STRING), 1.0, ({}000 + value)::TIMESTAMP FROM generate_series(1, 500)", TABLES - index)).await;
+        }
+        sql(instance, "ADMIN flush_table('phy')").await;
+    }
+    for index in 0..TABLES {
+        sql(
+            instance,
+            &format!(
+                "INSERT INTO t{index} (host, val, ts) VALUES ('a', 1, 100000), ('z', 1, 100000)"
+            ),
+        )
+        .await;
+    }
+
+    for (filter, partitions) in [("", "1"), ("", "2"), ("WHERE ts < 100001", "2")] {
+        let mut ctx = QueryContext::with("greptime", "public");
+        ctx.set_extension(
+            query::datafusion::QUERY_PARALLELISM_HINT,
+            partitions.to_string(),
+        );
+        let output = servers::query_handler::sql::SqlQueryHandler::do_query(
+            instance.as_ref(),
+            &format!("SELECT __table_id, ts FROM phy {filter}"),
+            query::options::with_bulk_once_scans(&Arc::new(ctx)),
+        )
+        .await
+        .remove(0)
+        .unwrap();
+        let OutputData::Stream(mut stream) = output.data else {
+            panic!("expected a stream");
+        };
+        let (mut rows, mut watermark) = (0, 0);
+        while let Some(batch) = futures::StreamExt::next(&mut stream).await {
+            let batch = batch.unwrap().into_df_record_batch();
+            let tables = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<datatypes::arrow::array::UInt32Array>()
+                .unwrap();
+            let first = tables.values().iter().copied().min().unwrap();
+            assert!(first >= watermark, "table {first} after {watermark}");
+            rows += batch.num_rows();
+            let metrics = common_recordbatch::RecordBatchStream::metrics(stream.as_ref().get_ref());
+            watermark = metrics.unwrap().table_watermark.unwrap();
+            // Lets the scan read ahead of its consumer.
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(rows, TABLES as usize * 1002);
+        assert!(watermark >= ids[0], "{watermark} {ids:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bulk_scan_reports_passed_tables_standalone() {
+    let standalone = GreptimeDbStandaloneBuilder::new("bulk_scan_tables")
+        .build()
+        .await;
+    bulk_scan_reports_passed_tables(standalone.fe_instance()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bulk_scan_reports_passed_tables_distributed() {
+    let cluster = GreptimeDbClusterBuilder::new("bulk_scan_tables")
+        .await
+        .with_datanodes(2)
+        .with_real_datanode_grpc_addr(true)
+        .with_frontend_real_datanode_grpc(true)
+        .build(false)
+        .await;
+    bulk_scan_reports_passed_tables(cluster.fe_instance()).await;
+}
+
+/// Number of cached range-scan entries across the given datanode cache managers.
+fn range_cache_entries(caches: &[mito2::cache::CacheManagerRef]) -> u64 {
+    caches
+        .iter()
+        .map(|cache| cache.range_result_cache_entry_count())
+        .sum()
+}
+
+/// Exports must not fill the range result cache, which the same scan from a query does.
+async fn export_bypasses_range_cache(
+    instance: &Arc<Instance>,
+    caches: &[mito2::cache::CacheManagerRef],
+) {
+    let destination = tempfile::tempdir_in(common_test_util::find_workspace_path(".")).unwrap();
+    let (names, tables, physical) =
+        create_metric_export_source_tables(instance, "phy", "sparse").await;
+    sql(instance, &format!("ADMIN flush_table('{physical}')")).await;
+    let before = range_cache_entries(caches);
+
+    let uri = url::Url::from_file_path(destination.path().join("copy.parquet")).unwrap();
+    let output = sql(
+        instance,
+        &format!("COPY \"{}\" TO '{uri}' WITH (FORMAT='parquet')", names[0]),
+    )
+    .await;
+    assert!(matches!(output.data, OutputData::AffectedRows(4)));
+
+    let physical_table = table(instance, &physical).await;
+    for tables in [&tables[..1], &tables[..]] {
+        let unit = LogicalTableExport::try_new(physical_table.clone(), tables).unwrap();
+        let directory = destination.path().join(format!("export_{}", tables.len()));
+        let summary = instance
+            .statement_executor()
+            .export_logical_tables(
+                &unit,
+                directory.to_str().unwrap(),
+                &Default::default(),
+                None,
+                LogicalTableExportLimits::default(),
+                &CancellationToken::new(),
+                QueryContext::arc(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(summary.files, tables.len());
+        assert_eq!(summary.rows, if tables.len() == 1 { 4 } else { 8 });
+    }
+    assert_eq!(range_cache_entries(caches), before);
+
+    let rows = values(instance, &format!("SELECT * FROM \"{}\"", names[0])).await;
+    assert_eq!(rows.len(), 4);
+    assert!(range_cache_entries(caches) > before);
+
+    // The policy travels beside the plan and must leave the plan alone.
+    let explain = format!("EXPLAIN SELECT * FROM {physical} ORDER BY __table_id");
+    let mut plans = Vec::new();
+    for query_ctx in [
+        QueryContext::arc(),
+        query::options::with_bulk_once_scans(&QueryContext::arc()),
+    ] {
+        let output = servers::query_handler::sql::SqlQueryHandler::do_query(
+            instance.as_ref(),
+            &explain,
+            query_ctx,
+        )
+        .await
+        .remove(0)
+        .unwrap();
+        plans.push(output.data.pretty_print().await);
+    }
+    assert!(plans[0].contains("MergeScan"), "{}", plans[0]);
+    assert_eq!(plans[0], plans[1]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn export_bypasses_range_cache_standalone() {
+    let standalone = GreptimeDbStandaloneBuilder::new("export_range_cache")
+        .build()
+        .await;
+    let caches = [standalone.mito_engine.cache_manager()];
+    export_bypasses_range_cache(standalone.fe_instance(), &caches).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn export_bypasses_range_cache_distributed() {
+    let cluster = GreptimeDbClusterBuilder::new("export_range_cache")
+        .await
+        .with_datanodes(2)
+        .with_local_file_access(
+            common_datasource::object_store::LocalFileAccess::sandboxed(
+                common_test_util::find_workspace_path("."),
+            )
+            .unwrap(),
+        )
+        .build(false)
+        .await;
+    let caches: Vec<_> = cluster
+        .datanode_instances
+        .values()
+        .map(|dn| dn.region_server().mito_engine().unwrap().cache_manager())
+        .collect();
+    export_bypasses_range_cache(cluster.fe_instance(), &caches).await;
+}
+
 fn database_export_request(directory: &std::path::Path) -> table::requests::CopyDatabaseRequest {
     table::requests::CopyDatabaseRequest {
         catalog_name: "greptime".into(),
@@ -230,7 +627,7 @@ fn database_export_request(directory: &std::path::Path) -> table::requests::Copy
 
 async fn database_export_roundtrip(instance: &Arc<Instance>, parallelism: usize) {
     let destination = tempfile::tempdir_in(common_test_util::find_workspace_path(".")).unwrap();
-    let (first_logical_table_names, _, renamed_physical_table) =
+    let (first_logical_table_names, _, first_physical_table) =
         create_metric_export_source_tables(instance, "db_a", "dense").await;
     let (second_logical_table_names, _, _) =
         create_metric_export_source_tables(instance, "db_b", "sparse").await;
@@ -252,7 +649,7 @@ async fn database_export_roundtrip(instance: &Arc<Instance>, parallelism: usize)
         "audit".into(),
     ];
     let mut names = selected.clone();
-    names.extend([renamed_physical_table, "dashboard".into()]);
+    names.extend([first_physical_table, "dashboard".into()]);
     let mut req = database_export_request(&destination.path().join("data"));
     req.with
         .insert("parallelism".into(), parallelism.to_string());
@@ -507,11 +904,15 @@ async fn database_export_rejects_invalid_members_before_output() {
             QueryContext::arc(),
         )
         .await;
-    assert!(matches!(result,
-        Err(frontend::error::Error::TableOperation {
-            source: operator::error::Error::InvalidDatabaseExport { reason }, ..
-        }) if reason == "duplicate output name: foo"));
-    assert!(!case_path.exists());
+    if cfg!(any(windows, target_os = "macos")) {
+        assert!(matches!(result,
+            Err(frontend::error::Error::TableOperation {
+                source: operator::error::Error::InvalidDatabaseExport { reason }, ..
+            }) if reason == "duplicate output name: foo conflicts with Foo (foo.parquet)"));
+        assert!(!case_path.exists());
+    } else {
+        assert_eq!(result.unwrap().output_files.len(), 2);
+    }
     case_req.location = "s3://export-bucket/data/".into();
     case_req.connection.extend([
         ("region".into(), "us-east-1".into()),
@@ -610,13 +1011,94 @@ async fn database_export_rejects_invalid_members_before_output() {
         .await;
     assert!(matches!(result,
         Err(operator::error::Error::InvalidDatabaseExport { reason })
-            if reason == format!("duplicate output name: {duplicate_name}")));
+            if reason == format!("duplicate output name: {duplicate_name} conflicts with {duplicate_name} ({duplicate_name}.parquet)")));
     assert_eq!(
         std::fs::read_dir(destination.path().join("data"))
             .unwrap()
             .count(),
         0
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[cfg(any(windows, target_os = "macos"))]
+async fn database_export_rejects_unsafe_local_names_before_output() {
+    use common_error::ext::ErrorExt;
+    use servers::query_handler::sql::SqlQueryHandler;
+
+    let standalone = GreptimeDbStandaloneBuilder::new("unsafe_export_names")
+        .build()
+        .await;
+    let instance = standalone.fe_instance();
+    let destination = tempfile::tempdir_in(common_test_util::find_workspace_path(".")).unwrap();
+    let overlong_name = "z".repeat(252);
+    let mut cases = vec![vec!["Events", "events"]];
+    if cfg!(windows) {
+        cases.extend(
+            [
+                "job:rate5m",
+                "job:http:rate5m",
+                "a:b",
+                ":leading",
+                "con",
+                "nul.part",
+                "com0",
+                "lpt9",
+            ]
+            .map(|name| vec![name]),
+        );
+        cases.push(vec![&overlong_name]);
+    }
+    for (index, names) in cases.into_iter().enumerate() {
+        let schema = format!("unsafe_names_{index}");
+        sql(instance, &format!("CREATE DATABASE {schema}")).await;
+        for name in std::iter::once("aaa_valid").chain(names.iter().copied()) {
+            sql(
+                instance,
+                &format!("CREATE TABLE {schema}.\"{name}\" (ts TIMESTAMP TIME INDEX)"),
+            )
+            .await;
+            sql(
+                instance,
+                &format!("INSERT INTO {schema}.\"{name}\" VALUES (1)"),
+            )
+            .await;
+        }
+        for (format, experimental) in [
+            ("parquet", false),
+            ("csv", false),
+            ("json", false),
+            ("parquet", true),
+        ] {
+            for existing in [false, true] {
+                let path = destination
+                    .path()
+                    .join(format!("{index}-{format}-{experimental}-{existing}"));
+                let sentinel = path.join(format!("aaa_valid.{format}"));
+                if existing {
+                    std::fs::create_dir(&path).unwrap();
+                    std::fs::write(&sentinel, "preserved").unwrap();
+                }
+                let uri = url::Url::from_directory_path(&path).unwrap();
+                let statement = format!(
+                    "COPY DATABASE {schema} TO '{uri}' WITH (FORMAT='{format}', experimental_metric_export='{experimental}')"
+                );
+                let mut results = instance.do_query(&statement, QueryContext::arc()).await;
+                assert_eq!(results.len(), 1);
+                let error = results.remove(0).unwrap_err().output_msg();
+                assert!(error.contains("Invalid database export"), "{error}");
+                for name in &names {
+                    assert!(error.contains(name), "{error}");
+                }
+                if existing {
+                    assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "preserved");
+                    assert_eq!(std::fs::read_dir(&path).unwrap().count(), 1);
+                } else {
+                    assert!(!path.exists());
+                }
+            }
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -628,8 +1110,12 @@ async fn database_export_preserves_valid_table_names() {
     let destination = tempfile::tempdir_in(common_test_util::find_workspace_path(".")).unwrap();
     sql(instance, "CREATE TABLE names_physical (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING PRIMARY KEY) ENGINE=metric WITH (physical_metric_table='')").await;
     let mut names = vec!["ordinary#b".to_string(), "metric#b".to_string()];
+    names.push("z".repeat(247));
     if !cfg!(windows) {
         names.extend(["ordinary:b".to_string(), "metric:b".to_string()]);
+    }
+    if !cfg!(any(windows, target_os = "macos")) {
+        names.extend(["Events", "events"].map(String::from));
     }
     for name in &names {
         let engine = if name.starts_with("metric") {
@@ -873,6 +1359,7 @@ async fn packed_copy_standalone_heterogeneous_streams() {
             _: auth::UserInfoRef,
             req: auth::PermissionReq,
             targets: auth::PermissionTableTargets,
+            _current_schema: Option<&str>,
         ) -> auth::error::Result<auth::PermissionResp> {
             let denied = self.0.load(std::sync::atomic::Ordering::SeqCst)
                 && !req.is_readonly()
@@ -941,6 +1428,7 @@ async fn packed_copy_standalone_heterogeneous_streams() {
             &location,
             &connection,
             &common_datasource::object_store::LocalFileAccess::Disabled,
+            &common_datasource::object_store::RemoteStorageAccess::unrestricted(),
         )
         .await
         .unwrap();
@@ -1416,6 +1904,233 @@ async fn export_http(instance: Arc<Instance>) -> (String, tokio::task::JoinHandl
     (addr, task)
 }
 
+struct FailCopyExport {
+    concurrent_jobs: bool,
+}
+
+impl servers::interceptor::SqlQueryInterceptor for FailCopyExport {
+    type Error = frontend::error::Error;
+
+    fn pre_execute(
+        &self,
+        statement: Option<&sql::statements::statement::Statement>,
+        _plan: Option<&datafusion_expr::LogicalPlan>,
+        _ctx: session::context::QueryContextRef,
+    ) -> Result<(), Self::Error> {
+        use sql::statements::copy::{Copy, CopyDatabase};
+        use sql::statements::statement::Statement;
+        let copy_export = matches!(
+            statement,
+            Some(Statement::Copy(Copy::CopyDatabase(CopyDatabase::To(_))))
+        );
+        let other_job = matches!(
+            statement,
+            Some(Statement::ShowCreateTable(_))
+                | Some(Statement::Copy(Copy::CopyDatabase(CopyDatabase::From(_))))
+        );
+        if copy_export || (self.concurrent_jobs && other_job) {
+            return Err(operator::error::InvalidDatabaseExportSnafu {
+                reason: "injected COPY export failure",
+            }
+            .build()
+            .into());
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn data_cli_propagates_copy_failures() {
+    use servers::interceptor::SqlQueryInterceptorRef;
+    let plugins = common_base::Plugins::new();
+    plugins.insert::<SqlQueryInterceptorRef<frontend::error::Error>>(Arc::new(FailCopyExport {
+        concurrent_jobs: false,
+    }));
+    let standalone = GreptimeDbStandaloneBuilder::new("cli_copy_failures")
+        .with_plugin(plugins)
+        .build()
+        .await;
+    let instance = standalone.fe_instance();
+    for name in ["Events", "events", "aaa_valid"] {
+        sql(
+            instance,
+            &format!("CREATE TABLE \"{name}\" (ts TIMESTAMP TIME INDEX)"),
+        )
+        .await;
+        sql(instance, &format!("INSERT INTO \"{name}\" VALUES (1)")).await;
+    }
+    let (addr, server) = export_http(instance.clone()).await;
+    let destination = tempfile::tempdir_in(common_test_util::find_workspace_path(".")).unwrap();
+    let legacy = destination.path().join("legacy");
+    let error = run_data_cli(&[
+        "export",
+        "--addr",
+        &addr,
+        "--database",
+        "greptime-public",
+        "--target",
+        "data",
+        "--output-dir",
+        legacy.to_str().unwrap(),
+        "--no-proxy",
+    ])
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{error:?}").contains("SQL request failed"),
+        "{error:?}"
+    );
+    let directory = legacy.join("greptime/public");
+    assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 0);
+
+    let uri = url::Url::from_directory_path(destination.path().join("v2")).unwrap();
+    let error = run_data_cli(&[
+        "export-v2",
+        "create",
+        "--addr",
+        &addr,
+        "--schemas",
+        "public",
+        "--to",
+        uri.as_str(),
+        "--no-proxy",
+        "--progress",
+        "never",
+    ])
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{error:?}").contains("SQL request failed"),
+        "{error:?}"
+    );
+
+    std::fs::write(directory.join("aaa_valid.parquet"), "invalid parquet").unwrap();
+    std::fs::write(
+        directory.join("copy_from.sql"),
+        "COPY DATABASE public FROM '<PATH/TO/FILES>' WITH (FORMAT='parquet');",
+    )
+    .unwrap();
+    let error = run_data_cli(&[
+        "import",
+        "--addr",
+        &addr,
+        "--database",
+        "greptime-public",
+        "--target",
+        "data",
+        "--input-dir",
+        legacy.to_str().unwrap(),
+        "--no-proxy",
+    ])
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{error:?}").contains("SQL request failed"),
+        "{error:?}"
+    );
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn data_cli_logs_failed_concurrent_schema_jobs() {
+    use common_telemetry::tracing::instrument::WithSubscriber;
+    use servers::interceptor::SqlQueryInterceptorRef;
+
+    let plugins = common_base::Plugins::new();
+    plugins.insert::<SqlQueryInterceptorRef<frontend::error::Error>>(Arc::new(FailCopyExport {
+        concurrent_jobs: true,
+    }));
+    let standalone = GreptimeDbStandaloneBuilder::new("cli_failed_schema_jobs")
+        .with_plugin(plugins)
+        .build()
+        .await;
+    let instance = standalone.fe_instance();
+    let schemas = ["public", "other_schema"];
+    sql(instance, "CREATE DATABASE other_schema").await;
+    for schema in schemas {
+        sql(
+            instance,
+            &format!("CREATE TABLE {schema}.t (ts TIMESTAMP TIME INDEX)"),
+        )
+        .await;
+    }
+    let (addr, server) = export_http(instance.clone()).await;
+    let destination = tempfile::tempdir_in(common_test_util::find_workspace_path(".")).unwrap();
+    for (command, target, path_arg, message) in [
+        (
+            "export",
+            "schema",
+            "--output-dir",
+            "Failed to export database schema",
+        ),
+        (
+            "export",
+            "data",
+            "--output-dir",
+            "Failed to export database data",
+        ),
+        (
+            "import",
+            "data",
+            "--input-dir",
+            "Failed to import copy_from.sql for database",
+        ),
+    ] {
+        let path = destination.path().join(format!("{command}-{target}"));
+        if command == "import" {
+            for schema in schemas {
+                let directory = path.join("greptime").join(schema);
+                std::fs::create_dir_all(&directory).unwrap();
+                std::fs::write(
+                    directory.join("copy_from.sql"),
+                    format!(
+                        "COPY DATABASE {schema} FROM '<PATH/TO/FILES>' WITH (FORMAT='parquet');"
+                    ),
+                )
+                .unwrap();
+            }
+        }
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = common_telemetry::tracing_subscriber::fmt()
+            .with_max_level(common_telemetry::tracing::Level::ERROR)
+            .with_ansi(false)
+            .without_time()
+            .with_writer(log.reopen().unwrap())
+            .finish();
+        let result = run_data_cli(&[
+            command,
+            "--addr",
+            &addr,
+            "--database",
+            "greptime-*",
+            "--db-parallelism",
+            "2",
+            "--target",
+            target,
+            path_arg,
+            path.to_str().unwrap(),
+            "--no-proxy",
+        ])
+        .with_subscriber(subscriber)
+        .await;
+        let error = result.unwrap_err();
+        assert!(
+            format!("{error:?}").contains("SQL request failed"),
+            "{error:?}"
+        );
+        let logs = std::fs::read_to_string(log.path()).unwrap();
+        for schema in schemas {
+            let expected = format!("{message} greptime.{schema}");
+            assert_eq!(
+                logs.lines().filter(|line| line.contains(&expected)).count(),
+                1,
+                "{command} {target}: {error:?}\n{logs}"
+            );
+        }
+    }
+    server.abort();
+}
+
 #[derive(Default)]
 struct ImportRequests {
     batches: std::sync::atomic::AtomicUsize,
@@ -1593,13 +2308,7 @@ async fn metric_export_v2_cli_roundtrip(s3: bool, packed: bool, older: bool) {
     let instance = source.fe_instance();
     let mut names = Vec::new();
     for physical in ["v2_a", "v2_b"] {
-        let (logical, _, renamed) =
-            create_metric_export_source_tables(instance, physical, "dense").await;
-        sql(
-            instance,
-            &format!("ALTER TABLE {renamed} RENAME {physical}"),
-        )
-        .await;
+        let (logical, _, _) = create_metric_export_source_tables(instance, physical, "dense").await;
         names.extend(logical);
         names.push(format!("{physical}_excluded"));
     }
@@ -1609,6 +2318,27 @@ async fn metric_export_v2_cli_roundtrip(s3: bool, packed: bool, older: bool) {
     )
     .await;
     sql(instance, "INSERT INTO audit VALUES ('a',1,1),('z',NULL,3)").await;
+    if packed {
+        let overlong_name = "z".repeat(252);
+        for (name, engine) in [
+            (overlong_name.as_str(), ""),
+            ("Events", ""),
+            ("events", ""),
+            ("ordinary:record", ""),
+            (
+                "metric:record",
+                "ENGINE=metric WITH (on_physical_table='v2_a')",
+            ),
+        ] {
+            sql(instance, &format!("CREATE TABLE \"{name}\" (host STRING PRIMARY KEY, val DOUBLE, ts TIMESTAMP TIME INDEX) {engine}")).await;
+            sql(
+                instance,
+                &format!("INSERT INTO \"{name}\" VALUES ('a',1,1),('z',2,3)"),
+            )
+            .await;
+            names.push(name.into());
+        }
+    }
     sql(instance, "CREATE VIEW dashboard AS SELECT * FROM audit").await;
     let special_name = "audit.dashboard";
     let quoted_special = special_name.replace('"', "\"\"");

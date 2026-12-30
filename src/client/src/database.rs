@@ -1373,6 +1373,38 @@ mod tests {
         let actual: Error = status.into();
 
         assert!(actual.should_retry());
+        assert_eq!(actual.status_code(), StatusCode::StorageUnavailable);
+        assert_eq!(actual.retry_hint(), RetryHint::Retryable);
+    }
+
+    #[tokio::test]
+    async fn test_connection_dropped_mid_request_is_retryable() {
+        use api::v1::HealthCheckRequest;
+        use api::v1::health_check_client::HealthCheckClient;
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Takes the request and drops the connection without answering, as a peer
+        // process that exits under an in-flight request does.
+        let peer = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        });
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect_lazy();
+        let status = HealthCheckClient::new(channel)
+            .health_check(HealthCheckRequest {})
+            .await
+            .unwrap_err();
+        peer.await.unwrap();
+
+        let err: Error = status.into();
+        assert_eq!(err.status_code(), StatusCode::StorageUnavailable, "{err:?}");
+        assert_eq!(err.retry_hint(), RetryHint::Retryable, "{err:?}");
     }
 
     #[tokio::test]
@@ -1658,10 +1690,15 @@ mod tests {
         assert_eq!(batch.num_rows(), 1);
 
         let err = record_batch_stream.next().await.unwrap().unwrap_err();
-        assert_eq!("External error", err.to_string());
+        // The failure keeps its message: a client reading the error learns what went wrong, not
+        // just that a stream failed.
         assert!(
-            format!("{err:?}").contains("Invalid terminal metrics message"),
-            "unexpected error: {err:?}"
+            err.to_string().starts_with("External error: "),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.to_string().contains("Invalid terminal metrics message"),
+            "unexpected error: {err}"
         );
         assert!(record_batch_stream.next().await.is_none());
         assert!(terminal_metrics.is_ready());

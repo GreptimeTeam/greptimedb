@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod copy;
+
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, Weak};
@@ -24,10 +26,11 @@ use async_stream::try_stream;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
 use common_base::readable_size::ReadableSize;
+use common_error::ext::BoxedError;
 use common_recordbatch::{RecordBatch, SendableRecordBatchStream};
-use common_telemetry::{debug, info, warn};
 use datafusion::prelude::{col, lit};
 use futures_util::TryStreamExt;
+use futures_util::future::{join_all, try_join_all};
 use futures_util::stream::BoxStream;
 use mito2::engine::MitoEngine;
 use moka::future::Cache;
@@ -253,13 +256,34 @@ impl MetadataRegion {
 
         // remove region key and column keys
         column_keys.push(region_key);
-        self.delete(region_id, &column_keys).await?;
+        self.delete(region_id, &column_keys).await
+    }
 
+    /// Removes the lock of a logical region, the reverse of [`Self::open_logical_region`].
+    pub async fn close_logical_region(&self, logical_region_id: RegionId) {
         self.logical_region_lock
             .write()
             .await
             .remove(&logical_region_id);
+    }
 
+    /// Waits until the metadata written so far to each of the physical regions is durable.
+    ///
+    /// A DDL calls it after its last metadata write and without holding a logical region lock,
+    /// because the catalog must not name a logical region or a column that a crash can still take
+    /// back.
+    pub(crate) async fn wait_durable(
+        &self,
+        physical_region_ids: impl IntoIterator<Item = RegionId>,
+    ) -> Result<()> {
+        let waits = physical_region_ids.into_iter().map(|region_id| {
+            self.mito
+                .wait_region_durable(utils::to_metadata_region_id(region_id))
+        });
+        try_join_all(waits)
+            .await
+            .map_err(BoxedError::new)
+            .context(MitoWriteOperationSnafu)?;
         Ok(())
     }
 
@@ -321,12 +345,11 @@ impl MetadataRegion {
 
     /// Column name will be encoded by base64([STANDARD_NO_PAD])
     pub fn concat_column_key(region_id: RegionId, column_name: &str) -> String {
-        let encoded_column_name = STANDARD_NO_PAD.encode(column_name);
-        format!(
-            "{COLUMN_PREFIX}{}_{}",
-            region_id.as_u64(),
-            encoded_column_name
-        )
+        Self::encoded_column_key(region_id, &STANDARD_NO_PAD.encode(column_name))
+    }
+
+    fn encoded_column_key(region_id: RegionId, encoded_name: &str) -> String {
+        format!("{COLUMN_PREFIX}{}_{encoded_name}", region_id.as_u64())
     }
 
     /// Concat a column key prefix without column name
@@ -338,25 +361,39 @@ impl MetadataRegion {
         key.strip_prefix(REGION_PREFIX)
     }
 
-    /// Parse column key to (logical_region_id, column_name)
+    fn split_column_key(key: &str) -> Option<(&str, &str)> {
+        let mut parts = key.strip_prefix(COLUMN_PREFIX)?.split('_');
+        Some((parts.next()?, parts.next()?))
+    }
+
+    /// Parses a column key into its logical region ID and decoded column name.
     pub fn parse_column_key(key: &str) -> Result<Option<(RegionId, String)>> {
-        if let Some(stripped) = key.strip_prefix(COLUMN_PREFIX) {
-            let mut iter = stripped.split('_');
+        let Some((raw, encoded)) = Self::split_column_key(key) else {
+            return Ok(None);
+        };
+        let region_id = RegionId::from(
+            raw.parse::<u64>()
+                .with_context(|_| ParseRegionIdSnafu { raw })?,
+        );
+        let name = Self::decode_column_name(raw, encoded, Vec::new())?;
+        Ok(Some((region_id, name)))
+    }
 
-            let region_id_raw = iter.next().unwrap();
-            let region_id = region_id_raw
-                .parse::<u64>()
-                .with_context(|_| ParseRegionIdSnafu { raw: region_id_raw })?
-                .into();
-
-            let encoded_column_name = iter.next().unwrap();
-            let column_name = STANDARD_NO_PAD
-                .decode(encoded_column_name)
-                .context(DecodeColumnValueSnafu)?;
-
-            Ok(Some((region_id, String::from_utf8(column_name).unwrap())))
-        } else {
-            Ok(None)
+    fn decode_column_name(raw: &str, encoded: &str, mut buffer: Vec<u8>) -> Result<String> {
+        buffer.clear();
+        STANDARD_NO_PAD
+            .decode_vec(encoded, &mut buffer)
+            .context(DecodeColumnValueSnafu)?;
+        match String::from_utf8(buffer) {
+            Ok(name) => Ok(name),
+            Err(err) => crate::error::InvalidRequestSnafu {
+                region_id: RegionId::from(
+                    raw.parse::<u64>()
+                        .with_context(|_| ParseRegionIdSnafu { raw })?,
+                ),
+                reason: format!("Invalid UTF-8 column name: {err}"),
+            }
+            .fail(),
         }
     }
 
@@ -437,15 +474,25 @@ impl MetadataRegion {
         }
     }
 
-    async fn load_all(&self, metadata_region_id: RegionId) -> Result<RegionMetadataCacheEntry> {
-        let scan_req = MetadataRegion::build_read_request();
-        let record_batch_stream = self
+    async fn scan_entries(
+        &self,
+        metadata_region_id: RegionId,
+    ) -> Result<BoxStream<'static, Result<(String, String)>>> {
+        let stream = self
             .mito
-            .scan_to_stream(metadata_region_id, scan_req)
+            .scan_to_stream(metadata_region_id, Self::build_read_request())
             .await
             .context(MitoReadOperationSnafu)?;
+        Ok(decode_batch_stream(
+            stream,
+            decode_record_batch_to_key_and_value,
+        ))
+    }
 
-        let kv = decode_batch_stream(record_batch_stream, decode_record_batch_to_key_and_value)
+    async fn load_all(&self, metadata_region_id: RegionId) -> Result<RegionMetadataCacheEntry> {
+        let kv = self
+            .scan_entries(metadata_region_id)
+            .await?
             .try_collect::<BTreeMap<_, _>>()
             .await?;
         let mut size = 0;
@@ -458,6 +505,17 @@ impl MetadataRegion {
             key_values: kv,
             size,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn with_writes_paused(
+        &self,
+        metadata_region_id: RegionId,
+        f: impl Future<Output = ()>,
+    ) {
+        let lease = self.cache_access_lock(metadata_region_id);
+        let _guard = lease.read().await;
+        f.await;
     }
 
     /// Acquires the cache access lock lease for `metadata_region_id`.
@@ -522,27 +580,82 @@ impl MetadataRegion {
             .await
     }
 
+    /// Removes source markers and columns left in the target by a previous metadata import.
+    pub(crate) async fn remove_imported_keys(
+        &self,
+        target_meta: RegionId,
+        source: RegionId,
+    ) -> Result<()> {
+        let request = ScanRequest {
+            projection: Some(vec![METADATA_SCHEMA_KEY_COLUMN_INDEX]),
+            ..Default::default()
+        };
+        let mut stream = self
+            .mito
+            .scan_to_stream(target_meta, request)
+            .await
+            .context(MitoReadOperationSnafu)?;
+        while let Some(batch) = stream
+            .try_next()
+            .await
+            .context(CollectRecordBatchStreamSnafu)?
+        {
+            let mut keys = decode_record_batch_to_key(batch);
+            keys.retain(|key| {
+                let id = Self::parse_region_key(key)
+                    .or_else(|| Self::split_column_key(key).map(|(id, _)| id));
+                id.filter(|raw| matches!(raw.as_bytes(), [b'0'] | [b'1'..=b'9', ..]))
+                    .and_then(|raw| raw.parse::<u64>().ok())
+                    .is_some_and(|id| RegionId::from(id).region_number() == source.region_number())
+            });
+            if !keys.is_empty() {
+                self.delete(target_meta, &keys).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Delete the given keys. For performance consideration, this method
     /// doesn't check if those keys exist or not.
     async fn delete(&self, metadata_region_id: RegionId, keys: &[String]) -> Result<()> {
         let delete_request = Self::build_delete_request(keys);
-        self.write_metadata(metadata_region_id, RegionRequest::Delete(delete_request))
+        self.write_metadata(metadata_region_id, [RegionRequest::Delete(delete_request)])
             .await
     }
 
-    /// Writes metadata and invalidates the corresponding cache entry.
+    /// Drops the cached contents of the physical region's metadata region.
+    ///
+    /// Waits for in-flight cache fills, so none started before this call
+    /// publishes its result after it.
+    pub(crate) async fn invalidate_cache(&self, physical_region_id: RegionId) {
+        let metadata_region_id = utils::to_metadata_region_id(physical_region_id);
+        let cache_access_lock = self.cache_access_lock(metadata_region_id);
+        let _cache_guard = cache_access_lock.write().await;
+        self.cache.invalidate(&metadata_region_id).await;
+    }
+
+    /// Writes metadata and invalidates the corresponding cache entry. The requests are in flight
+    /// together and may apply in any order, so they must not share a key.
     async fn write_metadata(
         &self,
         metadata_region_id: RegionId,
-        request: RegionRequest,
+        requests: impl IntoIterator<Item = RegionRequest>,
     ) -> Result<()> {
         let cache_access_lock = self.cache_access_lock(metadata_region_id);
         let _cache_guard = cache_access_lock.write().await;
-        self.mito
-            .handle_request(metadata_region_id, request)
-            .await
-            .context(MitoWriteOperationSnafu)?;
+        // Waits for every request even if one fails, so none is applied after the invalidation.
+        let results = join_all(
+            requests
+                .into_iter()
+                .map(|request| self.mito.handle_request(metadata_region_id, request)),
+        )
+        .await;
+        // A failed write may still be applied, e.g. when the region lease expires after the
+        // WAL append.
         self.cache.invalidate(&metadata_region_id).await;
+        for result in results {
+            result.context(MitoWriteOperationSnafu)?;
+        }
 
         Ok(())
     }
@@ -657,91 +770,26 @@ impl MetadataRegion {
             })
             .collect::<Vec<_>>();
 
-        let put_request = MetadataRegion::build_put_request_from_iter(iter.into_iter());
-        self.write_metadata(metadata_region_id, RegionRequest::Put(put_request))
-            .await
+        self.put_entries(metadata_region_id, iter).await
     }
 
-    /// Updates logical region metadata so that any entries previously referencing
-    /// `source_region_id` are modified to reference the data region of `physical_region_id`.
-    ///
-    /// This method should be called after copying files from `source_region_id`
-    /// into the target region. It scans the metadata for the target physical
-    /// region, finds logical regions with the same region number as the source,
-    /// and reinserts region and column entries updated to use the target's
-    /// region number.
-    pub async fn transform_logical_region_metadata(
+    async fn put_entries(&self, target: RegionId, entries: Vec<(String, String)>) -> Result<()> {
+        self.put_batches(target, vec![entries]).await
+    }
+
+    /// Puts batches of entries with distinct keys in parallel.
+    async fn put_batches(
         &self,
-        physical_region_id: RegionId,
-        source_region_id: RegionId,
+        target: RegionId,
+        batches: Vec<Vec<(String, String)>>,
     ) -> Result<()> {
-        let metadata_region_id = utils::to_metadata_region_id(physical_region_id);
-        let data_region_id = utils::to_data_region_id(physical_region_id);
-        let logical_regions = self
-            .logical_regions(data_region_id)
-            .await?
+        let puts = batches
             .into_iter()
-            .filter(|r| r.region_number() == source_region_id.region_number())
+            .map(|entries| {
+                RegionRequest::Put(Self::build_put_request_from_iter(entries.into_iter()))
+            })
             .collect::<Vec<_>>();
-        if logical_regions.is_empty() {
-            info!(
-                "No logical regions found from source region {}, physical region id: {}",
-                source_region_id, physical_region_id,
-            );
-            return Ok(());
-        }
-
-        let metadata = self.load_all(metadata_region_id).await?;
-        let mut output = Vec::new();
-        for logical_region_id in &logical_regions {
-            let prefix = MetadataRegion::concat_column_key_prefix(*logical_region_id);
-            get_all_with_prefix(&metadata, &prefix, |k, v| {
-                // Safety: we have checked the prefix
-                let (src_logical_region_id, column_name) = Self::parse_column_key(k)?.unwrap();
-                // Change the region number to the data region number.
-                let new_key = MetadataRegion::concat_column_key(
-                    RegionId::new(
-                        src_logical_region_id.table_id(),
-                        data_region_id.region_number(),
-                    ),
-                    &column_name,
-                );
-                output.push((new_key, v.to_string()));
-                Ok(())
-            })?;
-
-            let new_key = MetadataRegion::concat_region_key(RegionId::new(
-                logical_region_id.table_id(),
-                data_region_id.region_number(),
-            ));
-            output.push((new_key, String::new()));
-        }
-
-        if output.is_empty() {
-            warn!(
-                "No logical regions metadata found from source region {}, physical region id: {}",
-                source_region_id, physical_region_id
-            );
-            return Ok(());
-        }
-
-        debug!(
-            "Transform logical regions metadata to physical region {}, source region: {}, transformed metadata: {}",
-            data_region_id,
-            source_region_id,
-            output.len(),
-        );
-
-        let put_request = MetadataRegion::build_put_request_from_iter(output.into_iter());
-        self.write_metadata(metadata_region_id, RegionRequest::Put(put_request))
-            .await?;
-        info!(
-            "Transformed {} logical regions metadata to physical region {}, source region: {}",
-            logical_regions.len(),
-            data_region_id,
-            source_region_id
-        );
-        Ok(())
+        self.write_metadata(target, puts).await
     }
 }
 
@@ -1099,6 +1147,45 @@ mod test {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// When one write of a group fails, the others are applied before the cache is invalidated.
+    #[tokio::test]
+    async fn failed_metadata_write_waits_for_the_others() {
+        let env = TestEnv::new().await;
+        env.init_metric_region().await;
+        let metadata_region = env.metadata_region();
+        let metadata_region_id = to_metadata_region_id(env.default_physical_region_id());
+        // Reads through the cache.
+        let region_keys = || async {
+            let mut keys = metadata_region
+                .get_all_with_prefix(metadata_region_id, REGION_PREFIX)
+                .await
+                .unwrap()
+                .into_keys()
+                .collect::<Vec<_>>();
+            keys.sort_unstable();
+            keys
+        };
+        let mut expected = region_keys().await;
+
+        let key = |table_id| MetadataRegion::concat_region_key(RegionId::new(table_id, 1));
+        let put = |table_id| {
+            MetadataRegion::build_put_request_from_iter(
+                [(key(table_id), String::new())].into_iter(),
+            )
+        };
+        // The engine rejects a row that is shorter than its schema.
+        let mut rejected = put(1025);
+        rejected.rows.rows[0].values.pop();
+        let requests = [put(1024), rejected, put(1026)];
+        metadata_region
+            .write_metadata(metadata_region_id, requests.map(RegionRequest::Put))
+            .await
+            .unwrap_err();
+        expected.extend([key(1024), key(1026)]);
+        expected.sort_unstable();
+        assert_eq!(expected, region_keys().await);
     }
 
     #[tokio::test]

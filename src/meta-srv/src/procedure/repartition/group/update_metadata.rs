@@ -47,7 +47,7 @@ impl State for UpdateMetadata {
     ) -> Result<(Box<dyn State>, Status)> {
         let timer = Instant::now();
         let table_lock = TableLock::Write(ctx.persistent_ctx.table_id).into();
-        let _guard = procedure_ctx.provider.acquire_lock(&table_lock).await;
+        let guard = procedure_ctx.provider.acquire_lock(&table_lock).await;
         match self {
             UpdateMetadata::ApplyStaging => {
                 // TODO(weny): If all metadata have already been updated, skip applying staging regions.
@@ -62,13 +62,19 @@ impl State for UpdateMetadata {
                 Ok((Box::new(EnterStagingRegion), Status::executing(false)))
             }
             UpdateMetadata::ExitStaging => {
-                self.exit_staging_regions(ctx).await?;
+                let retired_routes = self.exit_staging_regions(ctx).await?;
                 if let Err(err) = ctx.invalidate_table_cache().await {
                     warn!(
                         err;
                         "Failed to broadcast the invalidate table cache message during the exit staging regions"
                     );
                 };
+                drop(guard);
+                // The parent persists its progress only after every group returns, so the
+                // group must not wait for a drop that may hang on an unreachable datanode.
+                if !retired_routes.is_empty() {
+                    common_runtime::spawn_global(Self::drop_retired_regions(ctx, retired_routes));
+                }
                 ctx.update_update_metadata_elapsed(timer.elapsed());
                 Ok((Box::new(RepartitionEnd), Status::executing(false)))
             }

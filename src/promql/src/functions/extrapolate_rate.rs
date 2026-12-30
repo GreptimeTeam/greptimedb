@@ -29,7 +29,6 @@
 
 //! Implementations of `rate`, `increase` and `delta` functions in PromQL.
 
-use std::fmt::Display;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -314,7 +313,7 @@ impl<const IS_COUNTER: bool, const IS_RATE: bool> ExtrapolatedRate<IS_COUNTER, I
 /// their own, and the two are not interchangeable in f64: a reset large enough to swallow a
 /// later one in an isolated sum still leaves it visible once the first difference is folded
 /// in first.
-fn add_counter_resets(result: f64, values: &[f64]) -> f64 {
+pub(crate) fn add_counter_resets(result: f64, values: &[f64]) -> f64 {
     values
         .windows(2)
         .filter(|pair| pair[1] < pair[0])
@@ -500,24 +499,6 @@ impl ExtrapolatedRate<true, false> {
 
     pub fn scalar_udf() -> ScalarUDF {
         Self::scalar_udf_with_name(Self::name())
-    }
-}
-
-impl Display for ExtrapolatedRate<false, false> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("PromQL Delta Function")
-    }
-}
-
-impl Display for ExtrapolatedRate<true, true> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("PromQL Rate Function")
-    }
-}
-
-impl Display for ExtrapolatedRate<true, false> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("PromQL Increase Function")
     }
 }
 

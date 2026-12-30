@@ -11,6 +11,10 @@ on:
         paths:
             - 'Cargo.toml'
 
+# Least-privilege default for every job; jobs that need more grant it explicitly.
+permissions:
+    contents: read
+
 jobs:
     check-git-deps:
         if: ${{ github.event.pull_request.draft == false }}

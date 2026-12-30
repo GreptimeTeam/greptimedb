@@ -14,12 +14,13 @@
 
 use std::collections::HashMap;
 
+use api::v1::value::ValueData;
 use api::v1::{ColumnSchema, Mutation, OpType, Row, Rows};
 use datatypes::prelude::ConcreteDataType;
 use datatypes::value::ValueRef;
 use memcomparable::Deserializer;
 use store_api::codec::{PrimaryKeyEncoding, infer_primary_key_encoding_from_hint};
-use store_api::metadata::RegionMetadata;
+use store_api::metadata::{ColumnMetadata, RegionMetadata};
 use store_api::storage::SequenceNumber;
 
 use crate::row_converter::{COLUMN_ID_ENCODE_SIZE, SortField};
@@ -98,6 +99,21 @@ impl KeyValues {
     }
 }
 
+/// Returns the index in `rows.schema` of each column that [KeyValue] decodes for a region, with
+/// the region column it is read as. Other columns of `rows` are never decoded. The encoded
+/// primary key of sparse rows has no region column.
+pub fn decoded_columns<'a>(
+    metadata: &'a RegionMetadata,
+    rows: &Rows,
+    primary_key_encoding: PrimaryKeyEncoding,
+) -> Vec<(usize, Option<&'a ColumnMetadata>)> {
+    read_order(metadata, rows, primary_key_encoding)
+        .columns
+        .into_iter()
+        .filter_map(|(index, region_column)| Some((index?, region_column)))
+        .collect()
+}
+
 /// Key value view of a row.
 ///
 /// A key value view divides primary key columns and field (value) columns.
@@ -148,23 +164,27 @@ impl KeyValue<'_> {
         self.helper.indices[..self.helper.num_primary_key_column]
             .iter()
             .map(|idx| match idx {
-                Some(i) => api::helper::pb_value_to_value_ref(
-                    &self.row.values[*i],
-                    self.schema[*i].datatype_extension.as_ref(),
-                ),
+                Some(c) => decode_validated_value(&self.row.values[c.index], &self.schema[c.index]),
                 None => ValueRef::Null,
             })
     }
 
     /// Get field columns.
+    ///
+    /// A value of a JSON2 v2 column is returned without its native type, which is inferred when
+    /// it is first read. An object without entries is then typed as an empty object, not as null.
     pub fn fields(&self) -> impl Iterator<Item = ValueRef<'_>> {
         self.helper.indices[self.helper.num_primary_key_column + 1..]
             .iter()
             .map(|idx| match idx {
-                Some(i) => api::helper::pb_value_to_value_ref(
-                    &self.row.values[*i],
-                    self.schema[*i].datatype_extension.as_ref(),
-                ),
+                Some(ColumnIndex { index, is_json2_v2 }) => {
+                    let value = &self.row.values[*index];
+                    if *is_json2_v2 && let Some(ValueData::JsonValue(json)) = &value.value_data {
+                        let variant = api::helper::decode_json_variant(json);
+                        return ValueRef::Json(Box::new(variant.into()));
+                    }
+                    decode_validated_value(value, &self.schema[*index])
+                }
                 None => ValueRef::Null,
             })
     }
@@ -172,11 +192,8 @@ impl KeyValue<'_> {
     /// Get timestamp.
     pub fn timestamp(&self) -> ValueRef<'_> {
         // Timestamp is primitive, we clone it.
-        let index = self.helper.indices[self.helper.num_primary_key_column].unwrap();
-        api::helper::pb_value_to_value_ref(
-            &self.row.values[index],
-            self.schema[index].datatype_extension.as_ref(),
-        )
+        let ts = self.helper.indices[self.helper.num_primary_key_column].unwrap();
+        decode_validated_value(&self.row.values[ts.index], &self.schema[ts.index])
     }
 
     /// Get number of primary key columns.
@@ -200,6 +217,29 @@ impl KeyValue<'_> {
     }
 }
 
+/// Decodes a value of rows that mito2 already validated: `WriteRequest::new` converts every column
+/// type, which checks its type extension, and decodes every list and struct value once, whatever
+/// the primary key encoding. WAL replay gives each decoded column of entries written by older
+/// releases the region column's type, and decodes their list and struct values once. Mutations
+/// built from a bulk part (`BulkPart::to_mutation`) take each column type, with its extension, from
+/// the region and each value from an array of that type.
+fn decode_validated_value<'a>(value: &'a api::v1::Value, column: &'a ColumnSchema) -> ValueRef<'a> {
+    api::helper::pb_value_to_value_ref(value, column.datatype_extension.as_ref()).expect(
+        "values are validated by WriteRequest::new or WAL replay, or come from a region-typed bulk part",
+    )
+}
+
+/// Where a column is in the rows and how [KeyValue] decodes it.
+#[derive(Debug, Clone, Copy)]
+struct ColumnIndex {
+    /// Index in the schema and in the values of the rows.
+    index: usize,
+    /// Whether this is a field column with the JSON2 v2 layout. Its vector builders take the
+    /// types of the paths they store from the type hints of the column and from the buffered
+    /// values, and never read the type of a whole value.
+    is_json2_v2: bool,
+}
+
 /// Helper to read rows in key, value order for sparse data.
 #[derive(Debug)]
 struct SparseReadRowHelper {
@@ -207,7 +247,7 @@ struct SparseReadRowHelper {
     ///
     /// `indices[..num_primary_key_column]` are primary key columns, `indices[num_primary_key_column]`
     /// is the timestamp column and remainings are field columns.
-    indices: Vec<Option<usize>>,
+    indices: Vec<Option<ColumnIndex>>,
     /// Number of primary key columns.
     num_primary_key_column: usize,
 }
@@ -222,87 +262,129 @@ impl SparseReadRowHelper {
         rows: &Rows,
         primary_key_encoding: PrimaryKeyEncoding,
     ) -> SparseReadRowHelper {
-        if primary_key_encoding == PrimaryKeyEncoding::Sparse {
-            // Optimized case: when schema has exactly 3 columns (primary key, timestamp, and one field),
-            // we can directly use their indices in order without building an explicit mapping.
-            // The column order is: encoded primary key, timestamp, and field.
-            if rows.schema.len() == 3 {
-                let indices = rows
-                    .schema
-                    .iter()
-                    .enumerate()
-                    .map(|(index, _)| Some(index))
-                    .collect();
-                return SparseReadRowHelper {
-                    indices,
-                    num_primary_key_column: 1,
-                };
-            };
-
-            let mut indices = Vec::with_capacity(rows.schema.len());
-            let name_to_index: HashMap<_, _> = rows
-                .schema
-                .iter()
-                .enumerate()
-                .map(|(index, col)| (&col.column_name, index))
-                .collect();
-            indices.extend(
-                rows.schema[0..2]
-                    .iter()
-                    .enumerate()
-                    .map(|(index, _)| Some(index)),
-            );
-            // Iterate columns and find field columns.
-            for column in metadata.field_columns() {
-                // Get index in request for each field column.
-                let index = name_to_index.get(&column.column_schema.name);
-                indices.push(index.copied());
-            }
-            return SparseReadRowHelper {
-                indices,
-                num_primary_key_column: 1,
-            };
-        }
-        // Build a name to index mapping for rows.
-        let name_to_index: HashMap<_, _> = rows
-            .schema
-            .iter()
+        let order = read_order(metadata, rows, primary_key_encoding);
+        let num_primary_key_column = order.num_primary_key_column;
+        let indices = order
+            .columns
+            .into_iter()
             .enumerate()
-            .map(|(index, col)| (&col.column_name, index))
+            .map(|(position, (index, column))| {
+                Some(ColumnIndex {
+                    index: index?,
+                    is_json2_v2: position > num_primary_key_column
+                        && column.is_some_and(|c| c.column_schema.json2_v2_extension().is_some()),
+                })
+            })
             .collect();
-        let mut indices = Vec::with_capacity(metadata.column_metadatas.len());
-
-        // Get primary key indices.
-        for pk_column_id in &metadata.primary_key {
-            // Safety: Id comes from primary key.
-            let column = metadata.column_by_id(*pk_column_id).unwrap();
-            let index = name_to_index.get(&column.column_schema.name);
-            indices.push(index.copied());
-        }
-        // Get timestamp index.
-        // Safety: time index must exist
-        let ts_index = name_to_index
-            .get(&metadata.time_index_column().column_schema.name)
-            .unwrap();
-        indices.push(Some(*ts_index));
-
-        // Iterate columns and find field columns.
-        for column in metadata.field_columns() {
-            // Get index in request for each field column.
-            let index = name_to_index.get(&column.column_schema.name);
-            indices.push(index.copied());
-        }
-
         SparseReadRowHelper {
             indices,
-            num_primary_key_column: metadata.primary_key.len(),
+            num_primary_key_column,
         }
     }
 }
 
+/// The order in which [KeyValue] reads the columns of `rows`.
+struct ReadOrder<'a> {
+    /// Index in `rows.schema` (if supplied) and region column (`None` for the encoded primary key
+    /// of sparse rows) of each primary key column, then the timestamp, then each field column.
+    columns: Vec<(Option<usize>, Option<&'a ColumnMetadata>)>,
+    /// Number of primary key columns.
+    num_primary_key_column: usize,
+}
+
+/// Returns the order in which [KeyValue] reads the columns of `rows` for a region.
+///
+/// # Panics
+/// Time index column must exist.
+fn read_order<'a>(
+    metadata: &'a RegionMetadata,
+    rows: &Rows,
+    primary_key_encoding: PrimaryKeyEncoding,
+) -> ReadOrder<'a> {
+    let time_index = metadata.time_index_column();
+    if primary_key_encoding == PrimaryKeyEncoding::Sparse {
+        // A sparse row contains the encoded key, timestamp, and any supplied fields.
+        // Use positional indices only when the region also has a single field.
+        if rows.schema.len() == 3
+            && metadata.column_metadatas.len() == metadata.primary_key.len() + 2
+        {
+            // Safety: the region has exactly one field column.
+            let field = metadata.field_columns().next().unwrap();
+            return ReadOrder {
+                columns: vec![
+                    (Some(0), None),
+                    (Some(1), Some(time_index)),
+                    (Some(2), Some(field)),
+                ],
+                num_primary_key_column: 1,
+            };
+        }
+
+        let name_to_index = name_to_index(rows);
+        let mut columns = Vec::with_capacity(metadata.field_columns().count() + 2);
+        columns.push((Some(0), None));
+        columns.push((Some(1), Some(time_index)));
+        // Get index in request for each field column.
+        columns.extend(metadata.field_columns().map(|column| {
+            (
+                name_to_index.get(&column.column_schema.name).copied(),
+                Some(column),
+            )
+        }));
+        return ReadOrder {
+            columns,
+            num_primary_key_column: 1,
+        };
+    }
+
+    let name_to_index = name_to_index(rows);
+    let mut columns = Vec::with_capacity(metadata.column_metadatas.len());
+    // Get primary key indices.
+    columns.extend(metadata.primary_key_columns().map(|column| {
+        (
+            name_to_index.get(&column.column_schema.name).copied(),
+            Some(column),
+        )
+    }));
+    // Get timestamp index.
+    // Safety: time index must exist
+    let ts_index = name_to_index.get(&time_index.column_schema.name).unwrap();
+    columns.push((Some(*ts_index), Some(time_index)));
+    // Get index in request for each field column.
+    columns.extend(metadata.field_columns().map(|column| {
+        (
+            name_to_index.get(&column.column_schema.name).copied(),
+            Some(column),
+        )
+    }));
+
+    ReadOrder {
+        columns,
+        num_primary_key_column: metadata.primary_key.len(),
+    }
+}
+
+fn name_to_index(rows: &Rows) -> HashMap<&String, usize> {
+    rows.schema
+        .iter()
+        .enumerate()
+        .map(|(index, col)| (&col.column_name, index))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use api::v1::{self, ColumnDataType, SemanticType};
+    use std::sync::Arc;
+
+    use api::v1::json_object::Entry;
+    use api::v1::{
+        self, ColumnDataType, JsonList, JsonObject, JsonValue, SemanticType, json_value,
+    };
+    use datatypes::extension::json::{Json2ExtensionType, JsonMetadata};
+    use datatypes::json::JsonSettings;
+    use datatypes::types::json_type::JsonNativeType;
+    use store_api::metadata::RegionMetadataBuilder;
+    use store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
 
     use super::*;
     use crate::test_util::{TestRegionMetadataBuilder, i64_value};
@@ -452,6 +534,134 @@ mod tests {
         // ts: 2,
         // fields: [v0=1, v1=4]
         check_key_values(&kvs, 3, &[Some(0), Some(3)], 2, &[Some(1), Some(4)]);
+    }
+
+    #[test]
+    fn test_json2_v2_fields_skip_type_inference() {
+        let json = |value| JsonValue { value: Some(value) };
+        let array = |items| json(json_value::Value::Array(JsonList { items }));
+        let object = |entries: Vec<(&str, Option<JsonValue>)>| {
+            let entries = entries
+                .into_iter()
+                .map(|(key, value)| Entry {
+                    key: key.to_string(),
+                    value,
+                })
+                .collect();
+            json(json_value::Value::Object(JsonObject { entries }))
+        };
+        let payloads = [
+            object(vec![
+                ("a", Some(json(json_value::Value::Int(1)))),
+                // The last duplicate wins.
+                ("a", Some(json(json_value::Value::Str("last".to_string())))),
+                ("missing", None),
+                (
+                    "b",
+                    Some(array(vec![
+                        JsonValue::default(),
+                        json(json_value::Value::Int(i64::MIN)),
+                        json(json_value::Value::Uint(u64::MAX)),
+                        json(json_value::Value::Float(-2.0)),
+                        json(json_value::Value::Boolean(true)),
+                        json(json_value::Value::Variant(vec![1, 2, 3])),
+                    ])),
+                ),
+            ]),
+            object(vec![("nested", Some(object(vec![("missing", None)])))]),
+            object(vec![]),
+        ]
+        .map(|payload| v1::Value {
+            value_data: Some(ValueData::JsonValue(payload)),
+        });
+
+        let explicit_only = JsonSettings::try_new(vec![], Some(0)).unwrap();
+        let layouts = [
+            (JsonMetadata::new(JsonSettings::new_v2()), false),
+            (JsonMetadata::new(explicit_only), false),
+            (JsonMetadata::new_v1(JsonSettings::default()), true),
+        ];
+        // Every field reads each payload once, and the fields of a row hold different payloads.
+        let payload_index_of =
+            |row_index: usize, field: usize| (row_index + field) % payloads.len();
+        let sparse = Some(v1::WriteHint {
+            primary_key_encoding: v1::PrimaryKeyEncoding::Sparse.into(),
+        });
+        for (layouts, column_names, write_hint) in [
+            (&layouts[..], &["v2", "v0", TS_NAME, "v1"][..], None),
+            // The fields of a sparse row are found by name.
+            (
+                &layouts[..],
+                &[PRIMARY_KEY_COLUMN_NAME, TS_NAME, "v2", "v0", "v1"][..],
+                sparse,
+            ),
+            // The only field of the region is found by position.
+            (
+                &layouts[..1],
+                &[PRIMARY_KEY_COLUMN_NAME, TS_NAME, "v0"][..],
+                sparse,
+            ),
+        ] {
+            let mut region = new_region_metadata(0, layouts.len());
+            for (column, (json_metadata, _)) in region.column_metadatas[1..].iter_mut().zip(layouts)
+            {
+                let schema = &mut column.column_schema;
+                schema.data_type = ConcreteDataType::json2(JsonNativeType::object());
+                schema
+                    .with_extension_type(&Json2ExtensionType::new(Arc::new(json_metadata.clone())));
+            }
+            let region = RegionMetadataBuilder::from_existing(region)
+                .build()
+                .unwrap();
+
+            let mut mutation = new_mutation(column_names, payloads.len());
+            mutation.write_hint = write_hint;
+            let rows = mutation.rows.as_mut().unwrap();
+            for field in 0..layouts.len() {
+                let name = format!("v{field}");
+                let index = column_names.iter().position(|n| *n == name).unwrap();
+                rows.schema[index].datatype = ColumnDataType::Json as i32;
+                for (row_index, row) in rows.rows.iter_mut().enumerate() {
+                    row.values[index] = payloads[payload_index_of(row_index, field)].clone();
+                }
+            }
+
+            let kvs = KeyValues::new(&region, mutation).unwrap();
+            for (row_index, kv) in kvs.iter().enumerate() {
+                let fields: Vec<_> = kv.fields().collect();
+                assert_eq!(layouts.len(), fields.len());
+                for (field, (value, (_, infers_type))) in fields.iter().zip(layouts).enumerate() {
+                    let payload_index = payload_index_of(row_index, field);
+                    let typed =
+                        api::helper::pb_value_to_value_ref(&payloads[payload_index], None).unwrap();
+                    assert_eq!(typed, *value);
+                    // Only the decoder that infers the type gives an object without entries the
+                    // null type. The first payload has no such object.
+                    assert_eq!(
+                        *infers_type || payload_index == 0,
+                        typed.data_type() == value.data_type(),
+                        "{column_names:?}, field {field}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_sparse_encoded_row_with_one_supplied_field() {
+        for (num_fields, field, expected) in [
+            (1, "v0", &[Some(2)][..]),
+            (2, "v0", &[Some(2), None][..]),
+            (2, "v1", &[None, Some(2)][..]),
+        ] {
+            let meta = new_region_metadata(2, num_fields);
+            let mut mutation = new_mutation(&[PRIMARY_KEY_COLUMN_NAME, TS_NAME, field], 1);
+            mutation.write_hint = Some(v1::WriteHint {
+                primary_key_encoding: v1::PrimaryKeyEncoding::Sparse.into(),
+            });
+            let kvs = KeyValues::new(&meta, mutation).unwrap();
+            check_key_values(&kvs, 1, &[Some(0)], 1, expected);
+        }
     }
 
     #[test]

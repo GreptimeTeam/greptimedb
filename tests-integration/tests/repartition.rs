@@ -12,32 +12,70 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use client::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME};
+use client::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, OutputData};
 use common_error::root_source;
 use common_event_recorder::{PersistentEventContext, TriggerReason};
-use common_meta::key::table_name::TableNameKey;
-use common_procedure::{ProcedureContext, ProcedureWithId, watcher};
+use common_meta::key::table_route::PhysicalTableRouteValue;
+use common_procedure::{ProcedureContext, ProcedureId, ProcedureWithId, watcher};
 use common_query::Output;
 use common_telemetry::info;
 use common_test_util::recordbatch::check_output_stream;
 use common_test_util::temp_dir::{TempDir, create_temp_dir};
 use common_wal::config::DatanodeWalConfig;
+use datatypes::arrow::array::{Array, AsArray};
+use datatypes::value::Value;
 use frontend::instance::Instance;
+use frontend::service_config::BatcherOptions;
 use meta_srv::gc::{self, BatchGcProcedure, GcSchedulerOptions, GcTickerRef};
 use meta_srv::metasrv::Metasrv;
 use mito2::gc::GcConfig;
+use partition::expr::{PartitionExpr, RestrictedOp};
+use partition::function::IcebergHash;
 use servers::error::Result as ServerResult;
 use servers::query_handler::sql::SqlQueryHandler;
-use session::context::{QueryContext, QueryContextRef};
+use session::Session;
+use session::context::{Channel, QueryContext, QueryContextRef};
+use sqlx::Row;
 use store_api::codec::PrimaryKeyEncoding;
-use store_api::storage::{RegionId, TableId};
+use store_api::metric_engine_consts::{
+    DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME, METRIC_DATA_REGION_GROUP,
+};
+use store_api::region_engine::RegionEngine;
+use store_api::storage::RegionId;
+use tests_integration::cluster::partition::{
+    assert_partition_expression, check_partition_column_change, create_on_columns_test_table,
+    query_partitions_sql, repartition_on_columns_sql, split_on_columns_sql,
+};
 use tests_integration::cluster::{GreptimeDbCluster, GreptimeDbClusterBuilder};
-use tests_integration::test_util::{StorageType, get_test_store_config};
+use tests_integration::test_util::{
+    StorageType, execute_sql, get_table_id, get_test_store_config,
+    setup_mysql_server_for_frontend_instance, setup_pg_server_for_frontend_instance,
+};
 use tokio::sync::oneshot;
+
+/// Each partition/format combination uses its own cluster and test timeout.
+#[macro_export]
+macro_rules! table_id_partition_tests {
+    ($service:ident, $(($name:ident, $mixed:expr, $hashed:expr, $flat:expr, $encoding:ident)),+ $(,)?) => {
+        $(
+            #[tokio::test(flavor = "multi_thread")]
+            async fn $name() {
+                let store_type = tests_integration::test_util::StorageType::$service;
+                if store_type.test_on() {
+                    common_telemetry::init_default_ut_logging();
+                    $crate::repartition::test_partition_unpartitioned_metric_by_table_id(
+                        store_type, $mixed, $hashed, $flat,
+                        store_api::codec::PrimaryKeyEncoding::$encoding,
+                    ).await;
+                }
+            }
+        )+
+    };
+}
 
 #[macro_export]
 macro_rules! repartition_tests {
@@ -104,6 +142,14 @@ macro_rules! repartition_tests {
                         }
                     }
 
+                    $crate::table_id_partition_tests! { $service,
+                        (test_partition_unpartitioned_metric_by_table_id_primary_key_sparse, false, false, false, Sparse),
+                        (test_partition_unpartitioned_metric_by_table_id_and_host_primary_key_sparse, true, false, false, Sparse),
+                        (test_partition_unpartitioned_metric_by_table_id_hash_primary_key_sparse, false, true, false, Sparse),
+                        (test_partition_unpartitioned_metric_by_table_id_hash_and_host_flat_dense, true, true, true, Dense),
+                        (test_partition_unpartitioned_metric_by_table_id_hash_and_host_primary_key_sparse, true, true, false, Sparse),
+                    }
+
                     #[tokio::test(flavor = "multi_thread")]
                     async fn [< test_repartition_metric_flat_sparse >]() {
                         let store_type = tests_integration::test_util::StorageType::$service;
@@ -147,6 +193,626 @@ macro_rules! repartition_tests {
             }
         )*
     };
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_repartition_procedure_id_session() {
+    let (cluster, _home_guard) = repartition_cluster("repartition_procedure_id_session").await;
+    let instance = cluster.fe_instance();
+    let session = Session::new(None, Channel::Postgres, Default::default(), 0);
+    let query_ctx = session.new_query_context();
+    run_sql(
+        instance,
+        r#"CREATE TABLE repartition_session_test ("id" INT PRIMARY KEY, ts TIMESTAMP TIME INDEX)
+           PARTITION ON COLUMNS ("id") ("id" < 10, "id" >= 10)"#,
+        session.new_query_context(),
+    )
+    .await
+    .unwrap();
+    query_ctx.set_last_procedure_id("previous-id".to_string());
+    let sql = r#"ALTER TABLE repartition_session_test REPARTITION ("id" < 10)
+                 INTO ("id" < 5, "id" >= 5 AND "id" < 10) WITH (wait=false)"#;
+    let OutputData::RecordBatches(batches) = run_sql(instance, sql, session.new_query_context())
+        .await
+        .unwrap()
+        .data
+    else {
+        panic!("expected Procedure ID result");
+    };
+    let batch = batches.iter().next().unwrap();
+    let id = batch
+        .column_by_name("Procedure ID")
+        .unwrap()
+        .as_string::<i32>()
+        .value(0);
+    assert_eq!(query_ctx.last_procedure_id().as_deref(), Some(id));
+    let mut watcher = cluster
+        .metasrv
+        .procedure_manager()
+        .procedure_watcher(ProcedureId::parse_str(id).unwrap())
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(60), watcher::wait(&mut watcher))
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+/// A repartition must not build a partition rule that `CREATE TABLE` refuses: for a table that
+/// deduplicates, the target partition columns have to come from the primary key or the time index.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_repartition_rejects_partition_columns_outside_the_dedup_key() {
+    common_telemetry::init_default_ut_logging();
+    let (cluster, _home_guard) = repartition_cluster("repartition_dedup_key_check").await;
+    let instance = cluster.fe_instance();
+    let ctx = QueryContext::arc();
+
+    for sql in [
+        "CREATE TABLE repart_dedup_plain (device_id INT, city STRING, ts TIMESTAMP TIME INDEX, \
+         val DOUBLE, PRIMARY KEY(device_id))",
+        "CREATE TABLE repart_dedup_range (device_id INT, city STRING, ts TIMESTAMP TIME INDEX, \
+         val DOUBLE, PRIMARY KEY(device_id)) \
+         PARTITION ON COLUMNS (device_id) (device_id < 10, device_id >= 10)",
+        "CREATE TABLE repart_keeps_duplicates (device_id INT, city STRING, \
+         ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY(device_id)) \
+         WITH (append_mode = 'true')",
+    ] {
+        run_sql(instance, sql, ctx.clone())
+            .await
+            .unwrap_or_else(|err| panic!("failed to run `{sql}`: {err:?}"));
+    }
+
+    // Partitioning an existing table on a value column is refused.
+    let err = run_sql(
+        instance,
+        "ALTER TABLE repart_dedup_plain PARTITION ON COLUMNS (val) (val < 0, val >= 0)",
+        ctx.clone(),
+    )
+    .await
+    .unwrap_err();
+    let root = root_source(&err).unwrap_or(&err);
+    assert!(
+        root.to_string()
+            .contains("Invalid partition columns for table 'repart_dedup_plain'"),
+        "{root}"
+    );
+
+    // Repartitioning onto a value column is refused as well, and the original rule survives.
+    let err = run_sql(
+        instance,
+        "ALTER TABLE repart_dedup_range \
+         REPARTITION (device_id >= 10) ON COLUMNS (val) INTO (val < 0, val >= 0)",
+        ctx.clone(),
+    )
+    .await
+    .unwrap_err();
+    let root = root_source(&err).unwrap_or(&err);
+    assert!(
+        root.to_string()
+            .contains("Invalid partition columns for table 'repart_dedup_range'"),
+        "{root}"
+    );
+    let expressions = partition_expressions_of(instance, "repart_dedup_range", ctx.clone()).await;
+    assert_eq!(expressions.len(), 2, "{expressions:?}");
+    assert!(
+        expressions.iter().all(|expr| !expr.contains("val")),
+        "a refused repartition must keep the original rule: {expressions:?}"
+    );
+
+    // The refused `PARTITION ON COLUMNS` left the table unpartitioned: partitioning it on a key
+    // column only works while the table has no partition rule.
+    run_sql(
+        instance,
+        "ALTER TABLE repart_dedup_plain PARTITION ON COLUMNS (device_id) \
+         (device_id < 10, device_id >= 10)",
+        ctx.clone(),
+    )
+    .await
+    .unwrap();
+
+    // Key columns and the time index stay legal targets.
+    run_sql(
+        instance,
+        "ALTER TABLE repart_dedup_range \
+         REPARTITION (device_id >= 10) ON COLUMNS (device_id, ts) \
+         INTO (device_id >= 10 AND ts < '2024-01-01 00:00:00', \
+               device_id >= 10 AND ts >= '2024-01-01 00:00:00')",
+        ctx.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        partition_expressions_of(instance, "repart_dedup_range", ctx.clone())
+            .await
+            .len(),
+        3
+    );
+
+    // A table that keeps duplicate rows may be partitioned on any column.
+    run_sql(
+        instance,
+        "ALTER TABLE repart_keeps_duplicates PARTITION ON COLUMNS (val) (val < 0, val >= 0)",
+        ctx.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        partition_expressions_of(instance, "repart_keeps_duplicates", ctx.clone())
+            .await
+            .len(),
+        2
+    );
+}
+
+/// Returns the partition expressions `information_schema.partitions` reports for `table_name`.
+async fn partition_expressions_of(
+    instance: &Arc<Instance>,
+    table_name: &str,
+    ctx: QueryContextRef,
+) -> Vec<String> {
+    let output = run_sql(
+        instance,
+        &format!(
+            "SELECT partition_expression FROM information_schema.partitions \
+             WHERE table_name = '{table_name}' ORDER BY partition_ordinal_position"
+        ),
+        ctx,
+    )
+    .await
+    .unwrap();
+    let batches = match output.data {
+        OutputData::Stream(stream) => common_recordbatch::util::collect_batches(stream)
+            .await
+            .unwrap(),
+        OutputData::RecordBatches(batches) => batches,
+        _ => panic!("unexpected output data for {table_name}"),
+    };
+
+    let mut expressions = Vec::new();
+    for batch in batches.iter() {
+        let column = batch
+            .column_by_name("partition_expression")
+            .expect("partition_expression column");
+        let column = column.as_string::<i32>();
+        for index in 0..column.len() {
+            if column.is_valid(index) {
+                expressions.push(column.value(index).to_string());
+            }
+        }
+    }
+    expressions
+}
+
+fn metric_written_bytes(
+    cluster: &GreptimeDbCluster,
+    physical_route: &PhysicalTableRouteValue,
+) -> BTreeMap<RegionId, u64> {
+    physical_route
+        .region_routes
+        .iter()
+        .map(|route| {
+            let datanode = &cluster.datanode_instances[&route.leader_peer.as_ref().unwrap().id];
+            let data_region = RegionId::with_group_and_seq(
+                route.region.id.table_id(),
+                METRIC_DATA_REGION_GROUP,
+                route.region.id.region_sequence(),
+            );
+            let stats = datanode
+                .region_server()
+                .mito_engine()
+                .unwrap()
+                .get_region_statistic(data_region)
+                .unwrap();
+            (route.region.id, stats.written_bytes)
+        })
+        .collect::<BTreeMap<_, _>>()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_parquet_partition_keys_before_first_logical_table() {
+    let (cluster, _home) = repartition_cluster("parquet_partition_keys").await;
+    let instance = cluster.fe_instance();
+
+    for (name, keys, tag) in [
+        ("by_id", "__table_id", ""),
+        (
+            "by_id_tsid",
+            if cfg!(feature = "enterprise") {
+                "__table_id, __tsid"
+            } else {
+                "__table_id"
+            },
+            ", host STRING NOT NULL PRIMARY KEY",
+        ),
+    ] {
+        let physical = format!("{name}_phy");
+        let create = format!(
+            "CREATE TABLE {physical} (ts TIMESTAMP TIME INDEX, val DOUBLE{tag})
+             ENGINE=metric WITH (physical_metric_table='true', metric_table_partitions='1')"
+        );
+        execute_sql(instance, &create).await;
+
+        let id = get_table_id(&cluster.metasrv, &physical).await;
+        let manager = cluster.metasrv.table_metadata_manager();
+        let info = manager.table_info_manager().get(id).await.unwrap().unwrap();
+        let schema = &info.table_info.meta.schema;
+        if !tag.is_empty() {
+            assert!(!schema.column_schema_by_name("host").unwrap().is_nullable());
+        }
+        assert!(
+            schema
+                .column_schema_by_name(DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
+                .unwrap()
+                .is_skipping_indexed()
+        );
+
+        for sql in [
+            format!(
+                "ALTER TABLE {physical} PARTITION ON COLUMNS ({keys})
+                 (__table_id < 10000, __table_id >= 10000)"
+            ),
+            METRIC_LOGICAL.replace("{t}", name),
+            METRIC_ROWS.replace("{t}", name),
+        ] {
+            execute_sql(instance, &sql).await;
+        }
+
+        assert_partition_expression(instance, &physical, keys).await;
+        let rows = query_output(instance, &format!("SELECT host FROM {name} ORDER BY host")).await;
+        assert_eq!(
+            rows,
+            "+--------+\n| host   |\n+--------+\n| a_host |\n| b_host |\n| n_host |\n| z_host |\n+--------+"
+        );
+    }
+
+    execute_sql(instance, &METRIC_PHYSICAL.replace("{t}", "by_tsid")).await;
+    let split_by_tsid = "ALTER TABLE by_tsid_phy PARTITION ON COLUMNS (__table_id, __tsid) (
+            __table_id < 100,
+            __table_id >= 100 AND __tsid < 500,
+            __table_id >= 100 AND __tsid >= 500
+        )";
+    if !cfg!(feature = "enterprise") {
+        assert_tsid_split_rejected(instance, split_by_tsid).await;
+        return;
+    }
+    execute_sql(instance, split_by_tsid).await;
+    let partitions = query_output(instance, &query_partitions_sql("by_tsid_phy")).await;
+    assert!(
+        partitions.contains("__table_id >= 100 AND __tsid < 500"),
+        "{partitions}"
+    );
+    assert!(
+        partitions.contains("__table_id >= 100 AND __tsid >= 500"),
+        "{partitions}"
+    );
+}
+
+async fn assert_tsid_split_rejected(instance: &Arc<Instance>, sql: &str) {
+    let err = run_sql(instance, sql, QueryContext::arc())
+        .await
+        .unwrap_err();
+    let root = root_source(&err).unwrap_or(&err);
+    assert!(
+        root.to_string().contains("requires GreptimeDB Enterprise"),
+        "{root}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_narthex_partition_keys_before_first_logical_table() {
+    let (cluster, _home) = repartition_cluster("narthex_partition_keys").await;
+    let instance = cluster.fe_instance();
+    let ctx = QueryContext::arc();
+    run_sql(
+        instance,
+        "CREATE TABLE phy (ts TIMESTAMP TIME INDEX, val DOUBLE)
+        ENGINE=metric WITH (physical_metric_table='true', sst_format='narthex', metric_table_partitions='1')",
+        ctx.clone(),
+    )
+    .await
+    .unwrap();
+    let id = get_table_id(&cluster.metasrv, "phy").await;
+    let manager = cluster.metasrv.table_metadata_manager();
+    let keys = [
+        DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
+        DATA_SCHEMA_TSID_COLUMN_NAME,
+    ];
+    let mut initial = None;
+    let steps = [
+        (1, &keys[..0], None),
+        (
+            2,
+            &keys[..1],
+            Some(
+                "ALTER TABLE phy PARTITION ON COLUMNS (__table_id)
+                  (__table_id < 100, __table_id >= 100)",
+            ),
+        ),
+        (
+            3,
+            &keys[..],
+            Some(
+                "ALTER TABLE phy SPLIT PARTITION (__table_id >= 100)
+                  ON COLUMNS (__table_id, __tsid) INTO (
+                      __table_id >= 100 AND __tsid < 500,
+                      __table_id >= 100 AND __tsid >= 500)",
+            ),
+        ),
+    ];
+    for (count, partition_keys, ddl) in steps {
+        if let Some(sql) = ddl {
+            if count == 3 && !cfg!(feature = "enterprise") {
+                assert_tsid_split_rejected(instance, sql).await;
+                break;
+            }
+            run_sql(instance, sql, ctx.clone()).await.unwrap();
+        }
+        let info = manager.table_info_manager().get(id).await.unwrap().unwrap();
+        let meta = &info.table_info.meta;
+        assert_eq!(
+            meta.partition_column_names()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            partition_keys
+        );
+        let catalog = keys.map(|key| meta.schema.column_schema_by_name(key).unwrap().clone());
+        let index = catalog[0].skipping_index_options().unwrap().unwrap();
+        assert_eq!(
+            index.index_type,
+            datatypes::schema::SkippingIndexType::BloomFilter
+        );
+        let expected = initial.get_or_insert_with(|| catalog.clone());
+        assert_eq!(&catalog, expected);
+        let (_, route) = manager
+            .table_route_manager()
+            .get_physical_table_route(id)
+            .await
+            .unwrap();
+        assert_eq!(route.region_routes.len(), count);
+        for region in route.region_routes {
+            let leader = &cluster.datanode_instances[&region.leader_peer.unwrap().id];
+            let data_id = RegionId::with_group_and_seq(
+                id,
+                METRIC_DATA_REGION_GROUP,
+                region.region.id.region_sequence(),
+            );
+            let metadata = leader
+                .region_server()
+                .mito_engine()
+                .unwrap()
+                .get_metadata(data_id)
+                .await
+                .unwrap();
+            let actual = keys.map(|key| &metadata.column_by_name(key).unwrap().column_schema);
+            assert_eq!(actual, catalog.each_ref(), "region {data_id}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_narthex_rejects_explicit_partition_columns() {
+    let (cluster, _home) = repartition_cluster("narthex_explicit_partition").await;
+    let err = run_sql(
+        cluster.fe_instance(),
+        "CREATE TABLE phy (ts TIMESTAMP TIME INDEX, host STRING PRIMARY KEY, val DOUBLE)
+         PARTITION ON COLUMNS (host) (host < 'm', host >= 'm')
+         ENGINE=metric WITH (physical_metric_table='true', sst_format='narthex')",
+        QueryContext::arc(),
+    )
+    .await
+    .unwrap_err();
+    let root = root_source(&err).unwrap_or(&err);
+    assert!(
+        root.to_string()
+            .contains("Narthex does not support explicit partition columns"),
+        "{root}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_metric_table_partitions() {
+    let (cluster, _home) = repartition_cluster("metric_table_partitions").await;
+    let instance = cluster.fe_instance();
+    let ctx = QueryContext::arc();
+    let create = "CREATE TABLE hash_phy (ts TIMESTAMP TIME INDEX, val DOUBLE)
+        ENGINE=metric WITH (physical_metric_table='true', metric_table_partitions='3')";
+    run_sql(instance, create, ctx.clone()).await.unwrap();
+    let id = get_table_id(&cluster.metasrv, "hash_phy").await;
+    let info = cluster
+        .metasrv
+        .table_metadata_manager()
+        .table_info_manager()
+        .get(id)
+        .await
+        .unwrap()
+        .unwrap();
+    let meta = &info.table_info.meta;
+    assert_eq!(
+        meta.partition_column_names()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["__table_id", "__tsid"]
+    );
+    assert!(
+        !meta
+            .options
+            .extra_options
+            .contains_key("metric_table_partitions")
+    );
+    assert_eq!(
+        meta.column_ids,
+        vec![
+            0,
+            1,
+            store_api::storage::consts::ReservedColumnId::table_id(),
+            store_api::storage::consts::ReservedColumnId::tsid()
+        ]
+    );
+    assert!(
+        meta.schema
+            .column_schema_by_name(DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
+            .unwrap()
+            .is_skipping_indexed()
+    );
+    let rules = |name: &str| {
+        format!(
+            "SELECT partition_description FROM information_schema.partitions
+         WHERE table_name = '{name}' ORDER BY partition_ordinal_position"
+        )
+    };
+    let original = query_output(instance, &rules("hash_phy")).await;
+    assert_eq!(
+        original
+            .lines()
+            .filter(|line| line.contains("iceberg_hash"))
+            .count(),
+        3
+    );
+
+    let show = run_sql(instance, "SHOW CREATE TABLE hash_phy", ctx.clone())
+        .await
+        .unwrap();
+    let OutputData::RecordBatches(batches) = show.data else {
+        panic!("missing SHOW CREATE output")
+    };
+    let ddl = batches
+        .iter()
+        .next()
+        .unwrap()
+        .column(1)
+        .as_string::<i32>()
+        .value(0);
+    assert!(
+        ddl.contains("metric_table_partitions") && !ddl.contains("__table_id"),
+        "{ddl}"
+    );
+    for (name, sql) in [
+        ("hash_replay", ddl.replace("hash_phy", "hash_replay")),
+        (
+            "hash_copy",
+            "CREATE TABLE hash_copy LIKE hash_phy".to_string(),
+        ),
+    ] {
+        run_sql(instance, &sql, ctx.clone()).await.unwrap();
+        assert_eq!(query_output(instance, &rules(name)).await, original);
+    }
+    for sql in [
+        "ALTER TABLE hash_phy SET 'metric_table_partitions' = '8'",
+        "CREATE TABLE invalid_logical (ts TIMESTAMP TIME INDEX, val DOUBLE)
+         ENGINE=metric WITH (on_physical_table='hash_phy', metric_table_partitions='2')",
+    ] {
+        let err = run_sql(instance, sql, ctx.clone()).await.unwrap_err();
+        let root = root_source(&err).unwrap_or(&err);
+        assert!(
+            root.to_string().contains("metric_table_partitions"),
+            "{root}"
+        );
+    }
+    let (_, route) = cluster
+        .metasrv
+        .table_metadata_manager()
+        .table_route_manager()
+        .get_physical_table_route(id)
+        .await
+        .unwrap();
+    let (rule, _) = instance
+        .partition_manager()
+        .find_table_partition_rule(&info.table_info)
+        .await
+        .unwrap();
+
+    // Consecutive logical table IDs can hash to the same region.
+    let mut tables = BTreeMap::new();
+    for i in 0..16 {
+        let name = format!("load_{i}");
+        run_sql(
+            instance,
+            &format!(
+                "CREATE TABLE {name} (host STRING PRIMARY KEY, ts TIMESTAMP TIME INDEX, val DOUBLE)
+            ENGINE=metric WITH (on_physical_table='hash_phy')"
+            ),
+            ctx.clone(),
+        )
+        .await
+        .unwrap();
+        let logical_id = get_table_id(&cluster.metasrv, &name).await;
+        let region = rule
+            .find_region(&[Value::UInt32(logical_id), Value::UInt64(0)])
+            .unwrap();
+        tables.insert(RegionId::new(id, region), name);
+        if tables.len() == 2 {
+            break;
+        }
+    }
+    assert_eq!(tables.len(), 2, "expected two distinct hash partitions");
+
+    for (expected, name) in &tables {
+        let before = metric_written_bytes(&cluster, &route);
+        run_sql(
+            instance,
+            &format!("INSERT INTO {name} VALUES ('a', 1000, 42), ('b', 2000, 43)"),
+            ctx.clone(),
+        )
+        .await
+        .unwrap();
+        let written = metric_written_bytes(&cluster, &route)
+            .into_iter()
+            .filter_map(|(region, bytes)| (bytes > before[&region]).then_some(region))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            written,
+            [*expected],
+            "unexpected write destination for {name}"
+        );
+    }
+    run_sql(instance, "ADMIN flush_table('hash_phy')", ctx.clone())
+        .await
+        .unwrap();
+    for name in tables.values() {
+        let rows = query_output(instance, &format!("SELECT host FROM {name} ORDER BY ts")).await;
+        assert_eq!(
+            rows,
+            "+------+\n| host |\n+------+\n| a    |\n| b    |\n+------+"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_metric_table_partitions_like_after_split() {
+    let (cluster, _home) = repartition_cluster("metric_partitions_like").await;
+    let instance = cluster.fe_instance();
+    let ctx = QueryContext::arc();
+    for sql in [
+        "CREATE TABLE phy (ts TIMESTAMP TIME INDEX, val DOUBLE)
+         ENGINE=metric WITH (physical_metric_table='true', metric_table_partitions='2')",
+        "ALTER TABLE phy SPLIT PARTITION (iceberg_hash(__table_id) >= 0) INTO (
+            iceberg_hash(__table_id) >= 0 AND iceberg_hash(__table_id) < 123,
+            iceberg_hash(__table_id) >= 123
+         )",
+    ] {
+        run_sql(instance, sql, ctx.clone()).await.unwrap();
+    }
+
+    let ddl = query_output(instance, "SHOW CREATE TABLE phy").await;
+    assert!(!ddl.contains("metric_table_partitions"), "{ddl}");
+    assert!(ddl.contains("__table_id") && ddl.contains("123"), "{ddl}");
+    let err = run_sql(instance, "CREATE TABLE after_split LIKE phy", ctx.clone())
+        .await
+        .unwrap_err();
+    let root = root_source(&err).unwrap_or(&err);
+    assert!(
+        root.to_string().contains("Not supported: CREATE TABLE LIKE for physical metric tables with custom partitions on internal columns"),
+        "{root}"
+    );
+
+    // Visible tag partitions can still be copied through the ordinary LIKE path.
+    for sql in [
+        "CREATE TABLE tagged (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING PRIMARY KEY)
+         PARTITION ON COLUMNS (host) (host < 'm', host >= 'm')
+         ENGINE=metric WITH (physical_metric_table='true')",
+        "CREATE TABLE tagged_copy LIKE tagged",
+    ] {
+        run_sql(instance, sql, ctx.clone()).await.unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -247,7 +913,7 @@ async fn test_repartition_physical_metric_without_logical_table() {
 /// COUNT must use visible rows rather than the full row counts of shared SSTs.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_repartition_append_count_file() {
-    let (cluster, _home_guard) = append_count_cluster("repartition_append_count").await;
+    let (cluster, _home_guard) = repartition_cluster("repartition_append_count").await;
     let instance = cluster.fe_instance();
     let table = "count_repartition";
     prepare_append_count_table(instance, table, "").await;
@@ -265,7 +931,7 @@ async fn test_repartition_append_count_file() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_split_append_count_file() {
-    let (cluster, _home_guard) = append_count_cluster("split_append_count").await;
+    let (cluster, _home_guard) = repartition_cluster("split_append_count").await;
     let instance = cluster.fe_instance();
     let table = "count_split";
     prepare_append_count_table(
@@ -274,7 +940,8 @@ async fn test_split_append_count_file() {
         "PARTITION ON COLUMNS (device_id) (device_id < 50, device_id >= 50)",
     )
     .await;
-    assert_append_count(instance, table, 100, 2).await;
+    // The memtable bounds cannot prove that the partition predicate on device_id retains all rows.
+    assert_append_count(instance, table, 100, 0).await;
     flush_append_count_table(instance, table).await;
     assert_append_count(instance, table, 100, 2).await;
 
@@ -288,7 +955,7 @@ async fn test_split_append_count_file() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_repartition_append_count_memtable_file() {
-    let (cluster, home_guard) = append_count_cluster("repartition_append_count_memtable").await;
+    let (cluster, home_guard) = repartition_cluster("repartition_append_count_memtable").await;
     assert!(home_guard.path().is_dir());
     let instance = cluster.fe_instance();
     let table = "count_repartition_memtable";
@@ -305,7 +972,159 @@ async fn test_repartition_append_count_memtable_file() {
     assert!(home_guard.path().is_dir());
 }
 
-async fn append_count_cluster(name: &str) -> (GreptimeDbCluster, Arc<TempDir>) {
+#[rstest::rstest]
+#[case::metric(true)]
+#[case::mito(false)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_reconcile_split_preserves_column_order(#[case] metric: bool) {
+    use common_meta::reconciliation::ResolveStrategy;
+    use store_api::region_request::{AddColumn, AlterKind, RegionAlterRequest, RegionRequest};
+
+    let (cluster, _guard) = repartition_cluster("reconcile_split").await;
+    let fe = cluster.fe_instance();
+    let (source, new_id) = if metric {
+        execute_sql(
+            fe,
+            "CREATE TABLE phy (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING PRIMARY KEY)
+            PARTITION ON COLUMNS (host) (host < 'm', host >= 'm')
+            ENGINE=metric WITH (physical_metric_table='true')",
+        )
+        .await;
+        execute_sql(
+            fe,
+            "CREATE TABLE cpu (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING PRIMARY KEY)
+            ENGINE=metric WITH (on_physical_table='phy')",
+        )
+        .await;
+        ("host", 3)
+    } else {
+        execute_sql(fe, "CREATE TABLE phy (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING, rack STRING, PRIMARY KEY (rack, host))
+            PARTITION ON COLUMNS (host) (host < 'm', host >= 'm')
+            ENGINE=mito").await;
+        execute_sql(
+            fe,
+            "INSERT INTO phy VALUES (1,1,'a','west'), (2,2,'d','north'), (3,3,'z','east')",
+        )
+        .await;
+        ("val", 4)
+    };
+
+    let id = get_table_id(&cluster.metasrv, "phy").await;
+    let manager = cluster.metasrv.table_metadata_manager();
+    let routes = || async {
+        manager
+            .table_route_manager()
+            .get_physical_table_route(id)
+            .await
+            .unwrap()
+            .1
+            .region_routes
+    };
+    let engine = |node: u64| {
+        cluster.datanode_instances[&node]
+            .region_server()
+            .mito_engine()
+            .unwrap()
+    };
+    let initial = routes().await;
+    let region = &initial[1];
+    let leader = engine(region.leader_peer.as_ref().unwrap().id);
+    let metadata = leader.get_metadata(region.region.id).await.unwrap();
+
+    // Simulates an ALTER that reached only one physical region.
+    let mut column = metadata.column_by_name(source).unwrap().clone();
+    column.column_schema.name = "az".into();
+    column.column_id = new_id;
+    leader
+        .handle_request(
+            region.region.id,
+            RegionRequest::Alter(RegionAlterRequest {
+                kind: AlterKind::AddColumns {
+                    columns: vec![AddColumn {
+                        column_metadata: column,
+                        location: None,
+                    }],
+                },
+            }),
+        )
+        .await
+        .unwrap();
+    let expected = leader.get_metadata(region.region.id).await.unwrap();
+    let info = manager.table_info_manager().get(id).await.unwrap().unwrap();
+    let pid = cluster
+        .metasrv
+        .reconciliation_manager()
+        .reconcile_table(info.table_ref(), ResolveStrategy::UseLatest)
+        .await
+        .unwrap();
+    watcher::wait(
+        &mut cluster
+            .metasrv
+            .procedure_manager()
+            .procedure_watcher(pid)
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let assert_region_order = async |count: usize, added_tags: &[&str]| {
+        let current = routes().await;
+        assert_eq!(current.len(), count);
+        let mut columns = expected.column_metadatas.clone();
+        let mut primary_key = expected.primary_key.clone();
+        for (index, route) in current.into_iter().enumerate() {
+            let actual = engine(route.leader_peer.unwrap().id)
+                .get_metadata(route.region.id)
+                .await
+                .unwrap();
+            // Use the first region's new tag IDs and require every region to agree.
+            if index == 0 {
+                for name in added_tags {
+                    let tag = actual.column_by_name(name).unwrap_or_else(|| {
+                        panic!("missing tag {name} in region {}", route.region.id)
+                    });
+                    primary_key.push(tag.column_id);
+                    columns.push(tag.clone());
+                }
+            }
+            assert_eq!(actual.primary_key, primary_key);
+            assert_eq!(actual.column_metadatas, columns);
+        }
+    };
+    assert_region_order(2, &[]).await;
+    if metric {
+        execute_sql(fe, "ALTER TABLE cpu ADD COLUMN dc STRING PRIMARY KEY").await;
+        assert_region_order(2, &["dc"]).await;
+    }
+
+    execute_sql(fe, "ALTER TABLE phy SPLIT PARTITION (host < 'm') INTO (host < 'b', host >= 'b' AND host < 'm')").await;
+    if metric {
+        assert_region_order(3, &["dc"]).await;
+        execute_sql(
+            fe,
+            "CREATE TABLE disk (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING, rack STRING,
+             PRIMARY KEY (host, rack)) ENGINE=metric WITH (on_physical_table='phy')",
+        )
+        .await;
+        assert_region_order(3, &["dc", "rack"]).await;
+        execute_sql(fe, "ALTER TABLE cpu ADD COLUMN zone STRING PRIMARY KEY").await;
+        assert_region_order(3, &["dc", "rack", "zone"]).await;
+    } else {
+        assert_region_order(3, &[]).await;
+        execute_sql(fe, "ALTER TABLE phy ADD COLUMN dc DOUBLE").await;
+        let output = execute_sql(fe, "SELECT host, rack, val FROM phy ORDER BY host").await;
+        check_output_stream(output.data, "+------+-------+-----+\n| host | rack  | val |\n+------+-------+-----+\n| a    | west  | 1.0 |\n| d    | north | 2.0 |\n| z    | east  | 3.0 |\n+------+-------+-----+").await;
+    }
+}
+
+async fn repartition_cluster(name: &str) -> (GreptimeDbCluster, Arc<TempDir>) {
+    repartition_cluster_with_batcher(name, BatcherOptions::default()).await
+}
+
+async fn repartition_cluster_with_batcher(
+    name: &str,
+    batcher: BatcherOptions,
+) -> (GreptimeDbCluster, Arc<TempDir>) {
     common_telemetry::init_default_ut_logging();
     let (store_config, _guard) = get_test_store_config(&StorageType::File);
     let home_dir = Arc::new(create_temp_dir(name));
@@ -323,6 +1142,7 @@ async fn append_count_cluster(name: &str) -> (GreptimeDbCluster, Arc<TempDir>) {
             enable: true,
             ..Default::default()
         })
+        .with_table_batcher(batcher)
         .build(true)
         .await;
     (cluster, home_dir)
@@ -354,7 +1174,7 @@ async fn flush_append_count_table(instance: &Arc<Instance>, table: &str) {
 async fn check_append_count_after_write(
     instance: &Arc<Instance>,
     table: &str,
-    statistics_regions: usize,
+    flushed_statistics_regions: usize,
 ) {
     run_sql(
         instance,
@@ -363,9 +1183,9 @@ async fn check_append_count_after_write(
     )
     .await
     .unwrap();
-    assert_append_count(instance, table, 101, statistics_regions).await;
+    assert_append_count(instance, table, 101, 0).await;
     flush_append_count_table(instance, table).await;
-    assert_append_count(instance, table, 101, statistics_regions).await;
+    assert_append_count(instance, table, 101, flushed_statistics_regions).await;
 }
 
 async fn wait_for_append_count_regions(instance: &Arc<Instance>, table: &str, expected: usize) {
@@ -373,8 +1193,7 @@ async fn wait_for_append_count_regions(instance: &Arc<Instance>, table: &str, ex
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let plan =
-                append_count_query(instance, &format!("EXPLAIN ANALYZE SELECT * FROM {table}"))
-                    .await;
+                query_output(instance, &format!("EXPLAIN ANALYZE SELECT * FROM {table}")).await;
             if plan.matches("UnorderedScan: region=").count() == expected {
                 return;
             }
@@ -385,7 +1204,7 @@ async fn wait_for_append_count_regions(instance: &Arc<Instance>, table: &str, ex
     .expect("new partition routes must become visible");
 }
 
-async fn append_count_query(instance: &Arc<Instance>, sql: &str) -> String {
+async fn query_output(instance: &Arc<Instance>, sql: &str) -> String {
     let output = run_sql(instance, sql, QueryContext::arc()).await.unwrap();
     let batches = match output.data {
         common_query::OutputData::Stream(stream) => {
@@ -406,16 +1225,16 @@ async fn assert_append_count(
     statistics_regions: usize,
 ) {
     let expected = format!("+-----+\n| n   |\n+-----+\n| {rows:<3} |\n+-----+");
-    let count = append_count_query(instance, &format!("SELECT count(*) AS n FROM {table}")).await;
+    let count = query_output(instance, &format!("SELECT count(*) AS n FROM {table}")).await;
     assert_eq!(count, expected, "unbounded COUNT for {table}");
-    let scanned_count = append_count_query(
+    let scanned_count = query_output(
         instance,
         &format!("SELECT count(*) AS n FROM (SELECT * FROM {table} LIMIT 1000)"),
     )
     .await;
     assert_eq!(scanned_count, expected, "scanned COUNT for {table}");
     // Only regions whose source row counts are exact may use statistics.
-    let plan = append_count_query(
+    let plan = query_output(
         instance,
         &format!("EXPLAIN ANALYZE SELECT count(*) FROM {table}"),
     )
@@ -425,6 +1244,448 @@ async fn assert_append_count(
         statistics_regions,
         "{plan}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_exemplar_sparse_repartition_compaction() {
+    let (cluster, _home_guard) = repartition_cluster("exemplar_sparse_repartition").await;
+    let instance = cluster.fe_instance();
+    let ctx = QueryContext::arc();
+    for sql in [
+        "CREATE TABLE exemplar_sparse_repartition (
+            __table_id INT UNSIGNED NOT NULL, __tsid BIGINT UNSIGNED NOT NULL,
+            host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (__table_id, __tsid, host)
+         ) PARTITION ON COLUMNS(host) (host < 'm', host >= 'm')
+         WITH ('primary_key_encoding'='sparse', 'append_mode'='true')",
+        "INSERT INTO exemplar_sparse_repartition VALUES (42, 7, 'a', 1, 1), (42, 7, 'h', 1, 2), (43, 7, 'z', 1, 3)",
+        "ADMIN FLUSH_TABLE('exemplar_sparse_repartition')",
+        "INSERT INTO exemplar_sparse_repartition VALUES (42, 7, 'a', 1, 4), (42, 7, 'h', 1, 5), (43, 7, 'z', 1, 6)",
+        "ADMIN FLUSH_TABLE('exemplar_sparse_repartition')",
+        "ALTER TABLE exemplar_sparse_repartition SPLIT PARTITION (host < 'm')
+         INTO (host < 'g', host >= 'g' AND host < 'm')",
+    ] {
+        run_sql(instance, sql, ctx.clone()).await.unwrap();
+    }
+    // Refresh routes synchronously instead of depending on heartbeat timing.
+    instance.cache_invalidator().invalidate_all().unwrap();
+    let mut inherited_ssts = 0;
+    for datanode in cluster.datanode_instances.values() {
+        inherited_ssts += datanode
+            .region_server()
+            .mito_engine()
+            .unwrap()
+            .all_ssts_from_manifest()
+            .await
+            .into_iter()
+            .filter(|entry| entry.origin_region_id != entry.region_id)
+            .count();
+    }
+    assert!(inherited_ssts > 0);
+    run_sql(
+        instance,
+        "ADMIN COMPACT_TABLE('exemplar_sparse_repartition', 'swcs', '3600')",
+        ctx.clone(),
+    )
+    .await
+    .unwrap();
+    let output = run_sql(
+        instance,
+        "SELECT host, COUNT(*) AS n, SUM(val) AS total
+         FROM exemplar_sparse_repartition GROUP BY host ORDER BY host",
+        ctx.clone(),
+    )
+    .await
+    .unwrap();
+    check_output_stream(
+        output.data,
+        "+------+---+-------+\n\
+         | host | n | total |\n\
+         +------+---+-------+\n\
+         | a    | 2 | 5.0   |\n\
+         | h    | 2 | 7.0   |\n\
+         | z    | 2 | 9.0   |\n\
+         +------+---+-------+",
+    )
+    .await;
+    let output = run_sql(
+        instance,
+        "SELECT COUNT(*) FROM exemplar_sparse_repartition WHERE __table_id=42 AND __tsid=7",
+        ctx,
+    )
+    .await
+    .unwrap();
+    check_output_stream(
+        output.data,
+        "+----------+\n| count(*) |\n+----------+\n| 4        |\n+----------+",
+    )
+    .await;
+}
+
+async fn create_sparse_write_table(
+    cluster: &GreptimeDbCluster,
+) -> (table::metadata::TableInfoRef, [RegionId; 2]) {
+    create_partitioned_sparse_write_table(cluster, "host < 'm', host >= 'm'").await
+}
+
+async fn create_partitioned_sparse_write_table(
+    cluster: &GreptimeDbCluster,
+    partitions: &str,
+) -> (table::metadata::TableInfoRef, [RegionId; 2]) {
+    let instance = cluster.fe_instance();
+    for sql in [
+        &format!(
+            "CREATE TABLE sparse_writes (
+            __table_id INT UNSIGNED NOT NULL, __tsid BIGINT UNSIGNED NOT NULL,
+            host STRING, site STRING, ts TIMESTAMP TIME INDEX, val INT,
+            PRIMARY KEY (__table_id, __tsid, site, host)
+         ) PARTITION ON COLUMNS(host) ({partitions})
+         WITH ('primary_key_encoding'='sparse', 'append_mode'='false')"
+        ),
+        "ALTER TABLE sparse_writes ADD COLUMN note INT",
+    ] {
+        run_sql(instance, sql, QueryContext::arc()).await.unwrap();
+    }
+    let table = instance
+        .catalog_manager()
+        .table("greptime", "public", "sparse_writes", None)
+        .await
+        .unwrap()
+        .unwrap()
+        .table_info();
+    let (rule, _) = instance
+        .partition_manager()
+        .find_table_partition_rule(&table)
+        .await
+        .unwrap();
+    let ids = ["a", "z"].map(|host| {
+        RegionId::new(
+            table.table_id(),
+            rule.find_region(&[Value::from(host)]).unwrap(),
+        )
+    });
+    assert_ne!(ids[0], ids[1]);
+    (table, ids)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_sparse_write_with_an_unavailable_partition() {
+    let (mut cluster, _home) = repartition_cluster("sparse_write_partition_outage").await;
+    let (_, [left, right]) = create_sparse_write_table(&cluster).await;
+    let instance = cluster.fe_instance().clone();
+    let routes = instance.partition_manager();
+    let healthy = routes.find_region_leader(left).await.unwrap().id;
+    let unavailable = routes.find_region_leader(right).await.unwrap().id;
+    assert_ne!(healthy, unavailable);
+    cluster
+        .datanode_instances
+        .get_mut(&unavailable)
+        .unwrap()
+        .shutdown()
+        .await
+        .unwrap();
+
+    // The partition column is supplied explicitly, routing only to the healthy partition.
+    for value in [1, 2] {
+        let sql = format!(
+            "INSERT INTO sparse_writes (__table_id,__tsid,host,site,ts,val) VALUES (1,7,'a','east',1000,{value})"
+        );
+        run_sql(&instance, &sql, QueryContext::arc()).await.unwrap();
+    }
+    let output = run_sql(
+        &instance,
+        "SELECT val FROM sparse_writes WHERE host='a'",
+        QueryContext::arc(),
+    )
+    .await
+    .unwrap();
+    check_output_stream(output.data, "+-----+\n| val |\n+-----+\n| 2   |\n+-----+").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_cold_sparse_write_after_region_migration() {
+    let (cluster, _home) = repartition_cluster("cold_sparse_write_after_migration").await;
+    let (_, [left, right]) = create_sparse_write_table(&cluster).await;
+    let instance = cluster.fe_instance();
+    let ctx = QueryContext::arc();
+    let insert = "INSERT INTO sparse_writes (__table_id,__tsid,host,site,ts,val) VALUES";
+    run_sql(
+        instance,
+        &format!("{insert} (1,7,'a','west',1000,1)"),
+        ctx.clone(),
+    )
+    .await
+    .unwrap();
+    run_sql(instance, "ADMIN FLUSH_TABLE('sparse_writes')", ctx.clone())
+        .await
+        .unwrap();
+
+    // Miss the migration announcement so the frontend retries sparse BulkInsert across the new leader.
+    cluster
+        .frontend
+        .heartbeat_task
+        .as_ref()
+        .unwrap()
+        .shutdown()
+        .await;
+    let routes = instance.partition_manager();
+    let from = routes.find_region_leader(left).await.unwrap().id;
+    let to = routes.find_region_leader(right).await.unwrap().id;
+    assert_ne!(from, to);
+    let migrate = format!("ADMIN MIGRATE_REGION({}, {from}, {to})", left.as_u64());
+    run_sql(instance, &migrate, ctx.clone()).await.unwrap();
+    let id = ctx.last_procedure_id().unwrap().parse().unwrap();
+    let mut watcher = cluster
+        .metasrv
+        .procedure_manager()
+        .procedure_watcher(id)
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(60), watcher::wait(&mut watcher))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let output = run_sql(
+        instance,
+        &format!("{insert} (1,7,'a','west',1000,9),(1,8,'z','east',1000,7)"),
+        ctx.clone(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(output.data, OutputData::AffectedRows(2)));
+    let output = run_sql(
+        instance,
+        "SELECT host, val FROM sparse_writes ORDER BY host",
+        ctx,
+    )
+    .await
+    .unwrap();
+    check_output_stream(output.data, "+------+-----+\n| host | val |\n+------+-----+\n| a    | 9   |\n| z    | 7   |\n+------+-----+").await;
+}
+
+#[rstest::rstest]
+#[case::direct_with_stale_routes(false)]
+#[case::batched_with_refreshed_routes(true)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_cold_sparse_write_after_partition_column_change(#[case] batch_with_new_routes: bool) {
+    use common_meta::instruction::CacheIdent;
+    use servers::batcher::BatchingProtocol;
+    use table::table_name::TableName;
+
+    let (cluster, _home) = repartition_cluster_with_batcher(
+        "cold_sparse_write_after_repartition",
+        BatcherOptions {
+            protocols: vec![BatchingProtocol::Mysql],
+            pending_rows_flush_interval: Duration::from_millis(1),
+            ..Default::default()
+        },
+    )
+    .await;
+    let partitions = "host < 'g', host >= 'g' AND host < 'm', host >= 'm'";
+    let (table, _) = create_partitioned_sparse_write_table(&cluster, partitions).await;
+    let instance = cluster.fe_instance();
+    let mut ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
+    ctx.set_batching_enabled(batch_with_new_routes);
+    let ctx = Arc::new(ctx);
+    cluster
+        .frontend
+        .heartbeat_task
+        .as_ref()
+        .unwrap()
+        .shutdown()
+        .await;
+    // wait=false also skips invalidation on the submitting frontend. Wait at metasrv instead.
+    let ddl = format!(
+        "ALTER TABLE sparse_writes REPARTITION ({partitions}) ON COLUMNS(site)
+                       INTO (site < 'm', site >= 'm') WITH (wait=false)"
+    );
+    run_sql(instance, &ddl, ctx.clone()).await.unwrap();
+    let id = ctx.last_procedure_id().unwrap().parse().unwrap();
+    let mut watcher = cluster
+        .metasrv
+        .procedure_manager()
+        .procedure_watcher(id)
+        .unwrap();
+    watcher::wait(&mut watcher).await.unwrap();
+    if batch_with_new_routes {
+        // A route refresh alone leaves the name-keyed TableInfo stale; TablePartitioner decodes `site` from `__primary_key`.
+        instance
+            .cache_invalidator()
+            .invalidate(
+                &Default::default(),
+                &[CacheIdent::TableId(table.table_id())],
+            )
+            .await
+            .unwrap();
+    }
+
+    // Hit every old partition, including the retired one, and reverse the ordering by site.
+    let insert = "INSERT INTO sparse_writes (__table_id,__tsid,host,site,ts,val)
+                  VALUES (1,7,'a','west',1000,1),(1,8,'h','east',1000,2),(1,9,'z','east',1000,3)";
+    let output = run_sql(instance, insert, ctx.clone()).await.unwrap();
+    assert!(matches!(output.data, OutputData::AffectedRows(3)));
+    for completion in output.meta.write_completions {
+        completion.wait().await.unwrap();
+    }
+    if batch_with_new_routes {
+        // The stopped heartbeat missed the repartition's TableName invalidation; refresh the
+        // name-keyed cache so the readback sees the new site layout, not the stale host one.
+        instance
+            .cache_invalidator()
+            .invalidate(
+                &Default::default(),
+                &[CacheIdent::TableName(TableName::new(
+                    &table.catalog_name,
+                    &table.schema_name,
+                    &table.name,
+                ))],
+            )
+            .await
+            .unwrap();
+    }
+    let output = run_sql(
+        instance,
+        "SELECT host, val FROM sparse_writes WHERE site='east' ORDER BY host",
+        ctx,
+    )
+    .await
+    .unwrap();
+    check_output_stream(output.data, "+------+-----+\n| host | val |\n+------+-----+\n| h    | 2   |\n| z    | 3   |\n+------+-----+").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_sparse_write_during_tag_addition() {
+    use api::v1::SemanticType;
+    use datatypes::prelude::ConcreteDataType;
+    use datatypes::schema::ColumnSchema;
+    use store_api::metadata::ColumnMetadata;
+    use store_api::region_engine::RegionEngine;
+    use store_api::region_request::{AddColumn, AlterKind, RegionAlterRequest, RegionRequest};
+
+    let (cluster, _home) = repartition_cluster("sparse_write_tag_addition").await;
+    let (table, [left, _]) = create_sparse_write_table(&cluster).await;
+    let instance = cluster.fe_instance();
+    let leader = instance
+        .partition_manager()
+        .find_region_leader(left)
+        .await
+        .unwrap();
+    let mito = cluster.datanode_instances[&leader.id]
+        .region_server()
+        .mito_engine()
+        .unwrap();
+    // Hold ALTER between the first region update and catalog publication without relying on timing.
+    let add_tag = |column_id, column_schema| {
+        let request = RegionRequest::Alter(RegionAlterRequest {
+            kind: AlterKind::AddColumns {
+                columns: vec![AddColumn {
+                    column_metadata: ColumnMetadata {
+                        column_id,
+                        column_schema,
+                        semantic_type: SemanticType::Tag,
+                    },
+                    location: None,
+                }],
+            },
+        });
+        mito.handle_request(left, request)
+    };
+    let rack = ColumnSchema::new("rack", ConcreteDataType::string_datatype(), true);
+    add_tag(table.meta.next_column_id, rack).await.unwrap();
+    let ctx = QueryContext::arc();
+    let left_write = "INSERT INTO sparse_writes (__table_id,__tsid,host,site,ts,val) VALUES (1,7,'a','east',1000,2)";
+    run_sql(
+        instance,
+        "INSERT INTO sparse_writes (__table_id,__tsid,host,site,ts,val)
+                       VALUES (1,7,'a','east',1000,1),(1,8,'z','west',1000,3)",
+        ctx.clone(),
+    )
+    .await
+    .unwrap();
+    run_sql(instance, left_write, ctx.clone()).await.unwrap();
+    run_sql(
+        instance,
+        "ALTER TABLE sparse_writes ADD COLUMN rack STRING PRIMARY KEY",
+        ctx.clone(),
+    )
+    .await
+    .unwrap();
+    let output = run_sql(
+        instance,
+        "SELECT val FROM sparse_writes WHERE rack IS NULL ORDER BY val",
+        ctx,
+    )
+    .await
+    .unwrap();
+    check_output_stream(
+        output.data,
+        "+-----+\n| val |\n+-----+\n| 2   |\n| 3   |\n+-----+",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_sparse_alter_first_after_split_and_compaction() {
+    let (cluster, _home_guard) = repartition_cluster("sparse_alter_repartition").await;
+    let instance = cluster.fe_instance();
+    let ctx = QueryContext::arc();
+    for sql in [
+        "CREATE TABLE sparse_alter_repartition (
+            __table_id INT UNSIGNED NOT NULL, __tsid BIGINT UNSIGNED NOT NULL,
+            host STRING, site STRING, ts TIMESTAMP TIME INDEX, val DOUBLE,
+            PRIMARY KEY (__table_id, __tsid, host, site)
+         ) PARTITION ON COLUMNS(host) (host < 'm', host >= 'm')
+         WITH ('primary_key_encoding'='SpArSe', 'append_mode'='true')",
+        "INSERT INTO sparse_alter_repartition (__table_id, __tsid, host, site, ts, val) VALUES
+            (1, 10, 'b', 'east', 1, 1.0),
+            (2, 20, 'z', 'east', 2, 2.0)",
+        "ADMIN FLUSH_TABLE('sparse_alter_repartition')",
+        "ALTER TABLE sparse_alter_repartition ADD COLUMN env STRING PRIMARY KEY FIRST",
+        "ALTER TABLE sparse_alter_repartition ADD COLUMN az STRING PRIMARY KEY AFTER host",
+        "INSERT INTO sparse_alter_repartition (__table_id, __tsid, host, site, ts, val, env, az) VALUES
+            (1, 10, 'b', 'east', 3, 3.0, '', NULL),
+            (3, 30, 'h', 'west', 4, 4.0, 'staging', 'us-east')",
+        "ADMIN FLUSH_TABLE('sparse_alter_repartition')",
+        "ALTER TABLE sparse_alter_repartition SPLIT PARTITION (host < 'm')
+         INTO (host < 'g', host >= 'g' AND host < 'm')",
+    ] {
+        run_sql(instance, sql, ctx.clone()).await.unwrap();
+    }
+    instance.cache_invalidator().invalidate_all().unwrap();
+    for sql in [
+        "INSERT INTO sparse_alter_repartition (__table_id, __tsid, host, site, ts, val, env) VALUES
+            (4, 40, 'b', 'east', 5, 5.0, 'prod'),
+            (5, 50, 'j', 'east', 6, 6.0, 'prod'),
+            (6, 60, 'z', 'east', 7, 7.0, 'prod')",
+        "ADMIN FLUSH_TABLE('sparse_alter_repartition')",
+    ] {
+        run_sql(instance, sql, ctx.clone()).await.unwrap();
+    }
+    let expected = "\
++------+------+---------+---------+-----+
+| host | site | env_tag | az_tag  | val |
++------+------+---------+---------+-----+
+| b    | east | <null>  | <null>  | 1.0 |
+| b    | east |         | <null>  | 3.0 |
+| b    | east | prod    | <null>  | 5.0 |
+| h    | west | staging | us-east | 4.0 |
+| j    | east | prod    | <null>  | 6.0 |
+| z    | east | <null>  | <null>  | 2.0 |
+| z    | east | prod    | <null>  | 7.0 |
++------+------+---------+---------+-----+";
+    let query = "SELECT host, site, COALESCE(env, '<null>') AS env_tag, COALESCE(az, '<null>') AS az_tag, val
+         FROM sparse_alter_repartition ORDER BY host, val";
+    let output = run_sql(instance, query, ctx.clone()).await.unwrap();
+    check_output_stream(output.data, expected).await;
+
+    run_sql(
+        instance,
+        "ADMIN COMPACT_TABLE('sparse_alter_repartition', 'swcs', '3600')",
+        ctx.clone(),
+    )
+    .await
+    .unwrap();
+    let output = run_sql(instance, query, ctx).await.unwrap();
+    check_output_stream(output.data, expected).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -582,6 +1843,17 @@ async fn test_repartition_multi_hop_fulltext_index_gc() {
         "expected at least one cross-origin indexed SST before GC, got {manifest_entries:?}"
     );
 
+    // Both grandchildren inherit the ancestor SST, which carries the expression of the region
+    // that wrote it, not theirs; a merge requires every participant to hold only files it wrote,
+    // so materialise each region first. Strict-window compaction rewrites even a lone file.
+    run_sql(
+        instance,
+        "ADMIN COMPACT_TABLE('repartition_multi_hop_index_table', 'strict_window', 'window=3600')",
+        query_ctx.clone(),
+    )
+    .await
+    .unwrap();
+
     run_sql(
         instance,
         r#"
@@ -636,6 +1908,300 @@ async fn test_repartition_multi_hop_fulltext_index_gc() {
             .difference(&storage_paths)
             .collect::<Vec<_>>()
     );
+}
+
+const DEVICES: &str = "CREATE TABLE {t} (ts TIMESTAMP TIME INDEX, city STRING, device_id BIGINT, \
+     PRIMARY KEY(city, device_id))";
+const DEVICES_ON_DEVICE_ID: &str = "CREATE TABLE {t} (ts TIMESTAMP TIME INDEX, city STRING, device_id BIGINT, \
+     PRIMARY KEY(city, device_id)) PARTITION ON COLUMNS (device_id) (device_id < 10, device_id >= 10)";
+const DEVICE_ROWS: &str = "INSERT INTO {t} VALUES (1000, 'Aachen', 1), (1000, 'Zurich', 1), \
+     (1000, 'Paris', 2), (1000, 'Aachen', 10), (1000, 'Zurich', 10), (1000, 'Beijing', 20)";
+const PARTITION_DEVICES: &str = "ALTER TABLE {t} PARTITION ON COLUMNS (device_id) \
+     (device_id < 10, device_id >= 10 AND device_id < 20, device_id >= 20)";
+const METRIC_PHYSICAL: &str = r#"CREATE TABLE {t}_phy (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING PRIMARY KEY) ENGINE = metric WITH ("physical_metric_table" = "true", "metric_table_partitions" = "1")"#;
+const METRIC_LOGICAL: &str = r#"CREATE TABLE {t} (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING PRIMARY KEY) ENGINE = metric WITH ("on_physical_table" = "{t}_phy")"#;
+const METRIC_LOGICAL_NO_HOST: &str = r#"CREATE TABLE {t}_job (ts TIMESTAMP TIME INDEX, val DOUBLE, job STRING PRIMARY KEY) ENGINE = metric WITH ("on_physical_table" = "{t}_phy")"#;
+const METRIC_ROWS: &str = "INSERT INTO {t} (host, ts, val) VALUES ('a_host', 1000, 1), \
+     ('b_host', 1000, 2), ('n_host', 1000, 2), ('z_host', 1000, 2)";
+const METRIC_NO_HOST_ROWS: &str =
+    "INSERT INTO {t}_job (job, ts, val) VALUES ('a', 1000, 1), ('b', 1000, 2)";
+const PARTITION_METRIC_PHYSICAL: &str = "ALTER TABLE {t}_phy PARTITION ON COLUMNS (host) \
+     (host < 'g', host >= 'g' AND host < 'p', host >= 'p')";
+const COUNT: &str = "SELECT COUNT(1) FROM {t}";
+const COUNT_BY_CITY: &str = "SELECT COUNT(1) FROM {t} GROUP BY city ORDER BY city";
+const COUNT_BY_DEVICE: &str = "SELECT COUNT(1) FROM {t} GROUP BY device_id ORDER BY device_id";
+const COUNT_BY_VAL: &str = "SELECT COUNT(1) FROM {t} GROUP BY val ORDER BY val";
+const FIRST_DEVICES: &str = "SELECT device_id FROM {t} ORDER BY device_id LIMIT 2";
+const FIRST_DEVICES_ALL_COLUMNS: &str = "SELECT * FROM {t} ORDER BY device_id LIMIT 2";
+
+/// What a statement prepared before a case's DDL returns after it.
+enum Expected {
+    /// The same as the same text prepared on a new connection.
+    NewStatement,
+    /// These values of the last column.
+    Rows(&'static [i64]),
+    Error,
+}
+
+/// `{t}` in the statements stands for a table name unique to the case.
+struct PreparedStatementCase {
+    name: &'static str,
+    setup: &'static [&'static str],
+    queries: &'static [(&'static str, Expected)],
+    ddl: &'static [&'static str],
+}
+
+const PREPARED_STATEMENT_CASES: &[PreparedStatementCase] = &[
+    PreparedStatementCase {
+        name: "first partitioning",
+        setup: &[
+            DEVICES,
+            DEVICE_ROWS,
+            "CREATE VIEW {t}_view AS SELECT city, COUNT(1) AS c FROM {t} GROUP BY city",
+            "CREATE TABLE {t}_sink (city STRING PRIMARY KEY, c BIGINT, ts TIMESTAMP TIME INDEX)",
+        ],
+        queries: &[
+            (COUNT, Expected::NewStatement),
+            (COUNT_BY_CITY, Expected::NewStatement),
+            (FIRST_DEVICES, Expected::NewStatement),
+            (
+                "SELECT COUNT(1) FROM {t} WHERE device_id >= ?",
+                Expected::NewStatement,
+            ),
+            ("SELECT (SELECT COUNT(1) FROM {t})", Expected::NewStatement),
+            (
+                "SELECT c FROM {t}_view ORDER BY city",
+                Expected::NewStatement,
+            ),
+            (
+                "INSERT INTO {t}_sink SELECT city, COUNT(1), MAX(ts) FROM {t} GROUP BY city",
+                Expected::NewStatement,
+            ),
+            (
+                "SELECT c FROM {t}_sink ORDER BY city",
+                Expected::Rows(&[2, 1, 1, 2]),
+            ),
+        ],
+        ddl: &[PARTITION_DEVICES],
+    },
+    PreparedStatementCase {
+        name: "split adding a partition column",
+        setup: &[DEVICES_ON_DEVICE_ID, DEVICE_ROWS],
+        queries: &[(COUNT_BY_DEVICE, Expected::NewStatement)],
+        ddl: &[
+            "ALTER TABLE {t} SPLIT PARTITION (device_id >= 10) ON COLUMNS (device_id, city) \
+             INTO (device_id >= 10 AND city < 'M', device_id >= 10 AND city >= 'M')",
+        ],
+    },
+    PreparedStatementCase {
+        name: "repartition replacing the partition column",
+        setup: &[DEVICES_ON_DEVICE_ID, DEVICE_ROWS],
+        queries: &[(COUNT_BY_DEVICE, Expected::NewStatement)],
+        ddl: &[
+            "ALTER TABLE {t} REPARTITION (device_id < 10, device_id >= 10) ON COLUMNS (city) \
+             INTO (city < 'M', city >= 'M')",
+        ],
+    },
+    PreparedStatementCase {
+        name: "metric logical tables with and without the physical partition column",
+        setup: &[
+            METRIC_PHYSICAL,
+            METRIC_LOGICAL,
+            METRIC_LOGICAL_NO_HOST,
+            METRIC_ROWS,
+            METRIC_NO_HOST_ROWS,
+        ],
+        queries: &[
+            (COUNT, Expected::NewStatement),
+            (COUNT_BY_VAL, Expected::NewStatement),
+            ("TQL EVAL (0, 10, '5s') sum({t})", Expected::NewStatement),
+            ("SELECT COUNT(1) FROM {t}_job", Expected::NewStatement),
+        ],
+        ddl: &[PARTITION_METRIC_PHYSICAL],
+    },
+    PreparedStatementCase {
+        name: "metric logical table gains the physical partition column",
+        setup: &[
+            METRIC_PHYSICAL,
+            METRIC_LOGICAL_NO_HOST,
+            METRIC_NO_HOST_ROWS,
+            PARTITION_METRIC_PHYSICAL,
+        ],
+        queries: &[("SELECT COUNT(1) FROM {t}_job", Expected::NewStatement)],
+        ddl: &["ALTER TABLE {t}_job ADD COLUMN host STRING PRIMARY KEY"],
+    },
+    PreparedStatementCase {
+        name: "schema and partition columns change",
+        setup: &[DEVICES, DEVICE_ROWS],
+        queries: &[
+            (COUNT, Expected::NewStatement),
+            (COUNT_BY_CITY, Expected::NewStatement),
+            (FIRST_DEVICES, Expected::NewStatement),
+            (FIRST_DEVICES_ALL_COLUMNS, Expected::Rows(&[1, 1])),
+        ],
+        ddl: &["ALTER TABLE {t} ADD COLUMN zone STRING", PARTITION_DEVICES],
+    },
+    PreparedStatementCase {
+        name: "metric logical table schema and physical partition columns change",
+        setup: &[METRIC_PHYSICAL, METRIC_LOGICAL, METRIC_ROWS],
+        queries: &[
+            (COUNT, Expected::NewStatement),
+            (COUNT_BY_VAL, Expected::NewStatement),
+        ],
+        ddl: &[
+            "ALTER TABLE {t} ADD COLUMN job STRING PRIMARY KEY",
+            PARTITION_METRIC_PHYSICAL,
+        ],
+    },
+    PreparedStatementCase {
+        name: "column comment and partition columns change",
+        setup: &[DEVICES, DEVICE_ROWS],
+        queries: &[
+            (COUNT, Expected::NewStatement),
+            (COUNT_BY_CITY, Expected::NewStatement),
+        ],
+        ddl: &["COMMENT ON COLUMN {t}.city IS 'x'", PARTITION_DEVICES],
+    },
+    PreparedStatementCase {
+        name: "rename and partition columns change",
+        setup: &[DEVICES, DEVICE_ROWS],
+        queries: &[(COUNT, Expected::Rows(&[6]))],
+        ddl: &[
+            "ALTER TABLE {t} RENAME {t}_renamed",
+            "ALTER TABLE {t}_renamed PARTITION ON COLUMNS (device_id) \
+             (device_id < 10, device_id >= 10 AND device_id < 20, device_id >= 20)",
+        ],
+    },
+    PreparedStatementCase {
+        name: "schema change alone",
+        setup: &[DEVICES_ON_DEVICE_ID, DEVICE_ROWS],
+        queries: &[
+            (COUNT, Expected::NewStatement),
+            (FIRST_DEVICES_ALL_COLUMNS, Expected::Rows(&[1, 1])),
+        ],
+        ddl: &["ALTER TABLE {t} ADD COLUMN zone STRING"],
+    },
+    PreparedStatementCase {
+        name: "dropped and recreated",
+        setup: &[DEVICES, DEVICE_ROWS],
+        queries: &[(COUNT, Expected::Error)],
+        ddl: &["DROP TABLE {t}", DEVICES],
+    },
+];
+
+macro_rules! fetch_last_column {
+    ($pool:expr, $sql:expr, $param:expr) => {{
+        let mut query = sqlx::query(sqlx::AssertSqlSafe($sql));
+        if let Some(param) = $param {
+            query = query.bind(param);
+        }
+        let rows = query.fetch_all($pool).await.map_err(|e| e.to_string())?;
+        rows.iter()
+            .map(|row| {
+                let last = row.len() - 1;
+                row.try_get::<i64, _>(last)
+                    .or_else(|_| row.try_get::<f64, _>(last).map(|v| v as i64))
+                    .map_err(|e| e.to_string())
+            })
+            .collect()
+    }};
+}
+
+/// A connection that keeps the statements it prepares.
+enum PreparedClient {
+    Mysql(sqlx::MySqlPool),
+    Postgres(sqlx::PgPool),
+}
+
+impl PreparedClient {
+    async fn connect_each(mysql_addr: &str, pg_addr: &str) -> [Self; 2] {
+        [
+            Self::Mysql(
+                sqlx::mysql::MySqlPoolOptions::new()
+                    .max_connections(1)
+                    .connect(&format!("mysql://{mysql_addr}/public"))
+                    .await
+                    .unwrap(),
+            ),
+            Self::Postgres(
+                sqlx::postgres::PgPoolOptions::new()
+                    .max_connections(1)
+                    .connect(&format!("postgres://{pg_addr}/public"))
+                    .await
+                    .unwrap(),
+            ),
+        ]
+    }
+
+    fn protocol(&self) -> &'static str {
+        match self {
+            Self::Mysql(_) => "mysql",
+            Self::Postgres(_) => "postgres",
+        }
+    }
+
+    /// Returns the last column of each row, binding 2 to a `?` in `sql`.
+    async fn fetch(&self, sql: &str) -> Result<Vec<i64>, String> {
+        let param = sql.contains('?').then_some(2i64);
+        match self {
+            Self::Mysql(pool) => fetch_last_column!(pool, sql, param),
+            Self::Postgres(pool) => fetch_last_column!(pool, sql.replace('?', "$1"), param),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_prepared_statement_across_partition_column_change() {
+    let (cluster, _home_guard) = repartition_cluster("prepared_statement_partition").await;
+    let instance = cluster.fe_instance();
+    let mysql = setup_mysql_server_for_frontend_instance(instance.clone(), None).await;
+    let pg = setup_pg_server_for_frontend_instance(instance.clone(), None).await;
+    let mysql_addr = mysql.bind_addr().unwrap().to_string();
+    let pg_addr = pg.bind_addr().unwrap().to_string();
+
+    let mut failures = Vec::new();
+    for (index, case) in PREPARED_STATEMENT_CASES.iter().enumerate() {
+        let table = format!("prepared_{index}");
+        let sql = |template: &str| template.replace("{t}", &table);
+        for setup in case.setup {
+            run_sql(instance, &sql(setup), QueryContext::arc())
+                .await
+                .unwrap();
+        }
+        let held = PreparedClient::connect_each(&mysql_addr, &pg_addr).await;
+        for client in &held {
+            for (query, _) in case.queries {
+                client.fetch(&sql(query)).await.unwrap();
+            }
+        }
+        for ddl in case.ddl {
+            run_sql(instance, &sql(ddl), QueryContext::arc())
+                .await
+                .unwrap();
+        }
+
+        let new = PreparedClient::connect_each(&mysql_addr, &pg_addr).await;
+        for (held, new) in held.iter().zip(&new) {
+            for (query, expected) in case.queries {
+                let query = sql(query);
+                let expected = match expected {
+                    // Runs first, so that the held statement of an `INSERT` writes last.
+                    Expected::NewStatement => Some(new.fetch(&query).await.unwrap()),
+                    Expected::Rows(rows) => Some(rows.to_vec()),
+                    Expected::Error => None,
+                };
+                let actual = held.fetch(&query).await;
+                if actual.as_ref().ok() != expected.as_ref() {
+                    failures.push(format!(
+                        "{}, {}, {query}: got {actual:?}, expected {expected:?}",
+                        case.name,
+                        held.protocol(),
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 pub async fn test_partition_unpartitioned_mito(store_type: StorageType) {
@@ -907,18 +2473,16 @@ pub async fn test_repartition_on_columns_data_correctness_mito(store_type: Stora
     let query_ctx = QueryContext::arc();
     let instance = cluster.fe_instance();
 
-    assert_on_columns_data_correctness(
+    check_partition_column_change(
         instance,
         "repartition_on_columns_data_table",
         &repartition_on_columns_sql("repartition_on_columns_data_table"),
-        query_ctx.clone(),
     )
     .await;
-    assert_on_columns_data_correctness(
+    check_partition_column_change(
         instance,
         "split_on_columns_data_table",
         &split_on_columns_sql("split_on_columns_data_table"),
-        query_ctx.clone(),
     )
     .await;
 
@@ -980,7 +2544,7 @@ pub async fn test_partition_unpartitioned_metric(store_type: StorageType) {
           `host` STRING PRIMARY KEY
         ) ENGINE = metric
         WITH (
-          "physical_metric_table" = "true"
+          "physical_metric_table" = "true", "metric_table_partitions" = "1"
         );
     "#;
     run_sql(instance, sql, query_ctx.clone()).await.unwrap();
@@ -1090,19 +2654,521 @@ ORDER BY partition_ordinal_position;",
     .unwrap();
 }
 
-async fn get_table_id(metasrv: &Arc<Metasrv>, table_name: &str) -> TableId {
-    metasrv
-        .table_metadata_manager()
-        .table_name_manager()
-        .get(TableNameKey::new(
-            DEFAULT_CATALOG_NAME,
-            DEFAULT_SCHEMA_NAME,
-            table_name,
-        ))
+/// Verifies table-id repartitioning, optionally with user columns and hash expressions.
+pub async fn test_partition_unpartitioned_metric_by_table_id(
+    store_type: StorageType,
+    mixed: bool,
+    hashed: bool,
+    flat_format: bool,
+    primary_key_encoding: PrimaryKeyEncoding,
+) {
+    info!(
+        "test_partition_unpartitioned_metric_by_table_id: store_type: {:?}",
+        store_type
+    );
+    let cluster_name = "test_partition_unpartitioned_metric_by_table_id";
+    let (store_config, _guard) = get_test_store_config(&store_type);
+    let datanodes = 3u64;
+    let mut builder = GreptimeDbClusterBuilder::new(cluster_name).await;
+    if matches!(store_type, StorageType::File) {
+        let home_dir = create_temp_dir("test_partition_unpartitioned_metric_by_table_id_data_home");
+        builder = builder.with_shared_home_dir(Arc::new(home_dir));
+    }
+
+    let cluster = builder
+        .with_datanodes(datanodes as u32)
+        .with_store_config(store_config)
+        .with_datanode_wal_config(DatanodeWalConfig::Noop)
+        .with_metasrv_gc_config(GcSchedulerOptions {
+            enable: true,
+            gc_cooldown_period: Duration::from_nanos(1),
+            ..Default::default()
+        })
+        .with_datanode_gc_config(GcConfig {
+            enable: true,
+            lingering_time: Some(Duration::from_secs(0)),
+            unknown_file_lingering_time: Duration::from_secs(0),
+            ..Default::default()
+        })
+        .build(true)
+        .await;
+
+    let query_ctx = QueryContext::arc();
+    let instance = cluster.fe_instance();
+
+    let sst_format = if flat_format { "flat" } else { "primary_key" };
+    let primary_key_encoding = match primary_key_encoding {
+        PrimaryKeyEncoding::Dense => "dense",
+        PrimaryKeyEncoding::Sparse => "sparse",
+    };
+    let sql = format!(
+        r#"
+        CREATE TABLE `partition_table_id_metric_phy`(
+          `ts` TIMESTAMP TIME INDEX,
+          `val` DOUBLE,
+          `host` STRING PRIMARY KEY
+        ) ENGINE = metric
+        WITH (
+          "physical_metric_table" = "true", "metric_table_partitions" = "1",
+          "sst_format" = "{sst_format}",
+          "primary_key_encoding" = "{primary_key_encoding}"
+        );
+    "#
+    );
+    run_sql(instance, &sql, query_ctx.clone()).await.unwrap();
+
+    for logical in [
+        "partition_table_id_metric_low",
+        "partition_table_id_metric_high",
+    ] {
+        let sql = format!(
+            r#"
+            CREATE TABLE `{logical}`(
+              `ts` TIMESTAMP TIME INDEX,
+              `val` DOUBLE,
+              `host` STRING PRIMARY KEY
+            ) ENGINE = metric
+            WITH (
+              "on_physical_table" = "partition_table_id_metric_phy"
+            );
+        "#
+        );
+        run_sql(instance, &sql, query_ctx.clone()).await.unwrap();
+    }
+
+    run_sql(
+        instance,
+        r#"
+        CREATE TABLE partition_table_id_metric_null_host (
+            ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING PRIMARY KEY
+        ) ENGINE = metric WITH ("on_physical_table" = "partition_table_id_metric_phy")
+    "#,
+        query_ctx.clone(),
+    )
+    .await
+    .unwrap();
+    run_sql(
+        instance,
+        "INSERT INTO partition_table_id_metric_null_host (ts, val) VALUES (0, 98)",
+        query_ctx.clone(),
+    )
+    .await
+    .unwrap();
+
+    if mixed {
+        run_sql(
+            instance,
+            r#"CREATE TABLE partition_table_id_metric_no_host (
+                ts TIMESTAMP TIME INDEX, val DOUBLE
+            ) ENGINE = metric WITH ("on_physical_table" = "partition_table_id_metric_phy")"#,
+            query_ctx.clone(),
+        )
+        .await
+        .unwrap();
+    }
+
+    let sql = r#"
+        INSERT INTO `partition_table_id_metric_low` (`host`, `ts`, `val`) VALUES
+          ('a_host', '2022-01-01 00:00:00', 1);
+    "#;
+    run_sql(instance, sql, query_ctx.clone()).await.unwrap();
+    let sql = r#"
+        INSERT INTO `partition_table_id_metric_high` (`host`, `ts`, `val`) VALUES
+          ('a_host', '2022-01-01 00:00:00', 10);
+    "#;
+    run_sql(instance, sql, query_ctx.clone()).await.unwrap();
+
+    let low_table_id = get_table_id(&cluster.metasrv, "partition_table_id_metric_low").await;
+    let high_table_id = get_table_id(&cluster.metasrv, "partition_table_id_metric_high").await;
+    assert!(low_table_id < high_table_id);
+
+    // Exercise repartition of persisted data in each SST/primary-key format.
+    run_sql(
+        instance,
+        "ADMIN flush_table('partition_table_id_metric_phy')",
+        query_ctx.clone(),
+    )
+    .await
+    .unwrap();
+    let (operand, boundary) = if hashed {
+        let Value::Int32(boundary) =
+            IcebergHash::evaluate_value(&Value::UInt32(high_table_id)).unwrap()
+        else {
+            panic!("expected an INT hash for the logical table id");
+        };
+        ("iceberg_hash(__table_id)", i64::from(boundary))
+    } else {
+        (DATA_SCHEMA_TABLE_ID_COLUMN_NAME, i64::from(high_table_id))
+    };
+    let partition_columns = if mixed {
+        "`__table_id`, `host`"
+    } else {
+        "`__table_id`"
+    };
+    let expressions = if mixed {
+        format!(
+            "{operand} < {boundary}, {operand} >= {boundary} AND host < 'm', {operand} >= {boundary} AND host >= 'm'"
+        )
+    } else {
+        format!("{operand} < {boundary}, {operand} >= {boundary}")
+    };
+    let sql = format!(
+        "ALTER TABLE partition_table_id_metric_phy PARTITION ON COLUMNS ({partition_columns}) ({expressions})"
+    );
+    run_sql(instance, &sql, query_ctx.clone()).await.unwrap();
+    // Refresh routes synchronously so the checks exercise the new partitions.
+    instance.cache_invalidator().invalidate_all().unwrap();
+
+    let logical_table = instance
+        .catalog_manager()
+        .table("greptime", "public", "partition_table_id_metric_high", None)
         .await
         .unwrap()
-        .unwrap()
-        .table_id()
+        .unwrap();
+    let partition_columns = logical_table
+        .table_info()
+        .meta
+        .partition_column_names()
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(partition_columns, if mixed { vec!["host"] } else { vec![] });
+    assert_eq!(
+        logical_table
+            .partition_rules()
+            .unwrap()
+            .extra_phy_cols_not_in_logical_table,
+        vec![DATA_SCHEMA_TABLE_ID_COLUMN_NAME]
+    );
+
+    if mixed {
+        // A missing schema column cannot be supplied by the table identity context.
+        assert_sql_err_eq(
+            instance,
+            "INSERT INTO partition_table_id_metric_no_host (ts, val) VALUES (1000, 99)",
+            "Undefined column: host",
+            query_ctx.clone(),
+        )
+        .await;
+        run_sql(
+            instance,
+            "DROP TABLE partition_table_id_metric_no_host",
+            query_ctx.clone(),
+        )
+        .await
+        .unwrap();
+    }
+
+    for (logical, expected) in [
+        (
+            "partition_table_id_metric_low",
+            "+-----+\n| val |\n+-----+\n| 1.0 |\n+-----+",
+        ),
+        (
+            "partition_table_id_metric_high",
+            "+------+\n| val  |\n+------+\n| 10.0 |\n+------+",
+        ),
+    ] {
+        let result = run_sql(
+            instance,
+            &format!("SELECT val FROM `{logical}` WHERE host = 'a_host'"),
+            query_ctx.clone(),
+        )
+        .await
+        .unwrap();
+        check_output_stream(result.data, expected).await;
+    }
+
+    {
+        // Hash predicates cannot always prune reads, so visible rows alone do not prove
+        // correct routing. Observe writes on the actual data-region leaders as well.
+        let physical_id = get_table_id(&cluster.metasrv, "partition_table_id_metric_phy").await;
+        let (_, physical_route) = cluster
+            .metasrv
+            .table_metadata_manager()
+            .table_route_manager()
+            .get_physical_table_route(physical_id)
+            .await
+            .unwrap();
+        let written_bytes = || metric_written_bytes(&cluster, &physical_route);
+        // The high table is exactly on the >= boundary. Its two hosts target both
+        // host partitions when mixed, and the single >= partition otherwise.
+        let expected_regions = physical_route
+            .region_routes
+            .iter()
+            .filter(|route| {
+                PartitionExpr::from_json_str(&route.region.partition_expr)
+                    .unwrap()
+                    .unwrap()
+                    .op
+                    != RestrictedOp::Lt
+            })
+            .map(|route| route.region.id)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(expected_regions.len(), if mixed { 2 } else { 1 });
+        let before = written_bytes();
+        run_sql(instance,
+            "INSERT INTO partition_table_id_metric_high (host, ts, val) VALUES ('c_host', '2022-01-02 00:00:00', 30), ('z_host', '2022-01-02 00:00:00', 40)",
+            query_ctx.clone()).await.unwrap();
+        let actual_regions = written_bytes()
+            .into_iter()
+            .filter_map(|(region, bytes)| (bytes > before[&region]).then_some(region))
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            actual_regions, expected_regions,
+            "writes must reach the physical expression's regions"
+        );
+        run_sql(
+            instance,
+            "ADMIN flush_table('partition_table_id_metric_phy')",
+            query_ctx.clone(),
+        )
+        .await
+        .unwrap();
+        let latest = "SELECT * FROM partition_table_id_metric_high ORDER BY ts DESC LIMIT 100";
+        let plan = query_output(instance, &format!("EXPLAIN ANALYZE {latest}")).await;
+        assert_eq!(
+            plan.matches("Scan: region=").count(),
+            expected_regions.len(),
+            "{plan}"
+        );
+
+        let filtered_latest = "SELECT val FROM partition_table_id_metric_high WHERE host = 'z_host' ORDER BY ts DESC LIMIT 100";
+        let plan = query_output(instance, &format!("EXPLAIN ANALYZE {filtered_latest}")).await;
+        assert_eq!(plan.matches("Scan: region=").count(), 1, "{plan}");
+        assert_eq!(
+            query_output(instance, filtered_latest).await,
+            "+------+\n| val  |\n+------+\n| 40.0 |\n+------+"
+        );
+
+        // Project the values from the latest-row query to keep the assertion
+        // independent of physical columns and timestamp rendering.
+        let values = query_output(
+            instance,
+            "SELECT val FROM partition_table_id_metric_high ORDER BY ts DESC, host LIMIT 100",
+        )
+        .await;
+        assert_eq!(
+            values,
+            "+------+\n| val  |\n+------+\n| 30.0 |\n| 40.0 |\n| 10.0 |\n+------+"
+        );
+
+        let result = run_sql(
+            instance,
+            "SELECT host, val FROM partition_table_id_metric_high WHERE host IN ('c_host', 'z_host') ORDER BY host",
+            query_ctx.clone(),
+        )
+        .await
+        .unwrap();
+        check_output_stream(
+            result.data,
+            "\
++--------+------+
+| host   | val  |
++--------+------+
+| c_host | 30.0 |
+| z_host | 40.0 |
++--------+------+",
+        )
+        .await;
+        run_sql(
+            instance,
+            "DELETE FROM partition_table_id_metric_high WHERE host IN ('c_host', 'z_host')",
+            query_ctx.clone(),
+        )
+        .await
+        .unwrap();
+    }
+
+    let sql = r#"
+        INSERT INTO `partition_table_id_metric_low` (`host`, `ts`, `val`) VALUES
+          ('b_host', '2022-01-02 00:00:00', 2);
+    "#;
+    run_sql(instance, sql, query_ctx.clone()).await.unwrap();
+    let sql = r#"
+        INSERT INTO `partition_table_id_metric_high` (`host`, `ts`, `val`) VALUES
+          ('b_host', '2022-01-02 00:00:00', 20);
+    "#;
+    run_sql(instance, sql, query_ctx.clone()).await.unwrap();
+    for logical in [
+        "partition_table_id_metric_low",
+        "partition_table_id_metric_high",
+    ] {
+        let result = run_sql(
+            instance,
+            &format!("SELECT host FROM `{logical}` WHERE host = 'b_host'"),
+            query_ctx.clone(),
+        )
+        .await
+        .unwrap();
+        let expected = "\
++--------+
+| host   |
++--------+
+| b_host |
++--------+";
+        check_output_stream(result.data, expected).await;
+    }
+
+    run_sql(
+        instance,
+        "ADMIN flush_table('partition_table_id_metric_phy')",
+        query_ctx.clone(),
+    )
+    .await
+    .unwrap();
+    run_sql(
+        instance,
+        "INSERT INTO partition_table_id_metric_null_host (ts, val) VALUES (1000, 99)",
+        query_ctx.clone(),
+    )
+    .await
+    .unwrap();
+    run_sql(
+        instance,
+        "ADMIN flush_table('partition_table_id_metric_phy')",
+        query_ctx.clone(),
+    )
+    .await
+    .unwrap();
+    let output = run_sql(
+        instance,
+        "SELECT val FROM partition_table_id_metric_null_host WHERE ts = 1000",
+        query_ctx.clone(),
+    )
+    .await
+    .unwrap();
+    check_output_stream(
+        output.data,
+        "+------+\n| val  |\n+------+\n| 99.0 |\n+------+",
+    )
+    .await;
+    let output = run_sql(
+        instance,
+        "SELECT val FROM partition_table_id_metric_null_host ORDER BY ts",
+        query_ctx.clone(),
+    )
+    .await
+    .unwrap();
+    check_output_stream(
+        output.data,
+        "+------+\n| val  |\n+------+\n| 98.0 |\n| 99.0 |\n+------+",
+    )
+    .await;
+
+    // Logical tables created after repartition must inherit usable routing metadata.
+    run_sql(
+        instance,
+        r#"
+        CREATE TABLE partition_table_id_metric_new (
+            ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING PRIMARY KEY
+        ) ENGINE = metric WITH ("on_physical_table" = "partition_table_id_metric_phy")
+    "#,
+        query_ctx.clone(),
+    )
+    .await
+    .unwrap();
+    run_sql(
+        instance,
+        "INSERT INTO partition_table_id_metric_new (host, ts, val) VALUES ('new_host', 1000, 100)",
+        query_ctx.clone(),
+    )
+    .await
+    .unwrap();
+    let output = run_sql(
+        instance,
+        "SELECT val FROM partition_table_id_metric_new",
+        query_ctx.clone(),
+    )
+    .await
+    .unwrap();
+    check_output_stream(
+        output.data,
+        "+-------+\n| val   |\n+-------+\n| 100.0 |\n+-------+",
+    )
+    .await;
+    run_sql(
+        instance,
+        "DELETE FROM partition_table_id_metric_new WHERE host = 'new_host'",
+        query_ctx.clone(),
+    )
+    .await
+    .unwrap();
+    let output = run_sql(
+        instance,
+        "SELECT count(*) AS n FROM partition_table_id_metric_new",
+        query_ctx.clone(),
+    )
+    .await
+    .unwrap();
+    check_output_stream(output.data, "+---+\n| n |\n+---+\n| 0 |\n+---+").await;
+
+    let sql = r#"
+        DELETE FROM `partition_table_id_metric_low` WHERE `host` = 'a_host';
+    "#;
+    run_sql(instance, sql, query_ctx.clone()).await.unwrap();
+
+    let result = run_sql(
+        instance,
+        "SELECT * FROM `partition_table_id_metric_low` ORDER BY `host`",
+        query_ctx.clone(),
+    )
+    .await
+    .unwrap();
+    let expected = "\
++--------+---------------------+-----+
+| host   | ts                  | val |
++--------+---------------------+-----+
+| b_host | 2022-01-02T00:00:00 | 2.0 |
++--------+---------------------+-----+";
+    check_output_stream(result.data, expected).await;
+
+    let result = run_sql(
+        instance,
+        "SELECT * FROM `partition_table_id_metric_high` ORDER BY `host`",
+        query_ctx.clone(),
+    )
+    .await
+    .unwrap();
+    let expected = "\
++--------+---------------------+------+
+| host   | ts                  | val  |
++--------+---------------------+------+
+| a_host | 2022-01-01T00:00:00 | 10.0 |
+| b_host | 2022-01-02T00:00:00 | 20.0 |
++--------+---------------------+------+";
+    check_output_stream(result.data, expected).await;
+
+    let result = run_sql(
+        instance,
+        "\
+SELECT count(*) AS partition_count \
+FROM information_schema.partitions \
+WHERE table_name = 'partition_table_id_metric_phy';",
+        query_ctx.clone(),
+    )
+    .await
+    .unwrap();
+    let count = if mixed { 3 } else { 2 };
+    let expected = format!(
+        "+-----------------+\n| partition_count |\n+-----------------+\n| {count}               |\n+-----------------+"
+    );
+    check_output_stream(result.data, &expected).await;
+
+    for table in [
+        "partition_table_id_metric_new",
+        "partition_table_id_metric_null_host",
+        "partition_table_id_metric_low",
+        "partition_table_id_metric_high",
+        "partition_table_id_metric_phy",
+    ] {
+        run_sql(
+            instance,
+            &format!("DROP TABLE `{table}`"),
+            query_ctx.clone(),
+        )
+        .await
+        .unwrap();
+    }
 }
 
 async fn trigger_table_gc(metasrv: &Arc<Metasrv>, table_name: &str) {
@@ -1202,20 +3268,6 @@ async fn cluster_manifest_index_paths(cluster: &GreptimeDbCluster) -> BTreeSet<S
         .into_iter()
         .map(|(index_file_path, _, _)| index_file_path)
         .collect()
-}
-
-fn query_partitions_sql(table_name: &str) -> String {
-    // We query information_schema.partitions to assert repartition results across engines,
-    // rather than relying on SHOW CREATE TABLE formatting differences.
-    format!(
-        "\
-SELECT table_catalog, table_schema, table_name, partition_name, partition_expression, \
-partition_description, greptime_partition_id, partition_ordinal_position \
-FROM information_schema.partitions \
-WHERE table_name = '{}' \
-ORDER BY partition_ordinal_position;",
-        table_name
-    )
 }
 
 pub async fn test_repartition_mito(store_type: StorageType, flat_format: bool) {
@@ -1929,58 +3981,17 @@ pub async fn test_repartition_metric(
     .unwrap();
 }
 
-async fn create_on_columns_test_table(
-    instance: &Arc<Instance>,
-    table_name: &str,
-    query_ctx: QueryContextRef,
-) {
-    let sql = format!(
-        r#"
-        CREATE TABLE `{table_name}`(
-          `id` INT,
-          `city` STRING,
-          `ts` TIMESTAMP TIME INDEX,
-          PRIMARY KEY(`id`, `city`)
-        ) PARTITION ON COLUMNS (`id`) (
-          `id` < 10,
-          `id` >= 10 AND `id` < 20,
-          `id` >= 20
-        ) ENGINE = mito;
-        "#
-    );
-    run_sql(instance, &sql, query_ctx).await.unwrap();
-}
-
-async fn insert_on_columns_old_rows(
-    instance: &Arc<Instance>,
-    table_name: &str,
-    query_ctx: QueryContextRef,
-) {
-    let sql = format!(
-        r#"
-        INSERT INTO `{table_name}` VALUES
-          (1, 'London', '2022-01-01 00:00:00'),
-          (5, 'New York', '2022-01-01 00:00:00'),
-          (10, 'Paris', '2022-01-01 00:00:00'),
-          (15, 'Tokyo', '2022-01-01 00:00:00'),
-          (20, 'Beijing', '2022-01-01 00:00:00');
-        "#
-    );
-    run_sql(instance, &sql, query_ctx).await.unwrap();
-}
-
 async fn assert_on_columns_metadata_overwrite(
     instance: &Arc<Instance>,
     table_name: &str,
     alter_sql: &str,
     query_ctx: QueryContextRef,
 ) {
-    create_on_columns_test_table(instance, table_name, query_ctx.clone()).await;
+    create_on_columns_test_table(instance, table_name).await;
     run_sql(instance, alter_sql, query_ctx.clone())
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_partition_expression(instance, table_name, "id, city", query_ctx).await;
+    assert_partition_expression(instance, table_name, "id, city").await;
 }
 
 async fn assert_on_columns_rejects_removed_remaining_column(
@@ -1989,7 +4000,7 @@ async fn assert_on_columns_rejects_removed_remaining_column(
     alter_sql: &str,
     query_ctx: QueryContextRef,
 ) {
-    create_on_columns_test_table(instance, table_name, query_ctx.clone()).await;
+    create_on_columns_test_table(instance, table_name).await;
     assert_sql_err_eq(
         instance,
         alter_sql,
@@ -1997,97 +4008,6 @@ async fn assert_on_columns_rejects_removed_remaining_column(
         query_ctx,
     )
     .await;
-}
-
-async fn assert_on_columns_data_correctness(
-    instance: &Arc<Instance>,
-    table_name: &str,
-    alter_sql: &str,
-    query_ctx: QueryContextRef,
-) {
-    create_on_columns_test_table(instance, table_name, query_ctx.clone()).await;
-    insert_on_columns_old_rows(instance, table_name, query_ctx.clone()).await;
-    run_sql(instance, alter_sql, query_ctx.clone())
-        .await
-        .unwrap();
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
-    let result = run_sql(
-        instance,
-        &format!("SELECT * FROM `{table_name}` ORDER BY `id`, `city`"),
-        query_ctx.clone(),
-    )
-    .await
-    .unwrap();
-    let expected = "\
-+----+----------+---------------------+
-| id | city     | ts                  |
-+----+----------+---------------------+
-| 1  | London   | 2022-01-01T00:00:00 |
-| 5  | New York | 2022-01-01T00:00:00 |
-| 10 | Paris    | 2022-01-01T00:00:00 |
-| 15 | Tokyo    | 2022-01-01T00:00:00 |
-| 20 | Beijing  | 2022-01-01T00:00:00 |
-+----+----------+---------------------+";
-    check_output_stream(result.data, expected).await;
-
-    let sql = format!(
-        r#"
-        INSERT INTO `{table_name}` VALUES
-          (2, 'Amsterdam', '2022-01-02 00:00:00'),
-          (7, 'Zurich', '2022-01-02 00:00:00'),
-          (12, 'Berlin', '2022-01-02 00:00:00');
-        "#
-    );
-    run_sql(instance, &sql, query_ctx.clone()).await.unwrap();
-
-    let result = run_sql(
-        instance,
-        &format!("SELECT * FROM `{table_name}` ORDER BY `id`, `city`"),
-        query_ctx,
-    )
-    .await
-    .unwrap();
-    let expected = "\
-+----+-----------+---------------------+
-| id | city      | ts                  |
-+----+-----------+---------------------+
-| 1  | London    | 2022-01-01T00:00:00 |
-| 2  | Amsterdam | 2022-01-02T00:00:00 |
-| 5  | New York  | 2022-01-01T00:00:00 |
-| 7  | Zurich    | 2022-01-02T00:00:00 |
-| 10 | Paris     | 2022-01-01T00:00:00 |
-| 12 | Berlin    | 2022-01-02T00:00:00 |
-| 15 | Tokyo     | 2022-01-01T00:00:00 |
-| 20 | Beijing   | 2022-01-01T00:00:00 |
-+----+-----------+---------------------+";
-    check_output_stream(result.data, expected).await;
-}
-
-fn repartition_on_columns_sql(table_name: &str) -> String {
-    format!(
-        r#"
-        ALTER TABLE `{table_name}` REPARTITION (
-          `id` < 10
-        ) ON COLUMNS (`id`, `city`) INTO (
-          `id` < 10 AND `city` < 'M',
-          `id` < 10 AND `city` >= 'M'
-        );
-        "#
-    )
-}
-
-fn split_on_columns_sql(table_name: &str) -> String {
-    format!(
-        r#"
-        ALTER TABLE `{table_name}` SPLIT PARTITION (
-          `id` < 10
-        ) ON COLUMNS (`id`, `city`) INTO (
-          `id` < 10 AND `city` < 'M',
-          `id` < 10 AND `city` >= 'M'
-        );
-        "#
-    )
 }
 
 fn repartition_on_columns_removed_column_sql(table_name: &str) -> String {
@@ -2114,32 +4034,6 @@ fn split_on_columns_removed_column_sql(table_name: &str) -> String {
         );
         "#
     )
-}
-
-async fn assert_partition_expression(
-    instance: &Arc<Instance>,
-    table_name: &str,
-    expected_partition_expression: &str,
-    query_ctx: QueryContextRef,
-) {
-    let result = run_sql(
-        instance,
-        &format!(
-            "SELECT DISTINCT partition_expression FROM information_schema.partitions WHERE table_name = '{table_name}' ORDER BY partition_expression"
-        ),
-        query_ctx,
-    )
-    .await
-    .unwrap();
-    let expected = format!(
-        "\
-+----------------------+
-| partition_expression |
-+----------------------+
-| {expected_partition_expression:<20} |
-+----------------------+"
-    );
-    check_output_stream(result.data, &expected).await;
 }
 
 async fn assert_sql_err_eq(

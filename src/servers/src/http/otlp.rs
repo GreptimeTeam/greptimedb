@@ -36,19 +36,21 @@ use opentelemetry_proto::tonic::collector::trace::v1::{
 use otel_arrow_rust::proto::opentelemetry::collector::metrics::v1::ExportMetricsServiceRequest;
 use pipeline::PipelineWay;
 use prost::Message;
+use servers_api::error::{self, PipelineSnafu, Result};
 use session::context::{Channel, QueryContext};
 use session::protocol_ctx::{MetricType, OtlpMetricCtx, ProtocolCtx};
 use snafu::prelude::*;
 
-use crate::error::{self, PipelineSnafu, Result};
 use crate::http::extractor::{
     LogTableName, OtlpMetricOptions, PipelineInfo, SelectInfoWrapper, TraceTableName,
 };
 use crate::http::header::{CONTENT_TYPE_PROTOBUF, write_cost_header_map};
+use crate::http::memory_limit::BodyMemoryAccounting;
 use crate::metrics::METRIC_HTTP_OPENTELEMETRY_LOGS_ELAPSED;
 use crate::query_handler::{
     MetricsIngestOutcome, OpenTelemetryProtocolHandlerRef, PipelineHandler, TraceIngestOutcome,
 };
+use crate::request_memory_limiter::ServerMemoryLimiter;
 
 #[derive(Clone, prost::Message)]
 pub struct GoogleRpcStatus {
@@ -56,6 +58,21 @@ pub struct GoogleRpcStatus {
     pub code: i32,
     #[prost(string, tag = "2")]
     pub message: String,
+}
+
+/// Answers an export whose items were all rejected: HTTP 400 with a
+/// protobuf `google.rpc.Status`, as the OTLP/HTTP spec requires.
+fn rejected_export_response(error_message: Option<String>) -> axum::response::Response {
+    let status = GoogleRpcStatus {
+        code: tonic::Code::InvalidArgument as i32,
+        message: error_message.unwrap_or_default(),
+    };
+    (
+        StatusCode::BAD_REQUEST,
+        [(header::CONTENT_TYPE, CONTENT_TYPE_PROTOBUF.as_ref())],
+        status.encode_to_vec(),
+    )
+        .into_response()
 }
 
 fn is_json_content_type(content_type: Option<&ContentType>) -> bool {
@@ -87,6 +104,7 @@ pub async fn metrics(
     Extension(mut query_ctx): Extension<QueryContext>,
     http_opts: OtlpMetricOptions,
     content_type: Option<TypedHeader<ContentType>>,
+    extensions: http::Extensions,
     bytes: Bytes,
 ) -> Result<OtlpMetricsResponse> {
     if is_json_content_type(content_type.as_ref().map(|h| &h.0)) {
@@ -117,12 +135,22 @@ pub async fn metrics(
         with_metric_engine,
         // set by the frontend from its config
         resource_info: false,
+        store_exemplars: false,
         metric_type: MetricType::Init,
         metric_translation_strategy: http_opts.metric_translation_strategy,
     }));
     let query_ctx = Arc::new(query_ctx);
 
-    match handler.metrics(request, query_ctx).await {
+    let memory_limiter = extensions
+        .get::<ServerMemoryLimiter>()
+        .cloned()
+        .map(|limiter| {
+            let held_bytes = extensions
+                .get::<BodyMemoryAccounting>()
+                .map_or(0, BodyMemoryAccounting::reserved_bytes);
+            (limiter, held_bytes)
+        });
+    match handler.metrics(request, query_ctx, memory_limiter).await {
         Ok(outcome) => {
             if outcome.accepted_data_points == 0 && outcome.rejected_data_points > 0 {
                 Ok(OtlpMetricsResponse::Failure(outcome))
@@ -301,16 +329,7 @@ impl IntoResponse for OtlpMetricsResponse {
                 (header_map, body.encode_to_vec()).into_response()
             }
             OtlpMetricsResponse::Failure(outcome) => {
-                let status = GoogleRpcStatus {
-                    code: tonic::Code::InvalidArgument as i32,
-                    message: outcome.error_message.unwrap_or_default(),
-                };
-                (
-                    StatusCode::BAD_REQUEST,
-                    [(header::CONTENT_TYPE, CONTENT_TYPE_PROTOBUF.as_ref())],
-                    status.encode_to_vec(),
-                )
-                    .into_response()
+                rejected_export_response(outcome.error_message)
             }
         }
     }
@@ -355,18 +374,7 @@ impl IntoResponse for OtlpTraceResponse {
                 };
                 (header_map, body.encode_to_vec()).into_response()
             }
-            OtlpTraceResponse::Failure(outcome) => {
-                let status = GoogleRpcStatus {
-                    code: 0,
-                    message: outcome.error_message.unwrap_or_default(),
-                };
-                (
-                    StatusCode::BAD_REQUEST,
-                    [(header::CONTENT_TYPE, CONTENT_TYPE_PROTOBUF.as_ref())],
-                    status.encode_to_vec(),
-                )
-                    .into_response()
-            }
+            OtlpTraceResponse::Failure(outcome) => rejected_export_response(outcome.error_message),
         }
     }
 }

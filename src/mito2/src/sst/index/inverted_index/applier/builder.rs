@@ -20,12 +20,13 @@ mod regex_match;
 
 use std::collections::{BTreeMap, HashSet};
 
-use arrow_schema::extension::ExtensionType;
-use common_function::scalars::json::json_get::{JsonGetWithType, json_object_path};
+#[cfg(test)]
+use common_function::scalars::json::json_get::JsonGetWithType;
 use common_telemetry::warn;
 use datafusion_common::ScalarValue;
 use datafusion_expr::{BinaryExpr, Expr, Operator};
-use datatypes::data_type::{ConcreteDataType, DataType};
+use datatypes::data_type::ConcreteDataType;
+#[cfg(test)]
 use datatypes::extension::json::Json2ExtensionType;
 use datatypes::value::Value;
 use index::inverted_index::search::predicate::Predicate;
@@ -58,6 +59,7 @@ pub(crate) struct InvertedIndexApplierBuilder<'a> {
 
     /// File cache, required argument for constructing [`InvertedIndexApplier`].
     file_cache: Option<FileCacheRef>,
+    download_on_miss: bool,
 
     /// Metadata of the region, used to get metadata like column type.
     metadata: &'a RegionMetadata,
@@ -97,14 +99,20 @@ impl<'a> InvertedIndexApplierBuilder<'a> {
             output: BTreeMap::default(),
             puffin_manager_factory,
             file_cache: None,
+            download_on_miss: false,
             inverted_index_cache: None,
             puffin_metadata_cache: None,
         }
     }
 
     /// Sets the file cache.
-    pub fn with_file_cache(mut self, file_cache: Option<FileCacheRef>) -> Self {
+    pub fn with_file_cache(
+        mut self,
+        file_cache: Option<FileCacheRef>,
+        download_on_miss: bool,
+    ) -> Self {
         self.file_cache = file_cache;
+        self.download_on_miss = download_on_miss;
         self
     }
 
@@ -148,7 +156,7 @@ impl<'a> InvertedIndexApplierBuilder<'a> {
                 self.output,
                 expected_predicate_target_types,
             )?
-            .with_file_cache(self.file_cache)
+            .with_file_cache(self.file_cache, self.download_on_miss)
             .with_puffin_metadata_cache(self.puffin_metadata_cache)
             .with_index_cache(self.inverted_index_cache),
         ))
@@ -242,77 +250,9 @@ impl<'a> InvertedIndexApplierBuilder<'a> {
                 .map(|(id, ty)| (IndexTarget::ColumnId(id), ty)));
         }
 
-        let Expr::ScalarFunction(func) = expr else {
-            return Ok(None);
-        };
-
-        if func.func.name() != JsonGetWithType::NAME || !(2..=3).contains(&func.args.len()) {
-            return Ok(None);
-        }
-
-        let Some(name) = Self::column_name(&func.args[0]) else {
-            return Ok(None);
-        };
-
-        let Some(col) = self.metadata.column_by_name(name) else {
-            return Ok(None);
-        };
-
-        if !col.column_schema.data_type.is_json2() {
-            return Ok(None);
-        }
-
-        let Some(path_literal) = func.args[1]
-            .as_literal()
-            .and_then(|v| v.try_as_str())
-            .flatten()
-        else {
-            return Ok(None);
-        };
-
-        let Some(path) = json_object_path(path_literal).ok().flatten() else {
-            return Ok(None);
-        };
-
-        let Ok(Some(extension)) = col.column_schema.extension_type::<Json2ExtensionType>() else {
-            return Ok(None);
-        };
-
-        let Some(hint) = extension
-            .metadata()
-            .json_settings()
-            .type_hints()
-            .iter()
-            .find(|hint| hint.path == path && hint.inverted_index)
-        else {
-            return Ok(None);
-        };
-
-        if let Some(type_arg) = func.args.get(2) {
-            let Expr::Literal(value, _) = type_arg else {
-                return Ok(None);
-            };
-            if !value.is_null() {
-                return Ok(None);
-            }
-            // A type conversion may change comparison semantics and invalidate index pruning.
-            let result_type = value.data_type();
-            if result_type != hint.data_type.as_arrow_type()
-                && !(result_type.is_string() && hint.data_type.is_string())
-            {
-                return Ok(None);
-            }
-        }
-
-        if !(hint.data_type.is_numeric()
-            || hint.data_type.is_boolean()
-            || hint.data_type.is_string())
-        {
-            return Ok(None);
-        }
-        Ok(IndexTarget::new_json_path(col.column_id, path)
-            .ok()
-            .map(|target| (target, hint.data_type.clone())))
+        crate::sst::index::column::json_index_target(self.metadata, expr, |hint| {
+            hint.inverted_index
+        })
     }
 
     /// Helper function to get a non-null literal.
@@ -413,6 +353,32 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+
+        // A string cast matches only over a string hint; over a number it
+        // formats the value.
+        let cast = |path, data_type| {
+            Expr::Cast(datafusion_expr::Cast::new(
+                Box::new(json_expr(path, None)),
+                data_type,
+            ))
+        };
+        let (target, _) = builder
+            .expr_to_index_target(&cast("$.a", arrow_schema::DataType::Utf8))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            target,
+            IndexTarget::new_json_path(1, vec!["a".into()]).unwrap()
+        );
+        for expr in [
+            cast("$.n", arrow_schema::DataType::Utf8),
+            cast("$.a", arrow_schema::DataType::Int64),
+        ] {
+            assert!(
+                builder.expr_to_index_target(&expr).unwrap().is_none(),
+                "{expr}"
+            );
+        }
         assert!(
             builder
                 .expr_to_index_target(&col("attrs"))
@@ -456,12 +422,16 @@ mod tests {
                     path: vec!["n".into()],
                     data_type: ConcreteDataType::float64_datatype(),
                     inverted_index: true,
+                    skipping_index: None,
+                    fulltext_index: None,
                 }],
                 vec![],
                 vec![JsonTypeHint {
                     path: vec!["n".into()],
                     data_type: ConcreteDataType::int64_datatype(),
                     inverted_index: false,
+                    skipping_index: None,
+                    fulltext_index: None,
                 }],
             ] {
                 let mut sst = metadata.clone();
@@ -687,16 +657,12 @@ mod tests {
     }
 
     fn json_expr(path: &str, ty: Option<ScalarValue>) -> Expr {
-        use common_function::scalars::udf::create_udf;
         use datafusion_expr::expr::ScalarFunction;
         let mut args = vec![datafusion_expr::col("attrs"), string_lit(path)];
         if let Some(ty) = ty {
             args.push(Expr::Literal(ty, None));
         }
-        Expr::ScalarFunction(ScalarFunction::new_udf(
-            Arc::new(create_udf(Arc::new(JsonGetWithType::default()))),
-            args,
-        ))
+        Expr::ScalarFunction(ScalarFunction::new_udf(JsonGetWithType::udf(), args))
     }
 
     fn json_metadata() -> RegionMetadata {
@@ -720,11 +686,15 @@ mod tests {
             path: path.into_iter().map(String::from).collect(),
             data_type: ConcreteDataType::string_datatype(),
             inverted_index,
+            skipping_index: None,
+            fulltext_index: None,
         })
         .chain(std::iter::once(JsonTypeHint {
             path: vec!["n".into()],
             data_type: ConcreteDataType::int64_datatype(),
             inverted_index: true,
+            skipping_index: None,
+            fulltext_index: None,
         }))
         .collect();
         column.with_extension_type(&Json2ExtensionType::new(Arc::new(JsonMetadata::new(

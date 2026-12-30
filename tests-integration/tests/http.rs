@@ -15,7 +15,8 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use api::greptime_proto::io::prometheus::write::v2::histogram::{Count, ZeroCount};
@@ -36,8 +37,8 @@ use chrono::Utc;
 use cmd::options::GreptimeOptions;
 use common_base::Plugins;
 use common_catalog::consts::{
-    DEFAULT_PRIVATE_SCHEMA_NAME, TRACE_TABLE_NAME, trace_operations_table_name,
-    trace_services_table_name,
+    DEFAULT_PRIVATE_SCHEMA_NAME, TRACE_TABLE_NAME, metrics_native_histogram_table_name,
+    trace_operations_table_name, trace_services_table_name,
 };
 use common_config::Configurable;
 use common_error::status_code::StatusCode as ErrorCode;
@@ -45,12 +46,29 @@ use common_frontend::slow_query_event::{
     SLOW_QUERY_TABLE_NAME, SLOW_QUERY_TABLE_QUERY_COLUMN_NAME,
 };
 use common_memory_manager::OnExhaustedPolicy;
+use common_meta::kv_backend::memory::MemoryKvBackend;
 use common_options::plugin_options::StandaloneFlag;
+use common_query::prelude::{GREPTIME_TEMPORALITY_DELTA, OTLP_AGGREGATION_TEMPORALITY_LABEL};
+use datafusion::common::{DFSchema, ToDFSchema};
+use datafusion::logical_expr::{EmptyRelation, LogicalPlan};
+use datafusion::physical_plan::metrics::MetricValue;
+use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
+use datatypes::arrow::array::{
+    Array as _, Float64Array, StringArray, StringViewArray, TimestampMillisecondArray,
+};
+use datatypes::arrow::datatypes::{DataType, SchemaRef, TimeUnit};
+use datatypes::series::samples::{SampleRef, SeriesSchema};
+use datatypes::series::time::{EvalGrid, GridSpec};
 use flate2::Compression;
 use flate2::write::GzEncoder;
+use frontend::instance::Instance;
+use futures::TryStreamExt;
 use log_query::{AggFunc, Context, Limit, LogExpr, LogQuery, TimeFilter};
 use loki_proto::logproto::{EntryAdapter, LabelPairAdapter, PushRequest, StreamAdapter};
 use loki_proto::prost_types::Timestamp;
+use meta_srv::bootstrap::MetasrvInstance;
+use meta_srv::metasrv::MetasrvOptions;
+use meta_srv::metasrv::builder::MetasrvBuilder;
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::collector::metrics::v1::{
     ExportMetricsServiceRequest, ExportMetricsServiceResponse,
@@ -62,6 +80,9 @@ use pipeline::{
     GREPTIME_INTERNAL_TRACE_PIPELINE_V1_NAME, GREPTIME_INTERNAL_TRACE_PIPELINE_V2_NAME,
 };
 use prost::Message;
+use query::options::QueryOptions;
+use query::parser::PromQuery;
+use query::physical_wrapper::{PhysicalPlanWrapper, PhysicalPlanWrapperRef};
 use rstest_reuse::apply;
 use serde_json::{Value, json};
 use servers::http::handler::HealthResponse;
@@ -79,16 +100,18 @@ use servers::http::result::greptime_result_v1::GreptimedbV1Response;
 use servers::http::result::influxdb_result_v1::{InfluxdbOutput, InfluxdbV1Response};
 use servers::http::test_helpers::{TestClient, TestResponse};
 use servers::http::{GreptimeQueryOutput, HttpOptions, HttpServerBuilder};
+use servers::interceptor::{PromQueryInterceptor, PromQueryInterceptorRef};
 use servers::prom_remote_write::v2::test_util as remote_write_v2;
 use servers::prom_remote_write::validation::PromValidationMode;
 use servers::prom_store::{self, mock_timeseries_new_label};
+use servers::query_handler::sql::SqlQueryHandler;
 use servers::request_memory_limiter::ServerMemoryLimiter;
-use session::context::QueryContextRef;
+use session::context::{QueryContextBuilder, QueryContextRef};
 use standalone::options::StandaloneOptions;
 use table::table_name::TableName;
 use tests_integration::test_util::{
     MockInstanceImpl, StorageType, TestGuard, assert_wal_delta, build_test_prom_server,
-    setup_test_http_app, setup_test_http_app_with_frontend,
+    execute_sql_and_expect, setup_test_http_app, setup_test_http_app_with_frontend,
     setup_test_http_app_with_frontend_and_custom_options,
     setup_test_http_app_with_frontend_and_slow_query_threshold,
     setup_test_http_app_with_frontend_and_user_provider, setup_test_prom_app_with_frontend,
@@ -166,6 +189,10 @@ macro_rules! http_tests {
                 test_http_analyze_stream_scan_diagnostics,
                 test_http_sql_slow_query,
                 test_prometheus_promql_api,
+                test_prometheus_native_promql_route,
+                test_prometheus_native_query_range_scalar,
+                test_prometheus_native_bare_selector_mixed_fields_and_units,
+                test_native_promql_route_plans_the_query,
                 test_promql_over_non_millisecond_physical_tables,
                 test_prometheus_label_replace_response,
                 test_prom_http_api,
@@ -177,13 +204,45 @@ macro_rules! http_tests {
                 test_prometheus_remote_write,
                 test_prometheus_remote_write_v2,
                 test_prometheus_remote_write_v2_native_histogram,
+                test_remote_write_v2_histogram_prometheus_native_route,
+                test_remote_write_v2_histogram_float_prefix_native_route,
+                test_remote_write_v2_histogram_count_and_group_native_route,
+                test_remote_write_v2_histogram_sum_over_range,
+                test_remote_write_v2_histogram_sum_and_avg_native_route,
+                test_remote_write_v2_histogram_avg_native_partitions,
+                test_remote_write_v2_histogram_multi_input_aggregate_native_route,
+                test_remote_write_v2_histogram_sum_incompatible_layouts_warns,
+                test_remote_write_v2_histogram_fold_above_split_native_route,
+                test_remote_write_v2_histogram_delta_temporality_native_route,
+                test_remote_write_v2_histogram_native_annotations,
+                test_remote_write_v2_histogram_native_arithmetic,
+                test_remote_write_v2_histogram_native_composition,
+                test_remote_write_v2_histogram_flush_native_consistency,
+                test_remote_write_v2_histogram_native_partitions,
+                test_remote_write_v2_histogram_native_range_function,
+                test_remote_write_v2_histogram_native_nullable_tag_boundary,
                 test_prometheus_remote_write_batched,
                 test_prometheus_remote_write_batched_mixed_time_index_units,
+                test_narthex_histogram_companion,
+                test_narthex_histogram_companion_discovery,
+                test_narthex_histogram_companion_exemplars,
+                test_narthex_histogram_companion_otlp,
+                test_narthex_histogram_companion_concurrent,
+                test_narthex_histogram_companion_admin,
+                test_narthex_histogram_companion_manual_ddl,
+                test_narthex_companion_ignored_without_metric_engine,
+                test_prometheus_remote_write_experimental_narthex,
+                test_prometheus_narthex_checks_resolved_destinations,
+                test_prometheus_labels_series_experimental_narthex,
+                test_prometheus_narthex_series_discovery,
+                test_prometheus_narthex_metadata_without_samples,
+                test_prometheus_narthex_partitioned_metadata,
                 test_prometheus_remote_write_batched_interceptor_time_index_units,
                 test_prometheus_remote_write_v2_batched_interceptor_time_index_units,
                 test_prometheus_remote_write_batched_microsecond_physical_table,
                 test_prometheus_remote_write_batched_conflicting_physical_selections,
                 test_prometheus_remote_special_labels,
+                test_prometheus_remote_write_with_ttl_hint,
                 test_prometheus_remote_schema_labels,
                 test_prometheus_remote_write_with_pipeline,
                 test_vm_proto_remote_write,
@@ -203,6 +262,7 @@ macro_rules! http_tests {
                 test_pipeline_context,
                 test_pipeline_with_vrl,
                 test_pipeline_vrl_host_access,
+                test_pipeline_ignore_errors_config,
                 test_pipeline_with_hint_vrl,
                 test_pipeline_one_to_many_vrl,
                 test_pipeline_2,
@@ -226,6 +286,8 @@ macro_rules! http_tests {
                 test_loki_json_logs_with_pipeline,
                 test_elasticsearch_logs,
                 test_elasticsearch_logs_with_index,
+                test_elasticsearch_logs_with_new_field,
+                test_elasticsearch_pipeline_version,
                 test_splunk_logs,
                 test_splunk_raw,
                 test_log_query,
@@ -450,6 +512,115 @@ pub async fn test_http_auth_from_standalone_user_provider_config() {
     guard.remove_all().await;
 }
 
+pub async fn test_metasrv_admin_http_auth_from_config() {
+    use servers::http::{ExtraHttpRouterProvider, ExtraHttpRouterProviders};
+    use servers::server::Server;
+
+    struct PluginRoutes;
+    impl ExtraHttpRouterProvider for PluginRoutes {
+        fn router(&self) -> axum::Router {
+            axum::Router::new().nest(
+                "/admin",
+                axum::Router::new()
+                    .route("/plugin", axum::routing::get(|| async { StatusCode::OK })),
+            )
+        }
+    }
+    common_telemetry::init_default_ut_logging();
+
+    for configured in [false, true] {
+        let config = tempfile::NamedTempFile::new().unwrap();
+        let contents = if configured {
+            r#"user_provider = "static_user_provider:cmd:default=secret,reader:ro=secret,writer:rw=secret,ingest:wo=secret""#
+        } else {
+            ""
+        };
+        std::fs::write(config.path(), contents).unwrap();
+        let mut options =
+            GreptimeOptions::<MetasrvOptions>::load_layered_options(config.path().to_str(), "")
+                .unwrap();
+        options.component.http.addr = "127.0.0.1:0".into();
+        options.component.grpc.bind_addr = "127.0.0.1:0".into();
+        options.component.enable_telemetry = false;
+        let mut plugins = Plugins::new();
+        plugins::setup_metasrv_plugins_pre_build(
+            &mut plugins,
+            &options.plugins,
+            &options.component,
+        )
+        .await
+        .unwrap();
+        let builder = MetasrvBuilder::new()
+            .options(options.component)
+            .kv_backend(Arc::new(MemoryKvBackend::new()));
+        plugins::setup_metasrv_plugins_post_build(&mut plugins, &options.plugins, &builder)
+            .await
+            .unwrap();
+        let metasrv = builder.plugins(plugins).build().await.unwrap();
+        let manager = metasrv.runtime_switch_manager().clone();
+        let mut instance = MetasrvInstance::new(metasrv).await.unwrap();
+        let mut providers = ExtraHttpRouterProviders::new();
+        providers.add(Arc::new(PluginRoutes));
+        instance.plugins().insert(providers);
+        instance.start().await.unwrap();
+        let server = instance.http_server().unwrap();
+        let client = TestClient::from_addr(server.bind_addr().unwrap());
+
+        for (credentials, authenticated_status) in [
+            (None, StatusCode::UNAUTHORIZED),
+            (Some(("writer", "wrong")), StatusCode::UNAUTHORIZED),
+            (Some(("reader", "secret")), StatusCode::FORBIDDEN),
+            (Some(("default", "secret")), StatusCode::OK),
+            (Some(("writer", "secret")), StatusCode::OK),
+            (Some(("ingest", "secret")), StatusCode::OK),
+        ] {
+            let expected = if configured {
+                authenticated_status
+            } else {
+                StatusCode::OK
+            };
+            manager.unset_maintenance_mode().await.unwrap();
+            let mut request = client.post("/admin/maintenance/enable");
+            if let Some((username, password)) = credentials {
+                request = request.header("Authorization", basic_auth(username, password));
+            }
+            let response = request.send().await;
+            assert_eq!(
+                response.status(),
+                expected,
+                "configured={configured}, credentials={credentials:?}"
+            );
+            let enabled = expected == StatusCode::OK;
+            assert_eq!(manager.maintenance_mode().await.unwrap(), enabled);
+            if enabled {
+                assert_eq!(response.json::<Value>().await, json!({"enabled": true}));
+            }
+
+            for path in ["/admin/health", "/admin/plugin"] {
+                let mut request = client.get(path);
+                if let Some((username, password)) = credentials {
+                    request = request.header("Authorization", basic_auth(username, password));
+                }
+                assert_eq!(request.send().await.status(), expected);
+            }
+        }
+        assert_eq!(
+            client
+                .get("/debug/workload_scheduler")
+                .header("Authorization", basic_auth("reader", "secret"))
+                .send()
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client.get("/admin/unknown").send().await.status(),
+            StatusCode::NOT_FOUND
+        );
+        instance.shutdown().await.unwrap();
+    }
+}
+
 #[tokio::test]
 pub async fn test_cors() {
     let (app, mut guard) = setup_test_http_app_with_frontend(StorageType::File, "test_cors").await;
@@ -513,7 +684,7 @@ async fn test_sql_skip_wal(distributed: bool) {
     cases.push(sql_get);
     for case in &mut cases {
         case.create_table = Some(if distributed {
-            "CREATE TABLE IF NOT EXISTS wal_sql (ts TIMESTAMP TIME INDEX, v INT) PARTITION ON COLUMNS (v) (v < 0, v >= 0)"
+            "CREATE TABLE IF NOT EXISTS wal_sql (ts TIMESTAMP TIME INDEX, v INT, PRIMARY KEY (v)) PARTITION ON COLUMNS (v) (v < 0, v >= 0)"
         } else {
             "CREATE TABLE IF NOT EXISTS wal_sql (ts TIMESTAMP TIME INDEX, v INT)"
         });
@@ -1575,6 +1746,1969 @@ pub async fn test_prometheus_promql_api(store_type: StorageType) {
     );
 
     guard.remove_all().await;
+}
+
+/// Keeps the plan of the last PromQL request so a test can prove which route answered it.
+///
+/// The plan is only complete once the response body has been drained: a frontend plan keeps its
+/// region stages behind `MergeScanExec`, whose `children()` is empty, and those stages fill in their
+/// metrics while the body streams out. `take_plan` therefore runs after the body is consumed and
+/// leaves nothing behind, so no request can read the plan of another one.
+#[derive(Default)]
+struct PromRouteObserver {
+    last_plan: Mutex<Option<Arc<dyn ExecutionPlan>>>,
+    promql_executions: Mutex<usize>,
+}
+
+impl PromQueryInterceptor for PromRouteObserver {
+    type Error = servers::error::Error;
+
+    fn post_execute(
+        &self,
+        output: common_query::Output,
+        _query_ctx: QueryContextRef,
+    ) -> servers::error::Result<common_query::Output> {
+        *self.last_plan.lock().unwrap() = output.meta.plan.clone();
+        *self.promql_executions.lock().unwrap() += 1;
+        Ok(output)
+    }
+}
+
+impl PromRouteObserver {
+    /// Takes the plan of the request that just finished.
+    fn take_plan(&self) -> Arc<dyn ExecutionPlan> {
+        self.last_plan
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the request finished without the observer seeing the plan it executed")
+    }
+
+    /// Counts and clears the PromQL executions since the previous call, and
+    /// discards any unconsumed plan from a request before that boundary.
+    fn take_promql_executions(&self) -> usize {
+        self.last_plan.lock().unwrap().take();
+        let mut executions = self.promql_executions.lock().unwrap();
+        let count = *executions;
+        *executions = 0;
+        count
+    }
+}
+
+/// Every plan node of every stage of an executed plan, in plan order.
+fn plan_nodes(plan: &Arc<dyn ExecutionPlan>) -> Vec<Value> {
+    fn push(node: &Value, nodes: &mut Vec<Value>) {
+        nodes.push(node.clone());
+        if let Some(children) = node["children"].as_array() {
+            for child in children {
+                push(child, nodes);
+            }
+        }
+    }
+
+    let stages = query::analyze_plan_metrics_to_json_value(plan, true)
+        .expect("an executed plan's metrics serialize to JSON");
+    let mut nodes = Vec::new();
+    for stage in stages
+        .as_array()
+        .expect("plan metrics are a list of stages")
+    {
+        push(&stage["plan"], &mut nodes);
+    }
+    nodes
+}
+
+/// The nodes of `plan` named `name`.
+fn plan_nodes_named(plan: &Arc<dyn ExecutionPlan>, name: &str) -> Vec<Value> {
+    plan_nodes(plan)
+        .into_iter()
+        .filter(|node| node["name"] == name)
+        .collect()
+}
+
+/// Whether the executed plan answered on the native fused-series route.
+///
+/// Every stage is searched: on a vector query the fused node runs inside the region stage behind
+/// `MergeScanExec`, while on a constant it is the frontend plan itself.
+fn executes_fused_series(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    !plan_nodes_named(plan, "FusedSeriesExec").is_empty()
+}
+
+/// One row of a PromQL result: its tag columns in schema order, its timestamp and its value.
+type PromqlRow = (Vec<(String, String)>, i64, f64);
+
+/// Checks that a native result plans one fused node, that a constant plans no scan and a vector one
+/// scan exposing `scan_partitions` partitions, and returns the plan's view of the fused node.
+///
+/// `exec` is the fused node that really ran. For a vector it is the frontend node, whose tree the
+/// JSON view flattens into children, so it is passed in rather than read from `plan`.
+fn assert_native_plan(
+    plan: &Arc<dyn ExecutionPlan>,
+    exec: &Arc<dyn ExecutionPlan>,
+    scan_partitions: Option<usize>,
+    context: &str,
+) -> Value {
+    let fused = {
+        let mut nodes = plan_nodes_named(plan, "FusedSeriesExec");
+        // One node, or the pair a collected metadata drop is: the producer that runs the tree on
+        // each partition and the consumer that converts the assembled frames into rows. These
+        // fixture tables declare their tag column nullable, so the drop is collected and the pair is
+        // what a vector statement plans.
+        assert!(
+            (1..=2).contains(&nodes.len()),
+            "{context}: expected one fused node or the boundary's pair: {nodes:?}"
+        );
+        nodes.remove(0)
+    };
+    // The tree the node ran, as its own line renders it: `native_tree=[...]`. The JSON view reports
+    // each node of that tree as its own child, next to the plans the operator reads, so this is the
+    // one place the tree is still a single text.
+    let display = datafusion::physical_plan::displayable(exec.as_ref())
+        .indent(false)
+        .to_string();
+    let tree = display
+        .split_once("native_tree=[")
+        .map(|(_, tree)| tree.to_string())
+        .unwrap_or_else(|| panic!("{context}: the fused node renders no tree: {display}"));
+    let scans = plan_nodes_named(plan, "SeriesScanExec");
+    let Some(partitions) = scan_partitions else {
+        // A constant reads no frame: its one value per grid point comes from the tree alone, so the
+        // node has no child, plans no scan and binds no source.
+        assert!(
+            scans.is_empty(),
+            "{context}: a constant planned a scan: {scans:?}"
+        );
+        assert!(
+            exec.children().is_empty(),
+            "{context}: a constant's fused node reads a child: {fused}"
+        );
+        assert!(
+            !tree.contains("Input"),
+            "{context}: a constant's tree binds an input: {tree}"
+        );
+        return fused;
+    };
+    assert_eq!(
+        scans.len(),
+        1,
+        "{context}: a vector must read exactly one scan: {scans:?}"
+    );
+    // A fused node can read its region through a router and a merge scan, whose region half is
+    // dispatched rather than nested, so the scan it reads is the one this statement observed.
+    let scan = scans[0].clone();
+    assert_eq!(
+        scan["name"], "SeriesScanExec",
+        "{context}: the statement's scan is not a series scan: {scan}"
+    );
+    let scan_description = scan["param"].as_str().unwrap_or_default();
+    assert!(
+        scan_description.contains(&format!("partitions={partitions}")),
+        "{context}: the scan does not expose {partitions} partitions: {scan_description}"
+    );
+    // Both inputs of one selector name the one source, so a tree that reads two sources or none
+    // would have had to pair or gather them.
+    assert_eq!(
+        tree.matches("source=0").count(),
+        1,
+        "{context}: the tree does not read the one source: {tree}"
+    );
+    assert!(
+        !tree.contains("source=1"),
+        "{context}: the tree reads a second source: {tree}"
+    );
+    // What the node did is in its own set: the registrations name the partition they ran on, and the
+    // samples and values are the counts the tree recorded. Which partition did that work is the
+    // canonical router's hash over the series it was delivered, so these are "some partition"
+    // claims; the figure the statement fixes - how many values the partitions published between them
+    // - is asserted against the result by [`assert_native_partition_output`].
+    let metrics = node_metric_set(exec);
+    let published = metrics
+        .iter()
+        .filter(|metric| metric.value().name() == "native.root.output_values")
+        .map(|metric| metric.value().as_usize())
+        .sum::<usize>();
+    assert!(
+        published > 0,
+        "no partition of `{context}` published a value: {display}"
+    );
+    let read = metrics
+        .iter()
+        .filter(|metric| metric.value().name() == "native.root.input_samples")
+        .map(|metric| metric.value().as_usize())
+        .sum::<usize>();
+    assert!(
+        read > 0,
+        "no partition of `{context}` read any input sample: {display}"
+    );
+    fused
+}
+
+/// Checks that the fused node that actually ran answered the whole result with the expected
+/// fused and child partition widths, and that the values its partitions published add up to the
+/// rows the result holds.
+///
+/// The JSON drops `metric.partition()`, so the per-partition figures are only on the captured node.
+/// Which partition produced which value is the execution's routing over the series it was
+/// delivered, so the total is the assertion; the split is reported in the failure messages, never
+/// asserted.
+fn assert_native_partition_output(
+    fused: &Arc<dyn ExecutionPlan>,
+    partitions: usize,
+    child_partitions: Option<usize>,
+    expected_rows: usize,
+    context: &str,
+) {
+    let output_partitions = fused.output_partitioning().partition_count();
+    assert_eq!(
+        output_partitions, partitions,
+        "{context}: the fused node runs {output_partitions} partitions, not {partitions}"
+    );
+    let children = fused.children();
+    if let Some(expected_child) = child_partitions {
+        assert_eq!(
+            children.len(),
+            1,
+            "{context}: the fused node reads {} children, not one",
+            children.len()
+        );
+        let child_width = children[0].output_partitioning().partition_count();
+        assert_eq!(
+            child_width, expected_child,
+            "{context}: the fused node's one child runs {child_width} partitions, not \
+             {expected_child}"
+        );
+    } else {
+        assert!(
+            children.is_empty(),
+            "{context}: the fused node reads {} children, not none",
+            children.len()
+        );
+    }
+    let metrics = node_metric_set(fused);
+    let mut values_by_partition = vec![0_usize; partitions];
+    for metric in metrics.iter() {
+        if metric.value().name() != "native.root.output_values" {
+            continue;
+        }
+        let MetricValue::Count { count, .. } = metric.value() else {
+            continue;
+        };
+        let partition = metric.partition().unwrap_or_else(|| {
+            panic!("{context}: the fused node reports output values for no partition")
+        });
+        let values = values_by_partition.get_mut(partition).unwrap_or_else(|| {
+            panic!("{context}: partition {partition} of the fused node is not one of {partitions}")
+        });
+        *values += count.value();
+    }
+    // A partition-local tree publishes on the owners the canonical router hashed each series onto,
+    // so which partition folds what - and how many partitions fold anything at all - is the router's
+    // hash of the series it was delivered, not a property of the statement: a small fixture can leave
+    // some owners empty, which is not evidence of lost work. The total below is the assertion that
+    // every value was produced.
+    assert!(
+        values_by_partition.iter().any(|values| *values > 0),
+        "{context}: no native execution partition reported values: {values_by_partition:?}"
+    );
+    assert_eq!(
+        values_by_partition.iter().sum::<usize>(),
+        expected_rows,
+        "{context}: the partitions reported a different number of values than the result holds"
+    );
+}
+
+/// The registrations the fused node's tree made, exactly as they were recorded.
+///
+/// [`datafusion::physical_plan::ExecutionPlan::metrics`] leaves them out: a flat set cannot say
+/// which tree node recorded what, so the node keeps its own set for readers that key by name.
+fn node_metric_set(
+    plan: &Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+) -> datafusion::physical_plan::metrics::MetricsSet {
+    plan.downcast_ref::<promql::extension_plan::FusedSeriesExec>()
+        .unwrap_or_else(|| panic!("the plan is a FusedSeriesExec, not {}", plan.name()))
+        .node_metric_set()
+}
+
+/// The columns of a result as (name, type, nullable).
+fn result_columns(schema: &SchemaRef) -> Vec<(String, DataType, bool)> {
+    schema
+        .fields()
+        .iter()
+        .map(|field| {
+            (
+                field.name().clone(),
+                field.data_type().clone(),
+                field.is_nullable(),
+            )
+        })
+        .collect()
+}
+
+/// Checks the schema the native route reports: the time index, then one nullable `Float64` per
+/// series field, then one nullable `Utf8` per tag.
+///
+/// A constant reports no tags and no series fields: its one value per grid point is `value` on the
+/// `time` grid.
+///
+/// The tags are stated by the caller rather than read off the result: a vector that matches no
+/// series reports no row to read them from, and still answers with its tag columns.
+fn assert_native_result_schema(schema: &SchemaRef, tags: &[&str], value_name: &str, context: &str) {
+    // The time index and the one field the tree reports, then one `Utf8` column per tag. The
+    // native route names the value column after the expression, so the caller states that name;
+    // `value`/`val` are the legacy route's names.
+    let mut columns = vec![
+        (
+            if tags.is_empty() { "time" } else { "ts" }.to_string(),
+            DataType::Timestamp(TimeUnit::Millisecond, None),
+            false,
+        ),
+        (value_name.to_string(), DataType::Float64, true),
+    ];
+    for name in tags {
+        columns.push(((*name).to_string(), DataType::Utf8, true));
+    }
+    // A rows layout declares the per-row name column after the labels; a constant has no rows and
+    // no labels, and stays the two columns it always was.
+    if !tags.is_empty() {
+        columns.push(("__name__".to_string(), DataType::Utf8, true));
+    }
+    assert_eq!(
+        result_columns(schema),
+        columns,
+        "{context}: native result schema"
+    );
+}
+
+/// Checks the schema the legacy route reports by role rather than by position or field name, which
+/// it does not share with the native route: one millisecond time column, one `Float64` value column
+/// whose name contains the field it derives from, and one `Utf8` column per tag, named exactly as
+/// that tag.
+///
+/// The value column's name is checked loosely because a computed legacy vector column may be named
+/// after the expression that computes it; only constants are compared field for field.
+///
+/// As on the native route the tags are stated by the caller, so a vector that matches no series is
+/// still expected to answer with its tag columns.
+fn assert_legacy_result_schema(schema: &SchemaRef, tags: &[&str], context: &str) {
+    let time_column = if tags.is_empty() { "time" } else { "ts" };
+    let columns = result_columns(schema);
+    assert_eq!(
+        columns.len(),
+        2 + tags.len(),
+        "{context}: legacy result columns: {columns:?}"
+    );
+    let times = columns
+        .iter()
+        .filter(|column| matches!(column.1, DataType::Timestamp(TimeUnit::Millisecond, None)))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        times.len(),
+        1,
+        "{context}: legacy result reports one millisecond time column: {columns:?}"
+    );
+    assert_eq!(
+        times[0].0, time_column,
+        "{context}: legacy time column name: {columns:?}"
+    );
+    let values = columns
+        .iter()
+        .filter(|column| column.1 == DataType::Float64)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        values.len(),
+        1,
+        "{context}: legacy result reports one Float64 value column: {columns:?}"
+    );
+    assert!(
+        values[0].0.contains("val"),
+        "{context}: legacy value column does not name the field it derives from: {columns:?}"
+    );
+    let tag_names = columns
+        .iter()
+        .filter(|column| column.1 == DataType::Utf8)
+        .map(|column| column.0.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        tag_names, tags,
+        "{context}: legacy tag columns: {columns:?}"
+    );
+}
+
+/// Compares two complete row lists: the same series at the same timestamps, and values that agree to
+/// a relative `1e-9`. Comparing the keys row by row is what rejects a prefix, a duplicate or a
+/// missing series; a row count alone would accept the first two.
+fn assert_rows_eq(actual: &[PromqlRow], expected: &[PromqlRow], context: &str) {
+    let keys = |rows: &[PromqlRow]| {
+        rows.iter()
+            .map(|(tags, timestamp, _)| (tags.clone(), *timestamp))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        keys(actual),
+        keys(expected),
+        "{context}: the result does not name the expected series and times"
+    );
+    for (actual, expected) in actual.iter().zip(expected) {
+        let tolerance = 1e-9 * expected.2.abs().max(1.0);
+        assert!(
+            (actual.2 - expected.2).abs() <= tolerance,
+            "{context}: series {:?} at {} must report {}, found {}",
+            expected.0,
+            expected.1,
+            expected.2,
+            actual.2
+        );
+    }
+}
+
+/// The three grid points of every fixture host: its two stored samples, then the last of them carried
+/// forward to the last point. `value` turns a stored sample into the queried value.
+fn fixture_rows(value: impl Fn(f64) -> f64) -> Vec<PromqlRow> {
+    (0..8)
+        .flat_map(|host| {
+            let tags = vec![("host".to_string(), format!("h{host}"))];
+            [
+                (0, value((host + 1) as f64)),
+                (1_000, value((host + 2) as f64)),
+                (2_000, value((host + 2) as f64)),
+            ]
+            .into_iter()
+            .map(move |(timestamp, value)| (tags.clone(), timestamp, value))
+        })
+        .collect()
+}
+
+/// Replays the captured raw scan through both public FusedSeries output formats.
+async fn assert_raw_scan_fused_formats(observer: &NativeFusedObserver, frontend: &Arc<Instance>) {
+    let table_id = frontend
+        .catalog_manager()
+        .table("greptime", "public", "native_demo", None)
+        .await
+        .unwrap()
+        .expect("fixture table exists")
+        .table_info()
+        .table_id();
+    let (_, route) = frontend
+        .table_metadata_manager()
+        .table_route_manager()
+        .get_physical_table_route(table_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        route.region_routes.len(),
+        1,
+        "fixture has exactly one physical region"
+    );
+
+    observer.clear();
+    let (_, row_schema, _) = promql_output(frontend, "native_demo", Some(true), "0", "2").await;
+    let origin = observer.take_statement("native_demo");
+    let children = origin.children();
+    assert_eq!(children.len(), 1, "the fused origin has exactly one child");
+    // The fused node reads the statement's dispatched raw read through its one child, so the raw
+    // scan is the one the region planned: it is observed on its own rather than nested here.
+    let scan_plan = observer.take_scan("native_demo");
+    let scan = scan_plan
+        .downcast_ref::<table::table::scan::SeriesScanExec>()
+        .expect("the observed raw input is a real SeriesScanExec");
+    let raw_schema = Arc::clone(scan.series_schema());
+    let label_source = scan.label_source().clone();
+    let ordering = scan.raw_series_ordering();
+    let grid = Arc::new(EvalGrid::try_new(GridSpec::try_new(0, 1_000, 3).unwrap()).unwrap());
+    let output_schema = Arc::new(SeriesSchema {
+        fields: Arc::clone(&raw_schema.fields),
+        eval_grid: Some(Arc::clone(&grid)),
+    });
+    let raw_type = promql::native::plan::NativeType::Samples(Arc::clone(&raw_schema));
+    let root = promql::native::plan::NativeNode {
+        expr: promql::native::plan::NativeExpr::Instant {
+            input: Box::new(promql::native::plan::NativeNode {
+                expr: promql::native::plan::NativeExpr::Input(promql::native::plan::BoundInput {
+                    source_index: 0,
+                    output: raw_type.clone(),
+                    ordering,
+                    time_unit: Default::default(),
+                }),
+                output: raw_type,
+            }),
+            op: promql::native::plan::BoundInstant {
+                lookback_ms: 300_000,
+                offset_ms: 0,
+                at_ms: None,
+                value: promql::native::plan::InstantValue::Sample,
+                output_grid: Arc::clone(&grid),
+            },
+        },
+        output: promql::native::plan::NativeType::Samples(Arc::clone(&output_schema)),
+    };
+    let tree = promql::native::plan::NativeTree::try_new(root).unwrap();
+    let binding = promql::extension_plan::FusedSeriesBinding {
+        grid,
+        metric_name: Some(Arc::from("native_demo")),
+        time_index: row_schema
+            .fields()
+            .iter()
+            .find(|field| {
+                matches!(
+                    field.data_type(),
+                    DataType::Timestamp(TimeUnit::Millisecond, _)
+                )
+            })
+            .expect("PromQL result has a millisecond timestamp field")
+            .name()
+            .clone(),
+        tags: vec!["host".to_string()],
+    };
+    let logical_child = LogicalPlan::EmptyRelation(EmptyRelation {
+        produce_one_row: false,
+        schema: DFSchema::try_from(scan.schema()).unwrap().into(),
+    });
+    let expected = fixture_rows(|value| value);
+    for format in [
+        promql::extension_plan::FusedOutputFormat::PlainRows,
+        promql::extension_plan::FusedOutputFormat::SeriesFrame,
+    ] {
+        let scan_plan = scan_plan.clone().reset_state().unwrap();
+        let exec = promql::extension_plan::FusedSeries::try_new_with_format(
+            Arc::from("native_demo"),
+            tree.clone(),
+            binding.clone(),
+            vec![logical_child.clone()],
+            if format == promql::extension_plan::FusedOutputFormat::SeriesFrame {
+                let packed = common_query::series_frame::pack_evaluated_series(
+                    Box::pin(futures::stream::empty()),
+                    Arc::clone(&output_schema),
+                )
+                .unwrap();
+                Arc::new(DFSchema::try_from(packed.schema()).unwrap())
+            } else {
+                row_schema.clone().to_dfschema_ref().unwrap()
+            },
+            format,
+        )
+        .unwrap()
+        .to_execution_plan(vec![(scan_plan.clone(), label_source.clone(), ordering)])
+        .unwrap();
+        let context = "standalone raw SeriesScanExec replay";
+        let mut actual = Vec::new();
+        let mut closed = 0;
+        let mut partition_counts = Vec::new();
+        for partition in 0..4 {
+            let stream = exec
+                .execute(
+                    partition,
+                    datafusion::prelude::SessionContext::new().task_ctx(),
+                )
+                .unwrap();
+            if format == promql::extension_plan::FusedOutputFormat::SeriesFrame {
+                let series = common_query::series_frame::unpack_evaluated_series(stream, None)
+                    .unwrap()
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .unwrap();
+                assert!(
+                    !series.is_empty(),
+                    "partition {partition} emitted no series frames"
+                );
+                partition_counts.push(
+                    series
+                        .iter()
+                        .map(|(s, _)| s.time.timestamps().unwrap().len())
+                        .sum::<usize>(),
+                );
+                for (series, last) in series {
+                    assert_eq!(series.metric.name(), Some("native_demo"));
+                    assert_eq!(series.metric.tags().len(), 1);
+                    assert_eq!(series.fields.len(), 1);
+                    let host = series.metric.get("host").unwrap().to_string();
+                    let timestamps = series.time.timestamps().unwrap();
+                    let samples = series.fields.get(0).unwrap();
+                    for (i, timestamp) in timestamps.iter().enumerate() {
+                        let SampleRef::Float(value) = samples.iter().nth(i).unwrap() else {
+                            panic!("expected float sample")
+                        };
+                        actual.push((vec![("host".to_string(), host.clone())], *timestamp, value));
+                    }
+                    closed += usize::from(last);
+                }
+            } else {
+                // The rows layout declares the per-row metric-name column after the labels, and this
+                // replay binds `native_demo` as the metric the tree evaluates: every row reports it.
+                assert_eq!(row_schema.fields().len(), 4);
+                let name_field = row_schema
+                    .fields()
+                    .iter()
+                    .rposition(|field| datatypes::schema::is_metric_name_field(field))
+                    .expect("the rows layout declares the metric-name column");
+                assert_eq!(
+                    name_field,
+                    row_schema.fields().len() - 1,
+                    "the name column is appended after the labels: {name_field}"
+                );
+                let batches = stream.try_collect::<Vec<_>>().await.unwrap();
+                let mut count = 0;
+                for batch in batches {
+                    let ts = batch
+                        .column_by_name(&binding.time_index)
+                        .unwrap()
+                        .as_any()
+                        .downcast_ref::<TimestampMillisecondArray>()
+                        .unwrap();
+                    let host = batch
+                        .column_by_name("host")
+                        .unwrap()
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .unwrap();
+                    // The native route names its value column after the expression, so the
+                    // type is what identifies it; `val` is only the legacy route's name.
+                    let values = batch
+                        .columns()
+                        .iter()
+                        .find(|column| column.data_type() == &DataType::Float64)
+                        .expect("one Float64 value column")
+                        .as_any()
+                        .downcast_ref::<Float64Array>()
+                        .unwrap();
+                    let names = batch
+                        .column_by_name("__name__")
+                        .expect("the rows carry the name column")
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .unwrap();
+                    assert_eq!(names.null_count(), 0, "every row reports its metric name");
+                    for i in 0..batch.num_rows() {
+                        assert_eq!(
+                            "native_demo",
+                            names.value(i),
+                            "a row names the metric the bound tree evaluates"
+                        );
+                        actual.push((
+                            vec![("host".to_string(), host.value(i).to_string())],
+                            ts.value(i),
+                            values.value(i),
+                        ));
+                        count += 1;
+                    }
+                }
+                assert!(count > 0, "partition {partition} emitted no rows");
+                partition_counts.push(count);
+            }
+        }
+        assert_eq!(partition_counts.len(), 4);
+        assert!(
+            partition_counts.iter().all(|count| *count > 0),
+            "all four partitions emitted output: {partition_counts:?}"
+        );
+        assert_eq!(partition_counts.iter().sum::<usize>(), 24);
+        if format == promql::extension_plan::FusedOutputFormat::SeriesFrame {
+            assert_eq!(closed, 8, "one closing frame per host series");
+        }
+        actual.sort_unstable_by(|left, right| left.0.cmp(&right.0).then(left.1.cmp(&right.1)));
+        assert_rows_eq(&actual, &expected, context);
+        assert_native_partition_output(&exec, 4, Some(4), 24, context);
+    }
+}
+
+/// Runs one PromQL query through the public frontend handler and returns the plan it executed, the
+/// schema it answered with and every row it reported.
+async fn promql_output(
+    frontend: &Arc<Instance>,
+    query: &str,
+    native: Option<bool>,
+    start: &str,
+    end: &str,
+) -> (Arc<dyn ExecutionPlan>, SchemaRef, Vec<PromqlRow>) {
+    let mut query_ctx = QueryContextBuilder::default();
+    // `None` states nothing, so the session and the engine-wide default answer; `Some(false)` asks
+    // for the existing route explicitly, which the engine default cannot say on its own.
+    if let Some(native) = native {
+        query_ctx = query_ctx.set_extension(
+            "query.experimental_native_promql".to_string(),
+            native.to_string(),
+        );
+    }
+    let prom_query = PromQuery {
+        query: query.to_string(),
+        start: start.to_string(),
+        end: end.to_string(),
+        step: "1s".to_string(),
+        ..Default::default()
+    };
+    let outputs = SqlQueryHandler::do_promql_query(
+        frontend.as_ref(),
+        &prom_query,
+        Arc::new(query_ctx.build()),
+    )
+    .await;
+    let output = outputs
+        .into_iter()
+        .next()
+        .expect("a PromQL query answers once")
+        .unwrap_or_else(|error| panic!("`{query}` failed: {error}"));
+    let plan = output
+        .meta
+        .plan
+        .clone()
+        .expect("a query reports the plan it executed");
+    let output_data = match output.data {
+        common_query::OutputData::RecordBatches(batches) => batches,
+        common_query::OutputData::Stream(stream) => {
+            common_recordbatch::RecordBatches::try_collect(stream)
+                .await
+                .unwrap_or_else(|error| panic!("`{query}` result collection failed: {error}"))
+        }
+        common_query::OutputData::AffectedRows(rows) => {
+            panic!("`{query}` returned affected rows: {rows}")
+        }
+    };
+    // The collected batches keep the schema the stream reported, so a result that holds no row still
+    // names the columns its route answers with.
+    let schema = output_data.schema().arrow_schema().clone();
+    let mut rows = Vec::new();
+    for batch in output_data.iter() {
+        let batch = batch.df_record_batch();
+        let arrow_schema = batch.schema();
+        let timestamps = batch
+            .columns()
+            .iter()
+            .find_map(|column| column.as_any().downcast_ref::<TimestampMillisecondArray>())
+            .unwrap_or_else(|| panic!("`{query}` reports no millisecond timestamp column"));
+        let values = batch
+            .columns()
+            .iter()
+            .find_map(|column| column.as_any().downcast_ref::<Float64Array>())
+            .unwrap_or_else(|| panic!("`{query}` reports no Float64 value column"));
+        // The tags are the result's string columns, in schema order: a column the schema names but
+        // no row carries would be caught by the row comparison below.
+        let tag_columns = arrow_schema
+            .fields()
+            .iter()
+            .enumerate()
+            .filter(|(_, field)| matches!(field.data_type(), DataType::Utf8 | DataType::Utf8View))
+            .map(|(index, field)| {
+                (
+                    index,
+                    field.name().clone(),
+                    datatypes::schema::is_metric_name_field(field),
+                )
+            })
+            .collect::<Vec<_>>();
+        for row in 0..batch.num_rows() {
+            assert!(
+                timestamps.is_valid(row),
+                "`{query}`: null timestamp at row {row}"
+            );
+            assert!(values.is_valid(row), "`{query}`: null value at row {row}");
+            // The name column is declared on every rows layout and is null for a row whose value is
+            // computed rather than read from a series; the labels themselves are never null.
+            let tags = tag_columns
+                .iter()
+                .filter_map(|(index, name, is_name)| {
+                    let column = batch.column(*index);
+                    let value = match column.data_type() {
+                        DataType::Utf8 => {
+                            let array = column.as_any().downcast_ref::<StringArray>().unwrap();
+                            if !array.is_valid(row) {
+                                assert!(*is_name, "`{query}`: null tag {name} at row {row}");
+                                return None;
+                            }
+                            array.value(row).to_string()
+                        }
+                        DataType::Utf8View => {
+                            let array = column.as_any().downcast_ref::<StringViewArray>().unwrap();
+                            if !array.is_valid(row) {
+                                assert!(*is_name, "`{query}`: null tag {name} at row {row}");
+                                return None;
+                            }
+                            array.value(row).to_string()
+                        }
+                        other => panic!("`{query}`: tag column {name} is not a string: {other}"),
+                    };
+                    Some((name.clone(), value))
+                })
+                .collect::<Vec<_>>();
+            rows.push((tags, timestamps.value(row), values.value(row)));
+        }
+    }
+    rows.sort_unstable_by(|left, right| left.0.cmp(&right.0).then(left.1.cmp(&right.1)));
+    (plan, schema, rows)
+}
+
+/// Checks public PromQL results and the executed plan of every request on both routes.
+///
+/// One standalone frontend serves both routes: the engine-wide option is on, so each request's own
+/// hint decides its route, and the test-local observer proves which one answered. Every response is
+/// compared whole - result type, labels, timestamp and value - and never by prefix.
+pub async fn test_prometheus_native_promql_route(store_type: StorageType) {
+    let plugins = Plugins::default();
+    let observer = Arc::new(PromRouteObserver::default());
+    plugins.insert::<PromQueryInterceptorRef<servers::error::Error>>(observer.clone());
+    let mut instance =
+        native_promql_standalone("promql_native_route", store_type, 0, plugins).await;
+    let client = prom_client(&instance).await;
+    let native_hint = ("x-greptime-hints", "query.experimental_native_promql=true");
+
+    for sql in [
+        // One series to compute over, one whose only value is zero, and one table that keeps no row.
+        "CREATE TABLE native_route (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING, PRIMARY KEY (host))",
+        "CREATE TABLE native_zero (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING, PRIMARY KEY (host))",
+        "CREATE TABLE native_empty (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING, PRIMARY KEY (host))",
+        "CREATE TABLE native_int (ts TIMESTAMP TIME INDEX, val BIGINT, host STRING, PRIMARY KEY (host))",
+        "INSERT INTO native_route(host, val, ts) VALUES ('h1', 1.0, 0), ('h1', 2.0, 1000)",
+        "INSERT INTO native_int(host, val, ts) VALUES ('h1', 2, 1000), ('h2', 2, 1000)",
+        "INSERT INTO native_zero(host, val, ts) VALUES ('z', 0.0, 0), ('z', 0.0, 1000)",
+    ] {
+        let res = client
+            .get(&format!("/v1/sql?db=public&sql={}", encode(sql)))
+            .send()
+            .await;
+        assert_eq!(res.status(), StatusCode::OK, "{sql}");
+    }
+
+    // One expression per shape a statement root can take: a folded constant, a negated constant, a
+    // broadcast on either side of the input, a negation compiled as one, and two divisions by zero.
+    // `100 / 0` is `+Inf` and `0 / 0` is `NaN`: both are reported as the values they are, not as a
+    // missing sample, so each series keeps its row.
+    let instants = [
+        ("1 + 2", json!({"resultType":"scalar","result":[1.0,"3.0"]})),
+        ("-1", json!({"resultType":"scalar","result":[1.0,"-1.0"]})),
+        (
+            "native_route * 100",
+            json!({"resultType":"vector","result":[{"metric":{"host":"h1"},"value":[1.0,"200.0"]}]}),
+        ),
+        (
+            "100 / native_route",
+            json!({"resultType":"vector","result":[{"metric":{"host":"h1"},"value":[1.0,"50.0"]}]}),
+        ),
+        (
+            "-native_route",
+            json!({"resultType":"vector","result":[{"metric":{"host":"h1"},"value":[1.0,"-2.0"]}]}),
+        ),
+        (
+            "100 / native_zero",
+            json!({"resultType":"vector","result":[{"metric":{"host":"z"},"value":[1.0,"+Inf"]}]}),
+        ),
+        (
+            "native_zero / 0",
+            json!({"resultType":"vector","result":[{"metric":{"host":"z"},"value":[1.0,"NaN"]}]}),
+        ),
+        // A selector that matches nothing broadcasts over no series, and a table that holds no row
+        // reports no series either; a constant answers on the grid it was asked about in both cases.
+        (
+            "native_route{host=\"absent\"} * 100",
+            json!({"resultType":"vector","result":[]}),
+        ),
+        ("native_empty", json!({"resultType":"vector","result":[]})),
+        // An integer field answers float samples, and `count_values` writes the value as Go's `'f'`
+        // form does.
+        (
+            "native_int{host=\"h1\"}",
+            json!({"resultType":"vector","result":[{"metric":{"__name__":"native_int","host":"h1"},"value":[1.0,"2.0"]}]}),
+        ),
+        (
+            "count_values(\"v\", native_int)",
+            json!({"resultType":"vector","result":[{"metric":{"v":"2"},"value":[1.0,"2.0"]}]}),
+        ),
+    ];
+    for native in [false, true] {
+        for (query, expected) in &instants {
+            let mut request = client.get(&format!(
+                "/v1/prometheus/api/v1/query?query={}&time=1",
+                encode(query)
+            ));
+            // The engine-wide default is on here, so the request states the route it wants in both
+            // directions: a missing value would leave the choice to the default, which is native.
+            request = request.header(
+                native_hint.0,
+                if native {
+                    "query.experimental_native_promql=true"
+                } else {
+                    "query.experimental_native_promql=false"
+                },
+            );
+            let res = request.send().await;
+            assert_eq!(res.status(), StatusCode::OK, "`{query}`, native={native}");
+            let body = serde_json::from_str::<PrometheusJsonResponse>(&res.text().await).unwrap();
+            assert_eq!(body.status, "success", "`{query}`, native={native}");
+            let actual = serde_json::to_value(&body.data).unwrap();
+            assert_eq!(&actual, expected, "`{query}`, native={native}");
+            assert_eq!(
+                executes_fused_series(&observer.take_plan()),
+                native,
+                "`{query}` asked native={native} but executed the other route"
+            );
+        }
+    }
+
+    // A subquery root is a matrix natively, while query_range rejects a range vector.
+    let res = client
+        .get("/v1/prometheus/api/v1/query?query=native_route[5m:1m]&time=300")
+        .header(native_hint.0, native_hint.1)
+        .send()
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = serde_json::from_str::<PrometheusJsonResponse>(&res.text().await).unwrap();
+    assert_eq!(
+        serde_json::to_value(&body.data).unwrap()["resultType"],
+        "matrix"
+    );
+    assert_eq!(
+        serde_json::to_value(&body.data).unwrap()["result"][0]["values"],
+        json!([
+            [60.0, "2.0"],
+            [120.0, "2.0"],
+            [180.0, "2.0"],
+            [240.0, "2.0"],
+            [300.0, "2.0"]
+        ])
+    );
+    let res = client
+        .get(
+            "/v1/prometheus/api/v1/query_range?query=native_route[5m:1m]&start=300&end=300&step=1s",
+        )
+        .header(native_hint.0, native_hint.1)
+        .send()
+        .await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert!(res.text().await.contains("range vector"));
+
+    // A range selector root answers the window's samples at their own timestamps, and both routes
+    // encode the same matrix.
+    let mut answers = Vec::new();
+    for native in [false, true] {
+        let res = client
+            .get("/v1/prometheus/api/v1/query?query=native_route[5m]&time=1")
+            .header(
+                native_hint.0,
+                if native {
+                    "query.experimental_native_promql=true"
+                } else {
+                    "query.experimental_native_promql=false"
+                },
+            )
+            .send()
+            .await;
+        assert_eq!(res.status(), StatusCode::OK, "native={native}");
+        let body = serde_json::from_str::<PrometheusJsonResponse>(&res.text().await).unwrap();
+        assert_eq!(
+            executes_fused_series(&observer.take_plan()),
+            native,
+            "native={native}"
+        );
+        answers.push(serde_json::to_value(&body.data).unwrap());
+    }
+    assert_eq!(answers[0], answers[1]);
+    assert_eq!(answers[1]["resultType"], "matrix");
+    assert_eq!(
+        answers[1]["result"][0]["values"],
+        json!([[0.0, "1.0"], [1.0, "2.0"]])
+    );
+
+    // The same expression over a range: a matrix carries every grid point of every series, with the
+    // last sample carried forward, and both routes answer it with the same one.
+    let query = encode("native_route * 100");
+    let expected = json!({"resultType":"matrix","result":[{"metric":{"host":"h1"},"values":[[0.0,"100.0"],[1.0,"200.0"],[2.0,"200.0"]]}]});
+    for native in [false, true] {
+        let mut request = client.get(&format!(
+            "/v1/prometheus/api/v1/query_range?query={query}&start=0&end=2&step=1s"
+        ));
+        // Both routes are asked for explicitly: the engine default is on, so leaving the value out
+        // would ask for neither.
+        request = request.header(
+            native_hint.0,
+            if native {
+                "query.experimental_native_promql=true"
+            } else {
+                "query.experimental_native_promql=false"
+            },
+        );
+        let res = request.send().await;
+        assert_eq!(res.status(), StatusCode::OK, "range query, native={native}");
+        let body = serde_json::from_str::<PrometheusJsonResponse>(&res.text().await).unwrap();
+        assert_eq!(body.status, "success", "range query, native={native}");
+        let actual = serde_json::to_value(&body.data).unwrap();
+        assert_eq!(&actual, &expected, "range query, native={native}");
+        assert_eq!(
+            executes_fused_series(&observer.take_plan()),
+            native,
+            "the hinted range query executed the other route"
+        );
+    }
+
+    instance.guard.remove_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_promql_aggregate_parameter_authorization() {
+    common_telemetry::init_default_ut_logging();
+
+    struct ParameterPermission;
+
+    impl auth::PermissionChecker for ParameterPermission {
+        fn check_permission(
+            &self,
+            _: auth::UserInfoRef,
+            _: auth::PermissionReq,
+        ) -> auth::error::Result<auth::PermissionResp> {
+            Ok(auth::PermissionResp::Allow)
+        }
+
+        fn check_permission_with_table_targets(
+            &self,
+            _: auth::UserInfoRef,
+            req: auth::PermissionReq,
+            targets: auth::PermissionTableTargets,
+            _: Option<&str>,
+        ) -> auth::error::Result<auth::PermissionResp> {
+            let checked = match req {
+                auth::PermissionReq::Action(action) => action == auth::PROMQL_QUERY,
+                auth::PermissionReq::SqlStatement(statement) => {
+                    matches!(statement, sql::statements::statement::Statement::Tql(_))
+                }
+                _ => false,
+            };
+            if !checked {
+                return Ok(auth::PermissionResp::Allow);
+            }
+            let denied = match targets {
+                // Denying an unresolved target cannot show that `auth_limit_deny` was checked.
+                auth::PermissionTableTargets::Unresolved => false,
+                auth::PermissionTableTargets::Resolved(targets) => targets.iter().any(|target| {
+                    target.catalog == "greptime"
+                        && target.schema == "public"
+                        && target.table == "auth_limit_deny"
+                }),
+            };
+            Ok(if denied {
+                auth::PermissionResp::Reject
+            } else {
+                auth::PermissionResp::Allow
+            })
+        }
+    }
+
+    let observer = Arc::new(PromRouteObserver::default());
+    let checker: auth::PermissionCheckerRef = Arc::new(ParameterPermission);
+    let plugins = Plugins::default();
+    plugins.insert::<auth::PermissionCheckerRef>(checker);
+    plugins.insert::<PromQueryInterceptorRef<servers::error::Error>>(observer.clone());
+    let mut instance = native_promql_standalone(
+        "promql_aggregate_parameter_authorization",
+        StorageType::File,
+        0,
+        plugins,
+    )
+    .await;
+    let client = prom_client(&instance).await;
+
+    for sql in [
+        "CREATE TABLE auth_param_phy (ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric WITH ('physical_metric_table' = 'true')",
+        "CREATE TABLE auth_limit_ok (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (host)) ENGINE=metric WITH ('on_physical_table' = 'auth_param_phy')",
+        "CREATE TABLE auth_limit_deny (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (host)) ENGINE=metric WITH ('on_physical_table' = 'auth_param_phy')",
+        "CREATE TABLE auth_value (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (host)) ENGINE=metric WITH ('on_physical_table' = 'auth_param_phy')",
+        "INSERT INTO auth_limit_ok (host, ts, val) VALUES ('limit', 0, 1), ('limit', 1000, 1)",
+        "INSERT INTO auth_limit_deny (host, ts, val) VALUES ('limit', 0, 1), ('limit', 1000, 1)",
+        "INSERT INTO auth_value (host, ts, val) VALUES ('a', 0, 3), ('a', 1000, 3), ('b', 0, 7), ('b', 1000, 7)",
+    ] {
+        let res = client
+            .get(&format!("/v1/sql?db=public&sql={}", encode(sql)))
+            .send()
+            .await;
+        assert_eq!(res.status(), StatusCode::OK, "{sql}");
+    }
+
+    async fn prom_request(client: &TestClient, endpoint: &str, query: &str) -> TestResponse {
+        let bounds = match endpoint {
+            "query" => "time=0",
+            "query_range" => "start=0&end=1&step=1s",
+            _ => unreachable!("unsupported endpoint {endpoint}"),
+        };
+        client
+            .get(&format!(
+                "/v1/prometheus/api/v1/{endpoint}?query={}&{bounds}",
+                encode(query)
+            ))
+            .header("x-greptime-hints", "query.experimental_native_promql=true")
+            .send()
+            .await
+    }
+
+    async fn assert_denied(res: TestResponse, context: &str) {
+        assert_eq!(res.status(), StatusCode::FORBIDDEN, "{context}");
+        let body = serde_json::from_str::<PrometheusJsonResponse>(&res.text().await).unwrap();
+        let error = body.error.as_deref().unwrap_or_default();
+        assert_eq!(body.status, "error", "{context}: {error}");
+        assert_eq!(
+            body.error_type.as_deref(),
+            Some("PermissionDenied"),
+            "{context}: {error}"
+        );
+        assert!(error.contains("not authorized"), "{context}: {error}");
+    }
+
+    let static_ok = "topk(scalar(auth_limit_ok), auth_value) * 1";
+    let static_denied = "topk(scalar(auth_limit_deny), auth_value) * 1";
+    let static_denied_regex = r#"topk(scalar(auth_limit_deny), {__name__=~"auth_value"}) * 1"#;
+    let static_denied_queries = [
+        static_denied,
+        static_denied_regex,
+        r#"topk(scalar(auth_limit_deny), {__name__=~"auth_value.*"}) * 1"#,
+        r#"topk(scalar(auth_limit_deny), {__name__=~"auth_missing.*"}) * 1"#,
+    ];
+    let discovery_ok = r#"topk(scalar({__name__=~"auth_limit_ok"}), auth_value) * 1"#;
+    // The regex sits in topk's parameter, which HTTP input splitting does not reach; bounded
+    // discovery drops the denied table, so the readable match still succeeds.
+    let discovery_mixed = r#"topk(scalar({__name__=~"auth_limit_.*"}), auth_value) * 1"#;
+
+    let instant_expected = json!({
+        "resultType": "vector",
+        "result": [{"metric": {"host": "b"}, "value": [0.0, "7.0"]}]
+    });
+    let range_expected = json!({
+        "resultType": "matrix",
+        "result": [{"metric": {"host": "b"}, "values": [[0.0, "7.0"], [1.0, "7.0"]]}]
+    });
+
+    for (endpoint, expected) in [
+        ("query", &instant_expected),
+        ("query_range", &range_expected),
+    ] {
+        for query in [static_ok, discovery_ok, discovery_mixed] {
+            let res = prom_request(&client, endpoint, query).await;
+            assert_eq!(res.status(), StatusCode::OK, "{endpoint}: {query}");
+            let body = serde_json::from_str::<PrometheusJsonResponse>(&res.text().await).unwrap();
+            assert_eq!(
+                body.status, "success",
+                "{endpoint}: {query}: {:?}",
+                body.error
+            );
+            assert_eq!(
+                &serde_json::to_value(&body.data).unwrap(),
+                expected,
+                "{endpoint}: {query}"
+            );
+            assert!(
+                executes_fused_series(&observer.take_plan()),
+                "{endpoint}: {query} did not execute the native route"
+            );
+        }
+        for query in static_denied_queries {
+            let res = prom_request(&client, endpoint, query).await;
+            let context = format!("{endpoint}: {query}");
+            assert_denied(res, &context).await;
+        }
+    }
+
+    async fn sql_request(client: &TestClient, sql: &str) -> TestResponse {
+        client.post("/v1/sql").form(&[("sql", sql)]).send().await
+    }
+
+    fn tql_rows(body: &str) -> Vec<(i64, String, f64)> {
+        let body: Value = serde_json::from_str(body).unwrap();
+        let records = &body["output"][0]["records"];
+        let columns = records["schema"]["column_schemas"].as_array().unwrap();
+        let ts = columns
+            .iter()
+            .position(|column| {
+                column["data_type"]
+                    .as_str()
+                    .is_some_and(|data_type| data_type.starts_with("Timestamp"))
+            })
+            .unwrap();
+        let host = columns
+            .iter()
+            .position(|column| column["name"].as_str() == Some("host"))
+            .unwrap();
+        let value = columns
+            .iter()
+            .position(|column| column["data_type"].as_str() == Some("Float64"))
+            .unwrap();
+        let mut rows = records["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row[ts].as_i64().unwrap(),
+                    row[host].as_str().unwrap().to_string(),
+                    row[value].as_f64().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        rows.sort_by(|left, right| (left.0, &left.1).cmp(&(right.0, &right.1)));
+        rows
+    }
+
+    let tql_expected = vec![(0, "b".to_string(), 7.0), (1000, "b".to_string(), 7.0)];
+    for query in [static_ok, discovery_ok, discovery_mixed] {
+        let sql = format!("TQL EVAL (0, 1, '1s') {query}");
+        let res = sql_request(&client, &sql).await;
+        assert_eq!(res.status(), StatusCode::OK, "{sql}");
+        let body = res.text().await;
+        assert_eq!(tql_rows(&body), tql_expected, "{sql}: {body}");
+    }
+
+    for query in [static_denied, static_denied_regex] {
+        let sql = format!("TQL EVAL (0, 0, '1s') {query}");
+        let res = sql_request(&client, &sql).await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN, "{sql}");
+        let body = serde_json::from_str::<ErrorResponse>(&res.text().await).unwrap();
+        assert_eq!(
+            body.code(),
+            ErrorCode::PermissionDenied as u32,
+            "{sql}: {}",
+            body.error()
+        );
+        assert!(
+            body.error().contains("not authorized"),
+            "{sql}: {}",
+            body.error()
+        );
+    }
+
+    instance.guard.remove_all().await;
+}
+
+async fn native_promql_standalone(
+    name: &str,
+    store_type: StorageType,
+    parallelism: usize,
+    plugins: Plugins,
+) -> tests_integration::standalone::GreptimeDbStandalone {
+    tests_integration::standalone::GreptimeDbStandaloneBuilder::new(name)
+        .with_default_store_type(store_type)
+        .with_query_options(QueryOptions {
+            experimental_native_promql: true,
+            parallelism,
+            ..Default::default()
+        })
+        .with_plugin(plugins)
+        .build()
+        .await
+}
+
+/// A selector over two metrics is one expression on the native route: `scalar` over both is a
+/// single unlabeled NaN series, and `sum` over both reads `a = 2` and `b = 20` as 22.
+pub async fn test_prometheus_native_query_range_scalar(store_type: StorageType) {
+    let plugins = Plugins::default();
+    let observer = Arc::new(PromRouteObserver::default());
+    plugins.insert::<PromQueryInterceptorRef<servers::error::Error>>(observer.clone());
+    let mut instance =
+        native_promql_standalone("promql_native_query_range_scalar", store_type, 0, plugins).await;
+    let client = prom_client(&instance).await;
+
+    for sql in [
+        "CREATE TABLE a_phy (ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric WITH ('physical_metric_table' = 'true')",
+        "CREATE TABLE a (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (host)) ENGINE=metric WITH ('on_physical_table' = 'a_phy')",
+        "CREATE TABLE b (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (host)) ENGINE=metric WITH ('on_physical_table' = 'a_phy')",
+        "INSERT INTO a (host, val, ts) VALUES ('h', 2, 0)",
+        "INSERT INTO b (host, val, ts) VALUES ('h', 20, 0)",
+    ] {
+        let res = client
+            .get(&format!("/v1/sql?db=public&sql={}", encode(sql)))
+            .send()
+            .await;
+        assert_eq!(res.status(), StatusCode::OK, "{sql}");
+    }
+
+    for (query, expected) in [
+        (
+            r#"scalar({__name__=~"a|b"})"#,
+            json!({"resultType":"matrix","result":[{"metric":{},"values":[[0.0,"NaN"]]}]}),
+        ),
+        (
+            r#"sum({__name__=~"a|b"})"#,
+            json!({"resultType":"matrix","result":[{"metric":{},"values":[[0.0,"22.0"]]}]}),
+        ),
+    ] {
+        let res = client
+            .get(&format!(
+                "/v1/prometheus/api/v1/query_range?query={}&start=0&end=0&step=1s",
+                encode(query)
+            ))
+            .header("x-greptime-hints", "query.experimental_native_promql=true")
+            .send()
+            .await;
+        assert_eq!(res.status(), StatusCode::OK, "{query}");
+        let body = serde_json::from_str::<PrometheusJsonResponse>(&res.text().await).unwrap();
+        assert_eq!(body.status, "success", "{query}: {:?}", body.error);
+        assert_eq!(
+            serde_json::to_value(&body.data).unwrap(),
+            expected,
+            "{query}"
+        );
+        assert!(
+            executes_fused_series(&observer.take_plan()),
+            "`{query}` did not execute the native fused-series route"
+        );
+    }
+
+    instance.guard.remove_all().await;
+}
+
+/// A bare selector over two metrics whose single value fields and timestamp precisions differ
+/// answers both metrics, named and labeled, at the same instant on both endpoints.
+pub async fn test_prometheus_native_bare_selector_mixed_fields_and_units(store_type: StorageType) {
+    let plugins = Plugins::default();
+    let observer = Arc::new(PromRouteObserver::default());
+    plugins.insert::<PromQueryInterceptorRef<servers::error::Error>>(observer.clone());
+    let mut instance =
+        native_promql_standalone("promql_native_bare_mixed_units", store_type, 0, plugins).await;
+    let client = prom_client(&instance).await;
+
+    for sql in [
+        "CREATE TABLE bare_phy_ms (ts TIMESTAMP(3) TIME INDEX, v DOUBLE) ENGINE=metric WITH ('physical_metric_table' = '')",
+        "CREATE TABLE bare_phy_us (ts TIMESTAMP(6) TIME INDEX, w DOUBLE) ENGINE=metric WITH ('physical_metric_table' = '')",
+        "CREATE TABLE bare_a (host STRING NULL, ts TIMESTAMP(3) NOT NULL, v DOUBLE NULL, TIME INDEX (ts), PRIMARY KEY (host)) ENGINE=metric WITH ('on_physical_table' = 'bare_phy_ms')",
+        "CREATE TABLE bare_b (host STRING NULL, ts TIMESTAMP(6) NOT NULL, w DOUBLE NULL, TIME INDEX (ts), PRIMARY KEY (host)) ENGINE=metric WITH ('on_physical_table' = 'bare_phy_us')",
+        "INSERT INTO bare_a (host, ts, v) VALUES ('a', 1000, 2)",
+        "INSERT INTO bare_b (host, ts, w) VALUES ('b', 1001999, 20)",
+    ] {
+        let res = client
+            .get(&format!("/v1/sql?db=public&sql={}", encode(sql)))
+            .send()
+            .await;
+        assert_eq!(res.status(), StatusCode::OK, "{sql}");
+    }
+
+    let query = r#"{__name__=~"bare_a|bare_b"}"#;
+    let expected = [("bare_a", "a", "2.0"), ("bare_b", "b", "20.0")];
+    let assert_series = |result_type: &str, value_key: &str, data: &Value| {
+        assert_eq!(data["resultType"], result_type, "{data}");
+        let result = data["result"].as_array().unwrap();
+        assert_eq!(expected.len(), result.len(), "{data}");
+        let mut by_name = BTreeMap::new();
+        for series in result {
+            let metric = series["metric"].clone();
+            let name = metric["__name__"]
+                .as_str()
+                .unwrap_or_else(|| panic!("series has no name: {data}"))
+                .to_string();
+            assert!(
+                by_name
+                    .insert(name.clone(), (metric, series[value_key].clone()))
+                    .is_none(),
+                "duplicate series {name}: {data}"
+            );
+        }
+        for &(name, host, value) in &expected {
+            let (metric, actual) = by_name
+                .get(name)
+                .unwrap_or_else(|| panic!("missing series {name}: {data}"));
+            assert_eq!(&json!({"__name__": name, "host": host}), metric, "{data}");
+            let expected_value = match value_key {
+                "value" => json!([2.0, value]),
+                "values" => json!([[2.0, value]]),
+                other => panic!("unexpected value key {other}"),
+            };
+            assert_eq!(&expected_value, actual, "{data}");
+        }
+    };
+
+    let res = client
+        .get(&format!(
+            "/v1/prometheus/api/v1/query?query={}&time=2",
+            encode(query)
+        ))
+        .header("x-greptime-hints", "query.experimental_native_promql=true")
+        .send()
+        .await;
+    assert_eq!(res.status(), StatusCode::OK, "instant bare selector");
+    let body = serde_json::from_str::<PrometheusJsonResponse>(&res.text().await).unwrap();
+    assert_eq!(body.status, "success", "instant: {:?}", body.error);
+    assert_series(
+        "vector",
+        "value",
+        &serde_json::to_value(&body.data).unwrap(),
+    );
+    assert!(
+        executes_fused_series(&observer.take_plan()),
+        "instant bare selector did not execute the native route"
+    );
+
+    let res = client
+        .get(&format!(
+            "/v1/prometheus/api/v1/query_range?query={}&start=2&end=2&step=1s",
+            encode(query)
+        ))
+        .header("x-greptime-hints", "query.experimental_native_promql=true")
+        .send()
+        .await;
+    assert_eq!(res.status(), StatusCode::OK, "range bare selector");
+    let body = serde_json::from_str::<PrometheusJsonResponse>(&res.text().await).unwrap();
+    assert_eq!(body.status, "success", "range: {:?}", body.error);
+    assert_series(
+        "matrix",
+        "values",
+        &serde_json::to_value(&body.data).unwrap(),
+    );
+    assert!(
+        executes_fused_series(&observer.take_plan()),
+        "range bare selector did not execute the native route"
+    );
+
+    instance.guard.remove_all().await;
+}
+
+/// Native non-bare expressions with several discovery selectors are evaluated as written and
+/// authorized per discovered table, while operation, static target, legacy and bare-selector
+/// gates remain enforced.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_prometheus_native_multi_discovery_permissions() {
+    struct Checker {
+        deny_operation: AtomicBool,
+    }
+
+    impl auth::PermissionChecker for Checker {
+        fn check_permission(
+            &self,
+            _: auth::UserInfoRef,
+            req: auth::PermissionReq,
+        ) -> auth::error::Result<auth::PermissionResp> {
+            if self.deny_operation.load(Ordering::Relaxed)
+                && matches!(req, auth::PermissionReq::Action(auth::PROMQL_QUERY))
+            {
+                return Ok(auth::PermissionResp::Reject);
+            }
+            Ok(auth::PermissionResp::Allow)
+        }
+
+        fn check_permission_with_table_targets(
+            &self,
+            _: auth::UserInfoRef,
+            req: auth::PermissionReq,
+            targets: auth::PermissionTableTargets,
+            _: Option<&str>,
+        ) -> auth::error::Result<auth::PermissionResp> {
+            let denied = matches!(req, auth::PermissionReq::Action(auth::PROMQL_QUERY))
+                && (self.deny_operation.load(Ordering::Relaxed)
+                    || match targets {
+                        auth::PermissionTableTargets::Unresolved => true,
+                        auth::PermissionTableTargets::Resolved(targets) => {
+                            targets.iter().any(|target| target.table == "deny_secret")
+                        }
+                    });
+            Ok(if denied {
+                auth::PermissionResp::Reject
+            } else {
+                auth::PermissionResp::Allow
+            })
+        }
+    }
+
+    async fn query_range(client: &TestClient, query: &str, native: bool) -> TestResponse {
+        client
+            .get(&format!(
+                "/v1/prometheus/api/v1/query_range?query={}&start=0&end=0&step=1s",
+                encode(query)
+            ))
+            .header(
+                "x-greptime-hints",
+                if native {
+                    "query.experimental_native_promql=true"
+                } else {
+                    "query.experimental_native_promql=false"
+                },
+            )
+            .send()
+            .await
+    }
+
+    async fn assert_denied(client: &TestClient, query: &str, native: bool, context: &str) {
+        let res = query_range(client, query, native).await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN, "{context}");
+        let body = serde_json::from_str::<PrometheusJsonResponse>(&res.text().await).unwrap();
+        assert_eq!(body.status, "error", "{context}");
+        assert_eq!(
+            body.error_type.as_deref(),
+            Some("PermissionDenied"),
+            "{context}"
+        );
+    }
+
+    let checker = Arc::new(Checker {
+        deny_operation: AtomicBool::new(false),
+    });
+    let observer = Arc::new(PromRouteObserver::default());
+    let plugins = Plugins::default();
+    plugins.insert::<auth::PermissionCheckerRef>(checker.clone());
+    plugins.insert::<PromQueryInterceptorRef<servers::error::Error>>(observer.clone());
+    let mut instance = native_promql_standalone(
+        "prom_native_multi_discovery_permissions",
+        StorageType::File,
+        0,
+        plugins,
+    )
+    .await;
+    let client = prom_client(&instance).await;
+
+    for sql in [
+        "CREATE TABLE perm_phy (ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric WITH ('physical_metric_table' = 'true')",
+        "CREATE TABLE allow_left_1 (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (host)) ENGINE=metric WITH ('on_physical_table' = 'perm_phy')",
+        "CREATE TABLE allow_left_2 (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (host)) ENGINE=metric WITH ('on_physical_table' = 'perm_phy')",
+        "CREATE TABLE allow_right_1 (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (host)) ENGINE=metric WITH ('on_physical_table' = 'perm_phy')",
+        "CREATE TABLE allow_right_2 (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (host)) ENGINE=metric WITH ('on_physical_table' = 'perm_phy')",
+        "CREATE TABLE deny_secret (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (host)) ENGINE=metric WITH ('on_physical_table' = 'perm_phy')",
+        "INSERT INTO allow_left_1 (host, val, ts) VALUES ('h', 1, 0)",
+        "INSERT INTO allow_left_2 (host, val, ts) VALUES ('h', 2, 0)",
+        "INSERT INTO allow_right_1 (host, val, ts) VALUES ('h', 10, 0)",
+        "INSERT INTO allow_right_2 (host, val, ts) VALUES ('h', 20, 0)",
+        "INSERT INTO deny_secret (host, val, ts) VALUES ('h', 1000, 0)",
+    ] {
+        let res = client
+            .get(&format!("/v1/sql?db=public&sql={}", encode(sql)))
+            .send()
+            .await;
+        assert_eq!(res.status(), StatusCode::OK, "{sql}");
+    }
+
+    let dual_regex = r#"sum({__name__=~"allow_left_.*"}) + sum({__name__=~"allow_right_.*"})"#;
+    let restricted =
+        r#"sum({__name__=~"allow_left_.*|deny_secret"}) + sum({__name__=~"allow_right_.*"})"#;
+    let expected = json!({
+        "resultType": "matrix",
+        "result": [{"metric": {}, "values": [[0.0, "33.0"]]}]
+    });
+    for query in [dual_regex, restricted] {
+        let res = query_range(&client, query, true).await;
+        assert_eq!(res.status(), StatusCode::OK, "{query}");
+        let text = res.text().await;
+        assert!(
+            !text.contains("deny_secret") && !text.contains("1000"),
+            "{query}: {text}"
+        );
+        let body = serde_json::from_str::<PrometheusJsonResponse>(&text).unwrap();
+        assert_eq!(body.status, "success", "{query}: {:?}", body.error);
+        assert_eq!(
+            serde_json::to_value(&body.data).unwrap(),
+            expected,
+            "{query}"
+        );
+        assert!(
+            executes_fused_series(&observer.take_plan()),
+            "{query} did not execute the native fused-series route"
+        );
+    }
+
+    let static_denied =
+        r#"deny_secret + {__name__=~"allow_left_.*"} + {__name__=~"allow_right_.*"}"#;
+    assert_denied(&client, static_denied, true, static_denied).await;
+
+    checker.deny_operation.store(true, Ordering::Relaxed);
+    assert_denied(&client, dual_regex, true, "denied operation").await;
+    checker.deny_operation.store(false, Ordering::Relaxed);
+
+    let unresolvable = r#"sum({__name__=~"allow_left_.*"}) + info(allow_left_1, {__schema__="public", version="v1"})"#;
+    assert_denied(&client, unresolvable, true, unresolvable).await;
+
+    assert_denied(&client, dual_regex, false, "legacy dual regex").await;
+
+    let bare = r#"{__name__=~"allow_left_.*|deny_secret"}"#;
+    assert_denied(&client, bare, true, "native bare selector").await;
+
+    instance.guard.remove_all().await;
+}
+
+async fn prom_client(instance: &tests_integration::standalone::GreptimeDbStandalone) -> TestClient {
+    let server = build_test_prom_server(instance.fe_instance().clone(), false, None)
+        .with_greptime_config_options(instance.opts.datanode_options().to_toml().unwrap())
+        .build();
+    TestClient::new(server.build(server.make_app()).unwrap()).await
+}
+
+/// The fused node `node` is, as its own line renders it.
+fn describe_node(node: &Arc<dyn ExecutionPlan>) -> String {
+    datafusion::physical_plan::displayable(node.as_ref())
+        .one_line()
+        .to_string()
+}
+
+/// The fused nodes of one request, as their own node lines render them, for a failure message.
+fn describe_nodes(nodes: &[Arc<dyn ExecutionPlan>]) -> Vec<String> {
+    nodes
+        .iter()
+        .map(|node| {
+            datafusion::physical_plan::displayable(node.as_ref())
+                .one_line()
+                .to_string()
+        })
+        .collect()
+}
+
+/// Keeps the native fused node and the raw scan the request executed, for the figures only they
+/// record.
+///
+/// The two are observed from different plans: the fused node is the frontend's, while the raw scan
+/// is the one the region planned for the statement's raw read. Uses the existing
+/// [`PhysicalPlanWrapper`] hook, which runs per plan; `clear` before a query and `take`/`take_scan`
+/// after its body is drained keep each query reading only the nodes it ran.
+#[derive(Default)]
+struct NativeFusedObserver(
+    Mutex<Vec<Arc<dyn ExecutionPlan>>>,
+    Mutex<Vec<Arc<dyn ExecutionPlan>>>,
+);
+
+impl NativeFusedObserver {
+    fn install() -> (Arc<Self>, Plugins) {
+        let observer = Arc::new(Self::default());
+        let plugins = Plugins::default();
+        let wrapper: PhysicalPlanWrapperRef = observer.clone();
+        plugins.insert(wrapper);
+        (observer, plugins)
+    }
+
+    /// Drops both what an earlier request captured: its fused node and its raw scan.
+    fn clear(&self) {
+        self.0.lock().unwrap().clear();
+        self.1.lock().unwrap().clear();
+    }
+
+    /// The one fused node the request just executed.
+    fn take(&self, context: &str) -> Arc<dyn ExecutionPlan> {
+        let mut captured = std::mem::take(&mut *self.0.lock().unwrap());
+        assert_eq!(
+            captured.len(),
+            1,
+            "`{context}`: the request executed {} fused nodes: {:?}",
+            captured.len(),
+            describe_nodes(&captured)
+        );
+        captured.remove(0)
+    }
+
+    /// The fused node that ran the statement's own tree.
+    ///
+    /// A statement whose metadata drop is collected runs a canonical boundary: the producer runs the
+    /// tree on each scan partition and the consumer above the router only converts the assembled
+    /// frames into the statement's rows. Every figure below is read off the producer, because it is
+    /// the node that binds the source, reads the scan and reports the partitions it ran on; a
+    /// statement with nothing collected runs that node alone.
+    fn take_statement(&self, context: &str) -> Arc<dyn ExecutionPlan> {
+        let mut captured = std::mem::take(&mut *self.0.lock().unwrap());
+        assert!(
+            !captured.is_empty(),
+            "`{context}`: the request executed no fused node, so it left the native route"
+        );
+        // At most the pair a boundary is: one producer and the consumer above it.
+        assert!(
+            captured.len() <= 2,
+            "`{context}`: the request executed {} fused nodes: {:?}",
+            captured.len(),
+            describe_nodes(&captured)
+        );
+        if let Some(index) = captured
+            .iter()
+            .position(|node| promql::extension_plan::is_canonical_producer_exec(node.as_ref()))
+        {
+            return captured.remove(index);
+        }
+        captured.remove(0)
+    }
+
+    /// The one raw scan the request just executed.
+    ///
+    /// The fused node reads its region through a router over a merge scan, whose region half is
+    /// dispatched rather than nested: the plan below the fused node is the router and the merge
+    /// scan, so the raw scan the statement read is taken from the plan the region planned for it
+    /// instead of by walking down from the fused node.
+    fn take_scan(&self, context: &str) -> Arc<dyn ExecutionPlan> {
+        let mut captured = std::mem::take(&mut *self.1.lock().unwrap());
+        assert_eq!(
+            captured.len(),
+            1,
+            "`{context}`: the request executed {} series scans: {captured:?}",
+            captured.len()
+        );
+        captured.remove(0)
+    }
+
+    /// Every fused node the request just executed.
+    ///
+    /// A statement the route answers with one node yields one; a split aggregate yields the
+    /// partial producer and the final consumer, which are two separate executions.
+    fn take_all(&self, context: &str) -> Vec<Arc<dyn ExecutionPlan>> {
+        let captured = std::mem::take(&mut *self.0.lock().unwrap());
+        assert!(
+            !captured.is_empty(),
+            "`{context}`: the request executed no fused node, so it left the native route"
+        );
+        captured
+    }
+}
+
+impl PhysicalPlanWrapper for NativeFusedObserver {
+    fn wrap(
+        &self,
+        origin: Arc<dyn ExecutionPlan>,
+        _ctx: QueryContextRef,
+    ) -> Arc<dyn ExecutionPlan> {
+        let mut stack = vec![origin.clone()];
+        while let Some(node) = stack.pop() {
+            if node.name() == "FusedSeriesExec" {
+                self.0.lock().unwrap().push(Arc::clone(&node));
+            } else if node
+                .downcast_ref::<table::table::scan::SeriesScanExec>()
+                .is_some()
+            {
+                self.1.lock().unwrap().push(Arc::clone(&node));
+            }
+            stack.extend(node.children().into_iter().cloned());
+        }
+        origin
+    }
+}
+
+/// Verifies the native route's plan and complete result against the legacy one.
+///
+/// The fixture is four pk-disjoint insert batches, each persisted by its own flush, so the scan has
+/// four series batches to distribute over the four partitions the query asks for.
+pub async fn test_native_promql_route_plans_the_query(store_type: StorageType) {
+    let (observer, plugins) = NativeFusedObserver::install();
+    let mut instance =
+        native_promql_standalone("promql_native_route_plan", store_type, 4, plugins).await;
+    let frontend = instance.fe_instance();
+
+    // The relaxed TWCS thresholds keep the four flushed files from being compacted back into one
+    // unit of work, so four file ranges reach the scan.
+    for sql in [
+        "CREATE TABLE native_demo (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING, PRIMARY KEY (host)) WITH ('compaction.type' = 'twcs', 'compaction.twcs.active_window.trigger_file_num' = '100', 'compaction.twcs.inactive_window.trigger_file_num' = '100')",
+        "CREATE TABLE native_rate (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING, PRIMARY KEY (host)) WITH ('compaction.type' = 'twcs', 'compaction.twcs.active_window.trigger_file_num' = '100', 'compaction.twcs.inactive_window.trigger_file_num' = '100')",
+    ] {
+        execute_sql_and_expect(frontend, sql, "Affected Rows: 0").await;
+    }
+    for (first, second) in [(0, 1), (2, 3), (4, 5), (6, 7)] {
+        let values = [first, second]
+            .into_iter()
+            .map(|host| {
+                format!(
+                    "('h{host}', {}.0, 0), ('h{host}', {}.0, 1000)",
+                    host + 1,
+                    host + 2
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        execute_sql_and_expect(
+            frontend,
+            &format!("INSERT INTO native_demo(host, val, ts) VALUES {values}"),
+            "Affected Rows: 4",
+        )
+        .await;
+        // One 0 -> 3 increment between the two samples.
+        let values = [first, second]
+            .into_iter()
+            .map(|host| format!("('h{host}', 0.0, 0), ('h{host}', 3.0, 1000)"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        execute_sql_and_expect(
+            frontend,
+            &format!("INSERT INTO native_rate(host, val, ts) VALUES {values}"),
+            "Affected Rows: 4",
+        )
+        .await;
+        // Flushing before the next pair keeps every round a separate persisted batch.
+        tests_integration::test_util::execute_sql(frontend, "ADMIN FLUSH_TABLE('native_demo')")
+            .await;
+        tests_integration::test_util::execute_sql(frontend, "ADMIN FLUSH_TABLE('native_rate')")
+            .await;
+    }
+
+    assert_raw_scan_fused_formats(&observer, frontend).await;
+
+    for (query, start, end, expected, scan_partitions) in [
+        (
+            "1 + 2",
+            "0",
+            "2",
+            vec![
+                (Vec::new(), 0_i64, 3.0),
+                (Vec::new(), 1_000, 3.0),
+                (Vec::new(), 2_000, 3.0),
+            ],
+            None,
+        ),
+        (
+            "-1",
+            "0",
+            "2",
+            vec![
+                (Vec::new(), 0_i64, -1.0),
+                (Vec::new(), 1_000, -1.0),
+                (Vec::new(), 2_000, -1.0),
+            ],
+            None,
+        ),
+        (
+            "native_demo * 100",
+            "0",
+            "2",
+            fixture_rows(|value| value * 100.0),
+            Some(4),
+        ),
+        (
+            "100 / native_demo",
+            "0",
+            "2",
+            fixture_rows(|value| 100.0 / value),
+            Some(4),
+        ),
+        (
+            "-native_demo",
+            "0",
+            "2",
+            fixture_rows(|value| -value),
+            Some(4),
+        ),
+        // The counter rises 0 -> 3 between ts 0 and 1s and is evaluated at 1s: the inferred zero
+        // point and the evaluation instant both sit on a sample, so neither edge is extrapolated and
+        // (3 / 300s) * 100 = 1.
+        (
+            "rate(native_rate[5m]) * 100",
+            "1",
+            "1",
+            (0..8)
+                .map(|host| (vec![("host".to_string(), format!("h{host}"))], 1_000, 1.0))
+                .collect::<Vec<PromqlRow>>(),
+            Some(4),
+        ),
+    ] {
+        // Only the node this query ran is read: the previous request's capture is dropped first.
+        observer.clear();
+        // Every fixture series carries one tag; a constant carries none.
+        let tags: &[&str] = if scan_partitions.is_some() {
+            &["host"]
+        } else {
+            &[]
+        };
+        let (plan, schema, rows) = promql_output(frontend, query, Some(true), start, end).await;
+        assert_rows_eq(&rows, &expected, query);
+        assert_native_result_schema(&schema, tags, query, query);
+        // The body is drained, so every partition has finished and the node this statement ran is
+        // complete; its own registrations - not the flat set the JSON view reads - carry the
+        // per-partition figures.
+        let exec = observer.take_statement(query);
+        assert_native_plan(&plan, &exec, scan_partitions, query);
+        // The fixture scans in four partitions; a vector's frontend fused node and its one child
+        // each run one partition, while a constant has no child.
+        let child_partitions = scan_partitions.map(|_| 1);
+        assert_native_partition_output(&exec, 1, child_partitions, expected.len(), query);
+
+        // A request that turns the route off runs the legacy pipeline, which must answer with the
+        // same rows. The engine default is on here, so the request value is what selects the route.
+        let (legacy_plan, legacy_schema, legacy_rows) =
+            promql_output(frontend, query, Some(false), start, end).await;
+        assert!(
+            !executes_fused_series(&legacy_plan),
+            "`{query}` with the route turned off executed the fused plan"
+        );
+        assert_rows_eq(&legacy_rows, &expected, query);
+        assert_legacy_result_schema(&legacy_schema, tags, query);
+        // Both routes report the time column and one Float64 value. The native route names that
+        // value after the expression, so the constant cases agree by role, not by header name.
+        if scan_partitions.is_none() {
+            assert_eq!(
+                2,
+                schema.fields().len(),
+                "`{query}`: native constant schema"
+            );
+            assert_eq!(
+                2,
+                legacy_schema.fields().len(),
+                "`{query}`: legacy constant schema"
+            );
+            assert_eq!(
+                schema.field(0).data_type(),
+                legacy_schema.field(0).data_type(),
+                "`{query}`: time column type"
+            );
+            assert_eq!(
+                &DataType::Float64,
+                schema.field(1).data_type(),
+                "`{query}`: native value type"
+            );
+            assert_eq!(
+                &DataType::Float64,
+                legacy_schema.field(1).data_type(),
+                "`{query}`: legacy value type"
+            );
+        }
+    }
+
+    // A vector that matches no series is a typed empty result, not a constant: both routes still
+    // report the time, value and tag columns, and the native route still plans its one scan. What
+    // such a plan reports per partition is deliberately not read: an empty input may be pruned to a
+    // different partition layout than the four non-empty queries above.
+    let query = "native_demo{host=\"absent\"} * 100";
+    observer.clear();
+    let (plan, schema, rows) = promql_output(frontend, query, Some(true), "0", "2").await;
+    assert!(rows.is_empty(), "`{query}` reported {} rows", rows.len());
+    assert_native_result_schema(&schema, &["host"], query, query);
+    assert!(
+        executes_fused_series(&plan),
+        "`{query}` did not execute the fused route"
+    );
+    let fused_nodes = plan_nodes_named(&plan, "FusedSeriesExec");
+    // The drop `* 100` makes over these fixture tables' nullable tag column is collected, so the
+    // native plan is that boundary: the producer that runs the tree and the consumer above it. An
+    // empty match changes which series are read, not which stages the statement is lowered into.
+    assert!(
+        (1..=2).contains(&fused_nodes.len()),
+        "`{query}`: expected one fused node or the boundary's pair: {fused_nodes:?}"
+    );
+    let scans = plan_nodes_named(&plan, "SeriesScanExec");
+    assert_eq!(
+        scans.len(),
+        1,
+        "`{query}`: an empty vector must read exactly one scan: {scans:?}"
+    );
+    // The body is drained, so the one fused node the request ran has finished. Its own child list is
+    // what says how many plans it reads, and its own line is where the tree it ran is still one text:
+    // the JSON view lists that tree's nodes as children of the operator, next to the plans it reads.
+    let exec = observer.take_statement(query);
+    assert_eq!(
+        exec.children().len(),
+        1,
+        "`{query}`: an empty vector must read exactly one child"
+    );
+    let display = datafusion::physical_plan::displayable(exec.as_ref())
+        .indent(false)
+        .to_string();
+    let tree = display
+        .split_once("native_tree=[")
+        .map(|(_, tree)| tree.to_string())
+        .unwrap_or_else(|| panic!("`{query}`: the fused node renders no tree: {display}"));
+    // The tree binds the one source instead of answering as a constant, whose tree binds no input.
+    assert!(
+        tree.contains("Input"),
+        "`{query}`: the empty vector planned no input: {tree}"
+    );
+    assert_eq!(
+        tree.matches("source=0").count(),
+        1,
+        "`{query}`: the tree does not read the one source: {tree}"
+    );
+    assert!(
+        !tree.contains("source=1"),
+        "`{query}`: the tree reads a second source: {tree}"
+    );
+
+    // Without the per-query hint the same statement runs the legacy pipeline, which must answer
+    // with the same empty typed result.
+    let (legacy_plan, legacy_schema, legacy_rows) =
+        promql_output(frontend, query, Some(false), "0", "2").await;
+    assert!(
+        !executes_fused_series(&legacy_plan),
+        "`{query}` with the route turned off executed the fused plan"
+    );
+    assert!(
+        legacy_rows.is_empty(),
+        "`{query}` with the route turned off reported {} rows",
+        legacy_rows.len()
+    );
+    assert_legacy_result_schema(&legacy_schema, &["host"], query);
+
+    instance.guard.remove_all().await;
 }
 
 pub async fn test_prometheus_label_replace_response(store_type: StorageType) {
@@ -3390,6 +5524,7 @@ pub async fn test_config_api(store_type: StorageType) {
     let storage = if store_type != StorageType::File {
         format!(
             r#"[storage]
+probe_on_startup = false
 type = "{}"
 providers = []
 
@@ -3404,6 +5539,7 @@ skip_ssl_validation = false"#,
     } else {
         format!(
             r#"[storage]
+probe_on_startup = false
 type = "{}"
 providers = []"#,
             store_type
@@ -3414,10 +5550,13 @@ providers = []"#,
         r#"
 enable_telemetry = true
 auto_create_table = true
+auto_create_physical_table_timestamp_unit = "Millisecond"
 max_in_flight_write_bytes = "0KiB"
 write_bytes_exhausted_policy = "wait"
 init_regions_in_background = false
 init_regions_parallelism = 16
+max_concurrent_queries = 0
+concurrent_query_limiter_timeout = "100ms"
 heartbeat_env_vars = []
 
 [http]
@@ -3428,6 +5567,13 @@ cors_allowed_origins = []
 enable_cors = true
 enable_api_server = false
 api_server_addr = "127.0.0.1:4006"
+
+[http.tls]
+mode = "disable"
+cert_path = ""
+key_path = ""
+ca_cert_path = ""
+watch = false
 
 [grpc]
 bind_addr = "127.0.0.1:4001"
@@ -3451,7 +5597,6 @@ watch = false
 [mysql]
 enable = true
 addr = "127.0.0.1:4002"
-runtime_size = 2
 keep_alive = "0s"
 prepared_stmt_cache_size = 10000
 
@@ -3465,8 +5610,8 @@ watch = false
 [postgres]
 enable = true
 addr = "127.0.0.1:4003"
-runtime_size = 2
 keep_alive = "0s"
+max_copy_in_payload = "64MiB"
 
 [postgres.tls]
 mode = "disable"
@@ -3498,11 +5643,13 @@ enable = true
 enable = true
 trace_ingest_chunk_size = 512
 experimental_enable_resource_info = true
+store_exemplars = false
 
 [prom_store]
 enable = true
 with_metric_engine = true
 prom_validation_mode = "strict"
+store_exemplars = false
 pending_rows_flush_interval = "0s"
 max_batch_rows = 100000
 max_concurrent_flushes = 256
@@ -3561,16 +5708,13 @@ enable_per_region_metrics = false
 worker_channel_size = 128
 worker_request_batch_size = 64
 manifest_checkpoint_distance = 10
-experimental_manifest_keep_removed_file_count = 256
-experimental_manifest_keep_removed_file_ttl = "1h"
 compress_manifest = false
-experimental_enable_series_index = false
-experimental_series_index_max_size = "5GiB"
-experimental_enable_range_index = false
-experimental_series_index_maintenance_interval = "5m"
-experimental_series_index_bucket_width = "5days"
+experimental_series_index_maintenance_interval = "30m"
+experimental_series_index_cache_size = "0KiB"
+experimental_series_index_coverage_bucket = "6h"
 experimental_compaction_memory_limit = "unlimited"
 experimental_compaction_on_exhausted = "wait"
+experimental_compaction_output_parallelism = 1
 auto_flush_interval = "10m"
 default_region_write_buffer_size = "0KiB"
 enable_write_cache = false
@@ -3579,17 +5723,19 @@ write_cache_size = "5GiB"
 preload_index_cache = true
 index_cache_percent = 20
 enable_refill_cache_on_read = true
+ingested_file_preload_concurrency = 16
+ingested_file_preload_max_bandwidth = "0KiB"
 manifest_cache_size = "256MiB"
 sst_write_buffer_size = "8MiB"
 max_concurrent_scan_files = 384
 allow_stale_entries = false
-scan_memory_limit = "25%"
+scan_memory_limit = "30%"
 scan_memory_mode = "basic"
 scan_memory_on_exhausted = "fail"
 min_compaction_interval = "0s"
 schedule_compaction_after_edit = true
 default_flat_format = true
-experimental_series_scan_v2 = false
+experimental_metadata_aggr = true
 
 [region_engine.mito.index]
 aux_path = ""
@@ -3641,10 +5787,16 @@ ttl = "2months 29days 2h 52m 48s"
 [query]
 parallelism = 0
 allow_query_fallback = false
+experimental_enable_factorized_join_agg = false
 experimental_spill_mode = "default"
 experimental_spill_max_temp_directory_size = "1GiB"
 experimental_spill_compression = "uncompressed"
 experimental_memory_pool_policy = "greedy"
+experimental_native_promql = false
+experimental_slice_agg_cache = false
+experimental_slice_agg_cache_idle_timeout = "1h"
+remote_allowed_hosts = []
+allow_server_credentials = true
 
 [memory]
 enable_heap_profiling = true
@@ -3652,9 +5804,15 @@ enable_heap_profiling = true
 [pipeline]
 cache_ttl = "10s"
 allow_vrl_host_access = false
+ignore_errors = false
 
 [event_recorder]
 ttl = "2months 29days 2h 52m 48s"
+
+[promql_rollup_cache]
+enable = false
+tail = "5m"
+ttl = "30m"
 "#,
     )
     .trim()
@@ -3677,6 +5835,7 @@ fn drop_lines_with_inconsistent_results(input: String) -> String {
         "cache_path =",
         "cache_capacity =",
         "trace_aux_cache_size =",
+        "max_bytes =",
         "memory_pool_size =",
         "sas_token =",
         "scope =",
@@ -3689,6 +5848,7 @@ fn drop_lines_with_inconsistent_results(input: String) -> String {
         "page_cache_size =",
         "selector_result_cache_size =",
         "range_result_cache_size =",
+        "experimental_slice_agg_cache_size =",
         "prefilter_result_cache_size =",
         "metadata_cache_size =",
         "content_cache_size =",
@@ -3959,6 +6119,13 @@ pub async fn test_prometheus_remote_write(store_type: StorageType) {
 
     let expected = "[[\"demo\"],[\"demo_metrics\"],[\"demo_metrics_with_nanos\"],[\"greptime_physical_table\"],[\"metric1\"],[\"metric2\"],[\"metric3\"],[\"mito\"],[\"multi_labels\"],[\"numbers\"],[\"phy\"],[\"phy2\"],[\"phy_ns\"]]";
     validate_data("prometheus_remote_write", &client, "show tables;", expected).await;
+    validate_data(
+        "prometheus_remote_write_default_partitions",
+        &client,
+        "select count(*) from information_schema.partitions where table_name = 'greptime_physical_table'",
+        "[[16]]",
+    )
+    .await;
 
     let table_val = "[[1000,3.0,\"z001\",\"test_host1\"],[2000,4.0,\"z001\",\"test_host1\"]]";
     validate_data(
@@ -4157,14 +6324,2807 @@ pub async fn test_prometheus_remote_write_v2(store_type: StorageType) {
     guard.remove_all().await;
 }
 
-pub async fn test_prometheus_remote_write_v2_native_histogram(store_type: StorageType) {
-    common_telemetry::init_default_ut_logging();
-    let (app, mut guard) = setup_test_prom_app_with_frontend(
+/// The Prometheus release these native-histogram expectations follow: **v3.15.0**.
+///
+/// That is the release the checked-in golden fixtures name in their own headers - the aggregate,
+/// range and histogram case files under `src/promql/src/` were all generated by a v3.15.0 engine -
+/// so a reader can look up the behaviour this route reproduces. Each expectation states the value
+/// it wants rather than comparing against a running Prometheus.
+const PROMETHEUS_REFERENCE: &str = "v3.15.0";
+
+/// Writes one native histogram through Remote Write 2.0.
+///
+/// `positive_deltas` holds *increments*, not bucket counts, so the two entries are derived from
+/// `count`: decoding accumulates them and the server rejects a payload whose bucket total disagrees
+/// with its count.
+async fn write_native_histogram(
+    client: &TestClient,
+    labels: &[(&str, &str)],
+    timestamp: i64,
+    count: u64,
+    sum: f64,
+) {
+    let mut request = remote_write_v2::request_with_labels_and_samples(labels.to_vec(), vec![]);
+    let label_refs = labels
+        .iter()
+        .flat_map(|(name, value)| {
+            let name_ref = request.symbols.iter().position(|s| s == name).unwrap() as u32;
+            let value_ref = request.symbols.iter().position(|s| s == value).unwrap() as u32;
+            [name_ref, value_ref]
+        })
+        .collect();
+    // The buckets have to add up to `count`, and `positive_deltas` holds *increments*, so the
+    // second entry is the difference between the two bucket counts rather than the second count.
+    // The server rejects a payload whose totals disagree, which is what caught the earlier
+    // attempt at writing the two independently.
+    let first = count / 2;
+    let second = count - first;
+    request.timeseries.push(RemoteWriteV2TimeSeries {
+        labels_refs: label_refs,
+        histograms: vec![Histogram {
+            count: Some(Count::CountInt(count)),
+            sum,
+            schema: 1,
+            positive_spans: vec![BucketSpan {
+                offset: 0,
+                length: 2,
+            }],
+            positive_deltas: vec![
+                i64::try_from(first).expect("count fits a bucket delta"),
+                i64::try_from(second - first).expect("count fits a bucket delta"),
+            ],
+            reset_hint: 2,
+            timestamp,
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let payload = prom_store::snappy_compress(&request.encode_to_vec()).unwrap();
+    let response = client
+        .post("/v1/prometheus/write")
+        .header("Content-Encoding", "snappy")
+        .header(
+            "Content-Type",
+            "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+        )
+        .body(payload)
+        .send()
+        .await;
+    // The body carries the server's reason, which is what a rejected write has to report.
+    let status = response.status();
+    let body = response.text().await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "write rejected: {body}");
+}
+
+pub async fn test_remote_write_v2_histogram_flush_native_consistency(store_type: StorageType) {
+    let (observer, plugins) = NativeFusedObserver::install();
+    let instance = native_promql_standalone(
+        "remote_write_v2_histogram_flush_native_consistency",
         store_type,
-        "prometheus_remote_write_v2_native_histogram",
+        0,
+        plugins,
     )
     .await;
-    let client = TestClient::new(app).await;
+    let client = prom_client(&instance).await;
+    write_native_histogram(
+        &client,
+        &[
+            (prom_store::METRIC_NAME_LABEL, "native_histogram_flush"),
+            ("job", "api"),
+        ],
+        3000,
+        5,
+        10.0,
+    )
+    .await;
+    observer.clear();
+    let first = client
+        .get("/v1/prometheus/api/v1/query?query=native_histogram_flush&time=3")
+        .header("x-greptime-hints", "query.experimental_native_promql=true")
+        .send()
+        .await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let first: Value = first.json().await;
+    assert_eq!(first["data"]["result"][0]["histogram"][1]["count"], "5");
+    assert_eq!(first["data"]["result"][0]["histogram"][1]["sum"], "10");
+    observer.take("histogram before flush");
+    tests_integration::test_util::execute_sql(
+        instance.fe_instance(),
+        "ADMIN FLUSH_TABLE('native_histogram_flush')",
+    )
+    .await;
+    write_native_histogram(
+        &client,
+        &[
+            (prom_store::METRIC_NAME_LABEL, "native_histogram_flush"),
+            ("job", "api"),
+        ],
+        6000,
+        8,
+        20.0,
+    )
+    .await;
+    tests_integration::test_util::execute_sql(
+        instance.fe_instance(),
+        "ADMIN FLUSH_TABLE('native_histogram_flush')",
+    )
+    .await;
+    observer.clear();
+    let second = client
+        .get("/v1/prometheus/api/v1/query?query=native_histogram_flush&time=6")
+        .header("x-greptime-hints", "query.experimental_native_promql=true")
+        .send()
+        .await;
+    assert_eq!(second.status(), StatusCode::OK);
+    let second: Value = second.json().await;
+    assert_eq!(second["data"]["result"][0]["histogram"][1]["count"], "8");
+    assert_eq!(second["data"]["result"][0]["histogram"][1]["sum"], "20");
+    observer.take("histogram after flush");
+}
+
+pub async fn test_remote_write_v2_histogram_native_partitions(store_type: StorageType) {
+    let (observer, plugins) = NativeFusedObserver::install();
+    let instance = native_promql_standalone(
+        "remote_write_v2_histogram_native_partitions",
+        store_type,
+        4,
+        plugins,
+    )
+    .await;
+    let client = prom_client(&instance).await;
+    for index in 0..8 {
+        let job = format!("job{index}");
+        let host = format!("host{index}");
+        write_native_histogram(
+            &client,
+            &[
+                (prom_store::METRIC_NAME_LABEL, "native_histogram_parts"),
+                ("job", &job),
+                ("instance", &host),
+            ],
+            index * 1000,
+            5 + index as u64,
+            10.0 + index as f64,
+        )
+        .await;
+        tests_integration::test_util::execute_sql(
+            instance.fe_instance(),
+            "ADMIN FLUSH_TABLE('native_histogram_parts')",
+        )
+        .await;
+    }
+    observer.clear();
+    let response = client
+        .get("/v1/prometheus/api/v1/query?query=native_histogram_parts&time=7")
+        .header(
+            "x-greptime-hints",
+            "query.experimental_native_promql=true,query_parallelism=4",
+        )
+        .send()
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = response.json().await;
+    let results = body["data"]["result"].as_array().unwrap();
+    assert_eq!(results.len(), 8);
+    // Every series has to come back carrying the histogram it was written with: the counts differ
+    // per series, so a route that dropped or reordered them would not reproduce this map.
+    let mut written: BTreeMap<String, String> = BTreeMap::new();
+    for index in 0..8u64 {
+        written.insert(format!("job{index}"), (5 + index).to_string());
+    }
+    for result in results {
+        let job = result["metric"]["job"].as_str().expect("a job label");
+        // Take the entry rather than reading it: a duplicated `job` would then fail as unexpected,
+        // and a missing one is caught by the emptiness check below.
+        let expected = written
+            .remove(job)
+            .unwrap_or_else(|| panic!("unexpected or duplicate series: `{job}`"));
+        assert_eq!(
+            result["histogram"][1]["count"].as_str(),
+            Some(expected.as_str()),
+            "the histogram of `{job}` as {PROMETHEUS_REFERENCE} renders it"
+        );
+    }
+    assert!(written.is_empty(), "missing series: {written:?}");
+    let fused = observer.take("histogram partitions");
+    let metrics = node_metric_set(&fused);
+    let mut partitions = BTreeMap::new();
+    let mut samples = BTreeMap::new();
+    for metric in metrics.iter() {
+        let Some(partition) = metric.partition() else {
+            continue;
+        };
+        let MetricValue::Count { count, .. } = metric.value() else {
+            continue;
+        };
+        let by_partition = match metric.value().name() {
+            "native.root.output_values" => &mut partitions,
+            "native.root.input_samples" => &mut samples,
+            _ => continue,
+        };
+        *by_partition.entry(partition).or_insert(0usize) += count.value();
+    }
+    // A partition-local tree publishes on the owners the canonical router hashed the series onto,
+    // so which partition reports a given histogram - and how many partitions report at all - is the
+    // router's hash of the series it was delivered, not a property of the statement. The total is:
+    // every series answers once at the single instant this query evaluates at, so the partitions
+    // together report exactly as many values as the result holds.
+    assert_eq!(
+        results.len(),
+        partitions.values().sum::<usize>(),
+        "the native partitions reported a different number of values than the result holds: \
+         {partitions:?}"
+    );
+    // Routing hashes each series' label set, so eight series over four owners can legitimately leave
+    // one of them empty. What the topology has to guarantee is that the series are spread over more
+    // than one owner - otherwise the merge this test exists for is never exercised - and that the
+    // routing loses none of them.
+    let non_empty = partitions.values().filter(|count| **count > 0).count();
+    assert!(
+        non_empty >= 2,
+        "the fused producer must run on more than one partition: {partitions:?}"
+    );
+    // An owner that published values is one that read the samples they were computed from; an owner
+    // that was handed nothing reports neither.
+    for (partition, values) in &partitions {
+        assert_eq!(
+            *values > 0,
+            samples.get(partition).is_some_and(|samples| *samples > 0),
+            "partition {partition} must read samples exactly when it publishes values; values: \
+             {partitions:?}, samples: {samples:?}"
+        );
+    }
+}
+
+pub async fn test_remote_write_v2_histogram_native_range_function(store_type: StorageType) {
+    let (observer, plugins) = NativeFusedObserver::install();
+    let instance = native_promql_standalone(
+        "remote_write_v2_histogram_native_range_function",
+        store_type,
+        0,
+        plugins,
+    )
+    .await;
+    let client = prom_client(&instance).await;
+    let metric = "native_histogram_range";
+    let labels = &[
+        (prom_store::METRIC_NAME_LABEL, metric),
+        ("job", "api"),
+        ("__unit__", "s"),
+    ];
+    for (timestamp, count, sum) in [(1000, 5, 1e16), (2000, 2, 1.0), (3000, 8, -1e16)] {
+        write_native_histogram_sample(
+            &client,
+            labels,
+            common_query::native_histogram::CUSTOM_BUCKETS_SCHEMA,
+            vec![0.0],
+            timestamp,
+            count,
+            sum,
+        )
+        .await;
+    }
+
+    // Dropping `__unit__` with the metric name requires a fused producer and consumer.
+    for (native, expected_fused_nodes) in [(true, 2), (false, 0)] {
+        for (function, expected) in [
+            ("sum_over_time", (15.0, 1.0)),
+            ("avg_over_time", (5.0, 1.0 / 3.0)),
+        ] {
+            observer.clear();
+            let query = format!("{function}({metric}[1m])");
+            let response = client
+                .get(&format!(
+                    "/v1/prometheus/api/v1/query?query={}&time=3",
+                    encode(&query)
+                ))
+                .header(
+                    "x-greptime-hints",
+                    format!("query.experimental_native_promql={native}"),
+                )
+                .send()
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body: Value = response.json().await;
+            assert_eq!(body["data"]["resultType"], "vector");
+            let result = &body["data"]["result"][0];
+            assert_eq!(result["histogram"][0], 3.0);
+            assert_eq!(
+                histogram_fields(result),
+                expected,
+                "{query}, native={native}"
+            );
+            assert_eq!(
+                observer.0.lock().unwrap().len(),
+                expected_fused_nodes,
+                "{query}, native={native}"
+            );
+        }
+    }
+}
+
+/// A native histogram answer crosses a canonical merge on a real metric table.
+///
+/// A binding that carries `__unit__` holds two series that agree on everything else, and a kernel
+/// that drops the metadata labels removes `__unit__` with the name, so such a statement pays a
+/// canonical merge. A nullable key column is not what that collection is for: the labels are the
+/// whole of the drop's proof, and the `NULL`/`''` pair they cannot state is deliberately left
+/// outside it. For a histogram answer the merge carries histogram frames, which is the pairing this
+/// test pins end to end: the producer routes the pieces of one label set, the owner merges them with
+/// the same kernel
+/// it merges floats with, and the consumer answers what it collected.
+///
+/// The statement shapes here are the two sides of that crossing: `sum_over_time(h[1m])` answers the
+/// histograms the merge collected, and `histogram_count(sum_over_time(h[1m]))` reduces them to
+/// floats above it - so the boundary carries histograms while the statement answers a float.
+pub async fn test_remote_write_v2_histogram_native_nullable_tag_boundary(store_type: StorageType) {
+    let (observer, plugins) = NativeFusedObserver::install();
+    let instance = native_promql_standalone(
+        "remote_write_v2_histogram_native_nullable_tag_boundary",
+        store_type,
+        0,
+        plugins,
+    )
+    .await;
+    let client = prom_client(&instance).await;
+    write_native_histogram(
+        &client,
+        &[
+            (prom_store::METRIC_NAME_LABEL, "native_histogram_nullable"),
+            ("job", "api"),
+            ("__unit__", "s"),
+        ],
+        1000,
+        5,
+        10.0,
+    )
+    .await;
+    write_native_histogram(
+        &client,
+        &[
+            (prom_store::METRIC_NAME_LABEL, "native_histogram_nullable"),
+            ("job", "api"),
+            ("__unit__", "s"),
+        ],
+        3000,
+        8,
+        20.0,
+    )
+    .await;
+    // The premise of this test, read off the table the writes created: `__unit__` is a tag of the
+    // table, so a drop of the metadata labels removes a label two series could be told apart by and
+    // the labels cannot prove it.
+    validate_data(
+        "native histogram metadata tag",
+        &client,
+        "select column_name, is_nullable from information_schema.columns \
+         where table_schema = 'public' and table_name = 'native_histogram_nullable' \
+         and column_name = '__unit__'",
+        "[[\"__unit__\",\"YES\"]]",
+    )
+    .await;
+
+    // A histogram answer standing on the collected merge: `sum_over_time` over a native histogram
+    // drops the metadata labels, so the two writes' histograms travel through the boundary and the
+    // answer is the one histogram the merge collected.
+    observer.clear();
+    let response = client
+        .get("/v1/prometheus/api/v1/query?query=sum_over_time(native_histogram_nullable%5B1m%5D)&time=3")
+        .header("x-greptime-hints", "query.experimental_native_promql=true")
+        .send()
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = response.json().await;
+    assert_eq!(body["data"]["resultType"], "vector", "{body}");
+    assert_eq!(body["data"]["result"][0]["histogram"][0], 3.0, "{body}");
+    assert_eq!(
+        body["data"]["result"][0]["histogram"][1]["count"], "13",
+        "`sum_over_time` adds the counts of the merged histograms: {body}"
+    );
+    assert_eq!(
+        body["data"]["result"][0]["histogram"][1]["sum"], "30",
+        "`sum_over_time` adds the sums of the merged histograms: {body}"
+    );
+    let fused = observer.take_all("histogram answer over a nullable tag");
+    assert_eq!(
+        2,
+        fused.len(),
+        "the collected drop is a producer and a consumer: {fused:?}"
+    );
+
+    // The same boundary with a float answer above it: `histogram_count` maps the histograms the
+    // merge collected to floats, so the frames crossing the boundary are still histograms while the
+    // statement publishes a float column. This is the shape the removed fallback used to refuse for
+    // the histogram case and the only one that ever worked here, and both now take one route.
+    observer.clear();
+    let response = client
+        .get("/v1/prometheus/api/v1/query?query=histogram_count(sum_over_time(native_histogram_nullable%5B1m%5D))&time=3")
+        .header("x-greptime-hints", "query.experimental_native_promql=true")
+        .send()
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = response.json().await;
+    assert_eq!(body["data"]["resultType"], "vector", "{body}");
+    assert_eq!(
+        body["data"]["result"][0]["value"][1].as_str(),
+        Some("13.0"),
+        "`histogram_count` counts the merged histograms' samples: {body}"
+    );
+    let fused = observer.take_all("float answer over a histogram boundary");
+    assert_eq!(
+        2,
+        fused.len(),
+        "the collected drop is a producer and a consumer: {fused:?}"
+    );
+
+    // `rate` is the same crossing over a window: a histogram answer whose count and sum the merge
+    // carries, compared against the existing plan's answer so the crossing is judged by the number
+    // rather than by the shape alone.
+    let url = "/v1/prometheus/api/v1/query?query=rate(native_histogram_nullable%5B5m%5D)&time=4";
+    observer.clear();
+    let native = client
+        .get(url)
+        .header("x-greptime-hints", "query.experimental_native_promql=true")
+        .send()
+        .await;
+    assert_eq!(native.status(), StatusCode::OK);
+    let native: Value = native.json().await;
+    let legacy = client.get(url).send().await;
+    assert_eq!(legacy.status(), StatusCode::OK);
+    let legacy: Value = legacy.json().await;
+    assert_eq!(
+        native["data"]["result"], legacy["data"]["result"],
+        "`rate(h[5m])`: the native answer differs from the existing plan's"
+    );
+    // The two writes 2s apart are `count` 5 and `8` with `sum` 10 and 20, and the 5m window at the
+    // instant `4` extrapolates that over the range: (8 - 5) / 300s and (20 - 10) / 300s, in seconds.
+    assert_eq!(
+        (
+            native["data"]["result"][0]["histogram"][1]["count"].as_str(),
+            native["data"]["result"][0]["histogram"][1]["sum"].as_str(),
+        ),
+        (Some("0.02"), Some("0.06666666666666667")),
+        "`rate(h[5m])` answered {native}"
+    );
+    let fused = observer.take_all("histogram rate over a nullable tag");
+    let descriptions = fused
+        .iter()
+        .map(|node| {
+            datafusion::physical_plan::displayable(node.as_ref())
+                .one_line()
+                .to_string()
+        })
+        .collect::<Vec<_>>();
+    // How many fused nodes a raw window's boundary executes is a property of where its regions run
+    // it, so this asks what the executed plan carries instead: a canonical merge standing on the
+    // histogram window, which is the pairing the answer above is computed through.
+    assert!(
+        descriptions.iter().any(|description| description
+            .contains("Merge: canonical label-set merge")
+            && description.contains("Window: rate ")),
+        "`rate(h[5m])` executed no canonical merge over its histogram window: {descriptions:?}"
+    );
+}
+
+/// Scalar arithmetic over native histograms stays on the native route and scales the payload.
+///
+/// `h * 2` and `h / 2` scale every bucket. `-h` is the same multiply by a negative factor, which
+/// also turns the counter into a gauge, as Prometheus' own `Histogram.Mul` does. `2 / h` has no
+/// histogram answer, so that position is dropped rather than failing the query - the scalar
+/// division arithmetic of Prometheus returns a float only for a float input.
+///
+/// None of these reach the float-only arithmetic the range kernels use, so a query that passed
+/// admission could still fail at execution; these results are what proves it does not.
+pub async fn test_remote_write_v2_histogram_native_arithmetic(store_type: StorageType) {
+    let (observer, plugins) = NativeFusedObserver::install();
+    let instance = native_promql_standalone(
+        "remote_write_v2_histogram_native_arithmetic",
+        store_type,
+        0,
+        plugins,
+    )
+    .await;
+    let client = prom_client(&instance).await;
+    write_native_histogram(
+        &client,
+        &[
+            (prom_store::METRIC_NAME_LABEL, "native_histogram_arithmetic"),
+            ("job", "api"),
+        ],
+        1000,
+        10,
+        20.0,
+    )
+    .await;
+
+    // `count` and `sum` of the one returned histogram, as the response writes them.
+    let histogram_of = |body: &Value| -> (String, String) {
+        (
+            body["data"]["result"][0]["histogram"][1]["count"]
+                .as_str()
+                .unwrap_or_else(|| panic!("no histogram count in {body}"))
+                .to_string(),
+            body["data"]["result"][0]["histogram"][1]["sum"]
+                .as_str()
+                .unwrap_or_else(|| panic!("no histogram sum in {body}"))
+                .to_string(),
+        )
+    };
+
+    for (query, expected_count, expected_sum) in [
+        ("native_histogram_arithmetic%20%2A%202", "20", "40"),
+        ("native_histogram_arithmetic%20%2F%202", "5", "10"),
+        ("-native_histogram_arithmetic", "-10", "-20"),
+    ] {
+        observer.clear();
+        let response = client
+            .get(&format!("/v1/prometheus/api/v1/query?query={query}&time=1"))
+            .header("x-greptime-hints", "query.experimental_native_promql=true")
+            .send()
+            .await;
+        assert_eq!(response.status(), StatusCode::OK, "{query}");
+        let body: Value = response.json().await;
+        assert_eq!(body["data"]["resultType"], "vector", "{query}: {body}");
+        assert_eq!(
+            histogram_of(&body),
+            (expected_count.to_string(), expected_sum.to_string()),
+            "{query}: {body}"
+        );
+        // Scalar arithmetic over a histogram drops the metadata labels, and the labels prove that
+        // drop here: the table binds one metric and carries no metadata label among its tags, so
+        // nothing is collected and the statement runs as one fused node. A shape whose drop is not
+        // proved - a rewrite that folds label sets, or a tag such as `__unit__` - keeps the pair a
+        // canonical merge lowers to, a producer that scales each partition's histograms and the
+        // consumer above the router. Either way every node is the fused route, and the scaled counts
+        // and sums asserted above are what proves the payload survived.
+        let fused = observer.take_all(query);
+        assert!(
+            (1..=2).contains(&fused.len()),
+            "{query}: the statement is one node, or the producer and consumer of a boundary: {fused:?}"
+        );
+    }
+
+    // `2 / h` admits but has no histogram answer: the position is dropped, so the query succeeds
+    // with an empty result rather than failing at execution or falling back to the float path.
+    observer.clear();
+    let response = client
+        .get("/v1/prometheus/api/v1/query?query=2%20%2F%20native_histogram_arithmetic&time=1")
+        .header("x-greptime-hints", "query.experimental_native_promql=true")
+        .send()
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = response.json().await;
+    assert_eq!(
+        body["data"]["result"].as_array().map(Vec::len),
+        Some(0),
+        "`2 / h` should drop the histogram position: {body}"
+    );
+    // `2 / h` drops the histogram position and answers nothing, but it is still the same statement
+    // kind on the same drop: the labels prove that drop here, so nothing is collected and the
+    // statement runs as one fused node that scales each partition's histograms, drops them and
+    // answers the empty result. A shape whose drop is not proved keeps the producer/consumer pair a
+    // canonical merge lowers to, which is why either count is the route's own.
+    let fused = observer.take_all("histogram arithmetic: scalar over histogram");
+    assert!(
+        (1..=2).contains(&fused.len()),
+        "`2 / h`: the statement is one node, or the producer and consumer of a boundary: {fused:?}"
+    );
+}
+
+/// Executes a public PromQL request and checks the binary node actually used, without assuming how
+/// many fused producers or children the physical plan contains.
+async fn native_histogram_composition_query(
+    client: &TestClient,
+    observer: &NativeFusedObserver,
+    route: &PromRouteObserver,
+    query: &str,
+    parameters: &str,
+) -> (StatusCode, Value) {
+    observer.clear();
+    let response = client
+        .get(&format!(
+            "/v1/prometheus/api/v1/{parameters}&query={}",
+            encode(query)
+        ))
+        .header("x-greptime-hints", "query.experimental_native_promql=true")
+        .send()
+        .await;
+    let status = response.status();
+    let body: Value = response.json().await;
+
+    let descriptions = observer
+        .take_all(query)
+        .iter()
+        .map(|node| {
+            datafusion::physical_plan::displayable(node.as_ref())
+                .one_line()
+                .to_string()
+        })
+        .collect::<Vec<_>>();
+    // The tree a fused node prints names its own nodes, indented by depth inside the
+    // `native_tree=[ ... ]` block, so the binary is found by its node line rather than by the
+    // operator line (which prints the tree, not the statement).
+    assert!(
+        descriptions.iter().any(|description| {
+            description
+                .lines()
+                .any(|line| line.trim_start().starts_with("Binary:"))
+        }),
+        "`{query}` did not execute a native Binary: {descriptions:?}; response: {body}"
+    );
+    let nodes = plan_nodes(&route.take_plan());
+    assert!(
+        nodes
+            .iter()
+            .all(|node| { !node["name"].as_str().unwrap_or_default().contains("Join") }),
+        "`{query}` executed a legacy join: {nodes:?}"
+    );
+    (status, body)
+}
+
+/// Composed histogram frames retain their values, annotations and matching semantics over HTTP.
+pub async fn test_remote_write_v2_histogram_native_composition(store_type: StorageType) {
+    let (observer, plugins) = NativeFusedObserver::install();
+    let route = Arc::new(PromRouteObserver::default());
+    plugins.insert::<PromQueryInterceptorRef<servers::error::Error>>(route.clone());
+    let instance = native_promql_standalone(
+        "remote_write_v2_histogram_native_composition",
+        store_type,
+        0,
+        plugins,
+    )
+    .await;
+    let client = prom_client(&instance).await;
+
+    for (metric, job, instance_label, timestamp, count, sum) in [
+        ("native_comp_h", "api", "a", 1_000, 10, 20.0),
+        // A later count of 1 makes losing the offset observable at the second range step.
+        ("native_comp_h", "api", "a", 121_000, 1, 2.0),
+        // For this other job, losing @ end() instead makes the first step return 3 rather than 4.
+        ("native_comp_h", "anchor", "a", 1_000, 1, 2.0),
+        ("native_comp_h", "anchor", "a", 61_000, 10, 20.0),
+        ("native_comp_h", "anchor", "a", 121_000, 1, 2.0),
+        ("native_comp_h2", "api", "a", 1_000, 4, 8.0),
+        ("native_comp_h2", "other", "a", 1_000, 4, 8.0),
+        ("native_comp_dups", "duplicate", "a", 1_000, 4, 8.0),
+        ("native_comp_dups", "duplicate", "b", 1_000, 4, 8.0),
+    ] {
+        write_native_histogram(
+            &client,
+            &[
+                (prom_store::METRIC_NAME_LABEL, metric),
+                ("job", job),
+                ("instance", instance_label),
+            ],
+            timestamp,
+            count,
+            sum,
+        )
+        .await;
+    }
+    for sql in [
+        "CREATE TABLE native_comp_f (ts TIMESTAMP TIME INDEX, val DOUBLE, job STRING, PRIMARY KEY (job))",
+        "INSERT INTO native_comp_f(job, val, ts) VALUES ('api', 2.0, 1000), ('duplicate', 2.0, 1000), ('api', 2.0, 61000), ('api', 9.0, 121000), ('anchor', 2.0, 61000), ('anchor', 9.0, 121000)",
+    ] {
+        tests_integration::test_util::execute_sql(instance.fe_instance(), sql).await;
+    }
+
+    // A counter histogram with a start timestamp strictly inside `(0, 3000]`, its window's only
+    // sample: `rate` can answer that window through the start timestamp alone.
+    let start_request = remote_write_v2::request_with_labels_and_histograms(
+        vec![
+            (prom_store::METRIC_NAME_LABEL, "native_comp_start"),
+            ("job", "api"),
+        ],
+        vec![Histogram {
+            count: Some(Count::CountInt(8)),
+            sum: 10.0,
+            schema: 1,
+            positive_spans: vec![BucketSpan {
+                offset: 0,
+                length: 2,
+            }],
+            positive_deltas: vec![4, 0],
+            reset_hint: 2,
+            start_timestamp: 1_500,
+            timestamp: 3_000,
+            ..Default::default()
+        }],
+    );
+    let payload = prom_store::snappy_compress(&start_request.encode_to_vec()).unwrap();
+    let written = client
+        .post("/v1/prometheus/write")
+        .header("Content-Encoding", "snappy")
+        .header(
+            "Content-Type",
+            "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+        )
+        .body(payload)
+        .send()
+        .await;
+    let status = written.status();
+    let body = written.text().await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "write rejected: {body}");
+
+    // The first sample has two equal buckets of 5; h2 has two equal buckets of 2.
+    // Repeat the same public requests after flushing so the source can be memtable or SST.
+    for phase in ["memtable", "flushed"] {
+        if phase == "flushed" {
+            for table in [
+                "native_comp_h",
+                "native_comp_h2",
+                "native_comp_dups",
+                "native_comp_f",
+                "native_comp_start",
+            ] {
+                tests_integration::test_util::execute_sql(
+                    instance.fe_instance(),
+                    &format!("ADMIN FLUSH_TABLE('{table}')"),
+                )
+                .await;
+            }
+        }
+
+        for (query, count, sum, bucket) in [
+            (
+                "native_comp_f{job=\"api\"} * on(job) native_comp_h",
+                "20",
+                "40",
+                "10",
+            ),
+            (
+                "native_comp_h / on(job) native_comp_f{job=\"api\"}",
+                "5",
+                "10",
+                "2.5",
+            ),
+            (
+                "native_comp_h + on(job) native_comp_h2{job=\"api\"}",
+                "14",
+                "28",
+                "7",
+            ),
+            (
+                "native_comp_h - on(job) native_comp_h2{job=\"api\"}",
+                "6",
+                "12",
+                "3",
+            ),
+        ] {
+            let (status, body) = native_histogram_composition_query(
+                &client,
+                &observer,
+                &route,
+                query,
+                "query?time=1",
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{phase}: {query}: {body}");
+            assert_eq!(
+                body,
+                json!({
+                    "status": "success",
+                    "data": {"resultType": "vector", "result": [{
+                        "metric": {"job": "api"},
+                        "histogram": [1.0, {"count": count, "sum": sum, "buckets": [
+                            [0, "0.7071067811865476", "1", bucket],
+                            [0, "1", "1.4142135623730951", bucket]
+                        ]}]
+                    }]}
+                }),
+                "{phase}: {query}"
+            );
+        }
+
+        // These selectors read one unpartitioned histogram table but hold disjoint match groups.
+        // The real histogram/histogram pair cannot emit for `*` or `/`, so only a synthetic float
+        // can produce a result. Whether that result carries the unsupported-pair Info follows the
+        // operation the synthesized sample enters, not whether the pair was synthesized:
+        // Prometheus runs the same `doBinOp` on a filled sample, so a pairing it supports
+        // (`float * histogram`, `histogram / float`) stays silent, while one it does not
+        // (`float / histogram`) is dropped and reported exactly as a matched pair would be.
+        let left = "native_comp_h{job=\"api\"}";
+        let right = "native_comp_h{job=\"anchor\"}";
+        for (operator, expected, dropped_op) in [
+            (
+                "* on(job) fill(1)",
+                vec![("anchor", "1", "2", "1"), ("api", "10", "20", "5")],
+                None,
+            ),
+            (
+                "* on(job) fill_left(1)",
+                vec![("anchor", "1", "2", "1")],
+                None,
+            ),
+            (
+                "* on(job) fill_right(1)",
+                vec![("api", "10", "20", "5")],
+                None,
+            ),
+            (
+                "/ on(job) fill_right(2)",
+                vec![("api", "5", "10", "2.5")],
+                None,
+            ),
+            // `fill_left(2)` answers the anchor series with the synthesized float on the left, so
+            // the pair is `float / histogram`: division by a histogram has no kernel, and the
+            // sample Prometheus would drop here is the one this reports.
+            ("/ on(job) fill_left(2)", vec![], Some("/")),
+        ] {
+            let query = format!("{left} {operator} {right}");
+            let (status, body) = native_histogram_composition_query(
+                &client,
+                &observer,
+                &route,
+                &query,
+                "query?time=1",
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{phase}: {query}: {body}");
+            assert_eq!(body["status"], "success", "{phase}: {query}: {body}");
+            assert_eq!(
+                body["data"]["resultType"], "vector",
+                "{phase}: {query}: {body}"
+            );
+            match dropped_op {
+                Some(op) => assert_eq!(
+                    body["infos"],
+                    json!([format!(
+                        "{op}: dropped native histogram samples because this binary operation is not supported for native histograms"
+                    )]),
+                    "{phase}: {query}: {body}"
+                ),
+                None => assert!(
+                    body.get("infos").is_none(),
+                    "a supported fill is not a dropped pair: {phase}: {query}: {body}"
+                ),
+            }
+            assert!(body.get("warnings").is_none(), "{phase}: {query}: {body}");
+            let mut rows = body["data"]["result"].as_array().unwrap().clone();
+            rows.sort_by(|a, b| {
+                a["metric"]["job"]
+                    .as_str()
+                    .cmp(&b["metric"]["job"].as_str())
+            });
+            let expected_rows: Vec<_> = expected
+                .into_iter()
+                .map(|(job, count, sum, bucket)| {
+                    // The anchor fixture's count=1 has bucket counts [0, 1]; the HTTP histogram
+                    // omits the first, zero-count bucket. The api fixture has two equal buckets.
+                    let buckets = if job == "anchor" {
+                        json!([[0, "1", "1.4142135623730951", bucket]])
+                    } else {
+                        json!([
+                            [0, "0.7071067811865476", "1", bucket],
+                            [0, "1", "1.4142135623730951", bucket]
+                        ])
+                    };
+                    json!({
+                        "metric": {"job": job},
+                        "histogram": [1.0, {"count": count, "sum": sum, "buckets": buckets}]
+                    })
+                })
+                .collect();
+            assert_eq!(rows, expected_rows, "{phase}: {query}: {body}");
+        }
+        // A present, matched histogram/histogram pair still drops and reports its existing Info.
+        let query = format!("{left} * on(job) {left}");
+        let (status, body) =
+            native_histogram_composition_query(&client, &observer, &route, &query, "query?time=1")
+                .await;
+        assert_eq!(status, StatusCode::OK, "{phase}: {query}: {body}");
+        assert_eq!(
+            body,
+            json!({
+                "status": "success",
+                "data": {"resultType": "vector", "result": []},
+                "infos": ["*: dropped native histogram samples because this binary operation is not supported for native histograms"]
+            }),
+            "{phase}: {query}"
+        );
+
+        // `clamp` is native-only here, so legacy fallback cannot produce these answers.
+        for (query, op) in [
+            (
+                "clamp(native_comp_f{job=\"api\"}, 1, 2) + on(job) native_comp_h",
+                "+",
+            ),
+            (
+                "native_comp_h + on(job) clamp(native_comp_f{job=\"api\"}, 1, 2)",
+                "+",
+            ),
+            ("native_comp_h * on(job) native_comp_h2{job=\"api\"}", "*"),
+        ] {
+            let (status, body) = native_histogram_composition_query(
+                &client,
+                &observer,
+                &route,
+                query,
+                "query?time=1",
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{phase}: {query}: {body}");
+            assert_eq!(
+                body,
+                json!({
+                    "status": "success",
+                    "data": {"resultType": "vector", "result": []},
+                    "infos": [format!("{op}: dropped native histogram samples because this binary operation is not supported for native histograms")]
+                }),
+                "{phase}: {query}"
+            );
+        }
+
+        // A different match group, or a selector with no samples, must not fabricate a drop Info.
+        for query in [
+            "clamp(native_comp_f{job=\"api\"}, 1, 2) + on(job) native_comp_h2{job=\"other\"}",
+            "native_comp_h * on(job) native_comp_h2{job=\"other\"}",
+            "clamp(native_comp_f{job=\"absent\"}, 1, 2) + on(job) native_comp_h",
+            "native_comp_h + on(job) clamp(native_comp_f{job=\"absent\"}, 1, 2)",
+        ] {
+            let (status, body) = native_histogram_composition_query(
+                &client,
+                &observer,
+                &route,
+                query,
+                "query?time=1",
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{phase}: {query}: {body}");
+            assert_eq!(
+                body,
+                json!({"status": "success", "data": {"resultType": "vector", "result": []}}),
+                "{phase}: {query}"
+            );
+        }
+
+        // The duplicate group is on the right. It is an error both when it matches and when it
+        // does not: both sides have samples, so the native matcher's presence gate is open.
+        for job in ["duplicate", "api"] {
+            let query =
+                format!("clamp(native_comp_f{{job=\"{job}\"}}, 1, 2) + on(job) native_comp_dups");
+            let (status, body) = native_histogram_composition_query(
+                &client,
+                &observer,
+                &route,
+                &query,
+                "query?time=1",
+            )
+            .await;
+            assert!(!status.is_success(), "{phase}: {query}: {body}");
+            assert_eq!(body["status"], "error", "{phase}: {query}: {body}");
+            let error = body["error"].as_str().expect("matching error message");
+            assert!(
+                error.contains("found duplicate series for the match group {job=\"duplicate\"} on the right hand-side of the operation at 1000 ms; many-to-many matching not allowed"),
+                "{phase}: {query}: {body}"
+            );
+        }
+
+        // The two operands of this binary read different kinds - a histogram count and a float
+        // column - so no one tree composes them. The route was asked for and refuses the statement
+        // by name; it is not planned another way.
+        let query = "ceil(clamp(histogram_count(native_comp_h @ end() offset 1m), 1, 2) + on(job) native_comp_f{job=~\"api|anchor\"} @ start())";
+        let response = client
+            .get(&format!(
+                "/v1/prometheus/api/v1/query_range?start=61&end=121&step=60s&query={}",
+                encode(query)
+            ))
+            .header("x-greptime-hints", "query.experimental_native_promql=true")
+            .send()
+            .await;
+        let status = response.status();
+        let body: Value = response.json().await;
+        assert!(!status.is_success(), "{phase}: {query}: {body}");
+        assert_eq!(body["status"], "error", "{phase}: {query}: {body}");
+        let error = body["error"].as_str().expect("a named refusal");
+        assert!(
+            error.contains(
+                "Native PromQL route declined this expression: selectors_disagree_on_field_kind"
+            ),
+            "{phase}: {query}: {body}"
+        );
+
+        // The same two windows asked with the route explicitly off, so the legacy route answers
+        // them and the observer proves it did. The engine option is a default here (this instance
+        // sets it to `true`), so an unstated request would take the native route; stating `false`
+        // is what selects the existing one. This is where the delegated kernel has to agree with
+        // the native route: the raw sample's start timestamp is what lets `rate` measure the
+        // window, while `* 1` gives that timestamp up, so the derived window has nothing to
+        // measure against.
+        for (query, expected_count) in [
+            ("rate(native_comp_start[3s])", Some(8.0 / 3.0)),
+            ("rate((native_comp_start * 1)[3s:1s])", None),
+        ] {
+            let res = client
+                .get(&format!(
+                    "/v1/prometheus/api/v1/query?query={}&time=3",
+                    encode(query)
+                ))
+                .header("x-greptime-hints", "query.experimental_native_promql=false")
+                .send()
+                .await;
+            let status = res.status();
+            let body: Value = res.json().await;
+            assert_eq!(status, StatusCode::OK, "{phase}: {query}: {body}");
+            let results = body["data"]["result"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{phase}: {query}: no result in {body}"));
+            match expected_count {
+                Some(count) => {
+                    assert_eq!(results.len(), 1, "{phase}: {query}: {body}");
+                    let reported: f64 = body["data"]["result"][0]["histogram"][1]["count"]
+                        .as_str()
+                        .unwrap_or_else(|| panic!("{phase}: {query}: no count in {body}"))
+                        .parse()
+                        .unwrap();
+                    assert!(
+                        (reported - count).abs() < 1e-12,
+                        "{phase}: {query}: expected count {count}, got {body}"
+                    );
+                }
+                None => assert!(
+                    results.is_empty(),
+                    "{phase}: {query}: `* 1` clears the start timestamp, so the derived window \
+                     has nothing to measure: {body}"
+                ),
+            }
+            assert!(
+                body.get("infos").is_none() && body.get("warnings").is_none(),
+                "{phase}: {query}: a counter histogram has nothing to report: {body}"
+            );
+            assert!(
+                !executes_fused_series(&route.take_plan()),
+                "{phase}: {query} did not run on the legacy route"
+            );
+        }
+    }
+}
+
+/// A native histogram query that has something to warn about puts it in the response.
+///
+/// `rate` over a gauge histogram is the case: the kernel drops nothing but reports that the input
+/// was the wrong flavor. The warning has to travel from the kernel through the executor and the
+/// query's collector to the HTTP response, which is the whole channel this checks - a collector
+/// the execution never reaches would leave `warnings` absent.
+pub async fn test_remote_write_v2_histogram_native_annotations(store_type: StorageType) {
+    let instance = native_promql_standalone(
+        "native_histogram_annotations",
+        store_type,
+        0,
+        Plugins::default(),
+    )
+    .await;
+    let client = prom_client(&instance).await;
+
+    // A gauge histogram, which `rate` reports as the wrong flavor.
+    let mut request = remote_write_v2::request_with_labels_and_samples(
+        vec![
+            (
+                prom_store::METRIC_NAME_LABEL,
+                "native_histogram_annotations",
+            ),
+            ("job", "api"),
+        ],
+        vec![],
+    );
+    let name_ref = request
+        .symbols
+        .iter()
+        .position(|s| s == prom_store::METRIC_NAME_LABEL)
+        .unwrap() as u32;
+    let metric_ref = request
+        .symbols
+        .iter()
+        .position(|s| s == "native_histogram_annotations")
+        .unwrap() as u32;
+    let job_ref = request.symbols.iter().position(|s| s == "job").unwrap() as u32;
+    let api_ref = request.symbols.iter().position(|s| s == "api").unwrap() as u32;
+    request.timeseries.push(RemoteWriteV2TimeSeries {
+        labels_refs: vec![name_ref, metric_ref, job_ref, api_ref],
+        histograms: vec![
+            Histogram {
+                count: Some(Count::CountInt(4)),
+                sum: 8.0,
+                schema: 1,
+                positive_spans: vec![BucketSpan {
+                    offset: 0,
+                    length: 2,
+                }],
+                // Increments: the two buckets hold 2 and 2, which sums to the count of 4.
+                positive_deltas: vec![2, 0],
+                // `CounterResetHint::Gauge`
+                reset_hint: 3,
+                timestamp: 2000,
+                ..Default::default()
+            },
+            Histogram {
+                count: Some(Count::CountInt(8)),
+                sum: 16.0,
+                schema: 1,
+                positive_spans: vec![BucketSpan {
+                    offset: 0,
+                    length: 2,
+                }],
+                positive_deltas: vec![4, 0],
+                reset_hint: 3,
+                timestamp: 3000,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    });
+    let payload = prom_store::snappy_compress(&request.encode_to_vec()).unwrap();
+    let response = client
+        .post("/v1/prometheus/write")
+        .header("Content-Encoding", "snappy")
+        .header(
+            "Content-Type",
+            "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+        )
+        .body(payload)
+        .send()
+        .await;
+    let status = response.status();
+    let body = response.text().await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "write rejected: {body}");
+
+    let response = client
+        .get("/v1/prometheus/api/v1/query?query=rate(native_histogram_annotations%5B1m%5D)&time=3")
+        .header("x-greptime-hints", "query.experimental_native_promql=true")
+        .send()
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = response.json().await;
+    let warnings = body["warnings"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no warnings in {body}"));
+    assert!(
+        warnings.iter().any(|warning| warning
+            .as_str()
+            .is_some_and(|text| text.contains("should be a counter histogram"))),
+        "the flavor warning did not reach the response: {body}"
+    );
+}
+
+pub async fn test_remote_write_v2_histogram_prometheus_native_route(store_type: StorageType) {
+    let (observer, plugins) = NativeFusedObserver::install();
+    let instance = native_promql_standalone(
+        "remote_write_v2_histogram_native_route",
+        store_type,
+        0,
+        plugins,
+    )
+    .await;
+    let client = prom_client(&instance).await;
+
+    let mut request = remote_write_v2::request_with_labels_and_samples(
+        vec![
+            (prom_store::METRIC_NAME_LABEL, "native_histogram_e2e"),
+            ("job", "api"),
+        ],
+        vec![],
+    );
+    let name_ref = request
+        .symbols
+        .iter()
+        .position(|s| s == prom_store::METRIC_NAME_LABEL)
+        .unwrap() as u32;
+    let metric_ref = request
+        .symbols
+        .iter()
+        .position(|s| s == "native_histogram_e2e")
+        .unwrap() as u32;
+    let job_ref = request.symbols.iter().position(|s| s == "job").unwrap() as u32;
+    let api_ref = request.symbols.iter().position(|s| s == "api").unwrap() as u32;
+    request.timeseries.push(RemoteWriteV2TimeSeries {
+        labels_refs: vec![name_ref, metric_ref, job_ref, api_ref],
+        histograms: vec![Histogram {
+            count: Some(Count::CountInt(5)),
+            sum: 10.0,
+            schema: 1,
+            positive_spans: vec![BucketSpan {
+                offset: 0,
+                length: 2,
+            }],
+            positive_deltas: vec![2, 1],
+            reset_hint: 2,
+            timestamp: 3000,
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let payload = prom_store::snappy_compress(&request.encode_to_vec()).unwrap();
+    let written = client
+        .post("/v1/prometheus/write")
+        .header("Content-Encoding", "snappy")
+        .header(
+            "Content-Type",
+            "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+        )
+        .body(payload)
+        .send()
+        .await;
+    assert_eq!(written.status(), StatusCode::NO_CONTENT);
+
+    let response = client
+        .get("/v1/prometheus/api/v1/query?query=native_histogram_e2e&time=3")
+        .header("x-greptime-hints", "query.experimental_native_promql=true")
+        .send()
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = response.json().await;
+    assert_eq!(body["data"]["resultType"], "vector");
+    assert_eq!(body["data"]["result"][0]["metric"]["job"], "api");
+    assert_eq!(body["data"]["result"][0]["histogram"][0], 3.0);
+    assert_eq!(
+        body["data"]["result"][0]["histogram"][1]["count"], "5",
+        "count as {PROMETHEUS_REFERENCE} renders it"
+    );
+    assert_eq!(
+        body["data"]["result"][0]["histogram"][1]["sum"], "10",
+        "sum as {PROMETHEUS_REFERENCE} renders it"
+    );
+    let bucket_counts = body["data"]["result"][0]["histogram"][1]["buckets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|bucket| bucket[3].as_str())
+        .collect::<Vec<_>>();
+    assert!(
+        bucket_counts.contains(&"2"),
+        "bucket counts: {bucket_counts:?}"
+    );
+    assert!(
+        bucket_counts.contains(&"3"),
+        "bucket counts: {bucket_counts:?}"
+    );
+    observer.take("remote-write native histogram selector");
+}
+
+/// A statement that reads histograms and answers floats stays on the native route.
+///
+/// The output column follows the kind the tree's root answers, not the kind its scan carries:
+/// `count_over_time`, `histogram_count`, `resets`, `changes` and `timestamp` all reduce a histogram
+/// to a float, and an aggregate above one of them folds floats. Typing the column by the scan
+/// declared a histogram column for a float answer, so every one of these shapes failed at execution
+/// and the aggregate ones failed to plan. Each case below therefore pins three things at once: the
+/// response is the legacy response, the fused node actually ran, and the value is the one the data
+/// holds.
+pub async fn test_remote_write_v2_histogram_float_prefix_native_route(store_type: StorageType) {
+    let (observer, plugins) = NativeFusedObserver::install();
+    let instance = native_promql_standalone(
+        "remote_write_v2_histogram_float_prefix_native_route",
+        store_type,
+        0,
+        plugins,
+    )
+    .await;
+    let client = prom_client(&instance).await;
+
+    let metric = "native_histogram_float_prefix";
+    let mut request = remote_write_v2::request_with_labels_and_samples(
+        vec![(prom_store::METRIC_NAME_LABEL, metric), ("job", "api")],
+        vec![],
+    );
+    let name_ref = request
+        .symbols
+        .iter()
+        .position(|s| s == prom_store::METRIC_NAME_LABEL)
+        .unwrap() as u32;
+    let metric_ref = request.symbols.iter().position(|s| s == metric).unwrap() as u32;
+    let job_ref = request.symbols.iter().position(|s| s == "job").unwrap() as u32;
+    let api_ref = request.symbols.iter().position(|s| s == "api").unwrap() as u32;
+    // Two samples of one run: the second carries a larger count under the same start timestamp, so
+    // the pair is a counter that never restarted. `resets` answers 0 rather than borrowing a reset
+    // from the payload comparing unequal, which is `changes`.
+    // `positive_deltas` are deltas between neighbouring buckets, so the bucket counts are their
+    // running sums: `[2, 1]` holds 2 and 3, and the write checks the count against 5. A payload
+    // whose buckets disagree with its count is rejected at the write, not at the query.
+    let sample = |timestamp: i64, deltas: Vec<i64>, count: u64, sum: f64| Histogram {
+        count: Some(Count::CountInt(count)),
+        sum,
+        schema: 1,
+        positive_spans: vec![BucketSpan {
+            offset: 0,
+            length: deltas.len() as u32,
+        }],
+        positive_deltas: deltas,
+        // `CounterResetHint::NotCounterReset`
+        reset_hint: 2,
+        start_timestamp: 1500,
+        timestamp,
+        ..Default::default()
+    };
+    request.timeseries.push(RemoteWriteV2TimeSeries {
+        labels_refs: vec![name_ref, metric_ref, job_ref, api_ref],
+        histograms: vec![
+            sample(2_000, vec![2, 1], 5, 10.0),
+            sample(4_000, vec![4, 2], 10, 20.0),
+        ],
+        ..Default::default()
+    });
+    let payload = prom_store::snappy_compress(&request.encode_to_vec()).unwrap();
+    let written = client
+        .post("/v1/prometheus/write")
+        .header("Content-Encoding", "snappy")
+        .header(
+            "Content-Type",
+            "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+        )
+        .body(payload)
+        .send()
+        .await;
+    let status = written.status();
+    let body = written.text().await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "write rejected: {body}");
+
+    // Every query here transforms the value (a range function counts, resets, changes or reads a
+    // timestamp; `sum` aggregates), and Prometheus drops the metric name for all of them. The
+    // existing route keeps the name of the series it read, so the routes differ in exactly that
+    // label and nowhere else.
+    for (query, encoded, expected, drops_name) in [
+        (
+            "histogram_count(h)",
+            "histogram_count(native_histogram_float_prefix)",
+            "10.0",
+            true,
+        ),
+        (
+            "count_over_time(h[1m])",
+            "count_over_time(native_histogram_float_prefix%5B1m%5D)",
+            "2.0",
+            true,
+        ),
+        (
+            "resets(h[2m])",
+            "resets(native_histogram_float_prefix%5B2m%5D)",
+            "0.0",
+            true,
+        ),
+        (
+            "changes(h[2m])",
+            "changes(native_histogram_float_prefix%5B2m%5D)",
+            "1.0",
+            true,
+        ),
+        (
+            "timestamp(h)",
+            "timestamp(native_histogram_float_prefix)",
+            "4.0",
+            true,
+        ),
+        (
+            "sum by (job)(resets(h[2m]))",
+            "sum%20by%20(job)(resets(native_histogram_float_prefix%5B2m%5D))",
+            "0.0",
+            true,
+        ),
+    ] {
+        let url = format!("/v1/prometheus/api/v1/query?query={encoded}&time=4");
+        observer.clear();
+        let native = client
+            .get(&url)
+            .header("x-greptime-hints", "query.experimental_native_promql=true")
+            .send()
+            .await;
+        assert_eq!(native.status(), StatusCode::OK, "{query} failed natively");
+        let native: Value = native.json().await;
+        // The fixture turns the native route on by default, so ask for the existing one
+        // explicitly: without the hint this request would run the native plan a second time
+        // and `take_all` would collect both runs.
+        let legacy = client
+            .get(&url)
+            .header("x-greptime-hints", "query.experimental_native_promql=false")
+            .send()
+            .await;
+        assert_eq!(legacy.status(), StatusCode::OK, "{query} failed legacy");
+        let legacy: Value = legacy.json().await;
+        if drops_name {
+            // The name is gone from the answer Prometheus gives, so the routes differ in exactly
+            // that label: the existing route keeps the name of the series it read.
+            assert_eq!(
+                native["data"]["result"][0]["metric"].get("__name__"),
+                None,
+                "{query}: a transforming function drops the name: {native}"
+            );
+            let mut stripped = legacy.clone();
+            for series in stripped["data"]["result"].as_array_mut().unwrap() {
+                series["metric"].as_object_mut().unwrap().remove("__name__");
+            }
+            assert_eq!(
+                native["data"]["result"], stripped["data"]["result"],
+                "{query}: the native answer differs from the legacy one"
+            );
+        } else {
+            assert_eq!(
+                native["data"]["result"], legacy["data"]["result"],
+                "{query}: the native answer differs from the legacy one"
+            );
+        }
+        assert_eq!(
+            native["data"]["result"][0]["value"][1].as_str(),
+            Some(expected),
+            "{query}: {native}"
+        );
+        observer.take_all(query);
+    }
+}
+
+/// `count` and `group` answer over histograms, through the route that folds them.
+///
+/// Prometheus counts every present sample whatever its type is and answers `1` for a non-empty
+/// group, so neither reads a value. The witness writes two histogram samples of one series and
+/// checks both answers against the existing plan's, so a native answer that dropped the histogram
+/// samples - the shape a fold without the presence arm produces - cannot pass.
+pub async fn test_remote_write_v2_histogram_count_and_group_native_route(store_type: StorageType) {
+    let (observer, plugins) = NativeFusedObserver::install();
+    let instance = native_promql_standalone(
+        "remote_write_v2_histogram_count_and_group",
+        store_type,
+        0,
+        plugins,
+    )
+    .await;
+    let client = prom_client(&instance).await;
+
+    let metric = "native_histogram_counted";
+    let mut request = remote_write_v2::request_with_labels_and_samples(
+        vec![(prom_store::METRIC_NAME_LABEL, metric), ("job", "api")],
+        vec![],
+    );
+    let name_ref = request
+        .symbols
+        .iter()
+        .position(|s| s == prom_store::METRIC_NAME_LABEL)
+        .unwrap() as u32;
+    let metric_ref = request.symbols.iter().position(|s| s == metric).unwrap() as u32;
+    let job_ref = request.symbols.iter().position(|s| s == "job").unwrap() as u32;
+    let api_ref = request.symbols.iter().position(|s| s == "api").unwrap() as u32;
+    // One series, two samples: a count over it is one sample per grid point, whether or not the
+    // second sample differs from the first.
+    let sample = |timestamp: i64, count: u64| Histogram {
+        count: Some(Count::CountInt(count)),
+        sum: 2.0 * count as f64,
+        schema: 1,
+        positive_spans: vec![BucketSpan {
+            offset: 0,
+            length: 1,
+        }],
+        positive_deltas: vec![count as i64],
+        reset_hint: 2,
+        start_timestamp: 1_500,
+        timestamp,
+        ..Default::default()
+    };
+    request.timeseries.push(RemoteWriteV2TimeSeries {
+        labels_refs: vec![name_ref, metric_ref, job_ref, api_ref],
+        histograms: vec![sample(2_000, 4), sample(4_000, 8)],
+        ..Default::default()
+    });
+    let payload = prom_store::snappy_compress(&request.encode_to_vec()).unwrap();
+    let written = client
+        .post("/v1/prometheus/write")
+        .header("Content-Encoding", "snappy")
+        .header(
+            "Content-Type",
+            "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+        )
+        .body(payload)
+        .send()
+        .await;
+    let status = written.status();
+    let body = written.text().await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "write rejected: {body}");
+
+    for (query, encoded, expected) in [
+        ("count(h)", "count(native_histogram_counted)", "1.0"),
+        ("group(h)", "group(native_histogram_counted)", "1.0"),
+    ] {
+        let url = format!("/v1/prometheus/api/v1/query?query={encoded}&time=4");
+        observer.clear();
+        let native = client
+            .get(&url)
+            .header("x-greptime-hints", "query.experimental_native_promql=true")
+            .send()
+            .await;
+        assert_eq!(native.status(), StatusCode::OK, "{query} failed natively");
+        let native: Value = native.json().await;
+        // The fixture turns the native route on by default, so ask for the existing one
+        // explicitly: without the hint this request would run the native plan a second time
+        // and `take_all` would collect both runs.
+        let legacy = client
+            .get(&url)
+            .header("x-greptime-hints", "query.experimental_native_promql=false")
+            .send()
+            .await;
+        assert_eq!(legacy.status(), StatusCode::OK, "{query} failed legacy");
+        let legacy: Value = legacy.json().await;
+        assert_eq!(
+            native["data"]["result"], legacy["data"]["result"],
+            "{query}: the native answer differs from the legacy one"
+        );
+        assert_eq!(
+            native["data"]["result"][0]["value"][1].as_str(),
+            Some(expected),
+            "{query}: {native}"
+        );
+        observer.take_all(query);
+    }
+
+    // `min` reads a float value, so a group holding only histograms answers nothing - and says why:
+    // Prometheus reports the samples it skipped instead of refusing the statement.
+    let url = "/v1/prometheus/api/v1/query?query=min(native_histogram_counted)&time=4";
+    observer.clear();
+    let response = client
+        .get(url)
+        .header("x-greptime-hints", "query.experimental_native_promql=true")
+        .send()
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = response.json().await;
+    assert_eq!(
+        body["data"]["result"].as_array().map(Vec::len),
+        Some(0),
+        "a histogram-only group has no float to answer: {body}"
+    );
+    // The route has to have run before the annotation can exist: check that first, so a missing
+    // info is read as an annotation problem and not as a fall back to the existing plan.
+    observer.take_all("min(h)");
+    let infos = body["infos"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no infos in {body}"));
+    assert!(
+        infos.iter().any(|info| info
+            .as_str()
+            .is_some_and(|text| text.contains("ignored native histogram samples"))),
+        "the skipped-sample info did not reach the response: {body}"
+    );
+}
+
+/// `sum` over a native histogram answers every point of a range, not one point per run.
+///
+/// A split aggregate exports one state row per grid point and folds those rows elsewhere, and three
+/// adjacent samples are where a row addressed by its run instead of by its point collapses: every
+/// point of a run is written into the run's first row and the frame drops the rest, so the range
+/// answers one point carrying the run's last count. The counts written here are 1, 2 and 3, so a
+/// range answering 1, 2, 3 has one row per point and a range answering 3 alone has one row per run.
+/// Every current fixture is a single point or an instant query, which is why none of them sees it.
+pub async fn test_remote_write_v2_histogram_sum_over_range(store_type: StorageType) {
+    let (observer, plugins) = NativeFusedObserver::install();
+    let instance = native_promql_standalone(
+        "remote_write_v2_histogram_sum_over_range",
+        store_type,
+        0,
+        plugins,
+    )
+    .await;
+    let client = prom_client(&instance).await;
+    // Three adjacent samples of one series: the range below selects one of them per grid point, so
+    // the aggregate folds a run of three and the split exports a state row for each.
+    let metric = "native_histogram_range_sum";
+    for (timestamp, count, sum) in [(1000, 1u64, 10.0), (2000, 2, 20.0), (3000, 3, 30.0)] {
+        write_native_histogram(
+            &client,
+            &[(prom_store::METRIC_NAME_LABEL, metric), ("job", "api")],
+            timestamp,
+            count,
+            sum,
+        )
+        .await;
+    }
+    observer.clear();
+    let url = format!("/v1/prometheus/api/v1/query_range?query=sum({metric})&start=1&end=3&step=1");
+    let response = client
+        .get(&url)
+        .header("x-greptime-hints", "query.experimental_native_promql=true")
+        .send()
+        .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "the range failed natively"
+    );
+    let body: Value = response.json().await;
+    assert_eq!(body["data"]["resultType"], "matrix");
+    let results = body["data"]["result"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no result in {body}"));
+    assert_eq!(results.len(), 1, "one group: {body}");
+    let histograms = results[0]["histograms"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no histograms in {body}"));
+    // One histogram per grid point, in grid order: a run collapsed into its first row answers one.
+    assert_eq!(
+        histograms.len(),
+        3,
+        "the range answers every point of the run: {body}"
+    );
+    for (index, (count, sum)) in [("1", "10"), ("2", "20"), ("3", "30")]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(
+            histograms[index][0].as_f64(),
+            Some(1.0 + index as f64),
+            "point {index} is its own timestamp: {body}"
+        );
+        assert_eq!(
+            histograms[index][1]["count"].as_str(),
+            Some(count),
+            "point {index} answers the count of its own sample: {body}"
+        );
+        assert_eq!(
+            histograms[index][1]["sum"].as_str(),
+            Some(sum),
+            "point {index} answers the sum of its own sample: {body}"
+        );
+    }
+    // The answer came from the native route, which is the only one that exports this state.
+    observer.take_all("sum over a range");
+}
+
+// Writes one native histogram sample: `count` observations totalling `sum`, in `schema`.
+///
+/// A custom-bucket histogram is one with `schema: CUSTOM_BUCKETS_SCHEMA`; its bucket counts are
+/// spread the same way over the `custom_values` bounds. The deltas are increments, so the decoded
+/// bucket counts are their running sums and the last one is the second half of `count`.
+async fn write_native_histogram_sample(
+    client: &TestClient,
+    labels: &[(&str, &str)],
+    schema: i32,
+    custom_values: Vec<f64>,
+    timestamp: i64,
+    count: u64,
+    sum: f64,
+) {
+    let mut request = remote_write_v2::request_with_labels_and_samples(labels.to_vec(), vec![]);
+    let label_refs = labels
+        .iter()
+        .flat_map(|(name, value)| {
+            let name_ref = request.symbols.iter().position(|s| s == name).unwrap() as u32;
+            let value_ref = request.symbols.iter().position(|s| s == value).unwrap() as u32;
+            [name_ref, value_ref]
+        })
+        .collect();
+    let first = count / 2;
+    let second = count - first;
+    request.timeseries.push(RemoteWriteV2TimeSeries {
+        labels_refs: label_refs,
+        histograms: vec![Histogram {
+            count: Some(Count::CountInt(count)),
+            sum,
+            schema,
+            custom_values,
+            positive_spans: vec![BucketSpan {
+                offset: 0,
+                length: 2,
+            }],
+            positive_deltas: vec![
+                i64::try_from(first).expect("count fits a bucket delta"),
+                i64::try_from(second - first).expect("count fits a bucket delta"),
+            ],
+            reset_hint: 2,
+            timestamp,
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let payload = prom_store::snappy_compress(&request.encode_to_vec()).unwrap();
+    let response = client
+        .post("/v1/prometheus/write")
+        .header("Content-Encoding", "snappy")
+        .header(
+            "Content-Type",
+            "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+        )
+        .body(payload)
+        .send()
+        .await;
+    let status = response.status();
+    let body = response.text().await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "write rejected: {body}");
+}
+
+/// The fused node that publishes the statement's rows.
+///
+/// A split aggregate executes twice: the partial producer exports state frames, and the final
+/// consumer above the series router answers the statement. Only the consumer answers the statement's
+/// rows, so its schema is what tells the two apart.
+///
+/// `sum` and `avg` over native histograms answer a histogram (they add the payloads and the
+/// counts), so the answer column is a column whose type is the native histogram value type. Its
+/// name is the expression's now (`sum(some_metric)`), which is why the type and not the name
+/// identifies it.
+///
+/// The two schemas are otherwise unrelated: a state frame's columns are `read_key`, `is_last`,
+/// `time`, `fields`, `name` and `labels`, while the consumer's are the time index, the answer and
+/// the tags. The producer does carry a histogram, but only inside its accumulator column: `fields`
+/// types every state component in one struct, so the live histogram is a field of a list element
+/// under `fields` rather than a column of that schema. This check therefore reads the schema's own
+/// fields and never descends: the answer is a column of the rows the statement publishes, and
+/// looking deeper would be reading the merge state instead of those rows.
+fn answer_consumer(nodes: &[Arc<dyn ExecutionPlan>]) -> &Arc<dyn ExecutionPlan> {
+    use datatypes::prelude::DataType;
+
+    let histogram_type =
+        common_query::native_histogram::native_histogram_value_type().as_arrow_type();
+    let mut consumers = nodes.iter().filter(|node| {
+        node.schema()
+            .fields()
+            .iter()
+            .any(|field| field.data_type() == &histogram_type)
+    });
+    let consumer = consumers
+        .next()
+        .unwrap_or_else(|| panic!("no fused node answers a histogram column: {nodes:?}"));
+    assert!(
+        consumers.next().is_none(),
+        "more than one fused node answers the histogram column: {nodes:?}"
+    );
+    consumer
+}
+
+/// One histogram answer's `count` and `sum`, read out of the Prometheus HTTP API's JSON.
+fn histogram_fields(result: &Value) -> (f64, f64) {
+    let histogram = &result["histogram"][1];
+    let read = |field: &str| {
+        let text = histogram[field]
+            .as_str()
+            .unwrap_or_else(|| panic!("no `{field}` in {result}"));
+        text.parse::<f64>()
+            .unwrap_or_else(|_| panic!("`{field}` is not a number in {result}"))
+    };
+    (read("count"), read("sum"))
+}
+
+/// Compares two `(count, sum)` pairs with a relative tolerance.
+fn assert_histogram_fields_close(
+    actual: (f64, f64),
+    expected: (f64, f64),
+    tolerance: f64,
+    context: &str,
+) {
+    for (actual, expected, field) in [
+        (actual.0, expected.0, "count"),
+        (actual.1, expected.1, "sum"),
+    ] {
+        assert!(
+            (actual - expected).abs() <= tolerance * expected.abs().max(1.0),
+            "{context}: {field} {actual} differs from {expected}"
+        );
+    }
+}
+
+/// One Prometheus API answer's `data` object, with its series sorted by their labels so that two
+/// routes' answers compare equal whatever order each returned them in.
+async fn sorted_prom_query(
+    client: &TestClient,
+    endpoint: &str,
+    query: &str,
+    params: &str,
+    hints: &str,
+) -> Value {
+    let response = client
+        .get(&format!(
+            "/v1/prometheus/api/v1/{endpoint}?query={}&{params}",
+            encode(query)
+        ))
+        .header("x-greptime-hints", hints)
+        .send()
+        .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "`{query}` failed with {hints}"
+    );
+    let body: Value = response.json().await;
+    let mut data = body["data"].clone();
+    if matches!(
+        body["data"]["resultType"].as_str(),
+        Some("vector" | "matrix")
+    ) && let Some(results) = data["result"].as_array_mut()
+    {
+        results.sort_by_key(|result| result["metric"].to_string());
+    }
+    data
+}
+
+/// The `(count, sum)` of every histogram an instant vector answer holds, in its order.
+fn vector_histogram_fields(data: &Value) -> Vec<(f64, f64)> {
+    data["result"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no vector in {data}"))
+        .iter()
+        .map(histogram_fields)
+        .collect()
+}
+
+/// `sum` and `avg` over native histograms run natively, and agree with the existing path on a
+/// fixture whose arithmetic is well conditioned.
+///
+/// Decision 1 of the design lists homogeneous layouts with small integers as a case where the two
+/// paths agree: they part widely only where the compensated sum matters (`1e16, 1, -1e16` and the
+/// like), so `sum` is compared exactly. `avg` is compared with a tolerance, because the two divide
+/// differently: v3.15 divides the sum by the sample count, while the existing path scales by the
+/// reciprocal, which the fixture above makes visible as `12 * (1/3)` - one ulp below the `4` the
+/// compensated divide answers. The native answer itself is still asserted exactly. The three series
+/// deliberately carry two different exponential schemas, because resolution reduction is part of
+/// the merge and must not disturb the scalar fields.
+pub async fn test_remote_write_v2_histogram_sum_and_avg_native_route(store_type: StorageType) {
+    let (observer, plugins) = NativeFusedObserver::install();
+    let instance = native_promql_standalone(
+        "remote_write_v2_histogram_sum_and_avg",
+        store_type,
+        0,
+        plugins,
+    )
+    .await;
+    let client = prom_client(&instance).await;
+
+    let metric = "native_histogram_summed";
+    for (job, schema, count, sum) in [("a", 1, 2, 1.0), ("b", 0, 4, 2.0), ("c", 1, 6, 3.0)] {
+        write_native_histogram_sample(
+            &client,
+            &[(prom_store::METRIC_NAME_LABEL, metric), ("job", job)],
+            schema,
+            vec![],
+            2_000,
+            count,
+            sum,
+        )
+        .await;
+    }
+
+    // `count` and `sum` add exactly: 2 + 4 + 6 observations totalling 1 + 2 + 3, and an average of
+    // three samples divides both by three.
+    for (query, encoded, expected) in [
+        ("sum(h)", format!("sum({metric})"), (12.0, 6.0)),
+        ("avg(h)", format!("avg({metric})"), (4.0, 2.0)),
+    ] {
+        let url = format!("/v1/prometheus/api/v1/query?query={encoded}&time=2");
+        observer.clear();
+        let native = client
+            .get(&url)
+            .header("x-greptime-hints", "query.experimental_native_promql=true")
+            .send()
+            .await;
+        assert_eq!(native.status(), StatusCode::OK, "{query} failed natively");
+        let native: Value = native.json().await;
+        let results = native["data"]["result"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no results in {native}"));
+        assert_eq!(results.len(), 1, "{query}: one group: {native}");
+        assert_eq!(
+            histogram_fields(&results[0]),
+            expected,
+            "{query} answered the wrong histogram: {native}"
+        );
+
+        // The existing path answers the same histogram. It is compared with a tolerance rather than
+        // exactly: it scales by the reciprocal where v3.15 divides, and on this fixture that is the
+        // one-ulp difference `12 * (1/3) = 3.9999999999999996` against `12 / 3 = 4`.
+        // The fixture turns the native route on by default, so ask for the existing one
+        // explicitly: without the hint this request would run the native plan a second time
+        // and `take_all` would collect both runs.
+        let legacy = client
+            .get(&url)
+            .header("x-greptime-hints", "query.experimental_native_promql=false")
+            .send()
+            .await;
+        assert_eq!(legacy.status(), StatusCode::OK, "{query} failed legacy");
+        let legacy: Value = legacy.json().await;
+        assert_histogram_fields_close(
+            histogram_fields(&legacy["data"]["result"][0]),
+            expected,
+            1e-15,
+            &format!("{query}: the existing path answered something else: {legacy}"),
+        );
+
+        // Both halves of the split executed: a partial producer that folds its own input and a final
+        // consumer that merges the partials above the state router. The capture holds them once per
+        // stage that ran the split, so the count is not pinned; what is asserted is that every node
+        // is a fused stage of that split and that both halves are there - one alone would mean the
+        // other stage fell back to the existing plan.
+        let fused = observer.take_all(query);
+        let described = describe_nodes(&fused);
+        assert!(
+            described
+                .iter()
+                .all(|node| node.contains(" partial") || node.contains(" final")),
+            "{query}: a node of the capture is not one half of the split: {described:?}"
+        );
+        for half in [" partial", " final"] {
+            assert!(
+                described.iter().any(|node| node.contains(half)),
+                "{query}: the split ran without its{half} half: {described:?}"
+            );
+        }
+    }
+}
+
+/// A histogram average over several scan partitions answers what one partition answers.
+///
+/// The fixture is eight series worth of small integers, one flush each, so the scan hands the
+/// producer several series batches and the query asks for four partitions. Nothing overflows and
+/// every division is exact, so a merge that weighted its partitions differently from the single
+/// execution would still have to reach the same numbers: `count` and `sum` are compared exactly.
+pub async fn test_remote_write_v2_histogram_avg_native_partitions(store_type: StorageType) {
+    let (observer, plugins) = NativeFusedObserver::install();
+    let instance = native_promql_standalone(
+        "remote_write_v2_histogram_avg_partitions",
+        store_type,
+        4,
+        plugins,
+    )
+    .await;
+    let client = prom_client(&instance).await;
+
+    let metric = "native_histogram_averaged";
+    for index in 0..8u64 {
+        let job = format!("job{index}");
+        let host = format!("host{index}");
+        write_native_histogram_sample(
+            &client,
+            &[
+                (prom_store::METRIC_NAME_LABEL, metric),
+                ("job", &job),
+                ("instance", &host),
+            ],
+            1,
+            vec![],
+            2_000,
+            1 + index,
+            2.0 * (1 + index) as f64,
+        )
+        .await;
+        tests_integration::test_util::execute_sql(
+            instance.fe_instance(),
+            &format!("ADMIN FLUSH_TABLE('{metric}')"),
+        )
+        .await;
+    }
+
+    let url = format!("/v1/prometheus/api/v1/query?query=avg({metric})&time=2");
+    observer.clear();
+    let partitioned = client
+        .get(&url)
+        .header(
+            "x-greptime-hints",
+            "query.experimental_native_promql=true,query_parallelism=4",
+        )
+        .send()
+        .await;
+    assert_eq!(partitioned.status(), StatusCode::OK, "avg failed natively");
+    let partitioned: Value = partitioned.json().await;
+    let results = partitioned["data"]["result"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no results in {partitioned}"));
+    assert_eq!(results.len(), 1, "one group: {partitioned}");
+    // Eight samples of 1..=8 observations totalling 2, 4, ... 16: the mean is 4.5 observations
+    // summing to 9, and every step of it is exact in binary.
+    assert_eq!(
+        histogram_fields(&results[0]),
+        (4.5, 9.0),
+        "the partitioned average is wrong: {partitioned}"
+    );
+    let fused = observer.take_all("avg over partitions");
+    // The producer runs once per partition that read rows, which is what makes this a merge and not
+    // a single fold, so the figures this test reads are the partial stage's: it is the node whose
+    // tree carries the fold before the state router, and it is the only node that reports them.
+    let producer = fused
+        .iter()
+        .find(|node| describe_node(node).contains(" partial"))
+        .expect("the split's partial producer");
+    // The per-partition figures are the ones the node registered per partition, which is the view
+    // `node_metric_set` reports; the node's own aggregated set sums them into one entry.
+    let metrics = node_metric_set(producer);
+    let mut partitions: BTreeMap<usize, usize> = BTreeMap::new();
+    for metric in metrics.iter() {
+        let Some(partition) = metric.partition() else {
+            continue;
+        };
+        let MetricValue::Count { count, .. } = metric.value() else {
+            continue;
+        };
+        if metric.value().name() == "native.root.output_values" {
+            *partitions.entry(partition).or_insert(0usize) += count.value();
+        }
+    }
+    assert_eq!(
+        partitions.len(),
+        4,
+        "the statement asks for four partitions and the producer runs one per partition: {partitions:?}"
+    );
+    // Routing hashes each series' label set, so eight series over four partitions can legitimately
+    // leave one of them empty, and on this fixture the flushes land on three of the four. What the
+    // topology has to guarantee is that the fold is spread over more than one partition, since one
+    // fold is what the merge has to be told apart from; that no series was lost is the answer
+    // asserted above, which counts every one of them exactly once.
+    let non_empty = partitions.values().filter(|count| **count > 0).count();
+    assert!(
+        non_empty >= 2,
+        "the average folded in one partition, so nothing was merged: {partitions:?}"
+    );
+
+    // The same statement over the same data asking for one partition: the merge has to answer what
+    // the single fold answers.
+    observer.clear();
+    let single = client
+        .get(&url)
+        .header(
+            "x-greptime-hints",
+            "query.experimental_native_promql=true,query_parallelism=1",
+        )
+        .send()
+        .await;
+    assert_eq!(single.status(), StatusCode::OK, "avg failed natively");
+    let single: Value = single.json().await;
+    assert_eq!(
+        single["data"]["result"], partitioned["data"]["result"],
+        "one partition and four answered differently"
+    );
+    assert_eq!(
+        observer.take_all("avg over one partition").len(),
+        2,
+        "the single-partition query still runs the split"
+    );
+}
+
+/// A native-histogram fold whose answer is finished above the fold runs natively.
+///
+/// Every statement here folds histograms and then does something else with the result: a second
+/// aggregate, a histogram function, a ranking, `sort`, `scalar` or `absent`. The four series are
+/// flushed one by one and read over four partitions, so the fold below has contributions from
+/// several partitions. The expectations are Prometheus's: `sort`, `topk`, `min` and
+/// `max_over_time` ignore histogram samples, and `scalar` of a vector without a float is `NaN`.
+pub async fn test_remote_write_v2_histogram_fold_above_split_native_route(store_type: StorageType) {
+    let (observer, plugins) = NativeFusedObserver::install();
+    let instance = native_promql_standalone(
+        "remote_write_v2_histogram_fold_above_split",
+        store_type,
+        4,
+        plugins,
+    )
+    .await;
+    let client = prom_client(&instance).await;
+
+    // The series scan deals out batches round robin, and a batch read from one file can carry
+    // several series. The default compaction merges the flushed files once the fourth lands, which
+    // left every series in partition 0, so the physical table keeps one file per flush.
+    tests_integration::test_util::execute_sql(
+        instance.fe_instance(),
+        "CREATE TABLE greptime_physical_table (greptime_timestamp TIMESTAMP(3) NOT NULL, \
+         greptime_value DOUBLE NULL, TIME INDEX (greptime_timestamp)) ENGINE = metric \
+         WITH ('physical_metric_table' = 'true', 'compaction.twcs.trigger_file_num' = '100')",
+    )
+    .await;
+    let metric = "nh_seg";
+    for (job, host, count, sum) in [
+        ("a", "x", 2, 1.0),
+        ("a", "y", 4, 2.0),
+        ("b", "x", 6, 3.0),
+        ("b", "y", 8, 4.0),
+    ] {
+        write_native_histogram_sample(
+            &client,
+            &[
+                (prom_store::METRIC_NAME_LABEL, metric),
+                ("job", job),
+                ("instance", host),
+            ],
+            1,
+            vec![],
+            2_000,
+            count,
+            sum,
+        )
+        .await;
+        tests_integration::test_util::execute_sql(
+            instance.fe_instance(),
+            &format!("ADMIN FLUSH_TABLE('{metric}')"),
+        )
+        .await;
+    }
+
+    let histograms = |fields: &[(f64, f64)]| Some(fields.to_vec());
+    for (query, expected_histograms, expected_floats) in [
+        (
+            "sum(sum by (job) (nh_seg))",
+            histograms(&[(20.0, 10.0)]),
+            None,
+        ),
+        (
+            "avg(sum by (job) (nh_seg))",
+            histograms(&[(10.0, 5.0)]),
+            None,
+        ),
+        ("count(sum by (job) (nh_seg))", None, Some(vec![2.0])),
+        (
+            r#"sum by (team) (label_replace(nh_seg, "team", "t-$1", "job", "(.*)"))"#,
+            histograms(&[(6.0, 3.0), (14.0, 7.0)]),
+            None,
+        ),
+        ("histogram_count(sum(nh_seg))", None, Some(vec![20.0])),
+        ("histogram_sum(sum(nh_seg))", None, Some(vec![10.0])),
+        ("histogram_quantile(0.5, sum(nh_seg))", None, None),
+        ("histogram_fraction(0, 2, sum(nh_seg))", None, None),
+        (
+            "max_over_time(sum(nh_seg)[1s:1s])",
+            None,
+            Some(Vec::<f64>::new()),
+        ),
+        ("sort(sum by (job) (nh_seg))", None, Some(Vec::<f64>::new())),
+        (
+            "topk(1, sum by (job) (nh_seg))",
+            None,
+            Some(Vec::<f64>::new()),
+        ),
+        ("min(sum by (job) (nh_seg))", None, Some(Vec::<f64>::new())),
+        ("absent(sum(nh_seg))", None, Some(Vec::<f64>::new())),
+        ("scalar(sum(nh_seg))", None, None),
+    ] {
+        observer.clear();
+        let native = sorted_prom_query(
+            &client,
+            "query",
+            query,
+            "time=2",
+            "query.experimental_native_promql=true,query_parallelism=4",
+        )
+        .await;
+        let described = describe_nodes(&observer.take_all(query));
+        assert!(
+            described.iter().any(|node| node
+                .lines()
+                .any(|line| line.trim_start().starts_with("Aggregate:"))),
+            "`{query}` did not fold natively: {described:?}"
+        );
+        let legacy = sorted_prom_query(
+            &client,
+            "query",
+            query,
+            "time=2",
+            "query.experimental_native_promql=false",
+        )
+        .await;
+        assert_eq!(
+            native, legacy,
+            "`{query}`: native and existing answers differ"
+        );
+        if let Some(expected) = expected_histograms {
+            assert_eq!(
+                expected,
+                vector_histogram_fields(&native),
+                "`{query}`: {native}"
+            );
+        }
+        if let Some(expected) = expected_floats {
+            let values = native["result"]
+                .as_array()
+                .unwrap_or_else(|| panic!("`{query}`: no vector in {native}"))
+                .iter()
+                .map(|result| {
+                    result["value"][1]
+                        .as_str()
+                        .and_then(|value| value.parse::<f64>().ok())
+                        .unwrap_or_else(|| panic!("`{query}`: no float in {result}"))
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(expected, values, "`{query}`: {native}");
+        }
+    }
+    // A single point reaches the producer in one scan batch, so its fold runs in one partition.
+    // Giving each series a multi-point range in a separate compaction window leaves one file per
+    // series, so the scan hands the producer several partitions to fold across.
+    let query = "sum(sum by (job) (nh_seg))";
+    let day_ms = 86_400_000_i64;
+    for (index, (job, host, count, sum)) in [
+        ("a", "x", 10_u64, 5.0),
+        ("a", "y", 20, 10.0),
+        ("b", "x", 30, 15.0),
+        ("b", "y", 40, 20.0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let window = (index as i64 + 1) * day_ms;
+        for timestamp in [window, window + 1_800_000] {
+            write_native_histogram_sample(
+                &client,
+                &[
+                    (prom_store::METRIC_NAME_LABEL, metric),
+                    ("job", job),
+                    ("instance", host),
+                ],
+                1,
+                vec![],
+                timestamp,
+                count,
+                sum,
+            )
+            .await;
+        }
+        tests_integration::test_util::execute_sql(
+            instance.fe_instance(),
+            &format!("ADMIN FLUSH_TABLE('{metric}')"),
+        )
+        .await;
+    }
+    // The lookback reaches the first window's last point from the last window, without reaching
+    // the old single point.
+    let grid_start = 4 * 86_400 + 1_800 + 1;
+    let params = format!(
+        "start={grid_start}&end={}&step=1&lookback_delta=3d2h",
+        grid_start + 2
+    );
+    observer.clear();
+    let native = sorted_prom_query(
+        &client,
+        "query_range",
+        query,
+        &params,
+        "query.experimental_native_promql=true,query_parallelism=4",
+    )
+    .await;
+    let fused = observer.take_all(query);
+    let producer = fused
+        .iter()
+        .find(|node| describe_node(node).contains("(output: series_frame)"))
+        .unwrap_or_else(|| {
+            panic!(
+                "`{query}` ran no frame producer: {:?}",
+                describe_nodes(&fused)
+            )
+        });
+    let mut partitions: BTreeMap<usize, usize> = BTreeMap::new();
+    for metric in node_metric_set(producer).iter() {
+        let (Some(partition), MetricValue::Count { count, .. }) =
+            (metric.partition(), metric.value())
+        else {
+            continue;
+        };
+        if metric.value().name() == "native.root.output_values" {
+            *partitions.entry(partition).or_insert(0) += count.value();
+        }
+    }
+    let non_empty = partitions.values().filter(|count| **count > 0).count();
+    assert!(
+        non_empty >= 2,
+        "`{query}`: frames came from fewer than two partitions: {partitions:?}"
+    );
+    let legacy = sorted_prom_query(
+        &client,
+        "query_range",
+        query,
+        &params,
+        "query.experimental_native_promql=false",
+    )
+    .await;
+    assert_eq!(
+        native, legacy,
+        "`{query}` over the multi-point range: native and existing answers differ"
+    );
+    assert_eq!(
+        native["resultType"], "matrix",
+        "`{query}`: a range answers a matrix: {native}"
+    );
+    let results = native["result"]
+        .as_array()
+        .unwrap_or_else(|| panic!("`{query}`: no result in {native}"));
+    assert_eq!(results.len(), 1, "`{query}` folds to one series: {native}");
+    let histograms = results[0]["histograms"]
+        .as_array()
+        .unwrap_or_else(|| panic!("`{query}`: no histograms in {native}"));
+    assert_eq!(
+        histograms.len(),
+        3,
+        "`{query}` answers all three grid points: {native}"
+    );
+    // Each grid point sees the second point of every series: 10+20+30+40 observations totalling
+    // 5+10+15+20.
+    for (index, histogram) in histograms.iter().enumerate() {
+        assert_eq!(
+            histogram[0].as_f64(),
+            Some(grid_start as f64 + index as f64),
+            "`{query}`: grid point {index} in {native}"
+        );
+        assert_eq!(
+            histogram[1]["count"].as_str(),
+            Some("100"),
+            "`{query}`: grid point {index} in {native}"
+        );
+        assert_eq!(
+            histogram[1]["sum"].as_str(),
+            Some("50"),
+            "`{query}`: grid point {index} in {native}"
+        );
+    }
+    let scalar = sorted_prom_query(
+        &client,
+        "query",
+        "scalar(sum(nh_seg))",
+        "time=2",
+        "query.experimental_native_promql=true",
+    )
+    .await;
+    assert_eq!(
+        "NaN", scalar["result"][1],
+        "a histogram is not a float: {scalar}"
+    );
+    // Rewriting `instance` away gives two series of each job one label set. Prometheus refuses
+    // that before anything folds them, and both routes report the collision.
+    let collapsed = r#"sum(label_replace(nh_seg, "instance", "z", "instance", ".*"))"#;
+    for (hints, native) in [
+        (
+            "query.experimental_native_promql=true,query_parallelism=4",
+            true,
+        ),
+        ("query.experimental_native_promql=false", false),
+    ] {
+        observer.clear();
+        let response = client
+            .get(&format!(
+                "/v1/prometheus/api/v1/query?query={}&time=2",
+                encode(collapsed)
+            ))
+            .header("x-greptime-hints", hints)
+            .send()
+            .await;
+        let status = response.status();
+        let body = response.text().await;
+        assert!(
+            status != StatusCode::OK
+                && body.contains("vector cannot contain metrics with the same labelset"),
+            "`{collapsed}` with {hints}: {status} {body}"
+        );
+        if native {
+            assert_outer_sum_folded_natively(&observer.take_all(collapsed), collapsed);
+        }
+    }
+    // The same folds over a range: every step folds all four series once.
+    for query in ["sum(sum by (job) (nh_seg))", "histogram_count(sum(nh_seg))"] {
+        observer.clear();
+        let native = sorted_prom_query(
+            &client,
+            "query_range",
+            query,
+            "start=0&end=4&step=1",
+            "query.experimental_native_promql=true,query_parallelism=4",
+        )
+        .await;
+        assert_outer_sum_folded_natively(&observer.take_all(query), query);
+        let legacy = sorted_prom_query(
+            &client,
+            "query_range",
+            query,
+            "start=0&end=4&step=1",
+            "query.experimental_native_promql=false",
+        )
+        .await;
+        assert_eq!(
+            native, legacy,
+            "`{query}` over a range: native and existing answers differ"
+        );
+        assert_eq!(
+            Some(3),
+            native["result"][0]["histograms"]
+                .as_array()
+                .or(native["result"][0]["values"].as_array())
+                .map(Vec::len),
+            "`{query}` answers steps 2, 3 and 4: {native}"
+        );
+    }
+}
+
+/// Asserts that the statement's outermost `sum` ran in a fused node, not only a fold below it.
+fn assert_outer_sum_folded_natively(fused: &[Arc<dyn ExecutionPlan>], query: &str) {
+    let described = describe_nodes(fused);
+    assert!(
+        described.iter().any(|node| node
+            .lines()
+            .any(|line| line.trim_start().starts_with("Aggregate: sum by [] "))),
+        "`{query}` did not run its outer fold natively: {described:?}"
+    );
+}
+
+/// A point whose samples disagree on their bucket layout is removed, and the response says why.
+///
+/// One series carries exponential buckets and the other custom ones, which no addition can merge.
+/// Prometheus drops the point rather than the statement, so the group answers nothing and the
+/// warning reaches the caller - from the node that merged the state, which is the only place the
+/// outcome is final.
+pub async fn test_remote_write_v2_histogram_sum_incompatible_layouts_warns(
+    store_type: StorageType,
+) {
+    let (observer, plugins) = NativeFusedObserver::install();
+    let instance = native_promql_standalone(
+        "remote_write_v2_histogram_incompatible_layouts",
+        store_type,
+        0,
+        plugins,
+    )
+    .await;
+    let client = prom_client(&instance).await;
+
+    let metric = "native_histogram_mixed_layouts";
+    write_native_histogram_sample(
+        &client,
+        &[
+            (prom_store::METRIC_NAME_LABEL, metric),
+            ("job", "exponential"),
+        ],
+        1,
+        vec![],
+        2_000,
+        2,
+        1.0,
+    )
+    .await;
+    write_native_histogram_sample(
+        &client,
+        &[(prom_store::METRIC_NAME_LABEL, metric), ("job", "custom")],
+        -53,
+        vec![1.0, 2.0],
+        2_000,
+        2,
+        2.0,
+    )
+    .await;
+
+    observer.clear();
+    let response = client
+        .get(&format!(
+            "/v1/prometheus/api/v1/query?query=sum({metric})&time=2"
+        ))
+        .header("x-greptime-hints", "query.experimental_native_promql=true")
+        .send()
+        .await;
+    assert_eq!(response.status(), StatusCode::OK, "the statement failed");
+    let body: Value = response.json().await;
+    assert_eq!(
+        body["data"]["result"].as_array().map(Vec::len),
+        Some(0),
+        "a group whose layouts disagree has no histogram to answer: {body}"
+    );
+    // The route has to have run before the warning can exist, so it is checked first: a missing
+    // warning is then read as an annotation problem and not as a fall back to the existing plan.
+    let fused = observer.take_all("sum over mixed layouts");
+    assert_eq!(
+        fused.len(),
+        2,
+        "the split's partial and final nodes both execute: {fused:?}"
+    );
+    answer_consumer(&fused);
+    let warnings = body["warnings"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no warnings in {body}"));
+    assert!(
+        warnings.iter().any(|warning| warning
+            .as_str()
+            .is_some_and(|text| text.contains("incompatible native histogram layouts"))),
+        "the removed point did not report its layout: {body}"
+    );
+}
+
+/// `rate` and `increase` over a native histogram marked as OTLP delta temporality run natively and
+/// answer what the existing path answers.
+///
+/// The existing path sums the window only for float samples; a native histogram is rated as a
+/// counter whatever its marker says. So the marked series `job="d"` must answer the value the
+/// existing path answers, which is what the unmarked series `job="c"` with the same samples
+/// answers.
+pub async fn test_remote_write_v2_histogram_delta_temporality_native_route(
+    store_type: StorageType,
+) {
+    let (observer, plugins) = NativeFusedObserver::install();
+    let instance = native_promql_standalone(
+        "remote_write_v2_histogram_delta_temporality",
+        store_type,
+        0,
+        plugins,
+    )
+    .await;
+    let client = prom_client(&instance).await;
+
+    let metric = "nh_delta";
+    for (timestamp, count, sum) in [(1_000, 2, 1.0), (31_000, 6, 3.0), (61_000, 10, 5.0)] {
+        write_native_histogram_sample(
+            &client,
+            &[
+                (prom_store::METRIC_NAME_LABEL, metric),
+                ("job", "d"),
+                (
+                    OTLP_AGGREGATION_TEMPORALITY_LABEL,
+                    GREPTIME_TEMPORALITY_DELTA,
+                ),
+            ],
+            1,
+            vec![],
+            timestamp,
+            count,
+            sum,
+        )
+        .await;
+        write_native_histogram_sample(
+            &client,
+            &[(prom_store::METRIC_NAME_LABEL, metric), ("job", "c")],
+            1,
+            vec![],
+            timestamp,
+            count,
+            sum,
+        )
+        .await;
+    }
+
+    async fn query(client: &TestClient, promql: &str, native: bool) -> Value {
+        let hints = format!("query.experimental_native_promql={native}");
+        let response = client
+            .get(&format!(
+                "/v1/prometheus/api/v1/query?query={}&time=61",
+                encode(promql)
+            ))
+            .header("x-greptime-hints", &hints)
+            .send()
+            .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "`{promql}` failed with {hints}"
+        );
+        let body: Value = response.json().await;
+        body["data"]["result"].clone()
+    }
+    for template in [
+        "rate(nh_delta{job=\"JOB\"}[1m])",
+        "increase(nh_delta{job=\"JOB\"}[2m])",
+        "histogram_count(increase(nh_delta{job=\"JOB\"}[2m]))",
+        "sum(rate(nh_delta{job=\"JOB\"}[2m]))",
+        "rate((nh_delta{job=\"JOB\"})[1m:30s])",
+    ] {
+        let marked = template.replace("JOB", "d");
+        observer.clear();
+        let native = query(&client, &marked, true).await;
+        observer.take_all(&marked);
+        let legacy = query(&client, &marked, false).await;
+        assert_eq!(
+            1,
+            native.as_array().map_or(0, Vec::len),
+            "`{marked}` answers one series: {native}"
+        );
+        let value = |result: &Value| {
+            let sample = &result[0];
+            if sample["histogram"].is_null() {
+                sample["value"][1].clone()
+            } else {
+                sample["histogram"][1].clone()
+            }
+        };
+        // Values only: the existing path keeps `__name__` on a native histogram `rate`, which
+        // Prometheus drops, as this route does.
+        assert_eq!(
+            value(&legacy),
+            value(&native),
+            "`{marked}`: native and existing answers differ: {native} vs {legacy}"
+        );
+        assert!(
+            native[0]["metric"].get("__name__").is_none(),
+            "`{marked}` drops the metric name: {native}"
+        );
+        let cumulative = query(&client, &template.replace("JOB", "c"), true).await;
+        assert_eq!(
+            value(&cumulative),
+            value(&native),
+            "`{marked}` answers what the unmarked series does: {native} vs {cumulative}"
+        );
+    }
+}
+
+/// A tree that reads several native-histogram metrics and folds or reduces what it pairs runs
+/// natively and answers what the existing path answers.
+///
+/// The fold reads histograms that only exist once both inputs are paired, and it runs once above
+/// every operand's frame. The series are flushed one by one and read over four partitions. The
+/// counts and sums are small integers in one schema, so both routes agree exactly;
+/// `nh_right{job="c"}` has no partner, which `+` drops and `or` keeps.
+pub async fn test_remote_write_v2_histogram_multi_input_aggregate_native_route(
+    store_type: StorageType,
+) {
+    let (observer, plugins) = NativeFusedObserver::install();
+    let instance = native_promql_standalone(
+        "remote_write_v2_histogram_multi_input_aggregate",
+        store_type,
+        4,
+        plugins,
+    )
+    .await;
+    let client = prom_client(&instance).await;
+
+    for (metric, job, count, sum) in [
+        ("nh_left", "a", 2, 1.0),
+        ("nh_left", "b", 4, 2.0),
+        ("nh_right", "a", 6, 3.0),
+        ("nh_right", "b", 8, 4.0),
+        ("nh_right", "c", 10, 5.0),
+    ] {
+        write_native_histogram_sample(
+            &client,
+            &[
+                (prom_store::METRIC_NAME_LABEL, metric),
+                ("job", job),
+                ("instance", "x"),
+            ],
+            1,
+            vec![],
+            2_000,
+            count,
+            sum,
+        )
+        .await;
+        tests_integration::test_util::execute_sql(
+            instance.fe_instance(),
+            &format!("ADMIN FLUSH_TABLE('{metric}')"),
+        )
+        .await;
+    }
+
+    let histograms = |fields: &[(f64, f64)]| Some(fields.to_vec());
+    for (query, expected_histograms, expected_floats) in [
+        ("sum(nh_left + nh_right)", histograms(&[(20.0, 10.0)]), None),
+        (
+            "sum(nh_left + nh_right) * 2",
+            histograms(&[(40.0, 20.0)]),
+            None,
+        ),
+        (
+            "nh_left + nh_right",
+            histograms(&[(8.0, 4.0), (12.0, 6.0)]),
+            None,
+        ),
+        ("sum(nh_left and nh_right)", histograms(&[(6.0, 3.0)]), None),
+        (
+            "sum by (job) (nh_left + nh_right)",
+            histograms(&[(8.0, 4.0), (12.0, 6.0)]),
+            None,
+        ),
+        ("avg(nh_left + nh_right)", histograms(&[(10.0, 5.0)]), None),
+        (
+            "sum without (instance) (nh_left or nh_right)",
+            histograms(&[(2.0, 1.0), (4.0, 2.0), (10.0, 5.0)]),
+            None,
+        ),
+        ("count(nh_left + nh_right)", None, Some(vec![2.0])),
+        (
+            "histogram_count(nh_left + nh_right)",
+            None,
+            Some(vec![8.0, 12.0]),
+        ),
+        (
+            "histogram_count(sum(nh_left + nh_right))",
+            None,
+            Some(vec![20.0]),
+        ),
+    ] {
+        observer.clear();
+        let native = sorted_prom_query(
+            &client,
+            "query",
+            query,
+            "time=2",
+            "query.experimental_native_promql=true,query_parallelism=4",
+        )
+        .await;
+        // The pairing and everything above it ran natively, rather than a native pairing under an
+        // aggregate or a function the existing path runs.
+        let described = describe_nodes(&observer.take_all(query));
+        let runs = |node: &str| {
+            described.iter().any(|description| {
+                description
+                    .lines()
+                    .any(|line| line.trim_start().starts_with(node))
+            })
+        };
+        assert!(
+            runs("Binary:") || runs("Set:"),
+            "`{query}` did not pair natively: {described:?}"
+        );
+        let folds = ["sum", "avg", "count"]
+            .iter()
+            .any(|operator| query.starts_with(operator))
+            || query.contains("(sum(");
+        assert!(
+            !folds || runs("Aggregate:"),
+            "`{query}` left its fold to the existing plan: {described:?}"
+        );
+        assert!(
+            !query.starts_with("histogram_count") || runs("Map:"),
+            "`{query}` left `histogram_count` to the existing plan: {described:?}"
+        );
+        let legacy = sorted_prom_query(
+            &client,
+            "query",
+            query,
+            "time=2",
+            "query.experimental_native_promql=false",
+        )
+        .await;
+        assert_eq!(
+            native, legacy,
+            "`{query}`: native and existing answers differ"
+        );
+        if let Some(expected) = expected_histograms {
+            assert_eq!(
+                expected,
+                vector_histogram_fields(&native),
+                "`{query}`: {native}"
+            );
+        }
+        if let Some(expected) = expected_floats {
+            let values = native["result"]
+                .as_array()
+                .unwrap_or_else(|| panic!("`{query}`: no vector in {native}"))
+                .iter()
+                .map(|result| {
+                    result["value"][1]
+                        .as_str()
+                        .and_then(|value| value.parse::<f64>().ok())
+                        .unwrap_or_else(|| panic!("`{query}`: no float in {result}"))
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(expected, values, "`{query}`: {native}");
+        }
+    }
+
+    // A bare `or` runs as one node over both metrics. Each sample keeps the metric name of the side
+    // it came from, as Prometheus answers; the existing path names the right side's unmatched
+    // series after the left metric, so the two routes are not compared here.
+    let query = "nh_left or nh_right";
+    observer.clear();
+    let native = sorted_prom_query(
+        &client,
+        "query",
+        query,
+        "time=2",
+        "query.experimental_native_promql=true,query_parallelism=4",
+    )
+    .await;
+    observer.take_all(query);
+    assert_eq!(
+        vec![(2.0, 1.0), (4.0, 2.0), (10.0, 5.0)],
+        vector_histogram_fields(&native),
+        "`{query}`: {native}"
+    );
+    let names = native["result"]
+        .as_array()
+        .unwrap_or_else(|| panic!("`{query}`: no vector in {native}"))
+        .iter()
+        .map(|result| result["metric"]["__name__"].as_str().unwrap_or_default())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        vec!["nh_left", "nh_left", "nh_right"],
+        names,
+        "`{query}`: {native}"
+    );
+}
+
+pub async fn test_prometheus_remote_write_v2_native_histogram(store_type: StorageType) {
+    common_telemetry::init_default_ut_logging();
+    // The engine-wide option stays off, so unhinted requests take the legacy route and only the
+    // NaN loop hints the native one; the route observer proves which route each request ran on.
+    let route = Arc::new(PromRouteObserver::default());
+    let plugins = Plugins::default();
+    plugins.insert::<PromQueryInterceptorRef<servers::error::Error>>(route.clone());
+    let mut instance = tests_integration::standalone::GreptimeDbStandaloneBuilder::new(
+        "prometheus_remote_write_v2_native_histogram",
+    )
+    .with_default_store_type(store_type)
+    .with_plugin(plugins)
+    .build()
+    .await;
+    let server = build_test_prom_server(instance.fe_instance().clone(), false, None)
+        .with_greptime_config_options(instance.opts.datanode_options().to_toml().unwrap())
+        .build();
+    let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
 
     let mut write_request = remote_write_v2::request_with_labels_and_samples(
         vec![
@@ -4260,6 +9220,27 @@ pub async fn test_prometheus_remote_write_v2_native_histogram(store_type: Storag
         ],
         ..Default::default()
     });
+    let large = (1u64 << 53) + 1;
+    write_request.timeseries[1].histograms.extend([
+        Histogram {
+            count: Some(Count::CountInt(large)),
+            zero_count: Some(ZeroCount::ZeroCountInt(large)),
+            timestamp: 5000,
+            ..Default::default()
+        },
+        Histogram {
+            count: Some(Count::CountInt(0)),
+            sum: f64::from_bits(0x7ff0_0000_0000_0002),
+            timestamp: 6000,
+            ..Default::default()
+        },
+        Histogram {
+            count: Some(Count::CountFloat(0.0)),
+            sum: f64::from_bits(0x7ff8_0000_0000_0123),
+            timestamp: 7000,
+            ..Default::default()
+        },
+    ]);
     let serialized_request = write_request.encode_to_vec();
     let compressed_request =
         prom_store::snappy_compress(&serialized_request).expect("failed to encode snappy");
@@ -4276,7 +9257,7 @@ pub async fn test_prometheus_remote_write_v2_native_histogram(store_type: Storag
         .await;
     assert_eq!(res.status(), StatusCode::NO_CONTENT);
     let headers = res.headers();
-    assert_remote_write_v2_written_headers_with_histograms(&headers, "1", "2");
+    assert_remote_write_v2_written_headers_with_histograms(&headers, "1", "5");
     assert!(res.text().await.is_empty());
 
     validate_data(
@@ -4287,7 +9268,7 @@ pub async fn test_prometheus_remote_write_v2_native_histogram(store_type: Storag
     )
     .await;
 
-    let histogram_sql = "select greptime_timestamp, greptime_native_histogram, job, instance from remote_write_v2_latency_seconds order by greptime_timestamp;";
+    let histogram_sql = "select greptime_timestamp, greptime_native_histogram, job, instance from remote_write_v2_latency_seconds where greptime_timestamp < 5000::TIMESTAMP order by greptime_timestamp;";
     let histogram_rows = "[[3000,{\"count_f64\":null,\"count_i64\":8,\"custom_values\":[],\"negative_buckets_f64\":[],\"negative_buckets_i64\":[1],\"negative_span_lengths\":[1],\"negative_span_offsets\":[-2],\"positive_buckets_f64\":[],\"positive_buckets_i64\":[1,3,2],\"positive_span_lengths\":[3],\"positive_span_offsets\":[0],\"reset_hint\":2,\"schema\":1,\"start_timestamp\":1500,\"sum\":10.0,\"zero_count_f64\":null,\"zero_count_i64\":1,\"zero_threshold\":0.001},\"api\",\"localhost:9090\"],[4000,{\"count_f64\":6.0,\"count_i64\":null,\"custom_values\":[],\"negative_buckets_f64\":[],\"negative_buckets_i64\":[],\"negative_span_lengths\":[],\"negative_span_offsets\":[],\"positive_buckets_f64\":[2.0,3.5],\"positive_buckets_i64\":[],\"positive_span_lengths\":[2],\"positive_span_offsets\":[3],\"reset_hint\":3,\"schema\":2,\"start_timestamp\":2500,\"sum\":20.0,\"zero_count_f64\":0.5,\"zero_count_i64\":null,\"zero_threshold\":0.002},\"api\",\"localhost:9090\"]]";
     validate_data(
         "prometheus_remote_write_v2_native_histogram_rows",
@@ -4296,6 +9277,282 @@ pub async fn test_prometheus_remote_write_v2_native_histogram(store_type: Storag
         histogram_rows,
     )
     .await;
+
+    // The raw sample carries a start timestamp of 1500, strictly inside the window `(0, 3000]` of
+    // the requests below, and it is the window's only sample. A legacy `rate`/`increase` can only
+    // answer such a window through that start timestamp: the whole sample is what the increase
+    // since the synthetic zero measures, and `rate` is that over the window's seconds.
+    for (query, count, sum) in [
+        (
+            "rate(remote_write_v2_latency_seconds[3s])",
+            8.0 / 3.0,
+            10.0 / 3.0,
+        ),
+        ("increase(remote_write_v2_latency_seconds[3s])", 8.0, 10.0),
+    ] {
+        let res = client
+            .get(&format!(
+                "/v1/prometheus/api/v1/query?query={}&time=3",
+                encode(query)
+            ))
+            .send()
+            .await;
+        let status = res.status();
+        let body: Value = res.json().await;
+        assert_eq!(status, StatusCode::OK, "{query}: {body}");
+        assert_eq!(body["data"]["resultType"], "vector", "{query}: {body}");
+        assert_eq!(
+            body["data"]["result"].as_array().map(Vec::len),
+            Some(1),
+            "{query}: {body}"
+        );
+        let histogram = &body["data"]["result"][0]["histogram"][1];
+        let reported = |field: &str| -> f64 {
+            histogram[field]
+                .as_str()
+                .unwrap_or_else(|| panic!("no histogram {field} in {body}"))
+                .parse()
+                .unwrap()
+        };
+        assert!(
+            (reported("count") - count).abs() < 1e-12 && (reported("sum") - sum).abs() < 1e-12,
+            "{query}: expected count {count} and sum {sum}, got {body}"
+        );
+        assert!(
+            body.get("infos").is_none() && body.get("warnings").is_none(),
+            "{query}: a counter histogram with a start timestamp has nothing to report: {body}"
+        );
+        assert!(
+            !executes_fused_series(&route.take_plan()),
+            "{query} did not run on the legacy route"
+        );
+    }
+
+    // A NaN observation: the buckets hold nine of the count's ten observations and the sum is NaN,
+    // which is how Prometheus marks the rest. Prometheus's NaN branch walks the buckets forward and
+    // leaves the top bucket for the interpolation, so the half quantile reads 2^5 rather than the
+    // 0.7711 the buckets' own rank gives - and the response has to say why.
+    let nan_request = remote_write_v2::request_with_labels_and_histograms(
+        vec![
+            (
+                prom_store::METRIC_NAME_LABEL,
+                "remote_write_v2_nan_quantile",
+            ),
+            ("job", "api"),
+        ],
+        vec![Histogram {
+            count: Some(Count::CountInt(10)),
+            sum: f64::NAN,
+            // A bucket's upper bound is 2^(index * 2^-schema), so schema 0 makes the two buckets
+            // (0.5, 1] and (1, 2]; the deltas hold 8 and then 1.
+            schema: 0,
+            positive_spans: vec![BucketSpan {
+                offset: 0,
+                length: 2,
+            }],
+            positive_deltas: vec![8, -7],
+            reset_hint: 2,
+            timestamp: 3_000,
+            ..Default::default()
+        }],
+    );
+    let payload = prom_store::snappy_compress(&nan_request.encode_to_vec()).unwrap();
+    let written = client
+        .post("/v1/prometheus/write")
+        .header("Content-Encoding", "snappy")
+        .header(
+            "Content-Type",
+            "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+        )
+        .body(payload)
+        .send()
+        .await;
+    let status = written.status();
+    let body = written.text().await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "write rejected: {body}");
+
+    // The same NaN observation on a custom-bound histogram: custom bound [1] gives buckets of
+    // 1 and 8 observations, so the rank 9.5 belongs to the +Inf bucket, whose lower bound answers 1
+    // before the kernel checks the rank.
+    let custom_request = remote_write_v2::request_with_labels_and_histograms(
+        vec![
+            (
+                prom_store::METRIC_NAME_LABEL,
+                "remote_write_v2_custom_nan_quantile",
+            ),
+            ("job", "api"),
+        ],
+        vec![Histogram {
+            count: Some(Count::CountInt(10)),
+            sum: f64::NAN,
+            schema: common_query::native_histogram::CUSTOM_BUCKETS_SCHEMA,
+            custom_values: vec![1.0],
+            positive_spans: vec![BucketSpan {
+                offset: 0,
+                length: 2,
+            }],
+            // Increments: the two buckets hold 1 and then 8 observations.
+            positive_deltas: vec![1, 7],
+            reset_hint: 2,
+            timestamp: 3_000,
+            ..Default::default()
+        }],
+    );
+    let custom_payload = prom_store::snappy_compress(&custom_request.encode_to_vec()).unwrap();
+    let custom_written = client
+        .post("/v1/prometheus/write")
+        .header("Content-Encoding", "snappy")
+        .header(
+            "Content-Type",
+            "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+        )
+        .body(custom_payload)
+        .send()
+        .await;
+    let status = custom_written.status();
+    let body = custom_written.text().await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "write rejected: {body}");
+
+    for (query, expected, info) in [
+        (
+            "histogram_quantile(0.5, remote_write_v2_nan_quantile)",
+            "32.0",
+            Some("input to histogram_quantile has NaN observations, result is skewed higher"),
+        ),
+        (
+            "histogram_quantile(0.95, remote_write_v2_nan_quantile)",
+            "NaN",
+            Some("input to histogram_quantile has NaN observations, result is NaN"),
+        ),
+        (
+            "histogram_fraction(0, 2, remote_write_v2_nan_quantile)",
+            "0.9",
+            Some(
+                "input to histogram_fraction has NaN observations, which are excluded from all fractions",
+            ),
+        ),
+        (
+            "histogram_quantile(0.95, remote_write_v2_custom_nan_quantile)",
+            "1.0",
+            None,
+        ),
+    ] {
+        let mut answers = Vec::new();
+        for native in [false, true] {
+            let mut request = client.get(&format!(
+                "/v1/prometheus/api/v1/query?query={}&time=3",
+                encode(query)
+            ));
+            if native {
+                request =
+                    request.header("x-greptime-hints", "query.experimental_native_promql=true");
+            }
+            let res = request.send().await;
+            assert_eq!(res.status(), StatusCode::OK, "{query}: native={native}");
+            let body: Value = res.json().await;
+            assert_eq!(body["data"]["resultType"], "vector", "{query}: {body}");
+            assert_eq!(
+                body["data"]["result"][0]["value"][1], expected,
+                "{query}: native={native}: {body}"
+            );
+            match info {
+                Some(info) => assert_eq!(
+                    body["infos"],
+                    json!([info]),
+                    "{query}: native={native}: {body}"
+                ),
+                None => assert!(
+                    body.get("infos").is_none(),
+                    "{query}: native={native}: finite custom-bound result has no NaN note: {body}"
+                ),
+            }
+            assert_eq!(
+                executes_fused_series(&route.take_plan()),
+                native,
+                "{query}: native={native} ran on the other route"
+            );
+            let mut data = body["data"].clone();
+            data["result"][0]["metric"]
+                .as_object_mut()
+                .unwrap()
+                .remove("__name__");
+            answers.push(data);
+        }
+        assert_eq!(
+            answers[0], answers[1],
+            "{query}: the routes answer different vector data"
+        );
+    }
+
+    for flushed in [false, true] {
+        if flushed {
+            flush_table(&client, "remote_write_v2_latency_seconds").await;
+        }
+        for accepted_response_types in [vec![], vec![0], vec![1, 0]] {
+            let query = |name: &str| Query {
+                start_timestamp_ms: 0,
+                end_timestamp_ms: 10_000,
+                matchers: vec![LabelMatcher {
+                    name: prom_store::METRIC_NAME_LABEL.to_string(),
+                    value: name.to_string(),
+                    r#type: 0,
+                }],
+                ..Default::default()
+            };
+            let request = ReadRequest {
+                queries: vec![
+                    query("remote_write_v2_sample_seconds"),
+                    query("missing_native_histogram"),
+                    query("remote_write_v2_latency_seconds"),
+                ],
+                accepted_response_types,
+            };
+            let response = client
+                .post("/v1/prometheus/read")
+                .body(prom_store::snappy_compress(&request.encode_to_vec()).unwrap())
+                .send()
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["content-type"], "application/x-protobuf");
+            assert_eq!(response.headers()["content-encoding"], "snappy");
+            let body = prom_store::snappy_decompress(&response.bytes().await).unwrap();
+            let response = ReadResponse::decode(body.as_slice()).unwrap();
+            assert_eq!(response.results.len(), 3);
+            assert_eq!(
+                response.results[0].timeseries[0].samples,
+                vec![Sample {
+                    value: 5.0,
+                    timestamp: 2500
+                }]
+            );
+            assert!(response.results[1].timeseries.is_empty());
+            let series = &response.results[2].timeseries[0];
+            assert!(series.samples.is_empty());
+            assert_eq!(
+                series
+                    .histograms
+                    .iter()
+                    .map(|h| h.timestamp)
+                    .collect::<Vec<_>>(),
+                vec![3000, 4000, 5000, 6000, 7000]
+            );
+            assert_eq!(series.histograms[0].positive_deltas, vec![1, 2, -1]);
+            assert_eq!(series.histograms[0].negative_deltas, vec![1]);
+            assert_eq!(series.histograms[1].positive_counts, vec![2.0, 3.5]);
+            assert_eq!(
+                series.histograms[2].count,
+                Some(api::prom_store::remote::histogram::Count::CountInt(large))
+            );
+            assert_eq!(
+                series.histograms[2].zero_count,
+                Some(api::prom_store::remote::histogram::ZeroCount::ZeroCountInt(
+                    large
+                ))
+            );
+            assert_eq!(series.histograms[3].sum.to_bits(), 0x7ff0_0000_0000_0002);
+            assert_eq!(series.histograms[4].sum.to_bits(), 0x7ff8_0000_0000_0123);
+        }
+    }
 
     // The native histogram column is a struct of nested lists, so its SST
     // encoding differs from its memtable representation.
@@ -4522,7 +9779,7 @@ pub async fn test_prometheus_remote_write_v2_native_histogram(store_type: Storag
     )
     .await;
 
-    guard.remove_all().await;
+    instance.guard.remove_all().await;
 }
 
 #[apply(both_deployment_cases)]
@@ -4688,6 +9945,3733 @@ pub async fn test_prometheus_remote_write_batched_mixed_time_index_units(store_t
     guard.remove_all().await;
 }
 
+pub async fn test_narthex_histogram_companion_manual_ddl(store_type: StorageType) {
+    use api::v1::DdlRequest;
+    use api::v1::ddl_request::Expr;
+    use api::v1::greptime_request::Request;
+    use operator::insert::{
+        MetricPhysicalSchemaKind, build_metric_physical_create_table_expr_with_kind,
+    };
+    use servers::query_handler::grpc::GrpcQueryHandler;
+    use table::table_reference::TableReference;
+    use tests_integration::test_util::execute_sql;
+    let mut instance =
+        tests_integration::standalone::GreptimeDbStandaloneBuilder::new("nx_manual_ddl")
+            .with_default_store_type(store_type)
+            .with_auto_create_table(false)
+            .build()
+            .await;
+    let frontend = instance.fe_instance();
+    let client = prom_client(&instance).await;
+    execute_sql(
+        frontend,
+        "CREATE TABLE manual_phy (greptime_timestamp TIMESTAMP(3) TIME INDEX, greptime_value DOUBLE)
+         ENGINE=metric WITH ('physical_metric_table'='true', 'sst_format'='narthex')",
+    ).await;
+    let request = remote_write_v2::request_with_labels_and_histograms(
+        vec![("__name__", "manual_latency")],
+        vec![Histogram {
+            timestamp: 3000,
+            count: Some(Count::CountInt(1)),
+            zero_count: Some(ZeroCount::ZeroCountInt(1)),
+            ..Default::default()
+        }],
+    );
+    let send = || {
+        client
+            .post("/v1/prometheus/write?physical_table=manual_phy")
+            .header("Content-Encoding", "snappy")
+            .header(
+                "Content-Type",
+                "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+            )
+            .body(prom_store::snappy_compress(&request.encode_to_vec()).unwrap())
+            .send()
+    };
+    let failed = send().await;
+    assert!(!failed.status().is_success());
+    let reason = failed.text().await;
+    assert!(reason.contains("auto-create table is disabled"), "{reason}");
+    let companion: &str = &metrics_native_histogram_table_name("manual_phy");
+    assert!(
+        frontend
+            .catalog_manager()
+            .table("greptime", "public", companion, None)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    for name in [companion, "manual_latency"] {
+        let mut expr = build_metric_physical_create_table_expr_with_kind(
+            &TableReference::full("greptime", "public", name),
+            common_time::timestamp::TimeUnit::Millisecond,
+            MetricPhysicalSchemaKind::NarthexHistogram,
+        )
+        .unwrap();
+        if name != companion {
+            expr.table_options.clear();
+            expr.table_options
+                .insert("on_physical_table".into(), companion.into());
+        }
+        GrpcQueryHandler::do_query(
+            frontend.as_ref(),
+            Request::Ddl(DdlRequest {
+                expr: Some(Expr::CreateTable(expr)),
+            }),
+            session::context::QueryContext::arc(),
+        )
+        .await
+        .unwrap();
+    }
+    let res = send().await;
+    assert_eq!(StatusCode::NO_CONTENT, res.status(), "{}", res.text().await);
+    validate_data(
+        "manual histogram",
+        &client,
+        "select count(*) from manual_latency",
+        "[[1]]",
+    )
+    .await;
+    instance.guard.remove_all().await;
+}
+
+async fn write_companion(
+    client: &TestClient,
+    path: &str,
+    metric: &str,
+    scalar: Option<&str>,
+    success: bool,
+) {
+    let mut request = remote_write_v2::request_with_labels_and_histograms(
+        vec![("__name__", metric), ("bucket", "fast"), ("job", "api")],
+        vec![Histogram {
+            count: Some(Count::CountInt(2)),
+            sum: 3.0,
+            schema: 1,
+            positive_spans: vec![BucketSpan {
+                offset: 0,
+                length: 1,
+            }],
+            positive_deltas: vec![2],
+            timestamp: 3000,
+            ..Default::default()
+        }],
+    );
+    if let Some(scalar) = scalar {
+        let index = request.symbols.len() as u32;
+        request
+            .symbols
+            .extend([scalar.into(), "pod".into(), "west".into()]);
+        request.timeseries.push(RemoteWriteV2TimeSeries {
+            labels_refs: vec![1, index, 5, 6, index + 1, index + 2],
+            samples: vec![RemoteWriteV2Sample {
+                timestamp: 3000,
+                value: 5.0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+    }
+    let res = client
+        .post(path)
+        .header("Content-Encoding", "snappy")
+        .header(
+            "Content-Type",
+            "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+        )
+        .body(prom_store::snappy_compress(&request.encode_to_vec()).unwrap())
+        .send()
+        .await;
+    let status = res.status();
+    let headers = res.headers();
+    let body = res.text().await;
+    assert_eq!(
+        success,
+        status == StatusCode::NO_CONTENT,
+        "{metric}: {status} {body}"
+    );
+    assert_remote_write_v2_written_headers_with_histograms(
+        &headers,
+        if success && scalar.is_some() {
+            "1"
+        } else {
+            "0"
+        },
+        if success { "1" } else { "0" },
+    );
+}
+
+async fn assert_companion_table_count(
+    client: &TestClient,
+    schema: &str,
+    name: &str,
+    expected: &str,
+) {
+    validate_data(
+        name,
+        client,
+        &format!("select count(*) from information_schema.tables where table_schema='{schema}' and table_name='{name}'"),
+        expected,
+    )
+    .await;
+}
+
+async fn companion_client(
+    store_type: StorageType,
+    name: &str,
+) -> (
+    tests_integration::standalone::GreptimeDbStandalone,
+    TestClient,
+) {
+    let instance = tests_integration::standalone::GreptimeDbStandaloneBuilder::new(name)
+        .with_default_store_type(store_type)
+        .build()
+        .await;
+    let server = tests_integration::test_util::build_test_prom_server_with_exemplars(
+        instance.fe_instance().clone(),
+        true,
+        true,
+        None,
+    )
+    .build();
+    let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
+    (instance, client)
+}
+
+pub async fn test_narthex_companion_ignored_without_metric_engine(store_type: StorageType) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use servers::prom_remote_write::validation::PromValidationMode;
+    use tests_integration::test_util::execute_sql;
+
+    struct CountingPromInterceptor(AtomicUsize);
+
+    impl servers::interceptor::PromStoreProtocolInterceptor for CountingPromInterceptor {
+        type Error = servers::error::Error;
+
+        fn pre_write(
+            &self,
+            _write_req: &RowInsertRequests,
+            _ctx: QueryContextRef,
+        ) -> servers::error::Result<()> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn pre_write_exemplars(
+            &self,
+            _exemplars: &operator::insert::ExemplarBatch,
+            _ctx: QueryContextRef,
+        ) -> servers::error::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct DenyMetricWrite;
+
+    impl auth::PermissionChecker for DenyMetricWrite {
+        fn check_permission(
+            &self,
+            _: auth::UserInfoRef,
+            _: auth::PermissionReq,
+        ) -> auth::error::Result<auth::PermissionResp> {
+            Ok(auth::PermissionResp::Allow)
+        }
+
+        fn uses_table_targets(&self) -> bool {
+            true
+        }
+
+        fn check_permission_with_table_targets(
+            &self,
+            _: auth::UserInfoRef,
+            req: auth::PermissionReq,
+            targets: auth::PermissionTableTargets,
+            _: Option<&str>,
+        ) -> auth::error::Result<auth::PermissionResp> {
+            let denied = matches!(
+                req,
+                auth::PermissionReq::Action(action) if action == auth::PROM_STORE_WRITE
+            ) && match targets {
+                auth::PermissionTableTargets::Unresolved => true,
+                auth::PermissionTableTargets::Resolved(ref targets) => targets
+                    .iter()
+                    .any(|target| target.table == "denied_histogram"),
+            };
+            Ok(if denied {
+                auth::PermissionResp::Reject
+            } else {
+                auth::PermissionResp::Allow
+            })
+        }
+    }
+
+    let interceptor = Arc::new(CountingPromInterceptor(AtomicUsize::new(0)));
+    let plugins = Plugins::default();
+    plugins.insert::<servers::interceptor::PromStoreProtocolInterceptorRef<servers::error::Error>>(
+        interceptor.clone(),
+    );
+    plugins.insert::<auth::PermissionCheckerRef>(Arc::new(DenyMetricWrite));
+    let mut instance = tests_integration::standalone::GreptimeDbStandaloneBuilder::new(
+        "nx_companion_disabled_metric_engine",
+    )
+    .with_default_store_type(store_type)
+    .with_plugin(plugins)
+    .build()
+    .await;
+    let frontend = instance.fe_instance().clone();
+    let companion: &str = &metrics_native_histogram_table_name("greptime_physical_table");
+    for sql in [
+        "CREATE TABLE greptime_physical_table \
+         (greptime_timestamp TIMESTAMP(3) TIME INDEX, greptime_value DOUBLE) \
+         ENGINE=metric WITH ('physical_metric_table'='true', 'sst_format'='narthex')",
+        &format!("CREATE TABLE {companion} (ts TIMESTAMP(3) TIME INDEX, val DOUBLE)"),
+    ] {
+        execute_sql(&frontend, sql).await;
+    }
+
+    let server = HttpServerBuilder::new(HttpOptions::default())
+        .with_sql_handler(frontend.clone())
+        .with_prom_handler(
+            frontend.clone(),
+            Some(frontend),
+            false,
+            false,
+            PromValidationMode::Strict,
+            None,
+        )
+        .build();
+    let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
+
+    // A mixed PRW v2 request without experimental_narthex must bypass Narthex
+    // companion validation when prom_store.with_metric_engine = false, while
+    // keeping pre_write interceptors and table permission checks active.
+    write_companion(
+        &client,
+        "/v1/prometheus/write",
+        "ordinary_histogram",
+        Some("ordinary_scalar"),
+        true,
+    )
+    .await;
+    assert_eq!(interceptor.0.load(Ordering::Relaxed), 2);
+    validate_data(
+        "ordinary mito tables created",
+        &client,
+        "SELECT table_name, engine FROM information_schema.tables \
+         WHERE table_schema = 'public' \
+           AND table_name IN ('ordinary_histogram', 'ordinary_scalar') \
+         ORDER BY table_name",
+        "[[\"ordinary_histogram\",\"mito\"],[\"ordinary_scalar\",\"mito\"]]",
+    )
+    .await;
+    validate_data(
+        "ordinary histogram row written",
+        &client,
+        "SELECT COUNT(*) FROM ordinary_histogram",
+        "[[1]]",
+    )
+    .await;
+    validate_data(
+        "ordinary scalar row written",
+        &client,
+        "SELECT COUNT(*) FROM ordinary_scalar",
+        "[[1]]",
+    )
+    .await;
+    validate_data(
+        "colliding ordinary table untouched",
+        &client,
+        &format!("SELECT COUNT(*) FROM {companion}"),
+        "[[0]]",
+    )
+    .await;
+
+    // Table permission checks still run in ordinary mode.
+    let denied = remote_write_v2::request_with_labels_and_histograms(
+        vec![("__name__", "denied_histogram"), ("job", "api")],
+        vec![Histogram {
+            count: Some(Count::CountInt(2)),
+            sum: 3.0,
+            schema: 1,
+            positive_spans: vec![BucketSpan {
+                offset: 0,
+                length: 1,
+            }],
+            positive_deltas: vec![2],
+            timestamp: 3000,
+            ..Default::default()
+        }],
+    );
+    let res = client
+        .post("/v1/prometheus/write")
+        .header("Content-Encoding", "snappy")
+        .header(
+            "Content-Type",
+            "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+        )
+        .body(prom_store::snappy_compress(&denied.encode_to_vec()).unwrap())
+        .send()
+        .await;
+    let status = res.status();
+    let headers = res.headers();
+    let body = res.text().await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_remote_write_v2_written_headers_with_histograms(&headers, "0", "0");
+    assert_eq!(interceptor.0.load(Ordering::Relaxed), 3);
+    assert_companion_table_count(&client, "public", "denied_histogram", "[[0]]").await;
+
+    instance.guard.remove_all().await;
+}
+
+pub async fn test_narthex_histogram_companion(store_type: StorageType) {
+    let (mut instance, client) = companion_client(store_type, "narthex_histogram_companion").await;
+    use tests_integration::test_util::execute_sql;
+
+    let frontend = instance.fe_instance();
+    let companion: &str = &metrics_native_histogram_table_name("first");
+    let first = "/v1/prometheus/write?physical_table=first&experimental_narthex=true";
+    write_companion(&client, first, "first_latency", None, true).await;
+    assert_companion_table_count(&client, "public", "first", "[[0]]").await;
+    assert_companion_table_count(&client, "public", companion, "[[1]]").await;
+    let (status, fields) = get(
+        &client,
+        "/v1/prometheus/api/v1/label/__field__/values?experimental_narthex=true",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{fields}");
+    assert!(
+        fields.contains("greptime_native_histogram") && !fields.contains("greptime_value"),
+        "{fields}"
+    );
+    for label in ["__schema__", "__database__"] {
+        let (status, body) = get(
+            &client,
+            &format!("/v1/prometheus/api/v1/label/{label}/values?experimental_narthex=true"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["data"],
+            serde_json::json!(["public"])
+        );
+    }
+    write_companion(
+        &client,
+        &format!("/v1/prometheus/write?physical_table={companion}"),
+        "explicit_latency",
+        None,
+        true,
+    )
+    .await;
+
+    prom_write(
+        &client,
+        first,
+        vec![prom_series("first_float", &[], 2.0, 3000)],
+    )
+    .await;
+    assert_companion_table_count(&client, "public", "first", "[[1]]").await;
+
+    write_companion(&client, first, companion, None, false).await;
+    write_companion(
+        &client,
+        &format!("/v1/prometheus/write?physical_table={companion}"),
+        "explicit_latency",
+        Some("invalid_float"),
+        false,
+    )
+    .await;
+    assert_companion_table_count(&client, "public", "invalid_float", "[[0]]").await;
+
+    let companion: &str = &metrics_native_histogram_table_name("auto_phy");
+    execute_sql(frontend, "CREATE DATABASE auto_db").await;
+    prom_write(
+        &client,
+        "/v1/prometheus/write?db=auto_db&physical_table=auto_phy&experimental_narthex=true",
+        vec![prom_series("auto_float", &[], 2.0, 3000)],
+    )
+    .await;
+    assert_companion_table_count(&client, "auto_db", companion, "[[0]]").await;
+    write_companion(
+        &client,
+        "/v1/prometheus/write?db=auto_db&physical_table=auto_phy",
+        "auto_latency",
+        None,
+        true,
+    )
+    .await;
+    assert_companion_table_count(&client, "auto_db", companion, "[[1]]").await;
+    prom_write(
+        &client,
+        "/v1/prometheus/write?db=auto_db&physical_table=auto_phy_2&experimental_narthex=true",
+        vec![prom_series("auto_float_2", &[], 2.0, 3000)],
+    )
+    .await;
+    write_companion(
+        &client,
+        "/v1/prometheus/write?db=auto_db&physical_table=auto_phy_2",
+        "auto_latency_2",
+        None,
+        true,
+    )
+    .await;
+    for (metric, phy) in [
+        ("auto_latency", "auto_phy"),
+        ("auto_latency_2", "auto_phy_2"),
+    ] {
+        let table = frontend
+            .catalog_manager()
+            .table("greptime", "auto_db", metric, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            table.table_info().meta.options.extra_options["on_physical_table"],
+            metrics_native_histogram_table_name(phy)
+        );
+    }
+    let res = client
+        .post("/v1/prometheus/write?db=auto_db&physical_table=auto_phy")
+        .header("Content-Encoding", "snappy")
+        .body(
+            prom_store::snappy_compress(
+                &WriteRequest {
+                    timeseries: vec![prom_series("auto_latency", &[], 1.0, 4000)],
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            )
+            .unwrap(),
+        )
+        .send()
+        .await;
+    assert!(res.status().is_client_error(), "{}", res.text().await);
+    write_companion(
+        &client,
+        "/v1/prometheus/write?db=auto_db&physical_table=auto_phy",
+        "auto_float",
+        None,
+        false,
+    )
+    .await;
+
+    execute_sql(frontend, "CREATE DATABASE parquet_db").await;
+    write_companion(
+        &client,
+        "/v1/prometheus/write?db=parquet_db&physical_table=parquet_phy",
+        "parquet_latency",
+        None,
+        true,
+    )
+    .await;
+    write_companion(
+        &client,
+        "/v1/prometheus/write?db=parquet_db&physical_table=parquet_phy",
+        "second_latency",
+        Some("parquet_cpu"),
+        true,
+    )
+    .await;
+    assert_companion_table_count(
+        &client,
+        "parquet_db",
+        &metrics_native_histogram_table_name("parquet_phy"),
+        "[[0]]",
+    )
+    .await;
+    write_companion(
+        &client,
+        "/v1/prometheus/write?db=parquet_db&physical_table=parquet_phy&experimental_narthex=true",
+        "conflict",
+        None,
+        false,
+    )
+    .await;
+
+    for (physical, definition) in [
+        ("occupied", "(ts TIMESTAMP TIME INDEX, v DOUBLE)"),
+        (
+            "legacy",
+            "(greptime_timestamp TIMESTAMP TIME INDEX, greptime_value DOUBLE)
+             ENGINE=metric WITH ('physical_metric_table'='true')",
+        ),
+        (
+            "scalar",
+            "(greptime_timestamp TIMESTAMP TIME INDEX, greptime_value DOUBLE)
+             ENGINE=metric WITH ('physical_metric_table'='true', 'sst_format'='narthex')",
+        ),
+    ] {
+        let db = format!("{physical}_db");
+        execute_sql(frontend, &format!("CREATE DATABASE {db}")).await;
+        execute_sql(
+            frontend,
+            &format!(
+                "CREATE TABLE {db}.{} {definition}",
+                metrics_native_histogram_table_name(physical)
+            ),
+        )
+        .await;
+        write_companion(
+            &client,
+            &format!(
+                "/v1/prometheus/write?db={db}&physical_table={physical}&experimental_narthex=true"
+            ),
+            "blocked_latency",
+            Some("blocked_cpu"),
+            false,
+        )
+        .await;
+        for name in [physical, "blocked_cpu", "blocked_latency"] {
+            assert_companion_table_count(&client, &db, name, "[[0]]").await;
+        }
+    }
+
+    instance.guard.remove_all().await;
+}
+
+async fn assert_batch_flushed(before: u64) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while servers::metrics::FLUSH_TOTAL.get() <= before {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("expected scalar rows to flush through the logical batcher");
+}
+
+pub async fn test_narthex_histogram_companion_discovery(store_type: StorageType) {
+    let (mut instance, client) =
+        companion_client(store_type, "narthex_histogram_companion_discovery").await;
+    write_companion(
+        &client,
+        "/v1/prometheus/write?physical_table=nx&experimental_narthex=true",
+        "nx_latency",
+        Some("nx_cpu"),
+        true,
+    )
+    .await;
+    let companion: &str = &metrics_native_histogram_table_name("nx");
+    let path = "/v1/prometheus/write?physical_table=nx&experimental_narthex=true";
+    let before = servers::metrics::FLUSH_TOTAL.get();
+    write_companion(&client, path, "nx_latency", Some("nx_cpu"), true).await;
+    assert_batch_flushed(before).await;
+    write_companion(&client, path, "nx_size", Some("nx_mem"), true).await;
+    // SQL SHOW CREATE cannot render a histogram-only Struct column.
+    for (table, field) in [
+        ("nx", "greptime_value"),
+        (companion, "greptime_native_histogram"),
+    ] {
+        let info = instance
+            .fe_instance()
+            .catalog_manager()
+            .table("greptime", "public", table, None)
+            .await
+            .unwrap()
+            .unwrap()
+            .table_info();
+        assert!(info.meta.options.is_narthex_physical_table());
+        assert_eq!(
+            info.meta
+                .field_column_names()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            [field]
+        );
+        let root = std::path::Path::new(&instance.opts.storage.data_home).join("data");
+        let parts = || {
+            let mut parts = narthex_parts(&root, "series");
+            parts.extend(narthex_parts(&root, "samples"));
+            parts
+        };
+        let check_pruning = store_type == StorageType::File && table == companion;
+        let previous = check_pruning.then(parts);
+        for action in ["FLUSH_TABLE", "COMPACT_TABLE"] {
+            tests_integration::test_util::execute_sql(
+                instance.fe_instance(),
+                &format!("ADMIN {action}('{table}')"),
+            )
+            .await;
+        }
+        if let Some(previous) = previous {
+            // Make only the freshly flushed companion unavailable before the first reads.
+            let companion = parts()
+                .into_iter()
+                .filter(|path| !previous.contains(path))
+                .collect::<Vec<_>>();
+            assert!(!companion.is_empty());
+            let hidden = hide_narthex_parts(&companion);
+            let (status, cpu) = get(
+                &client,
+                "/v1/prometheus/api/v1/query?query=nx_cpu&time=3&experimental_narthex=true",
+            )
+            .await;
+            let (pod_status, pods) = get(
+                &client,
+                "/v1/prometheus/api/v1/label/pod/values?start=0&end=10&experimental_narthex=true",
+            )
+            .await;
+            restore_narthex_parts(&hidden);
+            assert_eq!(status, StatusCode::OK, "{cpu}");
+            assert!(cpu.contains("nx_cpu"), "{cpu}");
+            assert_eq!(pod_status, StatusCode::OK, "{pods}");
+            assert!(pods.contains("west"), "{pods}");
+        }
+    }
+    for (query, value) in [("nx_cpu", 5.0), ("histogram_count(nx_latency)", 2.0)] {
+        let res = client
+            .get(&format!("/v1/prometheus/api/v1/query?query={query}&time=3"))
+            .header("x-greptime-hints", "query.experimental_native_promql=true")
+            .send()
+            .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let json: Value = res.json().await;
+        assert_eq!(
+            json["data"]["result"][0]["value"][1]
+                .as_str()
+                .and_then(|v| v.parse::<f64>().ok()),
+            Some(value),
+            "{json}"
+        );
+    }
+    for (route, expected) in [
+        ("labels", vec!["__name__", "bucket", "job", "pod"]),
+        ("label/job/values", vec!["api"]),
+        ("label/pod/values", vec!["west"]),
+        ("label/bucket/values", vec!["fast"]),
+        (
+            "label/__name__/values",
+            vec!["nx_cpu", "nx_latency", "nx_mem", "nx_size"],
+        ),
+        (
+            "label/__field__/values",
+            vec!["greptime_native_histogram", "greptime_value"],
+        ),
+        ("label/__schema__/values", vec!["public"]),
+    ] {
+        let path = format!(
+            r#"/v1/prometheus/api/v1/{route}?match[]={{__name__=~"nx_.*"}}&start=0&end=10&experimental_narthex=true"#
+        );
+        let (status, body) = get(&client, &path).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let json: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json["data"], serde_json::json!(expected), "{route}: {body}");
+    }
+    let floats = ["nx_cpu", "nx_mem"];
+    let histograms = ["nx_latency", "nx_size"];
+    let all = ["nx_cpu", "nx_latency", "nx_mem", "nx_size"];
+    for (selector, expected) in [
+        (r#"{__name__=~"nx_.*"}"#, all.as_slice()),
+        (r#"{__name__=~"nx_.*",pod="west"}"#, &floats),
+        (r#"{__name__=~"nx_.*",pod!="west"}"#, &histograms),
+        (r#"{__name__=~".*",job="api"}"#, &all),
+    ] {
+        let path = format!(
+            "/v1/prometheus/api/v1/series?match[]={selector}&start=0&end=10&experimental_narthex=true"
+        );
+        let (status, body) = get(&client, &path).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let expected = expected
+            .iter()
+            .map(|name| {
+                label_map(&[
+                    ("__name__", name),
+                    ("job", "api"),
+                    if floats.contains(name) {
+                        ("pod", "west")
+                    } else {
+                        ("bucket", "fast")
+                    },
+                ])
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(series_of(&body), expected, "{body}");
+    }
+    // A negative-only selector also matches the empty string and fails PromQL validation.
+    let (status, body) = get(
+        &client,
+        r#"/v1/prometheus/api/v1/label/__name__/values?match[]={pod!="west"}&start=0&end=10"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("non-empty matcher"), "{body}");
+    for (suffix, expected) in [
+        (r#"?match[]={pod="west"}&start=0&end=10"#, floats.as_slice()),
+        (
+            r#"?match[]={job="api",pod!="west"}&start=0&end=10"#,
+            &histograms,
+        ),
+        ("", &all),
+    ] {
+        let (status, body) = get(
+            &client,
+            &format!("/v1/prometheus/api/v1/label/__name__/values{suffix}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["data"],
+            serde_json::json!(expected),
+            "{body}"
+        );
+    }
+    let (status, body) = get(
+        &client,
+        r#"/v1/prometheus/api/v1/query?query={__name__=~"nx_.*"}&time=3"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let json: Value = serde_json::from_str(&body).unwrap();
+    let mut names = json["data"]["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["metric"]["__name__"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    names.sort_unstable();
+    assert_eq!(names, all, "{body}");
+    instance.guard.remove_all().await;
+}
+
+pub async fn test_narthex_histogram_companion_exemplars(store_type: StorageType) {
+    let (mut instance, client) =
+        companion_client(store_type, "narthex_histogram_companion_exemplars").await;
+    prom_write(
+        &client,
+        "/v1/prometheus/write?physical_table=nx&experimental_narthex=true",
+        vec![prom_series("seed", &[], 1.0, 3000)],
+    )
+    .await;
+    let mut mixed = remote_write_v2::request_with_labels_and_histograms(
+        vec![
+            ("__name__", "pinned_latency"),
+            ("__physical_table__", "nx"),
+            ("job", "demo"),
+        ],
+        vec![Histogram {
+            timestamp: 3000,
+            count: Some(Count::CountInt(1)),
+            zero_count: Some(ZeroCount::ZeroCountInt(1)),
+            ..Default::default()
+        }],
+    );
+    mixed.timeseries[0]
+        .exemplars
+        .push(api::greptime_proto::io::prometheus::write::v2::Exemplar {
+            timestamp: 3000,
+            value: 0.0,
+            labels_refs: vec![],
+        });
+    let scalar = mixed.symbols.len() as u32;
+    mixed.symbols.push("unpinned_load".into());
+    mixed.timeseries.push(RemoteWriteV2TimeSeries {
+        labels_refs: vec![1, scalar, 3, 4, 5, 6],
+        exemplars: mixed.timeseries[0].exemplars.clone(),
+        samples: vec![RemoteWriteV2Sample {
+            timestamp: 3000,
+            value: 1.0,
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let response = client
+        .post("/v1/prometheus/write")
+        .header("Content-Encoding", "snappy")
+        .header(
+            "Content-Type",
+            "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+        )
+        .body(prom_store::snappy_compress(&mixed.encode_to_vec()).unwrap())
+        .send()
+        .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::NO_CONTENT,
+        "{}",
+        response.text().await
+    );
+    for kind in ["samples", "histograms", "exemplars"] {
+        assert_eq!(
+            response.headers()[format!("x-prometheus-remote-write-{kind}-written")],
+            if kind == "exemplars" { "2" } else { "1" }
+        );
+    }
+    let companion: &str = &metrics_native_histogram_table_name("nx");
+    for (metric, physical) in [("unpinned_load", "nx"), ("pinned_latency", companion)] {
+        let table = instance
+            .fe_instance()
+            .catalog_manager()
+            .table("greptime", "public", metric, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            table.table_info().meta.options.extra_options["on_physical_table"],
+            physical
+        );
+    }
+    validate_data(
+        "pinned histogram",
+        &client,
+        "select count(*) from nx_metrics_exemplar where greptime_metric='pinned_latency'",
+        "[[1]]",
+    )
+    .await;
+
+    instance.guard.remove_all().await;
+}
+
+pub async fn test_narthex_histogram_companion_otlp(store_type: StorageType) {
+    let mut instance = tests_integration::standalone::GreptimeDbStandaloneBuilder::new(
+        "narthex_histogram_companion_otlp",
+    )
+    .with_default_store_type(store_type)
+    .with_otlp_store_exemplars(true)
+    .with_logical_batcher(frontend::service_config::BatcherOptions {
+        protocols: vec![servers::batcher::BatchingProtocol::Otlp],
+        pending_rows_flush_interval: Duration::from_millis(20),
+        ..Default::default()
+    })
+    .build()
+    .await;
+    instance
+        .fe_instance()
+        .init_logical_batcher(&instance.opts.frontend_options());
+    assert!(instance.fe_instance().logical_batcher().is_some());
+    let server = tests_integration::test_util::build_test_prom_server_with_exemplars(
+        instance.fe_instance().clone(),
+        true,
+        true,
+        None,
+    )
+    .with_logical_batching_protocols(vec![servers::batcher::BatchingProtocol::Otlp])
+    .with_otlp_handler(instance.fe_instance().clone(), true)
+    .build();
+    let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
+    // OTLP has no experimental flag. Bootstrap the default float table via PRW.
+    prom_write(
+        &client,
+        "/v1/prometheus/write?experimental_narthex=true",
+        vec![prom_series("otlp_seed", &[], 1.0, 3000)],
+    )
+    .await;
+    use opentelemetry_proto::tonic::metrics::v1::{
+        AggregationTemporality, Exemplar, ExponentialHistogram, ExponentialHistogramDataPoint,
+        Gauge, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, exemplar, metric,
+        number_data_point,
+    };
+    let histogram = |name: &str, pinned: bool| {
+        let mut points = vec![ExponentialHistogramDataPoint {
+            time_unix_nano: 3_000_000_000,
+            count: 2,
+            zero_count: 2,
+            sum: Some(0.0),
+            ..Default::default()
+        }];
+        if pinned {
+            points[0].exemplars.push(Exemplar {
+                time_unix_nano: 3_000_000_000,
+                value: Some(exemplar::Value::AsDouble(0.0)),
+                ..Default::default()
+            });
+        } else {
+            points.push(ExponentialHistogramDataPoint {
+                time_unix_nano: 4_000_000_000,
+                scale: -5,
+                ..Default::default()
+            });
+        }
+        Metric {
+            name: name.into(),
+            data: Some(metric::Data::ExponentialHistogram(ExponentialHistogram {
+                data_points: points,
+                aggregation_temporality: AggregationTemporality::Cumulative as i32,
+            })),
+            ..Default::default()
+        }
+    };
+    let gauge = Metric {
+        name: "otlp_cpu".into(),
+        data: Some(metric::Data::Gauge(Gauge {
+            data_points: vec![NumberDataPoint {
+                time_unix_nano: 3_000_000_000,
+                value: Some(number_data_point::Value::AsDouble(4.0)),
+                ..Default::default()
+            }],
+        })),
+        ..Default::default()
+    };
+    let mut pinned_gauge = gauge.clone();
+    pinned_gauge.name = "otlp_pinned_cpu".into();
+    if let Some(metric::Data::Gauge(gauge)) = &mut pinned_gauge.data {
+        gauge.data_points[0].exemplars.push(Exemplar {
+            time_unix_nano: 3_000_000_000,
+            value: Some(exemplar::Value::AsDouble(4.0)),
+            ..Default::default()
+        });
+    }
+    let metrics = ExportMetricsServiceRequest {
+        resource_metrics: vec![ResourceMetrics {
+            scope_metrics: vec![ScopeMetrics {
+                metrics: vec![
+                    gauge,
+                    pinned_gauge,
+                    histogram("otlp_seed", true),
+                    histogram("otlp_latency", false),
+                    histogram("otlp_pinned", true),
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+    for _ in 0..2 {
+        let before = servers::metrics::FLUSH_TOTAL.get();
+        let res = client
+            .post("/v1/otlp/v1/metrics")
+            .header("Content-Type", "application/x-protobuf")
+            .body(metrics.encode_to_vec())
+            .send()
+            .await;
+        assert_eq!(StatusCode::OK, res.status());
+        let rejected = ExportMetricsServiceResponse::decode(res.bytes().await)
+            .unwrap()
+            .partial_success
+            .unwrap();
+        assert_eq!(rejected.rejected_data_points, 2, "{rejected:?}");
+        assert!(
+            rejected.error_message.contains("otlp_seed")
+                && rejected
+                    .error_message
+                    .contains("cannot mix native histogram"),
+            "{rejected:?}"
+        );
+        assert_batch_flushed(before).await;
+    }
+    wait_for_data(&client, "select greptime_value from otlp_cpu", "[[4.0]]").await;
+    validate_data(
+        "otlp histogram",
+        &client,
+        "select count(*) from otlp_latency",
+        "[[1]]",
+    )
+    .await;
+    assert_companion_table_count(
+        &client,
+        "public",
+        &metrics_native_histogram_table_name("greptime_physical_table"),
+        "[[1]]",
+    )
+    .await;
+    validate_data(
+        "OTLP pinned histogram",
+        &client,
+        "select count(distinct greptime_metric),count(*) from greptime_physical_table_metrics_exemplar where greptime_metric in ('otlp_pinned','otlp_pinned_cpu')",
+        "[[2,4]]",
+    )
+    .await;
+
+    instance.guard.remove_all().await;
+}
+
+pub async fn test_narthex_histogram_companion_concurrent(store_type: StorageType) {
+    let (mut instance, client) =
+        companion_client(store_type, "narthex_histogram_companion_concurrent").await;
+    let frontend = instance.fe_instance();
+    for db in [
+        "concurrent_db",
+        "fresh_db",
+        "formats_db",
+        "contest_db",
+        "kinds_db",
+    ] {
+        tests_integration::test_util::execute_sql(frontend, &format!("CREATE DATABASE {db}")).await;
+    }
+    // Start two writers together with distinct tag sets for the same missing logical table.
+    let start = tokio::sync::Barrier::new(2);
+    let concurrent = async |tag: &str| {
+        let request = remote_write_v2::request_with_labels_and_histograms(
+            vec![("__name__", "concurrent_latency"), (tag, "east")],
+            vec![Histogram {
+                count: Some(Count::CountInt(0)),
+                timestamp: 3000,
+                ..Default::default()
+            }],
+        );
+        let body = prom_store::snappy_compress(&request.encode_to_vec()).unwrap();
+        start.wait().await;
+        let res = client
+            .post("/v1/prometheus/write?db=concurrent_db&physical_table=concurrent&experimental_narthex=true")
+            .header("Content-Encoding", "snappy")
+            .header(
+                "Content-Type",
+                "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+            )
+            .body(body)
+            .send()
+            .await;
+        assert_eq!(res.status(), StatusCode::NO_CONTENT, "{}", res.text().await);
+    };
+    tokio::join!(concurrent("rack"), concurrent("zone"));
+    validate_data(
+        "merged histogram tags",
+        &client,
+        "select count(rack), count(zone) from concurrent_db.concurrent_latency",
+        "[[1,1]]",
+    )
+    .await;
+    assert_companion_table_count(&client, "concurrent_db", "concurrent", "[[0]]").await;
+
+    assert_companion_table_count(
+        &client,
+        "concurrent_db",
+        &metrics_native_histogram_table_name("concurrent"),
+        "[[1]]",
+    )
+    .await;
+    let client = prom_client(&instance).await;
+
+    let race = async |physical: &str, name: &str, histogram: bool, explicit: bool| {
+        let labels = vec![("__name__", name)];
+        let request = if histogram {
+            remote_write_v2::request_with_labels_and_histograms(
+                labels,
+                vec![Histogram {
+                    count: Some(Count::CountInt(0)),
+                    timestamp: 3000,
+                    ..Default::default()
+                }],
+            )
+        } else {
+            remote_write_v2::request_with_labels_and_samples(
+                labels,
+                vec![RemoteWriteV2Sample {
+                    value: 1.,
+                    timestamp: 3000,
+                    ..Default::default()
+                }],
+            )
+        };
+        let body = prom_store::snappy_compress(&request.encode_to_vec()).unwrap();
+        let flag = if explicit {
+            "&experimental_narthex=true"
+        } else {
+            ""
+        };
+        start.wait().await;
+        let res = client
+            .post(&format!(
+                "/v1/prometheus/write?db={physical}_db&physical_table={physical}{flag}"
+            ))
+            .header("Content-Encoding", "snappy")
+            .header(
+                "Content-Type",
+                "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+            )
+            .body(body)
+            .send()
+            .await;
+        (res.status(), res.text().await)
+    };
+    let info = async |db: &str, table: &str| {
+        frontend
+            .catalog_manager()
+            .table("greptime", db, table, None)
+            .await
+            .unwrap()
+            .unwrap()
+            .table_info()
+    };
+    let (float, hist) = tokio::join!(
+        race("fresh", "fresh_cpu", false, true),
+        race("fresh", "fresh_latency", true, true)
+    );
+    assert_eq!(
+        (float.0, hist.0),
+        (StatusCode::NO_CONTENT, StatusCode::NO_CONTENT),
+        "{float:?} {hist:?}"
+    );
+    for (metric, owner) in [
+        ("fresh_cpu", "fresh"),
+        (
+            "fresh_latency",
+            &metrics_native_histogram_table_name("fresh"),
+        ),
+    ] {
+        assert_eq!(
+            info("fresh_db", metric).await.meta.options.extra_options["on_physical_table"],
+            owner
+        );
+    }
+    let (auto, explicit) = tokio::join!(
+        race("formats", "auto_cpu", false, false),
+        race("formats", "explicit_cpu", false, true)
+    );
+    assert_eq!(auto.0, StatusCode::NO_CONTENT, "{auto:?}");
+    if info("formats_db", "formats")
+        .await
+        .meta
+        .options
+        .is_narthex_physical_table()
+    {
+        assert_eq!(explicit.0, StatusCode::NO_CONTENT, "{explicit:?}");
+    } else {
+        assert!(explicit.0.is_client_error(), "{explicit:?}");
+        assert_companion_table_count(&client, "formats_db", "explicit_cpu", "[[0]]").await;
+    }
+    let companion: &str = &metrics_native_histogram_table_name("contest");
+    let (sql, ingest) = tokio::join!(
+        async {
+            start.wait().await;
+            tests_integration::test_util::try_execute_sql(
+                frontend,
+                &format!("CREATE TABLE contest_db.{companion}(ts TIMESTAMP TIME INDEX,v DOUBLE)"),
+            )
+            .await
+        },
+        race("contest", "contest_latency", true, true)
+    );
+    assert_eq!(
+        info("contest_db", companion)
+            .await
+            .meta
+            .options
+            .is_narthex_physical_table(),
+        sql.is_err()
+    );
+    if sql.is_ok() {
+        assert!(ingest.0.is_client_error(), "{ingest:?}");
+        assert_companion_table_count(&client, "contest_db", "contest_latency", "[[0]]").await;
+    } else {
+        assert_eq!(ingest.0, StatusCode::NO_CONTENT, "{ingest:?}");
+    }
+
+    let (float, hist) = tokio::join!(
+        race("kinds", "same_metric", false, true),
+        race("kinds", "same_metric", true, true)
+    );
+    let companion: &str = &metrics_native_histogram_table_name("kinds");
+    let (winner, loser, owner, unused) = if float.0 == StatusCode::NO_CONTENT {
+        (float, hist, "kinds", companion)
+    } else {
+        (hist, float, companion, "kinds")
+    };
+    assert_eq!(winner.0, StatusCode::NO_CONTENT, "{winner:?}");
+    assert!(loser.0.is_client_error(), "{loser:?}");
+    assert!(
+        loser
+            .1
+            .contains("cannot mix native histogram and float sample fields"),
+        "{loser:?}"
+    );
+    assert_companion_table_count(&client, "kinds_db", "same_metric", "[[1]]").await;
+    assert_eq!(
+        info("kinds_db", "same_metric")
+            .await
+            .meta
+            .options
+            .extra_options["on_physical_table"],
+        owner
+    );
+    // A leaked logical region would keep the losing physical table busy.
+    tests_integration::test_util::execute_sql(
+        frontend,
+        &format!("DROP TABLE IF EXISTS kinds_db.{unused}"),
+    )
+    .await;
+
+    instance.guard.remove_all().await;
+}
+
+pub async fn test_narthex_histogram_companion_admin(store_type: StorageType) {
+    let (mut instance, client) =
+        companion_client(store_type, "narthex_histogram_companion_admin").await;
+    // Exercise retention and administrative operations in an isolated database.
+    let frontend = instance.fe_instance();
+    use tests_integration::test_util::{execute_sql, try_execute_sql};
+    execute_sql(frontend,"CREATE TABLE retained (greptime_timestamp TIMESTAMP(6) TIME INDEX,greptime_value DOUBLE)
+        ENGINE=metric WITH ('physical_metric_table'='true','sst_format'='narthex','ttl'='7d','compaction.type'='twcs','compaction.twcs.time_window'='2h','skip_wal'='true')").await;
+    let instant = remote_write_v2::request_with_labels_and_histograms(
+        vec![("__name__", "instant_latency")],
+        vec![Histogram {
+            timestamp: 3000,
+            count: Some(Count::CountInt(0)),
+            ..Default::default()
+        }],
+    );
+    let res = client
+        .post("/v1/prometheus/write?physical_table=retained")
+        .header("Content-Encoding", "snappy")
+        .header(
+            "Content-Type",
+            "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+        )
+        .header("x-greptime-hints", "ttl=instant")
+        .body(prom_store::snappy_compress(&instant.encode_to_vec()).unwrap())
+        .send()
+        .await;
+    assert_eq!(res.status(), StatusCode::NO_CONTENT, "{}", res.text().await);
+    let info = async |name: &str| {
+        frontend
+            .catalog_manager()
+            .table("greptime", "public", name, None)
+            .await
+            .unwrap()
+            .unwrap()
+            .table_info()
+    };
+    assert!(info("instant_latency").await.is_ttl_instant_table());
+    let base = info("retained").await;
+    let companion = info(&metrics_native_histogram_table_name("retained")).await;
+    assert_eq!(base.meta.options.ttl, companion.meta.options.ttl);
+    assert!(companion.meta.options.skip_wal);
+    assert_eq!(
+        companion.meta.options.extra_options["compaction.twcs.time_window"],
+        "2h"
+    );
+    assert_eq!(
+        base.meta.schema.timestamp_column(),
+        companion.meta.schema.timestamp_column()
+    );
+    execute_sql(frontend, "CREATE DATABASE nx_admin").await;
+    write_companion(
+        &client,
+        "/v1/prometheus/write?db=nx_admin&physical_table=metrics&experimental_narthex=true",
+        "admin_latency",
+        Some("admin_cpu"),
+        true,
+    )
+    .await;
+    // Some build caches symlink target outside the standalone COPY sandbox.
+    let destination = if common_test_util::find_workspace_path("target").is_symlink() {
+        let parent = common_test_util::find_workspace_path("tests-integration/debug");
+        std::fs::create_dir_all(&parent).unwrap();
+        tempfile::Builder::new()
+            .prefix("nx_admin_copy")
+            .tempdir_in(parent)
+            .unwrap()
+    } else {
+        tests_integration::test_util::create_local_file_test_dir("nx_admin_copy")
+    };
+    let uri = url::Url::from_directory_path(destination.path()).unwrap();
+    execute_sql(
+        frontend,
+        &format!("COPY DATABASE nx_admin TO '{uri}' WITH (FORMAT='parquet')"),
+    )
+    .await;
+    for name in ["admin_cpu", "admin_latency"] {
+        assert!(destination.path().join(format!("{name}.parquet")).is_file());
+    }
+    execute_sql(frontend, "ALTER DATABASE nx_admin SET 'ttl' = '7d'").await;
+    let schema = frontend
+        .table_metadata_manager()
+        .schema_manager()
+        .get(common_meta::key::schema_name::SchemaNameKey::new(
+            "greptime", "nx_admin",
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(schema.ttl, Some(Duration::from_secs(7 * 86400).into()));
+    let ttl = async |name: &str| {
+        frontend
+            .catalog_manager()
+            .table("greptime", "nx_admin", name, None)
+            .await
+            .unwrap()
+            .unwrap()
+            .table_info()
+            .meta
+            .options
+            .ttl
+    };
+    let companion: &str = &metrics_native_histogram_table_name("metrics");
+    for table in ["metrics", companion] {
+        assert_eq!(None, ttl(table).await);
+    }
+    execute_sql(frontend, "ALTER TABLE nx_admin.metrics SET 'ttl' = '2h'").await;
+    assert_eq!(None, ttl(companion).await);
+    execute_sql(
+        frontend,
+        &format!("ALTER TABLE nx_admin.{companion} SET 'ttl' = '4h'"),
+    )
+    .await;
+    for (table, expected) in [("metrics", "2h"), (companion, "4h")] {
+        assert_eq!(expected, ttl(table).await.unwrap().to_string());
+        let error = try_execute_sql(frontend, &format!("DROP TABLE nx_admin.{table}"))
+            .await
+            .unwrap_err();
+        assert!(format!("{error:?}").contains("logical"), "{error:?}");
+    }
+    execute_sql(frontend, "DROP TABLE nx_admin.admin_latency").await;
+    execute_sql(frontend, &format!("DROP TABLE nx_admin.{companion}")).await;
+    assert_eq!(ttl("metrics").await.unwrap().to_string(), "2h");
+    execute_sql(frontend, "DROP DATABASE nx_admin").await;
+    assert!(
+        !frontend
+            .catalog_manager()
+            .schema_exists("greptime", "nx_admin", None)
+            .await
+            .unwrap()
+    );
+    instance.guard.remove_all().await;
+}
+
+pub async fn test_prometheus_remote_write_experimental_narthex(store_type: StorageType) {
+    common_telemetry::init_default_ut_logging();
+    // The batched app takes the bulk path for eligible writes; the other one
+    // writes rows directly. Both must create and enforce Narthex storage.
+    for batched in [false, true] {
+        let name = format!("prom_rw_narthex_{batched}");
+        let (app, mut guard) = if batched {
+            setup_test_prom_app_with_frontend_batched(store_type, &name).await
+        } else {
+            setup_test_prom_app_with_frontend(store_type, &name).await
+        };
+        let client = TestClient::new(app).await;
+
+        let write = |metric: &str| {
+            let write_request = WriteRequest {
+                timeseries: vec![TimeSeries {
+                    labels: vec![
+                        Label {
+                            name: prom_store::METRIC_NAME_LABEL.to_string(),
+                            value: metric.to_string(),
+                        },
+                        Label {
+                            name: "job".to_string(),
+                            value: "demo".to_string(),
+                        },
+                    ],
+                    samples: vec![Sample {
+                        value: 2.5,
+                        timestamp: 1000,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            prom_store::snappy_compress(&write_request.encode_to_vec()).unwrap()
+        };
+        let post = |path: &'static str, metric: &str| {
+            client
+                .post(path)
+                .header("Content-Encoding", "snappy")
+                .body(write(metric))
+                .send()
+        };
+
+        let res = post(
+            "/v1/prometheus/write?physical_table=nx_phy&experimental_narthex=true",
+            "nx_metric",
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::NO_CONTENT, "batched={batched}");
+        // Only the URL parameter selects Narthex: a misspelled value is
+        // rejected, and a hint with the same key is ignored.
+        let res = post(
+            "/v1/prometheus/write?physical_table=typo_phy&experimental_narthex=ture",
+            "typo_metric",
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        let res = client
+            .post("/v1/prometheus/write?physical_table=hint_phy")
+            .header("Content-Encoding", "snappy")
+            .header("x-greptime-hints", "experimental_narthex=true")
+            .body(write("hint_metric"))
+            .send()
+            .await;
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+        let res = client
+            .get("/v1/sql?sql=SHOW CREATE TABLE hint_phy")
+            .send()
+            .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = res.text().await;
+        assert!(!body.contains("narthex"), "{body}");
+
+        let res = client
+            .get("/v1/sql?sql=SHOW CREATE TABLE nx_phy")
+            .send()
+            .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = res.text().await;
+        assert!(body.contains("sst_format = 'narthex'"), "{body}");
+
+        let res = client
+            .get("/v1/prometheus/api/v1/query?query=nx_metric&time=1&experimental_narthex=true")
+            .send()
+            .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = res.text().await;
+        assert!(body.contains(r#"[1.0,"2.5"]"#), "{body}");
+
+        // A write without the parameter creates the default Parquet physical table.
+        let res = post("/v1/prometheus/write", "pq_metric").await;
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+
+        // The selected physical table is Parquet.
+        let res = post(
+            "/v1/prometheus/write?experimental_narthex=true",
+            "new_metric",
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "batched={batched}");
+        let body = res.text().await;
+        assert!(
+            body.contains("Physical table `greptime_physical_table` does not use Narthex storage"),
+            "{body}"
+        );
+
+        // The destination already lives on the Parquet physical table.
+        let res = post(
+            "/v1/prometheus/write?physical_table=nx_phy&experimental_narthex=true",
+            "pq_metric",
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "batched={batched}");
+
+        validate_data(
+            &name,
+            &client,
+            "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name LIKE '%_metric' ORDER BY table_name",
+            "[[\"hint_metric\"],[\"nx_metric\"],[\"pq_metric\"]]",
+        )
+        .await;
+        validate_data(&name, &client, "SELECT COUNT(*) FROM pq_metric", "[[1]]").await;
+
+        guard.remove_all().await;
+    }
+}
+
+/// `pre_write` skips destinations that do not exist yet; one created on a
+/// Parquet physical table before the write resolves it must still be rejected.
+pub async fn test_prometheus_narthex_checks_resolved_destinations(store_type: StorageType) {
+    use api::v1::value::ValueData;
+    use api::v1::{ColumnDataType, ColumnSchema, Row, RowInsertRequest, Rows, SemanticType, Value};
+
+    common_telemetry::init_default_ut_logging();
+    let standalone =
+        tests_integration::standalone::GreptimeDbStandaloneBuilder::new("prom_narthex_resolved")
+            .with_default_store_type(store_type)
+            .build()
+            .await;
+    let instance = standalone.fe_instance().clone();
+    for sql in [
+        "CREATE TABLE nx_phy (greptime_timestamp TIMESTAMP(3) TIME INDEX, greptime_value DOUBLE) \
+         ENGINE=metric WITH ('physical_metric_table'='true', 'sst_format'='narthex')",
+        "CREATE TABLE pq_phy (greptime_timestamp TIMESTAMP(3) TIME INDEX, greptime_value DOUBLE) \
+         ENGINE=metric WITH ('physical_metric_table'='true')",
+        "CREATE TABLE cpu (greptime_timestamp TIMESTAMP(3) TIME INDEX, greptime_value DOUBLE, \
+         job STRING PRIMARY KEY) ENGINE=metric WITH ('on_physical_table'='pq_phy')",
+    ] {
+        tests_integration::test_util::execute_sql(&instance, sql).await;
+    }
+
+    let column = |name: &str, datatype: ColumnDataType, semantic_type: SemanticType| ColumnSchema {
+        column_name: name.to_string(),
+        datatype: datatype as i32,
+        semantic_type: semantic_type as i32,
+        ..Default::default()
+    };
+    let requests = RowInsertRequests {
+        inserts: vec![RowInsertRequest {
+            table_name: "cpu".to_string(),
+            rows: Some(Rows {
+                schema: vec![
+                    column(
+                        "greptime_timestamp",
+                        ColumnDataType::TimestampMillisecond,
+                        SemanticType::Timestamp,
+                    ),
+                    column(
+                        "greptime_value",
+                        ColumnDataType::Float64,
+                        SemanticType::Field,
+                    ),
+                    column("job", ColumnDataType::String, SemanticType::Tag),
+                ],
+                rows: vec![Row {
+                    values: vec![
+                        Value {
+                            value_data: Some(ValueData::TimestampMillisecondValue(1000)),
+                        },
+                        Value {
+                            value_data: Some(ValueData::F64Value(1.0)),
+                        },
+                        Value {
+                            value_data: Some(ValueData::StringValue("demo".to_string())),
+                        },
+                    ],
+                }],
+            }),
+        }],
+    };
+    let ctx = session::context::QueryContextBuilder::default()
+        .set_extension(
+            session::hints::EXPERIMENTAL_NARTHEX_EXTENSION_KEY.to_string(),
+            "true".to_string(),
+        )
+        .build()
+        .into();
+    let error = instance
+        .handle_metric_row_inserts(requests, ctx, "nx_phy".to_string())
+        .await
+        .unwrap_err();
+    let error = format!("{error:?}");
+    assert!(
+        error.contains("Physical table `pq_phy` does not use Narthex storage"),
+        "{error}"
+    );
+}
+
+fn prom_series(metric: &str, labels: &[(&str, &str)], value: f64, timestamp: i64) -> TimeSeries {
+    let mut labels = labels
+        .iter()
+        .map(|(name, value)| Label {
+            name: (*name).to_string(),
+            value: (*value).to_string(),
+        })
+        .collect::<Vec<_>>();
+    labels.push(Label {
+        name: prom_store::METRIC_NAME_LABEL.to_string(),
+        value: metric.to_string(),
+    });
+    TimeSeries {
+        labels,
+        samples: vec![Sample { value, timestamp }],
+        ..Default::default()
+    }
+}
+
+async fn prom_write(client: &TestClient, path: &str, timeseries: Vec<TimeSeries>) {
+    let request = WriteRequest {
+        timeseries,
+        ..Default::default()
+    };
+    let res = client
+        .post(path)
+        .header("Content-Encoding", "snappy")
+        .body(prom_store::snappy_compress(&request.encode_to_vec()).unwrap())
+        .send()
+        .await;
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+}
+
+async fn get(client: &TestClient, path: &str) -> (StatusCode, String) {
+    let res = client.get(path).send().await;
+    (res.status(), res.text().await)
+}
+
+async fn post_form(client: &TestClient, path: &str, form: &[(&str, &str)]) -> (StatusCode, String) {
+    let res = client.post(path).form(&form).send().await;
+    (res.status(), res.text().await)
+}
+
+fn series_of(body: &str) -> Vec<BTreeMap<String, String>> {
+    let value = serde_json::from_str::<Value>(body).unwrap();
+    assert_eq!(Some("success"), value["status"].as_str(), "{body}");
+    let mut series =
+        serde_json::from_value::<Vec<BTreeMap<String, String>>>(value["data"].clone()).unwrap();
+    series.sort();
+    series
+}
+
+fn label_map(labels: &[(&str, &str)]) -> BTreeMap<String, String> {
+    labels
+        .iter()
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect()
+}
+
+pub async fn test_prometheus_labels_series_experimental_narthex(store_type: StorageType) {
+    common_telemetry::init_default_ut_logging();
+    let route = Arc::new(PromRouteObserver::default());
+    let plugins = Plugins::default();
+    plugins.insert::<PromQueryInterceptorRef<servers::error::Error>>(route.clone());
+    let mut instance =
+        tests_integration::standalone::GreptimeDbStandaloneBuilder::new("prom_narthex_labels")
+            .with_default_store_type(store_type)
+            .with_plugin(plugins)
+            .build()
+            .await;
+    let client = prom_client(&instance).await;
+
+    // The write creates `nx_phy` with Narthex storage, so every read below goes
+    // through it instead of a Parquet physical table.
+    prom_write(
+        &client,
+        "/v1/prometheus/write?physical_table=nx_phy&experimental_narthex=true",
+        vec![
+            prom_series("nx_metric", &[("job", "demo"), ("pod", "pod_a")], 1.5, 1000),
+            prom_series("nx_metric", &[("job", "demo"), ("pod", "pod_b")], 2.5, 2000),
+            prom_series("nx_builder", &[("job", "demo")], 3.5, 3000),
+        ],
+    )
+    .await;
+    let (status, ddl) = get(&client, "/v1/sql?sql=SHOW CREATE TABLE nx_phy").await;
+    assert_eq!(StatusCode::OK, status, "{ddl}");
+    assert!(ddl.contains("sst_format = 'narthex'"), "{ddl}");
+    route.take_promql_executions();
+
+    let labels = r#"{"status":"success","data":["__name__","job","pod"]}"#;
+    let mut all_series = vec![
+        label_map(&[("__name__", "nx_metric"), ("job", "demo"), ("pod", "pod_a")]),
+        label_map(&[("__name__", "nx_metric"), ("job", "demo"), ("pod", "pod_b")]),
+    ];
+    all_series.sort();
+    let labels_path = "/v1/prometheus/api/v1/labels?match[]=nx_metric&start=0&end=10000";
+    let series_path = "/v1/prometheus/api/v1/series?match[]=nx_metric&start=0&end=10000";
+    let nx_metric_form = [("match[]", "nx_metric"), ("start", "0"), ("end", "10000")];
+    let assert_no_promql = |request: &str| {
+        assert_eq!(
+            0,
+            route.take_promql_executions(),
+            "{request}: the request must not execute PromQL"
+        );
+    };
+
+    // The URL and a form body both opt into the Narthex-only route; labels
+    // without `match[]` follow the same route.
+    let (status, body) = get(
+        &client,
+        "/v1/prometheus/api/v1/labels?experimental_narthex=true",
+    )
+    .await;
+    assert_no_promql("labels without match");
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(labels, body);
+    let (status, body) = get(&client, &format!("{labels_path}&experimental_narthex=true")).await;
+    assert_no_promql("labels GET");
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(labels, body);
+    let mut form = nx_metric_form.to_vec();
+    form.push(("experimental_narthex", "true"));
+    let (status, body) = post_form(&client, "/v1/prometheus/api/v1/labels", &form).await;
+    assert_no_promql("labels POST");
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(labels, body);
+    let (status, body) = get(&client, &format!("{series_path}&experimental_narthex=true")).await;
+    assert_no_promql("series GET");
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(all_series, series_of(&body), "{body}");
+    let (status, body) = post_form(&client, "/v1/prometheus/api/v1/series", &form).await;
+    assert_no_promql("series POST");
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(all_series, series_of(&body), "{body}");
+
+    // Metadata bounds are optional: the historical fixture answers without
+    // bounds and with only a historical start or end.
+    for bounds in ["", "&end=10000", "&start=0"] {
+        for endpoint in ["labels", "series", "label/pod/values"] {
+            let path = format!(
+                "/v1/prometheus/api/v1/{endpoint}?match[]=nx_metric{bounds}&experimental_narthex=true"
+            );
+            let (status, body) = get(&client, &path).await;
+            assert_no_promql(&path);
+            assert_eq!(StatusCode::OK, status, "{path}: {body}");
+            match endpoint {
+                "labels" => assert_eq!(labels, body, "{path}: {body}"),
+                "series" => assert_eq!(all_series, series_of(&body), "{path}: {body}"),
+                _ => assert_eq!(
+                    r#"{"status":"success","data":["pod_a","pod_b"]}"#, body,
+                    "{path}: {body}"
+                ),
+            }
+        }
+    }
+
+    // The selector's label matcher filters the series and is not reported as a label.
+    let (status, body) = get(
+        &client,
+        r#"/v1/prometheus/api/v1/series?match[]=nx_metric{pod="pod_b"}&start=0&end=10000&experimental_narthex=true"#,
+    )
+    .await;
+    assert_no_promql("matcher-filtered series GET");
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(all_series[1..], series_of(&body), "{body}");
+
+    // Metric discovery over both metrics the physical table holds.
+    let mut discovered = all_series.clone();
+    discovered.push(label_map(&[("__name__", "nx_builder"), ("job", "demo")]));
+    discovered.sort();
+    let (status, body) = get(
+        &client,
+        r#"/v1/prometheus/api/v1/series?match[]={__name__=~"nx_.*"}&start=0&end=10000&experimental_narthex=true"#,
+    )
+    .await;
+    assert_no_promql("regex series GET");
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(discovered, series_of(&body), "{body}");
+
+    // Ordinary label values follow the switch; the legacy route still requires
+    // `match[]`. Special label names keep their original path when off.
+    let (status, body) = get(
+        &client,
+        "/v1/prometheus/api/v1/label/pod/values?match[]=nx_metric&start=0&end=10000",
+    )
+    .await;
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(r#"{"status":"success","data":["pod_a","pod_b"]}"#, body);
+    route.take_promql_executions();
+    let (status, body) = get(
+        &client,
+        "/v1/prometheus/api/v1/label/pod/values?start=0&end=10000&experimental_narthex=true",
+    )
+    .await;
+    assert_no_promql("pod label values without match");
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(r#"{"status":"success","data":["pod_a","pod_b"]}"#, body);
+    let (status, _) = get(
+        &client,
+        "/v1/prometheus/api/v1/label/pod/values?start=0&end=10000",
+    )
+    .await;
+    assert_eq!(StatusCode::BAD_REQUEST, status);
+    let (status, body) = get(
+        &client,
+        r#"/v1/prometheus/api/v1/label/__name__/values?match[]={job="demo"}&start=0&end=10000"#,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(
+        r#"{"status":"success","data":["nx_builder","nx_metric"]}"#,
+        body
+    );
+    route.take_promql_executions();
+    let filtered_names_path = r#"/v1/prometheus/api/v1/label/__name__/values?match[]={job="demo"}&start=0&end=10000&experimental_narthex=true"#;
+    let (status, body) = get(&client, filtered_names_path).await;
+    assert_no_promql("filtered name label values");
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(
+        r#"{"status":"success","data":["nx_builder","nx_metric"]}"#,
+        body
+    );
+
+    // Reading the same rows out of Narthex SST files rather than the memtable
+    // answers identically.
+    flush_table(&client, "nx_metric").await;
+    let (status, body) = get(&client, &format!("{labels_path}&experimental_narthex=true")).await;
+    assert_no_promql("labels GET after flush");
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(labels, body);
+    let (status, body) = get(&client, &format!("{series_path}&experimental_narthex=true")).await;
+    assert_no_promql("series GET after flush");
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(all_series, series_of(&body), "{body}");
+    let (status, body) = get(&client, filtered_names_path).await;
+    assert_no_promql("filtered name label values after flush");
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(
+        r#"{"status":"success","data":["nx_builder","nx_metric"]}"#,
+        body
+    );
+    let (status, body) = get(
+        &client,
+        "/v1/prometheus/api/v1/label/pod/values?match[]=nx_metric&start=0&end=10000&experimental_narthex=true",
+    )
+    .await;
+    assert_no_promql("pod label values after flush");
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(r#"{"status":"success","data":["pod_a","pod_b"]}"#, body);
+
+    // Axum's bool extractor and the native metadata parser reject invalid
+    // values and unsupported selector shapes rather than ignoring them.
+    for path in [
+        "/v1/prometheus/api/v1/labels?match[]=nx_metric&experimental_narthex=invalid",
+        "/v1/prometheus/api/v1/series?match[]=nx_metric&experimental_narthex=invalid",
+        "/v1/prometheus/api/v1/label/pod/values?match[]=nx_metric&experimental_narthex=invalid",
+        r#"/v1/prometheus/api/v1/labels?match[]={job=~".*"}&experimental_narthex=true"#,
+        r#"/v1/prometheus/api/v1/series?match[]={__field__="x"}&start=0&end=10000&experimental_narthex=true"#,
+        r#"/v1/prometheus/api/v1/series?match[]=nx_metric%20offset%205s&start=0&end=10000&experimental_narthex=true"#,
+    ] {
+        let (status, body) = get(&client, path).await;
+        assert_eq!(StatusCode::BAD_REQUEST, status, "{path}: {body}");
+    }
+    route.take_promql_executions();
+
+    // An absent parameter leaves the engine default (off) in place and an
+    // explicit `false` restores the original legacy route.
+    for path in [
+        labels_path.to_string(),
+        format!("{labels_path}&experimental_narthex=false"),
+    ] {
+        let (status, body) = get(&client, &path).await;
+        let plan = route.take_plan();
+        assert_eq!(StatusCode::OK, status, "{path}: {body}");
+        assert_eq!(labels, body, "{path}");
+        assert!(
+            !executes_fused_series(&plan),
+            "{path}: absent and false switches must stay on the legacy route"
+        );
+        route.take_promql_executions();
+    }
+    for path in [
+        series_path.to_string(),
+        format!("{series_path}&experimental_narthex=false"),
+    ] {
+        let (status, body) = get(&client, &path).await;
+        let plan = route.take_plan();
+        assert_eq!(StatusCode::OK, status, "{path}: {body}");
+        assert_eq!(all_series, series_of(&body), "{path}");
+        assert!(
+            !executes_fused_series(&plan),
+            "{path}: absent and false switches must stay on the legacy route"
+        );
+        route.take_promql_executions();
+    }
+
+    // Control: a Flat metric in the same schema is excluded while the switch is
+    // on, including explicit, mixed and no-match requests, with no legacy
+    // fallback; off restores the original catalog and legacy behavior.
+    prom_write(
+        &client,
+        "/v1/prometheus/write?physical_table=flat_phy",
+        vec![prom_series(
+            "flat_metric",
+            &[("job", "flat"), ("pod", "flat_pod"), ("region", "region_a")],
+            4.0,
+            1000,
+        )],
+    )
+    .await;
+    let (status, ddl) = get(&client, "/v1/sql?sql=SHOW CREATE TABLE flat_phy").await;
+    assert_eq!(StatusCode::OK, status, "{ddl}");
+    assert!(
+        ddl.contains("physical_metric_table = 'true'") && !ddl.contains("narthex"),
+        "{ddl}"
+    );
+
+    let flat_labels = r#"{"status":"success","data":["__name__","job","pod","region"]}"#;
+    // The legacy no-match route lists every table column in the schema, including `numbers`.
+    let catalog_labels =
+        r#"{"status":"success","data":["__name__","job","number","pod","region"]}"#;
+    let flat_label_values = r#"{"status":"success","data":["flat_pod"]}"#;
+    let flat_series = vec![label_map(&[
+        ("__name__", "flat_metric"),
+        ("job", "flat"),
+        ("pod", "flat_pod"),
+        ("region", "region_a"),
+    ])];
+    let no_values = r#"{"status":"success","data":[]}"#;
+
+    let (status, body) = get(
+        &client,
+        "/v1/prometheus/api/v1/labels?experimental_narthex=true",
+    )
+    .await;
+    assert_no_promql("labels without match with Flat present");
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(labels, body);
+    for path in [
+        "/v1/prometheus/api/v1/labels?match[]=flat_metric&experimental_narthex=true",
+        "/v1/prometheus/api/v1/series?match[]=flat_metric&start=0&end=10000&experimental_narthex=true",
+        "/v1/prometheus/api/v1/label/pod/values?match[]=flat_metric&start=0&end=10000&experimental_narthex=true",
+    ] {
+        let (status, body) = get(&client, path).await;
+        assert_no_promql(path);
+        assert_eq!(StatusCode::OK, status, "{path}: {body}");
+        assert_eq!(no_values, body, "{path}");
+    }
+    let (status, body) = get(
+        &client,
+        r#"/v1/prometheus/api/v1/series?match[]={__name__=~"nx_metric|flat_metric"}&start=0&end=10000&experimental_narthex=true"#,
+    )
+    .await;
+    assert_no_promql("mixed regex series GET");
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(all_series, series_of(&body), "{body}");
+    let (status, body) = get(
+        &client,
+        r#"/v1/prometheus/api/v1/labels?match[]=nx_metric&match[]=flat_metric&start=0&end=10000&experimental_narthex=true"#,
+    )
+    .await;
+    assert_no_promql("mixed labels GET");
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(labels, body);
+
+    for (match_suffix, labels_suffix) in [
+        ("", ""),
+        ("&experimental_narthex=false", "?experimental_narthex=false"),
+    ] {
+        for endpoint in ["labels", "series", "label/pod/values"] {
+            let path = format!(
+                "/v1/prometheus/api/v1/{endpoint}?match[]=flat_metric&start=0&end=10000{match_suffix}"
+            );
+            let (status, body) = get(&client, &path).await;
+            assert_eq!(StatusCode::OK, status, "{path}: {body}");
+            match endpoint {
+                "labels" => assert_eq!(flat_labels, body, "{path}"),
+                "series" => assert_eq!(flat_series, series_of(&body), "{path}"),
+                _ => assert_eq!(flat_label_values, body, "{path}"),
+            }
+            route.take_promql_executions();
+        }
+        let path = format!("/v1/prometheus/api/v1/labels{labels_suffix}");
+        let (status, body) = get(&client, &path).await;
+        assert_eq!(StatusCode::OK, status, "{path}: {body}");
+        assert_eq!(catalog_labels, body, "{path}");
+    }
+    let (status, body) = post_form(
+        &client,
+        "/v1/prometheus/api/v1/series?match[]=flat_metric&start=0&end=10000&experimental_narthex=false",
+        &[("experimental_narthex", "true")],
+    )
+    .await;
+    let plan = route.take_plan();
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(flat_series, series_of(&body), "{body}");
+    assert!(!executes_fused_series(&plan));
+    route.take_promql_executions();
+
+    let (status, body) = post_form(
+        &client,
+        "/v1/prometheus/api/v1/labels?match[]=flat_metric&start=0&end=10000&experimental_narthex=true",
+        &[("experimental_narthex", "false")],
+    )
+    .await;
+    assert_no_promql("URL true overrides form false");
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(no_values, body);
+
+    let res = client
+        .get("/v1/prometheus/api/v1/series?match[]=flat_metric&start=0&end=10000")
+        .header("x-greptime-hints", "experimental_narthex=true")
+        .send()
+        .await;
+    assert_eq!(StatusCode::OK, res.status());
+    let body = res.text().await;
+    assert_eq!(flat_series, series_of(&body), "{body}");
+    assert_eq!(
+        1,
+        route.take_promql_executions(),
+        "the hint is ignored and the request executes on the legacy route"
+    );
+
+    let mut high_cardinality = (0..129)
+        .map(|i| {
+            let pod = format!("pod_{i:03}");
+            prom_series(
+                "nx_high",
+                &[("job", "high"), ("pod", pod.as_str())],
+                1.0,
+                1000,
+            )
+        })
+        .collect::<Vec<_>>();
+    high_cardinality.extend([
+        prom_series("nx_zero", &[], 1.0, 1000),
+        prom_series("nx_empty", &[("job", "demo"), ("pod", "")], 1.0, 1000),
+        prom_series("nx_empty", &[("job", "demo"), ("pod", "pod_a")], 2.0, 2000),
+    ]);
+    prom_write(
+        &client,
+        "/v1/prometheus/write?physical_table=nx_phy&experimental_narthex=true",
+        high_cardinality,
+    )
+    .await;
+
+    for (path, expected) in [
+        (
+            r#"/v1/prometheus/api/v1/labels?match[]=nx_high&start=0&end=10000&experimental_narthex=true"#,
+            labels,
+        ),
+        (
+            r#"/v1/prometheus/api/v1/labels?match[]={job="high"}&start=0&end=10000&experimental_narthex=true"#,
+            labels,
+        ),
+        (
+            r#"/v1/prometheus/api/v1/labels?match[]=nx_zero&start=0&end=10000&experimental_narthex=true"#,
+            r#"{"status":"success","data":["__name__"]}"#,
+        ),
+        (
+            r#"/v1/prometheus/api/v1/labels?match[]={job="absent"}&start=0&end=10000&experimental_narthex=true"#,
+            no_values,
+        ),
+        (
+            r#"/v1/prometheus/api/v1/labels?match[]=nx_high{job="absent"}&start=0&end=10000&experimental_narthex=true"#,
+            no_values,
+        ),
+    ] {
+        let (status, body) = get(&client, path).await;
+        assert_no_promql(path);
+        assert_eq!(StatusCode::OK, status, "{path}: {body}");
+        assert_eq!(expected, body, "{path}: {body}");
+    }
+
+    for (path, expected) in [
+        (
+            "/v1/prometheus/api/v1/label/pod/values?match[]=nx_empty&start=0&end=10000&experimental_narthex=true",
+            r#"{"status":"success","data":["pod_a"]}"#,
+        ),
+        (
+            "/v1/prometheus/api/v1/label/pod/values?match[]=nx_empty&start=0&end=10000&limit=1&experimental_narthex=true",
+            r#"{"status":"success","data":["pod_a"]}"#,
+        ),
+        (
+            r#"/v1/prometheus/api/v1/label/pod/values?match[]={__name__=~"nx_empty|nx_metric"}&start=0&end=10000&limit=1&experimental_narthex=true"#,
+            r#"{"status":"success","data":["pod_a"]}"#,
+        ),
+        (
+            r#"/v1/prometheus/api/v1/label/pod/values?match[]={__name__=~"nx_empty|nx_metric"}&start=0&end=10000&experimental_narthex=true"#,
+            r#"{"status":"success","data":["pod_a","pod_b"]}"#,
+        ),
+    ] {
+        let (status, body) = get(&client, path).await;
+        assert_no_promql(path);
+        assert_eq!(StatusCode::OK, status, "{path}: {body}");
+        assert_eq!(expected, body, "{path}: {body}");
+    }
+
+    instance.guard.remove_all().await;
+}
+
+pub async fn test_prometheus_narthex_series_discovery(store_type: StorageType) {
+    common_telemetry::init_default_ut_logging();
+    let route = Arc::new(PromRouteObserver::default());
+    let plugins = Plugins::default();
+    plugins.insert::<PromQueryInterceptorRef<servers::error::Error>>(route.clone());
+    let mut instance = tests_integration::standalone::GreptimeDbStandaloneBuilder::new(
+        "prom_narthex_series_discovery",
+    )
+    .with_default_store_type(store_type)
+    .with_plugin(plugins)
+    .build()
+    .await;
+    let client = prom_client(&instance).await;
+
+    prom_write(
+        &client,
+        "/v1/prometheus/write?physical_table=nx_phy&experimental_narthex=true",
+        vec![
+            prom_series(
+                "nx_requests",
+                &[("job", "demo"), ("pod", "pod_a")],
+                1.0,
+                1000,
+            ),
+            prom_series(
+                "nx_requests",
+                &[("job", "demo"), ("pod", "pod_b")],
+                2.0,
+                5000,
+            ),
+            prom_series(
+                "nx_requests",
+                &[("job", "other"), ("pod", "pod_ignored")],
+                3.0,
+                1000,
+            ),
+            prom_series(
+                "nx_errors",
+                &[("job", "demo"), ("zone", "zone_a")],
+                4.0,
+                5000,
+            ),
+            prom_series(
+                "nx_errors",
+                &[("job", "other"), ("zone", "zone_ignored")],
+                5.0,
+                2000,
+            ),
+        ],
+    )
+    .await;
+    let (status, ddl) = get(&client, "/v1/sql?sql=SHOW CREATE TABLE nx_phy").await;
+    assert_eq!(StatusCode::OK, status, "{ddl}");
+    assert!(ddl.contains("sst_format = 'narthex'"), "{ddl}");
+
+    prom_write(
+        &client,
+        "/v1/prometheus/write?physical_table=nx_flat_phy",
+        vec![prom_series(
+            "nx_flat",
+            &[("job", "flat"), ("region", "region_a")],
+            6.0,
+            1000,
+        )],
+    )
+    .await;
+    let (status, ddl) = get(&client, "/v1/sql?sql=SHOW CREATE TABLE nx_flat_phy").await;
+    assert_eq!(StatusCode::OK, status, "{ddl}");
+    assert!(
+        ddl.contains("physical_metric_table = 'true'") && !ddl.contains("narthex"),
+        "{ddl}"
+    );
+
+    for sql in [
+        "CREATE TABLE flat_fields_phy (greptime_timestamp TIMESTAMP TIME INDEX, flat_only DOUBLE) ENGINE=metric WITH ('physical_metric_table' = 'true')",
+        "CREATE TABLE flat_fields (greptime_timestamp TIMESTAMP TIME INDEX, flat_only DOUBLE) ENGINE=metric WITH ('on_physical_table' = 'flat_fields_phy')",
+    ] {
+        let res = execute_sql(&client, sql).await;
+        assert_eq!(StatusCode::OK, res.status(), "{sql}: {}", res.text().await);
+    }
+    let res = execute_sql(&client, "CREATE DATABASE flat_only_schema").await;
+    assert_eq!(StatusCode::OK, res.status(), "{}", res.text().await);
+    prom_write(
+        &client,
+        "/v1/prometheus/write?db=flat_only_schema&physical_table=flat_only_phy",
+        vec![prom_series(
+            "flat_only_metric",
+            &[("job", "flat")],
+            7.0,
+            1000,
+        )],
+    )
+    .await;
+
+    let req_a = label_map(&[
+        ("__name__", "nx_requests"),
+        ("job", "demo"),
+        ("pod", "pod_a"),
+    ]);
+    let req_b = label_map(&[
+        ("__name__", "nx_requests"),
+        ("job", "demo"),
+        ("pod", "pod_b"),
+    ]);
+    let req_other = label_map(&[
+        ("__name__", "nx_requests"),
+        ("job", "other"),
+        ("pod", "pod_ignored"),
+    ]);
+    let err_a = label_map(&[
+        ("__name__", "nx_errors"),
+        ("job", "demo"),
+        ("zone", "zone_a"),
+    ]);
+    let mut all_series = vec![req_a.clone(), req_b.clone(), err_a.clone()];
+    all_series.sort();
+    let mut requests_series = vec![req_a.clone(), req_b.clone(), req_other.clone()];
+    requests_series.sort();
+    let recent = vec![req_a.clone()];
+    let mut later = vec![err_a.clone(), req_b.clone()];
+    later.sort();
+    let no_values = r#"{"status":"success","data":[]}"#;
+    let all_labels = r#"{"status":"success","data":["__name__","job","pod","zone"]}"#;
+    let demo_labels = r#"{"status":"success","data":["__name__","job","pod"]}"#;
+    let all_job_values = r#"{"status":"success","data":["demo","other"]}"#;
+    let demo_requests = vec![req_a.clone(), req_b.clone()];
+    let demo_pods = r#"{"status":"success","data":["pod_a","pod_b"]}"#;
+    let recent_pods = r#"{"status":"success","data":["pod_a"]}"#;
+    let recent_names = r#"{"status":"success","data":["nx_requests"]}"#;
+    let window_names = r#"{"status":"success","data":["nx_errors","nx_requests"]}"#;
+
+    fn prom_data_values(body: &str) -> Vec<String> {
+        let value: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(Some("success"), value["status"].as_str(), "{body}");
+        assert!(value.get("error").is_none(), "{body}");
+        serde_json::from_value::<Vec<String>>(value["data"].clone()).unwrap()
+    }
+
+    fn assert_values_between(body: &str, required: &str, superset: &str, path: &str) {
+        let actual = prom_data_values(body);
+        let required = prom_data_values(required);
+        let superset = prom_data_values(superset);
+        assert!(
+            required.iter().all(|value| actual.contains(value)),
+            "{path}: missing required values: {body}"
+        );
+        assert!(
+            actual.iter().all(|value| superset.contains(value)),
+            "{path}: values outside the window superset: {body}"
+        );
+        let mut sorted = actual.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(
+            sorted, actual,
+            "{path}: unsorted or duplicate values: {body}"
+        );
+    }
+
+    fn assert_rows_between(
+        actual: &[BTreeMap<String, String>],
+        required: &[BTreeMap<String, String>],
+        superset: &[BTreeMap<String, String>],
+        path: &str,
+    ) {
+        assert!(
+            required.iter().all(|row| actual.contains(row)),
+            "{path}: missing required rows: {actual:?}"
+        );
+        assert!(
+            actual.iter().all(|row| superset.contains(row)),
+            "{path}: rows outside the window superset: {actual:?}"
+        );
+    }
+
+    let check_discovery = async |client: &TestClient| {
+        for (path, required, superset) in [
+            (
+                r#"/v1/prometheus/api/v1/series?match[]={job="demo"}&start=0&end=10&experimental_narthex=true"#,
+                &all_series,
+                &all_series,
+            ),
+            (
+                r#"/v1/prometheus/api/v1/series?match[]={job="demo"}&start=0&end=3&experimental_narthex=true"#,
+                &recent,
+                &all_series,
+            ),
+            (
+                r#"/v1/prometheus/api/v1/series?match[]={job="demo"}&end=3&experimental_narthex=true"#,
+                &recent,
+                &all_series,
+            ),
+            (
+                r#"/v1/prometheus/api/v1/series?match[]={job="demo"}&start=3&experimental_narthex=true"#,
+                &later,
+                &all_series,
+            ),
+            (
+                r#"/v1/prometheus/api/v1/series?match[]=nx_requests{job="demo"}&start=0&end=3&experimental_narthex=true"#,
+                &recent,
+                &demo_requests,
+            ),
+        ] {
+            let (status, body) = get(client, path).await;
+            assert_eq!(StatusCode::OK, status, "{path}: {body}");
+            assert_rows_between(&series_of(&body), required, superset, path);
+        }
+        for (path, required, superset) in [
+            (
+                r#"/v1/prometheus/api/v1/labels?match[]={job="demo"}&start=0&end=10&experimental_narthex=true"#,
+                all_labels,
+                all_labels,
+            ),
+            (
+                r#"/v1/prometheus/api/v1/labels?match[]={job="demo"}&start=0&end=3&experimental_narthex=true"#,
+                demo_labels,
+                all_labels,
+            ),
+            (
+                r#"/v1/prometheus/api/v1/labels?match[]={job="demo"}&end=3&experimental_narthex=true"#,
+                demo_labels,
+                all_labels,
+            ),
+            (
+                r#"/v1/prometheus/api/v1/label/job/values?start=0&end=10&experimental_narthex=true"#,
+                all_job_values,
+                all_job_values,
+            ),
+            (
+                r#"/v1/prometheus/api/v1/label/pod/values?match[]={job="demo"}&start=0&end=3&experimental_narthex=true"#,
+                recent_pods,
+                demo_pods,
+            ),
+            (
+                r#"/v1/prometheus/api/v1/label/pod/values?match[]=nx_requests{job="demo"}&start=0&end=3&experimental_narthex=true"#,
+                recent_pods,
+                demo_pods,
+            ),
+            (
+                r#"/v1/prometheus/api/v1/label/__name__/values?match[]={job="demo"}&start=0&end=3&experimental_narthex=true"#,
+                recent_names,
+                window_names,
+            ),
+            (
+                r#"/v1/prometheus/api/v1/label/__name__/values?match[]={job="demo"}&start=0&end=10&experimental_narthex=true"#,
+                window_names,
+                window_names,
+            ),
+            (
+                r#"/v1/prometheus/api/v1/label/__name__/values?match[]={pod="pod_b"}&start=0&end=10&experimental_narthex=true"#,
+                recent_names,
+                recent_names,
+            ),
+        ] {
+            let (status, body) = get(client, path).await;
+            assert_eq!(StatusCode::OK, status, "{path}: {body}");
+            assert_values_between(&body, required, superset, path);
+        }
+        for path in [
+            r#"/v1/prometheus/api/v1/labels?match[]={__name__="nx_requests",__name__!="nx_requests",job="demo"}&start=0&end=10&experimental_narthex=true"#,
+            r#"/v1/prometheus/api/v1/series?match[]={__name__="nx_requests",__name__!="nx_requests",job="demo"}&start=0&end=10&experimental_narthex=true"#,
+        ] {
+            let (status, body) = get(client, path).await;
+            assert_eq!(StatusCode::OK, status, "{path}: {body}");
+            assert_eq!(no_values, body, "{path}: {body}");
+        }
+        assert_eq!(
+            0,
+            route.take_promql_executions(),
+            "Narthex-only metadata requests must not execute PromQL"
+        );
+    };
+
+    route.take_promql_executions();
+    check_discovery(&client).await;
+    flush_table(&client, "nx_requests").await;
+    check_discovery(&client).await;
+
+    validate_data(
+        "narthex sql distinct pod",
+        &client,
+        "SELECT DISTINCT pod FROM nx_requests WHERE job = 'demo' \
+         AND greptime_timestamp >= '1970-01-01T00:00:00Z'::TIMESTAMP(3) \
+         AND greptime_timestamp <= '1970-01-01T00:00:03Z'::TIMESTAMP(3)",
+        r#"[["pod_a"]]"#,
+    )
+    .await;
+
+    // ON special labels only expose authorized Narthex metrics, fields and schemas.
+    for (path, expected) in [
+        (
+            "/v1/prometheus/api/v1/label/__name__/values?experimental_narthex=true",
+            r#"{"status":"success","data":["nx_errors","nx_requests"]}"#,
+        ),
+        (
+            r#"/v1/prometheus/api/v1/label/__name__/values?match[]={__name__=~"nx_.*"}&experimental_narthex=true"#,
+            r#"{"status":"success","data":["nx_errors","nx_requests"]}"#,
+        ),
+        (
+            "/v1/prometheus/api/v1/label/__name__/values?match[]=nx_flat&experimental_narthex=true",
+            no_values,
+        ),
+        (
+            "/v1/prometheus/api/v1/label/__field__/values?experimental_narthex=true",
+            r#"{"status":"success","data":["greptime_value"]}"#,
+        ),
+        (
+            "/v1/prometheus/api/v1/label/__field__/values?match[]=flat_fields&experimental_narthex=true",
+            no_values,
+        ),
+        (
+            "/v1/prometheus/api/v1/label/__database__/values?experimental_narthex=true&start=0&end=10",
+            r#"{"status":"success","data":["public"]}"#,
+        ),
+        (
+            "/v1/prometheus/api/v1/label/__database__/values?match[]=flat_only_metric&experimental_narthex=true&start=0&end=10",
+            no_values,
+        ),
+    ] {
+        let (status, body) = get(&client, path).await;
+        assert_eq!(StatusCode::OK, status, "{path}: {body}");
+        assert_eq!(expected, body, "{path}: {body}");
+    }
+    assert_eq!(
+        0,
+        route.take_promql_executions(),
+        "Narthex special label metadata must not execute PromQL"
+    );
+
+    // Ordinary label matchers filter field and schema enumeration by matching
+    // series within the requested bounds; a missing tag never matches a
+    // non-empty value.
+    for (path, expected) in [
+        (
+            r#"/v1/prometheus/api/v1/label/__field__/values?match[]=nx_requests{x_greptime_database=""}&start=0&end=10&experimental_narthex=true"#,
+            r#"{"status":"success","data":["greptime_value"]}"#,
+        ),
+        (
+            r#"/v1/prometheus/api/v1/label/__field__/values?match[]=nx_requests{x_greptime_database="private"}&start=0&end=10&experimental_narthex=true"#,
+            no_values,
+        ),
+        (
+            r#"/v1/prometheus/api/v1/label/__field__/values?match[]={job="demo"}&start=0&end=10&experimental_narthex=true"#,
+            r#"{"status":"success","data":["greptime_value"]}"#,
+        ),
+        (
+            r#"/v1/prometheus/api/v1/label/__field__/values?match[]={__name__=~"nx_(errors|requests)",job="demo"}&start=0&end=10&experimental_narthex=true"#,
+            r#"{"status":"success","data":["greptime_value"]}"#,
+        ),
+        (
+            r#"/v1/prometheus/api/v1/label/__field__/values?match[]={__schema__="public"}&start=0&end=10&experimental_narthex=true"#,
+            r#"{"status":"success","data":["greptime_value"]}"#,
+        ),
+        (
+            r#"/v1/prometheus/api/v1/label/__field__/values?match[]={__schema__="flat_only_schema"}&start=0&end=10&experimental_narthex=true"#,
+            no_values,
+        ),
+        (
+            r#"/v1/prometheus/api/v1/label/__field__/values?match[]=nx_requests{job="absent"}&start=0&end=10&experimental_narthex=true"#,
+            no_values,
+        ),
+    ] {
+        let (status, body) = get(&client, path).await;
+        assert_eq!(StatusCode::OK, status, "{path}: {body}");
+        assert_eq!(expected, body, "{path}: {body}");
+    }
+    for alias in ["__database__", "__schema__", "x_greptime_database"] {
+        for (selector, bounds, expected) in [
+            (
+                r#"nx_requests{x_greptime_database=""}"#,
+                "start=0&end=10",
+                r#"{"status":"success","data":["public"]}"#,
+            ),
+            (
+                r#"nx_requests{x_greptime_database="private"}"#,
+                "start=0&end=10",
+                no_values,
+            ),
+            (
+                r#"{job="demo"}"#,
+                "start=0&end=10",
+                r#"{"status":"success","data":["public"]}"#,
+            ),
+            (
+                r#"nx_requests{__schema__="public",job="demo"}"#,
+                "start=0&end=10",
+                r#"{"status":"success","data":["public"]}"#,
+            ),
+            (
+                r#"nx_requests{__schema__="public",job="absent"}"#,
+                "start=0&end=10",
+                no_values,
+            ),
+        ] {
+            let path = format!(
+                "/v1/prometheus/api/v1/label/{alias}/values?match[]={selector}&{bounds}&experimental_narthex=true"
+            );
+            let (status, body) = get(&client, &path).await;
+            assert_eq!(StatusCode::OK, status, "{path}: {body}");
+            assert_eq!(expected, body, "{path}: {body}");
+        }
+    }
+    assert_eq!(
+        0,
+        route.take_promql_executions(),
+        "Narthex special label metadata must not execute PromQL"
+    );
+
+    // OFF keeps the original catalog-backed special labels and legacy ordinary
+    // label values, including Flat-only fields and schemas.
+    for (path, expected) in [
+        (
+            "/v1/prometheus/api/v1/label/__name__/values",
+            r#"{"status":"success","data":["flat_fields","nx_errors","nx_flat","nx_requests"]}"#,
+        ),
+        (
+            "/v1/prometheus/api/v1/label/__name__/values?match[]=nx_flat&experimental_narthex=false",
+            r#"{"status":"success","data":["nx_flat"]}"#,
+        ),
+        (
+            "/v1/prometheus/api/v1/label/__field__/values",
+            r#"{"status":"success","data":["flat_only","greptime_value"]}"#,
+        ),
+        (
+            "/v1/prometheus/api/v1/label/__field__/values?match[]=flat_fields&experimental_narthex=false",
+            r#"{"status":"success","data":["flat_only"]}"#,
+        ),
+        (
+            "/v1/prometheus/api/v1/label/__database__/values?match[]=flat_only_metric&start=0&end=10",
+            r#"{"status":"success","data":["flat_only_schema"]}"#,
+        ),
+        (
+            "/v1/prometheus/api/v1/label/__database__/values?match[]=flat_only_metric&start=0&end=10&experimental_narthex=false",
+            r#"{"status":"success","data":["flat_only_schema"]}"#,
+        ),
+        (
+            "/v1/prometheus/api/v1/label/job/values?match[]=nx_flat&start=0&end=10",
+            r#"{"status":"success","data":["flat"]}"#,
+        ),
+        (
+            "/v1/prometheus/api/v1/label/job/values?match[]=nx_flat&start=0&end=10&experimental_narthex=false",
+            r#"{"status":"success","data":["flat"]}"#,
+        ),
+    ] {
+        let (status, body) = get(&client, path).await;
+        assert_eq!(StatusCode::OK, status, "{path}: {body}");
+        assert_eq!(expected, body, "{path}: {body}");
+    }
+    let (status, body) = get(
+        &client,
+        "/v1/prometheus/api/v1/label/job/values?start=0&end=10",
+    )
+    .await;
+    assert_eq!(StatusCode::BAD_REQUEST, status, "{body}");
+    route.take_promql_executions();
+
+    // Rejected physical-table rename leaves metadata ownership on the Narthex
+    // physical table intact.
+    let check_ownership = async |client: &TestClient| {
+        for (path, expected_series) in [
+            (
+                r#"/v1/prometheus/api/v1/series?match[]={job="demo"}&start=1&end=10&experimental_narthex=true"#,
+                &all_series,
+            ),
+            (
+                r#"/v1/prometheus/api/v1/series?match[]=nx_requests&start=1&end=10&experimental_narthex=true"#,
+                &requests_series,
+            ),
+        ] {
+            let (status, body) = get(client, path).await;
+            assert_eq!(StatusCode::OK, status, "{path}: {body}");
+            assert_eq!(expected_series, &series_of(&body), "{path}: {body}");
+        }
+        let (status, body) = get(
+            client,
+            r#"/v1/prometheus/api/v1/label/job/values?match[]=nx_requests&start=1&end=10&experimental_narthex=true"#,
+        )
+        .await;
+        assert_eq!(StatusCode::OK, status, "{body}");
+        assert_eq!(r#"{"status":"success","data":["demo","other"]}"#, body);
+        assert_eq!(
+            0,
+            route.take_promql_executions(),
+            "metadata discovery must not execute PromQL"
+        );
+    };
+
+    route.take_promql_executions();
+    check_ownership(&client).await;
+    let response = execute_sql(&client, "ALTER TABLE nx_phy RENAME nx_phy_renamed").await;
+    let status = response.status();
+    let body = response.text().await;
+    assert!(!status.is_success(), "{status}: {body}");
+    assert!(
+        body.contains("Unsupported operation: rename metric physical table"),
+        "{status}: {body}"
+    );
+    let (status, ddl) = get(&client, "/v1/sql?sql=SHOW CREATE TABLE nx_phy").await;
+    assert_eq!(StatusCode::OK, status, "{ddl}");
+    assert!(ddl.contains("sst_format = 'narthex'"), "{ddl}");
+    route.take_promql_executions();
+    check_ownership(&client).await;
+
+    // Bulk discovery across many Narthex metrics on one physical table.
+    let bulk_names = (0..129)
+        .map(|i| format!("nx_bulk_{i:03}"))
+        .collect::<Vec<_>>();
+    let bulk_series = bulk_names
+        .iter()
+        .map(|name| prom_series(name, &[("job", "demo"), ("pod", "pod_a")], 1.0, 1000))
+        .collect::<Vec<_>>();
+    prom_write(
+        &client,
+        "/v1/prometheus/write?physical_table=nx_phy&experimental_narthex=true",
+        bulk_series,
+    )
+    .await;
+    let mut expected_bulk = bulk_names
+        .iter()
+        .map(|name| {
+            label_map(&[
+                ("__name__", name.as_str()),
+                ("job", "demo"),
+                ("pod", "pod_a"),
+            ])
+        })
+        .collect::<Vec<_>>();
+    expected_bulk.sort();
+
+    // `req_a` has the same labels and stays outside the name regex.
+    let bulk_path = r#"/v1/prometheus/api/v1/series?match[]={__name__=~"nx_bulk_.*",job="demo"}&start=0&end=10000&experimental_narthex=true"#;
+    let (status, body) = get(&client, bulk_path).await;
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(expected_bulk, series_of(&body), "{body}");
+    flush_table(&client, "nx_bulk_000").await;
+    let (status, body) = get(&client, bulk_path).await;
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(expected_bulk, series_of(&body), "{body}");
+    assert_eq!(
+        0,
+        route.take_promql_executions(),
+        "bulk Narthex series discovery must not execute PromQL"
+    );
+
+    instance.guard.remove_all().await;
+}
+
+fn narthex_parts(root: &std::path::Path, extension: &str) -> Vec<std::path::PathBuf> {
+    fn visit(dir: &std::path::Path, extension: &str, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                visit(&path, extension, out);
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some(extension) {
+                out.push(path);
+            }
+        }
+    }
+
+    let mut parts = Vec::new();
+    visit(root, extension, &mut parts);
+    parts.sort();
+    parts
+}
+
+fn hide_narthex_parts(
+    parts: &[std::path::PathBuf],
+) -> Vec<(std::path::PathBuf, std::path::PathBuf)> {
+    parts
+        .iter()
+        .map(|path| {
+            let extension = path.extension().and_then(|ext| ext.to_str()).unwrap();
+            let hidden = path.with_extension(format!("{extension}.hidden"));
+            std::fs::rename(path, &hidden).unwrap();
+            (path.clone(), hidden)
+        })
+        .collect()
+}
+
+fn restore_narthex_parts(hidden: &[(std::path::PathBuf, std::path::PathBuf)]) {
+    for (path, hidden) in hidden {
+        std::fs::rename(hidden, path).unwrap();
+    }
+}
+
+async fn assert_prom_metadata_error(client: &TestClient, path: &str) {
+    let (status, body) = get(client, path).await;
+    let value: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    assert!(
+        status != StatusCode::OK || value["status"] == "error",
+        "{path}: expected an error, got {status}: {body}"
+    );
+    assert!(
+        value.get("data").is_none() || value["data"].is_null(),
+        "{path}: error must not carry partial data: {body}"
+    );
+}
+
+/// Verifies native Narthex metadata answers from catalog and `.series` files
+/// even when `.samples` are unavailable.
+pub async fn test_prometheus_narthex_metadata_without_samples(store_type: StorageType) {
+    if store_type != StorageType::File {
+        return;
+    }
+    common_telemetry::init_default_ut_logging();
+    let mut instance = tests_integration::standalone::GreptimeDbStandaloneBuilder::new(
+        "prom_narthex_metadata_without_samples",
+    )
+    .with_default_store_type(StorageType::File)
+    .with_mito_config(mito2::config::MitoConfig {
+        experimental_series_index_maintenance_interval: Duration::from_secs(3600),
+        min_compaction_interval: Duration::from_secs(3600),
+        schedule_compaction_after_edit: false,
+        ..Default::default()
+    })
+    .build()
+    .await;
+    let client = prom_client(&instance).await;
+    // The test hides one series index, so every metric must share a region.
+    let response = execute_sql(
+        &client,
+        "CREATE TABLE nx_phy (greptime_timestamp TIMESTAMP TIME INDEX, greptime_value DOUBLE) \
+         ENGINE=metric WITH (physical_metric_table='true', sst_format='narthex', metric_table_partitions='1')",
+    )
+    .await;
+    assert!(response.status().is_success(), "{}", response.text().await);
+
+    prom_write(
+        &client,
+        "/v1/prometheus/write?physical_table=nx_phy&experimental_narthex=true",
+        vec![
+            prom_series(
+                "nx_requests",
+                &[("job", "demo"), ("pod", "pod_a")],
+                1.0,
+                1000,
+            ),
+            prom_series(
+                "nx_requests",
+                &[("job", "demo"), ("pod", "pod_b")],
+                2.0,
+                2500,
+            ),
+            prom_series(
+                "nx_errors",
+                &[("job", "demo"), ("zone", "zone_a")],
+                3.0,
+                2000,
+            ),
+            prom_series("nx_zero", &[], 4.0, 2500),
+        ],
+    )
+    .await;
+    let (status, ddl) = get(&client, "/v1/sql?sql=SHOW CREATE TABLE nx_phy").await;
+    assert_eq!(StatusCode::OK, status, "{ddl}");
+    assert!(ddl.contains("sst_format = 'narthex'"), "{ddl}");
+    flush_table(&client, "nx_requests").await;
+
+    prom_write(
+        &client,
+        "/v1/prometheus/write?physical_table=nx_phy&experimental_narthex=true",
+        vec![
+            prom_series(
+                "nx_requests",
+                &[("job", "demo"), ("pod", "pod_c")],
+                5.0,
+                5000,
+            ),
+            prom_series(
+                "nx_errors",
+                &[("job", "other"), ("zone", "zone_b")],
+                6.0,
+                6000,
+            ),
+        ],
+    )
+    .await;
+    flush_table(&client, "nx_requests").await;
+
+    let data_root = std::path::Path::new(&instance.opts.storage.data_home).join("data");
+    let samples = narthex_parts(&data_root, "samples");
+    let series_indexes = narthex_parts(&data_root, "series");
+    assert!(
+        !samples.is_empty(),
+        "expected flushed samples under {data_root:?}"
+    );
+    assert!(
+        series_indexes.len() >= 2,
+        "expected a series index per flush under {data_root:?}: {series_indexes:?}"
+    );
+
+    // An essential unreadable index fails metadata requests instead of
+    // falling back to samples or returning the readable half.
+    let hidden_series = hide_narthex_parts(&series_indexes[..1]);
+    for path in [
+        r#"/v1/prometheus/api/v1/labels?match[]={job="demo"}&start=0&end=10&experimental_narthex=true"#,
+        r#"/v1/prometheus/api/v1/series?match[]={job="demo"}&start=0&end=10&experimental_narthex=true"#,
+        r#"/v1/prometheus/api/v1/label/job/values?start=0&end=10&experimental_narthex=true"#,
+        r#"/v1/prometheus/api/v1/label/pod/values?match[]={job="demo"}&start=0&end=10&experimental_narthex=true"#,
+        r#"/v1/prometheus/api/v1/label/__name__/values?match[]={job="demo"}&start=0&end=10&experimental_narthex=true"#,
+    ] {
+        assert_prom_metadata_error(&client, path).await;
+    }
+    restore_narthex_parts(&hidden_series);
+
+    let req_a = label_map(&[
+        ("__name__", "nx_requests"),
+        ("job", "demo"),
+        ("pod", "pod_a"),
+    ]);
+    let req_b = label_map(&[
+        ("__name__", "nx_requests"),
+        ("job", "demo"),
+        ("pod", "pod_b"),
+    ]);
+    let req_c = label_map(&[
+        ("__name__", "nx_requests"),
+        ("job", "demo"),
+        ("pod", "pod_c"),
+    ]);
+    let err_a = label_map(&[
+        ("__name__", "nx_errors"),
+        ("job", "demo"),
+        ("zone", "zone_a"),
+    ]);
+    let err_other = label_map(&[
+        ("__name__", "nx_errors"),
+        ("job", "other"),
+        ("zone", "zone_b"),
+    ]);
+    let zero = label_map(&[("__name__", "nx_zero")]);
+    let mut all_demo = vec![req_a.clone(), req_b.clone(), req_c.clone(), err_a.clone()];
+    all_demo.sort();
+
+    let hidden_samples = hide_narthex_parts(&samples);
+
+    let (status, body) = get(
+        &client,
+        r#"/v1/prometheus/api/v1/series?match[]={job="demo"}&start=0&end=10&experimental_narthex=true"#,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(all_demo, series_of(&body), "{body}");
+
+    let (status, body) = get(
+        &client,
+        r#"/v1/prometheus/api/v1/series?match[]={job="other"}&start=0&end=10&experimental_narthex=true"#,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(vec![err_other], series_of(&body), "{body}");
+
+    let (status, body) = get(
+        &client,
+        r#"/v1/prometheus/api/v1/series?match[]={job="demo"}&start=0&end=2&experimental_narthex=true"#,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, status, "{body}");
+    let narrowed = series_of(&body);
+    assert!(narrowed.contains(&req_a), "{body}");
+    assert!(narrowed.contains(&err_a), "{body}");
+    assert!(
+        narrowed
+            .iter()
+            .all(|labels| labels.get("job").map(String::as_str) == Some("demo")),
+        "{body}"
+    );
+
+    let (status, body) = get(
+        &client,
+        r#"/v1/prometheus/api/v1/series?match[]=nx_zero&start=0&end=10&experimental_narthex=true"#,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(vec![zero], series_of(&body), "{body}");
+
+    for (path, expected) in [
+        (
+            "/v1/prometheus/api/v1/labels?experimental_narthex=true",
+            r#"{"status":"success","data":["__name__","job","pod","zone"]}"#,
+        ),
+        (
+            r#"/v1/prometheus/api/v1/labels?match[]={job="demo"}&start=0&end=10&experimental_narthex=true"#,
+            r#"{"status":"success","data":["__name__","job","pod","zone"]}"#,
+        ),
+        (
+            r#"/v1/prometheus/api/v1/labels?match[]=nx_zero&start=0&end=10&experimental_narthex=true"#,
+            r#"{"status":"success","data":["__name__"]}"#,
+        ),
+        (
+            r#"/v1/prometheus/api/v1/label/job/values?start=0&end=10&experimental_narthex=true"#,
+            r#"{"status":"success","data":["demo","other"]}"#,
+        ),
+        (
+            r#"/v1/prometheus/api/v1/label/pod/values?match[]={job="demo"}&start=0&end=10&experimental_narthex=true"#,
+            r#"{"status":"success","data":["pod_a","pod_b","pod_c"]}"#,
+        ),
+        (
+            r#"/v1/prometheus/api/v1/label/__name__/values?match[]={job="demo"}&start=0&end=10&experimental_narthex=true"#,
+            r#"{"status":"success","data":["nx_errors","nx_requests"]}"#,
+        ),
+        (
+            r#"/v1/prometheus/api/v1/label/__name__/values?match[]={job="other"}&start=0&end=10&experimental_narthex=true"#,
+            r#"{"status":"success","data":["nx_errors"]}"#,
+        ),
+        (
+            "/v1/prometheus/api/v1/label/__name__/values?experimental_narthex=true",
+            r#"{"status":"success","data":["nx_errors","nx_requests","nx_zero"]}"#,
+        ),
+    ] {
+        let (status, body) = get(&client, path).await;
+        assert_eq!(StatusCode::OK, status, "{path}: {body}");
+        assert_eq!(expected, body, "{path}: {body}");
+    }
+
+    // Metadata combining live `.series` rows with newly written memtable-only
+    // distinct series must keep exact tag and table-ID filters.
+    prom_write(
+        &client,
+        "/v1/prometheus/write?physical_table=nx_phy&experimental_narthex=true",
+        vec![
+            prom_series("nx_mem", &[("job", "demo"), ("pod", "pod_a")], 7.0, 8000),
+            prom_series(
+                "nx_requests",
+                &[("job", "demo"), ("pod", "pod_mem")],
+                8.0,
+                8000,
+            ),
+            prom_series(
+                "nx_errors",
+                &[("job", "mem"), ("zone", "zone_mem")],
+                9.0,
+                8000,
+            ),
+        ],
+    )
+    .await;
+
+    let mem_a = label_map(&[("__name__", "nx_mem"), ("job", "demo"), ("pod", "pod_a")]);
+    let req_mem = label_map(&[
+        ("__name__", "nx_requests"),
+        ("job", "demo"),
+        ("pod", "pod_mem"),
+    ]);
+    let err_mem = label_map(&[
+        ("__name__", "nx_errors"),
+        ("job", "mem"),
+        ("zone", "zone_mem"),
+    ]);
+    let mut mixed_demo = all_demo.clone();
+    mixed_demo.extend([mem_a.clone(), req_mem.clone()]);
+    mixed_demo.sort();
+
+    let (status, body) = get(
+        &client,
+        r#"/v1/prometheus/api/v1/series?match[]={job="demo"}&start=0&end=10&experimental_narthex=true"#,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(mixed_demo, series_of(&body), "{body}");
+
+    let (status, body) = get(
+        &client,
+        r#"/v1/prometheus/api/v1/series?match[]={job="demo"}&start=0&end=2&experimental_narthex=true"#,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, status, "{body}");
+    let mixed_narrowed = series_of(&body);
+    assert!(mixed_narrowed.contains(&req_a), "{body}");
+    assert!(mixed_narrowed.contains(&err_a), "{body}");
+    assert!(
+        mixed_narrowed
+            .iter()
+            .all(|labels| labels.get("job").map(String::as_str) == Some("demo")),
+        "{body}"
+    );
+
+    for (path, expected_series) in [
+        (
+            r#"/v1/prometheus/api/v1/series?match[]={pod="pod_mem"}&start=0&end=10&experimental_narthex=true"#,
+            vec![req_mem.clone()],
+        ),
+        (
+            r#"/v1/prometheus/api/v1/series?match[]={job="mem"}&start=0&end=10&experimental_narthex=true"#,
+            vec![err_mem.clone()],
+        ),
+        (
+            r#"/v1/prometheus/api/v1/series?match[]=nx_requests{job="demo",pod="pod_a"}&start=0&end=10&experimental_narthex=true"#,
+            vec![req_a.clone()],
+        ),
+        (
+            r#"/v1/prometheus/api/v1/series?match[]=nx_mem{job="demo",pod="pod_a"}&start=0&end=10&experimental_narthex=true"#,
+            vec![mem_a.clone()],
+        ),
+    ] {
+        let (status, body) = get(&client, path).await;
+        assert_eq!(StatusCode::OK, status, "{path}: {body}");
+        assert_eq!(expected_series, series_of(&body), "{path}: {body}");
+    }
+
+    for (path, expected) in [
+        (
+            r#"/v1/prometheus/api/v1/labels?match[]={job="demo"}&start=0&end=10&experimental_narthex=true"#,
+            r#"{"status":"success","data":["__name__","job","pod","zone"]}"#,
+        ),
+        (
+            r#"/v1/prometheus/api/v1/label/job/values?start=0&end=10&experimental_narthex=true"#,
+            r#"{"status":"success","data":["demo","mem","other"]}"#,
+        ),
+        (
+            r#"/v1/prometheus/api/v1/label/pod/values?match[]={job="demo"}&start=0&end=10&experimental_narthex=true"#,
+            r#"{"status":"success","data":["pod_a","pod_b","pod_c","pod_mem"]}"#,
+        ),
+        (
+            r#"/v1/prometheus/api/v1/label/zone/values?match[]={job="mem"}&start=0&end=10&experimental_narthex=true"#,
+            r#"{"status":"success","data":["zone_mem"]}"#,
+        ),
+        (
+            r#"/v1/prometheus/api/v1/label/__name__/values?match[]={pod="pod_mem"}&start=0&end=10&experimental_narthex=true"#,
+            r#"{"status":"success","data":["nx_requests"]}"#,
+        ),
+        (
+            r#"/v1/prometheus/api/v1/label/__name__/values?match[]={job="mem"}&start=0&end=10&experimental_narthex=true"#,
+            r#"{"status":"success","data":["nx_errors"]}"#,
+        ),
+        (
+            r#"/v1/prometheus/api/v1/series?match[]={job="mem",pod="pod_mem"}&start=0&end=10&experimental_narthex=true"#,
+            r#"{"status":"success","data":[]}"#,
+        ),
+        (
+            r#"/v1/prometheus/api/v1/series?match[]=nx_mem{job="mem"}&start=0&end=10&experimental_narthex=true"#,
+            r#"{"status":"success","data":[]}"#,
+        ),
+        (
+            r#"/v1/prometheus/api/v1/series?match[]=nx_requests{job="mem"}&start=0&end=10&experimental_narthex=true"#,
+            r#"{"status":"success","data":[]}"#,
+        ),
+    ] {
+        let (status, body) = get(&client, path).await;
+        assert_eq!(StatusCode::OK, status, "{path}: {body}");
+        assert_eq!(expected, body, "{path}: {body}");
+    }
+
+    let res = execute_sql(&client, "SELECT greptime_value FROM nx_requests").await;
+    let status = res.status();
+    let body = res.text().await;
+    assert!(
+        status != StatusCode::OK || body.contains("\"error\""),
+        "SQL reads must still require samples: {status}: {body}"
+    );
+    let res = client
+        .get("/v1/prometheus/api/v1/query?query=nx_requests&time=2&experimental_narthex=true")
+        .send()
+        .await;
+    let status = res.status();
+    let body = res.text().await;
+    let value: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    assert!(
+        status != StatusCode::OK || value["status"] == "error",
+        "PromQL reads must still require samples: {status}: {body}"
+    );
+
+    restore_narthex_parts(&hidden_samples);
+    instance.guard.remove_all().await;
+}
+
+async fn setup_narthex_partitioned_metadata(instance: &Instance, client: &TestClient) {
+    tests_integration::test_util::create_legacy_narthex_table(
+        instance,
+        "CREATE TABLE nx_part_phy (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, \
+         job STRING, pod STRING, greptime_value DOUBLE, PRIMARY KEY(host, job, pod)) \
+         PARTITION ON COLUMNS (host) (host < 'm', host >= 'm') ENGINE=metric \
+         WITH ('physical_metric_table'='true', 'sst_format'='narthex')",
+        session::context::QueryContext::arc(),
+    )
+    .await;
+    let (status, ddl) = get(client, "/v1/sql?sql=SHOW CREATE TABLE nx_part_phy").await;
+    assert_eq!(StatusCode::OK, status, "{ddl}");
+    assert!(
+        ddl.contains("sst_format = 'narthex'") && ddl.contains("PARTITION ON COLUMNS"),
+        "{ddl}"
+    );
+
+    prom_write(
+        client,
+        "/v1/prometheus/write?physical_table=nx_part_phy&experimental_narthex=true",
+        vec![
+            prom_series(
+                "nx_part_requests",
+                &[("host", "a"), ("job", "demo"), ("pod", "pod_a")],
+                1.0,
+                1000,
+            ),
+            prom_series(
+                "nx_part_requests",
+                &[("host", "z"), ("job", "demo"), ("pod", "pod_b")],
+                2.0,
+                2000,
+            ),
+            prom_series(
+                "nx_part_errors",
+                &[("host", "a"), ("job", "other"), ("pod", "pod_c")],
+                3.0,
+                1000,
+            ),
+        ],
+    )
+    .await;
+}
+
+async fn check_narthex_partitioned_metadata(client: &TestClient) {
+    let req_a = label_map(&[
+        ("__name__", "nx_part_requests"),
+        ("host", "a"),
+        ("job", "demo"),
+        ("pod", "pod_a"),
+    ]);
+    let req_b = label_map(&[
+        ("__name__", "nx_part_requests"),
+        ("host", "z"),
+        ("job", "demo"),
+        ("pod", "pod_b"),
+    ]);
+    let err_a = label_map(&[
+        ("__name__", "nx_part_errors"),
+        ("host", "a"),
+        ("job", "other"),
+        ("pod", "pod_c"),
+    ]);
+    let mut demo = vec![req_a, req_b.clone()];
+    demo.sort();
+
+    let (status, body) = get(
+        client,
+        r#"/v1/prometheus/api/v1/series?match[]={job="demo"}&start=0&end=10000&experimental_narthex=true"#,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(demo, series_of(&body), "{body}");
+
+    let (status, body) = get(
+        client,
+        r#"/v1/prometheus/api/v1/series?match[]=nx_part_requests{pod="pod_b"}&start=0&end=10000&experimental_narthex=true"#,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(vec![req_b], series_of(&body), "{body}");
+
+    let (status, body) = get(
+        client,
+        r#"/v1/prometheus/api/v1/series?match[]={job="other"}&start=0&end=10000&experimental_narthex=true"#,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(vec![err_a], series_of(&body), "{body}");
+
+    let (status, body) = get(
+        client,
+        r#"/v1/prometheus/api/v1/labels?match[]={job="demo"}&start=0&end=10000&experimental_narthex=true"#,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(
+        r#"{"status":"success","data":["__name__","host","job","pod"]}"#, body,
+        "{body}"
+    );
+
+    let (status, body) = get(
+        client,
+        r#"/v1/prometheus/api/v1/label/pod/values?match[]=nx_part_requests&start=0&end=10000&experimental_narthex=true"#,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(
+        r#"{"status":"success","data":["pod_a","pod_b"]}"#, body,
+        "{body}"
+    );
+}
+
+pub async fn test_prometheus_narthex_partitioned_metadata(store_type: StorageType) {
+    common_telemetry::init_default_ut_logging();
+    let mut instance = tests_integration::standalone::GreptimeDbStandaloneBuilder::new(
+        "prom_narthex_partitioned_metadata",
+    )
+    .with_default_store_type(store_type)
+    .build()
+    .await;
+    let client = prom_client(&instance).await;
+
+    setup_narthex_partitioned_metadata(instance.fe_instance(), &client).await;
+    check_narthex_partitioned_metadata(&client).await;
+    flush_table(&client, "nx_part_phy").await;
+    check_narthex_partitioned_metadata(&client).await;
+    instance.guard.remove_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_prometheus_narthex_partitioned_metadata_cluster() {
+    common_telemetry::init_default_ut_logging();
+    let mut instance = MockInstanceImpl::Distributed(
+        tests_integration::cluster::GreptimeDbClusterBuilder::new(
+            "prom_narthex_partitioned_metadata_cluster",
+        )
+        .await
+        .with_datanodes(2)
+        .with_real_datanode_grpc_addr(true)
+        .with_frontend_real_datanode_grpc(true)
+        .build(false)
+        .await,
+    );
+    let server = build_test_prom_server(instance.frontend(), false, None).build();
+    let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
+
+    setup_narthex_partitioned_metadata(&instance.frontend(), &client).await;
+    check_narthex_partitioned_metadata(&client).await;
+    flush_table(&client, "nx_part_phy").await;
+
+    {
+        let MockInstanceImpl::Distributed(cluster) = &instance else {
+            unreachable!();
+        };
+        let data_roots = cluster
+            .datanode_options
+            .iter()
+            .map(|opts| std::path::Path::new(&opts.storage.data_home).join("data"))
+            .collect::<Vec<_>>();
+        assert_eq!(2, data_roots.len(), "{data_roots:?}");
+        assert_ne!(data_roots[0], data_roots[1], "{data_roots:?}");
+        let samples = data_roots
+            .iter()
+            .map(|root| {
+                let series = narthex_parts(root, "series");
+                let samples = narthex_parts(root, "samples");
+                assert!(
+                    !series.is_empty(),
+                    "{root:?} has no .series files: {series:?}"
+                );
+                assert!(
+                    !samples.is_empty(),
+                    "{root:?} has no .samples files: {samples:?}"
+                );
+                samples
+            })
+            .collect::<Vec<_>>();
+
+        let datanode_ids = cluster
+            .datanode_options
+            .iter()
+            .map(|opts| opts.node_id.unwrap())
+            .collect::<Vec<_>>();
+        let requests = |datanode_id| {
+            cluster
+                .datanode_rpc_stats(datanode_id)
+                .expect("real datanode grpc stats")
+                .requests()
+        };
+        let before = datanode_ids
+            .iter()
+            .map(|datanode_id| requests(*datanode_id))
+            .collect::<Vec<_>>();
+
+        let hidden_samples = samples
+            .into_iter()
+            .map(|samples| hide_narthex_parts(&samples))
+            .collect::<Vec<_>>();
+        check_narthex_partitioned_metadata(&client).await;
+        for hidden in &hidden_samples {
+            restore_narthex_parts(hidden);
+        }
+
+        for (datanode_id, before) in datanode_ids.iter().zip(before) {
+            let after = requests(*datanode_id);
+            assert!(
+                after > before,
+                "datanode {datanode_id} served no metadata DoGet with samples hidden: before {before}, after {after}"
+            );
+        }
+    }
+
+    instance.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_prometheus_name_regex_permission_filtering() {
+    common_telemetry::init_default_ut_logging();
+
+    struct DenyNarthexMetric;
+    impl auth::PermissionChecker for DenyNarthexMetric {
+        fn check_permission(
+            &self,
+            _: auth::UserInfoRef,
+            req: auth::PermissionReq,
+        ) -> auth::error::Result<auth::PermissionResp> {
+            let denied = matches!(
+                req,
+                auth::PermissionReq::SchemaRead { schema, .. } if schema == "denied_schema"
+            );
+            Ok(if denied {
+                auth::PermissionResp::Reject
+            } else {
+                auth::PermissionResp::Allow
+            })
+        }
+
+        fn uses_table_targets(&self) -> bool {
+            true
+        }
+
+        fn check_permission_with_table_targets(
+            &self,
+            _: auth::UserInfoRef,
+            req: auth::PermissionReq,
+            targets: auth::PermissionTableTargets,
+            _: Option<&str>,
+        ) -> auth::error::Result<auth::PermissionResp> {
+            let denied = matches!(
+                req,
+                auth::PermissionReq::Action(action) if action == auth::PROMQL_QUERY
+            ) && match targets {
+                auth::PermissionTableTargets::Unresolved => true,
+                auth::PermissionTableTargets::Resolved(ref targets) => {
+                    targets.iter().any(|target| {
+                        target.table == "nx_requests" || target.table == "nx_denied_hist"
+                    })
+                }
+            };
+            Ok(if denied {
+                auth::PermissionResp::Reject
+            } else {
+                auth::PermissionResp::Allow
+            })
+        }
+    }
+
+    let plugins = Plugins::default();
+    plugins.insert::<auth::PermissionCheckerRef>(Arc::new(DenyNarthexMetric));
+    let mut instance = tests_integration::standalone::GreptimeDbStandaloneBuilder::new(
+        "prom_name_regex_permission",
+    )
+    .with_default_store_type(StorageType::File)
+    .with_plugin(plugins)
+    .build()
+    .await;
+    let client = prom_client(&instance).await;
+
+    prom_write(
+        &client,
+        "/v1/prometheus/write?physical_table=nx_phy&experimental_narthex=true",
+        vec![prom_series(
+            "nx_requests",
+            &[("job", "demo"), ("pod", "pod_a")],
+            1.0,
+            1000,
+        )],
+    )
+    .await;
+    prom_write(
+        &client,
+        "/v1/prometheus/write?physical_table=nx_flat_phy",
+        vec![prom_series(
+            "nx_flat",
+            &[("job", "flat"), ("region", "region_a")],
+            2.0,
+            1000,
+        )],
+    )
+    .await;
+    for (table, narthex) in [("nx_phy", true), ("nx_flat_phy", false)] {
+        let (status, ddl) = get(&client, &format!("/v1/sql?sql=SHOW CREATE TABLE {table}")).await;
+        assert_eq!(StatusCode::OK, status, "{ddl}");
+        assert_eq!(narthex, ddl.contains("sst_format = 'narthex'"), "{ddl}");
+    }
+
+    validate_data(
+        "name regex permission rows",
+        &client,
+        "SELECT COUNT(*) FROM nx_requests",
+        "[[1]]",
+    )
+    .await;
+
+    let endpoints = [
+        ("labels", "/v1/prometheus/api/v1/labels"),
+        ("series", "/v1/prometheus/api/v1/series"),
+        ("label values", "/v1/prometheus/api/v1/label/job/values"),
+    ];
+    let combined_regex = r#"{__name__=~"^(nx_requests|nx_flat)$"}"#;
+    let denied_regex = r#"{__name__=~"^nx_requests$"}"#;
+    let no_values = json!({"status": "success", "data": []});
+
+    for (endpoint, path) in endpoints {
+        let (status, body) = get(
+            &client,
+            &format!("{path}?match[]={combined_regex}&start=1&end=10&experimental_narthex=true"),
+        )
+        .await;
+        assert_eq!(StatusCode::OK, status, "{endpoint}: {body}");
+        assert_eq!(
+            no_values,
+            serde_json::from_str::<Value>(&body).unwrap(),
+            "{endpoint}: {body}"
+        );
+        let (status, body) = get(
+            &client,
+            &format!("{path}?match[]=nx_flat&start=1&end=10&experimental_narthex=true"),
+        )
+        .await;
+        assert_eq!(StatusCode::OK, status, "{endpoint}: {body}");
+        assert_eq!(
+            no_values,
+            serde_json::from_str::<Value>(&body).unwrap(),
+            "{endpoint}: {body}"
+        );
+        let (status, body) = get(
+            &client,
+            &format!("{path}?match[]={denied_regex}&start=1&end=10&experimental_narthex=true"),
+        )
+        .await;
+        assert_eq!(StatusCode::OK, status, "{endpoint}: {body}");
+        assert_eq!(
+            no_values,
+            serde_json::from_str::<Value>(&body).unwrap(),
+            "{endpoint}: {body}"
+        );
+        let (status, body) = get(
+            &client,
+            &format!("{path}?match[]=nx_requests&start=1&end=10&experimental_narthex=true"),
+        )
+        .await;
+        assert_eq!(StatusCode::FORBIDDEN, status, "{endpoint}: {body}");
+    }
+
+    for flag in ["", "&experimental_narthex=false"] {
+        for (endpoint, path) in endpoints {
+            let (status, body) = get(
+                &client,
+                &format!("{path}?match[]=nx_flat&start=1&end=10{flag}"),
+            )
+            .await;
+            assert_eq!(StatusCode::OK, status, "{endpoint}: {body}");
+            let expected = match endpoint {
+                "labels" => json!({"status": "success", "data": ["__name__", "job", "region"]}),
+                "series" => json!({
+                    "status": "success",
+                    "data": [{"__name__": "nx_flat", "job": "flat", "region": "region_a"}],
+                }),
+                "label values" => json!({"status": "success", "data": ["flat"]}),
+                _ => unreachable!(),
+            };
+            assert_eq!(
+                expected,
+                serde_json::from_str::<Value>(&body).unwrap(),
+                "{endpoint}: {body}"
+            );
+        }
+    }
+
+    // Authorization sees the named target before a contradictory matcher can
+    // collapse it to an empty result.
+    for path in [
+        "/v1/prometheus/api/v1/labels",
+        "/v1/prometheus/api/v1/series",
+    ] {
+        let (status, body) = get(
+            &client,
+            &format!(
+                r#"{path}?match[]={{__name__="nx_requests",__name__!="nx_requests",job="demo"}}&start=1&end=10&experimental_narthex=true"#
+            ),
+        )
+        .await;
+        assert_eq!(StatusCode::FORBIDDEN, status, "{path}: {body}");
+    }
+
+    prom_write(
+        &client,
+        "/v1/prometheus/write?physical_table=nx_phy&experimental_narthex=true",
+        vec![
+            prom_series(
+                "nx_errors",
+                &[("job", "demo"), ("zone", "zone_a")],
+                3.0,
+                2000,
+            ),
+            prom_series(
+                "nx_latency",
+                &[("job", "demo"), ("region", "region_a")],
+                4.0,
+                3000,
+            ),
+        ],
+    )
+    .await;
+
+    let res = execute_sql(&client, "CREATE DATABASE denied_schema").await;
+    assert_eq!(StatusCode::OK, res.status(), "{}", res.text().await);
+    prom_write(
+        &client,
+        "/v1/prometheus/write?db=denied_schema&physical_table=denied_phy&experimental_narthex=true",
+        vec![prom_series("nx_hidden", &[("job", "hidden")], 5.0, 1000)],
+    )
+    .await;
+
+    let mut permitted_series = vec![
+        label_map(&[
+            ("__name__", "nx_errors"),
+            ("job", "demo"),
+            ("zone", "zone_a"),
+        ]),
+        label_map(&[
+            ("__name__", "nx_latency"),
+            ("job", "demo"),
+            ("region", "region_a"),
+        ]),
+    ];
+    permitted_series.sort();
+
+    // `x_greptime_database` is an ordinary label matcher in PromQL, not a
+    // schema selector: it reads the missing empty value and never routes to a
+    // schema.
+    let (status, body) = get(
+        &client,
+        r#"/v1/prometheus/api/v1/series?match[]={job="demo",x_greptime_database="public"}&start=1&end=10&experimental_narthex=true"#,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(
+        no_values,
+        serde_json::from_str::<Value>(&body).unwrap(),
+        "{body}"
+    );
+    let (status, body) = get(
+        &client,
+        r#"/v1/prometheus/api/v1/series?match[]={job="demo",x_greptime_database=""}&start=1&end=10&experimental_narthex=true"#,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(permitted_series, series_of(&body), "{body}");
+
+    // SchemaRead denial blocks explicit selectors even though table action on
+    // the metric is permitted; discovery on the denied schema is dropped rather
+    // than resolved against the current schema.
+    for alias in ["__schema__", "__database__"] {
+        for (endpoint, path) in endpoints {
+            let (status, body) = get(
+                &client,
+                &format!(
+                    r#"{path}?match[]=nx_hidden{{{alias}="denied_schema"}}&start=1&end=10&experimental_narthex=true"#
+                ),
+            )
+            .await;
+            assert_eq!(StatusCode::FORBIDDEN, status, "{endpoint} {alias}: {body}");
+        }
+    }
+    for (endpoint, path) in endpoints {
+        let (status, body) = get(
+            &client,
+            &format!(
+                r#"{path}?match[]=nx_hidden{{x_greptime_database="denied_schema"}}&start=1&end=10&experimental_narthex=true"#
+            ),
+        )
+        .await;
+        assert_eq!(StatusCode::OK, status, "{endpoint}: {body}");
+        assert_eq!(
+            no_values,
+            serde_json::from_str::<Value>(&body).unwrap(),
+            "{endpoint}: {body}"
+        );
+    }
+    for alias in ["__schema__", "__database__", "x_greptime_database"] {
+        let (status, body) = get(
+            &client,
+            &format!(
+                r#"/v1/prometheus/api/v1/series?match[]={{{alias}="denied_schema",job=~"demo|hidden"}}&start=1&end=10&experimental_narthex=true"#
+            ),
+        )
+        .await;
+        assert_eq!(StatusCode::OK, status, "{alias}: {body}");
+        assert_eq!(
+            no_values,
+            serde_json::from_str::<Value>(&body).unwrap(),
+            "{alias}: {body}"
+        );
+    }
+    for alias in ["__database__", "__schema__", "x_greptime_database"] {
+        let (status, body) = get(
+            &client,
+            &format!(
+                "/v1/prometheus/api/v1/label/{alias}/values?db=denied_schema&experimental_narthex=true"
+            ),
+        )
+        .await;
+        assert_eq!(StatusCode::OK, status, "{alias}: {body}");
+        assert_eq!(
+            r#"{"status":"success","data":["public"]}"#, body,
+            "{alias}: {body}"
+        );
+    }
+
+    let check_permitted_discovery = async |client: &TestClient| {
+        let (status, body) = get(
+            client,
+            r#"/v1/prometheus/api/v1/series?match[]={job="demo"}&start=1&end=10&experimental_narthex=true"#,
+        )
+        .await;
+        assert_eq!(StatusCode::OK, status, "{body}");
+        assert_eq!(permitted_series, series_of(&body), "{body}");
+
+        let (status, body) = get(
+            client,
+            r#"/v1/prometheus/api/v1/labels?match[]={job="demo"}&start=1&end=10&experimental_narthex=true"#,
+        )
+        .await;
+        assert_eq!(StatusCode::OK, status, "{body}");
+        assert_eq!(
+            json!({"status": "success", "data": ["__name__", "job", "region", "zone"]}),
+            serde_json::from_str::<Value>(&body).unwrap(),
+            "{body}"
+        );
+
+        for (path, expected) in [
+            (
+                r#"/v1/prometheus/api/v1/label/__name__/values?match[]={__name__=~"nx_.*"}&start=1&end=10&experimental_narthex=true"#,
+                json!({"status": "success", "data": ["nx_errors", "nx_latency"]}),
+            ),
+            (
+                r#"/v1/prometheus/api/v1/label/__name__/values?match[]={job="demo"}&start=1&end=10&experimental_narthex=true"#,
+                json!({"status": "success", "data": ["nx_errors", "nx_latency"]}),
+            ),
+            (
+                r#"/v1/prometheus/api/v1/label/__field__/values?experimental_narthex=true"#,
+                json!({"status": "success", "data": ["greptime_value"]}),
+            ),
+            (
+                r#"/v1/prometheus/api/v1/label/__database__/values?experimental_narthex=true&start=1&end=10"#,
+                json!({"status": "success", "data": ["public"]}),
+            ),
+            (
+                r#"/v1/prometheus/api/v1/label/job/values?match[]={job="demo"}&start=1&end=10&experimental_narthex=true"#,
+                json!({"status": "success", "data": ["demo"]}),
+            ),
+            (
+                r#"/v1/prometheus/api/v1/label/pod/values?match[]={job="demo"}&start=1&end=10&experimental_narthex=true"#,
+                json!({"status": "success", "data": []}),
+            ),
+        ] {
+            let (status, body) = get(client, path).await;
+            assert_eq!(StatusCode::OK, status, "{path}: {body}");
+            assert_eq!(
+                expected,
+                serde_json::from_str::<Value>(&body).unwrap(),
+                "{path}: {body}"
+            );
+        }
+
+        for path in [
+            r#"/v1/prometheus/api/v1/labels?match[]={__name__="nx_errors",__name__!="nx_errors",job="demo"}&start=1&end=10&experimental_narthex=true"#,
+            r#"/v1/prometheus/api/v1/series?match[]={__name__="nx_errors",__name__!="nx_errors",job="demo"}&start=1&end=10&experimental_narthex=true"#,
+        ] {
+            let (status, body) = get(client, path).await;
+            assert_eq!(StatusCode::OK, status, "{path}: {body}");
+            assert_eq!(
+                no_values,
+                serde_json::from_str::<Value>(&body).unwrap(),
+                "{path}: {body}"
+            );
+        }
+    };
+
+    check_permitted_discovery(&client).await;
+    flush_table(&client, "nx_requests").await;
+    check_permitted_discovery(&client).await;
+
+    write_companion(
+        &client,
+        "/v1/prometheus/write?physical_table=nx_phy",
+        "nx_duration_hist",
+        None,
+        true,
+    )
+    .await;
+    let path = r#"/v1/prometheus/api/v1/label/__name__/values?match[]={__name__=~"nx_(requests|duration_hist)"}&experimental_narthex=true"#;
+    let (status, body) = get(&client, path).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["data"],
+        json!(["nx_duration_hist"])
+    );
+    write_companion(
+        &client,
+        "/v1/prometheus/write?physical_table=nx_phy",
+        "nx_denied_hist",
+        Some("nx_allowed_float"),
+        true,
+    )
+    .await;
+    for (pattern, name, label, value, hidden, labels) in [
+        (
+            "nx_(requests|duration_hist)",
+            "nx_duration_hist",
+            "bucket",
+            "fast",
+            "pod",
+            json!(["__name__", "bucket", "job"]),
+        ),
+        (
+            "nx_(allowed_float|denied_hist)",
+            "nx_allowed_float",
+            "pod",
+            "west",
+            "bucket",
+            json!(["__name__", "job", "pod"]),
+        ),
+    ] {
+        for (route, expected) in [
+            (
+                "series".to_string(),
+                json!([label_map(&[
+                    ("__name__", name),
+                    ("job", "api"),
+                    (label, value)
+                ])]),
+            ),
+            ("labels".to_string(), labels),
+            (format!("label/{label}/values"), json!([value])),
+            (format!("label/{hidden}/values"), json!([])),
+            ("label/__name__/values".to_string(), json!([name])),
+        ] {
+            let path = format!(
+                r#"/v1/prometheus/api/v1/{route}?match[]={{__name__=~"{pattern}"}}&start=0&end=10&experimental_narthex=true"#
+            );
+            let (status, body) = get(&client, &path).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(
+                serde_json::from_str::<Value>(&body).unwrap()["data"],
+                expected,
+                "{route} {body}"
+            );
+        }
+    }
+    instance.guard.remove_all().await;
+}
+
 /// A Prometheus write interceptor that redirects every remote write to the
 /// `tenant_redirect` schema, like a per-tenant redirection: the incoming
 /// context targets `public` while the destination tables live elsewhere.
@@ -4699,6 +13683,15 @@ impl servers::interceptor::PromStoreProtocolInterceptor for PromSchemaRedirectIn
     fn pre_write(
         &self,
         _write_req: &RowInsertRequests,
+        ctx: QueryContextRef,
+    ) -> servers::error::Result<()> {
+        ctx.set_current_schema("tenant_redirect");
+        Ok(())
+    }
+
+    fn pre_write_exemplars(
+        &self,
+        _exemplars: &operator::insert::ExemplarBatch,
         ctx: QueryContextRef,
     ) -> servers::error::Result<()> {
         ctx.set_current_schema("tenant_redirect");
@@ -5283,6 +14276,129 @@ pub async fn test_prometheus_remote_special_labels(store_type: StorageType) {
         expected,
     )
     .await;
+
+    guard.remove_all().await;
+}
+
+pub async fn test_prometheus_remote_write_with_ttl_hint(store_type: StorageType) {
+    common_telemetry::init_default_ut_logging();
+    let (app, mut guard) =
+        setup_test_prom_app_with_frontend(store_type, "test_prometheus_remote_write_ttl_hint")
+            .await;
+    let client = TestClient::new(app).await;
+
+    // write snappy encoded data with an ingest TTL hint
+    let write_request = WriteRequest {
+        timeseries: vec![TimeSeries {
+            labels: vec![
+                Label {
+                    name: prom_store::METRIC_NAME_LABEL.to_string(),
+                    value: "ttl_hint_metric".to_string(),
+                },
+                Label {
+                    name: "host".to_string(),
+                    value: "host1".to_string(),
+                },
+            ],
+            samples: vec![Sample {
+                value: 1.0f64,
+                timestamp: 1664370459457,
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let serialized_request = write_request.encode_to_vec();
+    let compressed_request =
+        prom_store::snappy_compress(&serialized_request).expect("failed to encode snappy");
+
+    let res = client
+        .post("/v1/prometheus/write")
+        .header("Content-Encoding", "snappy")
+        .header("x-greptime-hints", "ttl=7d")
+        .body(compressed_request)
+        .send()
+        .await;
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+
+    // The hinted ingestion path must be usable end to end.
+    let expected = "[[1664370459457,1.0,\"host1\"]]";
+    validate_data(
+        "test_prometheus_remote_write_ttl_hint_select",
+        &client,
+        "select * from ttl_hint_metric",
+        expected,
+    )
+    .await;
+
+    // The automatically created physical metric table carries the retention TTL hint.
+    let res = client
+        .get("/v1/sql?sql=show create table greptime_physical_table")
+        .send()
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let resp = res.text().await;
+    assert!(
+        resp.contains("ttl = '7d'") || resp.contains("ttl = '7days'"),
+        "expected ttl = '7d' in SHOW CREATE TABLE output for physical table, got: {resp}"
+    );
+
+    // The logical table must not inherit the retention TTL in create_options.
+    let res = client
+        .get("/v1/sql?sql=select create_options from information_schema.tables where table_name = 'ttl_hint_metric'")
+        .send()
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let resp = res.text().await;
+    assert!(
+        !resp.contains("ttl"),
+        "did not expect retention ttl in create_options for logical table, got: {resp}"
+    );
+
+    // When the physical table already exists, the retention hint applies only on creation
+    // and is ignored on subsequent writes, returning 204 without altering physical table TTL.
+    let write_request = WriteRequest {
+        timeseries: vec![TimeSeries {
+            labels: vec![
+                Label {
+                    name: prom_store::METRIC_NAME_LABEL.to_string(),
+                    value: "ttl_hint_metric_again".to_string(),
+                },
+                Label {
+                    name: "host".to_string(),
+                    value: "host2".to_string(),
+                },
+            ],
+            samples: vec![Sample {
+                value: 2.0f64,
+                timestamp: 1664370459458,
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let compressed_request = prom_store::snappy_compress(&write_request.encode_to_vec())
+        .expect("failed to encode snappy");
+    let res = client
+        .post("/v1/prometheus/write")
+        .header("Content-Encoding", "snappy")
+        .header("x-greptime-hints", "ttl=1d")
+        .body(compressed_request)
+        .send()
+        .await;
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+
+    // The physical table's TTL remains unchanged.
+    let res = client
+        .get("/v1/sql?sql=show create table greptime_physical_table")
+        .send()
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let resp = res.text().await;
+    assert!(
+        resp.contains("ttl = '7d'") || resp.contains("ttl = '7days'"),
+        "expected ttl = '7d' in SHOW CREATE TABLE output for physical table to remain unchanged, got: {resp}"
+    );
 
     guard.remove_all().await;
 }
@@ -7169,6 +16285,7 @@ transform:
             // Force named dry-runs to reload and compile the stored definition.
             cache_ttl: Duration::ZERO,
             allow_vrl_host_access,
+            ..Default::default()
         })
         .build()
         .await;
@@ -7210,6 +16327,132 @@ transform:
                 .await;
             assert_eq!(response.status(), StatusCode::OK);
         }
+        instance.guard.remove_all().await;
+    }
+}
+
+pub async fn test_pipeline_ignore_errors_config(storage_type: StorageType) {
+    let pipeline = "transform:\n  - field: value\n    type: int32\n";
+    let data = "{\"value\":1}\ninvalid JSON\n{\"value\":2}\n";
+
+    for ignore_errors in [false, true] {
+        let mut instance = tests_integration::standalone::GreptimeDbStandaloneBuilder::new(
+            "test_pipeline_ignore_errors_config",
+        )
+        .with_default_store_type(storage_type)
+        .with_pipeline_options(pipeline::PipelineOptions {
+            ignore_errors,
+            ..Default::default()
+        })
+        .build()
+        .await;
+        let server = HttpServerBuilder::new(HttpOptions::default())
+            .with_log_ingest_handler(instance.fe_instance().clone(), None, None)
+            .build();
+        let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
+        let response = client
+            .post("/v1/pipelines/ignore_errors")
+            .header("Content-Type", "application/x-yaml")
+            .body(pipeline)
+            .send()
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        for request_override in [None, Some(false), Some(true)] {
+            let effective = request_override.unwrap_or(ignore_errors);
+            let query = request_override
+                .map(|value| format!("&ignore_errors={value}"))
+                .unwrap_or_default();
+            let expected_status = if effective {
+                StatusCode::OK
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+
+            for path in ["/v1/ingest", "/v1/events/logs"] {
+                let response = client
+                    .post(&format!(
+                        "{path}?table=logs&pipeline_name=ignore_errors{query}"
+                    ))
+                    .header("Content-Type", "application/x-ndjson")
+                    .body(data)
+                    .send()
+                    .await;
+                assert_eq!(response.status(), expected_status);
+                if effective {
+                    let body: Value = response.json().await;
+                    assert_eq!(body["output"][0]["affectedrows"], 2);
+                }
+            }
+
+            for (content_type, body) in [
+                ("application/x-ndjson", data.to_string()),
+                (
+                    "application/json",
+                    json!({
+                        "pipeline_name": "ignore_errors",
+                        "data_type": "application/x-ndjson",
+                        "data": data,
+                    })
+                    .to_string(),
+                ),
+                (
+                    "application/json",
+                    json!({
+                        "pipeline": pipeline,
+                        "data_type": "application/x-ndjson",
+                        "data": data,
+                    })
+                    .to_string(),
+                ),
+            ] {
+                let response = client
+                    .post(&format!(
+                        "/v1/pipelines/_dryrun?pipeline_name=ignore_errors{query}"
+                    ))
+                    .header("Content-Type", content_type)
+                    .body(body)
+                    .send()
+                    .await;
+                assert_eq!(response.status(), expected_status);
+                if effective {
+                    let body: Value = response.json().await;
+                    assert_eq!(body[0]["rows"].as_array().unwrap().len(), 2);
+                }
+            }
+
+            let response = client
+                .post(&format!(
+                    "/v1/ingest?table=timestamps&pipeline_name=greptime_identity\
+                     &custom_time_index=ts;epoch;s{query}"
+                ))
+                .header("Content-Type", "application/json")
+                .body(r#"{"ts":"invalid","value":1}"#)
+                .send()
+                .await;
+            assert_eq!(
+                response.status(),
+                if effective {
+                    StatusCode::OK
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                }
+            );
+            if effective {
+                let body: Value = response.json().await;
+                assert_eq!(body["output"][0]["affectedrows"], 1);
+            }
+        }
+
+        // Parsing tolerance does not enable skipping pipeline execution errors.
+        let response = client
+            .post("/v1/ingest?table=logs&pipeline_name=ignore_errors&ignore_errors=true")
+            .header("Content-Type", "application/json")
+            .body(r#"{"value":"not an integer"}"#)
+            .send()
+            .await;
+        assert!(!response.status().is_success());
+
         instance.guard.remove_all().await;
     }
 }
@@ -8219,6 +17462,45 @@ transform:
             .await;
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
     }
+    {
+        // the dryrun API accepts at most 10 rows
+        let rows = (0..11)
+            .map(|i| {
+                json!({
+                    "id1": "2436",
+                    "id2": "2528",
+                    "logger": "INTERACT.MANAGER",
+                    "type": "I",
+                    "time": "2024-05-25 20:16:37.217",
+                    "log": format!("row {i}")
+                })
+            })
+            .collect::<Vec<_>>();
+        let data = Value::Array(rows).to_string();
+        let expected =
+            json!("Invalid request parameter: dryrun data must not exceed 10 rows, got 11");
+
+        let body = json!({"pipeline_name": "test", "data": data});
+        let res = client
+            .post("/v1/pipelines/_dryrun")
+            .header("Content-Type", "application/json")
+            .body(body.to_string())
+            .send()
+            .await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        let body: Value = res.json().await;
+        assert_eq!(body["error"], expected);
+
+        let res = client
+            .post("/v1/pipelines/_dryrun?pipeline_name=test")
+            .header("Content-Type", "application/json")
+            .body(data)
+            .send()
+            .await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        let body: Value = res.json().await;
+        assert_eq!(body["error"], expected);
+    }
     guard.remove_all().await;
 }
 
@@ -9077,7 +18359,241 @@ pub async fn test_otlp_metrics_new(store_type: StorageType) {
     )
     .await;
 
+    test_otlp_cumulative_histogram_validation(&client, false).await;
+
     guard.remove_all().await;
+}
+
+#[tokio::test]
+async fn test_otlp_cumulative_histogram_with_exemplars() {
+    let instance = tests_integration::standalone::GreptimeDbStandaloneBuilder::new(
+        "cumulative_histogram_exemplars",
+    )
+    .with_default_store_type(StorageType::File)
+    .with_otlp_store_exemplars(true)
+    .build()
+    .await;
+    let http_server = HttpServerBuilder::new(HttpOptions::default())
+        .with_sql_handler(instance.fe_instance().clone())
+        .with_otlp_handler(instance.fe_instance().clone(), true)
+        .with_prometheus_handler(instance.fe_instance().clone())
+        .build();
+    let app = http_server.build(http_server.make_app()).unwrap();
+    let client = TestClient::new(app).await;
+    test_otlp_cumulative_histogram_validation(&client, true).await;
+    let mut guard = instance.guard;
+    guard.remove_all().await;
+}
+
+async fn test_otlp_cumulative_histogram_validation(
+    client: &TestClient,
+    include_valid_exemplar: bool,
+) {
+    use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value};
+    use opentelemetry_proto::tonic::metrics::v1::{
+        self as otel_metrics, AggregationTemporality, Exemplar, HistogramDataPoint, Metric,
+        ResourceMetrics, ScopeMetrics, exemplar, metric,
+    };
+
+    const TS_NANOS: u64 = 1_753_780_559_000_000_000;
+    const TS_SECS: i64 = 1_753_780_559;
+
+    let series_attr = |value: &str| KeyValue {
+        key: "series".to_string(),
+        value: Some(AnyValue {
+            value: Some(any_value::Value::StringValue(value.to_string())),
+        }),
+        ..Default::default()
+    };
+    let exemplar_point = |val: f64| Exemplar {
+        time_unix_nano: TS_NANOS,
+        value: Some(exemplar::Value::AsDouble(val)),
+        ..Default::default()
+    };
+    let cumulative_request =
+        |name: &str, data_points: Vec<HistogramDataPoint>| ExportMetricsServiceRequest {
+            resource_metrics: vec![ResourceMetrics {
+                scope_metrics: vec![ScopeMetrics {
+                    metrics: vec![Metric {
+                        name: name.to_string(),
+                        data: Some(metric::Data::Histogram(otel_metrics::Histogram {
+                            data_points,
+                            aggregation_temporality: AggregationTemporality::Cumulative as i32,
+                        })),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+    let send_otlp_metrics = |req: ExportMetricsServiceRequest| {
+        send_req(
+            client,
+            vec![(
+                HeaderName::from_static("content-type"),
+                HeaderValue::from_static("application/x-protobuf"),
+            )],
+            "/v1/otlp/v1/metrics",
+            req.encode_to_vec(),
+            false,
+        )
+    };
+
+    // All-rejected cases: reported layout mismatch and isolated count-total mismatch.
+    for (name, bad_counts, expected_err) in [
+        ("malformed_cum_len_hist", vec![1, 2], "bucket_counts length"),
+        (
+            "malformed_cum_count_hist",
+            vec![1, 2, 4],
+            "buckets contain 7 observations, declared count is 8",
+        ),
+    ] {
+        let req = cumulative_request(
+            name,
+            vec![HistogramDataPoint {
+                time_unix_nano: TS_NANOS,
+                count: 8,
+                sum: Some(10.0),
+                explicit_bounds: vec![0.0, 1.0],
+                bucket_counts: bad_counts,
+                exemplars: vec![exemplar_point(0.75)],
+                ..Default::default()
+            }],
+        );
+        let res = send_otlp_metrics(req).await;
+        assert_eq!(StatusCode::BAD_REQUEST, res.status(), "{name}");
+        let status = GoogleRpcStatus::decode(res.bytes().await.as_ref()).unwrap();
+        assert_eq!(tonic::Code::InvalidArgument as i32, status.code, "{name}");
+        assert!(
+            status.message.contains(expected_err),
+            "{name}: {}",
+            status.message
+        );
+        validate_data(
+            name,
+            client,
+            &format!(
+                "select count(*) from information_schema.tables where table_name in \
+                 ('{name}_bucket', '{name}_sum', '{name}_count', 'greptime_physical_table_metrics_exemplar');"
+            ),
+            "[[0]]",
+        )
+        .await;
+    }
+
+    if !include_valid_exemplar {
+        return;
+    }
+
+    // Mixed valid control + malformed sibling: only the valid sibling writes rows/exemplars.
+    for (name, bad_counts, expected_err) in [
+        (
+            "mixed_cum_len_hist",
+            vec![1, 2],
+            "bucket_counts length 2 must equal explicit_bounds length 2 plus one",
+        ),
+        (
+            "mixed_cum_count_hist",
+            vec![1, 2, 4],
+            "buckets contain 7 observations, declared count is 8",
+        ),
+    ] {
+        let valid = HistogramDataPoint {
+            attributes: vec![series_attr("valid")],
+            time_unix_nano: TS_NANOS,
+            count: 4,
+            sum: Some(2.0),
+            explicit_bounds: vec![0.0, 1.0],
+            bucket_counts: vec![1, 2, 1],
+            exemplars: vec![exemplar_point(0.25)],
+            ..Default::default()
+        };
+        let malformed = HistogramDataPoint {
+            attributes: vec![series_attr("malformed")],
+            time_unix_nano: TS_NANOS,
+            count: 8,
+            sum: Some(10.0),
+            explicit_bounds: vec![0.0, 1.0],
+            bucket_counts: bad_counts,
+            exemplars: vec![exemplar_point(0.75)],
+            ..Default::default()
+        };
+        let res = send_otlp_metrics(cumulative_request(name, vec![valid, malformed])).await;
+        assert_eq!(StatusCode::OK, res.status(), "{name}");
+        let body = ExportMetricsServiceResponse::decode(res.bytes().await).unwrap();
+        let partial = body
+            .partial_success
+            .unwrap_or_else(|| panic!("{name}: expected partial_success"));
+        assert_eq!(1, partial.rejected_data_points, "{name}");
+        assert_eq!(
+            partial.error_message,
+            format!("metric `{name}`: {expected_err}")
+        );
+
+        validate_data(
+            &format!("{name}_bucket"),
+            client,
+            &format!("select series, le, greptime_value from {name}_bucket order by le;"),
+            "[[\"valid\",\"0\",1.0],[\"valid\",\"1\",3.0],[\"valid\",\"inf\",4.0]]",
+        )
+        .await;
+        validate_data(
+            &format!("{name}_sum"),
+            client,
+            &format!("select series, greptime_value from {name}_sum;"),
+            "[[\"valid\",2.0]]",
+        )
+        .await;
+        validate_data(
+            &format!("{name}_count"),
+            client,
+            &format!("select series, greptime_value from {name}_count;"),
+            "[[\"valid\",4.0]]",
+        )
+        .await;
+        validate_data(
+            &format!("{name}_exemplar_count"),
+            client,
+            &format!(
+                "select count(*) from greptime_physical_table_metrics_exemplar where greptime_metric = '{name}_bucket';"
+            ),
+            "[[1]]",
+        )
+        .await;
+        validate_data(
+            &format!("{name}_exemplar_join"),
+            client,
+            &format!(
+                "select count(*) from greptime_physical_table_metrics_exemplar e \
+                 join greptime_physical_table m \
+                 on e.__table_id = m.__table_id \
+                 and e.le = m.le and e.series = m.series \
+                 where e.greptime_metric = '{name}_bucket' \
+                 and m.series = 'valid' and e.le = '1' and e.greptime_value = 0.25;"
+            ),
+            "[[1]]",
+        )
+        .await;
+
+        let prom_res = client
+            .get(&format!(
+                "/v1/prometheus/api/v1/query?query={}&time={TS_SECS}",
+                encode(&format!("histogram_quantile(0.5,{name}_bucket)"))
+            ))
+            .send()
+            .await;
+        assert_eq!(StatusCode::OK, prom_res.status(), "{name}");
+        let prom_body: Value = prom_res.json().await;
+        assert_eq!(prom_body["status"], "success", "{name}: {prom_body}");
+        let results = prom_body["data"]["result"].as_array().unwrap();
+        assert_eq!(1, results.len(), "{name}: {prom_body}");
+        assert_eq!(
+            results[0]["metric"]["series"], "valid",
+            "{name}: {prom_body}"
+        );
+        assert_eq!(results[0]["value"][1], "0.5", "{name}: {prom_body}");
+    }
 }
 
 pub async fn test_otlp_exponential_histogram(store_type: StorageType) {
@@ -9131,15 +18647,26 @@ pub async fn test_otlp_exponential_histogram(store_type: StorageType) {
         )]
     };
 
-    let (app, mut guard) =
-        setup_test_http_app_with_frontend(store_type, "test_otlp_exponential_histogram").await;
-    let client = TestClient::new(app).await;
+    let standalone = tests_integration::standalone::GreptimeDbStandaloneBuilder::new(
+        "test_otlp_exponential_histogram",
+    )
+    .with_default_store_type(store_type)
+    .build()
+    .await;
+    let server = build_test_prom_server(standalone.fe_instance().clone(), false, None)
+        .with_otlp_handler(standalone.fe_instance().clone(), true)
+        .build();
+    let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
+    let mut guard = standalone.guard;
     let res = send_req(&client, headers(), "/v1/otlp/v1/metrics", body, false).await;
     assert_eq!(StatusCode::OK, res.status());
     let response = ExportMetricsServiceResponse::decode(res.bytes().await).unwrap();
     let partial_success = response.partial_success.unwrap();
     assert_eq!(1, partial_success.rejected_data_points);
-    assert!(partial_success.error_message.contains("scale -5"));
+    assert_eq!(
+        partial_success.error_message,
+        "metric `otlp_exponential_latency`: scale -5 is unsupported; minimum supported scale is -4"
+    );
 
     validate_data(
         "otlp_exponential_histogram_row",
@@ -9155,6 +18682,42 @@ pub async fn test_otlp_exponential_histogram(store_type: StorageType) {
         "[[1]]",
     )
     .await;
+
+    for flushed in [false, true] {
+        if flushed {
+            flush_table(&client, "otlp_exponential_latency").await;
+        }
+        let response = post_remote_read(
+            &client,
+            vec![Query {
+                start_timestamp_ms: 0,
+                end_timestamp_ms: 4000,
+                matchers: vec![LabelMatcher {
+                    name: "__name__".to_string(),
+                    value: "otlp_exponential_latency".to_string(),
+                    r#type: 0,
+                }],
+                ..Default::default()
+            }],
+        )
+        .await;
+        let histogram = &response.results[0].timeseries[0].histograms[0];
+        assert_eq!(histogram.timestamp, 3000);
+        assert_eq!(
+            histogram.count,
+            Some(api::prom_store::remote::histogram::Count::CountInt(4))
+        );
+        assert_eq!(
+            histogram.zero_count,
+            Some(api::prom_store::remote::histogram::ZeroCount::ZeroCountInt(
+                1
+            ))
+        );
+        assert_eq!(histogram.positive_deltas, vec![1, 1]);
+        assert_eq!(histogram.positive_spans[0].offset, 0);
+        assert_eq!(histogram.reset_hint, 0);
+        assert_eq!(histogram.sum, 8.0);
+    }
 
     for query in [
         "histogram_count(otlp_exponential_latency)",
@@ -10147,7 +19710,7 @@ pub async fn test_otlp_traces_v1(store_type: StorageType) {
     )
     .await;
 
-    let expected_ddl = r#"[["mytable","CREATE TABLE IF NOT EXISTS \"mytable\" (\n  \"timestamp\" TIMESTAMP(9) NOT NULL,\n  \"timestamp_end\" TIMESTAMP(9) NULL COMPRESSION WITH(encoding = 'delta_binary_packed', type = 'zstd'),\n  \"duration_nano\" BIGINT NULL,\n  \"parent_span_id\" STRING NULL SKIPPING INDEX WITH(false_positive_rate = '0.01', granularity = '10240', type = 'BLOOM') COMPRESSION WITH(encoding = 'plain', page_size = '64KiB', type = 'zstd'),\n  \"trace_id\" STRING NULL SKIPPING INDEX WITH(false_positive_rate = '0.01', granularity = '10240', type = 'BLOOM'),\n  \"span_id\" STRING NULL COMPRESSION WITH(encoding = 'plain', page_size = '64KiB', type = 'zstd'),\n  \"span_kind\" STRING NULL,\n  \"span_name\" STRING NULL,\n  \"span_status_code\" STRING NULL,\n  \"span_status_message\" STRING NULL,\n  \"trace_state\" STRING NULL,\n  \"scope_name\" STRING NULL,\n  \"scope_version\" STRING NULL,\n  \"service_name\" STRING NULL SKIPPING INDEX WITH(false_positive_rate = '0.01', granularity = '10240', type = 'BLOOM'),\n  \"span_attributes.net.peer.ip\" STRING NULL,\n  \"span_attributes.peer.service\" STRING NULL,\n  \"span_events\" JSON NULL,\n  \"span_links\" JSON NULL,\n  TIME INDEX (\"timestamp\"),\n  PRIMARY KEY (\"service_name\")\n)\nPARTITION ON COLUMNS (\"trace_id\") (\n  trace_id < '1',\n  trace_id >= '1' AND trace_id < '2',\n  trace_id >= '2' AND trace_id < '3',\n  trace_id >= '3' AND trace_id < '4',\n  trace_id >= '4' AND trace_id < '5',\n  trace_id >= '5' AND trace_id < '6',\n  trace_id >= '6' AND trace_id < '7',\n  trace_id >= '7' AND trace_id < '8',\n  trace_id >= '8' AND trace_id < '9',\n  trace_id >= '9' AND trace_id < 'a',\n  trace_id >= 'a' AND trace_id < 'b',\n  trace_id >= 'b' AND trace_id < 'c',\n  trace_id >= 'c' AND trace_id < 'd',\n  trace_id >= 'd' AND trace_id < 'e',\n  trace_id >= 'e' AND trace_id < 'f',\n  trace_id >= 'f'\n)\nENGINE=mito\nWITH(\n  'comment' = 'Created on insertion',\n  append_mode = 'true',\n  'greptime.semantic.entity.service.id' = 'service_name',\n  'greptime.semantic.pipeline' = 'greptime_trace_v1',\n  'greptime.semantic.signal_type' = 'trace',\n  'greptime.semantic.source' = 'opentelemetry',\n  'greptime.semantic.trace.conventions' = 'https://opentelemetry.io/schemas/1.4.0',\n  table_data_model = 'greptime_trace_v1'\n)"]]"#;
+    let expected_ddl = r#"[["mytable","CREATE TABLE IF NOT EXISTS \"mytable\" (\n  \"timestamp\" TIMESTAMP(9) NOT NULL,\n  \"timestamp_end\" TIMESTAMP(9) NULL COMPRESSION WITH(encoding = 'delta_binary_packed', type = 'zstd'),\n  \"duration_nano\" BIGINT NULL,\n  \"parent_span_id\" STRING NULL SKIPPING INDEX WITH(false_positive_rate = '0.01', granularity = '10240', type = 'BLOOM') COMPRESSION WITH(encoding = 'plain', page_size = '64KiB', type = 'zstd'),\n  \"trace_id\" STRING NULL SKIPPING INDEX WITH(false_positive_rate = '0.01', granularity = '10240', type = 'BLOOM'),\n  \"span_id\" STRING NULL COMPRESSION WITH(encoding = 'plain', page_size = '64KiB', type = 'zstd'),\n  \"span_kind\" STRING NULL,\n  \"span_name\" STRING NULL,\n  \"span_status_code\" STRING NULL,\n  \"span_status_message\" STRING NULL,\n  \"trace_state\" STRING NULL,\n  \"scope_name\" STRING NULL,\n  \"scope_version\" STRING NULL,\n  \"service_name\" STRING NULL SKIPPING INDEX WITH(false_positive_rate = '0.01', granularity = '10240', type = 'BLOOM'),\n  \"span_attributes.net.peer.ip\" STRING NULL,\n  \"span_attributes.peer.service\" STRING NULL,\n  \"span_events\" JSON NULL,\n  \"span_links\" JSON NULL,\n  TIME INDEX (\"timestamp\"),\n  PRIMARY KEY (\"service_name\")\n)\nPARTITION ON COLUMNS (\"trace_id\") (\n  \"trace_id\" < '1',\n  \"trace_id\" >= '1' AND \"trace_id\" < '2',\n  \"trace_id\" >= '2' AND \"trace_id\" < '3',\n  \"trace_id\" >= '3' AND \"trace_id\" < '4',\n  \"trace_id\" >= '4' AND \"trace_id\" < '5',\n  \"trace_id\" >= '5' AND \"trace_id\" < '6',\n  \"trace_id\" >= '6' AND \"trace_id\" < '7',\n  \"trace_id\" >= '7' AND \"trace_id\" < '8',\n  \"trace_id\" >= '8' AND \"trace_id\" < '9',\n  \"trace_id\" >= '9' AND \"trace_id\" < 'a',\n  \"trace_id\" >= 'a' AND \"trace_id\" < 'b',\n  \"trace_id\" >= 'b' AND \"trace_id\" < 'c',\n  \"trace_id\" >= 'c' AND \"trace_id\" < 'd',\n  \"trace_id\" >= 'd' AND \"trace_id\" < 'e',\n  \"trace_id\" >= 'e' AND \"trace_id\" < 'f',\n  \"trace_id\" >= 'f'\n)\nENGINE=mito\nWITH(\n  'comment' = 'Created on insertion',\n  append_mode = 'true',\n  'greptime.semantic.entity.service.id' = 'service_name',\n  'greptime.semantic.pipeline' = 'greptime_trace_v1',\n  'greptime.semantic.signal_type' = 'trace',\n  'greptime.semantic.source' = 'opentelemetry',\n  'greptime.semantic.trace.conventions' = 'https://opentelemetry.io/schemas/1.4.0',\n  table_data_model = 'greptime_trace_v1'\n)"]]"#;
     validate_data(
         "otlp_traces",
         &client,
@@ -10237,7 +19800,7 @@ pub async fn test_otlp_traces_v1(store_type: StorageType) {
     )
     .await;
     assert_eq!(StatusCode::OK, res.status());
-    let expected_ddl = r#"[["trace_table_part4","CREATE TABLE IF NOT EXISTS \"trace_table_part4\" (\n  \"timestamp\" TIMESTAMP(9) NOT NULL,\n  \"timestamp_end\" TIMESTAMP(9) NULL COMPRESSION WITH(encoding = 'delta_binary_packed', type = 'zstd'),\n  \"duration_nano\" BIGINT NULL,\n  \"parent_span_id\" STRING NULL SKIPPING INDEX WITH(false_positive_rate = '0.01', granularity = '10240', type = 'BLOOM') COMPRESSION WITH(encoding = 'plain', page_size = '64KiB', type = 'zstd'),\n  \"trace_id\" STRING NULL SKIPPING INDEX WITH(false_positive_rate = '0.01', granularity = '10240', type = 'BLOOM'),\n  \"span_id\" STRING NULL COMPRESSION WITH(encoding = 'plain', page_size = '64KiB', type = 'zstd'),\n  \"span_kind\" STRING NULL,\n  \"span_name\" STRING NULL,\n  \"span_status_code\" STRING NULL,\n  \"span_status_message\" STRING NULL,\n  \"trace_state\" STRING NULL,\n  \"scope_name\" STRING NULL,\n  \"scope_version\" STRING NULL,\n  \"service_name\" STRING NULL SKIPPING INDEX WITH(false_positive_rate = '0.01', granularity = '10240', type = 'BLOOM'),\n  \"span_attributes.net.peer.ip\" STRING NULL,\n  \"span_attributes.peer.service\" STRING NULL,\n  \"span_events\" JSON NULL,\n  \"span_links\" JSON NULL,\n  TIME INDEX (\"timestamp\"),\n  PRIMARY KEY (\"service_name\")\n)\nPARTITION ON COLUMNS (\"trace_id\") (\n  trace_id < '4',\n  trace_id >= '4' AND trace_id < '8',\n  trace_id >= '8' AND trace_id < 'c',\n  trace_id >= 'c'\n)\nENGINE=mito\nWITH(\n  'comment' = 'Created on insertion',\n  append_mode = 'true',\n  'greptime.semantic.entity.service.id' = 'service_name',\n  'greptime.semantic.pipeline' = 'greptime_trace_v1',\n  'greptime.semantic.signal_type' = 'trace',\n  'greptime.semantic.source' = 'opentelemetry',\n  'greptime.semantic.trace.conventions' = 'https://opentelemetry.io/schemas/1.4.0',\n  table_data_model = 'greptime_trace_v1'\n)"]]"#;
+    let expected_ddl = r#"[["trace_table_part4","CREATE TABLE IF NOT EXISTS \"trace_table_part4\" (\n  \"timestamp\" TIMESTAMP(9) NOT NULL,\n  \"timestamp_end\" TIMESTAMP(9) NULL COMPRESSION WITH(encoding = 'delta_binary_packed', type = 'zstd'),\n  \"duration_nano\" BIGINT NULL,\n  \"parent_span_id\" STRING NULL SKIPPING INDEX WITH(false_positive_rate = '0.01', granularity = '10240', type = 'BLOOM') COMPRESSION WITH(encoding = 'plain', page_size = '64KiB', type = 'zstd'),\n  \"trace_id\" STRING NULL SKIPPING INDEX WITH(false_positive_rate = '0.01', granularity = '10240', type = 'BLOOM'),\n  \"span_id\" STRING NULL COMPRESSION WITH(encoding = 'plain', page_size = '64KiB', type = 'zstd'),\n  \"span_kind\" STRING NULL,\n  \"span_name\" STRING NULL,\n  \"span_status_code\" STRING NULL,\n  \"span_status_message\" STRING NULL,\n  \"trace_state\" STRING NULL,\n  \"scope_name\" STRING NULL,\n  \"scope_version\" STRING NULL,\n  \"service_name\" STRING NULL SKIPPING INDEX WITH(false_positive_rate = '0.01', granularity = '10240', type = 'BLOOM'),\n  \"span_attributes.net.peer.ip\" STRING NULL,\n  \"span_attributes.peer.service\" STRING NULL,\n  \"span_events\" JSON NULL,\n  \"span_links\" JSON NULL,\n  TIME INDEX (\"timestamp\"),\n  PRIMARY KEY (\"service_name\")\n)\nPARTITION ON COLUMNS (\"trace_id\") (\n  \"trace_id\" < '4',\n  \"trace_id\" >= '4' AND \"trace_id\" < '8',\n  \"trace_id\" >= '8' AND \"trace_id\" < 'c',\n  \"trace_id\" >= 'c'\n)\nENGINE=mito\nWITH(\n  'comment' = 'Created on insertion',\n  append_mode = 'true',\n  'greptime.semantic.entity.service.id' = 'service_name',\n  'greptime.semantic.pipeline' = 'greptime_trace_v1',\n  'greptime.semantic.signal_type' = 'trace',\n  'greptime.semantic.source' = 'opentelemetry',\n  'greptime.semantic.trace.conventions' = 'https://opentelemetry.io/schemas/1.4.0',\n  table_data_model = 'greptime_trace_v1'\n)"]]"#;
     validate_data(
         "otlp_traces",
         &client,
@@ -10274,7 +19837,7 @@ pub async fn test_otlp_traces_v1(store_type: StorageType) {
     )
     .await;
     assert_eq!(StatusCode::OK, res.status());
-    let expected_ddl = r#"[["trace_table_part32","CREATE TABLE IF NOT EXISTS \"trace_table_part32\" (\n  \"timestamp\" TIMESTAMP(9) NOT NULL,\n  \"timestamp_end\" TIMESTAMP(9) NULL COMPRESSION WITH(encoding = 'delta_binary_packed', type = 'zstd'),\n  \"duration_nano\" BIGINT NULL,\n  \"parent_span_id\" STRING NULL SKIPPING INDEX WITH(false_positive_rate = '0.01', granularity = '10240', type = 'BLOOM') COMPRESSION WITH(encoding = 'plain', page_size = '64KiB', type = 'zstd'),\n  \"trace_id\" STRING NULL SKIPPING INDEX WITH(false_positive_rate = '0.01', granularity = '10240', type = 'BLOOM'),\n  \"span_id\" STRING NULL COMPRESSION WITH(encoding = 'plain', page_size = '64KiB', type = 'zstd'),\n  \"span_kind\" STRING NULL,\n  \"span_name\" STRING NULL,\n  \"span_status_code\" STRING NULL,\n  \"span_status_message\" STRING NULL,\n  \"trace_state\" STRING NULL,\n  \"scope_name\" STRING NULL,\n  \"scope_version\" STRING NULL,\n  \"service_name\" STRING NULL SKIPPING INDEX WITH(false_positive_rate = '0.01', granularity = '10240', type = 'BLOOM'),\n  \"span_attributes.net.peer.ip\" STRING NULL,\n  \"span_attributes.peer.service\" STRING NULL,\n  \"span_events\" JSON NULL,\n  \"span_links\" JSON NULL,\n  TIME INDEX (\"timestamp\"),\n  PRIMARY KEY (\"service_name\")\n)\nPARTITION ON COLUMNS (\"trace_id\") (\n  trace_id < '08',\n  trace_id >= '08' AND trace_id < '10',\n  trace_id >= '10' AND trace_id < '18',\n  trace_id >= '18' AND trace_id < '20',\n  trace_id >= '20' AND trace_id < '28',\n  trace_id >= '28' AND trace_id < '30',\n  trace_id >= '30' AND trace_id < '38',\n  trace_id >= '38' AND trace_id < '40',\n  trace_id >= '40' AND trace_id < '48',\n  trace_id >= '48' AND trace_id < '50',\n  trace_id >= '50' AND trace_id < '58',\n  trace_id >= '58' AND trace_id < '60',\n  trace_id >= '60' AND trace_id < '68',\n  trace_id >= '68' AND trace_id < '70',\n  trace_id >= '70' AND trace_id < '78',\n  trace_id >= '78' AND trace_id < '80',\n  trace_id >= '80' AND trace_id < '88',\n  trace_id >= '88' AND trace_id < '90',\n  trace_id >= '90' AND trace_id < '98',\n  trace_id >= '98' AND trace_id < 'a0',\n  trace_id >= 'a0' AND trace_id < 'a8',\n  trace_id >= 'a8' AND trace_id < 'b0',\n  trace_id >= 'b0' AND trace_id < 'b8',\n  trace_id >= 'b8' AND trace_id < 'c0',\n  trace_id >= 'c0' AND trace_id < 'c8',\n  trace_id >= 'c8' AND trace_id < 'd0',\n  trace_id >= 'd0' AND trace_id < 'd8',\n  trace_id >= 'd8' AND trace_id < 'e0',\n  trace_id >= 'e0' AND trace_id < 'e8',\n  trace_id >= 'e8' AND trace_id < 'f0',\n  trace_id >= 'f0' AND trace_id < 'f8',\n  trace_id >= 'f8'\n)\nENGINE=mito\nWITH(\n  'comment' = 'Created on insertion',\n  append_mode = 'true',\n  'greptime.semantic.entity.service.id' = 'service_name',\n  'greptime.semantic.pipeline' = 'greptime_trace_v1',\n  'greptime.semantic.signal_type' = 'trace',\n  'greptime.semantic.source' = 'opentelemetry',\n  'greptime.semantic.trace.conventions' = 'https://opentelemetry.io/schemas/1.4.0',\n  table_data_model = 'greptime_trace_v1'\n)"]]"#;
+    let expected_ddl = r#"[["trace_table_part32","CREATE TABLE IF NOT EXISTS \"trace_table_part32\" (\n  \"timestamp\" TIMESTAMP(9) NOT NULL,\n  \"timestamp_end\" TIMESTAMP(9) NULL COMPRESSION WITH(encoding = 'delta_binary_packed', type = 'zstd'),\n  \"duration_nano\" BIGINT NULL,\n  \"parent_span_id\" STRING NULL SKIPPING INDEX WITH(false_positive_rate = '0.01', granularity = '10240', type = 'BLOOM') COMPRESSION WITH(encoding = 'plain', page_size = '64KiB', type = 'zstd'),\n  \"trace_id\" STRING NULL SKIPPING INDEX WITH(false_positive_rate = '0.01', granularity = '10240', type = 'BLOOM'),\n  \"span_id\" STRING NULL COMPRESSION WITH(encoding = 'plain', page_size = '64KiB', type = 'zstd'),\n  \"span_kind\" STRING NULL,\n  \"span_name\" STRING NULL,\n  \"span_status_code\" STRING NULL,\n  \"span_status_message\" STRING NULL,\n  \"trace_state\" STRING NULL,\n  \"scope_name\" STRING NULL,\n  \"scope_version\" STRING NULL,\n  \"service_name\" STRING NULL SKIPPING INDEX WITH(false_positive_rate = '0.01', granularity = '10240', type = 'BLOOM'),\n  \"span_attributes.net.peer.ip\" STRING NULL,\n  \"span_attributes.peer.service\" STRING NULL,\n  \"span_events\" JSON NULL,\n  \"span_links\" JSON NULL,\n  TIME INDEX (\"timestamp\"),\n  PRIMARY KEY (\"service_name\")\n)\nPARTITION ON COLUMNS (\"trace_id\") (\n  \"trace_id\" < '08',\n  \"trace_id\" >= '08' AND \"trace_id\" < '10',\n  \"trace_id\" >= '10' AND \"trace_id\" < '18',\n  \"trace_id\" >= '18' AND \"trace_id\" < '20',\n  \"trace_id\" >= '20' AND \"trace_id\" < '28',\n  \"trace_id\" >= '28' AND \"trace_id\" < '30',\n  \"trace_id\" >= '30' AND \"trace_id\" < '38',\n  \"trace_id\" >= '38' AND \"trace_id\" < '40',\n  \"trace_id\" >= '40' AND \"trace_id\" < '48',\n  \"trace_id\" >= '48' AND \"trace_id\" < '50',\n  \"trace_id\" >= '50' AND \"trace_id\" < '58',\n  \"trace_id\" >= '58' AND \"trace_id\" < '60',\n  \"trace_id\" >= '60' AND \"trace_id\" < '68',\n  \"trace_id\" >= '68' AND \"trace_id\" < '70',\n  \"trace_id\" >= '70' AND \"trace_id\" < '78',\n  \"trace_id\" >= '78' AND \"trace_id\" < '80',\n  \"trace_id\" >= '80' AND \"trace_id\" < '88',\n  \"trace_id\" >= '88' AND \"trace_id\" < '90',\n  \"trace_id\" >= '90' AND \"trace_id\" < '98',\n  \"trace_id\" >= '98' AND \"trace_id\" < 'a0',\n  \"trace_id\" >= 'a0' AND \"trace_id\" < 'a8',\n  \"trace_id\" >= 'a8' AND \"trace_id\" < 'b0',\n  \"trace_id\" >= 'b0' AND \"trace_id\" < 'b8',\n  \"trace_id\" >= 'b8' AND \"trace_id\" < 'c0',\n  \"trace_id\" >= 'c0' AND \"trace_id\" < 'c8',\n  \"trace_id\" >= 'c8' AND \"trace_id\" < 'd0',\n  \"trace_id\" >= 'd0' AND \"trace_id\" < 'd8',\n  \"trace_id\" >= 'd8' AND \"trace_id\" < 'e0',\n  \"trace_id\" >= 'e0' AND \"trace_id\" < 'e8',\n  \"trace_id\" >= 'e8' AND \"trace_id\" < 'f0',\n  \"trace_id\" >= 'f0' AND \"trace_id\" < 'f8',\n  \"trace_id\" >= 'f8'\n)\nENGINE=mito\nWITH(\n  'comment' = 'Created on insertion',\n  append_mode = 'true',\n  'greptime.semantic.entity.service.id' = 'service_name',\n  'greptime.semantic.pipeline' = 'greptime_trace_v1',\n  'greptime.semantic.signal_type' = 'trace',\n  'greptime.semantic.source' = 'opentelemetry',\n  'greptime.semantic.trace.conventions' = 'https://opentelemetry.io/schemas/1.4.0',\n  table_data_model = 'greptime_trace_v1'\n)"]]"#;
     validate_data(
         "otlp_traces",
         &client,
@@ -11011,7 +20574,7 @@ pub async fn test_otlp_logs(store_type: StorageType) {
         )
         .await;
         assert_eq!(StatusCode::OK, res.status());
-        let expected = "[[1736413568497632000,\"f665100a612542b69cc362fe2ae9d3bf\",\"e58f01c4c69f4488\",\"Info\",9,\"the message line one\",{\"app\":\"server1\"},0,\"\",\"\",{\"instance_num\":\"10\"},\"\",{},\"https://opentelemetry.io/schemas/1.4.0\"],[1736413568538897000,\"f665100a612542b69cc362fe2ae9d3bf\",\"e58f01c4c69f4488\",\"Info\",9,\"the message line two\",{\"app\":\"server2\"},0,\"\",\"\",{},\"\",{},\"https://opentelemetry.io/schemas/1.4.0\"]]";
+        let expected = "[[1736413568497632000,\"f665100a612542b69cc362fe2ae9d3bf\",\"e58f01c4c69f4488\",\"Info\",9,\"the message line one\",{\"app\":\"server1\"},0,null,\"\",\"\",{\"instance_num\":\"10\"},\"\",{},\"https://opentelemetry.io/schemas/1.4.0\",null,null],[1736413568538897000,\"f665100a612542b69cc362fe2ae9d3bf\",\"e58f01c4c69f4488\",\"Info\",9,\"the message line two\",{\"app\":\"server2\"},0,null,\"\",\"\",{},\"\",{},\"https://opentelemetry.io/schemas/1.4.0\",null,null]]";
         validate_data(
             "otlp_logs",
             &client,
@@ -11037,8 +20600,26 @@ pub async fn test_otlp_logs(store_type: StorageType) {
             &client,
             "select count(*) from information_schema.tables where table_name = 'opentelemetry_logs' \
              and create_options like '%greptime.semantic.signal_type=log%' \
-             and create_options like '%greptime.semantic.source=opentelemetry%';",
+             and create_options like '%greptime.semantic.source=opentelemetry%' \
+             and create_options like '%table_data_model=greptime_log_v1%' \
+             and create_options like '%greptime.semantic.pipeline=greptime_log_v1%';",
             "[[1]]",
+        )
+        .await;
+        validate_data(
+            "otlp_logs_v1_keys_and_indexes",
+            &client,
+            "select column_name, constraint_name, ordinal_position from information_schema.key_column_usage \
+             where table_name = 'opentelemetry_logs' order by constraint_name, ordinal_position, column_name;",
+            r#"[["service_name","PRIMARY",1],["scope_name","PRIMARY",2],["timestamp","TIME INDEX",1]]"#,
+        )
+        .await;
+        validate_data(
+            "otlp_logs_v1_column_indexes",
+            &client,
+            "select index_name, column_name from information_schema.statistics \
+             where table_name = 'opentelemetry_logs' and index_name like '%INDEX_%' order by index_name;",
+            r#"[["FULLTEXT_INDEX_body","body"],["SKIPPING_INDEX_trace_id","trace_id"]]"#,
         )
         .await;
 
@@ -11090,7 +20671,7 @@ pub async fn test_otlp_logs(store_type: StorageType) {
         .await;
         assert_eq!(StatusCode::OK, res.status());
 
-        let expected = "[[1736413568538897000,\"f665100a612542b69cc362fe2ae9d3bf\",\"e58f01c4c69f4488\",\"Info\",9,\"the message line two\",{\"app\":\"server2\"},0,\"\",\"\",{},\"\",{},\"https://opentelemetry.io/schemas/1.4.0\",null,\"server2\"],[1736413568497632000,\"f665100a612542b69cc362fe2ae9d3bf\",\"e58f01c4c69f4488\",\"Info\",9,\"the message line one\",{\"app\":\"server1\"},0,\"\",\"\",{\"instance_num\":\"10\"},\"\",{},\"https://opentelemetry.io/schemas/1.4.0\",\"10\",\"server1\"]]";
+        let expected = "[[1736413568538897000,\"f665100a612542b69cc362fe2ae9d3bf\",\"e58f01c4c69f4488\",\"Info\",9,\"the message line two\",{\"app\":\"server2\"},0,null,\"\",\"\",{},\"\",{},\"https://opentelemetry.io/schemas/1.4.0\",null,null,null,\"server2\"],[1736413568497632000,\"f665100a612542b69cc362fe2ae9d3bf\",\"e58f01c4c69f4488\",\"Info\",9,\"the message line one\",{\"app\":\"server1\"},0,null,\"\",\"\",{\"instance_num\":\"10\"},\"\",{},\"https://opentelemetry.io/schemas/1.4.0\",null,null,\"10\",\"server1\"]]";
         validate_data(
             "otlp_logs_with_selector",
             &client,
@@ -11130,12 +20711,57 @@ pub async fn test_otlp_logs(store_type: StorageType) {
         .await;
         assert_eq!(StatusCode::OK, res.status());
 
-        let expected = "[[1736413568497632000,\"f665100a612542b69cc362fe2ae9d3bf\",\"e58f01c4c69f4488\",\"Info\",9,\"the message line one\",{\"app\":\"server\",\"fromwhere\":\"log_attr\"},0,\"\",\"\",{\"fromwhere\":\"scope\"},\"\",{\"fromwhere\":\"resource\"},\"https://opentelemetry.io/schemas/1.4.0\",\"log_attr\"]]";
+        let expected = "[[1736413568497632000,\"f665100a612542b69cc362fe2ae9d3bf\",\"e58f01c4c69f4488\",\"Info\",9,\"the message line one\",{\"app\":\"server\",\"fromwhere\":\"log_attr\"},0,null,\"\",\"\",{\"fromwhere\":\"scope\"},\"\",{\"fromwhere\":\"resource\"},\"https://opentelemetry.io/schemas/1.4.0\",null,null,\"log_attr\"]]";
         validate_data(
             "otlp_logs_with_selector_overlapping",
             &client,
             "select * from logs2;",
             expected,
+        )
+        .await;
+    }
+
+    {
+        // The built-in `service_name` comes from the resource `service.name`, and log
+        // tables declare no entity.
+        let table_name = "otlp_logs_semantic";
+        let now_nanos = common_time::util::current_time_millis() * 1_000_000;
+        let mut record = make_log_record(
+            "00000000000000000000000000000005",
+            "0000000000000005",
+            now_nanos,
+            "semantic layer",
+            vec![],
+        );
+        record["eventName"] = json!("checkout.completed");
+        record["observedTimeUnixNano"] = json!((now_nanos + 1).to_string());
+        let mut req = make_log_request(vec![record]);
+        req.resource_logs[0].resource.as_mut().unwrap().attributes =
+            serde_json::from_value(json!([
+                {"key": "service.name", "value": {"stringValue": "checkout"}}
+            ]))
+            .unwrap();
+        // The first write creates the v1 table; the second reads its marker back.
+        for _ in 0..2 {
+            let res = send_log_req(&client, table_name, None, req.clone(), false).await;
+            assert_eq!(res.status(), StatusCode::OK, "{:?}", res.text().await);
+        }
+
+        validate_data(
+            "otlp_logs_semantic_table_semantics",
+            &client,
+            &format!(
+                "select signal_type, source, pipeline, entity_declarations from information_schema.table_semantics where table_name = '{table_name}';"
+            ),
+            r#"[["log","opentelemetry","greptime_log_v1",null]]"#,
+        )
+        .await;
+        let row = format!(r#"["checkout","checkout.completed",{}]"#, now_nanos + 1);
+        validate_data(
+            "otlp_logs_semantic_v1_columns",
+            &client,
+            &format!("select service_name, event_name, observed_timestamp from {table_name};"),
+            &format!("[{row},{row}]"),
         )
         .await;
     }
@@ -11175,6 +20801,14 @@ pub async fn test_otlp_logs(store_type: StorageType) {
             &client,
             "select column_name, semantic_type from information_schema.columns where table_name = 'otlp_logs_existing_schema' and column_name in ('timestamp', 'trace_id', 'host', 'scope_name') order by column_name;",
             r#"[["host","TAG"],["scope_name","FIELD"],["timestamp","TIMESTAMP"],["trace_id","TAG"]]"#,
+        )
+        .await;
+        // Tables without the v1 marker keep the legacy built-in columns.
+        validate_data(
+            "otlp_logs_existing_schema_no_v1_columns",
+            &client,
+            "select count(*) from information_schema.columns where table_name = 'otlp_logs_existing_schema' and column_name in ('service_name', 'event_name', 'observed_timestamp');",
+            "[[0]]",
         )
         .await;
     }
@@ -11845,6 +21479,255 @@ pub async fn test_elasticsearch_logs_with_index(store_type: StorageType) {
         &client,
         "select foo, bar from test_index2;",
         expected,
+    )
+    .await;
+
+    guard.remove_all().await;
+}
+
+pub async fn test_elasticsearch_logs_with_new_field(store_type: StorageType) {
+    common_telemetry::init_default_ut_logging();
+    let (app, mut guard) =
+        setup_test_http_app_with_frontend(store_type, "test_elasticsearch_logs_with_new_field")
+            .await;
+
+    let client = TestClient::new(app).await;
+
+    // Every document is its own insert request. The first one creates the table,
+    // the third one needs a column that table lacks.
+    let body = r#"
+        {"create":{"_index":"es_new_field"}}
+        {"a":"1"}
+        {"create":{"_index":"es_new_field"}}
+        {"a":"2"}
+        {"create":{"_index":"es_new_field"}}
+        {"b":"3"}
+        {"create":{"_index":"es_new_field"}}
+        {"a":"4"}
+    "#;
+
+    let res = send_req(
+        &client,
+        vec![(
+            HeaderName::from_static("content-type"),
+            HeaderValue::from_static("application/json"),
+        )],
+        "/v1/elasticsearch/_bulk",
+        body.as_bytes().to_vec(),
+        false,
+    )
+    .await;
+
+    assert_eq!(StatusCode::OK, res.status());
+    let response: Value = serde_json::from_str(&res.text().await).unwrap();
+    assert_eq!(response["errors"], json!(false));
+    assert_eq!(
+        response["items"],
+        json!(vec![json!({"create": {"status": 201}}); 4])
+    );
+
+    let expected = r#"[["1",null],["2",null],[null,"3"],["4",null]]"#;
+    validate_data(
+        "test_elasticsearch_logs_with_new_field",
+        &client,
+        "select a, b from es_new_field order by coalesce(a, b);",
+        expected,
+    )
+    .await;
+
+    guard.remove_all().await;
+}
+
+pub async fn test_elasticsearch_pipeline_version(store_type: StorageType) {
+    common_telemetry::init_default_ut_logging();
+    let (app, mut guard) =
+        setup_test_http_app_with_frontend(store_type, "test_elasticsearch_pipeline_version").await;
+
+    let client = TestClient::new(app).await;
+
+    // Create version 1 of the pipeline: it renames `name` to `name_v1`.
+    let pipeline_v1 = r#"
+processors:
+  - date:
+      field: ts
+      formats:
+        - "%Y-%m-%dT%H:%M:%S%.fZ"
+transform:
+  - field: name, name_v1
+    type: string
+  - field: ts
+    type: time
+    index: timestamp
+"#;
+    let res = client
+        .post("/v1/pipelines/esv")
+        .header("Content-Type", "application/x-yaml")
+        .body(pipeline_v1)
+        .send()
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let content: Value = serde_json::from_str(&res.text().await).unwrap();
+    let version_v1 = content
+        .get("pipelines")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .first()
+        .unwrap()
+        .get("version")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Create version 2: it renames `name` to `name_v2` instead.
+    let res = client
+        .post("/v1/pipelines/esv")
+        .header("Content-Type", "application/x-yaml")
+        .body(pipeline_v1.replace("name_v1", "name_v2"))
+        .send()
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let content: Value = serde_json::from_str(&res.text().await).unwrap();
+    let version_v2 = content
+        .get("pipelines")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .first()
+        .unwrap()
+        .get("version")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let bulk_body = |index: &str| {
+        format!(
+            "{{\"create\":{{\"_index\":\"{index}\"}}}}\n{{\"name\":\"alice\",\"ts\":\"2024-01-01T00:00:00.000Z\"}}\n"
+        )
+    };
+
+    // 1. Select version 1 with the `x-greptime-pipeline-version` header.
+    let res = send_req(
+        &client,
+        vec![
+            (
+                HeaderName::from_static("content-type"),
+                HeaderValue::from_static("application/json"),
+            ),
+            (
+                HeaderName::from_static("x-greptime-pipeline-version"),
+                HeaderValue::from_str(&version_v1).unwrap(),
+            ),
+        ],
+        "/v1/elasticsearch/_bulk?pipeline_name=esv",
+        bulk_body("es_hdr").into_bytes(),
+        false,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, res.status());
+
+    validate_data(
+        "es_pipeline_version_header",
+        &client,
+        "select name_v1 from es_hdr;",
+        "[[\"alice\"]]",
+    )
+    .await;
+
+    // 2. Select version 1 with the `version` query parameter.
+    let encoded_version: String =
+        url::form_urlencoded::byte_serialize(version_v1.as_bytes()).collect();
+    let res = send_req(
+        &client,
+        vec![(
+            HeaderName::from_static("content-type"),
+            HeaderValue::from_static("application/json"),
+        )],
+        &format!("/v1/elasticsearch/_bulk?pipeline_name=esv&version={encoded_version}"),
+        bulk_body("es_url").into_bytes(),
+        false,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, res.status());
+
+    validate_data(
+        "es_pipeline_version_url_param",
+        &client,
+        "select name_v1 from es_url;",
+        "[[\"alice\"]]",
+    )
+    .await;
+
+    // 3. Without a version, the latest version (2) is used.
+    let res = send_req(
+        &client,
+        vec![(
+            HeaderName::from_static("content-type"),
+            HeaderValue::from_static("application/json"),
+        )],
+        "/v1/elasticsearch/_bulk?pipeline_name=esv",
+        bulk_body("es_latest").into_bytes(),
+        false,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, res.status());
+
+    validate_data(
+        "es_pipeline_version_latest",
+        &client,
+        "select name_v2 from es_latest;",
+        "[[\"alice\"]]",
+    )
+    .await;
+
+    // 4. An invalid version is rejected with HTTP 400, and the bulk item carries the
+    // same HTTP status so Elasticsearch clients do not see an internal status code.
+    let res = send_req(
+        &client,
+        vec![(
+            HeaderName::from_static("content-type"),
+            HeaderValue::from_static("application/json"),
+        )],
+        "/v1/elasticsearch/_bulk?pipeline_name=esv&version=not-a-timestamp",
+        bulk_body("es_invalid_version").into_bytes(),
+        false,
+    )
+    .await;
+    assert_eq!(StatusCode::BAD_REQUEST, res.status());
+    let content: Value = serde_json::from_str(&res.text().await).unwrap();
+    assert_eq!(content["errors"], json!(true));
+    assert_eq!(content["items"][0]["create"]["status"], json!(400));
+
+    // 5. The query parameter takes precedence over a conflicting header: the header
+    // selects version 1 while the URL selects version 2, so `name_v2` must be written.
+    let encoded_version_v2: String =
+        url::form_urlencoded::byte_serialize(version_v2.as_bytes()).collect();
+    let res = send_req(
+        &client,
+        vec![
+            (
+                HeaderName::from_static("content-type"),
+                HeaderValue::from_static("application/json"),
+            ),
+            (
+                HeaderName::from_static("x-greptime-pipeline-version"),
+                HeaderValue::from_str(&version_v1).unwrap(),
+            ),
+        ],
+        &format!("/v1/elasticsearch/_bulk?pipeline_name=esv&version={encoded_version_v2}"),
+        bulk_body("es_precedence").into_bytes(),
+        false,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, res.status());
+
+    validate_data(
+        "es_pipeline_version_precedence",
+        &client,
+        "select name_v2 from es_precedence;",
+        "[[\"alice\"]]",
     )
     .await;
 
@@ -13439,7 +23322,7 @@ pub async fn test_jaeger_query_api_for_trace_v1(store_type: StorageType) {
     .await;
     assert_eq!(StatusCode::OK, res.status());
 
-    let trace_table_sql = "[[\"mytable\",\"CREATE TABLE IF NOT EXISTS \\\"mytable\\\" (\\n  \\\"timestamp\\\" TIMESTAMP(9) NOT NULL,\\n  \\\"timestamp_end\\\" TIMESTAMP(9) NULL COMPRESSION WITH(encoding = 'delta_binary_packed', type = 'zstd'),\\n  \\\"duration_nano\\\" BIGINT NULL,\\n  \\\"parent_span_id\\\" STRING NULL SKIPPING INDEX WITH(false_positive_rate = '0.01', granularity = '10240', type = 'BLOOM') COMPRESSION WITH(encoding = 'plain', page_size = '64KiB', type = 'zstd'),\\n  \\\"trace_id\\\" STRING NULL SKIPPING INDEX WITH(false_positive_rate = '0.01', granularity = '10240', type = 'BLOOM'),\\n  \\\"span_id\\\" STRING NULL COMPRESSION WITH(encoding = 'plain', page_size = '64KiB', type = 'zstd'),\\n  \\\"span_kind\\\" STRING NULL,\\n  \\\"span_name\\\" STRING NULL,\\n  \\\"span_status_code\\\" STRING NULL,\\n  \\\"span_status_message\\\" STRING NULL,\\n  \\\"trace_state\\\" STRING NULL,\\n  \\\"scope_name\\\" STRING NULL,\\n  \\\"scope_version\\\" STRING NULL,\\n  \\\"service_name\\\" STRING NULL SKIPPING INDEX WITH(false_positive_rate = '0.01', granularity = '10240', type = 'BLOOM'),\\n  \\\"span_attributes.operation.type\\\" STRING NULL,\\n  \\\"span_attributes.net.peer.ip\\\" STRING NULL,\\n  \\\"span_attributes.peer.service\\\" STRING NULL,\\n  \\\"span_events\\\" JSON NULL,\\n  \\\"span_links\\\" JSON NULL,\\n  TIME INDEX (\\\"timestamp\\\"),\\n  PRIMARY KEY (\\\"service_name\\\")\\n)\\nPARTITION ON COLUMNS (\\\"trace_id\\\") (\\n  trace_id < '1',\\n  trace_id >= '1' AND trace_id < '2',\\n  trace_id >= '2' AND trace_id < '3',\\n  trace_id >= '3' AND trace_id < '4',\\n  trace_id >= '4' AND trace_id < '5',\\n  trace_id >= '5' AND trace_id < '6',\\n  trace_id >= '6' AND trace_id < '7',\\n  trace_id >= '7' AND trace_id < '8',\\n  trace_id >= '8' AND trace_id < '9',\\n  trace_id >= '9' AND trace_id < 'a',\\n  trace_id >= 'a' AND trace_id < 'b',\\n  trace_id >= 'b' AND trace_id < 'c',\\n  trace_id >= 'c' AND trace_id < 'd',\\n  trace_id >= 'd' AND trace_id < 'e',\\n  trace_id >= 'e' AND trace_id < 'f',\\n  trace_id >= 'f'\\n)\\nENGINE=mito\\nWITH(\\n  'comment' = 'Created on insertion',\\n  append_mode = 'true',\\n  'greptime.semantic.entity.service.id' = 'service_name',\\n  'greptime.semantic.pipeline' = 'greptime_trace_v1',\\n  'greptime.semantic.signal_type' = 'trace',\\n  'greptime.semantic.source' = 'opentelemetry',\\n  'greptime.semantic.trace.conventions' = 'https://opentelemetry.io/schemas/1.4.0',\\n  table_data_model = 'greptime_trace_v1',\\n  ttl = '7days'\\n)\"]]";
+    let trace_table_sql = "[[\"mytable\",\"CREATE TABLE IF NOT EXISTS \\\"mytable\\\" (\\n  \\\"timestamp\\\" TIMESTAMP(9) NOT NULL,\\n  \\\"timestamp_end\\\" TIMESTAMP(9) NULL COMPRESSION WITH(encoding = 'delta_binary_packed', type = 'zstd'),\\n  \\\"duration_nano\\\" BIGINT NULL,\\n  \\\"parent_span_id\\\" STRING NULL SKIPPING INDEX WITH(false_positive_rate = '0.01', granularity = '10240', type = 'BLOOM') COMPRESSION WITH(encoding = 'plain', page_size = '64KiB', type = 'zstd'),\\n  \\\"trace_id\\\" STRING NULL SKIPPING INDEX WITH(false_positive_rate = '0.01', granularity = '10240', type = 'BLOOM'),\\n  \\\"span_id\\\" STRING NULL COMPRESSION WITH(encoding = 'plain', page_size = '64KiB', type = 'zstd'),\\n  \\\"span_kind\\\" STRING NULL,\\n  \\\"span_name\\\" STRING NULL,\\n  \\\"span_status_code\\\" STRING NULL,\\n  \\\"span_status_message\\\" STRING NULL,\\n  \\\"trace_state\\\" STRING NULL,\\n  \\\"scope_name\\\" STRING NULL,\\n  \\\"scope_version\\\" STRING NULL,\\n  \\\"service_name\\\" STRING NULL SKIPPING INDEX WITH(false_positive_rate = '0.01', granularity = '10240', type = 'BLOOM'),\\n  \\\"span_attributes.operation.type\\\" STRING NULL,\\n  \\\"span_attributes.net.peer.ip\\\" STRING NULL,\\n  \\\"span_attributes.peer.service\\\" STRING NULL,\\n  \\\"span_events\\\" JSON NULL,\\n  \\\"span_links\\\" JSON NULL,\\n  TIME INDEX (\\\"timestamp\\\"),\\n  PRIMARY KEY (\\\"service_name\\\")\\n)\\nPARTITION ON COLUMNS (\\\"trace_id\\\") (\\n  \\\"trace_id\\\" < '1',\\n  \\\"trace_id\\\" >= '1' AND \\\"trace_id\\\" < '2',\\n  \\\"trace_id\\\" >= '2' AND \\\"trace_id\\\" < '3',\\n  \\\"trace_id\\\" >= '3' AND \\\"trace_id\\\" < '4',\\n  \\\"trace_id\\\" >= '4' AND \\\"trace_id\\\" < '5',\\n  \\\"trace_id\\\" >= '5' AND \\\"trace_id\\\" < '6',\\n  \\\"trace_id\\\" >= '6' AND \\\"trace_id\\\" < '7',\\n  \\\"trace_id\\\" >= '7' AND \\\"trace_id\\\" < '8',\\n  \\\"trace_id\\\" >= '8' AND \\\"trace_id\\\" < '9',\\n  \\\"trace_id\\\" >= '9' AND \\\"trace_id\\\" < 'a',\\n  \\\"trace_id\\\" >= 'a' AND \\\"trace_id\\\" < 'b',\\n  \\\"trace_id\\\" >= 'b' AND \\\"trace_id\\\" < 'c',\\n  \\\"trace_id\\\" >= 'c' AND \\\"trace_id\\\" < 'd',\\n  \\\"trace_id\\\" >= 'd' AND \\\"trace_id\\\" < 'e',\\n  \\\"trace_id\\\" >= 'e' AND \\\"trace_id\\\" < 'f',\\n  \\\"trace_id\\\" >= 'f'\\n)\\nENGINE=mito\\nWITH(\\n  'comment' = 'Created on insertion',\\n  append_mode = 'true',\\n  'greptime.semantic.entity.service.id' = 'service_name',\\n  'greptime.semantic.pipeline' = 'greptime_trace_v1',\\n  'greptime.semantic.signal_type' = 'trace',\\n  'greptime.semantic.source' = 'opentelemetry',\\n  'greptime.semantic.trace.conventions' = 'https://opentelemetry.io/schemas/1.4.0',\\n  table_data_model = 'greptime_trace_v1',\\n  ttl = '7days'\\n)\"]]";
     validate_data(
         "trace_v1_create_table",
         &client,
@@ -14325,7 +24208,14 @@ async fn check_http_skip_wal(name: &str, cases: &[HttpWalCase], distributed: boo
         .with_log_ingest_handler(fe.clone(), None, None)
         .with_otlp_handler(fe.clone(), true)
         // The pending batcher uses BulkInsert, deliberately outside this PR.
-        .with_prom_handler(fe.clone(), Some(fe), true, PromValidationMode::Strict, None)
+        .with_prom_handler(
+            fe.clone(),
+            Some(fe),
+            true,
+            false,
+            PromValidationMode::Strict,
+            None,
+        )
         .build();
     let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
     for case in cases {

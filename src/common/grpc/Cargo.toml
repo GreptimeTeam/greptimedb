@@ -7,9 +7,6 @@ license.workspace = true
 [lints]
 workspace = true
 
-[features]
-enterprise = []
-
 [dependencies]
 api.workspace = true
 arrow-flight.workspace = true
@@ -25,6 +22,7 @@ common-time.workspace = true
 dashmap.workspace = true
 datatypes.workspace = true
 flatbuffers = "25.2"
+h2.workspace = true
 hyper.workspace = true
 lazy_static.workspace = true
 prost.workspace = true
@@ -35,7 +33,6 @@ tokio.workspace = true
 tokio-util.workspace = true
 tonic.workspace = true
 tower.workspace = true
-uuid.workspace = true
 vec1 = "1.12"
 
 [dev-dependencies]

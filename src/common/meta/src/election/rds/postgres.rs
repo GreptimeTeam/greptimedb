@@ -21,11 +21,14 @@ use common_time::Timestamp;
 use deadpool_postgres::{Manager, Pool};
 use snafu::{OptionExt, ResultExt, ensure};
 use tokio::sync::{RwLock, broadcast};
-use tokio::time::MissedTickBehavior;
+use tokio::time::{Instant, MissedTickBehavior};
 use tokio_postgres::Row;
 use tokio_postgres::types::ToSql;
 
-use crate::election::rds::{LEASE_SEP, Lease, RdsLeaderKey, parse_value_and_expire_time};
+use crate::election::rds::{
+    LEASE_SEP, LeaderDeadline, Lease, RdsLeaderKey, late_lease_write_backoff,
+    parse_value_and_expire_time, watch_leader_deadline,
+};
 use crate::election::{
     Election, ElectionRef, LeaderChangeMessage, LeaderValue, MetasrvNodeInfo, listen_leader_change,
     send_leader_change_and_set_flags,
@@ -36,6 +39,7 @@ use crate::error::{
     UnexpectedSnafu,
 };
 use crate::key::{CANDIDATES_ROOT, ELECTION_KEY};
+use crate::util;
 
 struct ElectionSqlFactory<'a> {
     lock_id: u64,
@@ -72,7 +76,8 @@ struct ElectionSqlSet {
     // SQL to get all values with expire time with the given key prefix.
     //
     // Parameters:
-    // `$1`: key prefix like 'prefix%'
+    // `$1`: key prefix (inclusive)
+    // `$2`: prefix end key (exclusive)
     //
     // Returns:
     // column 0: value,
@@ -166,7 +171,7 @@ impl<'a> ElectionSqlFactory<'a> {
     fn get_value_with_lease_by_prefix_sql(&self) -> String {
         let table = self.table_ident();
         format!(
-            r#"SELECT v, TO_CHAR(CURRENT_TIMESTAMP, 'YYYY-MM-DD HH24:MI:SS.MS') FROM {table} WHERE k LIKE $1"#,
+            r#"SELECT v, TO_CHAR(CURRENT_TIMESTAMP, 'YYYY-MM-DD HH24:MI:SS.MS') FROM {table} WHERE k >= $1 AND k < $2"#,
             table = table
         )
     }
@@ -237,13 +242,24 @@ impl ElectionPgClient {
     }
 
     async fn reset_client(&mut self) -> Result<()> {
+        self.close_session();
+        self.maybe_init_client().await
+    }
+
+    fn session(&self) -> Result<&deadpool::managed::Object<Manager>> {
+        self.current.as_ref().context(UnexpectedSnafu {
+            err_msg: "The PostgreSQL election session is closed",
+        })
+    }
+
+    /// Ends the session, which releases its advisory locks.
+    fn close_session(&mut self) {
         if let Some(client) = self.current.take() {
             // Remove the connection from deadpool and drop it,
             // forcing TCP close and backend termination.
             let inner = deadpool::managed::Object::<deadpool_postgres::Manager>::take(client);
             drop(inner);
         }
-        self.maybe_init_client().await
     }
 
     async fn maybe_init_client(&mut self) -> Result<()> {
@@ -261,44 +277,35 @@ impl ElectionPgClient {
         Ok(())
     }
 
-    /// Returns the result of the query.
-    ///
-    /// # Panics
-    /// if `current` is `None`.
+    /// Fails if no session is open: another task may close it between its own
+    /// `maybe_init_client` and this call.
     async fn execute(&self, sql: &str, params: &[&(dyn ToSql + Sync)]) -> Result<u64> {
-        let result = tokio::time::timeout(
-            self.execution_timeout,
-            self.current.as_ref().unwrap().execute(sql, params),
-        )
-        .await
-        .map_err(|_| {
-            SqlExecutionTimeoutSnafu {
-                sql: sql.to_string(),
-                duration: self.execution_timeout,
-            }
-            .build()
-        })?;
+        let result =
+            tokio::time::timeout(self.execution_timeout, self.session()?.execute(sql, params))
+                .await
+                .map_err(|_| {
+                    SqlExecutionTimeoutSnafu {
+                        sql: sql.to_string(),
+                        duration: self.execution_timeout,
+                    }
+                    .build()
+                })?;
 
         result.context(PostgresExecutionSnafu { sql })
     }
 
-    /// Returns the result of the query.
-    ///
-    /// # Panics
-    /// if `current` is `None`.
+    /// Fails if no session is open, see [Self::execute].
     async fn query(&self, sql: &str, params: &[&(dyn ToSql + Sync)]) -> Result<Vec<Row>> {
-        let result = tokio::time::timeout(
-            self.execution_timeout,
-            self.current.as_ref().unwrap().query(sql, params),
-        )
-        .await
-        .map_err(|_| {
-            SqlExecutionTimeoutSnafu {
-                sql: sql.to_string(),
-                duration: self.execution_timeout,
-            }
-            .build()
-        })?;
+        let result =
+            tokio::time::timeout(self.execution_timeout, self.session()?.query(sql, params))
+                .await
+                .map_err(|_| {
+                    SqlExecutionTimeoutSnafu {
+                        sql: sql.to_string(),
+                        duration: self.execution_timeout,
+                    }
+                    .build()
+                })?;
 
         result.context(PostgresExecutionSnafu { sql })
     }
@@ -309,6 +316,7 @@ pub struct PgElection {
     leader_value: String,
     pg_client: RwLock<ElectionPgClient>,
     is_leader: AtomicBool,
+    leader_deadline: LeaderDeadline,
     leader_infancy: AtomicBool,
     leader_watcher: broadcast::Sender<LeaderChangeMessage>,
     store_key_prefix: String,
@@ -349,6 +357,7 @@ impl PgElection {
             leader_value,
             pg_client: RwLock::new(pg_client),
             is_leader: AtomicBool::new(false),
+            leader_deadline: LeaderDeadline::new(),
             leader_infancy: AtomicBool::new(false),
             leader_watcher: tx,
             store_key_prefix,
@@ -376,7 +385,7 @@ impl Election for PgElection {
     type Leader = LeaderValue;
 
     fn is_leader(&self) -> bool {
-        self.is_leader.load(Ordering::Relaxed)
+        self.leader_deadline.holds(&self.is_leader)
     }
 
     fn in_leader_infancy(&self) -> bool {
@@ -423,7 +432,6 @@ impl Election for PgElection {
                 }
             );
 
-            // Safety: origin is Some since we are using `get_value_with_lease` with `true`.
             self.update_value_with_lease(&key, &lease.origin, &node_info, self.candidate_lease_ttl)
                 .await?;
         }
@@ -445,6 +453,58 @@ impl Election for PgElection {
         Ok(valid_candidates)
     }
 
+    async fn campaign(&self) -> Result<()> {
+        tokio::select! {
+            result = self.campaign_rounds() => result,
+            never = watch_leader_deadline(
+                &self.leader_deadline,
+                &self.is_leader,
+                || self.notify_step_down(),
+            ) => match never {},
+        }
+    }
+
+    async fn reset_campaign(&self) {
+        info!("Resetting campaign");
+        if self.is_leader.load(Ordering::Relaxed) {
+            self.notify_step_down();
+            info!("Step down without lock successfully, due to reset campaign");
+        }
+        if let Err(err) = self.pg_client.write().await.reset_client().await {
+            error!(err; "Failed to reset client");
+        }
+    }
+
+    async fn leader(&self) -> Result<Self::Leader> {
+        if self.is_leader() {
+            Ok(self.leader_value.as_bytes().into())
+        } else {
+            let key = self.election_key();
+            if let Some(lease) = self.get_value_with_lease(&key).await? {
+                ensure!(lease.expire_time > lease.current, ElectionNoLeaderSnafu);
+                // Our own lease outlives our local deadline; we cannot serve as the leader
+                // unless we were elected while reading it.
+                ensure!(
+                    lease.leader_value != self.leader_value || self.is_leader(),
+                    ElectionNoLeaderSnafu
+                );
+                Ok(lease.leader_value.as_bytes().into())
+            } else {
+                ElectionNoLeaderSnafu.fail()
+            }
+        }
+    }
+
+    async fn resign(&self) -> Result<()> {
+        todo!()
+    }
+
+    fn subscribe_leader_change(&self) -> broadcast::Receiver<LeaderChangeMessage> {
+        self.leader_watcher.subscribe()
+    }
+}
+
+impl PgElection {
     /// Attempts to acquire leadership by executing a campaign. This function continuously checks
     /// if the current instance can become the leader by acquiring an advisory lock in the PostgreSQL database.
     ///
@@ -457,7 +517,7 @@ impl Election for PgElection {
     ///      to perform actions as the leader.
     ///    - If the lock is not acquired (result is false), it calls the `follower_action` method
     ///      to perform actions as a follower.
-    async fn campaign(&self) -> Result<()> {
+    async fn campaign_rounds(&self) -> Result<()> {
         let mut keep_alive_interval = tokio::time::interval(self.meta_lease_ttl / 2);
         keep_alive_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
@@ -487,44 +547,7 @@ impl Election for PgElection {
         }
     }
 
-    async fn reset_campaign(&self) {
-        info!("Resetting campaign");
-        if self.is_leader.load(Ordering::Relaxed) {
-            if let Err(err) = self.step_down_without_lock().await {
-                error!(err; "Failed to step down without lock");
-            }
-            info!("Step down without lock successfully, due to reset campaign");
-        }
-        if let Err(err) = self.pg_client.write().await.reset_client().await {
-            error!(err; "Failed to reset client");
-        }
-    }
-
-    async fn leader(&self) -> Result<Self::Leader> {
-        if self.is_leader.load(Ordering::Relaxed) {
-            Ok(self.leader_value.as_bytes().into())
-        } else {
-            let key = self.election_key();
-            if let Some(lease) = self.get_value_with_lease(&key).await? {
-                ensure!(lease.expire_time > lease.current, ElectionNoLeaderSnafu);
-                Ok(lease.leader_value.as_bytes().into())
-            } else {
-                ElectionNoLeaderSnafu.fail()
-            }
-        }
-    }
-
-    async fn resign(&self) -> Result<()> {
-        todo!()
-    }
-
-    fn subscribe_leader_change(&self) -> broadcast::Receiver<LeaderChangeMessage> {
-        self.leader_watcher.subscribe()
-    }
-}
-
-impl PgElection {
-    /// Returns value, expire time and current time. If `with_origin` is true, the origin string is also returned.
+    /// Returns the lease of `key`, or `None` if the key does not exist.
     async fn get_value_with_lease(&self, key: &str) -> Result<Option<Lease>> {
         let key = key.as_bytes();
         self.maybe_init_client().await?;
@@ -562,17 +585,25 @@ impl PgElection {
     }
 
     /// Returns all values and expire time with the given key prefix. Also returns the current time.
+    ///
+    /// The prefix must be non-empty. Since UTF-8 contains no `0xff` bytes,
+    /// the end key is finite. Candidate roots include the `/`-terminated
+    /// [`CANDIDATES_ROOT`].
     async fn get_value_with_lease_by_prefix(
         &self,
         key_prefix: &str,
     ) -> Result<(Vec<(String, Timestamp)>, Timestamp)> {
-        let key_prefix = format!("{}%", key_prefix).as_bytes().to_vec();
+        let key_prefix = key_prefix.as_bytes();
+        let range_end = util::get_prefix_end_key(key_prefix);
         self.maybe_init_client().await?;
         let res = self
             .pg_client
             .read()
             .await
-            .query(&self.sql_set.get_value_with_lease_by_prefix, &[&key_prefix])
+            .query(
+                &self.sql_set.get_value_with_lease_by_prefix,
+                &[&key_prefix, &range_end],
+            )
             .await?;
 
         let mut values_with_leases = vec![];
@@ -683,8 +714,9 @@ impl PgElection {
     ///   as a newly elected leader.
     async fn leader_action(&self) -> Result<()> {
         let key = self.election_key();
-        // Case 1
-        if self.is_leader() {
+        // Case 1. Reads the flag, not `is_leader()`: a leader past its local deadline still
+        // holds the lock and renews or steps down by the lease below.
+        if self.is_leader.load(Ordering::Acquire) {
             match self.get_value_with_lease(&key).await? {
                 Some(lease) => {
                     match (
@@ -693,7 +725,7 @@ impl PgElection {
                     ) {
                         // Case 1.1
                         (true, true) => {
-                            // Safety: prev is Some since we are using `get_value_with_lease` with `true`.
+                            let sent_at = Instant::now();
                             self.update_value_with_lease(
                                 &key,
                                 &lease.origin,
@@ -701,6 +733,14 @@ impl PgElection {
                                 self.meta_lease_ttl,
                             )
                             .await?;
+                            if !self.leader_deadline.record_lease_write(
+                                sent_at,
+                                self.meta_lease_ttl.as_secs(),
+                                &self.is_leader,
+                                || self.notify_elected(),
+                            ) {
+                                self.yield_after_late_lease_write().await?;
+                            }
                         }
                         // Case 1.2
                         (true, false) => {
@@ -742,8 +782,8 @@ impl PgElection {
     async fn follower_action(&self) -> Result<()> {
         let key = self.election_key();
         // Case 1
-        if self.is_leader() {
-            self.step_down_without_lock().await?;
+        if self.is_leader.load(Ordering::Acquire) {
+            self.notify_step_down();
         }
         let lease = self
             .get_value_with_lease(&key)
@@ -762,30 +802,21 @@ impl PgElection {
     /// ## Caution:
     /// Should only step down while holding the advisory lock.
     async fn step_down(&self) -> Result<()> {
-        let key = self.election_key();
-        let leader_key = RdsLeaderKey {
-            name: self.leader_value.clone().into_bytes(),
-            key: key.clone().into_bytes(),
-            ..Default::default()
-        };
-        self.delete_value(&key).await?;
+        // Stop acting as the leader before another node can take over.
+        self.notify_step_down();
+        self.delete_value(&self.election_key()).await?;
         self.maybe_init_client().await?;
         self.pg_client
             .read()
             .await
             .query(&self.sql_set.step_down, &[])
             .await?;
-        send_leader_change_and_set_flags(
-            &self.is_leader,
-            &self.leader_infancy,
-            &self.leader_watcher,
-            LeaderChangeMessage::StepDown(Arc::new(leader_key)),
-        );
         Ok(())
     }
 
-    /// Still consider itself as the leader locally but failed to acquire the lock. Step down without deleting the key.
-    async fn step_down_without_lock(&self) -> Result<()> {
+    /// Steps down without deleting the key, for a node that still considers itself the
+    /// leader but does not hold the lock or let its lease pass the local deadline.
+    fn notify_step_down(&self) {
         let key = self.election_key().into_bytes();
         let leader_key = RdsLeaderKey {
             name: self.leader_value.clone().into_bytes(),
@@ -798,37 +829,66 @@ impl PgElection {
             &self.leader_watcher,
             LeaderChangeMessage::StepDown(Arc::new(leader_key)),
         );
-        Ok(())
     }
 
     /// Elected as leader. The leader should put the key and notify the leader watcher.
     /// Caution: Should only elected while holding the advisory lock.
     async fn elected(&self) -> Result<()> {
         let key = self.election_key();
-        let leader_key = RdsLeaderKey {
-            name: self.leader_value.clone().into_bytes(),
-            key: key.clone().into_bytes(),
-            ..Default::default()
-        };
+        // The lock is released as soon as the previous leader's session ends, which can be
+        // before its lease expires and while it still acts as the leader.
+        if let Some(lease) = self.get_value_with_lease(&key).await?
+            && lease.leader_value != self.leader_value
+            && lease.expire_time > lease.current
+        {
+            info!(
+                "Acquired the election lock, waiting for the lease of {} to expire at {:?}",
+                lease.leader_value, lease.expire_time
+            );
+            return Ok(());
+        }
         self.delete_value(&key).await?;
+        let sent_at = Instant::now();
         self.put_value_with_lease(&key, &self.leader_value, self.meta_lease_ttl)
             .await?;
-
-        if self
-            .is_leader
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            self.leader_infancy.store(true, Ordering::Release);
-
-            if let Err(e) = self
-                .leader_watcher
-                .send(LeaderChangeMessage::Elected(Arc::new(leader_key)))
-            {
-                error!(e; "Failed to send leader change message");
-            }
+        if !self.leader_deadline.record_lease_write(
+            sent_at,
+            self.meta_lease_ttl.as_secs(),
+            &self.is_leader,
+            || self.notify_elected(),
+        ) {
+            self.yield_after_late_lease_write().await?;
         }
         Ok(())
+    }
+
+    /// Gives up the lock after a lease write finished past its deadline, so another
+    /// candidate can take over, and stays out of the campaign meanwhile.
+    ///
+    /// Deleting the key is safe: holding the lock, the lease is our own, and its deadline
+    /// has passed, so we do not act on it. Closing the session releases the lock even if
+    /// the step-down failed, and keeps the server from ending an idle session during the
+    /// back-off.
+    async fn yield_after_late_lease_write(&self) -> Result<()> {
+        let stepped_down = self.step_down().await;
+        self.pg_client.write().await.close_session();
+        tokio::time::sleep(late_lease_write_backoff(self.meta_lease_ttl)).await;
+        self.maybe_init_client().await?;
+        stepped_down
+    }
+
+    fn notify_elected(&self) {
+        let leader_key = RdsLeaderKey {
+            name: self.leader_value.clone().into_bytes(),
+            key: self.election_key().into_bytes(),
+            ..Default::default()
+        };
+        send_leader_change_and_set_flags(
+            &self.is_leader,
+            &self.leader_infancy,
+            &self.leader_watcher,
+            LeaderChangeMessage::Elected(Arc::new(leader_key)),
+        );
     }
 }
 
@@ -914,6 +974,7 @@ mod tests {
             leader_value: "test_leader".to_string(),
             pg_client: RwLock::new(client),
             is_leader: AtomicBool::new(false),
+            leader_deadline: LeaderDeadline::new(),
             leader_infancy: AtomicBool::new(true),
             leader_watcher: tx,
             store_key_prefix: uuid,
@@ -954,6 +1015,13 @@ mod tests {
                 .await
                 .unwrap();
         }
+
+        // The old `LIKE 'test_key%'` predicate also matched this key.
+        let res = pg_election
+            .put_value_with_lease("test-key_0", &value, candidate_lease_ttl)
+            .await
+            .unwrap();
+        assert!(res);
 
         let key_prefix = "test_key".to_string();
         let (res, _) = pg_election
@@ -1002,6 +1070,7 @@ mod tests {
             leader_value,
             pg_client: RwLock::new(client),
             is_leader: AtomicBool::new(false),
+            leader_deadline: LeaderDeadline::new(),
             leader_infancy: AtomicBool::new(true),
             leader_watcher: tx,
             store_key_prefix,
@@ -1064,6 +1133,7 @@ mod tests {
             leader_value,
             pg_client: RwLock::new(client),
             is_leader: AtomicBool::new(false),
+            leader_deadline: LeaderDeadline::new(),
             leader_infancy: AtomicBool::new(true),
             leader_watcher: tx,
             store_key_prefix: uuid.clone(),
@@ -1119,6 +1189,7 @@ mod tests {
             leader_value: leader_value.clone(),
             pg_client: RwLock::new(client),
             is_leader: AtomicBool::new(false),
+            leader_deadline: LeaderDeadline::new(),
             leader_infancy: AtomicBool::new(true),
             leader_watcher: tx,
             store_key_prefix: uuid,
@@ -1150,7 +1221,7 @@ mod tests {
             _ => panic!("Expected LeaderChangeMessage::Elected"),
         }
 
-        leader_pg_election.step_down_without_lock().await.unwrap();
+        leader_pg_election.notify_step_down();
         let lease = leader_pg_election
             .get_value_with_lease(&leader_pg_election.election_key())
             .await
@@ -1244,6 +1315,7 @@ mod tests {
             leader_value: leader_value.clone(),
             pg_client: RwLock::new(client),
             is_leader: AtomicBool::new(false),
+            leader_deadline: LeaderDeadline::new(),
             leader_infancy: AtomicBool::new(true),
             leader_watcher: tx,
             store_key_prefix: uuid,
@@ -1511,23 +1583,33 @@ mod tests {
         let store_key_prefix = uuid::Uuid::new_v4().to_string();
         let lock_id = 28323;
         let other_lock_id = 28324;
-        let timeout = Duration::from_secs(10);
+        let candidate_lease_ttl = Duration::from_secs(10);
+        let meta_lease_ttl = Duration::from_secs(10);
+        let execution_timeout = Duration::from_secs(10);
+        // Keep both sessions alive so idle timeout cannot hide a leaked lock.
+        let idle_session_timeout = Duration::ZERO;
+        let statement_timeout = Duration::from_secs(10);
         let mut elections = Vec::new();
         for leader_value in ["leader", "follower"] {
-            // Keep both sessions alive so idle timeout cannot hide a leaked lock.
-            let client = create_postgres_client(Some(table_name), timeout, Duration::ZERO, timeout)
-                .await
-                .unwrap();
+            let client = create_postgres_client(
+                Some(table_name),
+                execution_timeout,
+                idle_session_timeout,
+                statement_timeout,
+            )
+            .await
+            .unwrap();
             let (tx, _) = broadcast::channel(100);
             elections.push(PgElection {
                 leader_value: leader_value.to_string(),
                 pg_client: RwLock::new(client),
                 is_leader: AtomicBool::new(false),
+                leader_deadline: LeaderDeadline::new(),
                 leader_infancy: AtomicBool::new(false),
                 leader_watcher: tx,
                 store_key_prefix: store_key_prefix.clone(),
-                candidate_lease_ttl: timeout,
-                meta_lease_ttl: timeout,
+                candidate_lease_ttl,
+                meta_lease_ttl,
                 sql_set: ElectionSqlFactory::new(lock_id, None, table_name).build(),
             });
         }
@@ -1668,6 +1750,7 @@ mod tests {
             leader_value: "test_follower".to_string(),
             pg_client: RwLock::new(follower_client),
             is_leader: AtomicBool::new(false),
+            leader_deadline: LeaderDeadline::new(),
             leader_infancy: AtomicBool::new(true),
             leader_watcher: tx,
             store_key_prefix: uuid.clone(),
@@ -1689,6 +1772,7 @@ mod tests {
             leader_value: "test_leader".to_string(),
             pg_client: RwLock::new(leader_client),
             is_leader: AtomicBool::new(false),
+            leader_deadline: LeaderDeadline::new(),
             leader_infancy: AtomicBool::new(true),
             leader_watcher: tx,
             store_key_prefix: uuid,
@@ -1776,6 +1860,7 @@ mod tests {
             leader_value,
             pg_client: RwLock::new(client),
             is_leader: AtomicBool::new(false),
+            leader_deadline: LeaderDeadline::new(),
             leader_infancy: AtomicBool::new(true),
             leader_watcher: tx,
             store_key_prefix: uuid,
@@ -1879,5 +1964,312 @@ mod tests {
             s.delete_value
                 .contains("\"test_schema\".\"greptime_metakv\"")
         );
+    }
+
+    #[tokio::test]
+    async fn test_leader_steps_down_at_local_deadline() {
+        maybe_skip_postgres_integration_test!();
+        let leader_value = "test_leader".to_string();
+        let table_name = "test_leader_local_deadline_greptime_metakv";
+        let meta_lease_ttl = Duration::from_secs(2);
+        let candidate_lease_ttl = Duration::from_secs(10);
+        let execution_timeout = Duration::from_secs(10);
+        let idle_session_timeout = Duration::ZERO;
+        let statement_timeout = Duration::from_secs(10);
+        let client = create_postgres_client(
+            Some(table_name),
+            execution_timeout,
+            idle_session_timeout,
+            statement_timeout,
+        )
+        .await
+        .unwrap();
+        let (tx, mut rx) = broadcast::channel(100);
+        let election = PgElection {
+            leader_value: leader_value.clone(),
+            pg_client: RwLock::new(client),
+            is_leader: AtomicBool::new(false),
+            leader_deadline: LeaderDeadline::new(),
+            leader_infancy: AtomicBool::new(true),
+            leader_watcher: tx,
+            store_key_prefix: uuid::Uuid::new_v4().to_string(),
+            candidate_lease_ttl,
+            meta_lease_ttl,
+            sql_set: ElectionSqlFactory::new(28326, None, table_name).build(),
+        };
+
+        let res = election
+            .pg_client
+            .read()
+            .await
+            .query(&election.sql_set.campaign, &[])
+            .await
+            .unwrap();
+        assert!(res[0].get::<_, bool>(0));
+        election.leader_action().await.unwrap();
+        assert!(election.is_leader());
+        assert_matches!(rx.recv().await, Ok(LeaderChangeMessage::Elected(_)));
+
+        // A renewal moves the deadline past the one set at election.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        election.leader_action().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(election.is_leader());
+        assert_matches!(rx.try_recv(), Err(broadcast::error::TryRecvError::Empty));
+
+        // No renewal: the node still holds the lock, but stops acting as the leader. Readers
+        // neither change the flag nor announce the step-down.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!election.is_leader());
+        assert!(election.is_leader.load(Ordering::Acquire));
+        assert_matches!(rx.try_recv(), Err(broadcast::error::TryRecvError::Empty));
+
+        // The next round finds the lease expired and steps down.
+        election.leader_action().await.unwrap();
+        assert_matches!(rx.recv().await, Ok(LeaderChangeMessage::StepDown(_)));
+        assert!(!election.is_leader.load(Ordering::Acquire));
+
+        drop_table(&election, table_name).await;
+    }
+
+    #[tokio::test]
+    async fn test_elected_waits_for_previous_lease() {
+        maybe_skip_postgres_integration_test!();
+        let leader_value = "test_leader".to_string();
+        let table_name = "test_elected_waits_greptime_metakv";
+        let meta_lease_ttl = Duration::from_secs(2);
+        let candidate_lease_ttl = Duration::from_secs(10);
+        let execution_timeout = Duration::from_secs(10);
+        let idle_session_timeout = Duration::ZERO;
+        let statement_timeout = Duration::from_secs(10);
+        let client = create_postgres_client(
+            Some(table_name),
+            execution_timeout,
+            idle_session_timeout,
+            statement_timeout,
+        )
+        .await
+        .unwrap();
+        let (tx, _rx) = broadcast::channel(100);
+        let election = PgElection {
+            leader_value: leader_value.clone(),
+            pg_client: RwLock::new(client),
+            is_leader: AtomicBool::new(false),
+            leader_deadline: LeaderDeadline::new(),
+            leader_infancy: AtomicBool::new(true),
+            leader_watcher: tx,
+            store_key_prefix: uuid::Uuid::new_v4().to_string(),
+            candidate_lease_ttl,
+            meta_lease_ttl,
+            sql_set: ElectionSqlFactory::new(28327, None, table_name).build(),
+        };
+        // The previous leader's session ended before its lease expired.
+        election
+            .put_value_with_lease(&election.election_key(), "previous_leader", meta_lease_ttl)
+            .await
+            .unwrap();
+        let res = election
+            .pg_client
+            .read()
+            .await
+            .query(&election.sql_set.campaign, &[])
+            .await
+            .unwrap();
+        assert!(res[0].get::<_, bool>(0));
+
+        election.leader_action().await.unwrap();
+        assert!(!election.is_leader());
+        let lease = election
+            .get_value_with_lease(&election.election_key())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(lease.leader_value, "previous_leader");
+
+        tokio::time::sleep(meta_lease_ttl).await;
+        election.leader_action().await.unwrap();
+        assert!(election.is_leader());
+        let lease = election
+            .get_value_with_lease(&election.election_key())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(lease.leader_value, leader_value);
+
+        drop_table(&election, table_name).await;
+    }
+
+    async fn election_for_test(
+        table_name: &str,
+        lock_id: u64,
+        leader_value: &str,
+        store_key_prefix: &str,
+        meta_lease_ttl: Duration,
+    ) -> PgElection {
+        let candidate_lease_ttl = Duration::from_secs(10);
+        let execution_timeout = Duration::from_secs(10);
+        let idle_session_timeout = Duration::ZERO;
+        let statement_timeout = Duration::from_secs(10);
+        let client = create_postgres_client(
+            Some(table_name),
+            execution_timeout,
+            idle_session_timeout,
+            statement_timeout,
+        )
+        .await
+        .unwrap();
+        let (tx, _) = broadcast::channel(100);
+        PgElection {
+            leader_value: leader_value.to_string(),
+            pg_client: RwLock::new(client),
+            is_leader: AtomicBool::new(false),
+            leader_deadline: LeaderDeadline::new(),
+            leader_infancy: AtomicBool::new(true),
+            leader_watcher: tx,
+            store_key_prefix: store_key_prefix.to_string(),
+            candidate_lease_ttl,
+            meta_lease_ttl,
+            sql_set: ElectionSqlFactory::new(lock_id, None, table_name).build(),
+        }
+    }
+
+    async fn try_lock(election: &PgElection) -> bool {
+        let rows = election
+            .pg_client
+            .read()
+            .await
+            .query(&election.sql_set.campaign, &[])
+            .await
+            .unwrap();
+        rows[0].get(0)
+    }
+
+    #[tokio::test]
+    async fn test_late_lease_write_hands_over_to_another_candidate() {
+        maybe_skip_postgres_integration_test!();
+        let table_name = "test_late_lease_write_greptime_metakv";
+        let prefix = uuid::Uuid::new_v4().to_string();
+        let meta_lease_ttl = Duration::from_secs(2);
+        let a = election_for_test(table_name, 28328, "a", &prefix, meta_lease_ttl).await;
+        let b = election_for_test(table_name, 28328, "b", &prefix, meta_lease_ttl).await;
+        let mut a_changes = a.subscribe_leader_change();
+        let mut b_changes = b.subscribe_leader_change();
+        assert!(try_lock(&a).await);
+        a.leader_action().await.unwrap();
+        assert_matches!(a_changes.recv().await, Ok(LeaderChangeMessage::Elected(_)));
+        assert!(!try_lock(&b).await);
+
+        // A row lock held by another session holds A's renewal past its 1.9s deadline.
+        // B must take over while A backs off for 4s.
+        let mut cfg = Config::new();
+        cfg.url = Some(env::var("GT_POSTGRES_ENDPOINTS").unwrap());
+        let blocker = cfg
+            .create_pool(Some(Runtime::Tokio1), NoTls)
+            .unwrap()
+            .get()
+            .await
+            .unwrap();
+        blocker.batch_execute("BEGIN").await.unwrap();
+        blocker
+            .query(
+                &format!("SELECT 1 FROM \"{table_name}\" WHERE k = $1 FOR UPDATE"),
+                &[&a.election_key().as_bytes()],
+            )
+            .await
+            .unwrap();
+        let release = async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            blocker.batch_execute("COMMIT").await.unwrap();
+        };
+        let take_over = async {
+            tokio::time::timeout(Duration::from_secs(6), async {
+                while !try_lock(&b).await {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .expect("B acquires the lock A gave up");
+            b.leader_action().await.unwrap();
+        };
+        let (renewal, (), ()) = tokio::join!(a.leader_action(), release, take_over);
+        renewal.unwrap();
+
+        assert_matches!(a_changes.try_recv(), Ok(LeaderChangeMessage::StepDown(_)));
+        assert!(!a.is_leader.load(Ordering::Acquire));
+        // B's own 2s term has passed by the time A wakes, so check the election itself.
+        assert_matches!(b_changes.try_recv(), Ok(LeaderChangeMessage::Elected(_)));
+        assert!(b.is_leader.load(Ordering::Acquire));
+        assert!(!try_lock(&a).await);
+
+        drop_table(&a, table_name).await;
+    }
+
+    #[tokio::test]
+    async fn test_leader_skips_own_lease_after_stepping_down() {
+        maybe_skip_postgres_integration_test!();
+        let table_name = "test_leader_own_lease_greptime_metakv";
+        let prefix = uuid::Uuid::new_v4().to_string();
+        let election =
+            election_for_test(table_name, 28329, "a", &prefix, Duration::from_secs(10)).await;
+        assert!(try_lock(&election).await);
+        election.leader_action().await.unwrap();
+        assert!(election.is_leader());
+
+        // The lease stays valid in the database after the local step-down.
+        election.notify_step_down();
+        assert!(matches!(
+            election.leader().await,
+            Err(error::Error::ElectionNoLeader { .. })
+        ));
+
+        drop_table(&election, table_name).await;
+    }
+
+    #[tokio::test]
+    async fn test_campaign_steps_down_while_a_round_is_blocked() {
+        maybe_skip_postgres_integration_test!();
+        let table_name = "test_blocked_round_greptime_metakv";
+        let prefix = uuid::Uuid::new_v4().to_string();
+        let meta_lease_ttl = Duration::from_secs(2);
+        let election = election_for_test(table_name, 28330, "a", &prefix, meta_lease_ttl).await;
+        let mut changes = election.subscribe_leader_change();
+        let mut cfg = Config::new();
+        cfg.url = Some(env::var("GT_POSTGRES_ENDPOINTS").unwrap());
+        let blocker = cfg
+            .create_pool(Some(Runtime::Tokio1), NoTls)
+            .unwrap()
+            .get()
+            .await
+            .unwrap();
+        {
+            let campaign = election.campaign();
+            tokio::pin!(campaign);
+            tokio::select! {
+                result = &mut campaign => panic!("campaign ended: {result:?}"),
+                change = changes.recv() => {
+                    assert_matches!(change, Ok(LeaderChangeMessage::Elected(_)));
+                }
+            }
+            let elected_at = Instant::now();
+            // The campaign is not polled until the lock is held, so it blocks the next round.
+            blocker
+                .batch_execute(&format!(
+                    "BEGIN; LOCK TABLE \"{table_name}\" IN ACCESS EXCLUSIVE MODE"
+                ))
+                .await
+                .unwrap();
+            tokio::select! {
+                result = &mut campaign => panic!("campaign ended: {result:?}"),
+                change = changes.recv() => {
+                    assert_matches!(change, Ok(LeaderChangeMessage::StepDown(_)));
+                }
+            }
+            assert!(elected_at.elapsed() < meta_lease_ttl);
+        }
+        blocker.batch_execute("COMMIT").await.unwrap();
+        blocker
+            .batch_execute(&format!("DROP TABLE IF EXISTS \"{table_name}\""))
+            .await
+            .unwrap();
     }
 }

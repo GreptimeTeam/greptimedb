@@ -15,13 +15,11 @@
 //! Use regex to filter out some MySQL federated components' emitted statements.
 //! Inspired by Databend's "[mysql_federated.rs](https://github.com/datafuselabs/databend/blob/ac706bf65845e6895141c96c0a10bad6fdc2d367/src/query/service/src/servers/mysql/mysql_federated.rs)".
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use common_query::Output;
 use common_recordbatch::RecordBatches;
 use common_time::timezone::system_timezone_name;
-use common_version;
 use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::{ColumnSchema, Schema};
 use datatypes::vectors::StringVector;
@@ -48,6 +46,16 @@ static SHOW_VARIABLES_LIKE_PATTERN: Lazy<Regex> = Lazy::new(|| {
     ))
     .unwrap()
 });
+// `SHOW VARIABLES LIKE 'name'` for a single variable. `SHOW_VARIABLES_LIKE_PATTERN`
+// above consumes the whole `LIKE ...` clause, so a named lookup has to be
+// recognised first or it degrades to the blank compatibility row.
+static SHOW_VARIABLES_LIKE_NAME_PATTERN: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(&format!(
+        "(?i)^SHOW {VARIABLES_SCOPE}VARIABLES LIKE\\s+['\"]([a-zA-Z0-9_.]+)['\"]\\s*;?\\s*$"
+    ))
+    .unwrap()
+});
+
 static SHOW_WARNINGS_PATTERN: Lazy<Regex> =
     Lazy::new(|| Regex::new("(?i)^(SHOW WARNINGS)").unwrap());
 
@@ -130,21 +138,6 @@ static OTHER_NOT_SUPPORTED_STMT: Lazy<RegexSet> = Lazy::new(|| {
     ]).unwrap()
 });
 
-static VAR_VALUES: Lazy<HashMap<&str, &str>> = Lazy::new(|| {
-    HashMap::from([
-        ("tx_isolation", "REPEATABLE-READ"),
-        ("session.tx_isolation", "REPEATABLE-READ"),
-        ("transaction_isolation", "REPEATABLE-READ"),
-        ("session.transaction_isolation", "REPEATABLE-READ"),
-        ("session.transaction_read_only", "0"),
-        ("max_allowed_packet", "134217728"),
-        ("interactive_timeout", "31536000"),
-        ("wait_timeout", "31536000"),
-        ("net_write_timeout", "31536000"),
-        ("version_comment", common_version::product_name()),
-    ])
-});
-
 // Recordbatches for select function.
 // Format:
 // |function_name|
@@ -210,8 +203,7 @@ fn select_variable(query: &str, query_context: QueryContextRef) -> Option<Output
             "max_execution_time" | "session.max_execution_time" => {
                 query_context.query_timeout_as_millis().to_string()
             }
-            _ => VAR_VALUES
-                .get(var_as[0])
+            _ => session::mysql_variables::value_of(var_as[0])
                 .map(|v| v.to_string())
                 .unwrap_or_else(|| "0".to_owned()),
         };
@@ -276,10 +268,25 @@ fn check_show_variables(query: &str) -> Option<Output> {
     let recordbatches = if SHOW_SQL_MODE_PATTERN.is_match(query) {
         Some(show_variables(
             "sql_mode",
-            "ONLY_FULL_GROUP_BY STRICT_TRANS_TABLES NO_ZERO_IN_DATE NO_ZERO_DATE ERROR_FOR_DIVISION_BY_ZERO NO_ENGINE_SUBSTITUTION",
+            session::mysql_variables::SQL_MODE,
         ))
     } else if SHOW_LOWER_CASE_PATTERN.is_match(query) {
         Some(show_variables("lower_case_table_names", "0"))
+    } else if let Some(matched) = SHOW_VARIABLES_LIKE_NAME_PATTERN.captures(query) {
+        // A single named variable, resolved from the same definitions
+        // `information_schema.session_variables` reports. A name this module
+        // does not define keeps the empty compatibility row.
+        // `VARIABLES_SCOPE` is itself a capture group, so the name is group 2.
+        let name = matched
+            .get(2)
+            .expect("the name group always matches")
+            .as_str();
+        match session::mysql_variables::value_of(name) {
+            // MySQL reports the variable name in lowercase whatever case the
+            // client sent.
+            Some(value) => Some(show_variables(&name.to_ascii_lowercase(), value)),
+            None => Some(show_variables("", "")),
+        }
     } else if let Some(matched) = SHOW_VARIABLES_LIKE_PATTERN.find(query) {
         let mut remainder = strip_leading_comments(&query[matched.end()..]);
         while let Some(rest) = remainder.strip_prefix(';') {
@@ -353,7 +360,7 @@ fn check_show_warnings(query: &str, session: &SessionRef) -> Option<Output> {
 }
 
 // Check for SET or others query, this is the final check of the federated query.
-fn check_others(query: &str, _query_ctx: QueryContextRef) -> Option<Output> {
+fn check_others(query: &str) -> Option<Output> {
     if OTHER_NOT_SUPPORTED_STMT.is_match(query.as_bytes()) {
         return Some(Output::new_with_record_batches(RecordBatches::empty()));
     }
@@ -543,17 +550,17 @@ pub(crate) fn check(
         // First to check the query is like "select @@variables".
         check_select_variable(query, query_ctx.clone())
             .or_else(|| check_select_user_or_var(query, query_ctx.clone()))
-            .or_else(|| check_others(query, query_ctx))
+            .or_else(|| check_others(query))
     } else if keyword.eq_ignore_ascii_case("SHOW") {
         check_show_variables(query)
             .or_else(|| check_show_warnings(query, &session))
-            .or_else(|| check_others(query, query_ctx))
+            .or_else(|| check_others(query))
     } else if query.starts_with("/*!")
         || OTHER_LEADING_KEYWORDS
             .iter()
             .any(|k| k.eq_ignore_ascii_case(keyword))
     {
-        check_others(query, query_ctx)
+        check_others(query)
     } else {
         return None;
     };
@@ -670,14 +677,47 @@ mod test {
         // complex variables
         let query = "/* mysql-connector-java-8.0.17 (Revision: 16a712ddb3f826a1933ab42b0039f7fb9eebc6ec) */SELECT  @@session.auto_increment_increment AS auto_increment_increment, @@character_set_client AS character_set_client, @@character_set_connection AS character_set_connection, @@character_set_results AS character_set_results, @@character_set_server AS character_set_server, @@collation_server AS collation_server, @@collation_connection AS collation_connection, @@init_connect AS init_connect, @@interactive_timeout AS interactive_timeout, @@license AS license, @@lower_case_table_names AS lower_case_table_names, @@max_allowed_packet AS max_allowed_packet, @@net_write_timeout AS net_write_timeout, @@performance_schema AS performance_schema, @@sql_mode AS sql_mode, @@system_time_zone AS system_time_zone, @@time_zone AS time_zone, @@transaction_isolation AS transaction_isolation, @@wait_timeout AS wait_timeout;";
         let expected = "\
-+--------------------------+----------------------+--------------------------+-----------------------+----------------------+------------------+----------------------+--------------+---------------------+---------+------------------------+--------------------+-------------------+--------------------+----------+------------------+---------------+-----------------------+--------------+
-| auto_increment_increment | character_set_client | character_set_connection | character_set_results | character_set_server | collation_server | collation_connection | init_connect | interactive_timeout | license | lower_case_table_names | max_allowed_packet | net_write_timeout | performance_schema | sql_mode | system_time_zone | time_zone     | transaction_isolation | wait_timeout |
-+--------------------------+----------------------+--------------------------+-----------------------+----------------------+------------------+----------------------+--------------+---------------------+---------+------------------------+--------------------+-------------------+--------------------+----------+------------------+---------------+-----------------------+--------------+
-| 0                        | 0                    | 0                        | 0                     | 0                    | 0                | 0                    | 0            | 31536000            | 0       | 0                      | 134217728          | 31536000          | 0                  | 0        | Asia/Shanghai    | Asia/Shanghai | REPEATABLE-READ       | 31536000     |
-+--------------------------+----------------------+--------------------------+-----------------------+----------------------+------------------+----------------------+--------------+---------------------+---------+------------------------+--------------------+-------------------+--------------------+----------+------------------+---------------+-----------------------+--------------+";
++--------------------------+----------------------+--------------------------+-----------------------+----------------------+------------------+----------------------+--------------+---------------------+---------+------------------------+--------------------+-------------------+--------------------+-----------------------------------------------------------------------------------------------------------------------+------------------+---------------+-----------------------+--------------+
+| auto_increment_increment | character_set_client | character_set_connection | character_set_results | character_set_server | collation_server | collation_connection | init_connect | interactive_timeout | license | lower_case_table_names | max_allowed_packet | net_write_timeout | performance_schema | sql_mode                                                                                                              | system_time_zone | time_zone     | transaction_isolation | wait_timeout |
++--------------------------+----------------------+--------------------------+-----------------------+----------------------+------------------+----------------------+--------------+---------------------+---------+------------------------+--------------------+-------------------+--------------------+-----------------------------------------------------------------------------------------------------------------------+------------------+---------------+-----------------------+--------------+
+| 0                        | 0                    | 0                        | 0                     | 0                    | 0                | 0                    | 0            | 31536000            | 0       | 0                      | 134217728          | 31536000          | 0                  | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION | Asia/Shanghai    | Asia/Shanghai | REPEATABLE-READ       | 31536000     |
++--------------------------+----------------------+--------------------------+-----------------------+----------------------+------------------+----------------------+--------------+---------------------+---------+------------------------+--------------------+-------------------+--------------------+-----------------------------------------------------------------------------------------------------------------------+------------------+---------------+-----------------------+--------------+";
         test(query, expected);
 
         let query = "show variables";
+        let expected = "\
++---------------+-------+
+| Variable_name | Value |
++---------------+-------+
+|               |       |
++---------------+-------+";
+        test(query, expected);
+
+        // A named lookup resolves from the definitions the table also reports,
+        // so `SHOW VARIABLES LIKE 'wait_timeout'` and
+        // `information_schema.session_variables` agree.
+        let query = "show variables like 'wait_timeout'";
+        let expected = "\
++---------------+----------+
+| Variable_name | Value    |
++---------------+----------+
+| wait_timeout  | 31536000 |
++---------------+----------+";
+        test(query, expected);
+
+        // MySQL reports the name in lowercase whatever case the client sent.
+        let query = "show variables like 'WAIT_TIMEOUT'";
+        let expected = "\
++---------------+----------+
+| Variable_name | Value    |
++---------------+----------+
+| wait_timeout  | 31536000 |
++---------------+----------+";
+        test(query, expected);
+
+        // A name the shared definitions do not cover keeps the empty
+        // compatibility row.
+        let query = "show variables like 'not_a_variable'";
         let expected = "\
 +---------------+-------+
 | Variable_name | Value |

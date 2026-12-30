@@ -238,7 +238,7 @@ impl Statement {
 impl Display for Statement {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Statement::Query(s) => s.inner.fmt(f),
+            Statement::Query(s) => s.fmt(f),
             Statement::Insert(s) => s.inner.fmt(f),
             Statement::Delete(s) => s.inner.fmt(f),
             Statement::CreateTable(s) => s.fmt(f),

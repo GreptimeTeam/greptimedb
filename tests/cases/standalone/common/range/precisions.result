@@ -42,3 +42,62 @@ DROP TABLE host_sec;
 
 Affected Rows: 0
 
+CREATE TABLE host_us (
+  ts timestamp(6) time index,
+  host STRING PRIMARY KEY,
+  val DOUBLE,
+);
+
+Affected Rows: 0
+
+INSERT INTO TABLE host_us VALUES
+    (-1000001, 'host1', 1),
+    (-1,       'host1', 2),
+    (0,        'host1', 3);
+
+Affected Rows: 3
+
+-- Rows before 1970 with a sub-millisecond part belong to the slot before them
+SELECT ts, host, min(val) RANGE '1s' FROM host_us ALIGN '1s' ORDER BY host, ts;
+
++---------------------+-------+---------------------------+
+| ts                  | host  | min(host_us.val) RANGE 1s |
++---------------------+-------+---------------------------+
+| 1969-12-31T23:59:58 | host1 | 1.0                       |
+| 1969-12-31T23:59:59 | host1 | 2.0                       |
+| 1970-01-01T00:00:00 | host1 | 3.0                       |
++---------------------+-------+---------------------------+
+
+DROP TABLE host_us;
+
+Affected Rows: 0
+
+CREATE TABLE host_ns (
+  ts timestamp(9) time index,
+  host STRING PRIMARY KEY,
+  val DOUBLE,
+);
+
+Affected Rows: 0
+
+INSERT INTO TABLE host_ns VALUES
+    (-1000000001, 'host1', 1),
+    (-1,          'host1', 2),
+    (0,           'host1', 3);
+
+Affected Rows: 3
+
+SELECT ts, host, min(val) RANGE '1s' FROM host_ns ALIGN '1s' ORDER BY host, ts;
+
++---------------------+-------+---------------------------+
+| ts                  | host  | min(host_ns.val) RANGE 1s |
++---------------------+-------+---------------------------+
+| 1969-12-31T23:59:58 | host1 | 1.0                       |
+| 1969-12-31T23:59:59 | host1 | 2.0                       |
+| 1970-01-01T00:00:00 | host1 | 3.0                       |
++---------------------+-------+---------------------------+
+
+DROP TABLE host_ns;
+
+Affected Rows: 0
+

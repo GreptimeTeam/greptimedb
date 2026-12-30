@@ -451,14 +451,9 @@ impl InvertedIndexer {
         self.temp_file_provider.cleanup().await
     }
 
-    /// Returns column-level index IDs, excluding JSON path targets.
-    pub fn indexed_column_ids(&self) -> impl Iterator<Item = ColumnId> + '_ {
-        self.index_targets
-            .iter()
-            .filter_map(|(target, _)| match target {
-                IndexTarget::ColumnId(col_id) => Some(*col_id),
-                IndexTarget::JsonPath(_) => None,
-            })
+    /// Returns the targets indexed by this creator.
+    pub fn indexed_targets(&self) -> impl Iterator<Item = &IndexTarget> {
+        self.index_targets.iter().map(|(target, _)| target)
     }
 
     pub fn memory_usage(&self) -> usize {
@@ -717,6 +712,8 @@ mod tests {
                             path: vec!["value".into()],
                             data_type: ConcreteDataType::int64_datatype(),
                             inverted_index: true,
+                            skipping_index: None,
+                            fulltext_index: None,
                         }],
                         Some(0),
                     )
@@ -768,8 +765,7 @@ mod tests {
                     creator.update(&mut batch).await.unwrap();
                 }
             }
-            // JSON paths must not be advertised as ordinary column indexes.
-            assert_eq!(creator.indexed_column_ids().count(), 0);
+            assert_eq!(creator.indexed_targets().collect::<Vec<_>>(), vec![&target]);
             let store = mock_object_store();
             let manager = factory.build(
                 store.clone(),
@@ -1024,6 +1020,22 @@ mod tests {
             .and(col("field_u64").lt(lit(9u64)));
         let res = applier_factory(expr).await;
         assert_eq!(res, vec![1, 2, 3, 4, 5, 6, 7]);
+    }
+
+    #[tokio::test]
+    async fn test_regex_matches_empty_tag_in_separate_segment() {
+        let rows =
+            BTreeSet::from_iter([("", 1, [1, 2]), ("host1", 1, [3, 4]), ("other", 1, [5, 6])]);
+        let apply = build_applier_factory(
+            "test_regex_matches_empty_tag_in_separate_segment_",
+            rows,
+            HashSet::from([1]),
+        )
+        .await;
+
+        let expr = binary_expr(col("tag_str"), Operator::RegexMatch, lit("^(host[0-9]+)?$"));
+        assert_eq!(apply(expr.clone()).await, vec![0, 1]);
+        assert_eq!(apply(expr.and(col("tag_str").gt(lit("")))).await, vec![1]);
     }
 
     #[tokio::test]

@@ -15,13 +15,16 @@ common-macro.workspace = true
 common-memory-manager.workspace = true
 common-telemetry.workspace = true
 common-time.workspace = true
-datafusion.workspace = true
 datafusion-common.workspace = true
+datafusion-expr.workspace = true
+datafusion-physical-expr.workspace = true
+datafusion-physical-plan.workspace = true
 datatypes.workspace = true
 futures.workspace = true
 jsonb.workspace = true
 pin-project.workspace = true
 regex.workspace = true
+regex-automata.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 snafu.workspace = true
@@ -29,6 +32,7 @@ tokio.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
+datafusion.workspace = true
 tokio.workspace = true
 
 [[bench]]

@@ -14,16 +14,14 @@
 
 use std::sync::Arc;
 
-use api::v1::greptime_request::Request;
-use api::v1::query_request::Query;
+use api::v1::RowInsertRequests;
 use async_trait::async_trait;
 use catalog::memory::MemoryCatalogManager;
 use catalog::system_schema::SystemSchemaProvider;
 use catalog::system_schema::pg_catalog::PGCatalogProvider;
-use catalog::{CatalogManager, RegisterTableRequest};
+use catalog::{CatalogManager, CatalogManagerRef, RegisterTableRequest};
 use common_catalog::consts::{DEFAULT_CATALOG_NAME, PG_CATALOG_NAME};
 use common_error::ext::BoxedError;
-use common_grpc::flight::do_put::DoPutResponse;
 use common_query::Output;
 use datafusion_expr::LogicalPlan;
 use futures_util::TryFutureExt;
@@ -32,19 +30,168 @@ use query::parser::{PromQuery, QueryStatement};
 use query::query_engine::DescribeResult;
 use query::{QueryEngineFactory, QueryEngineRef};
 use servers::error::{ExecuteQuerySnafu, NotSupportedSnafu, Result};
-use servers::query_handler::grpc::GrpcQueryHandler;
+use servers::query_handler::CopyInHandler;
 use servers::query_handler::sql::{ServerSqlQueryHandlerRef, SqlQueryHandler};
 use session::context::QueryContextRef;
 use snafu::{ResultExt, ensure};
 use sql::parser::{ParseOptions, ParserContext};
 use sql::statements::statement::Statement;
 use table::TableRef;
+use table::metadata::TableInfoRef;
 
 mod http;
 mod interceptor;
 mod mysql;
 mod postgres;
+mod prom_remote_write;
 mod prom_remote_write_v2_test;
+mod tls;
+
+/// An [`OpenTelemetryProtocolHandler`] test double that counts signal
+/// invocations and never ingests anything: flushed OTLP copies complete
+/// immediately, and tests can assert whether ingestion was reached at
+/// all.
+pub struct CountingOtlpHandler {
+    calls: std::sync::atomic::AtomicUsize,
+    pipeline_options: pipeline::PipelineOptions,
+}
+
+impl CountingOtlpHandler {
+    pub fn new() -> Self {
+        Self {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            pipeline_options: pipeline::PipelineOptions::default(),
+        }
+    }
+
+    pub fn calls(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn invoked(&self) {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Default for CountingOtlpHandler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl servers::query_handler::PipelineHandler for CountingOtlpHandler {
+    async fn insert(&self, _input: RowInsertRequests, _ctx: QueryContextRef) -> Result<Output> {
+        unimplemented!("not part of this test double")
+    }
+
+    async fn insert_all(
+        &self,
+        _inputs: Vec<(QueryContextRef, RowInsertRequests)>,
+    ) -> Result<Vec<Result<Output>>> {
+        unimplemented!("not part of this test double")
+    }
+
+    fn check_pipeline_query_permission(
+        &self,
+        _query_ctx: &QueryContextRef,
+        _name: Option<&str>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    async fn get_pipeline(
+        &self,
+        _name: &str,
+        _version: pipeline::PipelineVersion,
+        _query_ctx: QueryContextRef,
+    ) -> Result<std::sync::Arc<pipeline::Pipeline>> {
+        unimplemented!("not part of this test double")
+    }
+
+    async fn insert_pipeline(
+        &self,
+        _name: &str,
+        _content_type: &str,
+        _pipeline: &str,
+        _query_ctx: QueryContextRef,
+    ) -> Result<pipeline::PipelineInfo> {
+        unimplemented!("not part of this test double")
+    }
+
+    async fn delete_pipeline(
+        &self,
+        _name: &str,
+        _version: pipeline::PipelineVersion,
+        _query_ctx: QueryContextRef,
+    ) -> Result<Option<()>> {
+        unimplemented!("not part of this test double")
+    }
+
+    async fn get_table(
+        &self,
+        _table: &str,
+        _query_ctx: &session::context::QueryContext,
+    ) -> std::result::Result<Option<std::sync::Arc<table::Table>>, catalog::error::Error> {
+        Ok(None)
+    }
+
+    fn pipeline_options(&self) -> &pipeline::PipelineOptions {
+        &self.pipeline_options
+    }
+
+    fn build_pipeline(&self, _pipeline: &str) -> Result<pipeline::Pipeline> {
+        unimplemented!("not part of this test double")
+    }
+
+    async fn get_pipeline_str(
+        &self,
+        _name: &str,
+        _version: pipeline::PipelineVersion,
+        _query_ctx: QueryContextRef,
+    ) -> Result<(String, datatypes::timestamp::TimestampNanosecond)> {
+        unimplemented!("not part of this test double")
+    }
+}
+
+#[async_trait]
+impl servers::query_handler::OpenTelemetryProtocolHandler for CountingOtlpHandler {
+    async fn metrics(
+        &self,
+        _request: otel_arrow_rust::proto::opentelemetry::collector::metrics::v1::ExportMetricsServiceRequest,
+        _ctx: QueryContextRef,
+        _memory_limiter: Option<(servers::request_memory_limiter::ServerMemoryLimiter, u64)>,
+    ) -> Result<servers::query_handler::MetricsIngestOutcome> {
+        self.invoked();
+        Ok(Default::default())
+    }
+
+    async fn traces(
+        &self,
+        _pipeline_handler: servers::query_handler::PipelineHandlerRef,
+        _request: opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest,
+        _pipeline: pipeline::PipelineWay,
+        _pipeline_params: pipeline::GreptimePipelineParams,
+        _table_name: String,
+        _ctx: QueryContextRef,
+    ) -> Result<servers::query_handler::TraceIngestOutcome> {
+        self.invoked();
+        Ok(Default::default())
+    }
+
+    async fn logs(
+        &self,
+        _pipeline_handler: servers::query_handler::PipelineHandlerRef,
+        _request: opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest,
+        _pipeline: pipeline::PipelineWay,
+        _pipeline_params: pipeline::GreptimePipelineParams,
+        _table_name: String,
+        _ctx: QueryContextRef,
+    ) -> Result<Vec<Output>> {
+        self.invoked();
+        Ok(vec![Output::new_with_affected_rows(0)])
+    }
+}
 
 pub struct DummyInstance {
     query_engine: QueryEngineRef,
@@ -53,6 +200,75 @@ pub struct DummyInstance {
 impl DummyInstance {
     fn new(query_engine: QueryEngineRef) -> Self {
         Self { query_engine }
+    }
+
+    pub fn catalog_manager(&self) -> CatalogManagerRef {
+        self.query_engine.engine_state().catalog_manager().clone()
+    }
+}
+
+/// A [`CopyInHandler`] test double: resolves tables through the catalog
+/// manager and records the insert requests instead of writing them.
+pub struct RecordingCopyInHandler {
+    catalog_manager: CatalogManagerRef,
+    pub requests: std::sync::Mutex<Vec<RowInsertRequests>>,
+}
+
+impl RecordingCopyInHandler {
+    pub fn new(catalog_manager: CatalogManagerRef) -> Self {
+        Self {
+            catalog_manager,
+            requests: Default::default(),
+        }
+    }
+}
+
+#[async_trait]
+impl CopyInHandler for RecordingCopyInHandler {
+    // The catalog restriction is an Instance concern; this test double
+    // records writes and accepts every scope.
+    async fn copy_in_validate_scope(
+        &self,
+        _catalog: &str,
+        _schema: &str,
+        _query_ctx: QueryContextRef,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    async fn copy_in_table(
+        &self,
+        catalog: &str,
+        schema: &str,
+        table: &str,
+        _query_ctx: QueryContextRef,
+    ) -> Result<Option<TableInfoRef>> {
+        Ok(self
+            .catalog_manager
+            .table(catalog, schema, table, None)
+            .await
+            .unwrap()
+            .map(|table| table.table_info()))
+    }
+
+    async fn copy_in_insert(
+        &self,
+        requests: RowInsertRequests,
+        _query_ctx: QueryContextRef,
+    ) -> Result<Output> {
+        let rows: usize = requests
+            .inserts
+            .iter()
+            .map(|insert| {
+                insert
+                    .rows
+                    .as_ref()
+                    .map(|rows| rows.rows.len())
+                    .unwrap_or(0)
+            })
+            .sum();
+        self.requests.lock().unwrap().push(requests);
+        Ok(Output::new_with_affected_rows(rows))
     }
 }
 
@@ -157,7 +373,7 @@ impl SqlQueryHandler for DummyInstance {
         stmt: Statement,
         query_ctx: QueryContextRef,
     ) -> Result<Option<DescribeResult>> {
-        if let Statement::Query(_) = stmt {
+        if matches!(stmt, Statement::Query(_) | Statement::Explain(_)) {
             let plan = self
                 .query_engine
                 .planner()
@@ -172,70 +388,13 @@ impl SqlQueryHandler for DummyInstance {
     }
 
     async fn is_valid_schema(&self, catalog: &str, schema: &str) -> Result<bool> {
-        Ok(self
-            .query_engine
+        self.query_engine
             .engine_state()
             .catalog_manager()
             .schema_exists(catalog, schema, None)
             .await
-            .unwrap())
-    }
-}
-
-#[async_trait]
-impl GrpcQueryHandler for DummyInstance {
-    async fn do_query(&self, request: Request, ctx: QueryContextRef) -> Result<Output> {
-        let output = match request {
-            Request::Inserts(_)
-            | Request::Deletes(_)
-            | Request::RowInserts(_)
-            | Request::RowDeletes(_) => unimplemented!(),
-            Request::Query(query_request) => {
-                let query = query_request.query.unwrap();
-                match query {
-                    Query::Sql(sql) => {
-                        let mut result = SqlQueryHandler::do_query(self, &sql, ctx).await;
-                        ensure!(
-                            result.len() == 1,
-                            NotSupportedSnafu {
-                                feat: "execute multiple statements in SQL query string through GRPC interface"
-                            }
-                        );
-                        result.remove(0)?
-                    }
-                    Query::LogicalPlan(_) | Query::InsertIntoPlan(_) => unimplemented!(),
-                    Query::PromRangeQuery(promql) => {
-                        let prom_query = PromQuery {
-                            query: promql.query,
-                            start: promql.start,
-                            end: promql.end,
-                            step: promql.step,
-                            lookback: promql.lookback,
-                            alias: None,
-                        };
-                        let mut result =
-                            SqlQueryHandler::do_promql_query(self, &prom_query, ctx).await;
-                        ensure!(
-                            result.len() == 1,
-                            NotSupportedSnafu {
-                                feat: "execute multiple statements in PromQL query string through GRPC interface"
-                            }
-                        );
-                        result.remove(0)?
-                    }
-                }
-            }
-            Request::Ddl(_) => unimplemented!(),
-        };
-        Ok(output)
-    }
-
-    fn handle_put_record_batch_stream(
-        &self,
-        _stream: servers::grpc::flight::PutRecordBatchRequestStream,
-        _ctx: QueryContextRef,
-    ) -> std::pin::Pin<Box<dyn futures::Stream<Item = Result<DoPutResponse>> + Send>> {
-        unimplemented!()
+            .map_err(common_error::ext::BoxedError::new)
+            .context(servers::error::CheckDatabaseValiditySnafu)
     }
 }
 

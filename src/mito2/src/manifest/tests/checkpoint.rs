@@ -14,29 +14,34 @@
 
 use std::assert_matches;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use common_datasource::compression::CompressionType;
 use common_error::ext::{ErrorExt, RetryHint};
 use common_error::status_code::StatusCode;
 use object_store::layers::mock::{
-    BytesRange, Error as MockError, ErrorKind, MockLayer, MockLayerBuilder, OpDelete,
-    Result as MockResult, RpRead, oio,
+    Error as MockError, ErrorKind, MockLayerBuilder, OpDelete, Result as MockResult, oio,
 };
 use store_api::storage::{FileId, RegionId};
 use strum::IntoEnumIterator;
+use tokio::sync::Notify;
 
 use crate::error::Error::{ChecksumMismatch, ManifestDeltaNotFound};
 use crate::manifest::action::{
-    RegionCheckpoint, RegionEdit, RegionMetaAction, RegionMetaActionList,
+    HandoffFloor, PendingTail, RegionCheckpoint, RegionEdit, RegionMetaAction,
+    RegionMetaActionList, UptoKind, WalRecoveryEdit,
 };
 use crate::manifest::manager::RegionManifestManager;
 use crate::manifest::storage::checkpoint::CheckpointMetadata;
-use crate::manifest::storage::is_delta_file;
-use crate::manifest::tests::utils::basic_region_metadata;
+use crate::manifest::storage::{
+    checkpoint_file, delta_file, file_version, gen_path, is_delta_file,
+};
+use crate::manifest::tests::utils::{
+    basic_region_metadata, fail_manifest_reads_layer, manifest_dir_usage, manifest_recovery_usage,
+};
 use crate::sst::file::FileMeta;
-use crate::test_util::{CheckpointTaskBlocker, TestEnv};
+use crate::test_util::{CheckpointTaskBlocker, TestEnv, nop_action, owner_edit};
 
 async fn build_manager(
     checkpoint_distance: u64,
@@ -73,43 +78,6 @@ async fn reopen_manager(
     env.create_manifest_manager(compress_type, checkpoint_distance, None)
         .await
         .unwrap()
-        .unwrap()
-}
-
-fn nop_action() -> RegionMetaActionList {
-    RegionMetaActionList::new(vec![RegionMetaAction::Edit(RegionEdit {
-        files_to_add: vec![],
-        files_to_remove: vec![],
-        timestamp_ms: None,
-        compaction_time_window: None,
-        flushed_entry_id: None,
-        flushed_sequence: None,
-        committed_sequence: None,
-    })])
-}
-
-struct NotFoundReader;
-
-impl oio::StreamRead for NotFoundReader {
-    async fn open(&self, _: BytesRange) -> MockResult<(RpRead, Box<dyn oio::ReadStreamDyn>)> {
-        Err(MockError::new(
-            ErrorKind::NotFound,
-            "mock listed manifest delta not found",
-        ))
-    }
-}
-
-fn fail_manifest_delta_reads_layer() -> MockLayer {
-    MockLayerBuilder::default()
-        .reader_factory(Arc::new(|path, _args, inner| {
-            let file_name = path.rsplit('/').next().unwrap_or(path);
-            if is_delta_file(file_name) {
-                Box::new(oio::StreamReader::new(NotFoundReader))
-            } else {
-                inner
-            }
-        }))
-        .build()
         .unwrap()
 }
 
@@ -219,6 +187,87 @@ async fn manager_with_checkpoint_distance_1() {
     assert_eq!(10, manager.manifest().manifest_version);
 }
 
+#[rstest::rstest]
+#[case::delta(0)]
+#[case::checkpoint(1)]
+#[tokio::test]
+async fn wal_recovery_records_survive_reopen(#[case] checkpoint_distance: u64) {
+    let (env, mut manager) =
+        build_manager(checkpoint_distance, CompressionType::Uncompressed).await;
+    let pending_tails = vec![PendingTail {
+        node_id: 1,
+        after: 10,
+        upto: 20,
+        upto_kind: UptoKind::Listed,
+    }];
+    let edit = RegionEdit {
+        files_to_add: vec![],
+        files_to_remove: vec![],
+        timestamp_ms: None,
+        compaction_time_window: None,
+        flushed_entry_id: None,
+        flushed_sequence: None,
+        committed_sequence: Some(1 << 40),
+        wal_recovery: WalRecoveryEdit {
+            pending_tails: Some(pending_tails.clone()),
+            handoff_floor: Some(HandoffFloor {
+                node_id: 1,
+                entry_id: 30,
+            }),
+        },
+        ..Default::default()
+    };
+    manager
+        .update(
+            RegionMetaActionList::with_action(RegionMetaAction::Edit(edit)),
+            false,
+        )
+        .await
+        .unwrap();
+    wait_for_manifest_checkpoint(&manager).await;
+    let checkpoint = manager.store().load_last_checkpoint().await.unwrap();
+    assert_eq!(checkpoint.is_some(), checkpoint_distance > 0);
+    manager.stop().await;
+
+    let manifest = reopen_manager(&env, checkpoint_distance, CompressionType::Uncompressed)
+        .await
+        .manifest();
+    assert_eq!(manifest.pending_tails, pending_tails);
+    assert_eq!(manifest.handoff_floors, [(1, 30)].into());
+    assert_eq!(manifest.committed_sequence, Some(1 << 40));
+}
+
+#[tokio::test]
+async fn owner_survives_checkpoint_on_reopen_and_follower_install() {
+    let (env, mut manager) = build_manager(2, CompressionType::Uncompressed).await;
+    let mut follower = reopen_manager(&env, 2, CompressionType::Uncompressed).await;
+    let owner_action = RegionMetaActionList::with_action(RegionMetaAction::Edit(owner_edit()));
+    manager.update(owner_action, false).await.unwrap();
+    for _ in 0..4 {
+        manager.update(nop_action(), false).await.unwrap();
+        manager.wait_for_pending_checkpoint().await;
+    }
+
+    // Only the checkpoint carries the owner, and a delta follows the checkpoint.
+    let checkpoint = manager.store().load_last_checkpoint().await.unwrap();
+    assert_eq!(checkpoint.unwrap().0, 4);
+    let paths = manager
+        .store()
+        .delta_storage()
+        .get_paths(None, |e| Some(e.name().to_string()))
+        .await
+        .unwrap();
+    assert!(!paths.contains(&delta_file(1)), "{paths:?}");
+    assert_eq!(follower.manifest().owner, None);
+    // The follower loads the checkpoint, then applies the delta after it.
+    assert_eq!(follower.install_manifest_to(5).await.unwrap(), 5);
+    assert_eq!(follower.manifest().owner, owner_edit().owner);
+    manager.stop().await;
+
+    let manager = reopen_manager(&env, 2, CompressionType::Uncompressed).await;
+    assert_eq!(manager.manifest().owner, owner_edit().owner);
+}
+
 #[tokio::test]
 async fn test_corrupted_data_causing_checksum_error() {
     // Initialize manager
@@ -293,13 +342,14 @@ async fn checkpoint_with_different_compression_types() {
             ..Default::default()
         };
         let action = RegionMetaActionList::new(vec![RegionMetaAction::Edit(RegionEdit {
-            files_to_add: vec![file_meta],
+            files_to_add: vec![file_meta.into()],
             files_to_remove: vec![],
             timestamp_ms: None,
             compaction_time_window: None,
             flushed_entry_id: None,
             flushed_sequence: None,
             committed_sequence: None,
+            ..Default::default()
         })]);
         actions.push(action);
     }
@@ -332,7 +382,6 @@ async fn generate_checkpoint_with_compression_types(
         .await
         .unwrap()
         .unwrap()
-        .0
 }
 
 fn generate_action_lists(num: usize) -> (Vec<FileId>, Vec<RegionMetaActionList>) {
@@ -360,13 +409,14 @@ fn generate_action_lists(num: usize) -> (Vec<FileId>, Vec<RegionMetaActionList>)
             ..Default::default()
         };
         let action = RegionMetaActionList::new(vec![RegionMetaAction::Edit(RegionEdit {
-            files_to_add: vec![file_meta],
+            files_to_add: vec![file_meta.into()],
             files_to_remove: vec![],
             timestamp_ms: None,
             compaction_time_window: None,
             flushed_entry_id: None,
             flushed_sequence: None,
             committed_sequence: None,
+            ..Default::default()
         })]);
         actions.push(action);
     }
@@ -377,7 +427,9 @@ fn generate_action_lists(num: usize) -> (Vec<FileId>, Vec<RegionMetaActionList>)
 async fn manifest_install_manifest_to() {
     common_telemetry::init_default_ut_logging();
     let (env, mut manager) = build_manager(0, CompressionType::Uncompressed).await;
-    let (files, actions) = generate_action_lists(10);
+    let (files, mut actions) = generate_action_lists(10);
+    let last_actions = &mut actions.last_mut().unwrap().actions;
+    last_actions.push(RegionMetaAction::Edit(owner_edit()));
     for action in actions {
         manager.update(action, false).await.unwrap();
     }
@@ -400,6 +452,7 @@ async fn manifest_install_manifest_to() {
     for file_id in files[0..9].iter() {
         assert!(another_manager.manifest().files.contains_key(file_id));
     }
+    assert_eq!(another_manager.manifest().owner, None);
 
     let installed_version = another_manager
         .install_manifest_to(target_version)
@@ -409,12 +462,14 @@ async fn manifest_install_manifest_to() {
     for file_id in files.iter() {
         assert!(another_manager.manifest().files.contains_key(file_id));
     }
+    assert_eq!(another_manager.manifest().owner, owner_edit().owner);
 }
 
 #[tokio::test]
 async fn manifest_install_manifest_to_with_checkpoint() {
     common_telemetry::init_default_ut_logging();
     let (env, mut manager) = build_manager(3, CompressionType::Uncompressed).await;
+    let mut lagging = reopen_manager(&env, 0, CompressionType::Uncompressed).await;
     let (files, actions) = generate_action_lists(10);
     for action in actions {
         manager.update(action, false).await.unwrap();
@@ -459,8 +514,15 @@ async fn manifest_install_manifest_to_with_checkpoint() {
     let mut another_manager =
         build_manager_with_initial_metadata(&env, 0, CompressionType::Uncompressed).await;
 
-    // Install 9 manifests
+    // A lagging follower must install checkpoint 9 and replay delta 10 in one sync.
     let target_version = manager.manifest().manifest_version;
+    assert_eq!(
+        lagging.install_manifest_to(target_version).await.unwrap(),
+        target_version
+    );
+    assert_eq!(lagging.manifest().files, manager.manifest().files);
+
+    // Install 9 manifests
     let installed_version = another_manager
         .install_manifest_to(target_version - 1)
         .await
@@ -471,7 +533,6 @@ async fn manifest_install_manifest_to_with_checkpoint() {
     }
 
     // Install all manifests
-    let target_version = manager.manifest().manifest_version;
     let installed_version = another_manager
         .install_manifest_to(target_version)
         .await
@@ -480,18 +541,59 @@ async fn manifest_install_manifest_to_with_checkpoint() {
     for file_id in files.iter() {
         assert!(another_manager.manifest().files.contains_key(file_id));
     }
-    assert!(another_manager.store().total_manifest_size() > 4000);
+    assert_eq!(
+        another_manager.manifest_usage(),
+        manifest_recovery_usage(env.data_home().join("manifest")).await
+    );
+}
+
+/// A pause also covers an update whose save is in flight when it starts, and a checkpoint that is
+/// not published yet.
+#[tokio::test]
+async fn test_paused_checkpointer_starts_no_checkpoint() {
+    let (blocker, layer) = CheckpointTaskBlocker::block_delta_write(1);
+    let env = TestEnv::new().await.with_mock_layer(layer);
+    let mut manager =
+        build_manager_with_initial_metadata(&env, 1, CompressionType::Uncompressed).await;
+    let paused = manager.checkpointer().paused();
+    // A checkpoint that starts anyway stays at the gate.
+    let before_publish = manager.checkpointer().before_publish();
+    before_publish.arm();
+    let (updated, ()) = tokio::join!(manager.update(nop_action(), false), async {
+        tokio::time::timeout(Duration::from_secs(5), blocker.wait_until_blocked())
+            .await
+            .expect("the update saved no delta");
+        paused.store(true, Ordering::Release);
+        blocker.release();
+    });
+    assert_eq!(1, updated.unwrap());
+    assert!(!manager.checkpointer().is_doing_checkpoint());
+
+    paused.store(false, Ordering::Release);
+    manager.update(nop_action(), false).await.unwrap();
+    before_publish.wait_entered().await;
+    paused.store(true, Ordering::Release);
+    before_publish.release();
+    manager.wait_for_pending_checkpoint().await;
+    assert_eq!(0, manager.checkpointer().last_checkpoint_version());
+
+    paused.store(false, Ordering::Release);
+    manager.update(nop_action(), false).await.unwrap();
+    manager.wait_for_pending_checkpoint().await;
+    assert_eq!(3, manager.checkpointer().last_checkpoint_version());
 }
 
 #[tokio::test]
 async fn test_checkpoint_bypass_in_staging_mode() {
     common_telemetry::init_default_ut_logging();
     let (_env, mut manager) = build_manager(1, CompressionType::Uncompressed).await;
+    let version = manager.last_version();
 
     // Apply actions in staging mode - checkpoint should be bypassed
     for _ in 0..15 {
         manager.update(nop_action(), true).await.unwrap();
     }
+    assert_eq!(manager.last_version(), version);
     assert!(!manager.checkpointer().is_doing_checkpoint());
 
     // Verify no checkpoint was created in staging mode
@@ -504,8 +606,9 @@ async fn test_checkpoint_bypass_in_staging_mode() {
             .is_none()
     );
 
-    // Now switch to normal mode and apply one more action
-    manager.update(nop_action(), false).await.unwrap();
+    // The end of staging commits all of them as the next version.
+    let (committed_version, _) = manager.commit_staged(|| false).await.unwrap();
+    assert_eq!(committed_version, version + 1);
 
     // Wait for potential checkpoint
     while manager.checkpointer().is_doing_checkpoint() {
@@ -521,24 +624,31 @@ async fn test_checkpoint_bypass_in_staging_mode() {
     );
     let (last_version, _checkpoint_data) = checkpoint_result.unwrap();
 
-    // Checkpoint should include all 16 actions (15 from staging + 1 from writable)
-    assert_eq!(last_version, 16);
+    // Checkpoint should include the staged actions, which took one version
+    assert_eq!(last_version, version + 1);
 }
 
-/// A deleter that fails on `close`, simulating the S3 batch-delete failure
-/// described in issue #7986.
+/// Simulates both a rejected delete and a close failure after eager deletion.
 struct FailingDeleter {
     inner: oio::Deleter,
-    close_calls: Arc<AtomicUsize>,
+    failure_calls: Arc<AtomicUsize>,
+    fail_delete: bool,
 }
 
 impl oio::Delete for FailingDeleter {
     async fn delete(&mut self, path: &str, args: OpDelete) -> MockResult<()> {
+        if self.fail_delete {
+            self.failure_calls.fetch_add(1, Ordering::Relaxed);
+            return Err(MockError::new(
+                ErrorKind::Unexpected,
+                "mock rejected delete",
+            ));
+        }
         self.inner.delete(path, args).await
     }
 
     async fn close(&mut self) -> MockResult<()> {
-        self.close_calls.fetch_add(1, Ordering::Relaxed);
+        self.failure_calls.fetch_add(1, Ordering::Relaxed);
         Err(MockError::new(
             ErrorKind::Unexpected,
             "mock manifest delete close failure",
@@ -546,17 +656,21 @@ impl oio::Delete for FailingDeleter {
     }
 }
 
+#[rstest::rstest]
+#[case::close_failure(false)]
+#[case::delete_failure(true)]
 #[tokio::test]
-async fn checkpoint_advances_and_recovery_works_when_delete_fails() {
+async fn manifest_size_ignores_leftover_files_after_failed_delete(#[case] fail_delete: bool) {
     common_telemetry::init_default_ut_logging();
 
-    let close_calls = Arc::new(AtomicUsize::new(0));
-    let factory_close_calls = close_calls.clone();
+    let failure_calls = Arc::new(AtomicUsize::new(0));
+    let factory_failure_calls = failure_calls.clone();
     let mock_layer = MockLayerBuilder::default()
         .deleter_factory(Arc::new(move |inner| {
             Box::new(FailingDeleter {
                 inner,
-                close_calls: factory_close_calls.clone(),
+                failure_calls: factory_failure_calls.clone(),
+                fail_delete,
             })
         }))
         .build()
@@ -578,7 +692,7 @@ async fn checkpoint_advances_and_recovery_works_when_delete_fails() {
     }
 
     // The checkpointer must have attempted to delete stale files at least once.
-    assert!(close_calls.load(Ordering::Relaxed) > 0);
+    assert!(failure_calls.load(Ordering::Relaxed) > 0);
 
     // Despite delete failures, the in-memory checkpoint marker advances so
     // subsequent `maybe_do_checkpoint` calls compute correct ranges.
@@ -593,22 +707,25 @@ async fn checkpoint_advances_and_recovery_works_when_delete_fails() {
         .expect("checkpoint should be durable");
     assert_eq!(last_version, 10);
 
-    // Stale deltas below the checkpoint version must still be present because
-    // the mocked deleter refused them.
+    // A rejected delete preserves stale files; a close failure after eager FS
+    // deletion does not. Exclude the current delta from the stale-file count.
     let file_names: Vec<String> = manager
         .store()
         .delta_storage()
         .get_paths(None, |e| Some(e.name().to_string()))
         .await
         .unwrap();
-    let stale_delta_count = file_names.iter().filter(|name| is_delta_file(name)).count();
-    assert!(
-        stale_delta_count > 0,
-        "expected leftover delta files after failed delete, got {:?}",
-        file_names,
+    let stale_delta_count = file_names
+        .iter()
+        .filter(|name| is_delta_file(name) && file_version(name) < 10)
+        .count();
+    assert_eq!(stale_delta_count > 0, fail_delete, "{file_names:?}");
+    assert_eq!(
+        manager.manifest_usage(),
+        manifest_recovery_usage(env.data_home().join("manifest")).await
     );
 
-    // Recovery must succeed despite the leftover deltas.
+    // Recovery must succeed in both failure modes.
     manager.stop().await;
     let reopened = env
         .create_manifest_manager(CompressionType::Uncompressed, 1, None)
@@ -616,13 +733,22 @@ async fn checkpoint_advances_and_recovery_works_when_delete_fails() {
         .unwrap()
         .expect("manifest should be recoverable");
     assert_eq!(reopened.manifest().manifest_version, 10);
+    assert_eq!(
+        manager.manifest_usage(),
+        manifest_recovery_usage(env.data_home().join("manifest")).await
+    );
+    assert_eq!(
+        reopened.manifest_usage(),
+        manifest_recovery_usage(env.data_home().join("manifest")).await
+    );
+    assert!(manifest_dir_usage(env.data_home().join("manifest")).await > reopened.manifest_usage());
 }
 
 #[tokio::test]
 async fn open_preserves_listed_delta_not_found_retry_hint() {
     let env = TestEnv::new()
         .await
-        .with_mock_layer(fail_manifest_delta_reads_layer());
+        .with_mock_layer(fail_manifest_reads_layer(is_delta_file));
     let metadata = Arc::new(basic_region_metadata());
     let mut manager = env
         .create_manifest_manager(CompressionType::Uncompressed, 0, Some(metadata.clone()))
@@ -653,7 +779,7 @@ async fn open_preserves_listed_delta_not_found_retry_hint() {
 async fn install_preserves_listed_delta_not_found_retry_hint() {
     let env = TestEnv::new()
         .await
-        .with_mock_layer(fail_manifest_delta_reads_layer());
+        .with_mock_layer(fail_manifest_reads_layer(is_delta_file));
     let metadata = Arc::new(basic_region_metadata());
     let mut manager = env
         .create_manifest_manager(CompressionType::Uncompressed, 0, Some(metadata))
@@ -662,7 +788,7 @@ async fn install_preserves_listed_delta_not_found_retry_hint() {
         .unwrap();
     let mut store = manager.store();
     store
-        .save(1, &nop_action().encode().unwrap(), false)
+        .save(1, nop_action().encode().unwrap().as_slice())
         .await
         .unwrap();
 
@@ -715,6 +841,37 @@ async fn cancelled_waiter_keeps_pending_checkpoint_handle() {
         .unwrap()
         .expect("checkpoint must be published");
     assert_eq!(1, version);
+}
+
+#[tokio::test]
+async fn cancelled_checkpoint_retries_from_last_published_version() {
+    let (env, mut manager) = build_manager(1, CompressionType::Gzip).await;
+    manager.update(nop_action(), false).await.unwrap();
+    manager.wait_for_pending_checkpoint().await;
+    let before_publish = manager.checkpointer().before_publish();
+    before_publish.arm();
+    manager.update(nop_action(), false).await.unwrap();
+    before_publish.wait_entered().await;
+
+    // A retry must still see the same task fenced off from publication.
+    manager.cancel_pending_checkpoint().await;
+    manager.cancel_pending_checkpoint().await;
+    assert!(manager.checkpointer().is_doing_checkpoint());
+    before_publish.release();
+    manager.wait_for_pending_checkpoint().await;
+    assert_eq!(1, manager.checkpointer().last_checkpoint_version());
+    let reopened = reopen_manager(&env, 1, CompressionType::Gzip).await;
+    assert_eq!(1, reopened.checkpointer().last_checkpoint_version());
+    assert_eq!(2, reopened.last_version());
+
+    manager.update(nop_action(), false).await.unwrap();
+    manager.wait_for_pending_checkpoint().await;
+    let checkpoint = RegionManifestManager::last_checkpoint(&mut manager.store())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(3, checkpoint.last_version);
+    assert_eq!(2, checkpoint.compacted_actions);
 }
 
 #[tokio::test]
@@ -771,7 +928,7 @@ async fn completed_checkpoint_is_reaped_before_scheduling_the_next_one() {
 
     // Do not explicitly wait/reap the completed handle. The next eligible
     // update must reap it before scheduling another checkpoint.
-    blocker.arm_next_close();
+    blocker.set_armed(true);
     manager.update(nop_action(), false).await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), blocker.wait_until_blocked())
         .await
@@ -780,4 +937,518 @@ async fn completed_checkpoint_is_reaped_before_scheduling_the_next_one() {
     manager.wait_for_pending_checkpoint().await;
 
     assert_eq!(2, manager.checkpointer().last_checkpoint_version());
+}
+
+#[rstest::rstest]
+#[case::cleanup_finished(false)]
+#[case::task_aborted(true)]
+#[tokio::test]
+async fn pending_checkpoint_completion_waits_until_the_task_ends(#[case] abort: bool) {
+    let (blocker, mock_layer) = CheckpointTaskBlocker::block_cleanup();
+    let env = TestEnv::new().await.with_mock_layer(mock_layer);
+    let metadata = Arc::new(basic_region_metadata());
+    let mut manager = env
+        .create_manifest_manager(CompressionType::Uncompressed, 1, Some(metadata))
+        .await
+        .unwrap()
+        .unwrap();
+
+    manager.update(nop_action(), false).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), blocker.wait_until_blocked())
+        .await
+        .expect("checkpoint cleanup did not start");
+
+    // Two waiters stay on their own tasks until the checkpoint ends; a third is cancelled.
+    let waiters = [
+        manager.pending_checkpoint_completion(),
+        manager.pending_checkpoint_completion(),
+    ]
+    .map(tokio::spawn);
+    let mut cancelled = Box::pin(manager.pending_checkpoint_completion());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut cancelled)
+            .await
+            .is_err(),
+        "the cancelled wait ended before the checkpoint cleanup"
+    );
+    drop(cancelled);
+    assert!(
+        waiters.iter().all(|waiter| !waiter.is_finished()),
+        "a spawned wait ended before the checkpoint cleanup"
+    );
+    // The cleanup stays blocked in the abort case, so only the abort can end the task.
+    if abort {
+        manager.checkpointer().abort_checkpoint_task();
+    } else {
+        blocker.release();
+    }
+    for waiter in waiters {
+        tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("the wait did not end with the checkpoint task")
+            .unwrap();
+    }
+    let wait_started = manager.checkpointer().pending_checkpoint_wait_started();
+    // Consumes the permit the waiters above left.
+    let _ = tokio::time::timeout(Duration::ZERO, wait_started.notified()).await;
+    tokio::time::timeout(Duration::ZERO, manager.pending_checkpoint_completion())
+        .await
+        .expect("a wait after the checkpoint task ended did not return at once");
+    assert!(
+        tokio::time::timeout(Duration::ZERO, wait_started.notified())
+            .await
+            .is_err(),
+        "a wait after the checkpoint task ended started waiting"
+    );
+}
+
+/// Panics on the first delete, which a checkpoint issues in its cleanup, once released.
+struct PanickingDeleter {
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+    panicked: Arc<AtomicBool>,
+}
+
+impl oio::Delete for PanickingDeleter {
+    async fn delete(&mut self, _path: &str, _args: OpDelete) -> MockResult<()> {
+        self.entered.notify_one();
+        self.release.notified().await;
+        self.panicked.store(true, Ordering::Relaxed);
+        panic!("mock manifest delete panic");
+    }
+
+    async fn close(&mut self) -> MockResult<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn pending_checkpoint_completion_ends_when_the_task_panics() {
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let panicked = Arc::new(AtomicBool::new(false));
+    let (factory_entered, factory_release, factory_panicked) =
+        (entered.clone(), release.clone(), panicked.clone());
+    let mock_layer = MockLayerBuilder::default()
+        .deleter_factory(Arc::new(move |_inner| {
+            Box::new(PanickingDeleter {
+                entered: factory_entered.clone(),
+                release: factory_release.clone(),
+                panicked: factory_panicked.clone(),
+            })
+        }))
+        .build()
+        .unwrap();
+    let env = TestEnv::new().await.with_mock_layer(mock_layer);
+    let metadata = Arc::new(basic_region_metadata());
+    let mut manager = env
+        .create_manifest_manager(CompressionType::Uncompressed, 1, Some(metadata))
+        .await
+        .unwrap()
+        .unwrap();
+
+    manager.update(nop_action(), false).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("checkpoint cleanup did not start");
+    let mut done = Box::pin(manager.pending_checkpoint_completion());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut done)
+            .await
+            .is_err(),
+        "the wait ended before the checkpoint task panicked"
+    );
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), done)
+        .await
+        .expect("the wait did not end after the checkpoint task panicked");
+    assert!(panicked.load(Ordering::Relaxed));
+}
+
+/// Retention runs inside the checkpoint task, so waiting for task completion also
+/// makes logical size accounting observable to the assertions below.
+async fn wait_for_manifest_checkpoint(manager: &RegionManifestManager) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while manager.checkpointer().is_doing_checkpoint() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn manifest_size_matches_recovery_bytes_after_open() {
+    for compress_type in [
+        CompressionType::Uncompressed,
+        CompressionType::Gzip,
+        CompressionType::Zstd,
+    ] {
+        for checkpoint_distance in [0, 3] {
+            let (env, mut manager) = build_manager(checkpoint_distance, compress_type).await;
+            for _ in 0..7 {
+                manager.update(nop_action(), false).await.unwrap();
+                wait_for_manifest_checkpoint(&manager).await;
+            }
+            let expected = manifest_recovery_usage(env.data_home().join("manifest")).await;
+            assert_eq!(manager.manifest_usage(), expected);
+            manager.stop().await;
+            let reopened = reopen_manager(&env, checkpoint_distance, compress_type).await;
+            assert_eq!(reopened.manifest_usage(), expected);
+        }
+    }
+}
+
+#[rstest::rstest]
+#[case::without_checkpoints(0)]
+#[case::with_checkpoints(3)]
+#[tokio::test]
+async fn manifest_size_follower_converges_after_sync(#[case] distance: u64) {
+    for compression in [
+        CompressionType::Uncompressed,
+        CompressionType::Gzip,
+        CompressionType::Zstd,
+    ] {
+        let (env, mut leader) = build_manager(distance, compression).await;
+        let mut follower = reopen_manager(&env, distance, compression).await;
+        for _ in 0..12 {
+            leader.update(nop_action(), false).await.unwrap();
+            leader.wait_for_pending_checkpoint().await;
+            let expected = manifest_recovery_usage(env.data_home().join("manifest")).await;
+            assert_eq!(leader.manifest_usage(), expected);
+            follower
+                .install_manifest_to(leader.last_version())
+                .await
+                .unwrap();
+            assert_eq!(follower.manifest_usage(), expected);
+        }
+        // Promotion requires no accounting hook. New leader writes and checkpoints
+        // continue from the same logical recovery set.
+        leader.stop().await;
+        for _ in 0..4 {
+            follower.update(nop_action(), false).await.unwrap();
+            follower.wait_for_pending_checkpoint().await;
+            assert_eq!(
+                follower.manifest_usage(),
+                manifest_recovery_usage(env.data_home().join("manifest")).await
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn noop_sync_accounts_for_new_checkpoint_without_listing() {
+    let lists = Arc::new(AtomicUsize::new(0));
+    let counter = lists.clone();
+    let layer = MockLayerBuilder::default()
+        .lister_factory(Arc::new(move |_, _, inner| {
+            counter.fetch_add(1, Ordering::Relaxed);
+            inner
+        }))
+        .build()
+        .unwrap();
+    let env = TestEnv::new().await.with_mock_layer(layer);
+    let mut leader = build_manager_with_initial_metadata(&env, 0, CompressionType::Gzip).await;
+    for _ in 0..3 {
+        leader.update(nop_action(), false).await.unwrap();
+    }
+    let mut follower = reopen_manager(&env, 0, CompressionType::Gzip).await;
+    let version = leader.last_version();
+    let checkpoint = RegionCheckpoint {
+        last_version: version,
+        compacted_actions: 4,
+        checkpoint: Some(leader.manifest().as_ref().clone()),
+    };
+    leader
+        .store()
+        .save_checkpoint(version, &checkpoint.encode().unwrap())
+        .await
+        .unwrap();
+    let expected = manifest_recovery_usage(env.data_home().join("manifest")).await;
+    assert_ne!(follower.manifest_usage(), expected);
+    let before = lists.load(Ordering::Relaxed);
+    // Pointer decoding and checkpoint stat failures are diagnostic only. The
+    // next request must retry the missing accounting rather than prune blindly.
+    let previous = follower.manifest_usage();
+    let directory = env.data_home().join("manifest");
+    let pointer = directory.join("_last_checkpoint");
+    let bytes = tokio::fs::read(&pointer).await.unwrap();
+    tokio::fs::write(&pointer, b"invalid checkpoint metadata")
+        .await
+        .unwrap();
+    follower.install_manifest_to(version).await.unwrap();
+    assert_eq!(follower.manifest_usage(), previous);
+    tokio::fs::write(&pointer, bytes).await.unwrap();
+    let checkpoint_path = directory.join(gen_path(
+        "",
+        &checkpoint_file(version),
+        CompressionType::Gzip,
+    ));
+    let hidden = env.data_home().join("temporarily-hidden-checkpoint");
+    tokio::fs::rename(&checkpoint_path, &hidden).await.unwrap();
+    follower.install_manifest_to(version).await.unwrap();
+    assert_eq!(follower.manifest_usage(), previous);
+    tokio::fs::rename(&hidden, &checkpoint_path).await.unwrap();
+    for _ in 0..3 {
+        follower.install_manifest_to(version).await.unwrap();
+        assert_eq!(follower.manifest_usage(), expected);
+    }
+    assert_eq!(lists.load(Ordering::Relaxed), before);
+}
+
+#[rstest::rstest]
+#[case::listed_sizes(false, false, false)]
+#[case::unknown_sizes(true, false, false)]
+#[case::fallback_cache(false, true, false)]
+#[case::missing_checkpoint(false, false, true)]
+#[tokio::test]
+async fn manifest_size_warm_cache_matches_recovery_bytes(
+    #[case] unknown_sizes: bool,
+    #[case] fallback: bool,
+    #[case] missing_checkpoint: bool,
+) {
+    use common_base::readable_size::ReadableSize;
+    use object_store::ObjectStore;
+    use object_store::services::Fs;
+
+    use crate::cache::manifest_cache::ManifestCache;
+    use crate::manifest::manager::RegionManifestOptions;
+
+    for compress_type in [
+        CompressionType::Uncompressed,
+        CompressionType::Gzip,
+        CompressionType::Zstd,
+    ] {
+        let stored_compression = if fallback {
+            CompressionType::Uncompressed
+        } else {
+            compress_type
+        };
+        let (env, mut leader) = build_manager(3, stored_compression).await;
+        for _ in 0..7 {
+            leader.update(nop_action(), false).await.unwrap();
+            wait_for_manifest_checkpoint(&leader).await;
+        }
+        let object_store = ObjectStore::new(
+            Fs::default().root(env.data_home().join("manifest").to_str().unwrap()),
+        )
+        .unwrap();
+        let object_store = if unknown_sizes {
+            object_store.layer(
+                MockLayerBuilder::default()
+                    .lister_factory(Arc::new(|_, _, inner| Box::new(ZeroSizeLister(inner))))
+                    .build()
+                    .unwrap(),
+            )
+        } else {
+            object_store
+        };
+        let local_store =
+            ObjectStore::new(Fs::default().root(env.data_home().join("cache").to_str().unwrap()))
+                .unwrap();
+        let cache = ManifestCache::new(local_store, ReadableSize::mb(10), None, true).await;
+        let options = RegionManifestOptions {
+            file_metadata_interner: Default::default(),
+            manifest_dir: "/".to_string(),
+            object_store,
+            compress_type,
+            checkpoint_distance: 3,
+            remove_file_options: Default::default(),
+            manifest_cache: Some(cache.clone()),
+            conditional_publication: false,
+        };
+        let expected = manifest_recovery_usage(env.data_home().join("manifest")).await;
+        // First open fills the cache; the second reuses the cached checkpoint and deltas.
+        for iteration in 0..2 {
+            if iteration == 1 {
+                let checkpoint_version = leader.checkpointer().last_checkpoint_version();
+                let checkpoint_key = gen_path(
+                    "/",
+                    &checkpoint_file(checkpoint_version),
+                    stored_compression,
+                );
+                assert!(
+                    cache.get(&checkpoint_key).await.is_some(),
+                    "{checkpoint_key}"
+                );
+                for version in checkpoint_version + 1..=leader.manifest().manifest_version {
+                    let delta_key = gen_path("/", &delta_file(version), stored_compression);
+                    assert!(
+                        cache.get(delta_key.trim_start_matches('/')).await.is_some(),
+                        "{delta_key}"
+                    );
+                }
+            }
+            let checkpoint_path = env.data_home().join("manifest").join(gen_path(
+                "",
+                &checkpoint_file(leader.checkpointer().last_checkpoint_version()),
+                stored_compression,
+            ));
+            let hidden = env.data_home().join("temporarily-hidden-checkpoint");
+            let missing_size = if missing_checkpoint && iteration == 1 {
+                let size = tokio::fs::metadata(&checkpoint_path).await.unwrap().len();
+                tokio::fs::rename(&checkpoint_path, &hidden).await.unwrap();
+                size
+            } else {
+                0
+            };
+            let mut reopened = RegionManifestManager::open(options.clone(), &Default::default())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(reopened.manifest_usage(), expected - missing_size);
+            if missing_size != 0 {
+                tokio::fs::rename(&hidden, &checkpoint_path).await.unwrap();
+                reopened
+                    .install_manifest_to(reopened.last_version())
+                    .await
+                    .unwrap();
+                assert_eq!(reopened.manifest_usage(), expected);
+            }
+            reopened.install_last_checkpoint().await.unwrap();
+            assert_eq!(reopened.manifest_usage(), expected);
+        }
+    }
+}
+
+/// Exercises cache-hit accounting on backends whose LIST omits object sizes.
+struct ZeroSizeLister(oio::Lister);
+
+impl oio::List for ZeroSizeLister {
+    async fn next(&mut self) -> MockResult<Option<oio::Entry>> {
+        let Some(entry) = self.0.next().await? else {
+            return Ok(None);
+        };
+        let (path, metadata) = entry.into_parts();
+        if !metadata.is_file() {
+            return Ok(Some(oio::Entry::new(&path, metadata)));
+        }
+        let mut builder = metadata.into_builder();
+        builder.set_file(0);
+        Ok(Some(oio::Entry::new(&path, builder.build())))
+    }
+}
+
+#[rstest::rstest]
+#[case(CompressionType::Uncompressed)]
+#[case(CompressionType::Gzip)]
+#[case(CompressionType::Zstd)]
+#[tokio::test]
+async fn manifest_cache_write_through_survives_reopen(#[case] compression: CompressionType) {
+    use common_base::readable_size::ReadableSize;
+    use common_test_util::temp_dir::create_temp_dir;
+    use object_store::ObjectStore;
+    use object_store::services::Fs;
+
+    use crate::cache::manifest_cache::ManifestCache;
+    use crate::manifest::manager::RegionManifestOptions;
+    use crate::sst::FormatType;
+
+    let remote_dir = create_temp_dir("manifest-manager-remote");
+    let cache_dir = create_temp_dir("manifest-manager-cache");
+    let remote = ObjectStore::new(Fs::default().root(remote_dir.path().to_str().unwrap())).unwrap();
+    let local = ObjectStore::new(Fs::default().root(cache_dir.path().to_str().unwrap())).unwrap();
+    let cache = ManifestCache::new(local.clone(), ReadableSize::mb(32), None, true).await;
+    // Use a relative prefix, matching production keys and the recovered index.
+    let mut options = RegionManifestOptions {
+        file_metadata_interner: Default::default(),
+        manifest_dir: "region/".to_string(),
+        object_store: remote,
+        compress_type: compression,
+        checkpoint_distance: 3,
+        remove_file_options: Default::default(),
+        manifest_cache: Some(cache.clone()),
+        conditional_publication: false,
+    };
+    let mut writer = RegionManifestManager::new(
+        Arc::new(basic_region_metadata()),
+        0,
+        options.clone(),
+        FormatType::PrimaryKey,
+        false,
+        &Default::default(),
+    )
+    .await
+    .unwrap();
+    for _ in 0..7 {
+        writer.update(nop_action(), false).await.unwrap();
+        wait_for_manifest_checkpoint(&writer).await;
+    }
+    let key = gen_path(
+        "region/",
+        &checkpoint_file(writer.checkpointer().last_checkpoint_version()),
+        compression,
+    );
+    assert!(cache.get(&key).await.is_some());
+    let version = writer.manifest().manifest_version;
+    let usage = writer.manifest_usage();
+    drop(writer);
+    drop(cache);
+    // Release the final old cache handle before recovering a new index.
+    drop(options.manifest_cache.take());
+    let cache = ManifestCache::new(local, ReadableSize::mb(32), None, true).await;
+    assert!(
+        cache.get(&key).await.is_some(),
+        "cache recovery missed {key}"
+    );
+    options.manifest_cache = Some(cache);
+    let reopened = RegionManifestManager::open(options, &Default::default())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(version, reopened.manifest().manifest_version);
+    assert_eq!(usage, reopened.manifest_usage());
+}
+
+#[tokio::test]
+async fn initial_flushed_entry_id_survives_the_first_checkpoint() {
+    use common_test_util::temp_dir::create_temp_dir;
+    use object_store::ObjectStore;
+    use object_store::services::Fs;
+
+    use crate::manifest::manager::RegionManifestOptions;
+    use crate::sst::FormatType;
+
+    let dir = create_temp_dir("manifest-initial-flushed-entry-id");
+    let options = RegionManifestOptions {
+        file_metadata_interner: Default::default(),
+        manifest_dir: "region/".to_string(),
+        object_store: ObjectStore::new(Fs::default().root(dir.path().to_str().unwrap())).unwrap(),
+        compress_type: CompressionType::Uncompressed,
+        checkpoint_distance: 1,
+        remove_file_options: Default::default(),
+        manifest_cache: None,
+        conditional_publication: false,
+    };
+    let mut manager = RegionManifestManager::new(
+        Arc::new(basic_region_metadata()),
+        42,
+        options.clone(),
+        FormatType::PrimaryKey,
+        false,
+        &Default::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(42, manager.manifest().flushed_entry_id);
+    // The checkpoint replaces version 0, which holds the initial edit.
+    for _ in 0..3 {
+        manager.update(nop_action(), false).await.unwrap();
+        wait_for_manifest_checkpoint(&manager).await;
+    }
+    assert!(
+        manager
+            .store()
+            .load_last_checkpoint()
+            .await
+            .unwrap()
+            .is_some()
+    );
+    manager.stop().await;
+
+    let reopened = RegionManifestManager::open(options, &Default::default())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(42, reopened.manifest().flushed_entry_id);
 }

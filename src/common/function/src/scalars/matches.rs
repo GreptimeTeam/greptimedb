@@ -14,17 +14,23 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::iter::Peekable;
+use std::str::Chars;
 use std::sync::Arc;
 
 use common_query::error::{InvalidFuncArgsSnafu, Result};
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray};
+use datafusion::arrow::array::{
+    Array, ArrayRef, AsArray, BooleanArray, UInt32Array, new_null_array,
+};
+use datafusion::arrow::compute::take;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeIterator, TreeNodeRecursion};
 use datafusion::common::{DFSchema, Result as DfResult};
-use datafusion::execution::SessionStateBuilder;
+use datafusion::execution::{SessionState, SessionStateBuilder};
 use datafusion::logical_expr::{self, ColumnarValue, Expr, Volatility};
 use datafusion::physical_planner::{DefaultPhysicalPlanner, PhysicalPlanner};
-use datafusion_common::DataFusionError;
+use datafusion_common::{DataFusionError, ScalarValue};
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
+use datafusion_expr::simplify::ExprSimplifyResult;
 use datafusion_expr::{ScalarFunctionArgs, Signature};
 use datatypes::arrow::array::RecordBatch;
 use datatypes::arrow::datatypes::{DataType, Field};
@@ -32,6 +38,8 @@ use snafu::{OptionExt, ensure};
 
 use crate::function::{Function, extract_args};
 use crate::function_registry::FunctionRegistry;
+use crate::scalars::matches_term::MatchesTermFunction;
+use crate::scalars::udf::create_udf;
 
 /// `matches` for full text search.
 ///
@@ -74,8 +82,47 @@ impl Function for MatchesFunction {
         &self.signature
     }
 
-    // TODO: read case-sensitive config
+    /// Expands a literal pattern into `matches_term` predicates so that index
+    /// pruning sees them.
+    fn simplify(&self, args: Vec<Expr>) -> DfResult<ExprSimplifyResult> {
+        let [
+            column,
+            Expr::Literal(
+                ScalarValue::Utf8(Some(pattern))
+                | ScalarValue::Utf8View(Some(pattern))
+                | ScalarValue::LargeUtf8(Some(pattern)),
+                _,
+            ),
+        ] = args.as_slice()
+        else {
+            return Ok(ExprSimplifyResult::Original(args));
+        };
+        // Each leaf gets its own copy of `column`, so a volatile column would be
+        // evaluated once per leaf instead of once per row.
+        if column.is_volatile() {
+            return Ok(ExprSimplifyResult::Original(args));
+        }
+        let ast = ParserContext::default()
+            .parse_pattern(pattern)?
+            .transform_ast()?;
+        Ok(ExprSimplifyResult::Simplified(
+            ast.into_term_expr(column.clone()),
+        ))
+    }
+
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DfResult<ColumnarValue> {
+        let scalar_pattern = match &args.args[1] {
+            ColumnarValue::Scalar(
+                ScalarValue::Utf8(p) | ScalarValue::Utf8View(p) | ScalarValue::LargeUtf8(p),
+            ) => Some(p.clone()),
+            ColumnarValue::Scalar(v) => {
+                return Err(DataFusionError::Execution(format!(
+                    "unsupported datatype {}",
+                    v.data_type()
+                )));
+            }
+            ColumnarValue::Array(_) => None,
+        };
         let [data_column, patterns] = extract_args(self.name(), &args)?;
 
         if data_column.is_empty() {
@@ -84,42 +131,90 @@ impl Function for MatchesFunction {
             ))));
         }
 
-        // Safety: both length and type are checked before
-        let pattern = match patterns.data_type() {
-            DataType::Utf8View => patterns.as_string_view().value(0),
-            DataType::Utf8 => patterns.as_string::<i32>().value(0),
-            DataType::LargeUtf8 => patterns.as_string::<i64>().value(0),
+        match scalar_pattern {
+            Some(Some(pattern)) => self.eval(data_column, &pattern, &Self::session_state()),
+            Some(None) => Ok(ColumnarValue::Array(new_null_array(
+                &DataType::Boolean,
+                data_column.len(),
+            ))),
+            None => self.eval_per_row(data_column, &patterns),
+        }
+    }
+}
+
+impl MatchesFunction {
+    /// Evaluates each distinct pattern once over the rows that carry it.
+    fn eval_per_row(&self, data: ArrayRef, patterns: &ArrayRef) -> DfResult<ColumnarValue> {
+        fn group<'a>(
+            patterns: impl Iterator<Item = Option<&'a str>>,
+        ) -> HashMap<&'a str, Vec<u32>> {
+            let mut groups: HashMap<_, Vec<u32>> = HashMap::new();
+            for (row, pattern) in patterns.enumerate() {
+                if let Some(pattern) = pattern {
+                    groups.entry(pattern).or_default().push(row as u32);
+                }
+            }
+            groups
+        }
+        let groups = match patterns.data_type() {
+            DataType::Utf8View => group(patterns.as_string_view().iter()),
+            DataType::Utf8 => group(patterns.as_string::<i32>().iter()),
+            DataType::LargeUtf8 => group(patterns.as_string::<i64>().iter()),
             t => {
                 return Err(DataFusionError::Execution(format!(
                     "unsupported datatype {t}"
                 )));
             }
         };
-        self.eval(data_column, pattern)
+        let session_state = Self::session_state();
+        let mut result = vec![None; data.len()];
+        for (pattern, rows) in groups {
+            let indices = UInt32Array::from(rows);
+            let selected = take(&data, &indices, None)?;
+            let matched = self
+                .eval(selected, pattern, &session_state)?
+                .into_array(indices.len())?;
+            let matched = matched.as_boolean();
+            for (i, row) in indices.values().iter().copied().enumerate() {
+                result[row as usize] = matched.is_valid(i).then(|| matched.value(i));
+            }
+        }
+        Ok(ColumnarValue::Array(Arc::new(BooleanArray::from(result))))
     }
-}
 
-impl MatchesFunction {
-    fn eval(&self, data_array: ArrayRef, pattern: &str) -> DfResult<ColumnarValue> {
+    fn session_state() -> SessionState {
+        SessionStateBuilder::new().with_default_features().build()
+    }
+
+    fn eval(
+        &self,
+        data_array: ArrayRef,
+        pattern: &str,
+        session_state: &SessionState,
+    ) -> DfResult<ColumnarValue> {
+        let data_type = data_array.data_type();
+        if !data_type.is_string() {
+            return Err(DataFusionError::Execution(format!(
+                "unsupported datatype {data_type}"
+            )));
+        }
         let col_name = "data";
         let parser_context = ParserContext::default();
         let raw_ast = parser_context.parse_pattern(pattern)?;
         let ast = raw_ast.transform_ast()?;
 
-        let like_expr = ast.into_like_expr(col_name);
-
-        let input_schema = Self::input_schema();
-        let session_state = SessionStateBuilder::new().with_default_features().build();
+        let term_expr = ast.into_term_expr(logical_expr::col(col_name));
+        let input_schema = Self::input_schema(data_type);
         let planner = DefaultPhysicalPlanner::default();
         let physical_expr = planner.create_physical_expr(
-            &like_expr,
+            &term_expr,
             &input_schema,
-            &session_state,
+            session_state,
             &PhysicalPlanningContext::default(),
         )?;
 
         let arrow_schema = Arc::new(input_schema.as_arrow().clone());
-        let input_record_batch = RecordBatch::try_new(arrow_schema, vec![data_array]).unwrap();
+        let input_record_batch = RecordBatch::try_new(arrow_schema, vec![data_array])?;
 
         let num_rows = input_record_batch.num_rows();
         let result = physical_expr.evaluate(&input_record_batch)?;
@@ -128,9 +223,9 @@ impl MatchesFunction {
         Ok(ColumnarValue::Array(Arc::new(result_array)))
     }
 
-    fn input_schema() -> DFSchema {
+    fn input_schema(data_type: &DataType) -> DFSchema {
         DFSchema::from_unqualified_fields(
-            [Arc::new(Field::new("data", DataType::Utf8, true))].into(),
+            [Arc::new(Field::new("data", data_type.clone(), true))].into(),
             HashMap::new(),
         )
         .unwrap()
@@ -165,7 +260,7 @@ enum BinaryOp {
 }
 
 impl PatternAst {
-    fn into_like_expr(self, column: &str) -> Expr {
+    fn into_term_expr(self, column: Expr) -> Expr {
         match self {
             PatternAst::Literal { op, pattern } => {
                 let expr = Self::convert_literal(column, &pattern);
@@ -181,7 +276,7 @@ impl PatternAst {
                 }
                 let exprs = children
                     .into_iter()
-                    .map(|child| child.into_like_expr(column));
+                    .map(|child| child.into_term_expr(column.clone()));
                 // safety: children is not empty
                 match op {
                     BinaryOp::And => exprs.reduce(Expr::and).unwrap(),
@@ -189,7 +284,7 @@ impl PatternAst {
                 }
             }
             PatternAst::Group { op, child } => {
-                let child = child.into_like_expr(column);
+                let child = child.into_term_expr(column);
                 match op {
                     UnaryOp::Must => child,
                     UnaryOp::Optional => child,
@@ -199,11 +294,14 @@ impl PatternAst {
         }
     }
 
-    fn convert_literal(column: &str, pattern: &str) -> Expr {
-        logical_expr::col(column).like(logical_expr::lit(format!(
-            "%{}%",
-            crate::utils::escape_like_pattern(pattern)
-        )))
+    /// A leaf is `matches_term(lower(col), lower(term))`, so `matches` is
+    /// case-insensitive whatever the column's index options are.
+    fn convert_literal(column: Expr, pattern: &str) -> Expr {
+        let matches_term = create_udf(Arc::new(MatchesTermFunction::default()));
+        matches_term.call(vec![
+            datafusion::functions::string::expr_fn::lower(column),
+            logical_expr::lit(pattern.to_lowercase()),
+        ])
     }
 
     /// Transform this AST with preset rules to make it correct.
@@ -409,8 +507,7 @@ struct ParserContext {
 
 impl ParserContext {
     pub fn parse_pattern(mut self, pattern: &str) -> Result<PatternAst> {
-        let tokenizer = Tokenizer::default();
-        let raw_tokens = tokenizer.tokenize(pattern)?;
+        let raw_tokens = tokenize(pattern)?;
         let raw_tokens = Self::accomplish_optional_unary_op(raw_tokens)?;
         let mut tokens = Self::to_rpn(raw_tokens)?;
 
@@ -713,130 +810,78 @@ enum Token {
     Optional,
 }
 
-#[derive(Default)]
-struct Tokenizer {
-    cursor: usize,
+fn tokenize(pattern: &str) -> Result<Vec<Token>> {
+    let mut chars = pattern.chars().peekable();
+    let mut tokens = Vec::new();
+    while let Some(&c) = chars.peek() {
+        match c {
+            '+' => tokens.push(Token::Must),
+            '-' => tokens.push(Token::Negative),
+            '(' => tokens.push(Token::OpenParen),
+            ')' => tokens.push(Token::CloseParen),
+            ' ' => {
+                if let Some(last @ (Token::Must | Token::Negative)) = tokens.last() {
+                    return InvalidFuncArgsSnafu {
+                        err_msg: format!("Unexpected space after {last:?}"),
+                    }
+                    .fail();
+                }
+            }
+            '"' => {
+                chars.next();
+                let phase = consume_next_phase(&mut chars, true)?;
+                tokens.push(Token::Phase(phase));
+                if chars.peek().is_some_and(|&c| c != ' ') {
+                    return InvalidFuncArgsSnafu {
+                        err_msg: "Expect a space after quotes ('\"')",
+                    }
+                    .fail();
+                }
+            }
+            _ => {
+                let phase = consume_next_phase(&mut chars, false)?;
+                tokens.push(match phase.to_uppercase().as_str() {
+                    "AND" => Token::And,
+                    "OR" => Token::Or,
+                    _ => Token::Phase(phase),
+                });
+                // A bare phase can end immediately before an operator.
+                continue;
+            }
+        }
+        chars.next();
+    }
+    Ok(tokens)
 }
 
-impl Tokenizer {
-    pub fn tokenize(mut self, pattern: &str) -> Result<Vec<Token>> {
-        let mut tokens = vec![];
-        let char_len = pattern.chars().count();
-        while self.cursor < char_len {
-            // TODO: collect pattern into Vec<char> if this tokenizer is bottleneck in the future
-            let c = pattern.chars().nth(self.cursor).unwrap();
-            match c {
-                '+' => tokens.push(Token::Must),
-                '-' => tokens.push(Token::Negative),
-                '(' => tokens.push(Token::OpenParen),
-                ')' => tokens.push(Token::CloseParen),
-                ' ' => {
-                    if let Some(last_token) = tokens.last() {
-                        match last_token {
-                            Token::Must | Token::Negative => {
-                                return InvalidFuncArgsSnafu {
-                                    err_msg: format!("Unexpected space after {:?}", last_token),
-                                }
-                                .fail();
-                            }
-                            _ => {}
-                        }
-                    }
+/// Leaves operators after bare phases for the tokenizer and consumes the closing quote
+/// of a quoted phase. A backslash escapes the following character in either form.
+fn consume_next_phase(chars: &mut Peekable<Chars<'_>>, is_quoted: bool) -> Result<String> {
+    let mut phase = String::new();
+    loop {
+        match chars.next_if(|&c| is_quoted || !matches!(c, ' ' | '(' | ')' | '+' | '-')) {
+            Some('"') if is_quoted => return Ok(phase),
+            None if !is_quoted => return Ok(phase),
+            Some('"') | None => {
+                return InvalidFuncArgsSnafu {
+                    err_msg: "Unclosed quotes ('\"')",
                 }
-                '\"' => {
-                    self.step_next();
-                    let phase = self.consume_next_phase(true, pattern)?;
-                    tokens.push(Token::Phase(phase));
-                    // consume a writespace (or EOF) after quotes
-                    if let Some(ending_separator) = self.consume_next(pattern)
-                        && ending_separator != ' '
-                    {
-                        return InvalidFuncArgsSnafu {
-                            err_msg: "Expect a space after quotes ('\"')",
-                        }
-                        .fail();
-                    }
-                }
-                _ => {
-                    let phase = self.consume_next_phase(false, pattern)?;
-                    match phase.to_uppercase().as_str() {
-                        "AND" => tokens.push(Token::And),
-                        "OR" => tokens.push(Token::Or),
-                        _ => tokens.push(Token::Phase(phase)),
-                    }
-                }
+                .fail();
             }
-            self.cursor += 1;
-        }
-        Ok(tokens)
-    }
-
-    fn consume_next(&mut self, pattern: &str) -> Option<char> {
-        self.cursor += 1;
-        pattern.chars().nth(self.cursor)
-    }
-
-    fn step_next(&mut self) {
-        self.cursor += 1;
-    }
-
-    fn rewind_one(&mut self) {
-        self.cursor -= 1;
-    }
-
-    /// Current `cursor` points to the first character of the phase.
-    /// If the phase is enclosed by double quotes, consume the start quote before calling this.
-    fn consume_next_phase(&mut self, is_quoted: bool, pattern: &str) -> Result<String> {
-        let mut phase = String::new();
-        let mut is_quote_present = false;
-
-        let char_len = pattern.chars().count();
-        while self.cursor < char_len {
-            let mut c = pattern.chars().nth(self.cursor).unwrap();
-
-            match c {
-                '\"' => {
-                    is_quote_present = true;
-                    break;
-                }
-                ' ' if !is_quoted => {
-                    break;
-                }
-                '(' | ')' | '+' | '-' if !is_quoted => {
-                    self.rewind_one();
-                    break;
-                }
-                '\\' => {
-                    let Some(next) = self.consume_next(pattern) else {
-                        return InvalidFuncArgsSnafu {
-                            err_msg: "Unexpected end of pattern, expected a character after escape ('\\')",
-                        }.fail();
-                    };
-                    // it doesn't check whether the escaped character is valid or not
-                    c = next;
-                }
-                _ => {}
+            Some('\\') => {
+                let escaped = chars.next().context(InvalidFuncArgsSnafu {
+                    err_msg: "Unexpected end of pattern, expected a character after escape ('\\')",
+                })?;
+                phase.push(escaped);
             }
-
-            phase.push(c);
-            self.cursor += 1;
+            Some(c) => phase.push(c),
         }
-
-        if is_quoted ^ is_quote_present {
-            return InvalidFuncArgsSnafu {
-                err_msg: "Unclosed quotes ('\"')",
-            }
-            .fail();
-        }
-
-        Ok(phase)
     }
 }
 
 #[cfg(test)]
 mod test {
     use datafusion::arrow::array::StringArray;
-    use datafusion_common::ScalarValue;
     use datafusion_common::config::ConfigOptions;
 
     use super::*;
@@ -914,11 +959,33 @@ mod test {
                     Phase("测试".to_string()),
                 ],
             ),
+            (
+                r#"好\+🌱(a\-b)Or+"x \"😀\" y" a\ b"#,
+                vec![
+                    Phase("好+🌱".to_string()),
+                    OpenParen,
+                    Phase("a-b".to_string()),
+                    CloseParen,
+                    Or,
+                    Must,
+                    Phase("x \"😀\" y".to_string()),
+                    Phase("a b".to_string()),
+                ],
+            ),
+            (
+                r#""" "AND" aNd \(猫\) \\"#,
+                vec![
+                    Phase(String::new()),
+                    Phase("AND".to_string()),
+                    And,
+                    Phase("(猫)".to_string()),
+                    Phase("\\".to_string()),
+                ],
+            ),
         ];
 
         for (query, expected) in cases {
-            let tokenizer = Tokenizer::default();
-            let tokens = tokenizer.tokenize(query).unwrap();
+            let tokens = tokenize(query).unwrap();
             assert_eq!(expected, tokens, "{query}");
         }
     }
@@ -930,11 +997,14 @@ mod test {
             (r#""He said hello"#, "Unclosed quotes"),
             (r#"a + b - c"#, "Unexpected space after"),
             (r#"ab "c"def"#, "Expect a space after quotes"),
+            (r#"猫"字"#, "Unclosed quotes"),
+            (r#"猫\"#, "expected a character after escape"),
+            (r#""猫\"#, "expected a character after escape"),
+            (r#""猫")"#, "Expect a space after quotes"),
         ];
 
         for (query, expected) in cases {
-            let tokenizer = Tokenizer::default();
-            let result = tokenizer.tokenize(query);
+            let result = tokenize(query);
             assert!(result.is_err(), "{query}");
             let actual_error = result.unwrap_err().to_string();
             assert!(actual_error.contains(expected), "{query}, {actual_error}");
@@ -1295,6 +1365,32 @@ mod test {
     }
 
     #[test]
+    fn evaluate_matches_string_layouts() {
+        let input: ArrayRef = Arc::new(StringArray::from(vec![
+            Some("error timeout"),
+            Some("healthy"),
+            None,
+        ]));
+        let function = MatchesFunction::default();
+        for data_type in [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View] {
+            let input = datatypes::arrow::compute::cast(&input, &data_type).unwrap();
+            for (pattern, expected) in [
+                ("error", vec![Some(true), Some(false), None]),
+                ("error AND timeout", vec![Some(true), Some(false), None]),
+                ("error OR healthy", vec![Some(true), Some(true), None]),
+            ] {
+                let expected: ArrayRef = Arc::new(BooleanArray::from(expected));
+                let actual = function
+                    .eval(input.clone(), pattern, &MatchesFunction::session_state())
+                    .unwrap()
+                    .to_array(3)
+                    .unwrap();
+                assert_eq!(expected.as_ref(), actual.as_ref(), "{data_type}, {pattern}");
+            }
+        }
+    }
+
+    #[test]
     fn evaluate_matches() {
         let input_data = vec![
             "The quick brown fox jumps over the lazy dog",
@@ -1413,5 +1509,139 @@ mod test {
             let expected: ArrayRef = Arc::new(BooleanArray::from(expected));
             assert_eq!(expected.as_ref(), actual.as_ref(), "{pattern}");
         }
+    }
+
+    #[test]
+    fn matches_whole_words_ignoring_case() {
+        let input: ArrayRef = Arc::new(StringArray::from(vec![
+            Some("terror"),
+            Some("Error: disk"),
+            Some("error2"),
+            Some("connection refused"),
+            None,
+        ]));
+        let f = MatchesFunction::default();
+        for (pattern, expected) in [
+            (
+                "err",
+                vec![Some(false), Some(false), Some(false), Some(false), None],
+            ),
+            (
+                "ERROR",
+                vec![Some(false), Some(true), Some(false), Some(false), None],
+            ),
+            (
+                "error2",
+                vec![Some(false), Some(false), Some(true), Some(false), None],
+            ),
+            (
+                "\"Connection Refused\"",
+                vec![Some(false), Some(false), Some(false), Some(true), None],
+            ),
+            (
+                "-error",
+                vec![Some(true), Some(false), Some(true), Some(true), None],
+            ),
+        ] {
+            let expected: ArrayRef = Arc::new(BooleanArray::from(expected));
+            let actual = f
+                .eval(input.clone(), pattern, &MatchesFunction::session_state())
+                .unwrap()
+                .to_array(5)
+                .unwrap();
+            assert_eq!(expected.as_ref(), actual.as_ref(), "{pattern}");
+        }
+    }
+
+    #[test]
+    fn matches_uses_each_row_pattern() {
+        // Rows of the `error` pattern are not adjacent and get different results,
+        // so each result must land on its own row.
+        let rows = [
+            (Some("ERROR"), Some("error"), Some(true)),
+            (Some("timeout"), Some("failed"), Some(false)),
+            (Some("terror"), Some("error"), Some(false)),
+            (None, Some("error"), None),
+            (Some("failed"), None, None),
+        ];
+        let body: ArrayRef = Arc::new(StringArray::from_iter(rows.iter().map(|r| r.0)));
+        let pattern: ArrayRef = Arc::new(StringArray::from_iter(rows.iter().map(|r| r.1)));
+        let args = ScalarFunctionArgs {
+            args: vec![ColumnarValue::Array(body), ColumnarValue::Array(pattern)],
+            arg_fields: vec![],
+            number_rows: rows.len(),
+            return_field: Arc::new(Field::new("x", DataType::Boolean, true)),
+            config_options: Arc::new(ConfigOptions::new()),
+        };
+        let actual = MatchesFunction::default()
+            .invoke_with_args(args)
+            .and_then(|x| x.to_array(rows.len()))
+            .unwrap();
+        let expected: ArrayRef = Arc::new(BooleanArray::from_iter(rows.iter().map(|r| r.2)));
+        assert_eq!(expected.as_ref(), actual.as_ref());
+    }
+
+    #[test]
+    fn matches_null_scalar_pattern_yields_null_per_row() {
+        let body: ArrayRef = Arc::new(StringArray::from(vec![Some("error"), None, Some("ok")]));
+        let args = ScalarFunctionArgs {
+            args: vec![
+                ColumnarValue::Array(body),
+                ColumnarValue::Scalar(ScalarValue::Utf8View(None)),
+            ],
+            arg_fields: vec![],
+            number_rows: 3,
+            return_field: Arc::new(Field::new("x", DataType::Boolean, true)),
+            config_options: Arc::new(ConfigOptions::new()),
+        };
+        let ColumnarValue::Array(actual) =
+            MatchesFunction::default().invoke_with_args(args).unwrap()
+        else {
+            panic!("a NULL pattern must yield an array");
+        };
+        let expected: ArrayRef = Arc::new(BooleanArray::from(vec![None; 3]));
+        assert_eq!(expected.as_ref(), actual.as_ref());
+    }
+
+    #[test]
+    fn simplify_expands_literal_pattern_into_matches_term() {
+        use datafusion_expr::simplify::{ExprSimplifyResult, SimplifyContext};
+
+        let args = vec![
+            logical_expr::col("body"),
+            logical_expr::lit("error -timeout"),
+        ];
+        let ExprSimplifyResult::Simplified(expr) = create_udf(Arc::new(MatchesFunction::default()))
+            .simplify(args, &SimplifyContext::default())
+            .unwrap()
+        else {
+            panic!("literal pattern is not expanded");
+        };
+        assert_eq!(
+            expr.to_string(),
+            "NOT matches_term(lower(body), Utf8(\"timeout\")) AND matches_term(lower(body), Utf8(\"error\"))"
+        );
+
+        let args = vec![logical_expr::col("body"), logical_expr::col("pattern")];
+        assert!(matches!(
+            create_udf(Arc::new(MatchesFunction::default()))
+                .simplify(args, &SimplifyContext::default())
+                .unwrap(),
+            ExprSimplifyResult::Original(_)
+        ));
+
+        let volatile = logical_expr::when(
+            datafusion::functions::math::expr_fn::random().lt(logical_expr::lit(0.5)),
+            logical_expr::lit("error"),
+        )
+        .otherwise(logical_expr::lit("timeout"))
+        .unwrap();
+        let args = vec![volatile, logical_expr::lit("error AND timeout")];
+        assert!(matches!(
+            create_udf(Arc::new(MatchesFunction::default()))
+                .simplify(args, &SimplifyContext::default())
+                .unwrap(),
+            ExprSimplifyResult::Original(_)
+        ));
     }
 }

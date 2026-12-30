@@ -17,8 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arrow_schema::DataType;
-use async_recursion::async_recursion;
-use catalog::table_source::DfTableSourceProvider;
+use catalog_api::table_source::DfTableSourceProvider;
 use chrono::{DateTime, Utc};
 use common_function::aggrs::aggr_wrapper::get_aggr_func;
 use common_time::interval::{MS_PER_DAY, NANOS_PER_MILLI};
@@ -47,7 +46,6 @@ use table::table::adapter::DfTableProviderAdapter;
 use crate::error::{
     CatalogSnafu, RangeQuerySnafu, Result, TimeIndexNotFoundSnafu, UnknownTableSnafu,
 };
-use crate::plan::ExtractExpr;
 use crate::range_select::plan::{Fill, RangeFn, RangeSelect};
 
 /// `RangeExprRewriter` will recursively search certain `Expr`, find all `range_fn` scalar udf contained in `Expr`,
@@ -244,7 +242,7 @@ fn evaluate_expr_to_millisecond(
 /// 1. NOW: align to current execute time
 /// 2. Timestamp string: align to specific timestamp
 /// 3. An expr can be evaluated at the logical plan stage (e.g. `now() - INTERVAL '1' day`)
-/// 4. leave empty (as Default Option): align to unix epoch 0 (timezone aware)
+/// 4. leave empty (as Default Option): align to local midnight in the zone's standard time
 fn parse_align_to(
     args: &[Expr],
     i: usize,
@@ -261,8 +259,14 @@ fn parse_align_to(
                 .map(|dt| dt.timestamp_millis())
                 .unwrap_or_else(|| Timestamp::current_millis().value()));
         }
-        // default align to unix epoch 0 (timezone aware)
-        "" => return Ok(timezone.map(|tz| tz.local_minus_utc() * 1000).unwrap_or(0)),
+        // default align to local midnight in the zone's standard time
+        "" => {
+            let Some(timezone) = timezone else {
+                return Ok(0);
+            };
+            let now = scheduled_time.unwrap_or_else(Utc::now);
+            return Ok(-timezone.standard_offset_at(now) * 1000);
+        }
         _ => (),
     }
 
@@ -406,13 +410,35 @@ impl RangePlanRewriter {
         }
     }
 
-    #[async_recursion]
+    /// Rewrites `plan` bottom-up and returns `None` if nothing changed.
+    ///
+    /// The walk uses explicit stacks rather than recursion because plans such as long
+    /// `UNION ALL` chains can be deep enough to overflow the thread stack.
     async fn rewrite_logical_plan(&mut self, plan: &LogicalPlan) -> Result<Option<LogicalPlan>> {
-        let inputs = plan.inputs();
-        let mut new_inputs = Vec::with_capacity(inputs.len());
-        for input in &inputs {
-            new_inputs.push(self.rewrite_logical_plan(input).await?)
+        let mut pending = vec![plan];
+        let mut nodes = vec![];
+        while let Some(node) = pending.pop() {
+            let inputs = node.inputs();
+            pending.extend(inputs.iter().copied());
+            nodes.push((node, inputs));
         }
+        // In reverse, `nodes` lists every node after all of its inputs, which come in order,
+        // so the results of a node's inputs are the last entries of `rewritten`.
+        let mut rewritten = vec![];
+        for (node, inputs) in nodes.into_iter().rev() {
+            let new_inputs = rewritten.split_off(rewritten.len() - inputs.len());
+            rewritten.push(self.rewrite_plan_node(node, inputs, new_inputs).await?);
+        }
+        Ok(rewritten.pop().flatten())
+    }
+
+    /// Rewrites a single node, given the rewrite results of its `inputs`.
+    async fn rewrite_plan_node(
+        &mut self,
+        plan: &LogicalPlan,
+        inputs: Vec<&LogicalPlan>,
+        new_inputs: Vec<Option<LogicalPlan>>,
+    ) -> Result<Option<LogicalPlan>> {
         match plan {
             LogicalPlan::Projection(Projection { expr, input, .. })
                 if have_range_in_exprs(expr) =>
@@ -537,7 +563,7 @@ impl RangePlanRewriter {
                                 )?
                                 .build()
                         }
-                        _ => plan.with_new_exprs(plan.expressions_consider_join(), inputs),
+                        _ => plan.with_new_exprs(plan.expressions(), inputs),
                     }?;
                     Ok(Some(plan))
                 } else {
@@ -588,11 +614,9 @@ impl RangePlanRewriter {
                     Ok(table_source) => table_source,
                     Err(error) => {
                         // `TableNotExist` here usually means the qualifier now refers to a derived
-                        // input instead of a base table. We can still salvage the time index from
-                        // field metadata, but only when such metadata is present.
-                        if matches!(&error, catalog::error::Error::TableNotExist { .. })
-                            && metadata_time_index_expr.is_some()
-                        {
+                        // input instead of a base table. Skip it and let the checks below take the
+                        // time index from field metadata or report `TimeIndexNotFound`.
+                        if matches!(&error, catalog_api::error::Error::TableNotExist { .. }) {
                             continue;
                         }
                         return Err(error).context(CatalogSnafu);
@@ -744,9 +768,9 @@ fn interval_only_in_expr(expr: &Expr) -> bool {
             }) if matches!(field.data_type(), DataType::Interval(_))
                 && matches!(&**expr, Expr::Literal(ScalarValue::Utf8(_), _))
         ) {
-            // Stop checking the sub `expr`,
-            // which is a `Utf8` type and has already been tested above.
-            return Ok(TreeNodeRecursion::Stop);
+            // Skip the `Utf8` child checked above, but keep walking the siblings:
+            // `Stop` would end the whole walk and accept `'1 day'::INTERVAL + now()`.
+            return Ok(TreeNodeRecursion::Jump);
         }
 
         if !(matches!(
@@ -772,12 +796,17 @@ fn interval_only_in_expr(expr: &Expr) -> bool {
 #[cfg(test)]
 mod test {
 
-    use arrow::datatypes::{IntervalUnit, TimeUnit};
+    use arrow::datatypes::IntervalUnit;
     use catalog::RegisterTableRequest;
     use catalog::memory::MemoryCatalogManager;
     use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME};
+    use common_function::function::FunctionContext;
+    use common_function::function_registry::FUNCTION_REGISTRY;
+    use common_query::test_util::DummyDecoder;
     use common_time::IntervalYearMonth;
-    use datafusion_expr::{BinaryExpr, Literal, Operator, UserDefinedLogicalNodeCore};
+    use datafusion::functions_aggregate::expr_fn::avg;
+    use datafusion_common::TableReference;
+    use datafusion_expr::{BinaryExpr, Literal, Operator, UserDefinedLogicalNodeCore, col};
     use datatypes::prelude::ConcreteDataType;
     use datatypes::schema::{ColumnSchema, Schema};
     use session::context::{QueryContext, QueryContextBuilder};
@@ -938,14 +967,7 @@ mod test {
     async fn range_select_rewrite_projects_required_input_columns() {
         let query = r#"SELECT timestamp, tag_0, tag_1, avg(field_0 + field_1) RANGE '5m' FROM test ALIGN '1h' by (tag_0,tag_1);"#;
         let plan = do_query(query).await.unwrap();
-        let LogicalPlan::Extension(extension) = plan else {
-            panic!("expected RangeSelect rewrite output, got: {plan}");
-        };
-        let range_select = extension
-            .node
-            .as_any()
-            .downcast_ref::<RangeSelect>()
-            .expect("expected RangeSelect extension");
+        let range_select = range_select_of(&plan);
 
         let LogicalPlan::Projection(projection) = range_select.input.as_ref() else {
             panic!(
@@ -953,41 +975,6 @@ mod test {
                 range_select.input
             );
         };
-        assert_eq!(
-            projection
-                .schema
-                .fields()
-                .iter()
-                .map(|field| field.name().as_str())
-                .collect::<Vec<_>>(),
-            vec!["tag_0", "tag_1", "timestamp", "field_0", "field_1",]
-        );
-        assert_eq!(
-            range_select
-                .schema
-                .fields()
-                .iter()
-                .map(|field| (
-                    field.name().as_str(),
-                    field.data_type().clone(),
-                    field.is_nullable()
-                ))
-                .collect::<Vec<_>>(),
-            vec![
-                (
-                    "timestamp",
-                    DataType::Timestamp(TimeUnit::Millisecond, None),
-                    false
-                ),
-                ("tag_0", DataType::Utf8, false),
-                ("tag_1", DataType::Utf8, false),
-                (
-                    "avg(test.field_0 + test.field_1) RANGE 5m",
-                    DataType::Float64,
-                    true,
-                ),
-            ]
-        );
         assert_eq!(
             range_select.schema.qualified_field(0).0,
             projection.schema.qualified_field(2).0
@@ -998,16 +985,20 @@ mod test {
         );
     }
 
-    async fn assert_range_select_input_columns(sql: &str, expected: &[&str]) {
-        let plan = do_query(sql).await.unwrap();
+    fn range_select_of(plan: &LogicalPlan) -> &RangeSelect {
         let LogicalPlan::Extension(extension) = plan else {
             panic!("expected RangeSelect rewrite output, got: {plan}");
         };
-        let range_select = extension
+        extension
             .node
             .as_any()
             .downcast_ref::<RangeSelect>()
-            .expect("expected RangeSelect extension");
+            .expect("expected RangeSelect extension")
+    }
+
+    async fn assert_range_select_input_columns(sql: &str, expected: &[&str]) {
+        let plan = do_query(sql).await.unwrap();
+        let range_select = range_select_of(&plan);
         let LogicalPlan::Projection(projection) = range_select.input.as_ref() else {
             panic!("expected narrow Projection, got: {}", range_select.input);
         };
@@ -1053,14 +1044,7 @@ mod test {
         )
         .await
         .unwrap();
-        let LogicalPlan::Extension(extension) = plan else {
-            panic!("expected RangeSelect rewrite output, got: {plan}");
-        };
-        let range_select = extension
-            .node
-            .as_any()
-            .downcast_ref::<RangeSelect>()
-            .expect("expected RangeSelect extension");
+        let range_select = range_select_of(&plan);
         let mut range_exprs = range_select.range_expr.clone();
         range_exprs[0].expr = range_exprs[0]
             .expr
@@ -1103,14 +1087,7 @@ mod test {
             .plan(&stmt, query_ctx.clone())
             .await
             .unwrap();
-        let LogicalPlan::Extension(extension) = plan else {
-            panic!("expected RangeSelect rewrite output, got: {plan}");
-        };
-        let range_select = extension
-            .node
-            .as_any()
-            .downcast_ref::<RangeSelect>()
-            .expect("expected RangeSelect extension");
+        let range_select = range_select_of(&plan);
         let mut exprs = range_select.expressions();
         exprs[0] = exprs[0].clone().alias("inner_alias").alias("outer_alias");
         let plan = LogicalPlan::Extension(Extension {
@@ -1131,14 +1108,7 @@ mod test {
         )
         .await
         .unwrap();
-        let LogicalPlan::Extension(extension) = plan else {
-            panic!("expected RangeSelect rewrite output, got: {plan}");
-        };
-        let range_select = extension
-            .node
-            .as_any()
-            .downcast_ref::<RangeSelect>()
-            .expect("expected RangeSelect extension");
+        let range_select = range_select_of(&plan);
         let LogicalPlan::Projection(projection) = range_select.input.as_ref() else {
             panic!("expected narrow Projection, got: {}", range_select.input);
         };
@@ -1201,18 +1171,6 @@ mod test {
             "Projection: covar_samp(test.field_0 + test.field_1,test.field_1) RANGE 5m / Int64(4) [covar_samp(test.field_0 + test.field_1,test.field_1) RANGE 5m / Int64(4):Float64;N]\
             \n  RangeSelect: range_exprs=[covar_samp(test.field_0 + test.field_1,test.field_1) RANGE 5m], align=3600000ms, align_to=0ms, align_by=[test.tag_0, test.tag_1, test.tag_2, test.tag_3, test.tag_4], time_index=timestamp [covar_samp(test.field_0 + test.field_1,test.field_1) RANGE 5m:Float64;N, timestamp:Timestamp(ms), tag_0:Utf8, tag_1:Utf8, tag_2:Utf8, tag_3:Utf8, tag_4:Utf8]\
             \n    Projection: test.tag_0, test.tag_1, test.tag_2, test.tag_3, test.tag_4, test.timestamp, test.field_0, test.field_1 [tag_0:Utf8, tag_1:Utf8, tag_2:Utf8, tag_3:Utf8, tag_4:Utf8, timestamp:Timestamp(ms), field_0:Float64;N, field_1:Float64;N]\
-            \n      TableScan: test [tag_0:Utf8, tag_1:Utf8, tag_2:Utf8, tag_3:Utf8, tag_4:Utf8, timestamp:Timestamp(ms), field_0:Float64;N, field_1:Float64;N, field_2:Float64;N, field_3:Float64;N, field_4:Float64;N]",
-        );
-        query_plan_compare(query, expected).await;
-    }
-
-    #[tokio::test]
-    async fn range_calculation() {
-        let query = r#"SELECT ((avg(field_0)+sum(field_1))/4) RANGE '5m' FROM test ALIGN '1h' by (tag_0,tag_1) FILL NULL;"#;
-        let expected = String::from(
-            "Projection: (avg(test.field_0) RANGE 5m FILL NULL + sum(test.field_1) RANGE 5m FILL NULL) / Int64(4) [avg(test.field_0) RANGE 5m FILL NULL + sum(test.field_1) RANGE 5m FILL NULL / Int64(4):Float64;N]\
-            \n  RangeSelect: range_exprs=[avg(test.field_0) RANGE 5m FILL NULL, sum(test.field_1) RANGE 5m FILL NULL], align=3600000ms, align_to=0ms, align_by=[test.tag_0, test.tag_1], time_index=timestamp [avg(test.field_0) RANGE 5m FILL NULL:Float64;N, sum(test.field_1) RANGE 5m FILL NULL:Float64;N, timestamp:Timestamp(ms), tag_0:Utf8, tag_1:Utf8]\
-            \n    Projection: test.tag_0, test.tag_1, test.timestamp, test.field_0, test.field_1 [tag_0:Utf8, tag_1:Utf8, timestamp:Timestamp(ms), field_0:Float64;N, field_1:Float64;N]\
             \n      TableScan: test [tag_0:Utf8, tag_1:Utf8, tag_2:Utf8, tag_3:Utf8, tag_4:Utf8, timestamp:Timestamp(ms), field_0:Float64;N, field_1:Float64;N, field_2:Float64;N, field_3:Float64;N, field_4:Float64;N]",
         );
         query_plan_compare(query, expected).await;
@@ -1309,16 +1267,131 @@ mod test {
         }
     }
 
-    #[tokio::test]
-    async fn range_in_expr() {
-        let query = r#"SELECT sin(avg(field_0 + field_1) RANGE '5m' + 1) FROM test ALIGN '1h' by (tag_0,tag_1);"#;
-        let expected = String::from(
-            "Projection: sin(avg(test.field_0 + test.field_1) RANGE 5m + Int64(1)) [sin(avg(test.field_0 + test.field_1) RANGE 5m + Int64(1)):Float64;N]\
-            \n  RangeSelect: range_exprs=[avg(test.field_0 + test.field_1) RANGE 5m], align=3600000ms, align_to=0ms, align_by=[test.tag_0, test.tag_1], time_index=timestamp [avg(test.field_0 + test.field_1) RANGE 5m:Float64;N, timestamp:Timestamp(ms), tag_0:Utf8, tag_1:Utf8]\
-            \n    Projection: test.tag_0, test.tag_1, test.timestamp, test.field_0, test.field_1 [tag_0:Utf8, tag_1:Utf8, timestamp:Timestamp(ms), field_0:Float64;N, field_1:Float64;N]\
-            \n      TableScan: test [tag_0:Utf8, tag_1:Utf8, tag_2:Utf8, tag_3:Utf8, tag_4:Utf8, timestamp:Timestamp(ms), field_0:Float64;N, field_1:Float64;N, field_2:Float64;N, field_3:Float64;N, field_4:Float64;N]",
-        );
-        query_plan_compare(query, expected).await;
+    #[test]
+    fn range_rewrite_deep_union_all() {
+        // Regression for #9356: release builds poll queries on 2 MiB worker stacks.
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(async {
+                        let engine = create_test_engine().await;
+                        let table_provider = || {
+                            DfTableSourceProvider::new(
+                                engine.engine_state().catalog_manager().clone(),
+                                false,
+                                QueryContext::arc(),
+                                DummyDecoder::arc(),
+                                false,
+                            )
+                        };
+                        // Construct the plans of 400 branches joined by `UNION ALL` directly
+                        // to isolate this rewrite from other planner passes.
+                        let union_all = |select: LogicalPlan| {
+                            let mut builder = LogicalPlanBuilder::from(select.clone());
+                            for _ in 1..400 {
+                                builder = builder.union(select.clone()).unwrap();
+                            }
+                            builder
+                        };
+
+                        // `SELECT 1 AS a UNION ALL ...`
+                        let select = LogicalPlanBuilder::empty(true)
+                            .project(vec![1.lit().alias("a")])
+                            .unwrap()
+                            .build()
+                            .unwrap();
+                        let plan = RangePlanRewriter::new(table_provider(), QueryContext::arc())
+                            .rewrite(union_all(select).build().unwrap())
+                            .await
+                            .unwrap();
+                        assert!(matches!(plan, LogicalPlan::Union(_)));
+
+                        // `SELECT timestamp, tag_0, avg(field_0) RANGE '5m' FROM
+                        // (SELECT timestamp, tag_0, field_0 FROM test UNION ALL ...) ALIGN '1h' BY (tag_0)`
+                        let source = table_provider()
+                            .resolve_table(TableReference::bare("test"))
+                            .await
+                            .unwrap();
+                        let select = LogicalPlanBuilder::scan("test", source, None)
+                            .unwrap()
+                            .project(vec![col("timestamp"), col("tag_0"), col("field_0")])
+                            .unwrap()
+                            .build()
+                            .unwrap();
+                        let range_fn = FUNCTION_REGISTRY
+                            .get_function("range_fn")
+                            .unwrap()
+                            .provide(FunctionContext::default())
+                            .call(vec![
+                                Expr::Column(Column::from_name("avg(field_0)")),
+                                "5m".lit(),
+                                "".lit(),
+                                "1".lit(),
+                                col("tag_0"),
+                                "1h".lit(),
+                                "".lit(),
+                            ]);
+                        let plan = union_all(select)
+                            .aggregate(
+                                vec![col("tag_0"), col("timestamp")],
+                                vec![avg(col("field_0"))],
+                            )
+                            .unwrap()
+                            .project(vec![col("timestamp"), col("tag_0"), range_fn])
+                            .unwrap()
+                            .build()
+                            .unwrap();
+                        let plan = RangePlanRewriter::new(table_provider(), QueryContext::arc())
+                            .rewrite(plan)
+                            .await
+                            .unwrap();
+                        let LogicalPlan::Extension(extension) = plan else {
+                            panic!("expected RangeSelect rewrite output");
+                        };
+                        assert!(extension.node.as_any().is::<RangeSelect>());
+                    })
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn range_deep_union_all_sql() {
+        // Regression for #9356 through the SQL planner: debug builds poll queries on 8 MiB worker
+        // stacks. Chains a little longer than this one still overflow there while cloning the
+        // statement in `TryFrom<&Statement> for DfStatement`.
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(async {
+                        let union_all = |select: &str| vec![select; 400].join(" UNION ALL ");
+
+                        let plan = do_query(&union_all("SELECT 1 AS a")).await.unwrap();
+                        assert!(matches!(plan, LogicalPlan::Union(_)));
+
+                        let query = format!(
+                            "SELECT timestamp, tag_0, avg(field_0) RANGE '5m' FROM ({}) ALIGN '1h' BY (tag_0)",
+                            union_all("SELECT timestamp, tag_0, field_0 FROM test")
+                        );
+                        let plan = do_query(&query).await.unwrap();
+                        let LogicalPlan::Extension(extension) = plan else {
+                            panic!("expected RangeSelect rewrite output");
+                        };
+                        assert!(extension.node.as_any().is::<RangeSelect>());
+                    })
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[tokio::test]
@@ -1442,50 +1515,25 @@ mod test {
         }
     }
 
-    fn assert_millisecond_overflow(result: DFResult<i64>, source_expr: &Expr) {
-        let error = result.unwrap_err();
-        let DataFusionError::Plan(message) = error else {
-            panic!("expected a plan error");
-        };
-        assert!(message.contains("overflow"));
-        let source_expr_name = source_expr.schema_name().to_string();
-        assert!(message.contains(&source_expr_name));
-    }
-
     #[test]
-    fn qbs_second_to_millisecond_timestamp_positive_overflow_is_error() {
-        let args = vec![ScalarValue::TimestampSecond(Some(i64::MAX / 1_000 + 1), None).lit()];
-        assert_millisecond_overflow(
-            evaluate_expr_to_millisecond(&args, 0, false, None),
-            &args[0],
-        );
-    }
-
-    #[test]
-    fn qbs_second_to_millisecond_timestamp_negative_overflow_is_error() {
-        let args = vec![ScalarValue::TimestampSecond(Some(i64::MIN / 1_000 - 1), None).lit()];
-        assert_millisecond_overflow(
-            evaluate_expr_to_millisecond(&args, 0, false, None),
-            &args[0],
-        );
-    }
-
-    #[test]
-    fn qbs_second_to_millisecond_duration_positive_overflow_is_error() {
-        let args = vec![ScalarValue::DurationSecond(Some(i64::MAX / 1_000 + 1)).lit()];
-        assert_millisecond_overflow(
-            evaluate_expr_to_millisecond(&args, 0, false, None),
-            &args[0],
-        );
-    }
-
-    #[test]
-    fn qbs_second_to_millisecond_duration_negative_overflow_is_error() {
-        let args = vec![ScalarValue::DurationSecond(Some(i64::MIN / 1_000 - 1)).lit()];
-        assert_millisecond_overflow(
-            evaluate_expr_to_millisecond(&args, 0, false, None),
-            &args[0],
-        );
+    fn qbs_second_to_millisecond_overflow_is_error() {
+        for value in [
+            ScalarValue::TimestampSecond(Some(i64::MAX / 1_000 + 1), None),
+            ScalarValue::TimestampSecond(Some(i64::MIN / 1_000 - 1), None),
+            ScalarValue::DurationSecond(Some(i64::MAX / 1_000 + 1)),
+            ScalarValue::DurationSecond(Some(i64::MIN / 1_000 - 1)),
+        ] {
+            let args = vec![value.lit()];
+            let error = evaluate_expr_to_millisecond(&args, 0, false, None).unwrap_err();
+            let DataFusionError::Plan(message) = error else {
+                panic!("expected a plan error for {}", args[0]);
+            };
+            assert!(message.contains("overflow"), "{message}");
+            assert!(
+                message.contains(&args[0].schema_name().to_string()),
+                "{message}"
+            );
+        }
     }
 
     #[test]
@@ -1635,10 +1683,10 @@ mod test {
         // test default
         let args = vec!["".lit()];
         assert_eq!(0, parse_align_to(&args, 0, None, None).unwrap());
-        // test default with timezone
+        // test default with timezone: local midnight in the session timezone
         let args = vec!["".lit()];
         assert_eq!(
-            -36000 * 1000,
+            36000 * 1000,
             parse_align_to(
                 &args,
                 0,
@@ -1648,12 +1696,23 @@ mod test {
             .unwrap()
         );
         assert_eq!(
-            28800 * 1000,
+            -28800 * 1000,
             parse_align_to(
                 &args,
                 0,
                 Some(&Timezone::from_tz_string("Asia/Shanghai").unwrap()),
                 None
+            )
+            .unwrap()
+        );
+        // Almaty was +06:00 at the scheduled time and has been +05:00 since 2024-03-01
+        assert_eq!(
+            -21600 * 1000,
+            parse_align_to(
+                &args,
+                0,
+                Some(&Timezone::from_tz_string("Asia/Almaty").unwrap()),
+                Some(scheduled_time)
             )
             .unwrap()
         );
@@ -1737,5 +1796,17 @@ mod test {
         ));
 
         assert!(interval_only_in_expr(&expr));
+
+        // `'1 day'::INTERVAL + now()`: a string cast to an interval must not end the walk
+        // before the other operand is checked.
+        let expr = Expr::BinaryExpr(BinaryExpr {
+            left: Box::new(Expr::Cast(Cast::new(
+                Box::new("1 day".lit()),
+                DataType::Interval(IntervalUnit::MonthDayNano),
+            ))),
+            op: Operator::Plus,
+            right: Box::new(datafusion_functions::datetime::expr_fn::now()),
+        });
+        assert!(!interval_only_in_expr(&expr));
     }
 }

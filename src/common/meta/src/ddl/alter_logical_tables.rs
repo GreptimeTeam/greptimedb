@@ -16,19 +16,17 @@ mod executor;
 mod update_metadata;
 mod validator;
 
-use api::region::RegionResponse;
 use async_trait::async_trait;
-use common_catalog::format_full_table_name;
+use chrono::{DateTime, Utc};
 use common_procedure::error::{FromJsonSnafu, Result as ProcedureResult, ToJsonSnafu};
 use common_procedure::{Context, EventContext, EventTrigger, LockKey, Procedure, Status};
-use common_telemetry::{debug, error, info, warn};
+use common_telemetry::{debug, info};
 pub use executor::make_alter_region_request;
 use serde::{Deserialize, Serialize};
-use snafu::{ResultExt, ensure};
+use snafu::ResultExt;
 use store_api::metadata::ColumnMetadata;
-use store_api::metric_engine_consts::ALTER_PHYSICAL_EXTENSION_KEY;
 use strum::AsRefStr;
-use table::metadata::TableId;
+use table::metadata::{TableId, TableInfo};
 
 use crate::cache_invalidator::Context as CacheContext;
 use crate::ddl::DdlContext;
@@ -39,20 +37,26 @@ use crate::ddl::alter_logical_tables::validator::{
 use crate::ddl::event::table::{
     TableDdlEvent, TableDdlEventType, TableDdlLocator, alter_table_kind_name,
 };
-use crate::ddl::utils::{extract_column_metadatas, map_to_procedure_error, sync_follower_regions};
-use crate::error::{self, Result};
+use crate::ddl::utils::map_to_procedure_error;
+use crate::ddl::utils::metric_column_ids::{
+    MetricColumnIds, invalidate_calibration, submit_region_requests,
+};
+use crate::error::Result;
 use crate::instruction::CacheIdent;
 use crate::key::DeserializedValueWithBytes;
 use crate::key::table_info::TableInfoValue;
 use crate::key::table_route::PhysicalTableRouteValue;
 use crate::lock_key::{CatalogLock, SchemaLock, TableLock};
 use crate::metrics;
+use crate::poison_key::table_poison_key;
 use crate::rpc::ddl::AlterTableTask;
-use crate::rpc::router::RegionRoute;
+use crate::rpc::router::{find_leaders, region_distribution};
 
 pub struct AlterLogicalTablesProcedure {
     pub context: DdlContext,
     pub data: AlterTablesData,
+    // Rebuild from the checkpoint on recovery instead of persisting a second schema.
+    pending_updates: Option<Vec<(DeserializedValueWithBytes<TableInfoValue>, TableInfo)>>,
     /// Physical table route cache.
     pub physical_table_route: Option<PhysicalTableRouteValue>,
 }
@@ -67,7 +71,7 @@ fn build_validator_from_alter_table_data<'a>(
         .iter()
         .map(|task| &task.alter_table)
         .collect::<Vec<_>>();
-    AlterLogicalTableValidator::new(physical_table_id, alters)
+    AlterLogicalTableValidator::new(physical_table_id, alters, &data.logical_table_ids)
 }
 
 /// Builds the executor from the [`AlterTablesData`].
@@ -79,7 +83,7 @@ fn build_executor_from_alter_expr<'a>(data: &'a AlterTablesData) -> AlterLogical
         .zip(data.table_info_values.iter())
         .map(|(task, table_info)| (table_info.table_info.ident.table_id, &task.alter_table))
         .collect::<Vec<_>>();
-    AlterLogicalTablesExecutor::new(alters)
+    AlterLogicalTablesExecutor::new(alters, &data.column_ids)
 }
 
 impl AlterLogicalTablesProcedure {
@@ -95,14 +99,17 @@ impl AlterLogicalTablesProcedure {
             context,
             data: AlterTablesData {
                 state: AlterTablesState::Prepare,
+                updated_on: DateTime::default(),
                 tasks,
                 table_info_values: vec![],
                 physical_table_id,
                 logical_table_ids,
                 physical_table_info: None,
                 physical_columns: vec![],
+                column_ids: MetricColumnIds::default(),
                 table_cache_keys_to_invalidate: vec![],
             },
+            pending_updates: None,
             physical_table_route: None,
         }
     }
@@ -112,6 +119,7 @@ impl AlterLogicalTablesProcedure {
         Ok(Self {
             context,
             data,
+            pending_updates: None,
             physical_table_route: None,
         })
     }
@@ -149,85 +157,69 @@ impl AlterLogicalTablesProcedure {
             );
         }
 
-        // Locks are fixed at submission. A logical table that resolves to an
-        // id outside the locked set here was dropped and recreated in between,
-        // so this procedure holds no lock for it. Procedures restored from
-        // pre-upgrade state have no recorded ids and keep the old behavior.
-        if !self.data.logical_table_ids.is_empty() {
-            for value in &table_info_values {
-                let table_id = value.get_inner_ref().table_info.ident.table_id;
-                ensure!(
-                    self.data.logical_table_ids.contains(&table_id),
-                    error::UnexpectedSnafu {
-                        err_msg: format!(
-                            "logical table {} (id {table_id}) is not covered by the \
-                             procedure locks; retry the statement",
-                            value.get_inner_ref().table_info.name
-                        ),
-                    }
-                );
-            }
-        }
-
-        // Updates the procedure state.
+        // A failed calibration retries Prepare with the original pinned table IDs.
+        let names = self
+            .data
+            .tasks
+            .iter()
+            .zip(&skip_alter)
+            .filter(|(_, skip)| !**skip)
+            .flat_map(|(task, _)| {
+                let Some(api::v1::alter_table_expr::Kind::AddColumns(add)) = &task.alter_table.kind
+                else {
+                    unreachable!("validated logical ALTER")
+                };
+                add.add_columns
+                    .iter()
+                    .filter_map(|c| c.column_def.as_ref().map(|def| def.name.as_str()))
+            });
+        self.data.column_ids = MetricColumnIds::prepare(
+            &self.context.node_manager,
+            &physical_table_info,
+            &physical_table_route.region_routes,
+            names.collect(),
+        )
+        .await?;
         retain_unskipped(&mut self.data.tasks, &skip_alter);
         self.data.physical_table_info = Some(physical_table_info);
         self.data.table_info_values = table_info_values;
         debug_assert_eq!(self.data.tasks.len(), self.data.table_info_values.len());
+        // A concurrent ALTER may have installed only part of this batch.
+        self.data.updated_on = Utc::now();
+        self.pending_updates = Some(self.build_update_metadata()?);
         self.physical_table_route = Some(physical_table_route);
         self.data.state = AlterTablesState::SubmitAlterRegionRequests;
         Ok(Status::executing(true))
     }
 
-    pub(crate) async fn on_submit_alter_region_requests(&mut self) -> Result<Status> {
+    pub(crate) async fn on_submit_alter_region_requests(
+        &mut self,
+        ctx: &Context,
+    ) -> Result<Status> {
         self.fetch_physical_table_route_if_non_exist().await?;
         // Safety: fetched in `fetch_physical_table_route_if_non_exist`.
         let region_routes = &self.physical_table_route.as_ref().unwrap().region_routes;
 
         let executor = build_executor_from_alter_expr(&self.data);
-        let mut results = executor
-            .on_alter_regions(
-                &self.context.node_manager,
-                // Avoid double-borrowing self by extracting the region_routes first
-                region_routes,
-            )
-            .await?;
-
-        if let Some(column_metadatas) =
-            extract_column_metadatas(&mut results, ALTER_PHYSICAL_EXTENSION_KEY)?
-        {
-            self.data.physical_columns = column_metadatas;
-        } else {
-            warn!(
-                "altering logical table result doesn't contains extension key `{ALTER_PHYSICAL_EXTENSION_KEY}`,leaving the physical table's schema unchanged"
-            );
-        }
-        self.submit_sync_region_requests(results, region_routes)
-            .await;
-        self.data.state = AlterTablesState::UpdateMetadata;
-        Ok(Status::executing(true))
-    }
-
-    async fn submit_sync_region_requests(
-        &self,
-        results: Vec<RegionResponse>,
-        region_routes: &[RegionRoute],
-    ) {
-        let table_info = &self.data.physical_table_info.as_ref().unwrap().table_info;
-        if let Err(err) = sync_follower_regions(
+        let distribution = region_distribution(region_routes);
+        let requests = find_leaders(region_routes)
+            .into_iter()
+            .map(|peer| {
+                let request = executor.make_request(&distribution[&peer.id].leader_regions)?;
+                Ok((peer, request))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.data.physical_columns = submit_region_requests(
+            &mut self.data.column_ids,
+            ctx,
             &self.context,
             self.data.physical_table_id,
-            &results,
             region_routes,
-            table_info.meta.engine.as_str(),
+            requests,
         )
-        .await
-        {
-            error!(err; "Failed to sync regions for table {}, table_id: {}",
-                        format_full_table_name(&table_info.catalog_name, &table_info.schema_name, &table_info.name),
-                        self.data.physical_table_id
-            );
-        }
+        .await?;
+        self.data.state = AlterTablesState::UpdateMetadata;
+        Ok(Status::executing(true))
     }
 
     pub(crate) async fn on_update_metadata(&mut self) -> Result<Status> {
@@ -249,7 +241,9 @@ impl AlterLogicalTablesProcedure {
         self.data.clear_metadata_fields();
 
         self.data.state = AlterTablesState::InvalidateTableCache;
-        Ok(Status::executing(true))
+        // Keep the poison until both metadata updates commit. Otherwise a later
+        // batch could reuse an ID or observe a stale logical schema.
+        Ok(Status::executing_with_clean_poisons(true))
     }
 
     pub(crate) async fn on_invalidate_table_cache(&mut self) -> Result<Status> {
@@ -291,7 +285,7 @@ impl Procedure for AlterLogicalTablesProcedure {
         Self::TYPE_NAME
     }
 
-    async fn execute(&mut self, _ctx: &Context) -> ProcedureResult<Status> {
+    async fn execute(&mut self, ctx: &Context) -> ProcedureResult<Status> {
         let state = &self.data.state;
 
         let step = state.as_ref();
@@ -307,7 +301,7 @@ impl Procedure for AlterLogicalTablesProcedure {
         match state {
             AlterTablesState::Prepare => self.on_prepare().await,
             AlterTablesState::SubmitAlterRegionRequests => {
-                self.on_submit_alter_region_requests().await
+                self.on_submit_alter_region_requests(ctx).await
             }
             AlterTablesState::UpdateMetadata => self.on_update_metadata().await,
             AlterTablesState::InvalidateTableCache => self.on_invalidate_table_cache().await,
@@ -321,6 +315,24 @@ impl Procedure for AlterLogicalTablesProcedure {
 
     fn dump(&self) -> ProcedureResult<String> {
         serde_json::to_string(&self.data).context(ToJsonSnafu)
+    }
+
+    fn rollback_supported(&self) -> bool {
+        self.data.column_ids.needs_recalibration()
+            && matches!(
+                self.data.state,
+                AlterTablesState::SubmitAlterRegionRequests | AlterTablesState::UpdateMetadata
+            )
+    }
+
+    async fn rollback(&mut self, _: &Context) -> ProcedureResult<()> {
+        invalidate_calibration(&self.context, self.data.physical_table_id)
+            .await
+            .map_err(map_to_procedure_error)
+    }
+
+    fn poison_keys(&self) -> common_procedure::PoisonKeys {
+        common_procedure::PoisonKeys::new([table_poison_key(self.data.physical_table_id)])
     }
 
     fn lock_key(&self) -> LockKey {
@@ -394,6 +406,9 @@ impl Procedure for AlterLogicalTablesProcedure {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct AlterTablesData {
     state: AlterTablesState,
+    /// Batch timestamp reused on retry so the metadata matches the CAS value.
+    #[serde(default = "Utc::now")]
+    updated_on: DateTime<Utc>,
     tasks: Vec<AlterTableTask>,
     /// Table info values before the alter operation.
     /// Corresponding one-to-one with the AlterTableTask in tasks.
@@ -407,6 +422,8 @@ pub struct AlterTablesData {
     logical_table_ids: Vec<TableId>,
     physical_table_info: Option<DeserializedValueWithBytes<TableInfoValue>>,
     physical_columns: Vec<ColumnMetadata>,
+    #[serde(default)]
+    column_ids: MetricColumnIds,
     table_cache_keys_to_invalidate: Vec<CacheIdent>,
 }
 
@@ -419,6 +436,7 @@ impl AlterTablesData {
         self.table_info_values.clear();
         self.physical_table_info = None;
         self.physical_columns.clear();
+        self.column_ids = MetricColumnIds::default();
     }
 }
 

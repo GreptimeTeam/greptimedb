@@ -21,14 +21,21 @@ use api::v1::{OpType, SemanticType};
 use arrow_schema::Schema;
 use common_time::Timestamp;
 use datatypes::arrow::array::{
-    ArrayRef, BinaryDictionaryBuilder, RecordBatch, StringDictionaryBuilder,
+    ArrayRef, BinaryArray, BinaryDictionaryBuilder, RecordBatch, StringDictionaryBuilder,
     TimestampMillisecondArray, UInt8Array, UInt64Array,
 };
+use datatypes::arrow::array::{Int64Array, StructArray};
 use datatypes::arrow::datatypes::UInt32Type;
+use datatypes::arrow::datatypes::{DataType, Field};
+use datatypes::extension::json::{Json2ExtensionType, JsonMetadata};
+use datatypes::json::JsonSettings;
 use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::{ColumnSchema, SkippingIndexOptions};
+use datatypes::types::json_type::JsonNativeType;
 use datatypes::value::ValueRef;
+use datatypes::vectors::json::array::JsonArray;
 use mito_codec::row_converter::{DensePrimaryKeyCodec, PrimaryKeyCodecExt, SortField};
+use object_store::ObjectStore;
 use object_store::layers::mock::{self, MockLayer, MockLayerBuilder, oio};
 use store_api::metadata::{
     ColumnMetadata, RegionMetadata, RegionMetadataBuilder, RegionMetadataRef,
@@ -44,8 +51,142 @@ use crate::sst::file::{FileHandle, FileMeta};
 use crate::sst::{FlatSchemaOptions, to_flat_sst_arrow_schema};
 use crate::test_util::{new_batch_builder, new_noop_file_purger};
 
+/// Builds a current-layout JSON2 flat batch with two timestamps in one series.
+pub(crate) fn new_json2_record_batch()
+-> Result<(RegionMetadataRef, RecordBatch), Box<dyn std::error::Error>> {
+    let values: ArrayRef = Arc::new(Int64Array::from_iter_values([1, 2]));
+    let root = StructArray::from(vec![(
+        Arc::new(Field::new("a", DataType::Int64, true)),
+        values,
+    )]);
+    new_json2_record_batch_with_settings(JsonSettings::default(), root)
+}
+
+pub(crate) fn new_json2_record_batch_with_settings(
+    settings: JsonSettings,
+    root: StructArray,
+) -> Result<(RegionMetadataRef, RecordBatch), Box<dyn std::error::Error>> {
+    let legacy: ArrayRef = Arc::new(root);
+    let field = Field::new("j", legacy.data_type().clone(), true)
+        .with_extension_type(Json2ExtensionType::default());
+    let physical = JsonArray::from(&legacy).rewrite_to_v2(&field, &settings, &settings)?;
+    let mut column_schema =
+        ColumnSchema::new("j", ConcreteDataType::json2(JsonNativeType::object()), true);
+    column_schema.with_extension_type(&Json2ExtensionType::new(Arc::new(JsonMetadata::new(
+        settings,
+    ))));
+    let mut metadata = RegionMetadataBuilder::new(RegionId::new(1024, 0));
+    metadata
+        .push_column_metadata(ColumnMetadata {
+            column_schema,
+            semantic_type: SemanticType::Field,
+            column_id: 0,
+        })
+        .push_column_metadata(ColumnMetadata {
+            column_schema: ColumnSchema::new(
+                "ts",
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                false,
+            ),
+            semantic_type: SemanticType::Timestamp,
+            column_id: 1,
+        });
+    let metadata = Arc::new(metadata.build()?);
+    let mut options = FlatSchemaOptions::default();
+    options
+        .concretized_json_types
+        .insert("j".to_string(), physical.data_type().clone());
+    let mut keys = BinaryDictionaryBuilder::<UInt32Type>::new();
+    keys.append(b"series")?;
+    keys.append(b"series")?;
+    let input = RecordBatch::try_new(
+        to_flat_sst_arrow_schema(&metadata, &options),
+        vec![
+            physical,
+            Arc::new(TimestampMillisecondArray::from(vec![1, 2])),
+            Arc::new(keys.finish()),
+            Arc::new(UInt64Array::from_value(1, 2)),
+            Arc::new(UInt8Array::from_value(OpType::Put as u8, 2)),
+        ],
+    )?;
+    Ok((metadata, input))
+}
+
 /// Test region id.
 const REGION_ID: RegionId = RegionId::new(0, 0);
+
+/// Records object-store reads, including the path and the requested byte range.
+#[derive(Clone, Default)]
+pub(crate) struct ReadRangeRecorder {
+    ranges: Arc<Mutex<Vec<(String, mock::BytesRange)>>>,
+}
+
+impl ReadRangeRecorder {
+    /// Discards reads recorded so far.
+    pub(crate) fn clear(&self) {
+        self.ranges.lock().unwrap().clear();
+    }
+
+    /// Returns all recorded reads and resets the recorder.
+    pub(crate) fn take(&self) -> Vec<(String, mock::BytesRange)> {
+        std::mem::take(&mut *self.ranges.lock().unwrap())
+    }
+}
+
+/// Records reads while forwarding each request to the underlying store.
+pub(crate) fn record_reads(store: ObjectStore) -> (ObjectStore, ReadRangeRecorder) {
+    record_reads_with(store, |_| {})
+}
+
+/// Also observes reader creation, which can be shared across multiple range reads.
+pub(crate) fn record_reads_with(
+    store: ObjectStore,
+    on_create: impl Fn(&str) + Send + Sync + 'static,
+) -> (ObjectStore, ReadRangeRecorder) {
+    let reads = ReadRangeRecorder::default();
+    let observed = reads.clone();
+    let layer = MockLayerBuilder::default()
+        .reader_factory(Arc::new(move |path, _, inner| {
+            on_create(path);
+            Box::new(RangeRecordingReader {
+                inner,
+                path: path.into(),
+                reads: observed.clone(),
+            })
+        }))
+        .build()
+        .unwrap();
+    (store.layer(layer), reads)
+}
+
+struct RangeRecordingReader {
+    inner: oio::Reader,
+    path: String,
+    reads: ReadRangeRecorder,
+}
+
+impl mock::Read for RangeRecordingReader {
+    async fn open(
+        &self,
+        range: mock::BytesRange,
+    ) -> mock::Result<(mock::RpRead, Box<dyn oio::ReadStreamDyn>)> {
+        self.reads
+            .ranges
+            .lock()
+            .unwrap()
+            .push((self.path.clone(), range));
+        self.inner.open(range).await
+    }
+
+    async fn read(&self, range: mock::BytesRange) -> mock::Result<(mock::RpRead, mock::Buffer)> {
+        self.reads
+            .ranges
+            .lock()
+            .unwrap()
+            .push((self.path.clone(), range));
+        self.inner.read(range).await
+    }
+}
 
 /// Records write chunks at the object-store boundary without replacing filesystem I/O.
 #[derive(Default)]
@@ -243,20 +384,23 @@ pub fn new_sparse_primary_key(
     table_id: u32,
     tsid: u64,
 ) -> Vec<u8> {
-    use mito_codec::row_converter::PrimaryKeyCodec;
-
     let codec = mito_codec::row_converter::SparsePrimaryKeyCodec::new(metadata);
 
     // Sparse encoding requires internal columns first, then user tags
-    let values = vec![
-        (ReservedColumnId::table_id(), ValueRef::UInt32(table_id)),
-        (ReservedColumnId::tsid(), ValueRef::UInt64(tsid)),
-        (0, ValueRef::String(tags[0])), // tag_0
-        (1, ValueRef::String(tags[1])), // tag_1
-    ];
-
     let mut buffer = Vec::new();
-    codec.encode_value_refs(&values, &mut buffer).unwrap();
+    codec.encode_internal(table_id, tsid, &mut buffer).unwrap();
+    codec
+        .encode_to_vec(
+            tags.iter().enumerate().map(|(i, tag)| {
+                let id = metadata
+                    .column_by_name(&format!("tag_{i}"))
+                    .unwrap()
+                    .column_id;
+                (id, ValueRef::String(tag))
+            }),
+            &mut buffer,
+        )
+        .unwrap();
     buffer
 }
 
@@ -384,6 +528,34 @@ pub(crate) fn new_flat_source_from_record_batches(batches: Vec<RecordBatch>) -> 
             .unwrap_or_else(|| Arc::new(Schema::empty())),
         Box::new(batches.into_iter().map(Ok)),
     )
+}
+
+/// Creates a flat SST batch for [build_test_binary_test_region_metadata] with one series and
+/// the given `field_0` values.
+pub fn new_record_batch_with_binary_values(tag: &str, values: &[Vec<u8>]) -> RecordBatch {
+    let metadata = build_test_binary_test_region_metadata();
+    let flat_schema = to_flat_sst_arrow_schema(&metadata, &FlatSchemaOptions::default());
+    let num_rows = values.len();
+    let mut tag_0_builder = StringDictionaryBuilder::<UInt32Type>::new();
+    let mut pk_builder = BinaryDictionaryBuilder::<UInt32Type>::new();
+    let pk = new_primary_key(&[tag]);
+    for _ in 0..num_rows {
+        tag_0_builder.append_value(tag);
+        pk_builder.append(&pk).unwrap();
+    }
+    let columns: Vec<ArrayRef> = vec![
+        Arc::new(tag_0_builder.finish()),
+        Arc::new(BinaryArray::from_iter_values(
+            values.iter().map(|v| v.as_slice()),
+        )),
+        Arc::new(TimestampMillisecondArray::from_iter_values(
+            0..num_rows as i64,
+        )),
+        Arc::new(pk_builder.finish()),
+        Arc::new(UInt64Array::from_value(1000, num_rows)),
+        Arc::new(UInt8Array::from_value(OpType::Put as u8, num_rows)),
+    ];
+    RecordBatch::try_new(flat_schema, columns).unwrap()
 }
 
 /// Creates a new region metadata for testing SSTs with binary datatype.

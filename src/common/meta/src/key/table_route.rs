@@ -18,12 +18,12 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer, Serialize};
 use snafu::{OptionExt, ResultExt, ensure};
-use store_api::storage::{RegionId, RegionNumber};
+use store_api::storage::{MAX_REGION_SEQ, RegionId, RegionNumber};
 use table::metadata::TableId;
 
 use crate::error::{
-    InvalidMetadataSnafu, MetadataCorruptionSnafu, RegionNotFoundSnafu, Result, SerdeJsonSnafu,
-    TableRouteNotFoundSnafu, UnexpectedLogicalRouteTableSnafu,
+    InvalidMetadataSnafu, MetadataCorruptionSnafu, Result, SerdeJsonSnafu, TableRouteNotFoundSnafu,
+    UnexpectedLogicalRouteTableSnafu,
 };
 use crate::key::node_address::{NodeAddressKey, NodeAddressValue};
 use crate::key::txn_helper::TxnOpGetResponseSet;
@@ -60,6 +60,43 @@ impl TableRouteKey {
 pub enum TableRouteValue {
     Physical(PhysicalTableRouteValue),
     Logical(LogicalTableRouteValue),
+}
+
+/// A table route whose payload can be shared by multiple callers.
+#[derive(Clone)]
+pub enum TableRoute {
+    Physical(Arc<PhysicalTableRouteValue>),
+    Logical(Arc<LogicalTableRouteValue>),
+}
+
+impl From<TableRouteValue> for TableRoute {
+    fn from(value: TableRouteValue) -> Self {
+        match value {
+            TableRouteValue::Physical(route) => Self::Physical(Arc::new(route)),
+            TableRouteValue::Logical(route) => Self::Logical(Arc::new(route)),
+        }
+    }
+}
+
+impl From<Arc<TableRoute>> for TableRoute {
+    fn from(route: Arc<TableRoute>) -> Self {
+        Arc::unwrap_or_clone(route)
+    }
+}
+
+impl TableRoute {
+    /// Returns true if it's physical table.
+    pub fn is_physical(&self) -> bool {
+        matches!(self, TableRoute::Physical(_))
+    }
+
+    /// Returns [PhysicalTableRouteValue] reference if it's [TableRoute::Physical]; Otherwise it returns [None].
+    pub fn as_physical_table_route_ref(&self) -> Option<&Arc<PhysicalTableRouteValue>> {
+        match self {
+            TableRoute::Physical(table_route) => Some(table_route),
+            TableRoute::Logical(_) => None,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Serialize, Clone, Default)]
@@ -113,6 +150,13 @@ pub struct LogicalTableRouteValue {
 }
 
 impl TableRouteValue {
+    fn physical_table_id(&self, table_id: TableId) -> TableId {
+        match self {
+            Self::Physical(_) => table_id,
+            Self::Logical(route) => route.physical_table_id(),
+        }
+    }
+
     /// Returns a [TableRouteValue::Physical] if `table_id` equals `physical_table_id`.
     /// Otherwise returns a [TableRouteValue::Logical].
     pub(crate) fn new(
@@ -378,10 +422,25 @@ impl TableRouteManager {
                 table_id: logical_or_physical_table_id,
             })?;
 
-        match table_route {
-            TableRouteValue::Physical(_) => Ok(logical_or_physical_table_id),
-            TableRouteValue::Logical(x) => Ok(x.physical_table_id()),
+        Ok(table_route.physical_table_id(logical_or_physical_table_id))
+    }
+
+    /// Resolves physical IDs in input order without loading region peer addresses.
+    /// Like [Self::get_physical_table_id], fails on the first missing route.
+    pub async fn batch_get_physical_table_ids(
+        &self,
+        table_ids: &[TableId],
+    ) -> Result<Vec<TableId>> {
+        const BATCH_SIZE: usize = 128;
+        let mut physical_ids = Vec::with_capacity(table_ids.len());
+        for ids in table_ids.chunks(BATCH_SIZE) {
+            let routes = self.storage.batch_get_inner(ids).await?;
+            for (&table_id, route) in ids.iter().zip(routes) {
+                let route = route.context(TableRouteNotFoundSnafu { table_id })?;
+                physical_ids.push(route.physical_table_id(table_id));
+            }
         }
+        Ok(physical_ids)
     }
 
     /// Returns the [TableRouteValue::Physical] recursively.
@@ -426,77 +485,81 @@ impl TableRouteManager {
         &self,
         logical_or_physical_table_ids: &[TableId],
     ) -> Result<HashMap<TableId, PhysicalTableRouteValue>> {
-        let table_routes = self
-            .storage
-            .batch_get(logical_or_physical_table_ids)
+        let routes =
+            Self::resolve_physical_table_routes(logical_or_physical_table_ids, |ids| async move {
+                self.storage.batch_get(&ids).await
+            })
             .await?;
-        // Returns a subset of `logical_or_physical_table_ids`.
-        let table_routes = table_routes
+        Ok(routes
             .into_iter()
-            .zip(logical_or_physical_table_ids)
-            .filter_map(|(route, id)| route.map(|route| (*id, route)))
-            .collect::<HashMap<_, _>>();
+            .map(|(id, route)| (id, Arc::unwrap_or_clone(route)))
+            .collect())
+    }
 
-        let mut physical_table_routes = HashMap::with_capacity(table_routes.len());
-        let mut logical_table_ids = HashMap::with_capacity(table_routes.len());
-
-        for (table_id, table_route) in table_routes {
-            match table_route {
-                TableRouteValue::Physical(x) => {
-                    physical_table_routes.insert(table_id, x);
-                }
-                TableRouteValue::Logical(x) => {
-                    logical_table_ids.insert(table_id, x.physical_table_id());
-                }
-            }
-        }
-
-        if logical_table_ids.is_empty() {
-            return Ok(physical_table_routes);
-        }
-
-        // Finds the logical tables corresponding to the physical tables.
-        let physical_table_ids = logical_table_ids
+    /// Resolves logical references using the caller's ordered route loader.
+    /// Logical tables backed by the same physical table share its route.
+    pub async fn resolve_physical_table_routes<R, Fut>(
+        ids: &[TableId],
+        load: impl Fn(Vec<TableId>) -> Fut,
+    ) -> Result<HashMap<TableId, Arc<PhysicalTableRouteValue>>>
+    where
+        R: Into<TableRoute>,
+        Fut: Future<Output = Result<Vec<Option<R>>>>,
+    {
+        let requested = Self::index_routes(ids, load(ids.to_vec()).await?);
+        let missing_targets = requested
             .values()
-            .cloned()
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
-        let table_routes = self
-            .table_route_storage()
-            .batch_get(&physical_table_ids)
-            .await?;
-        let table_routes = table_routes
-            .into_iter()
-            .zip(physical_table_ids)
-            .filter_map(|(route, id)| route.map(|route| (id, route)))
-            .collect::<HashMap<_, _>>();
+            .filter_map(|route| match route {
+                TableRoute::Logical(logical)
+                    if !requested.contains_key(&logical.physical_table_id()) =>
+                {
+                    Some(logical.physical_table_id())
+                }
+                _ => None,
+            })
+            .collect::<HashSet<_>>();
 
-        for (logical_table_id, physical_table_id) in logical_table_ids {
-            let table_route =
-                table_routes
-                    .get(&physical_table_id)
-                    .context(TableRouteNotFoundSnafu {
-                        table_id: physical_table_id,
-                    })?;
-            match table_route {
-                TableRouteValue::Physical(x) => {
-                    physical_table_routes.insert(logical_table_id, x.clone());
+        let targets = if missing_targets.is_empty() {
+            HashMap::new()
+        } else {
+            let ids = missing_targets.into_iter().collect::<Vec<_>>();
+            let routes = load(ids.clone()).await?;
+            Self::index_routes(&ids, routes)
+        };
+
+        let mut resolved = HashMap::with_capacity(requested.len());
+        for (&id, route) in &requested {
+            let physical = match route {
+                TableRoute::Physical(physical) => physical,
+                TableRoute::Logical(logical) => {
+                    let table_id = logical.physical_table_id();
+                    let target = requested
+                        .get(&table_id)
+                        .or_else(|| targets.get(&table_id))
+                        .context(TableRouteNotFoundSnafu { table_id })?;
+                    target.as_physical_table_route_ref().with_context(|| {
+                        MetadataCorruptionSnafu {
+                            err_msg: format!(
+                                "logical table {id} points to a logical route {table_id}."
+                            ),
+                        }
+                    })?
                 }
-                TableRouteValue::Logical(x) => {
-                    // Never get here, because we use a physical table id cannot obtain a logical table.
-                    MetadataCorruptionSnafu {
-                        err_msg: format!(
-                            "logical table {} {:?} cannot be resolved to a physical table.",
-                            logical_table_id, x
-                        ),
-                    }
-                    .fail()?;
-                }
-            }
+            };
+            resolved.insert(id, physical.clone());
         }
+        Ok(resolved)
+    }
 
-        Ok(physical_table_routes)
+    fn index_routes<R: Into<TableRoute>>(
+        ids: &[TableId],
+        routes: Vec<Option<R>>,
+    ) -> HashMap<TableId, TableRoute> {
+        ids.iter()
+            .copied()
+            .zip(routes)
+            .filter_map(|(id, route)| route.map(|route| (id, route.into())))
+            .collect()
     }
 
     /// Returns [`RegionDistribution`] of the table(`table_id`).
@@ -511,99 +574,41 @@ impl TableRouteManager {
             .transpose()
     }
 
-    /// Sets the staging state for a specific region.
-    ///
-    /// Returns a [TableRouteNotFound](crate::error::Error::TableRouteNotFound) Error if:
-    /// - the table does not exist
-    /// - the region is not found in the table
-    pub async fn set_region_staging_state(
+    /// Reserves a positive number of consecutive region numbers without publishing their routes.
+    /// On success, advances the high-water mark and route version and returns the first reserved number.
+    /// If the table route changed, returns `None`. Reload the route before retrying.
+    pub async fn try_reserve_region_numbers(
         &self,
-        region_id: store_api::storage::RegionId,
-        staging: bool,
-    ) -> Result<()> {
-        let table_id = region_id.table_id();
-
-        // Get current table route with raw bytes for CAS operation
-        let current_table_route = self
-            .storage
-            .get_with_raw_bytes(table_id)
-            .await?
-            .context(TableRouteNotFoundSnafu { table_id })?;
-
-        // Clone the current route value and update the specific region
-        let new_table_route = current_table_route.inner.clone();
-
-        // Only physical tables have region routes
-        ensure!(
-            new_table_route.is_physical(),
-            UnexpectedLogicalRouteTableSnafu {
-                err_msg: format!("Cannot set staging state for logical table {table_id}"),
+        table_id: TableId,
+        current: &DeserializedValueWithBytes<TableRouteValue>,
+        count: usize,
+    ) -> Result<Option<RegionNumber>> {
+        // The read path remaps peer addresses. Preserve the stored routes verbatim.
+        let TableRouteValue::Physical(mut route) =
+            TableRouteValue::try_from_raw_value(&current.bytes)?
+        else {
+            return UnexpectedLogicalRouteTableSnafu {
+                err_msg: format!("Cannot reserve region numbers for logical table {table_id}"),
             }
-        );
-
-        let region_routes = new_table_route.region_routes()?.clone();
-        let mut updated_routes = region_routes.clone();
-
-        // Find and update the specific region
-        // TODO(ruihang): maybe update them in one transaction
-        let mut region_found = false;
-        for route in &mut updated_routes {
-            if route.region.id == region_id {
-                if staging {
-                    route.set_leader_staging();
-                } else {
-                    route.clear_leader_staging();
-                }
-                region_found = true;
-                break;
-            }
-        }
-
-        ensure!(region_found, RegionNotFoundSnafu { region_id });
-
-        // Create new table route with updated region routes
-        let updated_table_route = new_table_route.update(updated_routes)?;
-
-        // Execute atomic update
+            .fail();
+        };
+        let previous = route.max_region_number;
+        let last = RegionNumber::try_from(count)
+            .ok()
+            .and_then(|count| previous.checked_add(count))
+            .filter(|last| previous < *last && *last <= MAX_REGION_SEQ)
+            .with_context(|| InvalidMetadataSnafu {
+                err_msg: format!(
+                    "Cannot reserve {count} region numbers after {previous} for table {table_id}"
+                ),
+            })?;
+        route.max_region_number = last;
+        route.version += 1;
         let (txn, _) =
             self.storage
-                .build_update_txn(table_id, &current_table_route, &updated_table_route)?;
-
-        let result = self.storage.kv_backend.txn(txn).await?;
-
-        ensure!(
-            result.succeeded,
-            MetadataCorruptionSnafu {
-                err_msg: format!(
-                    "Failed to update staging state for region {}: CAS operation failed",
-                    region_id
-                ),
-            }
-        );
-
-        Ok(())
-    }
-
-    /// Checks if a specific region is in staging state.
-    ///
-    /// Returns false if the table/region doesn't exist.
-    pub async fn is_region_staging(&self, region_id: store_api::storage::RegionId) -> Result<bool> {
-        let table_id = region_id.table_id();
-
-        let table_route = self.storage.get(table_id).await?;
-
-        match table_route {
-            Some(route) if route.is_physical() => {
-                let region_routes = route.region_routes()?;
-                for route in region_routes {
-                    if route.region.id == region_id {
-                        return Ok(route.is_leader_staging());
-                    }
-                }
-                Ok(false)
-            }
-            _ => Ok(false),
-        }
+                .build_update_txn(table_id, current, &TableRouteValue::Physical(route))?;
+        let response = self.storage.kv_backend.txn(txn).await?;
+        Ok(response.succeeded.then_some(previous + 1))
     }
 
     /// Returns low-level APIs.
@@ -896,7 +901,7 @@ mod tests {
     use crate::kv_backend::memory::MemoryKvBackend;
     use crate::kv_backend::{KvBackend, TxnService};
     use crate::peer::Peer;
-    use crate::rpc::router::Region;
+    use crate::rpc::router::{Region, RegionOwnership};
     use crate::rpc::store::PutRequest;
 
     #[test]
@@ -950,6 +955,70 @@ mod tests {
         assert_eq!(new_table_route.max_region_number, 3);
     }
 
+    #[tokio::test]
+    async fn test_reserve_region_numbers() {
+        let table_id = 1024;
+        let kv = Arc::new(MemoryKvBackend::default());
+        let manager = TableRouteManager::new(kv.clone());
+        let storage = manager.table_route_storage();
+        let routes = vec![RegionRoute {
+            region: Region {
+                id: RegionId::new(table_id, MAX_REGION_SEQ - 3),
+                ..Default::default()
+            },
+            ..Default::default()
+        }];
+        let initial = TableRouteValue::physical(routes.clone());
+        let (txn, _) = storage.build_create_txn(table_id, &initial).unwrap();
+        assert!(kv.txn(txn).await.unwrap().succeeded);
+        let current = storage.get_with_raw_bytes(table_id).await.unwrap().unwrap();
+        assert!(
+            manager
+                .try_reserve_region_numbers(table_id, &current, 0)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            manager
+                .try_reserve_region_numbers(table_id, &current, 2)
+                .await
+                .unwrap(),
+            Some(MAX_REGION_SEQ - 2)
+        );
+        // Another reservation based on the same snapshot must not claim this range.
+        assert_eq!(
+            manager
+                .try_reserve_region_numbers(table_id, &current, 2)
+                .await
+                .unwrap(),
+            None
+        );
+        let current = storage.get_with_raw_bytes(table_id).await.unwrap().unwrap();
+        assert_eq!(current.region_routes().unwrap(), &routes);
+        assert_eq!(current.max_region_number().unwrap(), MAX_REGION_SEQ - 1);
+        assert_eq!(current.version().unwrap(), 1);
+        assert!(
+            manager
+                .try_reserve_region_numbers(table_id, &current, 2)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            manager
+                .try_reserve_region_numbers(table_id, &current, 1)
+                .await
+                .unwrap(),
+            Some(MAX_REGION_SEQ)
+        );
+        let current = storage.get_with_raw_bytes(table_id).await.unwrap().unwrap();
+        assert!(
+            manager
+                .try_reserve_region_numbers(table_id, &current, 1)
+                .await
+                .is_err()
+        );
+    }
+
     #[test]
     fn test_table_route_compatibility() {
         let old_raw_v = r#"{"region_routes":[{"region":{"id":1,"name":"r1","partition":null,"attrs":{}},"leader_peer":{"id":2,"addr":"a2"},"follower_peers":[]},{"region":{"id":1,"name":"r1","partition":null,"attrs":{}},"leader_peer":{"id":2,"addr":"a2"},"follower_peers":[]}],"version":0}"#;
@@ -972,6 +1041,7 @@ mod tests {
                     leader_state: None,
                     leader_down_since: None,
                     write_route_policy: None,
+                    ..Default::default()
                 },
                 RegionRoute {
                     region: Region {
@@ -988,6 +1058,7 @@ mod tests {
                     leader_state: None,
                     leader_down_since: None,
                     write_route_policy: None,
+                    ..Default::default()
                 },
             ],
             max_region_number: 1,
@@ -1075,6 +1146,24 @@ mod tests {
             assert!(r.succeeded);
         }
 
+        let (txn, _) = table_route_storage
+            .build_create_txn(1026, &TableRouteValue::physical(vec![]))
+            .unwrap();
+        assert!(kv.txn(txn).await.unwrap().succeeded);
+        assert_eq!(
+            table_route_manager
+                .batch_get_physical_table_ids(&[1025, 1026, 1024, 1025])
+                .await
+                .unwrap(),
+            [1023, 1026, 1023, 1023]
+        );
+        assert!(matches!(
+            table_route_manager
+                .batch_get_physical_table_ids(&[1025, 9999, 8888])
+                .await,
+            Err(crate::error::Error::TableRouteNotFound { table_id: 9999, .. })
+        ));
+
         let results = table_route_storage
             .batch_get(&[9999, 1025, 8888, 1024])
             .await
@@ -1086,10 +1175,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_batch_resolve_logical_routes() {
+        let routes = HashMap::from([
+            (1, TableRouteValue::logical(3)),
+            (2, TableRouteValue::logical(3)),
+            (3, TableRouteValue::physical(vec![])),
+            (4, TableRouteValue::logical(5)),
+        ]);
+        let load = |ids: Vec<TableId>| {
+            std::future::ready(Ok(ids.iter().map(|id| routes.get(id).cloned()).collect()))
+        };
+        let resolved = TableRouteManager::resolve_physical_table_routes(&[1, 2, 3, 9], load)
+            .await
+            .unwrap();
+        assert_eq!(
+            resolved.keys().copied().collect::<HashSet<_>>(),
+            HashSet::from([1, 2, 3])
+        );
+        assert!(Arc::ptr_eq(&resolved[&1], &resolved[&3]));
+        assert!(Arc::ptr_eq(&resolved[&2], &resolved[&3]));
+        let logical_only = TableRouteManager::resolve_physical_table_routes(&[1, 2], load)
+            .await
+            .unwrap();
+        assert_eq!(logical_only.len(), 2);
+        assert!(Arc::ptr_eq(&logical_only[&1], &logical_only[&2]));
+        let missing = TableRouteManager::resolve_physical_table_routes(&[4], load)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            missing,
+            crate::error::Error::TableRouteNotFound { table_id: 5, .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_table_route_cache_batches_backend_reads() {
+        use crate::cache::new_table_route_cache;
+        use crate::cache::test_util::assert_batch_cache_reads;
+
+        assert_batch_cache_reads(new_table_route_cache, |id| {
+            let value = TableRouteValue::logical(id + 100);
+            (
+                TableRouteKey::new(id).to_bytes(),
+                value.try_as_raw_value().unwrap(),
+            )
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn test_table_route_batch_get_remaps_addresses() {
         let kv = Arc::new(MemoryKvBackend::default());
         let table_route_storage = TableRouteStorage::new(kv.clone());
         let table_route_manager = TableRouteManager::new(kv.clone());
+        let ownership = RegionOwnership {
+            owner_term: 6,
+            leader_start_term: 5,
+        };
         let table_route_value = TableRouteValue::Physical(PhysicalTableRouteValue {
             region_routes: vec![RegionRoute {
                 leader_peer: Some(Peer {
@@ -1100,6 +1242,7 @@ mod tests {
                     id: 2,
                     addr: "old-follower".to_string(),
                 }],
+                ownership: Some(ownership),
                 ..Default::default()
             }],
             max_region_number: 0,
@@ -1111,6 +1254,23 @@ mod tests {
             .unwrap();
         let r = kv.txn(txn).await.unwrap();
         assert!(r.succeeded);
+
+        // Information schema can warm the route cache before a peer changes its address.
+        let cache = crate::cache::new_table_route_cache(
+            "routes".into(),
+            moka::future::Cache::new(8),
+            kv.clone(),
+        );
+        let cached = cache.get_many(&[1024]).await.unwrap();
+        let physical = cached[0]
+            .as_ref()
+            .unwrap()
+            .as_physical_table_route_ref()
+            .unwrap();
+        assert_eq!(
+            physical.region_routes[0].leader_peer.as_ref().unwrap().addr,
+            "old-leader"
+        );
 
         for (node_id, addr) in [(1, "new-leader"), (2, "new-follower")] {
             kv.put(PutRequest {
@@ -1140,6 +1300,7 @@ mod tests {
             "new-leader"
         );
         assert_eq!(region_route.follower_peers[0].addr, "new-follower");
+        assert_eq!(region_route.ownership, Some(ownership));
     }
 
     #[tokio::test]

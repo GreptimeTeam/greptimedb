@@ -13,55 +13,64 @@
 // limitations under the License.
 
 pub(crate) mod bloom_filter;
+pub mod build;
 mod column;
 #[cfg(test)]
 mod column_test;
 pub(crate) mod fulltext_index;
+pub mod handler;
 mod indexer;
 pub mod intermediate;
 pub(crate) mod inverted_index;
-mod primary_key;
+pub mod kind;
+pub mod primary_key;
 pub mod puffin_manager;
+pub mod registry;
+pub mod sketch_reader;
 #[cfg(test)]
 mod sparse_test;
 mod statistics;
 pub(crate) mod store;
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
-use std::num::NonZeroUsize;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-use arrow_schema::extension::ExtensionType;
-use bloom_filter::creator::BloomFilterIndexer;
+use arrow_schema::DataType as ArrowDataType;
+use bytes::Bytes;
+use common_error::ext::BoxedError;
 use common_telemetry::{debug, error, info, warn};
 use datatypes::arrow::record_batch::RecordBatch;
-use datatypes::extension::json::Json2ExtensionType;
-use index::target::IndexTarget;
+use index::target::{IndexTarget, JsonPathTarget};
 use mito_codec::row_converter::DensePrimaryKeyCodec;
 use object_store::ObjectStore;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use puffin_manager::SstPuffinManager;
-use smallvec::{SmallVec, smallvec};
-use snafu::ResultExt;
-use statistics::{ByteCount, RowCount};
+use smallvec::SmallVec;
+use snafu::{IntoError, ResultExt};
+#[cfg(feature = "enterprise")]
+pub use statistics::{Statistics, TimerGuard};
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::metadata::RegionMetadataRef;
-use store_api::storage::{ColumnId, FileId, RegionId};
+use store_api::storage::{FileId, RegionId};
 use strum::IntoStaticStr;
 use tokio::sync::mpsc::Sender;
 
 use crate::access_layer::{AccessLayerRef, FilePathProvider, OperationType, RegionFilePathFactory};
+use crate::batch_size::{estimate_batch_size, widest_row_group_statistic};
 use crate::cache::file_cache::{FileCacheRef, FileType, IndexKey};
 use crate::cache::write_cache::{UploadOptions, UploadTracker, WriteCacheRef};
 use crate::cache::{CacheManagerRef, CacheStrategy};
-use crate::config::{BloomFilterConfig, FulltextIndexConfig, InvertedIndexConfig};
+#[cfg(test)]
+use crate::config::{BloomFilterConfig, InvertedIndexConfig};
 use crate::error::{
-    BuildIndexAsyncSnafu, Error, JoinSnafu, RegionClosedSnafu, RegionDroppedSnafu,
-    RegionTruncatedSnafu, Result,
+    BuildIndexAsyncSnafu, Error, ExternalSnafu, InvalidConfigSnafu, JoinSnafu,
+    OperateAbortedIndexSnafu, RegionClosedSnafu, RegionDroppedSnafu, RegionTruncatedSnafu, Result,
 };
 use crate::metrics::{
-    INDEX_ARTIFACT_CLEANUP_FAILURE_TOTAL, INDEX_CREATE_MEMORY_USAGE, INDEX_PUBLICATION_STALE_TOTAL,
+    INDEX_ARTIFACT_CLEANUP_FAILURE_TOTAL, INDEX_CREATE_DISCARDED_TOTAL, INDEX_CREATE_MEMORY_USAGE,
+    INDEX_DISCARD_MEMORY_BUDGET_EXCEEDED, INDEX_PUBLICATION_STALE_TOTAL,
 };
 use crate::read::Batch;
 use crate::region::options::IndexOptions;
@@ -75,19 +84,28 @@ use crate::request::{
 };
 use crate::schedule::scheduler::{Job, SchedulerRef};
 use crate::sst::file::{
-    ColumnIndexMetadata, FileHandle, IndexType, IndexTypes, RegionFileId, RegionIndexId,
+    ColumnIndexMetadata, FileHandle, FileMeta, IndexType, IndexTypes, JsonPathIndexSkip,
+    RegionFileId, RegionIndexId,
 };
 use crate::sst::file_purger::FilePurgerRef;
+#[cfg(feature = "testing")]
+use crate::sst::index::bloom_filter::creator::BloomFilterIndexer;
+#[cfg(test)]
 use crate::sst::index::fulltext_index::FULLTEXT_BLOOM_VERSION;
-use crate::sst::index::fulltext_index::creator::FulltextIndexer;
+use crate::sst::index::fulltext_index::FULLTEXT_NATIVE_VERSION;
+use crate::sst::index::handler::SkippedJsonPaths;
 use crate::sst::index::intermediate::IntermediateManager;
+#[cfg(feature = "testing")]
 use crate::sst::index::inverted_index::creator::InvertedIndexer;
+use crate::sst::index::kind::IndexKind;
 use crate::sst::parquet::SstInfo;
+use crate::sst::parquet::reader::ParquetReader;
 use crate::worker::WorkerListener;
 
-pub(crate) const TYPE_INVERTED_INDEX: &str = "inverted_index";
-pub(crate) const TYPE_FULLTEXT_INDEX: &str = "fulltext_index";
-pub(crate) const TYPE_BLOOM_FILTER_INDEX: &str = "bloom_filter_index";
+pub(crate) const TYPE_EXTENSION_INDEX: &str = "extension";
+pub(crate) const TYPE_INVERTED_INDEX: &str = kind::IndexKind::Inverted.as_str();
+pub(crate) const TYPE_FULLTEXT_INDEX: &str = kind::IndexKind::Fulltext.as_str();
+pub(crate) const TYPE_BLOOM_FILTER_INDEX: &str = kind::IndexKind::Bloom.as_str();
 
 /// Evicts local state for a stale index artifact.
 ///
@@ -144,7 +162,7 @@ pub(crate) fn trigger_index_background_download(
             file_id.file_id(),
             FileType::Puffin(file_id.version),
         );
-        let remote_path = path_factory.build_index_file_path(file_id.file_id);
+        let remote_path = path_factory.build_index_file_path_with_version(*file_id);
         file_cache.maybe_download_background(
             index_key,
             remote_path,
@@ -154,127 +172,188 @@ pub(crate) fn trigger_index_background_download(
     }
 }
 
-/// Output of the index creation.
+/// One index successfully written into the enclosing Puffin file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletedEntry {
+    /// Column or JSON path indexed by the creator.
+    pub target: IndexTarget,
+    /// Registered index identity.
+    pub kind: crate::sst::index::kind::IndexKind,
+    /// Fulltext index format version published in column metadata. Extension format
+    /// versions belong to their Puffin blob properties and are not published here.
+    pub format_version: u32,
+    /// Whether the fulltext index records term positions.
+    pub fulltext_positions: bool,
+}
+
+impl CompletedEntry {
+    fn fulltext_bloom_version(&self) -> Result<u8> {
+        u8::try_from(self.format_version).map_err(|_| {
+            InvalidConfigSnafu {
+                reason: format!("fulltext index version {} exceeds u8", self.format_version),
+            }
+            .build()
+        })
+    }
+
+    fn validate(&self) -> Result<()> {
+        if !self.kind.is_builtin() && matches!(self.target, IndexTarget::JsonPath(_)) {
+            return InvalidConfigSnafu {
+                reason: "extension indexes do not yet support JSON path targets".to_string(),
+            }
+            .fail();
+        }
+        if self.kind.index_type() == IndexType::FulltextIndex {
+            self.fulltext_bloom_version()?;
+        }
+        Ok(())
+    }
+}
+
+/// Completed indexes and skipped targets published together for one SST.
+/// Output that only records skips has no Puffin file.
 #[derive(Debug, Clone, Default)]
 pub struct IndexOutput {
     /// Size of the file.
     pub file_size: u64,
     /// Index version.
     pub version: u64,
-    /// Inverted index output.
-    pub inverted_index: InvertedIndexOutput,
-    /// Fulltext index output.
-    pub fulltext_index: FulltextIndexOutput,
-    /// Columns of `fulltext_index` that use the bloom backend.
-    pub fulltext_bloom_columns: Vec<ColumnId>,
-    /// Bloom filter output.
-    pub bloom_filter: BloomFilterOutput,
+    /// Successfully written column indexes.
+    pub entries: Vec<CompletedEntry>,
+    /// Configured indexes this SST does not have: JSON paths it does not support,
+    /// and whole-column native full-text targets over the native index limits.
+    pub json_path_index_skips: Vec<JsonPathIndexSkip>,
+    /// Whether this build created the Puffin object, even if closing it failed.
+    ///
+    /// A caller that publishes no descriptor for a freshly created file must remove the
+    /// object itself: a failed close reports `file_size == 0` although the object exists.
+    pub puffin_created: bool,
 }
 
 impl IndexOutput {
-    pub fn build_available_indexes(&self) -> SmallVec<[IndexType; 4]> {
-        let mut indexes = SmallVec::new();
-        if self.inverted_index.is_available() {
-            indexes.push(IndexType::InvertedIndex);
-        }
-        if self.fulltext_index.is_available() {
-            indexes.push(IndexType::FulltextIndex);
-        }
-        if self.bloom_filter.is_available() {
-            indexes.push(IndexType::BloomFilterIndex);
-        }
-        indexes
+    /// Records the immutable sidecar produced for a newly created file.
+    pub fn apply_to(&self, file: &mut FileMeta) -> Result<()> {
+        file.indexes = self.build_indexes()?;
+        file.available_indexes = self.build_available_indexes();
+        file.index_version = self.version;
+        file.index_file_size = self.file_size;
+        Ok(())
     }
 
-    pub fn build_indexes(&self) -> Vec<ColumnIndexMetadata> {
-        let mut map: HashMap<ColumnId, IndexTypes> = HashMap::new();
-
-        if self.inverted_index.is_available() {
-            for &col in &self.inverted_index.columns {
-                map.entry(col).or_default().push(IndexType::InvertedIndex);
+    pub fn build_available_indexes(&self) -> IndexTypes {
+        let mut kinds = SmallVec::<[kind::IndexKind; 6]>::new();
+        for entry in &self.entries {
+            if !kinds.contains(&entry.kind) {
+                kinds.push(entry.kind);
             }
         }
-        if self.fulltext_index.is_available() {
-            for &col in &self.fulltext_index.columns {
-                map.entry(col).or_default().push(IndexType::FulltextIndex);
-            }
-        }
-        if self.bloom_filter.is_available() {
-            for &col in &self.bloom_filter.columns {
-                map.entry(col)
-                    .or_default()
-                    .push(IndexType::BloomFilterIndex);
-            }
-        }
-
-        map.into_iter()
-            .map(|(column_id, created_indexes)| ColumnIndexMetadata {
-                column_id,
-                fulltext_bloom_version: if self.fulltext_index.is_available()
-                    && self.fulltext_bloom_columns.contains(&column_id)
-                {
-                    FULLTEXT_BLOOM_VERSION
-                } else {
-                    0
-                },
-                created_indexes,
-            })
-            .collect::<Vec<_>>()
+        kinds.sort_unstable();
+        kinds.into_iter().map(kind::IndexKind::index_type).collect()
     }
-}
 
-/// Base output of the index creation.
-#[derive(Debug, Clone, Default)]
-pub struct IndexBaseOutput {
-    /// Size of the index.
-    pub index_size: ByteCount,
-    /// Number of rows in the index.
-    pub row_count: RowCount,
-    /// Available columns in the index.
-    pub columns: Vec<ColumnId>,
-}
-
-impl IndexBaseOutput {
-    pub fn is_available(&self) -> bool {
-        self.index_size > 0
+    /// Builds column metadata, rejecting values that cannot be represented on disk.
+    pub fn build_indexes(&self) -> Result<Vec<ColumnIndexMetadata>> {
+        let mut map = BTreeMap::new();
+        for kind in self.build_available_indexes() {
+            for entry in self
+                .entries
+                .iter()
+                .filter(|entry| entry.kind.index_type() == kind)
+            {
+                let (column_id, json_path) = match &entry.target {
+                    IndexTarget::ColumnId(id) => (*id, None),
+                    IndexTarget::JsonPath(path) => (path.column_id(), Some(path.path())),
+                };
+                let metadata =
+                    map.entry((column_id, json_path))
+                        .or_insert_with(|| ColumnIndexMetadata {
+                            column_id,
+                            json_path: json_path.map(<[_]>::to_vec),
+                            ..Default::default()
+                        });
+                if !metadata.created_indexes.contains(&kind) {
+                    metadata.created_indexes.push(kind);
+                }
+                if kind == IndexType::FulltextIndex {
+                    metadata.fulltext_bloom_version = entry.fulltext_bloom_version()?;
+                    metadata.fulltext_positions = entry.fulltext_positions;
+                }
+            }
+        }
+        Ok(map.into_values().collect())
     }
 }
 
-/// Output of the inverted index creation.
-pub type InvertedIndexOutput = IndexBaseOutput;
-/// Output of the fulltext index creation.
-pub type FulltextIndexOutput = IndexBaseOutput;
-/// Output of the bloom filter creation.
-pub type BloomFilterOutput = IndexBaseOutput;
-
-/// The index creator that hides the error handling details.
+/// Executes planned creators through the existing Puffin lifecycle.
 #[derive(Default)]
 pub struct Indexer {
     file_id: FileId,
-    /// The logical region used for metadata and intermediate index files.
     region_id: RegionId,
-    /// The region that owns the physical SST and Puffin files.
     physical_region_id: RegionId,
     index_version: u64,
     puffin_manager: Option<SstPuffinManager>,
     write_cache_enabled: bool,
-    inverted_indexer: Option<InvertedIndexer>,
-    last_mem_inverted_index: usize,
-    fulltext_indexer: Option<FulltextIndexer>,
-    last_mem_fulltext_index: usize,
-    bloom_filter_indexer: Option<BloomFilterIndexer>,
-    last_mem_bloom_filter: usize,
-    /// Present only when the active creators together need every Dense PK field.
+    creators: Vec<ActiveIndex>,
+    /// Shared retained-memory ceiling for all injected creators.
+    extension_memory_limit: Option<usize>,
     dense_pk_decoder: Option<DensePrimaryKeyCodec>,
     intermediate_manager: Option<IntermediateManager>,
+    /// First failure retained even if best-effort execution discards a creator.
+    failure: Option<Arc<Error>>,
+    /// Optional index kinds dropped by the operation's resource policy.
+    discarded: Vec<kind::IndexKind>,
+    /// Targets a finished creator dropped while its other targets were written.
+    skipped: Vec<(kind::IndexKind, IndexTarget)>,
 }
 
 impl Indexer {
+    /// Reports failures even when surviving creators produced a partial result.
+    pub fn check_success(&self) -> Result<(), Arc<Error>> {
+        self.failure.clone().map_or(Ok(()), Err)
+    }
+
+    /// Index kinds intentionally discarded because their memory budget was exceeded.
+    pub fn discarded(&self) -> &[kind::IndexKind] {
+        &self.discarded
+    }
+
+    /// Whether any active creator requires decoded rows.
+    pub fn requires_row_scan(&self) -> bool {
+        self.creators
+            .iter()
+            .any(|active| active.creator.requires_row_scan())
+    }
+
     /// Returns true if no index creator is active.
     pub(crate) fn is_empty(&self) -> bool {
-        self.inverted_indexer.is_none()
-            && self.fulltext_indexer.is_none()
-            && self.bloom_filter_indexer.is_none()
+        self.creators.is_empty()
+    }
+
+    /// Whether this output has an active extension creator.
+    pub(crate) fn has_extension_creators(&self) -> bool {
+        self.creators.iter().any(|active| !active.is_builtin())
+    }
+
+    #[cfg(test)]
+    fn has_kind(&self, kind: kind::IndexKind) -> bool {
+        self.creators
+            .iter()
+            .any(|active| active.kinds.contains(&kind))
+    }
+
+    fn push_creator(
+        &mut self,
+        kinds: Vec<kind::IndexKind>,
+        creator: Box<dyn handler::IndexCreator>,
+        memory_limit: Option<usize>,
+        label: &'static str,
+    ) {
+        self.creators.push(ActiveIndex {
+            kinds,
+            creator,
+            memory_limit,
+            memory: IndexMemoryUsage { label, bytes: 0 },
+        });
     }
 
     /// Wraps real creators for update-only benchmarks without a Puffin output.
@@ -286,16 +365,28 @@ impl Indexer {
     ) -> Self {
         let mut indexer = Self {
             region_id: metadata.region_id,
-            inverted_indexer,
-            bloom_filter_indexer,
             ..Default::default()
         };
+        if let Some(creator) = inverted_indexer {
+            indexer.push_creator(
+                vec![kind::IndexKind::Inverted],
+                Box::new(creator),
+                None,
+                TYPE_INVERTED_INDEX,
+            );
+        }
+        if let Some(creator) = bloom_filter_indexer {
+            indexer.push_creator(
+                vec![kind::IndexKind::Bloom],
+                Box::new(creator),
+                None,
+                TYPE_BLOOM_FILTER_INDEX,
+            );
+        }
         indexer.prepare_dense_pk_decoder(metadata);
         indexer
     }
 
-    /// Computes demand once from active creators. Field columns and duplicate
-    /// requests across creators cannot turn a partial PK projection into a full one.
     fn prepare_dense_pk_decoder(&mut self, metadata: &RegionMetadataRef) {
         if metadata.primary_key_encoding != PrimaryKeyEncoding::Dense
             || metadata.primary_key.is_empty()
@@ -303,21 +394,20 @@ impl Indexer {
             return;
         }
         let requested: HashSet<_> = self
-            .inverted_indexer
+            .creators
             .iter()
-            .flat_map(|indexer| indexer.indexed_column_ids())
-            .chain(
-                self.bloom_filter_indexer
-                    .iter()
-                    .flat_map(|indexer| indexer.column_ids()),
-            )
+            .filter(|active| active.creator.needs_dense_pk())
+            .flat_map(|active| active.creator.indexed_targets())
+            .filter_map(|target| match target {
+                IndexTarget::ColumnId(id) => Some(id),
+                IndexTarget::JsonPath(_) => None,
+            })
             .collect();
         if metadata.primary_key.iter().all(|id| requested.contains(id)) {
             self.dense_pk_decoder = Some(DensePrimaryKeyCodec::new(metadata));
         }
     }
 
-    /// Called before any creator consumes the batch, so the full decode is shared.
     fn prepare_primary_key(&self, batch: &mut Batch) -> Result<()> {
         if let Some(codec) = &self.dense_pk_decoder {
             batch.ensure_dense_pk_decoded(codec)?;
@@ -325,24 +415,23 @@ impl Indexer {
         Ok(())
     }
 
-    /// Updates the index with the given batch.
+    /// Updates creators that require rows using the borrowed batch.
     pub async fn update(&mut self, batch: &mut Batch) {
         self.do_update(batch).await;
-
+        self.enforce_memory_limits().await;
         self.flush_mem_metrics();
     }
 
-    /// Updates the index with the given flat format RecordBatch.
+    /// Updates creators that require rows using the borrowed flat batch.
     pub async fn update_flat(&mut self, batch: &RecordBatch) {
         self.do_update_flat(batch).await;
-
+        self.enforce_memory_limits().await;
         self.flush_mem_metrics();
     }
 
     /// Finalizes the index creation.
     pub async fn finish(&mut self) -> IndexOutput {
         let output = self.do_finish().await;
-
         self.flush_mem_metrics();
         output
     }
@@ -350,37 +439,96 @@ impl Indexer {
     /// Aborts the index creation.
     pub async fn abort(&mut self) {
         self.do_abort().await;
-
         self.flush_mem_metrics();
     }
 
+    fn record_failure(&mut self, source: BoxedError) {
+        self.failure.get_or_insert_with(|| {
+            Arc::new(
+                ExternalSnafu {
+                    context: "index creation".to_string(),
+                }
+                .into_error(source),
+            )
+        });
+    }
+
+    async fn enforce_memory_limits(&mut self) {
+        let mut position = 0;
+        let mut extension_bytes = 0usize;
+        while position < self.creators.len() {
+            let active = &self.creators[position];
+            if active.memory_limit.is_none()
+                && (active.is_builtin() || self.extension_memory_limit.is_none())
+            {
+                position += 1;
+                continue;
+            }
+            let bytes = active.creator.memory_usage();
+            let retained = extension_bytes.saturating_add(bytes);
+            let exceeds_shared_limit = !active.is_builtin()
+                && self
+                    .extension_memory_limit
+                    .is_some_and(|limit| retained > limit);
+            if exceeds_shared_limit || active.memory_limit.is_some_and(|limit| bytes > limit) {
+                warn!(
+                    "Discarding index exceeding memory budget, region_id: {}, file_id: {}, kinds: {:?}",
+                    self.region_id, self.file_id, active.kinds
+                );
+                for kind in &active.kinds {
+                    INDEX_CREATE_DISCARDED_TOTAL
+                        .with_label_values(&[kind.as_str(), INDEX_DISCARD_MEMORY_BUDGET_EXCEEDED])
+                        .inc();
+                    if !self.discarded.contains(kind) {
+                        self.discarded.push(*kind);
+                    }
+                }
+                self.abort_creator(position).await;
+            } else {
+                if !active.is_builtin() {
+                    extension_bytes = retained;
+                }
+                position += 1;
+            }
+        }
+    }
+
     fn flush_mem_metrics(&mut self) {
-        let inverted_mem = self
-            .inverted_indexer
-            .as_ref()
-            .map_or(0, |creator| creator.memory_usage());
-        INDEX_CREATE_MEMORY_USAGE
-            .with_label_values(&[TYPE_INVERTED_INDEX])
-            .add(inverted_mem as i64 - self.last_mem_inverted_index as i64);
-        self.last_mem_inverted_index = inverted_mem;
+        for active in &mut self.creators {
+            let bytes = active.creator.memory_usage();
+            INDEX_CREATE_MEMORY_USAGE
+                .with_label_values(&[active.memory.label])
+                .add(bytes as i64 - active.memory.bytes as i64);
+            active.memory.bytes = bytes;
+        }
+    }
+}
 
-        let fulltext_mem = self
-            .fulltext_indexer
-            .as_ref()
-            .map_or(0, |creator| creator.memory_usage());
-        INDEX_CREATE_MEMORY_USAGE
-            .with_label_values(&[TYPE_FULLTEXT_INDEX])
-            .add(fulltext_mem as i64 - self.last_mem_fulltext_index as i64);
-        self.last_mem_fulltext_index = fulltext_mem;
+/// One handler's active creator and its shared memory accounting.
+struct ActiveIndex {
+    kinds: Vec<kind::IndexKind>,
+    creator: Box<dyn handler::IndexCreator>,
+    memory_limit: Option<usize>,
+    memory: IndexMemoryUsage,
+}
 
-        let bloom_filter_mem = self
-            .bloom_filter_indexer
-            .as_ref()
-            .map_or(0, |creator| creator.memory_usage());
+impl ActiveIndex {
+    fn is_builtin(&self) -> bool {
+        self.kinds.iter().all(|kind| kind.is_builtin())
+    }
+}
+
+/// Releases each creator's gauge contribution on completion or cancellation.
+struct IndexMemoryUsage {
+    label: &'static str,
+    bytes: usize,
+}
+
+impl Drop for IndexMemoryUsage {
+    fn drop(&mut self) {
         INDEX_CREATE_MEMORY_USAGE
-            .with_label_values(&[TYPE_BLOOM_FILTER_INDEX])
-            .add(bloom_filter_mem as i64 - self.last_mem_bloom_filter as i64);
-        self.last_mem_bloom_filter = bloom_filter_mem;
+            .with_label_values(&[self.label])
+            .sub(self.bytes as i64);
     }
 }
 
@@ -396,15 +544,28 @@ pub trait IndexerBuilder {
 }
 #[derive(Clone)]
 pub(crate) struct IndexerBuilderImpl {
+    pub(crate) index_build_inputs: Option<build::IndexBuildInputs>,
+    pub(crate) registry: registry::IndexRegistryRef,
     pub(crate) build_type: IndexBuildType,
     pub(crate) metadata: RegionMetadataRef,
     pub(crate) puffin_manager: SstPuffinManager,
     pub(crate) write_cache_enabled: bool,
     pub(crate) intermediate_manager: IntermediateManager,
     pub(crate) index_options: IndexOptions,
-    pub(crate) inverted_index_config: InvertedIndexConfig,
-    pub(crate) fulltext_index_config: FulltextIndexConfig,
-    pub(crate) bloom_filter_index_config: BloomFilterConfig,
+}
+
+impl IndexerBuilderImpl {
+    fn plan(&self) -> Arc<registry::IndexBuildPlan> {
+        if let Some(inputs) = &self.index_build_inputs {
+            return inputs.plan.clone();
+        }
+        Arc::new(self.registry.plan(&handler::PlanContext {
+            metadata: &self.metadata,
+            index_options: &self.index_options,
+            build_type: self.build_type.clone(),
+            existing_indexes: &[],
+        }))
+    }
 }
 
 #[async_trait::async_trait]
@@ -416,6 +577,24 @@ impl IndexerBuilder for IndexerBuilderImpl {
         index_version: u64,
         row_group_size: Option<usize>,
     ) -> Indexer {
+        self.build_selected(
+            region_file_id,
+            index_version,
+            row_group_size,
+            &SkippedJsonPaths::new(),
+        )
+        .await
+    }
+}
+
+impl IndexerBuilderImpl {
+    async fn build_selected(
+        &self,
+        region_file_id: RegionFileId,
+        index_version: u64,
+        row_group_size: Option<usize>,
+        skipped_json_paths: &SkippedJsonPaths,
+    ) -> Indexer {
         let mut indexer = Indexer {
             file_id: region_file_id.file_id(),
             region_id: self.metadata.region_id,
@@ -425,16 +604,98 @@ impl IndexerBuilder for IndexerBuilderImpl {
             ..Default::default()
         };
 
-        indexer.inverted_indexer =
-            self.build_inverted_indexer(region_file_id.file_id(), row_group_size);
-        indexer.fulltext_indexer = self.build_fulltext_indexer(region_file_id.file_id()).await;
-        indexer.bloom_filter_indexer = self.build_bloom_filter_indexer(region_file_id.file_id());
+        let plan = self.plan();
+        indexer.failure = plan.check_success().err();
+        let mut context = handler::BuildContext {
+            skipped_json_paths,
+            metadata: &self.metadata,
+            output: RegionIndexId::new(region_file_id, index_version),
+            puffin_manager: &self.puffin_manager,
+            intermediate_manager: &self.intermediate_manager,
+            inputs: self
+                .index_build_inputs
+                .as_ref()
+                .map_or(&[], |inputs| &inputs.inputs),
+            input_puffin_manager: self
+                .index_build_inputs
+                .as_ref()
+                .map_or(&self.puffin_manager, |inputs| &inputs.input_puffin_manager),
+            can_merge_inputs: self
+                .index_build_inputs
+                .as_ref()
+                .is_some_and(|inputs| inputs.can_merge_inputs),
+            memory_limit: self
+                .index_build_inputs
+                .as_ref()
+                .and_then(|inputs| inputs.memory_limit),
+            row_group_size,
+            output_rows: self
+                .index_build_inputs
+                .as_ref()
+                .and_then(|inputs| inputs.output_rows),
+        };
+        indexer.extension_memory_limit = context.memory_limit;
+        for planned in plan.planned() {
+            let Some(first_kind) = planned.kinds().first() else {
+                let err = BoxedError::new(
+                    InvalidConfigSnafu {
+                        reason: "index plan must own at least one kind",
+                    }
+                    .build(),
+                );
+                warn!(err; "Failed to create index, region_id: {}", self.metadata.region_id);
+                indexer.record_failure(err);
+                continue;
+            };
+            let builtin = planned.kinds().iter().all(|kind| kind.is_builtin());
+            // Optional creators share the operation allocation. Pass only the
+            // remaining retained budget before allowing another creator to build.
+            context.memory_limit = if builtin {
+                indexer.extension_memory_limit
+            } else {
+                let remaining = indexer.extension_memory_limit.map(|limit| {
+                    let retained = indexer
+                        .creators
+                        .iter()
+                        .filter(|active| !active.is_builtin())
+                        .fold(0usize, |bytes, active| {
+                            bytes.saturating_add(active.creator.memory_usage())
+                        });
+                    limit.saturating_sub(retained)
+                });
+                remaining.into_iter().chain(planned.memory_limit()).min()
+            };
+            match planned.build(&context).await {
+                Ok(Some(creator)) => {
+                    let label = if builtin {
+                        first_kind.as_str()
+                    } else {
+                        TYPE_EXTENSION_INDEX
+                    };
+                    let limit = if builtin { None } else { context.memory_limit };
+                    indexer.push_creator(planned.kinds().to_vec(), creator, limit, label);
+                    if !builtin {
+                        indexer.enforce_memory_limits().await;
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    if planned.kinds().iter().all(|kind| kind.is_builtin())
+                        && cfg!(any(test, feature = "test"))
+                    {
+                        panic!("Failed to create index: {err:?}");
+                    }
+                    warn!(err; "Failed to create index, region_id: {}, kinds: {:?}", self.metadata.region_id, planned.kinds());
+                    indexer.record_failure(err);
+                }
+            }
+        }
         indexer.prepare_dense_pk_decoder(&self.metadata);
         indexer.intermediate_manager = Some(self.intermediate_manager.clone());
 
         if indexer.is_empty() {
             indexer.abort().await;
-            return Indexer::default();
+            return indexer;
         }
 
         indexer.puffin_manager = Some(self.puffin_manager.clone());
@@ -442,218 +703,78 @@ impl IndexerBuilder for IndexerBuilderImpl {
     }
 }
 
-impl IndexerBuilderImpl {
-    fn build_inverted_indexer(
-        &self,
-        file_id: FileId,
-        row_group_size: Option<usize>,
-    ) -> Option<InvertedIndexer> {
-        let create = match self.build_type {
-            IndexBuildType::Flush => self.inverted_index_config.create_on_flush.auto(),
-            IndexBuildType::Compact => self.inverted_index_config.create_on_compaction.auto(),
-            _ => true,
-        };
-
-        if !create {
-            debug!(
-                "Skip creating inverted index due to config, region_id: {}, file_id: {}",
-                self.metadata.region_id, file_id,
-            );
-            return None;
+/// Builds the indexes of an SST from its encoded parquet bytes.
+///
+/// Encoded bulk parts are flushed without passing through [ParquetWriter], so their indexes
+/// are built from the bytes still in memory instead of reading the uploaded SST back. Like
+/// the writer, a failure only drops the index and leaves the SST unindexed.
+///
+/// [ParquetWriter]: crate::sst::parquet::writer::ParquetWriter
+pub(crate) async fn build_index_from_parquet_bytes(
+    builder: &IndexerBuilderImpl,
+    region_file_id: RegionFileId,
+    data: &Bytes,
+) -> IndexOutput {
+    let reader_builder = match ParquetRecordBatchReaderBuilder::try_new(data.clone()) {
+        Ok(reader_builder) => reader_builder,
+        Err(e) => {
+            warn!(e; "Failed to read encoded SST {:?} for index creation", region_file_id);
+            return IndexOutput::default();
         }
-
-        let indexed_column_ids = self.metadata.inverted_indexed_column_ids(
-            self.index_options.inverted_index.ignore_column_ids.iter(),
-        );
-        let mut index_targets: Vec<_> = indexed_column_ids
-            .into_iter()
-            .map(IndexTarget::ColumnId)
-            .collect();
-        index_targets.extend(self.collect_json_inverted_index_targets());
-
-        if index_targets.is_empty() {
-            debug!(
-                "No columns to be indexed, skip creating inverted index, region_id: {}, file_id: {}",
-                self.metadata.region_id, file_id,
-            );
-            return None;
-        }
-
-        let Some(mut segment_row_count) =
-            NonZeroUsize::new(self.index_options.inverted_index.segment_row_count)
-        else {
-            warn!(
-                "Segment row count is 0, skip creating index, region_id: {}, file_id: {}",
-                self.metadata.region_id, file_id,
-            );
-            return None;
-        };
-
-        // if segment row count not aligned with row group size, adjust it to be aligned.
-        if let Some(row_group_size) = row_group_size.and_then(NonZeroUsize::new)
-            && row_group_size.get() % segment_row_count.get() != 0
-        {
-            segment_row_count = row_group_size;
-        }
-
-        let indexer = InvertedIndexer::new(
-            file_id,
-            &self.metadata,
-            self.intermediate_manager.clone(),
-            self.inverted_index_config.mem_threshold_on_create(),
-            segment_row_count,
-            index_targets,
-        );
-
-        Some(indexer)
+    };
+    let row_group_size = reader_builder
+        .metadata()
+        .row_groups()
+        .first()
+        .map(|row_group| row_group.num_rows() as usize)
+        .filter(|size| *size > 0);
+    let mut indexer = builder.build(region_file_id, 0, row_group_size).await;
+    if indexer.is_empty() {
+        return IndexOutput::default();
     }
+    // Follow the batch size the flush reads use, so wide rows are not decoded 8192 at a time.
+    let batch_size = estimate_batch_size(widest_row_group_statistic(reader_builder.metadata()));
 
-    /// Collects inverted index targets for JSON type hints with indexing enabled.
-    ///
-    /// Only flush and compaction builds collect these targets; manual and schema-change
-    /// rebuilds return no JSON targets.
-    fn collect_json_inverted_index_targets(&self) -> Vec<IndexTarget> {
-        if !matches!(
-            self.build_type,
-            IndexBuildType::Flush | IndexBuildType::Compact
-        ) {
-            return Vec::new();
+    // TODO(dennis): decode only the columns the enabled indexers need, including the encoded
+    // primary key for tag indexes. This needs the indexer to stop locating columns by position.
+    let mut reader = match reader_builder.with_batch_size(batch_size).build() {
+        Ok(reader) => reader,
+        Err(e) => {
+            warn!(e; "Failed to read encoded SST {:?} for index creation", region_file_id);
+            indexer.abort().await;
+            return IndexOutput::default();
         }
-
-        let mut index_targets = Vec::new();
-        for col in &self.metadata.column_metadatas {
-            if !col.column_schema.data_type.is_json2() {
-                continue;
-            }
-            let Ok(Some(extension)) = col.column_schema.extension_type::<Json2ExtensionType>()
-            else {
-                continue;
-            };
-            for hint in extension.metadata().json_settings().type_hints() {
-                if !hint.inverted_index {
-                    continue;
-                }
-                // JSON hints may also describe containers through non-SQL ingestion.
-                if !(hint.data_type.is_numeric()
-                    || hint.data_type.is_boolean()
-                    || hint.data_type.is_string())
-                {
-                    continue;
-                }
-                match IndexTarget::new_json_path(col.column_id, hint.path.clone()) {
-                    Ok(target) => index_targets.push(target),
-                    Err(err) => warn!(err; "Skipping invalid JSON inverted index target"),
-                }
-            }
-        }
-
-        index_targets
-    }
-
-    async fn build_fulltext_indexer(&self, file_id: FileId) -> Option<FulltextIndexer> {
-        let create = match self.build_type {
-            IndexBuildType::Flush => self.fulltext_index_config.create_on_flush.auto(),
-            IndexBuildType::Compact => self.fulltext_index_config.create_on_compaction.auto(),
-            _ => true,
-        };
-
-        if !create {
-            debug!(
-                "Skip creating full-text index due to config, region_id: {}, file_id: {}",
-                self.metadata.region_id, file_id,
-            );
-            return None;
-        }
-
-        let mem_limit = self.fulltext_index_config.mem_threshold_on_create();
-        let creator = FulltextIndexer::new(
-            &self.metadata.region_id,
-            &file_id,
-            &self.intermediate_manager,
-            &self.metadata,
-            self.fulltext_index_config.compress,
-            mem_limit,
-        )
+    };
+    loop {
+        // Decoding is CPU-bound, so each batch is decoded on the blocking pool. Only one batch
+        // is in flight, and an aborted flush stops after the batch being decoded.
+        let decoded = common_runtime::spawn_blocking_global(move || {
+            let batch = reader.next();
+            (reader, batch)
+        })
         .await;
-
-        let err = match creator {
-            Ok(creator) => {
-                if creator.is_none() {
-                    debug!(
-                        "Skip creating full-text index due to no columns require indexing, region_id: {}, file_id: {}",
-                        self.metadata.region_id, file_id,
-                    );
-                }
-                return creator;
+        let batch = match decoded {
+            Ok((next_reader, batch)) => {
+                reader = next_reader;
+                batch
             }
-            Err(err) => err,
-        };
-
-        if cfg!(any(test, feature = "test")) {
-            panic!(
-                "Failed to create full-text indexer, region_id: {}, file_id: {}, err: {:?}",
-                self.metadata.region_id, file_id, err
-            );
-        } else {
-            warn!(
-                err; "Failed to create full-text indexer, region_id: {}, file_id: {}",
-                self.metadata.region_id, file_id,
-            );
-        }
-
-        None
-    }
-
-    fn build_bloom_filter_indexer(&self, file_id: FileId) -> Option<BloomFilterIndexer> {
-        let create = match self.build_type {
-            IndexBuildType::Flush => self.bloom_filter_index_config.create_on_flush.auto(),
-            IndexBuildType::Compact => self.bloom_filter_index_config.create_on_compaction.auto(),
-            _ => true,
-        };
-
-        if !create {
-            debug!(
-                "Skip creating bloom filter due to config, region_id: {}, file_id: {}",
-                self.metadata.region_id, file_id,
-            );
-            return None;
-        }
-
-        let mem_limit = self.bloom_filter_index_config.mem_threshold_on_create();
-        let indexer = BloomFilterIndexer::new(
-            file_id,
-            &self.metadata,
-            self.intermediate_manager.clone(),
-            mem_limit,
-        );
-
-        let err = match indexer {
-            Ok(indexer) => {
-                if indexer.is_none() {
-                    debug!(
-                        "Skip creating bloom filter due to no columns require indexing, region_id: {}, file_id: {}",
-                        self.metadata.region_id, file_id,
-                    );
-                }
-                return indexer;
+            Err(e) => {
+                warn!(e; "Failed to decode encoded SST {:?} for index creation", region_file_id);
+                indexer.abort().await;
+                return IndexOutput::default();
             }
-            Err(err) => err,
         };
-
-        if cfg!(any(test, feature = "test")) {
-            panic!(
-                "Failed to create bloom filter, region_id: {}, file_id: {}, err: {:?}",
-                self.metadata.region_id, file_id, err
-            );
-        } else {
-            warn!(
-                err; "Failed to create bloom filter, region_id: {}, file_id: {}",
-                self.metadata.region_id, file_id,
-            );
+        match batch {
+            Some(Ok(batch)) => indexer.update_flat(&batch).await,
+            Some(Err(e)) => {
+                warn!(e; "Failed to decode encoded SST {:?} for index creation", region_file_id);
+                indexer.abort().await;
+                return IndexOutput::default();
+            }
+            None => break,
         }
-
-        None
     }
+    indexer.finish().await
 }
 
 /// Type of an index build task.
@@ -740,7 +861,8 @@ pub struct IndexBuildTask {
     pub file_purger: FilePurgerRef,
     /// When write cache is enabled, the indexer builder should be built from the write cache.
     /// Otherwise, it should be built from the access layer.
-    pub indexer_builder: Arc<dyn IndexerBuilder + Send + Sync>,
+    /// Rebuild owns plan assembly; external implementations enter through the registry.
+    pub(crate) indexer_builder: Arc<IndexerBuilderImpl>,
     /// Request sender to notify the region worker.
     pub(crate) request_sender: Sender<WorkerRequestWithTime>,
     /// Senders of callers waiting for this build. Coalesced tasks and
@@ -901,16 +1023,20 @@ impl IndexBuildTask {
         // Taken before `prepare_source` replaces the source, and used for the
         // index files and listener events of this build.
         let region_file_id = self.region_file_id();
-        if let ControlFlow::Break(report) =
-            self.prepare_source(region_file_id, &version_control).await
+        if let ControlFlow::Break(report) = self
+            .prepare_source(region_file_id, &version_control)
+            .await?
         {
             return Ok(report);
         }
-        let new_index_version = self
-            .source
-            .file_meta
-            .index_version()
-            .map_or(0, |version| version + 1);
+        // Metadata-only removal leaves no current index, but its version still reserves
+        // every older path until GC finishes. Never reuse those paths on a later build.
+        let file_meta = &self.source.file_meta;
+        let new_index_version = if file_meta.index_version > 0 || file_meta.exists_index() {
+            file_meta.index_version + 1
+        } else {
+            0
+        };
         let (mut indexer, index_output) =
             match self.create_index(region_file_id, new_index_version).await? {
                 ControlFlow::Continue(created) => created,
@@ -936,13 +1062,13 @@ impl IndexBuildTask {
         &mut self,
         region_file_id: RegionFileId,
         version_control: &VersionControlRef,
-    ) -> ControlFlow<IndexBuildReport> {
+    ) -> Result<ControlFlow<IndexBuildReport>> {
         // Check SST file existence before building index to avoid failure of parquet reader.
         if !self.check_sst_file_exists(version_control).await {
-            return ControlFlow::Break(
+            return Ok(ControlFlow::Break(
                 self.abort_and_notify(region_file_id, "SST file not found during index build")
                     .await,
-            );
+            ));
         }
 
         // A task may have waited behind another build of the same SST. Build on
@@ -955,83 +1081,376 @@ impl IndexBuildTask {
             .get(&self.source.file_meta.file_id)
             .cloned();
         let Some(current_file_meta) = current_file_meta else {
-            return ControlFlow::Break(
+            return Ok(ControlFlow::Break(
                 self.abort_and_notify(
                     region_file_id,
                     "SST file not found in manifest during index build",
                 )
                 .await,
-            );
+            ));
         };
-        if self.reason == IndexBuildType::Manual
-            && current_file_meta.is_index_consistent_with_region(
-                &self.target_region_metadata.column_metadatas,
-                &self.index_options,
-            )
-        {
-            return ControlFlow::Break(
+        if matches!(
+            self.reason,
+            IndexBuildType::Manual | IndexBuildType::SchemaChange
+        ) {
+            self.indexer_builder
+                .registry
+                .validate_schema_kinds(&self.target_region_metadata)
+                .with_context(|_| ExternalSnafu {
+                    context: "validating index handlers for rebuild".to_string(),
+                })?;
+        }
+        let context = handler::PlanContext {
+            metadata: &self.target_region_metadata,
+            index_options: &self.index_options,
+            build_type: self.reason.clone(),
+            existing_indexes: &current_file_meta.indexes,
+        };
+        let plan = Arc::new(self.indexer_builder.registry.plan(&context));
+        plan.check_success().context(BuildIndexAsyncSnafu {
+            region_id: self.region_id,
+        })?;
+        // Manual requests skip current indexes; schema changes must run their maintenance plans.
+        if self.reason == IndexBuildType::Manual && plan.is_current(&current_file_meta, &context) {
+            return Ok(ControlFlow::Break(
                 self.abort_and_notify(region_file_id, "Index is already up to date")
                     .await,
-            );
+            ));
         }
-        self.source.file_meta = current_file_meta;
-        ControlFlow::Continue(())
+        let current_file = self.file.with_updated_index(current_file_meta.clone());
+        let builder = Arc::make_mut(&mut self.indexer_builder);
+        let output_rows = (current_file_meta.num_rows != 0).then_some(current_file_meta.num_rows);
+        if let Some(inputs) = &mut builder.index_build_inputs {
+            inputs.plan = plan;
+            inputs.inputs = vec![current_file.clone()].into();
+            inputs.output_rows = output_rows;
+        } else {
+            builder.index_build_inputs = Some(build::IndexBuildInputs {
+                plan,
+                inputs: vec![current_file.clone()].into(),
+                input_puffin_manager: self.access_layer.build_puffin_manager(),
+                can_merge_inputs: self
+                    .target_region_metadata
+                    .partition_expr
+                    .as_deref()
+                    .is_none_or(str::is_empty)
+                    && current_file_meta.region_id == self.region_id,
+                output_rows,
+                memory_limit: None,
+            });
+        }
+        self.file = current_file;
+        self.source.file_meta = current_file_meta.as_ref().clone();
+        Ok(ControlFlow::Continue(()))
     }
 
-    /// Reads the SST and creates the index files.
+    /// Builds a replacement index file, scanning data only when a creator needs rows.
     async fn create_index(
         &self,
         region_file_id: RegionFileId,
         new_index_version: u64,
     ) -> Result<ControlFlow<IndexBuildReport, (Indexer, IndexOutput)>> {
-        let mut parquet_reader = self
+        let reader_builder = self
             .access_layer
-            .read_sst(self.file.clone()) // use the latest file handle instead of creating a new one
-            .expected_metadata(Some(self.target_region_metadata.clone()))
-            .build()
-            .await?;
+            .read_sst(self.file.clone())
+            .expected_metadata(Some(self.target_region_metadata.clone()));
+        let plan = self.indexer_builder.plan();
+        let json_targets: Vec<_> = plan
+            .planned()
+            .iter()
+            .flat_map(|plan| plan.json_path_indexes())
+            .collect();
 
-        let row_group_size = parquet_reader.as_ref().and_then(|reader| {
-            reader
-                .parquet_metadata()
-                .row_groups()
-                .first()
-                .map(|row_group| row_group.num_rows() as usize)
-                .filter(|size| *size > 0)
-        });
-
-        let mut indexer = self
-            .indexer_builder
-            .build(region_file_id, new_index_version, row_group_size)
-            .await;
-        // The build type or index options may leave nothing to build. Return before reading
-        // any row; an empty indexer finishes with no output, which publishes nothing.
-        if indexer.is_empty() {
-            return Ok(ControlFlow::Break(self.aborted("No index to build")));
+        // Collect JSON path indexes to skip for this SST. A path is skipped for a given
+        // index kind if it is missing or its physical leaf type does not support that kind.
+        let mut reader = None;
+        let mut skipped = SkippedJsonPaths::new();
+        if !json_targets.is_empty() {
+            let Some(sst_reader) = reader_builder.build().await? else {
+                return Ok(ControlFlow::Break(self.aborted("No SST rows to rebuild")));
+            };
+            for (kind, path) in json_targets {
+                if !supports_json_index(&sst_reader, kind, path) {
+                    skipped.entry(kind).or_default().insert(path.clone());
+                }
+            }
+            reader = Some(sst_reader);
         }
 
-        if let Some(mut parquet_reader) = parquet_reader.take() {
-            // TODO(SNC123): optimize index batch
-            loop {
-                match parquet_reader.next_record_batch().await {
+        // Each built-in index kind has its own create_on_flush and create_on_compaction settings.
+        // For example, disabling inverted_index.create_on_flush omits inverted indexes
+        // from the flush plan even if the source Puffin contains one. If we also skip a JSON
+        // path, abort before publishing to keep the old Puffin. The manifest retains its
+        // previous skip list, so any newly discovered skips are discarded with this build.
+        if !skipped.is_empty()
+            && let Some(kind) = self.omitted_existing_kind()
+        {
+            return Ok(ControlFlow::Break(self.aborted(&format!(
+                "Background plan omits existing {}",
+                kind.as_str()
+            ))));
+        }
+        let mut indexer = self
+            .indexer_builder
+            .build_selected(region_file_id, new_index_version, None, &skipped)
+            .await;
+        self.check_rebuild_indexer_or_abort(&mut indexer).await?;
+        let json_path_index_skips = skipped
+            .into_iter()
+            .flat_map(|(kind, paths)| {
+                paths.into_iter().map(move |path| JsonPathIndexSkip {
+                    column_id: path.column_id(),
+                    path: path.path().to_vec(),
+                    index_type: kind.index_type(),
+                })
+            })
+            .collect::<Vec<_>>();
+
+        // Publishing metadata alone retires any existing Puffin. This is safe when every
+        // planned target has a JSON path skip or the plan calls for removing all indexes.
+        if indexer.is_empty() {
+            let all_skipped = !json_path_index_skips.is_empty()
+                && plan.entries().all(|entry| entry.kind.is_builtin());
+            if !all_skipped && !self.can_remove_all_indexes() {
+                return Ok(ControlFlow::Break(self.aborted("No index to build")));
+            }
+            let source = &self.source.file_meta;
+            if !source.exists_index() && source.json_path_index_skips == json_path_index_skips {
+                return Ok(ControlFlow::Break(
+                    self.aborted("Index is already up to date"),
+                ));
+            }
+            return Ok(ControlFlow::Continue((
+                indexer,
+                IndexOutput {
+                    json_path_index_skips,
+                    ..Default::default()
+                },
+            )));
+        }
+
+        if indexer.requires_row_scan() {
+            let opened = match reader {
+                Some(reader) => Ok(Some(reader)),
+                None => reader_builder.build().await,
+            };
+            let mut reader = match opened {
+                Ok(Some(reader)) => reader,
+                Ok(None) => {
+                    indexer.abort().await;
+                    return Ok(ControlFlow::Break(self.aborted("No SST rows to rebuild")));
+                }
+                Err(err) => {
+                    indexer.abort().await;
+                    return Err(err);
+                }
+            };
+            while indexer.requires_row_scan() {
+                match reader.next_record_batch().await {
                     Ok(Some(batch)) => {
                         indexer.update_flat(&batch).await;
+                        self.check_rebuild_indexer_or_abort(&mut indexer).await?;
                     }
                     Ok(None) => break,
-                    Err(e) => {
+                    Err(err) => {
                         indexer.abort().await;
-                        return Err(e);
+                        return Err(err);
                     }
                 }
             }
         }
-        let index_output = indexer.finish().await;
-
-        if index_output.file_size == 0 {
-            // The indexer logs and drops index creation failures.
-            return Ok(ControlFlow::Break(self.aborted("No index was created")));
+        let mut output = indexer.finish().await;
+        self.check_rebuild_indexer_or_abort(&mut indexer).await?;
+        if let Err(err) = self.check_rebuild_output(&output) {
+            indexer.abort().await;
+            return Err(err).context(BuildIndexAsyncSnafu {
+                region_id: self.region_id,
+            });
         }
-        Ok(ControlFlow::Continue((indexer, index_output)))
+        // Publish this rebuild's skips alongside the built indexes so the manifest
+        // replaces both parts of the previous generation together.
+        output.json_path_index_skips.extend(json_path_index_skips);
+        if output.file_size == 0 {
+            if output.json_path_index_skips.is_empty() {
+                return Ok(ControlFlow::Break(self.aborted("No index was created")));
+            }
+            let source = &self.source.file_meta;
+            if !source.exists_index()
+                && source.json_path_index_skips == output.json_path_index_skips
+            {
+                return Ok(ControlFlow::Break(
+                    self.aborted("Index is already up to date"),
+                ));
+            }
+        }
+        Ok(ControlFlow::Continue((indexer, output)))
+    }
+
+    /// Aborts a failed replacement before propagating the rebuild error.
+    async fn check_rebuild_indexer_or_abort(&self, indexer: &mut Indexer) -> Result<()> {
+        if let Err(err) = self.check_rebuild_indexer(indexer) {
+            indexer.abort().await;
+            return Err(err).context(BuildIndexAsyncSnafu {
+                region_id: self.region_id,
+            });
+        }
+        Ok(())
+    }
+
+    /// A budget skip may omit a new kind, but must not erase an existing one.
+    fn check_rebuild_indexer(&self, indexer: &Indexer) -> Result<(), Arc<Error>> {
+        indexer.check_success()?;
+        if let Some((kind, target)) = indexer
+            .skipped
+            .iter()
+            .find(|(kind, target)| self.source_has_target(*kind, target))
+        {
+            warn!(
+                "Preserving previous index generation after skipping an indexed target, region_id: {}, file_id: {}, kind: {}, target: {:?}",
+                self.region_id,
+                self.source.file_meta.file_id,
+                kind.as_str(),
+                target
+            );
+            return Err(Arc::new(OperateAbortedIndexSnafu.build()));
+        }
+        // Like a JSON path skip at plan time, a creator's skip must not retire a
+        // kind the plan omits. The manifest does not record JSON path skips, so
+        // check the creators' list.
+        if !indexer.skipped.is_empty()
+            && let Some(kind) = self.omitted_existing_kind()
+        {
+            warn!(
+                "Preserving previous index generation after a skip, background plan omits existing {}, region_id: {}, file_id: {}",
+                kind.as_str(),
+                self.region_id,
+                self.source.file_meta.file_id
+            );
+            return Err(Arc::new(OperateAbortedIndexSnafu.build()));
+        }
+        if indexer
+            .discarded()
+            .iter()
+            .any(|&kind| self.source_has_index(kind))
+        {
+            warn!(
+                "Preserving previous index generation after budget discard, region_id: {}, file_id: {}, discarded: {:?}",
+                self.region_id,
+                self.source.file_meta.file_id,
+                indexer.discarded()
+            );
+            return Err(Arc::new(OperateAbortedIndexSnafu.build()));
+        }
+        Ok(())
+    }
+
+    fn source_has_target(&self, kind: IndexKind, target: &IndexTarget) -> bool {
+        let source = &self.source.file_meta;
+        let index_type = kind.index_type();
+        let (column_id, json_path) = match target {
+            IndexTarget::ColumnId(id) => (*id, None),
+            IndexTarget::JsonPath(path) => (path.column_id(), Some(path.path())),
+        };
+        // Only the native fulltext creator skips targets, and queries read a native
+        // target only from a native blob. A legacy Tantivy or a Bloom generation of the
+        // target is unusable, so the rebuild records the skip instead of keeping it.
+        if kind == IndexKind::Fulltext {
+            return source.indexes.iter().any(|index| {
+                index.column_id == column_id
+                    && index.json_path.as_deref() == json_path
+                    && index.created_indexes.contains(&index_type)
+                    && index.fulltext_bloom_version == FULLTEXT_NATIVE_VERSION
+            });
+        }
+        let has_descriptors = source
+            .indexes
+            .iter()
+            .any(|index| index.created_indexes.contains(&index_type));
+        // Legacy file-level descriptors do not identify individual targets.
+        (!has_descriptors && source.available_indexes.contains(&index_type))
+            || source.indexes.iter().any(|index| {
+                index.column_id == column_id
+                    && index.json_path.as_deref() == json_path
+                    && index.created_indexes.contains(&index_type)
+            })
+    }
+
+    /// A built-in kind the source has but this background plan does not build.
+    fn omitted_existing_kind(&self) -> Option<IndexKind> {
+        if !matches!(self.reason, IndexBuildType::Flush | IndexBuildType::Compact) {
+            return None;
+        }
+        let plan = self.indexer_builder.plan();
+        [IndexKind::Inverted, IndexKind::Fulltext, IndexKind::Bloom]
+            .into_iter()
+            .find(|kind| {
+                !plan
+                    .planned()
+                    .iter()
+                    .any(|plan| plan.kinds().contains(kind))
+                    && self.source_has_index(*kind)
+            })
+    }
+
+    fn source_has_index(&self, kind: IndexKind) -> bool {
+        let source = &self.source.file_meta;
+        let index_type = kind.index_type();
+        source.available_indexes.contains(&index_type)
+            || source
+                .indexes
+                .iter()
+                .any(|index| index.created_indexes.contains(&index_type))
+    }
+
+    /// A skipped creator or partial completion must not erase a requested existing extension.
+    fn check_rebuild_output(&self, output: &IndexOutput) -> Result<(), Arc<Error>> {
+        let source = &self.source.file_meta;
+        for entry in self.indexer_builder.plan().entries() {
+            if entry.kind.is_builtin() {
+                continue;
+            }
+            let index_type = entry.kind.index_type();
+            let existing_column = source.indexes.iter().any(|column| {
+                column.column_id == entry.column_id && column.created_indexes.contains(&index_type)
+            });
+            // Legacy file-level descriptors do not identify individual indexed columns.
+            let legacy_kind = source.available_indexes.contains(&index_type)
+                && !source
+                    .indexes
+                    .iter()
+                    .any(|column| column.created_indexes.contains(&index_type));
+            if (existing_column || legacy_kind)
+                && !output.entries.iter().any(|completed| {
+                    completed.kind == entry.kind
+                        && (legacy_kind
+                            || completed.target == IndexTarget::ColumnId(entry.column_id))
+                })
+            {
+                warn!(
+                    "Preserving previous index generation after incomplete rebuild, region_id: {}, file_id: {}, column_id: {}, kind: {}",
+                    self.region_id,
+                    source.file_id,
+                    entry.column_id,
+                    entry.kind.as_str()
+                );
+                return Err(Arc::new(OperateAbortedIndexSnafu.build()));
+            }
+        }
+        Ok(())
+    }
+
+    /// Disabled options may remove old indexes after handler validation.
+    /// A failed plan is not an empty removal plan and must retain the old file.
+    fn can_remove_all_indexes(&self) -> bool {
+        (self.source.file_meta.exists_index()
+            || !self.source.file_meta.json_path_index_skips.is_empty())
+            && self
+                .indexer_builder
+                .index_build_inputs
+                .as_ref()
+                .is_some_and(|inputs| {
+                    inputs.plan.check_success().is_ok() && inputs.plan.entries().next().is_none()
+                })
     }
 
     /// Uploads the index files and commits them to the manifest.
@@ -1042,12 +1461,8 @@ impl IndexBuildTask {
         new_index_version: u64,
     ) -> Result<IndexBuildReport> {
         // Use the same file_id but with new version for index file.
-        self.maybe_upload_index_file(
-            index_output.clone(),
-            region_file_id.file_id(),
-            new_index_version,
-        )
-        .await?;
+        self.maybe_upload_index_file(&index_output, region_file_id.file_id(), new_index_version)
+            .await?;
 
         self.listener
             .on_index_build_before_manifest_commit(region_file_id)
@@ -1055,6 +1470,7 @@ impl IndexBuildTask {
 
         // The commit may have reached storage even on error, so the uploaded
         // index file is left for GC instead of being deleted here.
+        let uploaded_version = (index_output.file_size > 0).then_some(new_index_version);
         match self
             .update_manifest(index_output, new_index_version)
             .await?
@@ -1075,7 +1491,7 @@ impl IndexBuildTask {
                 Ok(IndexBuildReport::Deferred)
             }
             IndexPublication::Stale(stale) => Ok(self
-                .handle_stale_publication(region_file_id, stale, new_index_version)
+                .handle_stale_publication(region_file_id, stale, uploaded_version)
                 .await),
         }
     }
@@ -1084,7 +1500,7 @@ impl IndexBuildTask {
         &self,
         region_file_id: RegionFileId,
         stale: IndexPublicationStale,
-        new_index_version: u64,
+        uploaded_version: Option<u64>,
     ) -> IndexBuildReport {
         INDEX_PUBLICATION_STALE_TOTAL
             .with_label_values(&["manifest_commit"])
@@ -1092,14 +1508,16 @@ impl IndexBuildTask {
         // If no successor publishes the same version, GC collects the
         // remote artifact. Repartition requires GC, while local mode
         // accepts this narrow orphan window when GC is disabled.
-        cleanup_stale_index_caches(
-            RegionIndexId::new(region_file_id, new_index_version),
-            &self.access_layer,
-            self.cache_manager.as_ref(),
-            self.write_cache.as_ref(),
-        )
-        .await;
-        if stale != IndexPublicationStale::SchemaChanged {
+        if let Some(version) = uploaded_version {
+            cleanup_stale_index_caches(
+                RegionIndexId::new(region_file_id, version),
+                &self.access_layer,
+                self.cache_manager.as_ref(),
+                self.write_cache.as_ref(),
+            )
+            .await;
+        }
+        if stale == IndexPublicationStale::SourceChanged {
             return self
                 .abort_and_notify(
                     region_file_id,
@@ -1115,8 +1533,8 @@ impl IndexBuildTask {
         // cannot storm.
         self.notify_worker(BackgroundNotify::IndexBuildRetry(BuildIndexRequest {
             region_id: self.region_id,
-            build_type: IndexBuildType::SchemaChange,
-            file_metas: vec![self.source.file_meta.clone()],
+            build_type: self.reason.clone(),
+            file_metas: vec![self.source.file_meta.clone().into()],
             result_senders: self.result_senders.clone(),
         }))
         .await;
@@ -1125,10 +1543,13 @@ impl IndexBuildTask {
 
     async fn maybe_upload_index_file(
         &self,
-        output: IndexOutput,
+        output: &IndexOutput,
         index_file_id: FileId,
         index_version: u64,
     ) -> Result<()> {
+        if output.file_size == 0 {
+            return Ok(());
+        }
         if let Some(write_cache) = &self.write_cache {
             let file_id = self.source.file_meta.file_id;
             let region_id = self.source.file_meta.region_id;
@@ -1153,6 +1574,7 @@ impl IndexBuildTask {
                     UploadOptions {
                         op_type: OperationType::Compact,
                         write_buffer_size: crate::sst::DEFAULT_WRITE_BUFFER_SIZE,
+                        expected_size: None,
                     },
                 )
                 .await
@@ -1164,9 +1586,9 @@ impl IndexBuildTask {
                 // Cleans index files on failure.
                 upload_tracker
                     .clean(
-                        &smallvec![SstInfo {
+                        &[SstInfo {
                             file_id,
-                            index_metadata: output,
+                            index_metadata: output.clone(),
                             ..Default::default()
                         }],
                         &write_cache.file_cache(),
@@ -1188,9 +1610,15 @@ impl IndexBuildTask {
     ) -> Result<IndexPublication> {
         let mut updated = self.source.file_meta.clone();
         updated.available_indexes = output.build_available_indexes();
-        updated.indexes = output.build_indexes();
+        updated.indexes = output.build_indexes()?;
+        updated.json_path_index_skips = output.json_path_index_skips;
         updated.index_file_size = output.file_size;
-        updated.index_version = new_index_version;
+        // A skip-only first build must sort after the original unindexed file (version zero).
+        updated.index_version = if output.file_size == 0 {
+            new_index_version.max(1)
+        } else {
+            new_index_version
+        };
         let publication = self
             .manifest_ctx
             .update_manifest_for_index(&self.source, updated)
@@ -1207,6 +1635,23 @@ impl IndexBuildTask {
             );
         }
         Ok(publication)
+    }
+}
+
+fn supports_json_index(
+    reader: &ParquetReader,
+    kind: kind::IndexKind,
+    path: &JsonPathTarget,
+) -> bool {
+    let Some(ty) = reader.json_path_type(path.column_id(), path.path()) else {
+        return false;
+    };
+    match kind {
+        kind::IndexKind::Fulltext => ty.is_string(),
+        kind::IndexKind::Inverted | kind::IndexKind::Bloom => {
+            ty.is_string() || ty.is_numeric() || *ty == ArrowDataType::Boolean
+        }
+        kind::IndexKind::Extension(_) => false,
     }
 }
 
@@ -1393,6 +1838,25 @@ impl IndexBuildScheduler {
         version_control: &VersionControlRef,
         task: IndexBuildTask,
     ) {
+        self.schedule_build_inner(version_control, task, false)
+            .await;
+    }
+
+    /// A retry is queued before its previous task releases the active slot.
+    pub(crate) async fn schedule_retry(
+        &mut self,
+        version_control: &VersionControlRef,
+        task: IndexBuildTask,
+    ) {
+        self.schedule_build_inner(version_control, task, true).await;
+    }
+
+    async fn schedule_build_inner(
+        &mut self,
+        version_control: &VersionControlRef,
+        task: IndexBuildTask,
+        is_retry: bool,
+    ) {
         let status = self
             .region_status
             .entry(task.region_id)
@@ -1405,7 +1869,8 @@ impl IndexBuildScheduler {
         );
         // A manual build must not report success while an active build that may
         // not create the requested indexes is still running, so it waits as well.
-        let can_wait_for_active = status.retiring
+        let can_wait_for_active = is_retry
+            || status.retiring
             || matches!(
                 task.reason,
                 IndexBuildType::SchemaChange | IndexBuildType::Manual
@@ -1577,7 +2042,7 @@ impl IndexBuildScheduler {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use api::v1::SemanticType;
     use common_base::readable_size::ReadableSize;
@@ -1593,6 +2058,7 @@ mod tests {
     use partition::expr::col;
     use puffin::puffin_manager::{PuffinManager, PuffinReader};
     use puffin_manager::PuffinManagerFactory;
+    use smallvec::smallvec;
     use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder};
     use tokio::sync::mpsc;
 
@@ -1602,11 +2068,11 @@ mod tests {
     use crate::config::{FulltextIndexConfig, IndexBuildMode, MitoConfig, Mode};
     use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList};
     use crate::memtable::time_partition::TimePartitions;
-    use crate::region::RegionLeaderState;
+    use crate::region::LeaderState;
     use crate::region::version::{VersionBuilder, VersionControl};
     use crate::schedule::scheduler::{LocalScheduler, Scheduler};
     use crate::sst::file::{FileMeta, RegionFileId};
-    use crate::sst::file_purger::NoopFilePurger;
+    use crate::sst::file_purger::{FilePurger, NoopFilePurger};
     use crate::sst::location;
     use crate::sst::parquet::WriteOptions;
     use crate::test_util::memtable_util::EmptyMemtableBuilder;
@@ -1636,18 +2102,18 @@ mod tests {
 
     async fn seed_manifest_file(manifest_ctx: &ManifestContextRef, file_meta: &FileMeta) {
         manifest_ctx
-            .update_manifest(
-                RegionLeaderState::Writable,
+            .update_committed(
+                LeaderState::NORMAL,
                 RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
-                    files_to_add: vec![file_meta.clone()],
+                    files_to_add: vec![file_meta.clone().into()],
                     files_to_remove: Vec::new(),
                     timestamp_ms: None,
                     flushed_sequence: None,
                     flushed_entry_id: None,
                     committed_sequence: None,
                     compaction_time_window: None,
+                    ..Default::default()
                 })),
-                false,
             )
             .await
             .unwrap();
@@ -1759,19 +2225,37 @@ mod tests {
         env: &SchedulerEnv,
         build_mode: IndexBuildMode,
     ) -> SstInfo {
-        let source = new_flat_source_from_record_batches(vec![
-            new_record_batch_by_range(&["a", "d"], 0, 60),
-            new_record_batch_by_range(&["b", "f"], 0, 40),
-            new_record_batch_by_range(&["b", "h"], 100, 200),
-        ]);
+        write_mock_sst(
+            metadata,
+            env,
+            build_mode,
+            Default::default(),
+            vec![
+                new_record_batch_by_range(&["a", "d"], 0, 60),
+                new_record_batch_by_range(&["b", "f"], 0, 40),
+                new_record_batch_by_range(&["b", "h"], 100, 200),
+            ],
+        )
+        .await
+    }
+
+    async fn write_mock_sst(
+        metadata: RegionMetadataRef,
+        env: &SchedulerEnv,
+        build_mode: IndexBuildMode,
+        sst_write_format: crate::sst::FormatType,
+        batches: Vec<RecordBatch>,
+    ) -> SstInfo {
+        let source = new_flat_source_from_record_batches(batches);
         let mut index_config = MitoConfig::default().index;
         index_config.build_mode = build_mode;
         let write_request = SstWriteRequest {
+            index_build_inputs: None,
             op_type: OperationType::Flush,
             metadata: metadata.clone(),
             source,
             max_sequence: None,
-            sst_write_format: Default::default(),
+            sst_write_format,
             cache_manager: Default::default(),
             preserve_row_sequence: false,
             index_options: IndexOptions::default(),
@@ -1805,30 +2289,1164 @@ mod tests {
         Arc::new(VersionControl::new(version_builder))
     }
 
-    async fn mock_indexer_builder(
+    fn mock_indexer_builder(
         metadata: RegionMetadataRef,
         env: &SchedulerEnv,
-    ) -> Arc<dyn IndexerBuilder + Send + Sync> {
-        let (dir, factory) = PuffinManagerFactory::new_for_test_async("mock_indexer_builder").await;
-        let intm_manager = mock_intm_mgr(dir.path().to_string_lossy()).await;
-        let puffin_manager = factory.build(
-            env.access_layer.object_store().clone(),
-            RegionFilePathFactory::new(
-                env.access_layer.table_dir().to_string(),
-                env.access_layer.path_type(),
-            ),
-        );
+    ) -> Arc<IndexerBuilderImpl> {
         Arc::new(IndexerBuilderImpl {
+            index_build_inputs: None,
             build_type: IndexBuildType::Flush,
             metadata,
-            puffin_manager,
+            puffin_manager: env.access_layer.build_puffin_manager(),
             write_cache_enabled: false,
-            intermediate_manager: intm_manager,
+            intermediate_manager: env.access_layer.intermediate_manager().clone(),
             index_options: IndexOptions::default(),
-            inverted_index_config: InvertedIndexConfig::default(),
-            fulltext_index_config: FulltextIndexConfig::default(),
-            bloom_filter_index_config: BloomFilterConfig::default(),
+            registry: Arc::new(crate::sst::index::registry::IndexRegistry::new(
+                InvertedIndexConfig::default(),
+                FulltextIndexConfig::default(),
+                BloomFilterConfig::default(),
+            )),
         })
+    }
+
+    #[tokio::test]
+    async fn test_builtin_output_with_missing_or_failing_provider() {
+        use datatypes::arrow::array::{
+            Float64Array, Int64Array, StringArray, TimestampMillisecondArray, UInt8Array,
+            UInt64Array,
+        };
+
+        for failure in [
+            None,
+            Some(ProviderFailure::Plan),
+            Some(ProviderFailure::Finish),
+        ] {
+            let (dir, factory) =
+                PuffinManagerFactory::new_for_test_async("builtin_provider_failure").await;
+            let mut metadata = mock_region_metadata(MetaConfig {
+                with_inverted: true,
+                with_fulltext: true,
+                with_skipping_bloom: true,
+            });
+            Arc::make_mut(&mut metadata).column_metadatas[0]
+                .column_schema
+                .mut_metadata()
+                .insert(
+                    datatypes::schema::HLL_KEY.into(),
+                    "{\"precision\":10}".into(),
+                );
+            let registry =
+                registry::IndexRegistry::new(
+                    Default::default(),
+                    Default::default(),
+                    Default::default(),
+                )
+                .with_provider(failure.map(|failure| {
+                    Arc::new(FailingProvider(failure)) as handler::IndexKindProviderRef
+                }))
+                .unwrap();
+            let builder = IndexerBuilderImpl {
+                index_build_inputs: None,
+                build_type: IndexBuildType::Compact,
+                metadata,
+                puffin_manager: factory.build(
+                    mock_object_store(),
+                    RegionFilePathFactory::new(
+                        "builtin-provider-test/".into(),
+                        store_api::region_request::PathType::Bare,
+                    ),
+                ),
+                write_cache_enabled: false,
+                intermediate_manager: mock_intm_mgr(dir.path().to_string_lossy()).await,
+                index_options: IndexOptions::default(),
+                registry: Arc::new(registry),
+            };
+            let mut indexer = builder.build(random_region_file_id(), 0, Some(1024)).await;
+            let mut batch = crate::read::BatchBuilder::new(Vec::new());
+            batch
+                .push_field_array(1, Arc::new(Int64Array::from(vec![42])))
+                .unwrap();
+            batch
+                .push_field_array(2, Arc::new(Float64Array::from(vec![1.0])))
+                .unwrap();
+            batch
+                .push_field_array(4, Arc::new(StringArray::from(vec!["hello world"])))
+                .unwrap();
+            batch
+                .push_field_array(5, Arc::new(StringArray::from(vec!["hello"])))
+                .unwrap();
+            batch
+                .timestamps_array(Arc::new(TimestampMillisecondArray::from(vec![0])))
+                .unwrap();
+            batch
+                .sequences_array(Arc::new(UInt64Array::from(vec![0])))
+                .unwrap();
+            batch
+                .op_types_array(Arc::new(UInt8Array::from(vec![0])))
+                .unwrap();
+            indexer.update(&mut batch.build().unwrap()).await;
+            let output = indexer.finish().await;
+            assert_eq!(
+                indexer.check_success().is_err(),
+                failure.is_some(),
+                "{failure:?}"
+            );
+            if failure == Some(ProviderFailure::Finish) {
+                assert_eq!(output.file_size, 0);
+                assert!(output.entries.is_empty());
+            } else {
+                assert!(output.file_size > 0, "{failure:?}");
+                assert_eq!(
+                    output.build_available_indexes().as_slice(),
+                    &[
+                        crate::sst::file::IndexType::InvertedIndex,
+                        crate::sst::file::IndexType::FulltextIndex,
+                        crate::sst::file::IndexType::BloomFilterIndex,
+                    ],
+                    "{failure:?}"
+                );
+                assert!(!output.build_indexes().unwrap().is_empty());
+            }
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::batch(false)]
+    #[case::flat(true)]
+    #[tokio::test]
+    async fn test_mixed_reused_and_scanning_creators(#[case] flat: bool) {
+        use datatypes::arrow::array::{ArrayRef, Int64Array};
+        use datatypes::vectors::{TimestampMillisecondVector, UInt8Vector, UInt64Vector};
+        use index::inverted_index::format::reader::InvertedIndexBlobReader;
+
+        let (dir, factory) = PuffinManagerFactory::new_for_test_async("mixed_reuse").await;
+        let manager = factory.build(
+            mock_object_store(),
+            RegionFilePathFactory::new(
+                "mixed-reuse/".into(),
+                store_api::region_request::PathType::Bare,
+            ),
+        );
+        let builder = IndexerBuilderImpl {
+            index_build_inputs: None,
+            build_type: IndexBuildType::Compact,
+            metadata: mock_region_metadata(MetaConfig {
+                with_inverted: true,
+                with_fulltext: false,
+                with_skipping_bloom: false,
+            }),
+            puffin_manager: manager.clone(),
+            write_cache_enabled: false,
+            intermediate_manager: mock_intm_mgr(dir.path().to_string_lossy()).await,
+            index_options: IndexOptions::default(),
+            registry: Arc::new(
+                registry::IndexRegistry::new(
+                    Default::default(),
+                    Default::default(),
+                    Default::default(),
+                )
+                .with_provider(Some(Arc::new(FailingProvider(ProviderFailure::Reused))))
+                .unwrap(),
+            ),
+        };
+        let file = random_region_file_id();
+        let mut indexer = builder.build(file, 0, Some(1024)).await;
+        assert!(indexer.requires_row_scan());
+        let values: ArrayRef = Arc::new(Int64Array::from(vec![1, 2, 3]));
+        if flat {
+            let batch = RecordBatch::try_from_iter([("a", values)]).unwrap();
+            indexer.update_flat(&batch).await;
+        } else {
+            let mut batch = crate::read::BatchBuilder::with_required_columns(
+                Vec::new(),
+                Arc::new(TimestampMillisecondVector::from_vec(vec![0, 1, 2])),
+                Arc::new(UInt64Vector::from_vec(vec![0; 3])),
+                Arc::new(UInt8Vector::from_vec(vec![0; 3])),
+            );
+            batch.push_field_array(1, values).unwrap();
+            indexer.update(&mut batch.build().unwrap()).await;
+        }
+        indexer.check_success().unwrap();
+        let output = indexer.finish().await;
+        indexer.check_success().unwrap();
+        assert_eq!(
+            output.build_available_indexes().as_slice(),
+            &[IndexType::InvertedIndex, IndexType::HllIndex]
+        );
+        let reader = manager.reader(&RegionIndexId::new(file, 0)).await.unwrap();
+        reader.blob("test-sketch").await.unwrap();
+        let blob = reader.blob("greptime-inverted-index-v1").await.unwrap();
+        let inverted = InvertedIndexBlobReader::new(blob.reader().await.unwrap());
+        let metadata = inverted.metadata(None).await.unwrap();
+        assert_eq!(metadata.total_row_count, 3);
+    }
+
+    #[derive(Debug, Default, Clone)]
+    struct TestProvider {
+        build_calls: Arc<std::sync::atomic::AtomicUsize>,
+        kind: Option<kind::ExtensionIndexKind>,
+        received_limits: Arc<std::sync::Mutex<Vec<Option<usize>>>>,
+        hard_limit: Option<usize>,
+    }
+
+    impl handler::IndexKindProvider for TestProvider {
+        fn handlers(&self) -> Vec<Arc<dyn handler::IndexKindHandler>> {
+            vec![Arc::new(self.clone())]
+        }
+    }
+
+    impl handler::IndexKindHandler for TestProvider {
+        fn validate(
+            &self,
+            _context: &handler::PlanContext<'_>,
+        ) -> std::result::Result<(), common_error::ext::BoxedError> {
+            Ok(())
+        }
+
+        fn kinds(&self) -> &[kind::IndexKind] {
+            match self.kind {
+                Some(kind::ExtensionIndexKind::Kll) => {
+                    &[kind::IndexKind::Extension(kind::ExtensionIndexKind::Kll)]
+                }
+                _ => &[kind::IndexKind::Extension(kind::ExtensionIndexKind::Hll)],
+            }
+        }
+        fn plan(
+            &self,
+            _context: &handler::PlanContext<'_>,
+        ) -> std::result::Result<
+            Option<Arc<dyn handler::PlannedIndex>>,
+            common_error::ext::BoxedError,
+        > {
+            Ok(Some(Arc::new(self.clone())))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl handler::PlannedIndex for TestProvider {
+        fn kinds(&self) -> &[kind::IndexKind] {
+            handler::IndexKindHandler::kinds(self)
+        }
+        fn entries(&self) -> &[handler::PlanEntry] {
+            match self.kind {
+                Some(kind::ExtensionIndexKind::Kll) => &[handler::PlanEntry {
+                    column_id: 0,
+                    kind: kind::IndexKind::Extension(kind::ExtensionIndexKind::Kll),
+                    format_version: 2,
+                }],
+                _ => &[handler::PlanEntry {
+                    column_id: 0,
+                    kind: kind::IndexKind::Extension(kind::ExtensionIndexKind::Hll),
+                    format_version: 2,
+                }],
+            }
+        }
+        fn is_current(&self, _: &crate::sst::file::FileMeta, _: &handler::PlanContext<'_>) -> bool {
+            false
+        }
+
+        fn memory_limit(&self) -> Option<usize> {
+            self.hard_limit
+        }
+
+        async fn build(
+            &self,
+            context: &handler::BuildContext<'_>,
+        ) -> std::result::Result<
+            Option<Box<dyn handler::IndexCreator>>,
+            common_error::ext::BoxedError,
+        > {
+            self.build_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.received_limits
+                .lock()
+                .unwrap()
+                .push(context.memory_limit);
+            Ok(Some(Box::new(TestCreator)))
+        }
+    }
+
+    #[derive(Debug)]
+    struct TestCreator;
+
+    #[async_trait::async_trait]
+    impl handler::IndexCreator for TestCreator {
+        async fn update(
+            &mut self,
+            _batch: &mut Batch,
+        ) -> std::result::Result<(), common_error::ext::BoxedError> {
+            Ok(())
+        }
+
+        async fn update_flat(
+            &mut self,
+            _batch: &RecordBatch,
+        ) -> std::result::Result<(), common_error::ext::BoxedError> {
+            Ok(())
+        }
+
+        async fn finish(
+            &mut self,
+            _writer: &mut puffin_manager::SstPuffinWriter,
+        ) -> std::result::Result<Vec<CompletedEntry>, common_error::ext::BoxedError> {
+            Ok(Vec::new())
+        }
+
+        async fn abort(&mut self) -> std::result::Result<(), common_error::ext::BoxedError> {
+            Ok(())
+        }
+
+        fn memory_usage(&self) -> usize {
+            17
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ProviderFailure {
+        None,
+        Plan,
+        EmptyKinds,
+        Reused,
+        Budget,
+        Create,
+        SkipCreate,
+        EmptyFinish,
+        CompletePair,
+        PartialFinish,
+        Update,
+        UpdateFlat,
+        Finish,
+        Close,
+    }
+
+    #[derive(Debug, Clone)]
+    struct FailingProvider(ProviderFailure);
+
+    fn provider_test_error() -> common_error::ext::BoxedError {
+        common_error::ext::BoxedError::new(common_error::ext::PlainError::new(
+            "injected provider failure".into(),
+            common_error::status_code::StatusCode::Internal,
+        ))
+    }
+
+    impl handler::IndexKindProvider for FailingProvider {
+        fn handlers(&self) -> Vec<Arc<dyn handler::IndexKindHandler>> {
+            vec![Arc::new(self.clone())]
+        }
+    }
+
+    impl handler::IndexKindHandler for FailingProvider {
+        fn validate(
+            &self,
+            _context: &handler::PlanContext<'_>,
+        ) -> std::result::Result<(), common_error::ext::BoxedError> {
+            Ok(())
+        }
+
+        fn kinds(&self) -> &[kind::IndexKind] {
+            &[kind::IndexKind::Extension(kind::ExtensionIndexKind::Hll)]
+        }
+        fn plan(
+            &self,
+            context: &handler::PlanContext<'_>,
+        ) -> std::result::Result<
+            Option<Arc<dyn handler::PlannedIndex>>,
+            common_error::ext::BoxedError,
+        > {
+            if self.0 == ProviderFailure::Plan {
+                return Err(provider_test_error());
+            }
+            if context.build_type == IndexBuildType::Flush {
+                return Ok(None);
+            }
+            Ok(Some(Arc::new(self.clone())))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl handler::PlannedIndex for FailingProvider {
+        fn kinds(&self) -> &[kind::IndexKind] {
+            if self.0 == ProviderFailure::EmptyKinds {
+                return &[];
+            }
+            handler::IndexKindHandler::kinds(self)
+        }
+        fn entries(&self) -> &[handler::PlanEntry] {
+            if matches!(
+                self.0,
+                ProviderFailure::CompletePair | ProviderFailure::PartialFinish
+            ) {
+                return &[
+                    handler::PlanEntry {
+                        column_id: 0,
+                        kind: kind::IndexKind::Extension(kind::ExtensionIndexKind::Hll),
+                        format_version: 2,
+                    },
+                    handler::PlanEntry {
+                        column_id: 1,
+                        kind: kind::IndexKind::Extension(kind::ExtensionIndexKind::Hll),
+                        format_version: 2,
+                    },
+                ];
+            }
+            &[handler::PlanEntry {
+                column_id: 0,
+                kind: kind::IndexKind::Extension(kind::ExtensionIndexKind::Hll),
+                format_version: 2,
+            }]
+        }
+        fn is_current(&self, _: &crate::sst::file::FileMeta, _: &handler::PlanContext<'_>) -> bool {
+            false
+        }
+
+        fn memory_limit(&self) -> Option<usize> {
+            (self.0 == ProviderFailure::Budget).then_some(16)
+        }
+
+        async fn build(
+            &self,
+            _context: &handler::BuildContext<'_>,
+        ) -> std::result::Result<
+            Option<Box<dyn handler::IndexCreator>>,
+            common_error::ext::BoxedError,
+        > {
+            if self.0 == ProviderFailure::Create {
+                return Err(provider_test_error());
+            }
+            if self.0 == ProviderFailure::SkipCreate {
+                return Ok(None);
+            }
+            Ok(Some(Box::new(FailingCreator(self.0))))
+        }
+    }
+
+    #[derive(Debug)]
+    struct FailingCreator(ProviderFailure);
+
+    #[async_trait::async_trait]
+    impl handler::IndexCreator for FailingCreator {
+        fn requires_row_scan(&self) -> bool {
+            self.0 != ProviderFailure::Reused
+        }
+
+        async fn update(
+            &mut self,
+            _batch: &mut Batch,
+        ) -> std::result::Result<(), common_error::ext::BoxedError> {
+            if matches!(self.0, ProviderFailure::Update | ProviderFailure::Reused) {
+                Err(provider_test_error())
+            } else {
+                Ok(())
+            }
+        }
+
+        async fn update_flat(
+            &mut self,
+            _batch: &RecordBatch,
+        ) -> std::result::Result<(), common_error::ext::BoxedError> {
+            if matches!(
+                self.0,
+                ProviderFailure::UpdateFlat | ProviderFailure::Reused
+            ) {
+                Err(provider_test_error())
+            } else {
+                Ok(())
+            }
+        }
+
+        async fn finish(
+            &mut self,
+            writer: &mut puffin_manager::SstPuffinWriter,
+        ) -> std::result::Result<Vec<CompletedEntry>, common_error::ext::BoxedError> {
+            use puffin::puffin_manager::PuffinWriter;
+
+            if self.0 == ProviderFailure::EmptyFinish {
+                return Ok(Vec::new());
+            }
+            writer
+                .put_blob(
+                    "test-sketch",
+                    futures::io::Cursor::new(vec![1_u8, 2, 3]),
+                    puffin::puffin_manager::PutOptions::default(),
+                    Default::default(),
+                )
+                .await
+                .map_err(common_error::ext::BoxedError::new)?;
+            if self.0 == ProviderFailure::Finish {
+                // Fail after writing to exercise partially written artifact handling.
+                return Err(provider_test_error());
+            }
+            let mut entries = vec![CompletedEntry {
+                fulltext_positions: false,
+                target: IndexTarget::ColumnId(0),
+                kind: kind::IndexKind::Extension(kind::ExtensionIndexKind::Hll),
+                format_version: 2,
+            }];
+            if self.0 == ProviderFailure::CompletePair {
+                entries.push(CompletedEntry {
+                    target: IndexTarget::ColumnId(1),
+                    ..entries[0].clone()
+                });
+            }
+            Ok(entries)
+        }
+
+        async fn abort(&mut self) -> std::result::Result<(), common_error::ext::BoxedError> {
+            Ok(())
+        }
+
+        fn memory_usage(&self) -> usize {
+            17
+        }
+    }
+
+    struct FailingIndexClose {
+        inner: object_store::layers::mock::Writer,
+        attempts: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl object_store::layers::mock::Write for FailingIndexClose {
+        async fn write(
+            &mut self,
+            bytes: object_store::layers::mock::Buffer,
+        ) -> object_store::layers::mock::Result<()> {
+            self.inner.write(bytes).await
+        }
+
+        async fn close(
+            &mut self,
+        ) -> object_store::layers::mock::Result<object_store::layers::mock::Metadata> {
+            self.attempts
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Err(object_store::layers::mock::Error::new(
+                object_store::layers::mock::ErrorKind::Unexpected,
+                "injected Puffin close failure",
+            ))
+        }
+
+        async fn abort(&mut self) -> object_store::layers::mock::Result<()> {
+            self.inner.abort().await
+        }
+    }
+
+    #[tokio::test]
+    async fn test_provider_failures_do_not_publish_sketch_descriptors() {
+        for failure in [
+            ProviderFailure::None,
+            ProviderFailure::Plan,
+            ProviderFailure::EmptyKinds,
+            ProviderFailure::Create,
+            ProviderFailure::Update,
+            ProviderFailure::UpdateFlat,
+            ProviderFailure::Finish,
+            ProviderFailure::Close,
+        ] {
+            let (dir, factory) = PuffinManagerFactory::new_for_test_async("provider_failure").await;
+            let close_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let store = if failure == ProviderFailure::Close {
+                let attempts = close_attempts.clone();
+                let layer = object_store::layers::mock::MockLayerBuilder::default()
+                    .writer_factory(Arc::new(move |_, _, inner| {
+                        Box::new(FailingIndexClose {
+                            inner,
+                            attempts: attempts.clone(),
+                        })
+                    }))
+                    .build()
+                    .unwrap();
+                mock_object_store().layer(layer)
+            } else {
+                mock_object_store()
+            };
+            let manager = factory.build(
+                store,
+                crate::access_layer::RegionFilePathFactory::new(
+                    "provider-test/".into(),
+                    store_api::region_request::PathType::Bare,
+                ),
+            );
+            let builder = IndexerBuilderImpl {
+                index_build_inputs: None,
+                build_type: IndexBuildType::Compact,
+                metadata: mock_region_metadata(MetaConfig {
+                    with_inverted: false,
+                    with_fulltext: false,
+                    with_skipping_bloom: false,
+                }),
+                puffin_manager: manager,
+                write_cache_enabled: false,
+                intermediate_manager: mock_intm_mgr(dir.path().to_string_lossy()).await,
+                index_options: IndexOptions::default(),
+                registry: Arc::new(
+                    registry::IndexRegistry::new(
+                        InvertedIndexConfig::default(),
+                        FulltextIndexConfig::default(),
+                        BloomFilterConfig::default(),
+                    )
+                    .with_provider(Some(Arc::new(FailingProvider(failure))))
+                    .unwrap(),
+                ),
+            };
+            let mut indexer = builder.build(random_region_file_id(), 0, Some(1024)).await;
+            if failure == ProviderFailure::Update {
+                let mut batch = crate::read::BatchBuilder::with_required_columns(
+                    Vec::new(),
+                    Arc::new(datatypes::vectors::TimestampMillisecondVector::from_vec(
+                        vec![0],
+                    )),
+                    Arc::new(datatypes::vectors::UInt64Vector::from_vec(vec![0])),
+                    Arc::new(datatypes::vectors::UInt8Vector::from_vec(vec![0])),
+                )
+                .build()
+                .unwrap();
+                indexer.update(&mut batch).await;
+            } else {
+                indexer
+                    .update_flat(&new_record_batch_by_range(&["a", "b"], 0, 1))
+                    .await;
+            }
+            let output = indexer.finish().await;
+            if failure == ProviderFailure::None {
+                assert_eq!(
+                    output
+                        .entries
+                        .iter()
+                        .filter(|entry| !entry.kind.is_builtin())
+                        .count(),
+                    1
+                );
+                assert!(output.file_size > 0);
+                assert!(output.build_indexes().unwrap().iter().any(|index| {
+                    index.created_indexes.iter().any(|kind| {
+                        matches!(
+                            kind,
+                            crate::sst::file::IndexType::HllIndex
+                                | crate::sst::file::IndexType::KllIndex
+                                | crate::sst::file::IndexType::MgIndex
+                        )
+                    })
+                }));
+            } else {
+                assert!(
+                    output.entries.iter().all(|entry| entry.kind.is_builtin()),
+                    "{failure:?}"
+                );
+                assert!(output.build_indexes().unwrap().is_empty(), "{failure:?}");
+                assert_eq!(output.file_size, 0, "{failure:?}");
+            }
+            assert!(indexer.creators.is_empty());
+            assert_eq!(
+                indexer.check_success().is_err(),
+                failure != ProviderFailure::None
+            );
+            assert_eq!(
+                close_attempts.load(std::sync::atomic::Ordering::Relaxed),
+                usize::from(failure == ProviderFailure::Close)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_extension_finish_failure_discards_completed_builtin_output() {
+        for failure in [ProviderFailure::None, ProviderFailure::Finish] {
+            let env = SchedulerEnv::new().await;
+            let mut builder = mock_indexer_builder(Arc::new(sst_region_metadata()), &env);
+            let builder = Arc::make_mut(&mut builder);
+            builder.build_type = IndexBuildType::Compact;
+            Arc::make_mut(&mut builder.registry)
+                .register(Arc::new(FailingProvider(failure)))
+                .unwrap();
+            let mut indexer = builder.build(random_region_file_id(), 0, Some(1024)).await;
+            // Registry order puts real built-in creators before the failing extension.
+            assert!(indexer.creators.first().unwrap().is_builtin());
+            assert!(!indexer.creators.last().unwrap().is_builtin());
+            indexer
+                .update_flat(&new_record_batch_by_range(&["a", "b"], 0, 10))
+                .await;
+            assert!(indexer.check_success().is_ok());
+            let output = indexer.finish().await;
+            if failure == ProviderFailure::None {
+                assert!(output.entries.iter().any(|entry| entry.kind.is_builtin()));
+                assert!(output.entries.iter().any(|entry| !entry.kind.is_builtin()));
+                assert!(output.file_size > 0);
+                assert!(indexer.check_success().is_ok());
+            } else {
+                // A shared writer cannot publish the preceding successful index alone.
+                assert!(output.entries.is_empty());
+                assert!(output.build_indexes().unwrap().is_empty());
+                assert_eq!(output.file_size, 0);
+                assert!(indexer.check_success().is_err());
+            }
+            assert!(indexer.creators.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_provider_compaction_only_and_per_output() {
+        let (dir, factory) = PuffinManagerFactory::new_for_test_async("provider_scope").await;
+        let provider = Arc::new(TestProvider {
+            hard_limit: Some(17),
+            ..Default::default()
+        });
+        let mut builder = IndexerBuilderImpl {
+            index_build_inputs: None,
+            build_type: IndexBuildType::Flush,
+            metadata: mock_region_metadata(MetaConfig {
+                with_inverted: false,
+                with_fulltext: false,
+                with_skipping_bloom: false,
+            }),
+            puffin_manager: factory.build(mock_object_store(), NoopPathProvider),
+            write_cache_enabled: false,
+            intermediate_manager: mock_intm_mgr(dir.path().to_string_lossy()).await,
+            index_options: IndexOptions::default(),
+            registry: Arc::new(
+                registry::IndexRegistry::new(
+                    InvertedIndexConfig::default(),
+                    FulltextIndexConfig::default(),
+                    BloomFilterConfig::default(),
+                )
+                .with_provider(Some(provider.clone()))
+                .unwrap(),
+            ),
+        };
+        let flush = builder.build(random_region_file_id(), 0, Some(1024)).await;
+        assert!(flush.creators.is_empty());
+        assert_eq!(
+            provider
+                .build_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+
+        builder.build_type = IndexBuildType::Compact;
+        let mut first = builder.build(random_region_file_id(), 0, Some(1024)).await;
+        let mut second = builder.build(random_region_file_id(), 0, Some(1024)).await;
+        assert_eq!(
+            provider
+                .build_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            2
+        );
+        assert!(!first.is_empty());
+        assert!(!second.is_empty());
+        // Deferring the built-in indexes must retain the sketch creator.
+        first.abort_builtin_creators().await;
+        assert!(!first.creators.is_empty());
+        assert_eq!(first.creators[0].creator.memory_usage(), 17);
+        first.abort().await;
+        assert!(first.creators.is_empty());
+        assert!(!second.creators.is_empty());
+        second.abort().await;
+
+        // Reject a creator at preparation when its retained state already exceeds
+        // the caller's allocation; equality is allowed.
+        let plan = builder.registry.plan(&handler::PlanContext {
+            metadata: &builder.metadata,
+            index_options: &builder.index_options,
+            build_type: builder.build_type.clone(),
+            existing_indexes: &[],
+        });
+        builder.index_build_inputs = Some(build::IndexBuildInputs {
+            output_rows: None,
+            plan: Arc::new(plan),
+            inputs: Arc::from([]),
+            input_puffin_manager: builder.puffin_manager.clone(),
+            can_merge_inputs: false,
+            memory_limit: Some(16),
+        });
+        let rejected = builder.build(random_region_file_id(), 0, Some(1024)).await;
+        assert!(rejected.is_empty());
+        builder.index_build_inputs.as_mut().unwrap().memory_limit = Some(17);
+        let mut bounded = builder.build(random_region_file_id(), 0, Some(1024)).await;
+        assert!(!bounded.creators.is_empty());
+        bounded.creators[0].memory_limit = Some(16);
+        bounded.enforce_memory_limits().await;
+        bounded.flush_mem_metrics();
+        assert!(bounded.creators.is_empty());
+
+        // A larger operation allocation must not relax the handler's ceiling.
+        builder.index_build_inputs.as_mut().unwrap().memory_limit = Some(34);
+        let mut bounded = builder.build(random_region_file_id(), 0, Some(1024)).await;
+        assert_eq!(bounded.creators[0].memory_limit, Some(17));
+        bounded.abort().await;
+    }
+
+    #[tokio::test]
+    async fn test_builder_passes_remaining_extension_budget() {
+        let (dir, factory) = PuffinManagerFactory::new_for_test_async("build_budget").await;
+        for (operation_limit, ceiling, expected, retained) in [
+            (Some(30), None, vec![Some(30), Some(13)], 1),
+            (Some(17), None, vec![Some(17), Some(0)], 1),
+            (Some(30), Some(20), vec![Some(20), Some(13)], 1),
+            (Some(40), Some(20), vec![Some(20), Some(20)], 2),
+            (Some(16), None, vec![Some(16), Some(16)], 0),
+            (None, None, vec![None, None], 2),
+            (None, Some(17), vec![Some(17), Some(17)], 2),
+        ] {
+            let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut registry = registry::IndexRegistry::new(
+                InvertedIndexConfig::default(),
+                FulltextIndexConfig::default(),
+                BloomFilterConfig::default(),
+            );
+            for kind in [kind::ExtensionIndexKind::Hll, kind::ExtensionIndexKind::Kll] {
+                registry
+                    .register(Arc::new(TestProvider {
+                        kind: Some(kind),
+                        received_limits: observed.clone(),
+                        hard_limit: ceiling,
+                        ..Default::default()
+                    }))
+                    .unwrap();
+            }
+            let mut builder = IndexerBuilderImpl {
+                index_build_inputs: None,
+                build_type: IndexBuildType::Compact,
+                metadata: mock_region_metadata(MetaConfig {
+                    with_inverted: false,
+                    with_fulltext: false,
+                    with_skipping_bloom: false,
+                }),
+                puffin_manager: factory.build(mock_object_store(), NoopPathProvider),
+                write_cache_enabled: false,
+                intermediate_manager: mock_intm_mgr(dir.path().to_string_lossy()).await,
+                index_options: IndexOptions::default(),
+                registry: Arc::new(registry),
+            };
+            let plan = builder.registry.plan(&handler::PlanContext {
+                metadata: &builder.metadata,
+                index_options: &builder.index_options,
+                build_type: builder.build_type.clone(),
+                existing_indexes: &[],
+            });
+            builder.index_build_inputs = Some(build::IndexBuildInputs {
+                output_rows: None,
+                plan: Arc::new(plan),
+                inputs: Arc::from([]),
+                input_puffin_manager: builder.puffin_manager.clone(),
+                can_merge_inputs: false,
+                memory_limit: operation_limit,
+            });
+            let mut indexer = builder.build(random_region_file_id(), 0, Some(1024)).await;
+            assert_eq!(*observed.lock().unwrap(), expected);
+            assert_eq!(indexer.creators.len(), retained);
+            indexer.abort().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_extension_creators_share_memory_budget() {
+        for (limit, expected_extensions) in [(34, 2), (33, 1), (16, 0)] {
+            let mut indexer = Indexer {
+                extension_memory_limit: Some(limit),
+                ..Default::default()
+            };
+            // Built-in state uses its own spill budget and does not consume the
+            // optional extension allocation. Each test creator retains 17 bytes.
+            indexer.push_creator(
+                vec![kind::IndexKind::Inverted],
+                Box::new(TestCreator),
+                None,
+                TYPE_INVERTED_INDEX,
+            );
+            for kind in [kind::ExtensionIndexKind::Hll, kind::ExtensionIndexKind::Kll] {
+                indexer.push_creator(
+                    vec![kind::IndexKind::Extension(kind)],
+                    Box::new(TestCreator),
+                    Some(34),
+                    TYPE_EXTENSION_INDEX,
+                );
+            }
+            let before = INDEX_CREATE_DISCARDED_TOTAL
+                .with_label_values(&["kll_index", "memory_budget_exceeded"])
+                .get();
+            indexer.enforce_memory_limits().await;
+            assert_eq!(indexer.creators.len(), 1 + expected_extensions);
+            assert!(indexer.check_success().is_ok());
+            assert_eq!(indexer.discarded().len(), 2 - expected_extensions);
+            let kinds = [
+                kind::IndexKind::Extension(kind::ExtensionIndexKind::Hll),
+                kind::IndexKind::Extension(kind::ExtensionIndexKind::Kll),
+            ];
+            assert_eq!(indexer.discarded(), &kinds[expected_extensions..]);
+            if expected_extensions < 2 {
+                assert!(
+                    INDEX_CREATE_DISCARDED_TOTAL
+                        .with_label_values(&["kll_index", "memory_budget_exceeded"])
+                        .get()
+                        > before
+                );
+            }
+            assert!(indexer.creators[0].is_builtin());
+        }
+    }
+
+    #[test]
+    fn test_completion_preserves_json_only_index() {
+        let path = vec!["name".to_string()];
+        let output = IndexOutput {
+            entries: vec![CompletedEntry {
+                fulltext_positions: false,
+                target: IndexTarget::new_json_path(1, path.clone()).unwrap(),
+                kind: kind::IndexKind::Inverted,
+                format_version: 0,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            output.build_available_indexes().as_slice(),
+            &[IndexType::InvertedIndex]
+        );
+        assert_eq!(
+            output.build_indexes().unwrap(),
+            vec![ColumnIndexMetadata {
+                column_id: 1,
+                json_path: Some(path),
+                created_indexes: smallvec![IndexType::InvertedIndex],
+                ..Default::default()
+            }]
+        );
+    }
+
+    #[test]
+    fn test_completed_entries_preserve_all_kinds_in_order() {
+        use crate::sst::index::kind::{ExtensionIndexKind, IndexKind};
+
+        let output = IndexOutput {
+            entries: [
+                IndexKind::Extension(ExtensionIndexKind::Mg),
+                IndexKind::Fulltext,
+                IndexKind::Extension(ExtensionIndexKind::Kll),
+                IndexKind::Bloom,
+                IndexKind::Extension(ExtensionIndexKind::Hll),
+                IndexKind::Inverted,
+                IndexKind::Extension(ExtensionIndexKind::Hll),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(position, kind)| CompletedEntry {
+                fulltext_positions: false,
+                target: IndexTarget::ColumnId(if position == 6 { 2 } else { 1 }),
+                kind,
+                format_version: 0,
+            })
+            .collect(),
+            ..Default::default()
+        };
+        let expected = [
+            IndexType::InvertedIndex,
+            IndexType::FulltextIndex,
+            IndexType::BloomFilterIndex,
+            IndexType::HllIndex,
+            IndexType::KllIndex,
+            IndexType::MgIndex,
+        ];
+        let available = output.build_available_indexes();
+        assert_eq!(available.as_slice(), &expected);
+        assert!(!available.spilled());
+        let columns = output.build_indexes().unwrap();
+        assert_eq!(columns.len(), 2);
+        assert_eq!(columns[0].created_indexes.as_slice(), &expected);
+        assert_eq!(
+            columns[1].created_indexes.as_slice(),
+            &[IndexType::HllIndex]
+        );
+    }
+
+    #[test]
+    fn test_completed_entries_preserve_builtin_metadata() {
+        use crate::sst::index::kind::IndexKind;
+
+        // Deliberately reverse creator order: the published builtin order is contractual.
+        let output = IndexOutput {
+            entries: vec![
+                CompletedEntry {
+                    fulltext_positions: false,
+                    target: IndexTarget::ColumnId(2),
+                    kind: IndexKind::Bloom,
+                    format_version: 0,
+                },
+                CompletedEntry {
+                    fulltext_positions: false,
+                    target: IndexTarget::ColumnId(2),
+                    kind: IndexKind::Fulltext,
+                    format_version: u32::from(FULLTEXT_BLOOM_VERSION),
+                },
+                CompletedEntry {
+                    fulltext_positions: false,
+                    target: IndexTarget::ColumnId(2),
+                    kind: IndexKind::Inverted,
+                    format_version: 0,
+                },
+                CompletedEntry {
+                    fulltext_positions: false,
+                    target: IndexTarget::ColumnId(3),
+                    kind: IndexKind::Fulltext,
+                    format_version: 0,
+                },
+            ],
+            ..Default::default()
+        };
+        let expected_kinds = vec![
+            IndexType::InvertedIndex,
+            IndexType::FulltextIndex,
+            IndexType::BloomFilterIndex,
+        ];
+        assert_eq!(
+            output.build_available_indexes().as_slice(),
+            expected_kinds.as_slice()
+        );
+        let actual = output.build_indexes().unwrap();
+        assert_eq!(
+            actual,
+            vec![
+                ColumnIndexMetadata {
+                    fulltext_positions: false,
+                    column_id: 2,
+                    json_path: None,
+                    created_indexes: expected_kinds.into(),
+                    fulltext_bloom_version: FULLTEXT_BLOOM_VERSION,
+                },
+                ColumnIndexMetadata {
+                    fulltext_positions: false,
+                    column_id: 3,
+                    json_path: None,
+                    created_indexes: vec![IndexType::FulltextIndex].into(),
+                    fulltext_bloom_version: 0,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn test_build_indexes_rejects_unrepresentable_fulltext_version() {
+        let mut output = IndexOutput {
+            entries: vec![CompletedEntry {
+                fulltext_positions: false,
+                target: IndexTarget::ColumnId(7),
+                kind: kind::IndexKind::Fulltext,
+                format_version: u8::MAX.into(),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            output.build_indexes().unwrap()[0].fulltext_bloom_version,
+            u8::MAX
+        );
+        output.entries[0].format_version += 1;
+        let error = output.build_indexes().unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("fulltext index version 256 exceeds u8")
+        );
+    }
+
+    #[test]
+    fn test_completed_entry_validation() {
+        let mut entry = CompletedEntry {
+            fulltext_positions: false,
+            target: IndexTarget::ColumnId(1),
+            kind: kind::IndexKind::Fulltext,
+            format_version: u8::MAX.into(),
+        };
+        assert!(entry.validate().is_ok());
+        entry.format_version += 1;
+        assert!(entry.validate().is_err());
+        entry.kind = kind::IndexKind::Extension(kind::ExtensionIndexKind::Hll);
+        assert!(entry.validate().is_ok()); // Extension versions belong to Puffin.
+        entry.target = IndexTarget::new_json_path(1, vec!["name".to_string()]).unwrap();
+        assert!(entry.validate().is_err());
+    }
+
+    #[tokio::test]
+    async fn test_indexer_records_skipped_fulltext_targets() {
+        use datatypes::arrow::array::{
+            Float64Array, Int64Array, StringArray, TimestampMillisecondArray, UInt8Array,
+            UInt64Array,
+        };
+        use datatypes::schema::FulltextBackend;
+
+        let (dir, factory) =
+            PuffinManagerFactory::new_for_test_async("test_indexer_records_skipped_").await;
+        let mut metadata = mock_region_metadata(MetaConfig {
+            with_inverted: false,
+            with_fulltext: true,
+            with_skipping_bloom: false,
+        });
+        let column = Arc::make_mut(&mut metadata)
+            .column_metadatas
+            .iter_mut()
+            .find(|column| column.column_id == 4)
+            .unwrap();
+        column.column_schema = column
+            .column_schema
+            .clone()
+            .with_fulltext_options(FulltextOptions {
+                enable: true,
+                backend: FulltextBackend::Tantivy,
+                ..Default::default()
+            })
+            .unwrap();
+        let mut indexer = IndexerBuilderImpl {
+            index_build_inputs: None,
+            build_type: IndexBuildType::Flush,
+            metadata,
+            puffin_manager: factory.build(
+                mock_object_store(),
+                RegionFilePathFactory::new(
+                    "skipped-target-test/".into(),
+                    store_api::region_request::PathType::Bare,
+                ),
+            ),
+            write_cache_enabled: false,
+            intermediate_manager: mock_intm_mgr(dir.path().to_string_lossy()).await,
+            index_options: IndexOptions::default(),
+            registry: Arc::new(crate::sst::index::registry::IndexRegistry::new(
+                InvertedIndexConfig::default(),
+                FulltextIndexConfig::default(),
+                BloomFilterConfig::default(),
+            )),
+        }
+        .build(random_region_file_id(), 0, Some(1024))
+        .await;
+        // More distinct terms than the largest per-target budget, and over the
+        // 1 MiB batch size: pushing the second row reports the first row's
+        // budget error, so the target is skipped while rows are pushed.
+        let wide: String = (0..200_000).map(|i| format!("w{i} ")).collect();
+        let mut batch = crate::read::BatchBuilder::new(Vec::new());
+        batch
+            .push_field_array(1, Arc::new(Int64Array::from(vec![1, 2])))
+            .unwrap()
+            .push_field_array(2, Arc::new(Float64Array::from(vec![1.0, 2.0])))
+            .unwrap()
+            .push_field_array(4, Arc::new(StringArray::from(vec![wide.clone(), wide])))
+            .unwrap()
+            .timestamps_array(Arc::new(TimestampMillisecondArray::from(vec![0, 1])))
+            .unwrap()
+            .sequences_array(Arc::new(UInt64Array::from(vec![0, 0])))
+            .unwrap()
+            .op_types_array(Arc::new(UInt8Array::from(vec![1, 1])))
+            .unwrap();
+        indexer.update(&mut batch.build().unwrap()).await;
+        let output = indexer.finish().await;
+        assert!(indexer.check_success().is_ok());
+        assert!(output.entries.is_empty());
+        // No Puffin file is written when every target is skipped.
+        assert_eq!(output.file_size, 0);
+        assert_eq!(
+            output.json_path_index_skips,
+            vec![JsonPathIndexSkip {
+                column_id: 4,
+                path: Vec::new(),
+                index_type: IndexType::FulltextIndex,
+            }]
+        );
+        assert_eq!(
+            indexer.skipped,
+            vec![(kind::IndexKind::Fulltext, IndexTarget::ColumnId(4))]
+        );
     }
 
     #[tokio::test]
@@ -1843,22 +3461,25 @@ mod tests {
             with_skipping_bloom: true,
         });
         let indexer = IndexerBuilderImpl {
+            index_build_inputs: None,
             build_type: IndexBuildType::Flush,
             metadata,
             puffin_manager: factory.build(mock_object_store(), NoopPathProvider),
             write_cache_enabled: false,
             intermediate_manager: intm_manager,
             index_options: IndexOptions::default(),
-            inverted_index_config: InvertedIndexConfig::default(),
-            fulltext_index_config: FulltextIndexConfig::default(),
-            bloom_filter_index_config: BloomFilterConfig::default(),
+            registry: Arc::new(crate::sst::index::registry::IndexRegistry::new(
+                InvertedIndexConfig::default(),
+                FulltextIndexConfig::default(),
+                BloomFilterConfig::default(),
+            )),
         }
         .build(random_region_file_id(), 0, Some(1024))
         .await;
 
-        assert!(indexer.inverted_indexer.is_some());
-        assert!(indexer.fulltext_indexer.is_some());
-        assert!(indexer.bloom_filter_indexer.is_some());
+        assert!(indexer.has_kind(kind::IndexKind::Inverted));
+        assert!(indexer.has_kind(kind::IndexKind::Fulltext));
+        assert!(indexer.has_kind(kind::IndexKind::Bloom));
     }
 
     #[tokio::test]
@@ -1873,67 +3494,76 @@ mod tests {
             with_skipping_bloom: true,
         });
         let indexer = IndexerBuilderImpl {
+            index_build_inputs: None,
             build_type: IndexBuildType::Flush,
             metadata: metadata.clone(),
             puffin_manager: factory.build(mock_object_store(), NoopPathProvider),
             write_cache_enabled: false,
             intermediate_manager: intm_manager.clone(),
             index_options: IndexOptions::default(),
-            inverted_index_config: InvertedIndexConfig {
-                create_on_flush: Mode::Disable,
-                ..Default::default()
-            },
-            fulltext_index_config: FulltextIndexConfig::default(),
-            bloom_filter_index_config: BloomFilterConfig::default(),
+            registry: Arc::new(crate::sst::index::registry::IndexRegistry::new(
+                InvertedIndexConfig {
+                    create_on_flush: Mode::Disable,
+                    ..Default::default()
+                },
+                FulltextIndexConfig::default(),
+                BloomFilterConfig::default(),
+            )),
         }
         .build(random_region_file_id(), 0, Some(1024))
         .await;
 
-        assert!(indexer.inverted_indexer.is_none());
-        assert!(indexer.fulltext_indexer.is_some());
-        assert!(indexer.bloom_filter_indexer.is_some());
+        assert!(!indexer.has_kind(kind::IndexKind::Inverted));
+        assert!(indexer.has_kind(kind::IndexKind::Fulltext));
+        assert!(indexer.has_kind(kind::IndexKind::Bloom));
 
         let indexer = IndexerBuilderImpl {
+            index_build_inputs: None,
             build_type: IndexBuildType::Compact,
             metadata: metadata.clone(),
             puffin_manager: factory.build(mock_object_store(), NoopPathProvider),
             write_cache_enabled: false,
             intermediate_manager: intm_manager.clone(),
             index_options: IndexOptions::default(),
-            inverted_index_config: InvertedIndexConfig::default(),
-            fulltext_index_config: FulltextIndexConfig {
-                create_on_compaction: Mode::Disable,
-                ..Default::default()
-            },
-            bloom_filter_index_config: BloomFilterConfig::default(),
+            registry: Arc::new(crate::sst::index::registry::IndexRegistry::new(
+                InvertedIndexConfig::default(),
+                FulltextIndexConfig {
+                    create_on_compaction: Mode::Disable,
+                    ..Default::default()
+                },
+                BloomFilterConfig::default(),
+            )),
         }
         .build(random_region_file_id(), 0, Some(1024))
         .await;
 
-        assert!(indexer.inverted_indexer.is_some());
-        assert!(indexer.fulltext_indexer.is_none());
-        assert!(indexer.bloom_filter_indexer.is_some());
+        assert!(indexer.has_kind(kind::IndexKind::Inverted));
+        assert!(!indexer.has_kind(kind::IndexKind::Fulltext));
+        assert!(indexer.has_kind(kind::IndexKind::Bloom));
 
         let indexer = IndexerBuilderImpl {
+            index_build_inputs: None,
             build_type: IndexBuildType::Compact,
             metadata,
             puffin_manager: factory.build(mock_object_store(), NoopPathProvider),
             write_cache_enabled: false,
             intermediate_manager: intm_manager,
             index_options: IndexOptions::default(),
-            inverted_index_config: InvertedIndexConfig::default(),
-            fulltext_index_config: FulltextIndexConfig::default(),
-            bloom_filter_index_config: BloomFilterConfig {
-                create_on_compaction: Mode::Disable,
-                ..Default::default()
-            },
+            registry: Arc::new(crate::sst::index::registry::IndexRegistry::new(
+                InvertedIndexConfig::default(),
+                FulltextIndexConfig::default(),
+                BloomFilterConfig {
+                    create_on_compaction: Mode::Disable,
+                    ..Default::default()
+                },
+            )),
         }
         .build(random_region_file_id(), 0, Some(1024))
         .await;
 
-        assert!(indexer.inverted_indexer.is_some());
-        assert!(indexer.fulltext_indexer.is_some());
-        assert!(indexer.bloom_filter_indexer.is_none());
+        assert!(indexer.has_kind(kind::IndexKind::Inverted));
+        assert!(indexer.has_kind(kind::IndexKind::Fulltext));
+        assert!(!indexer.has_kind(kind::IndexKind::Bloom));
     }
 
     #[tokio::test]
@@ -1948,22 +3578,25 @@ mod tests {
             with_skipping_bloom: true,
         });
         let indexer = IndexerBuilderImpl {
+            index_build_inputs: None,
             build_type: IndexBuildType::Flush,
             metadata: metadata.clone(),
             puffin_manager: factory.build(mock_object_store(), NoopPathProvider),
             write_cache_enabled: false,
             intermediate_manager: intm_manager.clone(),
             index_options: IndexOptions::default(),
-            inverted_index_config: InvertedIndexConfig::default(),
-            fulltext_index_config: FulltextIndexConfig::default(),
-            bloom_filter_index_config: BloomFilterConfig::default(),
+            registry: Arc::new(crate::sst::index::registry::IndexRegistry::new(
+                InvertedIndexConfig::default(),
+                FulltextIndexConfig::default(),
+                BloomFilterConfig::default(),
+            )),
         }
         .build(random_region_file_id(), 0, Some(1024))
         .await;
 
-        assert!(indexer.inverted_indexer.is_none());
-        assert!(indexer.fulltext_indexer.is_some());
-        assert!(indexer.bloom_filter_indexer.is_some());
+        assert!(!indexer.has_kind(kind::IndexKind::Inverted));
+        assert!(indexer.has_kind(kind::IndexKind::Fulltext));
+        assert!(indexer.has_kind(kind::IndexKind::Bloom));
 
         let metadata = mock_region_metadata(MetaConfig {
             with_inverted: true,
@@ -1971,22 +3604,25 @@ mod tests {
             with_skipping_bloom: true,
         });
         let indexer = IndexerBuilderImpl {
+            index_build_inputs: None,
             build_type: IndexBuildType::Flush,
             metadata: metadata.clone(),
             puffin_manager: factory.build(mock_object_store(), NoopPathProvider),
             write_cache_enabled: false,
             intermediate_manager: intm_manager.clone(),
             index_options: IndexOptions::default(),
-            inverted_index_config: InvertedIndexConfig::default(),
-            fulltext_index_config: FulltextIndexConfig::default(),
-            bloom_filter_index_config: BloomFilterConfig::default(),
+            registry: Arc::new(crate::sst::index::registry::IndexRegistry::new(
+                InvertedIndexConfig::default(),
+                FulltextIndexConfig::default(),
+                BloomFilterConfig::default(),
+            )),
         }
         .build(random_region_file_id(), 0, Some(1024))
         .await;
 
-        assert!(indexer.inverted_indexer.is_some());
-        assert!(indexer.fulltext_indexer.is_none());
-        assert!(indexer.bloom_filter_indexer.is_some());
+        assert!(indexer.has_kind(kind::IndexKind::Inverted));
+        assert!(!indexer.has_kind(kind::IndexKind::Fulltext));
+        assert!(indexer.has_kind(kind::IndexKind::Bloom));
 
         let metadata = mock_region_metadata(MetaConfig {
             with_inverted: true,
@@ -1994,22 +3630,25 @@ mod tests {
             with_skipping_bloom: false,
         });
         let indexer = IndexerBuilderImpl {
+            index_build_inputs: None,
             build_type: IndexBuildType::Flush,
             metadata: metadata.clone(),
             puffin_manager: factory.build(mock_object_store(), NoopPathProvider),
             write_cache_enabled: false,
             intermediate_manager: intm_manager,
             index_options: IndexOptions::default(),
-            inverted_index_config: InvertedIndexConfig::default(),
-            fulltext_index_config: FulltextIndexConfig::default(),
-            bloom_filter_index_config: BloomFilterConfig::default(),
+            registry: Arc::new(crate::sst::index::registry::IndexRegistry::new(
+                InvertedIndexConfig::default(),
+                FulltextIndexConfig::default(),
+                BloomFilterConfig::default(),
+            )),
         }
         .build(random_region_file_id(), 0, Some(1024))
         .await;
 
-        assert!(indexer.inverted_indexer.is_some());
-        assert!(indexer.fulltext_indexer.is_some());
-        assert!(indexer.bloom_filter_indexer.is_none());
+        assert!(indexer.has_kind(kind::IndexKind::Inverted));
+        assert!(indexer.has_kind(kind::IndexKind::Fulltext));
+        assert!(!indexer.has_kind(kind::IndexKind::Bloom));
     }
 
     #[tokio::test]
@@ -2024,20 +3663,23 @@ mod tests {
             with_skipping_bloom: true,
         });
         let indexer = IndexerBuilderImpl {
+            index_build_inputs: None,
             build_type: IndexBuildType::Flush,
             metadata,
             puffin_manager: factory.build(mock_object_store(), NoopPathProvider),
             write_cache_enabled: false,
             intermediate_manager: intm_manager,
             index_options: IndexOptions::default(),
-            inverted_index_config: InvertedIndexConfig::default(),
-            fulltext_index_config: FulltextIndexConfig::default(),
-            bloom_filter_index_config: BloomFilterConfig::default(),
+            registry: Arc::new(crate::sst::index::registry::IndexRegistry::new(
+                InvertedIndexConfig::default(),
+                FulltextIndexConfig::default(),
+                BloomFilterConfig::default(),
+            )),
         }
         .build(random_region_file_id(), 0, Some(0))
         .await;
 
-        assert!(indexer.inverted_indexer.is_some());
+        assert!(indexer.has_kind(kind::IndexKind::Inverted));
     }
 
     #[tokio::test]
@@ -2053,7 +3695,7 @@ mod tests {
         let version_control =
             mock_version_control(metadata.clone(), file_purger.clone(), files).await;
         let region_id = metadata.region_id;
-        let indexer_builder = mock_indexer_builder(metadata, &env).await;
+        let indexer_builder = mock_indexer_builder(metadata, &env);
 
         let file_meta = FileMeta {
             region_id,
@@ -2131,6 +3773,11 @@ mod tests {
             file_size: sst_info.file_size,
             max_row_group_uncompressed_size: sst_info.max_row_group_uncompressed_size,
             available_indexes: smallvec![IndexType::InvertedIndex],
+            indexes: vec![ColumnIndexMetadata {
+                column_id: 2,
+                created_indexes: smallvec::smallvec![IndexType::InvertedIndex],
+                ..Default::default()
+            }],
             // Old manifests may publish an index without recording its size.
             index_file_size: 0,
             index_version: 0,
@@ -2142,7 +3789,7 @@ mod tests {
         let files = HashMap::from([(file_meta.file_id, file_meta.clone())]);
         let version_control =
             mock_version_control(target_metadata.clone(), file_purger.clone(), files).await;
-        let indexer_builder = mock_indexer_builder(target_metadata.clone(), &env).await;
+        let indexer_builder = mock_indexer_builder(target_metadata.clone(), &env);
 
         let file = FileHandle::new(file_meta.clone(), file_purger.clone());
 
@@ -2187,6 +3834,18 @@ mod tests {
                 assert!(updated_meta.index_file_size > 0);
                 assert_eq!(updated_meta.file_id, file_meta.file_id);
                 assert_eq!(updated_meta.index_version, 1);
+                // This built-in-only rebuild must not advertise extension indexes.
+                assert!(
+                    updated_meta
+                        .indexes
+                        .iter()
+                        .all(|index| index.created_indexes.iter().all(|kind| !matches!(
+                            kind,
+                            crate::sst::file::IndexType::HllIndex
+                                | crate::sst::file::IndexType::KllIndex
+                                | crate::sst::file::IndexType::MgIndex
+                        )))
+                );
                 let field_0_index = updated_meta
                     .indexes
                     .iter()
@@ -2245,7 +3904,7 @@ mod tests {
         let files = HashMap::from([(file_meta.file_id, file_meta.clone())]);
         let version_control =
             mock_version_control(metadata.clone(), file_purger.clone(), files).await;
-        let indexer_builder = mock_indexer_builder(metadata.clone(), &env).await;
+        let indexer_builder = mock_indexer_builder(metadata.clone(), &env);
 
         let file = FileHandle::new(file_meta.clone(), file_purger.clone());
 
@@ -2320,8 +3979,962 @@ mod tests {
         schedule_index_build_task_with_mode(IndexBuildMode::Sync).await;
     }
 
+    #[derive(Debug, Default)]
+    struct RecordingRebuildPurger(Mutex<Vec<FileMeta>>);
+
+    impl FilePurger for RecordingRebuildPurger {
+        fn purge_file(&self, meta: FileMeta) {
+            self.0.lock().unwrap().push(meta);
+        }
+    }
+
+    #[rstest::rstest]
+    #[case(false)]
+    #[case(true)]
+    #[tokio::test]
+    async fn test_rebuild_metadata_refresh_retains_sst_lifetime(#[case] unknown_rows: bool) {
+        let env = SchedulerEnv::new().await;
+        let metadata = Arc::new(sst_region_metadata());
+        let manifest_ctx = env.mock_manifest_context(metadata.clone()).await;
+        let purger = Arc::new(RecordingRebuildPurger::default());
+        let info = mock_sst_file(metadata.clone(), &env, IndexBuildMode::Async).await;
+        let meta = FileMeta {
+            region_id: metadata.region_id,
+            file_id: info.file_id,
+            file_size: info.file_size,
+            num_rows: if unknown_rows {
+                0
+            } else {
+                info.num_rows as u64
+            },
+            num_row_groups: info.num_row_groups,
+            ..Default::default()
+        };
+        let mut refreshed = meta.clone();
+        refreshed.index_version = 1;
+        seed_manifest_file(&manifest_ctx, &refreshed).await;
+        let version = mock_version_control(
+            metadata.clone(),
+            Arc::new(NoopFilePurger),
+            HashMap::from([(meta.file_id, refreshed.clone())]),
+        )
+        .await;
+        let original = FileHandle::new(meta.clone(), purger.clone());
+        let builder = mock_indexer_builder(metadata.clone(), &env);
+        let (tx, _rx) = mpsc::channel(4);
+        let mut task = IndexBuildTask {
+            region_id: metadata.region_id,
+            file: original.clone(),
+            target_region_metadata: metadata.clone(),
+            source: IndexBuildSource::new(meta.clone(), metadata.schema_version),
+            reason: IndexBuildType::SchemaChange,
+            access_layer: env.access_layer.clone(),
+            listener: WorkerListener::default(),
+            manifest_ctx,
+            write_cache: None,
+            cache_manager: None,
+            file_purger: purger.clone(),
+            indexer_builder: builder,
+            request_sender: tx,
+            index_options: IndexOptions::default(),
+            result_senders: Vec::new(),
+        };
+        assert!(matches!(
+            task.prepare_source(meta.file_id(), &version).await.unwrap(),
+            ControlFlow::Continue(())
+        ));
+        assert_eq!(task.file.meta_ref().index_version, 1);
+        assert_eq!(
+            task.indexer_builder
+                .index_build_inputs
+                .as_ref()
+                .unwrap()
+                .output_rows,
+            (!unknown_rows).then_some(info.num_rows as u64),
+        );
+        let reader = task
+            .indexer_builder
+            .index_build_inputs
+            .as_ref()
+            .unwrap()
+            .inputs[0]
+            .clone();
+        // Removal after preparation must wait for the task and its plugin readers.
+        original.mark_deleted();
+        drop(original);
+        assert!(purger.0.lock().unwrap().is_empty());
+        drop(task);
+        assert!(purger.0.lock().unwrap().is_empty());
+        drop(reader);
+        assert_eq!(*purger.0.lock().unwrap(), vec![refreshed]);
+    }
+
+    #[tokio::test]
+    async fn test_rebuild_scans_only_when_a_creator_requires_rows() {
+        for with_builtin in [false, true] {
+            let env = SchedulerEnv::new().await;
+            let mut metadata = sst_region_metadata();
+            if !with_builtin {
+                for column in &mut metadata.column_metadatas {
+                    column.column_schema.set_inverted_index(false);
+                    column.column_schema.unset_skipping_options().unwrap();
+                }
+            }
+            let metadata = Arc::new(metadata);
+            let manifest_ctx = env.mock_manifest_context(metadata.clone()).await;
+            let file_purger = Arc::new(NoopFilePurger {});
+            let info = mock_sst_file(metadata.clone(), &env, IndexBuildMode::Async).await;
+            let file_meta = FileMeta {
+                region_id: metadata.region_id,
+                file_id: info.file_id,
+                file_size: info.file_size,
+                max_row_group_uncompressed_size: info.max_row_group_uncompressed_size,
+                num_rows: info.num_rows as u64,
+                num_row_groups: info.num_row_groups,
+                ..Default::default()
+            };
+            seed_manifest_file(&manifest_ctx, &file_meta).await;
+            let version = mock_version_control(
+                metadata.clone(),
+                file_purger.clone(),
+                HashMap::from([(file_meta.file_id, file_meta.clone())]),
+            )
+            .await;
+            let mut builder = mock_indexer_builder(metadata.clone(), &env);
+            let mutable = Arc::make_mut(&mut builder);
+            mutable.build_type = IndexBuildType::Manual;
+            Arc::make_mut(&mut mutable.registry)
+                .register(Arc::new(FailingProvider(ProviderFailure::Reused)))
+                .unwrap();
+            let (tx, _rx) = mpsc::channel(4);
+            let mut task = IndexBuildTask {
+                region_id: metadata.region_id,
+                file: FileHandle::new(file_meta.clone(), file_purger.clone()),
+                target_region_metadata: metadata.clone(),
+                source: IndexBuildSource::new(file_meta.clone(), metadata.schema_version),
+                reason: IndexBuildType::Manual,
+                access_layer: env.access_layer.clone(),
+                listener: WorkerListener::default(),
+                manifest_ctx: manifest_ctx.clone(),
+                write_cache: None,
+                cache_manager: None,
+                file_purger,
+                indexer_builder: builder,
+                request_sender: tx,
+                index_options: IndexOptions::default(),
+                result_senders: Vec::new(),
+            };
+            if !with_builtin {
+                // A reuse-only build must not open even the Parquet footer.
+                // Keep the file identity published, but make footer reads fail.
+                let path = task
+                    .file
+                    .file_path(env.access_layer.table_dir(), env.access_layer.path_type());
+                env.access_layer
+                    .object_store()
+                    .write(&path, Bytes::from_static(b"not a parquet file"))
+                    .await
+                    .unwrap();
+            }
+            // The reused creator rejects row updates, even when built-in creators need a scan.
+            task.index_build(version).await.unwrap();
+            let published = manifest_ctx.manifest().await.files[&file_meta.file_id].clone();
+            assert!(published.available_indexes.contains(&IndexType::HllIndex));
+            assert!(published.index_file_size > 0);
+            let reader = env
+                .access_layer
+                .build_puffin_manager()
+                .reader(&RegionIndexId::new(
+                    RegionFileId::new(metadata.region_id, file_meta.file_id),
+                    published.index_version,
+                ))
+                .await
+                .unwrap();
+            reader.blob("test-sketch").await.unwrap();
+            if with_builtin {
+                assert!(
+                    published
+                        .available_indexes
+                        .contains(&IndexType::InvertedIndex)
+                );
+                let blob = reader.blob(inverted_index::INDEX_BLOB_TYPE).await.unwrap();
+                let index_metadata =
+                    index::inverted_index::format::reader::InvertedIndexBlobReader::new(
+                        blob.reader().await.unwrap(),
+                    )
+                    .metadata(None)
+                    .await
+                    .unwrap();
+                assert_eq!(index_metadata.total_row_count, file_meta.num_rows);
+            } else {
+                assert_eq!(
+                    published.available_indexes.as_slice(),
+                    &[IndexType::HllIndex]
+                );
+            }
+        }
+    }
+
+    fn json_hint(name: &str) -> datatypes::json::JsonTypeHint {
+        datatypes::json::JsonTypeHint {
+            path: vec![name.into()],
+            data_type: ConcreteDataType::string_datatype(),
+            inverted_index: false,
+            skipping_index: None,
+            fulltext_index: None,
+        }
+    }
+
+    fn fulltext_hint(name: &str) -> datatypes::json::JsonTypeHint {
+        datatypes::json::JsonTypeHint {
+            fulltext_index: Some(FulltextOptions {
+                enable: true,
+                ..Default::default()
+            }),
+            ..json_hint(name)
+        }
+    }
+
+    fn skip(name: &str, kind: IndexType) -> JsonPathIndexSkip {
+        JsonPathIndexSkip {
+            column_id: 0,
+            path: vec![name.into()],
+            index_type: kind,
+        }
+    }
+
+    fn set_json_hints(metadata: &mut RegionMetadataRef, hints: Vec<datatypes::json::JsonTypeHint>) {
+        use datatypes::extension::json::{Json2ExtensionType, JsonMetadata};
+        let settings = datatypes::json::JsonSettings::try_new(hints, Some(0)).unwrap();
+        Arc::make_mut(metadata).column_metadatas[0]
+            .column_schema
+            .with_extension_type(&Json2ExtensionType::new(Arc::new(JsonMetadata::new(
+                settings,
+            ))));
+    }
+
+    #[test]
+    fn test_json_path_rebuild_selection() {
+        use crate::test_util::sst_util::new_json2_record_batch;
+        use datatypes::schema::FulltextBackend;
+
+        let mut hint = fulltext_hint("message");
+        hint.fulltext_index.as_mut().unwrap().backend = FulltextBackend::Bloom;
+        let (disabled, _) = new_json2_record_batch().unwrap();
+        let mut metadata = disabled.clone();
+        set_json_hints(&mut metadata, vec![hint]);
+        let options = IndexOptions::default();
+        let context = handler::PlanContext {
+            metadata: &metadata,
+            index_options: &options,
+            build_type: IndexBuildType::Manual,
+            existing_indexes: &[],
+        };
+        let registry = registry::IndexRegistry::new(
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        );
+        let plan = registry.plan(&context);
+        let matching = skip("message", IndexType::FulltextIndex);
+        let mut file = FileMeta::default();
+        for (record, current) in [
+            (None, false),
+            (Some(matching.clone()), true),
+            (
+                Some(JsonPathIndexSkip {
+                    column_id: 1,
+                    ..matching.clone()
+                }),
+                false,
+            ),
+            (Some(skip("other", IndexType::FulltextIndex)), false),
+            (Some(skip("message", IndexType::InvertedIndex)), false),
+        ] {
+            file.json_path_index_skips = record.into_iter().collect();
+            assert_eq!(
+                plan.is_current(&file, &context),
+                current,
+                "{:?}",
+                file.json_path_index_skips
+            );
+        }
+        file.indexes.push(ColumnIndexMetadata {
+            fulltext_positions: false,
+            column_id: 0,
+            json_path: Some(vec!["message".into()]),
+            created_indexes: smallvec![IndexType::FulltextIndex],
+            fulltext_bloom_version: fulltext_index::FULLTEXT_BLOOM_VERSION,
+        });
+        file.json_path_index_skips.clear();
+        assert!(plan.is_current(&file, &context));
+        file.json_path_index_skips.push(matching);
+        file.indexes[0].fulltext_bloom_version -= 1;
+        assert!(!plan.is_current(&file, &context));
+
+        let context = handler::PlanContext {
+            metadata: &disabled,
+            ..context
+        };
+        let empty = registry.plan(&context);
+        assert!(empty.planned().is_empty());
+        assert!(!empty.is_current(&file, &context));
+        file.indexes.clear();
+        assert!(empty.is_current(&file, &context));
+    }
+
+    fn json_rebuild_bloom_options() -> SkippingIndexOptions {
+        SkippingIndexOptions::new(1, 0.0001, SkippingIndexType::BloomFilter).unwrap()
+    }
+
+    // The source SST stores j.a as an integer. Maintenance sees the new region hints.
+    async fn json_rebuild_task(
+        env: &SchedulerEnv,
+        target_hints: Vec<datatypes::json::JsonTypeHint>,
+        reason: IndexBuildType,
+    ) -> (
+        IndexBuildTask,
+        VersionControlRef,
+        mpsc::Receiver<WorkerRequestWithTime>,
+    ) {
+        use crate::test_util::sst_util::new_json2_record_batch_with_settings;
+        use datatypes::arrow::array::{ArrayRef, Int64Array, StructArray};
+        use datatypes::arrow::datatypes::{DataType, Field};
+        use datatypes::json::{JsonSettings, JsonTypeHint};
+
+        let background = reason == IndexBuildType::Flush;
+        let physical_hint = JsonTypeHint {
+            data_type: ConcreteDataType::int64_datatype(),
+            inverted_index: !background,
+            skipping_index: (!background).then(json_rebuild_bloom_options),
+            ..json_hint("a")
+        };
+        let (mut metadata, batch) = new_json2_record_batch_with_settings(
+            JsonSettings::try_new(
+                vec![
+                    physical_hint,
+                    JsonTypeHint {
+                        data_type: ConcreteDataType::int64_datatype(),
+                        ..json_hint("code")
+                    },
+                ],
+                Some(0),
+            )
+            .unwrap(),
+            StructArray::from(vec![
+                (
+                    Arc::new(Field::new("a", DataType::Int64, true)),
+                    Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef,
+                ),
+                (
+                    Arc::new(Field::new("code", DataType::Int64, true)),
+                    Arc::new(Int64Array::from(vec![10, 20])) as ArrayRef,
+                ),
+            ]),
+        )
+        .unwrap();
+        if background {
+            Arc::make_mut(&mut metadata).column_metadatas[1]
+                .column_schema
+                .set_inverted_index(true);
+        }
+        let info = write_mock_sst(
+            metadata.clone(),
+            env,
+            IndexBuildMode::Sync,
+            crate::sst::FormatType::Flat,
+            vec![batch],
+        )
+        .await;
+        let mut file = FileMeta {
+            region_id: metadata.region_id,
+            file_id: info.file_id,
+            file_size: info.file_size,
+            num_rows: info.num_rows as u64,
+            num_row_groups: info.num_row_groups,
+            index_file_size: info.index_metadata.file_size,
+            index_version: info.index_metadata.version,
+            available_indexes: info.index_metadata.build_available_indexes(),
+            indexes: info.index_metadata.build_indexes().unwrap(),
+            ..Default::default()
+        };
+        assert_eq!(file.indexes.len(), 1);
+        if background {
+            assert_eq!(file.indexes[0].json_path, None);
+            assert_eq!(
+                file.indexes[0].created_indexes.as_slice(),
+                &[IndexType::InvertedIndex]
+            );
+            file.json_path_index_skips
+                .push(skip("previous", IndexType::FulltextIndex));
+        } else {
+            assert_eq!(file.indexes[0].json_path.as_deref().unwrap(), ["a"]);
+            assert_eq!(
+                file.indexes[0].created_indexes.as_slice(),
+                &[IndexType::InvertedIndex, IndexType::BloomFilterIndex]
+            );
+        }
+
+        set_json_hints(&mut metadata, target_hints);
+        let manifest_ctx = env.mock_manifest_context(metadata.clone()).await;
+        seed_manifest_file(&manifest_ctx, &file).await;
+        let purger = Arc::new(NoopFilePurger);
+        let version = mock_version_control(
+            metadata.clone(),
+            purger.clone(),
+            HashMap::from([(file.file_id, file.clone())]),
+        )
+        .await;
+        let mut builder = mock_indexer_builder(metadata.clone(), env);
+        Arc::make_mut(&mut builder).build_type = reason.clone();
+        if background {
+            Arc::make_mut(&mut builder).registry = Arc::new(registry::IndexRegistry::new(
+                InvertedIndexConfig {
+                    create_on_flush: Mode::Disable,
+                    ..Default::default()
+                },
+                Default::default(),
+                Default::default(),
+            ));
+        }
+        let (tx, rx) = mpsc::channel(4);
+        let task = IndexBuildTask {
+            region_id: metadata.region_id,
+            file: FileHandle::new(file.clone(), purger.clone()),
+            source: IndexBuildSource::new(file, metadata.schema_version),
+            target_region_metadata: metadata,
+            reason,
+            access_layer: env.access_layer.clone(),
+            listener: WorkerListener::default(),
+            manifest_ctx,
+            write_cache: None,
+            cache_manager: None,
+            file_purger: purger,
+            indexer_builder: builder,
+            request_sender: tx,
+            index_options: IndexOptions::default(),
+            result_senders: Vec::new(),
+        };
+        (task, version, rx)
+    }
+
+    #[rstest::rstest]
+    #[case::manual_partial(IndexBuildType::Manual, true)]
+    #[case::schema_change_partial(IndexBuildType::SchemaChange, true)]
+    #[case::retire_last_path(IndexBuildType::Manual, false)]
+    #[tokio::test]
+    async fn test_json_path_rebuild_publishes_skips(
+        #[case] reason: IndexBuildType,
+        #[case] keep_path_indexes: bool,
+    ) {
+        use common_function::scalars::json::json_get::JsonGetWithType;
+        use datafusion_common::ScalarValue;
+        use datafusion_expr::expr::ScalarFunction;
+        use datafusion_expr::{Expr, col, lit};
+        use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
+        use table::predicate::Predicate;
+
+        use crate::sst::index::bloom_filter::applier::BloomFilterIndexApplierBuilder;
+        use crate::sst::parquet::reader::ReaderMetrics;
+
+        let env = SchedulerEnv::new().await;
+        let mut hints = vec![fulltext_hint("missing")];
+        if keep_path_indexes {
+            let mut hint = json_hint("a");
+            hint.data_type = ConcreteDataType::int64_datatype();
+            hint.inverted_index = true;
+            hint.skipping_index = Some(json_rebuild_bloom_options());
+            hints.push(hint);
+            hints.push(fulltext_hint("code"));
+        }
+        let (mut task, version, _rx) = json_rebuild_task(&env, hints, reason).await;
+        let original = task.file.meta_ref().clone();
+        task.index_build(version.clone()).await.unwrap();
+        let after = task.manifest_ctx.manifest().await.files[&original.file_id].clone();
+        assert_eq!(after.index_version, original.index_version + 1);
+        assert_eq!(after.exists_index(), keep_path_indexes);
+        if keep_path_indexes {
+            assert_eq!(after.indexes, original.indexes);
+            let predicate = Expr::ScalarFunction(ScalarFunction::new_udf(
+                JsonGetWithType::udf(),
+                vec![col("j"), lit("$.a"), lit(ScalarValue::Int64(None))],
+            ))
+            .eq(lit(2_i64));
+            let applier = BloomFilterIndexApplierBuilder::new(
+                env.access_layer.table_dir().to_string(),
+                env.access_layer.path_type(),
+                env.access_layer.object_store().clone(),
+                &task.target_region_metadata,
+                env.access_layer.puffin_manager_factory().clone(),
+            )
+            .build(std::slice::from_ref(&predicate))
+            .unwrap()
+            .unwrap();
+            let mut metrics = ReaderMetrics::default();
+            let (_context, selection) = env
+                .access_layer
+                .read_sst(task.file.with_updated_index(after.clone()))
+                .expected_metadata(Some(task.target_region_metadata.clone()))
+                .predicate(Some(Predicate::new(vec![predicate])))
+                .bloom_filter_index_appliers([None, Some(Arc::new(applier))])
+                .build_reader_input(&mut metrics)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(metrics.filter_metrics.rows_bloom_filtered, 1);
+            assert_eq!(
+                selection.get(0),
+                Some(&RowSelection::from(vec![
+                    RowSelector::skip(1),
+                    RowSelector::select(1)
+                ])),
+            );
+            assert_eq!(
+                after.json_path_index_skips,
+                [
+                    skip("code", IndexType::FulltextIndex),
+                    skip("missing", IndexType::FulltextIndex)
+                ]
+            );
+            let puffin = env
+                .access_layer
+                .build_puffin_manager()
+                .reader(&after.index_id())
+                .await
+                .unwrap();
+            let blob = puffin.blob(inverted_index::INDEX_BLOB_TYPE).await.unwrap();
+            let reader = index::inverted_index::format::reader::InvertedIndexBlobReader::new(
+                blob.reader().await.unwrap(),
+            );
+            let key = IndexTarget::new_json_path(0, vec!["a".into()])
+                .unwrap()
+                .encode();
+            assert!(
+                reader
+                    .metadata(None)
+                    .await
+                    .unwrap()
+                    .metas
+                    .contains_key(&key)
+            );
+        } else {
+            assert!(after.indexes.is_empty());
+            assert_eq!(after.index_file_size, 0);
+            assert_eq!(
+                after.json_path_index_skips,
+                [skip("missing", IndexType::FulltextIndex)]
+            );
+        }
+        task.reason = IndexBuildType::Manual;
+        Arc::make_mut(&mut task.indexer_builder).build_type = IndexBuildType::Manual;
+        let prepared = task
+            .prepare_source(original.file_id(), &version)
+            .await
+            .unwrap();
+        assert!(
+            matches!(prepared, ControlFlow::Break(IndexBuildReport::Done(
+            IndexBuildOutcome::Aborted(reason)
+        )) if reason.contains("up to date"))
+        );
+        assert_eq!(
+            task.manifest_ctx.manifest().await.files[&original.file_id],
+            after
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::all_skipped(false)]
+    #[case::partially_buildable(true)]
+    #[tokio::test]
+    async fn test_json_path_background_rebuild_preserves_omitted_index(#[case] buildable: bool) {
+        let env = SchedulerEnv::new().await;
+        let mut hints = vec![fulltext_hint("missing")];
+        if buildable {
+            let mut hint = json_hint("a");
+            hint.data_type = ConcreteDataType::int64_datatype();
+            hint.skipping_index = Some(SkippingIndexOptions::default());
+            hints.push(hint);
+        }
+        let (mut task, version, _rx) = json_rebuild_task(&env, hints, IndexBuildType::Flush).await;
+        let original = task.source.file_meta.clone();
+        assert!(
+            matches!(task.index_build(version).await.unwrap(), IndexBuildReport::Done(IndexBuildOutcome::Aborted(reason)) if reason.contains("Background plan omits existing"))
+        );
+        assert_eq!(
+            task.manifest_ctx.manifest().await.files[&original.file_id].as_ref(),
+            &original
+        );
+    }
+
+    #[tokio::test]
+    async fn test_background_rebuild_creator_skip_preserves_omitted_index() {
+        let env = SchedulerEnv::new().await;
+        let (mut task, _, _rx) =
+            json_rebuild_task(&env, vec![fulltext_hint("missing")], IndexBuildType::Flush).await;
+        let mut indexer = Indexer::default();
+        assert!(task.check_rebuild_indexer(&indexer).is_ok());
+        // A native fulltext JSON path over the term budget, which the manifest
+        // does not record. The flush plan omits the source's inverted index.
+        indexer.skipped.push((
+            IndexKind::Fulltext,
+            IndexTarget::new_json_path(0, vec!["a".to_string()]).unwrap(),
+        ));
+        assert!(task.check_rebuild_indexer(&indexer).is_err());
+        task.reason = IndexBuildType::Manual;
+        assert!(task.check_rebuild_indexer(&indexer).is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_rebuild_preserves_generation_for_skipped_indexed_target() {
+        let env = SchedulerEnv::new().await;
+        let (mut task, _, _rx) =
+            json_rebuild_task(&env, vec![json_hint("a")], IndexBuildType::Manual).await;
+        let column = IndexTarget::ColumnId(1);
+        let path = IndexTarget::new_json_path(1, vec!["a".into()]).unwrap();
+        let indexed_as = |json_path: Option<Vec<String>>, version| ColumnIndexMetadata {
+            column_id: 1,
+            json_path,
+            created_indexes: smallvec![IndexType::FulltextIndex],
+            fulltext_bloom_version: version,
+            fulltext_positions: false,
+        };
+        let indexed = |json_path| indexed_as(json_path, FULLTEXT_NATIVE_VERSION);
+        let mut indexer = Indexer {
+            skipped: vec![(IndexKind::Fulltext, column.clone())],
+            ..Default::default()
+        };
+        for (indexes, available, preserved) in [
+            // A target the previous generation did not index has nothing to lose.
+            (vec![], false, false),
+            (vec![indexed(Some(vec!["a".into()]))], true, false),
+            (vec![indexed(None)], true, true),
+            // Legacy Tantivy and Bloom generations cannot serve a native target.
+            (vec![indexed_as(None, 0)], true, false),
+            (vec![indexed_as(None, FULLTEXT_BLOOM_VERSION)], true, false),
+            (vec![], true, false),
+        ] {
+            let source = FileMeta {
+                indexes,
+                available_indexes: if available {
+                    smallvec![IndexType::FulltextIndex]
+                } else {
+                    smallvec![]
+                },
+                ..Default::default()
+            };
+            task.source = IndexBuildSource::new(source, 0);
+            assert_eq!(task.check_rebuild_indexer(&indexer).is_err(), preserved);
+        }
+
+        indexer.skipped = vec![(IndexKind::Fulltext, path)];
+        task.source = IndexBuildSource::new(
+            FileMeta {
+                indexes: vec![indexed(Some(vec!["a".into()]))],
+                available_indexes: smallvec![IndexType::FulltextIndex],
+                ..Default::default()
+            },
+            0,
+        );
+        assert!(task.check_rebuild_indexer(&indexer).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_rebuild_failure_preserves_published_indexes() {
+        for (failure, old_hll, legacy, with_builtin) in [
+            (Some(ProviderFailure::Plan), true, false, true),
+            (Some(ProviderFailure::Create), true, false, true),
+            (Some(ProviderFailure::UpdateFlat), true, false, true),
+            (Some(ProviderFailure::Finish), true, false, true),
+            (Some(ProviderFailure::Budget), true, false, true),
+            (Some(ProviderFailure::Budget), false, false, true),
+            (Some(ProviderFailure::SkipCreate), true, false, true),
+            (Some(ProviderFailure::SkipCreate), true, false, false),
+            (Some(ProviderFailure::SkipCreate), true, true, true),
+            (Some(ProviderFailure::SkipCreate), false, false, true),
+            (Some(ProviderFailure::EmptyFinish), true, false, true),
+            (Some(ProviderFailure::PartialFinish), true, false, true),
+            (Some(ProviderFailure::None), true, false, true),
+            (None, true, false, true),
+            (None, false, false, true),
+        ] {
+            let env = SchedulerEnv::new().await;
+            let mut metadata = sst_region_metadata();
+            if !with_builtin {
+                for column in &mut metadata.column_metadatas {
+                    column.column_schema.set_inverted_index(false);
+                    column.column_schema.unset_skipping_options().unwrap();
+                }
+            }
+            let metadata = Arc::new(metadata);
+            let region_id = metadata.region_id;
+            let manifest_ctx = env.mock_manifest_context(metadata.clone()).await;
+            let file_purger = Arc::new(NoopFilePurger {});
+            let info = mock_sst_file(metadata.clone(), &env, IndexBuildMode::Async).await;
+            let initial = FileMeta {
+                region_id,
+                file_id: info.file_id,
+                file_size: info.file_size,
+                max_row_group_uncompressed_size: info.max_row_group_uncompressed_size,
+                num_rows: info.num_rows as u64,
+                num_row_groups: info.num_row_groups,
+                ..Default::default()
+            };
+            seed_manifest_file(&manifest_ctx, &initial).await;
+            let version = mock_version_control(
+                metadata.clone(),
+                file_purger.clone(),
+                HashMap::from([(initial.file_id, initial.clone())]),
+            )
+            .await;
+            let mut builder = mock_indexer_builder(metadata.clone(), &env);
+            Arc::make_mut(&mut builder).build_type = IndexBuildType::Manual;
+            if old_hll {
+                Arc::make_mut(&mut Arc::make_mut(&mut builder).registry)
+                    .register(Arc::new(FailingProvider(
+                        if matches!(
+                            failure,
+                            Some(ProviderFailure::PartialFinish | ProviderFailure::None)
+                        ) {
+                            ProviderFailure::CompletePair
+                        } else {
+                            ProviderFailure::None
+                        },
+                    )))
+                    .unwrap();
+            }
+            let (tx, _rx) = mpsc::channel(4);
+            let mut task = IndexBuildTask {
+                region_id,
+                file: FileHandle::new(initial.clone(), file_purger.clone()),
+                target_region_metadata: metadata.clone(),
+                source: IndexBuildSource::new(initial.clone(), metadata.schema_version),
+                reason: IndexBuildType::Manual,
+                access_layer: env.access_layer.clone(),
+                listener: WorkerListener::default(),
+                manifest_ctx: manifest_ctx.clone(),
+                write_cache: None,
+                cache_manager: None,
+                file_purger: file_purger.clone(),
+                indexer_builder: builder,
+                request_sender: tx,
+                index_options: IndexOptions::default(),
+                result_senders: Vec::new(),
+            };
+            // First publish real built-in blobs and the test provider's HLL blob.
+            task.index_build(version).await.unwrap();
+            let mut old = manifest_ctx.manifest().await.files[&initial.file_id].clone();
+            if failure == Some(ProviderFailure::Finish) {
+                let mut source = old.as_ref().clone();
+                source.json_path_index_skips.push(JsonPathIndexSkip {
+                    column_id: 0,
+                    path: vec!["missing".into()],
+                    index_type: IndexType::InvertedIndex,
+                });
+                old = source.into();
+                seed_manifest_file(&manifest_ctx, old.as_ref()).await;
+            }
+            if legacy {
+                let mut legacy_meta = old.as_ref().clone();
+                for column in &mut legacy_meta.indexes {
+                    column
+                        .created_indexes
+                        .retain(|kind| *kind != IndexType::HllIndex);
+                }
+                old = legacy_meta.into();
+                seed_manifest_file(&manifest_ctx, old.as_ref()).await;
+            }
+            assert_eq!(
+                old.available_indexes.contains(&IndexType::HllIndex),
+                old_hll
+            );
+            assert_eq!(
+                old.available_indexes
+                    .iter()
+                    .any(|kind| *kind != IndexType::HllIndex),
+                with_builtin,
+            );
+            let old_path = location::index_file_path(
+                env.access_layer.table_dir(),
+                RegionIndexId::new(RegionFileId::new(region_id, old.file_id), old.index_version),
+                env.access_layer.path_type(),
+            );
+            let old_bytes = env
+                .access_layer
+                .object_store()
+                .read(&old_path)
+                .await
+                .unwrap()
+                .to_bytes();
+            assert!(!old_bytes.is_empty());
+            let version = mock_version_control(
+                metadata.clone(),
+                file_purger.clone(),
+                HashMap::from([(old.file_id, old.as_ref().clone())]),
+            )
+            .await;
+            let mut builder = mock_indexer_builder(metadata.clone(), &env);
+            Arc::make_mut(&mut builder).build_type = IndexBuildType::Manual;
+            if let Some(failure) = failure {
+                Arc::make_mut(&mut Arc::make_mut(&mut builder).registry)
+                    .register(Arc::new(FailingProvider(failure)))
+                    .unwrap();
+            }
+            if failure.is_none() && !old_hll {
+                // Newly configured sketches must also fail before replacing the
+                // built-in indexes when their provider is unavailable.
+                Arc::make_mut(&mut task.target_region_metadata).column_metadatas[0]
+                    .column_schema
+                    .mut_metadata()
+                    .insert(
+                        datatypes::schema::HLL_KEY.into(),
+                        r#"{"precision":10}"#.into(),
+                    );
+            }
+            if failure == Some(ProviderFailure::None) {
+                // Keep only the first column configured; the second old HLL is obsolete.
+                Arc::make_mut(&mut task.target_region_metadata).column_metadatas[0]
+                    .column_schema
+                    .mut_metadata()
+                    .insert(
+                        datatypes::schema::HLL_KEY.into(),
+                        r#"{"precision":10}"#.into(),
+                    );
+                Arc::make_mut(&mut builder).metadata = task.target_region_metadata.clone();
+            }
+            task.file = FileHandle::new(old.clone(), file_purger);
+            task.source = IndexBuildSource::new(old.as_ref().clone(), metadata.schema_version);
+            task.indexer_builder = builder;
+            let result = task.index_build(version).await;
+            let published = manifest_ctx.manifest().await.files[&old.file_id].clone();
+            if !with_builtin {
+                // No creator means no publication; the requested plan is not a removal plan.
+                assert!(matches!(
+                    result.unwrap(),
+                    IndexBuildReport::Done(IndexBuildOutcome::Aborted(_))
+                ));
+                assert_eq!(old, published);
+            } else if failure == Some(ProviderFailure::None) {
+                result.unwrap();
+                assert_eq!(published.index_version, old.index_version + 1);
+                let hll_columns = published
+                    .indexes
+                    .iter()
+                    .filter(|column| column.created_indexes.contains(&IndexType::HllIndex))
+                    .map(|column| column.column_id)
+                    .collect::<Vec<_>>();
+                assert_eq!(hll_columns, vec![0]);
+            } else if (old_hll && failure.is_some()) || (failure.is_none() && !old_hll) {
+                assert!(result.is_err(), "maintenance must fail for {failure:?}");
+                assert_eq!(
+                    old, published,
+                    "failed {failure:?} must not change manifest"
+                );
+            } else {
+                result.unwrap();
+                assert_eq!(published.index_version, old.index_version + 1);
+                assert!(!published.available_indexes.contains(&IndexType::HllIndex));
+                assert!(
+                    published
+                        .indexes
+                        .iter()
+                        .all(|column| !column.created_indexes.contains(&IndexType::HllIndex))
+                );
+                let expected: Vec<_> = old
+                    .available_indexes
+                    .iter()
+                    .copied()
+                    .filter(|kind| *kind != IndexType::HllIndex)
+                    .collect();
+                assert_eq!(published.available_indexes.as_slice(), expected.as_slice());
+                assert!(published.index_file_size > 0);
+            }
+            // NoopFilePurger keeps the historical generation available for byte comparison.
+            assert_eq!(
+                old_bytes,
+                env.access_layer
+                    .object_store()
+                    .read(&old_path)
+                    .await
+                    .unwrap()
+                    .to_bytes()
+            );
+        }
+    }
+
     #[tokio::test]
     async fn test_index_build_task_no_index() {
+        for remove_sketches in [false, true] {
+            check_empty_index_build(remove_sketches, true).await;
+            if remove_sketches {
+                check_empty_index_build(true, false).await;
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct RemoveTestIndex;
+
+    impl handler::IndexKindHandler for RemoveTestIndex {
+        fn validate(
+            &self,
+            _context: &handler::PlanContext<'_>,
+        ) -> std::result::Result<(), common_error::ext::BoxedError> {
+            Ok(())
+        }
+
+        fn kinds(&self) -> &[kind::IndexKind] {
+            &[kind::IndexKind::Extension(kind::ExtensionIndexKind::Hll)]
+        }
+
+        fn plan(
+            &self,
+            context: &handler::PlanContext<'_>,
+        ) -> std::result::Result<
+            Option<Arc<dyn handler::PlannedIndex>>,
+            common_error::ext::BoxedError,
+        > {
+            Ok(context
+                .existing_indexes
+                .iter()
+                .any(|column| {
+                    column
+                        .created_indexes
+                        .contains(&crate::sst::file::IndexType::HllIndex)
+                })
+                .then(|| Arc::new(Self) as Arc<dyn handler::PlannedIndex>))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl handler::PlannedIndex for RemoveTestIndex {
+        fn kinds(&self) -> &[kind::IndexKind] {
+            handler::IndexKindHandler::kinds(self)
+        }
+
+        fn entries(&self) -> &[handler::PlanEntry] {
+            &[]
+        }
+
+        async fn build(
+            &self,
+            _: &handler::BuildContext<'_>,
+        ) -> std::result::Result<
+            Option<Box<dyn handler::IndexCreator>>,
+            common_error::ext::BoxedError,
+        > {
+            Ok(None)
+        }
+
+        fn is_current(&self, file: &FileMeta, _: &handler::PlanContext<'_>) -> bool {
+            !file.indexes.iter().any(|column| {
+                column
+                    .created_indexes
+                    .contains(&crate::sst::file::IndexType::HllIndex)
+            })
+        }
+    }
+
+    async fn check_empty_index_build(remove_sketches: bool, registered: bool) {
         let env = SchedulerEnv::new().await;
         let mut scheduler = env.mock_index_build_scheduler(4);
         let mut metadata = sst_region_metadata();
@@ -2335,7 +4948,7 @@ mod tests {
         let manifest_ctx = env.mock_manifest_context(metadata.clone()).await;
         let file_purger = Arc::new(NoopFilePurger {});
         let sst_info = mock_sst_file(metadata.clone(), &env, IndexBuildMode::Async).await;
-        let file_meta = FileMeta {
+        let mut file_meta = FileMeta {
             region_id,
             file_id: sst_info.file_id,
             file_size: sst_info.file_size,
@@ -2345,13 +4958,49 @@ mod tests {
             num_row_groups: sst_info.num_row_groups,
             ..Default::default()
         };
+        if remove_sketches {
+            file_meta
+                .indexes
+                .push(crate::sst::file::ColumnIndexMetadata {
+                    fulltext_positions: false,
+                    column_id: metadata.column_metadatas[0].column_id,
+                    json_path: None,
+                    created_indexes: smallvec::smallvec![crate::sst::file::IndexType::HllIndex],
+                    fulltext_bloom_version: 0,
+                });
+            file_meta.index_file_size = 123;
+        }
         seed_manifest_file(&manifest_ctx, &file_meta).await;
         let files = HashMap::from([(file_meta.file_id, file_meta.clone())]);
         let version_control =
             mock_version_control(metadata.clone(), file_purger.clone(), files).await;
-        let indexer_builder = mock_indexer_builder(metadata.clone(), &env).await;
-
+        let mut indexer_builder = mock_indexer_builder(metadata.clone(), &env);
         let file = FileHandle::new(file_meta.clone(), file_purger.clone());
+        if remove_sketches {
+            // A registered owner can remove its index after options are disabled.
+            let builder = Arc::make_mut(&mut indexer_builder);
+            if registered {
+                Arc::make_mut(&mut builder.registry)
+                    .register(Arc::new(RemoveTestIndex))
+                    .unwrap();
+            }
+            let plan = builder.registry.plan(&handler::PlanContext {
+                metadata: &metadata,
+                index_options: &builder.index_options,
+                build_type: IndexBuildType::SchemaChange,
+                existing_indexes: &file_meta.indexes,
+            });
+            assert_eq!(!plan.is_empty(), registered);
+            assert!(plan.entries().next().is_none());
+            builder.index_build_inputs = Some(build::IndexBuildInputs {
+                output_rows: None,
+                plan: Arc::new(plan),
+                inputs: vec![file.clone()].into(),
+                input_puffin_manager: builder.puffin_manager.clone(),
+                can_merge_inputs: false,
+                memory_limit: None,
+            });
+        }
 
         // Create mock task.
         let (tx, mut rx) = mpsc::channel(4);
@@ -2364,10 +5013,14 @@ mod tests {
                 file_meta.clone(),
                 version_control.current().version.metadata.schema_version,
             ),
-            reason: IndexBuildType::Flush,
+            reason: if registered {
+                IndexBuildType::SchemaChange
+            } else {
+                IndexBuildType::Manual
+            },
             access_layer: env.access_layer.clone(),
             listener: WorkerListener::default(),
-            manifest_ctx,
+            manifest_ctx: manifest_ctx.clone(),
             write_cache: None,
             cache_manager: None,
             file_purger,
@@ -2377,7 +5030,74 @@ mod tests {
             result_senders: vec![result_tx],
         };
 
-        scheduler.schedule_build(&version_control, task).await;
+        if remove_sketches {
+            assert!(task.can_remove_all_indexes());
+            for column_level in [false, true] {
+                let mut mixed = task.clone();
+                if column_level {
+                    mixed.source.file_meta.indexes[0]
+                        .created_indexes
+                        .push(IndexType::InvertedIndex);
+                } else {
+                    mixed
+                        .source
+                        .file_meta
+                        .available_indexes
+                        .push(IndexType::InvertedIndex);
+                }
+                assert!(mixed.can_remove_all_indexes());
+            }
+        }
+
+        scheduler
+            .schedule_build(&version_control, task.clone())
+            .await;
+
+        if remove_sketches {
+            let finished = recv_index_build_finished(&mut rx).await;
+            assert!(finished.file_meta.indexes.is_empty());
+            assert!(finished.file_meta.available_indexes.is_empty());
+            assert_eq!(finished.file_meta.index_file_size, 0);
+            assert_eq!(finished.file_meta.index_version, 1);
+            assert!(
+                manifest_ctx.manifest().await.files[&file_meta.file_id]
+                    .indexes
+                    .is_empty()
+            );
+            // Reconstruct the file from persisted metadata as reopening does, then enable
+            // an ordinary index. Its new Puffin must not reuse the historical version 0.
+            let persisted = serde_json::to_vec(&finished.file_meta).unwrap();
+            let reopened: FileMeta = serde_json::from_slice(&persisted).unwrap();
+            assert!(!reopened.exists_index());
+            let target_metadata = Arc::new(sst_region_metadata());
+            let reopened_version = mock_version_control(
+                target_metadata.clone(),
+                task.file_purger.clone(),
+                HashMap::from([(reopened.file_id, reopened.clone())]),
+            )
+            .await;
+            let (tx, mut rx) = mpsc::channel(4);
+            let mut rebuild = task;
+            rebuild.file = FileHandle::new(reopened.clone(), rebuild.file_purger.clone());
+            rebuild.source.file_meta = reopened;
+            rebuild.target_region_metadata = target_metadata.clone();
+            rebuild.indexer_builder = mock_indexer_builder(target_metadata, &env);
+            rebuild.request_sender = tx;
+            let mut reopened_scheduler = env.mock_index_build_scheduler(4);
+            reopened_scheduler
+                .schedule_build(&reopened_version, rebuild)
+                .await;
+            let rebuilt = recv_index_build_finished(&mut rx).await;
+            assert!(rebuilt.file_meta.exists_index());
+            assert_eq!(rebuilt.file_meta.index_version, 2);
+            let path = location::index_file_path(
+                env.access_layer.table_dir(),
+                RegionIndexId::new(RegionFileId::new(region_id, file_meta.file_id), 2),
+                env.access_layer.path_type(),
+            );
+            assert!(env.access_layer.object_store().exists(&path).await.unwrap());
+            return;
+        }
 
         // No index needs to be built, so the SST is not read.
         assert!(matches!(
@@ -2424,15 +5144,18 @@ mod tests {
         );
         // Indexer builder built from write cache.
         let indexer_builder = Arc::new(IndexerBuilderImpl {
+            index_build_inputs: None,
             build_type: IndexBuildType::Flush,
             metadata: metadata.clone(),
             puffin_manager: write_cache.build_puffin_manager().clone(),
             write_cache_enabled: true,
             intermediate_manager: write_cache.intermediate_manager().clone(),
             index_options: IndexOptions::default(),
-            inverted_index_config: InvertedIndexConfig::default(),
-            fulltext_index_config: FulltextIndexConfig::default(),
-            bloom_filter_index_config: BloomFilterConfig::default(),
+            registry: Arc::new(crate::sst::index::registry::IndexRegistry::new(
+                InvertedIndexConfig::default(),
+                FulltextIndexConfig::default(),
+                BloomFilterConfig::default(),
+            )),
         });
 
         let sst_info = mock_sst_file(metadata.clone(), &env, IndexBuildMode::Async).await;
@@ -2512,7 +5235,7 @@ mod tests {
         let schema_version = metadata.schema_version;
         let manifest_ctx = env.mock_manifest_context(metadata.clone()).await;
         let file_purger = Arc::new(NoopFilePurger {});
-        let indexer_builder = mock_indexer_builder(metadata.clone(), env).await;
+        let indexer_builder = mock_indexer_builder(metadata.clone(), env);
         let (tx, _rx) = mpsc::channel(4);
         let (result_tx, result_rx) = mpsc::channel::<Result<IndexBuildOutcome>>(4);
 
@@ -2985,5 +5708,61 @@ mod tests {
             scheduler.on_task_stopped(region_id, building_file_id);
             assert!(!scheduler.region_status.contains_key(&region_id));
         }
+    }
+
+    #[tokio::test]
+    async fn test_background_download_fetches_the_versioned_index() {
+        let local = common_test_util::temp_dir::create_temp_dir("");
+        let file_cache = Arc::new(crate::cache::file_cache::FileCache::new(
+            crate::cache::test_util::new_fs_store(local.path().to_str().unwrap()),
+            ReadableSize::mb(16),
+            None,
+            None,
+            true,
+        ));
+        let store = ObjectStore::new(Memory::default()).unwrap();
+        let path_factory = RegionFilePathFactory::new(
+            "table".to_string(),
+            store_api::region_request::PathType::Bare,
+        );
+        let index_id =
+            RegionIndexId::new(RegionFileId::new(RegionId::new(1, 1), FileId::random()), 2);
+        let v0 = vec![0u8; 64];
+        let v2 = vec![2u8; 32];
+        store
+            .write(&path_factory.build_index_file_path(index_id.file_id), v0)
+            .await
+            .unwrap();
+        store
+            .write(
+                &path_factory.build_index_file_path_with_version(index_id),
+                v2.clone(),
+            )
+            .await
+            .unwrap();
+
+        trigger_index_background_download(
+            Some(&file_cache),
+            &index_id,
+            Some(v2.len() as u64),
+            &path_factory,
+            &store,
+        );
+        let key = IndexKey::new(
+            index_id.region_id(),
+            index_id.file_id(),
+            FileType::Puffin(2),
+        );
+        let reader = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(reader) = file_cache.reader(key).await {
+                    break reader;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(v2, reader.read(..).await.unwrap().to_vec());
     }
 }

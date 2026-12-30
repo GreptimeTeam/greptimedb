@@ -15,7 +15,6 @@
 use std::fmt::{Debug, Formatter};
 use std::sync::Arc;
 
-use common_base::cancellation::CancellableFuture;
 use common_memory_manager::OnExhaustedPolicy;
 use common_telemetry::error;
 use futures::FutureExt;
@@ -39,9 +38,16 @@ use crate::schedule::CancellableTaskState;
 use crate::sst::file::UncommittedSsts;
 use crate::worker::WorkerListener;
 
-pub const MAX_PARALLEL_COMPACTION: usize = 1;
+/// Where the compaction unit executed, including local fallback after a rejected remote job.
+#[derive(Clone, Copy, PartialEq, Eq, strum::AsRefStr)]
+#[strum(serialize_all = "kebab-case")]
+pub(crate) enum CompactionLocation {
+    Local,
+    Remote,
+    RemoteFallback,
+}
 
-/// One local atomic unit. The scheduler owns request waiters and sibling units.
+/// One atomic compaction unit. The region scheduler owns request waiters and sibling units.
 pub(crate) struct CompactionTask {
     pub(crate) state: CancellableTaskState,
     pub(crate) execution: CompactionExecution,
@@ -73,12 +79,14 @@ impl Debug for CompactionTask {
 impl CompactionTask {
     /// Executes one unit and retains its resources until worker apply or failure acknowledgement.
     pub(crate) async fn run(&mut self) {
+        self.state.mark_started();
         let start = std::time::Instant::now();
         let result = std::panic::AssertUnwindSafe(self.run_once())
             .catch_unwind()
             .await
             .unwrap_or_else(|payload| Err(self.panic_to_error(payload.as_ref())));
-        self.complete(result, start).await;
+        self.complete(result, start, CompactionLocation::Local)
+            .await;
     }
 
     /// Acquires the unit's memory budget and merges on the compaction runtime.
@@ -92,25 +100,24 @@ impl CompactionTask {
             None
         } else {
             let _wait_timer = crate::metrics::COMPACTION_MEMORY_WAIT.start_timer();
+            let cancellation = self.state.cancel_token();
             Some(
-                CancellableFuture::new(
-                    self.memory_manager
-                        .acquire_with_policy(bytes, self.memory_policy),
-                    self.state.cancel_handle(),
-                )
-                .await
-                .map_err(|_| CompactionCancelledSnafu.build())?
-                .context(CompactionMemoryExhaustedSnafu {
-                    region_id,
-                    policy: format!("{:?}", self.memory_policy),
-                })?,
+                tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => return CompactionCancelledSnafu.fail(),
+                    memory = self.memory_manager.acquire_with_policy(bytes, self.memory_policy) => memory,
+                }
+                    .context(CompactionMemoryExhaustedSnafu {
+                        region_id,
+                        policy: format!("{:?}", self.memory_policy),
+                    })?,
             )
         };
         let _timer = COMPACTION_STAGE_ELAPSED
             .with_label_values(&["merge"])
             .start_timer();
-        let compactor = DefaultCompactor::with_cancel_handle(
-            self.state.cancel_handle(),
+        let compactor = DefaultCompactor::with_cancel_token(
+            self.state.cancel_token(),
             self.uncommitted.clone(),
         );
         let context = self.compaction_context.clone();
@@ -171,7 +178,12 @@ impl CompactionTask {
     }
 
     /// Cleans up and reports a terminal result before task exit.
-    async fn complete(&self, result: Result<RegionEdit>, start: std::time::Instant) {
+    pub(crate) async fn complete(
+        &self,
+        result: Result<RegionEdit>,
+        start: std::time::Instant,
+        location: CompactionLocation,
+    ) {
         if let Err(err) = &result {
             if !matches!(err, error::Error::CompactionCancelled { .. }) {
                 COMPACTION_FAILURE_COUNT.inc();
@@ -188,6 +200,7 @@ impl CompactionTask {
         let (applied, receiver) = oneshot::channel();
         let notify = CompactionUnitNotification::Finished {
             plan_id: self.execution.plan_id(),
+            remote: location == CompactionLocation::Remote,
             result: result.map_err(Arc::new),
             applied,
         };
@@ -198,7 +211,7 @@ impl CompactionTask {
         // This keeps the execution slot and inputs alive through worker apply.
         if receiver.await.is_ok() && succeeded {
             crate::metrics::COMPACTION_ELAPSED_TOTAL
-                .with_label_values(&["local"])
+                .with_label_values(&[location.as_ref()])
                 .observe(start.elapsed().as_secs_f64());
         }
     }
@@ -243,10 +256,11 @@ mod tests {
         let mut task = CompactionTask {
             state: CancellableTaskState::new(),
             execution: CompactionExecution::for_test(7),
-            compaction_context: CompactionContext::from(&region),
+            compaction_context: CompactionContext::try_from(&region).unwrap(),
             request_sender,
             listener: WorkerListener::new(Some(Arc::new(PanicOnUnitMergeBegin))),
             unit: CompactionUnit {
+                cache_window_start: None,
                 inputs: Vec::new(),
                 outputs: Vec::new(),
                 time_window_size: 0,
@@ -269,6 +283,7 @@ mod tests {
                     plan_id,
                     result,
                     applied,
+                    ..
                 }),
             ..
         } = request.request

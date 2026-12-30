@@ -1,7 +1,6 @@
 on:
   schedule:
     - cron: "0 15 * * 1-5"
-  merge_group:
   pull_request:
     types: [ opened, synchronize, reopened, ready_for_review ]
     paths-ignore:
@@ -29,6 +28,10 @@ env:
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
   cancel-in-progress: true
+
+# Least-privilege default for every job; jobs that need more grant it explicitly.
+permissions:
+  contents: read
 
 jobs:
   check-typos-and-docs:
@@ -67,48 +70,43 @@ jobs:
     name: GitHub Script Tests
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - name: Check CI admission
+        if: ${{ github.event_name == 'pull_request' }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          MAX_READY_PRS: ${{ vars.MAX_READY_PRS_WITH_CI || 10 }}
+        run: python3 .github/scripts/ci-admission.py
+      - uses: ./.github/actions/github-script-tests
+
+  scope-rules:
+    if: ${{ github.repository == 'GreptimeTeam/greptimedb' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false || github.run_attempt > 1) }}
+    name: CI Scope Rules
+    # Same runner image as the `scope` job in integration.yml: if the rules file
+    # stops parsing there, the gate silently runs every job, so this check exists
+    # to fail the pull request instead.
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
         with:
-          node-version: 24
-      - name: Run Node GitHub script tests
-        run: node --test .github/scripts/query-regression-comment.test.cjs
-      - name: Setup uv
-        uses: astral-sh/setup-uv@v3
-        with:
-          version: "latest"
-      - name: Run check-version script tests
-        run: uv run --no-project python .github/scripts/check-version-test.py
-      - name: Run release Linux architecture tests
-        run: python3 .github/scripts/release-linux-architectures-test.py
-      - name: Run previous-release-tag script tests
-        run: python3 .github/scripts/previous-release-tag-test.py
-      - name: Run enterprise license check tests
-        run: python3 scripts/check-enterprise-license-test.py
-      - name: Run fuzz orchestration script tests
-        run: .github/scripts/run-fuzz-targets-test.sh
-      - name: Run CI comment-command tests
-        run: python3 .github/scripts/tests/test_ci_slash.py
-      - name: Run metric snapshot benchmark tests
-        run: python3 -m unittest discover -s .github/scripts/tests -p 'test_metric_snapshot*.py'
-      - name: Run query-regression Python tooling tests
-        run: |
-          python3 tests/perf/test_query_regression_runner_compaction_toctou.py
-          python3 tests/perf/test_query_regression_runner_otlp_trace_load.py
-          python3 tests/perf/test_query_regression_summary_otlp.py
-          python3 tests/perf/test_query_regression_case_selection.py
-          python3 tests/perf/test_query_regression_nightly_refs.py
-          python3 tests/perf/test_query_regression_slash.py
-          python3 tests/perf/test_aliyun_ecs_runner_scripts.py
-          python3 tests/perf/test_ci_runner_scripts.py
-          python3 tests/perf/test_agent_observability_summary.py
-          python3 tests/perf/test_tracesbench_summary.py
+          persist-credentials: false
+      - name: Show the interpreter
+        run: python3 -VV
+      - name: Validate .github/ci/scope-rules.toml
+        run: python3 .github/ci/ci_scope_rules.py --check-paths
 
   check:
-    if: ${{ github.repository == 'GreptimeTeam/greptimedb' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false || github.run_attempt > 1) }}
+    if: ${{ needs['github-script-tests'].result == 'success' && github.repository == 'GreptimeTeam/greptimedb' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false || github.run_attempt > 1) }}
+    needs: [github-script-tests]
     name: Check
     runs-on: ${{ matrix.os }}
     strategy:
@@ -123,18 +121,20 @@ jobs:
         with:
           tool: protoc@3.23.4
       - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: false
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
         with:
-          # Shares across multiple jobs
-          # Shares with `Clippy` job
+          # Restores the cache written by the `Clippy` job in rust.yml. This job
+          # must not write it: it builds default features only, and the first
+          # writer of a key wins.
           shared-key: "check-lint"
           cache-all-crates: "true"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Run cargo check
+          save-if: false
+      # Clippy type-checks the same targets with all features.
+      - name: Run cargo check (default features)
         run: cargo check --locked --workspace --all-targets
-      - name: Run cargo check (all features)
-        run: cargo check --locked --workspace --all-targets --all-features
 
   toml:
     if: ${{ github.repository == 'GreptimeTeam/greptimedb' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false || github.run_attempt > 1) }}
@@ -146,6 +146,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: false
       - name: Install taplo
         uses: taiki-e/install-action@v2
         with:

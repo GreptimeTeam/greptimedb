@@ -25,8 +25,17 @@ and durable DDL procedures. Metasrv process and service wiring live in
   `tests/compatibility/`.
 - Multi-key metadata changes must preserve transaction boundaries and cache
   invalidation.
+- `TableMetadataManager::update_leader_region_status` and `RegionRoute::set_leader_staging`
+  issue an ownership term when they mark a leader as downgrading or remove that mark. Other
+  route rewrites by procedures, including the switch to the migration target and leaving
+  staging, keep the current term, so start them from the current routes. The metadata CLI
+  takes the ownership of each region from the submitted route.
 - Procedure changes must preserve persisted state and `TYPE_NAME`; new
   procedures need loader registration in `src/common/meta/src/ddl_manager.rs`.
+- Database drops persist bounded logical-table batches before deleting metadata.
+  Replays must finish cache invalidation even after table-name keys are gone;
+  physical-region removal follows the logical phase. Keep the legacy single-table
+  executor readable for in-flight procedures from older versions.
 - Marker-style table options that no region consumes (`greptime.semantic.*`,
   `repartition.column.hint`) go through `AnnotationFamily` in
   `src/table/src/requests.rs` — classification, validation, logical-table

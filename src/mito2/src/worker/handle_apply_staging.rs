@@ -12,24 +12,24 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use chrono::Utc;
 use common_telemetry::{debug, info};
-use snafu::ResultExt;
 use store_api::logstore::LogStore;
 use store_api::region_request::ApplyStagingManifestRequest;
 use store_api::storage::RegionId;
 use tokio::sync::oneshot;
 
-use crate::error::{
-    RegionStateSnafu, Result, SerdeJsonSnafu, StagingPartitionExprMismatchSnafu, UnexpectedSnafu,
-};
-use crate::manifest::action::{RegionEdit, RegionManifest};
+use crate::error::{RegionStateSnafu, Result, StagingPartitionExprMismatchSnafu, UnexpectedSnafu};
+use crate::manifest::action::{RegionEdit, RemapStagingBlob};
 use crate::manifest::storage::manifest_dir;
 use crate::manifest::storage::staging::{StagingBlobStorage, staging_blob_path};
-use crate::region::{MitoRegionRef, RegionLeaderState, RegionRoleState};
-use crate::request::{OptionOutputTx, RegionEditRequest, WorkerRequest, WorkerRequestWithTime};
+use crate::region::{LeaderState, MitoRegionRef, RegionAction, RegionState};
+use crate::request::{
+    BackgroundNotify, OptionOutputTx, RegionEditRequest, WorkerRequest, WorkerRequestWithTime,
+};
 use crate::sst::location::region_dir_from_table_dir;
 use crate::worker::RegionWorkerLoop;
+use crate::worker::drain_ended_staging;
+use crate::worker::handle_reload::notify_if_fenced;
 
 impl<S: LogStore> RegionWorkerLoop<S> {
     pub(crate) async fn handle_apply_staging_manifest_request(
@@ -38,7 +38,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         request: ApplyStagingManifestRequest,
         sender: OptionOutputTx,
     ) {
-        let region = match self.regions.writable_region(region_id) {
+        let region = match self.get_region_for_action(region_id, RegionAction::ApplyStaging) {
             Ok(region) => region,
             Err(e) => {
                 sender.send(Err(e));
@@ -68,14 +68,14 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 RegionStateSnafu {
                     region_id,
                     state: region.state(),
-                    expect: RegionRoleState::Leader(RegionLeaderState::Staging),
+                    expect: RegionState::Leader(LeaderState::STAGING),
                 }
                 .fail(),
             );
             return;
         }
 
-        let staging_partition_info = region.manifest_ctx.staging_partition_info();
+        let staging_partition_info = region.state_control().staging_partition_info();
 
         let staging_partition_expr = staging_partition_info
             .as_ref()
@@ -95,104 +95,72 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         }
 
         let worker_sender = self.sender.clone();
+        self.request_queue.begin_applying_staging(region_id);
         common_runtime::spawn_global(async move {
-            let staging_manifest = match Self::fetch_staging_manifest(
-                &region,
-                request.central_region_id,
-                &request.manifest_path,
-            )
-            .await
-            {
-                Ok(staging_manifest) => staging_manifest,
-                Err(e) => {
-                    sender.send(Err(e));
-                    return;
-                }
-            };
-            if staging_manifest.metadata.partition_expr.as_ref() != Some(&request.partition_expr) {
-                sender.send(Err(StagingPartitionExprMismatchSnafu {
-                    manifest_expr: staging_manifest.metadata.partition_expr.clone(),
-                    request_expr: request.partition_expr,
-                }
-                .build()));
-                return;
-            }
-
-            let files_to_add = staging_manifest.files.values().cloned().collect::<Vec<_>>();
-            let edit = RegionEdit {
-                files_to_add,
-                files_to_remove: vec![],
-                timestamp_ms: Some(Utc::now().timestamp_millis()),
-                compaction_time_window: None,
-                flushed_entry_id: None,
-                flushed_sequence: None,
-                committed_sequence: None,
-            };
-
-            let (tx, rx) = oneshot::channel();
-            info!(
-                "Applying staging manifest request to region {}",
-                region.region_id,
-            );
+            let result = Self::apply_staging_manifest(&worker_sender, &region, request).await;
             let _ = worker_sender
-                .send(WorkerRequestWithTime::new(WorkerRequest::EditRegion(
-                    RegionEditRequest::new(
-                        region_id, edit,
-                        // we don't need to preload sst cache during repartition, as it may cause extra network overhead.
-                        false, tx,
-                    ),
-                )))
+                .send(WorkerRequestWithTime::new(WorkerRequest::Background {
+                    region_id,
+                    notify: BackgroundNotify::ApplyStagingFinished(region),
+                }))
                 .await;
-
-            // Await the result from the region edit and forward the outcome to the original sender.
-            // If the operation completes successfully, respond with Ok(0); otherwise, respond with an appropriate error.
-            if let Ok(result) = rx.await {
-                let Ok(()) = result else {
-                    sender.send(result.map(|_| 0));
-                    return;
-                };
-                let mut manager = region.manifest_ctx.manifest_manager.write().await;
-                let hook_payload = match region.exit_staging_on_success(&mut manager).await {
-                    Ok(payload) => payload,
-                    Err(e) => {
-                        sender.send(Err(e));
-                        return;
-                    }
-                };
-                drop(manager);
-                if let Some(pending) = hook_payload {
-                    pending.fire().await;
-                }
-                sender.send(Ok(0));
-            } else {
-                sender.send(
-                    UnexpectedSnafu {
-                        reason: "edit region receiver channel closed",
-                    }
-                    .fail(),
-                );
-            }
+            sender.send(result.map(|_| 0));
         });
     }
 
-    /// Fetches the staging manifest from the central region's staging blob storage.
-    ///
-    /// The `central_region_id` is used to locate the staging directory because the staging
-    /// manifest was created by the central region during `remap_manifests` operation.
-    async fn fetch_staging_manifest(
+    async fn apply_staging_manifest(
+        worker_sender: &tokio::sync::mpsc::Sender<WorkerRequestWithTime>,
         region: &MitoRegionRef,
-        central_region_id: RegionId,
-        manifest_path: &str,
-    ) -> Result<RegionManifest> {
-        let region_dir =
-            region_dir_from_table_dir(region.table_dir(), central_region_id, region.path_type());
+        request: ApplyStagingManifestRequest,
+    ) -> Result<()> {
+        let region_id = region.region_id;
+        let edit = Self::fetch_staging_edit(region, &request).await?;
+        let (tx, rx) = oneshot::channel();
+        info!("Applying staging manifest request to region {}", region_id);
+        let request =
+            RegionEditRequest::new(region_id, edit, false, tx).for_staging(request.partition_expr);
+        let _ = worker_sender
+            .send(WorkerRequestWithTime::new(WorkerRequest::Background {
+                region_id,
+                notify: BackgroundNotify::StagingEditReady(region.clone(), request),
+            }))
+            .await;
+        rx.await.map_err(|_| {
+            UnexpectedSnafu {
+                reason: "edit region receiver channel closed",
+            }
+            .build()
+        })??;
+        let manager = region.manifest_ctx.manifest_manager.write().await;
+        let drain = drain_ended_staging(worker_sender, region);
+        match region.end_staging(manager, drain).await {
+            Ok(Some(payload)) => payload.fire().await,
+            Ok(None) => {}
+            Err(e) => {
+                notify_if_fenced(worker_sender, region).await;
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// The central region retains the blob until the other targets have applied it.
+    async fn fetch_staging_edit(
+        region: &MitoRegionRef,
+        request: &ApplyStagingManifestRequest,
+    ) -> Result<RegionEdit> {
+        let region_dir = region_dir_from_table_dir(
+            region.table_dir(),
+            request.central_region_id,
+            region.path_type(),
+        );
         let staging_blob_path = staging_blob_path(&manifest_dir(&region_dir));
         let staging_blob_storage = StagingBlobStorage::new(
             staging_blob_path,
             region.access_layer().object_store().clone(),
         );
-        let staging_manifest = staging_blob_storage.get(manifest_path).await?;
-
-        serde_json::from_slice::<RegionManifest>(&staging_manifest).context(SerdeJsonSnafu)
+        let bytes = staging_blob_storage.get(&request.manifest_path).await?;
+        RemapStagingBlob::decode_staged(&request.manifest_path, &bytes)?
+            .into_region_edit(region.region_id, &request.partition_expr)
     }
 }

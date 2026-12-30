@@ -177,3 +177,22 @@ DESCRIBE ts_bound_overflow;
 SELECT * FROM ts_bound_overflow ORDER BY ts;
 
 DROP TABLE ts_bound_overflow;
+
+-- Filters after a type change that does not keep the value order.
+CREATE TABLE change_order (ts TIMESTAMP TIME INDEX, n BIGINT NULL, s STRING NULL);
+
+INSERT INTO change_order VALUES (1, 9, '10'), (2, 10, '9');
+
+ADMIN flush_table('change_order');
+
+ALTER TABLE change_order MODIFY COLUMN n STRING;
+
+ALTER TABLE change_order MODIFY COLUMN s BIGINT;
+
+SELECT ts, n FROM change_order WHERE n = '9';
+
+SELECT ts, n FROM change_order WHERE n < '5';
+
+SELECT ts, s FROM change_order WHERE s = 9;
+
+DROP TABLE change_order;

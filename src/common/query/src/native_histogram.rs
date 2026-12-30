@@ -20,23 +20,35 @@
 //! integer and floating-point payloads to absolute `f64` counts.
 
 mod encoding;
+mod json;
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use datafusion::arrow::array::{
+use datafusion_common::arrow::array::{
     Array, ArrayRef, Float64Array, Int32Array, Int64Array, ListArray, PrimitiveArray, StructArray,
-    TimestampMillisecondArray,
+    TimestampMillisecondArray, UInt32Array,
 };
-use datafusion::arrow::buffer::NullBuffer;
-use datafusion::arrow::datatypes::{
+use datafusion_common::arrow::buffer::NullBuffer;
+use datafusion_common::arrow::datatypes::{
     ArrowPrimitiveType, DataType as ArrowDataType, Field, Float64Type, Int32Type, Int64Type,
     TimestampMillisecondType,
 };
 use datafusion_common::{DataFusionError, Result as DfResult};
 use datatypes::data_type::{ConcreteDataType, DataType};
+pub use datatypes::series::histogram::CounterResetHint;
+use datatypes::series::histogram::{BucketSideView, HistogramBatchBuilder, HistogramView};
+use datatypes::series::samples::Samples;
 use datatypes::types::{StructField, StructType};
-pub use encoding::{NativeHistogramError, encode_native_histogram, native_histogram_column_schema};
+pub use encoding::{
+    NativeHistogramError, decode_native_histogram_for_remote_read, encode_native_histogram,
+    native_histogram_column_schema,
+};
+pub use json::{
+    decode_native_histogram_columns, decode_native_histogram_json_array,
+    encode_native_histogram_array_to_json, encode_native_histogram_columns,
+};
 use once_cell::sync::Lazy;
 
 use crate::prelude::greptime_native_histogram;
@@ -136,52 +148,131 @@ pub fn is_native_histogram_value_schema(name: &str, data_type: &ConcreteDataType
     name == greptime_native_histogram() && is_native_histogram_value_type(data_type)
 }
 
+// Keep integer counts out of the normalized PromQL representation.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredHistogram {
+    schema: i32,
+    #[serde(with = "json::float")]
+    zero_threshold: f64,
+    #[serde(with = "json::float")]
+    sum: f64,
+    reset_hint: i32,
+    #[serde(deserialize_with = "Option::deserialize")]
+    start_timestamp: Option<i64>,
+    #[serde(with = "json::floats")]
+    custom_values: Vec<f64>,
+    positive_span_offsets: Vec<i32>,
+    positive_span_lengths: Vec<i32>,
+    negative_span_offsets: Vec<i32>,
+    negative_span_lengths: Vec<i32>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    count_i64: Option<i64>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    zero_count_i64: Option<i64>,
+    positive_buckets_i64: Vec<i64>,
+    negative_buckets_i64: Vec<i64>,
+    #[serde(with = "json::optional_float")]
+    count_f64: Option<f64>,
+    #[serde(with = "json::optional_float")]
+    zero_count_f64: Option<f64>,
+    #[serde(with = "json::floats")]
+    positive_buckets_f64: Vec<f64>,
+    #[serde(with = "json::floats")]
+    negative_buckets_f64: Vec<f64>,
+}
+
+impl StoredHistogram {
+    fn read(array: &StructArray, row: usize) -> DfResult<Self> {
+        Ok(Self {
+            schema: required_primitive::<Int32Type>(array, SCHEMA_FIELD, row)?,
+            zero_threshold: required_primitive::<Float64Type>(array, ZERO_THRESHOLD_FIELD, row)?,
+            sum: required_primitive::<Float64Type>(array, SUM_FIELD, row)?,
+            reset_hint: required_primitive::<Int32Type>(array, RESET_HINT_FIELD, row)?,
+            start_timestamp: optional_primitive::<TimestampMillisecondType>(
+                array,
+                START_TIMESTAMP_FIELD,
+                row,
+            )?,
+            custom_values: list_values::<Float64Type>(array, CUSTOM_VALUES_FIELD, row)?,
+            positive_span_offsets: list_values::<Int32Type>(
+                array,
+                POSITIVE_SPAN_OFFSETS_FIELD,
+                row,
+            )?,
+            positive_span_lengths: list_values::<Int32Type>(
+                array,
+                POSITIVE_SPAN_LENGTHS_FIELD,
+                row,
+            )?,
+            negative_span_offsets: list_values::<Int32Type>(
+                array,
+                NEGATIVE_SPAN_OFFSETS_FIELD,
+                row,
+            )?,
+            negative_span_lengths: list_values::<Int32Type>(
+                array,
+                NEGATIVE_SPAN_LENGTHS_FIELD,
+                row,
+            )?,
+            count_i64: optional_primitive::<Int64Type>(array, COUNT_I64_FIELD, row)?,
+            zero_count_i64: optional_primitive::<Int64Type>(array, ZERO_COUNT_I64_FIELD, row)?,
+            positive_buckets_i64: list_values::<Int64Type>(array, POSITIVE_BUCKETS_I64_FIELD, row)?,
+            negative_buckets_i64: list_values::<Int64Type>(array, NEGATIVE_BUCKETS_I64_FIELD, row)?,
+            count_f64: optional_primitive::<Float64Type>(array, COUNT_F64_FIELD, row)?,
+            zero_count_f64: optional_primitive::<Float64Type>(array, ZERO_COUNT_F64_FIELD, row)?,
+            positive_buckets_f64: list_values::<Float64Type>(
+                array,
+                POSITIVE_BUCKETS_F64_FIELD,
+                row,
+            )?,
+            negative_buckets_f64: list_values::<Float64Type>(
+                array,
+                NEGATIVE_BUCKETS_F64_FIELD,
+                row,
+            )?,
+        })
+    }
+}
+
+#[cfg(any(test, feature = "testing"))]
+pub mod testing {
+    use api::helper::pb_value_to_value_ref;
+    use api::v1::{Value, value::ValueData};
+    use datafusion_common::arrow::array::{AsArray, StructArray};
+    use datatypes::vectors::Helper;
+
+    use crate::native_histogram::{native_histogram_column_schema, native_histogram_value_type};
+
+    /// Builds stored arrays through the same protobuf-to-vector path as ingestion.
+    pub fn histogram_array(values: &[Option<ValueData>]) -> StructArray {
+        let schema = native_histogram_column_schema().unwrap();
+        let rows = values
+            .iter()
+            .map(|value_data| {
+                datatypes::value::Value::from(
+                    pb_value_to_value_ref(
+                        &Value {
+                            value_data: value_data.clone(),
+                        },
+                        schema.datatype_extension.as_ref(),
+                    )
+                    .unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        Helper::try_from_row_into_vector(&rows, native_histogram_value_type())
+            .unwrap()
+            .to_arrow_array()
+            .as_struct()
+            .clone()
+    }
+}
+
 /// Schema identifier for native histograms with explicit custom bucket bounds.
 pub const CUSTOM_BUCKETS_SCHEMA: i32 = -53;
 const MIN_EXPONENTIAL_SCHEMA: i32 = -4;
 const MAX_EXPONENTIAL_SCHEMA: i32 = 8;
-
-/// Information carried by a native histogram about a possible counter reset.
-///
-/// The persisted and protobuf representation remains an `i32`. Unrecognized
-/// values are retained so data written by a newer producer can still round-trip.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CounterResetHint {
-    /// The payload must be inspected to determine whether a reset occurred.
-    Unknown,
-    /// This is the first histogram after a counter reset.
-    CounterReset,
-    /// No counter reset occurred since the previous histogram.
-    NotCounterReset,
-    /// This is a gauge histogram, so counter resets do not apply.
-    Gauge,
-    /// A value not understood by this version.
-    Unrecognized(i32),
-}
-
-impl From<i32> for CounterResetHint {
-    fn from(value: i32) -> Self {
-        match value {
-            0 => Self::Unknown,
-            1 => Self::CounterReset,
-            2 => Self::NotCounterReset,
-            3 => Self::Gauge,
-            value => Self::Unrecognized(value),
-        }
-    }
-}
-
-impl From<CounterResetHint> for i32 {
-    fn from(value: CounterResetHint) -> Self {
-        match value {
-            CounterResetHint::Unknown => 0,
-            CounterResetHint::CounterReset => 1,
-            CounterResetHint::NotCounterReset => 2,
-            CounterResetHint::Gauge => 3,
-            CounterResetHint::Unrecognized(value) => value,
-        }
-    }
-}
 
 /// Reset hint indicating that the payload must be inspected.
 pub const UNKNOWN_COUNTER_RESET_HINT: CounterResetHint = CounterResetHint::Unknown;
@@ -276,6 +367,38 @@ fn format_promql_histogram_float(value: f64) -> String {
         ('+', exponent.strip_prefix('+').unwrap_or(exponent))
     };
     format!("{mantissa}e{sign}{exponent:0>2}")
+}
+
+impl NativeHistogram {
+    /// Appends this histogram, borrowing its bucket and custom-bound slices as input.
+    /// Span metadata is staged into temporary column vectors; the builder copies all input
+    /// values into its owned result storage.
+    pub fn push_to(&self, builder: &mut HistogramBatchBuilder) -> datatypes::Result<u32> {
+        let positive_offsets: Vec<_> = self.positive_spans.iter().map(|span| span.offset).collect();
+        let positive_lengths: Vec<_> = self.positive_spans.iter().map(|span| span.length).collect();
+        let negative_offsets: Vec<_> = self.negative_spans.iter().map(|span| span.offset).collect();
+        let negative_lengths: Vec<_> = self.negative_spans.iter().map(|span| span.length).collect();
+        builder.push(HistogramView {
+            schema: self.schema,
+            zero_threshold: self.zero_threshold,
+            sum: self.sum,
+            count: self.count,
+            zero_count: self.zero_count,
+            reset_hint: self.reset_hint,
+            start_timestamp: self.start_timestamp,
+            custom_values: &self.custom_values,
+            positive: BucketSideView {
+                span_offsets: &positive_offsets,
+                span_lengths: &positive_lengths,
+                buckets: &self.positive_buckets,
+            },
+            negative: BucketSideView {
+                span_offsets: &negative_offsets,
+                span_lengths: &negative_lengths,
+                buckets: &self.negative_buckets,
+            },
+        })
+    }
 }
 
 impl NativeHistogram {
@@ -481,32 +604,6 @@ impl NativeHistogram {
         self
     }
 
-    /// Divides every payload value by `divisor`.
-    ///
-    /// A negative divisor marks the result as a gauge histogram.
-    pub fn divide_by(mut self, divisor: f64) -> Self {
-        self.count /= divisor;
-        self.zero_count /= divisor;
-        self.sum /= divisor;
-        if divisor == 0.0 {
-            self.positive_spans.clear();
-            self.positive_buckets.clear();
-            self.negative_spans.clear();
-            self.negative_buckets.clear();
-        } else {
-            for count in &mut self.positive_buckets {
-                *count /= divisor;
-            }
-            for count in &mut self.negative_buckets {
-                *count /= divisor;
-            }
-        }
-        if divisor < 0.0 {
-            self.reset_hint = CounterResetHint::Gauge;
-        }
-        self
-    }
-
     fn compact(mut self) -> Option<Self> {
         let (spans, buckets) = compact_side(&self.positive_spans, &self.positive_buckets)?;
         self.positive_spans = spans;
@@ -569,43 +666,23 @@ impl NativeHistogram {
         }
     }
 
-    fn detect_start_timestamp_reset(
-        &self,
-        previous: &Self,
-        previous_ts: i64,
-        current_ts: i64,
-    ) -> bool {
-        let current_start = self.start_timestamp.unwrap_or_default();
-        if current_start == 0 || current_start >= current_ts || current_start < previous_ts {
-            return false;
-        }
-        if current_start > previous_ts {
-            return true;
-        }
-
-        let previous_start = previous.start_timestamp.unwrap_or_default();
-        previous_start <= previous_ts && previous_start != 0 && previous_start != previous_ts
-    }
-
     /// Detects a counter reset using start timestamps, hints, and payload values.
     pub fn detect_counter_reset(&self, previous: &Self, previous_ts: i64, current_ts: i64) -> bool {
-        self.detect_start_timestamp_reset(previous, previous_ts, current_ts)
-            || self.detect_reset(previous)
+        is_start_timestamp_reset(
+            previous.start_timestamp.unwrap_or_default(),
+            previous_ts,
+            self.start_timestamp.unwrap_or_default(),
+            current_ts,
+        ) || self.detect_reset(previous)
     }
 
     fn all_buckets(&self) -> Option<Vec<Bucket>> {
-        let mut buckets = self.side_buckets(false)?;
-        buckets.reverse();
-        if self.zero_count != 0.0 {
-            buckets.push(Bucket {
-                lower: -self.zero_threshold,
-                upper: self.zero_threshold,
-                count: self.zero_count,
-                boundary_rule: BoundaryRule::ClosedBoth,
-            });
-        }
-        buckets.extend(self.side_buckets(true)?);
-        Some(buckets)
+        Some(assemble_bucket_sides(
+            self.side_buckets(false)?,
+            self.zero_threshold,
+            self.zero_count,
+            self.side_buckets(true)?,
+        ))
     }
 
     fn side_buckets(&self, positive: bool) -> Option<Vec<Bucket>> {
@@ -615,196 +692,12 @@ impl NativeHistogram {
             (&self.negative_spans, &self.negative_buckets)
         };
 
-        let mut result = Vec::with_capacity(counts.len());
-        for (idx, count) in side_bucket_indices(spans)?.into_iter().zip(counts) {
-            let upper = get_bound(idx, self.schema, &self.custom_values)?;
-            let lower = get_bound(idx.checked_sub(1)?, self.schema, &self.custom_values)?;
-            if positive {
-                result.push(Bucket {
-                    lower,
-                    upper,
-                    count: *count,
-                    boundary_rule: if self.uses_custom_buckets() && idx == 0 {
-                        BoundaryRule::ClosedBoth
-                    } else {
-                        BoundaryRule::OpenLeft
-                    },
-                });
-            } else {
-                result.push(Bucket {
-                    lower: -upper,
-                    upper: -lower,
-                    count: *count,
-                    boundary_rule: BoundaryRule::OpenRight,
-                });
-            }
-        }
-        Some(result)
-    }
-
-    /// Estimates the value at quantile `q`.
-    ///
-    /// Returns negative or positive infinity outside `[0, 1]`, and `NaN` when
-    /// the quantile cannot be estimated.
-    pub fn quantile(&self, q: f64) -> f64 {
-        self.quantile_with_info(q).0
-    }
-
-    /// Estimates the value at quantile `q` and reports the effect of NaN observations.
-    pub fn quantile_with_info(&self, q: f64) -> (f64, Option<NativeHistogramQuantileInfo>) {
-        if q < 0.0 {
-            return (f64::NEG_INFINITY, None);
-        }
-        if q > 1.0 {
-            return (f64::INFINITY, None);
-        }
-        if self.count == 0.0 || q.is_nan() {
-            return (f64::NAN, None);
-        }
-
-        let Some(mut buckets) = self.all_buckets() else {
-            return (f64::NAN, None);
-        };
-        let bucket_total = buckets.iter().map(|bucket| bucket.count).sum::<f64>();
-        let has_nan_observations = self.sum.is_nan() && bucket_total < self.count;
-        let info = has_nan_observations.then_some(NativeHistogramQuantileInfo::NaNSkew);
-        let rank = q * self.count;
-        let mut count = 0.0;
-        for bucket in &mut buckets {
-            if bucket.count == 0.0 {
-                continue;
-            }
-            count += bucket.count;
-            if count < rank {
-                continue;
-            }
-
-            if !self.uses_custom_buckets() && bucket.lower < 0.0 && bucket.upper > 0.0 {
-                if self.negative_buckets.is_empty() && !self.positive_buckets.is_empty() {
-                    bucket.lower = 0.0;
-                } else if self.positive_buckets.is_empty() && !self.negative_buckets.is_empty() {
-                    bucket.upper = 0.0;
-                }
-            } else if self.uses_custom_buckets() {
-                if bucket.lower == f64::NEG_INFINITY {
-                    if bucket.upper <= 0.0 {
-                        return (bucket.upper, info);
-                    }
-                    bucket.lower = 0.0;
-                } else if bucket.upper == f64::INFINITY {
-                    return (bucket.lower, info);
-                }
-            }
-
-            let rank_in_bucket = rank - (count - bucket.count);
-            let fraction = rank_in_bucket / bucket.count;
-            if self.uses_custom_buckets() || (bucket.lower <= 0.0 && bucket.upper >= 0.0) {
-                return (
-                    bucket.lower + (bucket.upper - bucket.lower) * fraction,
-                    info,
-                );
-            }
-
-            let log_lower = bucket.lower.abs().log2();
-            let log_upper = bucket.upper.abs().log2();
-            if bucket.lower > 0.0 {
-                return (
-                    2.0_f64.powf(log_lower + (log_upper - log_lower) * fraction),
-                    info,
-                );
-            }
-            return (
-                -2.0_f64.powf(log_upper + (log_lower - log_upper) * (1.0 - fraction)),
-                info,
-            );
-        }
-
-        let info = if self.sum.is_nan() && count < self.count {
-            Some(if count < rank {
-                NativeHistogramQuantileInfo::NaNResult
-            } else {
-                NativeHistogramQuantileInfo::NaNSkew
-            })
-        } else {
-            None
-        };
-        (f64::NAN, info)
-    }
-
-    /// Estimates the fraction of observations between `lower` and `upper`.
-    pub fn fraction(&self, lower: f64, upper: f64) -> f64 {
-        self.fraction_with_info(lower, upper).0
-    }
-
-    /// Estimates a fraction and reports whether NaN observations were excluded.
-    pub fn fraction_with_info(&self, lower: f64, upper: f64) -> (f64, bool) {
-        if self.count == 0.0 || lower.is_nan() || upper.is_nan() {
-            return (f64::NAN, false);
-        }
-        if lower >= upper {
-            return (0.0, false);
-        }
-
-        let Some(mut buckets) = self.all_buckets() else {
-            return (f64::NAN, false);
-        };
-        let count = if self.sum.is_nan() {
-            buckets.iter().map(|bucket| bucket.count).sum()
-        } else {
-            self.count
-        };
-
-        let mut rank = 0.0;
-        let mut lower_rank = 0.0;
-        let mut upper_rank = 0.0;
-        let mut lower_set = false;
-        let mut upper_set = false;
-
-        for bucket in &mut buckets {
-            let zero_bucket = bucket.lower <= 0.0 && bucket.upper >= 0.0;
-            if zero_bucket {
-                if self.negative_buckets.is_empty() && !self.positive_buckets.is_empty() {
-                    bucket.lower = 0.0;
-                } else if self.positive_buckets.is_empty() && !self.negative_buckets.is_empty() {
-                    bucket.upper = 0.0;
-                }
-            }
-
-            if !lower_set && bucket.lower >= lower {
-                lower_rank = rank;
-                lower_set = true;
-            }
-            if !upper_set && bucket.lower >= upper {
-                upper_rank = rank;
-                upper_set = true;
-            }
-            if lower_set && upper_set {
-                break;
-            }
-            if !lower_set && bucket.lower < lower && bucket.upper > lower {
-                lower_rank = self.interpolate_rank(bucket, rank, lower, zero_bucket);
-                lower_set = true;
-            }
-            if !upper_set && bucket.lower < upper && bucket.upper > upper {
-                upper_rank = self.interpolate_rank(bucket, rank, upper, zero_bucket);
-                upper_set = true;
-            }
-            if lower_set && upper_set {
-                break;
-            }
-            rank += bucket.count;
-        }
-
-        if !lower_set || lower_rank > count {
-            lower_rank = count;
-        }
-        if !upper_set || upper_rank > count {
-            upper_rank = count;
-        }
-
-        (
-            (upper_rank - lower_rank) / self.count,
-            self.sum.is_nan() && count < self.count,
+        build_side_buckets(
+            spans.iter().map(|span| (span.offset, span.length)),
+            counts,
+            self.schema,
+            &self.custom_values,
+            positive,
         )
     }
 
@@ -824,25 +717,6 @@ impl NativeHistogram {
                 })
                 .collect(),
         )
-    }
-
-    fn interpolate_rank(&self, bucket: &Bucket, rank: f64, value: f64, zero_bucket: bool) -> f64 {
-        if self.uses_custom_buckets() || zero_bucket {
-            if bucket.lower == f64::NEG_INFINITY {
-                return bucket.count;
-            }
-            return rank + bucket.count * (value - bucket.lower) / (bucket.upper - bucket.lower);
-        }
-
-        let log_lower = bucket.lower.abs().log2();
-        let log_upper = bucket.upper.abs().log2();
-        let log_value = value.abs().log2();
-        let fraction = if value > 0.0 {
-            (log_value - log_lower) / (log_upper - log_lower)
-        } else {
-            1.0 - ((log_value - log_upper) / (log_lower - log_upper))
-        };
-        rank + bucket.count * fraction
     }
 
     fn bucket_midpoint(&self, bucket: &Bucket) -> f64 {
@@ -896,10 +770,39 @@ impl NativeHistogram {
     }
 }
 
+/// Whether a pair of start timestamps witnesses a counter reset, as Prometheus
+/// `isStartTimestampReset` decides it. A start timestamp of `0` means none was stated.
+pub fn is_start_timestamp_reset(
+    previous_start: i64,
+    previous_ts: i64,
+    current_start: i64,
+    current_ts: i64,
+) -> bool {
+    // An unchanged start never restarted, even when it is later than the previous sample.
+    if previous_start == current_start
+        || current_start == 0
+        || current_start >= current_ts
+        || current_start < previous_ts
+    {
+        return false;
+    }
+    if current_start > previous_ts {
+        return true;
+    }
+
+    // The current start points at the previous sample: a reset for a delta series, but not for
+    // a cumulative one whose start is unknown, which is what an unset or invalid previous start
+    // (later than its own sample) says.
+    previous_start <= previous_ts && previous_start != 0 && previous_start != previous_ts
+}
+
 fn reconcile_exponential(
     left: &NativeHistogram,
     right: &NativeHistogram,
 ) -> Option<(NativeHistogram, NativeHistogram)> {
+    if left.zero_threshold.is_nan() || right.zero_threshold.is_nan() {
+        return None;
+    }
     let schema = left.schema.min(right.schema);
     let mut left = left.copy_to_schema(schema)?;
     let mut right = right.copy_to_schema(schema)?;
@@ -1047,26 +950,84 @@ fn add_reset_hint(left: CounterResetHint, right: CounterResetHint) -> CounterRes
     }
 }
 
-fn side_bucket_indices(spans: &[Span]) -> Option<Vec<i32>> {
+fn assemble_bucket_sides(
+    mut negative: Vec<Bucket>,
+    zero_threshold: f64,
+    zero_count: f64,
+    positive: Vec<Bucket>,
+) -> Vec<Bucket> {
+    negative.reverse();
+    if zero_count != 0.0 {
+        negative.push(Bucket {
+            lower: -zero_threshold,
+            upper: zero_threshold,
+            count: zero_count,
+            boundary_rule: BoundaryRule::ClosedBoth,
+        });
+    }
+    negative.extend(positive);
+    negative
+}
+
+fn build_side_buckets(
+    spans: impl Iterator<Item = (i32, i32)>,
+    counts: &[f64],
+    schema: i32,
+    custom_values: &[f64],
+    positive: bool,
+) -> Option<Vec<Bucket>> {
+    let indices = bucket_indices(spans)?;
+    let mut result = Vec::with_capacity(counts.len());
+    for (idx, count) in indices.into_iter().zip(counts) {
+        let upper = get_bound(idx, schema, custom_values)?;
+        let lower = get_bound(idx.checked_sub(1)?, schema, custom_values)?;
+        result.push(if positive {
+            Bucket {
+                lower,
+                upper,
+                count: *count,
+                boundary_rule: if schema == CUSTOM_BUCKETS_SCHEMA && idx == 0 {
+                    BoundaryRule::ClosedBoth
+                } else {
+                    BoundaryRule::OpenLeft
+                },
+            }
+        } else {
+            Bucket {
+                lower: -upper,
+                upper: -lower,
+                count: *count,
+                boundary_rule: BoundaryRule::OpenRight,
+            }
+        });
+    }
+    Some(result)
+}
+
+fn bucket_indices(spans: impl Iterator<Item = (i32, i32)>) -> Option<Vec<i32>> {
     let mut indices = Vec::new();
     let mut current_index = 0i32;
     let mut first = true;
-    for (span_index, span) in spans.iter().enumerate() {
-        if span_index > 0 && span.offset < 0 {
+    for (span_index, (offset, length)) in spans.enumerate() {
+        if span_index > 0 && offset < 0 {
             return None;
         }
         if first {
-            current_index = span.offset;
+            current_index = offset;
             first = false;
         } else {
-            current_index = current_index.checked_add(span.offset)?;
+            current_index = current_index.checked_add(offset)?;
         }
-        for _ in 0..span.length {
+        for _ in 0..length {
             indices.push(current_index);
             current_index = current_index.checked_add(1)?;
         }
     }
     Some(indices)
+}
+
+fn side_bucket_indices(spans: &[Span]) -> Option<Vec<i32>> {
+    bucket_indices(spans.iter().map(|span| (span.offset, span.length)))
 }
 
 fn span_bucket_len(spans: &[Span]) -> Option<usize> {
@@ -1257,6 +1218,15 @@ pub fn exponential_overflow_bucket_index(schema: i32) -> Option<i32> {
     i32::try_from(last_finite.checked_add(1)?).ok()
 }
 
+/// The bound of bucket `idx`: a custom bound, an infinity sentinel, or `2^(idx / 2^schema)`.
+///
+/// The exponential case computes its bound instead of reading one, while Prometheus reads
+/// `ExponentialBounds`: those entries are not all correctly rounded, because a bound becomes a zero
+/// threshold that is compared exactly, and a computed one would not compare as the sender's did.
+/// So the computed bound here agrees with the table the native histogram kernel uses only to within
+/// an ulp. This function keeps serving the renderers and the estimators of this crate's public
+/// `NativeHistogram` API (`promql_string`, `estimated_stdvar`, the zero-threshold reconciliation
+/// in `add`); the PromQL estimators read the kernel's `bound`.
 fn get_bound(idx: i32, schema: i32, custom_values: &[f64]) -> Option<f64> {
     if schema == CUSTOM_BUCKETS_SCHEMA {
         return match idx {
@@ -1292,7 +1262,9 @@ fn get_bound(idx: i32, schema: i32, custom_values: &[f64]) -> Option<f64> {
 
 /// Returns the Arrow type for a complete native histogram value.
 pub fn native_histogram_arrow_type() -> ArrowDataType {
-    native_histogram_value_type().as_arrow_type()
+    static ARROW_TYPE: Lazy<ArrowDataType> =
+        Lazy::new(|| native_histogram_value_type().as_arrow_type());
+    ARROW_TYPE.clone()
 }
 
 fn struct_child<'a>(array: &'a StructArray, name: &str) -> DfResult<&'a ArrayRef> {
@@ -1353,6 +1325,29 @@ where
     Ok((!values.is_null(row)).then(|| values.value(row)))
 }
 
+fn borrowed_list<'a, T>(
+    list: &'a ListArray,
+    values: &'a PrimitiveArray<T>,
+    row: usize,
+    name: &str,
+) -> DfResult<&'a [T::Native]>
+where
+    T: ArrowPrimitiveType,
+{
+    if list.is_null(row) {
+        return Ok(&[]);
+    }
+    let offsets = list.value_offsets();
+    let start = offsets[row] as usize;
+    let end = offsets[row + 1] as usize;
+    if (start..end).any(|index| values.is_null(index)) {
+        return Err(DataFusionError::Execution(format!(
+            "native histogram list field {name} contains null"
+        )));
+    }
+    Ok(&values.values()[start..end])
+}
+
 fn list_values<T>(array: &StructArray, name: &str, row: usize) -> DfResult<Vec<T::Native>>
 where
     T: ArrowPrimitiveType,
@@ -1386,25 +1381,13 @@ where
 }
 
 fn read_spans(offsets: Vec<i32>, lengths: Vec<i32>, name: &str) -> DfResult<Vec<Span>> {
-    if offsets.len() != lengths.len() {
-        return Err(DataFusionError::Execution(format!(
-            "native histogram {name} span offsets and lengths mismatch: {} vs {}",
-            offsets.len(),
-            lengths.len()
-        )));
-    }
-    offsets
+    encoding::validate_span_columns(name, &offsets, &lengths)
+        .map_err(|error| DataFusionError::Execution(error.to_string()))?;
+    Ok(offsets
         .into_iter()
         .zip(lengths)
-        .map(|(offset, length)| {
-            if length < 0 {
-                return Err(DataFusionError::Execution(format!(
-                    "native histogram {name} span has negative length {length}"
-                )));
-            }
-            Ok(Span { offset, length })
-        })
-        .collect()
+        .map(|(offset, length)| Span { offset, length })
+        .collect())
 }
 
 fn check_span_bucket_count(spans: &[Span], buckets: usize, name: &str) -> DfResult<()> {
@@ -1417,6 +1400,178 @@ fn check_span_bucket_count(spans: &[Span], buckets: usize, name: &str) -> DfResu
         )));
     }
     Ok(())
+}
+
+/// Converts persisted native histograms directly into canonical columnar samples.
+///
+/// Bucket and custom-bound values are borrowed from Arrow until copied by the batch builder.
+pub fn histogram_samples_from_arrow(array: &StructArray) -> DfResult<Samples> {
+    let schema = primitive_child::<Int32Type>(array, SCHEMA_FIELD)?;
+    let threshold = primitive_child::<Float64Type>(array, ZERO_THRESHOLD_FIELD)?;
+    let sum = primitive_child::<Float64Type>(array, SUM_FIELD)?;
+    let hint = primitive_child::<Int32Type>(array, RESET_HINT_FIELD)?;
+    let start = primitive_child::<TimestampMillisecondType>(array, START_TIMESTAMP_FIELD)?;
+    let custom_list = list_child(array, CUSTOM_VALUES_FIELD)?;
+    let custom_values = list_primitive::<Float64Type>(custom_list, CUSTOM_VALUES_FIELD)?;
+    let positive_offsets_list = list_child(array, POSITIVE_SPAN_OFFSETS_FIELD)?;
+    let positive_offsets =
+        list_primitive::<Int32Type>(positive_offsets_list, POSITIVE_SPAN_OFFSETS_FIELD)?;
+    let positive_lengths_list = list_child(array, POSITIVE_SPAN_LENGTHS_FIELD)?;
+    let positive_lengths =
+        list_primitive::<Int32Type>(positive_lengths_list, POSITIVE_SPAN_LENGTHS_FIELD)?;
+    let negative_offsets_list = list_child(array, NEGATIVE_SPAN_OFFSETS_FIELD)?;
+    let negative_offsets =
+        list_primitive::<Int32Type>(negative_offsets_list, NEGATIVE_SPAN_OFFSETS_FIELD)?;
+    let negative_lengths_list = list_child(array, NEGATIVE_SPAN_LENGTHS_FIELD)?;
+    let negative_lengths =
+        list_primitive::<Int32Type>(negative_lengths_list, NEGATIVE_SPAN_LENGTHS_FIELD)?;
+    let count_f = primitive_child::<Float64Type>(array, COUNT_F64_FIELD)?;
+    let zero_f = primitive_child::<Float64Type>(array, ZERO_COUNT_F64_FIELD)?;
+    let positive_f_list = list_child(array, POSITIVE_BUCKETS_F64_FIELD)?;
+    let positive_f = list_primitive::<Float64Type>(positive_f_list, POSITIVE_BUCKETS_F64_FIELD)?;
+    let negative_f_list = list_child(array, NEGATIVE_BUCKETS_F64_FIELD)?;
+    let negative_f = list_primitive::<Float64Type>(negative_f_list, NEGATIVE_BUCKETS_F64_FIELD)?;
+    let count_i = primitive_child::<Int64Type>(array, COUNT_I64_FIELD)?;
+    let zero_i = primitive_child::<Int64Type>(array, ZERO_COUNT_I64_FIELD)?;
+    let positive_i_list = list_child(array, POSITIVE_BUCKETS_I64_FIELD)?;
+    let positive_i = list_primitive::<Int64Type>(positive_i_list, POSITIVE_BUCKETS_I64_FIELD)?;
+    let negative_i_list = list_child(array, NEGATIVE_BUCKETS_I64_FIELD)?;
+    let negative_i = list_primitive::<Int64Type>(negative_i_list, NEGATIVE_BUCKETS_I64_FIELD)?;
+
+    let mut builder = HistogramBatchBuilder::new();
+    let mut indices = Vec::with_capacity(array.len());
+    for row in 0..array.len() {
+        if array.is_null(row) {
+            indices.push(None);
+            continue;
+        }
+        let required = |values: &dyn Array, name: &str| -> DfResult<()> {
+            if values.is_null(row) {
+                Err(DataFusionError::Execution(format!(
+                    "native histogram field {name} is null"
+                )))
+            } else {
+                Ok(())
+            }
+        };
+        required(schema, SCHEMA_FIELD)?;
+        required(threshold, ZERO_THRESHOLD_FIELD)?;
+        required(sum, SUM_FIELD)?;
+        required(hint, RESET_HINT_FIELD)?;
+        let positive_offsets = borrowed_list(
+            positive_offsets_list,
+            positive_offsets,
+            row,
+            POSITIVE_SPAN_OFFSETS_FIELD,
+        )?;
+        let positive_lengths = borrowed_list(
+            positive_lengths_list,
+            positive_lengths,
+            row,
+            POSITIVE_SPAN_LENGTHS_FIELD,
+        )?;
+        let negative_offsets = borrowed_list(
+            negative_offsets_list,
+            negative_offsets,
+            row,
+            NEGATIVE_SPAN_OFFSETS_FIELD,
+        )?;
+        let negative_lengths = borrowed_list(
+            negative_lengths_list,
+            negative_lengths,
+            row,
+            NEGATIVE_SPAN_LENGTHS_FIELD,
+        )?;
+        let custom = borrowed_list(custom_list, custom_values, row, CUSTOM_VALUES_FIELD)?;
+        let (count, zero_count, positive_buckets, negative_buckets) = if !count_f.is_null(row) {
+            (
+                count_f.value(row),
+                if zero_f.is_null(row) {
+                    0.0
+                } else {
+                    zero_f.value(row)
+                },
+                Cow::Borrowed(borrowed_list(
+                    positive_f_list,
+                    positive_f,
+                    row,
+                    POSITIVE_BUCKETS_F64_FIELD,
+                )?),
+                Cow::Borrowed(borrowed_list(
+                    negative_f_list,
+                    negative_f,
+                    row,
+                    NEGATIVE_BUCKETS_F64_FIELD,
+                )?),
+            )
+        } else {
+            required(count_i, COUNT_I64_FIELD)?;
+            let p: Vec<f64> =
+                borrowed_list(positive_i_list, positive_i, row, POSITIVE_BUCKETS_I64_FIELD)?
+                    .iter()
+                    .map(|v| *v as f64)
+                    .collect();
+            let n: Vec<f64> =
+                borrowed_list(negative_i_list, negative_i, row, NEGATIVE_BUCKETS_I64_FIELD)?
+                    .iter()
+                    .map(|v| *v as f64)
+                    .collect();
+            (
+                count_i.value(row) as f64,
+                if zero_i.is_null(row) {
+                    0.0
+                } else {
+                    zero_i.value(row) as f64
+                },
+                Cow::Owned(p),
+                Cow::Owned(n),
+            )
+        };
+        let index = builder
+            .push(HistogramView {
+                schema: schema.value(row),
+                zero_threshold: threshold.value(row),
+                sum: sum.value(row),
+                count,
+                zero_count,
+                reset_hint: hint.value(row).into(),
+                start_timestamp: (!start.is_null(row)).then(|| start.value(row)),
+                custom_values: custom,
+                positive: BucketSideView {
+                    span_offsets: positive_offsets,
+                    span_lengths: positive_lengths,
+                    buckets: positive_buckets.as_ref(),
+                },
+                negative: BucketSideView {
+                    span_offsets: negative_offsets,
+                    span_lengths: negative_lengths,
+                    buckets: negative_buckets.as_ref(),
+                },
+            })
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        indices.push(Some(index));
+    }
+    let batch = builder
+        .finish()
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    Samples::try_from_histogram(UInt32Array::from(indices), batch)
+        .map_err(|e| DataFusionError::External(Box::new(e)))
+}
+
+fn list_primitive<'a, T>(list: &'a ListArray, name: &str) -> DfResult<&'a PrimitiveArray<T>>
+where
+    T: ArrowPrimitiveType,
+{
+    let values = list.values();
+    values
+        .as_any()
+        .downcast_ref::<PrimitiveArray<T>>()
+        .ok_or_else(|| {
+            DataFusionError::Execution(format!(
+                "native histogram list field {name} has invalid value type {}",
+                values.data_type()
+            ))
+        })
 }
 
 /// Decodes one native histogram row into the query-time [`NativeHistogram`] model.
@@ -1677,6 +1832,103 @@ pub fn build_histogram_array(values: &[Option<NativeHistogram>]) -> ArrayRef {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datatypes::series::histogram::HistogramBatch;
+
+    #[test]
+    fn assembles_bucket_sides_in_order_and_preserves_zero_count_semantics() {
+        let bucket = |lower, upper, count, boundary_rule| Bucket {
+            lower,
+            upper,
+            count,
+            boundary_rule,
+        };
+        let negative = vec![
+            bucket(-3.0, -2.0, 1.0, BoundaryRule::OpenRight),
+            bucket(-4.0, -3.0, 2.0, BoundaryRule::OpenRight),
+        ];
+        let positive = vec![bucket(2.0, 3.0, 4.0, BoundaryRule::OpenLeft)];
+
+        for (zero_count, expected) in [
+            (
+                5.0,
+                vec![
+                    bucket(-4.0, -3.0, 2.0, BoundaryRule::OpenRight),
+                    bucket(-3.0, -2.0, 1.0, BoundaryRule::OpenRight),
+                    bucket(-0.5, 0.5, 5.0, BoundaryRule::ClosedBoth),
+                    bucket(2.0, 3.0, 4.0, BoundaryRule::OpenLeft),
+                ],
+            ),
+            (
+                0.0,
+                vec![
+                    bucket(-4.0, -3.0, 2.0, BoundaryRule::OpenRight),
+                    bucket(-3.0, -2.0, 1.0, BoundaryRule::OpenRight),
+                    bucket(2.0, 3.0, 4.0, BoundaryRule::OpenLeft),
+                ],
+            ),
+            (
+                -0.0,
+                vec![
+                    bucket(-4.0, -3.0, 2.0, BoundaryRule::OpenRight),
+                    bucket(-3.0, -2.0, 1.0, BoundaryRule::OpenRight),
+                    bucket(2.0, 3.0, 4.0, BoundaryRule::OpenLeft),
+                ],
+            ),
+        ] {
+            assert_eq!(
+                assemble_bucket_sides(negative.clone(), 0.5, zero_count, positive.clone()),
+                expected
+            );
+        }
+    }
+
+    fn assert_histogram_view_eq(view: &HistogramView<'_>, expected: &NativeHistogram) {
+        assert_eq!(view.schema, expected.schema);
+        assert_eq!(
+            view.zero_threshold.to_bits(),
+            expected.zero_threshold.to_bits()
+        );
+        assert_eq!(view.sum.to_bits(), expected.sum.to_bits());
+        assert_eq!(view.count.to_bits(), expected.count.to_bits());
+        assert_eq!(view.zero_count.to_bits(), expected.zero_count.to_bits());
+        assert_eq!(view.reset_hint, expected.reset_hint);
+        assert_eq!(view.start_timestamp, expected.start_timestamp);
+        assert_eq!(view.custom_values.len(), expected.custom_values.len());
+        for (actual, expected) in view.custom_values.iter().zip(&expected.custom_values) {
+            assert_eq!(actual.to_bits(), expected.to_bits());
+        }
+        for (actual, expected_spans, expected_buckets) in [
+            (
+                &view.positive,
+                &expected.positive_spans,
+                &expected.positive_buckets,
+            ),
+            (
+                &view.negative,
+                &expected.negative_spans,
+                &expected.negative_buckets,
+            ),
+        ] {
+            assert_eq!(
+                actual.span_offsets,
+                expected_spans
+                    .iter()
+                    .map(|span| span.offset)
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                actual.span_lengths,
+                expected_spans
+                    .iter()
+                    .map(|span| span.length)
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(actual.buckets.len(), expected_buckets.len());
+            for (actual, expected) in actual.buckets.iter().zip(expected_buckets) {
+                assert_eq!(actual.to_bits(), expected.to_bits());
+            }
+        }
+    }
 
     fn histogram(positive_spans: Vec<Span>, positive_buckets: Vec<f64>) -> NativeHistogram {
         let count = positive_buckets.iter().sum();
@@ -1694,6 +1946,73 @@ mod tests {
             positive_buckets,
             negative_buckets: Vec::new(),
         }
+    }
+
+    #[test]
+    fn borrowed_view_matches_owned_through_batch_builder() {
+        let mut owned = histogram(
+            vec![Span {
+                offset: 0,
+                length: 2,
+            }],
+            vec![1.0, 2.0],
+        );
+        owned.count = 5.0;
+        owned.zero_threshold = 0.5;
+        owned.zero_count = 1.0;
+        owned.start_timestamp = Some(123456);
+        owned.negative_spans = vec![Span {
+            offset: 0,
+            length: 1,
+        }];
+        owned.negative_buckets = vec![1.0];
+        let mut builder = HistogramBatchBuilder::new();
+        assert_eq!(owned.push_to(&mut builder).unwrap(), 0);
+        let batch = builder.finish().unwrap();
+        let view = batch.view(0).unwrap();
+        assert_eq!(view.reset_hint, owned.reset_hint);
+        assert_eq!(view.start_timestamp, owned.start_timestamp);
+        assert_eq!(view.count.to_bits(), owned.count.to_bits());
+        assert_eq!(view.sum.to_bits(), owned.sum.to_bits());
+    }
+
+    #[test]
+    fn sliced_histogram_view_remains_valid_after_original_owner_drops() {
+        let first = histogram(
+            vec![Span {
+                offset: 0,
+                length: 1,
+            }],
+            vec![2.0],
+        );
+        let mut second = histogram(
+            vec![Span {
+                offset: 1,
+                length: 1,
+            }],
+            vec![4.0],
+        );
+        second.schema = CUSTOM_BUCKETS_SCHEMA;
+        second.custom_values = vec![10.0];
+        second.reset_hint = CounterResetHint::Gauge;
+        second.start_timestamp = Some(789);
+        let expected_bucket = second.positive_buckets[0];
+        let mut builder = HistogramBatchBuilder::new();
+        first.push_to(&mut builder).unwrap();
+        second.push_to(&mut builder).unwrap();
+        let batch = builder.finish().unwrap();
+        let sliced = HistogramBatch::try_from_arrow(batch.as_arrow().slice(1, 1)).unwrap();
+        drop(batch);
+        drop(first);
+        drop(second);
+        let view = sliced.view(0).unwrap();
+        assert_eq!(view.schema, CUSTOM_BUCKETS_SCHEMA);
+        assert_eq!(view.custom_values, &[10.0]);
+        assert_eq!(view.positive.span_offsets, &[1]);
+        assert_eq!(view.positive.span_lengths, &[1]);
+        assert_eq!(view.positive.buckets, &[expected_bucket]);
+        assert_eq!(view.reset_hint, CounterResetHint::Gauge);
+        assert_eq!(view.start_timestamp, Some(789));
     }
 
     #[test]
@@ -1751,6 +2070,231 @@ mod tests {
             spans_from_indices_counts(vec![(i32::MIN, 1.0), (i32::MAX, 2.0)]),
             None
         );
+    }
+
+    #[test]
+    fn direct_arrow_samples_preserve_payload_and_null_rows() {
+        let mut expected = histogram(
+            vec![Span {
+                offset: 0,
+                length: 2,
+            }],
+            vec![1.0, 3.0],
+        );
+        expected.negative_spans = vec![Span {
+            offset: -2,
+            length: 1,
+        }];
+        expected.negative_buckets = vec![7.0];
+        expected.schema = 3;
+        expected.zero_threshold = f64::from_bits(0x3fb9_9999_9999_999a);
+        expected.sum = f64::from_bits(0x7ff8_0000_0000_0042);
+        expected.zero_count = -0.0;
+        expected.custom_values = vec![f64::from_bits(0x3ff0_0000_0000_0001)];
+        expected.positive_spans = vec![
+            Span {
+                offset: 2,
+                length: 1,
+            },
+            Span {
+                offset: 1,
+                length: 1,
+            },
+        ];
+        expected.positive_buckets = vec![1.0, 3.0];
+        expected.reset_hint = CounterResetHint::Unrecognized(42);
+        expected.start_timestamp = Some(1234);
+        let array = build_histogram_array(&[Some(expected.clone()), None]);
+        let array = array.as_any().downcast_ref::<StructArray>().unwrap();
+        let samples = histogram_samples_from_arrow(array).unwrap();
+        assert_eq!(samples.len(), 2);
+        let datatypes::series::samples::SampleRef::Histogram(view) = samples.sample(0) else {
+            panic!("expected histogram sample");
+        };
+        assert_histogram_view_eq(&view, &expected);
+        assert!(matches!(
+            samples.sample(1),
+            datatypes::series::samples::SampleRef::Missing
+        ));
+    }
+
+    #[test]
+    fn direct_arrow_conversion_handles_sliced_parent_and_owns_result() {
+        let mut first = histogram(
+            vec![Span {
+                offset: 3,
+                length: 2,
+            }],
+            vec![8.0, 9.0],
+        );
+        first.custom_values = vec![4.0];
+        first.negative_spans = vec![Span {
+            offset: 1,
+            length: 1,
+        }];
+        first.negative_buckets = vec![6.0];
+        let mut second = histogram(
+            vec![Span {
+                offset: -1,
+                length: 1,
+            }],
+            vec![2.0],
+        );
+        second.negative_spans = vec![Span {
+            offset: 2,
+            length: 1,
+        }];
+        second.negative_buckets = vec![3.0];
+        second.custom_values = vec![0.5];
+        second.start_timestamp = Some(77);
+        second.reset_hint = CounterResetHint::Unrecognized(99);
+        second.zero_count = -0.0;
+        let owner = build_histogram_array(&[Some(first), Some(second.clone())]);
+        let sliced = owner.slice(1, 1);
+        let samples = {
+            let struct_array = sliced.as_any().downcast_ref::<StructArray>().unwrap();
+            histogram_samples_from_arrow(struct_array).unwrap()
+        };
+        drop(sliced);
+        drop(owner);
+        let datatypes::series::samples::SampleRef::Histogram(view) = samples.sample(0) else {
+            panic!("expected histogram sample");
+        };
+        assert_histogram_view_eq(&view, &second);
+    }
+
+    #[test]
+    fn direct_arrow_entrypoint_preserves_empty_and_all_null_rows() {
+        for (values, expected_len) in [(&[][..], 0), (&[None, None][..], 2)] {
+            let array = build_histogram_array(values);
+            let array = array.as_any().downcast_ref::<StructArray>().unwrap();
+            let samples = histogram_samples_from_arrow(array).unwrap();
+            assert_eq!(samples.len(), expected_len);
+            assert!((0..expected_len).all(|index| matches!(
+                samples.sample(index),
+                datatypes::series::samples::SampleRef::Missing
+            )));
+        }
+    }
+
+    #[test]
+    fn direct_arrow_integer_buckets_remain_absolute_and_float_family_wins() {
+        let value = histogram(
+            vec![Span {
+                offset: 0,
+                length: 2,
+            }],
+            vec![1.0, 3.0],
+        );
+        let array = build_histogram_array(&[Some(value)]);
+        let source = array.as_any().downcast_ref::<StructArray>().unwrap();
+        let mut columns = source.columns().to_vec();
+        let index = |name: &str| {
+            source
+                .fields()
+                .iter()
+                .position(|f| f.name() == name)
+                .unwrap()
+        };
+        columns[index(COUNT_F64_FIELD)] = Arc::new(Float64Array::from(vec![None]));
+        columns[index(COUNT_I64_FIELD)] = Arc::new(Int64Array::from(vec![Some(4)]));
+        columns[index(POSITIVE_BUCKETS_I64_FIELD)] =
+            Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>([Some(
+                vec![Some(1), Some(3)],
+            )]));
+        let integer = StructArray::new(source.fields().clone(), columns, None);
+        let samples = histogram_samples_from_arrow(&integer).unwrap();
+        assert!(
+            matches!(samples.sample(0), datatypes::series::samples::SampleRef::Histogram(view)
+            if view.count == 4.0 && view.positive.buckets == [1.0, 3.0])
+        );
+
+        let mut columns = integer.columns().to_vec();
+        columns[index(ZERO_COUNT_I64_FIELD)] = Arc::new(Int64Array::from(vec![None]));
+        columns[index(ZERO_COUNT_F64_FIELD)] = Arc::new(Float64Array::from(vec![None]));
+        columns[index(COUNT_F64_FIELD)] = Arc::new(Float64Array::from(vec![None]));
+        let integer_null_zero = StructArray::new(integer.fields().clone(), columns, None);
+        let samples = histogram_samples_from_arrow(&integer_null_zero).unwrap();
+        assert!(
+            matches!(samples.sample(0), datatypes::series::samples::SampleRef::Histogram(view)
+            if view.count == 4.0 && view.zero_count == 0.0 && view.positive.buckets == [1.0, 3.0])
+        );
+
+        let mut columns = integer.columns().to_vec();
+        columns[index(ZERO_COUNT_F64_FIELD)] = Arc::new(Float64Array::from(vec![None]));
+        columns[index(COUNT_F64_FIELD)] = Arc::new(Float64Array::from(vec![Some(5.0)]));
+        columns[index(POSITIVE_BUCKETS_F64_FIELD)] =
+            Arc::new(ListArray::from_iter_primitive::<Float64Type, _, _>([Some(
+                vec![Some(2.0), Some(4.0)],
+            )]));
+        let both_families = StructArray::new(integer.fields().clone(), columns, None);
+        let samples = histogram_samples_from_arrow(&both_families).unwrap();
+        assert!(
+            matches!(samples.sample(0), datatypes::series::samples::SampleRef::Histogram(view)
+            if view.count == 5.0 && view.zero_count == 0.0 && view.positive.buckets == [2.0, 4.0])
+        );
+    }
+
+    #[test]
+    fn direct_arrow_conversion_rejects_null_required_fields_and_list_items() {
+        let value = histogram(
+            vec![Span {
+                offset: 0,
+                length: 1,
+            }],
+            vec![1.0],
+        );
+        let array = build_histogram_array(&[Some(value)]);
+        let source = array.as_any().downcast_ref::<StructArray>().unwrap();
+        let mut columns = source.columns().to_vec();
+        let schema_idx = source
+            .fields()
+            .iter()
+            .position(|f| f.name() == SCHEMA_FIELD)
+            .unwrap();
+        columns[schema_idx] = Arc::new(Int32Array::from(vec![None]));
+        let malformed_scalar = StructArray::new(source.fields().clone(), columns, None);
+        assert!(histogram_samples_from_arrow(&malformed_scalar).is_err());
+
+        let mut columns = source.columns().to_vec();
+        let buckets_idx = source
+            .fields()
+            .iter()
+            .position(|f| f.name() == POSITIVE_BUCKETS_F64_FIELD)
+            .unwrap();
+        columns[buckets_idx] =
+            Arc::new(ListArray::from_iter_primitive::<Float64Type, _, _>([Some(
+                vec![None],
+            )]));
+        let malformed_item = StructArray::new(source.fields().clone(), columns, None);
+        assert!(histogram_samples_from_arrow(&malformed_item).is_err());
+
+        let mut columns = source.columns().to_vec();
+        let lengths_idx = source
+            .fields()
+            .iter()
+            .position(|f| f.name() == POSITIVE_SPAN_LENGTHS_FIELD)
+            .unwrap();
+        columns[lengths_idx] = Arc::new(ListArray::from_iter_primitive::<Int32Type, _, _>([Some(
+            vec![Some(2)],
+        )]));
+        let malformed_spans = StructArray::new(source.fields().clone(), columns, None);
+        assert!(histogram_samples_from_arrow(&malformed_spans).is_err());
+    }
+
+    #[test]
+    fn datatypes_reset_hints_round_trip_through_native_histogram() {
+        use datatypes::series::histogram::CounterResetHint as DatatypesCounterResetHint;
+
+        let values = [-1, 0, 1, 2, 3, 77, i32::MIN, i32::MAX];
+        for value in values {
+            let datatypes_hint = DatatypesCounterResetHint::from(value);
+            let query_hint: CounterResetHint = datatypes_hint;
+            let mut histogram = histogram(Vec::new(), Vec::new());
+            histogram.reset_hint = query_hint;
+            let datatypes_hint: DatatypesCounterResetHint = histogram.reset_hint;
+            assert_eq!(i32::from(datatypes_hint), value);
+        }
     }
 
     #[test]
@@ -1876,6 +2420,18 @@ mod tests {
         let result = empty.add(&populated).unwrap();
         assert!(result.custom_values.is_empty());
         assert_eq!(result.positive_buckets, vec![2.0]);
+    }
+
+    #[test]
+    fn exponential_arithmetic_rejects_nan_zero_threshold() {
+        for (a, b) in [(f64::NAN, 0.0), (0.0, f64::NAN), (f64::NAN, f64::NAN)] {
+            let mut left = histogram(vec![], vec![]);
+            let mut right = left.clone();
+            left.zero_threshold = a;
+            right.zero_threshold = b;
+            assert!(left.add(&right).is_none());
+            assert!(left.sub(&right).is_none());
+        }
     }
 
     #[test]
@@ -2173,71 +2729,6 @@ mod tests {
                 })
                 .is_nan()
         );
-    }
-
-    #[test]
-    fn fraction_excludes_nan_observations() {
-        let mut histogram = histogram(
-            vec![Span {
-                offset: 0,
-                length: 1,
-            }],
-            vec![8.0],
-        );
-        histogram.count = 10.0;
-        histogram.sum = f64::NAN;
-
-        assert_eq!(
-            histogram.fraction_with_info(f64::NEG_INFINITY, f64::INFINITY),
-            (0.8, true)
-        );
-    }
-
-    #[test]
-    fn quantile_reports_nan_observation_effect() {
-        let mut histogram = histogram(
-            vec![Span {
-                offset: 0,
-                length: 1,
-            }],
-            vec![8.0],
-        );
-        histogram.count = 10.0;
-        histogram.sum = f64::NAN;
-
-        let (skewed, info) = histogram.quantile_with_info(0.5);
-        assert!(skewed.is_finite());
-        assert_eq!(info, Some(NativeHistogramQuantileInfo::NaNSkew));
-
-        let (nan, info) = histogram.quantile_with_info(0.9);
-        assert!(nan.is_nan());
-        assert_eq!(info, Some(NativeHistogramQuantileInfo::NaNResult));
-
-        histogram.count = 8.0;
-        assert_eq!(histogram.quantile_with_info(0.5).1, None);
-
-        histogram.count = 3.0;
-        histogram.positive_spans.clear();
-        histogram.positive_buckets.clear();
-        let (nan, info) = histogram.quantile_with_info(0.0);
-        assert!(nan.is_nan());
-        assert_eq!(info, Some(NativeHistogramQuantileInfo::NaNSkew));
-
-        histogram.schema = CUSTOM_BUCKETS_SCHEMA;
-        histogram.count = 10.0;
-        histogram.positive_spans = vec![Span {
-            offset: 0,
-            length: 1,
-        }];
-        histogram.positive_buckets = vec![8.0];
-        for (bound, offset, expected) in [(-1.0, 0, -1.0), (1.0, 1, 1.0)] {
-            histogram.custom_values = vec![bound];
-            histogram.positive_spans[0].offset = offset;
-            assert_eq!(
-                histogram.quantile_with_info(0.5),
-                (expected, Some(NativeHistogramQuantileInfo::NaNSkew))
-            );
-        }
     }
 
     #[test]

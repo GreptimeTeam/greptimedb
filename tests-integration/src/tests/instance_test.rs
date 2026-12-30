@@ -14,19 +14,22 @@
 
 use std::env;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use client::{DEFAULT_SCHEMA_NAME, OutputData};
-use common_catalog::consts::DEFAULT_CATALOG_NAME;
+use common_catalog::consts::{DEFAULT_CATALOG_NAME, metrics_exemplar_table_name};
 use common_error::ext::{ErrorExt, RetryHint};
 use common_error::status_code::StatusCode;
 use common_query::Output;
 use common_recordbatch::util;
 use common_test_util::recordbatch::check_output_stream;
+use datanode::region_server::RegionServer;
 use datatypes::arrow::array::{
-    ArrayRef, AsArray, StringArray, TimestampMillisecondArray, UInt64Array,
+    Array, ArrayRef, AsArray, StringArray, TimestampMillisecondArray, UInt64Array,
 };
 use frontend::error::Error;
 use frontend::instance::Instance;
+use frontend::service_config::PromqlRollupCacheOptions;
 use operator::error::Error as OperatorError;
 use query::datafusion::QUERY_PARALLELISM_HINT;
 use query::options::QUERY_ENABLE_REMOTE_DYNAMIC_FILTER_PUSHDOWN;
@@ -37,11 +40,322 @@ use servers::query_handler::sql::SqlQueryHandler;
 use session::context::{QueryContext, QueryContextRef};
 
 use crate::tests::test_util::{
-    MockInstance, both_instances_cases, both_instances_cases_with_custom_storages,
+    MockInstance, PromRangeQuery, both_instances_cases, both_instances_cases_with_custom_storages,
     check_unordered_output_stream, create_local_file_test_dir, distributed,
-    distributed_with_multiple_object_stores, find_testing_resource, prepare_path, standalone,
-    standalone_instance_case, standalone_with_multiple_object_stores,
+    distributed_with_multiple_object_stores, find_testing_resource, prepare_path,
+    prometheus_http_app, promql_range_points, rollup_cache_options, standalone,
+    standalone_instance_case, standalone_with_multiple_object_stores, standalone_with_rollup_cache,
+    standalone_with_rollup_cache_options,
 };
+
+const DEFAULT_EXEMPLAR: &str = "greptime_physical_table_metrics_exemplar";
+const SOURCE_EXEMPLAR: &str = "source_physical_metrics_exemplar";
+const CUSTOM_EXEMPLAR: &str = "exemplar_sources_metrics_exemplar";
+
+/// One point per minute from 20 to 65 minutes past the epoch, in milliseconds.
+fn cache_ts_ms() -> Vec<i64> {
+    (20..=65).map(|minute| minute * 60_000).collect()
+}
+
+/// The answer of a cache test's range query: every point reads `default`, except
+/// the points named in `overrides`, which are `(minute, value)`.
+fn cache_answer(default: f64, overrides: &[(i64, f64)]) -> Vec<(i64, f64)> {
+    cache_ts_ms()
+        .into_iter()
+        .map(|ts| {
+            let value = overrides
+                .iter()
+                .find(|(minute, _)| ts == minute * 60_000)
+                .map(|(_, value)| *value)
+                .unwrap_or(default);
+            (ts, value)
+        })
+        .collect()
+}
+
+/// A tail that lands inside the fixed data window: the tail is measured from the
+/// wall clock and the data is in 1970, so a recorded duration would leave every
+/// point cacheable. "From now back to 43:30 past the epoch" puts the cutoff between
+/// the 43rd and the 44th minute.
+fn cache_tail_ending_at_4330() -> Duration {
+    const CUTOFF_MS: u128 = 2_610_000;
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("the test clock is past the epoch")
+        .as_millis();
+    Duration::from_millis(u64::try_from(now_ms - CUTOFF_MS).expect("the test clock is past 1970"))
+}
+
+fn cache_options_with_tail(tail: Duration) -> PromqlRollupCacheOptions {
+    PromqlRollupCacheOptions {
+        tail,
+        ..rollup_cache_options()
+    }
+}
+
+async fn create_cache_table(frontend: &Arc<Instance>, table: &str) {
+    execute_sql(
+        frontend,
+        &format!(
+            "CREATE TABLE {table} (host STRING PRIMARY KEY, ts TIMESTAMP(3) TIME INDEX, val DOUBLE)"
+        ),
+    )
+    .await;
+    let rows = cache_ts_ms()
+        .into_iter()
+        .map(|ts| format!("('a', {ts}, 1.0)"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    execute_sql(
+        frontend,
+        &format!("INSERT INTO {table} (host, ts, val) VALUES {rows}"),
+    )
+    .await;
+}
+
+async fn write_cache_point(frontend: &Arc<Instance>, table: &str, minute: i64, value: f64) {
+    execute_sql(
+        frontend,
+        &format!(
+            "INSERT INTO {table} (host, ts, val) VALUES ('a', {}, {value})",
+            minute * 60_000
+        ),
+    )
+    .await;
+}
+
+async fn stored_cache_point(frontend: &Arc<Instance>, table: &str, minute: i64) -> String {
+    let output = execute_sql(
+        frontend,
+        &format!("SELECT val FROM {table} WHERE ts = {}", minute * 60_000),
+    )
+    .await;
+    output.data.pretty_print().await
+}
+
+/// The range a cache test queries: every point from 20 to 65 minutes, folding one
+/// minute of lookback each.
+fn cache_range_query(query: &str) -> PromRangeQuery<'_> {
+    PromRangeQuery::new(query, "1200", "3900", "60", "60")
+}
+
+/// A repeated range is served from memory, except the part inside the tail: the 20..43
+/// minute points are one stored span, and 44..65 are the tail.
+///
+/// A row written after the fill separates the two paths: the tail re-reads storage
+/// and reports it, the stored span keeps answering what it read until it reaches the ttl.
+#[tokio::test]
+async fn test_rollup_cache_ttl_hit_and_tail_bypass() {
+    let instance =
+        standalone_with_rollup_cache_options(cache_options_with_tail(cache_tail_ending_at_4330()))
+            .await;
+    let frontend = instance.frontend();
+    create_cache_table(&frontend, "cache_hit").await;
+    let cache = frontend
+        .promql_rollup_cache()
+        .expect("the test instance installs the cache")
+        .clone();
+    let app = prometheus_http_app(&frontend);
+    let query = cache_range_query("sum(cache_hit)");
+
+    let cold = promql_range_points(&app, &query).await;
+    assert_eq!(cache_answer(1.0, &[]), cold, "one point per minute");
+    assert_eq!(0, cache.hit_count(), "a cold request serves nothing");
+    assert_eq!(
+        1,
+        cache.entry_count(),
+        "the request filled the one span before the tail"
+    );
+
+    // The same range again: the stored span is served from memory and the 44..65 minute
+    // tail is executed.
+    let warm = promql_range_points(&app, &query).await;
+    assert_eq!(cache_answer(1.0, &[]), warm);
+    assert_eq!(1, cache.hit_count(), "the repeat hit the one span");
+    assert_eq!(1, cache.entry_count(), "a hit stores nothing new");
+
+    // Two rows move: one inside the stored span, one inside the tail.
+    write_cache_point(&frontend, "cache_hit", 30, 2.5).await;
+    write_cache_point(&frontend, "cache_hit", 44, 2.5).await;
+    assert!(
+        stored_cache_point(&frontend, "cache_hit", 30)
+            .await
+            .contains("2.5"),
+        "the write reached storage"
+    );
+
+    let after_write = promql_range_points(&app, &query).await;
+    assert_eq!(
+        cache_answer(1.0, &[(44, 2.5)]),
+        after_write,
+        "the tail re-read storage, the stored span answered what it read"
+    );
+    assert_eq!(2, cache.hit_count(), "the second repeat hit the span again");
+    assert_eq!(1, cache.entry_count(), "the tail filled nothing");
+}
+
+/// The internal reset drops every entry, so the next request reads storage again;
+/// `nocache=1` reads storage without touching the cache, which the request after it
+/// shows by still answering from the entry the reset's request filled.
+#[tokio::test]
+async fn test_rollup_cache_reset_and_nocache() {
+    let instance = standalone_with_rollup_cache().await;
+    let frontend = instance.frontend();
+    create_cache_table(&frontend, "cache_reset").await;
+    let cache = frontend
+        .promql_rollup_cache()
+        .expect("the test instance installs the cache")
+        .clone();
+    let app = prometheus_http_app(&frontend);
+    let query = cache_range_query("sum(cache_reset)");
+
+    // Every point is older than the wall-clock tail, so one span covers the whole range
+    // and the cold request fills it.
+    let spans = 1;
+    let cold = promql_range_points(&app, &query).await;
+    assert_eq!(cache_answer(1.0, &[]), cold, "one point per minute");
+    assert_eq!(0, cache.hit_count(), "a cold request serves nothing");
+    assert_eq!(spans, cache.entry_count(), "and fills the span it read");
+
+    let warm = promql_range_points(&app, &query).await;
+    assert_eq!(cache_answer(1.0, &[]), warm);
+    assert_eq!(
+        spans,
+        cache.hit_count(),
+        "the repeat is served from the span"
+    );
+    assert_eq!(spans, cache.entry_count(), "a hit stores nothing new");
+
+    // Move a row of the stored span, so a request that reads storage can be told
+    // apart from one that answers from memory.
+    write_cache_point(&frontend, "cache_reset", 30, 2.5).await;
+
+    frontend.clear_promql_rollup_cache();
+    assert_eq!(0, cache.entry_count(), "the reset drops every entry");
+    let refilled = promql_range_points(&app, &query).await;
+    assert_eq!(
+        cache_answer(1.0, &[(30, 2.5)]),
+        refilled,
+        "the request after the reset reports what storage holds now"
+    );
+    assert_eq!(
+        spans,
+        cache.hit_count(),
+        "that request served nothing from memory"
+    );
+    assert_eq!(spans, cache.entry_count(), "and filled the span again");
+
+    write_cache_point(&frontend, "cache_reset", 30, 3.5).await;
+    let bypassed =
+        promql_range_points(&app, &cache_range_query("sum(cache_reset)").without_cache()).await;
+    assert_eq!(
+        cache_answer(1.0, &[(30, 3.5)]),
+        bypassed,
+        "nocache=1 reads storage instead of the entry"
+    );
+    assert_eq!(spans, cache.hit_count(), "nocache=1 hit no span");
+    assert_eq!(spans, cache.entry_count(), "and left the span in place");
+
+    let served = promql_range_points(&app, &query).await;
+    assert_eq!(
+        cache_answer(1.0, &[(30, 2.5)]),
+        served,
+        "the entry outlived the bypassing request"
+    );
+    assert_eq!(
+        2 * spans,
+        cache.hit_count(),
+        "the request after it hit the span again"
+    );
+}
+
+#[apply(both_instances_cases)]
+async fn test_sparse_primary_key_schema_validation(instance: Arc<dyn MockInstance>) {
+    let instance = instance.frontend();
+    for columns in [
+        "host STRING PRIMARY KEY, ts TIMESTAMP TIME INDEX, val DOUBLE",
+        "host BIGINT PRIMARY KEY, ts TIMESTAMP TIME INDEX, val DOUBLE",
+        "ts TIMESTAMP TIME INDEX, val DOUBLE",
+        "__table_id INT UNSIGNED NOT NULL, __tsid BIGINT UNSIGNED NOT NULL, ts TIMESTAMP TIME INDEX, PRIMARY KEY (__tsid, __table_id)",
+    ] {
+        let error = try_execute_sql(
+            &instance,
+            &format!("CREATE TABLE sparse_tags ({columns}) WITH ('primary_key_encoding'='sparse')"),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error
+                .output_msg()
+                .contains("sparse primary keys must start with (__table_id, __tsid)"),
+            "{error:?}"
+        );
+    }
+
+    // Reusing the name verifies that rejected creation did not persist the invalid schema.
+    execute_sql(
+        &instance,
+        "CREATE TABLE sparse_tags (host STRING PRIMARY KEY, ts TIMESTAMP TIME INDEX, val DOUBLE)",
+    )
+    .await;
+    execute_sql(&instance, "INSERT INTO sparse_tags VALUES ('a', 1000, 2.0)").await;
+    let output = execute_sql(&instance, "SELECT COUNT(*) FROM sparse_tags").await;
+    assert_eq!(
+        output.data.pretty_print().await,
+        "+----------+\n| count(*) |\n+----------+\n| 1        |\n+----------+"
+    );
+}
+
+#[apply(both_instances_cases)]
+async fn test_sparse_physical_metric_table_rejects_ordinary_insert(
+    instance: Arc<dyn MockInstance>,
+) {
+    let instance = instance.frontend();
+    execute_sql(
+        &instance,
+        "CREATE TABLE sparse_physical (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING PRIMARY KEY) \
+         ENGINE = metric WITH ('physical_metric_table' = '', 'primary_key_encoding' = 'sparse')",
+    )
+    .await;
+
+    let error = try_execute_sql(
+        &instance,
+        "INSERT INTO sparse_physical (ts, val, host) VALUES (1000, 1.0, 'a')",
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.status_code(), StatusCode::Unsupported);
+    assert!(
+        error
+            .output_msg()
+            .contains("Write request to physical region is forbidden"),
+        "{error:?}"
+    );
+}
+
+#[apply(both_instances_cases)]
+async fn test_sparse_reserved_key_round_trip(instance: Arc<dyn MockInstance>) {
+    let instance = instance.frontend();
+    execute_sql(
+        &instance,
+        "CREATE TABLE sparse_reserved (__table_id INT UNSIGNED NOT NULL, __tsid BIGINT UNSIGNED NOT NULL, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (__table_id, __tsid)) WITH ('primary_key_encoding'='sparse')",
+    )
+    .await;
+    execute_sql(
+        &instance,
+        "INSERT INTO sparse_reserved VALUES (1, 2, 1000, 3.0)",
+    )
+    .await;
+    let output = execute_sql(
+        &instance,
+        "SELECT __table_id, __tsid, val FROM sparse_reserved",
+    )
+    .await;
+    assert_eq!(
+        output.data.pretty_print().await,
+        "+------------+--------+-----+\n| __table_id | __tsid | val |\n+------------+--------+-----+\n| 1          | 2      | 3.0 |\n+------------+--------+-----+"
+    );
+}
 
 #[apply(both_instances_cases)]
 async fn test_create_database_and_insert_query(instance: Arc<dyn MockInstance>) {
@@ -949,6 +1263,174 @@ ORDER BY t.key_id"#;
     );
 }
 
+/// Sorting by `CAST(ts AS TIMESTAMP(0))` must not be optimized as if it were sorting by the
+/// (millisecond) time index column.
+///
+/// The windowed sort rule still recognizes the cast as the time index column, but the working
+/// ranges it derives from the region scan's `PartitionRange`s stay in the unit of the table's time
+/// index (millisecond here). `PartSortExec` projects those ranges onto the unit of the sort column
+/// while `WindowedSortExec` does not, so sorted runs (second) are checked against working ranges
+/// (millisecond) and the range invariant trips with
+/// "Current batch have data on the left side of working range, something is very wrong".
+///
+/// The two rows are 1000 seconds apart, so casting the millisecond time index to second precision
+/// truncates sub-second parts and collapses the first row onto second 0, which is before the start
+/// of the region's time range.
+///
+/// `to_timestamp_seconds(ts)` casts the time index to second precision *inside* the function, so it
+/// has to be rejected exactly like the cast in the plan; the cast is just not visible as a
+/// `CastExpr`. `to_timestamp_millis(ts)` keeps the values of the millisecond time index and is used
+/// as the value-preserving control.
+#[apply(standalone_instance_case)]
+async fn test_windowed_sort_sort_column_cast_time_unit_mismatch(instance: Arc<dyn MockInstance>) {
+    let frontend = instance.frontend();
+
+    execute_sql(
+        &frontend,
+        r#"CREATE TABLE f05_mito_wc (
+            ts TIMESTAMP(3) TIME INDEX,
+            host STRING PRIMARY KEY,
+            val DOUBLE
+        ) ENGINE = mito"#,
+    )
+    .await;
+
+    // The metric engine flavor only creates its physical table explicitly; rows are written to and
+    // read from the logical table built on it.
+    execute_sql(
+        &frontend,
+        r#"CREATE TABLE f05_metric_phy (
+            ts TIMESTAMP(3) TIME INDEX,
+            host STRING PRIMARY KEY,
+            val DOUBLE
+        ) ENGINE = metric WITH ('physical_metric_table' = '')"#,
+    )
+    .await;
+    execute_sql(
+        &frontend,
+        r#"CREATE TABLE f05_metric_wc (
+            ts TIMESTAMP(3) TIME INDEX,
+            host STRING PRIMARY KEY,
+            val DOUBLE
+        ) ENGINE = metric WITH ('on_physical_table' = 'f05_metric_phy')"#,
+    )
+    .await;
+
+    let rows_by_time_index = r#"+-------------------------+------+
+| ts                      | host |
++-------------------------+------+
+| 1970-01-01T00:00:00.001 | a    |
+| 1970-01-01T00:16:40.001 | b    |
++-------------------------+------+"#;
+    let rows_by_cast = r#"+---------------------+------+
+| t                   | host |
++---------------------+------+
+| 1970-01-01T00:00:00 | a    |
+| 1970-01-01T00:16:40 | b    |
++---------------------+------+"#;
+    // `ORDER BY t DESC` returns the same rows in the opposite order; without distinct cast values
+    // the two rows tie and this expectation would be vacuous. `rows_by_cast` is an ascending
+    // fixture, so the descending query needs its own.
+    let rows_by_cast_desc = r#"+---------------------+------+
+| t                   | host |
++---------------------+------+
+| 1970-01-01T00:16:40 | b    |
+| 1970-01-01T00:00:00 | a    |
++---------------------+------+"#;
+
+    // `to_timestamp_seconds` casts the millisecond time index to second precision inside the
+    // function, so it returns the same rows as the direct cast above (the function is registered
+    // without a session time zone, so its result stays a naive timestamp).
+    let rows_by_seconds_wrapper = rows_by_cast;
+    let rows_by_seconds_wrapper_desc = rows_by_cast_desc;
+    // `to_timestamp_millis` keeps the values of the millisecond time index, so the control below
+    // returns the same rows as sorting by the time index itself, only under the `t` alias.
+    let rows_by_millis_wrapper = r#"+-------------------------+------+
+| t                       | host |
++-------------------------+------+
+| 1970-01-01T00:00:00.001 | a    |
+| 1970-01-01T00:16:40.001 | b    |
++-------------------------+------+"#;
+
+    for table in ["f05_mito_wc", "f05_metric_wc"] {
+        let output = execute_sql(
+            &frontend,
+            &format!("INSERT INTO {table} (ts, host, val) VALUES (1, 'a', 1), (1000001, 'b', 2)"),
+        )
+        .await
+        .data;
+        assert!(matches!(output, OutputData::AffectedRows(2)), "{table}");
+
+        // Controls: sorting by the time index itself, applying a fetch, or sorting by the cast
+        // together with another column all keep working.
+        let output = execute_sql(
+            &frontend,
+            &format!("SELECT ts, host FROM {table} ORDER BY ts"),
+        )
+        .await
+        .data;
+        check_output_stream(output, rows_by_time_index).await;
+
+        let output = execute_sql(
+            &frontend,
+            &format!("SELECT to_timestamp_millis(ts) AS t, host FROM {table} ORDER BY t"),
+        )
+        .await
+        .data;
+        check_output_stream(output, rows_by_millis_wrapper).await;
+
+        let output = execute_sql(
+            &frontend,
+            &format!("SELECT CAST(ts AS TIMESTAMP(0)) AS t, host FROM {table} ORDER BY t LIMIT 10"),
+        )
+        .await
+        .data;
+        check_output_stream(output, rows_by_cast).await;
+
+        let output = execute_sql(
+            &frontend,
+            &format!("SELECT CAST(ts AS TIMESTAMP(0)) AS t, host FROM {table} ORDER BY t, host"),
+        )
+        .await
+        .data;
+        check_output_stream(output, rows_by_cast).await;
+    }
+
+    // Ordering by the cast or a function wrapper that casts inside the function returns the same
+    // rows as the controls above.
+    for table in ["f05_mito_wc", "f05_metric_wc"] {
+        for parallelism in [1, 4] {
+            for (sql, expected) in [
+                (
+                    format!("SELECT CAST(ts AS TIMESTAMP(0)) AS t, host FROM {table} ORDER BY t"),
+                    rows_by_cast,
+                ),
+                (
+                    format!(
+                        "SELECT CAST(ts AS TIMESTAMP(0)) AS t, host FROM {table} ORDER BY t DESC"
+                    ),
+                    rows_by_cast_desc,
+                ),
+                (
+                    format!("SELECT to_timestamp_seconds(ts) AS t, host FROM {table} ORDER BY t"),
+                    rows_by_seconds_wrapper,
+                ),
+                (
+                    format!(
+                        "SELECT to_timestamp_seconds(ts) AS t, host FROM {table} ORDER BY t DESC"
+                    ),
+                    rows_by_seconds_wrapper_desc,
+                ),
+            ] {
+                let output = execute_sql_with_query_parallelism(&frontend, &sql, parallelism)
+                    .await
+                    .data;
+                check_output_stream(output, expected).await;
+            }
+        }
+    }
+}
+
 #[apply(both_instances_cases)]
 async fn test_show_create_table(instance: Arc<dyn MockInstance>) {
     let frontend = instance.frontend();
@@ -989,10 +1471,10 @@ PARTITION ON COLUMNS (n) (
 |       |   PRIMARY KEY ("n")                 |
 |       | )                                   |
 |       | PARTITION ON COLUMNS ("n") (        |
-|       |   n < 1,                            |
-|       |   n >= 1 AND n < 10,                |
-|       |   n >= 10 AND n < 100,              |
-|       |   n >= 100                          |
+|       |   "n" < 1,                          |
+|       |   "n" >= 1 AND "n" < 10,            |
+|       |   "n" >= 10 AND "n" < 100,          |
+|       |   "n" >= 100                        |
 |       | )                                   |
 |       | ENGINE=mito                         |
 |       |                                     |
@@ -1227,144 +1709,12 @@ async fn assert_query_result(instance: &Arc<Instance>, sql: &str, ts: i64, host:
     match query_output {
         OutputData::Stream(s) => {
             let batches = util::collect(s).await.unwrap();
-            // let columns = batches[0].df_recordbatch.columns();
             assert_eq!(2, batches[0].num_columns());
             let expected = vec![
                 Arc::new(StringArray::from_iter_values(vec![host])) as ArrayRef,
                 Arc::new(TimestampMillisecondArray::from_iter_values(vec![ts])) as ArrayRef,
             ];
             assert_eq!(batches[0].columns(), &expected);
-        }
-        _ => unreachable!(),
-    }
-}
-
-#[apply(both_instances_cases)]
-async fn test_execute_insert(instance: Arc<dyn MockInstance>) {
-    let instance = instance.frontend();
-
-    // create table
-    assert!(matches!(
-        execute_sql(
-            &instance,
-            "create table demo(host string, cpu double, memory double, ts timestamp time index);",
-        )
-        .await
-        .data,
-        OutputData::AffectedRows(0)
-    ));
-
-    let output = execute_sql(
-        &instance,
-        r#"insert into demo(host, cpu, memory, ts) values
-                           ('host1', 66.6, 1024, 1655276557000),
-                           ('host2', 88.8,  333.3, 1655276558000)
-                           "#,
-    )
-    .await
-    .data;
-    assert!(matches!(output, OutputData::AffectedRows(2)));
-}
-
-#[apply(both_instances_cases)]
-async fn test_execute_insert_by_select(instance: Arc<dyn MockInstance>) {
-    let instance = instance.frontend();
-
-    // create table
-    assert!(matches!(
-        execute_sql(
-            &instance,
-            "create table demo1(host string, cpu double, memory double, ts timestamp time index);",
-        )
-        .await
-        .data,
-        OutputData::AffectedRows(0)
-    ));
-    assert!(matches!(
-        execute_sql(
-            &instance,
-            "create table demo2(host string, cpu double, memory double, ts timestamp time index);",
-        )
-        .await
-        .data,
-        OutputData::AffectedRows(0)
-    ));
-
-    let output = execute_sql(
-        &instance,
-        r#"insert into demo1(host, cpu, memory, ts) values
-                           ('host1', 66.6, 1024, 1655276557000),
-                           ('host2', 88.8,  333.3, 1655276558000)
-                           "#,
-    )
-    .await
-    .data;
-    assert!(matches!(output, OutputData::AffectedRows(2)));
-
-    let err = try_execute_sql(&instance, "insert into demo2(host) select * from demo1")
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        unwrap_frontend_error(&err),
-        Error::TableOperation {
-            source: OperatorError::PlanStatement { .. },
-            ..
-        }
-    ));
-
-    let err = try_execute_sql(&instance, "insert into demo2 select cpu,memory from demo1")
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        unwrap_frontend_error(&err),
-        Error::TableOperation {
-            source: OperatorError::PlanStatement { .. },
-            ..
-        }
-    ));
-    assert!(matches!(
-        try_execute_sql(&instance, "insert into demo2(ts) select memory from demo1")
-            .await
-            .unwrap()
-            .data,
-        OutputData::AffectedRows(2),
-    ));
-
-    let output = execute_sql(&instance, "insert into demo2 select * from demo1")
-        .await
-        .data;
-    assert!(matches!(output, OutputData::AffectedRows(2)));
-
-    let output = execute_sql(&instance, "select * from demo2 order by ts")
-        .await
-        .data;
-    let expected = "\
-+-------+------+--------+-------------------------+
-| host  | cpu  | memory | ts                      |
-+-------+------+--------+-------------------------+
-|       |      |        | 1970-01-01T00:00:00.333 |
-|       |      |        | 1970-01-01T00:00:01.024 |
-| host1 | 66.6 | 1024.0 | 2022-06-15T07:02:37     |
-| host2 | 88.8 | 333.3  | 2022-06-15T07:02:38     |
-+-------+------+--------+-------------------------+";
-    check_output_stream(output, expected).await;
-}
-
-#[apply(both_instances_cases)]
-async fn test_execute_query(instance: Arc<dyn MockInstance>) {
-    let instance = instance.frontend();
-
-    let output = execute_sql(&instance, "select sum(number) from numbers limit 20")
-        .await
-        .data;
-    match output {
-        OutputData::Stream(recordbatch) => {
-            let numbers = util::collect(recordbatch).await.unwrap();
-            assert_eq!(1, numbers[0].num_columns());
-            assert_eq!(numbers[0].column(0).len(), 1);
-
-            let expected = Arc::new(UInt64Array::from_iter_values(vec![4950_u64])) as ArrayRef;
-            assert_eq!(numbers[0].column(0), &expected);
         }
         _ => unreachable!(),
     }
@@ -1457,26 +1807,6 @@ async fn test_execute_show_databases_tables(instance: Arc<dyn MockInstance>) {
 +------------------+\
 ";
     check_unordered_output_stream(output, expected).await;
-}
-
-#[apply(both_instances_cases)]
-async fn test_execute_create(instance: Arc<dyn MockInstance>) {
-    let instance = instance.frontend();
-
-    let output = execute_sql(
-        &instance,
-        r#"create table test_table(
-                            host string,
-                            ts timestamp,
-                            cpu double default 0,
-                            memory double,
-                            TIME INDEX (ts),
-                            PRIMARY KEY(host)
-                        ) engine=mito;"#,
-    )
-    .await
-    .data;
-    assert!(matches!(output, OutputData::AffectedRows(0)));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1644,16 +1974,24 @@ async fn test_execute_external_create_with_invalid_ts(instance: Arc<dyn MockInst
     ));
 }
 
+/// The parquet and CSV fixtures hold the same rows, so both infer the same schema.
 #[apply(standalone_instance_case)]
-async fn test_execute_query_external_table_parquet(instance: Arc<dyn MockInstance>) {
+async fn test_execute_query_external_table_parquet_csv(
+    instance: Arc<dyn MockInstance>,
+    #[values(
+        ("parquet", "/tests/data/parquet/various_type.parquet"),
+        ("csv", "/tests/data/csv/various_type.csv")
+    )]
+    source: (&str, &str),
+) {
     unsafe {
         std::env::set_var("TZ", "UTC");
     }
 
     let instance = instance.frontend();
-    let format = "parquet";
-    let location = find_testing_resource("/tests/data/parquet/various_type.parquet");
-    let table_name = "various_type_parquet";
+    let (format, path) = source;
+    let location = find_testing_resource(path);
+    let table_name = format!("various_type_{format}");
 
     let output = execute_sql(
         &instance,
@@ -1859,61 +2197,6 @@ async fn test_execute_query_external_table_orc_with_schema(instance: Arc<dyn Moc
 | 4.0 | true  | ccc |         | 2023-02-01T00:00:00     |
 | 5.0 | false | ddd |         | 2023-03-01T00:00:00     |
 +-----+-------+-----+---------+-------------------------+";
-    check_output_stream(output, expect).await;
-}
-
-#[apply(standalone_instance_case)]
-async fn test_execute_query_external_table_csv(instance: Arc<dyn MockInstance>) {
-    unsafe {
-        std::env::set_var("TZ", "UTC");
-    }
-
-    let instance = instance.frontend();
-    let format = "csv";
-    let location = find_testing_resource("/tests/data/csv/various_type.csv");
-    let table_name = "various_type_csv";
-
-    let output = execute_sql(
-        &instance,
-        &format!(
-            r#"create external table {table_name} with (location='{location}', format='{format}');"#,
-        ),
-    )
-    .await.data;
-    assert!(matches!(output, OutputData::AffectedRows(0)));
-
-    let output = execute_sql(&instance, &format!("desc table {table_name};"))
-        .await
-        .data;
-    let expect = "\
-+--------------------+----------------------+-----+------+--------------------------+---------------+
-| Column             | Type                 | Key | Null | Default                  | Semantic Type |
-+--------------------+----------------------+-----+------+--------------------------+---------------+
-| c_int              | Int64                |     | YES  |                          | FIELD         |
-| c_float            | Float64              |     | YES  |                          | FIELD         |
-| c_string           | Float64              |     | YES  |                          | FIELD         |
-| c_bool             | Boolean              |     | YES  |                          | FIELD         |
-| c_date             | Date                 |     | YES  |                          | FIELD         |
-| c_datetime         | TimestampSecond      |     | YES  |                          | FIELD         |
-| greptime_timestamp | TimestampMillisecond | PRI | NO   | 1970-01-01 00:00:00+0000 | TIMESTAMP     |
-+--------------------+----------------------+-----+------+--------------------------+---------------+";
-    check_output_stream(output, expect).await;
-
-    let output = execute_sql(&instance, &format!("select * from {table_name};"))
-        .await
-        .data;
-    let expect = "\
-+-------+-----------+----------+--------+------------+---------------------+---------------------+
-| c_int | c_float   | c_string | c_bool | c_date     | c_datetime          | greptime_timestamp  |
-+-------+-----------+----------+--------+------------+---------------------+---------------------+
-| 1     | 1.1       | 1.11     | true   | 1970-01-01 | 1970-01-01T00:00:00 | 1970-01-01T00:00:00 |
-| 2     | 2.2       | 2.22     | true   | 2020-11-08 | 2020-11-08T01:00:00 | 1970-01-01T00:00:00 |
-| 3     |           | 3.33     | true   | 1969-12-31 | 1969-11-08T02:00:00 | 1970-01-01T00:00:00 |
-| 4     | 4.4       |          | false  |            |                     | 1970-01-01T00:00:00 |
-| 5     | 6.6       |          | false  | 1990-01-01 | 1990-01-01T03:00:00 | 1970-01-01T00:00:00 |
-| 4     | 4000000.0 |          | false  |            |                     | 1970-01-01T00:00:00 |
-| 4     | 4e-6      |          | false  |            |                     | 1970-01-01T00:00:00 |
-+-------+-----------+----------+--------+------------+---------------------+---------------------+";
     check_output_stream(output, expect).await;
 }
 
@@ -2221,6 +2504,87 @@ async fn test_execute_copy_from_csv_strict_headers(instance: Arc<dyn MockInstanc
             && missing_columns.is_empty()
             && duplicate_columns == &vec!["host_id".to_string()]
     ));
+}
+
+#[apply(standalone_instance_case)]
+async fn test_execute_copy_from_csv_header_matching_no_column(instance: Arc<dyn MockInstance>) {
+    let instance = instance.frontend();
+    let tmp_dir =
+        create_local_file_test_dir("test_execute_copy_from_csv_header_matching_no_column");
+    let data_as_header_path = tmp_dir.path().join("data_as_header.csv");
+    let header_only_path = tmp_dir.path().join("header_only.csv");
+    let extra_column_path = tmp_dir.path().join("extra_column.csv");
+    let data_as_header_location = prepare_path(data_as_header_path.to_str().unwrap());
+    let header_only_location = prepare_path(header_only_path.to_str().unwrap());
+    let extra_column_location = prepare_path(extra_column_path.to_str().unwrap());
+    std::fs::write(&data_as_header_path, "1\n").unwrap();
+    std::fs::write(&header_only_path, "ts\n").unwrap();
+    std::fs::write(
+        &extra_column_path,
+        "ts,extra\n2024-01-01T00:00:00,ignored\n",
+    )
+    .unwrap();
+
+    let output = execute_sql(
+        &instance,
+        "CREATE TABLE csv_header_match(ts TIMESTAMP TIME INDEX);",
+    )
+    .await
+    .data;
+    assert!(matches!(output, OutputData::AffectedRows(0)));
+
+    // The only row is read as a header that names no column of the table.
+    let err = try_execute_sql(
+        &instance,
+        &format!(
+            "COPY csv_header_match FROM '{}' WITH (FORMAT='csv');",
+            data_as_header_location
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        unwrap_frontend_error(&err),
+        Error::TableOperation {
+            source: OperatorError::CsvHeaderNoMatchingColumns { header_columns, .. },
+            ..
+        } if header_columns == &vec!["1".to_string()]
+    ));
+
+    // A valid header with no data rows still imports nothing without an error.
+    let output = execute_sql(
+        &instance,
+        &format!(
+            "COPY csv_header_match FROM '{}' WITH (FORMAT='csv');",
+            header_only_location
+        ),
+    )
+    .await
+    .data;
+    assert!(matches!(output, OutputData::AffectedRows(0)));
+
+    // A header column the table doesn't have is still ignored.
+    let output = execute_sql(
+        &instance,
+        &format!(
+            "COPY csv_header_match FROM '{}' WITH (FORMAT='csv');",
+            extra_column_location
+        ),
+    )
+    .await
+    .data;
+    assert!(matches!(output, OutputData::AffectedRows(1)));
+
+    let output = execute_sql(&instance, "SELECT * FROM csv_header_match;")
+        .await
+        .data;
+    let expect = "\
++---------------------+
+| ts                  |
++---------------------+
+| 2024-01-01T00:00:00 |
++---------------------+";
+    check_output_stream(output, expect).await;
 }
 
 #[apply(standalone_instance_case)]
@@ -2889,334 +3253,60 @@ async fn test_delete(instance: Arc<dyn MockInstance>) {
 
 #[apply(both_instances_cases)]
 async fn test_execute_copy_from_s3(instance: Arc<dyn MockInstance>) {
-    common_telemetry::init_default_ut_logging();
     if let Ok(bucket) = env::var("GT_S3_BUCKET")
         && !bucket.is_empty()
     {
-        let instance = instance.frontend();
-
-        // setups
-        assert!(matches!(execute_sql(
-                &instance,
-                "create table demo(host string, cpu double, memory double, ts timestamp time index);",
-            )
-            .await.data, OutputData::AffectedRows(0)));
-
-        let output = execute_sql(
-            &instance,
-            r#"insert into demo(host, cpu, memory, ts) values
-                            ('host1', 66.6, 1024, 1655276557000),
-                            ('host2', 88.8,  333.3, 1655276558000)
-                            "#,
-        )
-        .await
-        .data;
-        assert!(matches!(output, OutputData::AffectedRows(2)));
-
-        // export
-        let root = uuid::Uuid::new_v4().to_string();
-        let key_id = env::var("GT_S3_ACCESS_KEY_ID").unwrap();
-        let key = env::var("GT_S3_ACCESS_KEY").unwrap();
-        let region = env::var("GT_S3_REGION").unwrap();
-
         let mut connection = format!(
             "ACCESS_KEY_ID='{}',SECRET_ACCESS_KEY='{}',REGION='{}'",
-            key_id, key, region
+            env::var("GT_S3_ACCESS_KEY_ID").unwrap(),
+            env::var("GT_S3_ACCESS_KEY").unwrap(),
+            env::var("GT_S3_REGION").unwrap()
         );
         // Honors an S3-compatible endpoint (MinIO in CI) so the test does not
         // fall back to resolving the bucket against real AWS.
         if let Ok(endpoint) = env::var("GT_S3_ENDPOINT_URL")
             && !endpoint.is_empty()
         {
-            connection = format!("{},ENDPOINT='{}'", connection, endpoint);
+            connection = format!("{connection},ENDPOINT='{endpoint}'");
         }
-
-        let copy_to_stmt = format!(
-            "Copy demo TO 's3://{}/{}/export/demo.parquet' CONNECTION ({})",
-            bucket, root, connection
-        );
-
-        let output = execute_sql(&instance, &copy_to_stmt).await.data;
-        assert!(matches!(output, OutputData::AffectedRows(2)));
-
-        struct Test<'a> {
-            sql: &'a str,
-            table_name: &'a str,
-        }
-        let tests = [
-            Test {
-                sql: &format!(
-                    "Copy with_filename FROM 's3://{}/{}/export/demo.parquet'",
-                    bucket, root
-                ),
-                table_name: "with_filename",
-            },
-            Test {
-                sql: &format!("Copy with_path FROM 's3://{}/{}/export/'", bucket, root),
-                table_name: "with_path",
-            },
-            Test {
-                sql: &format!(
-                    "Copy with_pattern FROM 's3://{}/{}/export/' WITH (PATTERN = 'demo.*')",
-                    bucket, root
-                ),
-                table_name: "with_pattern",
-            },
-        ];
-
-        for test in tests {
-            // import
-            assert!(matches!(
-                    execute_sql(
-                        &instance,
-                        &format!(
-                "create table {}(host string, cpu double, memory double, ts timestamp time index);",
-                test.table_name
-            ),
-                    )
-                    .await
-                    .data,
-                    OutputData::AffectedRows(0)
-                ));
-            let sql = format!("{} CONNECTION ({})", test.sql, connection);
-            let output = execute_sql(&instance, &sql).await.data;
-            assert!(matches!(output, OutputData::AffectedRows(2)));
-
-            let output = execute_sql(
-                &instance,
-                &format!("select * from {} order by ts", test.table_name),
-            )
-            .await
-            .data;
-            let expected = "\
-+-------+------+--------+---------------------+
-| host  | cpu  | memory | ts                  |
-+-------+------+--------+---------------------+
-| host1 | 66.6 | 1024.0 | 2022-06-15T07:02:37 |
-| host2 | 88.8 | 333.3  | 2022-06-15T07:02:38 |
-+-------+------+--------+---------------------+";
-            check_output_stream(output, expected).await;
-        }
+        check_copy_from_object_store(instance, &format!("s3://{bucket}"), &connection).await;
     }
 }
 
 #[apply(both_instances_cases)]
 async fn test_execute_copy_from_oss(instance: Arc<dyn MockInstance>) {
-    common_telemetry::init_default_ut_logging();
     if let Ok(bucket) = env::var("GT_OSS_BUCKET")
         && !bucket.is_empty()
     {
-        let instance = instance.frontend();
-
-        assert!(matches!(
-            execute_sql(
-                &instance,
-                "create table demo(host string, cpu double, memory double, ts timestamp time index);",
-            )
-            .await
-            .data,
-            OutputData::AffectedRows(0)
-        ));
-
-        let output = execute_sql(
-            &instance,
-            r#"insert into demo(host, cpu, memory, ts) values
-                            ('host1', 66.6, 1024, 1655276557000),
-                            ('host2', 88.8,  333.3, 1655276558000)
-                            "#,
-        )
-        .await
-        .data;
-        assert!(matches!(output, OutputData::AffectedRows(2)));
-
-        let root = uuid::Uuid::new_v4().to_string();
-        let key_id = env::var("GT_OSS_ACCESS_KEY_ID").unwrap();
-        let key = env::var("GT_OSS_ACCESS_KEY").unwrap();
-        let endpoint = env::var("GT_OSS_ENDPOINT").unwrap();
-
-        let copy_to_stmt = format!(
-            "Copy demo TO 'oss://{}/{}/export/demo.parquet' CONNECTION (ACCESS_KEY_ID='{}',ACCESS_KEY_SECRET='{}',ENDPOINT='{}')",
-            bucket, root, key_id, key, endpoint
+        let connection = format!(
+            "ACCESS_KEY_ID='{}',ACCESS_KEY_SECRET='{}',ENDPOINT='{}'",
+            env::var("GT_OSS_ACCESS_KEY_ID").unwrap(),
+            env::var("GT_OSS_ACCESS_KEY").unwrap(),
+            env::var("GT_OSS_ENDPOINT").unwrap()
         );
-
-        let output = execute_sql(&instance, &copy_to_stmt).await.data;
-        assert!(matches!(output, OutputData::AffectedRows(2)));
-
-        struct Test<'a> {
-            sql: &'a str,
-            table_name: &'a str,
-        }
-        let tests = [
-            Test {
-                sql: &format!(
-                    "Copy with_filename FROM 'oss://{}/{}/export/demo.parquet'",
-                    bucket, root
-                ),
-                table_name: "with_filename",
-            },
-            Test {
-                sql: &format!("Copy with_path FROM 'oss://{}/{}/export/'", bucket, root),
-                table_name: "with_path",
-            },
-            Test {
-                sql: &format!(
-                    "Copy with_pattern FROM 'oss://{}/{}/export/' WITH (PATTERN = 'demo.*')",
-                    bucket, root
-                ),
-                table_name: "with_pattern",
-            },
-        ];
-
-        for test in tests {
-            assert!(matches!(
-                execute_sql(
-                    &instance,
-                    &format!(
-                        "create table {}(host string, cpu double, memory double, ts timestamp time index);",
-                        test.table_name
-                    ),
-                )
-                .await
-                .data,
-                OutputData::AffectedRows(0)
-            ));
-
-            let sql = format!(
-                "{} CONNECTION (ACCESS_KEY_ID='{}',ACCESS_KEY_SECRET='{}',ENDPOINT='{}')",
-                test.sql, key_id, key, endpoint,
-            );
-            let output = execute_sql(&instance, &sql).await.data;
-            assert!(matches!(output, OutputData::AffectedRows(2)));
-
-            let output = execute_sql(
-                &instance,
-                &format!("select * from {} order by ts", test.table_name),
-            )
-            .await
-            .data;
-            let expected = "\
-+-------+------+--------+---------------------+
-| host  | cpu  | memory | ts                  |
-+-------+------+--------+---------------------+
-| host1 | 66.6 | 1024.0 | 2022-06-15T07:02:37 |
-| host2 | 88.8 | 333.3  | 2022-06-15T07:02:38 |
-+-------+------+--------+---------------------+";
-            check_output_stream(output, expected).await;
-        }
+        check_copy_from_object_store(instance, &format!("oss://{bucket}"), &connection).await;
     }
 }
 
 #[apply(both_instances_cases)]
 async fn test_execute_copy_from_gcs(instance: Arc<dyn MockInstance>) {
-    common_telemetry::init_default_ut_logging();
     if let (Ok(bucket), Ok(scope), Ok(credential)) = (
         env::var("GT_GCS_BUCKET"),
         env::var("GT_GCS_SCOPE"),
         env::var("GT_GCS_CREDENTIAL"),
     ) && !bucket.is_empty()
     {
+        let mut connection = format!("SCOPE='{scope}',CREDENTIAL='{credential}'");
         let endpoint = env::var("GT_GCS_ENDPOINT").unwrap_or_default();
-        let instance = instance.frontend();
-
-        assert!(matches!(
-            execute_sql(
-                &instance,
-                "create table demo(host string, cpu double, memory double, ts timestamp time index);",
-            )
-            .await
-            .data,
-            OutputData::AffectedRows(0)
-        ));
-
-        let output = execute_sql(
-            &instance,
-            r#"insert into demo(host, cpu, memory, ts) values
-                            ('host1', 66.6, 1024, 1655276557000),
-                            ('host2', 88.8,  333.3, 1655276558000)
-                            "#,
-        )
-        .await
-        .data;
-        assert!(matches!(output, OutputData::AffectedRows(2)));
-
-        let root = uuid::Uuid::new_v4().to_string();
-        let mut connection = format!("SCOPE='{}',CREDENTIAL='{}'", scope, credential);
         if !endpoint.is_empty() {
-            connection = format!("{},ENDPOINT='{}'", connection, endpoint);
+            connection = format!("{connection},ENDPOINT='{endpoint}'");
         }
-
-        let copy_to_stmt = format!(
-            "Copy demo TO 'gcs://{}/{}/export/demo.parquet' CONNECTION ({})",
-            bucket, root, connection
-        );
-
-        let output = execute_sql(&instance, &copy_to_stmt).await.data;
-        assert!(matches!(output, OutputData::AffectedRows(2)));
-
-        struct Test<'a> {
-            sql: &'a str,
-            table_name: &'a str,
-        }
-        let tests = [
-            Test {
-                sql: &format!(
-                    "Copy with_filename FROM 'gcs://{}/{}/export/demo.parquet'",
-                    bucket, root
-                ),
-                table_name: "with_filename",
-            },
-            Test {
-                sql: &format!("Copy with_path FROM 'gcs://{}/{}/export/'", bucket, root),
-                table_name: "with_path",
-            },
-            Test {
-                sql: &format!(
-                    "Copy with_pattern FROM 'gcs://{}/{}/export/' WITH (PATTERN = 'demo.*')",
-                    bucket, root
-                ),
-                table_name: "with_pattern",
-            },
-        ];
-
-        for test in tests {
-            assert!(matches!(
-                execute_sql(
-                    &instance,
-                    &format!(
-                        "create table {}(host string, cpu double, memory double, ts timestamp time index);",
-                        test.table_name
-                    ),
-                )
-                .await
-                .data,
-                OutputData::AffectedRows(0)
-            ));
-
-            let sql = format!("{} CONNECTION ({})", test.sql, connection);
-            let output = execute_sql(&instance, &sql).await.data;
-            assert!(matches!(output, OutputData::AffectedRows(2)));
-
-            let output = execute_sql(
-                &instance,
-                &format!("select * from {} order by ts", test.table_name),
-            )
-            .await
-            .data;
-            let expected = "\
-+-------+------+--------+---------------------+
-| host  | cpu  | memory | ts                  |
-+-------+------+--------+---------------------+
-| host1 | 66.6 | 1024.0 | 2022-06-15T07:02:37 |
-| host2 | 88.8 | 333.3  | 2022-06-15T07:02:38 |
-+-------+------+--------+---------------------+";
-            check_output_stream(output, expected).await;
-        }
+        check_copy_from_object_store(instance, &format!("gcs://{bucket}"), &connection).await;
     }
 }
 
 #[apply(both_instances_cases)]
 async fn test_execute_copy_from_azblob(instance: Arc<dyn MockInstance>) {
-    common_telemetry::init_default_ut_logging();
     if let (Ok(container), Ok(account_name), Ok(account_key), Ok(endpoint)) = (
         env::var("GT_AZBLOB_CONTAINER"),
         env::var("GT_AZBLOB_ACCOUNT_NAME"),
@@ -3224,103 +3314,78 @@ async fn test_execute_copy_from_azblob(instance: Arc<dyn MockInstance>) {
         env::var("GT_AZBLOB_ENDPOINT"),
     ) && !container.is_empty()
     {
-        let instance = instance.frontend();
+        let connection = format!(
+            "ACCOUNT_NAME='{account_name}',ACCOUNT_KEY='{account_key}',ENDPOINT='{endpoint}'"
+        );
+        check_copy_from_object_store(instance, &format!("azblob://{container}"), &connection).await;
+    }
+}
 
-        assert!(matches!(
-            execute_sql(
-                &instance,
-                "create table demo(host string, cpu double, memory double, ts timestamp time index);",
-            )
-            .await
-            .data,
-            OutputData::AffectedRows(0)
-        ));
-
-        let output = execute_sql(
-            &instance,
-            r#"insert into demo(host, cpu, memory, ts) values
+/// Exports a table to `{bucket_url}/<random root>/export/demo.parquet`, then imports it back by
+/// file name, by directory and by pattern.
+async fn check_copy_from_object_store(
+    instance: Arc<dyn MockInstance>,
+    bucket_url: &str,
+    connection: &str,
+) {
+    common_telemetry::init_default_ut_logging();
+    let instance = instance.frontend();
+    let create_table = |name: &str| {
+        format!(
+            "create table {name}(host string, cpu double, memory double, ts timestamp time index);"
+        )
+    };
+    assert!(matches!(
+        execute_sql(&instance, &create_table("demo")).await.data,
+        OutputData::AffectedRows(0)
+    ));
+    let output = execute_sql(
+        &instance,
+        r#"insert into demo(host, cpu, memory, ts) values
                             ('host1', 66.6, 1024, 1655276557000),
                             ('host2', 88.8,  333.3, 1655276558000)
                             "#,
+    )
+    .await
+    .data;
+    assert!(matches!(output, OutputData::AffectedRows(2)));
+
+    let export_dir = format!("{bucket_url}/{}/export", uuid::Uuid::new_v4());
+    let copy_to_stmt =
+        format!("Copy demo TO '{export_dir}/demo.parquet' CONNECTION ({connection})");
+    let output = execute_sql(&instance, &copy_to_stmt).await.data;
+    assert!(matches!(output, OutputData::AffectedRows(2)));
+
+    for (table_name, source) in [
+        ("with_filename", format!("'{export_dir}/demo.parquet'")),
+        ("with_path", format!("'{export_dir}/'")),
+        (
+            "with_pattern",
+            format!("'{export_dir}/' WITH (PATTERN = 'demo.*')"),
+        ),
+    ] {
+        assert!(matches!(
+            execute_sql(&instance, &create_table(table_name)).await.data,
+            OutputData::AffectedRows(0)
+        ));
+        let sql = format!("Copy {table_name} FROM {source} CONNECTION ({connection})");
+        let output = execute_sql(&instance, &sql).await.data;
+        assert!(matches!(output, OutputData::AffectedRows(2)));
+
+        let output = execute_sql(
+            &instance,
+            &format!("select * from {table_name} order by ts"),
         )
         .await
         .data;
-        assert!(matches!(output, OutputData::AffectedRows(2)));
-
-        let root = uuid::Uuid::new_v4().to_string();
-
-        let copy_to_stmt = format!(
-            "Copy demo TO 'azblob://{}/{}/export/demo.parquet' CONNECTION (ACCOUNT_NAME='{}',ACCOUNT_KEY='{}',ENDPOINT='{}')",
-            container, root, account_name, account_key, endpoint
-        );
-
-        let output = execute_sql(&instance, &copy_to_stmt).await.data;
-        assert!(matches!(output, OutputData::AffectedRows(2)));
-
-        struct Test<'a> {
-            sql: &'a str,
-            table_name: &'a str,
-        }
-        let tests = [
-            Test {
-                sql: &format!(
-                    "Copy with_filename FROM 'azblob://{}/{}/export/demo.parquet'",
-                    container, root
-                ),
-                table_name: "with_filename",
-            },
-            Test {
-                sql: &format!(
-                    "Copy with_path FROM 'azblob://{}/{}/export/'",
-                    container, root
-                ),
-                table_name: "with_path",
-            },
-            Test {
-                sql: &format!(
-                    "Copy with_pattern FROM 'azblob://{}/{}/export/' WITH (PATTERN = 'demo.*')",
-                    container, root
-                ),
-                table_name: "with_pattern",
-            },
-        ];
-
-        for test in tests {
-            assert!(matches!(
-                execute_sql(
-                    &instance,
-                    &format!(
-                        "create table {}(host string, cpu double, memory double, ts timestamp time index);",
-                        test.table_name
-                    ),
-                )
-                .await
-                .data,
-                OutputData::AffectedRows(0)
-            ));
-
-            let sql = format!(
-                "{} CONNECTION (ACCOUNT_NAME='{}',ACCOUNT_KEY='{}',ENDPOINT='{}')",
-                test.sql, account_name, account_key, endpoint
-            );
-            let output = execute_sql(&instance, &sql).await.data;
-            assert!(matches!(output, OutputData::AffectedRows(2)));
-
-            let output = execute_sql(
-                &instance,
-                &format!("select * from {} order by ts", test.table_name),
-            )
-            .await
-            .data;
-            let expected = "\
+        let expected = "\
 +-------+------+--------+---------------------+
 | host  | cpu  | memory | ts                  |
 +-------+------+--------+---------------------+
 | host1 | 66.6 | 1024.0 | 2022-06-15T07:02:37 |
 | host2 | 88.8 | 333.3  | 2022-06-15T07:02:38 |
 +-------+------+--------+---------------------+";
-            check_output_stream(output, expected).await;
-        }
+        check_output_stream(output, expected).await;
     }
 }
 
@@ -3360,6 +3425,285 @@ async fn test_execute_copy_from_orc_with_cast(instance: Arc<dyn MockInstance>) {
 |                               |                            | 1970-01-01T00:00:00.001 | 2023-01-01T00:00:00        |
 | 1970-01-01T00:00:00.000000002 | 1969-12-31T23:59:59.999998 | 1970-01-01T00:00:00.005 | 2023-03-01T00:00:00        |
 +-------------------------------+----------------------------+-------------------------+----------------------------+"#;
+    check_output_stream(output, expected).await;
+}
+
+// Numbers in scientific notation, and with more fractional digits than the scale, load into a
+// DECIMAL column with the value they have in the file.
+#[apply(standalone_instance_case)]
+async fn test_execute_copy_from_decimal_notation(instance: Arc<dyn MockInstance>) {
+    common_telemetry::init_default_ut_logging();
+    let instance = instance.frontend();
+
+    for format in ["csv", "json"] {
+        let table_name = format!("decimal_notation_{format}");
+        assert!(matches!(
+            execute_sql(
+                &instance,
+                &format!(
+                    "create table {table_name}(k string, price decimal(38, 2), ts timestamp time index, primary key(k));"
+                ),
+            )
+            .await
+            .data,
+            OutputData::AffectedRows(0)
+        ));
+
+        let filepath =
+            find_testing_resource(&format!("/tests/data/{format}/decimal_notation.{format}"));
+        let output = execute_sql(
+            &instance,
+            &format!("copy {table_name} from '{filepath}' WITH(FORMAT='{format}');"),
+        )
+        .await
+        .data;
+        assert!(matches!(output, OutputData::AffectedRows(7)));
+
+        let output = execute_sql(
+            &instance,
+            &format!("select k, price from {table_name} order by k;"),
+        )
+        .await
+        .data;
+        let expected = r#"+---+-----------------------------------------+
+| k | price                                   |
++---+-----------------------------------------+
+| a | 1.25                                    |
+| b | 0.00                                    |
+| c | 12.35                                   |
+| d | 1.01                                    |
+| e | -1.01                                   |
+| f | 123456789012345678901234567890123456.78 |
+| g |                                         |
++---+-----------------------------------------+"#;
+        check_output_stream(output, expected).await;
+    }
+}
+
+// A json number in scientific notation loads into a BIGINT UNSIGNED column with every digit,
+// also when a `Float64` can't hold it.
+#[apply(standalone_instance_case)]
+async fn test_execute_copy_from_json_uint64_notation(instance: Arc<dyn MockInstance>) {
+    common_telemetry::init_default_ut_logging();
+    let instance = instance.frontend();
+
+    assert!(matches!(
+        execute_sql(
+            &instance,
+            "create table uint64_notation(k string, n bigint unsigned, ts timestamp time index, primary key(k));",
+        )
+        .await
+        .data,
+        OutputData::AffectedRows(0)
+    ));
+
+    let filepath = find_testing_resource("/tests/data/json/uint64_notation.json");
+    let output = execute_sql(
+        &instance,
+        &format!("copy uint64_notation from '{filepath}' WITH(FORMAT='json');"),
+    )
+    .await
+    .data;
+    assert!(matches!(output, OutputData::AffectedRows(6)));
+
+    let output = execute_sql(&instance, "select k, n from uint64_notation order by k;")
+        .await
+        .data;
+    let expected = r#"+---+----------------------+
+| k | n                    |
++---+----------------------+
+| a | 9007199254740993     |
+| b | 18446744073709551615 |
+| c | 18446744073709551615 |
+| d | 9007199254740993     |
+| e | 7                    |
+| f |                      |
++---+----------------------+"#;
+    check_output_stream(output, expected).await;
+}
+
+// An empty json string is not a number. It fails to load into a DECIMAL column, also when the
+// column was inferred as a number from the rows before it.
+#[apply(standalone_instance_case)]
+async fn test_execute_copy_from_json_decimal_empty_string(instance: Arc<dyn MockInstance>) {
+    common_telemetry::init_default_ut_logging();
+    let instance = instance.frontend();
+
+    assert!(matches!(
+        execute_sql(
+            &instance,
+            "create table decimal_empty_string(k string, price decimal(38, 2), ts timestamp time index, primary key(k));",
+        )
+        .await
+        .data,
+        OutputData::AffectedRows(0)
+    ));
+
+    let filepath = find_testing_resource("/tests/data/json/decimal_empty_string.json");
+    let error = try_execute_sql(
+        &instance,
+        &format!(
+            "copy decimal_empty_string from '{filepath}' WITH(FORMAT='json', schema_infer_max_record=1);"
+        ),
+    )
+    .await
+    .unwrap_err();
+    let error = format!("{error:?}");
+    assert!(
+        error.contains("can't parse the value  as DECIMAL(38, 2)"),
+        "{error}"
+    );
+
+    let output = execute_sql(&instance, "select count(*) from decimal_empty_string;")
+        .await
+        .data;
+    let expected = r#"+----------+
+| count(*) |
++----------+
+| 0        |
++----------+"#;
+    check_output_stream(output, expected).await;
+}
+
+// A csv number loads into a BIGINT UNSIGNED column with every digit, in plain or scientific
+// notation, also when a `Float64` or an `Int64` can't hold it.
+#[apply(standalone_instance_case)]
+async fn test_execute_copy_from_csv_uint64_notation(instance: Arc<dyn MockInstance>) {
+    common_telemetry::init_default_ut_logging();
+    let instance = instance.frontend();
+
+    let filepath = find_testing_resource("/tests/data/csv/uint64_notation.csv");
+    for (table_name, options) in [
+        ("csv_uint64_notation", "FORMAT='csv'"),
+        (
+            "csv_uint64_notation_skip",
+            "FORMAT='csv', skip_bad_records='true'",
+        ),
+    ] {
+        assert!(matches!(
+            execute_sql(
+                &instance,
+                &format!(
+                    "create table {table_name}(k string, n bigint unsigned, ts timestamp time index, primary key(k));"
+                ),
+            )
+            .await
+            .data,
+            OutputData::AffectedRows(0)
+        ));
+
+        let output = execute_sql(
+            &instance,
+            &format!("copy {table_name} from '{filepath}' WITH({options});"),
+        )
+        .await
+        .data;
+        assert!(matches!(output, OutputData::AffectedRows(6)));
+
+        let output = execute_sql(
+            &instance,
+            &format!("select k, n from {table_name} order by k;"),
+        )
+        .await
+        .data;
+        let expected = r#"+---+----------------------+
+| k | n                    |
++---+----------------------+
+| a | 9007199254740993     |
+| b | 18446744073709551615 |
+| c | 18446744073709551615 |
+| d | 9007199254740993     |
+| e | 7                    |
+| f |                      |
++---+----------------------+"#;
+        check_output_stream(output, expected).await;
+    }
+}
+
+// With skip_bad_records, DECIMAL and BIGINT UNSIGNED values load as they do without it, and
+// only the records whose number can't be parsed or is out of range are skipped.
+#[apply(standalone_instance_case)]
+async fn test_copy_from_csv_skip_bad_records_numbers(instance: Arc<dyn MockInstance>) {
+    common_telemetry::init_default_ut_logging();
+    let instance = instance.frontend();
+
+    assert!(matches!(
+        execute_sql(
+            &instance,
+            "create table csv_skip_bad_numbers(k string, price decimal(38, 2), n bigint unsigned, ts timestamp time index, primary key(k));",
+        )
+        .await
+        .data,
+        OutputData::AffectedRows(0)
+    ));
+
+    let filepath = find_testing_resource("/tests/data/csv/skip_bad_numbers.csv");
+    let output = execute_sql(
+        &instance,
+        &format!(
+            "copy csv_skip_bad_numbers from '{filepath}' WITH(FORMAT='csv', skip_bad_records='true');"
+        ),
+    )
+    .await
+    .data;
+    assert!(matches!(output, OutputData::AffectedRows(4)));
+
+    let output = execute_sql(
+        &instance,
+        "select k, price, n from csv_skip_bad_numbers order by k;",
+    )
+    .await
+    .data;
+    let expected = r#"+---+-------+----------------------+
+| k | price | n                    |
++---+-------+----------------------+
+| a | 1.25  | 9007199254740993     |
+| b | 0.00  | 18446744073709551615 |
+| c | 1.01  | 7                    |
+| g |       |                      |
++---+-------+----------------------+"#;
+    check_output_stream(output, expected).await;
+}
+
+// With skip_bad_records, the numbers of a column are parsed for its table type, whatever type
+// the column was inferred as. Here the first record makes the unsigned column a boolean.
+#[apply(standalone_instance_case)]
+async fn test_copy_from_csv_skip_bad_records_late_numbers(instance: Arc<dyn MockInstance>) {
+    common_telemetry::init_default_ut_logging();
+    let instance = instance.frontend();
+
+    assert!(matches!(
+        execute_sql(
+            &instance,
+            "create table csv_skip_bad_numbers_late(k string, n bigint unsigned, price decimal(38, 2), ts timestamp time index, primary key(k));",
+        )
+        .await
+        .data,
+        OutputData::AffectedRows(0)
+    ));
+
+    let filepath = find_testing_resource("/tests/data/csv/skip_bad_numbers_late.csv");
+    let output = execute_sql(
+        &instance,
+        &format!(
+            "copy csv_skip_bad_numbers_late from '{filepath}' WITH(FORMAT='csv', skip_bad_records='true', schema_infer_max_record=1);"
+        ),
+    )
+    .await
+    .data;
+    assert!(matches!(output, OutputData::AffectedRows(1)));
+
+    let output = execute_sql(
+        &instance,
+        "select k, n, price from csv_skip_bad_numbers_late order by k;",
+    )
+    .await
+    .data;
+    let expected = r#"+---+------------------+-------+
+| k | n                | price |
++---+------------------+-------+
+| b | 9007199254740993 | 1.01  |
++---+------------------+-------+"#;
     check_output_stream(output, expected).await;
 }
 
@@ -3709,6 +4053,15 @@ async fn execute_sql(instance: &Arc<Instance>, sql: &str) -> Output {
     execute_sql_with(instance, sql, QueryContext::arc()).await
 }
 
+async fn get_table(instance: &Arc<Instance>, name: &str) -> table::TableRef {
+    instance
+        .catalog_manager()
+        .table(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, name, None)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
 async fn execute_sql_with_query_parallelism(
     instance: &Arc<Instance>,
     sql: &str,
@@ -4043,6 +4396,7 @@ async fn test_histogram_ingestion_storage_lifecycle(#[case] metric_engine: bool)
                     frontend.clone(),
                     None,
                     false,
+                    false,
                     PromValidationMode::Strict,
                     None,
                 )
@@ -4074,13 +4428,23 @@ async fn test_histogram_ingestion_storage_lifecycle(#[case] metric_engine: bool)
     let mut router = make_router(context.frontend());
     for round in 0..2 {
         let timestamp = 1_000 + round * 10_000;
-        let mut labels = vec![("__name__", "lifecycle_histogram"), ("job", "api")];
+        let mut labels = vec![
+            ("__name__", "lifecycle_histogram"),
+            ("job", "api"),
+            ("service.name", "api"),
+            ("区域", "西"),
+        ];
         if round == 1 {
             // Exercise schema evolution after the first SST already exists.
             labels.push(("zone", "east"));
         }
         let sample = remote_write_v2::request_with_labels_and_samples(
-            vec![("__name__", "lifecycle_sample"), ("job", "api")],
+            vec![
+                ("__name__", "lifecycle_sample"),
+                ("job", "api"),
+                ("service.name", "api"),
+                ("区域", "西"),
+            ],
             vec![Sample {
                 value: 42.0,
                 timestamp,
@@ -4105,7 +4469,7 @@ async fn test_histogram_ingestion_storage_lifecycle(#[case] metric_engine: bool)
             }],
         );
         // Create the scalar table first, then add histogram storage to its physical table.
-        for request in [sample, histograms] {
+        for (request, samples, histograms) in [(sample, "1", "0"), (histograms, "0", "1")] {
             let response = router
                 .clone()
                 .oneshot(
@@ -4123,6 +4487,14 @@ async fn test_histogram_ingestion_storage_lifecycle(#[case] metric_engine: bool)
                 .await
                 .unwrap();
             assert_eq!(
+                response.headers()["X-Prometheus-Remote-Write-Samples-Written"],
+                samples
+            );
+            assert_eq!(
+                response.headers()["X-Prometheus-Remote-Write-Histograms-Written"],
+                histograms
+            );
+            assert_eq!(
                 response.status(),
                 204,
                 "{:?}",
@@ -4131,6 +4503,11 @@ async fn test_histogram_ingestion_storage_lifecycle(#[case] metric_engine: bool)
         }
 
         let expected = snapshot(context.frontend()).await;
+        for table in &expected {
+            assert!(
+                table.contains("service.name") && table.contains("区域") && table.contains("西")
+            );
+        }
         assert!(expected[1].contains("9007199254740993"), "{}", expected[1]);
         // Rebuild before flushing, including after adding fields to the physical
         // schema: recovery must retain the columns filled into bulk writes.
@@ -4165,5 +4542,2769 @@ async fn test_histogram_ingestion_storage_lifecycle(#[case] metric_engine: bool)
             router = make_router(context.frontend());
             assert_eq!(snapshot(context.frontend()).await, expected, "SST reopen");
         }
+    }
+}
+
+#[rstest]
+#[case::unbatched(false)]
+#[case::batched(true)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_exemplar_preserves_physical_table_routing(#[case] batching: bool) {
+    use api::greptime_proto::io::prometheus::write::v2;
+    use api::prom_store::remote::{Exemplar, Label, Sample, TimeSeries, WriteRequest};
+    use axum::body::{Body, to_bytes};
+    use http::Request;
+    use prost::Message;
+    use servers::prom_store::snappy_compress;
+    use servers::prometheus_handler::PrometheusHandler;
+    use tower::ServiceExt;
+
+    use crate::standalone::GreptimeDbStandaloneBuilder;
+    use crate::test_util::build_test_prom_server_with_exemplars;
+
+    let instance = GreptimeDbStandaloneBuilder::new("exemplar_physical_routing")
+        .build()
+        .await;
+    let frontend = instance.fe_instance();
+    let server =
+        build_test_prom_server_with_exemplars(frontend.clone(), batching, true, None).build();
+    let app = server.build(server.make_app()).unwrap();
+    for version in [1, 2] {
+        let request = WriteRequest {
+            timeseries: ["a", "b"]
+                .into_iter()
+                .map(|suffix| TimeSeries {
+                    labels: vec![
+                        Label {
+                            name: "__name__".into(),
+                            value: format!("routed_{version}_{suffix}"),
+                        },
+                        Label {
+                            name: "__physical_table__".into(),
+                            value: format!("physical_{suffix}"),
+                        },
+                        Label {
+                            name: "zone".into(),
+                            value: String::new(),
+                        },
+                        Label {
+                            name: "job".into(),
+                            value: "api".into(),
+                        },
+                    ],
+                    samples: vec![Sample {
+                        timestamp: 1000,
+                        value: 1.0,
+                    }],
+                    exemplars: vec![Exemplar {
+                        timestamp: 1000,
+                        value: 0.5,
+                        labels: vec![],
+                    }],
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let (content_type, body) = if version == 1 {
+            ("application/x-protobuf", request.encode_to_vec())
+        } else {
+            let mut converted = v2::Request {
+                symbols: vec![String::new()],
+                timeseries: vec![],
+            };
+            for series in request.timeseries {
+                let mut labels_refs = Vec::new();
+                for label in series.labels {
+                    labels_refs.extend([
+                        converted.symbols.len() as u32,
+                        converted.symbols.len() as u32 + 1,
+                    ]);
+                    converted.symbols.extend([label.name, label.value]);
+                }
+                converted.timeseries.push(v2::TimeSeries {
+                    labels_refs,
+                    samples: vec![v2::Sample {
+                        timestamp: 1000,
+                        value: 1.0,
+                        ..Default::default()
+                    }],
+                    exemplars: series
+                        .exemplars
+                        .into_iter()
+                        .map(|e| v2::Exemplar {
+                            timestamp: e.timestamp,
+                            value: e.value,
+                            labels_refs: vec![],
+                        })
+                        .collect(),
+                    ..Default::default()
+                });
+            }
+            let reserved = converted.symbols.len() as u32;
+            converted.symbols.extend([
+                datatypes::json::JSON2_REMAINDER_FIELD_NAME.into(),
+                "abc".into(),
+            ]);
+            converted.timeseries[0].exemplars.push(v2::Exemplar {
+                labels_refs: vec![reserved, reserved + 1],
+                timestamp: 1000,
+                value: 0.75,
+            });
+            (
+                "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+                converted.encode_to_vec(),
+            )
+        };
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/prometheus/write")
+                    .header("Content-Encoding", "snappy")
+                    .header("Content-Type", content_type)
+                    .body(Body::from(snappy_compress(&body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            204,
+            "{:?}",
+            to_bytes(response.into_body(), usize::MAX).await.unwrap()
+        );
+        if version == 2 {
+            assert_eq!(
+                response.headers()["x-prometheus-remote-write-samples-written"],
+                "2"
+            );
+            assert_eq!(
+                response.headers()["x-prometheus-remote-write-exemplars-written"],
+                "2"
+            );
+        }
+        for suffix in ["a", "b"] {
+            let table = get_table(frontend, &format!("routed_{version}_{suffix}")).await;
+            assert_eq!(
+                table.table_info().meta.options.extra_options["on_physical_table"],
+                format!("physical_{suffix}")
+            );
+            let destination = metrics_exemplar_table_name(&format!("physical_{suffix}"));
+            let output = execute_sql(frontend, &format!(
+                "SELECT count(*) FROM {destination} e JOIN physical_{suffix} m ON e.__table_id = m.__table_id AND e.job = m.job WHERE e.greptime_metric = 'routed_{version}_{suffix}'"
+            )).await;
+            check_output_stream(
+                output.data,
+                "+----------+\n| count(*) |\n+----------+\n| 1        |\n+----------+",
+            )
+            .await;
+            let table = get_table(frontend, &destination).await;
+            let info = table.table_info();
+            let ids = info.name_to_ids().unwrap();
+            assert_eq!(
+                ids["__table_id"],
+                store_api::storage::consts::ReservedColumnId::table_id()
+            );
+            assert_eq!(
+                ids["__tsid"],
+                store_api::storage::consts::ReservedColumnId::tsid()
+            );
+        }
+        for expression in [
+            format!("routed_{version}_a + routed_{version}_b"),
+            format!(r#"{{__name__=~"routed_{version}_.*"}}"#),
+        ] {
+            let query =
+                servers::exemplar::query::Query::parse(expression, "0", "2", "public").unwrap();
+            let series = frontend
+                .query_exemplars(query, QueryContext::arc())
+                .await
+                .unwrap();
+            assert_eq!(series.len(), 2);
+            for suffix in ["a", "b"] {
+                assert!(
+                    series.iter().any(
+                        |s| s.series_labels["__name__"] == format!("routed_{version}_{suffix}")
+                    )
+                );
+            }
+        }
+    }
+
+    let build_v2_request = |labels: &[(&str, &str)],
+                            samples: Vec<v2::Sample>,
+                            histograms: Vec<v2::Histogram>,
+                            exemplars: Vec<v2::Exemplar>| {
+        let mut req = v2::Request {
+            symbols: vec![String::new()],
+            timeseries: vec![],
+        };
+        let mut labels_refs = Vec::new();
+        for (name, value) in labels {
+            labels_refs.extend([req.symbols.len() as u32, req.symbols.len() as u32 + 1]);
+            req.symbols.extend([(*name).into(), (*value).into()]);
+        }
+        req.timeseries.push(v2::TimeSeries {
+            labels_refs,
+            samples,
+            histograms,
+            exemplars,
+            ..Default::default()
+        });
+        req.encode_to_vec()
+    };
+
+    let empty_nh_body = build_v2_request(
+        &[("__name__", "empty_nh"), ("__physical_table__", "")],
+        vec![],
+        vec![v2::Histogram {
+            count: Some(v2::histogram::Count::CountInt(1)),
+            timestamp: 2000,
+            ..Default::default()
+        }],
+        vec![v2::Exemplar {
+            timestamp: 2000,
+            value: 0.5,
+            labels_refs: vec![],
+        }],
+    );
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/prometheus/write?experimental_narthex=true")
+                .header("Content-Encoding", "snappy")
+                .header(
+                    "Content-Type",
+                    "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+                )
+                .body(Body::from(snappy_compress(&empty_nh_body).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        400,
+        "{:?}",
+        to_bytes(response.into_body(), usize::MAX).await.unwrap()
+    );
+    for name in [
+        "empty_nh",
+        "_metrics_native_histogram",
+        "_metrics_exemplar",
+        "_metrics_native_histogram_metrics_exemplar",
+    ] {
+        assert!(
+            frontend
+                .catalog_manager()
+                .table("greptime", "public", name, None)
+                .await
+                .unwrap()
+                .is_none(),
+            "unexpected table created: {name}"
+        );
+    }
+
+    let empty_exemplar_only_body = build_v2_request(
+        &[("__name__", "empty_exemplar_only")],
+        vec![],
+        vec![],
+        vec![v2::Exemplar {
+            timestamp: 2000,
+            value: 0.5,
+            labels_refs: vec![],
+        }],
+    );
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/prometheus/write?physical_table=")
+                .header("Content-Encoding", "snappy")
+                .header(
+                    "Content-Type",
+                    "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+                )
+                .body(Body::from(
+                    snappy_compress(&empty_exemplar_only_body).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        400,
+        "{:?}",
+        to_bytes(response.into_body(), usize::MAX).await.unwrap()
+    );
+    assert!(
+        frontend
+            .catalog_manager()
+            .table("greptime", "public", "_metrics_exemplar", None)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let existing_empty_phy_body = build_v2_request(
+        &[
+            ("__name__", "routed_2_a"),
+            ("__physical_table__", ""),
+            ("job", "api"),
+        ],
+        vec![v2::Sample {
+            timestamp: 2000,
+            value: 2.0,
+            ..Default::default()
+        }],
+        vec![],
+        vec![v2::Exemplar {
+            timestamp: 2000,
+            value: 1.5,
+            labels_refs: vec![],
+        }],
+    );
+    let response = app
+        .oneshot(
+            Request::post("/v1/prometheus/write")
+                .header("Content-Encoding", "snappy")
+                .header(
+                    "Content-Type",
+                    "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+                )
+                .body(Body::from(
+                    snappy_compress(&existing_empty_phy_body).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        204,
+        "{:?}",
+        to_bytes(response.into_body(), usize::MAX).await.unwrap()
+    );
+    assert!(
+        frontend
+            .catalog_manager()
+            .table("greptime", "public", "_metrics_exemplar", None)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let destination = metrics_exemplar_table_name("physical_a");
+    let output = execute_sql(
+        frontend,
+        &format!("SELECT count(*) FROM {destination} WHERE greptime_metric = 'routed_2_a'"),
+    )
+    .await;
+    check_output_stream(
+        output.data,
+        "+----------+\n| count(*) |\n+----------+\n| 2        |\n+----------+",
+    )
+    .await;
+}
+
+#[rstest]
+#[case::histogram("histogram")]
+#[case::schema_alias("schema_alias")]
+#[case::physical_conflict("physical_conflict")]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_exemplar_unpinned_batches(#[case] kind: &str, #[values(false, true)] batching: bool) {
+    use api::greptime_proto::io::prometheus::write::v2;
+    use axum::body::{Body, to_bytes};
+    use http::Request;
+    use prost::Message;
+    use servers::prom_store::snappy_compress;
+    use tower::ServiceExt;
+
+    use crate::standalone::GreptimeDbStandaloneBuilder;
+    use crate::test_util::build_test_prom_server_with_exemplars;
+
+    let instance = GreptimeDbStandaloneBuilder::new("exemplar_unpinned_batches")
+        .build()
+        .await;
+    let frontend = instance.fe_instance();
+    let server =
+        build_test_prom_server_with_exemplars(frontend.clone(), batching, true, None).build();
+    let app = server.build(server.make_app()).unwrap();
+    let mut request = v2::Request {
+        symbols: vec![String::new()],
+        timeseries: vec![],
+    };
+    let add = |request: &mut v2::Request, labels: &[(&str, &str)]| {
+        let mut labels_refs = Vec::new();
+        for (name, value) in labels {
+            labels_refs.extend([
+                request.symbols.len() as u32,
+                request.symbols.len() as u32 + 1,
+            ]);
+            request.symbols.extend([(*name).into(), (*value).into()]);
+        }
+        request.timeseries.push(v2::TimeSeries {
+            labels_refs,
+            samples: vec![v2::Sample {
+                timestamp: 1000,
+                value: 1.0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+    };
+    add(&mut request, &[("__name__", "metric")]);
+    request.timeseries[0].exemplars.push(v2::Exemplar {
+        timestamp: 1000,
+        value: 0.5,
+        labels_refs: vec![],
+    });
+    match kind {
+        "histogram" => {
+            add(&mut request, &[("__name__", "unpinned")]);
+            request.timeseries[1].samples.clear();
+            request.timeseries[1].histograms.push(v2::Histogram {
+                count: Some(v2::histogram::Count::CountInt(0)),
+                timestamp: 1000,
+                ..Default::default()
+            });
+        }
+        "schema_alias" => {
+            add(
+                &mut request,
+                &[("__name__", "unpinned"), ("left_tag", "left")],
+            );
+            add(
+                &mut request,
+                &[
+                    ("__name__", "unpinned"),
+                    ("__schema__", "public"),
+                    ("right_tag", "right"),
+                ],
+            );
+        }
+        "physical_conflict" => {
+            for (physical, job) in [("physical_a", "one"), ("physical_b", "two")] {
+                execute_sql(frontend, &format!(
+                    "CREATE TABLE {physical} (greptime_timestamp TIMESTAMP TIME INDEX, greptime_value DOUBLE, job STRING PRIMARY KEY) ENGINE=metric WITH ('physical_metric_table'='')"
+                )).await;
+                add(
+                    &mut request,
+                    &[
+                        ("__name__", "unpinned"),
+                        ("__physical_table__", physical),
+                        ("job", job),
+                    ],
+                );
+            }
+        }
+        _ => unreachable!(),
+    }
+    let response = app
+        .oneshot(
+            Request::post("/v1/prometheus/write")
+                .header("Content-Encoding", "snappy")
+                .header(
+                    "Content-Type",
+                    "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+                )
+                .body(Body::from(
+                    snappy_compress(&request.encode_to_vec()).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        204,
+        "{:?}",
+        to_bytes(response.into_body(), usize::MAX).await.unwrap()
+    );
+    assert_eq!(
+        response.headers()["x-prometheus-remote-write-samples-written"],
+        if kind == "histogram" { "1" } else { "3" }
+    );
+    assert_eq!(
+        response.headers()["x-prometheus-remote-write-histograms-written"],
+        if kind == "histogram" { "1" } else { "0" }
+    );
+    assert_eq!(
+        response.headers()["x-prometheus-remote-write-exemplars-written"],
+        "1"
+    );
+    let filter = match kind {
+        "histogram" => "greptime_native_histogram IS NOT NULL",
+        "schema_alias" => "left_tag = 'left' OR right_tag = 'right'",
+        "physical_conflict" => "job IN ('one', 'two')",
+        _ => unreachable!(),
+    };
+    let output = execute_sql(
+        frontend,
+        &format!("SELECT count(*) FROM unpinned WHERE {filter}"),
+    )
+    .await;
+    check_output_stream(
+        output.data,
+        &format!(
+            "+----------+\n| count(*) |\n+----------+\n| {}        |\n+----------+",
+            if kind == "histogram" { 1 } else { 2 }
+        ),
+    )
+    .await;
+}
+
+#[rstest]
+#[case::lowercase("sparse", true, true, 9)]
+#[case::uppercase("SPARSE", true, true, 9)]
+#[case::mixed_case("SpArSe", true, true, 9)]
+#[case::dense("dense", true, false, 9)]
+#[case::not_append_only("sparse", false, false, 9)]
+#[case::seconds("sparse", true, true, 0)]
+#[case::milliseconds("sparse", true, true, 3)]
+#[case::microseconds("sparse", true, true, 6)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_exemplar_precreated_table_options(
+    #[case] encoding: &str,
+    #[case] append_mode: bool,
+    #[case] accepted: bool,
+    #[case] precision: u32,
+) {
+    use std::collections::BTreeMap;
+
+    use servers::exemplar::{Exemplar, ExemplarBatch};
+    use servers::query_handler::PromStoreProtocolHandler;
+
+    use crate::standalone::GreptimeDbStandaloneBuilder;
+
+    let instance = GreptimeDbStandaloneBuilder::new("exemplar_precreated_table_options")
+        .build()
+        .await;
+    let frontend = instance.fe_instance();
+    execute_sql(frontend, "CREATE TABLE source_physical (ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric WITH ('physical_metric_table'='')").await;
+    execute_sql(frontend, "CREATE TABLE metric_source (job STRING PRIMARY KEY, ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric WITH ('on_physical_table'='source_physical')").await;
+    execute_sql(frontend, &format!(
+        "CREATE TABLE {SOURCE_EXEMPLAR} (__table_id INT UNSIGNED NOT NULL, __tsid BIGINT UNSIGNED NOT NULL, greptime_metric STRING, greptime_timestamp TIMESTAMP({precision}) TIME INDEX, greptime_value DOUBLE, greptime_exemplar_labels JSON2, PRIMARY KEY (__table_id, __tsid, greptime_metric)) ENGINE=mito WITH ('append_mode'='{append_mode}', 'primary_key_encoding'='{encoding}', 'compaction.type'='twcs')"
+    )).await;
+    let request = ExemplarBatch::try_new(vec![Exemplar {
+        metric: "metric_source".into(),
+        series_labels: BTreeMap::from([("job".into(), "api".into())]).into(),
+        timestamp: 1_234_567_890,
+        value: 2.0,
+        labels: BTreeMap::new(),
+    }])
+    .unwrap();
+    let result = frontend
+        .write_exemplars_prepared(request, QueryContext::arc())
+        .await;
+    if accepted {
+        assert_eq!(result.unwrap().extract_rows_and_cost().0, 1);
+    } else {
+        let error = result.unwrap_err();
+        assert_eq!(error.status_code(), StatusCode::InvalidArguments);
+        assert!(
+            error.output_msg().contains(&format!(
+                "{SOURCE_EXEMPLAR} requires Mito, append_mode=true and primary_key_encoding=sparse"
+            )),
+            "{error:?}"
+        );
+    }
+    let table = get_table(frontend, SOURCE_EXEMPLAR).await;
+    // Invalid destinations must fail before auto-ALTER adds the inherited label.
+    assert_eq!(
+        table.schema().column_schema_by_name("job").is_some(),
+        accepted
+    );
+    let sql = if accepted {
+        let timestamp = 1_234_567_890 / 10_i64.pow(9 - precision);
+        format!(
+            "SELECT count(*) FROM {SOURCE_EXEMPLAR} WHERE job = 'api' AND greptime_value = 2.0 AND CAST(greptime_timestamp AS BIGINT) = {timestamp}"
+        )
+    } else {
+        format!("SELECT count(*) FROM {SOURCE_EXEMPLAR}")
+    };
+    let output = execute_sql(frontend, &sql).await;
+    check_output_stream(
+        output.data,
+        &format!(
+            "+----------+\n| count(*) |\n+----------+\n| {}        |\n+----------+",
+            usize::from(accepted)
+        ),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_exemplar_source_identity_policy() {
+    use std::collections::BTreeMap;
+
+    use servers::exemplar::{Exemplar, ExemplarBatch};
+    use servers::query_handler::PromStoreProtocolHandler;
+
+    use crate::standalone::GreptimeDbStandaloneBuilder;
+
+    let instance = GreptimeDbStandaloneBuilder::new("exemplar_source_identity")
+        .build()
+        .await;
+    let frontend = instance.fe_instance();
+    let request = |name: &str| {
+        ExemplarBatch::try_new(vec![Exemplar {
+            metric: name.into(),
+            series_labels: BTreeMap::from([("job".into(), "api".into())]).into(),
+            timestamp: 1,
+            value: 2.0,
+            labels: BTreeMap::new(),
+        }])
+        .unwrap()
+    };
+    execute_sql(
+        frontend,
+        "CREATE TABLE ordinary_source (ts TIMESTAMP TIME INDEX, val DOUBLE)",
+    )
+    .await;
+    // Exemplars of an unresolvable source are dropped instead of failing the write.
+    for name in ["missing_source", "ordinary_source"] {
+        let output = frontend
+            .write_exemplars_prepared(request(name), QueryContext::arc())
+            .await
+            .unwrap();
+        assert!(matches!(output.data, OutputData::AffectedRows(0)));
+    }
+    assert!(
+        frontend
+            .catalog_manager()
+            .table(DEFAULT_CATALOG_NAME, "public", DEFAULT_EXEMPLAR, None)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    execute_sql(frontend, "CREATE TABLE source_physical (ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric WITH ('physical_metric_table'='')").await;
+    let create = "CREATE TABLE metric_source (job STRING PRIMARY KEY, ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric WITH ('on_physical_table'='source_physical')";
+    execute_sql(frontend, create).await;
+    let source = get_table(frontend, "metric_source").await.table_info();
+    // A metric write's captured table ID must not be replaced by a later name lookup.
+    execute_sql(frontend, "DROP TABLE metric_source").await;
+    execute_sql(frontend, create).await;
+    let replacement = get_table(frontend, "metric_source").await.table_info();
+    assert_ne!(source.table_id(), replacement.table_id());
+    let missing_tag_request = ExemplarBatch::try_new(vec![Exemplar {
+        metric: "metric_source".into(),
+        series_labels: BTreeMap::from([
+            ("job".into(), "api".into()),
+            ("new_tag".into(), "present".into()),
+        ])
+        .into(),
+        timestamp: 1,
+        value: 2.0,
+        labels: BTreeMap::new(),
+    }])
+    .unwrap();
+    assert!(
+        frontend
+            .write_exemplars_with_sources(
+                missing_tag_request,
+                QueryContext::arc(),
+                std::slice::from_ref(&source),
+            )
+            .await
+            .is_err()
+    );
+    let after = get_table(frontend, "metric_source").await.table_info();
+    assert_eq!(
+        replacement, after,
+        "reconciliation must not alter a replacement table"
+    );
+    // The captured table is gone and has no route left, so the write keeps its captured id
+    // instead of falling back to the current table of the same name.
+    frontend
+        .write_exemplars_with_sources(
+            request("metric_source"),
+            QueryContext::arc(),
+            std::slice::from_ref(&source),
+        )
+        .await
+        .unwrap();
+    frontend
+        .write_exemplars_prepared(request("metric_source"), QueryContext::arc())
+        .await
+        .unwrap();
+    let table = get_table(frontend, SOURCE_EXEMPLAR).await;
+    let info = table.table_info();
+    assert_eq!(
+        info.meta
+            .schema
+            .column_schemas()
+            .iter()
+            .map(|column| column.name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "__table_id",
+            "__tsid",
+            "greptime_metric",
+            "job",
+            "greptime_value",
+            "greptime_timestamp",
+            "greptime_exemplar_labels",
+        ]
+    );
+    assert_eq!(info.meta.primary_key_indices, [0, 1, 2, 3]);
+    let output = execute_sql(
+        frontend,
+        &format!("SELECT __table_id FROM {SOURCE_EXEMPLAR} ORDER BY __table_id"),
+    )
+    .await;
+    let OutputData::Stream(stream) = output.data else {
+        panic!("expected stream")
+    };
+    let batches = util::collect_batches(stream).await.unwrap();
+    let ids = batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_primitive::<datatypes::arrow::datatypes::UInt32Type>()
+                .values()
+                .to_vec()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(ids, vec![source.table_id(), replacement.table_id()]);
+}
+
+/// The `(__table_id, __tsid)` the series of `physical` is stored under in its data region.
+async fn stored_series_identity(frontend: &Arc<Instance>, physical: &str) -> (u32, u64) {
+    series_identity(
+        frontend,
+        &format!("SELECT __table_id, __tsid FROM {physical}"),
+        physical,
+    )
+    .await
+}
+
+/// The `(__table_id, __tsid)` the exemplar of `metric` is stored under.
+async fn exemplar_series_identity(
+    frontend: &Arc<Instance>,
+    metric: &str,
+    physical: &str,
+) -> (u32, u64) {
+    let destination = metrics_exemplar_table_name(physical);
+    series_identity(
+        frontend,
+        &format!("SELECT __table_id, __tsid FROM {destination} WHERE greptime_metric='{metric}'"),
+        metric,
+    )
+    .await
+}
+
+/// Returns the single `(table id, series id)` row of `sql`.
+async fn series_identity(frontend: &Arc<Instance>, sql: &str, what: &str) -> (u32, u64) {
+    let output = execute_sql(frontend, sql).await;
+    let OutputData::Stream(stream) = output.data else {
+        panic!("expected a stream")
+    };
+    let batches = util::collect_batches(stream).await.unwrap();
+    let rows = batches
+        .iter()
+        .flat_map(|batch| {
+            let table_ids = batch
+                .column(0)
+                .as_primitive::<datatypes::arrow::datatypes::UInt32Type>();
+            let tsids = batch
+                .column(1)
+                .as_primitive::<datatypes::arrow::datatypes::UInt64Type>();
+            (0..batch.num_rows())
+                .map(|row| (table_ids.value(row), tsids.value(row)))
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    // An exemplar table holds one row per exemplar, so the same identity can occur more than
+    // once: what has to be unique is the identity, not the row count.
+    let mut distinct = rows.clone();
+    distinct.sort_unstable();
+    distinct.dedup();
+    assert_eq!(
+        1,
+        distinct.len(),
+        "{what}: expected one series, got {rows:?}"
+    );
+    distinct[0]
+}
+
+/// Creates a physical metric table in `sst_format` and one logical table with label `host`.
+async fn create_metric_tables(frontend: &Arc<Instance>, physical: &str, sst_format: Option<&str>) {
+    let format = sst_format
+        .map(|format| format!(", 'sst_format'='{format}'"))
+        .unwrap_or_default();
+    execute_sql(
+        frontend,
+        &format!(
+            "CREATE TABLE {physical} (ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric \
+             WITH ('physical_metric_table'=''{format})"
+        ),
+    )
+    .await;
+    execute_sql(
+        frontend,
+        &format!(
+            "CREATE TABLE {physical}_logical (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING \
+             PRIMARY KEY) ENGINE=metric WITH ('on_physical_table'='{physical}')"
+        ),
+    )
+    .await;
+}
+
+/// Every exemplar stores the fixed XXH3 id of its source labels, whatever format the source's
+/// regions use, and a flat source's own rows keep the id they were written with.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_exemplar_series_identity_uses_the_fixed_hash() {
+    use std::collections::BTreeMap;
+
+    use operator::insert::TsidHash;
+    use servers::exemplar::query::Query;
+    use servers::exemplar::{Exemplar, ExemplarBatch};
+    use servers::prometheus_handler::PrometheusHandler;
+    use servers::query_handler::PromStoreProtocolHandler;
+
+    use crate::standalone::GreptimeDbStandaloneBuilder;
+
+    let instance = GreptimeDbStandaloneBuilder::new("exemplar_tsid_fixed_hash")
+        .build()
+        .await;
+    let frontend = instance.fe_instance();
+    for (physical, sst_format) in [("phy_flat", None), ("phy_narthex", Some("narthex"))] {
+        create_metric_tables(frontend, physical, sst_format).await;
+    }
+
+    let series_labels = || Arc::new(BTreeMap::from([("host".to_string(), "host1".to_string())]));
+    let batch = ExemplarBatch::try_new(vec![
+        Exemplar {
+            metric: "phy_flat_logical".into(),
+            series_labels: series_labels(),
+            timestamp: 1,
+            value: 1.0,
+            labels: BTreeMap::new(),
+        },
+        Exemplar {
+            metric: "phy_narthex_logical".into(),
+            series_labels: series_labels(),
+            timestamp: 2,
+            value: 2.0,
+            labels: BTreeMap::new(),
+        },
+    ])
+    .unwrap();
+    let output = frontend
+        .write_exemplars_prepared(batch, QueryContext::arc())
+        .await
+        .unwrap();
+    assert!(
+        matches!(output.data, OutputData::AffectedRows(2)),
+        "expected two stored exemplars"
+    );
+    // The samples of the same series, written the way an ordinary metric write hashes them.
+    for physical in ["phy_flat", "phy_narthex"] {
+        execute_sql(
+            frontend,
+            &format!("INSERT INTO {physical}_logical VALUES ('host1', 3, 3.0)"),
+        )
+        .await;
+        execute_sql(frontend, &format!("ADMIN flush_table('{physical}')")).await;
+        let destination = metrics_exemplar_table_name(physical);
+        execute_sql(frontend, &format!("ADMIN flush_table('{destination}')")).await;
+    }
+
+    let expected = TsidHash::Xxh3.tsid_from_sorted_tags([("host", "host1")].into_iter());
+    for (metric, physical, keeps_identity) in [
+        ("phy_flat_logical", "phy_flat", false),
+        ("phy_narthex_logical", "phy_narthex", true),
+    ] {
+        let (table_id, tsid) = exemplar_series_identity(frontend, metric, physical).await;
+        assert_eq!(
+            tsid, expected,
+            "{metric} must store the fixed XXH3 series id"
+        );
+        let (stored_table_id, stored_tsid) = stored_series_identity(frontend, physical).await;
+        assert_eq!(
+            table_id, stored_table_id,
+            "{metric} must keep its source table id"
+        );
+        assert_eq!(
+            stored_tsid == tsid,
+            keeps_identity,
+            "{metric}: stored {stored_tsid}, exemplar {tsid}"
+        );
+    }
+    assert_eq!(
+        stored_series_identity(frontend, "phy_flat").await.1,
+        TsidHash::Fxhash.tsid_from_sorted_tags([("host", "host1")].into_iter()),
+        "a flat metric table keeps the id its samples were written with"
+    );
+
+    let query = Query::parse(
+        "phy_flat_logical + phy_narthex_logical".into(),
+        "0",
+        "0.000001",
+        "public",
+    )
+    .unwrap();
+    let mut read_back = frontend
+        .query_exemplars(query, QueryContext::arc())
+        .await
+        .unwrap();
+    read_back.sort_by(|a, b| a.series_labels["__name__"].cmp(&b.series_labels["__name__"]));
+    let read_back = read_back
+        .into_iter()
+        .map(|series| series.series_labels)
+        .collect::<Vec<_>>();
+    // The stored identity checked above stays out of the public labels.
+    assert_eq!(
+        read_back,
+        ["phy_flat_logical", "phy_narthex_logical"].map(|metric| {
+            BTreeMap::from([
+                ("__name__".to_string(), metric.to_string()),
+                ("host".to_string(), "host1".to_string()),
+            ])
+        })
+    );
+}
+
+#[rstest]
+#[case::completed(false)]
+#[case::cancelled(true)]
+#[tokio::test]
+async fn test_compaction_tasks_sql_lifecycle(#[case] cancel: bool) {
+    use crate::standalone::GreptimeDbStandaloneBuilder;
+
+    let instance = GreptimeDbStandaloneBuilder::new("compaction_tasks_sql_lifecycle")
+        .build()
+        .await;
+    check_compaction_tasks_sql_lifecycle(
+        instance.fe_instance(),
+        instance.datanode.region_server(),
+        0,
+        None,
+        cancel,
+    )
+    .await;
+}
+
+#[rstest]
+#[case::completed(false)]
+#[case::cancelled(true)]
+#[tokio::test]
+async fn test_compaction_tasks_distributed_sql_lifecycle(#[case] cancel: bool) {
+    use common_meta::peer::Peer;
+    use meta_srv::error::Result as MetaResult;
+    use meta_srv::metasrv::SelectorContext;
+    use meta_srv::selector::{Selector, SelectorOptions};
+
+    use crate::cluster::GreptimeDbClusterBuilder;
+    use crate::test_util::PEER_PLACEHOLDER_ADDR;
+
+    struct CompactionNodeSelector;
+
+    #[async_trait::async_trait]
+    impl Selector for CompactionNodeSelector {
+        type Context = SelectorContext;
+        type Output = Vec<Peer>;
+
+        async fn select(
+            &self,
+            _ctx: &Self::Context,
+            _opts: SelectorOptions<'_>,
+        ) -> MetaResult<Self::Output> {
+            Ok(vec![Peer {
+                id: 1,
+                addr: PEER_PLACEHOLDER_ADDR.to_string(),
+            }])
+        }
+    }
+
+    let cluster = GreptimeDbClusterBuilder::new("compaction_tasks_distributed_sql_lifecycle")
+        .await
+        .with_datanodes(2)
+        // Only node 1 gets the gated engine; place the table there deterministically.
+        .with_meta_selector(Arc::new(CompactionNodeSelector))
+        .build(false)
+        .await;
+    assert_eq!(cluster.datanode_instances.len(), 2);
+    check_compaction_tasks_sql_lifecycle(
+        cluster.fe_instance(),
+        cluster.datanode_instances[&1].region_server(),
+        1,
+        Some(2),
+        cancel,
+    )
+    .await;
+}
+
+/// Exercises SQL -> catalog -> datanode inspection -> live scheduler state.
+async fn check_compaction_tasks_sql_lifecycle(
+    frontend: &Arc<Instance>,
+    mut region_server: RegionServer,
+    node_id: u64,
+    other_node_id: Option<u64>,
+    cancel: bool,
+) {
+    use std::time::Duration;
+
+    use common_recordbatch::RecordBatches;
+    use mito2::config::MitoConfig;
+    use mito2::engine::listener::CompactionListener;
+    use mito2::test_util::TestEnv;
+
+    struct Release(Arc<CompactionListener>);
+
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.0.wake();
+        }
+    }
+
+    async fn rows(frontend: &Arc<Instance>, sql: &str) -> RecordBatches {
+        let output = execute_sql(frontend, sql).await;
+        match output.data {
+            OutputData::Stream(stream) => RecordBatches::try_collect(stream).await.unwrap(),
+            OutputData::RecordBatches(batches) => batches,
+            _ => panic!("expected query output"),
+        }
+    }
+
+    let listener = Arc::new(CompactionListener::default());
+    let release = Release(listener.clone());
+    let mut env = TestEnv::new().await.with_node_id(node_id);
+    let engine = env
+        .create_engine_with(
+            MitoConfig {
+                min_compaction_interval: Duration::from_secs(3600),
+                ..Default::default()
+            },
+            None,
+            Some(listener.clone()),
+            None,
+        )
+        .await;
+    // Install a real engine with a deterministic merge gate before creating any user table.
+    region_server.register_engine(Arc::new(engine.clone()));
+    execute_sql(frontend, "CREATE TABLE compact_inspect (host STRING PRIMARY KEY, ts TIMESTAMP TIME INDEX, val DOUBLE) WITH ('compaction.type' = 'twcs', 'compaction.twcs.trigger_file_num' = '100')").await;
+    for value in [1, 2] {
+        execute_sql(
+            frontend,
+            &format!("INSERT INTO compact_inspect VALUES ('a', 0, {value}), ('a', 1000, {value})"),
+        )
+        .await;
+        execute_sql(frontend, "ADMIN FLUSH_TABLE('compact_inspect')").await;
+    }
+    let before = rows(frontend, "SELECT * FROM compact_inspect ORDER BY ts")
+        .await
+        .pretty_print()
+        .unwrap();
+    let compact = {
+        let frontend = frontend.clone();
+        tokio::spawn(async move {
+            frontend
+                .do_query(
+                    "ADMIN COMPACT_TABLE('compact_inspect', 'strict_window', 'window=3600')",
+                    QueryContext::arc(),
+                )
+                .await
+                .remove(0)
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(20), listener.wait_handle_finished())
+        .await
+        .unwrap();
+    let live_tasks = engine.inspect_compaction_tasks(&[]).await.unwrap();
+    assert_eq!(live_tasks.len(), 1);
+    assert_eq!(live_tasks[0].state.as_ref(), "running");
+    assert_eq!(live_tasks[0].node_id, Some(node_id));
+    // Input SST bounds are inclusive; strict-window output bounds are [start, end).
+    let ranges = rows(frontend, &format!("SELECT input_time_start, input_time_end, output_time_start, output_time_end FROM information_schema.compaction_tasks WHERE node_id = {node_id} AND input_time_end = CAST('1970-01-01T00:00:01Z' AS TIMESTAMP(9))")).await;
+    assert_eq!(
+        ranges.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+        1
+    );
+    let range_batch = ranges.iter().find(|batch| batch.num_rows() > 0).unwrap();
+    for (index, expected) in [0, 1_000_000_000, 0, 3_600_000_000_000i64]
+        .into_iter()
+        .enumerate()
+    {
+        let values = range_batch
+            .column(index)
+            .as_any()
+            .downcast_ref::<datatypes::arrow::array::TimestampNanosecondArray>()
+            .unwrap();
+        assert_eq!(values.iter().collect::<Vec<_>>(), vec![Some(expected)]);
+    }
+    let snapshot = rows(frontend, &format!("SELECT task_id, trigger_type, state, input_files, request_options, effective_options, node_id FROM information_schema.compaction_tasks WHERE trigger_type = 'manual' AND node_id = {node_id} LIMIT 1")).await;
+    assert_eq!(snapshot.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
+    let snapshot = snapshot.iter().find(|batch| batch.num_rows() > 0).unwrap();
+    assert_eq!(
+        snapshot.column(0).as_string::<i32>().value(0),
+        live_tasks[0].task_id.as_ref()
+    );
+    assert_eq!(snapshot.column(1).as_string::<i32>().value(0), "manual");
+    assert_eq!(snapshot.column(2).as_string::<i32>().value(0), "running");
+    assert_eq!(
+        snapshot
+            .column(3)
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap()
+            .value(0),
+        2
+    );
+    let request: serde_json::Value =
+        serde_json::from_str(snapshot.column(4).as_string::<i32>().value(0)).unwrap();
+    assert_eq!(request["type"], "strict_window");
+    assert_eq!(request["window_seconds"], 3600);
+    let effective: serde_json::Value =
+        serde_json::from_str(snapshot.column(5).as_string::<i32>().value(0)).unwrap();
+    assert_eq!(effective["time_window_seconds"], 3600);
+    assert_eq!(
+        snapshot
+            .column(6)
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap()
+            .value(0),
+        node_id
+    );
+    assert_eq!(
+        rows(
+            frontend,
+            "SELECT task_id FROM information_schema.compaction_tasks WHERE node_id IS NULL"
+        )
+        .await
+        .iter()
+        .map(|batch| batch.num_rows())
+        .sum::<usize>(),
+        0
+    );
+    let nodes = rows(
+        frontend,
+        "SELECT node_id FROM information_schema.compaction_tasks",
+    )
+    .await;
+    assert_eq!(nodes.iter().map(|batch| batch.num_rows()).sum::<usize>(), 1);
+    assert_eq!(
+        nodes
+            .iter()
+            .find(|batch| batch.num_rows() > 0)
+            .unwrap()
+            .column(0)
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap()
+            .value(0),
+        node_id
+    );
+    if let Some(other_node_id) = other_node_id {
+        let count = rows(frontend, &format!(
+            "SELECT count(*) FROM information_schema.compaction_tasks WHERE node_id = {other_node_id}"
+        )).await.pretty_print().unwrap();
+        assert_eq!(
+            count,
+            "+----------+\n| count(*) |\n+----------+\n| 0        |\n+----------+"
+        );
+    }
+    for sql in [
+        "SELECT count(*) FROM information_schema.compaction_tasks",
+        "SELECT count(*) FROM information_schema.compaction_tasks WHERE state = 'running'",
+    ] {
+        let count = rows(frontend, sql).await.pretty_print().unwrap();
+        assert_eq!(
+            count,
+            "+----------+\n| count(*) |\n+----------+\n| 1        |\n+----------+"
+        );
+    }
+    assert_eq!(rows(frontend, "SELECT task_id FROM information_schema.compaction_tasks WHERE node_id = 18446744073709551615").await.iter().map(|b| b.num_rows()).sum::<usize>(), 0);
+    let task_id = snapshot.column(0).as_string::<i32>().value(0);
+    let region_id = live_tasks[0].region_id.as_u64();
+    let cancel_sql = format!("ADMIN cancel_region_compaction({region_id}, '{task_id}')");
+    if cancel {
+        for (sql, expected) in [
+            (
+                format!("ADMIN cancel_region_compaction({region_id}, 'stale-task-id')"),
+                0,
+            ),
+            (cancel_sql.clone(), 1),
+            (cancel_sql.clone(), 1),
+        ] {
+            let result = tokio::time::timeout(Duration::from_secs(10), rows(frontend, &sql))
+                .await
+                .expect("SQL compaction cancellation did not return");
+            assert_eq!(
+                result.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+                1
+            );
+            let batch = result.iter().find(|batch| batch.num_rows() > 0).unwrap();
+            assert_eq!(
+                batch
+                    .column(0)
+                    .as_primitive::<datatypes::arrow::datatypes::UInt64Type>()
+                    .value(0),
+                expected
+            );
+        }
+        assert_eq!(
+            engine.inspect_compaction_tasks(&[]).await.unwrap()[0]
+                .state
+                .as_ref(),
+            "cancelling"
+        );
+    }
+    drop(release);
+    let result = tokio::time::timeout(Duration::from_secs(20), compact)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        result.is_err(),
+        cancel,
+        "unexpected COMPACT_TABLE outcome: {result:?}"
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if engine
+                .inspect_compaction_tasks(&[])
+                .await
+                .unwrap()
+                .is_empty()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        rows(
+            frontend,
+            "SELECT task_id FROM information_schema.compaction_tasks"
+        )
+        .await
+        .iter()
+        .map(|b| b.num_rows())
+        .sum::<usize>(),
+        0
+    );
+    if cancel {
+        let result = tokio::time::timeout(Duration::from_secs(10), rows(frontend, &cancel_sql))
+            .await
+            .expect("completed task cancellation did not return");
+        assert_eq!(
+            result.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+            1
+        );
+        let batch = result.iter().find(|batch| batch.num_rows() > 0).unwrap();
+        assert_eq!(
+            batch
+                .column(0)
+                .as_primitive::<datatypes::arrow::datatypes::UInt64Type>()
+                .value(0),
+            0
+        );
+    }
+    assert_eq!(
+        before,
+        rows(frontend, "SELECT * FROM compact_inspect ORDER BY ts")
+            .await
+            .pretty_print()
+            .unwrap()
+    );
+    execute_sql(frontend, "DROP TABLE compact_inspect").await;
+}
+
+#[apply(both_instances_cases)]
+async fn test_compaction_tasks_empty_and_node_pruning(instance: Arc<dyn MockInstance>) {
+    let frontend = instance.frontend();
+    for sql in [
+        "SELECT task_id FROM information_schema.compaction_tasks",
+        "SELECT task_id FROM information_schema.compaction_tasks WHERE node_id = 18446744073709551615 LIMIT 1",
+        "SELECT task_id FROM information_schema.compaction_tasks WHERE state = 'running' AND region_id = 0",
+    ] {
+        let output = execute_sql(&frontend, sql).await;
+        let batches = match output.data {
+            OutputData::Stream(stream) => common_recordbatch::RecordBatches::try_collect(stream)
+                .await
+                .unwrap(),
+            OutputData::RecordBatches(batches) => batches,
+            _ => panic!("expected query output"),
+        };
+        assert_eq!(
+            batches.iter().map(|b| b.num_rows()).sum::<usize>(),
+            0,
+            "{sql}"
+        );
+    }
+}
+
+async fn create_exemplar_source(frontend: &Arc<Instance>, schema: &str, name: &str) {
+    execute_sql(frontend, &format!(
+        "CREATE TABLE IF NOT EXISTS {schema}.exemplar_sources (greptime_timestamp TIMESTAMP(9) TIME INDEX, greptime_value DOUBLE) ENGINE=metric WITH ('physical_metric_table'='')"
+    )).await;
+    execute_sql(frontend, &format!(
+        "CREATE TABLE {schema}.{name} (greptime_timestamp TIMESTAMP(9) TIME INDEX, greptime_value DOUBLE) ENGINE=metric WITH ('on_physical_table'='exemplar_sources')"
+    )).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_exemplar_source_tag_reconciliation() {
+    use std::collections::BTreeMap;
+
+    use servers::exemplar::query::Query;
+    use servers::exemplar::{Exemplar, ExemplarBatch};
+    use servers::prometheus_handler::PrometheusHandler;
+    use servers::query_handler::PromStoreProtocolHandler;
+    use table::requests::AUTO_CREATE_TABLE_KEY;
+
+    use crate::standalone::GreptimeDbStandaloneBuilder;
+
+    let instance = GreptimeDbStandaloneBuilder::new("exemplar_source_tags")
+        .build()
+        .await;
+    let frontend = instance.fe_instance();
+    for name in ["first", "second"] {
+        create_exemplar_source(frontend, "public", name).await;
+    }
+    let exemplar = |metric: &str, tag: &str, value: &str| Exemplar {
+        metric: metric.into(),
+        series_labels: BTreeMap::from([(tag.into(), value.into())]).into(),
+        timestamp: 1,
+        value: 1.0,
+        labels: BTreeMap::from([("trace_id".into(), "trace".into())]),
+    };
+    let exemplars = vec![
+        exemplar("first", "first_only", ""),
+        exemplar("second", "second_only", "present"),
+        exemplar("first", "later", "present"),
+    ];
+    let requests = ExemplarBatch::try_new(exemplars.clone()).unwrap();
+    frontend
+        .write_exemplars_prepared(requests, QueryContext::arc())
+        .await
+        .unwrap();
+    for (name, expected) in [
+        ("first", vec!["first_only", "later"]),
+        ("second", vec!["second_only"]),
+    ] {
+        let info = get_table(frontend, name).await.table_info();
+        let tags = info
+            .meta
+            .primary_key_indices
+            .iter()
+            .map(|&index| info.meta.schema.column_schemas()[index].name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(tags, expected);
+        assert!(info.meta.schema.column_schema_by_name("trace_id").is_none());
+        let output = execute_sql(frontend, &format!("SELECT COUNT(*) FROM {name}")).await;
+        check_output_stream(
+            output.data,
+            "+----------+\n| count(*) |\n+----------+\n| 0        |\n+----------+",
+        )
+        .await;
+    }
+    let query = || Query::parse("first + second".into(), "0", "1", "public").unwrap();
+    let before = frontend
+        .query_exemplars(query(), QueryContext::arc())
+        .await
+        .unwrap();
+    assert_eq!(before.len(), 3);
+    // The stored source IDs stay out of the reported labels.
+    for exemplar in &exemplars {
+        let mut expected = (*exemplar.series_labels).clone();
+        expected.insert("__name__".into(), exemplar.metric.to_string());
+        assert!(before.iter().any(|series| series.series_labels == expected));
+    }
+    for series in &before {
+        assert!(!series.series_labels.contains_key("__table_id"));
+        assert!(!series.series_labels.contains_key("__tsid"));
+    }
+
+    // Disabled automatic DDL and malformed values must not add source tags.
+    let source = get_table(frontend, "first").await.table_info();
+    let mut ctx = QueryContext::arc().fork();
+    ctx.set_extension(AUTO_CREATE_TABLE_KEY, "false");
+    let blocked = ExemplarBatch::try_new(vec![exemplar("first", "blocked", "present")]).unwrap();
+    let output = frontend
+        .write_exemplars_prepared(blocked, Arc::new(ctx))
+        .await
+        .unwrap();
+    assert!(matches!(output.data, OutputData::AffectedRows(0)));
+    assert!(ExemplarBatch::try_new(vec![exemplar("first", "__table_id", "present")]).is_err());
+    let after = get_table(frontend, "first").await.table_info();
+    assert_eq!(source, after);
+
+    execute_sql(frontend, "CREATE TABLE conflict_physical (ts TIMESTAMP TIME INDEX, occupied_field DOUBLE) ENGINE=metric WITH ('physical_metric_table'='')").await;
+    execute_sql(frontend, "CREATE TABLE conflicting_source (ts TIMESTAMP TIME INDEX, occupied_field DOUBLE) ENGINE=metric WITH ('on_physical_table'='conflict_physical')").await;
+    let request = ExemplarBatch::try_new(vec![exemplar(
+        "conflicting_source",
+        "occupied_field",
+        "present",
+    )])
+    .unwrap();
+    let error = frontend
+        .write_exemplars_prepared(request, QueryContext::arc())
+        .await
+        .unwrap_err();
+    assert!(
+        error.output_msg().contains("must be a string tag"),
+        "{error}"
+    );
+    execute_sql(
+        frontend,
+        "CREATE TABLE app_metrics_exemplar (ts TIMESTAMP TIME INDEX, val DOUBLE)",
+    )
+    .await;
+    // Missing sources retain all tags; recreated sources define the exact query's tag projection.
+    execute_sql(frontend, "DROP TABLE first").await;
+    let missing = frontend
+        .query_exemplars(query(), QueryContext::arc())
+        .await
+        .unwrap();
+    assert_eq!(before, missing);
+    create_exemplar_source(frontend, "public", "first").await;
+    let after = frontend
+        .query_exemplars(query(), QueryContext::arc())
+        .await
+        .unwrap();
+    // Dropping the source prunes its tags; with the stored IDs gone from the
+    // labels, the two pruned `first` series share one label set and merge into
+    // a single entry. Their observations are identical, so only one remains.
+    assert_eq!(after.len(), 2);
+    let first = after
+        .iter()
+        .find(|series| {
+            series.series_labels == BTreeMap::from([("__name__".into(), "first".to_string())])
+        })
+        .unwrap();
+    assert_eq!(
+        first.exemplars,
+        vec![servers::exemplar::query::Observation {
+            labels: BTreeMap::from([("trace_id".into(), "trace".to_string())]),
+            value: "1".into(),
+            timestamp: 0.0,
+        }]
+    );
+    let filtered = frontend
+        .query_exemplars(
+            Query::parse("first{later=\"present\"}".into(), "0", "1", "public").unwrap(),
+            QueryContext::arc(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(filtered.len(), 1);
+    assert!(!filtered[0].series_labels.contains_key("later"));
+    assert_eq!(
+        filtered[0].series_labels,
+        BTreeMap::from([("__name__".into(), "first".to_string())])
+    );
+    for expression in [
+        "{__name__=~\"first|second\"}",
+        "first + {__name__=~\"second\"}",
+        "first + second + missing",
+    ] {
+        let broad = frontend
+            .query_exemplars(
+                Query::parse(expression.into(), "0", "1", "public").unwrap(),
+                QueryContext::arc(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(before, broad, "{expression}");
+    }
+}
+
+#[rstest]
+#[case::standalone(false, false, false, false)]
+#[case::standalone_batched(false, true, false, false)]
+#[case::distributed_batched(true, true, false, false)]
+#[case::precreated_json_settings(false, true, true, false)]
+#[case::standalone_batched_sync(false, true, false, true)]
+#[case::distributed_batched_sync(true, true, false, true)]
+#[test]
+fn test_exemplar_protocol_storage_lifecycle(
+    #[case] distributed: bool,
+    #[case] batching: bool,
+    #[case] precreated: bool,
+    #[case] sync: bool,
+) {
+    temp_env::with_var(
+        "PENDING_ROWS_BATCH_SYNC",
+        Some(if sync { "true" } else { "false" }),
+        || {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(exemplar_protocol_storage_lifecycle(
+                    distributed,
+                    batching,
+                    precreated,
+                ));
+        },
+    );
+}
+
+async fn exemplar_protocol_storage_lifecycle(distributed: bool, batching: bool, precreated: bool) {
+    use api::prom_store::remote::{Exemplar, Label, Sample, TimeSeries, WriteRequest};
+    use axum::body::{Body, to_bytes};
+    use frontend::service_config::BatcherOptions;
+    use http::Request;
+    use prost::Message;
+    use servers::batcher::BatchingProtocol;
+    use servers::http::{HttpOptions, HttpServerBuilder};
+    use servers::prom_remote_write::v2::test_util as v2;
+    use servers::prom_remote_write::validation::PromValidationMode;
+    use servers::prom_store::snappy_compress;
+    use tower::ServiceExt;
+
+    use crate::cluster::GreptimeDbClusterBuilder;
+    use crate::standalone::GreptimeDbStandaloneBuilder;
+    use crate::test_util::build_test_prom_server_with_exemplars;
+    use crate::tests::test_util::{MockInstanceBuilder, RebuildableMockInstance, TestContext};
+
+    let name = format!("exemplar_lifecycle_{distributed}_{batching}_{precreated}");
+    let protocols = if batching {
+        vec![BatchingProtocol::Prom, BatchingProtocol::Otlp]
+    } else {
+        Vec::new()
+    };
+    let table_batcher = BatcherOptions {
+        protocols: protocols.clone(),
+        pending_rows_flush_interval: std::time::Duration::from_millis(20),
+        ..Default::default()
+    };
+    let builder = if distributed {
+        MockInstanceBuilder::Distributed(
+            GreptimeDbClusterBuilder::new(&name)
+                .await
+                .with_datanodes(3)
+                .with_otlp_store_exemplars(true)
+                .with_table_batcher(table_batcher),
+        )
+    } else {
+        MockInstanceBuilder::Standalone(
+            GreptimeDbStandaloneBuilder::new(&name)
+                .with_otlp_store_exemplars(true)
+                .with_table_batcher(table_batcher),
+        )
+    };
+    let mut context = TestContext::new(builder).await;
+    if precreated {
+        execute_sql(
+            &context.frontend(),
+            &format!(
+                "CREATE TABLE {DEFAULT_EXEMPLAR} (
+            __table_id INT UNSIGNED NOT NULL,
+            __tsid BIGINT UNSIGNED NOT NULL,
+            greptime_timestamp TIMESTAMP(6) TIME INDEX,
+            greptime_metric STRING,
+            greptime_value DOUBLE,
+            greptime_exemplar_labels JSON2(max_auto_expanded_paths = 0, trace_id STRING),
+            PRIMARY KEY (__table_id, __tsid, greptime_metric)
+        ) WITH ('append_mode'='true', 'primary_key_encoding'='sparse', 'sst_format'='primary_key')"
+            ),
+        )
+        .await;
+    }
+    let router = |frontend: Arc<Instance>| {
+        let builder = if batching {
+            build_test_prom_server_with_exemplars(frontend.clone(), true, true, None)
+        } else {
+            HttpServerBuilder::new(HttpOptions::default())
+                .with_prometheus_handler(frontend.clone())
+                .with_prom_handler(
+                    frontend.clone(),
+                    None,
+                    true,
+                    true,
+                    PromValidationMode::Strict,
+                    None,
+                )
+        };
+        let server = builder
+            .with_batching_protocols(protocols.clone())
+            .with_otlp_handler(frontend, true)
+            .build();
+        server.build(server.make_app()).unwrap()
+    };
+    let mut app = router(context.frontend());
+    let request = WriteRequest {
+        timeseries: vec![TimeSeries {
+            labels: vec![
+                Label {
+                    name: "__name__".into(),
+                    value: "exemplar_metric".into(),
+                },
+                Label {
+                    name: "job".into(),
+                    value: "api".into(),
+                },
+            ],
+            samples: vec![Sample {
+                timestamp: 1720000000123,
+                value: 1.0,
+            }],
+            exemplars: vec![
+                Exemplar {
+                    timestamp: i64::MAX,
+                    ..Default::default()
+                },
+                Exemplar {
+                    timestamp: 1720000000123,
+                    value: 0.32,
+                    labels: vec![Label {
+                        name: "trace_id".into(),
+                        value: "abc".into(),
+                    }],
+                },
+            ],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    for _ in 0..2 {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/prometheus/write")
+                    .header("Content-Encoding", "snappy")
+                    .header("Content-Type", "application/x-protobuf")
+                    .body(Body::from(
+                        snappy_compress(&request.encode_to_vec()).unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        assert_eq!(
+            status,
+            204,
+            "{:?}",
+            to_bytes(response.into_body(), usize::MAX).await.unwrap()
+        );
+    }
+    // Exemplar-only series require an existing source and must not register a sample kind.
+    create_exemplar_source(&context.frontend(), "public", "retained_exemplar").await;
+    let mut request = v2::request_with_labels_and_samples(
+        vec![("__name__", "retained_exemplar"), ("zone", "east")],
+        vec![],
+    );
+    request.timeseries[0].exemplars.push(
+        api::greptime_proto::io::prometheus::write::v2::Exemplar {
+            timestamp: i64::MAX,
+            ..Default::default()
+        },
+    );
+    request.timeseries[0].exemplars.push(
+        api::greptime_proto::io::prometheus::write::v2::Exemplar {
+            timestamp: 1720000000124,
+            value: 2.0,
+            ..Default::default()
+        },
+    );
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/prometheus/write")
+                .header("Content-Encoding", "snappy")
+                .header(
+                    "Content-Type",
+                    "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+                )
+                .body(Body::from(
+                    snappy_compress(&request.encode_to_vec()).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    assert_eq!(
+        status,
+        204,
+        "{:?}",
+        to_bytes(response.into_body(), usize::MAX).await.unwrap()
+    );
+    assert_eq!(
+        headers
+            .get("x-prometheus-remote-write-exemplars-written")
+            .unwrap(),
+        "1"
+    );
+    assert_eq!(
+        headers
+            .get("x-prometheus-remote-write-samples-written")
+            .unwrap(),
+        "0"
+    );
+    let output = execute_sql(
+        &context.frontend(),
+        "SELECT COUNT(*) FROM retained_exemplar",
+    )
+    .await;
+    check_output_stream(
+        output.data,
+        "+----------+\n| count(*) |\n+----------+\n| 0        |\n+----------+",
+    )
+    .await;
+
+    let source = get_table(&context.frontend(), "retained_exemplar")
+        .await
+        .table_info();
+    assert!(source.meta.schema.column_schema_by_name("zone").is_some());
+    create_exemplar_source(&context.frontend(), "public", "v1_exemplar_only").await;
+    let request = WriteRequest {
+        timeseries: vec![TimeSeries {
+            labels: vec![
+                Label {
+                    name: "__name__".into(),
+                    value: "v1_exemplar_only".into(),
+                },
+                Label {
+                    name: "v1_tag".into(),
+                    value: "present".into(),
+                },
+            ],
+            exemplars: vec![Exemplar {
+                timestamp: 1720000000124,
+                value: 2.0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/prometheus/write")
+                .header("Content-Encoding", "snappy")
+                .header("Content-Type", "application/x-protobuf")
+                .body(Body::from(
+                    snappy_compress(&request.encode_to_vec()).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        204,
+        "{:?}",
+        to_bytes(response.into_body(), usize::MAX).await.unwrap()
+    );
+    let source = get_table(&context.frontend(), "v1_exemplar_only")
+        .await
+        .table_info();
+    assert!(source.meta.schema.column_schema_by_name("v1_tag").is_some());
+    let output = execute_sql(&context.frontend(), "SELECT COUNT(*) FROM v1_exemplar_only").await;
+    check_output_stream(
+        output.data,
+        "+----------+\n| count(*) |\n+----------+\n| 0        |\n+----------+",
+    )
+    .await;
+
+    use otel_arrow_rust::proto::opentelemetry::collector::metrics::v1::ExportMetricsServiceRequest;
+    use otel_arrow_rust::proto::opentelemetry::metrics::v1 as otlp;
+    let request = ExportMetricsServiceRequest {
+        resource_metrics: vec![otlp::ResourceMetrics {
+            scope_metrics: vec![otlp::ScopeMetrics {
+                metrics: vec![otlp::Metric {
+                    name: "otlp_exemplar".into(),
+                    data: Some(otlp::metric::Data::Gauge(otlp::Gauge {
+                        data_points: vec![otlp::NumberDataPoint {
+                            time_unix_nano: 1720000000999999999,
+                            value: Some(otlp::number_data_point::Value::AsDouble(10.0)),
+                            exemplars: vec![
+                                otlp::Exemplar::default(),
+                                otlp::Exemplar {
+                                    time_unix_nano: 1720000000123456789,
+                                    value: Some(otlp::exemplar::Value::AsDouble(0.5)),
+                                    trace_id: vec![0xab; 16],
+                                    ..Default::default()
+                                },
+                            ],
+                            ..Default::default()
+                        }],
+                    })),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/otlp/v1/metrics")
+                .header("Content-Type", "application/x-protobuf")
+                .body(Body::from(request.encode_to_vec()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        200,
+        "{:?}",
+        to_bytes(response.into_body(), usize::MAX).await.unwrap()
+    );
+
+    let expression = urlencoding::encode(
+        "topk(scalar(retained_exemplar), rate(exemplar_metric{job=\"api\"}[5m])) + otlp_exemplar",
+    );
+    let path = format!(
+        "/v1/prometheus/api/v1/query_exemplars?query={expression}&start=1720000000.123&end=1720000000.124"
+    );
+    let mut baseline = None;
+    for phase in ["memory", "wal", "sst", "compaction", "reopen"] {
+        match phase {
+            "wal" | "reopen" => {
+                drop(app);
+                context.rebuild().await;
+                app = router(context.frontend());
+            }
+            "sst" | "compaction" => {
+                for table in [DEFAULT_EXEMPLAR, CUSTOM_EXEMPLAR] {
+                    let sql = if phase == "sst" {
+                        format!("admin flush_table('{table}')")
+                    } else {
+                        format!("admin compact_table('{table}', 'strict_window', 'window=3600')")
+                    };
+                    execute_sql(&context.frontend(), &sql).await;
+                }
+            }
+            _ => {}
+        }
+        let response = app
+            .clone()
+            .oneshot(Request::get(&path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(status, 200, "{phase}: {}", String::from_utf8_lossy(&bytes));
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["status"], "success", "{phase}: {value}");
+        for series in value["data"].as_array().unwrap() {
+            let labels = &series["seriesLabels"];
+            // Internal source IDs stay out of the label set a client sees.
+            assert!(labels.get("__table_id").is_none(), "{phase}: {value}");
+            assert!(labels.get("__tsid").is_none(), "{phase}: {value}");
+        }
+        assert_eq!(
+            value["data"].as_array().unwrap().len(),
+            3,
+            "{phase}: {value}"
+        );
+        let otlp = value["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|series| series["seriesLabels"]["__name__"] == "otlp_exemplar")
+            .unwrap();
+        assert_eq!(
+            otlp["exemplars"][0]["timestamp"], 1720000000.123,
+            "{phase}: {value}"
+        );
+        let stored_timestamp = if precreated {
+            1720000000123456i64
+        } else {
+            1720000000123456789i64
+        };
+        let output = execute_sql(
+            &context.frontend(),
+            &format!("SELECT COUNT(*) FROM {DEFAULT_EXEMPLAR} WHERE greptime_metric = 'otlp_exemplar' AND CAST(greptime_timestamp AS BIGINT) = {stored_timestamp}"),
+        ).await;
+        check_output_stream(
+            output.data,
+            "+----------+\n| count(*) |\n+----------+\n| 1        |\n+----------+",
+        )
+        .await;
+        assert_eq!(
+            value["data"][0]["exemplars"].as_array().unwrap().len(),
+            1,
+            "exact duplicates: {value}"
+        );
+        assert_eq!(
+            value["data"][0]["exemplars"][0]["labels"]["trace_id"],
+            "abc"
+        );
+        if let Some(baseline) = &baseline {
+            assert_eq!(&value, baseline, "{phase}");
+        } else {
+            baseline = Some(value);
+        }
+    }
+    execute_sql(&context.frontend(), "DROP TABLE exemplar_metric").await;
+    // The default destination has no zone column, but has a NULL job on the OTLP row.
+    for (expression, count) in [
+        (r#"otlp_exemplar{job=""}"#, 1),
+        (r#"otlp_exemplar{job!~".+"}"#, 1),
+        ("exemplar_metric{zone=\"\"}", 1),
+        ("exemplar_metric{zone!~\".+\"}", 1),
+        ("exemplar_metric{greptime_value=\"\"}", 1),
+        ("exemplar_metric{greptime_metric=\"\"}", 1),
+        ("exemplar_metric{__table_id=\"\"}", 1),
+        ("exemplar_metric{__tsid=\"\"}", 1),
+        ("exemplar_metric{__table_id!=\"\"}", 0),
+        ("exemplar_metric{__tsid=~\".+\"}", 0),
+    ] {
+        let form = format!(
+            "query={}&start=1720000000.123&end=1720000000.123",
+            urlencoding::encode(expression)
+        );
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/prometheus/api/v1/query_exemplars")
+                    .header("Content-Type", "application/x-www-form-urlencoded")
+                    .body(Body::from(form))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let value: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(
+            value["data"].as_array().unwrap().len(),
+            count,
+            "{expression}: {value}"
+        );
+    }
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_exemplar_query_bounds_and_malformed_rows(
+    #[values(http::Method::GET, http::Method::POST)] method: http::Method,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::body::{Body, to_bytes};
+    use common_base::Plugins;
+    use http::Request;
+    use servers::exemplar::query::Query;
+    use servers::http::{HttpOptions, HttpServerBuilder};
+    use servers::interceptor::{PromQueryInterceptor, PromQueryInterceptorRef};
+    use session::context::Channel;
+    use table::table_reference::TableReference;
+    use tower::ServiceExt;
+
+    use crate::standalone::GreptimeDbStandaloneBuilder;
+
+    struct Hook(AtomicUsize);
+
+    impl PromQueryInterceptor for Hook {
+        type Error = server_error::Error;
+
+        fn pre_execute_exemplars(
+            &self,
+            _query: &Query,
+            _table: TableReference<'_>,
+            ctx: QueryContextRef,
+        ) -> server_error::Result<()> {
+            assert_eq!(ctx.channel(), Channel::Prometheus);
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    let hook = Arc::new(Hook(AtomicUsize::new(0)));
+    let plugins = Plugins::new();
+    plugins.insert::<PromQueryInterceptorRef<server_error::Error>>(hook.clone());
+    let instance = GreptimeDbStandaloneBuilder::new("exemplar_malformed_rows")
+        .with_plugin(plugins)
+        .build()
+        .await;
+    let frontend = instance.fe_instance();
+    execute_sql(frontend, &format!("CREATE TABLE {DEFAULT_EXEMPLAR} (__table_id INT UNSIGNED NOT NULL, __tsid BIGINT UNSIGNED NOT NULL, greptime_timestamp TIMESTAMP(9) TIME INDEX, greptime_metric STRING, job STRING, greptime_value DOUBLE, greptime_exemplar_labels JSON2, PRIMARY KEY (__table_id, __tsid, greptime_metric, job)) WITH ('append_mode'='true', 'primary_key_encoding'='sparse')")).await;
+    execute_sql(
+        frontend,
+        &format!(
+            r#"INSERT INTO {DEFAULT_EXEMPLAR} VALUES
+        (42, 7, 1000000, 'metric', 'api', 1, '{{"trace_id":"good"}}'),
+        (42, 7, 1000000, 'metric', 'api', 1, '{{"trace_id":"good"}}'),
+        (42, 7, 1999999, 'metric', 'api', 1, '{{"trace_id":"good"}}'),
+        (42, 7, -1000000, 'metric', 'api', 1, '{{"trace_id":"good"}}'),
+        (42, 7, -1, 'metric', 'api', 1, '{{"trace_id":"good"}}'),
+        (42, 7, 2000000, 'metric', 'api', 2, '{{"trace_id":42}}'),
+        (42, 7, 3000000, 'metric', 'api', NULL, '{{}}'),
+        (42, 7, 4000000, 'metric', 'api', 4, NULL),
+        (42, 7, 5000000, NULL, 'api', 5, '{{}}'),
+        (42, 7, 6000000, 'bad_only', 'api', NULL, '{{}}')"#
+        ),
+    )
+    .await;
+    let server = HttpServerBuilder::new(HttpOptions::default())
+        .with_prometheus_handler(frontend.clone())
+        .build();
+    let app = server.build(server.make_app()).unwrap();
+    for (query, start, end, skipped, series) in [
+        ("metric", "0", "1", 3, 1),
+        ("%7Bjob%3D%22api%22%7D", "0", "1", 5, 1),
+        ("metric", "0", "0.001", 0, 1),
+        ("metric", "0", "0", 0, 0),
+        ("metric", "0.002", "0.002", 1, 0),
+        ("metric", "-0.001", "-0.001", 0, 1),
+        ("metric", "0.0011", "0.0012", 0, 1),
+        ("metric", "0.0012", "0.0011", 0, 1),
+        (
+            "metric",
+            "1970-01-01T00:00:00.0011Z",
+            "1970-01-01T00:00:00.0012Z",
+            0,
+            1,
+        ),
+        ("missing", "0", "1", 0, 0),
+        ("bad_only", "0", "1", 1, 0),
+    ] {
+        let params = format!("query={query}&start={start}&end={end}");
+        let request = if method == http::Method::GET {
+            Request::get(format!("/v1/prometheus/api/v1/query_exemplars?{params}"))
+                .body(Body::empty())
+        } else {
+            Request::post("/v1/prometheus/api/v1/query_exemplars")
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .body(Body::from(params))
+        }
+        .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), http::StatusCode::OK);
+        assert_eq!(hook.0.swap(0, Ordering::Relaxed), 1);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let response: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            response["data"].as_array().unwrap().len(),
+            series,
+            "{response}"
+        );
+        if skipped > 0 {
+            assert_eq!(
+                response["warnings"],
+                serde_json::json!([format!("Skipped {skipped} malformed stored exemplars")])
+            );
+        } else {
+            assert!(response.get("warnings").is_none(), "{response}");
+        }
+        if series > 0 {
+            assert_eq!(
+                response["data"][0]["seriesLabels"],
+                serde_json::json!({"__name__": "metric", "job": "api"}),
+                "{response}"
+            );
+            assert_eq!(
+                response["data"][0]["exemplars"].as_array().unwrap().len(),
+                2,
+                "deduplicate stored timestamps before rounding: {response}"
+            );
+            let timestamp = if start == "-0.001" { -0.001 } else { 0.001 };
+            for exemplar in response["data"][0]["exemplars"].as_array().unwrap() {
+                assert_eq!(exemplar["timestamp"], timestamp, "{response}");
+            }
+            assert_eq!(
+                response["data"][0]["exemplars"][0]["labels"]["trace_id"],
+                "good"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_exemplar_concurrent_ddl_and_precreated_contract() {
+    use std::collections::BTreeMap;
+
+    use servers::exemplar::query::Query;
+    use servers::exemplar::{Exemplar, ExemplarBatch};
+    use servers::prometheus_handler::PrometheusHandler;
+    use servers::query_handler::PromStoreProtocolHandler;
+
+    use crate::standalone::GreptimeDbStandaloneBuilder;
+
+    let instance = GreptimeDbStandaloneBuilder::new("exemplar_concurrent_ddl")
+        .build()
+        .await;
+    let frontend = instance.fe_instance();
+    create_exemplar_source(frontend, "public", "concurrent").await;
+    let request = |tag: String, timestamp: i64| {
+        ExemplarBatch::try_new(vec![Exemplar {
+            metric: "concurrent".into(),
+            series_labels: BTreeMap::from([(tag, "present".into())]).into(),
+            timestamp,
+            value: 1.0,
+            labels: BTreeMap::from([("trace_id".into(), "abc".into())]),
+        }])
+        .unwrap()
+    };
+    // Disjoint first creators and repeated additions must converge on one schema.
+    for repeated in [false, true] {
+        let barrier = Arc::new(tokio::sync::Barrier::new(8));
+        let writes = (0..8).map(|i| {
+            let barrier = barrier.clone();
+            let request = request(
+                if repeated {
+                    "shared".into()
+                } else {
+                    format!("tag_{i}")
+                },
+                i,
+            );
+            async move {
+                barrier.wait().await;
+                frontend
+                    .write_exemplars_prepared(
+                        request,
+                        Arc::new(QueryContext::arc().with_confirmed_writes()),
+                    )
+                    .await
+                    .unwrap()
+                    .write_progress()
+                    .await
+                    .into_result()
+                    .unwrap()
+            }
+        });
+        assert_eq!(futures::future::join_all(writes).await, vec![1; 8]);
+    }
+    let info = get_table(frontend, CUSTOM_EXEMPLAR).await.table_info();
+    assert_eq!(info.meta.primary_key_indices.len(), 12);
+    operator::insert::validate_exemplar_table(&info).unwrap();
+    let source = get_table(frontend, "concurrent").await.table_info();
+    assert_eq!(source.meta.primary_key_indices.len(), 9);
+    let response = frontend
+        .query_exemplars(
+            Query::parse("concurrent".into(), "0", "1", "public").unwrap(),
+            QueryContext::arc(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        response.iter().map(|s| s.exemplars.len()).sum::<usize>(),
+        16
+    );
+
+    // Incompatible pre-created tables must be rejected before adding inherited tags.
+    let definition = format!(
+        "CREATE TABLE {CUSTOM_EXEMPLAR} (__table_id INT UNSIGNED NOT NULL, __tsid BIGINT UNSIGNED NOT NULL, greptime_timestamp TIMESTAMP(6) TIME INDEX, greptime_metric STRING, greptime_value DOUBLE, greptime_exemplar_labels JSON2(max_auto_expanded_paths=0, trace_id STRING), PRIMARY KEY (__table_id, __tsid, greptime_metric)) WITH ('append_mode'='true', 'primary_key_encoding'='sparse')"
+    );
+    for definition in [
+        definition.replace("greptime_value DOUBLE", "greptime_value BIGINT"),
+        definition.replace("__tsid, greptime_metric)", "__tsid)"),
+        definition.replace("JSON2(max_auto_expanded_paths=0, trace_id STRING)", "JSON"),
+        definition.replace("trace_id STRING", "trace_id BIGINT"),
+    ] {
+        execute_sql(frontend, &format!("DROP TABLE {CUSTOM_EXEMPLAR}")).await;
+        execute_sql(frontend, &definition).await;
+        let before = get_table(frontend, CUSTOM_EXEMPLAR).await.table_info();
+        assert!(
+            frontend
+                .write_exemplars_prepared(request("must_not_add".into(), 0), QueryContext::arc())
+                .await
+                .is_err(),
+            "{definition}"
+        );
+        for expression in ["concurrent", r#"{__name__=~"concurrent.*"}"#] {
+            let query = Query::parse(expression.into(), "0", "1", "public").unwrap();
+            let error = frontend
+                .query_exemplars(query, QueryContext::arc())
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.status_code(),
+                StatusCode::InvalidArguments,
+                "{expression}: {definition}: {error:?}"
+            );
+        }
+        let after = get_table(frontend, CUSTOM_EXEMPLAR).await.table_info();
+        assert_eq!(before, after, "incompatible table must not be altered");
+        let source_after = get_table(frontend, "concurrent").await.table_info();
+        assert_eq!(
+            source, source_after,
+            "incompatible destination must not alter sources"
+        );
+    }
+
+    let disabled = GreptimeDbStandaloneBuilder::new("exemplar_disabled_ddl")
+        .with_auto_create_table(false)
+        .build()
+        .await;
+    let frontend = disabled.fe_instance();
+    create_exemplar_source(frontend, "public", "concurrent").await;
+    let output = frontend
+        .write_exemplars_prepared(request("tag".into(), 0), QueryContext::arc())
+        .await
+        .unwrap();
+    assert!(matches!(output.data, OutputData::AffectedRows(0)));
+    assert!(
+        frontend
+            .catalog_manager()
+            .table("greptime", "public", CUSTOM_EXEMPLAR, None)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let source = get_table(frontend, "concurrent").await.table_info();
+    assert!(source.meta.primary_key_indices.is_empty());
+
+    execute_sql(
+        frontend,
+        "ALTER TABLE concurrent ADD COLUMN host STRING PRIMARY KEY",
+    )
+    .await;
+    execute_sql(frontend, &definition).await;
+    for instant in [false, true] {
+        if instant {
+            execute_sql(
+                frontend,
+                &format!("ALTER TABLE {CUSTOM_EXEMPLAR} SET ttl = 'instant'"),
+            )
+            .await;
+        }
+        let output = frontend
+            .write_exemplars_prepared(request("host".into(), 0), QueryContext::arc())
+            .await
+            .unwrap();
+        assert!(matches!(output.data, OutputData::AffectedRows(0)));
+    }
+}
+
+#[rstest]
+#[case::auto_create(true, false, false)]
+#[case::auto_create_disabled(false, false, false)]
+#[case::hint_disabled(true, true, false)]
+#[case::batched(true, false, true)]
+#[case::batched_auto_create_disabled(false, false, true)]
+#[case::batched_hint_disabled(true, true, true)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_exemplar_precreated_precision_and_label_defaults(
+    #[case] auto_create: bool,
+    #[case] hint_disabled: bool,
+    #[case] batching: bool,
+) {
+    use std::collections::BTreeMap;
+
+    use frontend::service_config::BatcherOptions;
+    use servers::batcher::BatchingProtocol;
+    use servers::exemplar::query::Query;
+    use servers::exemplar::{Exemplar, ExemplarBatch};
+    use servers::prometheus_handler::PrometheusHandler;
+    use servers::query_handler::PromStoreProtocolHandler;
+    use table::requests::AUTO_CREATE_TABLE_KEY;
+
+    use crate::standalone::GreptimeDbStandaloneBuilder;
+
+    let mut builder = GreptimeDbStandaloneBuilder::new("exemplar_precreated_contract")
+        .with_auto_create_table(auto_create);
+    if batching {
+        builder = builder.with_table_batcher(BatcherOptions {
+            protocols: vec![BatchingProtocol::Otlp],
+            pending_rows_flush_interval: std::time::Duration::from_millis(10),
+            ..Default::default()
+        });
+    }
+    let instance = builder.build().await;
+    let frontend = instance.fe_instance();
+    create_exemplar_source(frontend, "public", "metric").await;
+    let mut ctx = QueryContext::arc().with_confirmed_writes();
+    ctx.set_batching_enabled(batching);
+    if hint_disabled {
+        ctx.set_extension(AUTO_CREATE_TABLE_KEY, "false");
+    }
+    let ctx = Arc::new(ctx);
+    let create_table = |default: &str| {
+        format!(
+            "CREATE TABLE {CUSTOM_EXEMPLAR} (
+                __table_id INT UNSIGNED NOT NULL,
+                __tsid BIGINT UNSIGNED NOT NULL,
+                greptime_timestamp TIMESTAMP(6) TIME INDEX,
+                greptime_metric STRING, site STRING {default},
+                greptime_value DOUBLE, greptime_exemplar_labels JSON2,
+                PRIMARY KEY (__table_id, __tsid, greptime_metric, site)
+            ) WITH ('append_mode'='true', 'primary_key_encoding'='sparse')"
+        )
+    };
+
+    for default in ["", "DEFAULT NULL"] {
+        execute_sql(frontend, &create_table(default)).await;
+        let request = ExemplarBatch::try_new(vec![Exemplar {
+            metric: "metric".into(),
+            series_labels: BTreeMap::new().into(),
+            timestamp: -1,
+            value: 1.0,
+            labels: BTreeMap::new(),
+        }])
+        .unwrap();
+        let result = frontend
+            .write_exemplars_prepared(request, ctx.clone())
+            .await;
+        assert_eq!(
+            result
+                .unwrap()
+                .write_progress()
+                .await
+                .into_result()
+                .unwrap(),
+            1
+        );
+        let series = frontend
+            .query_exemplars(
+                Query::parse("metric{site=\"\"}".into(), "-0.001", "0", "public").unwrap(),
+                QueryContext::arc(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(series.len(), 1);
+        assert!(!series[0].series_labels.contains_key("site"));
+        assert_eq!(series[0].exemplars[0].timestamp, -0.001);
+        execute_sql(frontend, &format!("DROP TABLE {CUSTOM_EXEMPLAR}")).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_exemplar_cross_schema_exact_identity() {
+    use std::collections::BTreeMap;
+
+    use servers::exemplar::query::Query;
+    use servers::exemplar::{Exemplar, ExemplarBatch};
+    use servers::prometheus_handler::PrometheusHandler;
+    use servers::query_handler::PromStoreProtocolHandler;
+
+    use crate::standalone::GreptimeDbStandaloneBuilder;
+
+    let instance = GreptimeDbStandaloneBuilder::new("exemplar_cross_schema_identity")
+        .build()
+        .await;
+    let frontend = instance.fe_instance();
+    execute_sql(frontend, "CREATE DATABASE exemplar_other").await;
+    let values = [
+        0.0,
+        -0.0,
+        f64::from_bits(0x7ff8_0000_0000_0001),
+        f64::from_bits(0x7ff8_0000_0000_0002),
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    for schema in ["public", "exemplar_other"] {
+        create_exemplar_source(frontend, schema, "identity").await;
+        let observations = values
+            .into_iter()
+            .flat_map(|value| {
+                (0..2).map(move |_| Exemplar {
+                    metric: "identity".into(),
+                    series_labels: BTreeMap::new().into(),
+                    timestamp: -1,
+                    value,
+                    labels: BTreeMap::from([
+                        ("z".into(), "last".into()),
+                        ("a".into(), "first".into()),
+                    ]),
+                })
+            })
+            .collect();
+        let requests = ExemplarBatch::try_new(observations).unwrap();
+        let ctx = Arc::new(QueryContext::with("greptime", schema));
+        frontend
+            .write_exemplars_prepared(requests, ctx)
+            .await
+            .unwrap()
+            .write_progress()
+            .await
+            .into_result()
+            .unwrap();
+    }
+    let query = Query::parse("identity{__schema__=\"public\" or __database__=\"exemplar_other\" or __schema__=\"missing\"}".into(), "-0.001", "-0.001", "public").unwrap();
+    let response = frontend
+        .query_exemplars(query, QueryContext::arc())
+        .await
+        .unwrap();
+    // Both physical series share the same public label set, so they merge into one
+    // reported series; identical observations across them are deduplicated.
+    assert_eq!(response.len(), 1);
+    assert_eq!(
+        response[0].series_labels,
+        BTreeMap::from([("__name__".to_string(), "identity".to_string())])
+    );
+    let encoded = serde_json::to_string(&response).unwrap();
+    for series in &response {
+        assert_eq!(series.exemplars.len(), values.len());
+        for value in ["0", "-0", "NaN", "+Inf", "-Inf"] {
+            assert!(
+                series.exemplars.iter().any(|e| e.value == value),
+                "{encoded}"
+            );
+        }
+    }
+    assert!(encoded.contains("\"timestamp\":-0.001"), "{encoded}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_exemplar_typed_interceptor_hook() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use api::prom_store::remote::{Exemplar, Label, Sample, TimeSeries, WriteRequest};
+    use axum::body::Body;
+    use common_base::Plugins;
+    use http::Request;
+    use operator::insert::ExemplarBatch;
+    use prost::Message;
+    use servers::interceptor::{PromStoreProtocolInterceptor, PromStoreProtocolInterceptorRef};
+    use servers::prom_store::snappy_compress;
+    use tower::ServiceExt;
+
+    use crate::standalone::GreptimeDbStandaloneBuilder;
+    use crate::test_util::build_test_prom_server_with_exemplars;
+
+    struct TypedInterceptor {
+        pre_write_exemplar_calls: AtomicUsize,
+        last_len: AtomicUsize,
+    }
+
+    impl PromStoreProtocolInterceptor for TypedInterceptor {
+        type Error = server_error::Error;
+
+        fn pre_write_exemplars(
+            &self,
+            exemplars: &ExemplarBatch,
+            _ctx: QueryContextRef,
+        ) -> server_error::Result<()> {
+            self.pre_write_exemplar_calls
+                .fetch_add(1, Ordering::Relaxed);
+            self.last_len.store(exemplars.len(), Ordering::Relaxed);
+            if exemplars
+                .exemplars()
+                .iter()
+                .any(|e| e.labels.get("deny").map(String::as_str) == Some("yes"))
+            {
+                return server_error::InvalidPromRemoteRequestSnafu {
+                    msg: "exemplar blocked by typed interceptor",
+                }
+                .fail();
+            }
+            Ok(())
+        }
+    }
+
+    let interceptor = Arc::new(TypedInterceptor {
+        pre_write_exemplar_calls: AtomicUsize::new(0),
+        last_len: AtomicUsize::new(0),
+    });
+    let plugins = Plugins::new();
+    plugins.insert::<PromStoreProtocolInterceptorRef<server_error::Error>>(interceptor.clone());
+
+    let instance = GreptimeDbStandaloneBuilder::new("exemplar_typed_interceptor")
+        .with_plugin(plugins)
+        .build()
+        .await;
+    let frontend = instance.fe_instance();
+    let server = build_test_prom_server_with_exemplars(frontend.clone(), false, true, None).build();
+    let app = server.build(server.make_app()).unwrap();
+
+    let send = |deny_value: &str| {
+        let app = app.clone();
+        let req = WriteRequest {
+            timeseries: vec![TimeSeries {
+                labels: vec![
+                    Label {
+                        name: "__name__".into(),
+                        value: "interceptor_metric".into(),
+                    },
+                    Label {
+                        name: "job".into(),
+                        value: "api".into(),
+                    },
+                ],
+                samples: vec![Sample {
+                    value: 1.0,
+                    timestamp: 1_000,
+                }],
+                exemplars: vec![Exemplar {
+                    labels: vec![Label {
+                        name: "deny".into(),
+                        value: deny_value.into(),
+                    }],
+                    value: 0.5,
+                    timestamp: 1_000,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        async move {
+            app.oneshot(
+                Request::post("/v1/prometheus/write")
+                    .header("content-type", "application/x-protobuf")
+                    .header("content-encoding", "snappy")
+                    .body(Body::from(snappy_compress(&req.encode_to_vec()).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        }
+    };
+
+    assert_eq!(send("no").await.status(), http::StatusCode::NO_CONTENT);
+    assert_eq!(
+        interceptor.pre_write_exemplar_calls.load(Ordering::Relaxed),
+        1
+    );
+    assert_eq!(interceptor.last_len.load(Ordering::Relaxed), 1);
+
+    assert_eq!(send("yes").await.status(), http::StatusCode::BAD_REQUEST);
+    assert_eq!(
+        interceptor.pre_write_exemplar_calls.load(Ordering::Relaxed),
+        2
+    );
+
+    let output = execute_sql(
+        frontend,
+        &format!("SELECT COUNT(*) FROM {DEFAULT_EXEMPLAR}"),
+    )
+    .await;
+    check_output_stream(
+        output.data,
+        "+----------+\n| count(*) |\n+----------+\n| 1        |\n+----------+",
+    )
+    .await;
+}
+
+#[rstest]
+#[case::standalone(false)]
+#[case::distributed(true)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_disallow_renaming_metric_physical_and_exemplar_tables(#[case] distributed: bool) {
+    use api::greptime_proto::io::prometheus::write::v2;
+    use api::v1::alter_table_expr::Kind;
+    use api::v1::ddl_request::Expr as DdlExpr;
+    use api::v1::greptime_request::Request as GrpcRequest;
+    use api::v1::{AlterTableExpr, DdlRequest, RenameTable};
+    use axum::body::{Body, to_bytes};
+    use common_catalog::consts::metrics_native_histogram_table_name;
+    use common_query::prelude::GREPTIME_PHYSICAL_TABLE;
+    use http::Request;
+    use prost::Message;
+    use servers::prom_store::snappy_compress;
+    use servers::query_handler::grpc::GrpcQueryHandler;
+    use table::requests::TABLE_DATA_MODEL_METRICS_EXEMPLAR_V1;
+    use tower::ServiceExt;
+
+    use crate::cluster::GreptimeDbClusterBuilder;
+    use crate::standalone::GreptimeDbStandaloneBuilder;
+    use crate::test_util::build_test_prom_server_with_exemplars;
+    use crate::tests::test_util::{MockInstanceBuilder, TestContext};
+
+    let name = format!("disallow_rename_metric_{distributed}");
+    let builder = if distributed {
+        MockInstanceBuilder::Distributed(
+            GreptimeDbClusterBuilder::new(&name).await.with_datanodes(2),
+        )
+    } else {
+        MockInstanceBuilder::Standalone(GreptimeDbStandaloneBuilder::new(&name))
+    };
+    let context = TestContext::new(builder).await;
+    let frontend = context.frontend();
+    let server = build_test_prom_server_with_exemplars(frontend.clone(), true, true, None).build();
+    let app = server.build(server.make_app()).unwrap();
+
+    let build_v2_request = |labels: &[(&str, &str)],
+                            samples: Vec<v2::Sample>,
+                            histograms: Vec<v2::Histogram>,
+                            exemplars: Vec<v2::Exemplar>| {
+        let mut req = v2::Request {
+            symbols: vec![String::new()],
+            timeseries: vec![],
+        };
+        let mut labels_refs = Vec::new();
+        for (name, value) in labels {
+            labels_refs.extend([req.symbols.len() as u32, req.symbols.len() as u32 + 1]);
+            req.symbols.extend([(*name).into(), (*value).into()]);
+        }
+        req.timeseries.push(v2::TimeSeries {
+            labels_refs,
+            samples,
+            histograms,
+            exemplars,
+            ..Default::default()
+        });
+        req.encode_to_vec()
+    };
+
+    // Auto-create `greptime_physical_table`, `greptime_physical_table_metrics_native_histogram`,
+    // and `greptime_physical_table_metrics_exemplar`.
+    for body in [
+        build_v2_request(
+            &[("__name__", "rename_scalar_metric"), ("job", "api")],
+            vec![v2::Sample {
+                timestamp: 1000,
+                value: 1.0,
+                ..Default::default()
+            }],
+            vec![],
+            vec![v2::Exemplar {
+                timestamp: 1000,
+                value: 1.0,
+                labels_refs: vec![],
+            }],
+        ),
+        build_v2_request(
+            &[("__name__", "rename_hist_metric"), ("job", "api")],
+            vec![],
+            vec![v2::Histogram {
+                count: Some(v2::histogram::Count::CountInt(1)),
+                zero_count: Some(v2::histogram::ZeroCount::ZeroCountInt(1)),
+                timestamp: 2000,
+                ..Default::default()
+            }],
+            vec![],
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/prometheus/write?experimental_narthex=true")
+                    .header("Content-Encoding", "snappy")
+                    .header(
+                        "Content-Type",
+                        "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+                    )
+                    .body(Body::from(snappy_compress(&body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(status, http::StatusCode::NO_CONTENT, "{body:?}");
+    }
+
+    let default_hist = metrics_native_histogram_table_name(GREPTIME_PHYSICAL_TABLE);
+    let exemplar_info = get_table(&frontend, DEFAULT_EXEMPLAR).await.table_info();
+    assert_eq!(
+        exemplar_info.meta.options.data_model(),
+        Some(TABLE_DATA_MODEL_METRICS_EXEMPLAR_V1)
+    );
+    assert!(exemplar_info.is_metrics_exemplar_table());
+
+    execute_sql(
+        &frontend,
+        "CREATE TABLE custom_phy (ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric WITH (physical_metric_table='')",
+    )
+    .await;
+    execute_sql(
+        &frontend,
+        "CREATE TABLE ordinary_tbl (ts TIMESTAMP TIME INDEX, val DOUBLE)",
+    )
+    .await;
+
+    let grpc_rename = |table_name: &str, new_table_name: &str| {
+        let frontend = frontend.clone();
+        let expr = AlterTableExpr {
+            catalog_name: DEFAULT_CATALOG_NAME.to_string(),
+            schema_name: DEFAULT_SCHEMA_NAME.to_string(),
+            table_name: table_name.to_string(),
+            kind: Some(Kind::RenameTable(RenameTable {
+                new_table_name: new_table_name.to_string(),
+            })),
+        };
+        async move {
+            GrpcQueryHandler::do_query(
+                frontend.as_ref(),
+                GrpcRequest::Ddl(DdlRequest {
+                    expr: Some(DdlExpr::AlterTable(expr)),
+                }),
+                QueryContext::arc(),
+            )
+            .await
+        }
+    };
+
+    // Both SQL and gRPC reject renaming physical tables, native histogram companion, and
+    // auto-created exemplar companion tables.
+    for source in [
+        GREPTIME_PHYSICAL_TABLE,
+        default_hist.as_str(),
+        "custom_phy",
+        DEFAULT_EXEMPLAR,
+    ] {
+        let sql_err = try_execute_sql(
+            &frontend,
+            &format!("ALTER TABLE {source} RENAME {source}_new"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            sql_err.status_code(),
+            StatusCode::Unsupported,
+            "SQL {source}: {sql_err}"
+        );
+        let grpc_err = grpc_rename(source, &format!("{source}_new"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            grpc_err.status_code(),
+            StatusCode::Unsupported,
+            "gRPC {source}: {grpc_err}"
+        );
+    }
+
+    // Both SQL and gRPC reject renaming an ordinary table into reserved metric names.
+    for target in [
+        GREPTIME_PHYSICAL_TABLE,
+        "other_metrics_exemplar",
+        "other_metrics_native_histogram",
+    ] {
+        let sql_err = try_execute_sql(
+            &frontend,
+            &format!("ALTER TABLE ordinary_tbl RENAME {target}"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            sql_err.status_code(),
+            StatusCode::Unsupported,
+            "SQL target {target}: {sql_err}"
+        );
+        let grpc_err = grpc_rename("ordinary_tbl", target).await.unwrap_err();
+        assert_eq!(
+            grpc_err.status_code(),
+            StatusCode::Unsupported,
+            "gRPC target {target}: {grpc_err}"
+        );
+    }
+
+    // `CREATE TABLE ... LIKE` clone of an exemplar table stays renameable (SQL and gRPC).
+    execute_sql(
+        &frontend,
+        &format!("CREATE TABLE exemplar_backup LIKE {DEFAULT_EXEMPLAR}"),
+    )
+    .await;
+    execute_sql(
+        &frontend,
+        "ALTER TABLE exemplar_backup RENAME exemplar_backup_2",
+    )
+    .await;
+    grpc_rename("exemplar_backup_2", "exemplar_backup_3")
+        .await
+        .unwrap();
+
+    // Unstamped colliding ordinary tables remain renameable for recovery.
+    for (name, target) in [
+        ("colliding_metrics_exemplar", "colliding_exemplar_recovered"),
+        (
+            "colliding_metrics_native_histogram",
+            "colliding_hist_recovered",
+        ),
+    ] {
+        execute_sql(
+            &frontend,
+            &format!("CREATE TABLE {name} (ts TIMESTAMP TIME INDEX, val DOUBLE)"),
+        )
+        .await;
+        execute_sql(&frontend, &format!("ALTER TABLE {name} RENAME {target}")).await;
     }
 }

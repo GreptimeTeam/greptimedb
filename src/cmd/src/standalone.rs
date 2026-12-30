@@ -26,8 +26,9 @@ use catalog::kvbackend::{CatalogManagerConfiguratorRef, KvBackendCatalogManagerB
 use catalog::process_manager::ProcessManager;
 use clap::Parser;
 use common_base::Plugins;
+use common_base::secrets::SecretString;
 use common_catalog::consts::{MIN_USER_FLOW_ID, MIN_USER_TABLE_ID};
-use common_config::{Configurable, metadata_store_dir};
+use common_config::metadata_store_dir;
 use common_datasource::object_store::{LocalFileAccess, configured_local_path};
 use common_error::ext::BoxedError;
 use common_meta::DatanodeId;
@@ -38,7 +39,7 @@ use common_meta::ddl::{DdlContext, NoopRegionFailureDetectorControl};
 use common_meta::ddl_manager::{DdlManager, DdlManagerConfiguratorRef, DdlManagerRef};
 use common_meta::key::flow::FlowMetadataManager;
 use common_meta::key::{TableMetadataManager, TableMetadataManagerRef};
-use common_meta::kv_backend::KvBackendRef;
+use common_meta::kv_backend::{ClosableKvBackendRef, KvBackendRef};
 use common_meta::node_manager::{FlownodeRef, NodeManagerRef};
 use common_meta::procedure_executor::{LocalProcedureExecutor, ProcedureExecutorRef};
 use common_meta::region_keeper::MemoryRegionKeeper;
@@ -53,17 +54,17 @@ use common_telemetry::{info, warn};
 use common_time::timezone::set_default_timezone;
 use common_version::{short_version, verbose_version};
 use common_wal::config::DatanodeWalConfig;
-use common_wal::config::object_store::STANDALONE_GENERATION;
+use common_wal::config::object_store::FIXED_DIRECTORY_GENERATION;
 use datanode::config::{DatanodeOptions, StorageConfig};
 use datanode::datanode::{Datanode, DatanodeBuilder};
 use datanode::region_server::RegionServer;
 use flow::{
-    FlowDualEngineRef, FlownodeBuilder, FlownodeInstance, FlownodeOptions, FrontendClient,
+    FlownodeBuilder, FlownodeEngineRef, FlownodeInstance, FlownodeOptions, FrontendClient,
     GrpcQueryHandlerWithBoxedError,
 };
 use frontend::frontend::Frontend;
 use frontend::instance::builder::FrontendBuilder;
-use frontend::server::Services;
+use frontend_server::FrontendServerBuilder;
 use meta_srv::metasrv::{FLOW_ID_SEQ, TABLE_ID_SEQ};
 use plugins::PluginOptions;
 use plugins::frontend::context::{
@@ -72,24 +73,31 @@ use plugins::frontend::context::{
 use plugins::standalone::context::DdlManagerConfigureContext;
 use servers::tls::{TlsMode, TlsOption, merge_tls_option};
 use snafu::{OptionExt, ResultExt};
-use standalone::options::StandaloneOptions;
+use standalone::options::StandaloneOptions as StandaloneComponents;
 use standalone::{
     StandaloneDatanodeManager, StandaloneInformationExtension,
     StandaloneRepartitionProcedureFactory,
 };
 use tracing_appender::non_blocking::WorkerGuard;
 
+use crate::config::load_server_options;
 use crate::error::{OtherSnafu, Result, StartFlownodeSnafu};
 use crate::options::{GlobalOptions, GreptimeOptions};
-use crate::{App, create_resource_limit_metrics, error, log_versions, maybe_activate_heap_profile};
+use crate::{
+    BuiltinApp, create_resource_limit_metrics, error, log_versions, maybe_activate_heap_profile,
+    maybe_enable_jemalloc_background_threads,
+};
 
 pub const APP_NAME: &str = "greptime-standalone";
+
+/// The options of every server the standalone mode starts.
+pub type StandaloneOptions = GreptimeOptions<StandaloneComponents>;
 
 /// Builds the WAL provider that allocates region WAL options in standalone mode.
 ///
 /// The object store WAL allocates the node prefix of `node_id`, the datanode id
 /// of the standalone instance; an absent id is treated as 0, the id
-/// `StandaloneOptions::datanode_options` assigns.
+/// `StandaloneComponents::datanode_options` assigns.
 pub async fn build_standalone_wal_provider(
     wal: &DatanodeWalConfig,
     node_id: Option<DatanodeId>,
@@ -97,7 +105,7 @@ pub async fn build_standalone_wal_provider(
 ) -> Result<WalProvider> {
     match wal {
         DatanodeWalConfig::ObjectStore(config) => Ok(WalProvider::ObjectStore {
-            prefix: config.node_prefix(node_id.unwrap_or(0), STANDALONE_GENERATION),
+            prefix: config.node_prefix(node_id.unwrap_or(0), FIXED_DIRECTORY_GENERATION),
         }),
         DatanodeWalConfig::RaftEngine(_)
         | DatanodeWalConfig::Kafka(_)
@@ -172,14 +180,11 @@ pub struct Command {
 }
 
 impl Command {
-    pub async fn build(&self, opts: GreptimeOptions<StandaloneOptions>) -> Result<Instance> {
+    pub async fn build(&self, opts: StandaloneOptions) -> Result<Instance> {
         self.subcmd.build(opts).await
     }
 
-    pub fn load_options(
-        &self,
-        global_options: &GlobalOptions,
-    ) -> Result<GreptimeOptions<StandaloneOptions>> {
+    pub fn load_options(&self, global_options: &GlobalOptions) -> Result<StandaloneOptions> {
         self.subcmd.load_options(global_options)
     }
 
@@ -195,16 +200,13 @@ enum SubCommand {
 }
 
 impl SubCommand {
-    async fn build(&self, opts: GreptimeOptions<StandaloneOptions>) -> Result<Instance> {
+    async fn build(&self, opts: StandaloneOptions) -> Result<Instance> {
         match self {
             SubCommand::Start(cmd) => cmd.build(opts).await,
         }
     }
 
-    fn load_options(
-        &self,
-        global_options: &GlobalOptions,
-    ) -> Result<GreptimeOptions<StandaloneOptions>> {
+    fn load_options(&self, global_options: &GlobalOptions) -> Result<StandaloneOptions> {
         match self {
             SubCommand::Start(cmd) => cmd.load_options(global_options),
         }
@@ -224,6 +226,8 @@ pub struct Instance {
     procedure_manager: ProcedureManagerRef,
     leader_services_controller: Box<dyn StandaloneLeaderServicesController>,
     leader_services_context: LeaderServicesContext,
+    /// Closed last on shutdown, see [ClosableKvBackend](common_meta::kv_backend::ClosableKvBackend).
+    metadata_kv_backend: ClosableKvBackendRef,
     // Keep the logging guard to prevent the worker from being dropped.
     _guard: Vec<WorkerGuard>,
 }
@@ -247,8 +251,7 @@ impl Instance {
     }
 }
 
-#[async_trait]
-impl App for Instance {
+impl BuiltinApp for Instance {
     fn name(&self) -> &str {
         APP_NAME
     }
@@ -278,7 +281,7 @@ impl App for Instance {
     /// ones; the first error is returned and the rest are logged.
     async fn stop(&mut self) -> Result<()> {
         let mut first_error = None;
-        let mut record = |result: Result<()>| {
+        let mut record_shutdown_error = |result: Result<()>| {
             if let Err(err) = result {
                 if first_error.is_none() {
                     first_error = Some(err);
@@ -288,14 +291,14 @@ impl App for Instance {
             }
         };
 
-        record(
+        record_shutdown_error(
             self.frontend
                 .shutdown()
                 .await
                 .context(error::ShutdownFrontendSnafu),
         );
 
-        record(
+        record_shutdown_error(
             self.leader_services_controller
                 .stop(
                     self.procedure_manager.clone(),
@@ -304,18 +307,26 @@ impl App for Instance {
                 .await,
         );
 
-        record(
+        record_shutdown_error(
             self.datanode
                 .shutdown()
                 .await
                 .context(error::ShutdownDatanodeSnafu),
         );
 
-        record(
+        record_shutdown_error(
             self.flownode
                 .shutdown()
                 .await
                 .context(error::ShutdownFlownodeSnafu),
+        );
+
+        // Close the metadata after attempting to stop all components.
+        record_shutdown_error(
+            self.metadata_kv_backend
+                .close()
+                .await
+                .context(error::CloseMetadataKvBackendSnafu),
         );
 
         info!("Datanode instance stopped.");
@@ -351,7 +362,7 @@ pub struct StartCommand {
     #[clap(long)]
     tls_watch: bool,
     #[clap(long)]
-    user_provider: Option<String>,
+    user_provider: Option<SecretString>,
     #[clap(long, default_value = "GREPTIMEDB_STANDALONE")]
     pub env_prefix: String,
     /// The working home directory of this standalone instance.
@@ -376,15 +387,12 @@ impl StartCommand {
     }
 
     /// Load the GreptimeDB options from various sources (command line, config file or env).
-    pub fn load_options(
-        &self,
-        global_options: &GlobalOptions,
-    ) -> Result<GreptimeOptions<StandaloneOptions>> {
-        let mut opts = GreptimeOptions::<StandaloneOptions>::load_layered_options(
+    pub fn load_options(&self, global_options: &GlobalOptions) -> Result<StandaloneOptions> {
+        let mut opts: StandaloneOptions = load_server_options(
             self.config_file.as_deref(),
-            self.env_prefix.as_ref(),
-        )
-        .context(error::LoadLayeredConfigSnafu)?;
+            &self.env_prefix,
+            global_options.strict,
+        )?;
 
         self.merge_with_cli_options(global_options, &mut opts.component)?;
         opts.component.sanitize();
@@ -396,7 +404,7 @@ impl StartCommand {
     pub fn merge_with_cli_options(
         &self,
         global_options: &GlobalOptions,
-        opts: &mut StandaloneOptions,
+        opts: &mut StandaloneComponents,
     ) -> Result<()> {
         if let Some(dir) = &global_options.log_dir {
             opts.logging.dir.clone_from(dir);
@@ -480,19 +488,21 @@ impl StartCommand {
     #[allow(unused_variables)]
     #[allow(clippy::diverging_sub_expression)]
     /// Build GreptimeDB instance with the loaded options.
-    pub async fn build(&self, opts: GreptimeOptions<StandaloneOptions>) -> Result<Instance> {
+    pub async fn build(&self, opts: StandaloneOptions) -> Result<Instance> {
         let guard = common_telemetry::init_global_logging(
             APP_NAME,
             &opts.component.logging,
             &opts.component.tracing,
             None,
             Some(&opts.component.slow_query),
-        );
+        )
+        .context(crate::error::InitLoggingSnafu)?;
 
         common_runtime::init_standalone_runtimes(&opts.runtime);
 
-        crate::options::flush_dropped_plugin_warnings();
+        crate::options::flush_deferred_config_diagnostics();
         log_versions(verbose_version(), short_version(), APP_NAME);
+        maybe_enable_jemalloc_background_threads();
         maybe_activate_heap_profile(&opts.component.memory);
         create_resource_limit_metrics(APP_NAME);
 
@@ -506,7 +516,7 @@ impl StartCommand {
     }
 
     pub async fn build_with(
-        mut opts: StandaloneOptions,
+        mut opts: StandaloneComponents,
         plugin_opts: Vec<PluginOptions>,
         creator: InstanceCreator,
     ) -> Result<(Instance, InstanceCreatorResult)> {
@@ -542,10 +552,11 @@ impl StartCommand {
             .context(OtherSnafu)?;
 
         let metadata_dir = metadata_store_dir(data_home);
-        let kv_backend = creator
+        let metadata_kv_backend = creator
             .metadata_kv_backend_creator
             .create(metadata_dir, &opts)
             .await?;
+        let kv_backend: KvBackendRef = metadata_kv_backend.clone();
         let (procedure_manager, event_recorder_handle) =
             standalone::build_procedure_manager(kv_backend.clone(), opts.procedure);
 
@@ -759,7 +770,7 @@ impl StartCommand {
             .set_handler(weak_grpc_handler)
             .await;
 
-        let servers = Services::new(opts, fe_instance.clone(), plugins.clone())
+        let servers = FrontendServerBuilder::new(opts, fe_instance.clone(), plugins.clone())
             .build()
             .context(error::StartFrontendSnafu)?;
 
@@ -789,6 +800,7 @@ impl StartCommand {
             procedure_manager,
             leader_services_controller: creator.leader_services_controller,
             leader_services_context,
+            metadata_kv_backend,
             _guard: vec![],
         };
         let result = InstanceCreatorResult {
@@ -847,15 +859,25 @@ impl NodeManagerCreator for DefaultNodeManagerCreator {
 /// configuration types.
 #[async_trait]
 pub trait MetadataKvBackendCreator: Send + Sync {
-    async fn create(&self, metadata_dir: String, opts: &StandaloneOptions) -> Result<KvBackendRef>;
+    /// Standalone closes the backend on shutdown, so wrappers must forward
+    /// [close](common_meta::kv_backend::ClosableKvBackend::close) to the backend they wrap.
+    async fn create(
+        &self,
+        metadata_dir: String,
+        opts: &StandaloneComponents,
+    ) -> Result<ClosableKvBackendRef>;
 }
 
 pub struct DefaultMetadataKvBackendCreator;
 
 #[async_trait]
 impl MetadataKvBackendCreator for DefaultMetadataKvBackendCreator {
-    async fn create(&self, metadata_dir: String, opts: &StandaloneOptions) -> Result<KvBackendRef> {
-        standalone::build_metadata_kvbackend(metadata_dir, opts.metadata_store)
+    async fn create(
+        &self,
+        metadata_dir: String,
+        opts: &StandaloneComponents,
+    ) -> Result<ClosableKvBackendRef> {
+        standalone::open_metadata_kvbackend(metadata_dir, opts.metadata_store)
             .context(error::BuildMetadataKvbackendSnafu)
     }
 }
@@ -935,7 +957,7 @@ pub struct LeaderServicesContext {
     pub kv_backend: KvBackendRef,
     pub cache_registry: LayeredCacheRegistryRef,
     pub catalog_manager: CatalogManagerRef,
-    pub flow_engine: FlowDualEngineRef,
+    pub flow_engine: FlownodeEngineRef,
     pub frontend_client: Arc<FrontendClient>,
     pub node_id: Option<DatanodeId>,
     pub init_regions_parallelism: usize,
@@ -1090,20 +1112,20 @@ mod tests {
     use auth::{Identity, Password, UserProviderRef};
     use clap::{CommandFactory, Parser};
     use common_base::readable_size::ReadableSize;
-    use common_config::ENV_VAR_SEP;
+    use common_config::{Configurable, ENV_VAR_SEP};
     use common_meta::ddl::allocator::wal_options::WalOptionsAllocator;
     use common_meta::kv_backend::memory::MemoryKvBackend;
     use common_options::plugin_options::StandaloneFlag;
     use common_test_util::temp_dir::{create_named_temp_file, create_temp_dir};
     use common_wal::config::object_store::ObjectStoreWalConfig;
     use common_wal::options::{ObjectStoreWalOptions, WalOptions};
-    use frontend::frontend::FrontendOptions;
     use object_store::config::{FileConfig, GcsConfig};
     use servers::grpc::GrpcOptions;
     use servers::server::ServerHandlers;
     use store_api::logstore::LogStore;
 
     use super::*;
+    use crate::App;
     use crate::options::GlobalOptions;
 
     struct FailingLeaderServices;
@@ -1154,13 +1176,14 @@ mod tests {
     async fn test_stop_runs_every_step_and_returns_the_first_error() {
         common_telemetry::init_default_ut_logging();
         let data_home = create_temp_dir("standalone-stop");
-        let mut opts = StandaloneOptions {
+        let mut opts = StandaloneComponents {
             wal: DatanodeWalConfig::ObjectStore(ObjectStoreWalConfig::default()),
             ..Default::default()
         };
         opts.storage.data_home = data_home.path().to_str().unwrap().to_string();
         let creator = InstanceCreator::default()
             .with_leader_services_controller(Box::new(FailingLeaderServices));
+        let metadata_dir = metadata_store_dir(&opts.storage.data_home);
         let (mut instance, _) = StartCommand::build_with(opts, vec![], creator)
             .await
             .unwrap();
@@ -1171,7 +1194,7 @@ mod tests {
         services.start_all().await.unwrap();
         instance.datanode.setup_services(services);
 
-        let err = instance.stop().await.unwrap_err();
+        let err = App::stop(&mut instance).await.unwrap_err();
 
         assert!(
             matches!(&err, error::Error::IllegalConfig { msg, .. } if msg == "leader services failed to stop"),
@@ -1181,6 +1204,11 @@ mod tests {
             log_store.append_batch(vec![]).await,
             Err(log_store::error::Error::ObjectStoreWalStopped { .. })
         ));
+        // The metadata backend was closed although earlier steps failed: raft-engine locks its
+        // directory while open, so reopening it only succeeds once it was released.
+        let metadata =
+            standalone::open_metadata_kvbackend(metadata_dir, Default::default()).unwrap();
+        metadata.close().await.unwrap();
     }
 
     #[tokio::test]
@@ -1192,7 +1220,7 @@ mod tests {
             ..Default::default()
         };
         // The regions persist the node prefix the datanode runs its store under.
-        let node_prefix = config.node_prefix(0, STANDALONE_GENERATION);
+        let node_prefix = config.node_prefix(0, FIXED_DIRECTORY_GENERATION);
         assert_eq!(node_prefix, "cluster-a/wal/datanodes/0/epochs/0");
         let provider = build_standalone_wal_provider(
             &DatanodeWalConfig::ObjectStore(config),
@@ -1289,11 +1317,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_try_from_start_command_to_anymap() {
-        let fe_opts = FrontendOptions {
-            user_provider: Some("static_user_provider:cmd:test=test".to_string()),
-            ..Default::default()
-        };
+    async fn test_user_provider_cli_redacts_passwords() {
+        let command = StartCommand::try_parse_from([
+            "standalone",
+            "--user-provider",
+            "static_user_provider:cmd:test=cli-secret",
+        ])
+        .unwrap();
+        let debug = format!("{command:#?}");
+        assert!(!debug.contains("cli-secret"));
+        assert!(debug.contains("[REDACTED]"));
+
+        let fe_opts = command
+            .load_options(&Default::default())
+            .unwrap()
+            .component
+            .frontend_options();
 
         let mut plugins = Plugins::new();
         plugins.insert(StandaloneFlag);
@@ -1305,7 +1344,7 @@ mod tests {
         let result = provider
             .authenticate(
                 Identity::UserId("test", None),
-                Password::PlainText("test".to_string().into()),
+                Password::PlainText("cli-secret".to_string().into()),
             )
             .await;
         let _ = result.unwrap();
@@ -1313,9 +1352,9 @@ mod tests {
 
     #[test]
     fn test_toml() {
-        let opts = StandaloneOptions::default();
+        let opts = StandaloneComponents::default();
         let toml_string = toml::to_string(&opts).unwrap();
-        let parsed: StandaloneOptions = toml::from_str(&toml_string).unwrap();
+        let parsed: StandaloneComponents = toml::from_str(&toml_string).unwrap();
         assert_eq!(parsed.otlp, opts.otlp);
     }
 
@@ -1323,7 +1362,8 @@ mod tests {
     fn test_read_from_config_file() {
         let mut file = create_named_temp_file();
         let toml_str = r#"
-            enable_memory_catalog = true
+            max_concurrent_queries = 8
+            concurrent_query_limiter_timeout = "250ms"
 
             [wal]
             provider = "raft_engine"
@@ -1348,19 +1388,13 @@ mod tests {
             access_key_id = "access_key_id"
             secret_access_key = "secret_access_key"
 
-            [storage.compaction]
-            max_inflight_tasks = 3
-            max_files_in_level0 = 7
-            max_purge_tasks = 32
-
-            [storage.manifest]
-            checkpoint_margin = 9
-            gc_duration = '7s'
-
             [http]
             addr = "127.0.0.1:4000"
             timeout = "33s"
             body_limit = "128MB"
+
+            [postgres]
+            max_copy_in_payload = "0B"
 
             [opentsdb]
             enable = true
@@ -1372,24 +1406,33 @@ mod tests {
         write!(file, "{}", toml_str).unwrap();
         let cmd = StartCommand {
             config_file: Some(file.path().to_str().unwrap().to_string()),
-            user_provider: Some("static_user_provider:cmd:test=test".to_string()),
+            user_provider: Some("static_user_provider:cmd:test=test".to_string().into()),
             ..Default::default()
         };
 
         let options = cmd
-            .load_options(&GlobalOptions::default())
+            .load_options(&GlobalOptions {
+                strict: true,
+                ..Default::default()
+            })
             .unwrap()
             .component;
         let fe_opts = options.frontend_options();
         let dn_opts = options.datanode_options();
+        assert_eq!(dn_opts.max_concurrent_queries, 8);
+        assert_eq!(
+            dn_opts.concurrent_query_limiter_timeout,
+            Duration::from_millis(250)
+        );
         let logging_opts = options.logging;
         assert_eq!("127.0.0.1:4000".to_string(), fe_opts.http.addr);
         assert_eq!(Duration::from_secs(33), fe_opts.http.timeout);
         assert_eq!(ReadableSize::mb(128), fe_opts.http.body_limit);
+        // The standalone mirrors the frontend's `[postgres]` options.
+        assert_eq!(ReadableSize(0), fe_opts.postgres.max_copy_in_payload);
         assert_eq!("127.0.0.1:4001".to_string(), fe_opts.grpc.bind_addr);
         assert!(fe_opts.mysql.enable);
         assert_eq!("127.0.0.1:4002", fe_opts.mysql.addr);
-        assert_eq!(2, fe_opts.mysql.runtime_size);
         assert_eq!(None, fe_opts.mysql.reject_no_database);
         assert!(fe_opts.influxdb.enable);
         assert!(fe_opts.opentsdb.enable);
@@ -1430,7 +1473,7 @@ mod tests {
     #[test]
     fn test_load_log_options_from_cli() {
         let cmd = StartCommand {
-            user_provider: Some("static_user_provider:cmd:test=test".to_string()),
+            user_provider: Some("static_user_provider:cmd:test=test".to_string().into()),
             mysql_addr: Some("127.0.0.1:4002".to_string()),
             postgres_addr: Some("127.0.0.1:4003".to_string()),
             ..Default::default()
@@ -1443,6 +1486,7 @@ mod tests {
 
                 #[cfg(feature = "tokio-console")]
                 tokio_console_addr: None,
+                strict: false,
             })
             .unwrap()
             .component;
@@ -1569,8 +1613,8 @@ mod tests {
     #[test]
     fn test_load_default_standalone_options() {
         let options =
-            StandaloneOptions::load_layered_options(None, "GREPTIMEDB_STANDALONE").unwrap();
-        let default_options = StandaloneOptions::default();
+            StandaloneComponents::load_layered_options(None, "GREPTIMEDB_STANDALONE").unwrap();
+        let default_options = StandaloneComponents::default();
         assert_eq!(options.enable_telemetry, default_options.enable_telemetry);
         assert_eq!(options.http, default_options.http);
         assert_eq!(options.grpc, default_options.grpc);
@@ -1595,7 +1639,7 @@ mod tests {
             [storage.cache_config]
             enable_read_cache = true
         "#;
-        let mut opts: StandaloneOptions = toml::from_str(toml_str).unwrap();
+        let mut opts: StandaloneComponents = toml::from_str(toml_str).unwrap();
         opts.sanitize();
         assert!(opts.storage.store.cache_config().unwrap().enable_read_cache);
         assert_eq!(
@@ -1623,7 +1667,7 @@ AnotherUnknownPlugin = {{}}
         )
         .unwrap();
 
-        let opts = GreptimeOptions::<StandaloneOptions>::load_layered_options(
+        let opts = GreptimeOptions::<StandaloneComponents>::load_layered_options(
             Some(file.path().to_str().unwrap()),
             "GREPTIMEDB_STANDALONE_UT",
         )
@@ -1652,7 +1696,7 @@ Dummy = {{ unexpected = "payload" }}
         )
         .unwrap();
 
-        let result = GreptimeOptions::<StandaloneOptions>::load_layered_options(
+        let result = GreptimeOptions::<StandaloneComponents>::load_layered_options(
             Some(file.path().to_str().unwrap()),
             "GREPTIMEDB_STANDALONE_UT",
         );
@@ -1679,7 +1723,7 @@ SecondUnknownPlugin = {{ b = 2 }}
         )
         .unwrap();
 
-        let opts = GreptimeOptions::<StandaloneOptions>::load_layered_options(
+        let opts = GreptimeOptions::<StandaloneComponents>::load_layered_options(
             Some(file.path().to_str().unwrap()),
             "GREPTIMEDB_STANDALONE_UT",
         )

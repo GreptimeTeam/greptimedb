@@ -440,3 +440,27 @@ DROP TABLE all_types;
 
 Affected Rows: 0
 
+CREATE TABLE invalid_decimals(d DECIMAL(65,30), ts timestamp time index);
+
+Error: 2000(InvalidSyntax), SQL data type not supported yet: Decimal(PrecisionAndScale(65, 30))
+
+CREATE TABLE invalid_decimals(d DECIMAL(266,2), ts timestamp time index);
+
+Error: 2000(InvalidSyntax), SQL data type not supported yet: Decimal(PrecisionAndScale(266, 2))
+
+CREATE TABLE invalid_decimals(d DECIMAL(5,-1), ts timestamp time index);
+
+Error: 2000(InvalidSyntax), SQL data type not supported yet: Decimal(PrecisionAndScale(5, -1))
+
+SELECT CAST(1 AS DECIMAL(5,-2));
+
+Error: 1001(Unsupported), Unsupported arrow data type, type: Decimal128(5, -2)
+
+SELECT arrow_cast(1, 'Decimal128(10,-2)');
+
+Error: 1001(Unsupported), Unsupported arrow data type, type: Decimal128(10, -2)
+
+SELECT [arrow_cast(1, 'Decimal128(10,-2)')];
+
+Error: 1001(Unsupported), Unsupported arrow data type, type: Decimal128(10, -2)
+

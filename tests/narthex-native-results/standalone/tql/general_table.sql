@@ -1,0 +1,1 @@
+../../../cases/standalone/tql/general_table.sql

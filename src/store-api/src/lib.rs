@@ -15,8 +15,13 @@
 //! Storage related APIs
 
 pub mod codec;
+pub mod compaction_progress;
+pub mod compaction_task;
 pub mod data_source;
+pub mod index_snapshot;
+mod inspect;
 pub mod logstore;
+pub mod memory_pool;
 pub mod metadata;
 pub mod metric_engine_consts;
 pub mod metrics;
@@ -25,9 +30,15 @@ pub mod path_utils;
 pub mod region_engine;
 pub mod region_info;
 pub mod region_request;
+pub mod sketch;
 pub mod sst_entry;
 pub mod storage;
 
 pub type ManifestVersion = u64;
 pub const MIN_VERSION: u64 = 0;
 pub const MAX_VERSION: u64 = u64::MAX;
+
+/// Returns whether `value` is false, for `skip_serializing_if` on a flag that defaults to false.
+pub fn is_false(value: &bool) -> bool {
+    !*value
+}

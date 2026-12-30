@@ -15,9 +15,9 @@
 use std::sync::{Arc, Weak};
 
 use arrow_schema::SchemaRef as ArrowSchemaRef;
-use common_catalog::consts::INFORMATION_SCHEMA_SCHEMATA_TABLE_ID;
+pub use catalog_api::information_schema::schemata::{CATALOG_NAME, SCHEMA_NAME, SCHEMA_OPTS};
+use common_catalog::consts::{INFORMATION_SCHEMA_NAME, INFORMATION_SCHEMA_SCHEMATA_TABLE_ID};
 use common_error::ext::BoxedError;
-use common_meta::key::schema_name::SchemaNameKey;
 use common_recordbatch::adapter::RecordBatchStreamAdapter;
 use common_recordbatch::{RecordBatch, SendableRecordBatchStream};
 use datafusion::execution::TaskContext;
@@ -28,26 +28,23 @@ use datatypes::prelude::{ConcreteDataType, ScalarVectorBuilder, VectorRef};
 use datatypes::schema::{ColumnSchema, Schema, SchemaRef};
 use datatypes::value::Value;
 use datatypes::vectors::StringVectorBuilder;
+use session::context::QueryContextRef;
 use snafu::{OptionExt, ResultExt};
 use store_api::storage::{ScanRequest, TableId};
 
 use crate::CatalogManager;
 use crate::error::{
-    CreateRecordBatchSnafu, InternalSnafu, Result, TableMetadataManagerSnafu,
-    UpgradeWeakCatalogManagerRefSnafu,
+    CreateRecordBatchSnafu, InternalSnafu, Result, UpgradeWeakCatalogManagerRefSnafu,
 };
+use crate::kvbackend::KvBackendCatalogManager;
 use crate::system_schema::SystemTable;
 use crate::system_schema::information_schema::{
     InformationSchemaTableScope, InformationTable, Predicates, SCHEMATA,
 };
-use crate::system_schema::utils;
+use crate::system_schema::visibility::{MetadataObject, RowVisibility};
 
-pub const CATALOG_NAME: &str = "catalog_name";
-pub const SCHEMA_NAME: &str = "schema_name";
 const DEFAULT_CHARACTER_SET_NAME: &str = "default_character_set_name";
 const DEFAULT_COLLATION_NAME: &str = "default_collation_name";
-/// The database options
-pub const SCHEMA_OPTS: &str = "options";
 const INIT_CAPACITY: usize = 42;
 
 /// The `information_schema.schemata` table implementation.
@@ -56,14 +53,21 @@ pub(super) struct InformationSchemaSchemata {
     schema: SchemaRef,
     catalog_name: String,
     catalog_manager: Weak<dyn CatalogManager>,
+    /// The resolving query's context; see `InformationSchemaTables`.
+    query_ctx: Option<QueryContextRef>,
 }
 
 impl InformationSchemaSchemata {
-    pub(super) fn new(catalog_name: String, catalog_manager: Weak<dyn CatalogManager>) -> Self {
+    pub(super) fn with_query_ctx(
+        catalog_name: String,
+        catalog_manager: Weak<dyn CatalogManager>,
+        query_ctx: Option<QueryContextRef>,
+    ) -> Self {
         Self {
             schema: Self::schema(),
             catalog_name,
             catalog_manager,
+            query_ctx,
         }
     }
 
@@ -91,6 +95,7 @@ impl InformationSchemaSchemata {
             self.schema.clone(),
             self.catalog_name.clone(),
             self.catalog_manager.clone(),
+            self.query_ctx.clone(),
         )
     }
 }
@@ -142,6 +147,7 @@ struct InformationSchemaSchemataBuilder {
     schema: SchemaRef,
     catalog_name: String,
     catalog_manager: Weak<dyn CatalogManager>,
+    query_ctx: Option<QueryContextRef>,
 
     catalog_names: StringVectorBuilder,
     schema_names: StringVectorBuilder,
@@ -156,11 +162,13 @@ impl InformationSchemaSchemataBuilder {
         schema: SchemaRef,
         catalog_name: String,
         catalog_manager: Weak<dyn CatalogManager>,
+        query_ctx: Option<QueryContextRef>,
     ) -> Self {
         Self {
             schema,
             catalog_name,
             catalog_manager,
+            query_ctx,
             catalog_names: StringVectorBuilder::with_capacity(INIT_CAPACITY),
             schema_names: StringVectorBuilder::with_capacity(INIT_CAPACITY),
             charset_names: StringVectorBuilder::with_capacity(INIT_CAPACITY),
@@ -177,29 +185,37 @@ impl InformationSchemaSchemataBuilder {
             .catalog_manager
             .upgrade()
             .context(UpgradeWeakCatalogManagerRefSnafu)?;
-        let table_metadata_manager = utils::table_meta_manager(&self.catalog_manager)?;
+        let visibility = RowVisibility::for_scan(
+            catalog_manager.as_ref(),
+            self.query_ctx.as_ref(),
+            &catalog_name,
+            INFORMATION_SCHEMA_NAME,
+        )?;
         let predicates = Predicates::from_scan_request(&request);
-
-        for schema_name in catalog_manager.schema_names(&catalog_name, None).await? {
-            let opts = if let Some(table_metadata_manager) = &table_metadata_manager {
-                table_metadata_manager
-                    .schema_manager()
-                    .get(SchemaNameKey::new(&catalog_name, &schema_name))
-                    .await
-                    .context(TableMetadataManagerSnafu)?
-                    // information_schema is not available from this
-                    // table_metadata_manager and we return None
-                    .map(|schema_opts| format!("{}", schema_opts.into_inner()))
-            } else {
-                None
-            };
-
-            self.add_schema(
-                &predicates,
-                &catalog_name,
-                &schema_name,
-                opts.as_deref().unwrap_or(""),
-            );
+        let schemas = if let Some(manager) = catalog_manager
+            .as_any()
+            .downcast_ref::<KvBackendCatalogManager>()
+        {
+            manager
+                .schema_options(&catalog_name, self.query_ctx.as_deref())
+                .await?
+                .into_iter()
+                .collect::<Vec<_>>()
+        } else {
+            catalog_manager
+                .schema_names(&catalog_name, self.query_ctx.as_deref())
+                .await?
+                .into_iter()
+                .map(|name| (name, String::new()))
+                .collect()
+        };
+        for (name, options) in schemas {
+            if visibility.is_visible(MetadataObject::Schema {
+                catalog: &catalog_name,
+                schema: &name,
+            })? {
+                self.add_schema(&predicates, &catalog_name, &name, &options);
+            }
         }
 
         self.finish()

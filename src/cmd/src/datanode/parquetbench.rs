@@ -310,9 +310,7 @@ impl ParquetbenchCommand {
         let mut profiler_guard = if self.pprof_file.is_some() && !self.pprof_after_warmup {
             println!("{} Starting profiling...", "⚡".yellow());
             Some(
-                pprof::ProfilerGuardBuilder::default()
-                    .frequency(99)
-                    .blocklist(&["libc", "libgcc", "pthread", "vdso"])
+                crate::datanode::tool_util::profiler_guard_builder()
                     .build()
                     .map_err(|e| {
                         error::IllegalConfigSnafu {
@@ -345,8 +343,10 @@ impl ParquetbenchCommand {
                 level: 0,
                 file_size,
                 max_row_group_uncompressed_size: 0,
+                max_row_group_decoded_size: 0,
                 available_indexes: Default::default(),
                 indexes: Default::default(),
+                json_path_index_skips: Vec::new(),
                 index_file_size: 0,
                 index_version: 0,
                 num_rows: parquet_meta.file_metadata().num_rows() as u64,
@@ -357,6 +357,10 @@ impl ParquetbenchCommand {
                 primary_key_min: None,
                 primary_key_max: None,
                 preserve_row_sequence: false,
+                dedup_marker_trusted: false,
+                row_sequence_provenance: None,
+                copied_row_sequence: None,
+                format: Default::default(),
             },
             Arc::new(NoopFilePurger),
         );
@@ -432,9 +436,7 @@ impl ParquetbenchCommand {
             if iteration == 0 && self.pprof_after_warmup && self.pprof_file.is_some() {
                 println!("{} Starting profiling after warmup...", "⚡".yellow());
                 profiler_guard = Some(
-                    pprof::ProfilerGuardBuilder::default()
-                        .frequency(99)
-                        .blocklist(&["libc", "libgcc", "pthread", "vdso"])
+                    crate::datanode::tool_util::profiler_guard_builder()
                         .build()
                         .map_err(|e| {
                             error::IllegalConfigSnafu {
@@ -713,7 +715,6 @@ async fn run_direct_iteration(
             file_path.clone(),
             object_store.clone(),
             CacheStrategy::Disabled,
-            row_group_idx,
             None,
         );
         let mut stream = build_sst_parquet_record_batch_stream(

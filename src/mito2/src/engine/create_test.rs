@@ -49,6 +49,325 @@ use crate::test_util::{
     CreateRequestBuilder, TestEnv, build_rows, flush_region, put_rows, reopen_region, rows_schema,
 };
 
+#[cfg(feature = "enterprise")]
+#[tokio::test]
+async fn create_carries_sketch_window_on_time_index() {
+    use store_api::mito_engine_options::SketchWindow;
+
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    for (id, width) in [(1, Some("10m")), (2, None)] {
+        let region_id = RegionId::new(1, id);
+        let mut request = CreateRequestBuilder::new().build();
+        if let Some(width) = width {
+            request
+                .options
+                .insert(SketchWindow::KEY.into(), width.into());
+        }
+        engine
+            .handle_request(region_id, RegionRequest::Create(request))
+            .await
+            .unwrap();
+        let metadata = engine.get_region(region_id).unwrap().metadata();
+        for column in &metadata.column_metadatas {
+            let options = column.column_schema.metadata();
+            let explicit =
+                width.is_some() && column.column_id == metadata.time_index_column().column_id;
+            assert_eq!(
+                options.get(SketchWindow::KEY).map(String::as_str),
+                explicit.then_some("600000ms")
+            );
+            if column.column_id == metadata.time_index_column().column_id {
+                assert_eq!(
+                    SketchWindow::from_options(options).unwrap().milliseconds(),
+                    if explicit { 600_000 } else { 300_000 }
+                );
+            }
+        }
+    }
+}
+
+#[cfg(feature = "enterprise")]
+#[tokio::test]
+async fn alter_sketch_window_survives_reopen() {
+    use store_api::index_snapshot::RegionIndexSnapshot;
+    use store_api::mito_engine_options::SketchWindow;
+    use store_api::region_request::{
+        AlterKind, RegionAlterRequest, SetRegionOption, UnsetRegionOption,
+    };
+
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1, 1);
+    let request = CreateRequestBuilder::new().build();
+    let table_dir = request.table_dir.clone();
+    let rows = Rows {
+        schema: rows_schema(&request),
+        rows: build_rows(0, 2),
+    };
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    put_rows(&engine, region_id, rows).await;
+
+    let set = SetRegionOption::try_from(&api::v1::Option {
+        key: SketchWindow::KEY.to_owned(),
+        value: "10m".to_owned(),
+    })
+    .unwrap();
+    for (kind, expected, millis) in [
+        (
+            AlterKind::SetRegionOptions { options: vec![set] },
+            Some("600000ms"),
+            600_000,
+        ),
+        (
+            AlterKind::UnsetRegionOptions {
+                keys: vec![UnsetRegionOption::try_from(SketchWindow::KEY).unwrap()],
+            },
+            None,
+            300_000,
+        ),
+    ] {
+        let alter = RegionRequest::Alter(RegionAlterRequest { kind });
+        engine.handle_request(region_id, alter).await.unwrap();
+        // Pass no options when reopening: the window must come from the persisted region metadata.
+        reopen_region(
+            &engine,
+            region_id,
+            table_dir.clone(),
+            true,
+            Default::default(),
+        )
+        .await;
+        let snapshot = engine.build_index_snapshot(region_id).unwrap();
+        let options = snapshot
+            .metadata()
+            .time_index_column()
+            .column_schema
+            .metadata();
+        assert_eq!(options.get(SketchWindow::KEY).map(String::as_str), expected);
+        assert_eq!(
+            SketchWindow::from_options(options).unwrap().milliseconds(),
+            millis
+        );
+    }
+}
+
+#[cfg(feature = "enterprise")]
+#[tokio::test]
+async fn sync_columns_preserves_sketch_window() {
+    use store_api::mito_engine_options::SketchWindow;
+    use store_api::region_request::{AlterKind, RegionAlterRequest};
+
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1, 1);
+    let mut request = CreateRequestBuilder::new().build();
+    request
+        .options
+        .insert(SketchWindow::KEY.into(), "10m".into());
+    let mut columns = request.column_metadatas.clone();
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+
+    let sync = |column_metadatas| {
+        RegionRequest::Alter(RegionAlterRequest {
+            kind: AlterKind::SyncColumns {
+                primary_key: vec![],
+                column_metadatas,
+            },
+        })
+    };
+    let region = engine.get_region(region_id).unwrap();
+    let version = region.metadata().schema_version;
+    engine
+        .handle_request(region_id, sync(columns.clone()))
+        .await
+        .unwrap();
+    assert_eq!(version, region.metadata().schema_version);
+
+    let mut field = columns
+        .iter()
+        .find(|column| column.semantic_type == api::v1::SemanticType::Field)
+        .unwrap()
+        .clone();
+    field.column_id = columns.iter().map(|column| column.column_id).max().unwrap() + 1;
+    field.column_schema.name = "added_field".into();
+    columns.push(field);
+    engine
+        .handle_request(region_id, sync(columns))
+        .await
+        .unwrap();
+    let metadata = region.metadata();
+    assert!(metadata.column_by_name("added_field").is_some());
+    let options = metadata.time_index_column().column_schema.metadata();
+    assert_eq!(
+        SketchWindow::from_options(options).unwrap().milliseconds(),
+        600_000
+    );
+}
+
+#[tokio::test]
+async fn test_engine_create_validates_extension_options_before_manifest() {
+    use crate::sst::index::IndexBuildType;
+    use crate::sst::index::handler::{
+        IndexKindHandler, IndexKindProvider, IndexKindProviderRef, PlanContext, PlannedIndex,
+    };
+    use crate::sst::index::kind::{ExtensionIndexKind, IndexKind};
+    use common_base::Plugins;
+    use common_error::ext::BoxedError;
+
+    #[derive(Debug)]
+    struct ValidatingHandler;
+    impl IndexKindHandler for ValidatingHandler {
+        fn kinds(&self) -> &[IndexKind] {
+            &[IndexKind::Extension(ExtensionIndexKind::Hll)]
+        }
+        fn validate(&self, context: &PlanContext<'_>) -> Result<(), BoxedError> {
+            for column in &context.metadata.column_metadatas {
+                if column
+                    .column_schema
+                    .metadata()
+                    .get(datatypes::schema::HLL_KEY)
+                    .map(String::as_str)
+                    == Some(r#"{"precision":0}"#)
+                {
+                    return Err(BoxedError::new(common_error::ext::PlainError::new(
+                        "injected invalid extension option".into(),
+                        StatusCode::InvalidArguments,
+                    )));
+                }
+            }
+            Ok(())
+        }
+        fn plan(
+            &self,
+            context: &PlanContext<'_>,
+        ) -> Result<Option<Arc<dyn PlannedIndex>>, BoxedError> {
+            // Creation must validate options even though this provider skips flush work.
+            if context.build_type == IndexBuildType::Flush {
+                return Ok(None);
+            }
+            self.validate(context)?;
+            Ok(None)
+        }
+    }
+    #[derive(Debug)]
+    struct Provider;
+    impl IndexKindProvider for Provider {
+        fn handlers(&self) -> Vec<Arc<dyn IndexKindHandler>> {
+            vec![Arc::new(ValidatingHandler)]
+        }
+    }
+    let mut env = TestEnv::new().await;
+    let plugins = Plugins::new();
+    plugins.insert::<IndexKindProviderRef>(Arc::new(Provider));
+    let engine = env
+        .create_engine_with_plugins(MitoConfig::default(), plugins)
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let mut request = CreateRequestBuilder::new().build();
+    request.column_metadatas[0]
+        .column_schema
+        .mut_metadata()
+        .insert(
+            datatypes::schema::HLL_KEY.into(),
+            r#"{"precision":0}"#.into(),
+        );
+    let dir = manifest_dir(&region_dir_from_table_dir(
+        &request.table_dir,
+        region_id,
+        request.path_type,
+    ));
+    let error = engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap_err();
+    assert_eq!(error.status_code(), StatusCode::InvalidArguments);
+    assert!(engine.get_region(region_id).is_none());
+    assert!(
+        env.get_object_store()
+            .unwrap()
+            .list(&dir)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // A failed plugin validation must leave a clean path for a subsequent create.
+    let mut request = CreateRequestBuilder::new().build();
+    request.column_metadatas[0]
+        .column_schema
+        .mut_metadata()
+        .insert(
+            datatypes::schema::HLL_KEY.into(),
+            r#"{"precision":10}"#.into(),
+        );
+    engine
+        .handle_request(region_id, RegionRequest::Create(request.clone()))
+        .await
+        .unwrap();
+    assert!(engine.get_region(region_id).is_some());
+
+    // Recovery and an idempotent Create do not require an optional provider.
+    let engine = env.reopen_engine(engine, MitoConfig::default()).await;
+    engine
+        .handle_request(region_id, RegionRequest::Create(request.clone()))
+        .await
+        .unwrap();
+    reopen_region(
+        &engine,
+        region_id,
+        request.table_dir,
+        true,
+        Default::default(),
+    )
+    .await;
+    assert!(engine.get_region(region_id).is_some());
+}
+
+#[tokio::test]
+async fn test_engine_create_rejects_missing_sketch_provider_before_manifest() {
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1, 1);
+    for (key, value) in [
+        (datatypes::schema::HLL_KEY, r#"{"precision":10}"#),
+        (datatypes::schema::KLL_KEY, r#"{"capacity":64}"#),
+        (datatypes::schema::MG_KEY, r#"{"capacity":64}"#),
+        (datatypes::schema::HLL_KEY, "invalid"),
+    ] {
+        let mut request = CreateRequestBuilder::new().build();
+        request.column_metadatas[0]
+            .column_schema
+            .mut_metadata()
+            .insert(key.into(), value.into());
+        let dir = manifest_dir(&region_dir_from_table_dir(
+            &request.table_dir,
+            region_id,
+            request.path_type,
+        ));
+        let error = engine
+            .handle_request(region_id, RegionRequest::Create(request))
+            .await
+            .unwrap_err();
+        assert_eq!(error.status_code(), StatusCode::InvalidArguments);
+        assert!(error.to_string().contains("no registered handler"));
+        assert!(engine.get_region(region_id).is_none());
+        assert!(
+            env.get_object_store()
+                .unwrap()
+                .list(&dir)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
 #[tokio::test]
 async fn test_engine_column_compression_validation() {
     use datatypes::schema::COMPRESSION_KEY;
@@ -115,6 +434,46 @@ async fn test_engine_column_compression_validation() {
         .await
         .unwrap_err();
     assert_eq!(StatusCode::InvalidArguments, err.status_code());
+}
+
+#[tokio::test]
+async fn test_engine_create_sparse_requires_reserved_columns() {
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1, 1);
+    let mut request = CreateRequestBuilder::new()
+        .insert_option("primary_key_encoding", "sparse")
+        .insert_option("sst_format", "flat")
+        .build();
+    let error = engine
+        .handle_request(region_id, RegionRequest::Create(request.clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(StatusCode::InvalidArguments, error.status_code());
+    assert!(
+        error
+            .output_msg()
+            .contains("sparse primary keys must start with (__table_id, __tsid)")
+    );
+    assert!(!engine.is_region_exists(region_id));
+
+    let metadata = sst_region_metadata_with_encoding(PrimaryKeyEncoding::Sparse);
+    request.column_metadatas = metadata.column_metadatas;
+    request.primary_key = metadata.primary_key;
+    engine
+        .handle_request(region_id, RegionRequest::Create(request.clone()))
+        .await
+        .unwrap();
+    let expected = engine.get_region(region_id).unwrap().metadata();
+    reopen_region(
+        &engine,
+        region_id,
+        request.table_dir,
+        false,
+        request.options,
+    )
+    .await;
+    assert_eq!(expected, engine.get_region(region_id).unwrap().metadata());
 }
 
 #[tokio::test]
@@ -470,7 +829,7 @@ async fn test_engine_create_preserves_manifest_on_open_error() -> WhateverResult
 }
 
 #[tokio::test]
-async fn test_engine_create_json2_sparse_requires_flat() -> WhateverResult<()> {
+async fn test_engine_create_json2_sparse_forces_flat() -> WhateverResult<()> {
     let mut env = TestEnv::with_prefix("create-json2-sparse").await;
     let engine = env.create_engine(MitoConfig::default()).await;
     let region_id = RegionId::new(1, 1);
@@ -489,21 +848,18 @@ async fn test_engine_create_json2_sparse_requires_flat() -> WhateverResult<()> {
     request.column_metadatas = metadata.column_metadatas.clone();
     request.primary_key = metadata.primary_key.clone();
     request.column_metadatas[4].column_schema = json_column;
-    let err = engine
-        .handle_request(region_id, RegionRequest::Create(request.clone()))
-        .await
-        .unwrap_err();
-    assert_eq!(StatusCode::InvalidArguments, err.status_code());
-    assert!(
-        err.output_msg()
-            .contains("JSON2 columns require sst_format=flat")
-    );
-    assert!(!engine.is_region_exists(region_id));
-
-    request.options.insert("sst_format".into(), "flat".into());
     engine
         .handle_request(region_id, RegionRequest::Create(request.clone()))
         .await?;
+    assert_eq!(
+        Some(FormatType::Flat),
+        engine
+            .get_region(region_id)
+            .unwrap()
+            .version()
+            .options
+            .sst_format
+    );
     let schema = rows_schema(&request);
     let mut pk_schema = schema[0].clone();
     pk_schema.column_name = PRIMARY_KEY_COLUMN_NAME.into();

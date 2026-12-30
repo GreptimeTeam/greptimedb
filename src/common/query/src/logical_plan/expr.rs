@@ -15,12 +15,58 @@
 use common_time::Timestamp;
 use common_time::range::TimestampRange;
 use common_time::timestamp::TimeUnit;
+use datafusion_common::arrow::datatypes::DataType as ArrowDataType;
 use datafusion_common::{Column, ScalarValue};
 use datafusion_expr::expr::Expr;
 use datafusion_expr::{Operator, and, binary_expr};
 use datatypes::data_type::DataType;
 use datatypes::schema::ColumnSchema;
 use datatypes::value::Value;
+
+/// Whether a scalar type is in the conservative lossless Substrait transport subset.
+///
+/// In particular, timestamp timezone identifiers are lost by Substrait even when
+/// encoding succeeds. Additional Arrow types need transport coverage first.
+pub fn is_lossless_substrait_type(data_type: &ArrowDataType) -> bool {
+    matches!(
+        data_type,
+        ArrowDataType::Null
+            | ArrowDataType::Boolean
+            | ArrowDataType::Int8
+            | ArrowDataType::Int16
+            | ArrowDataType::Int32
+            | ArrowDataType::Int64
+            | ArrowDataType::UInt8
+            | ArrowDataType::UInt16
+            | ArrowDataType::UInt32
+            | ArrowDataType::UInt64
+            | ArrowDataType::Float32
+            | ArrowDataType::Float64
+            | ArrowDataType::Utf8
+            | ArrowDataType::Binary
+            | ArrowDataType::Date32
+            | ArrowDataType::Timestamp(_, None)
+            | ArrowDataType::Decimal128(_, _)
+    )
+}
+
+/// Whether the Substrait producer can encode this filter expression.
+///
+/// The producer rejects these variants with an unconditional error, so a remote
+/// scan that carries one fails while encoding instead of returning rows. Types
+/// are a separate constraint, see [`is_lossless_substrait_type`].
+///
+/// The remaining rejected variants cannot appear in a filter: they belong to
+/// projections, aggregates or grouping sets.
+pub fn is_substrait_encodable_expr(expr: &Expr) -> bool {
+    !matches!(
+        expr,
+        Expr::SimilarTo(_)
+            | Expr::ScalarVariable(_, _)
+            | Expr::OuterReferenceColumn(_, _)
+            | Expr::Unnest(_)
+    )
+}
 
 /// Builds a filter for a timestamp column with the same type as the timestamp column.
 /// Returns [None] if time range is [None] or full time range.
@@ -95,6 +141,32 @@ mod tests {
     use datafusion_expr::Literal;
 
     use super::*;
+
+    #[test]
+    fn test_substrait_encodable_expr() {
+        use datafusion_expr::expr::{Cast, Like, Unnest};
+        use datafusion_expr::{col, lit};
+
+        assert!(is_substrait_encodable_expr(
+            &col("region_id").eq(lit(1_u64))
+        ));
+        assert!(is_substrait_encodable_expr(&Expr::Cast(Cast::new(
+            Box::new(col("table_id")),
+            ArrowDataType::Int64
+        ))));
+
+        let similar_to = Expr::SimilarTo(Like::new(
+            false,
+            Box::new(col("region_role")),
+            Box::new(lit("a%")),
+            None,
+            false,
+        ));
+        assert!(!is_substrait_encodable_expr(&similar_to));
+        assert!(!is_substrait_encodable_expr(&Expr::Unnest(Unnest::new(
+            col("region_role")
+        ))));
+    }
 
     #[test]
     fn test_timestamp_to_literal() {

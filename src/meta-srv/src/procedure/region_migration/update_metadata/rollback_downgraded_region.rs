@@ -29,7 +29,7 @@ impl UpdateMetadata {
     /// - TableRoute is not found.
     ///
     /// Retry:
-    /// - Failed to update [TableRouteValue](common_meta::key::table_region::TableRegionValue).
+    /// - Failed to update [TableRouteValue](common_meta::key::table_route::TableRouteValue).
     /// - Failed to retrieve the metadata of table.
     pub async fn rollback_downgraded_region(
         &self,
@@ -46,7 +46,7 @@ impl UpdateMetadata {
             let current_table_route_value = ctx.get_table_route_value(table_id).await?;
             if let Err(err) = table_metadata_manager
                 .update_leader_region_status(table_id, &current_table_route_value, |route| {
-                    if regions.contains(&route.region.id) {
+                    if regions.contains(&route.region.id) && route.is_leader_downgrading() {
                         Some(None)
                     } else {
                         None
@@ -64,7 +64,8 @@ impl UpdateMetadata {
                 "Rolling back downgraded leader region table route success, table_id: {table_id}, regions: {regions:?}"
             );
         }
-        ctx.register_failure_detectors().await;
+        ctx.register_failure_detectors(&ctx.persistent_ctx.region_ids)
+            .await;
 
         Ok(())
     }
@@ -78,13 +79,15 @@ mod tests {
 
     use common_meta::key::test_utils::new_test_table_info;
     use common_meta::peer::Peer;
-    use common_meta::rpc::router::{LeaderState, Region, RegionRoute};
+    use common_meta::rpc::router::{LeaderState, Region, RegionOwnership, RegionRoute};
     use common_procedure_test::MockContextProvider;
     use store_api::storage::RegionId;
 
     use crate::error::Error;
     use crate::procedure::region_migration::migration_abort::RegionMigrationAbort;
-    use crate::procedure::region_migration::test_util::{self, TestingEnv, new_procedure_context};
+    use crate::procedure::region_migration::test_util::{
+        self, CandidateRollback, TestingEnv, new_procedure_context,
+    };
     use crate::procedure::region_migration::update_metadata::UpdateMetadata;
     use crate::procedure::region_migration::{ContextFactory, PersistentContext, State};
 
@@ -113,7 +116,9 @@ mod tests {
     #[tokio::test]
     async fn test_next_migration_end_state() {
         let mut state = Box::new(UpdateMetadata::Rollback);
-        let persistent_context = new_persistent_context();
+        let mut persistent_context = new_persistent_context();
+        // The third region is staging, so the rollback has no mark to clear on it.
+        persistent_context.region_ids = vec![RegionId::new(1024, 1), RegionId::new(1024, 3)];
         let from_peer = persistent_context.from_peer.clone();
 
         let env = TestingEnv::new();
@@ -121,22 +126,30 @@ mod tests {
         let table_id = ctx.persistent_ctx.region_ids[0].table_id();
 
         let table_info = new_test_table_info(1024);
+        let ownership = RegionOwnership {
+            owner_term: 1 << 60,
+            leader_start_term: 5,
+        };
         let region_routes = vec![
             RegionRoute {
                 region: Region::new_test(RegionId::new(1024, 1)),
                 leader_peer: Some(from_peer.clone()),
                 leader_state: Some(LeaderState::Downgrading),
+                ownership: Some(ownership),
                 ..Default::default()
             },
             RegionRoute {
                 region: Region::new_test(RegionId::new(1024, 2)),
                 leader_peer: Some(Peer::empty(4)),
                 leader_state: Some(LeaderState::Downgrading),
+                ownership: Some(ownership),
                 ..Default::default()
             },
             RegionRoute {
                 region: Region::new_test(RegionId::new(1024, 3)),
-                leader_peer: Some(Peer::empty(5)),
+                leader_peer: Some(from_peer.clone()),
+                leader_state: Some(LeaderState::Staging),
+                ownership: Some(ownership),
                 ..Default::default()
             },
         ];
@@ -144,6 +157,10 @@ mod tests {
         let expected_region_routes = {
             let mut region_routes = region_routes.clone();
             region_routes[0].leader_state = None;
+            region_routes[0].ownership = Some(RegionOwnership {
+                owner_term: ownership.owner_term + 1,
+                ..ownership
+            });
             region_routes
         };
 
@@ -153,23 +170,48 @@ mod tests {
         let table_metadata_manager = env.table_metadata_manager();
 
         let procedure_ctx = new_procedure_context();
-        let (next, _) = state.next(&mut ctx, &procedure_ctx).await.unwrap();
+        let (mut next, _) = state.next(&mut ctx, &procedure_ctx).await.unwrap();
 
         let _ = next
             .as_any()
             .downcast_ref::<RegionMigrationAbort>()
             .unwrap();
+        let error = next.next(&mut ctx, &procedure_ctx).await.unwrap_err();
+        assert_matches!(
+            error,
+            Error::MigrationAbort { reason, .. } if reason == "Failed to upgrade the candidate region."
+        );
 
-        let table_route = table_metadata_manager
+        let storage = table_metadata_manager
             .table_route_manager()
-            .table_route_storage()
-            .get(table_id)
-            .await
-            .unwrap()
-            .unwrap();
+            .table_route_storage();
+        let table_route = storage.get(table_id).await.unwrap().unwrap();
         assert_eq!(
             &expected_region_routes,
             table_route.region_routes().unwrap()
         );
+
+        // The rollback finds no mark.
+        UpdateMetadata::Rollback
+            .next(&mut ctx, &procedure_ctx)
+            .await
+            .unwrap();
+        assert_eq!(storage.get(table_id).await.unwrap().unwrap(), table_route);
+    }
+
+    #[tokio::test]
+    async fn test_next_drops_candidate_registration_before_route_write() {
+        let env = TestingEnv::new();
+        let persistent_context = new_persistent_context();
+        let rollback = CandidateRollback::new(&env, &persistent_context).await;
+        let mut ctx = rollback.context_factory.new_context(persistent_context);
+        ctx.volatile_ctx.opening_region_guards.push(rollback.guard);
+
+        UpdateMetadata::Rollback
+            .next(&mut ctx, &new_procedure_context())
+            .await
+            .unwrap();
+
+        test_util::assert_registration_dropped_before_route_write(&rollback.keeper_empty_at_txn);
     }
 }

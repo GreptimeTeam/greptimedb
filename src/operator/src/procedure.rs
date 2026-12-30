@@ -15,9 +15,11 @@
 use api::v1::meta::ReconcileRequest;
 use async_trait::async_trait;
 use catalog::CatalogManagerRef;
+use catalog::kvbackend::KvBackendCatalogManager;
 use common_error::ext::BoxedError;
 use common_function::handlers::ProcedureServiceHandler;
 use common_meta::key::TableMetadataManagerRef;
+use common_meta::key::table_name::TableNameManager;
 use common_meta::procedure_executor::{ExecutorContext, ProcedureExecutorRef};
 use common_meta::rpc::ddl::{DdlTask, SubmitDdlTaskRequest, TriggerReason};
 use common_meta::rpc::procedure::{
@@ -53,6 +55,11 @@ impl ProcedureServiceOperator {
             catalog_manager,
             table_metadata_manager,
         }
+    }
+
+    /// Returns the catalog associated with this operator.
+    pub fn catalog_manager(&self) -> &CatalogManagerRef {
+        &self.catalog_manager
     }
 }
 
@@ -135,8 +142,11 @@ impl ProcedureServiceHandler for ProcedureServiceOperator {
             .context(query_error::ProcedureServiceSnafu)
     }
 
-    fn catalog_manager(&self) -> &CatalogManagerRef {
-        &self.catalog_manager
+    fn table_name_manager(&self) -> Option<&TableNameManager> {
+        self.catalog_manager
+            .as_any()
+            .downcast_ref::<KvBackendCatalogManager>()
+            .map(|catalog| catalog.table_metadata_manager_ref().table_name_manager())
     }
 
     async fn gc_regions(
@@ -172,6 +182,8 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use api::v1::meta::{ProcedureDetailResponse, ReconcileResponse};
+    use catalog::information_schema::NoopInformationExtension;
+    use catalog::kvbackend::KvBackendCatalogManagerBuilder;
     use common_meta::key::TableMetadataManager;
     use common_meta::key::table_route::TableRouteValue;
     use common_meta::key::test_utils::new_test_table_info_with_name;
@@ -280,6 +292,35 @@ mod tests {
             manager,
         );
         (operator, executor)
+    }
+
+    #[tokio::test]
+    async fn test_table_name_manager_uses_catalog_backend() {
+        let backend = Arc::new(MemoryKvBackend::default());
+        let registry = cache::build_datanode_layered_cache_registry(backend.clone());
+        let catalog = KvBackendCatalogManagerBuilder::new(
+            Arc::new(NoopInformationExtension),
+            backend,
+            Arc::new(registry),
+        )
+        .build();
+        let executor = Arc::new(RecordingProcedureExecutor::default());
+        let metadata = Arc::new(TableMetadataManager::new(Arc::new(
+            MemoryKvBackend::default(),
+        )));
+        let operator =
+            ProcedureServiceOperator::new(executor.clone(), catalog.clone(), metadata.clone());
+        assert!(std::ptr::eq(
+            operator.table_name_manager().unwrap(),
+            catalog.table_metadata_manager_ref().table_name_manager(),
+        ));
+
+        let operator = ProcedureServiceOperator::new(
+            executor,
+            catalog::memory::MemoryCatalogManager::new(),
+            metadata,
+        );
+        assert!(operator.table_name_manager().is_none());
     }
 
     #[tokio::test]

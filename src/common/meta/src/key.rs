@@ -65,6 +65,9 @@
 //! 13. Topic name to region map key `__topic_region/{topic_name}/{region_id}`
 //!     - Mapping {topic_name} to {region_id}
 //!
+//! 14. Datanode epoch key: `__datanode_epoch/{datanode_id}`
+//!     - The highest `node_epoch` the metasrv leader has accepted from the datanode
+//!
 //! All keys have related managers. The managers take care of the serialization and deserialization
 //! of keys and values, and the interaction with the underlying KV store backend.
 //!
@@ -98,6 +101,7 @@
 //!            {partition_id}
 
 pub mod catalog_name;
+pub mod datanode_epoch;
 pub mod datanode_table;
 pub mod flow;
 pub mod node_address;
@@ -149,6 +153,7 @@ use topic_region::{TopicRegionKey, TopicRegionManager};
 use view_info::{ViewInfoKey, ViewInfoManager, ViewInfoValue};
 
 use self::catalog_name::{CatalogManager, CatalogNameKey, CatalogNameValue};
+use self::datanode_epoch::DatanodeEpochValue;
 use self::datanode_table::RegionInfo;
 use self::flow::flow_info::FlowInfoValue;
 use self::flow::flow_name::FlowNameValue;
@@ -179,6 +184,7 @@ pub const PAUSE_PROCEDURE_KEY: &str = "__switches/pause_procedure";
 pub const RECOVERY_MODE_KEY: &str = "__switches/recovery";
 
 pub const DATANODE_TABLE_KEY_PREFIX: &str = "__dn_table";
+pub const DATANODE_EPOCH_KEY_PREFIX: &str = "__datanode_epoch";
 pub const TABLE_INFO_KEY_PREFIX: &str = "__table_info";
 pub const VIEW_INFO_KEY_PREFIX: &str = "__view_info";
 pub const TABLE_NAME_KEY_PREFIX: &str = "__table_name";
@@ -198,12 +204,13 @@ pub const ELECTION_KEY: &str = "__metasrv_election";
 pub const CANDIDATES_ROOT: &str = "__metasrv_election_candidates/";
 
 /// The keys with these prefixes will be loaded into the cache when the leader starts.
-pub const CACHE_KEY_PREFIXES: [&str; 5] = [
+pub const CACHE_KEY_PREFIXES: [&str; 6] = [
     TABLE_NAME_KEY_PREFIX,
     CATALOG_NAME_KEY_PREFIX,
     SCHEMA_NAME_KEY_PREFIX,
     TABLE_ROUTE_PREFIX,
     NODE_ADDRESS_PREFIX,
+    DATANODE_EPOCH_KEY_PREFIX,
 ];
 
 /// A set of regions with the same role.
@@ -900,10 +907,10 @@ impl TableMetadataManager {
         Ok(())
     }
 
-    pub fn create_logical_tables_metadata_chunk_size(&self) -> usize {
+    pub fn create_logical_tables_metadata_chunk_size(&self) -> Result<usize> {
         // The batch size is max_txn_size / 3 because the size of the `tables_data`
         // is 3 times the size of the `tables_data`.
-        self.kv_backend.max_txn_ops() / 3
+        Ok(self.max_txn_ops()? / 3)
     }
 
     /// Creates metadata for multiple logical tables and return an error if different metadata exists.
@@ -987,6 +994,26 @@ impl TableMetadataManager {
         Ok(())
     }
 
+    const TABLE_IDENTITY_KEYS: usize = 4;
+
+    /// Keys shared by physical and logical tables, independent of region placement.
+    pub(crate) fn table_identity_keys(
+        table_id: TableId,
+        table_name: &TableName,
+    ) -> [Vec<u8>; Self::TABLE_IDENTITY_KEYS] {
+        [
+            TableNameKey::new(
+                &table_name.catalog_name,
+                &table_name.schema_name,
+                &table_name.table_name,
+            )
+            .to_bytes(),
+            TableInfoKey::new(table_id).to_bytes(),
+            TableRouteKey::new(table_id).to_bytes(),
+            TableRepartKey::new(table_id).to_bytes(),
+        ]
+    }
+
     fn table_metadata_keys(
         &self,
         table_id: TableId,
@@ -1002,15 +1029,7 @@ impl TableMetadataManager {
         } else {
             vec![]
         };
-        let mut keys = Vec::with_capacity(3 + datanode_ids.len());
-        let table_name = TableNameKey::new(
-            &table_name.catalog_name,
-            &table_name.schema_name,
-            &table_name.table_name,
-        );
-        let table_info_key = TableInfoKey::new(table_id);
-        let table_route_key = TableRouteKey::new(table_id);
-        let table_repart_key = TableRepartKey::new(table_id);
+        let mut keys = Vec::from(Self::table_identity_keys(table_id, table_name));
         let datanode_table_keys = datanode_ids
             .into_iter()
             .map(|datanode_id| DatanodeTableKey::new(datanode_id, table_id))
@@ -1022,10 +1041,6 @@ impl TableMetadataManager {
             .iter()
             .map(|(region_id, topic)| TopicRegionKey::new(*region_id, topic))
             .collect::<Vec<_>>();
-        keys.push(table_name.to_bytes());
-        keys.push(table_info_key.to_bytes());
-        keys.push(table_route_key.to_bytes());
-        keys.push(table_repart_key.to_bytes());
         for key in &datanode_table_keys {
             keys.push(key.to_bytes());
         }
@@ -1158,31 +1173,34 @@ impl TableMetadataManager {
             return Ok(dropped_tables);
         }
 
-        let marker_keys = dropped_tables
-            .iter()
-            .flat_map(|table| {
-                vec![
-                    dropped_at_key(table.table_id),
-                    retention_expires_at_key(table.table_id),
-                    drop_generation_key(table.table_id),
-                    purging_key(table.table_id),
-                ]
-            })
-            .collect::<Vec<_>>();
-        let marker_values = self.tombstone_manager.batch_get(&marker_keys).await?;
-        for table in &mut dropped_tables {
-            table.dropped_at = Self::parse_dropped_at(
-                table.table_id,
-                marker_values.get(&dropped_at_key(table.table_id)),
-            )?;
-            table.retention_expires_at = Self::parse_retention_expires_at(
-                table.table_id,
-                marker_values.get(&retention_expires_at_key(table.table_id)),
-            )?;
-            table.drop_generation = Self::parse_drop_generation(
-                marker_values.get(&drop_generation_key(table.table_id)),
-            );
-            table.purging = marker_values.contains_key(&purging_key(table.table_id));
+        // Each dropped table has four independent marker keys.
+        for batch in dropped_tables.chunks_mut(128) {
+            let marker_keys = batch
+                .iter()
+                .flat_map(|table| {
+                    vec![
+                        dropped_at_key(table.table_id),
+                        retention_expires_at_key(table.table_id),
+                        drop_generation_key(table.table_id),
+                        purging_key(table.table_id),
+                    ]
+                })
+                .collect::<Vec<_>>();
+            let marker_values = self.tombstone_manager.batch_get(&marker_keys).await?;
+            for table in batch {
+                table.dropped_at = Self::parse_dropped_at(
+                    table.table_id,
+                    marker_values.get(&dropped_at_key(table.table_id)),
+                )?;
+                table.retention_expires_at = Self::parse_retention_expires_at(
+                    table.table_id,
+                    marker_values.get(&retention_expires_at_key(table.table_id)),
+                )?;
+                table.drop_generation = Self::parse_drop_generation(
+                    marker_values.get(&drop_generation_key(table.table_id)),
+                );
+                table.purging = marker_values.contains_key(&purging_key(table.table_id));
+            }
         }
 
         Ok(dropped_tables)
@@ -1311,6 +1329,34 @@ impl TableMetadataManager {
             .kv_backend
             .batch_delete(BatchDeleteRequest::new().with_keys(keys))
             .await?;
+        Ok(())
+    }
+
+    /// Permanently deletes a batch of logical tables. The caller holds their schema write lock
+    /// and persists the deletion plan before calling, since backend requests may partially succeed.
+    pub(crate) async fn destroy_logical_tables_metadata(
+        &self,
+        tables: &[(TableId, TableName)],
+    ) -> Result<()> {
+        // Without a transaction limit, delete one table's identity keys per request.
+        let max_ops = self
+            .kv_backend
+            .txn_capability()
+            .map_or(Self::TABLE_IDENTITY_KEYS, |txn| txn.max_ops.max(1));
+        let tables_per_request = (max_ops / Self::TABLE_IDENTITY_KEYS).max(1);
+        // Keep a table's keys together whenever they fit in one backend request. A backend
+        // limit smaller than a single table still requires splitting, as with single-table drop.
+        for tables in tables.chunks(tables_per_request) {
+            let keys = tables
+                .iter()
+                .flat_map(|(id, name)| Self::table_identity_keys(*id, name))
+                .collect::<Vec<_>>();
+            for keys in keys.chunks(max_ops) {
+                self.kv_backend
+                    .batch_delete(BatchDeleteRequest::new().with_keys(keys.to_vec()))
+                    .await?;
+            }
+        }
         Ok(())
     }
 
@@ -1548,8 +1594,23 @@ impl TableMetadataManager {
         region_distribution: Option<RegionDistribution>,
         new_table_info: TableInfo,
     ) -> Result<()> {
-        let table_id = current_table_info_value.table_info.ident.table_id;
         let new_table_info_value = current_table_info_value.update(new_table_info);
+        self.update_table_info_value(
+            current_table_info_value,
+            region_distribution,
+            new_table_info_value,
+        )
+        .await
+    }
+
+    /// Persists an already versioned [TableInfoValue] together with its region options.
+    pub(crate) async fn update_table_info_value(
+        &self,
+        current_table_info_value: &DeserializedValueWithBytes<TableInfoValue>,
+        region_distribution: Option<RegionDistribution>,
+        new_table_info_value: TableInfoValue,
+    ) -> Result<()> {
+        let table_id = current_table_info_value.table_info.ident.table_id;
 
         // Updates table info.
         let (update_table_info_txn, on_update_table_info_failure) = self
@@ -1635,8 +1696,12 @@ impl TableMetadataManager {
         Ok(())
     }
 
-    pub fn batch_update_table_info_value_chunk_size(&self) -> usize {
-        self.kv_backend.max_txn_ops()
+    pub fn max_txn_ops(&self) -> Result<usize> {
+        Ok(self
+            .kv_backend
+            .txn_capability()
+            .context(error::UnsupportedSnafu { operation: "txn" })?
+            .max_ops)
     }
 
     pub async fn batch_update_table_info_values(
@@ -1692,6 +1757,25 @@ impl TableMetadataManager {
         }
 
         Ok(())
+    }
+
+    /// Updates region routes while preserving the table's region and WAL options.
+    pub async fn update_region_routes(
+        &self,
+        table_id: TableId,
+        region_info: &RegionInfo,
+        current_table_route_value: &DeserializedValueWithBytes<TableRouteValue>,
+        new_region_routes: Vec<RegionRoute>,
+    ) -> Result<()> {
+        self.update_table_route(
+            table_id,
+            region_info.clone(),
+            current_table_route_value,
+            new_region_routes,
+            &region_info.region_options,
+            &region_info.region_wal_options,
+        )
+        .await
     }
 
     pub async fn update_table_route(
@@ -1754,6 +1838,10 @@ impl TableMetadataManager {
     }
 
     /// Updates the leader status of the [RegionRoute].
+    ///
+    /// Marking a leader as downgrading issues a new ownership term, also when it already is
+    /// downgrading: the last term may belong to another migration target. Clearing the mark
+    /// issues one too.
     pub async fn update_leader_region_status<F>(
         &self,
         table_id: TableId,
@@ -1767,9 +1855,15 @@ impl TableMetadataManager {
 
         let mut updated = 0;
         for route in &mut new_region_routes {
-            if let Some(state) = next_region_route_status(route)
-                && route.set_leader_state(state)
-            {
+            let Some(state) = next_region_route_status(route) else {
+                continue;
+            };
+            let issues_term =
+                state == Some(LeaderState::Downgrading) || route.is_leader_downgrading();
+            if issues_term {
+                route.issue_owner_term();
+            }
+            if route.set_leader_state(state) || issues_term {
                 updated += 1;
             }
         }
@@ -1886,7 +1980,8 @@ impl_metadata_value! {
     SchemaNameValue,
     FlowStateValue,
     PoisonValue,
-    TopicRegionValue
+    TopicRegionValue,
+    DatanodeEpochValue
 }
 
 impl_optional_metadata_value! {
@@ -1930,7 +2025,9 @@ mod tests {
     use crate::kv_backend::read_only::ReadOnlyKvBackend;
     use crate::kv_backend::test_util::MockKvBackend;
     use crate::peer::Peer;
-    use crate::rpc::router::{LeaderState, Region, RegionRoute, region_distribution};
+    use crate::rpc::router::{
+        LeaderState, Region, RegionOwnership, RegionRoute, region_distribution,
+    };
     use crate::rpc::store::{BatchGetResponse, PutRequest, RangeRequest, RangeResponse};
     use crate::wal_provider::{RegionWalOptions, WalProvider};
 
@@ -1979,6 +2076,7 @@ mod tests {
             leader_state: None,
             leader_down_since: None,
             write_route_policy: None,
+            ..Default::default()
         }
     }
 
@@ -2059,6 +2157,7 @@ mod tests {
             leader_state: None,
             leader_down_since: None,
             write_route_policy: None,
+            ..Default::default()
         }
     }
 
@@ -2678,6 +2777,7 @@ mod tests {
                 follower_peers: vec![],
                 leader_down_since: Some(current_time_millis()),
                 write_route_policy: None,
+                ..Default::default()
             },
             RegionRoute {
                 region: Region {
@@ -2691,6 +2791,7 @@ mod tests {
                 follower_peers: vec![],
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             },
         ];
         let table_info = new_test_table_info();
@@ -2748,6 +2849,14 @@ mod tests {
                 .leader_down_since
                 .is_some()
         );
+        assert_eq!(
+            updated_route_value.region_routes().unwrap()[0].ownership,
+            None
+        );
+        let first = updated_route_value.region_routes().unwrap()[1]
+            .ownership
+            .unwrap();
+        assert_eq!(first.leader_start_term, first.owner_term);
     }
 
     async fn assert_datanode_table(
@@ -3087,6 +3196,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_destroy_logical_tables_metadata_limits_and_partial_failure() {
+        use crate::kv_backend::test_util::MockKvBackendBuilder;
+        use crate::rpc::store::{BatchDeleteRequest, BatchDeleteResponse};
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for txn_limit in [None, Some(1), Some(3), Some(127), Some(128), Some(129)] {
+            let limit = txn_limit.unwrap_or(TableMetadataManager::TABLE_IDENTITY_KEYS);
+            let tables = (0..65)
+                .map(|id| {
+                    (
+                        id,
+                        TableName::new("greptime", "public", format!("logical_{id}")),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let remaining = Arc::new(Mutex::new(
+                tables
+                    .iter()
+                    .flat_map(|(id, name)| TableMetadataManager::table_identity_keys(*id, name))
+                    .collect::<HashSet<_>>(),
+            ));
+            let requests = Arc::new(AtomicUsize::new(0));
+            let mut builder = MockKvBackendBuilder::default();
+            if let Some(limit) = txn_limit {
+                builder.max_txn_ops(limit);
+            }
+            let backend = builder
+                .batch_delete_fn({
+                    let remaining = remaining.clone();
+                    let requests = requests.clone();
+                    Arc::new(move |req: BatchDeleteRequest| {
+                        assert!(!req.keys.is_empty());
+                        assert!(req.keys.len() <= limit);
+                        if limit >= 4 {
+                            assert_eq!(req.keys.len() % 4, 0, "single-table keys stay together");
+                        }
+                        for key in &req.keys {
+                            remaining.lock().unwrap().remove(key);
+                        }
+                        // Simulate a response lost after the second chunk committed.
+                        if requests.fetch_add(1, Ordering::Relaxed) == 1 {
+                            return crate::error::UnexpectedSnafu {
+                                err_msg: "injected lost response",
+                            }
+                            .fail();
+                        }
+                        Ok(BatchDeleteResponse::default())
+                    })
+                })
+                .build()
+                .unwrap();
+            let manager = TableMetadataManager::new(Arc::new(backend));
+            assert!(
+                manager
+                    .destroy_logical_tables_metadata(&tables)
+                    .await
+                    .is_err()
+            );
+            assert!(!remaining.lock().unwrap().is_empty());
+            manager
+                .destroy_logical_tables_metadata(&tables)
+                .await
+                .unwrap();
+            assert!(remaining.lock().unwrap().is_empty());
+            assert_eq!(
+                requests.load(Ordering::Relaxed),
+                2 + if limit < 4 {
+                    65_usize * 4_usize.div_ceil(limit)
+                } else {
+                    65_usize.div_ceil(limit / 4)
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn test_destroy_table_metadata() {
         let mem_kv = Arc::new(MemoryKvBackend::default());
         let table_metadata_manager = TableMetadataManager::new(mem_kv.clone());
@@ -3106,6 +3292,7 @@ mod tests {
                         leader_state: None,
                         leader_down_since: None,
                         write_route_policy: None,
+                        ..Default::default()
                     },
                     RegionRoute {
                         region: Region::new_test(RegionId::new(table_id, 2)),
@@ -3114,6 +3301,7 @@ mod tests {
                         leader_state: None,
                         leader_down_since: None,
                         write_route_policy: None,
+                        ..Default::default()
                     },
                     RegionRoute {
                         region: Region::new_test(RegionId::new(table_id, 3)),
@@ -3122,6 +3310,7 @@ mod tests {
                         leader_state: None,
                         leader_down_since: None,
                         write_route_policy: None,
+                        ..Default::default()
                     },
                 ]),
                 serialized_options,
@@ -3163,6 +3352,10 @@ mod tests {
                         leader_state: None,
                         leader_down_since: None,
                         write_route_policy: None,
+                        ownership: Some(RegionOwnership {
+                            owner_term: 6,
+                            leader_start_term: 5,
+                        }),
                     },
                     RegionRoute {
                         region: Region::new_test(RegionId::new(table_id, 2)),
@@ -3171,6 +3364,7 @@ mod tests {
                         leader_state: None,
                         leader_down_since: None,
                         write_route_policy: None,
+                        ..Default::default()
                     },
                     RegionRoute {
                         region: Region::new_test(RegionId::new(table_id, 3)),
@@ -3179,6 +3373,7 @@ mod tests {
                         leader_state: None,
                         leader_down_since: None,
                         write_route_policy: None,
+                        ..Default::default()
                     },
                 ]),
                 serialized_options,
@@ -3299,6 +3494,7 @@ mod tests {
         let range_calls = Arc::new(AtomicUsize::new(0));
         let batch_get_calls = Arc::new(AtomicUsize::new(0));
         let mock = MockKvBackend {
+            capabilities: Default::default(),
             range_fn: Some({
                 let all_tombstones = all_tombstones.clone();
                 let range_calls = range_calls.clone();

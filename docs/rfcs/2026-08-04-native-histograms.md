@@ -16,8 +16,8 @@ Struct before persistence and are queried only as native histograms.
 Prometheus Remote Write 2.0 native histograms and cumulative OTLP/HTTP
 exponential histograms are enabled by default.
 Remote Write 1.0 histogram payloads are rejected instead of being acknowledged and dropped.
-Native-histogram Remote Read is deferred; the existing Remote Read path
-continues to return scalar samples only.
+Remote Read returns scalar samples and native histograms through `SAMPLES`,
+including exact stored integer counts. Streamed responses remain deferred.
 
 # Goals
 
@@ -25,13 +25,15 @@ continues to return scalar samples only.
 2. Keep one stable Prometheus-compatible persisted representation across
    Prometheus and OTLP ingestion.
 3. Match Prometheus query behavior where it is observable and practical.
-4. State intentional limitations explicitly so incomplete behavior is not
+4. Return stored native histograms through sampled Remote Read without rounding
+   integer counts or losing supported histogram fields.
+5. State intentional limitations explicitly so incomplete behavior is not
    mistaken for support.
 
 # Non-Goals
 
 - Supporting native histograms in Remote Write 1.0.
-- Returning native histograms through Prometheus Remote Read.
+- Streaming Remote Read responses (`STREAMED_XOR_CHUNKS`).
 - Persisting Remote Write metric metadata.
 - Persisting exemplars.
 - Converting OTLP delta values to cumulative values during ingestion. Supported
@@ -107,19 +109,57 @@ beyond it. The overflow index is `(1024 << schema) + 1` for non-negative schemas
 and `(1024 >> -schema) + 1` for negative schemas. Inputs beyond that index are
 rejected rather than clamped or merged into infinity.
 
+Ingestion and sampled Remote Read share histogram layout validation. An initial
+exponential span offset of `i32::MIN` is rejected on either side, including for
+empty spans; other negative initial offsets remain supported. For custom
+histograms with `N` bounds, bucket index `N` is the overflow bucket, and empty
+spans may end at `N + 1`. Span extents beyond that boundary are rejected.
+
+This tightens ingestion acceptance: these layouts were previously accepted on
+write but rejected by Remote Read. A validation failure rejects the entire
+Remote Write 2.0 request with HTTP 400 and all written-count headers set to zero,
+before any samples or histograms are persisted. Healthy samples in the same
+request are also rejected; senders that do not retry HTTP 400 can drop them.
+
 Exemplars and declared metric metadata are accepted on the wire but are not
 persisted by this feature.
 
 ## Remote Read
 
-Native-histogram Remote Read is deferred. GreptimeDB's existing Remote Read path
-continues to negotiate `SAMPLES` responses and serialize scalar samples only.
+`/v1/prometheus/read` returns scalar samples and integer or float native
+histograms through the existing Snappy-compressed `SAMPLES` protobuf response.
+Omitting accepted types, requesting `SAMPLES`, or requesting
+`[STREAMED_XOR_CHUNKS, SAMPLES]` selects this format. Streaming-only requests
+remain unsupported; the response is still buffered as a whole.
 
-A follow-up can map the stored Struct into `TimeSeries.histograms`. It must
-preserve integer counts without passing through `f64`, retain the stored
-histogram fields, and decide sampled versus streamed response coverage. The
-sampled protobuf has no start-timestamp field, so that omission must remain
-explicit if sampled responses are implemented.
+One request can query both scalar and histogram metrics. A histogram series
+can contain integer and float histogram samples, but the one-sample-kind-per-
+metric-table rule remains unchanged. The selected field must be `Float64` or
+the canonical native-histogram Struct, regardless of its stored column name.
+
+Integer counts remain exact within the existing nonnegative `i64` storage
+range, including above `2^53`. Stored absolute integer buckets become signed
+wire deltas, retaining their sequence across span boundaries. Float bucket
+counts remain absolute. Schema, spans, custom bounds, zero threshold, sum
+(including stale-NaN bits), reset hint, and millisecond timestamps are retained.
+The sampled protobuf has no `start_timestamp` field, so that value remains in
+storage but is omitted from the response. Raw-delta OTLP histograms retain
+their temporality labels and gauge hints; Remote Read does not accumulate them
+or reconstruct the original OTLP point.
+
+Malformed or wire-incompatible non-null stored histograms fail the entire
+`ReadRequest` with HTTP 500, including healthy queries in that request. Read
+validation remains necessary for older rows and typed inserts that bypass the
+histogram ingestion encoder. Incompatible stored rows are not repaired by the
+stricter ingestion checks. Null histograms remain absent samples.
+
+Custom-bucket interoperability is exercised against Prometheus revision
+`e471c7708c6b0b13e2050222bbd5a907b36f4113`, including `AtHistogram` and
+`AtFloatHistogram` on integer custom buckets. This is a tested revision, not
+a minimum-release claim; older readers can lose custom bounds during integer-
+to-float conversion. Integer payloads are not downgraded for those readers.
+The [wire fixture and iterator check](../../tests/compatibility/wire/native_histogram_remote_read/README.md)
+record the independent expectations and reproduction commands.
 
 ## OTLP
 
@@ -269,16 +309,25 @@ reconciled according to their shared bounds. The only layout bypass is local to
 counter rate: when the first-to-second pair is a reset, the first sample's
 layout is irrelevant and the second sample starts the accumulated segment.
 
-`avg` and `avg_over_time` use a mergeable weighted running mean. This prevents a
-finite mean from becoming infinity solely because the intermediate sum
-overflowed. Native-histogram aggregates are not currently split into datanode
-partial aggregation and frontend state merging, so this state does not cross
-nodes or versions. If distributed stepping is added later, its state must be
-versioned before rolling upgrades can safely mix implementations.
+`sum` and `sum_over_time` add histogram counts, sums and buckets with Kahan
+compensation. `avg` and `avg_over_time` use the same compensated sum and switch
+to a running mean if the trial sum has an infinite count, sum, bucket count, or
+custom bound. For three one-observation histograms with a single custom bound of
+`0` and sums of `1e16`, `1`, and `-1e16`, the sum field of `sum_over_time` is
+`1` and the sum field of `avg_over_time` is `1/3`. With a custom bound of
+`-Inf`, the running mean gives a sum field of approximately `-1/6`.
 
-The rejected alternative is Prometheus's direct-sum/Kahan-compensation design
-with an overflow-triggered mode change. It offers closer rounding parity but
-requires additional state and substantially more merge logic.
+The range functions follow Prometheus v3.15.0 at floating-point limits. For
+110 identical histogram sums at the largest finite `f64`, the final correction
+in `avg_over_time` yields `+Inf`. When `sum_over_time` widens an exponential
+zero bucket in two passes, it carries the first pass's rounding correction into
+the second. At counts above `2^53`, the zero-bucket count can exceed the total
+even when all observations fall in the widened bucket.
+
+The native PromQL aggregate carries compensation in its partial state. The
+legacy aggregate folds the correction into its result before exporting each
+partial state. For example, a partition containing `1e16` and `1` exports
+`1e16`. Merging that partial sum with `-1e16` yields `0`.
 
 ## Equality, changes, and resets
 
@@ -338,18 +387,22 @@ boundary already recorded in
 Compatibility coverage includes protocol rejection, OTLP scale conversion and
 partial-success behavior, kind exclusivity,
 stale-marker selector semantics, synthetic-zero rates, incompatible empty
-layouts, overflow-safe averages, layout-sensitive equality, infinite custom
+layouts, average behavior at overflow, layout-sensitive equality, infinite custom
 midpoints, and exponential overflow indices for schemas `-4`, `0`, and `8`.
-Behavioral coverage also verifies frontend PromQL warning and info responses.
+Behavioral coverage also verifies frontend PromQL warning and info responses,
+sampled Remote Read before and after flush in standalone and distributed
+setups, exact large integers, stale-marker bits, timestamp units, and OTLP
+normalization. Frozen upstream protobuf fixtures guard the wire encoder.
 
 This work does not change GreptimeDB's persisted Struct or protobuf
-dependencies. It adds the disabled-by-default public OTLP gate; existing
-native-histogram data remains readable.
+dependencies. Remote Read uses the existing endpoint and negotiation without
+a new configuration option; existing native-histogram data remains readable.
 
 # Future Work
 
-- Native-histogram Remote Read, including exact integer round-trips and streamed
-  chunks with start timestamps.
+- TODO: Add native histogram and float histogram chunks to
+  `STREAMED_XOR_CHUNKS`, with checksummed framing and bounded buffering. Decide
+  separately whether to include start-timestamp-bearing chunk encodings.
 - Raw-delta OTLP exponential-histogram storage and temporality-aware native
   histogram queries, as described above; no delta-to-cumulative conversion.
 - Persistent Remote Write metadata and accurate help/unit updates.
@@ -357,8 +410,7 @@ native-histogram data remains readable.
 - Start-timestamp overlap annotations.
 - Datanode-to-frontend PromQL annotation propagation.
 - Versioned two-phase native-histogram aggregation state.
-- Exact Prometheus summation compensation if measured precision differences
-  justify the extra aggregate state.
+- Preserve summation compensation across legacy aggregate partial-state merges.
 
 ## Configuration migration
 

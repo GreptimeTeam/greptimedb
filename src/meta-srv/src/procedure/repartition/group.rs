@@ -26,15 +26,16 @@ use std::collections::HashMap;
 use std::fmt::{Debug, Display};
 use std::time::{Duration, Instant};
 
-use common_error::ext::BoxedError;
 use common_meta::cache_invalidator::CacheInvalidatorRef;
 use common_meta::ddl::DdlContext;
 use common_meta::instruction::CacheIdent;
-use common_meta::key::datanode_table::{DatanodeTableValue, RegionInfo};
+use common_meta::key::datanode_table::DatanodeTableValue;
 use common_meta::key::table_route::TableRouteValue;
 use common_meta::key::{DeserializedValueWithBytes, TableMetadataManagerRef};
 use common_meta::lock_key::{CatalogLock, RegionLock, SchemaLock};
+use common_meta::node_manager::NodeManagerRef;
 use common_meta::peer::Peer;
+use common_meta::region_registry::LeaderRegionRegistryRef;
 use common_meta::rpc::router::RegionRoute;
 use common_procedure::error::{FromJsonSnafu, ToJsonSnafu};
 use common_procedure::{
@@ -43,16 +44,15 @@ use common_procedure::{
 };
 use common_telemetry::{error, info};
 use serde::{Deserialize, Serialize};
-use snafu::{OptionExt, ResultExt};
+use snafu::ResultExt;
 use store_api::storage::{RegionId, TableId};
 use uuid::Uuid;
 
 use crate::error::{self, Result};
 use crate::event::repartition::{REPARTITION_GROUP_EVENT_TYPE, RepartitionGroupEvent};
+use crate::procedure::repartition;
 use crate::procedure::repartition::group::repartition_start::RepartitionStart;
 use crate::procedure::repartition::plan::{SourceRegionDescriptor, TargetRegionDescriptor};
-use crate::procedure::repartition::utils::get_datanode_table_value;
-use crate::procedure::repartition::{self};
 use crate::service::mailbox::MailboxRef;
 
 #[derive(Debug, Clone, Default)]
@@ -173,6 +173,8 @@ impl RepartitionGroupProcedure {
                 persistent_ctx: persistent_context,
                 cache_invalidator: context.cache_invalidator.clone(),
                 table_metadata_manager: context.table_metadata_manager.clone(),
+                node_manager: context.node_manager.clone(),
+                leader_region_registry: context.leader_region_registry.clone(),
                 mailbox: context.mailbox.clone(),
                 server_addr: context.server_addr.clone(),
                 start_time: Instant::now(),
@@ -283,6 +285,10 @@ pub struct Context {
 
     pub table_metadata_manager: TableMetadataManagerRef,
 
+    pub node_manager: NodeManagerRef,
+
+    pub leader_region_registry: LeaderRegionRegistryRef,
+
     pub mailbox: MailboxRef,
 
     pub server_addr: String,
@@ -295,6 +301,8 @@ pub struct Context {
 #[derive(Debug, Clone, Default)]
 pub struct VolatileContext {
     pub metrics: Metrics,
+    /// After recovery, remap falls back to standalone blobs unless staging is negotiated again.
+    pub use_remap_staging_blob: bool,
 }
 
 impl Context {
@@ -308,6 +316,8 @@ impl Context {
             persistent_ctx,
             cache_invalidator: ddl_ctx.cache_invalidator.clone(),
             table_metadata_manager: ddl_ctx.table_metadata_manager.clone(),
+            node_manager: ddl_ctx.node_manager.clone(),
+            leader_region_registry: ddl_ctx.leader_region_registry.clone(),
             mailbox,
             server_addr,
             start_time: Instant::now(),
@@ -404,14 +414,21 @@ impl PersistentContext {
         }
     }
 
+    /// Locks the sources and the targets. A target allocated by this repartition is not a source,
+    /// and a region migration could otherwise rewrite its route state while the group stages it.
     pub fn lock_key(&self) -> Vec<StringKey> {
-        let mut lock_keys = Vec::with_capacity(2 + self.sources.len());
+        let mut lock_keys = Vec::with_capacity(2 + self.sources.len() + self.targets.len());
         lock_keys.extend([
             CatalogLock::Read(&self.catalog_name).into(),
             SchemaLock::read(&self.catalog_name, &self.schema_name).into(),
         ]);
-        for source in &self.sources {
-            lock_keys.push(RegionLock::Write(source.region_id()).into());
+        let region_ids = self
+            .sources
+            .iter()
+            .map(|source| source.region_id())
+            .chain(self.targets.iter().map(|target| target.region_id));
+        for region_id in region_ids {
+            lock_keys.push(RegionLock::Write(region_id).into());
         }
         lock_keys
     }
@@ -428,24 +445,12 @@ impl Context {
     pub async fn get_table_route_value(
         &self,
     ) -> Result<DeserializedValueWithBytes<TableRouteValue>> {
-        let table_id = self.persistent_ctx.table_id;
-        let group_id = self.persistent_ctx.group_id;
-        let table_route_value = self
-            .table_metadata_manager
-            .table_route_manager()
-            .table_route_storage()
-            .get_with_raw_bytes(table_id)
-            .await
-            .map_err(BoxedError::new)
-            .with_context(|_| error::RetryLaterWithSourceSnafu {
-                reason: format!(
-                    "Failed to get table route for table: {}, repartition group: {}",
-                    table_id, group_id
-                ),
-            })?
-            .context(error::TableRouteNotFoundSnafu { table_id })?;
-
-        Ok(table_route_value)
+        repartition::get_table_route_value(
+            &self.table_metadata_manager,
+            self.persistent_ctx.table_id,
+            Some(self.persistent_ctx.group_id),
+        )
+        .await
     }
 
     /// Returns the `datanode_table_value`
@@ -457,7 +462,12 @@ impl Context {
         table_id: TableId,
         datanode_id: u64,
     ) -> Result<DatanodeTableValue> {
-        get_datanode_table_value(&self.table_metadata_manager, table_id, datanode_id).await
+        repartition::utils::get_datanode_table_value(
+            &self.table_metadata_manager,
+            table_id,
+            datanode_id,
+        )
+        .await
     }
 
     /// Broadcasts the invalidate table cache message.
@@ -498,24 +508,17 @@ impl Context {
         let central_region_datanode_table_value = self
             .get_datanode_table_value(table_id, prepare_result.central_region_datanode.id)
             .await?;
-        let RegionInfo {
-            region_options,
-            region_wal_options,
-            ..
-        } = &central_region_datanode_table_value.region_info;
 
         info!(
             "Updating table route for table: {}, group_id: {}, new region routes: {:?}",
             table_id, group_id, new_region_routes
         );
         self.table_metadata_manager
-            .update_table_route(
+            .update_region_routes(
                 table_id,
-                central_region_datanode_table_value.region_info.clone(),
+                &central_region_datanode_table_value.region_info,
                 current_table_route_value,
                 new_region_routes,
-                region_options,
-                region_wal_options,
             )
             .await
             .context(error::TableMetadataManagerSnafu)
@@ -544,9 +547,7 @@ impl Context {
     ///
     /// If the next operation timeout is not set, it will return `None`.
     pub fn next_operation_timeout(&self) -> Option<Duration> {
-        self.persistent_ctx
-            .timeout
-            .checked_sub(self.start_time.elapsed())
+        repartition::utils::remaining_timeout(self.start_time, self.persistent_ctx.timeout)
     }
 
     /// Updates the elapsed time of entering staging region.
@@ -631,13 +632,48 @@ mod tests {
     use common_event_recorder::EventTypeFilter;
     use common_meta::key::TableMetadataManager;
     use common_meta::kv_backend::test_util::MockKvBackendBuilder;
-    use common_procedure::{EventContext, EventTrigger, Procedure, ProcedureId, ProcedureState};
+    use common_meta::lock_key::RegionLock;
+    use common_procedure::{
+        EventContext, EventTrigger, LockKey, Procedure, ProcedureId, ProcedureState,
+    };
+    use store_api::storage::RegionId;
 
     use crate::error::Error;
     use crate::event::repartition::REPARTITION_GROUP_EVENT_TYPE;
     use crate::procedure::repartition::group::repartition_start::RepartitionStart;
     use crate::procedure::repartition::group::{PersistentContext, RepartitionGroupProcedure};
-    use crate::procedure::repartition::test_util::{TestingEnv, new_persistent_context};
+    use crate::procedure::repartition::plan::{SourceRegionDescriptor, TargetRegionDescriptor};
+    use crate::procedure::repartition::test_util::{
+        TestingEnv, new_persistent_context, range_expr,
+    };
+
+    #[test]
+    fn test_lock_key_covers_allocated_targets() {
+        let source = RegionId::new(1024, 1);
+        let allocated = RegionId::new(1024, 2);
+        let persistent_context = new_persistent_context(
+            1024,
+            vec![SourceRegionDescriptor::partitioned(
+                source,
+                range_expr("x", 0, 100),
+            )],
+            vec![
+                TargetRegionDescriptor {
+                    region_id: source,
+                    partition_expr: range_expr("x", 0, 50),
+                },
+                TargetRegionDescriptor {
+                    region_id: allocated,
+                    partition_expr: range_expr("x", 50, 100),
+                },
+            ],
+        );
+        let keys = LockKey::new(persistent_context.lock_key());
+        let locked: Vec<_> = keys.keys_to_lock().cloned().collect();
+        for region_id in [source, allocated] {
+            assert!(locked.contains(&RegionLock::Write(region_id).into()));
+        }
+    }
 
     #[tokio::test]
     async fn test_get_table_route_value_not_found_error() {

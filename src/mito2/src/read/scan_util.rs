@@ -26,22 +26,29 @@ use common_telemetry::tracing;
 use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricBuilder, Time};
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::timestamp::timestamp_array_to_primitive;
-use futures::Stream;
+#[cfg(feature = "enterprise")]
+use futures::TryStreamExt;
+use futures::{Stream, StreamExt};
 use prometheus::IntGauge;
 use smallvec::SmallVec;
 use snafu::ResultExt;
+use store_api::region_engine::{DictionaryCountBatch, DictionaryCounts};
 use store_api::storage::{RegionId, SequenceRange, TimeSeriesRowSelector};
 
+use crate::cache::range_cache::RangeCacheMetricsReport;
 use crate::error::{ComputeArrowSnafu, Result};
 use crate::memtable::MemScanMetrics;
 use crate::metrics::{
     IN_PROGRESS_SCAN, PRECISE_FILTER_ROWS_TOTAL, READ_BATCHES_RETURN, READ_ROW_GROUPS_TOTAL,
-    READ_ROWS_IN_ROW_GROUP_TOTAL, READ_ROWS_RETURN, READ_STAGE_ELAPSED,
+    READ_ROWS_IN_ROW_GROUP_TOTAL, READ_ROWS_RETURN, READ_STAGE_ELAPSED, observe_bytes,
+    observe_count, observe_elapsed,
 };
 use crate::read::dedup::{DedupMetrics, DedupMetricsReport};
 use crate::read::flat_merge::{MergeMetrics, MergeMetricsReport};
+use crate::read::last_row::FlatLastTimestampSelector;
 use crate::read::pruner::PartitionPruner;
 use crate::read::range::{RangeMeta, RowGroupIndex};
+use crate::read::read_ahead::{MAX_ROW_GROUPS, ReadAhead, read_ahead_enabled};
 use crate::read::scan_region::StreamContext;
 use crate::read::{BoxedRecordBatchStream, ScannerMetrics};
 use crate::sst::file::{FileTimeRange, RegionFileId};
@@ -50,7 +57,11 @@ use crate::sst::index::fulltext_index::applier::FulltextIndexApplyMetrics;
 use crate::sst::index::inverted_index::applier::InvertedIndexApplyMetrics;
 use crate::sst::parquet::file_range::{FileRange, PreFilterMode};
 use crate::sst::parquet::flat_format::{sequence_column_index, time_index_column_index};
-use crate::sst::parquet::reader::{MetadataCacheMetrics, ReaderFilterMetrics, ReaderMetrics};
+use crate::sst::parquet::json_align;
+use crate::sst::parquet::push_decoder::FirstFetch;
+use crate::sst::parquet::reader::{
+    MetadataCacheMetrics, ReaderFilterMetrics, ReaderMetrics, TermFileMetrics,
+};
 use crate::sst::parquet::row_group::ParquetFetchMetrics;
 use crate::sst::parquet::{DEFAULT_READ_BATCH_SIZE, DEFAULT_ROW_GROUP_SIZE};
 
@@ -108,6 +119,8 @@ impl FileScanMetrics {
 /// Verbose scan metrics for a partition.
 #[derive(Default)]
 pub(crate) struct ScanMetricsSet {
+    /// Narthex stage totals allocated on the first verbose report.
+    narthex_metrics: Option<Box<NarthexMetrics>>,
     /// Duration to prepare the scan task.
     prepare_scan_cost: Duration,
     /// Duration to build the (merge) reader.
@@ -190,8 +203,10 @@ pub(crate) struct ScanMetricsSet {
     pruner_cache_miss: usize,
     /// Duration spent waiting for pruner to build file ranges.
     pruner_prune_cost: Duration,
-    /// Number of files filtered by manifest time-range pruning.
-    files_time_range_pruned: usize,
+    /// Number of files pruned by their manifest time range or primary key range.
+    files_manifest_pruned: usize,
+    /// How native postings decided the term filters of the files.
+    term_files: TermFileMetrics,
     /// Number of record batches read from SST.
     num_sst_record_batches: usize,
     /// Number of batches decoded from SST.
@@ -202,8 +217,6 @@ pub(crate) struct ScanMetricsSet {
     /// Elapsed time before the first poll operation.
     first_poll: Duration,
 
-    /// Number of send timeout in SeriesScan.
-    num_series_send_timeout: usize,
     /// Number of send full in SeriesScan.
     num_series_send_full: usize,
     /// Number of rows the series distributor scanned.
@@ -222,6 +235,10 @@ pub(crate) struct ScanMetricsSet {
     /// Dedup metrics.
     dedup_metrics: DedupMetrics,
 
+    /// Independent prepared readers share this partition, including disjoint ordinal ranges.
+    active_outputs: usize,
+    /// Stays true once any prepared reader ends without reaching EOF.
+    incomplete_output: bool,
     /// The stream reached EOF
     stream_eof: bool,
 
@@ -320,12 +337,12 @@ impl fmt::Debug for ScanMetricsSet {
             pruner_cache_hit,
             pruner_cache_miss,
             pruner_prune_cost,
-            files_time_range_pruned,
+            files_manifest_pruned,
+            term_files,
             num_sst_record_batches,
             num_sst_batches,
             num_sst_rows,
             first_poll,
-            num_series_send_timeout,
             num_series_send_full,
             num_distributor_rows,
             num_distributor_batches,
@@ -334,6 +351,8 @@ impl fmt::Debug for ScanMetricsSet {
             distributor_divider_cost,
             merge_metrics,
             dedup_metrics,
+            active_outputs: _,
+            incomplete_output: _,
             stream_eof,
             mem_scan_cost,
             mem_rows,
@@ -347,6 +366,7 @@ impl fmt::Debug for ScanMetricsSet {
             fetch_metrics,
             metadata_cache_metrics,
             per_file_metrics,
+            narthex_metrics,
             build_ranges_mem_size: _,
             build_ranges_peak_mem_size,
             num_range_builders: _,
@@ -385,9 +405,10 @@ impl fmt::Debug for ScanMetricsSet {
         }
 
         // Write non-zero filter counters
-        if *files_time_range_pruned > 0 {
-            write!(f, ", \"files_time_range_pruned\":{files_time_range_pruned}")?;
+        if *files_manifest_pruned > 0 {
+            write!(f, ", \"files_manifest_pruned\":{files_manifest_pruned}")?;
         }
+        term_files.fmt_fields(f)?;
         if *rg_fulltext_filtered > 0 {
             write!(f, ", \"rg_fulltext_filtered\":{rg_fulltext_filtered}")?;
         }
@@ -459,9 +480,6 @@ impl fmt::Debug for ScanMetricsSet {
         }
 
         // Write non-zero distributor metrics
-        if *num_series_send_timeout > 0 {
-            write!(f, ", \"num_series_send_timeout\":{num_series_send_timeout}")?;
-        }
         if *num_series_send_full > 0 {
             write!(f, ", \"num_series_send_full\":{num_series_send_full}")?;
         }
@@ -540,13 +558,17 @@ impl fmt::Debug for ScanMetricsSet {
             write!(f, ", \"metadata_cache_metrics\":{:?}", metrics)?;
         }
 
+        if let Some(metrics) = narthex_metrics {
+            write!(f, ", \"narthex_metrics\":{metrics:?}")?;
+        }
+
         // Write merge metrics if not empty
         if !merge_metrics.scan_cost.is_zero() {
             write!(f, ", \"merge_metrics\":{:?}", merge_metrics)?;
         }
 
         // Write dedup metrics if not empty
-        if !dedup_metrics.dedup_cost.is_zero() {
+        if !dedup_metrics.is_empty() {
             write!(f, ", \"dedup_metrics\":{:?}", dedup_metrics)?;
         }
 
@@ -675,7 +697,8 @@ impl ScanMetricsSet {
                     pruner_cache_hit,
                     pruner_cache_miss,
                     pruner_prune_cost,
-                    files_time_range_pruned,
+                    files_manifest_pruned,
+                    term_files,
                     inverted_index_apply_metrics,
                     bloom_filter_apply_metrics,
                     fulltext_index_apply_metrics,
@@ -693,7 +716,8 @@ impl ScanMetricsSet {
         self.build_parts_cost += *build_cost;
         self.sst_scan_cost += *scan_cost;
 
-        self.files_time_range_pruned += *files_time_range_pruned;
+        self.files_manifest_pruned += *files_manifest_pruned;
+        self.term_files.merge_from(term_files);
 
         self.rg_total += *rg_total;
         self.rg_fulltext_filtered += *rg_fulltext_filtered;
@@ -775,7 +799,6 @@ impl ScanMetricsSet {
     /// Sets distributor metrics.
     fn set_distributor_metrics(&mut self, distributor_metrics: &SeriesDistributorMetrics) {
         let SeriesDistributorMetrics {
-            num_series_send_timeout,
             num_series_send_full,
             num_rows,
             num_batches,
@@ -784,7 +807,6 @@ impl ScanMetricsSet {
             divider_cost,
         } = distributor_metrics;
 
-        self.num_series_send_timeout += *num_series_send_timeout;
         self.num_series_send_full += *num_series_send_full;
         self.num_distributor_rows += *num_rows;
         self.num_distributor_batches += *num_batches;
@@ -856,6 +878,382 @@ impl ScanMetricsSet {
     }
 }
 
+/// Partition totals are plain data. Only a stream-local reporter publishes on drop.
+#[derive(Default)]
+pub(crate) struct NarthexMetrics {
+    preparation: PreparationMetrics,
+    series: SeriesReadMetrics,
+    samples: SamplesReadMetrics,
+}
+
+impl std::fmt::Debug for NarthexMetrics {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(r#"{"counts":"#)?;
+        let mut counts = f.debug_map();
+        self.preparation.fmt_counts(&mut counts);
+        self.series.fmt_counts(&mut counts);
+        self.samples.fmt_counts(&mut counts);
+        counts.finish()?;
+
+        f.write_str(r#","bytes":"#)?;
+        let mut bytes = f.debug_map();
+        self.preparation.fmt_bytes(&mut bytes);
+        self.series.fmt_bytes(&mut bytes);
+        self.samples.fmt_bytes(&mut bytes);
+        bytes.finish()?;
+
+        f.write_str(r#","elapsed":"#)?;
+        let mut elapsed = f.debug_map();
+        fmt_columnar_elapsed(
+            &mut elapsed,
+            "columnar_prepare_discovery_wall",
+            self.preparation.discovery_wall(),
+        );
+        self.preparation.fmt_elapsed(&mut elapsed);
+        self.series.fmt_elapsed(&mut elapsed);
+        self.samples.fmt_elapsed(&mut elapsed);
+        elapsed.finish()?;
+        f.write_str("}")
+    }
+}
+
+/// Foreground reads initiated by one stream, including part metadata and aligned
+/// pages. Ranges and bytes count nonempty buffers returned to the reader, before
+/// reassembly. They exclude internal coalescing gaps, retries and background refills.
+/// Elapsed time sums individual fetches (including cache misses), which can overlap.
+#[derive(Default)]
+pub(crate) struct SourceIo {
+    pub(crate) write_cache_hit: u64,
+    pub(crate) write_cache_miss: u64,
+    pub(crate) write_cache: FetchIo,
+    pub(crate) shared_cache: FetchIo,
+    pub(crate) store: FetchIo,
+    pub(crate) page_hits: u64,
+    pub(crate) page_misses: u64,
+}
+
+/// Work served by one tier, measured at the range reader boundary.
+#[derive(Default)]
+pub(crate) struct FetchIo {
+    pub(crate) ranges: u64,
+    pub(crate) bytes: u64,
+    pub(crate) elapsed: Duration,
+}
+
+/// Cloned into page and metadata loaders only for verbose scans.
+pub(crate) type SourceIoRef = Arc<Mutex<SourceIo>>;
+
+fn fmt_columnar_elapsed(map: &mut std::fmt::DebugMap<'_, '_>, name: &str, elapsed: Duration) {
+    if !elapsed.is_zero() {
+        map.entry(&name, &format_args!(r#""{elapsed:?}""#));
+    }
+}
+
+/// Keeps field declarations, partition sums and verbose output in sync.
+/// Byte labels are explicit because `ipc_group_read` is also a count.
+macro_rules! columnar_metrics {
+    ($name:ident, $reporter:ident, $group:ident {
+        counts: [$($count:ident),* $(,)?],
+        bytes: [$($bytes:ident => $label:literal),* $(,)?],
+        elapsed: [$($time:ident),* $(,)?],
+        $(io: $io:ident,)?
+    }) => {
+        #[doc = concat!("Accumulates Narthex ", stringify!($group), " measurements. Verbose output omits zeros.")]
+        #[derive(Default)]
+        pub(crate) struct $name {
+            $(pub(crate) $count: u64,)*
+            $(pub(crate) $bytes: u64,)*
+            $(pub(crate) $time: Duration,)*
+        }
+
+        impl $name {
+            /// Collects Prometheus measurements for every scan and partition totals for verbose scans.
+            pub(crate) fn for_scan(metrics: Option<&PartitionMetrics>) -> $reporter {
+                $reporter {
+                    data: Self::default(),
+                    partition: metrics.filter(|m| m.explain_verbose()).cloned(),
+                    $($io: None,)?
+                }
+            }
+
+            fn merge(&mut self, other: &Self) {
+                $(self.$count += other.$count;)*
+                $(self.$bytes += other.$bytes;)*
+                $(self.$time += other.$time;)*
+            }
+
+            fn fmt_counts(&self, map: &mut std::fmt::DebugMap<'_, '_>) {
+                $(if self.$count != 0 {
+                    map.entry(&stringify!($count), &self.$count);
+                })*
+            }
+
+            fn fmt_bytes(&self, _map: &mut std::fmt::DebugMap<'_, '_>) {
+                $(if self.$bytes != 0 {
+                    _map.entry(&$label, &self.$bytes);
+                })*
+            }
+
+            fn fmt_elapsed(&self, map: &mut std::fmt::DebugMap<'_, '_>) {
+                $(fmt_columnar_elapsed(map, stringify!($time), self.$time);)*
+            }
+        }
+
+        /// Merges local measurements into verbose totals and publishes selected metrics on drop.
+        pub(crate) struct $reporter {
+            /// Measurements accumulated by this reader.
+            pub(crate) data: $name,
+            partition: Option<PartitionMetrics>,
+            $($io: Option<SourceIoRef>,)?
+        }
+
+        $(impl $reporter {
+            /// Allocates once for streams that actually open an instrumented reader.
+            pub(crate) fn $io(&mut self) -> Option<SourceIoRef> {
+                self.partition.as_ref()?;
+                Some(self.$io.get_or_insert_with(Default::default).clone())
+            }
+        })?
+
+        impl Drop for $reporter {
+            fn drop(&mut self) {
+                if let Some(partition) = &self.partition {
+                    $(if let Some(io) = &self.$io {
+                        self.data.add_io(&io.lock().unwrap());
+                    })?
+                    partition.report_columnar(|totals| totals.$group.merge(&self.data));
+                }
+                self.data.observe();
+            }
+        }
+    };
+}
+
+// Stream-local counters avoid contended metric updates for every tiny sample block.
+// Stage durations sum elapsed work within a stream, not CPU time or query wall latency.
+// Stages ending in `_wall` include awaits; concurrent streams can overlap.
+// Preparation components partition the work inside `columnar_prepare_wall`; reader
+// stages (`columnar_series_*`) are nested within preparation's discovery stage.
+// `columnar_prepare_acquire_wall` is per caller and includes waiting for shared
+// preparation, so overlapping caller times must not be summed as execution time.
+// Series decode includes decompression and integrity validation; materialization
+// includes dictionary expansion into projected Arrow arrays. Counters are aggregated
+// per stream/preparation, never labeled by query, file, column name, or series ID.
+columnar_metrics! {
+    PreparationMetrics, PreparationReporter, preparation {
+        counts: [
+            prepare_batch_series,
+            prepare_discovered_rows,
+            prepare_discovery_batches,
+            prepare_duplicate_rows,
+            prepare_executions,
+            prepare_fallback_duplicate_keys,
+            prepare_index_readers,
+            prepare_retained_rows,
+            prepare_sample_readers,
+            prepare_selected_rows,
+            prepare_series_indexes,
+            prepare_tag_values,
+            prepare_unique_series,
+            prepare_unsorted_runs,
+        ],
+        bytes: [],
+        elapsed: [
+            columnar_prepare_acquire_wall,
+            columnar_prepare_candidates,
+            columnar_prepare_compile,
+            columnar_prepare_coverage,
+            columnar_prepare_index_discovery_wall,
+            columnar_prepare_mem_discovery_wall,
+            columnar_prepare_merge,
+            columnar_prepare_residual,
+            columnar_prepare_schema,
+            columnar_prepare_sort,
+            columnar_prepare_wall,
+        ],
+    }
+}
+
+impl PreparationMetrics {
+    fn discovery_wall(&self) -> Duration {
+        self.columnar_prepare_index_discovery_wall + self.columnar_prepare_mem_discovery_wall
+    }
+
+    fn observe(&self) {
+        observe_count("prepare_executions", self.prepare_executions);
+        observe_count(
+            "prepare_fallback_duplicate_keys",
+            self.prepare_fallback_duplicate_keys,
+        );
+        observe_count("prepare_unique_series", self.prepare_unique_series);
+        observe_elapsed(
+            "columnar_prepare_acquire_wall",
+            self.columnar_prepare_acquire_wall,
+        );
+        observe_elapsed("columnar_prepare_discovery_wall", self.discovery_wall());
+        observe_elapsed("columnar_prepare_wall", self.columnar_prepare_wall);
+    }
+}
+
+columnar_metrics! {
+    SeriesReadMetrics, SeriesReadReporter, series {
+        counts: [
+            series_write_cache_hit,
+            series_write_cache_miss,
+            series_payload_cache_hits,
+            series_payload_cache_misses,
+            series_write_cache_ranges,
+            series_shared_cache_ranges,
+            series_store_ranges,
+            series_block_projection,
+            series_blocks_considered,
+            series_blocks_read,
+            series_column_reads,
+            series_columns_served,
+            series_filter_columns,
+            series_parts,
+            series_payload_reads,
+            series_projection_columns,
+            series_rows_examined,
+            series_rows_output,
+            series_time_pruned,
+        ],
+        bytes: [
+            series_write_cache_bytes => "series_write_cache",
+            series_shared_cache_bytes => "series_shared_cache",
+            series_store_bytes => "series_store",
+            series_payload_fetched_bytes => "series_payload_fetched",
+        ],
+        elapsed: [
+            columnar_series_decode,
+            columnar_series_fetch_wall,
+            columnar_series_filter,
+            columnar_series_materialize,
+            columnar_series_metadata_wall,
+            series_write_cache_fetch_elapsed,
+            series_shared_cache_fetch_elapsed,
+            series_store_fetch_elapsed,
+        ],
+        io: source_io,
+    }
+}
+
+impl SeriesReadMetrics {
+    fn add_io(&mut self, io: &SourceIo) {
+        self.series_write_cache_hit += io.write_cache_hit;
+        self.series_write_cache_miss += io.write_cache_miss;
+        self.series_payload_cache_hits += io.page_hits;
+        self.series_payload_cache_misses += io.page_misses;
+        self.series_write_cache_ranges += io.write_cache.ranges;
+        self.series_shared_cache_ranges += io.shared_cache.ranges;
+        self.series_store_ranges += io.store.ranges;
+        self.series_write_cache_bytes += io.write_cache.bytes;
+        self.series_write_cache_fetch_elapsed += io.write_cache.elapsed;
+        self.series_shared_cache_bytes += io.shared_cache.bytes;
+        self.series_shared_cache_fetch_elapsed += io.shared_cache.elapsed;
+        self.series_store_bytes += io.store.bytes;
+        self.series_store_fetch_elapsed += io.store.elapsed;
+    }
+
+    fn observe(&self) {
+        observe_count("series_rows_examined", self.series_rows_examined);
+        observe_count("series_rows_output", self.series_rows_output);
+        observe_bytes("series_payload_fetched", self.series_payload_fetched_bytes);
+        observe_elapsed("columnar_series_decode", self.columnar_series_decode);
+        observe_elapsed(
+            "columnar_series_fetch_wall",
+            self.columnar_series_fetch_wall,
+        );
+    }
+}
+
+columnar_metrics! {
+    SamplesReadMetrics, SamplesReadReporter, samples {
+        counts: [
+            samples_write_cache_hit,
+            samples_write_cache_miss,
+            samples_write_cache_ranges,
+            samples_shared_cache_ranges,
+            samples_store_ranges,
+            batches,
+            blocks,
+            column_ranges,
+            decoded_rows,
+            float_put_blocks,
+            ipc_flat_batches,
+            ipc_group_read,
+            output_rows,
+            payload_cache_hits,
+            payload_cache_misses,
+            payload_reads,
+            prefetch_refused,
+            prefetch_released,
+            shared_times_decoded,
+            shared_times_reused,
+        ],
+        bytes: [
+            samples_write_cache_bytes => "samples_write_cache",
+            samples_shared_cache_bytes => "samples_shared_cache",
+            samples_store_bytes => "samples_store",
+            fetched_bytes => "fetched",
+            ipc_group_read_bytes => "ipc_group_read",
+            requested_bytes => "requested",
+        ],
+        elapsed: [
+            columnar_decode,
+            columnar_ipc_key_and_batch,
+            columnar_key_page_decode,
+            columnar_metadata_wall,
+            columnar_payload_fetch_wall,
+            columnar_sample_adapt,
+            ipc_directory_prune,
+            ipc_directory_unpack,
+            ipc_group_range_wall,
+            samples_part_footer_read,
+            samples_part_index_decode,
+            samples_part_reader,
+            samples_write_cache_fetch_elapsed,
+            samples_shared_cache_fetch_elapsed,
+            samples_store_fetch_elapsed,
+        ],
+        io: source_io,
+    }
+}
+
+impl SamplesReadMetrics {
+    fn add_io(&mut self, io: &SourceIo) {
+        self.samples_write_cache_hit += io.write_cache_hit;
+        self.samples_write_cache_miss += io.write_cache_miss;
+        self.samples_write_cache_ranges += io.write_cache.ranges;
+        self.samples_shared_cache_ranges += io.shared_cache.ranges;
+        self.samples_store_ranges += io.store.ranges;
+        self.samples_write_cache_bytes += io.write_cache.bytes;
+        self.samples_write_cache_fetch_elapsed += io.write_cache.elapsed;
+        self.samples_shared_cache_bytes += io.shared_cache.bytes;
+        self.samples_shared_cache_fetch_elapsed += io.shared_cache.elapsed;
+        self.samples_store_bytes += io.store.bytes;
+        self.samples_store_fetch_elapsed += io.store.elapsed;
+    }
+
+    fn observe(&self) {
+        observe_count("decoded_rows", self.decoded_rows);
+        observe_count("output_rows", self.output_rows);
+        observe_count("payload_cache_hits", self.payload_cache_hits);
+        observe_count("payload_cache_misses", self.payload_cache_misses);
+        observe_count("payload_reads", self.payload_reads);
+        observe_bytes("fetched", self.fetched_bytes);
+        observe_bytes("ipc_group_read", self.ipc_group_read_bytes);
+        observe_bytes("requested", self.requested_bytes);
+        observe_elapsed("columnar_decode", self.columnar_decode);
+        observe_elapsed("columnar_metadata_wall", self.columnar_metadata_wall);
+        observe_elapsed(
+            "columnar_payload_fetch_wall",
+            self.columnar_payload_fetch_wall,
+        );
+        observe_elapsed("columnar_sample_adapt", self.columnar_sample_adapt);
+    }
+}
+
 struct PartitionMetricsInner {
     region_id: RegionId,
     /// Index of the partition to scan.
@@ -916,6 +1314,26 @@ impl DedupMetricsReport for PartitionMetricsInner {
 
         // Reset the input metrics
         *metrics = DedupMetrics::default();
+    }
+}
+
+impl RangeCacheMetricsReport for PartitionMetricsInner {
+    /// Increments the total bytes added to the range cache.
+    fn inc_range_cache_size(&self, size: usize) {
+        let mut metrics = self.metrics.lock().unwrap();
+        metrics.range_cache_size += size;
+    }
+
+    /// Increments the range cache hit counter.
+    fn inc_range_cache_hit(&self) {
+        let mut metrics = self.metrics.lock().unwrap();
+        metrics.range_cache_hit += 1;
+    }
+
+    /// Increments the range cache miss counter.
+    fn inc_range_cache_miss(&self) {
+        let mut metrics = self.metrics.lock().unwrap();
+        metrics.range_cache_miss += 1;
     }
 }
 
@@ -1013,7 +1431,9 @@ impl PartitionMetrics {
 
     pub(crate) fn on_first_poll(&self) {
         let mut metrics = self.0.metrics.lock().unwrap();
-        metrics.first_poll = self.0.query_start.elapsed();
+        if metrics.first_poll.is_zero() {
+            metrics.first_poll = self.0.query_start.elapsed();
+        }
     }
 
     pub(crate) fn inc_num_mem_ranges(&self, num: usize) {
@@ -1041,9 +1461,53 @@ impl PartitionMetrics {
         metrics.build_reader_cost += cost;
     }
 
+    /// Conversion inside a measured output poll is already charged to elapsed_compute.
+    pub(crate) fn convert_cost(&self) -> Time {
+        self.0.convert_cost.clone()
+    }
+
     pub(crate) fn inc_convert_batch_cost(&self, cost: Duration) {
         self.0.convert_cost.add_duration(cost);
         self.record_elapsed_compute(cost);
+    }
+
+    fn report_columnar(&self, update: impl FnOnce(&mut NarthexMetrics)) {
+        let mut set = self.0.metrics.lock().unwrap();
+        update(set.narthex_metrics.get_or_insert_default());
+    }
+
+    /// Adds SST totals and retains per-file detail for verbose scans.
+    /// Direct `FloatPut` blocks count as batches but do not produce Arrow record batches.
+    pub(crate) fn report_narthex_file(
+        &self,
+        id: RegionFileId,
+        file: &FileScanMetrics,
+        batches: usize,
+        record_batches: usize,
+    ) {
+        let mut set = self.0.metrics.lock().unwrap();
+        set.num_file_ranges += file.num_ranges;
+        set.num_sst_rows += file.num_rows;
+        set.num_sst_batches += batches;
+        set.num_sst_record_batches += record_batches;
+        set.sst_scan_cost += file.scan_cost;
+        if self.explain_verbose() {
+            set.per_file_metrics
+                .get_or_insert_default()
+                .entry(id)
+                .or_default()
+                .merge_from(file);
+        }
+    }
+
+    /// Charges shared discovery once to the initializing partition, excluding other callers' waits.
+    pub(crate) fn record_prepared_discovery(&self, cost: Duration) {
+        self.0.build_parts_cost.add_duration(cost);
+        self.0.scan_cost.add_duration(cost);
+        self.record_elapsed_compute(cost);
+        let mut metrics = self.0.metrics.lock().unwrap();
+        metrics.build_parts_cost += cost;
+        metrics.scan_cost += cost;
     }
 
     /// Reports memtable scan metrics.
@@ -1057,13 +1521,35 @@ impl PartitionMetrics {
         metrics.mem_prefilter_rows_filtered += data.prefilter_rows_filtered;
     }
 
-    /// Merges [ScannerMetrics], `build_reader_cost`, `scan_cost` and `yield_cost`.
-    pub(crate) fn merge_metrics(&self, metrics: &ScannerMetrics) {
+    /// Registers a reader at stream creation so a pending reader prevents premature EOF.
+    pub(crate) fn start_prepared_output(&self) {
+        let mut set = self.0.metrics.lock().unwrap();
+        set.active_outputs += 1;
+        set.stream_eof = false;
+    }
+
+    /// Records elapsed time even on early drop. The partition reaches EOF only if all readers drain.
+    pub(crate) fn finish_prepared_output(&self, metrics: &ScannerMetrics, eof: bool) {
+        self.record_scan_times(metrics);
+        let mut set = self.0.metrics.lock().unwrap();
+        set.merge_scanner_metrics(metrics);
+        set.active_outputs -= 1;
+        set.incomplete_output |= !eof;
+        set.stream_eof = set.active_outputs == 0 && !set.incomplete_output;
+        // Later ordinal reads can extend an already drained partition.
+        set.total_cost = self.0.query_start.elapsed();
+    }
+
+    fn record_scan_times(&self, metrics: &ScannerMetrics) {
         self.0.scan_cost.add_duration(metrics.scan_cost);
         self.record_elapsed_compute(metrics.scan_cost);
         self.0.yield_cost.add_duration(metrics.yield_cost);
         self.record_elapsed_compute(metrics.yield_cost);
+    }
 
+    /// Merges [ScannerMetrics] and charges scan and yield time to elapsed compute.
+    pub(crate) fn merge_metrics(&self, metrics: &ScannerMetrics) {
+        self.record_scan_times(metrics);
         let mut metrics_set = self.0.metrics.lock().unwrap();
         metrics_set.merge_scanner_metrics(metrics);
     }
@@ -1111,22 +1597,9 @@ impl PartitionMetrics {
         self.0.clone()
     }
 
-    /// Increments the total bytes added to the range cache.
-    pub(crate) fn inc_range_cache_size(&self, size: usize) {
-        let mut metrics = self.0.metrics.lock().unwrap();
-        metrics.range_cache_size += size;
-    }
-
-    /// Increments the range cache hit counter.
-    pub(crate) fn inc_range_cache_hit(&self) {
-        let mut metrics = self.0.metrics.lock().unwrap();
-        metrics.range_cache_hit += 1;
-    }
-
-    /// Increments the range cache miss counter.
-    pub(crate) fn inc_range_cache_miss(&self) {
-        let mut metrics = self.0.metrics.lock().unwrap();
-        metrics.range_cache_miss += 1;
+    /// Returns the range-cache reporter while preserving query metric ownership.
+    pub(crate) fn range_cache_metrics_reporter(&self) -> Arc<dyn RangeCacheMetricsReport> {
+        self.0.clone()
     }
 }
 
@@ -1144,8 +1617,6 @@ impl fmt::Debug for PartitionMetrics {
 /// Metrics for the series distributor.
 #[derive(Default)]
 pub(crate) struct SeriesDistributorMetrics {
-    /// Number of send timeout in SeriesScan.
-    pub(crate) num_series_send_timeout: usize,
     /// Number of send full in SeriesScan.
     pub(crate) num_series_send_full: usize,
     /// Number of rows the series distributor scanned.
@@ -1158,6 +1629,15 @@ pub(crate) struct SeriesDistributorMetrics {
     pub(crate) yield_cost: Duration,
     /// Duration spent in divider operations.
     pub(crate) divider_cost: Duration,
+}
+
+/// Aligns memtable and extension batches; SST readers align before schema compatibility.
+pub(crate) fn align_query_source_batch(
+    context: &StreamContext,
+    batch: RecordBatch,
+) -> Result<RecordBatch> {
+    let query_schema = context.input.mapper.input_arrow_schema(false);
+    json_align::align_query_batch(batch, &query_schema)
 }
 
 /// Scans memtable ranges at `index` using flat format that returns RecordBatch.
@@ -1197,6 +1677,39 @@ pub(crate) fn scan_flat_mem_ranges(
     }
 }
 
+/// Aligns memtable JSON2 columns to query types before merge/dedup.
+///
+/// For append-only queries with `TimeSeriesRowSelector::LastRow { after_merge: false }`,
+/// first keeps all rows tied at each series' maximum timestamp within each sorted
+/// PUT-only batch, avoiding JSON2 conversion for discarded rows. Final cross-source
+/// LastRow selection still runs. Batches containing deletes are not reduced.
+/// This optimization uses the query's series row selector, not its merge mode;
+/// non-append tables retain all input rows for deduplication and last-non-null backfill.
+pub(crate) fn prepare_flat_mem_stream(
+    context: Arc<StreamContext>,
+    stream: impl Stream<Item = Result<RecordBatch>> + Send + 'static,
+) -> BoxedRecordBatchStream {
+    if context.input.read_cols.json_target_types().is_empty() {
+        return Box::pin(stream);
+    }
+
+    let select_last = context.input.append_mode
+        && matches!(
+            context.input.series_row_selector,
+            Some(TimeSeriesRowSelector::LastRow { after_merge: false })
+        );
+    Box::pin(stream.map(move |batch| {
+        let batch = batch?;
+        // Select raw candidates before decoding JSON2; final cross-source selection remains.
+        let batch = if select_last {
+            FlatLastTimestampSelector::select_batch(batch)?
+        } else {
+            batch
+        };
+        align_query_source_batch(&context, batch)
+    }))
+}
+
 /// Files with row count greater than this threshold can contribute to the estimation.
 const SPLIT_ROW_THRESHOLD: u64 = DEFAULT_ROW_GROUP_SIZE as u64;
 /// Number of series threshold for splitting batches.
@@ -1204,6 +1717,9 @@ const NUM_SERIES_THRESHOLD: u64 = 10240;
 /// Minimum batch size after splitting. The batch size is less than 60 because a series may only have
 /// 60 samples per hour.
 pub(crate) const BATCH_SIZE_THRESHOLD: u64 = 50;
+/// Minimum average rows per series for memtables to cause a split when no file does.
+/// Merging the tiny batches of shorter series costs more than merging their rows.
+const MIN_MEM_SPLIT_ROWS: usize = 8;
 /// Minimum estimated rows per series for compaction to split batches. Shorter series
 /// would make compaction write one small batch per series.
 pub(crate) const MIN_COMPACTION_SPLIT_ROWS: usize = DEFAULT_READ_BATCH_SIZE / 2;
@@ -1236,6 +1752,9 @@ pub(crate) fn should_split_flat_batches_for_merge(
             let file_index = index.index - stream_ctx.input.num_memtables();
             let file = &stream_ctx.input.files[file_index];
             let file_meta = file.meta_ref();
+            // Only L1 compaction outputs guarantee a published, non-overlapping layout.
+            // L0 inputs may carry short series whose tiny batches would otherwise be
+            // retained by the merge.
             if file_meta.level == 0 {
                 // Short series can leave too many tiny batches retained by the merge.
                 if file_meta.num_series > 0 {
@@ -1276,7 +1795,7 @@ pub(crate) fn should_split_flat_batches_for_merge(
         // We mainly consider file ranges because they have enough data for sampling.
         true
     } else if num_mem_series > 0
-        && num_mem_rows > 0
+        && num_mem_rows / num_mem_series >= MIN_MEM_SPLIT_ROWS
         && can_split_series(num_mem_rows as u64, num_mem_series as u64)
     {
         total_rows += num_mem_rows as u64;
@@ -1381,6 +1900,7 @@ mod split_tests {
                 row_group_index: 0,
             }],
             num_rows: 1024,
+            num_rows_unknown: false,
         }
     }
 
@@ -1425,7 +1945,67 @@ pub(crate) fn new_filter_metrics(explain_verbose: bool) -> ReaderFilterMetrics {
     }
 }
 
-/// Scans file ranges at `index` using flat reader that returns RecordBatch.
+/// File ranges built for one file of a scan, not read yet.
+pub(crate) struct FlatFileRanges {
+    ranges: SmallVec<[FileRange; 2]>,
+    read_type: &'static str,
+    per_file_metrics: Option<HashMap<RegionFileId, FileScanMetrics>>,
+}
+
+impl FlatFileRanges {
+    /// Returns whether any row group to read may contain deletes.
+    pub(crate) fn may_contain_delete(&self) -> bool {
+        self.ranges.iter().any(FileRange::may_contain_delete)
+    }
+
+    /// Count eligible groups and project fallback rows through the ordinary mapper.
+    pub(crate) fn into_dictionary_stream<'a>(
+        self,
+        ctx: &'a StreamContext,
+        metrics: &'a PartitionMetrics,
+        path: &'a [String],
+    ) -> impl Stream<Item = Result<DictionaryCountBatch>> + 'a {
+        try_stream! {
+            let mut scan = FileRangeScan::new(self, ctx, metrics);
+            while let Some((range, mut first)) = scan.next_range() {
+                if let Some(counts) = scan.try_count(&range, path, &mut first).await? {
+                    yield DictionaryCountBatch::Counts(counts);
+                    continue;
+                }
+                for await batch in scan.rows(&range, first, ctx.input.append_mode) {
+                    let batch = batch?;
+                    let start = Instant::now();
+                    let rows = ctx.input.mapper.convert(&batch, &ctx.input.cache_strategy)
+                        .context(crate::error::RecordBatchSnafu)?;
+                    metrics.inc_convert_batch_cost(start.elapsed());
+                    yield DictionaryCountBatch::Rows(rows.into_df_record_batch());
+                }
+            }
+            scan.finish();
+        }
+    }
+
+    /// Reads the ranges. `pre_merge_last_row` allows a `LastRow { after_merge: false }`
+    /// selector to pick the last row of each series in a row group before the merge.
+    pub(crate) fn into_stream(
+        self,
+        stream_ctx: Arc<StreamContext>,
+        part_metrics: PartitionMetrics,
+        pre_merge_last_row: bool,
+    ) -> BoxedRecordBatchStream {
+        Box::pin(try_stream! {
+            let mut scan = FileRangeScan::new(self, &stream_ctx, &part_metrics);
+            while let Some((range, first)) = scan.next_range() {
+                for await batch in scan.rows(&range, first, pre_merge_last_row) {
+                    yield batch?;
+                }
+            }
+            scan.finish();
+        })
+    }
+}
+
+/// Builds the file ranges at `index` for the flat reader.
 #[tracing::instrument(
     skip_all,
     fields(
@@ -1434,25 +2014,25 @@ pub(crate) fn new_filter_metrics(explain_verbose: bool) -> ReaderFilterMetrics {
         source = read_type
     )
 )]
-pub(crate) async fn scan_flat_file_ranges(
-    stream_ctx: Arc<StreamContext>,
-    part_metrics: PartitionMetrics,
+pub(crate) async fn build_flat_file_ranges(
+    stream_ctx: &StreamContext,
+    part_metrics: &PartitionMetrics,
     index: RowGroupIndex,
     read_type: &'static str,
-    partition_pruner: Arc<PartitionPruner>,
-) -> Result<impl Stream<Item = Result<RecordBatch>>> {
+    partition_pruner: &PartitionPruner,
+) -> Result<FlatFileRanges> {
     let mut reader_metrics = ReaderMetrics {
         filter_metrics: new_filter_metrics(part_metrics.explain_verbose()),
         ..Default::default()
     };
     let ranges = partition_pruner
-        .build_file_ranges(index, &part_metrics, &mut reader_metrics)
+        .build_file_ranges(index, part_metrics, &mut reader_metrics)
         .await?;
     part_metrics.inc_num_file_ranges(ranges.len());
     part_metrics.merge_reader_metrics(&reader_metrics, None);
 
     // Creates initial per-file metrics with build_part_cost.
-    let init_per_file_metrics = if part_metrics.explain_verbose() {
+    let per_file_metrics = if part_metrics.explain_verbose() {
         let file = stream_ctx.input.file_from_index(index);
         let file_id = file.file_id();
 
@@ -1469,13 +2049,31 @@ pub(crate) async fn scan_flat_file_ranges(
         None
     };
 
-    Ok(build_flat_file_range_scan_stream(
-        stream_ctx,
-        part_metrics,
-        read_type,
+    Ok(FlatFileRanges {
         ranges,
-        init_per_file_metrics,
-    ))
+        read_type,
+        per_file_metrics,
+    })
+}
+
+/// Scans file ranges at `index` using flat reader that returns RecordBatch.
+pub(crate) async fn scan_flat_file_ranges(
+    stream_ctx: Arc<StreamContext>,
+    part_metrics: PartitionMetrics,
+    index: RowGroupIndex,
+    read_type: &'static str,
+    partition_pruner: Arc<PartitionPruner>,
+) -> Result<BoxedRecordBatchStream> {
+    let ranges = build_flat_file_ranges(
+        &stream_ctx,
+        &part_metrics,
+        index,
+        read_type,
+        &partition_pruner,
+    )
+    .await?;
+    let pre_merge_last_row = stream_ctx.input.append_mode;
+    Ok(ranges.into_stream(stream_ctx, part_metrics, pre_merge_last_row))
 }
 
 /// Filters a flat-format record batch by the exact sequence range.
@@ -1521,101 +2119,182 @@ pub(crate) fn filter_flat_batch_by_sequence(
     Ok(Some(filtered_batch))
 }
 
-/// Build the stream of scanning the input [`FileRange`]s using flat reader that returns RecordBatch.
-#[tracing::instrument(
-    skip_all,
-    fields(read_type = read_type, range_count = ranges.len())
-)]
+/// Read one schema-aligned batch from a file range, before merge or deduplication.
+/// Both ordinary scans and lossless compaction use this boundary.
+pub(crate) async fn next_aligned_file_batch(
+    range: &FileRange,
+    reader: &mut crate::read::prune::FlatPruneReader,
+    sequence_range: Option<SequenceRange>,
+    file_sequence_trusted: bool,
+) -> Result<Option<RecordBatch>> {
+    while let Some(batch) = reader.next_batch().await? {
+        let Some(batch) =
+            filter_flat_batch_by_sequence(batch, sequence_range, file_sequence_trusted)?
+        else {
+            continue;
+        };
+        return match range.compat_batch() {
+            Some(compat) => compat.compat(batch).map(Some),
+            None => Ok(Some(batch)),
+        };
+    }
+    Ok(None)
+}
+
+/// Scans flat file ranges as Arrow record batches.
 pub fn build_flat_file_range_scan_stream(
     stream_ctx: Arc<StreamContext>,
     part_metrics: PartitionMetrics,
     read_type: &'static str,
     ranges: SmallVec<[FileRange; 2]>,
-    mut per_file_metrics: Option<HashMap<RegionFileId, FileScanMetrics>>,
+    per_file_metrics: Option<HashMap<RegionFileId, FileScanMetrics>>,
+    pre_merge_last_row: bool,
 ) -> impl Stream<Item = Result<RecordBatch>> {
-    try_stream! {
-        let fetch_metrics = if part_metrics.explain_verbose() {
-            Some(Arc::new(ParquetFetchMetrics::default()))
-        } else {
-            None
-        };
-        let reader_metrics = &mut ReaderMetrics {
-            fetch_metrics: fetch_metrics.clone(),
+    FlatFileRanges {
+        ranges,
+        read_type,
+        per_file_metrics,
+    }
+    .into_stream(stream_ctx, part_metrics, pre_merge_last_row)
+}
+
+/// Read-ahead and metrics shared by all row groups in one file scan.
+struct FileRangeScan<'a> {
+    ctx: &'a StreamContext,
+    metrics: &'a PartitionMetrics,
+    ranges: smallvec::IntoIter<[FileRange; 2]>,
+    read_type: &'static str,
+    per_file_metrics: Option<HashMap<RegionFileId, FileScanMetrics>>,
+    next: usize,
+    ahead: Option<ReadAhead>,
+    reader: ReaderMetrics,
+}
+
+impl<'a> FileRangeScan<'a> {
+    #[tracing::instrument(skip_all, fields(read_type = files.read_type, range_count = files.ranges.len()))]
+    fn new(files: FlatFileRanges, ctx: &'a StreamContext, metrics: &'a PartitionMetrics) -> Self {
+        let ahead =
+            (files.ranges.len() > 1 && read_ahead_enabled(&ctx.input)).then(ReadAhead::default);
+        let reader = ReaderMetrics {
+            fetch_metrics: metrics
+                .explain_verbose()
+                .then(|| Arc::new(ParquetFetchMetrics::default())),
             ..Default::default()
         };
-        for range in ranges {
+        Self {
+            ctx,
+            metrics,
+            ranges: files.ranges.into_iter(),
+            read_type: files.read_type,
+            per_file_metrics: files.per_file_metrics,
+            next: 0,
+            ahead,
+            reader,
+        }
+    }
+
+    fn next_range(&mut self) -> Option<(FileRange, Option<FirstFetch>)> {
+        let i = self.next;
+        let mut range = self.ranges.next()?;
+        self.next += 1;
+        let mut prefetched = range.take_prefetched();
+        if let Some(ahead) = &mut self.ahead {
+            prefetched = ahead.take(i as u64).or(prefetched);
+            for (offset, next) in self
+                .ranges
+                .as_slice()
+                .iter()
+                .take(MAX_ROW_GROUPS)
+                .enumerate()
+            {
+                if !ahead.try_read((self.next + offset) as u64, next) {
+                    break;
+                }
+            }
+        }
+        Some((range, prefetched.map(FirstFetch::Ahead)))
+    }
+
+    /// On a miss, `first` carries the probe's bytes and reservation into `rows`.
+    async fn try_count(
+        &mut self,
+        range: &FileRange,
+        path: &[String],
+        first: &mut Option<FirstFetch>,
+    ) -> Result<Option<DictionaryCounts>> {
+        let start = Instant::now();
+        let counts = range
+            .dictionary_counts(path, self.reader.fetch_metrics.as_deref(), first)
+            .await?;
+        let elapsed = start.elapsed();
+        self.reader.scan_cost += elapsed;
+        if let Some(counts) = &counts {
+            let rows = counts.iter().map(|(_, n)| *n as usize).sum::<usize>();
+            self.reader.num_rows += rows;
+            self.reader.num_batches += 1;
+            self.record_range(range, rows, Duration::ZERO, elapsed);
+        }
+        Ok(counts)
+    }
+
+    fn rows(
+        &mut self,
+        range: &FileRange,
+        prefetched: Option<FirstFetch>,
+        pre_merge_last_row: bool,
+    ) -> impl Stream<Item = Result<RecordBatch>> {
+        let stream_ctx = self.ctx;
+        try_stream! {
             let build_reader_start = Instant::now();
             let Some(mut reader) = range
-                .flat_reader(
+                .flat_reader_with_prefetched(
                     match stream_ctx.input.series_row_selector {
                         Some(TimeSeriesRowSelector::LastRow { after_merge: false })
-                            if stream_ctx.input.sequence_range.is_none() =>
+                            if pre_merge_last_row && stream_ctx.input.sequence_range.is_none() =>
                         {
                             stream_ctx.input.series_row_selector
                         }
                         _ => None,
                     },
-                    fetch_metrics.as_deref(),
+                    self.reader.fetch_metrics.as_deref(),
+                    prefetched,
                 )
                 .await?
             else {
-                continue;
+                return;
             };
             let build_cost = build_reader_start.elapsed();
-            part_metrics.inc_build_reader_cost(build_cost);
+            self.metrics.inc_build_reader_cost(build_cost);
 
-            let may_compat = range.compat_batch();
             let file_sequence_trusted = range
                 .file_handle()
                 .is_effective_target_sequence_trusted(stream_ctx.input.region_metadata().region_id);
 
-            let mapper = range.compaction_projection_mapper();
-            while let Some(record_batch) = reader.next_batch().await? {
-                let record_batch = if let Some(mapper) = mapper {
-                    let batch = mapper.project(record_batch)?;
-                    batch
-                } else {
-                    record_batch
-                };
-
-                let Some(record_batch) = filter_flat_batch_by_sequence(
-                    record_batch,
-                    stream_ctx.input.sequence_range,
-                    file_sequence_trusted,
-                )? else {
-                    continue;
-                };
-
-                if let Some(flat_compat) = may_compat {
-                    let batch = flat_compat.compat(record_batch)?;
-                    yield batch;
-                } else {
-                    yield record_batch;
-                }
+            while let Some(batch) = next_aligned_file_batch(
+                range, &mut reader, stream_ctx.input.sequence_range, file_sequence_trusted,
+            ).await? {
+                yield batch;
             }
-
             let prune_metrics = reader.metrics();
-
-            // Update per-file metrics if tracking is enabled
-            if let Some(file_metrics_map) = per_file_metrics.as_mut() {
-                let file_id = range.file_handle().file_id();
-                let file_metrics = file_metrics_map
-                    .entry(file_id)
-                    .or_insert_with(FileScanMetrics::default);
-
-                file_metrics.num_ranges += 1;
-                file_metrics.num_rows += prune_metrics.num_rows;
-                file_metrics.build_reader_cost += build_cost;
-                file_metrics.scan_cost += prune_metrics.scan_cost;
-            }
-
-            reader_metrics.merge_from(&prune_metrics);
+            self.record_range(range, prune_metrics.num_rows, build_cost, prune_metrics.scan_cost);
+            self.reader.merge_from(&prune_metrics);
         }
+    }
 
-        // Reports metrics.
-        reader_metrics.observe_rows(read_type);
-        reader_metrics.filter_metrics.observe();
-        part_metrics.merge_reader_metrics(reader_metrics, per_file_metrics.as_ref());
+    fn record_range(&mut self, range: &FileRange, rows: usize, build: Duration, scan: Duration) {
+        if let Some(files) = &mut self.per_file_metrics {
+            let file = files.entry(range.file_handle().file_id()).or_default();
+            file.num_ranges += 1;
+            file.num_rows += rows;
+            file.build_reader_cost += build;
+            file.scan_cost += scan;
+        }
+    }
+
+    fn finish(self) {
+        self.reader.observe_rows(self.read_type);
+        self.metrics
+            .merge_reader_metrics(&self.reader, self.per_file_metrics.as_ref());
     }
 }
 
@@ -1629,13 +2308,26 @@ pub(crate) async fn scan_flat_extension_range(
 ) -> Result<BoxedRecordBatchStream> {
     use snafu::ResultExt;
 
-    let range = context.input.extension_range(index.index);
+    let Some(crate::extension::ExtensionRange::Flat(range)) =
+        context.input.extension_range(index.index)
+    else {
+        return crate::error::InvalidRequestSnafu {
+            region_id: context.input.region_metadata().region_id,
+            reason: "expected a flat extension range",
+        }
+        .fail();
+    };
     let reader = range.flat_reader(context.as_ref(), options);
     let stream = reader
-        .read(context, partition_metrics, index)
+        .read(context.clone(), partition_metrics, index)
         .await
         .context(crate::error::ScanExternalRangeSnafu)?;
-    Ok(stream)
+    if context.input.read_cols.json_target_types().is_empty() {
+        return Ok(stream);
+    }
+    Ok(Box::pin(stream.and_then(move |batch| {
+        std::future::ready(align_query_source_batch(&context, batch))
+    })))
 }
 
 pub(crate) async fn maybe_scan_flat_other_ranges(
@@ -1746,26 +2438,60 @@ pub(crate) fn split_record_batch(record_batch: RecordBatch, batches: &mut VecDeq
 
 #[cfg(test)]
 mod tests {
+    use arrow_select::concat::concat_batches;
+    use common_time::Timestamp;
+    use datatypes::arrow::array::{BinaryArray, TimestampMillisecondArray, UInt64Array};
+    use datatypes::types::json_type::JsonNativeType;
+    use futures::TryStreamExt;
+    use smallvec::{SmallVec, smallvec};
     use std::sync::Arc;
     use std::time::Instant;
-
-    use common_time::Timestamp;
-    use smallvec::{SmallVec, smallvec};
     use store_api::storage::RegionId;
 
     use super::*;
     use crate::cache::CacheStrategy;
+    use crate::memtable::bulk::context::BulkIterContext;
+    use crate::memtable::bulk::part_reader::BulkPartBatchIter;
     use crate::memtable::{
         BoxedBatchIterator, BoxedRecordBatchIterator, IterBuilder, MemtableRange,
         MemtableRangeContext, MemtableStats,
     };
     use crate::read::flat_projection::FlatProjectionMapper;
     use crate::read::range::{MemRangeBuilder, SourceIndex};
+    use crate::read::read_columns::ReadColumns;
     use crate::read::scan_region::ScanInput;
     use crate::sst::file::{FileHandle, FileMeta};
     use crate::sst::file_purger::NoopFilePurger;
     use crate::test_util::memtable_util::metadata_for_test;
     use crate::test_util::scheduler_util::SchedulerEnv;
+
+    #[test]
+    fn test_range_cache_reporter_preserves_metrics_and_lifetime() {
+        let metrics = PartitionMetrics::new(
+            RegionId::new(1, 1),
+            0,
+            "test_range_cache_reporter",
+            Instant::now(),
+            false,
+            &ExecutionPlanMetricsSet::new(),
+        );
+        let weak = Arc::downgrade(&metrics.0);
+        let reporter = metrics.range_cache_metrics_reporter();
+        reporter.inc_range_cache_hit();
+        reporter.inc_range_cache_miss();
+        drop(metrics);
+        // Background publication can still report after the query drops its handle.
+        reporter.inc_range_cache_size(128);
+        {
+            let inner = weak.upgrade().unwrap();
+            let metrics = inner.metrics.lock().unwrap();
+            assert_eq!(metrics.range_cache_hit, 1);
+            assert_eq!(metrics.range_cache_miss, 1);
+            assert_eq!(metrics.range_cache_size, 128);
+        }
+        drop(reporter);
+        assert!(weak.upgrade().is_none());
+    }
 
     struct EmptyIterBuilder;
 
@@ -1860,7 +2586,150 @@ mod tests {
             indices,
             row_group_indices,
             num_rows: 0,
+            num_rows_unknown: false,
         }
+    }
+
+    #[tokio::test]
+    async fn test_memtable_last_row_selects_before_json2_alignment()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        struct BatchIter(RecordBatch, Arc<BulkIterContext>, Option<SequenceRange>);
+        impl IterBuilder for BatchIter {
+            fn build(&self, _metrics: Option<MemScanMetrics>) -> Result<BoxedBatchIterator> {
+                Ok(Box::new(std::iter::empty()))
+            }
+            fn is_record_batch(&self) -> bool {
+                true
+            }
+            fn build_record_batch(
+                &self,
+                _time_range: Option<FileTimeRange>,
+                metrics: Option<MemScanMetrics>,
+            ) -> Result<BoxedRecordBatchIterator> {
+                Ok(Box::new(BulkPartBatchIter::from_single(
+                    self.0.clone(),
+                    self.1.clone(),
+                    self.2,
+                    1,
+                    metrics,
+                )))
+            }
+        }
+        let (metadata, batch) = crate::test_util::sst_util::new_json2_record_batch()?;
+        let batch = concat_batches(&batch.schema(), &[batch.clone(), batch.slice(0, 1)])?;
+        let mut columns = batch.columns().to_vec();
+        columns[1] = Arc::new(TimestampMillisecondArray::from(vec![1, 2, 3]));
+        let seq_index = sequence_column_index(batch.num_columns());
+        columns[seq_index] = Arc::new(UInt64Array::from(vec![1, 2, 3]));
+        let batch = RecordBatch::try_new(batch.schema(), columns)?;
+        let reader_context = Arc::new(BulkIterContext::new(
+            metadata.clone(),
+            None,
+            None,
+            false,
+            DEFAULT_READ_BATCH_SIZE,
+        )?);
+        let time_range = (Timestamp::new_millisecond(1), Timestamp::new_millisecond(3));
+        let env = SchedulerEnv::new().await;
+        for (append, selector, sequence, count) in [
+            (
+                true,
+                Some(TimeSeriesRowSelector::LastRow { after_merge: false }),
+                None,
+                1,
+            ),
+            (
+                true,
+                Some(TimeSeriesRowSelector::LastRow { after_merge: true }),
+                None,
+                3,
+            ),
+            (
+                false,
+                Some(TimeSeriesRowSelector::LastRow { after_merge: false }),
+                None,
+                3,
+            ),
+            (true, None, None, 3),
+            (
+                true,
+                Some(TimeSeriesRowSelector::LastRow { after_merge: false }),
+                Some(SequenceRange::GtLtEq { min: 0, max: 2 }),
+                1,
+            ),
+        ] {
+            let range_context = Arc::new(MemtableRangeContext::new(
+                0,
+                Box::new(BatchIter(batch.clone(), reader_context.clone(), sequence)),
+                Default::default(),
+            ));
+            let stats = MemtableStats {
+                time_range: Some(time_range),
+                num_rows: 3,
+                num_ranges: 1,
+                series_count: 1,
+                ..Default::default()
+            };
+            let range = MemtableRange::new(range_context, stats.clone());
+            let read_cols = ReadColumns::new([0, 1])
+                .with_json_target_types([(0, JsonNativeType::Variant)].into_iter().collect());
+            let mapper =
+                FlatProjectionMapper::new_with_read_columns(&metadata, vec![0, 1], read_cols)?;
+            let input = ScanInput::builder(env.access_layer.clone(), mapper)
+                .with_append_mode(append)
+                .with_series_row_selector(selector)
+                .with_sequence_range(sequence)
+                .with_memtables(vec![MemRangeBuilder::new(range, stats)])
+                .build();
+            let context = Arc::new(StreamContext {
+                input,
+                ranges: vec![],
+                query_start: Instant::now(),
+            });
+            let metrics = PartitionMetrics::new(
+                metadata.region_id,
+                0,
+                "test_json2",
+                context.query_start,
+                false,
+                &ExecutionPlanMetricsSet::new(),
+            );
+            let mut raw_stream = Box::pin(scan_flat_mem_ranges(
+                context.clone(),
+                metrics,
+                RowGroupIndex {
+                    index: 0,
+                    row_group_index: -1,
+                },
+                time_range,
+            ));
+            let raw = raw_stream.try_next().await?.ok_or("expected a raw batch")?;
+            let expected_raw = if sequence.is_some() {
+                batch.slice(0, 2)
+            } else {
+                batch.clone()
+            };
+            assert_eq!(expected_raw, raw);
+            assert!(raw_stream.try_next().await?.is_none());
+            let mut stream = prepare_flat_mem_stream(context, futures::stream::iter([Ok(raw)]));
+            let output = stream.try_next().await?.ok_or("expected a JSON2 batch")?;
+            assert_eq!(count, output.num_rows());
+            let values = output
+                .column(0)
+                .as_any()
+                .downcast_ref::<BinaryArray>()
+                .ok_or("expected aligned JSONB")?;
+            assert_eq!(
+                datatypes::types::parse_string_to_jsonb(if sequence.is_some() {
+                    r#"{"a":2}"#
+                } else {
+                    r#"{"a":1}"#
+                })?,
+                values.value(count - 1)
+            );
+            assert!(stream.try_next().await?.is_none());
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -1960,6 +2829,41 @@ mod tests {
             Some(50),
             should_split_flat_batches_for_merge(&stream_ctx, &range_meta)
         );
+    }
+
+    #[tokio::test]
+    async fn test_should_split_flat_batches_for_merge_checks_memtable_rows_per_series() {
+        let file = new_test_file(SPLIT_ROW_THRESHOLD * 100, SPLIT_ROW_THRESHOLD);
+        for (memtables, files, expected) in [
+            // The average is over all rows and series: 2,399 and 2,400 rows in 300 series.
+            (vec![(1_000, 100), (1_399, 200)], vec![], None),
+            (vec![(1_000, 100), (1_400, 200)], vec![], Some(8)),
+            // Too many series.
+            (vec![(81_920, 10_240)], vec![], None),
+            // A file causes the split.
+            (vec![(1_000, 1_000)], vec![file], Some(100)),
+        ] {
+            let row_group_indices = (0..memtables.len() + files.len())
+                .map(|index| RowGroupIndex {
+                    index,
+                    row_group_index: 0,
+                })
+                .collect();
+            let mem_ranges = memtables
+                .iter()
+                .map(|(num_rows, num_series)| new_test_memtable(*num_rows, *num_series))
+                .collect();
+            let stream_ctx = new_test_stream_ctx(files, mem_ranges).await;
+
+            assert_eq!(
+                expected,
+                should_split_flat_batches_for_merge(
+                    &stream_ctx,
+                    &new_test_range_meta(row_group_indices)
+                ),
+                "memtables: {memtables:?}",
+            );
+        }
     }
 
     #[tokio::test]

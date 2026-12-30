@@ -2,6 +2,11 @@ name: VMBench Long Range
 on:
   workflow_dispatch:
     inputs:
+      greptimedb_storage:
+        description: 'GreptimeDB data storage (S3 requires AWS in the bucket region; WAL stays local)'
+        type: choice
+        options: [file, s3, both]
+        default: file
       run_greptimedb:
         description: Run GreptimeDB
         type: boolean
@@ -12,6 +17,23 @@ on:
         type: boolean
         default: false
         required: false
+      run_prometheus:
+        description: Run Prometheus (requires a runtime image with managed Prometheus support)
+        type: boolean
+        default: false
+        required: false
+      run_clickhouse:
+        description: Run ClickHouse with Prometheus reference queries (requires an updated runtime)
+        type: boolean
+        default: false
+      run_openobserve:
+        description: Run OpenObserve with Prometheus reference queries (requires an updated runtime)
+        type: boolean
+        default: false
+      run_m3db:
+        description: Run M3DB with Prometheus reference queries (requires an updated runtime)
+        type: boolean
+        default: false
       range_preset:
         description: Long-range query window (fixed dataset per preset)
         type: choice
@@ -40,8 +62,13 @@ on:
         type: string
         default: v1.114.0@sha256:227ad53fd57a4b4430624898a1be0cac39431e1235fa0dc92f567cce38969344
         required: true
+      prometheus_tag:
+        description: Docker Hub prom/prometheus tag or tag@sha256 digest
+        type: string
+        default: v3.2.1@sha256:6927e0919a144aa7616fd0137d4816816d42f6b816de3af269ab065250859a62
+        required: true
       runtime_image:
-        description: 'Runtime image: auto = AWS ECR Public or Aliyun ACR by provider; explicit tag/digest overrides'
+        description: 'Runtime image: auto = pinned Prometheus/File/S3 runtime on ACR; explicit tag/digest overrides'
         type: string
         default: auto
         required: true
@@ -89,13 +116,20 @@ on:
 permissions:
   contents: read
 env:
+  GREPTIMEDB_STORAGE: ${{ inputs.greptimedb_storage || 'file' }}
+  S3_BUCKET: ${{ vars.AWS_CI_TEST_BUCKET }}
+  S3_REGION: ${{ vars.AWS_CI_TEST_BUCKET_REGION }}
+  RUNNER_REGION: ${{ vars.EC2_RUNNER_REGION }}
+  RUN_GREPTIMEDB: ${{ inputs.run_greptimedb }}
   COMPARE_GREPTIMEDB: ${{ inputs.compare_greptimedb }}
   BASELINE_GREPTIMEDB_TAG: ${{ inputs.baseline_greptimedb_tag }}
   BENCHMARK_ROOT: ${{ inputs.benchmark_root }}
+  EXTENDED_METRICS: ${{ inputs.run_clickhouse || inputs.run_openobserve || inputs.run_m3db }}
   RANGE_PRESET: ${{ inputs.range_preset }}
   GREPTIMEDB_TAG: ${{ inputs.greptimedb_tag }}
   VICTORIAMETRICS_TAG: ${{ inputs.victoriametrics_tag }}
-  RUNTIME_IMAGE: ${{ inputs.runtime_image != 'auto' && inputs.runtime_image || inputs.provider == 'AWS' && 'public.ecr.aws/i8k6a5e1/greptime/o11ybenchruntime:b43785b56f42@sha256:e38811eb68caf3682ba56f5591a3e8e27e78e7983a923abb29fa2d7cd8fdbd46' || 'greptime-registry.cn-hangzhou.cr.aliyuncs.com/tools/o11ybench-runtime:b43785b56f42@sha256:e38811eb68caf3682ba56f5591a3e8e27e78e7983a923abb29fa2d7cd8fdbd46' }}
+  PROMETHEUS_TAG: ${{ inputs.prometheus_tag }}
+  RUNTIME_IMAGE: ${{ inputs.runtime_image != 'auto' && inputs.runtime_image || 'greptime-registry.cn-hangzhou.cr.aliyuncs.com/tools/o11ybench-runtime:40d30b30328a@sha256:eb985cb9b6c510475c5dd2db6dd7587977c6976d674db44611d761d0f450b4f6' }}
   PROVIDER: ${{ inputs.provider }}
   REQUESTED_INSTANCE_TYPE: ${{ inputs.instance_type }}
   SYSTEM_DISK_GIB: ${{ inputs.system_disk_gib }}
@@ -119,6 +153,10 @@ jobs:
       with:
         path: greptimedb
         persist-credentials: false
+    - name: Validate GreptimeDB storage
+      run: |
+        python3 greptimedb/tests/perf/test_o11ybench_storage.py
+        python3 greptimedb/.github/scripts/o11ybench-storage.py validate
     - name: Validate version comparison
       env:
         RUN_GREPTIMEDB: ${{ inputs.run_greptimedb }}
@@ -132,11 +170,27 @@ jobs:
       run: |
         python3 greptimedb/tests/perf/test_aliyun_ecs_runner_scripts.py
         python3 greptimedb/tests/perf/test_ci_runner_scripts.py
+    - name: Configure AWS credentials for ECR Public
+      if: startsWith(env.RUNTIME_IMAGE, 'public.ecr.aws/')
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ECR_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_ECR_SECRET_ACCESS_KEY }}
+        aws-region: us-east-1
+    - name: Login to Amazon ECR Public
+      if: startsWith(env.RUNTIME_IMAGE, 'public.ecr.aws/')
+      uses: aws-actions/amazon-ecr-login@v2
+      with:
+        registry-type: public
     - name: Validate budgets and build warm plan
       id: plan
       env:
         RUN_GREPTIMEDB: ${{ inputs.run_greptimedb }}
         RUN_VICTORIAMETRICS: ${{ inputs.run_victoriametrics }}
+        RUN_PROMETHEUS: ${{ inputs.run_prometheus || inputs.run_clickhouse || inputs.run_openobserve || inputs.run_m3db }}
+        RUN_CLICKHOUSE: ${{ inputs.run_clickhouse }}
+        RUN_OPENOBSERVE: ${{ inputs.run_openobserve }}
+        RUN_M3DB: ${{ inputs.run_m3db }}
       run: |
         set -euo pipefail
         [[ "$BENCHMARK_ROOT" == /* && "$BENCHMARK_ROOT" != / && "$BENCHMARK_ROOT" != */ ]]
@@ -161,29 +215,44 @@ jobs:
         [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
         printf 'runtime_image=%s\no11ybench_ref=%s\nsystem_disk_gib=%s\n' "$resolved" "$revision" "$SYSTEM_DISK_GIB" >> "$GITHUB_OUTPUT"
         printf 'run_id=long-range-%s-%s\nplan_artifact=vmbench-plan-%s-%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
-        args=(--workload vmbench-long-range --range-preset "$RANGE_PRESET"
+        args=(--workload vmbench-long-range --range-preset "$RANGE_PRESET" --greptimedb-storage "$GREPTIMEDB_STORAGE"
           --db-cpus "$DB_CPUS" --db-memory "$DB_MEMORY"
           --run-classification controlled_server_benchmark --no-open-browser)
         if [[ "$COMPARE_GREPTIMEDB" == true ]]; then
           args+=(--target "greptimedb:name=greptimedb-baseline,image=greptime/greptimedb:$BASELINE_GREPTIMEDB_TAG,url=http://127.0.0.1:14000/v1/prometheus/api/v1/query_range")
         fi
         # Tags become target-spec fields; reject separators before passing them to the planner.
-        for target in greptimedb victoriametrics; do
+        for target in greptimedb victoriametrics prometheus; do
           case "$target" in
             greptimedb) enabled=$RUN_GREPTIMEDB; tag=$GREPTIMEDB_TAG; repo=greptime/greptimedb; url=http://127.0.0.1:14000/v1/prometheus/api/v1/query_range ;;
             victoriametrics) enabled=$RUN_VICTORIAMETRICS; tag=$VICTORIAMETRICS_TAG; repo=victoriametrics/victoria-metrics; url=http://127.0.0.1:18428/api/v1/query_range ;;
+            prometheus) enabled=$RUN_PROMETHEUS; tag=$PROMETHEUS_TAG; repo=prom/prometheus; url=http://127.0.0.1:19090/api/v1/query_range ;;
           esac
           [[ "$enabled" == true ]] || continue
           [[ "$tag" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}(@sha256:[0-9a-f]{64})?$ ]]
           args+=(--target "$target:name=$target,image=$repo:$tag,url=$url")
         done
+        if [[ "$RUN_CLICKHOUSE" == true ]]; then
+          args+=(--target "clickhouse:name=clickhouse,image=clickhouse/clickhouse-server@sha256:666c801aabe54c2a19be800cd569cc30f5d879fc367e11c2be16e684dbe440a9,url=http://127.0.0.1:18123/api/v1/query_range")
+        fi
+        if [[ "$RUN_OPENOBSERVE" == true ]]; then
+          args+=(--target "openobserve:name=openobserve,image=public.ecr.aws/zinclabs/openobserve:v1.2.0@sha256:896361d533cac56ef346d940b1ddd6664e04d5f9606bd80b4a2e28069a33020e,url=http://127.0.0.1:15080/api/default/prometheus/api/v1/query_range")
+        fi
+        if [[ "$RUN_M3DB" == true ]]; then
+          args+=(--target "m3db:name=m3db,image=quay.io/m3db/m3dbnode:v1.5.0@sha256:bf871331b71890c9a5a0897bf33916560dcaed6645ae860f0d9c6cd9a9221c62,url=http://127.0.0.1:17201/m3query/api/v1/query_range")
+        fi
         # The packaged planner owns profile, target and resource-limit validation.
         mkdir -p "$RUNNER_TEMP/vmbench-plans"
         # Keep the original warm defaults: serial 5/1 and c1/c4 30s/5s.
-        docker run --rm "$resolved" scripts/o11ybench_plan.py "${args[@]}" \
+        docker run --rm -e S3_BUCKET -e S3_REGION "$resolved" scripts/o11ybench_plan.py "${args[@]}" \
           --run-id "long-range-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-warm" \
           --output-root "$BENCHMARK_ROOT/o11ybench/o11ybench-long-range-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-warm" \
           --cache-policy warm > "$RUNNER_TEMP/vmbench-plans/warm.json"
+        python3 greptimedb/.github/scripts/o11ybench-storage.py normalize-metrics "$RUNNER_TEMP/vmbench-plans/warm.json"
+        if [[ "$EXTENDED_METRICS" == true ]]; then
+          jq -e '.vmbench_oracle.target == "prometheus"' "$RUNNER_TEMP/vmbench-plans/warm.json" \
+            || { echo 'Select a runtime with the VMBench Long Range Prometheus oracle' >&2; exit 1; }
+        fi
     - uses: actions/upload-artifact@v4
       with:
         name: vmbench-plan-${{ github.run_id }}-${{ github.run_attempt }}
@@ -266,7 +335,10 @@ jobs:
         path: greptimedb
         persist-credentials: false
     - name: Set up benchmark dependencies
-      uses: ./greptimedb/.github/actions/setup-benchmark
+      uses: ./greptimedb/.github/actions/setup-linux-runner
+      with:
+        tools: curl jq python3 rsync
+        expected-architecture: x86_64
     - name: Checkout matching benchmark tools
       uses: actions/checkout@v4
       with:
@@ -279,6 +351,18 @@ jobs:
       with:
         name: ${{ needs.validate.outputs.plan_artifact }}
         path: ${{ env.METADATA_ROOT }}
+    - name: Configure AWS credentials for ECR Public
+      if: startsWith(env.RUNTIME_IMAGE, 'public.ecr.aws/')
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ECR_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_ECR_SECRET_ACCESS_KEY }}
+        aws-region: us-east-1
+    - name: Login to Amazon ECR Public
+      if: startsWith(env.RUNTIME_IMAGE, 'public.ecr.aws/')
+      uses: aws-actions/amazon-ecr-login@v2
+      with:
+        registry-type: public
     - name: Check runner and resolve database images
       run: |
         set -euo pipefail
@@ -313,25 +397,125 @@ jobs:
           --plan "$METADATA_ROOT/warm.json" --runtime-image "$RESOLVED_RUNTIME_IMAGE" --dry-run \
           > "$METADATA_ROOT/warm-execution-plan.json"
         cat "$METADATA_ROOT/warm-execution-plan.json"
-    - name: Warm serial and concurrent benchmarks
+    - name: Generate shared dataset and split target plans
+      id: generate
       run: |
-        set -euo pipefail
-        python3 -u o11ybench/scripts/run_benchmark_plan.py \
-          --plan "$METADATA_ROOT/warm.json" --runtime-image "$RESOLVED_RUNTIME_IMAGE" --execute \
-          2>&1 | tee "$METADATA_ROOT/warm-execution.log"
-        python3 o11ybench/scripts/check_run_benchmark_plan.py --artifacts "$ARTIFACT_ROOT-warm"
+        python3 greptimedb/.github/scripts/o11ybench-storage.py metrics-prepare \
+          --plan "$METADATA_ROOT/warm.json" --tools o11ybench --runtime-image "$RESOLVED_RUNTIME_IMAGE"
+    # A timing failure can leave a valid reference. Check it independently in each split target.
+    - name: Record Prometheus reference and benchmark it
+      if: env.EXTENDED_METRICS == 'true'
+      run: |
+        python3 greptimedb/.github/scripts/o11ybench-storage.py metrics-run --target prometheus \
+          --plan "$METADATA_ROOT/warm.json" --tools o11ybench --runtime-image "$RESOLVED_RUNTIME_IMAGE"
+    - name: Load and benchmark Baseline GreptimeDB File
+      if: ${{ !cancelled() && steps.generate.outcome == 'success' && inputs.compare_greptimedb && inputs.greptimedb_storage != 's3' }}
+      run: |
+        python3 greptimedb/.github/scripts/o11ybench-storage.py metrics-run --target greptimedb-baseline \
+          --plan "$METADATA_ROOT/warm.json" --tools o11ybench --runtime-image "$RESOLVED_RUNTIME_IMAGE"
+    - name: Load and benchmark Baseline GreptimeDB S3
+      if: ${{ !cancelled() && steps.generate.outcome == 'success' && inputs.compare_greptimedb && inputs.greptimedb_storage != 'file' }}
+      env:
+        AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      run: |
+        python3 greptimedb/.github/scripts/o11ybench-storage.py metrics-run --target greptimedb-s3-baseline \
+          --plan "$METADATA_ROOT/warm.json" --tools o11ybench --runtime-image "$RESOLVED_RUNTIME_IMAGE"
+    - name: Load and benchmark GreptimeDB File
+      if: ${{ !cancelled() && steps.generate.outcome == 'success' && inputs.run_greptimedb && inputs.greptimedb_storage != 's3' }}
+      run: |
+        python3 greptimedb/.github/scripts/o11ybench-storage.py metrics-run --target greptimedb \
+          --plan "$METADATA_ROOT/warm.json" --tools o11ybench --runtime-image "$RESOLVED_RUNTIME_IMAGE"
+    - name: Load and benchmark GreptimeDB S3
+      if: ${{ !cancelled() && steps.generate.outcome == 'success' && inputs.run_greptimedb && inputs.greptimedb_storage != 'file' }}
+      env:
+        AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      run: |
+        python3 greptimedb/.github/scripts/o11ybench-storage.py metrics-run --target greptimedb-s3 \
+          --plan "$METADATA_ROOT/warm.json" --tools o11ybench --runtime-image "$RESOLVED_RUNTIME_IMAGE"
+    - name: Load and benchmark VictoriaMetrics
+      if: ${{ !cancelled() && steps.generate.outcome == 'success' && inputs.run_victoriametrics }}
+      run: |
+        python3 greptimedb/.github/scripts/o11ybench-storage.py metrics-run --target victoriametrics \
+          --plan "$METADATA_ROOT/warm.json" --tools o11ybench --runtime-image "$RESOLVED_RUNTIME_IMAGE"
+    - name: Load and benchmark Prometheus
+      if: ${{ !cancelled() && steps.generate.outcome == 'success' && inputs.run_prometheus && env.EXTENDED_METRICS != 'true' }}
+      run: |
+        python3 greptimedb/.github/scripts/o11ybench-storage.py metrics-run --target prometheus \
+          --plan "$METADATA_ROOT/warm.json" --tools o11ybench --runtime-image "$RESOLVED_RUNTIME_IMAGE"
+    - name: Load and benchmark ClickHouse
+      if: ${{ !cancelled() && steps.generate.outcome == 'success' && inputs.run_clickhouse }}
+      run: |
+        python3 greptimedb/.github/scripts/o11ybench-storage.py metrics-run --target clickhouse \
+          --plan "$METADATA_ROOT/warm.json" --tools o11ybench --runtime-image "$RESOLVED_RUNTIME_IMAGE"
+    - name: Load and benchmark OpenObserve
+      if: ${{ !cancelled() && steps.generate.outcome == 'success' && inputs.run_openobserve }}
+      run: |
+        python3 greptimedb/.github/scripts/o11ybench-storage.py metrics-run --target openobserve \
+          --plan "$METADATA_ROOT/warm.json" --tools o11ybench --runtime-image "$RESOLVED_RUNTIME_IMAGE"
+    - name: Load and benchmark M3DB
+      if: ${{ !cancelled() && steps.generate.outcome == 'success' && inputs.run_m3db }}
+      run: |
+        python3 greptimedb/.github/scripts/o11ybench-storage.py metrics-run --target m3db \
+          --plan "$METADATA_ROOT/warm.json" --tools o11ybench --runtime-image "$RESOLVED_RUNTIME_IMAGE"
+    - name: Validate all selected target results
+      if: always() && steps.generate.outcome == 'success'
+      run: |
+        python3 greptimedb/.github/scripts/o11ybench-storage.py metrics-validate \
+          --plan "$METADATA_ROOT/warm.json" --tools o11ybench --runtime-image "$RESOLVED_RUNTIME_IMAGE"
     - name: Clean up owned containers
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.greptimedb_storage != 'file' && secrets.AWS_ACCESS_KEY_ID || '' }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.greptimedb_storage != 'file' && secrets.AWS_SECRET_ACCESS_KEY || '' }}
       if: always()
       run: |
         docker ps -aq --filter "label=o11ybench.run-id=$RUN_ID-warm" | xargs -r docker rm -fv
+        # Only visit split plans named by the validated warm plan.
+        while read -r name; do
+          plan="$METADATA_ROOT/$name.json"
+          [[ -f "$plan" ]] || continue
+          run_id=$(jq -r '.run_id // empty' "$plan")
+          [[ -n "$run_id" ]] || continue
+          docker ps -aq --filter "label=o11ybench.run-id=$run_id" | xargs -r docker rm -fv
+        done < <(jq -r '.targets[].name' "$METADATA_ROOT/warm.json")
+        if [[ -d "$ARTIFACT_ROOT-warm" ]]; then
+          for probe in "$ARTIFACT_ROOT-warm"/o11ybench/*/*/s3-probe.json; do
+            [[ -f "$probe" ]] || continue
+            python3 o11ybench/scripts/greptimedb_storage.py recover --runtime-image "$RESOLVED_RUNTIME_IMAGE" --output "${probe%/*}"
+          done
+        fi
     - name: GreptimeDB version comparison
       if: always() && inputs.compare_greptimedb
       run: |
-        python3 greptimedb/.github/scripts/benchmark-version-comparison.py report --kind long-range --root "$ARTIFACT_ROOT-warm" >> "$GITHUB_STEP_SUMMARY"
+        python3 greptimedb/.github/scripts/benchmark-version-comparison.py report --kind long-range --root "$ARTIFACT_ROOT-warm" | tee -a "$ARTIFACT_ROOT-warm/ci-summary.md" >> "$GITHUB_STEP_SUMMARY"
+    - name: Render storage comparison overview
+      if: always() && steps.generate.outcome == 'success'
+      run: |
+        mkdir -p "$ARTIFACT_ROOT-warm/metadata"
+        cp "$METADATA_ROOT"/*-image.json "$ARTIFACT_ROOT-warm/metadata/"
+        catalog=()
+        if [[ "$EXTENDED_METRICS" == true && "$RUN_GREPTIMEDB" == true ]]; then
+          catalog=(--catalog-output "$RUNNER_TEMP/vmbench-artifacts/catalog")
+        fi
+        python3 o11ybench/scripts/build_query_performance_report.py --metrics "$ARTIFACT_ROOT-warm" "${catalog[@]}" \
+          --output "$ARTIFACT_ROOT-warm-query-report.html" --json-output "$ARTIFACT_ROOT-warm-query-report.json"
+        python3 greptimedb/.github/scripts/o11ybench-storage.py overview "$ARTIFACT_ROOT-warm-query-report.json" \
+          | tee -a "$ARTIFACT_ROOT-warm/ci-summary.md" >> "$GITHUB_STEP_SUMMARY"
+        python3 greptimedb/.github/scripts/o11ybench-storage.py audit --root "$ARTIFACT_ROOT-warm" \
+          --report "$ARTIFACT_ROOT-warm-query-report.json" --targets "$(jq -r '[.targets[].kind] | unique | join(",")' "$METADATA_ROOT/warm.json")"
+    - name: Report query failures
+      if: always()
+      shell: bash
+      run: |
+        if [[ -d "$ARTIFACT_ROOT-warm" && -f o11ybench/scripts/query_failures.py ]]; then
+          python3 o11ybench/scripts/query_failures.py "$ARTIFACT_ROOT-warm" | tee -a "$ARTIFACT_ROOT-warm/ci-summary.md" >> "$GITHUB_STEP_SUMMARY"
+        fi
     - name: Stage benchmark artifacts
       if: always()
       run: |
         mkdir -p "$RUNNER_TEMP/vmbench-artifacts"
+        cp "$ARTIFACT_ROOT-warm"-query-report.* "$RUNNER_TEMP/vmbench-artifacts/" 2>/dev/null || true
         if [[ -d "$METADATA_ROOT" ]]; then
           rsync -a --no-owner --no-group "$METADATA_ROOT" "$RUNNER_TEMP/vmbench-artifacts/"
         fi

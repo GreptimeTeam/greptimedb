@@ -15,11 +15,185 @@ read-preference defaulting and unrelated metadata preservation:
 cargo nextest run -p session -E 'test(test_legacy_query_context_wire_defaults_to_leader)'
 ```
 
+The same legacy fixture also checks that logical ALTER requests without pinned
+table IDs retain their original behavior, and that new pinned IDs survive the
+query-context protobuf conversion:
+
+```shell
+cargo nextest run -p common-meta -E 'test(test_pinned_logical_table_ids_wire_compatibility)'
+```
+
+The ID guard requires an updated metasrv; older metasrvs ignore the new internal
+extension. Update metasrv before enabling exemplar source-schema reconciliation
+on frontends. No procedure-state or protobuf fields are added.
+
+The [native histogram Remote Read fixture](wire/native_histogram_remote_read/README.md)
+checks the sampled encoder against independent Prometheus protobuf values,
+including exact integer counts, custom bounds, and NaN payloads:
+
+```shell
+cargo nextest run -p servers-api -E 'test(native_histogram_remote_read_wire_fixture)'
+```
+
+The [legacy region lease fixture](wire/candidate_lease_id/README.md) checks that a
+lease without a candidate lease id decodes as such and encodes to the same bytes
+as before the field existed:
+
+```shell
+cargo nextest run -p store-api -E 'test(test_legacy_granted_region_wire)'
+```
+
+The [legacy sketch rank fixture](wire/sketch_rank/README.md) checks that a query
+without a transform decodes as the identity transform and re-encodes to the same bytes.
+
+```shell
+cargo nextest run -p store-api -E 'test(test_rank_transform_wire)'
+```
+
+The [pending tails discard fixture](wire/discard_pending_tails/README.md) checks that
+a region request discarding pending WAL tails stays at body field 24:
+
+```shell
+cargo nextest run -p store-api -E 'test(test_discard_pending_tails_request_wire)'
+```
+
+The [region statistic fixtures](wire/region_statistic_pending_tails/README.md) check that a
+region statistic without pending tails decodes and encodes as before the flag existed:
+
+```shell
+cargo nextest run -p common-meta -E 'test(test_has_pending_tails_wire)'
+```
+
+The [downgrade region reply fixture](wire/downgrade_region_skip_wal_writes/README.md) checks
+that a downgrade reply that reports `has_skip_wal_writes` and `write_fence_unconfirmed` as false
+decodes and encodes as before the flags existed, and that a reply with the flags decodes in the
+layout before them:
+
+```shell
+cargo nextest run -p common-meta -E 'test(test_downgrade_region_reply_flags_wire)'
+```
+
+The [remap manifest fixture](wire/remap_manifest_split_phase/README.md) checks that a request
+without a split phase keeps its encoding, and that an older datanode decodes one with a phase:
+
+```shell
+cargo nextest run -p common-meta -E 'test(test_remap_manifest_split_phase_wire)'
+```
+
+The [table watermark fixture](wire/table_watermark/README.md) checks that the metrics of a
+record batch stream without a table watermark decode and encode as before the field existed,
+and that a watermark only adds its own key:
+
+```shell
+cargo nextest run -p common-recordbatch -E 'test(test_table_watermark_wire)'
+```
+
+The [Flight `GetFlightInfo` batch scan-bounds fixtures](wire/flight_scan_bounds/README.md) check
+the versioned Protobuf envelope, the Arrow IPC schema and DataFusion predicates in
+`FlightDescriptor::cmd`, and required work accounting in `FlightInfo::app_metadata`.
+
+```shell
+cargo nextest run -p common-query -E 'test(scan_bounds)'
+```
+
+The [`RecordBatchMetrics` estimated-rows fixtures](wire/record_batch_metrics_estimated_rows/README.md)
+check that Flight Stage 1 metrics payloads without `PlanMetrics::estimated_rows` decode and
+re-encode byte-for-byte unchanged, and that payloads carrying `Exact`/`Inexact` row estimates
+remain readable by older Frontends:
+
+```shell
+cargo nextest run -p common-recordbatch -E 'test(test_record_batch_metrics_estimated_rows_wire)'
+```
+
+### Schema mismatch status metadata
+
+The status encoder test checks that a schema mismatch sends code 1011 in
+`x-greptime-err-code`. The Flight test checks that the client receives code
+1011 and the column diagnostic after reading the first result batch.
+
+```shell
+cargo nextest run -p servers-api -p servers -E 'test(collect_recordbatch_preserves_poll_stream_status_in_tonic_status) | test(test_flight_schema_type_mismatch_after_batch)'
+```
+
+During a rolling upgrade, an older metasrv that does not recognize code 1011
+can forward the error as Internal (1003) and mask the column diagnostic.
+
+### Procedure lookup status metadata
+
+During a rolling upgrade, a new metasrv returns gRPC `NotFound` with Greptime
+code `1013` when it has no state for a valid procedure ID. An older frontend
+running `procedure_state` does not recognize `1013` and reports
+`Internal error: 1003` instead of the procedure-not-found message. This does
+not affect HTTP clients querying the upgraded metasrv directly.
+
+## Region option fixtures
+
+The [legacy TWCS options](meta/twcs_options/compaction.json) are checked by mito2's
+`test_legacy_twcs_options_default_to_one_group`: an absent per-window group limit
+keeps the previous one-group behavior and encoding.
+
+## Region route fixtures
+
+The [region route with an ownership](meta/region_route/ownership.json) checks that the shape
+before the field existed ignores it, and that a route without it encodes as before:
+
+```shell
+cargo nextest run -p common-meta -E 'test(test_region_route_ownership_compatibility)'
+```
+
 ## Object store WAL fixtures
 
 Frozen objects of the object store WAL are checked byte for byte by the format tests of
 `log-store`. The SQL runner cannot cover the object store WAL: it owns `wal.provider`. See the
 [fixture notes](wal/object_store/README.md).
+
+## Manifest fixtures
+
+[Region-edit fixtures](manifest/region_edit/) are exercised by mito2's Rust tests.
+They cover ordinary file-edit compatibility and the supported L0/L1 SST levels.
+
+`test_json_path_index_manifest_compatibility` checks legacy whole-column descriptors
+and round-trips the [JSON path index fixture](manifest/json_path_indexes/file-meta.json),
+including built and skipped index kinds on the same path.
+
+The inline sketch-index fixtures in `src/mito2/src/manifest/action.rs` cover both
+file-level and column-level descriptors and mixed builtin/sketch indexes. They run without the enterprise feature:
+
+```shell
+cargo nextest run -p mito2 -E 'test(test_sketch_index_manifest_fixture)'
+```
+
+These fixtures verify supported-reader decoding, not downgrade support for binaries
+that predate the new index types. Upgrade all manifest readers before enabling a
+writer that emits these descriptors; downgrade only to readers that recognize them.
+The OSS build does not generate sketch payloads, so SQL restart cases cannot create
+these descriptors through an OSS writer.
+
+The [Narthex descriptor fixtures](manifest/narthex/) pin the inline samples and
+series JSON written by mito2. The samples tests also verify descriptor ownership.
+`frozen_shuffled_float_byte_planes`, `frozen_decimal_float_bytes` and
+`frozen_decimal_planes_bytes` pin the bytes of Float64 encodings 9, 10 and 12, and
+`frozen_grid_time_bytes` those of timestamp encoding 11. Binaries that predate
+encodings 10 to 12 cannot read blocks that use them or shared timestamp chunks, so
+downgrading below them is not supported.
+`frozen_timestamps_first_part_is_readable` opens a complete samples part written by
+`0a2b405d2a`, before these encodings, with the timestamps in front of each block. It
+reads all rows and a time range, with and without cached metadata pages.
+`narthex_id_layout_and_legacy_selection` checks the dense and IPC ID-only descriptors,
+verifies that neither layout writes key frames, and reads legacy samples after
+corrupting only their key frames.
+`legacy_narthex_sample_tail_keeps_physical_sequences` opens a sample SST with the
+frozen legacy descriptor. Without an explicit `use_file_sequence` opt-in, local
+reads retain the physical sequences even when they are all zero.
+`version_1_index_reads_unpruned_and_merges_into_version_2` opens a frozen series
+index of file version 1, which has no per-series time bounds, and merges it into
+the current version.
+
+Frozen region manifests that carry pending WAL tails are checked by the manifest tests of `mito2`.
+No SQL statement records a pending tail. See the [fixture notes](manifest/pending_tails/README.md).
+
+Frozen region manifests that carry the owner of the region are checked by the manifest tests of
+`mito2`. No SQL statement records an owner. See the [fixture notes](manifest/region_owner/README.md).
 
 ## Quick Start
 
@@ -34,7 +208,7 @@ cargo run -p sqlness-runner -- compat --from-version v0.9.5
 cargo run -p sqlness-runner -- compat --from-bins-dir ./bins/old --to-bins-dir ./bins/new
 
 # Test a downgrade from the current build to a released binary:
-cargo run -p sqlness-runner -- compat --from-bins-dir ./bins/current --to-version v1.1.4
+cargo run -p sqlness-runner -- compat --from-bins-dir ./bins/current --to-version v1.2.1
 
 # Run a compatibility case in standalone mode:
 cargo run -p sqlness-runner -- compat --topology standalone --test-filter "downgrade_compatibility"
@@ -163,7 +337,10 @@ wrapper around artifact download/extraction and this script.
 
 `downgrade_to_versions` optionally lists releases that CI restarts after the
 PR-built cluster. Those runs select only the `downgrade_compatibility` case in
-both distributed and standalone topologies.
+both distributed and standalone topologies. The oldest supported target is
+v1.2.0: SSTs written since #10528 can have inverted index segments that cross
+row group boundaries, and older readers return fewer rows for indexed queries
+on them without an error.
 
 ### `setup.sql` — Setup Phase (From Version)
 

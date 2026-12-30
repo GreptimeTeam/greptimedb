@@ -14,9 +14,8 @@
 
 use std::sync::Arc;
 
-use arrow::datatypes::Schema;
 use bytes::Bytes;
-use catalog::CatalogManagerRef;
+use catalog_api::CatalogManagerRef;
 use common_error::ext::BoxedError;
 use common_function::function::FunctionContext;
 use common_function::function_registry::FUNCTION_REGISTRY;
@@ -26,199 +25,26 @@ use datafusion::catalog::{CatalogProviderList, TableProvider};
 use datafusion::common::{DFSchema, DataFusionError, TableReference, not_impl_err, substrait_err};
 use datafusion::error::Result;
 use datafusion::execution::context::SessionState;
-use datafusion::execution::registry::SerializerRegistry;
 use datafusion::execution::{FunctionRegistry, SessionStateBuilder};
 use datafusion::logical_expr::{Extension, LogicalPlan};
-use datafusion_expr::logical_plan::{
-    EmptyRelation, LogicalTableSource, TableScanBuilder, UNNAMED_TABLE,
-};
-use datafusion_expr::{Expr, UserDefinedLogicalNode};
+use datafusion_expr::Expr;
 use greptime_proto::substrait_extension::MergeScan as PbMergeScan;
 use promql::functions::register_promql_functions;
 use prost::Message;
 use session::context::{QueryContext, QueryContextRef};
 use snafu::ResultExt;
+pub use substrait::DefaultSerializer;
+#[cfg(test)]
+use substrait::SubstraitPlan;
 use substrait::df_logical_plan::consumer::{DefaultSubstraitConsumer, SubstraitConsumer};
 use substrait::error::{DecodeDfPlanSnafu, DecodeRelSnafu};
-use substrait::extension_serializer::ExtensionSerializer;
 use substrait::substrait_proto_df::proto::{
     ExtensionLeafRel, ExtensionMultiRel, ExtensionSingleRel, Plan, Type,
 };
-use substrait::{DFLogicalSubstraitConvertor, Extensions, SubstraitPlan};
+use substrait::{DFLogicalSubstraitConvertor, Extensions};
 
-use crate::dist_plan::MergeScanLogicalPlan;
+use crate::dist_plan::{MaterializedInput, MergeScanLogicalPlan};
 use crate::query_engine::QueryEngineState;
-use crate::scan_sequence_binding::{RegionSeqs, ScanSequenceBinding};
-
-/// Substrait extension payload of one [`ScanSequenceBinding`].
-///
-/// The payload holds the node's own state only: the wrapped plan travels as the
-/// input of the `ExtensionSingleRel` that carries this node, and the Substrait
-/// consumer re-attaches the decoded child with `with_exprs_and_inputs`.
-///
-/// The message lives here, next to the only code that reads and writes it,
-/// because it is exchanged nowhere else: unlike the region-server scan request
-/// it does not belong to the wire protocol of another crate.
-#[derive(Clone, PartialEq, prost::Message)]
-struct PbScanSequenceBinding {
-    /// Id of the scan position, see [`ScanSequenceBinding::scan_id`].
-    #[prost(uint32, tag = "1")]
-    scan_id: u32,
-    /// Per-region sequence lower bounds, ordered by region id.
-    #[prost(message, repeated, tag = "2")]
-    after_seqs: Vec<PbRegionSeq>,
-    #[prost(message, repeated, tag = "3")]
-    upper_seqs: Vec<PbRegionSeq>,
-}
-
-/// Per-region sequence lower bound of one [`ScanSequenceBinding`].
-#[derive(Clone, PartialEq, prost::Message)]
-struct PbRegionSeq {
-    /// Region the bound belongs to.
-    #[prost(uint64, tag = "1")]
-    region_id: u64,
-    /// Sequence the scan of that region must read after.
-    #[prost(uint64, tag = "2")]
-    seq: u64,
-}
-
-/// Extended [`substrait::extension_serializer::ExtensionSerializer`] but supports [`MergeScanLogicalPlan`] serialization.
-#[derive(Debug)]
-pub struct DefaultSerializer;
-
-impl SerializerRegistry for DefaultSerializer {
-    fn serialize_logical_plan(&self, node: &dyn UserDefinedLogicalNode) -> Result<Vec<u8>> {
-        if node.name() == MergeScanLogicalPlan::name() {
-            let merge_scan = node
-                .as_any()
-                .downcast_ref::<MergeScanLogicalPlan>()
-                .expect("Failed to downcast to MergeScanLogicalPlan");
-
-            let input = merge_scan.input();
-            let is_placeholder = merge_scan.is_placeholder();
-            let input = DFLogicalSubstraitConvertor
-                .encode(input, DefaultSerializer)
-                .map_err(|e| DataFusionError::External(Box::new(e)))?
-                .to_vec();
-
-            Ok(PbMergeScan {
-                is_placeholder,
-                input,
-            }
-            .encode_to_vec())
-        } else if node.as_any().is::<ScanSequenceBinding>() {
-            Self::serialize_scan_sequence_binding(node)
-        } else {
-            ExtensionSerializer.serialize_logical_plan(node)
-        }
-    }
-
-    fn deserialize_logical_plan(
-        &self,
-        name: &str,
-        bytes: &[u8],
-    ) -> Result<Arc<dyn UserDefinedLogicalNode>> {
-        if name == MergeScanLogicalPlan::name() {
-            // This registry has no session state; the query engine decodes `MergeScan` payloads.
-            Err(DataFusionError::Substrait(format!(
-                "Unsupported plan node: {name}"
-            )))
-        } else if name == ScanSequenceBinding::name() || name == ScanSequenceBinding::RANGE_NAME {
-            Self::deserialize_scan_sequence_binding(name, bytes)
-        } else {
-            ExtensionSerializer.deserialize_logical_plan(name, bytes)
-        }
-    }
-}
-
-impl DefaultSerializer {
-    /// Encodes the node-local payload of a [`ScanSequenceBinding`].
-    ///
-    /// The wrapped plan is left out on purpose: the Substrait producer encodes
-    /// it as the input of the `ExtensionSingleRel` that carries this node, so
-    /// this payload is exactly the part the node itself owns.
-    fn serialize_scan_sequence_binding(node: &dyn UserDefinedLogicalNode) -> Result<Vec<u8>> {
-        let binding = node
-            .as_any()
-            .downcast_ref::<ScanSequenceBinding>()
-            .expect("Failed to downcast to ScanSequenceBinding");
-
-        Ok(PbScanSequenceBinding {
-            scan_id: binding.scan_id(),
-            upper_seqs: binding
-                .upper_seqs()
-                .into_iter()
-                .flatten()
-                .map(|(&region_id, &seq)| PbRegionSeq { region_id, seq })
-                .collect(),
-            after_seqs: binding
-                .after_seqs()
-                .iter()
-                .map(|(&region_id, &seq)| PbRegionSeq { region_id, seq })
-                .collect(),
-        }
-        .encode_to_vec())
-    }
-
-    /// Rebuilds a [`ScanSequenceBinding`] from its node-local payload.
-    ///
-    /// The node comes back on a placeholder input and without its output schema:
-    /// the Substrait consumer of the surrounding `ExtensionSingleRel` re-attaches
-    /// the decoded child with `with_exprs_and_inputs`, which also restores the
-    /// schema, because a binding's schema is its child's schema. This is the
-    /// mechanism every single-input [`UserDefinedLogicalNode`] relies on; it does
-    /// not work for [`MergeScanLogicalPlan`], whose `inputs()` returns nothing.
-    fn deserialize_scan_sequence_binding(
-        name: &str,
-        bytes: &[u8],
-    ) -> Result<Arc<dyn UserDefinedLogicalNode>> {
-        let pb = PbScanSequenceBinding::decode(bytes).map_err(|e| {
-            DataFusionError::Substrait(format!(
-                "Failed to decode {}: {e}",
-                ScanSequenceBinding::name()
-            ))
-        })?;
-        let upper_seqs = if name == ScanSequenceBinding::RANGE_NAME {
-            Some(
-                pb.upper_seqs
-                    .into_iter()
-                    .map(|entry| (entry.region_id, entry.seq))
-                    .collect(),
-            )
-        } else {
-            if !pb.upper_seqs.is_empty() {
-                return Err(DataFusionError::Substrait(
-                    "Unexpected upper bounds on legacy binding".into(),
-                ));
-            }
-            None
-        };
-        let after_seqs = pb
-            .after_seqs
-            .into_iter()
-            .map(|PbRegionSeq { region_id, seq }| (region_id, seq))
-            .collect::<RegionSeqs>();
-
-        // A binding only wraps a `TableScan`, so the placeholder node is built
-        // over an empty placeholder scan and then handed the placeholder input
-        // the consumer replaces with the decoded child.
-        let placeholder_scan = TableScanBuilder::new(
-            UNNAMED_TABLE,
-            Arc::new(LogicalTableSource::new(Arc::new(Schema::empty()))),
-        )
-        .build()?;
-        let placeholder_input = LogicalPlan::EmptyRelation(EmptyRelation {
-            produce_one_row: false,
-            schema: Arc::new(DFSchema::empty()),
-        });
-
-        let mut binding = ScanSequenceBinding::new(pb.scan_id, after_seqs, placeholder_scan);
-        if let Some(upper) = upper_seqs {
-            binding = binding.with_upper_seqs(upper);
-        }
-        binding.with_exprs_and_inputs(vec![], vec![placeholder_input])
-    }
-}
 
 /// Async `MergeScan` payload decoding over DataFusion's default Substrait consumer.
 struct MergeScanSubstraitConsumer<'a> {
@@ -265,7 +91,7 @@ impl SubstraitConsumer for MergeScanSubstraitConsumer<'_> {
                 .await;
         };
         let catalog_list: Arc<dyn CatalogProviderList> = Arc::new(
-            catalog::table_source::dummy_catalog::DummyCatalogList::new_with_query_ctx(
+            catalog_api::table_source::dummy_catalog::DummyCatalogList::new_with_query_ctx(
                 manager.clone(),
                 query_ctx,
             ),
@@ -326,6 +152,15 @@ impl SubstraitConsumer for MergeScanSubstraitConsumer<'_> {
         let Some(detail) = rel.detail.as_ref() else {
             return self.inner.consume_extension_leaf(rel).await;
         };
+        if detail.type_url == MaterializedInput::NAME {
+            let batches = MaterializedInput::decode_batches(detail.value.as_ref())?;
+            let schema = batches
+                .first()
+                .map(|b| b.schema())
+                .unwrap_or_else(|| Arc::new(arrow_schema::Schema::empty()));
+            let schema = DFSchema::try_from(schema.as_ref().clone())?;
+            return Ok(MaterializedInput::new(Arc::new(schema), batches).into_logical_plan());
+        }
         if detail.type_url != MergeScanLogicalPlan::name() {
             return self.inner.consume_extension_leaf(rel).await;
         }
@@ -503,7 +338,8 @@ mod tests {
     use datafusion::optimizer::AnalyzerRule;
     use datafusion_expr::expr::{AggregateFunction, Cast, InSubquery, ScalarFunction, Sort};
     use datafusion_expr::{
-        AggregateUDF, Expr, LogicalPlanBuilder, LogicalTableSource, ScalarUDF, Subquery, col, lit,
+        AggregateUDF, Expr, LogicalPlanBuilder, LogicalTableSource, ScalarUDF, Subquery,
+        UserDefinedLogicalNode, col, lit,
     };
     use datatypes::arrow::datatypes::{
         DataType as ArrowDataType, Field, Schema, SchemaRef, TimeUnit,

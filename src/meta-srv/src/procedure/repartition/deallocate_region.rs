@@ -21,7 +21,7 @@ use common_meta::node_manager::NodeManagerRef;
 use common_meta::region_registry::LeaderRegionRegistryRef;
 use common_meta::rpc::router::RegionRoute;
 use common_procedure::{Context as ProcedureContext, Status};
-use common_telemetry::{info, warn};
+use common_telemetry::{debug, info};
 use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
 use store_api::storage::{RegionId, TableId};
@@ -82,6 +82,13 @@ impl State for DeallocateRegion {
                 &pending_deallocate_region_ids,
             )
         };
+
+        // A group removes the routes of its retiring sources when it exits staging; only a
+        // procedure persisted by an earlier version still finds them here.
+        if deallocating_regions.is_empty() {
+            ctx.update_deallocate_region_elapsed(timer.elapsed());
+            return Ok((Box::new(RepartitionEnd), Status::executing(false)));
+        }
 
         let table_ref = TableReference::full(
             &ctx.persistent_ctx.catalog_name,
@@ -156,7 +163,7 @@ impl DeallocateRegion {
             .filter_map(|region_id| match region_routes_map.get(region_id) {
                 Some(region_route) => Some(region_route.clone()),
                 None => {
-                    warn!(
+                    debug!(
                         "Region {} not found during deallocate regions for table {:?}",
                         region_id, table_id
                     );
@@ -186,7 +193,7 @@ mod tests {
 
     use common_meta::ddl::test_util::datanode_handler::RetryErrorDatanodeHandler;
     use common_meta::peer::Peer;
-    use common_meta::rpc::router::{Region, RegionRoute};
+    use common_meta::rpc::router::{Region, RegionOwnership, RegionRoute};
     use common_meta::test_util::MockDatanodeManager;
     use store_api::storage::{RegionId, TableId};
 
@@ -239,14 +246,17 @@ mod tests {
     #[test]
     fn test_generate_region_routes() {
         let table_id = 1024;
-        let region_routes = test_region_routes(table_id);
+        let mut region_routes = test_region_routes(table_id);
+        region_routes[1].ownership = Some(RegionOwnership {
+            owner_term: 6,
+            leader_start_term: 5,
+        });
         let pending_deallocate_region_ids = HashSet::from([RegionId::new(table_id, 1)]);
         let new_region_routes = DeallocateRegion::generate_region_routes(
             &region_routes,
             &pending_deallocate_region_ids,
         );
-        assert_eq!(new_region_routes.len(), 1);
-        assert_eq!(new_region_routes[0].region.id, RegionId::new(table_id, 2));
+        assert_eq!(new_region_routes, region_routes[1..]);
     }
 
     #[tokio::test]

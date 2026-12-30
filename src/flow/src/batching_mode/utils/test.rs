@@ -934,6 +934,7 @@ async fn test_validate_sink_table_schema_rejects_existing_sink_missing_flow_colu
         batch_opts: Arc::new(BatchingModeOptions::default()),
         flow_eval_interval: None,
         eval_schedule: None,
+        max_memory_bytes: None,
     })
     .unwrap();
 
@@ -1233,6 +1234,130 @@ async fn test_analyze_incremental_aggregate_plan_allows_alias_wrapped_scan() {
             IncrementalAggregateMergeOp::Sum
         );
     }
+}
+
+fn manual_scan(table_name: &str) -> LogicalPlan {
+    let provider = Arc::new(DfTableProviderAdapter::new(single_row_u32_table(
+        table_name,
+        vec!["ts", "number"],
+    )));
+    let table_source = Arc::new(DefaultTableSource::new(provider));
+    LogicalPlanBuilder::scan(
+        TableReference::full("catalog", "schema", table_name),
+        table_source,
+        None,
+    )
+    .unwrap()
+    .build()
+    .unwrap()
+}
+
+fn manual_sum_aggregate(input: LogicalPlan) -> LogicalPlan {
+    LogicalPlanBuilder::from(input)
+        .aggregate(
+            vec![datafusion_expr::col("ts")],
+            vec![
+                datafusion::functions_aggregate::expr_fn::sum(datafusion_expr::col("number"))
+                    .alias("number"),
+            ],
+        )
+        .unwrap()
+        .project(vec![
+            datafusion_expr::col("number"),
+            datafusion_expr::col("ts"),
+        ])
+        .unwrap()
+        .build()
+        .unwrap()
+}
+
+fn stacked_filters(input: LogicalPlan) -> LogicalPlan {
+    LogicalPlanBuilder::from(input)
+        .filter(datafusion_expr::col("number").gt(datafusion_expr::lit(10u32)))
+        .unwrap()
+        .filter(datafusion_expr::col("ts").gt_eq(datafusion_expr::lit(0u32)))
+        .unwrap()
+        .build()
+        .unwrap()
+}
+
+#[test]
+fn test_incremental_aggregate_plan_allows_stacked_filters_over_scan() {
+    let plan = manual_sum_aggregate(stacked_filters(manual_scan("stacked_filter_source")));
+    let plan_display = plan.display_indent().to_string();
+
+    extract_incremental_aggregate(&plan)
+        .unwrap_or_else(|err| panic!("{err}\n{plan_display}"))
+        .expect("stacked filters over one scan must stay an incremental aggregate input");
+
+    let analysis = analyze_incremental_aggregate_plan(&plan).unwrap().unwrap();
+    assert!(
+        analysis.unsupported_exprs.is_empty(),
+        "stacked filters should not disable the incremental rewrite: {:?}\n{plan_display}",
+        analysis.unsupported_exprs
+    );
+}
+
+#[test]
+fn test_incremental_aggregate_plan_rejects_stacked_filters_over_projection() {
+    let projected = LogicalPlanBuilder::from(manual_scan("stacked_filter_projection_source"))
+        .project(vec![
+            datafusion_expr::col("ts"),
+            datafusion_expr::col("number"),
+        ])
+        .unwrap()
+        .build()
+        .unwrap();
+    let plan = manual_sum_aggregate(stacked_filters(projected));
+    let plan_display = plan.display_indent().to_string();
+
+    let err = extract_incremental_aggregate(&plan).unwrap_err();
+    assert!(
+        err.contains("unsupported aggregate input plan shape"),
+        "{err}\n{plan_display}"
+    );
+    let analysis = analyze_incremental_aggregate_plan(&plan).unwrap().unwrap();
+    assert!(
+        analysis
+            .unsupported_exprs
+            .iter()
+            .any(|expr| expr.contains("unsupported aggregate input plan shape")),
+        "{:?}\n{plan_display}",
+        analysis.unsupported_exprs
+    );
+}
+
+#[test]
+fn test_incremental_aggregate_plan_allows_alias_between_stacked_filters() {
+    let aliased = LogicalPlanBuilder::from(manual_scan("alias_between_filters_source"))
+        .filter(datafusion_expr::col("number").gt(datafusion_expr::lit(10u32)))
+        .unwrap()
+        .alias("sub")
+        .unwrap()
+        .build()
+        .unwrap();
+    let outer = LogicalPlanBuilder::from(aliased)
+        .filter(datafusion_expr::col("ts").gt_eq(datafusion_expr::lit(0u32)))
+        .unwrap()
+        .build()
+        .unwrap();
+    let plan = manual_sum_aggregate(outer);
+    let plan_display = plan.display_indent().to_string();
+
+    assert!(
+        extract_incremental_aggregate(&plan)
+            .unwrap_or_else(|err| panic!("{err}\n{plan_display}"))
+            .is_some(),
+        "an alias between two filters must not hide the scan:\n{plan_display}"
+    );
+    let analysis = analyze_incremental_aggregate_plan(&plan).unwrap().unwrap();
+    assert!(
+        analysis.unsupported_exprs.is_empty(),
+        "an alias between two filters should stay supported: {:?}\n{plan_display}",
+        analysis.unsupported_exprs
+    );
+    assert_eq!(analysis.merge_columns.len(), 1);
+    assert_eq!(analysis.merge_columns[0].output_field_name, "number");
 }
 
 #[tokio::test]

@@ -19,6 +19,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -128,7 +129,7 @@ class ProviderConfigTest(unittest.TestCase):
             ):
                 with self.subTest(enabled=enabled, tag=tag):
                     output.write_text("")
-                    env = dict(os.environ, GREPTIMEDB_TAG=tag, GITHUB_OUTPUT=str(output))
+                    env = dict(os.environ, GREPTIMEDB_TAG=tag, GITHUB_OUTPUT=str(output), INCLUDE_TEMPO_T06="false")
                     env.update(zip(("greptimedb", "victoriatraces", "tempo"), enabled))
                     result = subprocess.run(["bash", "-c", command], env=env,
                                             capture_output=True, text=True, timeout=5)
@@ -158,9 +159,11 @@ class ProviderConfigTest(unittest.TestCase):
 
 
 
-class BenchmarkSetupTest(unittest.TestCase):
-    def run_setup(self, missing_tools="", docker_installed=True, docker_ready=True):
-        action = (SCRIPTS.parent / "actions/setup-benchmark/action.yml").read_text()
+class LinuxRunnerSetupTest(unittest.TestCase):
+    def run_setup(self, missing_tools="", docker_installed=True, docker_ready=True,
+                  tools="curl jq python3 rsync", architecture="x86_64",
+                  expected_arch="x86_64", docker_access=True, expect_success=True):
+        action = (SCRIPTS.parent / "actions/setup-linux-runner/action.yml").read_text()
         steps = re.findall(r"      run: \|\n((?:        .*\n|\n)+)", action)
         self.assertEqual(len(steps), 2)
         script = "\n".join(textwrap.dedent(step) for step in steps)
@@ -168,9 +171,9 @@ class BenchmarkSetupTest(unittest.TestCase):
         # changes availability, so the second pass must perform no mutations.
         prelude = r"""
 function . { ID=ubuntu; VERSION_CODENAME=noble; }
-uname() { echo x86_64; }
+uname() { echo "$TEST_ARCH"; }
 dpkg() { echo amd64; }
-curl() { echo fixture-key; }
+curl() { printf 'curl %s\n' "$*" >> "$CALLS"; echo fixture-key; }
 command() {
   if [[ "$1" == -v ]]; then
     if [[ "$2" == docker ]]; then [[ "$DOCKER_INSTALLED" == true ]]; return; fi
@@ -179,7 +182,7 @@ command() {
   fi
   builtin command "$@"
 }
-docker() { [[ "$DOCKER_READY" == true ]]; }
+docker() { [[ "$DOCKER_READY" == true && "$DOCKER_ACCESS" == true ]]; }
 sudo() {
   printf '%s\n' "$*" >> "$CALLS"
   if [[ "$*" == *' apt-get install '* ]]; then
@@ -196,10 +199,17 @@ sudo() {
             calls.touch()
             env = os.environ | {"CALLS": str(calls), "MISSING_TOOLS": missing_tools,
                                 "DOCKER_INSTALLED": str(docker_installed).lower(),
-                                "DOCKER_READY": str(docker_ready).lower()}
+                                "DOCKER_READY": str(docker_ready).lower(),
+                                "DOCKER_ACCESS": str(docker_access).lower(),
+                                "REQUIRED_TOOLS": tools, "TEST_ARCH": architecture,
+                                "EXPECTED_ARCH": expected_arch}
             result = subprocess.run(["bash", "-c", prelude + script +
                                      '\nprintf "SECOND PASS\\n" >> "$CALLS"\n' + script],
                                     env=env, capture_output=True, text=True)
+            if not expect_success:
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("SECOND PASS", calls.read_text())
+                return calls.read_text()
             self.assertEqual(result.returncode, 0, result.stderr)
             first, second = calls.read_text().split("SECOND PASS\n")
             self.assertEqual(second, "", "Second setup must reuse installed dependencies")
@@ -218,10 +228,31 @@ sudo() {
         calls = self.run_setup(docker_installed=False, docker_ready=False)
         self.assertIn("NEEDRESTART_MODE=l", calls)
         self.assertIn("docker-ce docker-ce-cli containerd.io docker-buildx-plugin", calls)
+        self.assertLess(calls.index("--no-install-recommends curl ca-certificates"),
+                        calls.index("curl -fsSL https://download.docker.com/linux/ubuntu/gpg"))
         self.assertIn("systemctl enable --now docker", calls)
 
     def test_existing_stopped_docker_is_started_without_installation(self):
         self.assertEqual(self.run_setup(docker_ready=False), "-n systemctl enable --now docker\n")
+
+    def test_release_tools_on_both_architectures(self):
+        for architecture in ("x86_64", "aarch64"):
+            with self.subTest(architecture=architecture):
+                calls = self.run_setup(missing_tools="make shasum", tools="make shasum",
+                                       architecture=architecture, expected_arch="")
+                self.assertEqual(calls.splitlines(), [
+                    "-n apt-get update",
+                    "-n env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l "
+                    "apt-get install -y --no-install-recommends make libdigest-sha-perl",
+                ])
+
+    def test_benchmark_rejects_arm_before_installing(self):
+        self.assertEqual(self.run_setup(missing_tools="jq", architecture="aarch64",
+                                        expect_success=False), "")
+
+    def test_inaccessible_docker_fails_even_after_starting_service(self):
+        calls = self.run_setup(docker_access=False, expect_success=False)
+        self.assertEqual(calls, "-n systemctl enable --now docker\n")
 
 
 class AwsProvisionTest(unittest.TestCase):
@@ -585,6 +616,123 @@ class BenchmarkImagePullTest(unittest.TestCase):
                          + [f'pull {images[1]}'] * 3)
         self.assertNotIn(f'pull {images[2]}', self.lines('docker'))
 
+    def workflow_step(self, workflow, name, **env):
+        text = (SCRIPTS.parent / "workflows" / (workflow + ".yml")).read_text()
+        step = text.split("- name: " + name + "\n", 1)[1]
+        command = re.split(r"^\s*-(?: name| uses):|^  \w+:$", step, maxsplit=1, flags=re.M)[0]
+        command = textwrap.dedent(re.split(r"run: \|-?\n", command, maxsplit=1)[1])
+        return subprocess.run(["bash", "-eo", "pipefail", "-c", command], cwd=self.root,
+                              env=self.env | env, capture_output=True, text=True, timeout=5)
+
+    def test_agent_measured_admission_pins_the_checked_runtime(self):
+        digest = "runtime@sha256:" + "a" * 64
+        sha = "b" * 40
+        output = self.root / "output"
+        self.env.update(RUNTIME_IMAGE="runtime:tag", O11YBENCH_REF=sha, GITHUB_OUTPUT=str(output),
+                        INSPECT=json.dumps([{"Config": {"Labels": {"org.opencontainers.image.revision": sha}},
+                                            "RepoDigests": [digest]}]))
+        self.tool("docker", """
+            echo "$*" >> "$PULL_TEST_ROOT/docker.log"
+            if [[ $1 == image ]]; then echo "$INSPECT"; exit 0; fi
+            [[ -z "${MISSING_FLAG:-}" || "$*" != *"$MISSING_FLAG"* ]]
+        """)
+        for profile, override, success in (
+            ("P", {}, True), ("M", {}, True), ("S", {}, False),
+            ("P", {"O11YBENCH_REF": "c" * 40}, False),
+            ("M", {"MISSING_FLAG": "--loki-http-port)"}, False),
+        ):
+            with self.subTest(profile=profile, override=override):
+                output.unlink(missing_ok=True)
+                result = self.workflow_step("agent-observability", "Check measured adapter support",
+                                            PROFILE=profile, **override)
+                self.assertEqual(result.returncode == 0, success, result.stderr)
+                self.assertEqual(output.exists(), success)
+                if success:
+                    self.assertEqual(output.read_text(), f"runtime_image={digest}\n")
+                    result = self.workflow_step("agent-observability", "Validate dataset admission in runtime",
+                                                PROFILE=profile, CHECKED_RUNTIME_IMAGE=digest)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(self.lines("docker")[-1], f"run --rm {digest} "
+                                     f"scripts/logbench_agent_observability_measured.py --preflight-profile {profile}")
+
+    def test_agent_comparison_preserves_original_output(self):
+        self.env.update(OWNER="test", ARTIFACT_ROOT=str(self.root), RESOLVED_RUNTIME_IMAGE="test-image")
+        for extra, missing in (("", ""), ("elasticsearch", ""), ("loki", ""), ("elasticsearch,loki", ""),
+                               ("elasticsearch,loki", "elasticsearch"), ("elasticsearch,loki", "loki")):
+            with self.subTest(extra=extra, missing=missing):
+                for name in ("elasticsearch", "loki"):
+                    summary = self.root / f"{name}-1/{name}-1/measured-summary.json"
+                    summary.parent.mkdir(parents=True, exist_ok=True)
+                    if name == missing:
+                        summary.unlink(missing_ok=True)
+                    else:
+                        summary.touch()
+                (self.root / "docker.log").unlink(missing_ok=True)
+                result = self.workflow_step("agent-observability", "Compare the original three targets and selected additional targets",
+                                            TARGETS="greptimedb,clickhouse,victorialogs," + extra)
+                self.assertEqual(0, result.returncode, result.stderr)
+                calls = self.lines("docker")
+                self.assertEqual(len(calls), 2 if extra else 1)
+                self.assertTrue(calls[0].endswith("--output /results/comparison.json"))
+                if extra:
+                    self.assertTrue(calls[1].endswith("--output /results/comparison-extended.json"))
+                for target in ("elasticsearch", "loki"):
+                    flag = f"--{target}-summary /results/{target}-1/{target}-1/measured-summary.json"
+                    self.assertNotIn(flag, calls[0])
+                    self.assertEqual(flag in calls[-1], target in extra and target != missing)
+
+    def test_tempo_t06_is_opt_in_and_requires_tempo(self):
+        self.env.update(greptimedb="true", victoriatraces="false", GREPTIMEDB_TAG="latest",
+                        GITHUB_OUTPUT=str(self.root / "output"), INCLUDE_TEMPO_T06="true")
+        for tempo, code in (("true", 0), ("false", 1)):
+            result = self.workflow_step("tracesbench", "Validate selected targets", tempo=tempo)
+            self.assertEqual(result.returncode, code, result.stderr)
+        for enabled in ("false", "true"):
+            self.tool("python3", 'echo "$*"')
+            result = self.workflow_step("tracesbench", "Tempo load, correctness and benchmark", INCLUDE_TEMPO_T06=enabled)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("--stage target --target tempo", result.stdout)
+            self.assertEqual("--include-tempo-t06" in result.stdout, enabled == "true")
+
+    def test_trace_archive_includes_only_replay_metadata(self):
+        run = self.root / "run"
+        files = ["corpora/main/manifest.json", "corpora/main/files.jsonl", "expected/main.json",
+                 "expected/main.execution.json", "runs/tempo/operations.jsonl", "s3/runs/greptimedb/run.json",
+                 "s3/report/inputs/corpora/main/manifest.json", "baseline/s3/runs/greptimedb/run.json",
+                 "metadata/runtime-image.json"]
+        for name in files + ["corpora/main/part-000", "scratch/sort", "s3/scratch/sort", "s3/corpora/main/part-000"]:
+            path = run / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(name)
+        metadata = shutil.copytree(run / "metadata", self.root / "tracesbench-metadata")
+        result = self.workflow_step("tracesbench", "Stage benchmark artifacts", RUN_ROOT=str(run),
+                                    METADATA_ROOT=str(metadata), DATASET="main", RUNNER_TEMP=str(self.root))
+        self.assertEqual(0, result.returncode, result.stderr)
+        archive = self.root / "tracesbench-artifacts"
+        self.assertEqual({str(p.relative_to(archive)): p.read_text() for p in archive.rglob("*") if p.is_file()},
+                         {("report/inputs/" + n if n.startswith(("corpora/", "expected/")) else n): n for n in files})
+
+    def test_general_logs_plan_before_provisioning(self):
+        text = (SCRIPTS.parent / "workflows/general-logs.yml").read_text()
+        self.assertIn("  workflow_dispatch:", text)
+        self.assertNotIn("pull_request:", text)
+        self.assertIn("options: [quick, smoke, standard, large]\n        default: smoke", text)
+        checkouts = [step for step in text.split("\n    - ") if "repository: GreptimeTeam/o11ybench" in step]
+        self.assertEqual(len(checkouts), 2)
+        for checkout in checkouts:
+            self.assertIn("token: ${{ secrets.GH_PERSONAL_ACCESS_TOKEN }}", checkout)
+            self.assertIn("persist-credentials: false", checkout)
+        self.assertLess(text.index("scripts/run_general_logs.py"), text.index("  provision:"))
+        self.assertLess(text.index("pull-benchmark-image.sh"), text.index("Load and check selected workloads"))
+        self.assertIn('cmp "$ARTIFACT_ROOT/results/report.json" "$ARTIFACT_ROOT/report.json"', text)
+        self.env.update(O11YBENCH_REF="main", GREPTIMEDB_TAG="latest", SYSTEM_DISK_GIB="auto",
+                        BENCHMARK_TIMEOUT_MINUTES="360", JANITOR_TTL_HOURS="8", GITHUB_OUTPUT=str(self.root / "output"))
+        for override in ({}, {"O11YBENCH_REF": "b" * 40}, {"O11YBENCH_REF": "unresolved"},
+                         {"BENCHMARK_TIMEOUT_MINUTES": "361"}, {"JANITOR_TTL_HOURS": "7"}):
+            with self.subTest(override=override):
+                result = self.workflow_step("general-logs", "Validate inputs and runner budgets", **override)
+                self.assertEqual(result.returncode == 0, not override or override == {"O11YBENCH_REF": "b" * 40})
+
     def test_workflows_pull_before_generation(self):
         workflows = SCRIPTS.parent / "workflows"
         agent = (workflows / "agent-observability.yml").read_text()
@@ -595,7 +743,7 @@ class BenchmarkImagePullTest(unittest.TestCase):
         for reference in ("RUNTIME_IMAGE", "RESOLVED_RUNTIME_IMAGE", "reference"):
             self.assertIn(f'pull-benchmark-image.sh "${reference}"', long_range)
         self.assertLess(long_range.index('pull-benchmark-image.sh "$reference"'),
-                        long_range.index('- name: Warm serial and concurrent benchmarks'))
+                        long_range.index('- name: Generate shared dataset and split target plans'))
         self.assertIn('pull-benchmark-image.sh "$reference"', agent)
         self.assertLess(agent.index('resolve_image runtime'), agent.index('- name: Generate dataset once'))
         self.assertIn('pull-benchmark-image.sh "$RUNTIME_IMAGE"', traces)

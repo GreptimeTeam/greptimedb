@@ -17,7 +17,7 @@ mod test_only;
 
 use std::collections::HashSet;
 use std::fmt::{Debug, Formatter};
-use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -55,6 +55,8 @@ pub struct SimpleBulkMemtable {
     dedup: bool,
     merge_mode: MergeMode,
     num_rows: AtomicUsize,
+    possibly_flushed: AtomicBool,
+    has_delete: AtomicBool,
     series: RwLock<Series>,
 }
 
@@ -85,6 +87,8 @@ impl SimpleBulkMemtable {
             dedup,
             merge_mode,
             num_rows: AtomicUsize::new(0),
+            possibly_flushed: AtomicBool::new(false),
+            has_delete: AtomicBool::new(false),
             series,
         }
     }
@@ -147,6 +151,18 @@ impl Debug for SimpleBulkMemtable {
 impl Memtable for SimpleBulkMemtable {
     fn id(&self) -> MemtableId {
         self.id
+    }
+
+    fn mark_possibly_flushed(&self) {
+        self.possibly_flushed.store(true, Ordering::Relaxed);
+    }
+
+    fn is_possibly_flushed(&self) -> bool {
+        self.possibly_flushed.load(Ordering::Relaxed)
+    }
+
+    fn mark_delete(&self) {
+        self.has_delete.store(true, Ordering::SeqCst);
     }
 
     fn write(&self, kvs: &KeyValues) -> error::Result<()> {
@@ -230,24 +246,11 @@ impl Memtable for SimpleBulkMemtable {
         let read_column_ids = read_column_ids_from_projection(&self.region_metadata, projection);
         let projection = Arc::new(self.build_projection(projection));
 
-        // Use the memtable's overall time range and max sequence for all ranges
+        let values = self.series.read().unwrap().read_to_values();
+        // Loaded after the snapshot: a delete in it was marked before its write.
+        let put_only = !self.has_delete.load(Ordering::SeqCst);
         let max_sequence = self.max_sequence.load(Ordering::Relaxed);
         let min_sequence = self.min_sequence.load(Ordering::Relaxed);
-        let time_range = {
-            let num_rows = self.num_rows.load(Ordering::Relaxed);
-            if num_rows > 0 {
-                let ts_type = self.region_metadata.time_index_type();
-                let max_timestamp =
-                    ts_type.create_timestamp(self.max_timestamp.load(Ordering::Relaxed));
-                let min_timestamp =
-                    ts_type.create_timestamp(self.min_timestamp.load(Ordering::Relaxed));
-                Some((min_timestamp, max_timestamp))
-            } else {
-                None
-            }
-        };
-
-        let values = self.series.read().unwrap().read_to_values();
         let batch_to_record_batch = Arc::new(BatchToRecordBatchContext::new(
             self.region_metadata.clone(),
             read_column_ids.clone(),
@@ -279,15 +282,18 @@ impl Memtable for SimpleBulkMemtable {
                 result.map(|batch| {
                     let num_rows = batch.num_rows();
                     let estimated_bytes = batch.memory_size();
+                    let batch_time_range = batch.first_timestamp().zip(batch.last_timestamp());
 
                     let range_stats = MemtableStats {
                         estimated_bytes,
-                        time_range,
+                        decoded_bytes: None,
+                        time_range: batch_time_range,
                         num_rows,
                         num_ranges: 1,
                         max_sequence,
                         min_sequence,
                         series_count: 1,
+                        put_only,
                     };
 
                     let builder = BatchRangeBuilder {
@@ -297,6 +303,7 @@ impl Memtable for SimpleBulkMemtable {
                     };
                     (
                         range_stats,
+                        batch_time_range,
                         Arc::new(MemtableRangeContext::new_with_batch_to_record_batch(
                             self.id,
                             Box::new(builder),
@@ -308,10 +315,29 @@ impl Memtable for SimpleBulkMemtable {
             })
             .collect::<error::Result<Vec<_>>>()?;
 
+        let has_fixed_rows = !self.dedup && sequence.is_none();
         let ranges = contexts
             .into_iter()
             .enumerate()
-            .map(|(idx, (range_stats, context))| (idx, MemtableRange::new(context, range_stats)))
+            .map(|(idx, (range_stats, batch_time_range, context))| {
+                let matches_region_partition = has_fixed_rows
+                    && predicate.region_partition_expr().is_some_and(|expr| {
+                        crate::memtable::region_partition_holds(
+                            expr,
+                            &self.region_metadata,
+                            batch_time_range,
+                            None,
+                        )
+                    });
+                let range = MemtableRange::new(context, range_stats)
+                    .with_has_fixed_rows(has_fixed_rows)
+                    .with_matches_region_partition(matches_region_partition);
+                let range = match batch_time_range {
+                    Some(tr) if tr.0 <= tr.1 => range.with_captured_time_range(tr),
+                    _ => range,
+                };
+                (idx, range)
+            })
             .collect();
 
         Ok(MemtableRanges { ranges })
@@ -322,6 +348,7 @@ impl Memtable for SimpleBulkMemtable {
     }
 
     fn freeze(&self) -> error::Result<()> {
+        self.alloc_tracker.done_allocating();
         self.series.write().unwrap().freeze(&self.region_metadata);
         Ok(())
     }
@@ -333,12 +360,14 @@ impl Memtable for SimpleBulkMemtable {
             // no rows ever written
             return MemtableStats {
                 estimated_bytes,
+                decoded_bytes: None,
                 time_range: None,
                 num_rows: 0,
                 num_ranges: 0,
                 max_sequence: 0,
                 min_sequence: 0,
                 series_count: 0,
+                put_only: false,
             };
         }
         let ts_type = self.region_metadata.time_index_type();
@@ -346,12 +375,14 @@ impl Memtable for SimpleBulkMemtable {
         let min_timestamp = ts_type.create_timestamp(self.min_timestamp.load(Ordering::Relaxed));
         MemtableStats {
             estimated_bytes,
+            decoded_bytes: None,
             time_range: Some((min_timestamp, max_timestamp)),
             num_rows,
             num_ranges: 1,
             max_sequence: self.max_sequence.load(Ordering::Relaxed),
             min_sequence: self.min_sequence.load(Ordering::Relaxed),
             series_count: 1,
+            put_only: !self.has_delete.load(Ordering::SeqCst),
         }
     }
 
@@ -502,6 +533,34 @@ mod tests {
             write_hint: None,
         };
         KeyValues::new(metadata, mutation).unwrap()
+    }
+
+    #[test]
+    fn test_freeze_releases_mutable_usage() {
+        use crate::flush::WriteBufferManager;
+
+        let manager = Arc::new(crate::flush::WriteBufferManagerImpl::new(1 << 30));
+        let memtable = SimpleBulkMemtable::new(
+            1,
+            new_test_metadata(),
+            Some(manager.clone()),
+            false,
+            MergeMode::LastRow,
+        );
+        let rows = [(1, 1.0, "a".to_string())];
+        memtable
+            .write(&build_key_values(memtable.schema(), 0, &rows, OpType::Put))
+            .unwrap();
+        let used = manager.memory_usage();
+        assert!(used > 0);
+        assert_eq!(used, manager.mutable_usage());
+
+        memtable.freeze().unwrap();
+        assert_eq!(0, manager.mutable_usage());
+        assert_eq!(used, manager.memory_usage());
+
+        drop(memtable);
+        assert_eq!(0, manager.memory_usage());
     }
 
     #[test]
@@ -960,5 +1019,76 @@ mod tests {
             }
         }
         assert_eq!(2, total_rows);
+    }
+
+    #[test]
+    fn test_ranges_uses_batch_time_bounds_and_respects_dedup() {
+        use partition::expr::col as partition_col;
+        use store_api::metadata::RegionMetadataBuilder;
+
+        let base_meta = new_test_memtable(false, MergeMode::LastRow)
+            .region_metadata
+            .clone();
+        let mut builder = RegionMetadataBuilder::from_existing((*base_meta).clone());
+        let part_expr = partition_col("ts")
+            .lt(Value::Timestamp(Timestamp::new_millisecond(100)))
+            .as_json_str()
+            .unwrap();
+        builder.partition_expr_json(Some(part_expr));
+        let partitioned_meta = Arc::new(builder.build().unwrap());
+
+        let append_mem =
+            SimpleBulkMemtable::new(1, partitioned_meta.clone(), None, false, MergeMode::LastRow);
+        append_mem
+            .write(&build_key_values(
+                &partitioned_meta,
+                0,
+                &[(10, 1.0, "a".to_string()), (200, 2.0, "b".to_string())],
+                OpType::Put,
+            ))
+            .unwrap();
+        // Simulate a concurrent writer that appended ts = 200 to `series` before
+        // `update_stats` widened the atomic min/max timestamps from [10, 10].
+        append_mem.min_timestamp.store(10, Ordering::Relaxed);
+        append_mem.max_timestamp.store(10, Ordering::Relaxed);
+
+        let predicate =
+            crate::read::scan_region::PredicateGroup::new(&partitioned_meta, &[]).unwrap();
+        let ranges = append_mem
+            .ranges(None, RangesOptions::default().with_predicate(predicate))
+            .unwrap();
+        let range = &ranges.ranges[&0];
+        assert!(range.has_fixed_rows());
+        assert_eq!(
+            range.captured_time_range(),
+            Some((
+                Timestamp::new_millisecond(10),
+                Timestamp::new_millisecond(200)
+            ))
+        );
+        assert!(!range.matches_region_partition());
+
+        // Under dedup = true, `has_fixed_rows` must stay false while `captured_time_range`
+        // still bounds the materialized batch.
+        let dedup_mem =
+            SimpleBulkMemtable::new(2, partitioned_meta.clone(), None, true, MergeMode::LastRow);
+        dedup_mem
+            .write(&build_key_values(
+                &partitioned_meta,
+                0,
+                &[(10, 1.0, "a".to_string()), (200, 2.0, "b".to_string())],
+                OpType::Put,
+            ))
+            .unwrap();
+        let dedup_ranges = dedup_mem.ranges(None, RangesOptions::default()).unwrap();
+        let dedup_range = &dedup_ranges.ranges[&0];
+        assert!(!dedup_range.has_fixed_rows());
+        assert_eq!(
+            dedup_range.captured_time_range(),
+            Some((
+                Timestamp::new_millisecond(10),
+                Timestamp::new_millisecond(200)
+            ))
+        );
     }
 }

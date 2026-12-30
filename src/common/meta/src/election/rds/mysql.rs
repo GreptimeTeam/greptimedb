@@ -16,17 +16,20 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use common_telemetry::{error, info, warn};
+use common_telemetry::{info, warn};
 use common_time::Timestamp;
 use snafu::{OptionExt, ResultExt, ensure};
-use sqlx::mysql::{MySqlArguments, MySqlRow};
+use sqlx::mysql::{MySqlArguments, MySqlDatabaseError, MySqlRow};
 use sqlx::pool::PoolConnection;
 use sqlx::query::Query;
-use sqlx::{AssertSqlSafe, MySql, MySqlPool, MySqlTransaction, Row};
+use sqlx::{AssertSqlSafe, Connection, MySql, MySqlConnection, MySqlPool, MySqlTransaction, Row};
 use tokio::sync::{Mutex, MutexGuard, broadcast};
-use tokio::time::MissedTickBehavior;
+use tokio::time::{Instant, MissedTickBehavior};
 
-use crate::election::rds::{LEASE_SEP, Lease, RdsLeaderKey, parse_value_and_expire_time};
+use crate::election::rds::{
+    LEASE_SEP, LeaderDeadline, Lease, RdsLeaderKey, late_lease_write_backoff,
+    parse_value_and_expire_time, watch_leader_deadline,
+};
 use crate::election::{
     Election, ElectionRef, LeaderChangeMessage, LeaderValue, MetasrvNodeInfo, listen_leader_change,
     send_leader_change_and_set_flags,
@@ -37,6 +40,7 @@ use crate::error::{
     MySqlExecutionSnafu, Result, SerializeToJsonSnafu, SqlExecutionTimeoutSnafu, UnexpectedSnafu,
 };
 use crate::key::{CANDIDATES_ROOT, ELECTION_KEY};
+use crate::util;
 
 /// Builds a [`Query`] from a dynamic SQL template.
 ///
@@ -81,7 +85,8 @@ struct ElectionSqlSet {
     // SQL to get all values with expire time with the given key prefix.
     //
     // Parameters:
-    // `$1`: key prefix like 'prefix%'
+    // `$1`: key prefix (inclusive)
+    // `$2`: prefix end key (exclusive)
     //
     // Returns:
     // column 0: value,
@@ -154,7 +159,7 @@ impl<'a> ElectionSqlFactory<'a> {
 
     fn get_value_with_lease_by_prefix_sql(&self) -> String {
         format!(
-            r#"SELECT v, DATE_FORMAT(NOW(4), '%Y-%m-%d %T.%f') FROM `{}` WHERE k LIKE ?"#,
+            r#"SELECT v, DATE_FORMAT(NOW(4), '%Y-%m-%d %T.%f') FROM `{}` WHERE k >= ? AND k < ?"#,
             self.table_name
         )
     }
@@ -268,13 +273,9 @@ impl ElectionMysqlClient {
         )
     }
 
-    fn check_version_sql(&self) -> String {
-        "SELECT @@version;".to_string()
-    }
-
-    async fn reset_client(&mut self) -> Result<()> {
+    /// Discards the cached connection. The next operation acquires a replacement.
+    fn reset_client(&mut self) {
         self.current = None;
-        self.maybe_init_client().await
     }
 
     async fn ensure_table_exists(&mut self) -> Result<()> {
@@ -288,66 +289,112 @@ impl ElectionMysqlClient {
         Ok(())
     }
 
-    async fn maybe_init_client(&mut self) -> Result<()> {
-        if self.current.is_none() {
-            let client = self.pool.acquire().await.context(AcquireMySqlClientSnafu)?;
-
-            self.current = Some(client);
-            let (query, sql) = if !self.wait_timeout.is_zero() {
-                let sql = "SET SESSION wait_timeout = ?, innodb_lock_wait_timeout = ?, max_execution_time = ?;";
-                (
-                    sqlx::query(sql)
-                        .bind(self.wait_timeout.as_secs())
-                        .bind(self.innode_lock_wait_timeout.as_secs())
-                        .bind(self.max_execution_time.as_millis() as u64),
-                    sql,
+    /// Takes the connection out of the cache until the caller finishes its operation.
+    async fn session(&mut self) -> Result<Session<'_>> {
+        let mut session = Session {
+            connection: self.current.take(),
+            cache: &mut self.current,
+            execution_timeout: self.execution_timeout,
+        };
+        if session.connection.is_none() {
+            let mut connection = self.pool.acquire().await.context(AcquireMySqlClientSnafu)?;
+            // The pool must not ping a possibly partial response on release, even if
+            // the caller cancels this future during session initialization.
+            connection.close_on_drop();
+            session.connection = Some(connection);
+            session
+                .init(
+                    self.wait_timeout,
+                    self.innode_lock_wait_timeout,
+                    self.max_execution_time,
                 )
-            } else {
-                let sql = "SET SESSION innodb_lock_wait_timeout = ?, max_execution_time = ?;";
-                (
-                    sqlx::query(sql)
-                        .bind(self.innode_lock_wait_timeout.as_secs())
-                        .bind(self.max_execution_time.as_millis() as u64),
-                    sql,
-                )
-            };
-            self.set_session_isolation_level().await?;
-            self.execute(query, sql).await?;
-            self.check_version(&self.check_version_sql()).await?;
+                .await?;
         }
-        Ok(())
+        Ok(session)
     }
 
-    /// Set session isolation level to serializable.
-    ///
-    /// # Panics
-    /// if `current` is `None`.
-    async fn set_session_isolation_level(&mut self) -> Result<()> {
-        let sql = "SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE";
-        let query = sqlx::query(sql);
+    async fn execute(&mut self, query: Query<'_, MySql, MySqlArguments>, sql: &str) -> Result<u64> {
+        let mut session = self.session().await?;
+        let result = session.execute(query, sql).await;
+        session.restore();
+        result
+    }
+
+    async fn query(
+        &mut self,
+        query: Query<'_, MySql, MySqlArguments>,
+        sql: &str,
+    ) -> Result<Vec<MySqlRow>> {
+        let mut session = self.session().await?;
+        let result = session.query(query, sql).await;
+        session.restore();
+        result
+    }
+}
+
+/// A checked-out election session. An unfinished transaction closes the connection
+/// (rolling back on the server); only a successful commit puts it back in the cache.
+struct Session<'a> {
+    connection: Option<PoolConnection<MySql>>,
+    cache: &'a mut Option<PoolConnection<MySql>>,
+    execution_timeout: Duration,
+}
+
+impl Session<'_> {
+    async fn locked_executor(&mut self, lock_sql: &str) -> Result<Executor<'_>> {
+        let conn = self.connection.as_deref_mut().context(UnexpectedSnafu {
+            err_msg: "Election session is no longer usable",
+        })?;
+        let transaction = timed_sql(self.execution_timeout, "BEGIN", conn.begin()).await?;
+        let mut executor = Executor::Txn(TransactionWithExecutionTimeout {
+            transaction,
+            execution_timeout: self.execution_timeout,
+        });
+        executor.query(template_query(lock_sql), lock_sql).await?;
+        Ok(executor)
+    }
+
+    fn restore(self) {
+        *self.cache = self.connection;
+    }
+
+    async fn init(
+        &mut self,
+        wait_timeout: Duration,
+        innodb_lock_wait_timeout: Duration,
+        max_execution_time: Duration,
+    ) -> Result<()> {
+        let (query, sql) = if !wait_timeout.is_zero() {
+            let sql = "SET SESSION wait_timeout = ?, innodb_lock_wait_timeout = ?, max_execution_time = ?;";
+            (
+                sqlx::query(sql)
+                    .bind(wait_timeout.as_secs())
+                    .bind(innodb_lock_wait_timeout.as_secs())
+                    .bind(max_execution_time.as_millis() as u64),
+                sql,
+            )
+        } else {
+            let sql = "SET SESSION innodb_lock_wait_timeout = ?, max_execution_time = ?;";
+            (
+                sqlx::query(sql)
+                    .bind(innodb_lock_wait_timeout.as_secs())
+                    .bind(max_execution_time.as_millis() as u64),
+                sql,
+            )
+        };
+        let isolation_sql = "SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE";
+        self.execute(sqlx::query(isolation_sql), isolation_sql)
+            .await?;
         self.execute(query, sql).await?;
-        Ok(())
+        self.check_version().await
     }
 
-    /// Check if the MySQL version is supported.
-    ///
-    /// # Panics
-    /// if `current` is `None`.
-    async fn check_version(&mut self, sql: &str) -> Result<()> {
-        // Check if the MySQL version is supported.
-        let query = template_query(sql);
-        // Safety: `maybe_init_client` ensures `current` is not `None`.
-        let client = self.current.as_mut().unwrap();
-        let row = tokio::time::timeout(self.execution_timeout, query.fetch_one(&mut **client))
+    async fn check_version(&mut self) -> Result<()> {
+        let sql = "SELECT @@version;";
+        match self
+            .run(sql, async |conn| sqlx::query(sql).fetch_one(conn).await)
             .await
-            .map_err(|_| {
-                SqlExecutionTimeoutSnafu {
-                    sql,
-                    duration: self.execution_timeout,
-                }
-                .build()
-            })?;
-        match row {
+        {
             Ok(row) => {
                 let version: String = row.try_get(0).context(DecodeSqlValueSnafu {})?;
                 if !version.starts_with("8.0") && !version.starts_with("5.7") {
@@ -357,71 +404,52 @@ impl ElectionMysqlClient {
                     );
                 }
             }
-            Err(e) => {
+            Err(e) if self.connection.is_some() => {
+                // A server that does not support this probe can still run the election.
                 warn!(e; "Failed to check MySQL version through sql: {}", sql);
             }
+            Err(e) => return Err(e),
         }
         Ok(())
     }
 
-    /// Returns the result of the query.
-    ///
-    /// # Panics
-    /// if `current` is `None`.
-    async fn execute(&mut self, query: Query<'_, MySql, MySqlArguments>, sql: &str) -> Result<u64> {
-        // Safety: `maybe_init_client` ensures `current` is not `None`.
-        let client = self.current.as_mut().unwrap();
-        let future = query.execute(&mut **client);
-        let rows_affected = tokio::time::timeout(self.execution_timeout, future)
-            .await
-            .map_err(|_| {
-                SqlExecutionTimeoutSnafu {
-                    sql,
-                    duration: self.execution_timeout,
-                }
-                .build()
-            })?
-            .context(MySqlExecutionSnafu { sql })?
-            .rows_affected();
-        Ok(rows_affected)
-    }
-
-    /// Returns the result of the query.
-    ///
-    /// # Panics
-    /// if `current` is `None`.
     async fn query(
         &mut self,
         query: Query<'_, MySql, MySqlArguments>,
         sql: &str,
     ) -> Result<Vec<MySqlRow>> {
-        // Safety: `maybe_init_client` ensures `current` is not `None`.
-        let client = self.current.as_mut().unwrap();
-        let future = query.fetch_all(&mut **client);
-        tokio::time::timeout(self.execution_timeout, future)
+        self.run(sql, async move |conn| query.fetch_all(conn).await)
             .await
-            .map_err(|_| {
-                SqlExecutionTimeoutSnafu {
-                    sql,
-                    duration: self.execution_timeout,
-                }
-                .build()
-            })?
-            .context(MySqlExecutionSnafu { sql })
     }
 
-    async fn transaction(&mut self) -> Result<TransactionWithExecutionTimeout<'_>> {
-        use sqlx::Acquire;
-        let client = self.current.as_mut().unwrap();
-        let transaction = client
-            .begin()
-            .await
-            .context(MySqlExecutionSnafu { sql: "BEGIN" })?;
+    async fn execute(&mut self, query: Query<'_, MySql, MySqlArguments>, sql: &str) -> Result<u64> {
+        let result = self
+            .run(sql, async move |conn| query.execute(conn).await)
+            .await?;
+        Ok(result.rows_affected())
+    }
 
-        Ok(TransactionWithExecutionTimeout {
-            transaction,
-            execution_timeout: self.execution_timeout,
-        })
+    async fn run<T>(
+        &mut self,
+        sql: &str,
+        operation: impl AsyncFnOnce(&mut MySqlConnection) -> sqlx::Result<T>,
+    ) -> Result<T> {
+        let conn = self.connection.as_deref_mut().context(UnexpectedSnafu {
+            err_msg: "Election session is no longer usable",
+        })?;
+        let result = timed_sql(self.execution_timeout, sql, operation(conn)).await;
+        match &result {
+            Err(crate::error::Error::SqlExecutionTimeout { .. }) => {
+                self.connection.take();
+            }
+            Err(crate::error::Error::MySqlExecution { error, .. })
+                if is_broken_connection(error) =>
+            {
+                self.connection.take();
+            }
+            _ => (),
+        }
+        result
     }
 }
 
@@ -484,11 +512,34 @@ impl TransactionWithExecutionTimeout<'_> {
     }
 }
 
+async fn timed_sql<T>(
+    duration: Duration,
+    sql: &str,
+    operation: impl Future<Output = sqlx::Result<T>>,
+) -> Result<T> {
+    tokio::time::timeout(duration, operation)
+        .await
+        .map_err(|_| SqlExecutionTimeoutSnafu { sql, duration }.build())?
+        .context(MySqlExecutionSnafu { sql })
+}
+
+fn is_broken_connection(err: &sqlx::Error) -> bool {
+    match err {
+        sqlx::Error::Io(_) | sqlx::Error::Tls(_) | sqlx::Error::Protocol(_) => true,
+        // ER_CLIENT_INTERACTION_TIMEOUT is an ERR packet followed by a disconnect.
+        sqlx::Error::Database(err) => err
+            .try_downcast_ref::<MySqlDatabaseError>()
+            .is_some_and(|err| err.number() == 4031),
+        _ => false,
+    }
+}
+
 /// MySQL implementation of Election.
 pub struct MySqlElection {
     leader_value: String,
     client: Mutex<ElectionMysqlClient>,
     is_leader: AtomicBool,
+    leader_deadline: LeaderDeadline,
     leader_infancy: AtomicBool,
     leader_watcher: broadcast::Sender<LeaderChangeMessage>,
     store_key_prefix: String,
@@ -507,13 +558,13 @@ impl MySqlElection {
         table_name: &str,
     ) -> Result<ElectionRef> {
         let sql_factory = ElectionSqlFactory::new(table_name);
-        client.maybe_init_client().await?;
         client.ensure_table_exists().await?;
         let tx = listen_leader_change(leader_value.clone());
         Ok(Arc::new(Self {
             leader_value,
             client: Mutex::new(client),
             is_leader: AtomicBool::new(false),
+            leader_deadline: LeaderDeadline::new(),
             leader_infancy: AtomicBool::new(false),
             leader_watcher: tx,
             store_key_prefix,
@@ -534,12 +585,6 @@ impl MySqlElection {
     fn candidate_key(&self) -> String {
         format!("{}{}", self.candidate_root(), self.leader_value)
     }
-
-    async fn maybe_init_client(&self) -> Result<()> {
-        let mut client = self.client.lock().await;
-        client.maybe_init_client().await?;
-        Ok(())
-    }
 }
 
 #[async_trait::async_trait]
@@ -547,7 +592,7 @@ impl Election for MySqlElection {
     type Leader = LeaderValue;
 
     fn is_leader(&self) -> bool {
-        self.is_leader.load(Ordering::Relaxed)
+        self.leader_deadline.holds(&self.is_leader)
     }
 
     fn in_leader_infancy(&self) -> bool {
@@ -557,7 +602,6 @@ impl Election for MySqlElection {
     }
 
     async fn register_candidate(&self, node_info: &MetasrvNodeInfo) -> Result<()> {
-        self.maybe_init_client().await?;
         let key = self.candidate_key();
         let node_info =
             serde_json::to_string(node_info).with_context(|_| SerializeToJsonSnafu {
@@ -625,7 +669,6 @@ impl Election for MySqlElection {
     }
 
     async fn all_candidates(&self) -> Result<Vec<MetasrvNodeInfo>> {
-        self.maybe_init_client().await?;
         let key_prefix = self.candidate_root();
         let client = self.client.lock().await;
         let mut executor = Executor::Default(client);
@@ -646,31 +689,27 @@ impl Election for MySqlElection {
     }
 
     async fn campaign(&self) -> Result<()> {
-        self.maybe_init_client().await?;
-        let mut keep_alive_interval = tokio::time::interval(self.meta_lease_ttl / 2);
-        keep_alive_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        loop {
-            self.do_campaign().await?;
-            keep_alive_interval.tick().await;
+        tokio::select! {
+            result = self.campaign_rounds() => result,
+            never = watch_leader_deadline(
+                &self.leader_deadline,
+                &self.is_leader,
+                || self.notify_step_down(),
+            ) => match never {},
         }
     }
 
     async fn reset_campaign(&self) {
         info!("Resetting campaign");
         if self.is_leader.load(Ordering::Relaxed) {
-            if let Err(err) = self.step_down_without_lock().await {
-                error!(err; "Failed to step down without lock");
-            }
+            self.notify_step_down();
             info!("Step down without lock successfully, due to reset campaign");
         }
-        if let Err(err) = self.client.lock().await.reset_client().await {
-            error!(err; "Failed to reset client");
-        }
+        self.client.lock().await.reset_client();
     }
 
     async fn leader(&self) -> Result<Self::Leader> {
-        self.maybe_init_client().await?;
-        if self.is_leader.load(Ordering::Relaxed) {
+        if self.is_leader() {
             Ok(self.leader_value.as_bytes().into())
         } else {
             let key = self.election_key();
@@ -679,6 +718,12 @@ impl Election for MySqlElection {
             let mut executor = Executor::Default(client);
             if let Some(lease) = self.get_value_with_lease(&key, &mut executor).await? {
                 ensure!(lease.expire_time > lease.current, ElectionNoLeaderSnafu);
+                // Our own lease outlives our local deadline; we cannot serve as the leader
+                // unless we were elected while reading it.
+                ensure!(
+                    lease.leader_value != self.leader_value || self.is_leader(),
+                    ElectionNoLeaderSnafu
+                );
                 Ok(lease.leader_value.as_bytes().into())
             } else {
                 ElectionNoLeaderSnafu.fail()
@@ -696,6 +741,15 @@ impl Election for MySqlElection {
 }
 
 impl MySqlElection {
+    async fn campaign_rounds(&self) -> Result<()> {
+        let mut keep_alive_interval = tokio::time::interval(self.meta_lease_ttl / 2);
+        keep_alive_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            self.do_campaign().await?;
+            keep_alive_interval.tick().await;
+        }
+    }
+
     /// Returns value, expire time and current time.
     async fn get_value_with_lease(
         &self,
@@ -733,13 +787,20 @@ impl MySqlElection {
     }
 
     /// Returns all values and expire time with the given key prefix. Also returns the current time.
+    ///
+    /// The prefix must be non-empty. Since UTF-8 contains no `0xff` bytes,
+    /// the end key is finite. Candidate roots include the `/`-terminated
+    /// [`CANDIDATES_ROOT`].
     async fn get_value_with_lease_by_prefix(
         &self,
         key_prefix: &str,
         executor: &mut Executor<'_>,
     ) -> Result<(Vec<(String, Timestamp)>, Timestamp)> {
-        let key_prefix = format!("{}%", key_prefix).as_bytes().to_vec();
-        let query = template_query(&self.sql_set.get_value_with_lease_by_prefix).bind(key_prefix);
+        let key_prefix = key_prefix.as_bytes();
+        let range_end = util::get_prefix_end_key(key_prefix);
+        let query = template_query(&self.sql_set.get_value_with_lease_by_prefix)
+            .bind(key_prefix)
+            .bind(range_end);
         let res = executor
             .query(query, &self.sql_set.get_value_with_lease_by_prefix)
             .await?;
@@ -835,65 +896,75 @@ impl MySqlElection {
                 .await?
         };
 
-        let is_leader = self.is_leader();
+        // Reads the flag, not `is_leader()`: a leader past its local deadline renews or
+        // steps down by the lease below.
+        let is_leader = self.is_leader.load(Ordering::Acquire);
         // If current leader value is the same as the leader value in the remote lease,
         // it means the current leader is still valid.
         let is_current_leader = lease
             .as_ref()
             .map(|lease| lease.leader_value == self.leader_value)
             .unwrap_or(false);
-        match (self.lease_check(&lease), is_leader, is_current_leader) {
+        let on_time = match (self.lease_check(&lease), is_leader, is_current_leader) {
             // If the leader lease is valid and I'm the leader, renew the lease.
             (Ok(_), true, true) => {
                 let mut client = self.client.lock().await;
-                let txn = client.transaction().await?;
-                let mut executor = Executor::Txn(txn);
-                let query = template_query(&self.sql_set.campaign);
-                executor.query(query, &self.sql_set.campaign).await?;
+                let mut session = client.session().await?;
+                let executor = session.locked_executor(&self.sql_set.campaign).await?;
                 // Safety: Checked if lease is not None above.
-                self.renew_lease(executor, lease.unwrap()).await?;
+                let on_time = self.renew_lease(executor, lease.unwrap()).await?;
+                session.restore();
+                on_time
             }
             // If the leader lease expires and I'm the leader, notify the leader watcher and step down.
             // Another instance should be elected as the leader in this case.
             (Err(err), true, _) => {
                 warn!(err; "Leader lease expired, step down...");
-                self.step_down_without_lock().await?;
+                self.notify_step_down();
+                true
             }
             (Ok(_), true, false) => {
                 warn!("Leader lease expired, step down...");
-                self.step_down_without_lock().await?;
+                self.notify_step_down();
+                true
             }
             // If the leader lease expires and I'm not the leader, elect myself.
             (Err(err), false, _) => {
                 warn!(err; "Leader lease expired, elect myself.");
                 let mut client = self.client.lock().await;
-                let txn = client.transaction().await?;
-                let mut executor = Executor::Txn(txn);
-                let query = template_query(&self.sql_set.campaign);
-                executor.query(query, &self.sql_set.campaign).await?;
-                self.elected(executor, lease).await?;
+                let mut session = client.session().await?;
+                let executor = session.locked_executor(&self.sql_set.campaign).await?;
+                let on_time = self.elected(executor, lease).await?;
+                session.restore();
+                on_time
             }
             // If the leader lease is valid and I'm the leader, but I don't think I'm the leader.
             // Just re-elect myself.
             (Ok(_), false, true) => {
                 warn!("I should be the leader, but I don't think so. Something went wrong.");
                 let mut client = self.client.lock().await;
-                let txn = client.transaction().await?;
-                let mut executor = Executor::Txn(txn);
-                let query = template_query(&self.sql_set.campaign);
-                executor.query(query, &self.sql_set.campaign).await?;
+                let mut session = client.session().await?;
+                let executor = session.locked_executor(&self.sql_set.campaign).await?;
                 // Safety: Checked if lease is not None above.
-                self.renew_lease(executor, lease.unwrap()).await?;
+                let on_time = self.renew_lease(executor, lease.unwrap()).await?;
+                session.restore();
+                on_time
             }
             // If the leader lease is valid and I'm not the leader, do nothing.
-            (Ok(_), false, false) => {}
+            (Ok(_), false, false) => true,
+        };
+        if !on_time {
+            // Stop renewing so another candidate can take over once our lease expires.
+            self.notify_step_down();
+            tokio::time::sleep(late_lease_write_backoff(self.meta_lease_ttl)).await;
         }
         Ok(())
     }
 
-    /// Renew the lease
-    async fn renew_lease(&self, mut executor: Executor<'_>, lease: Lease) -> Result<()> {
+    /// Renews the lease. Returns false if the write finished after its deadline.
+    async fn renew_lease(&self, mut executor: Executor<'_>, lease: Lease) -> Result<bool> {
         let key = self.election_key();
+        let sent_at = Instant::now();
         self.update_value_with_lease(
             &key,
             &lease.origin,
@@ -903,23 +974,12 @@ impl MySqlElection {
         )
         .await?;
         executor.commit().await?;
-
-        if !self.is_leader() {
-            let key = self.election_key();
-            let leader_key = RdsLeaderKey {
-                name: self.leader_value.clone().into_bytes(),
-                key: key.clone().into_bytes(),
-                ..Default::default()
-            };
-            send_leader_change_and_set_flags(
-                &self.is_leader,
-                &self.leader_infancy,
-                &self.leader_watcher,
-                LeaderChangeMessage::Elected(Arc::new(leader_key)),
-            );
-        }
-
-        Ok(())
+        Ok(self.leader_deadline.record_lease_write(
+            sent_at,
+            self.meta_lease_ttl.as_secs(),
+            &self.is_leader,
+            || self.notify_elected(),
+        ))
     }
 
     /// Performs a lease check during the election process.
@@ -941,8 +1001,9 @@ impl MySqlElection {
         Ok(lease.clone())
     }
 
-    /// Still consider itself as the leader locally but failed to acquire the lock. Step down without deleting the key.
-    async fn step_down_without_lock(&self) -> Result<()> {
+    /// Steps down without deleting the key, for a node that still considers itself the
+    /// leader but lost its lease or let it pass the local deadline.
+    fn notify_step_down(&self) {
         let key = self.election_key().into_bytes();
         let leader_key = RdsLeaderKey {
             name: self.leader_value.clone().into_bytes(),
@@ -955,28 +1016,24 @@ impl MySqlElection {
             &self.leader_watcher,
             LeaderChangeMessage::StepDown(Arc::new(leader_key)),
         );
-        Ok(())
     }
 
     /// Elected as leader. The leader should put the key and notify the leader watcher.
+    /// Returns false if the write finished after its deadline.
     /// Caution: Should only elected while holding the lock.
     async fn elected(
         &self,
         mut executor: Executor<'_>,
         expected_lease: Option<Lease>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let key = self.election_key();
-        let leader_key = RdsLeaderKey {
-            name: self.leader_value.clone().into_bytes(),
-            key: key.clone().into_bytes(),
-            ..Default::default()
-        };
         let remote_lease = self.get_value_with_lease(&key, &mut executor).await?;
         ensure!(
             expected_lease.map(|lease| lease.origin) == remote_lease.map(|lease| lease.origin),
             ElectionLeaderLeaseChangedSnafu
         );
         self.delete_value(&key, &mut executor).await?;
+        let sent_at = Instant::now();
         self.put_value_with_lease(
             &key,
             &self.leader_value,
@@ -985,13 +1042,37 @@ impl MySqlElection {
         )
         .await?;
         executor.commit().await?;
+        Ok(self.leader_deadline.record_lease_write(
+            sent_at,
+            self.meta_lease_ttl.as_secs(),
+            &self.is_leader,
+            || self.notify_elected(),
+        ))
+    }
 
+    fn notify_elected(&self) {
+        let leader_key = RdsLeaderKey {
+            name: self.leader_value.clone().into_bytes(),
+            key: self.election_key().into_bytes(),
+            ..Default::default()
+        };
         send_leader_change_and_set_flags(
             &self.is_leader,
             &self.leader_infancy,
             &self.leader_watcher,
             LeaderChangeMessage::Elected(Arc::new(leader_key)),
         );
+    }
+}
+
+#[cfg(test)]
+impl MySqlElection {
+    async fn elect_for_test(&self, expected_lease: Option<Lease>) -> Result<()> {
+        let mut client = self.client.lock().await;
+        let mut session = client.session().await?;
+        let executor = session.locked_executor(&self.sql_set.campaign).await?;
+        self.elected(executor, expected_lease).await?;
+        session.restore();
         Ok(())
     }
 }
@@ -1001,10 +1082,33 @@ mod tests {
     use std::{assert_matches, env};
 
     use common_telemetry::init_default_ut_logging;
-    use sqlx::MySqlPool;
+    use sqlx::mysql::MySqlPoolOptions;
 
     use super::*;
     use crate::{error, maybe_skip_mysql_integration_test};
+
+    const CONNECTION_ID: &str = "SELECT CAST(CONNECTION_ID() AS UNSIGNED)";
+    const SLOW_QUERY: &str = "SELECT SLEEP(3)";
+
+    async fn connection_id(client: &mut ElectionMysqlClient) -> u64 {
+        client
+            .query(sqlx::query(CONNECTION_ID), CONNECTION_ID)
+            .await
+            .unwrap()[0]
+            .get(0)
+    }
+
+    #[test]
+    fn test_is_broken_connection() {
+        assert!(is_broken_connection(&sqlx::Error::Protocol(
+            "invalid packet".to_string()
+        )));
+        assert!(is_broken_connection(&sqlx::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "eof"
+        ))));
+        assert!(!is_broken_connection(&sqlx::Error::RowNotFound));
+    }
 
     async fn create_mysql_client(
         table_name: Option<&str>,
@@ -1019,7 +1123,11 @@ mod tests {
             }
             .fail();
         }
-        let pool = MySqlPool::connect(&endpoint).await.unwrap();
+        let pool = MySqlPoolOptions::new()
+            .max_connections(1)
+            .connect(&endpoint)
+            .await
+            .unwrap();
         let mut client = ElectionMysqlClient::new(
             pool,
             execution_timeout,
@@ -1028,7 +1136,6 @@ mod tests {
             wait_timeout,
             table_name.unwrap_or("default_greptime_metakv-election"),
         );
-        client.maybe_init_client().await?;
         if table_name.is_some() {
             client.ensure_table_exists().await?;
         }
@@ -1060,11 +1167,27 @@ mod tests {
 
         {
             let mut a = client.lock().await;
-            let txn = a.transaction().await.unwrap();
-            let mut executor = Executor::Txn(txn);
-            let raw_query = format!("SELECT * FROM `{}` FOR UPDATE;", table_name);
-            let query = template_query(&raw_query);
-            let _ = executor.query(query, &raw_query).await.unwrap();
+            let id = connection_id(&mut a).await;
+            let lock_sql = format!("SELECT * FROM `{}` FOR UPDATE;", table_name);
+            let mut session = a.session().await.unwrap();
+            let executor = session.locked_executor(&lock_sql).await.unwrap();
+            executor.commit().await.unwrap();
+            session.restore();
+            assert_eq!(connection_id(&mut a).await, id);
+
+            // Kill the transaction after its last statement, so only COMMIT can fail.
+            let killer = MySqlPool::connect(&env::var("GT_MYSQL_ENDPOINTS").unwrap())
+                .await
+                .unwrap();
+            let kill_sql = format!("KILL CONNECTION {id}");
+            let err = {
+                let mut session = a.session().await.unwrap();
+                let executor = session.locked_executor(&lock_sql).await.unwrap();
+                template_query(&kill_sql).execute(&killer).await.unwrap();
+                executor.commit().await.unwrap_err()
+            };
+            assert_matches!(err, error::Error::MySqlExecution { sql, .. } if sql == "COMMIT");
+            assert_ne!(connection_id(&mut a).await, id);
         }
 
         let (tx, _) = broadcast::channel(100);
@@ -1072,6 +1195,7 @@ mod tests {
             leader_value: "test_leader".to_string(),
             client,
             is_leader: AtomicBool::new(false),
+            leader_deadline: LeaderDeadline::new(),
             leader_infancy: AtomicBool::new(true),
             leader_watcher: tx,
             store_key_prefix: uuid,
@@ -1120,6 +1244,13 @@ mod tests {
                 .unwrap();
         }
 
+        // The old `LIKE 'test_key%'` predicate also matched this key.
+        let res = mysql_election
+            .put_value_with_lease("test-key_0", &value, 10, &mut executor)
+            .await
+            .unwrap();
+        assert!(res);
+
         let key_prefix = "test_key".to_string();
         let (res, _) = mysql_election
             .get_value_with_lease_by_prefix(&key_prefix, &mut executor)
@@ -1167,6 +1298,7 @@ mod tests {
             leader_value,
             client,
             is_leader: AtomicBool::new(false),
+            leader_deadline: LeaderDeadline::new(),
             leader_infancy: AtomicBool::new(true),
             leader_watcher: tx,
             store_key_prefix,
@@ -1223,6 +1355,7 @@ mod tests {
             leader_value,
             client,
             is_leader: AtomicBool::new(false),
+            leader_deadline: LeaderDeadline::new(),
             leader_infancy: AtomicBool::new(true),
             leader_watcher: tx,
             store_key_prefix: uuid.clone(),
@@ -1260,20 +1393,6 @@ mod tests {
         drop_table(&mysql_election.client, table_name).await;
     }
 
-    async fn elected(
-        election: &MySqlElection,
-        table_name: &str,
-        expected_lease: Option<Lease>,
-    ) -> Result<()> {
-        let mut client = election.client.lock().await;
-        let txn = client.transaction().await.unwrap();
-        let mut executor = Executor::Txn(txn);
-        let raw_query = format!("SELECT * FROM `{}` FOR UPDATE;", table_name);
-        let query = template_query(&raw_query);
-        let _ = executor.query(query, &raw_query).await.unwrap();
-        election.elected(executor, expected_lease).await
-    }
-
     async fn get_lease(election: &MySqlElection) -> Option<Lease> {
         let client = election.client.lock().await;
         let mut executor = Executor::Default(client);
@@ -1302,6 +1421,7 @@ mod tests {
             leader_value: leader_value.clone(),
             client,
             is_leader: AtomicBool::new(false),
+            leader_deadline: LeaderDeadline::new(),
             leader_infancy: AtomicBool::new(true),
             leader_watcher: tx,
             store_key_prefix: uuid,
@@ -1311,10 +1431,12 @@ mod tests {
         };
 
         let incorrect_lease = Lease::default();
-        let err = elected(&leader_mysql_election, table_name, Some(incorrect_lease))
+        let err = leader_mysql_election
+            .elect_for_test(Some(incorrect_lease))
             .await
             .unwrap_err();
         assert_matches!(err, error::Error::ElectionLeaderLeaseChanged { .. });
+        assert!(!leader_mysql_election.is_leader());
         let lease = get_lease(&leader_mysql_election).await;
         assert!(lease.is_none());
         drop_table(&leader_mysql_election.client, table_name).await;
@@ -1339,6 +1461,7 @@ mod tests {
             leader_value: leader_value.clone(),
             client,
             is_leader: AtomicBool::new(false),
+            leader_deadline: LeaderDeadline::new(),
             leader_infancy: AtomicBool::new(true),
             leader_watcher: tx,
             store_key_prefix: uuid,
@@ -1347,34 +1470,27 @@ mod tests {
             sql_set: ElectionSqlFactory::new(table_name).build(),
         };
 
-        elected(&leader_mysql_election, table_name, None)
-            .await
-            .unwrap();
+        leader_mysql_election.elect_for_test(None).await.unwrap();
         let lease = get_lease(&leader_mysql_election).await.unwrap();
         assert_eq!(lease.leader_value, leader_value);
         assert!(lease.expire_time > lease.current);
         assert!(leader_mysql_election.is_leader());
         // Wait for mysql server close the inactive connection.
         tokio::time::sleep(Duration::from_millis(2100)).await;
-        // Should be failed.
-        leader_mysql_election
+        // The server closed the idle connection, so the failed query must
+        // discard it automatically.
+        let err = leader_mysql_election
             .client
             .lock()
             .await
             .query(sqlx::query("SELECT 1"), "SELECT 1")
             .await
             .unwrap_err();
-        // Reset the client.
-        leader_mysql_election
-            .client
-            .lock()
-            .await
-            .reset_client()
-            .await
-            .unwrap();
+        assert_matches!(err, error::Error::MySqlExecution { .. });
 
         // Should able to re-elected.
-        elected(&leader_mysql_election, table_name, Some(lease.clone()))
+        leader_mysql_election
+            .elect_for_test(Some(lease.clone()))
             .await
             .unwrap();
         let lease = get_lease(&leader_mysql_election).await.unwrap();
@@ -1403,6 +1519,7 @@ mod tests {
             leader_value: leader_value.clone(),
             client,
             is_leader: AtomicBool::new(false),
+            leader_deadline: LeaderDeadline::new(),
             leader_infancy: AtomicBool::new(true),
             leader_watcher: tx,
             store_key_prefix: uuid,
@@ -1411,9 +1528,7 @@ mod tests {
             sql_set: ElectionSqlFactory::new(table_name).build(),
         };
 
-        elected(&leader_mysql_election, table_name, None)
-            .await
-            .unwrap();
+        leader_mysql_election.elect_for_test(None).await.unwrap();
         let lease = get_lease(&leader_mysql_election).await.unwrap();
         assert_eq!(lease.leader_value, leader_value);
         assert!(lease.expire_time > lease.current);
@@ -1432,10 +1547,7 @@ mod tests {
             _ => panic!("Expected LeaderChangeMessage::Elected"),
         }
 
-        leader_mysql_election
-            .step_down_without_lock()
-            .await
-            .unwrap();
+        leader_mysql_election.notify_step_down();
         let lease = get_lease(&leader_mysql_election).await.unwrap();
         assert_eq!(lease.leader_value, leader_value);
         assert!(!leader_mysql_election.is_leader());
@@ -1453,7 +1565,8 @@ mod tests {
             _ => panic!("Expected LeaderChangeMessage::StepDown"),
         }
 
-        elected(&leader_mysql_election, table_name, Some(lease.clone()))
+        leader_mysql_election
+            .elect_for_test(Some(lease.clone()))
             .await
             .unwrap();
         let lease = get_lease(&leader_mysql_election).await.unwrap();
@@ -1496,6 +1609,7 @@ mod tests {
             leader_value: leader_value.clone(),
             client,
             is_leader: AtomicBool::new(false),
+            leader_deadline: LeaderDeadline::new(),
             leader_infancy: AtomicBool::new(true),
             leader_watcher: tx,
             store_key_prefix: uuid,
@@ -1683,6 +1797,7 @@ mod tests {
             leader_value,
             client,
             is_leader: AtomicBool::new(false),
+            leader_deadline: LeaderDeadline::new(),
             leader_infancy: AtomicBool::new(true),
             leader_watcher: tx,
             store_key_prefix: uuid,
@@ -1690,11 +1805,17 @@ mod tests {
             meta_lease_ttl,
             sql_set: ElectionSqlFactory::new(table_name).build(),
         };
-        leader_mysql_election
-            .is_leader
-            .store(true, Ordering::Relaxed);
-        leader_mysql_election.reset_campaign().await;
-        assert!(!leader_mysql_election.is_leader());
+        for is_leader in [true, false] {
+            leader_mysql_election
+                .is_leader
+                .store(is_leader, Ordering::Relaxed);
+            let id = connection_id(&mut *leader_mysql_election.client.lock().await).await;
+            leader_mysql_election.reset_campaign().await;
+            assert!(!leader_mysql_election.is_leader());
+            let mut client = leader_mysql_election.client.lock().await;
+            assert!(client.current.is_none());
+            assert_ne!(connection_id(&mut client).await, id);
+        }
         drop_table(&leader_mysql_election.client, table_name).await;
     }
 
@@ -1718,6 +1839,7 @@ mod tests {
             leader_value: "test_follower".to_string(),
             client: follower_client,
             is_leader: AtomicBool::new(false),
+            leader_deadline: LeaderDeadline::new(),
             leader_infancy: AtomicBool::new(true),
             leader_watcher: tx,
             store_key_prefix: uuid.clone(),
@@ -1735,6 +1857,7 @@ mod tests {
             leader_value: "test_leader".to_string(),
             client: leader_client,
             is_leader: AtomicBool::new(false),
+            leader_deadline: LeaderDeadline::new(),
             leader_infancy: AtomicBool::new(true),
             leader_watcher: tx,
             store_key_prefix: uuid,
@@ -1770,31 +1893,373 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_wait_timeout() {
+    async fn test_version_probe_reports_idle_disconnect() {
         maybe_skip_mysql_integration_test!();
-        common_telemetry::init_default_ut_logging();
         let execution_timeout = Duration::from_secs(10);
         let idle_session_timeout = Duration::from_secs(1);
 
         let client = create_mysql_client(None, execution_timeout, idle_session_timeout)
             .await
             .unwrap();
+        let mut client = client.into_inner();
+        let id = connection_id(&mut client).await;
+        let mut session = client.session().await.unwrap();
         tokio::time::sleep(Duration::from_millis(1100)).await;
-        // Wait for the idle session timeout.
-        let err = client
-            .lock()
+        let err = session.check_version().await.unwrap_err();
+        assert_matches!(err, error::Error::MySqlExecution { .. });
+        session.restore();
+        assert_ne!(connection_id(&mut client).await, id);
+    }
+
+    #[tokio::test]
+    async fn test_query_reconnects_after_client_deadline() {
+        maybe_skip_mysql_integration_test!();
+        let mut client = create_mysql_client(None, Duration::from_secs(10), Duration::ZERO)
             .await
-            .query(sqlx::query("SELECT 1"), "SELECT 1")
+            .unwrap()
+            .into_inner();
+        let id = connection_id(&mut client).await;
+        let invalid = "SELECT unknown_election_column";
+        assert_matches!(
+            client.query(sqlx::query(invalid), invalid).await,
+            Err(error::Error::MySqlExecution { .. })
+        );
+        assert_eq!(connection_id(&mut client).await, id);
+
+        // Only shorten the client's deadline, not MySQL's max_execution_time.
+        client.execution_timeout = Duration::from_millis(100);
+        let err = client
+            .query(sqlx::query(SLOW_QUERY), SLOW_QUERY)
             .await
             .unwrap_err();
-        assert_matches!(err, error::Error::MySqlExecution { .. });
-        // Reset the client and try again.
-        client.lock().await.reset_client().await.unwrap();
-        let _ = client
-            .lock()
+        assert_matches!(err, error::Error::SqlExecutionTimeout { .. });
+        client.execution_timeout = Duration::from_secs(10);
+        assert_ne!(connection_id(&mut client).await, id);
+    }
+
+    #[tokio::test]
+    async fn test_cancelled_execute_reconnects() {
+        maybe_skip_mysql_integration_test!();
+        let mut client = create_mysql_client(None, Duration::from_secs(10), Duration::ZERO)
             .await
-            .query(sqlx::query("SELECT 1"), "SELECT 1")
+            .unwrap()
+            .into_inner();
+        let id = connection_id(&mut client).await;
+        let execute = client.execute(sqlx::query(SLOW_QUERY), SLOW_QUERY);
+        tokio::time::timeout(Duration::from_millis(100), execute)
+            .await
+            .unwrap_err();
+        assert_ne!(connection_id(&mut client).await, id);
+    }
+
+    #[tokio::test]
+    async fn test_interrupted_transaction_reconnects_waiting_caller() {
+        maybe_skip_mysql_integration_test!();
+        let client = create_mysql_client(None, Duration::from_secs(10), Duration::ZERO)
             .await
             .unwrap();
+        for caller_cancels in [false, true] {
+            let mut guard = client.lock().await;
+            let id = connection_id(&mut guard).await;
+            if !caller_cancels {
+                guard.execution_timeout = Duration::from_millis(100);
+            }
+            let mut waiter = std::pin::pin!(client.lock());
+            assert!(futures::poll!(&mut waiter).is_pending());
+            let query = async {
+                let mut session = guard.session().await?;
+                let mut executor = session.locked_executor("SELECT 1").await?;
+                executor.query(sqlx::query(SLOW_QUERY), SLOW_QUERY).await?;
+                executor.commit().await?;
+                session.restore();
+                Ok::<_, error::Error>(())
+            };
+            if caller_cancels {
+                tokio::time::timeout(Duration::from_millis(100), query)
+                    .await
+                    .unwrap_err();
+            } else {
+                assert_matches!(query.await, Err(error::Error::SqlExecutionTimeout { .. }));
+            }
+            guard.execution_timeout = Duration::from_secs(10);
+            drop(guard);
+            let mut next = waiter.await;
+            assert_ne!(connection_id(&mut next).await, id);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_idle_disconnect_error_number() {
+        maybe_skip_mysql_integration_test!();
+        let pool = MySqlPool::connect(&env::var("GT_MYSQL_ENDPOINTS").unwrap())
+            .await
+            .unwrap();
+        // On an actual idle disconnect the transport can report EOF before the ERR packet.
+        let err = sqlx::raw_sql("SIGNAL SQLSTATE 'HY000' SET MYSQL_ERRNO = 4031")
+            .execute(&pool)
+            .await
+            .unwrap_err();
+        assert_matches!(&err, sqlx::Error::Database(_));
+        assert!(is_broken_connection(&err));
+    }
+
+    #[tokio::test]
+    async fn test_interrupted_session_setup_does_not_publish_connection() {
+        maybe_skip_mysql_integration_test!();
+        let pool = MySqlPoolOptions::new()
+            .max_connections(1)
+            .test_before_acquire(false)
+            .connect(&env::var("GT_MYSQL_ENDPOINTS").unwrap())
+            .await
+            .unwrap();
+        let mut client = ElectionMysqlClient::new(
+            pool.clone(),
+            Duration::from_secs(10),
+            Duration::ZERO,
+            Duration::from_secs(1),
+            Duration::from_secs(37),
+            "unused",
+        );
+        // Bypass the acquire ping so that the first SET observes the idle disconnect.
+        let mut conn = pool.acquire().await.unwrap();
+        sqlx::query("SET SESSION wait_timeout = 1")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        let stale_id: u64 = sqlx::query_scalar(CONNECTION_ID)
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        conn.return_to_pool().await;
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert_matches!(client.query(sqlx::query(CONNECTION_ID), CONNECTION_ID).await,
+            Err(error::Error::MySqlExecution { sql, .. }) if sql.starts_with("SET "));
+
+        let mut conn = pool.acquire().await.unwrap();
+        let id: u64 = sqlx::query_scalar(CONNECTION_ID)
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        assert_ne!(id, stale_id);
+        conn.return_to_pool().await;
+        // With an idle connection and no acquire ping, the first I/O is session setup.
+        {
+            let mut setup = std::pin::pin!(client.session());
+            assert!(futures::poll!(&mut setup).is_pending());
+        }
+        assert_ne!(connection_id(&mut client).await, id);
+        let sql = "SELECT CAST(@@session.wait_timeout AS UNSIGNED)";
+        let rows = client.query(sqlx::query(sql), sql).await.unwrap();
+        assert_eq!(rows[0].get::<u64, _>(0), 37);
+    }
+
+    #[tokio::test]
+    async fn test_leader_steps_down_at_local_deadline() {
+        maybe_skip_mysql_integration_test!();
+        let leader_value = "test_leader".to_string();
+        let table_name = "test_leader_local_deadline_greptime-metakv";
+        let meta_lease_ttl = Duration::from_secs(2);
+        let candidate_lease_ttl = Duration::from_secs(10);
+        let execution_timeout = Duration::from_secs(10);
+        let idle_session_timeout = Duration::ZERO;
+        let client = create_mysql_client(Some(table_name), execution_timeout, idle_session_timeout)
+            .await
+            .unwrap();
+        let (tx, mut rx) = broadcast::channel(100);
+        let election = MySqlElection {
+            leader_value: leader_value.clone(),
+            client,
+            is_leader: AtomicBool::new(false),
+            leader_deadline: LeaderDeadline::new(),
+            leader_infancy: AtomicBool::new(true),
+            leader_watcher: tx,
+            store_key_prefix: uuid::Uuid::new_v4().to_string(),
+            candidate_lease_ttl,
+            meta_lease_ttl,
+            sql_set: ElectionSqlFactory::new(table_name).build(),
+        };
+
+        election.elect_for_test(None).await.unwrap();
+        assert!(election.is_leader());
+        assert_matches!(rx.recv().await, Ok(LeaderChangeMessage::Elected(_)));
+
+        // A renewal moves the deadline past the one set at election.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        election.do_campaign().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(election.is_leader());
+        assert_matches!(rx.try_recv(), Err(broadcast::error::TryRecvError::Empty));
+
+        // No renewal: the node stops acting as the leader. Readers neither change the flag
+        // nor announce the step-down.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!election.is_leader());
+        assert!(election.is_leader.load(Ordering::Acquire));
+        assert_matches!(rx.try_recv(), Err(broadcast::error::TryRecvError::Empty));
+
+        // The next round finds the lease expired and steps down.
+        election.do_campaign().await.unwrap();
+        assert_matches!(rx.recv().await, Ok(LeaderChangeMessage::StepDown(_)));
+        assert!(!election.is_leader.load(Ordering::Acquire));
+
+        drop_table(&election.client, table_name).await;
+    }
+
+    async fn election_for_test(
+        table_name: &str,
+        leader_value: &str,
+        store_key_prefix: &str,
+        meta_lease_ttl: Duration,
+        sql_set: ElectionSqlSet,
+    ) -> MySqlElection {
+        let candidate_lease_ttl = Duration::from_secs(10);
+        let execution_timeout = Duration::from_secs(10);
+        let idle_session_timeout = Duration::ZERO;
+        let client = create_mysql_client(Some(table_name), execution_timeout, idle_session_timeout)
+            .await
+            .unwrap();
+        let (tx, _) = broadcast::channel(100);
+        MySqlElection {
+            leader_value: leader_value.to_string(),
+            client,
+            is_leader: AtomicBool::new(false),
+            leader_deadline: LeaderDeadline::new(),
+            leader_infancy: AtomicBool::new(true),
+            leader_watcher: tx,
+            store_key_prefix: store_key_prefix.to_string(),
+            candidate_lease_ttl,
+            meta_lease_ttl,
+            sql_set,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_leader_skips_own_lease_after_stepping_down() {
+        maybe_skip_mysql_integration_test!();
+        let table_name = "test_leader_own_lease_greptime-metakv";
+        let prefix = uuid::Uuid::new_v4().to_string();
+        let election = election_for_test(
+            table_name,
+            "a",
+            &prefix,
+            Duration::from_secs(10),
+            ElectionSqlFactory::new(table_name).build(),
+        )
+        .await;
+        election.elect_for_test(None).await.unwrap();
+        assert!(election.is_leader());
+
+        // The lease stays valid in the database after the local step-down.
+        election.notify_step_down();
+        assert!(matches!(
+            election.leader().await,
+            Err(error::Error::ElectionNoLeader { .. })
+        ));
+
+        drop_table(&election.client, table_name).await;
+    }
+
+    #[tokio::test]
+    async fn test_late_lease_write_hands_over_to_another_candidate() {
+        maybe_skip_mysql_integration_test!();
+        let table_name = "test_late_lease_write_greptime-metakv";
+        let prefix = uuid::Uuid::new_v4().to_string();
+        let meta_lease_ttl = Duration::from_secs(2);
+        let mut late_sql_set = ElectionSqlFactory::new(table_name).build();
+        // A's renewals finish 2.5s after they are sent, past their 1.9s deadline.
+        late_sql_set
+            .update_value_with_lease
+            .push_str(" AND SLEEP(2.5) = 0");
+        let a = election_for_test(table_name, "a", &prefix, meta_lease_ttl, late_sql_set).await;
+        let b = election_for_test(
+            table_name,
+            "b",
+            &prefix,
+            meta_lease_ttl,
+            ElectionSqlFactory::new(table_name).build(),
+        )
+        .await;
+        let mut a_changes = a.subscribe_leader_change();
+        let mut b_changes = b.subscribe_leader_change();
+        a.elect_for_test(None).await.unwrap();
+        assert_matches!(a_changes.recv().await, Ok(LeaderChangeMessage::Elected(_)));
+
+        let renewal = async {
+            let started = Instant::now();
+            a.do_campaign().await.unwrap();
+            started.elapsed()
+        };
+        let take_over = async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !b.is_leader.load(Ordering::Acquire) {
+                    // A round that read the lease before A's renewal committed fails with
+                    // `ElectionLeaderLeaseChanged`; the campaign retries it.
+                    let _ = b.do_campaign().await;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .expect("B is elected once A's lease expires");
+        };
+        let (a_round, ()) = tokio::join!(renewal, take_over);
+
+        assert_matches!(a_changes.try_recv(), Ok(LeaderChangeMessage::StepDown(_)));
+        assert!(a_round >= late_lease_write_backoff(meta_lease_ttl));
+        assert_matches!(b_changes.try_recv(), Ok(LeaderChangeMessage::Elected(_)));
+
+        drop_table(&b.client, table_name).await;
+    }
+
+    #[tokio::test]
+    async fn test_campaign_steps_down_while_a_round_is_blocked() {
+        maybe_skip_mysql_integration_test!();
+        let table_name = "test_blocked_round_greptime-metakv";
+        let prefix = uuid::Uuid::new_v4().to_string();
+        let meta_lease_ttl = Duration::from_secs(2);
+        let election = election_for_test(
+            table_name,
+            "a",
+            &prefix,
+            meta_lease_ttl,
+            ElectionSqlFactory::new(table_name).build(),
+        )
+        .await;
+        let mut changes = election.subscribe_leader_change();
+        let mut blocker = MySqlConnection::connect(&env::var("GT_MYSQL_ENDPOINTS").unwrap())
+            .await
+            .unwrap();
+        {
+            let campaign = election.campaign();
+            tokio::pin!(campaign);
+            tokio::select! {
+                result = &mut campaign => panic!("campaign ended: {result:?}"),
+                change = changes.recv() => {
+                    assert_matches!(change, Ok(LeaderChangeMessage::Elected(_)));
+                }
+            }
+            let elected_at = Instant::now();
+            // The campaign is not polled until the lock is held, so it blocks the next round.
+            sqlx::raw_sql(AssertSqlSafe(format!("LOCK TABLES `{table_name}` WRITE")))
+                .execute(&mut blocker)
+                .await
+                .unwrap();
+            tokio::select! {
+                result = &mut campaign => panic!("campaign ended: {result:?}"),
+                change = changes.recv() => {
+                    assert_matches!(change, Ok(LeaderChangeMessage::StepDown(_)));
+                }
+            }
+            assert!(elected_at.elapsed() < meta_lease_ttl);
+        }
+        sqlx::raw_sql("UNLOCK TABLES")
+            .execute(&mut blocker)
+            .await
+            .unwrap();
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "DROP TABLE IF EXISTS `{table_name}`"
+        )))
+        .execute(&mut blocker)
+        .await
+        .unwrap();
     }
 }

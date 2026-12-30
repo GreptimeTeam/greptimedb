@@ -27,7 +27,7 @@ use crate::cmd::datanode_overlay::{
     DatanodeOverlay, DatanodeProtectionPolicy, PreparedDatanodeOverlay,
 };
 use crate::env::bare::{Env, GreptimeDB, StoreConfig, WalConfig};
-use crate::protocol_interceptor::{self, POSTGRES, PROTOCOL_KEY};
+use crate::protocol_interceptor::{self, POSTGRES, POSTGRES_EXTENDED, PROTOCOL_KEY};
 use crate::util;
 
 const COMMENT_PREFIX: &str = "--";
@@ -720,6 +720,7 @@ async fn run_profile(profile: &CompatProfile, config: &ProfileRunConfig<'_>) -> 
         setup_mysql: None,
         enable_flat_format: false,
         enable_gc: false,
+        enable_native_promql: false,
     };
     let env = Env::new(
         sqlness_home.clone(),
@@ -1127,7 +1128,7 @@ async fn run_namespace_prelude(
     if query_ctx
         .context
         .get(PROTOCOL_KEY)
-        .is_some_and(|p| p == POSTGRES)
+        .is_some_and(|p| p == POSTGRES || p == POSTGRES_EXTENDED)
     {
         let set_search_path = format!("SET search_path TO '{namespace}'");
         db.compat_query(&set_search_path, query_ctx).await?;

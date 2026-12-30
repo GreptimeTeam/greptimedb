@@ -1,0 +1,1 @@
+../../../cases/distributed/optimizer/adaptive_parallel_scan.sql

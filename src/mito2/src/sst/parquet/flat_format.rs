@@ -37,7 +37,7 @@ use datatypes::arrow::array::{
     Array, ArrayRef, BinaryArray, DictionaryArray, UInt32Array, UInt64Array,
 };
 use datatypes::arrow::compute::kernels::take::take;
-use datatypes::arrow::datatypes::{DataType as ArrowDataType, Schema, SchemaRef};
+use datatypes::arrow::datatypes::{DataType as ArrowDataType, FieldRef, Fields, Schema, SchemaRef};
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::prelude::{ConcreteDataType, DataType};
 use datatypes::value::ValueRef;
@@ -49,6 +49,7 @@ use mito_codec::row_converter::{
     DensePrimaryKeyCodec, PrimaryKeyCodec, SparseOffsetsCache, build_primary_key_codec,
 };
 use parquet::file::metadata::RowGroupMetaData;
+use parquet::schema::types::SchemaDescriptor;
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::metadata::{RegionMetadata, RegionMetadataRef};
@@ -109,12 +110,19 @@ impl FlatWriteFormat {
             return Ok(batch.clone());
         };
 
-        let mut columns = batch.columns().to_vec();
-        let sequence_array = Arc::new(UInt64Array::from(vec![override_sequence; batch.num_rows()]));
-        columns[sequence_column_index(batch.num_columns())] = sequence_array;
-
-        RecordBatch::try_new(batch.schema(), columns).context(NewRecordBatchSnafu)
+        replace_sequence_column(batch, override_sequence)
     }
+}
+
+/// Replaces the sequence column of a flat SST batch with a uniform value.
+pub(crate) fn replace_sequence_column(
+    batch: &RecordBatch,
+    sequence: SequenceNumber,
+) -> Result<RecordBatch> {
+    let mut columns = batch.columns().to_vec();
+    columns[sequence_column_index(batch.num_columns())] =
+        Arc::new(UInt64Array::from_value(sequence, batch.num_rows()));
+    RecordBatch::try_new(batch.schema(), columns).context(NewRecordBatchSnafu)
 }
 
 /// Returns the position of the sequence column.
@@ -183,7 +191,11 @@ pub(crate) fn field_column_start(metadata: &RegionMetadata, num_columns: usize) 
 // sparse encoding).
 /// Helper for reading the flat SST format with projection.
 ///
-/// It only supports flat format that stores primary keys additionally.
+/// Physical Parquet projections describe stored columns and drive pruning and
+/// prefiltering. Converted projections describe batches returned by `convert_batch`.
+/// Sparse compaction can retain encoded-only tags; query reads may expand them.
+/// Neither layout is the final user projection. Compatibility aligns converted
+/// batches before merge; temporary predicate columns never change their layout.
 pub struct FlatReadFormat {
     /// Sequence number to override the sequence read from the SST.
     override_sequence: Option<SequenceNumber>,
@@ -193,6 +205,8 @@ pub struct FlatReadFormat {
     parquet_adapter: ParquetAdapter,
     /// Output schema to wrap binary `__primary_key` back to a dictionary; `None` disables wrapping.
     pk_dict_wrap_schema: Option<SchemaRef>,
+    /// Whether batches end with the time index and internal columns.
+    has_fixed_columns: bool,
 }
 
 impl FlatReadFormat {
@@ -239,7 +253,28 @@ impl FlatReadFormat {
             read_cols,
             parquet_adapter,
             pk_dict_wrap_schema: None,
+            has_fixed_columns: true,
         })
+    }
+
+    /// Stops reading the time index and internal columns, so batches hold only the
+    /// projected columns. Keeps them if the projection includes the time index or the
+    /// file uses the primary key format.
+    ///
+    /// Must be called before setting an override sequence or reading the primary key
+    /// as binary, which rewrite those columns.
+    pub(crate) fn skip_fixed_columns(&mut self) {
+        debug_assert!(self.override_sequence.is_none() && self.pk_dict_wrap_schema.is_none());
+        if let ParquetAdapter::Flat(p) = &mut self.parquet_adapter
+            && p.format_projection.drop_fixed_columns()
+        {
+            self.has_fixed_columns = false;
+        }
+    }
+
+    /// Returns whether batches end with the time index and internal columns.
+    pub(crate) fn has_fixed_columns(&self) -> bool {
+        self.has_fixed_columns
     }
 
     /// Sets the sequence number to override.
@@ -247,12 +282,17 @@ impl FlatReadFormat {
         self.override_sequence = sequence;
     }
 
+    /// Returns the sequence that replaces the sequence column of read batches.
+    pub(crate) fn override_sequence(&self) -> Option<SequenceNumber> {
+        self.override_sequence
+    }
+
     /// Enables wrapping binary `__primary_key` batches back to a dictionary in [`Self::convert_batch`].
     pub(crate) fn set_pk_as_binary(&mut self, output_schema: SchemaRef) {
         self.pk_dict_wrap_schema = Some(output_schema);
     }
 
-    /// Index of a column in the projected batch by its column id.
+    /// Index in the converted batch, never in a separately projected prefilter batch.
     pub fn projected_index_by_id(&self, column_id: ColumnId) -> Option<usize> {
         self.format_projection()
             .column_id_to_projected_index
@@ -304,6 +344,40 @@ impl FlatReadFormat {
         }
     }
 
+    /// Apply validated scan overrides to the full file schema, preserving unprojected siblings.
+    pub(crate) fn dictionary_read_schema(
+        &self,
+        file: &Schema,
+        output: &Schema,
+        parquet: &SchemaDescriptor,
+    ) -> Option<SchemaRef> {
+        let requested = self
+            .read_cols
+            .physical_field_overrides
+            .keys()
+            .filter_map(|id| {
+                let index = self.parquet_projected_index_by_id(*id)?;
+                let root = *self.parquet_read_columns().root_indices().get(index)?;
+                let stored = parquet
+                    .root_schema()
+                    .get_fields()
+                    .get(root)?
+                    .get_basic_info();
+                let field = output.fields().get(index)?;
+                if stored.name() != field.name()
+                    || (stored.has_id() && stored.id() as ColumnId != *id)
+                {
+                    return None;
+                }
+                Some(field)
+            });
+        let fields = dictionary_fields(file.fields(), requested)?;
+        Some(Arc::new(Schema::new_with_metadata(
+            fields,
+            file.metadata.clone(),
+        )))
+    }
+
     /// Gets the projected output schema expected by the scan.
     pub(crate) fn output_arrow_schema(&self) -> Result<SchemaRef> {
         let projection = self.parquet_read_columns().root_indices();
@@ -311,17 +385,23 @@ impl FlatReadFormat {
             .arrow_schema()
             .project(projection)
             .context(ComputeArrowSnafu)?;
-        let mut fields = schema.fields().iter().cloned().collect::<Vec<_>>();
-        for (column_id, target) in self.json_target_types().iter() {
-            let Some(index) = self.parquet_projected_index_by_id(*column_id) else {
-                continue;
-            };
-            let Some(field) = schema.fields().get(index) else {
-                continue;
-            };
-            let mut field = field.as_ref().clone();
-            field.set_data_type(ConcreteDataType::json2(target.clone()).as_arrow_type());
-            fields[index] = Arc::new(field);
+        let mut fields = schema.fields.to_vec();
+        for (&id, target) in self.json_target_types().iter() {
+            if !self.read_cols.physical_field_overrides.contains_key(&id)
+                && let Some(index) = self.parquet_projected_index_by_id(id)
+                && let Some(field) = fields.get_mut(index)
+            {
+                let field = Arc::make_mut(field);
+                field.set_data_type(target.output_type().as_arrow_type());
+                target.mark_projection(field);
+            }
+        }
+        for (&id, override_field) in self.read_cols.physical_field_overrides.iter() {
+            if let Some(index) = self.parquet_projected_index_by_id(id)
+                && let Some(field) = fields.get_mut(index)
+            {
+                Arc::make_mut(field).set_data_type(override_field.data_type().clone());
+            }
         }
         schema.fields = fields.into();
         Ok(Arc::new(schema))
@@ -1145,6 +1225,32 @@ impl FlatReadFormat {
     }
 }
 
+/// Preserve unprojected siblings while requesting dictionary output for a stored string leaf.
+fn dictionary_fields<'a>(
+    source: &Fields,
+    requested: impl Iterator<Item = &'a FieldRef>,
+) -> Option<Fields> {
+    let mut updated = None;
+    for target in requested {
+        let Some((index, field)) = source.find(target.name()) else {
+            continue;
+        };
+        let ty = match (field.data_type(), target.data_type()) {
+            (ty, dict @ ArrowDataType::Dictionary(_, _)) if ty.is_string() => dict.clone(),
+            (ArrowDataType::Struct(children), ArrowDataType::Struct(targets)) => {
+                let Some(children) = dictionary_fields(children, targets.iter()) else {
+                    continue;
+                };
+                ArrowDataType::Struct(children)
+            }
+            _ => continue,
+        };
+        let fields = updated.get_or_insert_with(|| source.to_vec());
+        Arc::make_mut(&mut fields[index]).set_data_type(ty);
+    }
+    updated.map(Fields::from)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -1355,7 +1461,14 @@ mod tests {
             column_id: col_id,
         });
 
-        let primary_key: Vec<u32> = (0..num_tags as u32).collect();
+        let mut primary_key: Vec<u32> = (0..num_tags as u32).collect();
+        if encoding == PrimaryKeyEncoding::Sparse {
+            let reserved = crate::test_util::sst_util::sst_region_metadata_with_encoding(encoding);
+            primary_key.splice(0..0, reserved.primary_key.into_iter().take(2));
+            for column in reserved.column_metadatas.into_iter().take(2) {
+                builder.push_column_metadata(column);
+            }
+        }
         builder.primary_key(primary_key);
         builder.primary_key_encoding(encoding);
         builder.build().unwrap()
@@ -1796,6 +1909,34 @@ mod tests {
         assert_eq!(values.value(0), b"alpha");
         assert_eq!(values.value(1), b"beta");
         assert_eq!(values.value(2), b"beta");
+    }
+
+    #[test]
+    fn dictionary_hint_preserves_unprojected_siblings()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let sibling = Arc::new(Field::new("extra", ArrowDataType::Binary, true));
+        let leaf = Field::new("kind", ArrowDataType::Utf8View, false);
+        let root = |children: Fields| {
+            Arc::new(Field::new("payload", ArrowDataType::Struct(children), true))
+        };
+        let source = Fields::from(vec![root(
+            vec![Arc::clone(&sibling), Arc::new(leaf.clone())].into(),
+        )]);
+        let ty = ArrowDataType::Dictionary(
+            Box::new(ArrowDataType::Int32),
+            Box::new(ArrowDataType::Utf8),
+        );
+        let requested = [root(vec![leaf.with_data_type(ty.clone())].into())];
+
+        let fields =
+            dictionary_fields(&source, requested.iter()).ok_or("missing dictionary hint")?;
+        let ArrowDataType::Struct(children) = fields[0].data_type() else {
+            return Err("expected a struct".into());
+        };
+        assert!(Arc::ptr_eq(&children[0], &sibling));
+        assert_eq!(children[1].data_type(), &ty);
+        assert!(!children[1].is_nullable());
+        Ok(())
     }
 
     #[test]

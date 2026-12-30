@@ -14,29 +14,60 @@
 
 //! Handling flush related requests.
 
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, Weak};
 
 use common_base::readable_size::ReadableSize;
 use common_telemetry::{debug, error, info};
+use snafu::ResultExt;
 use store_api::logstore::LogStore;
 use store_api::region_request::{RegionFlushReason, RegionFlushRequest};
 use store_api::storage::RegionId;
 
 use crate::config::{IndexBuildMode, MitoConfig};
-use crate::error::{RegionNotFoundSnafu, Result};
-use crate::flush::{FlushReason, RegionFlushTask};
-use crate::region::MitoRegionRef;
+use crate::error::{FlushRegionSnafu, RegionBusySnafu, RegionNotFoundSnafu, Result};
+use crate::flush::{FlushReason, MemtableSstWriter, RegionFlushTask};
 use crate::region::version::VersionRef;
+use crate::region::{Admission, MitoRegion, MitoRegionRef, RegionAction};
 use crate::request::{BuildIndexRequest, FlushFailed, FlushFinished, OnFailure, OptionOutputTx};
 use crate::sst::index::IndexBuildType;
+use crate::wal::WalRelease;
 use crate::worker::RegionWorkerLoop;
 
 #[derive(Debug, Default)]
 pub(crate) struct RegionWriteBufferPressure {
     pub(crate) stalled_region_ids: HashSet<RegionId>,
     pub(crate) rejected_region_ids: HashSet<RegionId>,
+}
+
+/// Staging regions of a node that have received writes.
+///
+/// Workers share it to bound the memtables that stay unflushed until staging ends.
+#[derive(Debug, Default)]
+pub(crate) struct StagingRegions {
+    regions: Mutex<HashMap<RegionId, Weak<MitoRegion>>>,
+}
+
+pub(crate) type StagingRegionsRef = Arc<StagingRegions>;
+
+impl StagingRegions {
+    /// Records `region` and returns the memtable usage of the regions still in staging and the
+    /// size of their writes in flight.
+    fn record_and_staging_usage(&self, region: &MitoRegionRef) -> usize {
+        let mut regions = self.regions.lock().unwrap();
+        regions.insert(region.region_id, Arc::downgrade(region));
+        let mut usage = 0;
+        regions.retain(|_, region| match region.upgrade() {
+            Some(region) if region.in_staging_session() => {
+                usage += region.region_stats.inflight_write_bytes();
+                usage += region_memtable_usage(&region.version());
+                true
+            }
+            _ => false,
+        });
+        usage
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -58,16 +89,33 @@ fn resolve_flush_reason(
 }
 
 impl<S: LogStore> RegionWorkerLoop<S> {
+    /// Pressure and periodic checks share the same state and drop fence.
+    fn can_start_background_flush(&self, region: &MitoRegion) -> bool {
+        !self.request_queue.has_drop(region.region_id)
+            && matches!(
+                region
+                    .state()
+                    .admission(region.region_id, RegionAction::BackgroundFlush),
+                Admission::Proceed
+            )
+    }
+
     /// On region flush job failed.
     pub(crate) async fn handle_flush_failed(&mut self, region_id: RegionId, request: FlushFailed) {
-        let mut pending_ddls = self.flush_scheduler.on_flush_failed(region_id, request.err);
+        let pending_ddls = self
+            .flush_scheduler
+            .on_flush_failed(region_id, request.err.clone());
+        for sender in request.senders {
+            sender.send(Err(request.err.clone()).context(FlushRegionSnafu { region_id }));
+        }
         if !pending_ddls.is_empty() {
             info!(
                 "Flush terminated for region {}, handling {} pending lifecycle DDL requests",
                 region_id,
                 pending_ddls.len()
             );
-            self.handle_ddl_requests(&mut pending_ddls).await;
+            Self::resume_ddls(pending_ddls);
+            self.dispatch_pending_region_requests(region_id).await;
         }
         // Maybe flush worker again.
         self.maybe_flush_worker();
@@ -99,8 +147,12 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         let mut pending_regions = vec![];
 
         for region in &regions {
-            if self.flush_scheduler.is_flush_requested(region.region_id) || !region.is_writable() {
-                // Already flushing or not writable.
+            if self.flush_scheduler.is_flush_requested(region.region_id)
+                || !self.can_start_background_flush(region)
+                || region.defers_background_flush()
+            {
+                // Already flushing, not writable, staging, whose rows must stay in the WAL, or
+                // awaiting its Leader lease, which it needs to commit a flush.
                 continue;
             }
 
@@ -182,15 +234,38 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             let Some(region) = self.regions.get_region(region_id) else {
                 continue;
             };
-            if !region.is_writable() {
+            if !region.is_staging() && !self.can_start_background_flush(&region) {
                 continue;
             }
 
             let status = region_write_buffer_status(
                 &region.version(),
                 self.config.default_region_write_buffer_size,
+                region.region_stats.inflight_write_bytes(),
                 self.stalled_requests.estimated_size(&region_id),
             );
+
+            if region.is_staging() {
+                // Staging regions don't flush, so waiting would not release their memory. Writes
+                // are rejected at twice the region limit or at half of the engine's flush limit,
+                // which reserves memory headroom for other regions.
+                let staging_usage = self.staging_regions.record_and_staging_usage(&region);
+                if status.should_reject
+                    || staging_usage >= self.write_buffer_manager.flush_limit() / 2
+                {
+                    pressure.rejected_region_ids.insert(region_id);
+                }
+                continue;
+            }
+
+            // A region that awaits its Leader lease cannot commit a flush yet, so it rejects the
+            // writes it would stall, from its write buffer on: only the lease would release them.
+            if region.state_control().awaits_leader_lease() {
+                if status.should_stall || status.should_reject {
+                    pressure.rejected_region_ids.insert(region_id);
+                }
+                continue;
+            }
 
             if status.should_flush && !self.flush_scheduler.is_flush_requested(region.region_id) {
                 let task = self.new_flush_task(
@@ -231,18 +306,19 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             reason,
             senders: Vec::new(),
             request_sender: self.sender.clone(),
-            access_layer: region.access_layer.clone(),
             listener: self.listener.clone(),
-            engine_config,
-            // The request-provided size (e.g. manual flush) takes precedence over the
-            // region option.
-            row_group_size: row_group_size.or(region.version().options.max_row_group_row_count),
-            cache_manager: self.cache_manager.clone(),
             manifest_ctx: region.manifest_ctx.clone(),
-            index_options: region.version().options.index_options.clone(),
-            flush_semaphore: self.flush_semaphore.clone(),
-            is_staging: region.is_staging(),
-            partition_expr: region.maybe_staging_partition_expr_str(),
+            sst_writer: MemtableSstWriter::new_flush(
+                region,
+                reason,
+                row_group_size,
+                engine_config,
+                self.cache_manager.clone(),
+                self.flush_semaphore.clone(),
+                self.series_index_cache.clone(),
+                Some(self.schema_metadata_manager.clone()),
+            )
+            .with_index_provider(self.plugins.get()),
             durability_barrier: self
                 .wal
                 .durability_barrier(region.region_id, &region.provider),
@@ -265,10 +341,12 @@ pub(crate) fn region_write_buffer_size(
     (size.as_bytes() > 0).then_some(size.as_bytes() as usize)
 }
 
-/// Returns the pressure state of a region's write buffer.
+/// Returns the pressure state of a region's write buffer. Writes in flight add to the pressure
+/// that stalls and rejects writes. They do not trigger a flush, which cannot release them yet.
 fn region_write_buffer_status(
     version: &VersionRef,
     default_region_write_buffer_size: ReadableSize,
+    inflight_size: usize,
     stalled_request_size: usize,
 ) -> RegionWriteBufferStatus {
     let Some(write_buffer_size) =
@@ -278,11 +356,12 @@ fn region_write_buffer_status(
     };
 
     let mutable_usage = version.memtables.mutable_usage();
-    let memory_usage = region_memtable_usage(version);
+    let memory_usage = mutable_usage + version.memtables.immutables_usage();
     region_write_buffer_status_from_usage(
         write_buffer_size,
         mutable_usage,
         memory_usage,
+        inflight_size,
         stalled_request_size,
     )
 }
@@ -291,15 +370,17 @@ fn region_write_buffer_status_from_usage(
     write_buffer_size: usize,
     mutable_usage: usize,
     memory_usage: usize,
+    inflight_size: usize,
     stalled_request_size: usize,
 ) -> RegionWriteBufferStatus {
     let mutable_limit = std::cmp::max(1, write_buffer_size / 2);
-    let should_stall = memory_usage >= write_buffer_size;
+    let admitted_usage = memory_usage.saturating_add(inflight_size);
+    let should_stall = admitted_usage >= write_buffer_size;
     let reject_limit = write_buffer_size.saturating_mul(2);
-    let should_reject = memory_usage.saturating_add(stalled_request_size) >= reject_limit;
+    let should_reject = admitted_usage.saturating_add(stalled_request_size) >= reject_limit;
 
     RegionWriteBufferStatus {
-        should_flush: mutable_usage >= mutable_limit || should_stall,
+        should_flush: mutable_usage >= mutable_limit || memory_usage >= write_buffer_size,
         should_stall,
         should_reject,
     }
@@ -313,7 +394,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         request: RegionFlushRequest,
         sender: OptionOutputTx,
     ) {
-        let region = match self.regions.flushable_region(region_id) {
+        let region = match self.get_region_for_action(region_id, RegionAction::Flush) {
             Ok(region) => region,
             Err(e) => {
                 sender.send(Err(e));
@@ -321,10 +402,38 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             }
         };
 
-        // `update_topic_latest_entry_id` updates `topic_latest_entry_id` when memtables are empty.
-        // But the flush is skipped if memtables are empty. Thus should update the `topic_latest_entry_id`
-        // when handling flush request instead of in `schedule_flush` or `flush_finished`.
+        if request.reason == Some(RegionFlushReason::Repartition)
+            && let Err(e) = region.version().ensure_no_pending_tails()
+        {
+            sender.send(Err(e));
+            return;
+        }
+
+        // Even an empty flush advances the WAL watermark before skipping task creation.
         self.update_topic_latest_entry_id(&region);
+        if region.version().memtables.is_empty() {
+            sender.send(Ok(0));
+            return;
+        }
+
+        // A staging region must keep its WAL until staging ends, and a region that awaits its
+        // Leader lease cannot commit a flush before it is downgraded, so they flush nothing.
+        if region.is_staging() || region.state_control().is_commit_blocked_by_lease_wait() {
+            sender.send(match request.reason {
+                // These only ask to advance the flushed position, which can wait.
+                Some(RegionFlushReason::RegionMigration | RegionFlushReason::RemoteWalPrune) => {
+                    Ok(0)
+                }
+                _ => RegionBusySnafu { region_id }.fail(),
+            });
+            return;
+        }
+
+        if request.reason == Some(RegionFlushReason::Downgrading) && !region.downgrade_needs_flush()
+        {
+            sender.send(Ok(0));
+            return;
+        }
 
         let reason = resolve_flush_reason(request.reason, region.is_downgrading());
         let mut task =
@@ -338,17 +447,54 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         }
     }
 
+    /// Flushes locally writable candidates selected by the WAL.
+    pub(crate) fn flush_for_wal_pressure(&mut self, candidates: &[RegionId]) -> Result<()> {
+        let node_id = self.file_ref_manager.node_id();
+        for &region_id in candidates.iter() {
+            let Some(region) = self.regions.get_region(region_id) else {
+                continue;
+            };
+            let version = region.version();
+            // A flush cannot move the WAL release of a region past one of this node's tails.
+            let release_capped = version.pending_tails.iter().any(|tail| {
+                Some(tail.node_id) == node_id && tail.after <= version.flushed_entry_id
+            });
+            if !self.can_start_background_flush(&region)
+                || region.defers_background_flush()
+                || self.flush_scheduler.is_flush_requested(region_id)
+                || region_memtable_usage(&version) == 0
+                || release_capped
+            {
+                continue;
+            }
+            let task =
+                self.new_flush_task(&region, FlushReason::WalPressure, None, self.config.clone());
+            self.flush_scheduler
+                .schedule_flush(region_id, &region.version_control, task)?;
+        }
+        Ok(())
+    }
+
     /// Flushes regions periodically.
     pub(crate) fn flush_periodically(&mut self) -> Result<()> {
         let regions = self.regions.list_regions();
         let now = self.time_provider.current_time_millis();
 
         for region in &regions {
-            if self.flush_scheduler.is_flush_requested(region.region_id) || !region.is_writable() {
+            if self.flush_scheduler.is_flush_requested(region.region_id)
+                || (!region.is_staging() && !self.can_start_background_flush(region))
+            {
                 // Already flushing or not writable.
                 continue;
             }
             self.update_topic_latest_entry_id(region);
+            // A staging region, whose rows must stay in the WAL until staging ends, or a region
+            // that awaits its Leader lease, which it needs to commit a flush, pins its topic's
+            // prune point while it has rows in the WAL: the update above only keeps the id fresh
+            // while a replay of the region needs no WAL entry.
+            if region.defers_background_flush() {
+                continue;
+            }
 
             let auto_flush_interval = region
                 .version()
@@ -398,24 +544,27 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             }
         };
 
-        if request.is_staging {
-            // Skip the region metadata update.
-            info!(
-                "Skipping region metadata update for region {} in staging mode",
-                region_id
-            );
-            region.version_control.apply_edit(
-                None,
-                &request.memtables_to_remove,
-                region.file_purger.clone(),
-            );
-        } else {
-            region.version_control.apply_edit(
-                Some(request.edit.clone()),
-                &request.memtables_to_remove,
-                region.file_purger.clone(),
-            );
+        self.apply_published_edit(&region, request.edit.clone(), &request.memtables_to_remove)
+            .await;
+        if let Some(cache) = &self.series_index_cache {
+            // Only now may the rows admit a skip: the edit above made the index visible.
+            for delta in &request.deltas {
+                cache.commit_written(delta);
+            }
         }
+
+        // The flush has committed its manifest. Count its data files, before
+        // WAL cleanup (which can fail after the commit).
+        let ingested_parquet_bytes = request
+            .edit
+            .files_to_add
+            .iter()
+            .map(|file| file.file_size)
+            .sum();
+        region
+            .region_stats
+            .ingested_parquet_bytes
+            .fetch_add(ingested_parquet_bytes, Ordering::Relaxed);
 
         region.update_flush_millis();
         // Update topic latest entry id as soon as possible after flush to make sure the prunable entry id is updated timely,
@@ -423,51 +572,60 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         self.update_topic_latest_entry_id(&region);
 
         // Delete wal.
+        let release = WalRelease::keeping_tails(
+            &region.version().pending_tails,
+            self.file_ref_manager.node_id(),
+            request.flushed_entry_id,
+        );
         info!(
             "Region {} flush finished, tries to bump wal to {}",
-            region_id, request.flushed_entry_id
+            region_id,
+            release.upto()
         );
         if let Err(e) = self
             .wal
-            .obsolete(region_id, request.flushed_entry_id, &region.provider)
+            .obsolete(region_id, release, &region.provider)
             .await
         {
-            error!(e; "Failed to write wal, region: {}", region_id);
-            request.on_failure(e);
+            let err = Arc::new(e);
+            error!(err; "Failed to write wal, region: {}", region_id);
+            request.on_shared_failure(err.clone());
+            // The flush scheduler still tracks the flush, so release it as a failed flush does.
+            self.handle_flush_failed(
+                region_id,
+                FlushFailed {
+                    origin: region.manifest_ctx.clone(),
+                    err,
+                    senders: Vec::new(),
+                },
+            )
+            .await;
             return;
         }
 
         let flush_on_close = request.flush_reason == FlushReason::Closing;
 
-        let mut index_build_file_metas = std::mem::take(&mut request.edit.files_to_add);
-        if self.config.index.build_mode == IndexBuildMode::Sync {
-            // Sync flush builds indexes while writing SSTs, except for encoded bulk parts,
-            // which are uploaded as-is. Build the missing indexes for those files here.
-            let version = region.version();
-            index_build_file_metas.retain(|meta| {
-                request.unindexed_files.contains(&meta.file_id)
-                    && !meta.is_index_consistent_with_region(
-                        &version.metadata.column_metadatas,
-                        &version.options.index_options,
-                    )
-            });
-        }
-
-        if !index_build_file_metas.is_empty() {
-            self.handle_rebuild_index(
-                BuildIndexRequest {
-                    region_id,
-                    build_type: IndexBuildType::Flush,
-                    file_metas: index_build_file_metas,
-                    result_senders: Vec::new(),
-                },
-                OptionOutputTx::new(None),
-            )
-            .await;
+        // Asynchronous built-in indexing must preserve sidecars produced by the writer.
+        if self.config.index.build_mode == IndexBuildMode::Async {
+            let mut files = std::mem::take(&mut request.edit.files_to_add);
+            files
+                .retain(|file| crate::worker::handle_rebuild_index::needs_background_indexes(file));
+            if !files.is_empty() {
+                self.handle_rebuild_index(
+                    BuildIndexRequest {
+                        region_id,
+                        build_type: IndexBuildType::Flush,
+                        file_metas: files,
+                        result_senders: Vec::new(),
+                    },
+                    OptionOutputTx::new(None),
+                )
+                .await;
+            }
         }
 
         if flush_on_close {
-            self.remove_region(region_id).await;
+            self.close_region(region_id).await;
             info!("Region {} closed after flush", region_id);
             request.on_success();
             self.listener.on_flush_success(region_id);
@@ -477,11 +635,13 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // Notifies waiters and observes the flush timer.
         request.on_success();
         // Handle pending requests for the region.
-        if let Some((mut ddl_requests, mut write_requests, mut bulk_writes)) =
+        if let Some((ddl_requests, mut write_requests, mut bulk_writes)) =
             self.flush_scheduler.on_flush_success(region_id)
         {
             // Perform DDLs first because they require empty memtables.
-            self.handle_ddl_requests(&mut ddl_requests).await;
+            // Return completed prerequisites to the worker queue in their original positions.
+            Self::resume_ddls(ddl_requests);
+            self.dispatch_pending_region_requests(region_id).await;
             if self.flush_scheduler.is_flush_requested(region_id) {
                 // The DDL may schedule another flush, e.g. a close-time flush after writes
                 // arrived in the mutable memtable during the previous flush. Keep pending
@@ -519,10 +679,21 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         self.listener.on_flush_success(region_id);
     }
 
-    /// Updates the latest entry id since flush of the region.
+    /// Updates the latest entry id since flush of the region, unless a replay needs its WAL entries.
     /// **This is only used for remote WAL pruning.**
     pub(crate) fn update_topic_latest_entry_id(&mut self, region: &MitoRegionRef) {
-        if region.provider.is_remote_wal() && region.version().memtables.is_empty() {
+        let can_advance = || {
+            // Rows written without the WAL don't advance the last entry id, so they hold back no
+            // entry. The flushed entry id can exceed it after a follower installed a newer manifest.
+            let current = region.version_control.current();
+            current.version.memtables.is_empty()
+                || current.last_entry_id <= current.version.flushed_entry_id
+        };
+        // The WAL's latest entry may be a write in flight, which the last entry id doesn't cover.
+        if region.provider.is_remote_wal()
+            && region.region_stats.inflight_write_bytes() == 0
+            && can_advance()
+        {
             let latest_offset = self
                 .wal
                 .store()
@@ -581,7 +752,7 @@ mod tests {
     fn test_region_write_buffer_status_boundaries() {
         assert_eq!(
             RegionWriteBufferStatus::default(),
-            region_write_buffer_status_from_usage(100, 49, 99, 0)
+            region_write_buffer_status_from_usage(100, 49, 99, 0, 0)
         );
         assert_eq!(
             RegionWriteBufferStatus {
@@ -589,7 +760,7 @@ mod tests {
                 should_stall: false,
                 should_reject: false,
             },
-            region_write_buffer_status_from_usage(100, 50, 99, 0)
+            region_write_buffer_status_from_usage(100, 50, 99, 0, 0)
         );
         assert_eq!(
             RegionWriteBufferStatus {
@@ -597,7 +768,7 @@ mod tests {
                 should_stall: true,
                 should_reject: false,
             },
-            region_write_buffer_status_from_usage(100, 50, 100, 99)
+            region_write_buffer_status_from_usage(100, 50, 100, 0, 99)
         );
         assert_eq!(
             RegionWriteBufferStatus {
@@ -605,7 +776,27 @@ mod tests {
                 should_stall: true,
                 should_reject: true,
             },
-            region_write_buffer_status_from_usage(100, 50, 100, 100)
+            region_write_buffer_status_from_usage(100, 50, 100, 0, 100)
+        );
+    }
+
+    #[test]
+    fn test_region_write_buffer_status_counts_writes_in_flight() {
+        assert_eq!(
+            RegionWriteBufferStatus {
+                should_flush: false,
+                should_stall: true,
+                should_reject: false,
+            },
+            region_write_buffer_status_from_usage(100, 10, 10, 90, 99)
+        );
+        assert_eq!(
+            RegionWriteBufferStatus {
+                should_flush: false,
+                should_stall: true,
+                should_reject: true,
+            },
+            region_write_buffer_status_from_usage(100, 10, 10, 90, 100)
         );
     }
 
@@ -617,7 +808,13 @@ mod tests {
                 should_stall: true,
                 should_reject: true,
             },
-            region_write_buffer_status_from_usage(usize::MAX, usize::MAX, usize::MAX, usize::MAX,)
+            region_write_buffer_status_from_usage(
+                usize::MAX,
+                usize::MAX,
+                usize::MAX,
+                usize::MAX,
+                usize::MAX,
+            )
         );
     }
 }

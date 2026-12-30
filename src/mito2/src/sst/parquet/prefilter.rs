@@ -19,21 +19,26 @@
 //! then reading the remaining columns with the refined selection.
 
 use std::collections::HashSet;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::ops::{BitAnd, Range};
 use std::sync::Arc;
 
 use api::v1::SemanticType;
 use common_recordbatch::filter::SimpleFilterEvaluator;
+use common_telemetry::debug;
+use datafusion::physical_expr::utils::collect_columns;
+use datafusion::physical_plan::PhysicalExpr;
 use datafusion_common::ScalarValue;
 use datafusion_expr::Expr;
-use datatypes::arrow::array::{Array, BinaryArray, BooleanArray, BooleanBufferBuilder};
+use datatypes::arrow::array::{Array, ArrayRef, BinaryArray, BooleanArray, BooleanBufferBuilder};
 use datatypes::arrow::buffer::BooleanBuffer;
 use datatypes::arrow::datatypes::SchemaRef;
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::prelude::ConcreteDataType;
 use datatypes::value::Value;
 use futures::StreamExt;
-use mito_codec::row_converter::{PrimaryKeyCodec, PrimaryKeyFilter, build_primary_key_codec};
+use mito_codec::row_converter::{PrimaryKeyCodec, PrimaryKeyFilter};
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
 use parquet::file::metadata::ParquetMetaData;
@@ -51,10 +56,12 @@ use crate::error::{
 };
 use crate::sst::parquet::file_range::PreFilterMode;
 use crate::sst::parquet::flat_format::FlatReadFormat;
-use crate::sst::parquet::format::{PrimaryKeyArray, StatValues};
+use crate::sst::parquet::format::{FIXED_POS_COLUMN_NUM, PrimaryKeyArray, StatValues};
+use crate::sst::parquet::json_leaf::{JsonFilterBinding, JsonLeafBindings};
+use crate::sst::parquet::push_decoder::FirstFetch;
 use crate::sst::parquet::reader::{
-    MaybeFilter, PhysicalFilterContext, RowGroupBuildContext, RowGroupReaderBuilder,
-    SimpleFilterContext,
+    DynamicFilterSnapshot, MaybeFilter, PhysicalFilterContext, RowGroupBuildContext,
+    RowGroupReaderBuilder, SimpleFilterContext, expr_has_timestamp_timezone_literal,
 };
 
 pub(crate) fn matching_row_ranges_by_primary_key(
@@ -267,56 +274,6 @@ pub(crate) struct BulkFilterPlan {
     pub(crate) pk_filters: Option<Arc<Vec<SimpleFilterEvaluator>>>,
 }
 
-/// Builds an encoded-primary-key filter from the supported tag predicates.
-///
-/// Predicates on fields, timestamps, or unsupported expression shapes are intentionally
-/// omitted. Callers use this as a pruning filter and must preserve the full predicate for
-/// authoritative filtering later in the scan.
-pub(crate) fn build_primary_key_filter(
-    sst_metadata: &RegionMetadataRef,
-    expected_metadata: Option<&RegionMetadata>,
-    predicate: Option<&Predicate>,
-) -> Option<CachedPrimaryKeyFilter> {
-    let filters = simple_tag_filters(sst_metadata, expected_metadata, predicate)
-        .into_iter()
-        .map(|(_, filter)| filter)
-        .collect::<Vec<_>>();
-    if filters.is_empty() {
-        return None;
-    }
-
-    let codec = build_primary_key_codec(sst_metadata.as_ref());
-    let filter = codec.primary_key_filter(sst_metadata, Arc::new(filters));
-    Some(CachedPrimaryKeyFilter::new(filter))
-}
-
-/// Extracts simple tag filters that can be applied to encoded primary keys or series indexes.
-pub(crate) fn simple_tag_filters(
-    sst_metadata: &RegionMetadataRef,
-    expected_metadata: Option<&RegionMetadata>,
-    predicate: Option<&Predicate>,
-) -> Vec<(Expr, SimpleFilterEvaluator)> {
-    predicate
-        .into_iter()
-        .flat_map(|predicate| predicate.exprs())
-        .filter_map(|expr| {
-            SimpleFilterContext::new_opt(sst_metadata, expected_metadata, expr)
-                .map(|filter_ctx| (expr, filter_ctx))
-        })
-        .filter_map(|(expr, filter_ctx)| {
-            (filter_ctx.semantic_type() == SemanticType::Tag)
-                .then(|| {
-                    filter_ctx
-                        .filter()
-                        .as_filter()
-                        .cloned()
-                        .map(|filter| (expr.clone(), filter))
-                })
-                .flatten()
-        })
-        .collect()
-}
-
 /// How the parquet reader should apply each predicate.
 ///
 /// The reader runs in two phases. Predicates routed into `prefilter_builder`
@@ -391,7 +348,7 @@ pub(crate) fn build_bulk_filter_plan(
 /// full projection).
 ///
 /// The prefilter pass is *best-effort pruning*: a physical-filter predicate is silently
-/// dropped when [`PhysicalFilterContext::new_opt`] returns `None` (column not in the
+/// dropped when [`PhysicalFilterContext::new_opt_with_bindings`] returns `None` (column not in the
 /// projected arrow schema). This is safe because the DataFusion `FilterExec` above the
 /// reader always re-applies the original predicate, so the prefilter pass is purely a
 /// pruning hint.
@@ -401,6 +358,18 @@ pub(crate) fn build_bulk_filter_plan(
 /// the prefilter pass. A caller can postpone simple timestamp filters to the normal
 /// precise-filter path when the scan time range covers the SST. When predicate
 /// prefiltering is disabled, all simple filters remain on the normal path instead.
+///
+/// Producer-owned dynamic filters, such as the membership filter a single-key `HashJoin`
+/// publishes, are admitted the same best-effort way, from their published physical
+/// expression instead of a logical [`Expr`]: see [`PhysicalFilterContext::new_dynamic`].
+/// Their masks are never cached, because the producer may republish the expression
+/// between row groups.
+///
+/// When a file-local JSON2 binding rewrote a predicate subtree to an internal column, its
+/// filter is admitted so the pass reads only the columns of that path -- its materialized
+/// leaf, or the variant pair of the root remainder -- instead of the whole JSON2 root.
+/// A read that rewrites its JSON2 columns, or a compaction that must keep every row it reads,
+/// produces no bindings and keeps its other prefilters.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_reader_filter_plan(
     predicate: Option<&Predicate>,
@@ -408,9 +377,11 @@ pub(crate) fn build_reader_filter_plan(
     pre_filter_mode: PreFilterMode,
     enable_predicate_prefilter: bool,
     postpone_time_index_filter: bool,
+    cache_prefilter_results: bool,
     read_format: &FlatReadFormat,
     codec: &Arc<dyn PrimaryKeyCodec>,
     parquet_metadata: &ParquetMetaData,
+    bindings: Option<&JsonLeafBindings>,
 ) -> ReaderFilterPlan {
     let Some(predicate) = predicate else {
         return ReaderFilterPlan {
@@ -425,6 +396,8 @@ pub(crate) fn build_reader_filter_plan(
     let mut prefilter_physical_filters = Vec::new();
     let mut primary_key_filters = Vec::new();
     let mut pk_filter_contexts = Vec::new();
+    let mut pk_cache_exprs: Option<SmallVec<[Arc<Expr>; 1]>> =
+        cache_prefilter_results.then(SmallVec::new);
 
     // `SkipFields` keeps field predicates in the normal read path to avoid a
     // second read of projected field columns, while tags/timestamp can still
@@ -448,9 +421,14 @@ pub(crate) fn build_reader_filter_plan(
     for expr in predicate.exprs() {
         // Prefer cheap simple filters first. They also preserve `Matched` /
         // `Pruned` states for columns that only exist in expected metadata.
-        if let Some(filter_ctx) = SimpleFilterContext::new_opt(metadata, expected_metadata, expr) {
+        if let Some(mut filter_ctx) =
+            SimpleFilterContext::new_opt_with_bindings(metadata, expected_metadata, expr, bindings)
+        {
+            let is_bound = filter_ctx.leaf_binding().is_some();
             if !enable_predicate_prefilter {
-                remaining_simple_filters.push(filter_ctx);
+                if !is_bound {
+                    remaining_simple_filters.push(filter_ctx);
+                }
                 continue;
             }
 
@@ -458,7 +436,9 @@ pub(crate) fn build_reader_filter_plan(
             // and must stay in the main filter list so later phases keep that
             // outcome.
             let Some(filter) = filter_ctx.filter().as_filter() else {
-                remaining_simple_filters.push(filter_ctx);
+                if !is_bound {
+                    remaining_simple_filters.push(filter_ctx);
+                }
                 continue;
             };
 
@@ -471,15 +451,20 @@ pub(crate) fn build_reader_filter_plan(
             // we can evaluate the simple filter directly during prefilter.
             let direct_prefilter = can_direct_prefilter(filter_ctx.semantic_type());
             if direct_prefilter {
-                assert!(
-                    read_format
-                        .arrow_schema()
-                        .column_with_name(filter.column_name())
-                        .is_some(),
-                    "Column '{}' is not present in the arrow schema {:?}",
-                    filter.column_name(),
-                    read_format.arrow_schema(),
-                );
+                if !is_bound {
+                    assert!(
+                        read_format
+                            .arrow_schema()
+                            .column_with_name(filter.column_name())
+                            .is_some(),
+                        "Column '{}' is not present in the arrow schema {:?}",
+                        filter.column_name(),
+                        read_format.arrow_schema(),
+                    );
+                }
+                if cache_prefilter_results && !is_bound && cacheable_prefilter_expr(expr) {
+                    filter_ctx.set_cache_expr(expr);
+                }
                 prefilter_simple_filters.push(filter_ctx);
                 continue;
             }
@@ -487,6 +472,13 @@ pub(crate) fn build_reader_filter_plan(
             // Otherwise try to filter through encoded-PK matching.
             if need_pk_prefilter && filter_ctx.semantic_type() == SemanticType::Tag {
                 primary_key_filters.push(filter.clone());
+                if let Some(exprs) = &mut pk_cache_exprs {
+                    if cacheable_prefilter_expr(expr) {
+                        exprs.push(Arc::new(expr.clone()));
+                    } else {
+                        pk_cache_exprs = None;
+                    }
+                }
                 pk_filter_contexts.push(filter_ctx);
             } else {
                 remaining_simple_filters.push(filter_ctx);
@@ -498,14 +490,27 @@ pub(crate) fn build_reader_filter_plan(
             continue;
         }
 
-        // Best-effort physical-filter prefilter (see fn-level doc): `new_opt`
+        // Best-effort physical-filter prefilter (see fn-level doc): `new_opt_with_bindings`
         // returning `None` means the column is not in the projected arrow
         // schema, and dropping the predicate is safe because the upper
         // `FilterExec` re-applies it.
-        if let Some(filter) =
-            PhysicalFilterContext::new_opt(metadata, expected_metadata, read_format, expr)
+        let physical_filter = PhysicalFilterContext::new_opt_with_bindings(
+            metadata,
+            expected_metadata,
+            read_format,
+            expr,
+            bindings,
+        );
+        if let Some(mut filter) = physical_filter
             && can_direct_prefilter(filter.semantic_type())
         {
+            if cache_prefilter_results
+                && filter.leaf_binding().is_none()
+                && filter.is_immutable()
+                && cacheable_prefilter_expr(expr)
+            {
+                filter.set_cache_expr(expr);
+            }
             prefilter_physical_filters.push(filter);
         }
     }
@@ -517,14 +522,31 @@ pub(crate) fn build_reader_filter_plan(
         };
     }
 
-    let pk_filter_expr_strs = (!pk_filter_contexts.is_empty()).then(|| {
-        let mut expr_strs = pk_filter_contexts
-            .iter()
-            .map(|filter_ctx| filter_ctx.expr_str().to_string())
-            .collect::<Vec<_>>();
-        expr_strs.sort();
-        SmallVec::from_vec(expr_strs)
-    });
+    // Producer-owned dynamic filters are physical expressions the producer republishes
+    // while the scan runs. Evaluate their current snapshot as a prefilter pass so the row
+    // selection shrinks before the full projection is read. A dynamic filter never
+    // replaces the live filter above the scan, and its mask is never cached.
+    let dyn_filters = predicate.dyn_filters();
+    for handle in dyn_filters.iter() {
+        if let Some(filter) =
+            PhysicalFilterContext::new_dynamic(metadata, expected_metadata, read_format, handle)
+            && can_direct_prefilter(filter.semantic_type())
+        {
+            prefilter_physical_filters.push(filter);
+        }
+    }
+
+    let pk_cache_exprs = pk_cache_exprs
+        .filter(|exprs| !exprs.is_empty())
+        .map(|mut exprs| {
+            // A hash tie may miss after reordering; equality still compares the full expressions.
+            exprs.sort_by_key(|expr| {
+                let mut hasher = DefaultHasher::new();
+                expr.hash(&mut hasher);
+                hasher.finish()
+            });
+            exprs
+        });
     let pk_filter_exprs =
         (!primary_key_filters.is_empty()).then_some(Arc::new(primary_key_filters));
     let schema_version = expected_metadata
@@ -534,7 +556,7 @@ pub(crate) fn build_reader_filter_plan(
         read_format,
         codec,
         pk_filter_exprs,
-        pk_filter_expr_strs,
+        pk_cache_exprs,
         prefilter_simple_filters.clone(),
         prefilter_physical_filters,
         schema_version,
@@ -548,14 +570,23 @@ pub(crate) fn build_reader_filter_plan(
         }
     } else {
         // If prefilter setup is not worthwhile, keep the original simple
-        // filters on the normal path so behavior is unchanged.
-        remaining_simple_filters.extend(prefilter_simple_filters);
+        // filters on the normal path so behavior is unchanged. A bound leaf
+        // column only exists in the prefilter batch, never in the main read.
+        remaining_simple_filters.extend(
+            prefilter_simple_filters
+                .into_iter()
+                .filter(|filter_ctx| filter_ctx.leaf_binding().is_none()),
+        );
         remaining_simple_filters.extend(pk_filter_contexts);
         ReaderFilterPlan {
             remaining_simple_filters,
             prefilter_builder: None,
         }
     }
+}
+
+fn cacheable_prefilter_expr(expr: &Expr) -> bool {
+    !expr_has_timestamp_timezone_literal(expr)
 }
 
 /// Context for prefiltering a row group.
@@ -567,14 +598,55 @@ pub(crate) struct PrefilterContext {
     /// Physical filters that can be evaluated directly from the prefilter batch.
     /// Physical expressions are only applied in the prefilter phase.
     physical_filters: Vec<PhysicalFilterContext>,
+    /// Producer-owned dynamic filter snapshots, aligned with `physical_filters`.
+    ///
+    /// Captured when this row group's prefilter starts and evaluated for the whole pass.
+    /// `None` for static filters and for dynamic filters this pass cannot use, which
+    /// keeps every row instead.
+    dynamic_snapshots: Vec<Option<DynamicFilterSnapshot>>,
     /// Region schema version used in per-filter cache keys.
     schema_version: u64,
-    /// Sorted expression strings for the encoded-PK filter group.
-    pk_filter_expr_strs: Option<SmallVec<[String; 1]>>,
+    /// Sorted expressions for the encoded-PK filter group.
+    pk_cache_exprs: Option<SmallVec<[Arc<Expr>; 1]>>,
     /// Arrow schema used to build narrowed prefilter projections.
     arrow_schema: SchemaRef,
     /// Simple filters already proven SQL-true by this row group's statistics.
     proven_simple_filters: Vec<bool>,
+}
+
+impl PrefilterContext {
+    /// Returns true when the dynamic filter at `physical_filters[idx]` contributes no mask
+    /// for this row group: no snapshot was captured, or the snapshot references no column.
+    ///
+    /// A producer that has not published yet still holds its `true` placeholder, and
+    /// reading the column for this row group would only cost I/O. A constant that rejects
+    /// every row is left to the row-group statistics pruning, which skips the whole row
+    /// group before any read.
+    fn dynamic_filter_is_noop(&self, idx: usize) -> bool {
+        let Some(filter) = self.physical_filters.get(idx) else {
+            return false;
+        };
+        if !filter.is_dynamic() {
+            return false;
+        }
+        match self.dynamic_snapshots.get(idx) {
+            Some(Some(snapshot)) => collect_columns(&snapshot.expr).is_empty(),
+            _ => true,
+        }
+    }
+
+    /// Returns true when the producer has not republished the dynamic filter at
+    /// `physical_filters[idx]` since this pass captured its snapshot.
+    fn dynamic_snapshot_is_current(&self, idx: usize) -> bool {
+        let (Some(filter), Some(Some(snapshot))) = (
+            self.physical_filters.get(idx),
+            self.dynamic_snapshots.get(idx),
+        ) else {
+            return false;
+        };
+
+        filter.dynamic_snapshot_is_current(snapshot)
+    }
 }
 
 /// Pre-built state for constructing [PrefilterContext] per row group.
@@ -584,7 +656,7 @@ pub(crate) struct PrefilterContext {
 /// is created via [PrefilterContextBuilder::build()] for each row group.
 pub(crate) struct PrefilterContextBuilder {
     pk_filters: Option<Arc<Vec<SimpleFilterEvaluator>>>,
-    pk_filter_expr_strs: Option<SmallVec<[String; 1]>>,
+    pk_cache_exprs: Option<SmallVec<[Arc<Expr>; 1]>>,
     filters: Vec<SimpleFilterContext>,
     physical_filters: Vec<PhysicalFilterContext>,
     codec: Arc<dyn PrimaryKeyCodec>,
@@ -607,9 +679,9 @@ impl PrefilterContextBuilder {
         read_format: &FlatReadFormat,
         codec: &Arc<dyn PrimaryKeyCodec>,
         primary_key_filters: Option<Arc<Vec<SimpleFilterEvaluator>>>,
-        primary_key_filter_expr_strs: Option<SmallVec<[String; 1]>>,
-        filters: Vec<SimpleFilterContext>,
-        physical_filters: Vec<PhysicalFilterContext>,
+        primary_key_cache_exprs: Option<SmallVec<[Arc<Expr>; 1]>>,
+        mut filters: Vec<SimpleFilterContext>,
+        mut physical_filters: Vec<PhysicalFilterContext>,
         schema_version: u64,
         parquet_metadata: &ParquetMetaData,
     ) -> Option<Self> {
@@ -619,13 +691,16 @@ impl PrefilterContextBuilder {
             .then_some(primary_key_filters)
             .flatten()
             .filter(|filters| !filters.is_empty());
-        let pk_filter_expr_strs = pk_filters
+        let pk_cache_exprs = pk_filters
             .is_some()
-            .then_some(primary_key_filter_expr_strs)
+            .then_some(primary_key_cache_exprs)
             .flatten();
 
         let mut prefilter_column_names = HashSet::new();
         for filter_ctx in &filters {
+            if filter_ctx.leaf_binding().is_some() {
+                continue;
+            }
             if let MaybeFilter::Filter(filter) = filter_ctx.filter() {
                 prefilter_column_names.insert(filter.column_name().to_string());
             }
@@ -636,26 +711,92 @@ impl PrefilterContextBuilder {
         }
 
         for filter_ctx in &physical_filters {
-            prefilter_column_names.insert(filter_ctx.column_name().to_string());
+            if filter_ctx.leaf_binding().is_none() {
+                prefilter_column_names.insert(filter_ctx.column_name().to_string());
+            }
         }
 
-        let prefilter_count =
-            compute_projection_count(&prefilter_column_names, read_format.arrow_schema());
+        let arrow_schema = read_format.arrow_schema();
+        // Each root counts once toward the budget, even when several of its leaves are
+        // projected. Add materialized roots before remainder roots so the remainder filters
+        // can be dropped first when the budget is exceeded.
+        let mut counted_column_names = prefilter_column_names;
+        let base_prefilter_count = compute_projection_count(&counted_column_names, arrow_schema);
+        for binding in filters
+            .iter()
+            .filter_map(|filter_ctx| filter_ctx.leaf_binding())
+            .chain(
+                physical_filters
+                    .iter()
+                    .filter_map(|filter_ctx| filter_ctx.leaf_binding()),
+            )
+            .filter(|binding| !binding.is_remainder())
+        {
+            counted_column_names.insert(binding.root_column_name().to_string());
+        }
+        let materialized_prefilter_count =
+            compute_projection_count(&counted_column_names, arrow_schema);
+        for binding in filters
+            .iter()
+            .filter_map(|filter_ctx| filter_ctx.leaf_binding())
+            .chain(
+                physical_filters
+                    .iter()
+                    .filter_map(|filter_ctx| filter_ctx.leaf_binding()),
+            )
+            .filter(|binding| binding.is_remainder())
+        {
+            counted_column_names.insert(binding.root_column_name().to_string());
+        }
+        let prefilter_count = compute_projection_count(&counted_column_names, arrow_schema);
 
         if prefilter_count == 0 {
             return None;
         }
 
-        let total_count = read_format.parquet_read_columns().root_indices().len();
-        let remaining_count = total_count.saturating_sub(prefilter_count);
-        if pk_filters.is_none() && prefilter_count >= total_count {
-            return None;
-        }
+        // Counts skipped fixed columns as read, so skipping them doesn't change whether
+        // a scan prefilters: a scan that reads only its filter columns keeps the cached
+        // prefilter results that spare it evaluating the filters again.
+        let skipped_fixed_columns = if read_format.has_fixed_columns() {
+            0
+        } else {
+            FIXED_POS_COLUMN_NUM
+        };
+        let total_count =
+            read_format.parquet_read_columns().root_indices().len() + skipped_fixed_columns;
 
-        if pk_filters.is_none()
-            && !should_use_prefilter(prefilter_count, remaining_count, total_count)
-        {
-            return None;
+        if !within_prefilter_budget(prefilter_count, total_count, pk_filters.is_some()) {
+            if materialized_prefilter_count != 0
+                && within_prefilter_budget(
+                    materialized_prefilter_count,
+                    total_count,
+                    pk_filters.is_some(),
+                )
+            {
+                // A remainder only narrows its root to the variant pair, so a pass that
+                // fits without the remainders keeps the materialized leaves that prune.
+                filters.retain(|filter_ctx| {
+                    !filter_ctx
+                        .leaf_binding()
+                        .is_some_and(JsonFilterBinding::is_remainder)
+                });
+                physical_filters.retain(|filter_ctx| {
+                    !filter_ctx
+                        .leaf_binding()
+                        .is_some_and(JsonFilterBinding::is_remainder)
+                });
+            } else if base_prefilter_count == 0
+                || !within_prefilter_budget(base_prefilter_count, total_count, pk_filters.is_some())
+            {
+                return None;
+            } else {
+                // The bound leaf filters are the part of this plan added on top of the PK
+                // and column filters that already justify the pass, so they are what it
+                // gives up when they push it over the budget those filters meet on their
+                // own.
+                filters.retain(|filter_ctx| filter_ctx.leaf_binding().is_none());
+                physical_filters.retain(|filter_ctx| filter_ctx.leaf_binding().is_none());
+            }
         }
 
         let proven_simple_filters =
@@ -663,7 +804,7 @@ impl PrefilterContextBuilder {
 
         Some(Self {
             pk_filters,
-            pk_filter_expr_strs,
+            pk_cache_exprs,
             filters,
             physical_filters,
             codec: Arc::clone(codec),
@@ -675,6 +816,10 @@ impl PrefilterContextBuilder {
     }
 
     /// Builds a [PrefilterContext] for a specific row group.
+    ///
+    /// This is where a row group's prefilter starts, so producer-owned dynamic filters
+    /// are snapshotted here: one stable expression per filter, evaluated for the whole
+    /// pass and rechecked against the producer before its mask is committed.
     pub(crate) fn build(&self, row_group_idx: usize) -> PrefilterContext {
         let pk_filter = self
             .build_primary_key_filter()
@@ -683,8 +828,13 @@ impl PrefilterContextBuilder {
             pk_filter,
             filters: self.filters.clone(),
             physical_filters: self.physical_filters.clone(),
+            dynamic_snapshots: self
+                .physical_filters
+                .iter()
+                .map(|filter| filter.capture_dynamic_snapshot())
+                .collect(),
             schema_version: self.schema_version,
-            pk_filter_expr_strs: self.pk_filter_expr_strs.clone(),
+            pk_cache_exprs: self.pk_cache_exprs.clone(),
             arrow_schema: self.arrow_schema.clone(),
             proven_simple_filters: self
                 .proven_simple_filters
@@ -744,7 +894,7 @@ fn eligible_simple_filter<'a>(
     read_format: &FlatReadFormat,
     filter_ctx: &'a SimpleFilterContext,
 ) -> Option<(&'a SimpleFilterEvaluator, Value)> {
-    if filter_ctx.semantic_type() != SemanticType::Field {
+    if filter_ctx.semantic_type() != SemanticType::Field || filter_ctx.leaf_binding().is_some() {
         return None;
     }
     let filter = filter_ctx.filter().as_filter()?;
@@ -824,19 +974,62 @@ pub(crate) struct PrefilterResult {
     pub(crate) filtered_rows: usize,
 }
 
-/// Executes prefiltering on a row group.
+/// Returns the columns the prefilter pass reads when no result is cached, or `None`
+/// if the pass reads no columns.
+pub(crate) fn prefilter_read_projection(
+    prefilter_ctx: &PrefilterContext,
+    parquet_schema: &SchemaDescriptor,
+) -> Option<ProjectionMask> {
+    let entries = all_prefilter_entries(prefilter_ctx);
+    if entries.is_empty() {
+        return None;
+    }
+    Some(prefilter_projection(
+        prefilter_ctx,
+        &entries,
+        parquet_schema,
+    ))
+}
+
+/// Returns the columns the prefilter pass reads for `entries`.
 ///
-/// Reads only the prefilter columns (currently the PK dictionary column),
-/// applies filters, and returns a refined [RowSelection].
-fn compute_projection_mask(
-    column_names: &HashSet<String>,
-    arrow_schema: &datatypes::arrow::datatypes::SchemaRef,
+/// Whole roots are read for every filter that evaluates on a root column. A JSON2 binding
+/// reads only the columns of its path: the materialized leaf it compares, or both leaves of
+/// its root remainder. Every leaf of the pass shares one mask, so all of them cost a single
+/// union with the roots.
+fn prefilter_projection(
+    prefilter_ctx: &PrefilterContext,
+    entries: &[PrefilterEntry],
     parquet_schema: &SchemaDescriptor,
 ) -> ProjectionMask {
-    ProjectionMask::roots(
+    let column_names = prefilter_column_names_for_entries(prefilter_ctx, entries);
+    let mut mask = ProjectionMask::roots(
         parquet_schema,
-        projection_indices(column_names, arrow_schema),
-    )
+        projection_indices(&column_names, &prefilter_ctx.arrow_schema),
+    );
+    let mut leaf_indices = Vec::new();
+    for entry in entries {
+        let binding = match entry.kind {
+            PrefilterEntryKind::Simple(idx) => prefilter_ctx
+                .filters
+                .get(idx)
+                .and_then(|filter| filter.leaf_binding()),
+            PrefilterEntryKind::Physical(idx) => prefilter_ctx
+                .physical_filters
+                .get(idx)
+                .and_then(|filter| filter.leaf_binding()),
+            PrefilterEntryKind::PkGroup => None,
+        };
+        if let Some(binding) = binding {
+            binding.append_leaf_indices(&mut leaf_indices);
+        }
+    }
+    leaf_indices.sort_unstable();
+    leaf_indices.dedup();
+    if !leaf_indices.is_empty() {
+        mask.union(&ProjectionMask::leaves(parquet_schema, leaf_indices));
+    }
+    mask
 }
 
 fn compute_projection_count(
@@ -876,12 +1069,56 @@ fn should_use_prefilter(
     ratio <= PREFILTER_COLUMN_RATIO_THRESHOLD
 }
 
+/// Returns whether a prefilter pass that reads `prefilter_count` of the `total_count`
+/// columns a flat plan counts pays off. A PK filter decodes the primary key of every row
+/// anyway, so a plan that has one keeps the pass regardless of the ratio.
+fn within_prefilter_budget(
+    prefilter_count: usize,
+    total_count: usize,
+    has_pk_filter: bool,
+) -> bool {
+    if has_pk_filter {
+        return true;
+    }
+
+    let remaining_count = total_count.saturating_sub(prefilter_count);
+    should_use_prefilter(prefilter_count, remaining_count, total_count)
+}
+
+/// Returns whether a prefilter result of the row group is cached, in which case the
+/// prefilter pass reads fewer columns, or none.
+pub(crate) fn has_cached_prefilter_result(
+    prefilter_ctx: &PrefilterContext,
+    reader_builder: &RowGroupReaderBuilder,
+    row_group_idx: usize,
+    row_selection: Option<&RowSelection>,
+) -> bool {
+    let cache = reader_builder.cache_strategy();
+    if !cache.has_prefilter_result_cache() {
+        return false;
+    }
+    prefilter_cache_entries(prefilter_ctx, reader_builder, row_group_idx, row_selection)
+        .filter_map(|entry| entry.key)
+        .any(|key| cache.contains_prefilter_result(&key))
+}
+
 pub(crate) async fn execute_prefilter(
     prefilter_ctx: &mut PrefilterContext,
     reader_builder: &RowGroupReaderBuilder,
     build_ctx: &RowGroupBuildContext<'_>,
 ) -> Result<PrefilterResult> {
-    let entries = build_prefilter_cache_entries(prefilter_ctx, reader_builder, build_ctx);
+    if !reader_builder.cache_strategy().has_prefilter_result_cache() {
+        return execute_prefilter_by_reading_columns(prefilter_ctx, reader_builder, build_ctx)
+            .await;
+    }
+
+    let entries: Vec<_> = prefilter_cache_entries(
+        prefilter_ctx,
+        reader_builder,
+        build_ctx.row_group_idx,
+        build_ctx.row_selection.as_ref(),
+    )
+    .collect();
 
     if entries.is_empty() {
         return execute_prefilter_by_reading_columns(prefilter_ctx, reader_builder, build_ctx)
@@ -897,7 +1134,6 @@ async fn execute_prefilter_with_result_cache(
     build_ctx: &RowGroupBuildContext<'_>,
     entries: Vec<PrefilterEntry>,
 ) -> Result<PrefilterResult> {
-    let non_cacheable_physical = non_cacheable_physical_filters(prefilter_ctx);
     let mut hit_mask: Option<BooleanBuffer> = None;
     let mut misses = Vec::new();
     for entry in entries {
@@ -916,7 +1152,7 @@ async fn execute_prefilter_with_result_cache(
         }
     }
 
-    if misses.is_empty() && non_cacheable_physical.is_empty() {
+    if misses.is_empty() {
         let combined_mask = hit_mask.unwrap_or_else(|| BooleanBuffer::new_set(0));
         let refined_selection =
             refined_selection_from_mask(&combined_mask, &build_ctx.row_selection);
@@ -928,15 +1164,9 @@ async fn execute_prefilter_with_result_cache(
         });
     }
 
-    let mut uncached_entries = misses;
-    uncached_entries.extend(
-        non_cacheable_physical
-            .iter()
-            .copied()
-            .map(|idx| PrefilterEntry::without_cache(PrefilterEntryKind::Physical(idx))),
-    );
-    let (uncached_mask, read_rows) =
-        build_prefilter_masks(prefilter_ctx, reader_builder, build_ctx, &uncached_entries).await?;
+    let masks = build_prefilter_masks(prefilter_ctx, reader_builder, build_ctx, &misses).await?;
+    let read_rows = masks.rows;
+    let uncached_mask = masks.commit(prefilter_ctx);
 
     let final_mask = match (hit_mask, uncached_mask) {
         (Some(hit_mask), Some(uncached_mask)) => hit_mask.bitand(&uncached_mask),
@@ -955,13 +1185,73 @@ async fn execute_prefilter_with_result_cache(
     })
 }
 
-fn non_cacheable_physical_filters(prefilter_ctx: &PrefilterContext) -> Vec<usize> {
-    prefilter_ctx
-        .physical_filters
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, filter)| (!filter.is_immutable()).then_some(idx))
-        .collect()
+/// Masks produced by one prefilter pass over a row group.
+struct PrefilterMasks {
+    /// Mask over the entries whose result may be committed as it is, or `None` when the
+    /// pass evaluated no such entry.
+    static_mask: Option<BooleanBuffer>,
+    /// Masks of producer-owned dynamic filters, keyed by their `physical_filters` index.
+    /// Only commit them while the producer stays at the generation they were snapshotted
+    /// at.
+    dynamic_masks: Vec<(usize, BooleanBuffer)>,
+    /// Number of rows this pass read.
+    rows: usize,
+}
+
+impl PrefilterMasks {
+    /// ANDs the masks that may be committed for this row group.
+    ///
+    /// A producer may publish a new expression while this pass runs. The committed mask
+    /// must never be tighter than the live filter, and nothing here orders one generation
+    /// against another, so a dynamic mask whose generation moved on is discarded and the
+    /// incoming selection of the row group is kept as it was. Only the live filter above
+    /// the scan decides which rows a query returns.
+    ///
+    /// # Producer contract
+    ///
+    /// Committing a dynamic mask takes two properties from the producer:
+    ///
+    /// * **Stable snapshot.** The mask was computed from the single expression captured
+    ///   at `generation` and is only committed while the handle is still at that
+    ///   generation (see [`PhysicalFilterContext::capture_dynamic_snapshot`]).
+    /// * **A publication is a necessary condition for the same execution.** A committed
+    ///   mask removes every row that generation rejects, so a publication is only allowed
+    ///   to reject rows the enclosing join or limit rejects too. The supported producers
+    ///   publish completed state: a `HashJoin` publishes its immutable, completed
+    ///   build-side map, and `TopK` publishes a monotone (only ever tightening) threshold.
+    ///   Arbitrary independently mutable nested expressions are not promised, and nothing
+    ///   here compares two generations: a newer publication is simply re-evaluated by the
+    ///   next pass, while the live filter above the scan stays authoritative.
+    ///
+    /// # Why a stale mask is dropped instead of retained
+    ///
+    /// For a monotone tightening producer such as `TopK`, the newer expression accepts a
+    /// subset of the rows the snapshotted one accepts, so keeping the older mask would
+    /// stay correct and prune more. Nothing observable here tells that producer apart from
+    /// one whose next publication widens, reverses, or rewrites its expression, and
+    /// keeping a mask across such a publication would return rows the live filter rejects.
+    /// A mask whose generation moved on is therefore treated as untrusted rather than
+    /// assumed safe: the mask is dropped, the incoming selection of the row group is kept,
+    /// and the next prefilter pass evaluates the new expression from scratch. Retaining a
+    /// stale mask needs an explicit monotone/tightening contract published by the producer
+    /// next to its generation; no producer exposes one today, so it can be added together
+    /// with the producer that relies on it.
+    fn commit(self, prefilter_ctx: &PrefilterContext) -> Option<BooleanBuffer> {
+        let mut mask = self.static_mask;
+        for (idx, dynamic_mask) in self.dynamic_masks {
+            // The producer moved on. Keeping this mask would assume the new expression only
+            // tightens the snapshotted one, which nothing here proves.
+            if !prefilter_ctx.dynamic_snapshot_is_current(idx) {
+                continue;
+            }
+            mask = Some(match mask {
+                Some(mask) => mask.bitand(&dynamic_mask),
+                None => dynamic_mask,
+            });
+        }
+
+        mask
+    }
 }
 
 async fn build_prefilter_masks(
@@ -969,17 +1259,12 @@ async fn build_prefilter_masks(
     reader_builder: &RowGroupReaderBuilder,
     build_ctx: &RowGroupBuildContext<'_>,
     entries: &[PrefilterEntry],
-) -> Result<(Option<BooleanBuffer>, usize)> {
-    let prefilter_column_names = prefilter_column_names_for_entries(prefilter_ctx, entries);
+) -> Result<PrefilterMasks> {
     let parquet_schema = reader_builder
         .parquet_metadata()
         .file_metadata()
         .schema_descr();
-    let projection = compute_projection_mask(
-        &prefilter_column_names,
-        &prefilter_ctx.arrow_schema,
-        parquet_schema,
-    );
+    let projection = prefilter_projection(prefilter_ctx, entries, parquet_schema);
 
     let mut stream = reader_builder
         .build_with_projection(
@@ -987,6 +1272,10 @@ async fn build_prefilter_masks(
             build_ctx.row_selection.clone(),
             projection,
             build_ctx.fetch_metrics,
+            match &build_ctx.prefetched {
+                Some(FirstFetch::Ahead(read)) => Some(FirstFetch::Ahead(read.clone())),
+                _ => None,
+            },
         )
         .await?;
 
@@ -994,7 +1283,14 @@ async fn build_prefilter_masks(
         .iter()
         .map(|entry| entry.key.is_some().then(|| BooleanBufferBuilder::new(0)))
         .collect::<Vec<_>>();
-    let mut combined_builder = (!entries.is_empty()).then(|| BooleanBufferBuilder::new(0));
+    // Dynamic filter masks are kept per filter, so the commit step can still drop one
+    // whose generation moved on without discarding the others.
+    let mut dynamic_builders = prefilter_ctx
+        .dynamic_snapshots
+        .iter()
+        .map(|snapshot| snapshot.is_some().then(|| BooleanBufferBuilder::new(0)))
+        .collect::<Vec<_>>();
+    let mut combined_builder = BooleanBufferBuilder::new(0);
     let mut rows_before_filter = 0usize;
 
     while let Some(batch_result) = stream.next().await {
@@ -1005,22 +1301,31 @@ async fn build_prefilter_masks(
         }
         rows_before_filter += num_rows;
 
+        let mut remainder_reuse = RemainderArrayReuse::default();
         let mut batch_mask = BooleanBuffer::new_set(num_rows);
         for (idx, entry) in entries.iter().enumerate() {
             let mask = eval_entry_mask(
                 &batch,
                 prefilter_ctx,
+                &mut remainder_reuse,
                 entry.kind,
                 reader_builder.file_path(),
             )?;
-            batch_mask = batch_mask.bitand(&mask);
+            let dynamic_builder = match entry.kind {
+                PrefilterEntryKind::Physical(physical_idx) => dynamic_builders
+                    .get_mut(physical_idx)
+                    .and_then(Option::as_mut),
+                PrefilterEntryKind::Simple(_) | PrefilterEntryKind::PkGroup => None,
+            };
+            match dynamic_builder {
+                Some(builder) => builder.append_buffer(&mask),
+                None => batch_mask = batch_mask.bitand(&mask),
+            }
             if let Some(Some(builder)) = cache_builders.get_mut(idx) {
                 builder.append_buffer(&mask);
             }
         }
-        if let Some(builder) = &mut combined_builder {
-            builder.append_buffer(&batch_mask);
-        }
+        combined_builder.append_buffer(&batch_mask);
     }
 
     for (entry, builder) in entries.iter().zip(cache_builders) {
@@ -1031,10 +1336,18 @@ async fn build_prefilter_masks(
         }
     }
 
-    Ok((
-        combined_builder.map(|mut builder| builder.finish()),
-        rows_before_filter,
-    ))
+    Ok(PrefilterMasks {
+        static_mask: Some(combined_builder.finish())
+            .filter(|mask: &BooleanBuffer| !mask.is_empty()),
+        dynamic_masks: dynamic_builders
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, builder)| builder.map(|mut builder| (idx, builder.finish())))
+            // A dynamic filter without a usable snapshot reads no row for this pass.
+            .filter(|(_, mask)| !mask.is_empty())
+            .collect(),
+        rows: rows_before_filter,
+    })
 }
 
 fn prefilter_column_names_for_entries(
@@ -1045,16 +1358,19 @@ fn prefilter_column_names_for_entries(
     for entry in entries {
         match entry.kind {
             PrefilterEntryKind::Simple(idx) => {
-                if let MaybeFilter::Filter(filter) = prefilter_ctx.filters[idx].filter() {
+                let filter_ctx = &prefilter_ctx.filters[idx];
+                if filter_ctx.leaf_binding().is_some() {
+                    continue;
+                }
+                if let MaybeFilter::Filter(filter) = filter_ctx.filter() {
                     prefilter_column_names.insert(filter.column_name().to_string());
                 }
             }
             PrefilterEntryKind::Physical(idx) => {
-                prefilter_column_names.insert(
-                    prefilter_ctx.physical_filters[idx]
-                        .column_name()
-                        .to_string(),
-                );
+                let filter_ctx = &prefilter_ctx.physical_filters[idx];
+                if filter_ctx.leaf_binding().is_none() {
+                    prefilter_column_names.insert(filter_ctx.column_name().to_string());
+                }
             }
             PrefilterEntryKind::PkGroup => {
                 prefilter_column_names.insert(PRIMARY_KEY_COLUMN_NAME.to_string());
@@ -1073,8 +1389,9 @@ async fn execute_prefilter_by_reading_columns(
     if entries.is_empty() {
         return Ok(identity_prefilter_result(reader_builder, build_ctx));
     }
-    let (mask, rows_before_filter) =
-        build_prefilter_masks(prefilter_ctx, reader_builder, build_ctx, &entries).await?;
+    let masks = build_prefilter_masks(prefilter_ctx, reader_builder, build_ctx, &entries).await?;
+    let rows_before_filter = masks.rows;
+    let mask = masks.commit(prefilter_ctx);
 
     let final_mask = mask.unwrap_or_else(|| BooleanBuffer::new_set(rows_before_filter));
     let rows_selected = final_mask.count_set_bits();
@@ -1111,6 +1428,7 @@ fn all_prefilter_entries(prefilter_ctx: &PrefilterContext) -> Vec<PrefilterEntry
             .physical_filters
             .iter()
             .enumerate()
+            .filter(|(idx, _)| !prefilter_ctx.dynamic_filter_is_noop(*idx))
             .map(|(idx, _)| PrefilterEntry::without_cache(PrefilterEntryKind::Physical(idx))),
     );
     entries
@@ -1134,69 +1452,77 @@ impl PrefilterEntry {
     }
 }
 
-fn build_prefilter_cache_entries(
-    prefilter_ctx: &PrefilterContext,
+fn prefilter_cache_entries<'a>(
+    prefilter_ctx: &'a PrefilterContext,
     reader_builder: &RowGroupReaderBuilder,
-    build_ctx: &RowGroupBuildContext<'_>,
-) -> Vec<PrefilterEntry> {
-    let row_selection = PrefilterKey::row_selection_snapshot(build_ctx.row_selection.as_ref());
+    row_group_idx: usize,
+    row_selection: Option<&RowSelection>,
+) -> impl Iterator<Item = PrefilterEntry> + 'a {
+    let row_selection = PrefilterKey::row_selection_snapshot(row_selection);
     let file_id = reader_builder.file_handle().file_id().file_id();
-    let row_group_idx = build_ctx.row_group_idx as u32;
-    let mut entries = Vec::new();
+    let row_group_idx = row_group_idx as u32;
+    let schema_version = prefilter_ctx.schema_version;
 
-    for (idx, filter_ctx) in prefilter_ctx.filters.iter().enumerate() {
-        if prefilter_ctx
-            .proven_simple_filters
-            .get(idx)
-            .copied()
-            .unwrap_or(false)
-        {
-            continue;
-        }
-        entries.push(PrefilterEntry {
-            kind: PrefilterEntryKind::Simple(idx),
-            key: Some(PrefilterKey::new(
-                file_id,
-                row_group_idx,
-                row_selection.clone(),
-                prefilter_ctx.schema_version,
-                smallvec![filter_ctx.expr_str().to_string()],
-            )),
+    let simple = prefilter_ctx
+        .filters
+        .iter()
+        .enumerate()
+        .filter(move |(idx, _)| {
+            !prefilter_ctx
+                .proven_simple_filters
+                .get(*idx)
+                .copied()
+                .unwrap_or(false)
+        })
+        .map(|(idx, filter_ctx)| {
+            // A bound leaf column is file-local, so such a filter is never cached.
+            let exprs = if filter_ctx.leaf_binding().is_none() {
+                filter_ctx
+                    .cache_expr()
+                    .map(|expr| smallvec![Arc::clone(expr)])
+            } else {
+                None
+            };
+            (PrefilterEntryKind::Simple(idx), exprs)
         });
-    }
-
-    for (idx, filter_ctx) in prefilter_ctx.physical_filters.iter().enumerate() {
-        if !filter_ctx.is_immutable() {
-            continue;
-        }
-        entries.push(PrefilterEntry {
-            kind: PrefilterEntryKind::Physical(idx),
-            key: Some(PrefilterKey::new(
-                file_id,
-                row_group_idx,
-                row_selection.clone(),
-                prefilter_ctx.schema_version,
-                smallvec![filter_ctx.expr_str().to_string()],
-            )),
+    let physical = prefilter_ctx
+        .physical_filters
+        .iter()
+        .enumerate()
+        .filter(move |(idx, _)| !prefilter_ctx.dynamic_filter_is_noop(*idx))
+        .map(|(idx, filter_ctx)| {
+            // Only a filter immutable across queries is cacheable; the rest run as misses.
+            let exprs = if filter_ctx.is_immutable() && filter_ctx.leaf_binding().is_none() {
+                filter_ctx
+                    .cache_expr()
+                    .map(|expr| smallvec![Arc::clone(expr)])
+            } else {
+                None
+            };
+            (PrefilterEntryKind::Physical(idx), exprs)
         });
-    }
+    let pk_group = prefilter_ctx.pk_filter.is_some().then(|| {
+        (
+            PrefilterEntryKind::PkGroup,
+            prefilter_ctx.pk_cache_exprs.clone(),
+        )
+    });
 
-    if prefilter_ctx.pk_filter.is_some()
-        && let Some(exprs) = &prefilter_ctx.pk_filter_expr_strs
-    {
-        entries.push(PrefilterEntry {
-            kind: PrefilterEntryKind::PkGroup,
-            key: Some(PrefilterKey::new(
-                file_id,
-                row_group_idx,
-                row_selection,
-                prefilter_ctx.schema_version,
-                exprs.clone(),
-            )),
-        });
-    }
-
-    entries
+    simple
+        .chain(physical)
+        .chain(pk_group)
+        .map(move |(kind, exprs)| PrefilterEntry {
+            kind,
+            key: exprs.map(|exprs| {
+                PrefilterKey::new(
+                    file_id,
+                    row_group_idx,
+                    row_selection.clone(),
+                    schema_version,
+                    exprs,
+                )
+            }),
+        })
 }
 
 fn identity_prefilter_result(
@@ -1213,7 +1539,7 @@ fn identity_prefilter_result(
     }
 }
 
-fn identity_row_selection(
+pub(crate) fn identity_row_selection(
     original_selection: &Option<RowSelection>,
     row_count: usize,
 ) -> RowSelection {
@@ -1252,18 +1578,97 @@ fn refined_selection_from_mask(
     }
 }
 
+/// Reuses the array projected from a JSON2 root remainder across the filters of one
+/// prefilter batch.
+///
+/// Filters bound to the same path read the same parent value from the same batch, so the
+/// most recent successful projection is kept for the next filter. Only that one binding is
+/// reused: alternating bindings, such as `A B A`, project again on the third filter. A
+/// failed projection is not remembered, and each filter still evaluates its own mask from
+/// the shared array.
+#[derive(Default)]
+struct RemainderArrayReuse {
+    /// Binding and array of the most recent successful remainder projection in this batch.
+    last: Option<(JsonFilterBinding, ArrayRef)>,
+}
+
+impl RemainderArrayReuse {
+    fn array_in_batch(
+        &mut self,
+        binding: &JsonFilterBinding,
+        batch: &RecordBatch,
+    ) -> Option<ArrayRef> {
+        if !binding.is_remainder() {
+            return binding.array_in_batch(batch);
+        }
+        if let Some((cached, array)) = &self.last
+            && cached == binding
+        {
+            return Some(array.clone());
+        }
+        let array = binding.array_in_batch(batch)?;
+        self.last = Some((binding.clone(), array.clone()));
+        Some(array)
+    }
+}
+
 fn eval_entry_mask(
     batch: &RecordBatch,
     prefilter_ctx: &mut PrefilterContext,
+    remainder_reuse: &mut RemainderArrayReuse,
     kind: PrefilterEntryKind,
     file_path: &str,
 ) -> Result<BooleanBuffer> {
     match kind {
-        PrefilterEntryKind::Simple(idx) => {
-            eval_simple_filter_mask(batch, &prefilter_ctx.filters[idx], file_path)
-        }
+        PrefilterEntryKind::Simple(idx) => eval_simple_filter_mask_with_reuse(
+            batch,
+            &prefilter_ctx.filters[idx],
+            remainder_reuse,
+            file_path,
+        ),
         PrefilterEntryKind::Physical(idx) => {
-            eval_physical_filter_mask(batch, &prefilter_ctx.physical_filters[idx], file_path)
+            let filter_ctx = &prefilter_ctx.physical_filters[idx];
+            let Some(snapshot) = prefilter_ctx
+                .dynamic_snapshots
+                .get(idx)
+                .and_then(Option::as_ref)
+            else {
+                // A static filter; a dynamic filter without a usable snapshot keeps all
+                // rows instead of being evaluated at its live, ever-changing generation.
+                let Some(filter) = filter_ctx.filter() else {
+                    return Ok(BooleanBuffer::new_set(batch.num_rows()));
+                };
+                return evaluate_physical_mask_with_reuse(
+                    batch,
+                    filter_ctx,
+                    filter,
+                    remainder_reuse,
+                    file_path,
+                );
+            };
+            // A producer-owned expression is only checked against the prefilter schema
+            // when it is snapshotted. Keep every row if evaluating it fails, exactly like
+            // any other unsupported prefilter candidate.
+            match evaluate_physical_mask_with_reuse(
+                batch,
+                filter_ctx,
+                &snapshot.expr,
+                remainder_reuse,
+                file_path,
+            ) {
+                Ok(mask) => Ok(mask),
+                Err(error) => {
+                    // The producer owns the expression, so a snapshot that cannot be
+                    // evaluated is a miss for this pass, not a scan error.
+                    debug!(
+                        "Ignored dynamic prefilter snapshot of {} that failed to evaluate: {}, file: {}",
+                        filter_ctx.column_name(),
+                        error,
+                        file_path
+                    );
+                    Ok(BooleanBuffer::new_set(batch.num_rows()))
+                }
+            }
         }
         PrefilterEntryKind::PkGroup => {
             let pk_filter = prefilter_ctx.pk_filter.as_mut().context(UnexpectedSnafu {
@@ -1296,9 +1701,52 @@ pub(crate) fn primary_key_filter_mask(
     Ok(builder.finish())
 }
 
-fn eval_simple_filter_mask(
+fn filter_column_array(
+    batch: &RecordBatch,
+    column_name: &str,
+    leaf: Option<&JsonFilterBinding>,
+    remainder_reuse: &mut RemainderArrayReuse,
+    file_path: &str,
+) -> Result<Option<ArrayRef>> {
+    if let Some(binding) = leaf {
+        let array = remainder_reuse.array_in_batch(binding, batch);
+        if array.is_none() && binding.is_remainder() {
+            return Ok(None);
+        }
+        return array
+            .with_context(|| UnexpectedSnafu {
+                reason: format!(
+                    "Bound JSON2 leaf for column '{}' (id {}) path {:?}, expected type {:?}, is missing or incompatible in prefilter batch for file {}",
+                    binding.root_column_name(),
+                    binding.root_column_id(),
+                    binding.path(),
+                    binding.leaf_type(),
+                    file_path
+                ),
+            })
+            .map(Some);
+    }
+    Ok(batch.column_by_name(column_name).cloned())
+}
+
+#[cfg(test)]
+pub(crate) fn eval_simple_filter_mask(
     batch: &RecordBatch,
     filter_ctx: &SimpleFilterContext,
+    file_path: &str,
+) -> Result<BooleanBuffer> {
+    eval_simple_filter_mask_with_reuse(
+        batch,
+        filter_ctx,
+        &mut RemainderArrayReuse::default(),
+        file_path,
+    )
+}
+
+fn eval_simple_filter_mask_with_reuse(
+    batch: &RecordBatch,
+    filter_ctx: &SimpleFilterContext,
+    remainder_reuse: &mut RemainderArrayReuse,
     file_path: &str,
 ) -> Result<BooleanBuffer> {
     let filter = match filter_ctx.filter() {
@@ -1307,49 +1755,103 @@ fn eval_simple_filter_mask(
         MaybeFilter::Pruned => return Ok(BooleanBuffer::new_unset(batch.num_rows())),
     };
 
-    let (idx, _) = batch
-        .schema()
-        .column_with_name(filter.column_name())
-        .with_context(|| UnexpectedSnafu {
+    let is_remainder = filter_ctx
+        .leaf_binding()
+        .is_some_and(JsonFilterBinding::is_remainder);
+    let Some(column) = filter_column_array(
+        batch,
+        filter.column_name(),
+        filter_ctx.leaf_binding(),
+        remainder_reuse,
+        file_path,
+    )?
+    else {
+        if is_remainder {
+            return Ok(BooleanBuffer::new_set(batch.num_rows()));
+        }
+        return UnexpectedSnafu {
             reason: format!(
                 "Prefilter column '{}' (id {}) not found in batch for file {}",
                 filter.column_name(),
                 filter_ctx.column_id(),
                 file_path
             ),
-        })?;
-    let column = batch.column(idx).clone();
-    filter.evaluate_array(&column).context(RecordBatchSnafu)
+        }
+        .fail();
+    };
+    let result = filter.evaluate_array(&column).context(RecordBatchSnafu);
+    if result.is_err() && is_remainder {
+        return Ok(BooleanBuffer::new_set(batch.num_rows()));
+    }
+    result
 }
 
-fn eval_physical_filter_mask(
+/// Evaluates a physical prefilter expression against the single filter column of `batch`.
+///
+/// `NULL` results count as filtered out. This is safe because the published predicate is
+/// already a necessary condition for the enclosing operation; legacy consumer-side NULL
+/// guards may admit additional rows that the operation does not need. No `IS NULL` guard
+/// is added here because the producer owns the null semantics of its expression.
+#[cfg(test)]
+pub(crate) fn evaluate_physical_mask(
     batch: &RecordBatch,
     filter_ctx: &PhysicalFilterContext,
+    filter: &Arc<dyn PhysicalExpr>,
     file_path: &str,
 ) -> Result<BooleanBuffer> {
-    let filter = filter_ctx.filter();
+    evaluate_physical_mask_with_reuse(
+        batch,
+        filter_ctx,
+        filter,
+        &mut RemainderArrayReuse::default(),
+        file_path,
+    )
+}
 
-    let (idx, _) = batch
-        .schema()
-        .column_with_name(filter_ctx.column_name())
-        .with_context(|| UnexpectedSnafu {
+fn evaluate_physical_mask_with_reuse(
+    batch: &RecordBatch,
+    filter_ctx: &PhysicalFilterContext,
+    filter: &Arc<dyn PhysicalExpr>,
+    remainder_reuse: &mut RemainderArrayReuse,
+    file_path: &str,
+) -> Result<BooleanBuffer> {
+    let is_remainder = filter_ctx
+        .leaf_binding()
+        .is_some_and(JsonFilterBinding::is_remainder);
+    let Some(column) = filter_column_array(
+        batch,
+        filter_ctx.column_name(),
+        filter_ctx.leaf_binding(),
+        remainder_reuse,
+        file_path,
+    )?
+    else {
+        if is_remainder {
+            return Ok(BooleanBuffer::new_set(batch.num_rows()));
+        }
+        return UnexpectedSnafu {
             reason: format!(
                 "Prefilter physical column '{}' (id {}) not found in batch for file {}",
                 filter_ctx.column_name(),
                 filter_ctx.column_id(),
                 file_path
             ),
-        })?;
-    let column = batch.column(idx).clone();
+        }
+        .fail();
+    };
 
     let record_batch = RecordBatch::try_new(filter_ctx.schema().clone(), vec![column])
         .context(NewRecordBatchSnafu)?;
     let evaluated = filter
         .evaluate(&record_batch)
-        .context(EvalPartitionFilterSnafu)?;
-    let array = evaluated
-        .into_array(record_batch.num_rows())
-        .context(EvalPartitionFilterSnafu)?;
+        .and_then(|value| value.into_array(record_batch.num_rows()));
+    let array = match evaluated {
+        Ok(array) => array,
+        Err(_) if is_remainder => {
+            return Ok(BooleanBuffer::new_set(batch.num_rows()));
+        }
+        Err(error) => return Err(error).context(EvalPartitionFilterSnafu),
+    };
     let boolean_array = array
         .as_any()
         .downcast_ref::<BooleanArray>()
@@ -1371,12 +1873,15 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use bytes::Bytes;
-    use common_recordbatch::filter::SimpleFilterEvaluator;
+    use common_recordbatch::filter::{SimpleFilterEvaluator, batch_filter};
+    use datafusion::physical_plan::expressions::{
+        Column, DynamicFilterPhysicalExpr, lit as physical_lit,
+    };
     use datafusion_common::ScalarValue;
-    use datafusion_expr::{col, lit};
+    use datafusion_expr::{Expr, col, lit};
     use datatypes::arrow::array::{
-        ArrayRef, DictionaryArray, Int32Array, TimestampMillisecondArray, UInt8Array, UInt32Array,
-        UInt64Array,
+        ArrayRef, DictionaryArray, Float64Array, Int32Array, TimestampMillisecondArray, UInt8Array,
+        UInt32Array, UInt64Array,
     };
     use datatypes::arrow::datatypes::{DataType, Field, Schema, UInt32Type};
     use datatypes::arrow::record_batch::RecordBatch;
@@ -2011,8 +2516,9 @@ mod tests {
             pk_filter: None,
             filters,
             physical_filters: Vec::new(),
+            dynamic_snapshots: Vec::new(),
             schema_version: metadata.schema_version,
-            pk_filter_expr_strs: None,
+            pk_cache_exprs: None,
             arrow_schema: metadata.schema.arrow_schema().clone(),
             proven_simple_filters: vec![true, false],
         };
@@ -2025,6 +2531,102 @@ mod tests {
                 ..
             }]
         ));
+    }
+
+    /// A generation change discards the dynamic mask even when the new expression is a
+    /// monotone tightening of the snapshotted one.
+    ///
+    /// A `TopK` only ever tightens its threshold, so the mask of the generation a pass
+    /// snapshotted would still be implied by the newer expression and keeping it would
+    /// prune more. Nothing here can tell such a producer apart from one whose next
+    /// publication widens, so a mask from a superseded generation is treated as untrusted
+    /// and dropped: the row group keeps its incoming selection and the next pass evaluates
+    /// the new expression from scratch.
+    #[test]
+    fn test_commit_discards_dynamic_mask_after_monotone_tightening_publication() {
+        let metadata: RegionMetadataRef = Arc::new(sst_region_metadata());
+        let read_format = FlatReadFormat::new(
+            metadata.clone(),
+            ReadColumns::new(metadata.column_metadatas.iter().map(|c| c.column_id)),
+            None,
+            "memtable",
+            false,
+        )
+        .unwrap();
+        let producer_schema = Arc::new(Schema::new(vec![Field::new(
+            "field_0",
+            DataType::UInt64,
+            true,
+        )]));
+        let publish = |members: Vec<u64>| {
+            let expr = col("field_0").in_list(members.into_iter().map(lit).collect(), false);
+            Predicate::to_physical_expr(&expr, &producer_schema).unwrap()
+        };
+        let key = Arc::new(Column::new("field_0", 0)) as Arc<dyn PhysicalExpr>;
+        // The producer starts from `{1, 2}` and only ever tightens the membership below.
+        let handle = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![key],
+            physical_lit(true),
+        ));
+        handle.update(publish(vec![1, 2])).unwrap();
+
+        // A prefilter pass of three rows that snapshots the current generation.
+        let new_context = || {
+            let filter =
+                PhysicalFilterContext::new_dynamic(&metadata, None, &read_format, &handle).unwrap();
+            let snapshot = filter.capture_dynamic_snapshot();
+            PrefilterContext {
+                pk_filter: None,
+                filters: Vec::new(),
+                physical_filters: vec![filter],
+                dynamic_snapshots: vec![snapshot],
+                schema_version: metadata.schema_version,
+                pk_cache_exprs: None,
+                arrow_schema: read_format.arrow_schema().clone(),
+                proven_simple_filters: Vec::new(),
+            }
+        };
+        let mask_bits = |mask: BooleanBuffer| mask.iter().collect::<Vec<bool>>();
+        let keep_all = BooleanBuffer::new_set(3);
+        // `{1, 2}` keeps rows 1 and 2 of the three rows the pass read.
+        let membership_12 = BooleanBuffer::from(vec![false, true, true]);
+
+        let context = new_context();
+        let committed = PrefilterMasks {
+            static_mask: Some(keep_all.clone()),
+            dynamic_masks: vec![(0, membership_12.clone())],
+            rows: 3,
+        }
+        .commit(&context);
+        assert_eq!(
+            vec![false, true, true],
+            mask_bits(committed.unwrap()),
+            "a mask of the snapshotted generation is committed"
+        );
+
+        // Tightening `{1, 2}` to `{2}` supersedes the generation the pass snapshotted.
+        handle.update(publish(vec![2])).unwrap();
+        let committed = PrefilterMasks {
+            static_mask: Some(keep_all.clone()),
+            dynamic_masks: vec![(0, membership_12.clone())],
+            rows: 3,
+        }
+        .commit(&context);
+        assert_eq!(
+            vec![true, true, true],
+            mask_bits(committed.unwrap()),
+            "the superseded mask must be dropped, not retained as a tightening"
+        );
+
+        // The next pass snapshots the tightened generation and prunes with it.
+        let context = new_context();
+        let committed = PrefilterMasks {
+            static_mask: Some(keep_all),
+            dynamic_masks: vec![(0, BooleanBuffer::from(vec![false, false, true]))],
+            rows: 3,
+        }
+        .commit(&context);
+        assert_eq!(vec![false, false, true], mask_bits(committed.unwrap()));
     }
 
     #[test]
@@ -2117,6 +2719,36 @@ mod tests {
     }
 
     #[test]
+    fn test_skipping_fixed_columns_keeps_the_prefilter() {
+        let metadata: RegionMetadataRef = Arc::new(sst_region_metadata());
+        let field_0 = metadata.column_by_name("field_0").unwrap().column_id;
+        let mut read_format = FlatReadFormat::new(
+            metadata.clone(),
+            ReadColumns::new([field_0]),
+            None,
+            "test",
+            false,
+        )
+        .unwrap();
+        read_format.skip_fixed_columns();
+        assert!(!read_format.has_fixed_columns());
+
+        let plan = build_reader_filter_plan(
+            Some(&Predicate::new(vec![col("field_0").gt(lit(1_u64))])),
+            None,
+            PreFilterMode::All,
+            true,
+            false,
+            true,
+            &read_format,
+            &build_primary_key_codec(metadata.as_ref()),
+            &stats_metadata(&[vec![1]], None),
+            None,
+        );
+        assert!(plan.prefilter_builder.is_some());
+    }
+
+    #[test]
     fn test_build_reader_filter_plan_classifies_filters_for_prefilter_modes() {
         let metadata: RegionMetadataRef = Arc::new(sst_region_metadata());
         let full_read_format = FlatReadFormat::new(
@@ -2138,9 +2770,11 @@ mod tests {
             PreFilterMode::SkipFields,
             true,
             false,
+            true,
             &full_read_format,
             &codec,
             &stats_metadata(&[vec![1]], None),
+            None,
         );
         assert!(skip_fields_plan.prefilter_builder.is_some());
         assert_eq!(
@@ -2158,9 +2792,11 @@ mod tests {
             PreFilterMode::SkipFields,
             true,
             true,
+            true,
             &full_read_format,
             &codec,
             &stats_metadata(&[vec![1]], None),
+            None,
         );
         assert!(postponed_time_plan.prefilter_builder.is_some());
         assert_eq!(
@@ -2176,9 +2812,11 @@ mod tests {
             PreFilterMode::All,
             true,
             true,
+            true,
             &full_read_format,
             &codec,
             &stats_metadata(&[vec![1]], None),
+            None,
         );
         assert!(postponed_time_only_plan.prefilter_builder.is_none());
         assert_eq!(
@@ -2206,9 +2844,11 @@ mod tests {
             PreFilterMode::All,
             true,
             false,
+            true,
             &projected_read_format,
             &metric_codec,
             &stats_metadata(&[vec![1]], None),
+            None,
         );
         assert!(pk_prefilter_plan.prefilter_builder.is_some());
         assert!(
@@ -2231,9 +2871,11 @@ mod tests {
             PreFilterMode::All,
             false,
             true,
+            true,
             &projected_read_format,
             &metric_codec,
             &stats_metadata(&[vec![1]], None),
+            None,
         );
         assert!(disabled_plan.prefilter_builder.is_none());
         assert_eq!(
@@ -2242,8 +2884,331 @@ mod tests {
         );
     }
 
+    /// Creates the dynamic filter a single-key `HashJoin` publishes for `members`.
+    fn new_dynamic_field_filter(
+        read_format: &FlatReadFormat,
+        members: Vec<u64>,
+    ) -> Arc<DynamicFilterPhysicalExpr> {
+        let arrow_schema = read_format.arrow_schema();
+        let key = Arc::new(Column::new("field_0", 0)) as Arc<dyn PhysicalExpr>;
+        let handle = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![key],
+            Predicate::to_physical_expr(&lit(true), arrow_schema).unwrap(),
+        ));
+        let expr = col("field_0").in_list(members.into_iter().map(lit).collect(), false);
+        handle
+            .update(Predicate::to_physical_expr(&expr, arrow_schema).unwrap())
+            .unwrap();
+        handle
+    }
+
+    fn dynamic_filter_count(builder: &PrefilterContextBuilder) -> usize {
+        builder
+            .physical_filters
+            .iter()
+            .filter(|filter| filter.is_dynamic())
+            .count()
+    }
+
+    /// A dynamic filter on a field column is admitted only where field pruning is safe.
+    /// `SkipFields` preserves the dedup semantics of a multi-source `LastRow` /
+    /// `LastNonNull` merge, so the dynamic filter must not prune fields there either.
     #[test]
-    fn test_pk_filter_expr_strings_are_stable_under_expr_order() {
+    fn test_build_reader_filter_plan_gates_dynamic_filters_by_prefilter_mode() {
+        let metadata: RegionMetadataRef = Arc::new(sst_region_metadata());
+        let read_format = FlatReadFormat::new(
+            metadata.clone(),
+            ReadColumns::new(metadata.column_metadatas.iter().map(|c| c.column_id)),
+            None,
+            "test",
+            true,
+        )
+        .unwrap();
+        let codec = build_primary_key_codec(metadata.as_ref());
+        let parquet_metadata = stats_metadata(&[vec![1]], None);
+        let predicate = || {
+            Predicate::with_dyn_filters(
+                vec![],
+                vec![new_dynamic_field_filter(&read_format, vec![1])],
+            )
+        };
+
+        let all_plan = build_reader_filter_plan(
+            Some(&predicate()),
+            None,
+            PreFilterMode::All,
+            true,
+            false,
+            true,
+            &read_format,
+            &codec,
+            &parquet_metadata,
+            None,
+        );
+        assert_eq!(
+            1,
+            dynamic_filter_count(all_plan.prefilter_builder.as_ref().unwrap())
+        );
+
+        // The dynamic filter is the only prefilter candidate, and it is gated out.
+        let skip_fields_plan = build_reader_filter_plan(
+            Some(&predicate()),
+            None,
+            PreFilterMode::SkipFields,
+            true,
+            false,
+            true,
+            &read_format,
+            &codec,
+            &parquet_metadata,
+            None,
+        );
+        assert!(skip_fields_plan.prefilter_builder.is_none());
+
+        // With a tag filter the prefilter still runs, without the dynamic field filter.
+        let skip_fields_plan = build_reader_filter_plan(
+            Some(&Predicate::with_dyn_filters(
+                vec![col("tag_0").eq(lit("a"))],
+                vec![new_dynamic_field_filter(&read_format, vec![1])],
+            )),
+            None,
+            PreFilterMode::SkipFields,
+            true,
+            false,
+            true,
+            &read_format,
+            &codec,
+            &parquet_metadata,
+            None,
+        );
+        assert_eq!(
+            0,
+            dynamic_filter_count(skip_fields_plan.prefilter_builder.as_ref().unwrap())
+        );
+
+        // Disabled predicate prefiltering keeps dynamic filters on the normal path.
+        let disabled_plan = build_reader_filter_plan(
+            Some(&predicate()),
+            None,
+            PreFilterMode::All,
+            false,
+            false,
+            true,
+            &read_format,
+            &codec,
+            &parquet_metadata,
+            None,
+        );
+        assert!(disabled_plan.prefilter_builder.is_none());
+    }
+
+    #[test]
+    fn test_zoned_timestamp_literal_in_cast_is_not_cacheable() {
+        let zoned = Expr::Literal(
+            ScalarValue::TimestampSecond(Some(0), Some("UTC".into())),
+            None,
+        );
+        let cast = Expr::Cast(datafusion_expr::expr::Cast::new(
+            Box::new(zoned),
+            DataType::Date32,
+        ));
+        assert!(!cacheable_prefilter_expr(
+            &col("field_0").between(cast, lit(0))
+        ));
+    }
+
+    #[test]
+    fn test_filter_plan_stores_cache_exprs_only_when_enabled() {
+        let metadata: RegionMetadataRef = Arc::new(sst_region_metadata_with_encoding(
+            PrimaryKeyEncoding::Sparse,
+        ));
+        let read_format = FlatReadFormat::new(
+            metadata.clone(),
+            ReadColumns::new(metadata.column_metadatas.iter().map(|c| c.column_id)),
+            None,
+            "test",
+            false,
+        )
+        .unwrap();
+        let codec = build_primary_key_codec(metadata.as_ref());
+        let predicate = Predicate::new(vec![
+            col("tag_0").eq(lit("a")),
+            col("field_0").gt(lit(1_u64)),
+            col("field_0").in_list(vec![lit(5_u64)], true),
+        ]);
+        for enabled in [false, true] {
+            let plan = build_reader_filter_plan(
+                Some(&predicate),
+                None,
+                PreFilterMode::All,
+                true,
+                false,
+                enabled,
+                &read_format,
+                &codec,
+                &stats_metadata(&[vec![1]], None),
+                None,
+            );
+            let builder = plan.prefilter_builder.unwrap();
+            assert_eq!(builder.pk_cache_exprs.is_some(), enabled);
+            assert_eq!(builder.filters.len(), 1);
+            assert_eq!(builder.filters[0].cache_expr().is_some(), enabled);
+            assert_eq!(builder.physical_filters.len(), 1);
+            assert_eq!(builder.physical_filters[0].cache_expr().is_some(), enabled);
+            if enabled {
+                let context = builder.build(0);
+                for (planned, row_group, expected) in [
+                    (
+                        builder.filters[0].cache_expr().unwrap(),
+                        context.filters[0].cache_expr().unwrap(),
+                        &predicate.exprs()[1],
+                    ),
+                    (
+                        builder.physical_filters[0].cache_expr().unwrap(),
+                        context.physical_filters[0].cache_expr().unwrap(),
+                        &predicate.exprs()[2],
+                    ),
+                ] {
+                    assert_eq!(planned.as_ref(), expected);
+                    assert!(Arc::ptr_eq(planned, row_group));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_timezone_timestamp_tag_bypasses_the_whole_pk_group() {
+        use common_time::Timestamp;
+        use datatypes::schema::ColumnSchema;
+        use datatypes::value::ValueRef;
+        use mito_codec::row_converter::{DensePrimaryKeyCodec, PrimaryKeyCodecExt};
+        use store_api::metadata::ColumnMetadata;
+        use store_api::storage::RegionId;
+
+        let metadata = Arc::new({
+            let mut builder = RegionMetadataBuilder::new(RegionId::new(0, 0));
+            for (name, data_type, semantic_type, column_id) in [
+                (
+                    "tag_0",
+                    ConcreteDataType::timestamp_second_datatype(),
+                    SemanticType::Tag,
+                    0,
+                ),
+                (
+                    "tag_1",
+                    ConcreteDataType::string_datatype(),
+                    SemanticType::Tag,
+                    1,
+                ),
+                (
+                    "field_0",
+                    ConcreteDataType::uint64_datatype(),
+                    SemanticType::Field,
+                    2,
+                ),
+                (
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    SemanticType::Timestamp,
+                    3,
+                ),
+            ] {
+                builder.push_column_metadata(ColumnMetadata {
+                    column_schema: ColumnSchema::new(
+                        name,
+                        data_type,
+                        semantic_type != SemanticType::Timestamp,
+                    ),
+                    semantic_type,
+                    column_id,
+                });
+            }
+            builder.primary_key(vec![0, 1]);
+            builder.build().unwrap()
+        });
+        let file_schema = crate::sst::to_flat_sst_arrow_schema(
+            &metadata,
+            &crate::sst::FlatSchemaOptions {
+                raw_pk_columns: false,
+                ..Default::default()
+            },
+        );
+        let read_format = FlatReadFormat::new(
+            metadata.clone(),
+            ReadColumns::new(metadata.column_metadatas.iter().map(|c| c.column_id)),
+            Some(file_schema),
+            "test",
+            false,
+        )
+        .unwrap();
+        let codec = build_primary_key_codec(metadata.as_ref());
+        let parquet_meta = stats_metadata(&[vec![1]], None);
+        let timestamp = col("tag_0").eq(Expr::Literal(
+            ScalarValue::TimestampSecond(Some(0), Some("UTC".into())),
+            None,
+        ));
+        let normal = col("tag_1").eq(lit("x"));
+        let sibling = col("field_0").gt(lit(0_u64));
+        let matcher = |predicates| {
+            let plan = build_reader_filter_plan(
+                Some(&Predicate::new(predicates)),
+                None,
+                PreFilterMode::All,
+                true,
+                false,
+                true,
+                &read_format,
+                &codec,
+                &parquet_meta,
+                None,
+            );
+            plan.prefilter_builder.unwrap()
+        };
+        let regular = matcher(vec![normal.clone()]);
+        assert!(regular.pk_cache_exprs.is_some());
+        for predicates in [
+            vec![timestamp.clone(), normal.clone(), sibling.clone()],
+            vec![normal.clone(), timestamp.clone(), sibling.clone()],
+        ] {
+            let builder = matcher(predicates);
+            assert!(builder.pk_cache_exprs.is_none());
+            assert_eq!(builder.pk_filters.as_ref().unwrap().len(), 2);
+            assert_eq!(builder.filters.len(), 1);
+            assert!(builder.filters[0].cache_expr().is_some());
+            let mut context = builder.build(0);
+            assert!(context.pk_filter.is_some());
+            let encode = |timestamp| {
+                DensePrimaryKeyCodec::new(&metadata)
+                    .encode(
+                        [
+                            ValueRef::Timestamp(Timestamp::new_second(timestamp)),
+                            ValueRef::String("x"),
+                        ]
+                        .into_iter(),
+                    )
+                    .unwrap()
+            };
+            assert!(
+                context
+                    .pk_filter
+                    .as_mut()
+                    .unwrap()
+                    .matches(&encode(0))
+                    .unwrap()
+            );
+            assert!(
+                !context
+                    .pk_filter
+                    .as_mut()
+                    .unwrap()
+                    .matches(&encode(1))
+                    .unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn test_pk_filter_exprs_are_stable_under_expr_order() {
         let metadata: RegionMetadataRef = Arc::new(sst_region_metadata_with_encoding(
             PrimaryKeyEncoding::Sparse,
         ));
@@ -2265,47 +3230,43 @@ mod tests {
             PreFilterMode::All,
             true,
             false,
+            true,
             &read_format,
             &codec,
             &stats_metadata(&[vec![1]], None),
+            None,
         );
         let plan_b_a = build_reader_filter_plan(
-            Some(&Predicate::new(vec![expr_b, expr_a])),
+            Some(&Predicate::new(vec![expr_b.clone(), expr_a.clone()])),
             None,
             PreFilterMode::All,
             true,
             false,
+            true,
             &read_format,
             &codec,
             &stats_metadata(&[vec![1]], None),
+            None,
         );
 
-        let exprs_ab = plan_ab.prefilter_builder.unwrap().pk_filter_expr_strs;
-        let exprs_b_a = plan_b_a.prefilter_builder.unwrap().pk_filter_expr_strs;
-        assert!(exprs_ab.is_some());
+        let builder_ab = plan_ab.prefilter_builder.unwrap();
+        let builder_b_a = plan_b_a.prefilter_builder.unwrap();
+        let exprs_ab = builder_ab.pk_cache_exprs.clone();
+        let exprs_b_a = builder_b_a.pk_cache_exprs.clone();
         assert_eq!(exprs_ab, exprs_b_a);
-    }
-
-    #[test]
-    fn test_simple_and_physical_contexts_preserve_expr_strings() {
-        let metadata: RegionMetadataRef = Arc::new(sst_region_metadata());
-        let read_format = FlatReadFormat::new(
-            metadata.clone(),
-            ReadColumns::new(metadata.column_metadatas.iter().map(|c| c.column_id)),
-            None,
-            "test",
-            true,
-        )
-        .unwrap();
-
-        let simple_expr = col("tag_0").eq(lit("a"));
-        let simple = SimpleFilterContext::new_opt(&metadata, None, &simple_expr).unwrap();
-        assert_eq!(simple.expr_str(), format!("{simple_expr:?}"));
-
-        let physical_expr = col("field_0").in_list(vec![lit(1_u64), lit(2_u64)], false);
-        let physical =
-            PhysicalFilterContext::new_opt(&metadata, None, &read_format, &physical_expr).unwrap();
-        assert_eq!(physical.expr_str(), format!("{physical_expr:?}"));
+        let cache = crate::cache::CacheManager::builder()
+            .prefilter_result_cache_size(4096)
+            .build();
+        let file_id = store_api::storage::FileId::random();
+        let key_ab = PrefilterKey::new(file_id, 0, None, 1, exprs_ab.clone().unwrap());
+        let reversed_key = PrefilterKey::new(file_id, 0, None, 1, exprs_b_a.unwrap());
+        cache.put_prefilter_result(key_ab, Arc::new(BooleanBuffer::new_set(1)));
+        assert!(cache.get_prefilter_result(&reversed_key).is_some());
+        let exprs = exprs_ab.unwrap();
+        assert_eq!(exprs.len(), 2);
+        assert!(exprs.iter().any(|expr| expr.as_ref() == &expr_a));
+        assert!(exprs.iter().any(|expr| expr.as_ref() == &expr_b));
+        assert!(builder_ab.build(0).pk_filter.is_some());
     }
 
     #[test]
@@ -2348,8 +3309,175 @@ mod tests {
         let pk = new_primary_key(&["a", "x"]);
         let batch = new_raw_batch(&[pk.as_slice(), pk.as_slice(), pk.as_slice()], &[9, 10, 11]);
 
-        let mask = eval_physical_filter_mask(&batch, &physical_filters[0], "test").unwrap();
+        let filter = physical_filters[0].filter().unwrap();
+        let mask = evaluate_physical_mask(&batch, &physical_filters[0], filter, "test").unwrap();
         assert_eq!(mask.count_set_bits(), 1);
+    }
+
+    /// The producer's input schema, where `field_0` is its fourth column rather than the
+    /// only column of a prefilter batch.
+    fn producer_schema(field_type: DataType) -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("tag_0", DataType::Utf8, true),
+            Field::new("tag_1", DataType::Utf8, true),
+            Field::new("ts", DataType::UInt64, true),
+            Field::new("field_0", field_type, true),
+        ]))
+    }
+
+    fn full_read_format(metadata: &RegionMetadataRef) -> FlatReadFormat {
+        FlatReadFormat::new(
+            metadata.clone(),
+            ReadColumns::new(metadata.column_metadatas.iter().map(|c| c.column_id)),
+            None,
+            "test",
+            false,
+        )
+        .unwrap()
+    }
+
+    /// Evaluates a producer-owned dynamic filter over `batch` both ways: as a prefilter
+    /// mask, and as the live `batch_filter` that runs above the scan.
+    ///
+    /// `batch` carries the filter column plus a `row` column holding row indexes, so the
+    /// rows the upper filter keeps come back as values. Both evaluations see the same
+    /// rows, so the returned row lists are directly comparable.
+    fn prefilter_and_upper_rows(
+        metadata: &RegionMetadataRef,
+        read_format: &FlatReadFormat,
+        producer_schema: &SchemaRef,
+        published: &Expr,
+        batch: &RecordBatch,
+    ) -> (Vec<usize>, Vec<usize>) {
+        let key = Arc::new(Column::new("field_0", 3)) as Arc<dyn PhysicalExpr>;
+        let handle = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![key],
+            Predicate::to_physical_expr(&lit(true), producer_schema).unwrap(),
+        ));
+        handle
+            .update(Predicate::to_physical_expr(published, producer_schema).unwrap())
+            .unwrap();
+        let filter_ctx =
+            PhysicalFilterContext::new_dynamic(metadata, None, read_format, &handle).unwrap();
+        let snapshot = filter_ctx.capture_dynamic_snapshot().unwrap();
+
+        let mask = evaluate_physical_mask(batch, &filter_ctx, &snapshot.expr, "test").unwrap();
+        let prefilter_rows = mask
+            .iter()
+            .enumerate()
+            .filter_map(|(row, keep)| keep.then_some(row))
+            .collect::<Vec<_>>();
+
+        let filtered = batch_filter(batch, &snapshot.expr).unwrap();
+        let upper_rows = filtered
+            .column(1)
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap()
+            .values()
+            .iter()
+            .map(|row| *row as usize)
+            .collect::<Vec<_>>();
+
+        (prefilter_rows, upper_rows)
+    }
+
+    /// A batch of `field_0` values plus a `row` column holding their indexes.
+    fn indexed_batch(field: ArrayRef, data_type: DataType) -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("field_0", data_type, true),
+            Field::new("row", DataType::UInt64, false),
+        ]));
+        let rows = Arc::new(UInt64Array::from_iter_values(0..field.len() as u64)) as ArrayRef;
+        RecordBatch::try_new(schema, vec![field, rows]).unwrap()
+    }
+
+    /// A bare `col IN (...)` leaves a NULL comparison UNKNOWN, and the prefilter must
+    /// reject that row exactly like the live filter above the scan: it adds no NULL guard
+    /// of its own, because the producer owns the NULL semantics of its expression.
+    #[test]
+    fn test_dynamic_filter_mask_matches_upper_filter_for_nullable_bare_in() {
+        let metadata: RegionMetadataRef = Arc::new(sst_region_metadata());
+        let read_format = full_read_format(&metadata);
+        let published = col("field_0").in_list(vec![lit(1_u64), lit(3_u64)], false);
+        // Row 1 is NULL, and `NULL IN (1, 3)` is neither a member nor a non-member.
+        let batch = indexed_batch(
+            Arc::new(UInt64Array::from(vec![Some(1), None, Some(2), Some(3)])) as ArrayRef,
+            DataType::UInt64,
+        );
+
+        let (prefilter_rows, upper_rows) = prefilter_and_upper_rows(
+            &metadata,
+            &read_format,
+            &producer_schema(DataType::UInt64),
+            &published,
+            &batch,
+        );
+
+        assert_eq!(vec![0, 3], prefilter_rows);
+        assert_eq!(
+            prefilter_rows, upper_rows,
+            "the prefilter must keep exactly the rows the upper filter keeps"
+        );
+    }
+
+    /// Float membership compares with a total order, so `NaN` is a member of a list that
+    /// holds `NaN` while `-0.0` is not a member of a list that holds `0.0`. The prefilter
+    /// must reproduce those semantics exactly, which it can only do by evaluating the
+    /// producer's whole expression instead of substituting an IEEE `==` or a re-derived
+    /// comparison.
+    #[test]
+    fn test_dynamic_filter_mask_matches_upper_filter_for_float_nan_membership() {
+        let metadata = metadata_with_field_type(ConcreteDataType::float64_datatype());
+        let read_format = full_read_format(&metadata);
+        let published = col("field_0").in_list(vec![lit(0.0_f64), lit(f64::NAN)], false);
+        // Rows: `0.0` and `NaN` are members, `-0.0` is not (total order, not IEEE `==`),
+        // and the NULL row is UNKNOWN.
+        let batch = indexed_batch(
+            Arc::new(Float64Array::from(vec![
+                Some(0.0),
+                Some(-0.0),
+                Some(f64::NAN),
+                None,
+            ])) as ArrayRef,
+            DataType::Float64,
+        );
+        let unlisted = indexed_batch(
+            Arc::new(Float64Array::from(vec![
+                Some(1.5),
+                Some(f64::NAN),
+                Some(0.0),
+                None,
+            ])) as ArrayRef,
+            DataType::Float64,
+        );
+
+        let (prefilter_rows, upper_rows) = prefilter_and_upper_rows(
+            &metadata,
+            &read_format,
+            &producer_schema(DataType::Float64),
+            &published,
+            &batch,
+        );
+
+        assert_eq!(
+            prefilter_rows, upper_rows,
+            "the prefilter must keep exactly the rows the upper filter keeps"
+        );
+        assert_eq!(vec![0, 2], prefilter_rows);
+
+        let (unlisted_prefilter_rows, unlisted_upper_rows) = prefilter_and_upper_rows(
+            &metadata,
+            &read_format,
+            &producer_schema(DataType::Float64),
+            &published,
+            &unlisted,
+        );
+        assert_eq!(
+            unlisted_prefilter_rows, unlisted_upper_rows,
+            "the prefilter must keep exactly the rows the upper filter keeps"
+        );
+        assert_eq!(vec![1, 2], unlisted_prefilter_rows);
     }
 
     #[test]

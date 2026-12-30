@@ -18,6 +18,7 @@ mod deriv;
 mod double_exponential_smoothing;
 mod edge_count;
 mod extrapolate_rate;
+mod go_time;
 mod idelta;
 mod ieee_float;
 mod native_histogram;
@@ -32,6 +33,7 @@ mod vector_matching;
 
 use std::sync::Arc;
 
+pub(crate) use aggr_over_time::extremum;
 pub use aggr_over_time::{
     AbsentOverTime, AvgOverTime, CountOverTime, LastOverTime, MaxOverTime, MinOverTime,
     PresentOverTime, StddevOverTime, StdvarOverTime, SumOverTime,
@@ -47,8 +49,11 @@ use datatypes::arrow::array::Array;
 use datatypes::arrow::datatypes::{DataType, Int64Type};
 pub use deriv::Deriv;
 pub use double_exponential_smoothing::DoubleExponentialSmoothing;
+pub(crate) use edge_count::{EdgeKind, count_edges};
 pub use extrapolate_rate::{Delta, Increase, Rate};
+pub use go_time::GoDatePart;
 pub use idelta::IDelta;
+pub(crate) use idelta::instant_delta;
 pub use ieee_float::{IeeeComparison, IeeeSqrt};
 pub use native_histogram::{
     MixedRange, NativeHistogramAbsentOverTime, NativeHistogramAdd, NativeHistogramAggAvg,
@@ -143,6 +148,16 @@ pub(crate) fn compensated_sum_inc(inc: f64, sum: f64, mut compensation: f64) -> 
         compensation += (inc - new_sum) + sum;
     }
     (new_sum, compensation)
+}
+
+/// Prometheus `kahansum.Inc`: [`compensated_sum_inc`] that also drops the compensation once the
+/// sum is infinite.
+pub(crate) fn kahan_inc(inc: f64, sum: f64, c: f64) -> (f64, f64) {
+    let t = sum + inc;
+    if t.is_infinite() {
+        return (t, 0.0);
+    }
+    compensated_sum_inc(inc, sum, c)
 }
 
 /// linear_regression performs a least-square linear regression analysis on the
@@ -244,6 +259,10 @@ pub fn register_promql_functions(session_state: &mut SessionState) {
         let _ = session_state.register_udf(Arc::new(udf));
     }
     let _ = session_state.register_udf(Arc::new(IeeeSqrt::scalar_udf()));
+
+    for udf in GoDatePart::all() {
+        let _ = session_state.register_udf(Arc::new(udf));
+    }
 
     let _ = session_state.register_udf(Arc::new(IDelta::<false>::scalar_udf()));
     let _ = session_state.register_udf(Arc::new(IDelta::<true>::scalar_udf()));
@@ -494,6 +513,14 @@ mod test {
             "prom_eq",
             "prom_float_to_string",
             "prom_ge",
+            "prom_go_date_day_of_month",
+            "prom_go_date_day_of_week",
+            "prom_go_date_day_of_year",
+            "prom_go_date_days_in_month",
+            "prom_go_date_hour",
+            "prom_go_date_minute",
+            "prom_go_date_month",
+            "prom_go_date_year",
             "prom_gt",
             "prom_holt_winters",
             "prom_idelta",

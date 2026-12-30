@@ -493,7 +493,7 @@ macro_rules! setup_pipeline {
 
         let pipeline: Arc<Pipeline> = Arc::new($pipeline);
         let schema = pipeline.schemas().unwrap();
-        let schema_info = SchemaInfo::from_schema_list(schema.clone());
+        let schema_info = SchemaInfo::from_schema_list(schema.clone()).unwrap();
 
         let pipeline_def = PipelineDefinition::Resolved(pipeline.clone());
         let pipeline_param = GreptimePipelineParams::default();
@@ -606,7 +606,7 @@ transform:
         let pipeline: Pipeline = parse(&Content::Yaml(pipeline_str)).unwrap();
         let pipeline = Arc::new(pipeline);
         let schema = pipeline.schemas().unwrap();
-        let mut schema_info = SchemaInfo::from_schema_list(schema.clone());
+        let mut schema_info = SchemaInfo::from_schema_list(schema.clone()).unwrap();
 
         let pipeline_def = crate::PipelineDefinition::Resolved(pipeline.clone());
         let pipeline_param = crate::GreptimePipelineParams::default();
@@ -760,7 +760,7 @@ transform:
         let pipeline: Pipeline = parse(&Content::Yaml(pipeline_yaml)).unwrap();
         let pipeline = Arc::new(pipeline);
         let schema = pipeline.schemas().unwrap();
-        let mut schema_info = SchemaInfo::from_schema_list(schema.clone());
+        let mut schema_info = SchemaInfo::from_schema_list(schema.clone()).unwrap();
 
         let pipeline_def = crate::PipelineDefinition::Resolved(pipeline.clone());
         let pipeline_param = crate::GreptimePipelineParams::default();
@@ -1564,6 +1564,7 @@ transform:
         assert_eq!(skipping.index_type.to_string(), "BLOOM");
 
         let roundtrip_schema = SchemaInfo::from_schema_list(schema)
+            .unwrap()
             .column_schemas()
             .unwrap();
         let roundtrip_message = roundtrip_schema

@@ -125,6 +125,13 @@ pub struct DdlManager {
 #[cfg(feature = "enterprise")]
 #[async_trait::async_trait]
 pub trait TriggerDdlManager: Send + Sync {
+    /// Registers trigger procedure loaders before procedure recovery starts.
+    fn register_loaders(
+        &self,
+        ddl_context: &DdlContext,
+        procedure_manager: &ProcedureManagerRef,
+    ) -> Result<()>;
+
     async fn create_trigger(
         &self,
         create_trigger_task: CreateTriggerTask,
@@ -380,6 +387,11 @@ impl DdlManager {
                 .context(RegisterProcedureLoaderSnafu { type_name })?;
         }
 
+        #[cfg(feature = "enterprise")]
+        if let Some(trigger_ddl_manager) = &self.trigger_ddl_manager {
+            trigger_ddl_manager.register_loaders(&self.ddl_context, &self.procedure_manager)?;
+        }
+
         self.repartition_procedure_factory
             .register_loaders(&self.ddl_context, &self.procedure_manager)
             .context(RegisterRepartitionProcedureLoaderSnafu)?;
@@ -613,13 +625,22 @@ impl DdlManager {
         &self,
         alter_table_tasks: Vec<AlterTableTask>,
         physical_table_id: TableId,
+        expected_table_ids: Option<Vec<TableId>>,
         procedure_context: ProcedureContext,
     ) -> Result<(ProcedureId, Option<Output>)> {
         let context = self.create_context();
 
         // Resolve the logical table ids up front: procedure locks are fixed
         // at submission, so `lock_key` cannot derive them during `Prepare`.
-        let logical_table_ids = {
+        let logical_table_ids = if let Some(ids) = expected_table_ids {
+            ensure!(
+                ids.len() == alter_table_tasks.len(),
+                error::AlterLogicalTablesInvalidArgumentsSnafu {
+                    err_msg: "Expected one pinned table ID per logical ALTER task",
+                }
+            );
+            ids
+        } else {
             let table_refs = alter_table_tasks
                 .iter()
                 .map(|task| task.table_ref())
@@ -1031,10 +1052,18 @@ impl DdlManager {
                         .await
                 }
                 AlterLogicalTables(alter_table_tasks) => {
-                    handle_alter_logical_table_tasks(self, alter_table_tasks, procedure_context)
-                        .await
+                    handle_alter_logical_table_tasks(
+                        self,
+                        alter_table_tasks,
+                        query_context,
+                        procedure_context,
+                    )
+                    .await
                 }
-                DropLogicalTables(_) => todo!(),
+                DropLogicalTables(_) => UnsupportedSnafu {
+                    operation: "drop logical tables",
+                }
+                .fail(),
                 CreateDatabase(create_database_task) => {
                     handle_create_database_task(self, create_database_task, procedure_context).await
                 }
@@ -1586,6 +1615,7 @@ async fn handle_create_trigger_task(
 async fn handle_alter_logical_table_tasks(
     ddl_manager: &DdlManager,
     alter_table_tasks: Vec<AlterTableTask>,
+    query_context: QueryContext,
     procedure_context: ProcedureContext,
 ) -> Result<SubmitDdlTaskResponse> {
     ensure!(
@@ -1604,9 +1634,15 @@ async fn handle_alter_logical_table_tasks(
     let physical_table_id =
         utils::get_physical_table_id(ddl_manager.table_metadata_manager(), first_table).await?;
     let num_logical_tables = alter_table_tasks.len();
+    let expected_table_ids = query_context.pinned_logical_table_ids()?;
 
     let (id, _) = ddl_manager
-        .submit_alter_logical_table_tasks(alter_table_tasks, physical_table_id, procedure_context)
+        .submit_alter_logical_table_tasks(
+            alter_table_tasks,
+            physical_table_id,
+            expected_table_ids,
+            procedure_context,
+        )
         .await?;
 
     info!(
@@ -1715,7 +1751,7 @@ mod tests {
     use crate::kv_backend::test_util::MockKvBackendBuilder;
     use crate::node_manager::{DatanodeManager, DatanodeRef, FlownodeManager, FlownodeRef};
     use crate::peer::Peer;
-    use crate::procedure_executor::ExecutorContext;
+    use crate::procedure_executor::{ExecutorContext, LocalProcedureExecutor, ProcedureExecutor};
     use crate::region_keeper::MemoryRegionKeeper;
     use crate::region_registry::LeaderRegionRegistry;
     #[cfg(feature = "enterprise")]
@@ -1844,18 +1880,29 @@ mod tests {
             sql: "select 1".to_string(),
             flow_options: Default::default(),
             eval_schedule: None,
+            allow_sink_create: true,
         }
     }
 
     #[cfg(feature = "enterprise")]
     #[derive(Default)]
     struct RecordingTriggerDdlManager {
+        loader_registrations: Mutex<usize>,
         procedure_contexts: Mutex<Vec<ProcedureContext>>,
     }
 
     #[cfg(feature = "enterprise")]
     #[async_trait::async_trait]
     impl super::TriggerDdlManager for RecordingTriggerDdlManager {
+        fn register_loaders(
+            &self,
+            _ddl_context: &DdlContext,
+            _procedure_manager: &ProcedureManagerRef,
+        ) -> crate::error::Result<()> {
+            *self.loader_registrations.lock().unwrap() += 1;
+            Ok(())
+        }
+
         async fn create_trigger(
             &self,
             _create_trigger_task: CreateTriggerTask,
@@ -1961,7 +2008,14 @@ mod tests {
             procedure_manager.clone(),
             Arc::new(DummyRepartitionProcedureFactory),
         );
+        #[cfg(feature = "enterprise")]
+        let trigger_manager = Arc::new(RecordingTriggerDdlManager::default());
+        #[cfg(feature = "enterprise")]
+        let ddl_manager = ddl_manager.with_trigger_ddl_manager(trigger_manager.clone());
         ddl_manager.register_loaders().unwrap();
+
+        #[cfg(feature = "enterprise")]
+        assert_eq!(*trigger_manager.loader_registrations.lock().unwrap(), 1);
 
         let expected_loaders = vec![
             CreateTableProcedure::TYPE_NAME,
@@ -2030,6 +2084,75 @@ mod tests {
             procedure_manager,
             Arc::new(DummyRepartitionProcedureFactory),
         )
+    }
+
+    #[tokio::test]
+    async fn test_alter_logical_tables_preserves_caller_pinned_ids() {
+        use crate::ddl::test_util::alter_table::TestAlterTableExprBuilder;
+        use crate::ddl::test_util::{create_logical_table, create_physical_table};
+        use crate::rpc::ddl::ALTER_LOGICAL_TABLE_IDS_EXTENSION_KEY;
+
+        let manager = build_soft_drop_test_ddl_manager();
+        manager.register_loaders().unwrap();
+        manager.procedure_manager.start().await.unwrap();
+        let context = manager.create_context();
+        let physical_id = create_physical_table(&context, "physical").await;
+        let logical_id = create_logical_table(context, physical_id, "logical").await;
+        let expr: api::v1::AlterTableExpr = TestAlterTableExprBuilder::default()
+            .table_name("logical")
+            .add_columns(vec![api::v1::ColumnDef {
+                name: "host".into(),
+                data_type: api::v1::ColumnDataType::String as i32,
+                semantic_type: api::v1::SemanticType::Tag as i32,
+                is_nullable: true,
+                ..Default::default()
+            }])
+            .add_if_not_exists(true)
+            .build()
+            .unwrap()
+            .into();
+        for (ids, succeeds) in [
+            (Some((logical_id + 1000).to_string()), false),
+            (Some(format!("{logical_id},{logical_id}")), false),
+            (Some(logical_id.to_string()), true),
+            (None, true),
+        ] {
+            let mut context = QueryContext::default();
+            if let Some(ids) = ids {
+                context
+                    .extensions
+                    .insert(ALTER_LOGICAL_TABLE_IDS_EXTENSION_KEY.into(), ids);
+            }
+            let result = manager
+                .submit_ddl_task(
+                    ExecutorContext {
+                        query_context: Some(context),
+                        ..Default::default()
+                    },
+                    SubmitDdlTaskRequest::new(DdlTask::new_alter_logical_tables(vec![
+                        expr.clone(),
+                    ])),
+                )
+                .await;
+            assert_eq!(result.is_ok(), succeeds, "{result:?}");
+        }
+        manager.procedure_manager.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_drop_logical_tables_task_is_unsupported() {
+        let ddl_manager = build_soft_drop_test_ddl_manager();
+        let err = ddl_manager
+            .submit_ddl_task(
+                ExecutorContext {
+                    query_context: Some(QueryContext::default()),
+                    ..Default::default()
+                },
+                SubmitDdlTaskRequest::new(DdlTask::DropLogicalTables(vec![])),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::Unsupported);
     }
 
     #[cfg(feature = "enterprise")]
@@ -2330,6 +2453,30 @@ mod tests {
         }
 
         ddl_manager.procedure_manager.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_local_query_procedure_state_errors() {
+        let ddl_context = crate::test_util::new_ddl_context(Arc::new(DummyDatanodeManager));
+        let ddl_manager = Arc::new(ddl_manager_with_context(ddl_context).await);
+        let procedure_manager = ddl_manager.procedure_manager.clone();
+        let executor = LocalProcedureExecutor::new(ddl_manager, procedure_manager.clone());
+
+        for (id, expected) in [
+            ("not-a-uuid", StatusCode::InvalidArguments),
+            (
+                "00000000-0000-0000-0000-000000000001",
+                StatusCode::ResourceNotFound,
+            ),
+        ] {
+            let err = executor
+                .query_procedure_state(&ExecutorContext::default(), id)
+                .await
+                .unwrap_err();
+            assert_eq!(err.status_code(), expected, "{id}");
+        }
+
+        procedure_manager.stop().await.unwrap();
     }
 
     async fn ddl_manager_with_context(ddl_context: DdlContext) -> DdlManager {

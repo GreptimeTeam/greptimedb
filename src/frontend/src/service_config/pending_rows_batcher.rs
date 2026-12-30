@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use common_batcher::flush_policy::timing::TimingFlushPolicy;
 use serde::{Deserialize, Serialize};
-use servers::batcher::BatchingProtocol;
+use servers_api::batcher::BatchingProtocol;
 use tokio::sync::Semaphore;
 
 use crate::frontend::FrontendOptions;
@@ -111,12 +111,12 @@ where
 
 impl FrontendOptions {
     /// Explicit configuration wins even when it disables batching.
-    pub(crate) fn table_batcher_options(&self) -> &BatcherOptions {
+    pub fn table_batcher_options(&self) -> &BatcherOptions {
         &self.pending_rows_batcher.table
     }
 
     /// Resolve legacy Prom controls once without merging fields across config blocks.
-    pub(crate) fn logical_batcher_options(&self) -> BatcherOptions {
+    pub fn logical_batcher_options(&self) -> BatcherOptions {
         if let Some(options) = &self.pending_rows_batcher.logical_table {
             return options.clone();
         }

@@ -1,0 +1,297 @@
+name: Metric Export Cold-Disk & S3 A/B Benchmark
+on:
+  workflow_dispatch:
+    inputs:
+      smoke:
+        description: 'Smoke run: ubuntu-latest and the MinIO fixture instead of EC2 and S3, 50 tables x 7 days; its timings mean nothing'
+        type: boolean
+        default: false
+      baseline_image:
+        description: 'Baseline greptime/greptimedb, greptimedb-nightly or greptimedb-dev image with a tag or @sha256 digest'
+        required: true
+        type: string
+      candidate_image:
+        description: 'Candidate image, same form as the baseline; it must read data the baseline wrote'
+        required: true
+        type: string
+      instance_type:
+        description: 'EC2 instance type with local NVMe: c6id.2xlarge or c6id.4xlarge'
+        type: string
+        default: c6id.4xlarge
+      num_tables:
+        description: 'Logical tables sharing one physical Metric table, 10..10000; the first 20 hold 10x the series'
+        type: number
+        default: 739
+      num_days:
+        description: 'Days of data, one TWCS SST per day, 2..365'
+        type: number
+        default: 183
+      target_gib:
+        description: 'Compressed SST size to generate in GiB, 1..200 (at most 105 on c6id.2xlarge); ignored by smoke'
+        type: number
+        default: 64
+      baseline_timeout_minutes:
+        description: 'Limit of baseline_ordinary_local, 5..180 minutes; packed baseline cells get 1.5x. A timeout is recorded, not a failure'
+        type: number
+        default: 20
+      run_s3_restore:
+        description: 'Verify and import the candidate S3 snapshot with the baseline image, then compare every table'
+        type: boolean
+        default: true
+      benchmark_timeout_minutes:
+        description: 'Whole benchmark job, 30..300 minutes; the hosted teardown job must outlive it within 6 hours'
+        type: number
+        default: 240
+      janitor_ttl_hours:
+        description: 'Instance lifetime before janitor eligibility, 2..24 hours; at least the timeout plus 2 hours'
+        type: number
+        default: 6
+      ec2_hourly_usd:
+        description: 'Positive EC2 hourly USD budget estimate; historical default, not live regional pricing'
+        type: string
+        default: '0.9408'
+      prior_spend_usd:
+        description: 'Estimated cloud spend of all earlier attempts in this $25 campaign'
+        type: string
+        default: '0'
+permissions:
+  contents: read
+concurrency:
+  group: metric-export-s3-bench-${{ inputs.smoke && github.run_id || 'aws' }}
+  cancel-in-progress: false
+env:
+  SMOKE: ${{ inputs.smoke }}
+  BASELINE_IMAGE: ${{ inputs.baseline_image }}
+  CANDIDATE_IMAGE: ${{ inputs.candidate_image }}
+  INSTANCE_TYPE: ${{ inputs.instance_type }}
+  NUM_TABLES: ${{ inputs.num_tables }}
+  NUM_DAYS: ${{ inputs.num_days }}
+  TARGET_GIB: ${{ inputs.target_gib }}
+  BASELINE_TIMEOUT_MINUTES: ${{ inputs.baseline_timeout_minutes }}
+  RUN_S3_RESTORE: ${{ inputs.run_s3_restore }}
+  BENCHMARK_TIMEOUT_MINUTES: ${{ inputs.benchmark_timeout_minutes }}
+  JANITOR_TTL_HOURS: ${{ inputs.janitor_ttl_hours }}
+  EC2_HOURLY_USD: ${{ inputs.ec2_hourly_usd }}
+  PRIOR_SPEND_USD: ${{ inputs.prior_spend_usd }}
+  RUN_PREFIX: metric-export-bench/${{ github.run_id }}-${{ github.run_attempt }}/
+  S3_BUCKET: ${{ inputs.smoke && 'greptime' || vars.AWS_CI_TEST_BUCKET }}
+  S3_REGION: ${{ inputs.smoke && 'us-west-2' || vars.AWS_CI_TEST_BUCKET_REGION }}
+  S3_ENDPOINT: ${{ inputs.smoke && 'http://127.0.0.1:9000' || '' }}
+  S3_CONTAINER_ENDPOINT: ${{ inputs.smoke && 'http://host.docker.internal:9000' || '' }}
+  RUNNER_REGION: ${{ vars.EC2_RUNNER_REGION }}
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      instance_type: ${{ steps.runner.outputs.instance_type }}
+      run_id: ${{ steps.identity.outputs.run_id }}
+      run_prefix: ${{ steps.identity.outputs.run_prefix }}
+      prefix_owned: ${{ steps.probe.outputs.prefix_owned }}
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        path: greptimedb
+        persist-credentials: false
+    - name: Test benchmark scripts
+      run: python3 greptimedb/.github/scripts/tests/test_metric_export_s3_bench.py
+    - name: Validate images, scale, regions and cumulative budget
+      run: python3 greptimedb/.github/scripts/metric-export-s3-ops.py plan
+    - name: Check both images exist before allocating EC2
+      run: |
+        docker manifest inspect "$BASELINE_IMAGE" >/dev/null
+        docker manifest inspect "$CANDIDATE_IMAGE" >/dev/null
+    - name: Bind resource ownership to this validated attempt
+      id: identity
+      run: |
+        echo "run_id=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+        echo "run_prefix=$RUN_PREFIX" >> "$GITHUB_OUTPUT"
+    - uses: astral-sh/setup-uv@v6
+    - name: Check S3 access and claim the empty run prefix before allocating EC2
+      id: probe
+      if: ${{ !inputs.smoke }}
+      env:
+        AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      run: uv run greptimedb/.github/scripts/metric-export-s3-ops.py probe --ownership-output "$GITHUB_OUTPUT"
+    - name: Resolve the benchmark runner
+      id: runner
+      run: python3 greptimedb/.github/scripts/ci-runner-config.py --provider AWS --instance-type "$INSTANCE_TYPE"
+  provision:
+    needs: validate
+    if: ${{ !inputs.smoke }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      label: ${{ steps.aws.outputs.label }}
+      instance_id: ${{ steps.aws.outputs.instance_id }}
+      runner_name: ${{ steps.aws.outputs.runner_name }}
+      started_at: ${{ steps.start.outputs.started_at }}
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        path: greptimedb
+        persist-credentials: false
+    - uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: ${{ env.RUNNER_REGION }}
+    - uses: astral-sh/setup-uv@v6
+    - name: Record allocation start
+      id: start
+      run: echo "started_at=$(date +%s)" >> "$GITHUB_OUTPUT"
+    - name: Create ephemeral EC2 runner
+      id: aws
+      env:
+        GH_PERSONAL_ACCESS_TOKEN: ${{ secrets.GH_PERSONAL_ACCESS_TOKEN }}
+        AWS_REGION: ${{ env.RUNNER_REGION }}
+        AWS_EC2_IMAGE_ID: ${{ vars.BENCHMARK_EC2_IMAGE_ID || 'auto' }}
+        AWS_EC2_INSTANCE_TYPE: ${{ needs.validate.outputs.instance_type }}
+        AWS_EC2_SUBNET_ID: ${{ vars.EC2_RUNNER_SUBNET_ID }}
+        AWS_EC2_SECURITY_GROUP_ID: ${{ vars.EC2_RUNNER_SECURITY_GROUP_ID }}
+        AWS_EC2_SYSTEM_DISK_GIB: '60'
+        AWS_EC2_TTL_HOURS: ${{ inputs.janitor_ttl_hours }}
+        AWS_EC2_RUN_ID: ${{ needs.validate.outputs.run_id }}
+      run: uv run greptimedb/.github/scripts/aws-ec2-runner-provision.py
+  benchmark:
+    needs:
+    - validate
+    - provision
+    if: ${{ !cancelled() && needs.validate.result == 'success' && (inputs.smoke || needs.provision.result == 'success') }}
+    runs-on: ${{ inputs.smoke && 'ubuntu-latest' || needs.provision.outputs.label }}
+    timeout-minutes: ${{ fromJSON(format('{0}', inputs.benchmark_timeout_minutes)) }}
+    env:
+      RUN_PREFIX: ${{ needs.validate.outputs.run_prefix }}
+      RESULTS: ${{ github.workspace }}/metric-export-results
+      DISK_ROOT: ${{ inputs.smoke && format('{0}/metric-export-disk', github.workspace) || '/mnt/metric-export-disk' }}
+    steps:
+    - name: Leave time to publish results before the job timeout
+      run: echo "BENCHMARK_DEADLINE=$(($(date +%s) + (BENCHMARK_TIMEOUT_MINUTES - 15) * 60))" >> "$GITHUB_ENV"
+    - uses: actions/checkout@v4
+      with:
+        path: greptimedb
+        persist-credentials: false
+    - name: Set up benchmark dependencies
+      uses: ./greptimedb/.github/actions/setup-linux-runner
+      with:
+        tools: curl jq python3 rsync
+        expected-architecture: x86_64
+    - uses: astral-sh/setup-uv@v6
+    - name: Start the MinIO fixture
+      if: inputs.smoke
+      run: |
+        bash greptimedb/.github/scripts/pull-benchmark-image.sh greptime/minio:2024
+        docker compose -f greptimedb/tests-integration/fixtures/docker-compose.yml up -d --wait minio
+        for attempt in {1..30}; do
+          if timeout 10 docker compose -f greptimedb/tests-integration/fixtures/docker-compose.yml exec -T minio sh -c '
+            mc alias set local http://127.0.0.1:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" &&
+            mc mb --ignore-existing "local/$1" && mc ls "local/$1"' sh "$S3_BUCKET"; then
+            exit 0
+          fi
+          sleep 2
+        done
+        echo "MinIO did not serve bucket $S3_BUCKET" >&2
+        exit 1
+    - name: Mount the temporary local NVMe disk
+      if: ${{ !inputs.smoke }}
+      run: |
+        device=$(lsblk -dnpo NAME,MODEL | awk '/Instance Storage/ {print $1; exit}')
+        test -n "$device"
+        if [[ "$(lsblk -nro TYPE "$device" | wc -l)" -ne 1 ]] || findmnt --source "$device" >/dev/null; then
+          echo 'Refusing partitioned or mounted instance storage' >&2
+          exit 1
+        fi
+        probe_status=0
+        sudo -n blkid -p "$device" || probe_status=$?
+        if ((probe_status != 2)); then
+          echo 'Refusing a disk with an existing signature or an unsuccessful signature probe' >&2
+          exit 1
+        fi
+        sudo -n mkfs.ext4 -q "$device"
+        sudo -n mkdir -p "$DISK_ROOT"
+        sudo -n mount -o noatime "$device" "$DISK_ROOT"
+        sudo -n chown "$(id -u):$(id -g)" "$DISK_ROOT"
+        findmnt -no SOURCE,FSTYPE -T "$DISK_ROOT"
+    - name: Probe the bucket from the benchmark host
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.smoke && 'superpower_ci_user' || secrets.AWS_ACCESS_KEY_ID }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.smoke && 'superpower_password' || secrets.AWS_SECRET_ACCESS_KEY }}
+      run: uv run greptimedb/.github/scripts/metric-export-s3-ops.py probe
+    - name: Generate the dataset and run every export cell
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.smoke && 'superpower_ci_user' || secrets.AWS_ACCESS_KEY_ID }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.smoke && 'superpower_password' || secrets.AWS_SECRET_ACCESS_KEY }}
+      run: python3 greptimedb/.github/scripts/metric-export-s3-bench.py run
+    - name: Check results for credentials
+      id: scrub
+      if: always()
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.smoke && 'superpower_ci_user' || secrets.AWS_ACCESS_KEY_ID }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.smoke && 'superpower_password' || secrets.AWS_SECRET_ACCESS_KEY }}
+      run: python3 greptimedb/.github/scripts/metric-export-s3-ops.py scrub
+    - name: Publish the readable result
+      if: ${{ always() && steps.scrub.outcome == 'success' }}
+      run: |
+        if test -f "$RESULTS/summary.md"; then
+          cat "$RESULTS/summary.md" >> "$GITHUB_STEP_SUMMARY"
+        fi
+    - name: Upload bounded-retention evidence
+      if: ${{ always() && steps.scrub.outcome == 'success' }}
+      uses: actions/upload-artifact@v4
+      with:
+        name: metric-export-s3-${{ inputs.smoke && 'smoke' || 'ec2' }}-${{ github.run_id }}-${{ github.run_attempt }}
+        path: ${{ env.RESULTS }}
+        if-no-files-found: warn
+        retention-days: 14
+  teardown:
+    needs:
+    - validate
+    - provision
+    # Start alongside the benchmark so an offline runner cannot hold cleanup in its queue.
+    if: ${{ always() && !inputs.smoke && needs.validate.outputs.run_id != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    permissions:
+      contents: read
+      actions: read
+    env:
+      RUN_PREFIX: ${{ needs.validate.outputs.run_prefix }}
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        path: greptimedb
+        persist-credentials: false
+    - uses: astral-sh/setup-uv@v6
+    - name: Wait for completion within the allocation deadline
+      if: ${{ !cancelled() && needs.provision.result == 'success' && needs.provision.outputs.started_at != '' }}
+      env:
+        GH_TOKEN: ${{ github.token }}
+        STARTED_AT: ${{ needs.provision.outputs.started_at }}
+      run: python3 greptimedb/.github/scripts/metric-export-s3-ops.py wait-for-benchmark --started-at "$STARTED_AT"
+    - uses: aws-actions/configure-aws-credentials@v4
+      if: ${{ always() && needs.provision.result != 'skipped' }}
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: ${{ env.RUNNER_REGION }}
+    - name: Delete EC2, its temporary disks and runner registration
+      if: ${{ always() && needs.provision.result != 'skipped' }}
+      env:
+        GH_PERSONAL_ACCESS_TOKEN: ${{ secrets.GH_PERSONAL_ACCESS_TOKEN }}
+        AWS_REGION: ${{ env.RUNNER_REGION }}
+        AWS_EC2_INSTANCE_ID: ${{ needs.provision.outputs.instance_id }}
+        AWS_EC2_RUNNER_NAME: ${{ needs.provision.outputs.runner_name }}
+        AWS_EC2_RUN_ID: ${{ needs.validate.outputs.run_id }}
+      run: uv run greptimedb/.github/scripts/aws-ec2-runner-teardown.py
+    - name: Remove and verify only this run's S3 prefix
+      if: ${{ always() && needs.validate.outputs.prefix_owned == 'true' }}
+      env:
+        AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      run: uv run greptimedb/.github/scripts/metric-export-s3-ops.py cleanup
+    - name: Estimate the cumulative cloud cost
+      if: ${{ always() && needs.provision.outputs.started_at != '' }}
+      env:
+        STARTED_AT: ${{ needs.provision.outputs.started_at }}
+      run: python3 greptimedb/.github/scripts/metric-export-s3-ops.py cost --started-at "$STARTED_AT" >> "$GITHUB_STEP_SUMMARY"

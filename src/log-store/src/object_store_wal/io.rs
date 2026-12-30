@@ -15,24 +15,30 @@
 //! Object store access for WAL objects: a deterministic key layout and
 //! conditional creates that make a retry of the same object a no-op.
 
+use std::time::Instant;
+
 use async_stream::try_stream;
 use bytes::Bytes;
+use common_telemetry::warn;
 use futures::TryStreamExt;
 use futures::stream::BoxStream;
 use object_store::{Entry, ErrorKind, ObjectStore};
 use snafu::{OptionExt, ResultExt, ensure};
 use tokio::sync::mpsc;
 use tokio_util::task::AbortOnDropHandle;
+use uuid::Uuid;
 
 use crate::error::{
     CorruptedWalObjectSnafu, InvalidWalObjectStoreSnafu, Result, WalObjectConflictSnafu,
     WalObjectStoreSnafu,
 };
+use crate::metrics::METRIC_OBJECT_STORE_WAL_CREATE_SECONDS;
 
 /// Width of the zero-padded object sequence in an object key, wide enough for
 /// [`u64::MAX`] so that lexicographic and numeric order agree.
 const OBJECT_SEQ_WIDTH: usize = 20;
 const OBJECT_SUFFIX: &str = ".wal";
+const PROBE_CONTENT: &[u8] = b"conditional create probe";
 /// Objects a listing may hold ahead of the reads that take them, four LIST
 /// pages of S3, so the listing stays pages ahead of the reads while what it
 /// holds is bounded.
@@ -48,7 +54,7 @@ pub(crate) enum PutResult {
 }
 
 /// An object discovered by a LIST.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct ListedObject {
     pub(crate) object_seq: u64,
     pub(crate) path: String,
@@ -61,6 +67,9 @@ pub(crate) struct ListedObject {
 pub(crate) struct ObjectStoreIo {
     store: ObjectStore,
     object_prefix: String,
+    /// Holds the keys of [`Self::probe_conditional_create`], outside
+    /// `object_prefix` so that no listing of the objects returns one.
+    probe_prefix: String,
 }
 
 impl ObjectStoreIo {
@@ -68,28 +77,91 @@ impl ObjectStoreIo {
     /// conditional creates, which is what keeps a retried write from
     /// overwriting a durable object.
     pub(crate) fn new(store: ObjectStore, prefix: impl AsRef<str>) -> Result<Self> {
-        let object_prefix = normalize_prefix(prefix.as_ref())?;
         ensure!(
-            store.info().capability().write_with_if_not_exists,
+            store.info().capability().write_with_if_not_exists(),
             InvalidWalObjectStoreSnafu {
                 reason: "object store does not support conditional create",
             }
         );
+        Self::new_readonly(store, prefix)
+    }
+
+    /// Binds a reader without requiring or probing write capabilities.
+    pub(crate) fn new_readonly(store: ObjectStore, prefix: impl AsRef<str>) -> Result<Self> {
+        let prefix = normalize_prefix(prefix.as_ref())?;
         Ok(Self {
             store,
-            object_prefix,
+            object_prefix: format!("{prefix}/objects/"),
+            probe_prefix: format!("{prefix}/probes/"),
         })
     }
 
-    /// Creates the object `object_seq` unless it already exists. A retry with
-    /// the same content is accepted, different content is rejected.
+    /// Checks that the store refuses a conditional create of an object that
+    /// exists. The capability checked by [`Self::new`] is declared per
+    /// service, and a store behind the S3 service may accept the condition and
+    /// overwrite the object anyway, which would let a retried write replace a
+    /// durable object. The probe creates a key of its own, unique to this
+    /// call, twice, and then deletes it.
+    pub(crate) async fn probe_conditional_create(&self) -> Result<()> {
+        let path = format!("{}{}", self.probe_prefix, Uuid::new_v4());
+        self.put_path_if_absent(path.clone(), Bytes::from_static(PROBE_CONTENT))
+            .await?;
+        // Sent directly: only the store's own refusal shows that it honours
+        // the condition, and a read-back would find the first create's object.
+        let recreated = self
+            .store
+            .write_with(&path, PROBE_CONTENT)
+            .if_not_exists(true)
+            .await;
+        if let Err(error) = self.store.delete(&path).await {
+            warn!(error; "Failed to delete the conditional create probe {path} of the object store WAL");
+        }
+        match recreated {
+            // The first create stored this key, so `AlreadyExists` can only
+            // refer to it.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::ConditionNotMatch | ErrorKind::AlreadyExists
+                ) =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(error).context(WalObjectStoreSnafu {
+                operation: "write",
+                path,
+            }),
+            Ok(_) => InvalidWalObjectStoreSnafu {
+                reason: format!(
+                    "the object store ({}) overwrote the existing object {path} on a conditional create, but the object store WAL requires conditional create support; a versioned bucket or the S3-compatible endpoint of GCS can cause this",
+                    self.storage()
+                ),
+            }
+            .fail(),
+        }
+    }
+
+    /// Creates the object `object_seq` unless it already exists, see
+    /// [`Self::put_path_if_absent`].
+    pub(crate) async fn put_if_absent(&self, object_seq: u64, content: Bytes) -> Result<PutResult> {
+        let started = Instant::now();
+        let result = self
+            .put_path_if_absent(self.object_path(object_seq), content)
+            .await;
+        METRIC_OBJECT_STORE_WAL_CREATE_SECONDS.observe(started.elapsed().as_secs_f64());
+        result
+    }
+
+    /// Creates `path` unless it already exists. A retry with the same content
+    /// is accepted, different content is rejected: a create the store stored
+    /// but whose response was lost can be retried, by the caller or by the
+    /// retry layer, and then finds its own object.
     ///
     /// When the store reports that the object exists but the read that
     /// compares its content fails, the read failure is returned, so that its
     /// retry hint says whether comparing again may settle the outcome. Any
     /// other create failure is returned as the write failure it is.
-    pub(crate) async fn put_if_absent(&self, object_seq: u64, content: Bytes) -> Result<PutResult> {
-        let path = self.object_path(object_seq);
+    async fn put_path_if_absent(&self, path: String, content: Bytes) -> Result<PutResult> {
         let write_result = self
             .store
             .write_with(&path, content.clone())
@@ -161,17 +233,25 @@ impl ObjectStoreIo {
     /// Lists the objects under the prefix, ordered by object sequence. Keys
     /// that do not follow the object layout are ignored.
     pub(crate) async fn list(&self) -> Result<Vec<ListedObject>> {
-        let entries = self
-            .store
-            .list(&self.object_prefix)
-            .await
-            .with_context(|_| WalObjectStoreSnafu {
-                operation: "list",
-                path: self.object_prefix.clone(),
-            })?;
+        self.list_from(0).await
+    }
+
+    /// Lists from `object_seq`, including that object if it exists.
+    pub(crate) async fn list_from(&self, object_seq: u64) -> Result<Vec<ListedObject>> {
+        let mut listing = self.store.list_with(&self.object_prefix);
+        if let Some(previous) = object_seq.checked_sub(1)
+            && self.store.info().capability().list_with_start_after()
+        {
+            listing = listing.start_after(&self.object_path(previous));
+        }
+        let entries = listing.await.with_context(|_| WalObjectStoreSnafu {
+            operation: "list",
+            path: self.object_prefix.clone(),
+        })?;
         let mut objects = entries
             .iter()
             .filter_map(|entry| self.listed_object(entry))
+            .filter(|object| object.object_seq >= object_seq)
             .collect::<Vec<_>>();
         objects.sort_unstable_by_key(|object| object.object_seq);
         Ok(objects)
@@ -292,7 +372,7 @@ fn reports_existing_object(error: &object_store::Error) -> bool {
     error.kind() == ErrorKind::ConditionNotMatch
 }
 
-fn normalize_prefix(prefix: &str) -> Result<String> {
+pub(crate) fn normalize_prefix(prefix: &str) -> Result<String> {
     let prefix = prefix.trim();
     ensure!(
         !prefix.is_empty() && !prefix.starts_with('/'),
@@ -309,7 +389,85 @@ fn normalize_prefix(prefix: &str) -> Result<String> {
             reason: format!("object prefix {prefix:?} has an empty or relative component"),
         }
     );
-    Ok(format!("{prefix}/objects/"))
+    Ok(prefix.to_string())
+}
+
+/// Read-only object access shared by readers and local recovery.
+#[async_trait::async_trait]
+pub(crate) trait WalObjectRead: Send + Sync {
+    async fn get(&self, object_seq: u64) -> Result<Bytes>;
+    async fn get_range(&self, object_seq: u64, offset: u64, len: u64) -> Result<Bytes>;
+    async fn list(&self) -> Result<Vec<ListedObject>>;
+
+    async fn list_from(&self, object_seq: u64) -> Result<Vec<ListedObject>> {
+        Ok(self
+            .list()
+            .await?
+            .into_iter()
+            .filter(|object| object.object_seq >= object_seq)
+            .collect())
+    }
+
+    fn object_path(&self, object_seq: u64) -> String;
+    /// Describes the object store the objects live in, for messages.
+    fn storage(&self) -> String;
+}
+
+/// Writable store access, including its startup listing pipeline.
+#[async_trait::async_trait]
+pub(crate) trait WalObjectIo: WalObjectRead {
+    async fn put_if_absent(&self, object_seq: u64, content: Bytes) -> Result<PutResult>;
+    async fn delete(&self, object_seq: u64) -> Result<()>;
+
+    /// See [`ObjectStoreIo::list_ahead`]; by default the objects
+    /// [`list`](WalObjectRead::list) returns.
+    fn list_ahead(&self) -> BoxStream<'_, Result<ListedObject>> {
+        Box::pin(try_stream! {
+            for object in self.list().await? { yield object; }
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl WalObjectRead for ObjectStoreIo {
+    async fn get(&self, object_seq: u64) -> Result<Bytes> {
+        ObjectStoreIo::get(self, object_seq).await
+    }
+
+    async fn get_range(&self, object_seq: u64, offset: u64, len: u64) -> Result<Bytes> {
+        ObjectStoreIo::get_range(self, object_seq, offset, len).await
+    }
+
+    async fn list(&self) -> Result<Vec<ListedObject>> {
+        ObjectStoreIo::list(self).await
+    }
+
+    async fn list_from(&self, object_seq: u64) -> Result<Vec<ListedObject>> {
+        ObjectStoreIo::list_from(self, object_seq).await
+    }
+
+    fn object_path(&self, object_seq: u64) -> String {
+        ObjectStoreIo::object_path(self, object_seq)
+    }
+
+    fn storage(&self) -> String {
+        ObjectStoreIo::storage(self)
+    }
+}
+
+#[async_trait::async_trait]
+impl WalObjectIo for ObjectStoreIo {
+    async fn put_if_absent(&self, object_seq: u64, content: Bytes) -> Result<PutResult> {
+        ObjectStoreIo::put_if_absent(self, object_seq, content).await
+    }
+
+    async fn delete(&self, object_seq: u64) -> Result<()> {
+        ObjectStoreIo::delete(self, object_seq).await
+    }
+
+    fn list_ahead(&self) -> BoxStream<'_, Result<ListedObject>> {
+        ObjectStoreIo::list_ahead(self)
+    }
 }
 
 #[cfg(test)]
@@ -321,6 +479,7 @@ mod tests {
     use common_error::ext::{ErrorExt, RetryHint};
     use common_test_util::temp_dir::create_temp_dir;
     use futures::poll;
+    use object_store::layers::CapabilityOverrideLayer;
     use object_store::layers::mock::{self, MockLayerBuilder, oio};
     use object_store::secure_fs::SecureFsRoot;
     use object_store::services::Memory;
@@ -330,6 +489,51 @@ mod tests {
 
     fn memory_store() -> ObjectStore {
         ObjectStore::new(Memory::default()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_list_from_passes_exclusive_predecessor_key() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let layer = MockLayerBuilder::default()
+            .lister_factory(Arc::new({
+                let seen = seen.clone();
+                move |path, args, inner| {
+                    seen.lock()
+                        .unwrap()
+                        .push((path.to_string(), args.start_after().map(str::to_string)));
+                    inner
+                }
+            }))
+            .build()
+            .unwrap();
+        let io =
+            ObjectStoreIo::new_readonly(memory_store().layer(layer), "wal/datanodes/1/epochs/0")
+                .unwrap();
+        for seq in [5, 1, 0] {
+            io.list_from(seq).await.unwrap();
+        }
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                (io.object_prefix.clone(), Some(io.object_path(4))),
+                (io.object_prefix.clone(), Some(io.object_path(0))),
+                (io.object_prefix.clone(), None),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_list_from_without_start_after() {
+        let store = memory_store().layer(CapabilityOverrideLayer::new(|capability| {
+            capability.with_list_with_start_after(false)
+        }));
+        let io = ObjectStoreIo::new(store, "wal/datanodes/1/epochs/0").unwrap();
+        for seq in [1, 5, 9] {
+            io.put_if_absent(seq, Bytes::from_static(b"wal"))
+                .await
+                .unwrap();
+        }
+        assert_eq!(object_seqs(io.list_from(5).await.unwrap()), vec![5, 9]);
     }
 
     /// A reader whose every read fails with a temporary error.

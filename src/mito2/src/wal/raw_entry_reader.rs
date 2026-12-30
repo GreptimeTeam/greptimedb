@@ -16,13 +16,14 @@ use std::sync::Arc;
 
 use async_stream::try_stream;
 use common_error::ext::BoxedError;
+use futures::StreamExt;
+use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use snafu::ResultExt;
 use store_api::logstore::LogStore;
 use store_api::logstore::entry::Entry;
 use store_api::logstore::provider::Provider;
 use store_api::storage::RegionId;
-use tokio_stream::StreamExt;
 
 use crate::error::{self, Result};
 use crate::wal::EntryId;
@@ -30,9 +31,33 @@ use crate::wal::EntryId;
 /// A stream that yields [Entry].
 pub type EntryStream<'a> = BoxStream<'a, Result<Entry>>;
 
-/// [RawEntryReader] provides the ability to read [Entry] from the underlying [LogStore].
+/// A stream that yields the entries of several regions, see [LogStore::read_regions].
+pub type RegionEntryStream<'a> = BoxStream<'a, (RegionId, Result<Vec<Entry>>)>;
+
+/// [RawEntryReader] reads [Entry] from the underlying [LogStore] and lists the WAL of another
+/// node for a bound.
 pub(crate) trait RawEntryReader: Send + Sync {
     fn read(&self, provider: &Provider, start_id: EntryId) -> Result<EntryStream<'static>>;
+
+    /// Reads several regions, see [LogStore::read_regions].
+    fn read_regions(
+        &self,
+        _regions: Vec<(RegionId, Provider, EntryId)>,
+    ) -> BoxFuture<'_, Result<RegionEntryStream<'static>>> {
+        let reason = "the reader reads one provider at a time";
+        Box::pin(async move { error::InvalidWalReadRequestSnafu { reason }.fail() })
+    }
+
+    /// Returns a bound at or above every entry, of any region, in the listed objects of the WAL
+    /// of node `node_id`, see [LogStore::list_upper_bound], or None if the log store cannot list
+    /// that WAL. `region_id` only names the request in errors.
+    fn list_upper_bound(
+        &self,
+        _node_id: u64,
+        _region_id: RegionId,
+    ) -> BoxFuture<'_, std::result::Result<Option<EntryId>, BoxedError>> {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 /// Implement the [RawEntryReader] for the [LogStore].
@@ -47,6 +72,42 @@ impl<S> LogStoreRawEntryReader<S> {
 }
 
 impl<S: LogStore> RawEntryReader for LogStoreRawEntryReader<S> {
+    fn read_regions(
+        &self,
+        regions: Vec<(RegionId, Provider, EntryId)>,
+    ) -> BoxFuture<'_, Result<RegionEntryStream<'static>>> {
+        const CONTEXT: &str = "read the WAL of several regions";
+        Box::pin(async move {
+            let stream = self
+                .store
+                .read_regions(regions)
+                .await
+                .map_err(BoxedError::new)
+                .context(error::ExternalSnafu { context: CONTEXT })?;
+            Ok(stream
+                .map(|(region_id, entries)| {
+                    let entries = entries
+                        .map_err(BoxedError::new)
+                        .context(error::ExternalSnafu { context: CONTEXT });
+                    (region_id, entries)
+                })
+                .boxed())
+        })
+    }
+
+    fn list_upper_bound(
+        &self,
+        node_id: u64,
+        region_id: RegionId,
+    ) -> BoxFuture<'_, std::result::Result<Option<EntryId>, BoxedError>> {
+        Box::pin(async move {
+            self.store
+                .list_upper_bound(node_id, region_id)
+                .await
+                .map_err(BoxedError::new)
+        })
+    }
+
     fn read(&self, provider: &Provider, start_id: EntryId) -> Result<EntryStream<'static>> {
         let store = self.store.clone();
         let provider = provider.clone();
@@ -195,6 +256,29 @@ mod tests {
         fn latest_entry_id(&self, _provider: &Provider) -> Result<EntryId, Self::Error> {
             unreachable!()
         }
+    }
+
+    #[tokio::test]
+    async fn test_read_regions_of_a_shared_log() {
+        let provider = Provider::kafka_provider("topic".to_string());
+        let regions = [RegionId::new(1024, 1), RegionId::new(1024, 2)];
+        let entry = |region_id| {
+            Entry::Naive(NaiveEntry {
+                provider: provider.clone(),
+                region_id,
+                entry_id: 1,
+                data: vec![1],
+            })
+        };
+        let entries = regions.map(entry).to_vec();
+        let reader = LogStoreRawEntryReader::new(Arc::new(MockLogStore { entries }));
+        let starts = regions.map(|id| (id, provider.clone(), 0)).to_vec();
+        let stream = reader.read_regions(starts).await.unwrap();
+        let read = stream.map(|(region_id, entries)| (region_id, entries.unwrap()));
+        assert_eq!(
+            regions.map(|id| (id, vec![entry(id)])).to_vec(),
+            read.collect::<Vec<_>>().await
+        );
     }
 
     #[tokio::test]

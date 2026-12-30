@@ -30,6 +30,7 @@ use uuid::Uuid;
 use crate::error::{PruneFileSnafu, Result};
 use crate::metrics::PRUNER_ACTIVE_BUILDERS;
 use crate::read::range::{FileRangeBuilder, RowGroupIndex};
+use crate::read::read_ahead::{MAX_ROW_GROUPS, ReadAhead};
 use crate::read::scan_region::StreamContext;
 use crate::read::scan_util::{FileScanMetrics, PartitionMetrics, new_filter_metrics};
 use crate::sst::parquet::file_range::{FileRange, PreFilterMode};
@@ -47,6 +48,13 @@ pub struct PartitionPruner {
     pre_filter_modes: Vec<PreFilterMode>,
     /// Current position for tracking pre-fetch progress.
     current_position: AtomicUsize,
+    /// File row groups in scan order.
+    scan_order: Vec<RowGroupIndex>,
+    /// Position in `scan_order` of the last row group built.
+    scan_position: AtomicUsize,
+    /// Reads the next row groups in `scan_order` when one is built. `None` unless
+    /// enabled by [Self::with_read_ahead].
+    read_ahead: Option<Mutex<ReadAhead>>,
 }
 
 impl PartitionPruner {
@@ -58,6 +66,12 @@ impl PartitionPruner {
         let mut dedup_set = HashSet::with_capacity(pruner.inner.stream_ctx.input.num_files());
 
         let num_memtables = pruner.inner.stream_ctx.input.num_memtables();
+        let mut scan_order = Vec::new();
+        let partition_ranges = if pruner.inner.stream_ctx.input.requires_narthex_preparation() {
+            &[][..]
+        } else {
+            partition_ranges
+        };
         for part_range in partition_ranges {
             let range_meta = &pruner.inner.stream_ctx.ranges[part_range.identifier];
             let pre_filter_mode = pruner.inner.stream_ctx.range_pre_filter_mode(part_range);
@@ -67,6 +81,7 @@ impl PartitionPruner {
                     .stream_ctx
                     .is_file_range_index(*row_group_index)
                 {
+                    scan_order.push(*row_group_index);
                     let file_index = row_group_index.index - num_memtables;
                     if dedup_set.contains(&file_index) {
                         continue;
@@ -84,12 +99,27 @@ impl PartitionPruner {
             file_indices,
             pre_filter_modes,
             current_position: AtomicUsize::new(0),
+            scan_order,
+            scan_position: AtomicUsize::new(0),
+            read_ahead: None,
         }
     }
 
-    /// Excludes files replaced by another candidate source from prefetching.
-    pub(crate) fn excluding_files(mut self, excluded: &HashSet<usize>) -> Self {
-        self.file_indices.retain(|index| !excluded.contains(index));
+    /// Reads the first row groups of the next indices ahead whenever
+    /// [Self::build_file_ranges] builds an index, and hands each read to the first
+    /// range of its index. Indices that are built out of scan order get no read ahead.
+    /// A file's later row groups are read ahead by
+    /// [build_flat_file_range_scan_stream](crate::read::scan_util::build_flat_file_range_scan_stream).
+    ///
+    /// `adaptive` is false when indices are built ahead of reading them, as sequential
+    /// scans build all files of a range at once; reaching an index then says nothing
+    /// about storage waits, so the distance stays at one index.
+    pub(crate) fn with_read_ahead(mut self, adaptive: bool) -> Self {
+        self.read_ahead = Some(Mutex::new(if adaptive {
+            ReadAhead::default()
+        } else {
+            ReadAhead::fixed()
+        }));
         self
     }
 
@@ -107,7 +137,7 @@ impl PartitionPruner {
         let pre_filter_mode = self.pre_filter_mode(file_index);
 
         // Delegate to underlying Pruner
-        let ranges = self
+        let mut ranges = self
             .pruner
             .build_file_ranges(index, pre_filter_mode, partition_metrics, reader_metrics)
             .await?;
@@ -119,8 +149,55 @@ impl PartitionPruner {
                 self.prefetch_upcoming_files(pos, partition_metrics);
             }
         }
+        self.read_ahead_after(index, &mut ranges);
 
         Ok(ranges)
+    }
+
+    /// Hands the read of `current` to its first range and reads the next row groups
+    /// whose files are already pruned.
+    fn read_ahead_after(&self, current: RowGroupIndex, ranges: &mut [FileRange]) {
+        let Some(read_ahead) = &self.read_ahead else {
+            return;
+        };
+        let start = self.scan_position.load(Ordering::Relaxed);
+        let Some(pos) = self.scan_order[start..]
+            .iter()
+            .position(|index| *index == current)
+            .map(|offset| start + offset)
+        else {
+            return;
+        };
+        self.scan_position.store(pos, Ordering::Relaxed);
+
+        let num_memtables = self.pruner.inner.stream_ctx.input.num_memtables();
+        let mut read_ahead = read_ahead.lock().unwrap();
+        if let Some(read) = read_ahead.take(pos as u64)
+            && let Some(first) = ranges.first_mut()
+        {
+            first.set_prefetched(read);
+        }
+        let mut next_ranges = SmallVec::new();
+        for (next_pos, next) in self
+            .scan_order
+            .iter()
+            .enumerate()
+            .skip(pos + 1)
+            .take(MAX_ROW_GROUPS)
+        {
+            // Waiting for pruning would stall the scan; the background prefetch of
+            // upcoming files usually has their builders ready.
+            let Some(builder) = self.pruner.ready_file_builder(next.index - num_memtables) else {
+                break;
+            };
+            next_ranges.clear();
+            builder.build_ranges(next.row_group_index, &mut next_ranges);
+            if let Some(first) = next_ranges.first()
+                && !read_ahead.try_read(next_pos as u64, first)
+            {
+                break;
+            }
+        }
     }
 
     /// Checks whether the file range at `index` can be skipped because the
@@ -152,6 +229,75 @@ impl PartitionPruner {
         pruned
     }
 
+    /// Skips `part_range` if every row group it reads is already known to be pruned,
+    /// from the manifest or from a file builder that is ready. Never waits for pruning.
+    ///
+    /// Returns `true` if the range was skipped, which also consumes the references
+    /// that the range holds on its files.
+    pub(crate) fn try_skip_pruned_partition_range(
+        &self,
+        part_range: &PartitionRange,
+        part_metrics: &PartitionMetrics,
+    ) -> bool {
+        let range_meta = &self.pruner.inner.stream_ctx.ranges[part_range.identifier];
+        let mut reader_metrics = ReaderMetrics::default();
+        let pruned = range_meta
+            .row_group_indices
+            .iter()
+            .all(|index| self.is_known_pruned(*index, &mut reader_metrics));
+        if pruned {
+            for index in &range_meta.row_group_indices {
+                self.pruner.skip_file_range(*index, &mut reader_metrics);
+            }
+        }
+        if reader_metrics.filter_metrics.files_manifest_pruned > 0
+            || reader_metrics.metadata_mem_size != 0
+            || reader_metrics.num_range_builders != 0
+        {
+            part_metrics.merge_reader_metrics(&reader_metrics, None);
+        }
+        pruned
+    }
+
+    /// Consumes the references that `part_range` holds on its files without building
+    /// their ranges.
+    pub(crate) fn skip_partition_range(
+        &self,
+        part_range: &PartitionRange,
+        part_metrics: &PartitionMetrics,
+    ) {
+        let range_meta = &self.pruner.inner.stream_ctx.ranges[part_range.identifier];
+        let mut reader_metrics = ReaderMetrics::default();
+        for index in &range_meta.row_group_indices {
+            self.pruner.skip_file_range(*index, &mut reader_metrics);
+        }
+        if reader_metrics.metadata_mem_size != 0 || reader_metrics.num_range_builders != 0 {
+            part_metrics.merge_reader_metrics(&reader_metrics, None);
+        }
+    }
+
+    fn is_known_pruned(&self, index: RowGroupIndex, reader_metrics: &mut ReaderMetrics) -> bool {
+        let Some(file_index) = self.file_index(index) else {
+            return false;
+        };
+        self.pruner
+            .inner
+            .try_mark_manifest_pruned(file_index, reader_metrics)
+            || self
+                .pruner
+                .ready_file_builder(file_index)
+                .is_some_and(|builder| builder.is_pruned(index.row_group_index))
+    }
+
+    /// Returns the pre-filter mode for a file index in the scan input.
+    /// Defaults to [`PreFilterMode::SkipFields`] when no mode was recorded.
+    pub(crate) fn pre_filter_mode(&self, file_index: usize) -> PreFilterMode {
+        self.pre_filter_modes
+            .get(file_index)
+            .copied()
+            .unwrap_or(PreFilterMode::SkipFields)
+    }
+
     /// Pre-fetches upcoming files starting from the given position.
     fn prefetch_upcoming_files(&self, current_pos: usize, partition_metrics: &PartitionMetrics) {
         let start = current_pos + 1;
@@ -168,43 +314,12 @@ impl PartitionPruner {
         }
     }
 
-    fn pre_filter_mode(&self, file_index: usize) -> PreFilterMode {
-        self.pre_filter_modes
-            .get(file_index)
-            .copied()
-            .unwrap_or(PreFilterMode::SkipFields)
-    }
-
     fn file_index(&self, index: RowGroupIndex) -> Option<usize> {
         self.pruner
             .inner
             .stream_ctx
             .is_file_range_index(index)
             .then(|| index.index - self.pruner.inner.stream_ctx.input.num_memtables())
-    }
-}
-
-/// Options to create a [`Pruner`].
-#[derive(Debug, Clone, Copy)]
-pub struct PrunerOptions {
-    /// Keeps file range builders until the query-scoped pruner is dropped.
-    pub retain_builders: bool,
-    /// Whether [`FileRange`]s execute the reduced-column predicate prefilter.
-    ///
-    /// The flag is baked into the cached [`FileRangeBuilder`], so it belongs to
-    /// the whole scan. All partitions sharing this pruner must agree on it.
-    /// Two-stage series scans disable this prefilter: candidate discovery applies
-    /// tag predicates, then the data phase calls [`FileRange::precise_filter_flat`]
-    /// with tag filtering skipped so the predicates are applied exactly once.
-    pub enable_predicate_prefilter: bool,
-}
-
-impl Default for PrunerOptions {
-    fn default() -> Self {
-        Self {
-            retain_builders: false,
-            enable_predicate_prefilter: true,
-        }
     }
 }
 
@@ -225,13 +340,13 @@ struct PrunerInner {
     /// Positive manifest-prune cache shared across all scan partitions.
     ///
     /// SAFETY: cached positives are valid because dynamic filters only tighten;
-    /// negative decisions are not cached. Reset by `add_partition_ranges()` for
+    /// dynamic negative decisions are not cached. Reset by `add_partition_ranges()` for
     /// each fresh batch of partition ranges.
     manifest_pruned_files: Vec<AtomicBool>,
-    /// Keeps file range builders until the query-scoped pruner is dropped.
-    retain_builders: bool,
-    /// Whether FileRanges should execute the reduced-column predicate prefilter.
-    enable_predicate_prefilter: bool,
+    // Static predicates and file metadata remain unchanged for this pruner.
+    static_manifest_kept_files: Vec<AtomicBool>,
+    #[cfg(test)]
+    manifest_check_count: AtomicUsize,
 }
 
 impl Drop for PrunerInner {
@@ -248,7 +363,7 @@ impl Drop for PrunerInner {
 impl PrunerInner {
     /// Checks whether manifest-level pruning proves this file is empty given the
     /// current predicate. If true, CAS the shared cache from false→true and
-    /// record `files_time_range_pruned` in `reader_metrics`.
+    /// record `files_manifest_pruned` in `reader_metrics`.
     ///
     /// Returns `true` if already cached or newly proven pruned.
     fn try_mark_manifest_pruned(
@@ -260,14 +375,30 @@ impl PrunerInner {
             return true;
         }
         let file = &self.stream_ctx.input.files[file_index];
+        // Dynamic filters may arrive or tighten after a static keep decision.
+        let has_dynamic_filters = self
+            .stream_ctx
+            .input
+            .predicate_for_file(file)
+            .is_some_and(|predicate| !predicate.dyn_filters().is_empty());
+        if !has_dynamic_filters
+            && self.static_manifest_kept_files[file_index].load(Ordering::Relaxed)
+        {
+            return false;
+        }
+        #[cfg(test)]
+        self.manifest_check_count.fetch_add(1, Ordering::Relaxed);
         if !self.stream_ctx.input.can_manifest_prune_file(file) {
+            if !has_dynamic_filters {
+                self.static_manifest_kept_files[file_index].store(true, Ordering::Relaxed);
+            }
             return false;
         }
         if self.manifest_pruned_files[file_index]
             .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
         {
-            reader_metrics.filter_metrics.files_time_range_pruned += 1;
+            reader_metrics.filter_metrics.files_manifest_pruned += 1;
         }
         true
     }
@@ -307,19 +438,6 @@ impl Pruner {
     /// Initially all file_entries have `remaining_ranges = 0`.
     /// Call `add_partition_ranges()` to initialize ref counts.
     pub fn new(stream_ctx: Arc<StreamContext>, num_workers: usize) -> Self {
-        Self::new_with_options(stream_ctx, num_workers, PrunerOptions::default())
-    }
-
-    /// Creates a new pruner with the given options.
-    pub fn new_with_options(
-        stream_ctx: Arc<StreamContext>,
-        num_workers: usize,
-        options: PrunerOptions,
-    ) -> Self {
-        let PrunerOptions {
-            retain_builders,
-            enable_predicate_prefilter,
-        } = options;
         let num_files = stream_ctx.input.num_files();
         let file_entries: Vec<_> = (0..num_files)
             .map(|_| {
@@ -346,8 +464,9 @@ impl Pruner {
             file_entries,
             stream_ctx,
             manifest_pruned_files,
-            retain_builders,
-            enable_predicate_prefilter,
+            static_manifest_kept_files: (0..num_files).map(|_| AtomicBool::new(false)).collect(),
+            #[cfg(test)]
+            manifest_check_count: AtomicUsize::new(0),
         });
 
         // Keep pruning and prefetching on the runtime of the originating workload.
@@ -495,6 +614,15 @@ impl Pruner {
         result
     }
 
+    /// Returns the cached FileRangeBuilder of a file without waiting for pruning.
+    fn ready_file_builder(&self, file_index: usize) -> Option<Arc<FileRangeBuilder>> {
+        self.inner.file_entries[file_index]
+            .lock()
+            .unwrap()
+            .builder
+            .clone()
+    }
+
     /// Gets or creates the FileRangeBuilder for a file.
     pub fn get_file_builder_background(
         &self,
@@ -502,7 +630,10 @@ impl Pruner {
         pre_filter_mode: PreFilterMode,
         partition_metrics: Option<PartitionMetrics>,
     ) {
-        // Fast path: checks cache
+        // Fast path: skip already manifest-pruned files and cached builders.
+        if self.inner.manifest_pruned_files[file_index].load(Ordering::Relaxed) {
+            return;
+        }
         {
             let entry = self.inner.file_entries[file_index].lock().unwrap();
             if entry.builder.is_some() {
@@ -523,12 +654,6 @@ impl Pruner {
 
         // Sends request to worker
         let _ = self.worker_senders[worker_idx].try_send(request);
-    }
-
-    /// Returns whether this pruner builds file ranges with the reduced-column
-    /// predicate prefilter enabled.
-    pub fn predicate_prefilter_enabled(&self) -> bool {
-        self.inner.enable_predicate_prefilter
     }
 
     fn get_worker_idx(&self, file_id: FileId) -> usize {
@@ -561,19 +686,12 @@ impl Pruner {
             .inner
             .stream_ctx
             .input
-            .prune_file_after_manifest_check(
-                file,
-                pre_filter_mode,
-                self.inner.enable_predicate_prefilter,
-                predicate,
-                reader_metrics,
-            )
+            .prune_file_after_manifest_check(file, pre_filter_mode, predicate, reader_metrics)
             .await?;
 
         let arc_builder = Arc::new(builder);
 
-        // Cache only while the file still has remaining ranges. Retaining mode
-        // affects cleanup after the builder has been cached, not cache eligibility.
+        // Cache only while the file still has remaining ranges.
         {
             let mut entry = self.inner.file_entries[file_index].lock().unwrap();
             cache_builder_if_needed(&mut entry, &arc_builder, reader_metrics);
@@ -587,8 +705,7 @@ impl Pruner {
         let mut entry = self.inner.file_entries[file_index].lock().unwrap();
         entry.remaining_ranges = entry.remaining_ranges.saturating_sub(1);
 
-        if !self.inner.retain_builders
-            && entry.remaining_ranges == 0
+        if entry.remaining_ranges == 0
             && let Some(builder) = entry.builder.take()
         {
             PRUNER_ACTIVE_BUILDERS.dec();
@@ -615,7 +732,7 @@ impl Pruner {
                 partition_metrics,
             } = request;
 
-            // Check if already cached or in-progress
+            // Check if already cached or already fully skipped (for background prefetch)
             {
                 let entry = inner.file_entries[file_index].lock().unwrap();
                 if let Some(builder) = &entry.builder {
@@ -624,6 +741,9 @@ impl Pruner {
                         let _ = response_tx.send(Ok(builder.clone()));
                     }
                     worker_cache_hit += 1;
+                    continue;
+                }
+                if response_tx.is_none() && entry.remaining_ranges == 0 {
                     continue;
                 }
             }
@@ -650,13 +770,7 @@ impl Pruner {
                 inner
                     .stream_ctx
                     .input
-                    .prune_file_after_manifest_check(
-                        file,
-                        pre_filter_mode,
-                        inner.enable_predicate_prefilter,
-                        predicate,
-                        &mut metrics,
-                    )
+                    .prune_file_after_manifest_check(file, pre_filter_mode, predicate, &mut metrics)
                     .await
             };
 
@@ -666,18 +780,19 @@ impl Pruner {
                 Ok(builder) => {
                     let arc_builder = Arc::new(builder);
                     let is_background = response_tx.is_none();
+                    let is_manifest_pruned =
+                        inner.manifest_pruned_files[file_index].load(Ordering::Relaxed);
 
                     // Cache only if the file still has remaining ranges. If
                     // remaining_ranges == 0, a concurrent `skip_file_range` already consumed
                     // all ranges and may have cleared a previously cached builder. Retaining
                     // mode only preserves builders that were cached before the count reached 0.
                     // Skip caching manifest-pruned empty builders; the cache flag is enough.
-                    let did_cache =
-                        if inner.manifest_pruned_files[file_index].load(Ordering::Relaxed) {
-                            false
-                        } else {
-                            cache_builder_if_needed(&mut entry, &arc_builder, &mut metrics)
-                        };
+                    let did_cache = if is_manifest_pruned {
+                        false
+                    } else {
+                        cache_builder_if_needed(&mut entry, &arc_builder, &mut metrics)
+                    };
 
                     // Notify all waiters
                     for waiter in entry.waiters.drain(..) {
@@ -696,27 +811,32 @@ impl Pruner {
                         metrics
                     );
 
-                    // Merge metrics if this is a foreground request, or if the builder
-                    // was cached. Skip stale per-file metrics
-                    // for background requests that completed after the file was already
-                    // fully skipped.
-                    if (!is_background || did_cache)
+                    // Merge metrics if this is a foreground request, if the builder was
+                    // cached, or if this background request won the manifest-prune CAS
+                    // (manifest-pruned empty builders are not cached, so subsequent
+                    // foreground skips will not recount `files_manifest_pruned`). Skip
+                    // stale per-file metrics for background requests that completed after
+                    // the file was already fully skipped.
+                    let won_manifest_prune =
+                        is_manifest_pruned && metrics.filter_metrics.files_manifest_pruned > 0;
+                    if (!is_background || did_cache || won_manifest_prune)
                         && let Some(part_metrics) = &partition_metrics
                     {
-                        let per_file_metrics = if part_metrics.explain_verbose() {
-                            let file_id = file.file_id();
-                            let mut map = HashMap::new();
-                            map.insert(
-                                file_id,
-                                FileScanMetrics {
-                                    build_part_cost: metrics.build_cost,
-                                    ..Default::default()
-                                },
-                            );
-                            Some(map)
-                        } else {
-                            None
-                        };
+                        let per_file_metrics =
+                            if part_metrics.explain_verbose() && !is_manifest_pruned {
+                                let file_id = file.file_id();
+                                let mut map = HashMap::new();
+                                map.insert(
+                                    file_id,
+                                    FileScanMetrics {
+                                        build_part_cost: metrics.build_cost,
+                                        ..Default::default()
+                                    },
+                                );
+                                Some(map)
+                            } else {
+                                None
+                            };
                         part_metrics.merge_reader_metrics(&metrics, per_file_metrics.as_ref());
                     }
                 }
@@ -753,7 +873,7 @@ impl Pruner {
     }
 
     /// Returns whether a cached builder exists for a file (test-only).
-    fn test_has_builder(&self, file_index: usize) -> bool {
+    pub(crate) fn test_has_builder(&self, file_index: usize) -> bool {
         self.inner.file_entries[file_index]
             .lock()
             .unwrap()
@@ -810,7 +930,7 @@ mod tests {
 
     use super::*;
     use crate::read::flat_projection::FlatProjectionMapper;
-    use crate::read::range::RowGroupIndex;
+    use crate::read::range::{RangeMeta, RowGroupIndex};
     use crate::read::scan_region::{PredicateGroup, ScanInput};
     use crate::read::scan_util::PartitionMetrics;
     use crate::sst::file::{FileHandle, FileMeta};
@@ -820,13 +940,6 @@ mod tests {
     use crate::test_util::scheduler_util::SchedulerEnv;
 
     async fn make_test_pruner(num_files: usize) -> (SchedulerEnv, Arc<Pruner>) {
-        make_test_pruner_with_retained_builders(num_files, false).await
-    }
-
-    async fn make_test_pruner_with_retained_builders(
-        num_files: usize,
-        retain_builders: bool,
-    ) -> (SchedulerEnv, Arc<Pruner>) {
         let env = SchedulerEnv::new().await;
         let metadata = Arc::new(metadata_with_primary_key(vec![0, 1], false));
         let mapper = FlatProjectionMapper::new(&metadata, [0, 2, 3]).unwrap();
@@ -853,15 +966,10 @@ mod tests {
             .with_files(files)
             .with_append_mode(true)
             .build();
-        let stream_ctx = Arc::new(StreamContext::unordered_scan_ctx(input));
-        let pruner = Arc::new(Pruner::new_with_options(
-            stream_ctx,
-            1,
-            PrunerOptions {
-                retain_builders,
-                ..Default::default()
-            },
-        ));
+        let query_start = input.query_start.unwrap_or_else(Instant::now);
+        let ranges = RangeMeta::unordered_scan_ranges(&input).await;
+        let stream_ctx = Arc::new(StreamContext::with_ranges(input, ranges, query_start));
+        let pruner = Arc::new(Pruner::new(stream_ctx, 1));
         (env, pruner)
     }
 
@@ -876,6 +984,7 @@ mod tests {
             end: Timestamp::new_millisecond(1001),
             num_rows: 1024,
             identifier: file_index,
+            num_rows_unknown: false,
         }
     }
 
@@ -912,7 +1021,9 @@ mod tests {
             .with_predicate(predicate)
             .with_append_mode(true)
             .build();
-        let stream_ctx = Arc::new(StreamContext::unordered_scan_ctx(input));
+        let query_start = input.query_start.unwrap_or_else(Instant::now);
+        let ranges = RangeMeta::unordered_scan_ranges(&input).await;
+        let stream_ctx = Arc::new(StreamContext::with_ranges(input, ranges, query_start));
         let pruner = Arc::new(Pruner::new(stream_ctx, 1));
         (env, pruner)
     }
@@ -1018,100 +1129,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retained_builder_survives_after_last_range() {
-        let (_env, pruner) = make_test_pruner_with_retained_builders(1, true).await;
-        pruner.add_partition_ranges(&[file_partition_range(0)]);
-        {
-            let mut entry = pruner.inner.file_entries[0].lock().unwrap();
-            entry.builder = Some(Arc::new(FileRangeBuilder::default()));
-            PRUNER_ACTIVE_BUILDERS.inc();
-        }
-
-        let mut reader_metrics = ReaderMetrics::default();
-        pruner.skip_file_range(
-            RowGroupIndex {
-                index: 0,
-                row_group_index: 0,
-            },
-            &mut reader_metrics,
-        );
-
-        assert_eq!(pruner.test_remaining_ranges(0), 0);
-        assert!(pruner.test_has_builder(0));
-
-        let partition_metrics = make_partition_metrics();
-        let mut reader_metrics = ReaderMetrics::default();
-        let _builder = pruner
-            .get_file_builder(
-                0,
-                PreFilterMode::SkipFields,
-                &partition_metrics,
-                &mut reader_metrics,
-            )
-            .await
-            .unwrap();
-        assert_eq!(reader_metrics.filter_metrics.pruner_cache_hit, 1);
-    }
-
-    #[tokio::test]
-    async fn add_partition_ranges_keeps_retained_builder() {
-        let (_env, pruner) = make_test_pruner_with_retained_builders(1, true).await;
-        pruner.add_partition_ranges(&[file_partition_range(0)]);
-        {
-            let mut entry = pruner.inner.file_entries[0].lock().unwrap();
-            entry.builder = Some(Arc::new(FileRangeBuilder::default()));
-            PRUNER_ACTIVE_BUILDERS.inc();
-        }
-
-        let mut reader_metrics = ReaderMetrics::default();
-        pruner.skip_file_range(
-            RowGroupIndex {
-                index: 0,
-                row_group_index: 0,
-            },
-            &mut reader_metrics,
-        );
-        assert!(pruner.test_has_builder(0));
-
-        pruner.add_partition_ranges(&[file_partition_range(0)]);
-        assert!(pruner.test_has_builder(0));
-        assert_eq!(pruner.test_remaining_ranges(0), 1);
-    }
-
-    #[tokio::test]
-    async fn retaining_mode_does_not_cache_after_skip_file_range_consumed_all() {
-        let (_env, pruner) = make_test_pruner_with_retained_builders(1, true).await;
-
-        // Simulate one range for file 0.
-        let ranges = vec![file_partition_range(0)];
-        pruner.add_partition_ranges(&ranges);
-        assert_eq!(pruner.test_remaining_ranges(0), 1);
-
-        // Simulate skip_file_range consuming the last range BEFORE the
-        // background worker finishes. This mirrors the race: a dynamic filter
-        // tightens and manifest-prune fast-skip zeros out remaining_ranges.
-        let mut reader_metrics = ReaderMetrics::default();
-        let index = RowGroupIndex {
-            index: 0,
-            row_group_index: 0,
-        };
-        pruner.skip_file_range(index, &mut reader_metrics);
-        assert_eq!(pruner.test_remaining_ranges(0), 0);
-        assert!(!pruner.test_has_builder(0));
-
-        // Now simulate the worker completing: check the caching guard.
-        let entry = pruner.inner.file_entries[0].lock().unwrap();
-        let should_cache = should_cache_builder(&entry);
-        drop(entry);
-
-        assert!(!should_cache);
-
-        // Ensure the gauge was not incremented for a stale builder.
-        // (skip_file_range already decremented it if there was one, but here
-        // there was none, so the gauge should be at baseline.)
-    }
-
-    #[tokio::test]
     async fn worker_caches_when_ranges_remain() {
         let (_env, pruner) = make_test_pruner(1).await;
 
@@ -1211,7 +1228,7 @@ mod tests {
             .try_mark_manifest_pruned(0, &mut reader_metrics);
         assert!(marked);
         assert!(pruner.test_is_manifest_pruned(0));
-        assert_eq!(reader_metrics.filter_metrics.files_time_range_pruned, 1);
+        assert_eq!(reader_metrics.filter_metrics.files_manifest_pruned, 1);
 
         // Calling add_partition_ranges must reset the flag.
         let ranges = vec![file_partition_range(0)];
@@ -1245,8 +1262,8 @@ mod tests {
         );
         // builder must NOT be cached — the manifest-pruned flag is enough.
         assert!(!pruner.test_has_builder(0));
-        // files_time_range_pruned was recorded.
-        assert_eq!(reader_metrics.filter_metrics.files_time_range_pruned, 1);
+        // files_manifest_pruned was recorded.
+        assert_eq!(reader_metrics.filter_metrics.files_manifest_pruned, 1);
     }
 
     // ── Corner case: try_mark_manifest_pruned does not double-count ───
@@ -1263,7 +1280,7 @@ mod tests {
             .inner
             .try_mark_manifest_pruned(0, &mut reader_metrics);
         assert!(marked);
-        assert_eq!(reader_metrics.filter_metrics.files_time_range_pruned, 1);
+        assert_eq!(reader_metrics.filter_metrics.files_manifest_pruned, 1);
         assert!(pruner.test_is_manifest_pruned(0));
 
         // Second call: already true, no metric delta.
@@ -1272,6 +1289,98 @@ mod tests {
             .inner
             .try_mark_manifest_pruned(0, &mut reader_metrics2);
         assert!(marked2);
-        assert_eq!(reader_metrics2.filter_metrics.files_time_range_pruned, 0);
+        assert_eq!(reader_metrics2.filter_metrics.files_manifest_pruned, 0);
+    }
+
+    #[tokio::test]
+    async fn cached_builder_checks_late_and_tightened_dynamic_filters() {
+        use datafusion::physical_plan::expressions::{
+            DynamicFilterPhysicalExpr, lit as physical_lit,
+        };
+
+        let expressions = [col("ts").gt(lit(ScalarValue::TimestampMillisecond(Some(500), None)))];
+        let (_env, pruner) = make_test_pruner_with_predicate(1, 3, &expressions).await;
+        let ranges = pruner.inner.stream_ctx.partition_ranges();
+        pruner.add_partition_ranges(&ranges);
+        let mut metrics = ReaderMetrics::default();
+        assert!(!pruner.inner.try_mark_manifest_pruned(0, &mut metrics));
+        cache_builder_if_needed(
+            &mut pruner.inner.file_entries[0].lock().unwrap(),
+            &Arc::new(FileRangeBuilder::default()),
+            &mut metrics,
+        );
+        assert!(!pruner.inner.try_mark_manifest_pruned(0, &mut metrics));
+        let dynamic = Arc::new(DynamicFilterPhysicalExpr::new(vec![], physical_lit(true)));
+        pruner
+            .inner
+            .stream_ctx
+            .input
+            .predicate
+            .add_dyn_filters(vec![dynamic.clone()]);
+        assert!(!pruner.inner.try_mark_manifest_pruned(0, &mut metrics));
+        assert_eq!(pruner.inner.manifest_check_count.load(Ordering::Relaxed), 2);
+        dynamic.update(physical_lit(false)).unwrap();
+        assert!(pruner.inner.try_mark_manifest_pruned(0, &mut metrics));
+        assert_eq!(pruner.inner.manifest_check_count.load(Ordering::Relaxed), 3);
+        assert_eq!(metrics.filter_metrics.files_manifest_pruned, 1);
+    }
+
+    #[tokio::test]
+    async fn static_manifest_keep_is_reused_without_builder() {
+        let expressions = [col("ts").gt(lit(ScalarValue::TimestampMillisecond(Some(500), None)))];
+        let (_env, pruner) = make_test_pruner_with_predicate(1, 3, &expressions).await;
+        let ranges = pruner.inner.stream_ctx.partition_ranges();
+        pruner.add_partition_ranges(&ranges);
+        let mut metrics = ReaderMetrics::default();
+        for _ in 0..3 {
+            assert!(!pruner.inner.try_mark_manifest_pruned(0, &mut metrics));
+        }
+        assert_eq!(pruner.inner.manifest_check_count.load(Ordering::Relaxed), 1);
+        pruner.add_partition_ranges(&ranges);
+        assert!(!pruner.inner.try_mark_manifest_pruned(0, &mut metrics));
+        assert_eq!(pruner.inner.manifest_check_count.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn background_prefetch_manifest_pruned_records_metric() {
+        let predicate_exprs: Vec<Expr> =
+            vec![col("ts").gt(lit(ScalarValue::TimestampMillisecond(Some(10_000), None)))];
+        let (_env, pruner) = make_test_pruner_with_predicate(1, 1, &predicate_exprs).await;
+
+        let ranges = pruner.inner.stream_ctx.partition_ranges();
+        pruner.add_partition_ranges(&ranges);
+        let partition_pruner = Arc::new(PartitionPruner::new(pruner.clone(), &ranges));
+        let partition_metrics = make_partition_metrics();
+
+        // Trigger background prefetch for file 0 and wait for the worker to mark it manifest-pruned.
+        pruner.get_file_builder_background(
+            0,
+            PreFilterMode::SkipFields,
+            Some(partition_metrics.clone()),
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !pruner.test_is_manifest_pruned(0) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("background worker should mark file 0 manifest-pruned");
+
+        // Foreground skip observes the manifest-pruned flag set by the background worker.
+        let index = RowGroupIndex {
+            index: 0,
+            row_group_index: 0,
+        };
+        assert!(partition_pruner.try_skip_manifest_pruned_file_range(index, &partition_metrics));
+        assert_eq!(pruner.test_remaining_ranges(0), 0);
+
+        // Ensure the background worker's post-CAS metric merge is visible before checking.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !format!("{partition_metrics:?}").contains("\"files_manifest_pruned\":1") {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("background manifest-pruned metric must be merged into partition_metrics");
     }
 }

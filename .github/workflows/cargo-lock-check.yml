@@ -56,9 +56,12 @@ jobs:
                     echo "total=${TOTAL}"
                   } >> "${GITHUB_OUTPUT}"
                   echo "Computed Cargo.lock diff: +${ADDED} -${DELETED} (${TOTAL} lines)"
+                  if (( TOTAL > 500 )); then
+                    echo "::warning::Large Cargo.lock diff: +${ADDED} -${DELETED} (${TOTAL} lines)"
+                  fi
 
             - name: Warn when Cargo.lock diff exceeds 500 lines
-              if: ${{ fromJSON(steps.diff.outputs.total || '0') > 500 }}
+              if: ${{ github.event.pull_request.head.repo.full_name == github.repository && fromJSON(steps.diff.outputs.total || '0') > 500 }}
               uses: marocchino/sticky-pull-request-comment@v2
               with:
                   header: cargo-lock-diff-warning
@@ -74,7 +77,7 @@ jobs:
                       - If intended (e.g. a deliberate dependency bump), you can ignore this warning.
 
             - name: Hide resolved warning
-              if: ${{ fromJSON(steps.diff.outputs.total || '0') <= 500 }}
+              if: ${{ github.event.pull_request.head.repo.full_name == github.repository && fromJSON(steps.diff.outputs.total || '0') <= 500 }}
               uses: marocchino/sticky-pull-request-comment@v2
               with:
                   header: cargo-lock-diff-warning

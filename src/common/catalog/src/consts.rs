@@ -21,6 +21,9 @@ pub const SYSTEM_CATALOG_TABLE_NAME: &str = "system_catalog";
 pub const DEFAULT_CATALOG_NAME: &str = env!("DEFAULT_CATALOG_NAME");
 pub const DEFAULT_SCHEMA_NAME: &str = "public";
 pub const DEFAULT_PRIVATE_SCHEMA_NAME: &str = concatcp!(DEFAULT_CATALOG_NAME, "_private");
+pub const DASHBOARD_TABLE_NAME: &str = "dashboard";
+pub const DASHBOARD_NAME_COLUMN: &str = "name";
+pub const PIPELINE_TABLE_NAME: &str = "pipelines";
 
 /// Reserves [0,MIN_USER_FLOW_ID) for internal usage.
 /// User defined table id starts from this value.
@@ -86,6 +89,8 @@ pub const INFORMATION_SCHEMA_TRIGGERS_TABLE_ID: u32 = 24;
 pub const INFORMATION_SCHEMA_GLOBAL_STATUS_TABLE_ID: u32 = 25;
 /// id for information_schema.SESSION_STATUS
 pub const INFORMATION_SCHEMA_SESSION_STATUS_TABLE_ID: u32 = 26;
+/// id for information_schema.SESSION_VARIABLES
+pub const INFORMATION_SCHEMA_SESSION_VARIABLES_TABLE_ID: u32 = 27;
 /// id for information_schema.PARTITIONS
 pub const INFORMATION_SCHEMA_PARTITIONS_TABLE_ID: u32 = 28;
 /// id for information_schema.REGION_PEERS
@@ -128,6 +133,10 @@ pub const INFORMATION_SCHEMA_PLUGINS_TABLE_ID: u32 = 47;
 pub const INFORMATION_SCHEMA_USER_PRIVILEGES_TABLE_ID: u32 = 48;
 /// id for information_schema.PROCESSLIST (for mysql)
 pub const INFORMATION_SCHEMA_PROCESSLIST_TABLE_ID: u32 = 49;
+/// Id for information_schema.compaction_tasks.
+pub const INFORMATION_SCHEMA_COMPACTION_TASKS_TABLE_ID: u32 = 50;
+/// Id for information_schema.compaction_progress.
+pub const INFORMATION_SCHEMA_COMPACTION_PROGRESS_TABLE_ID: u32 = 51;
 
 // ----- End of information_schema tables -----
 
@@ -152,6 +161,7 @@ pub fn default_engine() -> &'static str {
 }
 
 pub const FILE_ENGINE: &str = "file";
+pub const RELATIONAL_ENGINE: &str = "relational";
 
 pub const SEMANTIC_TYPE_PRIMARY_KEY: &str = "TAG";
 pub const SEMANTIC_TYPE_FIELD: &str = "FIELD";
@@ -223,6 +233,38 @@ pub const SPAN_KIND_SERVER: &str = "SPAN_KIND_SERVER";
 pub const SPAN_STATUS_ERROR: &str = "STATUS_CODE_ERROR";
 pub const TRACE_TABLE_NAME: &str = "opentelemetry_traces";
 pub const TRACE_TABLE_NAME_SESSION_KEY: &str = "trace_table_name";
+pub const METRICS_EXEMPLAR_TABLE_SUFFIX: &str = "_metrics_exemplar";
+pub const METRICS_NATIVE_HISTOGRAM_TABLE_SUFFIX: &str = "_metrics_native_histogram";
+
+/// Returns the Narthex histogram companion of a scalar physical table.
+pub fn metrics_native_histogram_table_name(physical_table: &str) -> String {
+    format!("{physical_table}{METRICS_NATIVE_HISTOGRAM_TABLE_SUFFIX}")
+}
+
+/// Scalar metrics and their native histogram companion share an exemplar table.
+pub fn metrics_exemplar_table_name(physical_table: &str) -> String {
+    let mut base = physical_table;
+    while let Some(prefix) = base.strip_suffix(METRICS_NATIVE_HISTOGRAM_TABLE_SUFFIX)
+        && !prefix.is_empty()
+    {
+        base = prefix;
+    }
+    format!("{base}{METRICS_EXEMPLAR_TABLE_SUFFIX}")
+}
+
+/// Returns whether the table name is reserved for exemplars.
+pub fn is_metrics_exemplar_table_name(table_name: &str) -> bool {
+    table_name
+        .strip_suffix(METRICS_EXEMPLAR_TABLE_SUFFIX)
+        .is_some_and(|prefix| !prefix.is_empty())
+}
+
+/// Returns whether the table name is reserved for Narthex native histogram companions.
+pub fn is_metrics_native_histogram_table_name(table_name: &str) -> bool {
+    table_name
+        .strip_suffix(METRICS_NATIVE_HISTOGRAM_TABLE_SUFFIX)
+        .is_some_and(|prefix| !prefix.is_empty())
+}
 // ---- End of special table and fields ----
 
 /// Generate the trace services table name from the trace table name by adding `_services` suffix.
@@ -286,3 +328,48 @@ pub const VALID_FROM_COLUMN: &str = "valid_from";
 pub const VALID_UNTIL_COLUMN: &str = "valid_until";
 pub const GENERATION_ID_COLUMN: &str = "generation_id";
 // ---- End of entity relationship graph tables ----
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn histogram_routing_preserves_exemplar_destination() {
+        for physical in [
+            "foo",
+            "_metrics_native_histogram",
+            "foo_metrics_native_histogram",
+            "foo_metrics_native_histogram_metrics_native_histogram",
+        ] {
+            let companion = metrics_native_histogram_table_name(physical);
+            assert_eq!(
+                metrics_exemplar_table_name(&companion),
+                metrics_exemplar_table_name(physical)
+            );
+        }
+    }
+
+    #[test]
+    fn metric_companion_names() {
+        for base in ["greptime_physical_table", "phy", "custom_hist"] {
+            let hist = metrics_native_histogram_table_name(base);
+            assert_eq!(hist, format!("{base}_metrics_native_histogram"));
+            let dest = metrics_exemplar_table_name(base);
+            assert_eq!(dest, format!("{base}_metrics_exemplar"));
+            assert_eq!(metrics_exemplar_table_name(&hist), dest);
+            assert!(is_metrics_exemplar_table_name(&dest));
+            assert!(!is_metrics_exemplar_table_name(&hist));
+            assert!(is_metrics_native_histogram_table_name(&hist));
+            assert!(!is_metrics_native_histogram_table_name(&dest));
+            assert!(!is_metrics_native_histogram_table_name(base));
+        }
+        assert!(!is_metrics_exemplar_table_name("_metrics_exemplar"));
+        assert!(!is_metrics_native_histogram_table_name(
+            "_metrics_native_histogram"
+        ));
+        assert_eq!(
+            metrics_exemplar_table_name("_metrics_native_histogram"),
+            "_metrics_native_histogram_metrics_exemplar"
+        );
+    }
+}

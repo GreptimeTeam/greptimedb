@@ -13,45 +13,90 @@
 // limitations under the License.
 
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
-use common_error::ext::BoxedError;
-use common_meta::key::TableMetadataManagerRef;
-use common_meta::key::datanode_table::{DatanodeTableKey, DatanodeTableValue};
+use common_meta::ddl::utils::get_region_wal_options;
+use common_meta::key::datanode_table::RegionInfo;
+use common_meta::key::table_route::TableRouteValue;
+use common_meta::key::{DeserializedValueWithBytes, TableMetadataManagerRef};
 use common_meta::rpc::router::RegionRoute;
 use common_meta::wal_provider::RegionWalOptions;
+use common_telemetry::info;
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::storage::{RegionId, RegionNumber, TableId};
 
 use crate::error::{self, Result};
 use crate::procedure::repartition::group::GroupId;
 use crate::procedure::repartition::plan::SourceRegionDescriptor;
+pub use crate::procedure::utils::get_datanode_table_value;
 
-/// Returns the `datanode_table_value`
-///
-/// Retry:
-/// - Failed to retrieve the metadata of datanode table.
-pub async fn get_datanode_table_value(
+/// Repartition allows a zero budget at the exact deadline.
+pub(crate) fn remaining_timeout(start: Instant, timeout: Duration) -> Option<Duration> {
+    timeout.checked_sub(start.elapsed())
+}
+
+/// Replaces the region routes of `table_id` with `new_region_routes`, keeping the WAL options
+/// of the regions that remain and adding `new_region_wal_options`. Unlike the group's route
+/// update, it may remove regions: their datanode table entries and topic mappings go too.
+pub async fn update_table_route(
     table_metadata_manager: &TableMetadataManagerRef,
     table_id: TableId,
-    datanode_id: u64,
-) -> Result<DatanodeTableValue> {
-    let datanode_table_value = table_metadata_manager
-        .datanode_table_manager()
-        .get(&DatanodeTableKey {
-            datanode_id,
+    current_table_route_value: &DeserializedValueWithBytes<TableRouteValue>,
+    new_region_routes: Vec<RegionRoute>,
+    new_region_wal_options: RegionWalOptions,
+) -> Result<()> {
+    if new_region_routes.is_empty() {
+        return error::UnexpectedSnafu {
+            violated: format!("new_region_routes is empty for table: {}", table_id),
+        }
+        .fail();
+    }
+    let datanode_id = new_region_routes
+        .first()
+        .unwrap()
+        .leader_peer
+        .as_ref()
+        .context(error::NoLeaderSnafu)?
+        .id;
+    let datanode_table_value =
+        get_datanode_table_value(table_metadata_manager, table_id, datanode_id).await?;
+
+    let RegionInfo { region_options, .. } = &datanode_table_value.region_info;
+
+    let mut region_wal_options =
+        get_region_wal_options(table_metadata_manager, current_table_route_value, table_id)
+            .await
+            .context(error::TableMetadataManagerSnafu)?;
+    // Legacy regions without a persisted WAL option use RaftEngine. Only
+    // existing routes get this default; allocated regions must supply one.
+    for route in current_table_route_value.region_routes().unwrap() {
+        region_wal_options
+            .entry(route.region.id.region_number())
+            .or_default();
+    }
+
+    // Merge and validate the new region wal options.
+    let validated_region_wal_options = merge_and_validate_region_wal_options(
+        &region_wal_options,
+        new_region_wal_options,
+        &new_region_routes,
+        table_id,
+    )?;
+    info!(
+        "Updating table route for table: {}, new region routes: {:?}",
+        table_id, new_region_routes
+    );
+    table_metadata_manager
+        .update_table_route(
             table_id,
-        })
+            datanode_table_value.region_info.clone(),
+            current_table_route_value,
+            new_region_routes,
+            region_options,
+            &validated_region_wal_options,
+        )
         .await
         .context(error::TableMetadataManagerSnafu)
-        .map_err(BoxedError::new)
-        .with_context(|_| error::RetryLaterWithSourceSnafu {
-            reason: format!("Failed to get DatanodeTable: {table_id}"),
-        })?
-        .context(error::DatanodeTableNotFoundSnafu {
-            table_id,
-            datanode_id,
-        })?;
-    Ok(datanode_table_value)
 }
 
 /// Merges and validates region WAL options for repartition.
@@ -121,6 +166,20 @@ pub fn merge_and_validate_region_wal_options(
     Ok(new_region_wal_options)
 }
 
+/// Returns whether a repartition group committed, which only a merge leaves evidence of: its
+/// ExitStaging removes the routes of the retiring sources, and nothing else removes them
+/// while the parent runs. Expressions and staging flags can't tell: after a restart releases
+/// the group's locks, a migration can end staging on a route that ApplyStaging updated.
+pub(crate) fn is_group_committed(
+    region_routes: &[RegionRoute],
+    retiring_region_ids: &[RegionId],
+) -> bool {
+    !retiring_region_ids.is_empty()
+        && retiring_region_ids
+            .iter()
+            .all(|region_id| !region_routes.iter().any(|r| r.region.id == *region_id))
+}
+
 /// Restores group staging metadata in-place for parent repartition rollback.
 ///
 /// This helper lives in repartition utilities instead of the group subprocedure
@@ -187,7 +246,7 @@ mod tests {
     use std::collections::HashSet;
 
     use common_meta::peer::Peer;
-    use common_meta::rpc::router::{LeaderState, Region, RegionRoute};
+    use common_meta::rpc::router::{LeaderState, Region, RegionOwnership, RegionRoute};
     use common_wal::options::{KafkaWalOptions, WalOptions};
     use store_api::storage::RegionId;
     use uuid::Uuid;
@@ -213,6 +272,7 @@ mod tests {
             leader_state: None,
             leader_down_since: None,
             write_route_policy: None,
+            ..Default::default()
         }
     }
 
@@ -363,7 +423,7 @@ mod tests {
     fn test_rollback_group_metadata_routes_split_case() {
         let group_id = Uuid::new_v4();
         let table_id = 1024;
-        let original_region_routes = vec![
+        let mut original_region_routes = vec![
             new_staged_region_route(
                 RegionId::new(table_id, 1),
                 &range_expr("x", 0, 100).as_json_str().unwrap(),
@@ -378,6 +438,12 @@ mod tests {
             ),
             new_staged_region_route(RegionId::new(table_id, 3), "", None, false),
         ];
+        for route in &mut original_region_routes {
+            route.ownership = Some(RegionOwnership {
+                owner_term: 6,
+                leader_start_term: 5,
+            });
+        }
         let sources = vec![SourceRegionDescriptor::partitioned(
             RegionId::new(table_id, 1),
             range_expr("x", 0, 100),
@@ -401,6 +467,13 @@ mod tests {
         )
         .unwrap();
         let target_routes = original_target_routes(&original_region_routes, &targets);
+        // The term advances after the target routes were captured.
+        let latest_ownership = Some(RegionOwnership {
+            owner_term: 7,
+            leader_start_term: 7,
+        });
+        applied_region_routes[0].ownership = latest_ownership;
+        original_region_routes[0].ownership = latest_ownership;
 
         rollback_group_metadata_routes(
             group_id,

@@ -10,7 +10,7 @@ CARGO_BUILD_OPTS := --locked
 IMAGE_REGISTRY ?= docker.io
 IMAGE_NAMESPACE ?= greptime
 IMAGE_TAG ?= latest
-DEV_BUILDER_IMAGE_TAG ?= 1.98.1-7f0f592b-20261008091949
+DEV_BUILDER_IMAGE_TAG ?= 1.100.1-7bc809b3-20261223044831
 DEV_BUILDER_RISCV64_IMAGE_TAG ?= $(DEV_BUILDER_IMAGE_TAG)
 DEV_BUILDER_RISCV64_BASE_IMAGE ?= ubuntu:22.04
 RISCV64_TARGET ?= riscv64gc-unknown-linux-gnu
@@ -248,6 +248,10 @@ fmt-check: ## Check code format.
 .PHONY: check-enterprise-license
 check-enterprise-license: ## Check enterprise-gated files are listed in both license configs.
 	python3 scripts/check-enterprise-license.py
+
+.PHONY: check-ci-scope
+check-ci-scope: ## Check the CI scope rules still match existing paths.
+	python3 .github/ci/ci_scope_rules.py --check-paths
 
 .PHONY: start-etcd
 start-etcd: ## Start single node etcd for testing purpose.

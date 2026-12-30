@@ -14,12 +14,13 @@
 
 use std::any::Any;
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex as StdMutex, RwLock};
+use std::time::Instant;
 
 use api::region::RegionResponse;
 use async_trait::async_trait;
 use common_catalog::consts::FILE_ENGINE;
-use common_datasource::object_store::LocalFileAccess;
+use common_datasource::object_store::{LocalFileAccess, RemoteStorageAccess};
 use common_error::ext::BoxedError;
 use common_recordbatch::SendableRecordBatchStream;
 use common_telemetry::{error, info};
@@ -36,7 +37,7 @@ use store_api::region_request::{
     RegionRequest, RegionRequirements,
 };
 use store_api::storage::{RegionId, ScanRequest, SequenceNumber};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard, RwLock as AsyncRwLock, RwLockReadGuard};
 
 use crate::config::EngineConfig;
 use crate::error::{
@@ -53,9 +54,14 @@ impl FileRegionEngine {
         _config: EngineConfig,
         object_store: ObjectStore,
         local_file_access: LocalFileAccess,
+        remote_storage_access: RemoteStorageAccess,
     ) -> Self {
         Self {
-            inner: Arc::new(EngineInner::new(object_store, local_file_access)),
+            inner: Arc::new(EngineInner::new(
+                object_store,
+                local_file_access,
+                remote_storage_access,
+            )),
         }
     }
 
@@ -69,7 +75,11 @@ impl FileRegionEngine {
             .await
             .context(RegionNotFoundSnafu { region_id })
             .map_err(BoxedError::new)?
-            .query(request, &self.inner.local_file_access)
+            .query(
+                request,
+                &self.inner.local_file_access,
+                &self.inner.remote_storage_access,
+            )
             .await
             .map_err(BoxedError::new)
     }
@@ -131,6 +141,18 @@ impl RegionEngine for FileRegionEngine {
             .map_err(BoxedError::new)
     }
 
+    /// Regions of this engine take no writes, so the lease is not needed.
+    fn set_region_role_with_lease(
+        &self,
+        region_id: RegionId,
+        role: RegionRole,
+        _sent_at: Instant,
+        _deadline: Instant,
+        _candidate_lease_id: Option<u64>,
+    ) -> Result<bool, BoxedError> {
+        self.set_region_role(region_id, role).map(|_| true)
+    }
+
     async fn set_region_role_state_gracefully(
         &self,
         region_id: RegionId,
@@ -180,19 +202,52 @@ impl RegionEngine for FileRegionEngine {
 struct EngineInner {
     /// All regions opened by the engine.
     ///
-    /// Writing to `regions` should also hold the `region_mutex`.
+    /// Writing to `regions` requires the region's lock from `lock_region`, or
+    /// `lifecycle` held exclusively. `region_locks` is never held while waiting
+    /// for a per-region mutex.
     regions: RwLock<HashMap<RegionId, FileRegionRef>>,
 
-    /// Region mutex is used to protect the operations such as creating/opening/closing
-    /// a region, to avoid things like opening the same region simultaneously.
-    region_mutex: Mutex<()>,
+    /// Only held while registering or removing a per-region lock.
+    region_locks: StdMutex<HashMap<RegionId, Arc<Mutex<()>>>>,
+
+    /// Region operations share this lock. Only stop needs exclusive access.
+    ///
+    /// Acquired before any region lock.
+    lifecycle: AsyncRwLock<()>,
 
     object_store: ObjectStore,
 
     local_file_access: LocalFileAccess,
+
+    remote_storage_access: RemoteStorageAccess,
 }
 
 type EngineInnerRef = Arc<EngineInner>;
+
+struct RegionGuard<'a> {
+    // Release the mutex before checking whether the registration is still in use.
+    _lock: OwnedMutexGuard<()>,
+    _registration: RegionRegistration<'a>,
+}
+
+/// Removes an idle lock when the operation finishes or a waiter is cancelled.
+struct RegionRegistration<'a> {
+    engine: &'a EngineInner,
+    region_id: RegionId,
+    _running: RwLockReadGuard<'a, ()>,
+}
+
+impl Drop for RegionRegistration<'_> {
+    fn drop(&mut self) {
+        let mut locks = self.engine.region_locks.lock().unwrap();
+        // Holders and waiters each own a reference in addition to the map's.
+        if let Some(lock) = locks.get(&self.region_id)
+            && Arc::strong_count(lock) == 1
+        {
+            locks.remove(&self.region_id);
+        }
+    }
+}
 
 fn ensure_region_requirements(
     requirements: RegionRequirements,
@@ -213,12 +268,18 @@ fn ensure_region_requirements(
 }
 
 impl EngineInner {
-    fn new(object_store: ObjectStore, local_file_access: LocalFileAccess) -> Self {
+    fn new(
+        object_store: ObjectStore,
+        local_file_access: LocalFileAccess,
+        remote_storage_access: RemoteStorageAccess,
+    ) -> Self {
         Self {
             regions: RwLock::new(HashMap::new()),
-            region_mutex: Mutex::new(()),
+            region_locks: StdMutex::default(),
+            lifecycle: AsyncRwLock::new(()),
             object_store,
             local_file_access,
+            remote_storage_access,
         }
     }
 
@@ -240,8 +301,25 @@ impl EngineInner {
         result.map(RegionResponse::new)
     }
 
+    async fn lock_region(&self, region_id: RegionId) -> RegionGuard<'_> {
+        let registration = RegionRegistration {
+            engine: self,
+            region_id,
+            _running: self.lifecycle.read().await,
+        };
+        let mutex = {
+            let mut locks = self.region_locks.lock().unwrap();
+            locks.entry(region_id).or_default().clone()
+        };
+        let lock = mutex.lock_owned().await;
+        RegionGuard {
+            _lock: lock,
+            _registration: registration,
+        }
+    }
+
     async fn stop(&self) -> EngineResult<()> {
-        let _lock = self.region_mutex.lock().await;
+        let _lock = self.lifecycle.write().await;
         self.regions.write().unwrap().clear();
         Ok(())
     }
@@ -279,7 +357,7 @@ impl EngineInner {
 
         info!("Try to create region, region_id: {}", region_id);
 
-        let _lock = self.region_mutex.lock().await;
+        let _lock = self.lock_region(region_id).await;
         // Check again after acquiring the lock
         if self.exists(region_id).await {
             return Ok(0);
@@ -312,7 +390,7 @@ impl EngineInner {
 
         info!("Try to open region, region_id: {}", region_id);
 
-        let _lock = self.region_mutex.lock().await;
+        let _lock = self.lock_region(region_id).await;
         // Check again after acquiring the lock
         if self.exists(region_id).await {
             return Ok(0);
@@ -339,7 +417,7 @@ impl EngineInner {
         region_id: RegionId,
         _request: RegionCloseRequest,
     ) -> EngineResult<AffectedRows> {
-        let _lock = self.region_mutex.lock().await;
+        let _lock = self.lock_region(region_id).await;
 
         let mut regions = self.regions.write().unwrap();
         if regions.remove(&region_id).is_some() {
@@ -360,7 +438,7 @@ impl EngineInner {
 
         info!("Try to drop region, region_id: {}", region_id);
 
-        let _lock = self.region_mutex.lock().await;
+        let _lock = self.lock_region(region_id).await;
 
         let region = self.get_region(region_id).await;
         if let Some(region) = region {
@@ -390,10 +468,139 @@ impl EngineInner {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use object_store::layers::mock::{self, MockLayerBuilder, MockWriterFactory, oio};
     use object_store::services::{Fs, S3};
+    use store_api::region_request::PathType;
+    use tokio::sync::Notify;
+    use tokio::time::timeout;
 
     use super::*;
     use crate::error::Error;
+    use crate::test_util::{new_test_column_metadata, new_test_object_store, new_test_options};
+
+    struct PausedWriter {
+        inner: oio::Writer,
+        started: Arc<Notify>,
+        resume: Arc<Notify>,
+    }
+
+    impl oio::Write for PausedWriter {
+        async fn write(&mut self, buffer: mock::Buffer) -> mock::Result<()> {
+            self.started.notify_one();
+            self.resume.notified().await;
+            oio::Write::write(&mut self.inner, buffer).await
+        }
+
+        async fn close(&mut self) -> mock::Result<mock::Metadata> {
+            oio::Write::close(&mut self.inner).await
+        }
+
+        async fn abort(&mut self) -> mock::Result<()> {
+            oio::Write::abort(&mut self.inner).await
+        }
+    }
+
+    fn create_request(table_dir: &str) -> RegionCreateRequest {
+        RegionCreateRequest {
+            engine: FILE_ENGINE.to_string(),
+            column_metadatas: new_test_column_metadata(),
+            primary_key: vec![1],
+            options: new_test_options(),
+            table_dir: table_dir.to_string(),
+            path_type: PathType::Bare,
+            partition_expr_json: Some(String::new()),
+            requirements: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_create_independent_regions() {
+        let (_dir, store) = new_test_object_store("file-engine-concurrent-create");
+        let started = Arc::new(Notify::new());
+        let resume = Arc::new(Notify::new());
+        let factory: MockWriterFactory = Arc::new({
+            let started = started.clone();
+            let resume = resume.clone();
+            move |path, _, inner| {
+                if path.starts_with("region-a/") {
+                    Box::new(PausedWriter {
+                        inner,
+                        started: started.clone(),
+                        resume: resume.clone(),
+                    })
+                } else {
+                    inner
+                }
+            }
+        });
+        let store = store.layer(
+            MockLayerBuilder::default()
+                .writer_factory(factory)
+                .build()
+                .unwrap(),
+        );
+        let engine = EngineInner::new(
+            store,
+            LocalFileAccess::Disabled,
+            RemoteStorageAccess::unrestricted(),
+        );
+        let first = engine.handle_create(RegionId::new(1, 1), create_request("region-a/"));
+        tokio::pin!(first);
+        let limit = Duration::from_secs(5);
+        tokio::select! {
+            result = &mut first => panic!("first create finished before pause: {result:?}"),
+            result = timeout(limit, started.notified()) => result.expect("manifest write did not start"),
+        }
+
+        // Region B must finish while region A's manifest write is still pending.
+        let second = engine.handle_create(RegionId::new(1, 2), create_request("region-b/"));
+        timeout(limit, second)
+            .await
+            .expect("region B blocked by region A")
+            .unwrap();
+        // Stop must wait for A before clearing the open regions.
+        let stop = engine.stop();
+        tokio::pin!(stop);
+        assert!(futures::poll!(&mut stop).is_pending());
+        resume.notify_one();
+        timeout(limit, first).await.unwrap().unwrap();
+        timeout(limit, stop).await.unwrap().unwrap();
+        assert!(engine.regions.read().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_region_lock_waiter_cancellation() {
+        let engine = EngineInner::new(
+            build_fs_object_store(),
+            LocalFileAccess::Disabled,
+            RemoteStorageAccess::unrestricted(),
+        );
+        let id = RegionId::new(1, 1);
+        let holder = engine.lock_region(id).await;
+        let mut waiter = Box::pin(engine.lock_region(id));
+        assert!(futures::poll!(&mut waiter).is_pending());
+        drop(holder);
+
+        // The queued waiter keeps the entry, so a new caller must queue behind it.
+        let mut next = Box::pin(engine.lock_region(id));
+        assert!(futures::poll!(&mut next).is_pending());
+        drop(waiter);
+        // `next` is now the last waiter. Cancelling it must remove the entry.
+        drop(next);
+        assert!(engine.region_locks.lock().unwrap().is_empty());
+
+        // A subsequent operation creates a fresh lock entry and removes it when done.
+        timeout(
+            Duration::from_secs(5),
+            engine.handle_close(id, RegionCloseRequest::default()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(engine.region_locks.lock().unwrap().is_empty());
+    }
 
     fn build_fs_object_store() -> ObjectStore {
         ObjectStore::new(Fs::default().root("/tmp")).unwrap()

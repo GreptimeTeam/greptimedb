@@ -30,6 +30,8 @@ use snafu::ensure;
 use store_api::storage::{RegionId, RegionNumber};
 
 use crate::ddl::allocator::wal_options::WalOptionsAllocator;
+#[cfg(feature = "enterprise")]
+use crate::error::InvalidObjectStoreWalPrefixSnafu;
 use crate::error::{InvalidTopicNamePrefixSnafu, Result};
 use crate::key::topic_name::TopicNameKey;
 use crate::key::{TOPIC_NAME_PATTERN_REGEX, TableMetadataManagerRef};
@@ -268,6 +270,10 @@ impl WalProvider {
         match self {
             WalProvider::RaftEngine => Ok(vec![WalOptions::RaftEngine; num_regions]),
             WalProvider::Kafka(topic_manager) => {
+                if num_regions == 0 {
+                    return Ok(vec![]);
+                }
+                topic_manager.activate().await?;
                 let options_batch = topic_manager
                     .select_batch(num_regions)?
                     .into_iter()
@@ -286,7 +292,10 @@ impl WalProvider {
 
     /// Returns true if it's the remote WAL.
     pub fn is_remote_wal(&self) -> bool {
-        matches!(&self, WalProvider::Kafka(_))
+        matches!(
+            &self,
+            WalProvider::Kafka(_) | WalProvider::ObjectStore { .. }
+        )
     }
 }
 
@@ -312,6 +321,19 @@ pub async fn build_wal_provider(
 ) -> Result<WalProvider> {
     match config {
         MetasrvWalConfig::RaftEngine => Ok(WalProvider::RaftEngine),
+        #[cfg(feature = "enterprise")]
+        MetasrvWalConfig::ObjectStore(config) => {
+            config.validate_prefix().map_err(|reason| {
+                InvalidObjectStoreWalPrefixSnafu {
+                    prefix: &config.prefix,
+                    reason,
+                }
+                .build()
+            })?;
+            Ok(WalProvider::ObjectStore {
+                prefix: config.prefix.clone(),
+            })
+        }
         MetasrvWalConfig::Kafka(kafka_config) => {
             let prefix = &kafka_config.kafka_topic.topic_name_prefix;
             ensure!(
@@ -361,8 +383,11 @@ mod tests {
     use common_wal::config::kafka::common::KafkaTopicConfig;
     use common_wal::maybe_skip_kafka_integration_test;
     use common_wal::test_util::get_kafka_endpoints;
+    use rskafka::client::partition::OffsetAt;
+    use uuid::Uuid;
 
     use super::*;
+    use crate::ddl::utils::map_to_procedure_error;
     use crate::error::Error;
     use crate::kv_backend::memory::MemoryKvBackend;
     use crate::test_util::test_kafka_topic_pool;
@@ -437,6 +462,69 @@ mod tests {
             })
             .collect::<HashMap<_, _>>();
         assert_eq!(got, expected);
+    }
+
+    #[tokio::test]
+    async fn test_provider_with_kafka_allocate_after_failed_start() {
+        common_telemetry::init_default_ut_logging();
+        maybe_skip_kafka_integration_test!();
+        let topic_pool = test_kafka_topic_pool(
+            get_kafka_endpoints(),
+            1,
+            false,
+            Some(&format!(
+                "test_allocate_after_failed_start_{}",
+                Uuid::new_v4()
+            )),
+        )
+        .await;
+        let provider = WalProvider::Kafka(topic_pool);
+        let WalProvider::Kafka(topic_pool) = &provider else {
+            unreachable!()
+        };
+        let topics = &topic_pool.topics;
+
+        // The topic doesn't exist, so no region can use it.
+        provider.start().await.unwrap_err();
+        assert!(provider.allocate(&[], false).await.unwrap().is_empty());
+        let err = provider.allocate(&[0], false).await.unwrap_err();
+        // The create table procedure retries the allocation.
+        assert!(map_to_procedure_error(err).is_retry_later());
+        assert!(
+            topic_pool
+                .topic_manager()
+                .list_topics()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // The allocation prepares the topic once it is available.
+        topic_pool
+            .topic_creator()
+            .create_topics(topics)
+            .await
+            .unwrap();
+        let got = provider.allocate(&[0], false).await.unwrap();
+        assert_eq!(remote_wal_topics(&got), vec![topics[0].as_str()]);
+        assert_eq!(
+            &topic_pool.topic_manager().list_topics().await.unwrap(),
+            topics
+        );
+        let end_offset = topic_pool
+            .topic_creator()
+            .get_partition_client(&topics[0])
+            .await
+            .get_offset(OffsetAt::Latest)
+            .await
+            .unwrap();
+        assert_eq!(end_offset, 1);
+
+        topic_pool
+            .topic_creator()
+            .delete_topics(topics)
+            .await
+            .unwrap();
     }
 
     #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -541,6 +629,61 @@ mod tests {
             serde_json::to_string(&none).unwrap(),
             r#"{"region_wal_options":null}"#
         );
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[tokio::test]
+    async fn test_build_object_store_provider() {
+        let config =
+            MetasrvWalConfig::ObjectStore(common_wal::config::object_store::ObjectStoreWalConfig {
+                prefix: "cluster/wal".to_string(),
+                // Metasrv only validates the prefix, not writer settings.
+                flush_interval: std::time::Duration::ZERO,
+                ..Default::default()
+            });
+        let provider = build_wal_provider(&config, Arc::new(MemoryKvBackend::new()))
+            .await
+            .unwrap();
+        assert!(provider.is_remote_wal());
+        let options = provider.allocate(&[1, 2], false).await.unwrap();
+        assert_eq!(
+            options,
+            HashMap::from([
+                (
+                    1,
+                    WalOptions::ObjectStore(ObjectStoreWalOptions::new("cluster/wal".into()))
+                ),
+                (
+                    2,
+                    WalOptions::ObjectStore(ObjectStoreWalOptions::new("cluster/wal".into()))
+                ),
+            ])
+        );
+        assert!(remote_wal_topics(&options).is_empty());
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[tokio::test]
+    async fn test_build_object_store_provider_rejects_invalid_prefix() {
+        use common_error::ext::ErrorExt;
+        use common_error::status_code::StatusCode;
+        use common_wal::config::object_store::ObjectStoreWalConfig;
+
+        for prefix in [
+            "", "   ", "/wal", "wal/", "wal//a", "wal/../a", ".", "wal/./a",
+        ] {
+            let config = MetasrvWalConfig::ObjectStore(ObjectStoreWalConfig {
+                prefix: prefix.to_string(),
+                ..Default::default()
+            });
+            let error = build_wal_provider(&config, Arc::new(MemoryKvBackend::new()))
+                .await
+                .unwrap_err();
+            assert_eq!(StatusCode::InvalidArguments, error.status_code());
+            assert!(
+                matches!(error, crate::error::Error::InvalidObjectStoreWalPrefix { prefix: actual, .. } if actual == prefix)
+            );
+        }
     }
 
     #[tokio::test]

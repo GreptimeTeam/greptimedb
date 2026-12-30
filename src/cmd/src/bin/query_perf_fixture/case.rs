@@ -38,6 +38,12 @@ pub(super) enum Scenario {
 pub(super) struct DirectReadableSstScenario {
     #[serde(default)]
     pub(super) seed: Option<u64>,
+    /// Makes both targets wait for the case tables' region statistics before they measure.
+    ///
+    /// The runner reads this flag from the normalized plan, so it has to survive the plan
+    /// serialization even though the fixture generator itself only writes the tables.
+    #[serde(default)]
+    pub(super) require_region_statistics: bool,
     #[serde(default)]
     pub(super) queries: Vec<serde_json::Value>,
     pub(super) tables: Vec<TableConfig>,
@@ -161,6 +167,11 @@ pub(super) struct PromStoreConfig {
     pub(super) worker_channel_capacity: u64,
     #[serde(default = "default_max_inflight_requests")]
     pub(super) max_inflight_requests: u64,
+    /// Rollup cache rendered only into the candidate frontend configuration. The
+    /// base renders no `[promql_rollup_cache]` table at all, so a case that sets
+    /// this compares an uncached base against a cached candidate.
+    #[serde(default)]
+    pub(super) candidate_promql_rollup_cache: Option<PromqlRollupCacheConfig>,
 }
 
 impl Default for PromStoreConfig {
@@ -171,8 +182,26 @@ impl Default for PromStoreConfig {
             max_concurrent_flushes: default_max_concurrent_flushes(),
             worker_channel_capacity: default_worker_channel_capacity(),
             max_inflight_requests: default_max_inflight_requests(),
+            candidate_promql_rollup_cache: None,
         }
     }
+}
+
+/// The frontend `[promql_rollup_cache]` section, as the strings the frontend
+/// parses itself.
+///
+/// `max_bytes` is a `ReadableSize` (`256MB`) and the two durations are
+/// `humantime` (`10m`, `1h`), so a case can express any value the frontend
+/// accepts without this schema re-implementing its parsers. An unset field is not
+/// rendered, so the frontend default applies.
+#[derive(Debug, Deserialize, Serialize)]
+pub(super) struct PromqlRollupCacheConfig {
+    #[serde(default)]
+    pub(super) max_bytes: Option<String>,
+    #[serde(default)]
+    pub(super) tail: Option<String>,
+    #[serde(default)]
+    pub(super) ttl: Option<String>,
 }
 
 pub(super) fn default_pending_rows_flush_interval() -> String {
@@ -443,6 +472,8 @@ pub(super) fn default_parallelism() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     #[test]
@@ -496,6 +527,136 @@ candidate_setup_sql = ["CREATE TABLE candidate_table", "ALTER TABLE candidate_ta
             ]
         );
     }
+
+    #[test]
+    fn per_table_layout_overrides_only_the_table_volume() {
+        let case: CaseFile = toml::from_str(
+            r#"
+[scenario]
+kind = "direct_readable_sst"
+
+[scenario.layout]
+regions = 1
+sst_count = 2
+rows_per_sst = 8
+row_group_size = 4
+series_count = 4
+start_unix_nanos = 1704067200000000000
+step_nanos = 1000000000
+time_range_layout = "non_overlapping_per_sst"
+series_layout = "round_robin"
+
+[[scenario.tables]]
+database = "public"
+name = "fact"
+engine = "mito"
+sst_count = 5
+rows_per_sst = 100
+primary_key = ["host"]
+time_index = "ts"
+
+[[scenario.tables.columns]]
+name = "host"
+type = "STRING"
+semantic = "tag"
+
+[[scenario.tables.columns]]
+name = "ts"
+type = "TIMESTAMP(9)"
+semantic = "timestamp"
+
+[[scenario.tables]]
+database = "public"
+name = "dim"
+engine = "mito"
+primary_key = ["host"]
+time_index = "ts"
+
+[[scenario.tables.columns]]
+name = "host"
+type = "STRING"
+semantic = "tag"
+
+[[scenario.tables.columns]]
+name = "ts"
+type = "TIMESTAMP(9)"
+semantic = "timestamp"
+"#,
+        )
+        .unwrap();
+        let scenario = case.scenario.direct_readable_sst();
+
+        let fact = scenario.layout.for_table(&scenario.tables[0]);
+        assert_eq!(fact.sst_count, 5);
+        assert_eq!(fact.rows_per_sst, 100);
+        // Everything else stays shared.
+        assert_eq!(fact.row_group_size, 4);
+        assert_eq!(fact.series_count.get(), 4);
+        assert_eq!(fact.series_layout, "round_robin");
+
+        let dim = scenario.layout.for_table(&scenario.tables[1]);
+        assert_eq!(dim.sst_count, scenario.layout.sst_count);
+        assert_eq!(dim.rows_per_sst, scenario.layout.rows_per_sst);
+    }
+
+    fn plan_cache_json(case: &CaseFile) -> serde_json::Value {
+        let json = serde_json::to_value(case).unwrap();
+        json["scenario"]["remote_write"]["prom_store"]["candidate_promql_rollup_cache"].clone()
+    }
+
+    #[test]
+    fn rollup_cache_plan_json_carries_the_fields_the_case_sets() {
+        let case: CaseFile = toml::from_str(
+            r#"
+[scenario]
+kind = "prom_remote_write_then_query"
+
+[scenario.remote_write]
+metric = "metric"
+"#,
+        )
+        .unwrap();
+        assert_eq!(serde_json::Value::Null, plan_cache_json(&case));
+
+        let case: CaseFile = toml::from_str(
+            r#"
+[scenario]
+kind = "prom_remote_write_then_query"
+
+[scenario.remote_write]
+metric = "metric"
+
+[scenario.remote_write.prom_store.candidate_promql_rollup_cache]
+max_bytes = "256MB"
+tail = "0s"
+ttl = "1h"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            json!({"max_bytes": "256MB", "tail": "0s", "ttl": "1h"}),
+            plan_cache_json(&case)
+        );
+
+        let case: CaseFile = toml::from_str(
+            r#"
+[scenario]
+kind = "prom_remote_write_then_query"
+
+[scenario.remote_write]
+metric = "metric"
+
+[scenario.remote_write.prom_store.candidate_promql_rollup_cache]
+tail = "0s"
+ttl = "1h"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            json!({"max_bytes": null, "tail": "0s", "ttl": "1h"}),
+            plan_cache_json(&case)
+        );
+    }
 }
 
 impl Scenario {
@@ -527,6 +688,14 @@ pub(super) struct TableConfig {
     pub(super) primary_key: Vec<String>,
     pub(super) time_index: String,
     pub(super) columns: Vec<ColumnConfig>,
+    /// Per-table override of the shared [`LayoutConfig::sst_count`]. Cases that mix tables of
+    /// very different volume, e.g. a fact table joined with a small dimension table, size each
+    /// table on its own; everything else of the shared layout still applies.
+    #[serde(default)]
+    pub(super) sst_count: Option<usize>,
+    /// Per-table override of the shared [`LayoutConfig::rows_per_sst`].
+    #[serde(default)]
+    pub(super) rows_per_sst: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -550,7 +719,7 @@ pub(super) enum Distribution {
     DeterministicWave { min: f64, max: f64 },
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub(super) struct LayoutConfig {
     pub(super) regions: usize,
     pub(super) sst_count: usize,
@@ -561,4 +730,20 @@ pub(super) struct LayoutConfig {
     pub(super) step_nanos: i64,
     pub(super) time_range_layout: String,
     pub(super) series_layout: String,
+}
+
+impl LayoutConfig {
+    /// The layout of `table`: the shared layout with the per-table size overrides of
+    /// [`TableConfig::sst_count`] and [`TableConfig::rows_per_sst`] applied.
+    ///
+    /// The remaining fields stay shared, so the tables of a case keep one deterministic time
+    /// layout and one deterministic series layout; only the volume of a table is decided by the
+    /// table itself.
+    pub(super) fn for_table(&self, table: &TableConfig) -> LayoutConfig {
+        LayoutConfig {
+            sst_count: table.sst_count.unwrap_or(self.sst_count),
+            rows_per_sst: table.rows_per_sst.unwrap_or(self.rows_per_sst),
+            ..self.clone()
+        }
+    }
 }

@@ -54,6 +54,17 @@
 //! - A split only starts a new file once the current one reaches the size
 //!   threshold, and outputs are not larger than inputs in total, so
 //!   [`PickLimits::predicted_outputs`] bounds the output count.
+//! - Narthex never splits, so every merge has at most one output.
+//!
+//! # Rewrite cost without output splits
+//!
+//! Split outputs stop growing at the size threshold, so a file reduction is
+//! bounded by a number of output files. A Narthex file grows with every merge.
+//! Its reductions instead require that no input outweighs the others together.
+//! Each such merge moves a byte into a merge at least twice the size of the file
+//! it came from. If merges do not shrink the data, growing files of size `s` into
+//! a window of size `S` rewrites a byte at most `log2(S / s)` times. Overlap
+//! resolution, mixed L0/L1 merges and LastNonNull closures have their own limits.
 //!
 //! `test_closed_merges_terminate` and `test_active_l1_picks_terminate` replay
 //! random windows with outputs written under these rules.
@@ -82,8 +93,11 @@ const CONFLICT_GRAPH_BUDGET: usize = 1 << 20;
 /// Output size limits and input limits shared by both picks.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PickLimits {
-    /// Split threshold of compaction outputs; `None` writes a single output.
+    /// Split threshold of compaction outputs; `None` writes a single output. Overlap
+    /// merges also tolerate a dominant run up to this size when outputs never split.
     pub(crate) max_output_file_size: Option<u64>,
+    /// Whether the writer splits outputs at `max_output_file_size`.
+    pub(crate) splits_output: bool,
     /// Maximum number of input files of one compaction.
     pub(crate) max_input_files: usize,
 }
@@ -94,21 +108,25 @@ impl PickLimits {
     /// splits a series, so files of a single primary key compact into one file.
     fn predicted_outputs(&self, stats: &IntervalStats) -> usize {
         match self.max_output_file_size {
-            Some(max) if max > 0 && stats.single_key.is_none() => {
+            Some(max) if self.splits_output && max > 0 && stats.single_key.is_none() => {
                 stats.size.div_ceil(max).max(1) as usize
             }
             _ => 1,
         }
     }
 
-    /// Whether rewriting `size` bytes to remove `reduction` files stays within
-    /// the rewrite budget. An unset output size imposes no bound.
-    fn within_reduction_cost(&self, size: u64, reduction: usize) -> bool {
+    /// Whether rewriting an interval to remove `reduction` files stays within the
+    /// rewrite budget. An unset output size imposes no bound on split outputs.
+    fn within_reduction_cost(&self, stats: &IntervalStats, reduction: usize) -> bool {
+        if !self.splits_output {
+            return stats.is_balanced();
+        }
         match self.max_output_file_size {
             Some(max) if max > 0 => {
-                size <= (reduction as u64)
-                    .saturating_mul(MAX_REWRITE_FILES_PER_REDUCED_FILE)
-                    .saturating_mul(max)
+                stats.size
+                    <= (reduction as u64)
+                        .saturating_mul(MAX_REWRITE_FILES_PER_REDUCED_FILE)
+                        .saturating_mul(max)
             }
             _ => true,
         }
@@ -207,8 +225,8 @@ fn pick_reducing_interval_where(
             .saturating_sub(options.predicted_outputs(stats));
         if stats.num_files < 2
             || reduction == 0
-            || !options.within_reduction_cost(stats.size, reduction)
-            || stats.largest_file_size > stats.size - stats.largest_file_size
+            || !options.within_reduction_cost(stats, reduction)
+            || !stats.is_balanced()
             || !is_eligible(stats)
         {
             return;
@@ -255,6 +273,22 @@ pub(crate) fn pick_small_l1(
         units: units.len(),
         dense_fallback: false,
     })
+}
+
+/// A candidate admitted on a partial conflict graph is safe if no excluded
+/// peer intrudes on its output box. Checking only pairwise input overlaps
+/// would miss peers in the gaps between the inputs.
+pub(crate) fn avoids_excluded_peers<'a>(
+    inputs: &[FileHandle],
+    mut excluded: impl Iterator<Item = &'a FileHandle>,
+    mapper: &PrimaryKeyRangeMapper,
+) -> bool {
+    let bounds = inputs
+        .iter()
+        .map(|file| Extent::of_file(file, mapper))
+        .reduce(|a, b| a.union(&b));
+    bounds
+        .is_some_and(|bounds| !excluded.any(|file| Extent::of_file(file, mapper).intrudes(&bounds)))
 }
 
 /// Thresholds of the closed merge pick.
@@ -304,6 +338,35 @@ fn pick_closed_merge_with_budget(
     options: ClosedMergeOptions,
     work_budget: usize,
 ) -> Option<UnitPick> {
+    let [best, _] = pick_closed_merge_candidates(files, mapper, options, work_budget, false);
+    best
+}
+
+/// Discovers file reduction and overlap resolution together, sharing both the
+/// conflict graph and interval traversal. The first slot is file reduction.
+pub(crate) fn pick_closed_merge_by_class(
+    files: &[FileHandle],
+    mapper: &PrimaryKeyRangeMapper,
+    options: ClosedMergeOptions,
+) -> [Option<UnitPick>; 2] {
+    pick_closed_merge_candidates(files, mapper, options, CONFLICT_GRAPH_BUDGET, true)
+}
+
+/// A scored interval retained until the best candidate(s) are materialized.
+struct ClosedMergeCandidate {
+    benefit: u64,
+    size: u64,
+    range: Range<usize>,
+    reduces_files: bool,
+}
+
+fn pick_closed_merge_candidates(
+    files: &[FileHandle],
+    mapper: &PrimaryKeyRangeMapper,
+    options: ClosedMergeOptions,
+    work_budget: usize,
+    per_class: bool,
+) -> [Option<UnitPick>; 2] {
     let limits = options.limits;
     let extents = extents_of(files, mapper);
     let index = ExtentIndex::new(&extents);
@@ -321,13 +384,19 @@ fn pick_closed_merge_with_budget(
     };
     sort_units(&mut units);
     if dense {
-        return pick_dense_closed_merge(&units, files, &extents, &index, options);
+        return [
+            pick_dense_closed_merge(&units, files, &extents, &index, options),
+            None,
+        ];
     }
     let Some(pairs) = split_conflicts(&units, &extents, &index, work_budget) else {
-        return pick_dense_closed_merge(&units, files, &extents, &index, options);
+        return [
+            pick_dense_closed_merge(&units, files, &extents, &index, options),
+            None,
+        ];
     };
 
-    let mut best: Option<(u64, u64, Range<usize>, bool)> = None;
+    let mut best: [Option<ClosedMergeCandidate>; 2] = [None, None];
     for_each_interval(&units, &pairs, limits.max_input_files, |range, stats| {
         if stats.num_files < 2 {
             return;
@@ -339,17 +408,32 @@ fn pick_closed_merge_with_budget(
         let reduction = stats.num_files.saturating_sub(outputs);
         let reduces_files = reduction > 0
             && (options.allow_file_reduction || stats.conflicts > 0)
-            && limits.within_reduction_cost(stats.size, reduction);
+            && limits.within_reduction_cost(stats, reduction);
         if (stats.conflicts > 0 && !options.allow_conflicts)
             || (!reduces_files && stats.conflicts == 0)
         {
             return;
         }
+        // Stateless/manual picks compare all intervals in one slot, retaining
+        // their original efficiency ordering and first-interval tie breaker.
+        let best = &mut best[usize::from(per_class && !reduces_files)];
         let benefit = (reduction + stats.conflicts) as u64;
-        let better = best.as_ref().is_none_or(|(best_benefit, best_size, _, _)| {
-            is_more_efficient(benefit, stats.size, *best_benefit, *best_size)
+        let better = best.as_ref().is_none_or(|candidate| {
+            is_more_efficient(benefit, stats.size, candidate.benefit, candidate.size)
         });
         if !better {
+            return;
+        }
+        // With a single output, a unit without conflicts would join an overlap
+        // merge at any size: it neither adds outputs nor unbalances a component.
+        if !reduces_files
+            && !limits.splits_output
+            && range.clone().any(|p| {
+                let first = pairs[p].partition_point(|&other| other < range.start);
+                units[p].conflicts == 0
+                    && pairs[p].get(first).is_none_or(|&other| other >= range.end)
+            })
+        {
             return;
         }
         let units = &units[range.clone()];
@@ -364,14 +448,21 @@ fn pick_closed_merge_with_budget(
         if units.len() > 1 && !adds_no_conflicts(units, &extents, &index, outputs) {
             return;
         }
-        best = Some((benefit, stats.size, range, reduces_files));
+        *best = Some(ClosedMergeCandidate {
+            benefit,
+            size: stats.size,
+            range,
+            reduces_files,
+        });
     });
 
-    best.map(|(_, _, range, reduces_files)| UnitPick {
-        inputs: collect_inputs(&units[range], files),
-        reduces_files,
-        units: units.len(),
-        dense_fallback: false,
+    best.map(|candidate| {
+        candidate.map(|candidate| UnitPick {
+            inputs: collect_inputs(&units[candidate.range], files),
+            reduces_files: candidate.reduces_files,
+            units: units.len(),
+            dense_fallback: false,
+        })
     })
 }
 
@@ -927,6 +1018,13 @@ struct IntervalStats<'a> {
     single_key: Option<&'a Bytes>,
 }
 
+impl IntervalStats<'_> {
+    /// Whether no file outweighs all the others together.
+    fn is_balanced(&self) -> bool {
+        crate::compaction::bytes_balanced(self.largest_file_size as u128, self.size as u128)
+    }
+}
+
 /// Positions of the split units each unit conflicts with, sorted. Files of
 /// different units never conflict, so only split files have any.
 ///
@@ -1218,6 +1316,7 @@ mod tests {
     fn limits(max_output_file_size: u64) -> PickLimits {
         PickLimits {
             max_output_file_size: Some(max_output_file_size),
+            splits_output: true,
             max_input_files: 16,
         }
     }
@@ -1279,6 +1378,7 @@ mod tests {
                 &mapper,
                 PickLimits {
                     max_output_file_size: max_output,
+                    splits_output: true,
                     max_input_files: max_inputs,
                 },
             );
@@ -1708,13 +1808,88 @@ mod tests {
         assert!((2..=16).contains(&pick.inputs.len()));
     }
 
+    #[rstest::rstest]
+    #[case::both(true, true)]
+    #[case::only_reduction(true, false)]
+    #[case::only_overlap(false, true)]
+    #[case::neither(false, false)]
+    fn test_closed_merge_discovers_classes_independently(
+        #[case] allow_reduction: bool,
+        #[case] allow_conflicts: bool,
+    ) {
+        // Two disjoint groups: small neighbors reduce files, while full-size
+        // overlapping peers only resolve conflicts. The input cap prevents a
+        // larger interval from combining the groups into a different candidate.
+        let files = [
+            file(0, 10, b"a", b"b", 4),
+            file(20, 30, b"a", b"b", 4),
+            file(0, 30, b"c", b"d", 16),
+            file(0, 30, b"c", b"d", 16),
+        ];
+        let mapper = primary_key_mapper_for_test();
+        let options = ClosedMergeOptions {
+            limits: PickLimits {
+                max_input_files: 2,
+                ..limits(MAX_OUTPUT)
+            },
+            allow_file_reduction: allow_reduction,
+            allow_conflicts,
+            allow_unbalanced: false,
+        };
+        let [reducing, overlap] = pick_closed_merge_by_class(&files, &mapper, options);
+        assert_eq!(allow_reduction, reducing.is_some());
+        assert_eq!(allow_conflicts, overlap.is_some());
+        if let Some(pick) = reducing {
+            assert!(pick.reduces_files);
+            assert_eq!(ids(&files[..2]), ids(&pick.inputs));
+        }
+        if let Some(pick) = overlap {
+            assert!(!pick.reduces_files);
+            assert_eq!(ids(&files[2..]), ids(&pick.inputs));
+        }
+        let best = pick_closed_merge(&files, &mapper, options);
+        let expected = if allow_reduction {
+            Some(ids(&files[..2]))
+        } else if allow_conflicts {
+            Some(ids(&files[2..]))
+        } else {
+            None
+        };
+        assert_eq!(expected, best.map(|pick| ids(&pick.inputs)));
+    }
+
+    #[rstest::rstest]
+    #[case::empty(0)]
+    #[case::single(1)]
+    fn test_closed_merge_classes_without_enough_inputs(#[case] count: usize) {
+        let files = dense_files(count);
+        let picks = pick_closed_merge_by_class(
+            &files,
+            &primary_key_mapper_for_test(),
+            closed_merge_options(MAX_OUTPUT),
+        );
+        assert!(picks.into_iter().all(|pick| pick.is_none()));
+    }
+
     #[test]
-    fn test_dense_closed_merge_reduces_files() {
+    fn test_closed_merge_classes_share_dense_reduction() {
         let files = dense_files(300);
-        let pick = closed_merge_with_budget(&files, MAX_OUTPUT, 1 << 10).unwrap();
+        let [reducing, overlap] = pick_closed_merge_candidates(
+            &files,
+            &primary_key_mapper_for_test(),
+            closed_merge_options(MAX_OUTPUT),
+            1 << 10,
+            true,
+        );
+        let pick = reducing.unwrap();
         assert!(pick.dense_fallback);
         assert!(pick.reduces_files);
-        assert!((2..=16).contains(&pick.inputs.len()));
+        assert!(overlap.is_none());
+        let legacy = closed_merge_with_budget(&files, MAX_OUTPUT, 1 << 10).unwrap();
+        assert!(legacy.dense_fallback);
+        assert!(legacy.reduces_files);
+        assert!((2..=16).contains(&legacy.inputs.len()));
+        assert_eq!(ids(&legacy.inputs), ids(&pick.inputs));
     }
 
     #[test]
@@ -2069,5 +2244,75 @@ mod tests {
             |files| (files.len(), 0),
         );
         assert!(steps > 200);
+    }
+
+    #[rstest::rstest]
+    fn test_single_output_overlap_merge_skips_conflict_free_files(
+        #[values(false, true)] allow_unbalanced: bool,
+    ) {
+        let files = [
+            file(0, 10, b"a", b"z", 100 * MAX_OUTPUT),
+            file(20, 30, b"a", b"z", 1),
+            file(20, 30, b"a", b"z", 1),
+        ];
+        let mut options = closed_merge_options(MAX_OUTPUT);
+        options.limits.splits_output = false;
+        options.allow_unbalanced = allow_unbalanced;
+        let [reducing, overlap] =
+            pick_closed_merge_by_class(&files, &primary_key_mapper_for_test(), options);
+        assert_eq!(ids(&files[1..]), ids(&reducing.unwrap().inputs));
+        assert!(overlap.is_none());
+    }
+
+    #[test]
+    fn test_single_output_merges_bound_rewrites() {
+        let mapper = primary_key_mapper_for_test();
+        let mut options = closed_merge_options(MAX_OUTPUT);
+        options.limits.splits_output = false;
+        let mut rng = Rng(37);
+        for max_size in [1, 4, 4 * MAX_OUTPUT] {
+            // Each file tracks the original files it holds as (size, rewrites).
+            let mut files: Vec<(FileHandle, Vec<(u64, u32)>)> = Vec::new();
+            let mut total = 0;
+            for i in 0..256 {
+                let size = 1 + rng.next(max_size);
+                total += size;
+                files.push((file(10 * i, 10 * i + 9, b"a", b"z", size), vec![(size, 0)]));
+                loop {
+                    let handles: Vec<_> = files.iter().map(|(file, _)| file.clone()).collect();
+                    let Some(pick) = pick_closed_merge(&handles, &mapper, options) else {
+                        break;
+                    };
+                    let picked = ids(&pick.inputs);
+                    let (inputs, kept): (Vec<_>, Vec<_>) = files
+                        .into_iter()
+                        .partition(|(file, _)| picked.contains(&file.file_id().file_id()));
+                    files = kept;
+                    let start = inputs.iter().map(|(file, _)| file.time_range().0.value());
+                    let end = inputs.iter().map(|(file, _)| file.time_range().1.value());
+                    let output = file(
+                        start.min().unwrap(),
+                        end.max().unwrap(),
+                        b"a",
+                        b"z",
+                        inputs.iter().map(|(file, _)| file.size()).sum(),
+                    );
+                    let origins = inputs.into_iter().flat_map(|(_, origins)| origins);
+                    files.push((
+                        output,
+                        origins
+                            .map(|(size, rewrites)| (size, rewrites + 1))
+                            .collect(),
+                    ));
+                }
+            }
+            for (size, rewrites) in files.iter().flat_map(|(_, origins)| origins) {
+                assert!(
+                    size << rewrites <= total,
+                    "{rewrites} rewrites of {size} of {total} bytes"
+                );
+            }
+            assert!(files.len() <= 16, "{} files left", files.len());
+        }
     }
 }

@@ -15,16 +15,20 @@
 pub use opendal::raw::{Service, ServiceInfo, Servicer};
 pub use opendal::{
     Buffer, Builder as ObjectStoreBuilder, Entry, EntryMode, Error, ErrorKind, FuturesAsyncReader,
-    FuturesAsyncWriter, HttpTransporter, Lister, OperationContext, Operator as ObjectStore, Reader,
-    Result, Writer, services,
+    FuturesAsyncWriter, HttpTransporter, Lister, Metadata, OperationContext,
+    Operator as ObjectStore, Reader, Result, Writer, services,
 };
 
 pub mod config;
+pub mod connection;
 pub mod error;
 pub mod factory;
 pub mod layers;
 pub mod manager;
+pub mod remote_access;
 pub mod secure_fs;
+#[cfg(feature = "hdfs-object-store")]
+pub mod temp_file;
 #[cfg(feature = "testing")]
 pub mod test_util;
 pub mod util;

@@ -26,7 +26,9 @@ use common_meta::error::{
 };
 use common_meta::kv_backend::read_only::ReadOnlyKvBackend;
 use common_meta::kv_backend::txn::{Txn, TxnResponse};
-use common_meta::kv_backend::{KvBackend, KvBackendRef, TxnService};
+use common_meta::kv_backend::{
+    KvBackend, KvBackendCapabilities, KvBackendRef, TxnCapability, TxnService,
+};
 use common_meta::rpc::KeyValue;
 use common_meta::rpc::store::{
     BatchDeleteRequest, BatchDeleteResponse, BatchGetRequest, BatchGetResponse, BatchPutRequest,
@@ -129,13 +131,17 @@ impl TxnService for CachedKvBackend {
         self.kv_backend.txn(txn).await
     }
 
-    fn max_txn_ops(&self) -> usize {
-        self.kv_backend.max_txn_ops()
+    fn txn_capability(&self) -> Option<TxnCapability> {
+        self.kv_backend.txn_capability()
     }
 }
 
 #[async_trait::async_trait]
 impl KvBackend for CachedKvBackend {
+    fn capabilities(&self) -> KvBackendCapabilities {
+        self.kv_backend.capabilities()
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
@@ -326,6 +332,12 @@ impl KvCacheInvalidator for CachedKvBackend {
         self.cache.invalidate(key).await;
         debug!("invalidated cache key: {}", String::from_utf8_lossy(key));
     }
+
+    fn invalidate_all(&self) {
+        self.create_new_version();
+        self.cache.invalidate_all();
+        debug!("invalidated all cache keys");
+    }
 }
 
 impl CachedKvBackend {
@@ -344,6 +356,11 @@ impl CachedKvBackend {
             name,
             version: AtomicUsize::new(0),
         }
+    }
+
+    /// Returns the underlying backend for reads that must bypass the frontend cache.
+    pub(crate) fn uncached_backend(&self) -> &KvBackendRef {
+        &self.kv_backend
     }
 
     pub fn cache(&self) -> &CacheBackend {
@@ -388,10 +405,6 @@ impl TxnService for MetaKvBackend {
             operation: "MetaKvBackend txn",
         }
         .fail()
-    }
-
-    fn max_txn_ops(&self) -> usize {
-        usize::MAX
     }
 }
 
@@ -488,8 +501,11 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use async_trait::async_trait;
+    use common_meta::cache::{CacheRegistryBuilder, LayeredCacheRegistryBuilder};
+    use common_meta::cache_invalidator::{CacheInvalidator, KvCacheInvalidator};
     use common_meta::kv_backend::memory::MemoryKvBackend;
     use common_meta::kv_backend::read_only::ReadOnlyKvBackend;
+    use common_meta::kv_backend::test_util::MockKvBackendBuilder;
     use common_meta::kv_backend::txn::{Txn, TxnOp};
     use common_meta::kv_backend::{KvBackend, TxnService};
     use common_meta::rpc::KeyValue;
@@ -500,6 +516,7 @@ mod tests {
     };
     use dashmap::DashMap;
     use meta_client::client::MetaClientBuilder;
+    use tokio::sync::Barrier;
 
     use super::{CachedKvBackend, new_read_only_meta_kv_backend};
 
@@ -615,6 +632,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_layered_registry_invalidates_all_cached_keys() {
+        let inner = Arc::new(MemoryKvBackend::new());
+        let cached = Arc::new(CachedKvBackend::wrap(inner.clone()));
+        let registry = LayeredCacheRegistryBuilder::default()
+            .add_cache_registry(
+                CacheRegistryBuilder::default()
+                    .add_cache(cached.clone())
+                    .build(),
+            )
+            .build();
+        add_some_vals(inner.as_ref()).await;
+        for key in [b"k1", b"k2"] {
+            assert!(cached.get(key).await.unwrap().is_some());
+            inner.delete(key, false).await.unwrap();
+            assert!(cached.get(key).await.unwrap().is_some());
+        }
+
+        registry.invalidate_all().unwrap();
+        for key in [b"k1", b"k2"] {
+            assert!(cached.get(key).await.unwrap().is_none());
+        }
+        assert!(inner.get(b"k3").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn test_invalidate_all_evicts_in_flight_get() {
+        let barrier = Arc::new(Barrier::new(2));
+        let reader = barrier.clone();
+        let inner = MockKvBackendBuilder::default()
+            .range_async_fn(Arc::new(move |req| {
+                let reader = reader.clone();
+                Box::pin(async move {
+                    reader.wait().await;
+                    reader.wait().await;
+                    Ok(RangeResponse {
+                        kvs: vec![KeyValue {
+                            key: req.key,
+                            value: b"old".to_vec(),
+                        }],
+                        more: false,
+                    })
+                })
+            }))
+            .build()
+            .unwrap();
+        let cached = CachedKvBackend::wrap(Arc::new(inner));
+        let (result, ()) = tokio::join!(cached.get(b"k1"), async {
+            // Invalidate after the fetch starts, before its result can enter Moka.
+            barrier.wait().await;
+            KvCacheInvalidator::invalidate_all(&cached);
+            barrier.wait().await;
+        });
+        assert_eq!(result.unwrap().unwrap().value, b"old");
+        assert!(cached.cache().get(b"k1".as_slice()).await.is_none());
+    }
+
+    #[tokio::test]
     async fn test_cached_kv_backend_empty_batch_get() {
         let simple_kv = Arc::new(SimpleKvBackend::default());
         let cached_kv = CachedKvBackend::wrap(simple_kv.clone());
@@ -671,6 +745,7 @@ mod tests {
         let meta_client = Arc::new(MetaClientBuilder::frontend_default_options().build());
         let backend = new_read_only_meta_kv_backend(meta_client);
 
+        assert_eq!(backend.txn_capability(), None);
         let result = backend
             .txn(Txn::new().and_then(vec![TxnOp::Get(b"k1".to_vec())]))
             .await;

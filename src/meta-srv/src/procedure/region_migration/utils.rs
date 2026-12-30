@@ -19,7 +19,6 @@ use std::time::Duration;
 use common_meta::key::TableMetadataManagerRef;
 use common_meta::peer::Peer;
 use common_meta::rpc::router::RegionRoute;
-use itertools::Itertools;
 use snafu::{OptionExt, ResultExt};
 use store_api::storage::{RegionId, TableId};
 
@@ -43,7 +42,32 @@ pub struct RegionMigrationTaskBatch {
     pub trigger_reason: RegionMigrationTriggerReason,
 }
 
+impl From<RegionMigrationProcedureTask> for RegionMigrationTaskBatch {
+    fn from(task: RegionMigrationProcedureTask) -> Self {
+        Self {
+            region_ids: vec![task.region_id],
+            from_peer: task.from_peer,
+            to_peer: task.to_peer,
+            timeout: task.timeout,
+            trigger_reason: task.trigger_reason,
+        }
+    }
+}
+
 impl RegionMigrationTaskBatch {
+    /// Returns the per-region tasks sharing this batch's peers and execution budget.
+    pub fn tasks(&self) -> impl Iterator<Item = RegionMigrationProcedureTask> + '_ {
+        self.region_ids.iter().copied().map(|region_id| {
+            RegionMigrationProcedureTask::new(
+                region_id,
+                self.from_peer.clone(),
+                self.to_peer.clone(),
+                self.timeout,
+                self.trigger_reason,
+            )
+        })
+    }
+
     /// Constructs a [`RegionMigrationTaskBatch`] from a vector of region migration procedure tasks.
     ///
     /// Aggregates region IDs, determines source and destination peers, sets an appropriate timeout,
@@ -94,9 +118,12 @@ impl RegionMigrationTaskBatch {
     }
 }
 
-/// Represents the result of analyzing a migration task.
+/// Classifies regions during migration batch construction.
+/// Route analysis fills metadata categories; the builder adds tracker-owned regions.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct RegionMigrationAnalysis {
+    /// Regions already owned by another migration, populated by the batch builder.
+    pub(crate) migrating: Vec<RegionId>,
     /// Regions already migrated to the `to_peer`.
     pub(crate) migrated: Vec<RegionId>,
     /// Regions where the leader peer has changed.
@@ -124,7 +151,7 @@ fn leader_peer(region_route: &RegionRoute) -> Result<&Peer> {
 }
 
 /// Returns true if the region has already been migrated to `to_peer`.
-fn has_migrated(region_route: &RegionRoute, to_peer_id: u64) -> Result<bool> {
+pub(crate) fn has_migrated(region_route: &RegionRoute, to_peer_id: u64) -> Result<bool> {
     if region_route.is_leader_downgrading() {
         return Ok(false);
     }
@@ -138,15 +165,6 @@ fn has_leader_changed(region_route: &RegionRoute, from_peer_id: u64) -> Result<b
     let leader_peer = leader_peer(region_route)?;
 
     Ok(leader_peer.id != from_peer_id)
-}
-
-/// Returns true if `to_peer` is already a follower of the region (conflict).
-fn has_peer_conflict(region_route: &RegionRoute, to_peer_id: u64) -> bool {
-    region_route
-        .follower_peers
-        .iter()
-        .map(|p| p.id)
-        .contains(&to_peer_id)
 }
 
 /// Updates the verification result based on a single region route.
@@ -164,7 +182,7 @@ fn update_result_with_region_route(
         result.leader_changed.push(region_route.region.id);
         return Ok(());
     }
-    if has_peer_conflict(region_route, to_peer_id) {
+    if region_route.is_follower(to_peer_id) {
         result.peer_conflict.push(region_route.region.id);
         return Ok(());
     }
@@ -174,10 +192,45 @@ fn update_result_with_region_route(
 
 /// Analyzes the migration task and categorizes regions by their current state.
 ///
-/// Returns a [`RegionMigrationAnalysis`] describing the migration status.
+/// Returns a [`RegionMigrationAnalysis`] based on table routes.
+/// The `migrating` category remains empty because this function does not access the tracker.
 pub async fn analyze_region_migration_task(
     task: &RegionMigrationTaskBatch,
     table_metadata_manager: &TableMetadataManagerRef,
+) -> Result<RegionMigrationAnalysis> {
+    analyze_region_migration_task_with(task, table_metadata_manager, |result, route| {
+        update_result_with_region_route(result, route, task.from_peer.id, task.to_peer.id)
+    })
+    .await
+}
+
+/// Classifies leader and follower migrations from the same table route snapshot.
+pub(crate) async fn analyze_drain_migrations(
+    task: &RegionMigrationTaskBatch,
+    metadata: &TableMetadataManagerRef,
+    include_followers: bool,
+) -> Result<(RegionMigrationAnalysis, RegionMigrationAnalysis)> {
+    let mut followers = RegionMigrationAnalysis::default();
+    let leaders = analyze_region_migration_task_with(task, metadata, |leaders, route| {
+        if include_followers && route.is_follower(task.from_peer.id) {
+            if route.contains_peer(task.to_peer.id) {
+                followers.peer_conflict.push(route.region.id);
+            } else {
+                followers.pending.push(route.region.id);
+            }
+            Ok(())
+        } else {
+            update_result_with_region_route(leaders, route, task.from_peer.id, task.to_peer.id)
+        }
+    })
+    .await?;
+    Ok((leaders, followers))
+}
+
+async fn analyze_region_migration_task_with(
+    task: &RegionMigrationTaskBatch,
+    table_metadata_manager: &TableMetadataManagerRef,
+    mut classify: impl FnMut(&mut RegionMigrationAnalysis, &RegionRoute) -> Result<()>,
 ) -> Result<RegionMigrationAnalysis> {
     if task.to_peer.id == task.from_peer.id {
         return error::InvalidArgumentsSnafu {
@@ -221,12 +274,7 @@ pub async fn analyze_region_migration_task(
             .iter()
             .filter(|r| region_ids.contains(&r.region.id))
         {
-            update_result_with_region_route(
-                &mut result,
-                region_route,
-                task.from_peer.id,
-                task.to_peer.id,
-            )?;
+            classify(&mut result, region_route)?;
         }
 
         for region_id in region_ids {
@@ -275,6 +323,7 @@ mod tests {
             leader_state: None,
             leader_down_since: None,
             write_route_policy: None,
+            ..Default::default()
         };
         update_result_with_region_route(&mut result, &region_route, 2, 1).unwrap();
         assert_eq!(
@@ -295,6 +344,7 @@ mod tests {
             leader_state: None,
             leader_down_since: None,
             write_route_policy: None,
+            ..Default::default()
         };
         update_result_with_region_route(&mut result, &region_route, 2, 3).unwrap();
         assert_eq!(
@@ -315,6 +365,7 @@ mod tests {
             leader_state: None,
             leader_down_since: None,
             write_route_policy: None,
+            ..Default::default()
         };
         update_result_with_region_route(&mut result, &region_route, 1, 2).unwrap();
         assert_eq!(
@@ -335,6 +386,7 @@ mod tests {
             leader_state: None,
             leader_down_since: None,
             write_route_policy: None,
+            ..Default::default()
         };
         update_result_with_region_route(&mut result, &region_route, 1, 3).unwrap();
         assert_eq!(
@@ -355,6 +407,7 @@ mod tests {
             leader_state: None,
             leader_down_since: None,
             write_route_policy: None,
+            ..Default::default()
         };
         let err = update_result_with_region_route(&mut result, &region_route, 1, 3).unwrap_err();
         assert_matches!(err, Error::Unexpected { .. });
@@ -444,6 +497,7 @@ mod tests {
                         leader_state: None,
                         leader_down_since: None,
                         write_route_policy: None,
+                        ..Default::default()
                     },
                     // Leader peer changed.
                     RegionRoute {
@@ -453,6 +507,7 @@ mod tests {
                         leader_state: None,
                         leader_down_since: None,
                         write_route_policy: None,
+                        ..Default::default()
                     },
                     // Peer conflict.
                     RegionRoute {
@@ -462,6 +517,7 @@ mod tests {
                         leader_state: None,
                         leader_down_since: None,
                         write_route_policy: None,
+                        ..Default::default()
                     },
                     // Normal case.
                     RegionRoute {
@@ -471,6 +527,7 @@ mod tests {
                         leader_state: None,
                         leader_down_since: None,
                         write_route_policy: None,
+                        ..Default::default()
                     },
                 ])),
             )
@@ -504,6 +561,7 @@ mod tests {
                 peer_conflict: vec![RegionId::new(1024, 3)],
                 region_not_found: vec![RegionId::new(1024, 5)],
                 table_not_found: vec![RegionId::new(1025, 1)],
+                migrating: vec![],
             }
         );
     }

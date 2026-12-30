@@ -38,7 +38,7 @@ drop table other;
 
 drop table integers;
 
-CREATE TABLE integers(i INTEGER, j TIMESTAMP TIME INDEX)
+CREATE TABLE integers(i INTEGER, j TIMESTAMP TIME INDEX, PRIMARY KEY(i))
 PARTITION ON COLUMNS (i) (
   i < 1000,
   i >= 1000 AND i < 2000,
@@ -61,19 +61,19 @@ EXPLAIN SELECT * FROM integers i1 WHERE EXISTS(SELECT count(i) FROM integers WHE
 
 DROP TABLE integers;
 
-CREATE TABLE t(ts timestamp time index, a INT, b INT)PARTITION ON COLUMNS (a) (
+CREATE TABLE t(ts timestamp time index, a INT, b INT, PRIMARY KEY(a))PARTITION ON COLUMNS (a) (
   a < 1000,
   a >= 1000 AND a < 2000,
   a >= 2000
 );
 
-CREATE TABLE t1(ts timestamp time index, a INT)PARTITION ON COLUMNS (a) (
+CREATE TABLE t1(ts timestamp time index, a INT, PRIMARY KEY(a))PARTITION ON COLUMNS (a) (
   a < 1000,
   a >= 1000 AND a < 2000,
   a >= 2000
 );
 
-CREATE TABLE t2(ts timestamp time index, a INT)PARTITION ON COLUMNS (a) (
+CREATE TABLE t2(ts timestamp time index, a INT, PRIMARY KEY(a))PARTITION ON COLUMNS (a) (
   a < 1000,
   a >= 1000 AND a < 2000,
   a >= 2000
@@ -225,7 +225,7 @@ DROP TABLE nested_scalar;
 -- Same regression as above, but on a range-partitioned table so the inner
 -- aggregate must merge partial results from multiple regions (the global
 -- AVG must be computed across regions before the outer SUM filter runs).
-CREATE TABLE nested_scalar_part (k INT, v BIGINT, ts TIMESTAMP TIME INDEX)
+CREATE TABLE nested_scalar_part (k INT, v BIGINT, ts TIMESTAMP TIME INDEX, PRIMARY KEY (k))
 PARTITION ON COLUMNS (k) (
   k < 20,
   k >= 20 AND k < 40,

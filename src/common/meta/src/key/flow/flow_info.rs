@@ -36,7 +36,7 @@ use crate::kv_backend::KvBackendRef;
 use crate::kv_backend::txn::{Compare, CompareOp, Txn, TxnOp};
 use crate::range_stream::{DEFAULT_PAGE_SIZE, PaginationStream};
 use crate::rpc::KeyValue;
-use crate::rpc::store::RangeRequest;
+use crate::rpc::store::{BatchGetRequest, RangeRequest};
 
 pub const FLOW_INFO_KEY_PREFIX: &str = "info";
 
@@ -269,6 +269,14 @@ pub struct FlowInfoValue {
     /// limits). Absent for flows without `EVAL INTERVAL`.
     #[serde(default)]
     pub eval_schedule: Option<FlowScheduleConfig>,
+    /// Whether the flow creator was authorized to auto-create the sink table
+    /// (and incremental flow state table/result view) when missing.
+    #[serde(default = "default_allow_sink_create")]
+    pub allow_sink_create: bool,
+}
+
+fn default_allow_sink_create() -> bool {
+    true
 }
 
 impl FlowInfoValue {
@@ -354,6 +362,10 @@ impl FlowInfoValue {
     pub fn updated_time(&self) -> &DateTime<Utc> {
         &self.updated_time
     }
+
+    pub fn allow_sink_create(&self) -> bool {
+        self.allow_sink_create
+    }
 }
 
 pub type FlowInfoManagerRef = Arc<FlowInfoManager>;
@@ -383,6 +395,21 @@ impl FlowInfoManager {
             .await?
             .map(|x| FlowInfoValue::try_from_raw_value(&x.value))
             .transpose()
+    }
+
+    /// Returns the existing flow definitions keyed by ID. Missing IDs are omitted.
+    pub async fn batch_get(&self, ids: &[FlowId]) -> Result<HashMap<FlowId, FlowInfoValue>> {
+        let keys = ids
+            .iter()
+            .map(|id| FlowInfoKey::new(*id).to_bytes())
+            .collect();
+        self.kv_backend
+            .batch_get(BatchGetRequest { keys })
+            .await?
+            .kvs
+            .into_iter()
+            .map(|kv| flow_info_decoder(kv).map(|(key, info)| (key.flow_id(), info)))
+            .collect()
     }
 
     /// Returns the [FlowInfoValue] with original bytes of specified `flow_id`.

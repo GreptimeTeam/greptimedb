@@ -15,15 +15,18 @@
 use std::collections::HashSet;
 
 use api::v1::meta::heartbeat_request::NodeWorkloads;
+use common_meta::DatanodeId;
+use common_meta::affinity::{AffinityReference, AffinityRequirements, AffinityResolver};
 use common_meta::cluster::NodeInfo;
 use common_meta::peer::Peer;
+use common_telemetry::warn;
 use snafu::{ResultExt, ensure};
 
 use crate::error;
 use crate::error::Result;
-use crate::metasrv::{SelectTarget, SelectorContext};
-use crate::selector::SelectorOptions;
+use crate::metasrv::{SelectTarget, SelectorContext, SelectorRef};
 use crate::selector::weighted_choose::{WeightedChoose, WeightedItem};
+use crate::selector::{SelectionAffinity, SelectorOptions, SelectorOptionsBuilder};
 
 /// Returns active datanodes that may receive new regions.
 pub(crate) async fn active_schedulable_datanodes(
@@ -41,6 +44,66 @@ pub(crate) async fn active_schedulable_datanodes(
         .collect())
 }
 
+/// Resolves the affinity requirements of a datanode for best-effort placement.
+///
+/// Returns `None` when no resolver is configured, the datanode has no
+/// requirements, or resolution fails.
+pub(crate) async fn resolve_datanode_affinity(
+    resolver: Option<&dyn AffinityResolver>,
+    datanode_id: DatanodeId,
+) -> Result<Option<AffinityRequirements>> {
+    let Some(resolver) = resolver else {
+        return Ok(None);
+    };
+    match resolver
+        .resolve(&[AffinityReference::Datanode(datanode_id)])
+        .await
+    {
+        Ok(mut resolved) => {
+            ensure!(
+                resolved.len() == 1,
+                error::UnexpectedSnafu {
+                    violated: "affinity resolution must preserve the number and order of references",
+                }
+            );
+            let affinity = resolved.pop().flatten();
+            if affinity.is_none() {
+                warn!(
+                    "No affinity requirements for datanode {datanode_id}; placement continues without affinity"
+                );
+            }
+            Ok(affinity)
+        }
+        Err(error) => {
+            warn!(error; "Failed to resolve affinity for datanode {datanode_id}; placement continues without affinity");
+            Ok(None)
+        }
+    }
+}
+
+/// Selects peers for a group with shared exclusions. An eligible peer may be reused.
+/// Returns no peers when the selector reports insufficient candidates.
+pub(crate) async fn select_peers_for_group(
+    selector: &SelectorRef,
+    ctx: &SelectorContext,
+    affinity: SelectionAffinity<'_>,
+    count: usize,
+    exclude_peer_ids: HashSet<DatanodeId>,
+    workload_filter: Option<fn(&NodeWorkloads) -> bool>,
+) -> Result<Vec<Peer>> {
+    let mut builder = SelectorOptionsBuilder::new(affinity)
+        .min_required_items(count)
+        .allow_duplication(true)
+        .exclude_peer_ids(exclude_peer_ids);
+    if let Some(filter) = workload_filter {
+        builder = builder.workload_filter(filter);
+    }
+    match selector.select(ctx, builder.build()).await {
+        Err(error::Error::NoEnoughAvailableNode { .. }) => Ok(Vec::new()),
+        result => result,
+    }
+}
+
 /// Filter out the excluded peers from the `weight_array`.
 pub fn filter_out_excluded_peers(
     weight_array: &mut Vec<WeightedItem<Peer>>,
@@ -54,7 +117,7 @@ pub fn choose_items<W>(opts: &SelectorOptions<'_>, weighted_choose: &mut W) -> R
 where
     W: WeightedChoose<Peer>,
 {
-    let min_required_items = opts.min_required_items;
+    let min_required_items = opts.min_required_items();
     ensure!(
         !weighted_choose.is_empty(),
         error::NoEnoughAvailableNodeSnafu {
@@ -71,7 +134,7 @@ where
 
     let available_count = weighted_choose.len();
 
-    if opts.allow_duplication {
+    if opts.allow_duplication() {
         // Calculate how many complete rounds of `available_count` items to select,
         // plus any additional items needed after complete rounds.
         let complete_batches = min_required_items / available_count;
@@ -133,7 +196,7 @@ mod tests {
     use crate::selector::round_robin::RoundRobinSelector;
     use crate::selector::weight_compute::RegionNumsBasedWeightCompute;
     use crate::selector::weighted_choose::{RandomWeightedChoose, WeightedItem};
-    use crate::selector::{Selector, SelectorOptions};
+    use crate::selector::{SelectionAffinity, Selector, SelectorOptionsBuilder};
 
     #[test]
     fn test_choose_peers() {
@@ -176,13 +239,9 @@ mod tests {
         ];
 
         for i in 1..=5 {
-            let opts = SelectorOptions {
-                affinity: None,
-                min_required_items: i,
-                allow_duplication: false,
-                exclude_peer_ids: HashSet::new(),
-                workload_filter: None,
-            };
+            let opts = SelectorOptionsBuilder::new(SelectionAffinity::WithoutRequirements)
+                .min_required_items(i)
+                .build();
 
             let selected_peers: HashSet<_> =
                 choose_items(&opts, &mut RandomWeightedChoose::new(weight_array.clone()))
@@ -193,26 +252,19 @@ mod tests {
             assert_eq!(i, selected_peers.len());
         }
 
-        let opts = SelectorOptions {
-            affinity: None,
-            min_required_items: 6,
-            allow_duplication: false,
-            exclude_peer_ids: HashSet::new(),
-            workload_filter: None,
-        };
+        let opts = SelectorOptionsBuilder::new(SelectionAffinity::WithoutRequirements)
+            .min_required_items(6)
+            .build();
 
         let selected_result =
             choose_items(&opts, &mut RandomWeightedChoose::new(weight_array.clone()));
         assert!(selected_result.is_err());
 
         for i in 1..=50 {
-            let opts = SelectorOptions {
-                affinity: None,
-                min_required_items: i,
-                allow_duplication: true,
-                exclude_peer_ids: HashSet::new(),
-                workload_filter: None,
-            };
+            let opts = SelectorOptionsBuilder::new(SelectionAffinity::WithoutRequirements)
+                .min_required_items(i)
+                .allow_duplication(true)
+                .build();
 
             let selected_peers =
                 choose_items(&opts, &mut RandomWeightedChoose::new(weight_array.clone())).unwrap();
@@ -372,13 +424,13 @@ mod tests {
                 let peers = selector
                     .select(
                         &ctx,
-                        SelectorOptions {
-                            affinity: has_requirements.then_some(&affinity_requirements),
-                            min_required_items: if enabled { 1 } else { 3 },
-                            exclude_peer_ids: HashSet::from([3]),
-                            workload_filter: Some(accept_ingest_workload),
-                            ..Default::default()
-                        },
+                        SelectorOptionsBuilder::new(SelectionAffinity::from_requirements(
+                            has_requirements.then_some(&affinity_requirements),
+                        ))
+                        .min_required_items(if enabled { 1 } else { 3 })
+                        .exclude_peer_ids(HashSet::from([3]))
+                        .workload_filter(accept_ingest_workload)
+                        .build(),
                     )
                     .await
                     .unwrap();
@@ -420,10 +472,10 @@ mod tests {
                 affinity: Arc::new(ExactAffinity),
             };
             let selector = RoundRobinSelector::new(target);
-            let opts = SelectorOptions {
-                affinity: Some(&affinity_requirements),
-                ..Default::default()
-            };
+            let opts = SelectorOptionsBuilder::new(SelectionAffinity::WithRequirements(
+                &affinity_requirements,
+            ))
+            .build();
             for _ in 0..2 {
                 assert_eq!(
                     selector.select(&ctx, opts.clone()).await.unwrap(),
@@ -454,13 +506,13 @@ mod tests {
                     let peers = selector
                         .select(
                             &ctx,
-                            SelectorOptions {
+                            SelectorOptionsBuilder::new(SelectionAffinity::from_requirements(
                                 affinity,
-                                min_required_items: 2,
-                                allow_duplication: true,
-                                exclude_peer_ids: excluded.into_iter().collect(),
-                                ..Default::default()
-                            },
+                            ))
+                            .min_required_items(2)
+                            .allow_duplication(true)
+                            .exclude_peer_ids(excluded.into_iter().collect())
+                            .build(),
                         )
                         .await
                         .unwrap();
@@ -473,11 +525,9 @@ mod tests {
                 let error = selector
                     .select(
                         &ctx,
-                        SelectorOptions {
-                            affinity,
-                            exclude_peer_ids: HashSet::from([1, 2]),
-                            ..Default::default()
-                        },
+                        SelectorOptionsBuilder::new(SelectionAffinity::from_requirements(affinity))
+                            .exclude_peer_ids(HashSet::from([1, 2]))
+                            .build(),
                     )
                     .await
                     .unwrap_err();
@@ -519,13 +569,13 @@ mod tests {
                         let result = selector
                             .select(
                                 &ctx,
-                                SelectorOptions {
-                                    affinity: has_requirements.then_some(&affinity_requirements),
-                                    min_required_items: required,
-                                    allow_duplication: false,
-                                    exclude_peer_ids: HashSet::from([3]),
-                                    workload_filter: Some(accept_ingest_workload),
-                                },
+                                SelectorOptionsBuilder::new(SelectionAffinity::from_requirements(
+                                    has_requirements.then_some(&affinity_requirements),
+                                ))
+                                .min_required_items(required)
+                                .exclude_peer_ids(HashSet::from([3]))
+                                .workload_filter(accept_ingest_workload)
+                                .build(),
                             )
                             .await;
                         let retries =
@@ -580,10 +630,10 @@ mod tests {
             let error = selector
                 .select(
                     &ctx,
-                    SelectorOptions {
-                        affinity: Some(&affinity_requirements),
-                        ..Default::default()
-                    },
+                    SelectorOptionsBuilder::new(SelectionAffinity::WithRequirements(
+                        &affinity_requirements,
+                    ))
+                    .build(),
                 )
                 .await
                 .unwrap_err();
@@ -717,13 +767,13 @@ mod tests {
             let result = selector
                 .select(
                     &ctx,
-                    SelectorOptions {
-                        affinity: has_requirements.then_some(&affinity_requirements),
-                        min_required_items: required,
-                        allow_duplication: false,
-                        exclude_peer_ids: HashSet::from([3]),
-                        workload_filter: Some(accept_ingest_workload),
-                    },
+                    SelectorOptionsBuilder::new(SelectionAffinity::from_requirements(
+                        has_requirements.then_some(&affinity_requirements),
+                    ))
+                    .min_required_items(required)
+                    .exclude_peer_ids(HashSet::from([3]))
+                    .workload_filter(accept_ingest_workload)
+                    .build(),
                 )
                 .await;
             assert_eq!(discovery.reads.load(Ordering::Relaxed), expected_reads);

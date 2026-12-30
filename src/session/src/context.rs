@@ -13,10 +13,11 @@
 // limitations under the License.
 
 use std::collections::HashMap;
-use std::fmt::{Display, Formatter};
+use std::fmt::{Debug, Display, Formatter};
 use std::net::SocketAddr;
 use std::str::FromStr;
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock, Weak};
 use std::time::Duration;
 
 use api::v1::ExplainOptions;
@@ -31,9 +32,11 @@ use common_telemetry::warn;
 use common_time::Timezone;
 use common_time::timezone::parse_timezone;
 use datafusion_common::config::ConfigOptions;
+use datafusion_execution::memory_pool::MemoryPool;
 use derive_builder::Builder;
 use sql::dialect::{Dialect, GenericDialect, GreptimeDbDialect, MySqlDialect, PostgreSqlDialect};
 
+use crate::hints::PROMQL_SERIES_FRAME;
 pub use crate::hints::{
     LIVE_ANALYZE_METRICS_EXTENSION_KEY, READ_PREFERENCE_EXTENSION_KEY,
     REMOTE_QUERY_ID_EXTENSION_KEY, SUPPORT_FLIGHT_METRICS_BEFORE_BATCH_EXTENSION_KEY,
@@ -43,7 +46,35 @@ use crate::query_id::QueryId;
 use crate::session_config::{
     InvalidConfigValueSnafu, PGByteaOutputValue, PGDateOrder, PGDateTimeStyle, PGIntervalStyle,
 };
+use crate::write_progress::WriteProgress;
 use crate::{MutableInner, ReadPreference};
+
+/// Which logical metric tables this request's selector may discover, decided by the frontend
+/// against the caller's grants. It is process-local authorization state and is never carried by
+/// `api::v1::QueryContext`: a remote node must not receive a scope that widens what it may read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum MetricDiscoveryScope {
+    /// Discovery is unavailable on paths that do not prepare frontend authorization.
+    #[default]
+    Unavailable,
+    /// Every metric table may be discovered.
+    Unrestricted,
+    /// Only these tables may be discovered.
+    Allowed(std::collections::HashSet<auth::PermissionTableTarget>),
+}
+
+impl MetricDiscoveryScope {
+    pub fn allowed(targets: impl IntoIterator<Item = (String, String, String)>) -> Self {
+        Self::Allowed(
+            targets
+                .into_iter()
+                .map(|(catalog, schema, table)| {
+                    auth::PermissionTableTarget::new(catalog, schema, table)
+                })
+                .collect(),
+        )
+    }
+}
 
 pub type QueryContextRef = Arc<QueryContext>;
 pub type ConnInfoRef = Arc<ConnInfo>;
@@ -58,6 +89,52 @@ pub fn generate_remote_query_id() -> String {
 
 pub fn generate_remote_query_id_value() -> QueryId {
     QueryId::new()
+}
+
+/// A process-local, bounded DataFusion memory pool that one logical unit of
+/// work (for example a single Flow) executes its plan against.
+///
+/// This is deliberately never serialized and never transported over the wire:
+/// it wraps a live [`MemoryPool`], which only means something inside the
+/// process that created it. It is modeled on the other process-local fields of
+/// [`QueryContext`] (`admitted_write`, `write_progress`, `batching_enabled`).
+#[derive(Clone)]
+pub struct QueryMemoryScope {
+    label: String,
+    pool: Arc<dyn MemoryPool>,
+}
+
+impl QueryMemoryScope {
+    /// Creates a scope called `label` bounded by `pool`.
+    pub fn new(label: impl Into<String>, pool: Arc<dyn MemoryPool>) -> Self {
+        Self {
+            label: label.into(),
+            pool,
+        }
+    }
+
+    /// Returns the human-readable label of this scope, e.g. the Flow name.
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
+    /// Returns the memory pool bounding this scope.
+    ///
+    /// The pool is a shared limiter: cloning the `Arc` does not split the
+    /// budget, so concurrent work installed into the same scope pool competes
+    /// for the same bytes.
+    pub fn pool(&self) -> Arc<dyn MemoryPool> {
+        self.pool.clone()
+    }
+}
+
+/// Hand-written because the label is the only stable identifier worth logging.
+impl Debug for QueryMemoryScope {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QueryMemoryScope")
+            .field("label", &self.label)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Builder, Clone)]
@@ -83,18 +160,39 @@ pub struct QueryContext {
     /// The configuration parameter are used to store the parameters that are set by the user
     #[builder(default)]
     configuration_parameter: Arc<ConfigurationVariables>,
+    /// Local to a PromQL request. Never forwarded to region reads.
+    #[builder(default)]
+    promql_series_frame: bool,
     /// Local-only write batching selection; never transported in protobuf extensions.
     #[builder(default)]
     batching_enabled: bool,
     /// Local-only opt-in for logical metric writes, independent of ordinary-table batching.
     #[builder(default)]
     logical_batching_enabled: bool,
+    /// Local-only switch of the broadcast fallback: the retry replans the query without the
+    /// broadcast materialization. Never transported in protobuf extensions, as no datanode reads
+    /// it.
+    #[builder(default)]
+    disable_broadcast_materialize: bool,
     /// Track which protocol the query comes from.
     #[builder(default)]
     channel: Channel,
     /// Process-local admission for one database in this request. Never sent over the wire.
     #[builder(setter(skip))]
     admitted_write: Option<(String, String)>,
+    /// Process-local storage acknowledgements; never accepted from a wire context.
+    #[builder(setter(skip))]
+    write_progress: Option<Arc<WriteProgress>>,
+    /// Reads transport-owned reservations without retaining them in queued writes.
+    #[builder(setter(skip))]
+    body_memory_bytes: Weak<AtomicU64>,
+    /// Preserve storage acknowledgements for protocol-level partial-write accounting.
+    #[builder(setter(skip))]
+    confirmed_writes: bool,
+    /// Process-local memory pool bounding this query. Never serialized or sent
+    /// over the wire; see [`QueryMemoryScope`].
+    #[builder(default)]
+    memory_scope: Option<QueryMemoryScope>,
     /// Process id for managing on-going queries
     #[builder(default)]
     process_id: u32,
@@ -104,6 +202,60 @@ pub struct QueryContext {
     /// Protocol specific context
     #[builder(default)]
     protocol_ctx: ProtocolCtx,
+    /// Process-local discovery allowlist, set by the frontend before planning. Skipped by the
+    /// builder for the same reason as `admitted_write`: it is not part of the request's identity.
+    #[builder(setter(skip))]
+    metric_discovery_scope: MetricDiscoveryScope,
+}
+
+impl QueryContext {
+    /// The metric discovery scope this request's frontend authorization produced.
+    pub fn metric_discovery_scope(&self) -> &MetricDiscoveryScope {
+        &self.metric_discovery_scope
+    }
+
+    /// Sets the metric discovery scope for this request.
+    pub fn set_metric_discovery_scope(&mut self, scope: MetricDiscoveryScope) {
+        self.metric_discovery_scope = scope;
+    }
+
+    /// Marks whether an omitted database selector on this request may resolve
+    /// [`DEFAULT_SCHEMA_NAME`] before interception.
+    ///
+    /// Kept opt-in per stateless request rather than inferred from `current_schema == ""`
+    /// so stateful MySQL unselected-DB sessions and PostgreSQL empty `search_path`
+    /// sessions never auto-bind `public`.
+    pub fn set_allow_default_schema_fallback(&self, allow: bool) {
+        self.mutable_query_context_data
+            .write()
+            .unwrap()
+            .allow_default_schema_fallback = allow;
+    }
+
+    /// Consumes and returns whether [`DEFAULT_SCHEMA_NAME`] fallback is enabled.
+    pub fn take_allow_default_schema_fallback(&self) -> bool {
+        std::mem::take(
+            &mut self
+                .mutable_query_context_data
+                .write()
+                .unwrap()
+                .allow_default_schema_fallback,
+        )
+    }
+
+    /// Records the effective database for HTTP metrics after schema admission.
+    pub fn set_metrics_db(&self, db: String) {
+        self.mutable_query_context_data.write().unwrap().metrics_db = Some(db);
+    }
+
+    /// Returns the admitted database label shared by clones of this request.
+    pub fn metrics_db(&self) -> Option<String> {
+        self.mutable_query_context_data
+            .read()
+            .unwrap()
+            .metrics_db
+            .clone()
+    }
 }
 
 /// This fields hold data that is only valid to current query context
@@ -114,6 +266,15 @@ pub struct QueryContextMutableFields {
     explain_format: Option<String>,
     /// Explain options to control the verbose analyze output.
     explain_options: Option<ExplainOptions>,
+    /// Process-local authorization for frontend::Instance to resolve DEFAULT_SCHEMA_NAME
+    /// via cached schema_exists before GrpcQueryInterceptor::pre_execute and
+    /// SqlQueryInterceptor::pre_parsing. Never serialized over the wire.
+    #[builder(default)]
+    allow_default_schema_fallback: bool,
+    /// Process-local HTTP metrics label, set only after Stage 2 schema admission.
+    /// Never serialized over the wire.
+    #[builder(default)]
+    metrics_db: Option<String>,
 }
 
 impl Display for QueryContext {
@@ -258,6 +419,7 @@ impl From<QueryContext> for api::v1::QueryContext {
         let mutable_inner = mutable_inner.read().unwrap();
         let mut extensions = extensions;
         extensions.remove(READ_PREFERENCE_EXTENSION_KEY);
+        extensions.retain(|key, _| !crate::query_options::is_frontend_only_query_option(key));
         if mutable_inner.read_preference != ReadPreference::Leader {
             extensions.insert(
                 READ_PREFERENCE_EXTENSION_KEY.to_string(),
@@ -289,6 +451,59 @@ impl From<&QueryContext> for api::v1::QueryContext {
 }
 
 impl QueryContext {
+    pub fn write_progress(&self) -> Option<&Arc<WriteProgress>> {
+        self.write_progress.as_ref()
+    }
+
+    pub fn set_write_progress(&mut self, progress: Arc<WriteProgress>) {
+        self.write_progress = Some(progress);
+    }
+
+    /// Attaches the live, process-local count of transport-owned memory permits.
+    pub fn set_body_memory_bytes(&mut self, bytes: Weak<AtomicU64>) {
+        self.body_memory_bytes = bytes;
+    }
+
+    /// Returns permits held through conversion, excluding independently flushing Arrow batches.
+    pub fn held_memory_bytes(&self) -> u64 {
+        self.body_memory_bytes
+            .upgrade()
+            .map_or(0, |bytes| bytes.load(Ordering::Acquire))
+            .saturating_add(
+                self.write_progress
+                    .as_ref()
+                    .map_or(0, |progress| progress.reserved_bytes()),
+            )
+    }
+
+    /// Forks this context to retain storage acknowledgements for partial write accounting.
+    ///
+    /// Insertion APIs returning `Output` may return `Ok` while carrying storage errors
+    /// in `Output.meta.write_completions`, even on synchronous write paths. Callers must
+    /// await `Output::write_progress()` and inspect both its acknowledged row count and
+    /// its `error` before treating the write as successful.
+    pub fn with_confirmed_writes(&self) -> Self {
+        let mut ctx = self.fork();
+        ctx.confirmed_writes = true;
+        ctx
+    }
+
+    /// Whether insertion outputs retain storage acknowledgements and may defer errors.
+    /// See [`Self::with_confirmed_writes`] for the caller's completion-handling contract.
+    pub fn confirmed_writes(&self) -> bool {
+        self.confirmed_writes
+    }
+
+    /// Returns the process-local memory scope of this query, if any.
+    pub fn memory_scope(&self) -> Option<&QueryMemoryScope> {
+        self.memory_scope.as_ref()
+    }
+
+    /// Sets the process-local memory scope that bounds this query.
+    pub fn set_memory_scope(&mut self, scope: QueryMemoryScope) {
+        self.memory_scope = Some(scope);
+    }
+
     /// Forks this context with an independent snapshot of mutable session data.
     ///
     /// Unlike [`Clone`], changes to the schema, user, timezone, and other fields
@@ -437,6 +652,24 @@ impl QueryContext {
         self.mutable_session_data.write().unwrap().read_preference = read_preference;
     }
 
+    /// Returns the latest procedure ID recorded in this Session.
+    pub fn last_procedure_id(&self) -> Option<String> {
+        self.mutable_session_data
+            .read()
+            .unwrap()
+            .last_procedure_id
+            .clone()
+    }
+
+    /// Records a procedure ID after successful statement execution and
+    /// construction of its ID result.
+    ///
+    /// Recording precedes `post_execute` hooks and protocol transmission, which
+    /// may still fail. It does not confirm that the client received the ID.
+    pub fn set_last_procedure_id(&self, procedure_id: String) {
+        self.mutable_session_data.write().unwrap().last_procedure_id = Some(procedure_id);
+    }
+
     pub fn current_user(&self) -> UserInfoRef {
         self.mutable_session_data.read().unwrap().user_info.clone()
     }
@@ -449,9 +682,9 @@ impl QueryContext {
         self.extensions.insert(key.into(), value.into());
     }
 
-    #[cfg(feature = "enterprise")]
-    pub fn remove_extension(&mut self, key: &str) {
-        self.extensions.remove(key);
+    /// Removes a request-scoped extension before forwarding a derived context.
+    pub fn remove_extension(&mut self, key: &str) -> Option<String> {
+        self.extensions.remove(key)
     }
 
     pub fn extension<S: AsRef<str>>(&self, key: S) -> Option<&str> {
@@ -477,6 +710,19 @@ impl QueryContext {
         self.remote_query_id()
             .zip(self.extension(LIVE_ANALYZE_METRICS_EXTENSION_KEY))
             .is_some_and(|(remote_query_id, value)| value == remote_query_id)
+    }
+
+    /// Turns off the broadcast materialization of the distributed join rewrite for this query.
+    ///
+    /// The query level fallback of a failed broadcast materialization replans with this switch, so
+    /// the second plan is the frontend join the default planner produces.
+    pub fn set_disable_broadcast_materialize(&mut self) {
+        self.disable_broadcast_materialize = true;
+    }
+
+    /// Whether this query must keep the frontend join instead of materializing a broadcast side.
+    pub fn disable_broadcast_materialize(&self) -> bool {
+        self.disable_broadcast_materialize
     }
 
     pub fn extensions(&self) -> HashMap<String, String> {
@@ -530,6 +776,9 @@ impl QueryContext {
     /// Creates a per-query immutable option snapshot while retaining shared mutable session data.
     pub fn query_option_snapshot(&self) -> Result<Self, crate::session_config::Error> {
         let mut snapshot = self.clone();
+        snapshot.mutable_query_context_data = Arc::new(RwLock::new(
+            self.mutable_query_context_data.read().unwrap().clone(),
+        ));
         let options = snapshot.effective_query_options()?;
         snapshot
             .extensions
@@ -561,6 +810,18 @@ impl QueryContext {
 
     pub fn configuration_parameter(&self) -> &ConfigurationVariables {
         &self.configuration_parameter
+    }
+
+    /// Requests evaluated series instead of tabular rows from the native PromQL planner.
+    pub fn request_promql_series_frame(&mut self) {
+        // Consume the transport hint locally so region requests cannot inherit it.
+        self.extensions.remove(PROMQL_SERIES_FRAME);
+        self.promql_series_frame = true;
+    }
+
+    /// Whether this request asks for evaluated PromQL frames.
+    pub fn promql_series_frame(&self) -> bool {
+        self.promql_series_frame
     }
 
     /// Whether the local HTTP entry point selected logical-table batching.
@@ -616,6 +877,31 @@ impl QueryContext {
             .write()
             .unwrap()
             .explain_format = Some(format);
+    }
+
+    /// Clears any per-statement explain format override.
+    pub fn clear_explain_format(&self) {
+        self.mutable_query_context_data
+            .write()
+            .unwrap()
+            .explain_format = None;
+    }
+
+    /// Returns whether this query executes an `EXPLAIN ANALYZE` or `TQL ANALYZE` plan.
+    pub fn is_explain_analyze(&self) -> bool {
+        self.mutable_query_context_data
+            .read()
+            .unwrap()
+            .explain_options
+            .is_some()
+    }
+
+    /// Clears per-statement `EXPLAIN ANALYZE` execution options.
+    pub fn clear_explain_options(&self) {
+        self.mutable_query_context_data
+            .write()
+            .unwrap()
+            .explain_options = None;
     }
 
     pub fn explain_verbose(&self) -> bool {
@@ -748,9 +1034,16 @@ impl QueryContextBuilder {
                 .configuration_parameter
                 .unwrap_or_else(|| Arc::new(ConfigurationVariables::default())),
             channel,
+            promql_series_frame: self.promql_series_frame.unwrap_or_default(),
             batching_enabled: self.batching_enabled.unwrap_or_default(),
             admitted_write: None,
+            metric_discovery_scope: MetricDiscoveryScope::default(),
+            write_progress: None,
+            body_memory_bytes: Weak::new(),
+            confirmed_writes: false,
+            memory_scope: self.memory_scope.unwrap_or_default(),
             logical_batching_enabled: self.logical_batching_enabled.unwrap_or_default(),
+            disable_broadcast_materialize: self.disable_broadcast_materialize.unwrap_or_default(),
             process_id: self.process_id.unwrap_or_default(),
             conn_info: self.conn_info.unwrap_or_default(),
             protocol_ctx: self.protocol_ctx.unwrap_or_default(),
@@ -809,6 +1102,7 @@ pub struct ConfigurationVariables {
     pg_datestyle_format: ArcSwap<(PGDateTimeStyle, PGDateOrder)>,
     pg_intervalstyle_format: ArcSwap<PGIntervalStyle>,
     query_options: RwLock<HashMap<String, String>>,
+    experimental_dist_join: ArcSwap<bool>,
 }
 
 impl Clone for ConfigurationVariables {
@@ -818,6 +1112,7 @@ impl Clone for ConfigurationVariables {
             pg_datestyle_format: ArcSwap::new(self.pg_datestyle_format.load().clone()),
             pg_intervalstyle_format: ArcSwap::new(self.pg_intervalstyle_format.load().clone()),
             query_options: RwLock::new(self.query_options.read().unwrap().clone()),
+            experimental_dist_join: ArcSwap::new(self.experimental_dist_join.load().clone()),
         }
     }
 }
@@ -890,13 +1185,25 @@ impl ConfigurationVariables {
     pub fn query_options(&self) -> HashMap<String, String> {
         self.query_options.read().unwrap().clone()
     }
+
+    /// Whether the session opted into the cost heuristic of the materialized broadcast join
+    /// rewrite (`SET experimental_dist_join = true`).
+    pub fn experimental_dist_join(&self) -> bool {
+        **self.experimental_dist_join.load()
+    }
+
+    pub fn set_experimental_dist_join(&self, enabled: bool) {
+        self.experimental_dist_join.swap(Arc::new(enabled));
+    }
 }
 
 #[cfg(test)]
 mod test {
     use std::collections::HashMap;
+    use std::sync::Arc;
 
     use common_catalog::consts::DEFAULT_CATALOG_NAME;
+    use datafusion_execution::memory_pool::GreedyMemoryPool;
 
     use crate::Session;
     use crate::context::{Channel, *};
@@ -992,6 +1299,17 @@ mod test {
         fork.set_skip_wal(true);
         assert!(!context.skip_wal());
         assert!(fork.skip_wal());
+    }
+
+    #[test]
+    fn test_metrics_db_is_shared_locally_only() {
+        let ctx = QueryContext::with("greptime", "requested");
+        assert_eq!(ctx.metrics_db(), None);
+        ctx.clone().set_metrics_db("custom-analytics".to_string());
+        assert_eq!(ctx.metrics_db().as_deref(), Some("custom-analytics"));
+
+        let wire: api::v1::QueryContext = ctx.into();
+        assert_eq!(QueryContext::try_from(wire).unwrap().metrics_db(), None);
     }
 
     #[test]
@@ -1180,6 +1498,17 @@ mod test {
     }
 
     #[test]
+    fn promql_frame_selection_stays_local() {
+        let mut context = QueryContext::with("greptime", "public");
+        context.set_extension(PROMQL_SERIES_FRAME, "v1");
+        assert!(!context.promql_series_frame());
+        context.request_promql_series_frame();
+        assert!(context.promql_series_frame());
+        let wire: api::v1::QueryContext = context.into();
+        assert!(!wire.extensions.contains_key(PROMQL_SERIES_FRAME));
+    }
+
+    #[test]
     fn test_outbound_read_preference_clears_stale_extension() {
         let context = QueryContextBuilder::default()
             .set_extension(
@@ -1229,5 +1558,102 @@ mod test {
             .set_extension("batching_enabled".to_string(), "true".to_string())
             .build();
         assert!(!ctx.batching_enabled());
+    }
+
+    #[test]
+    fn test_memory_scope_is_local_only() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024));
+        let mut ctx = QueryContext::with(DEFAULT_CATALOG_NAME, "public");
+        assert!(ctx.memory_scope().is_none());
+
+        ctx.set_memory_scope(QueryMemoryScope::new("flow_b", pool.clone()));
+        assert_eq!("flow_b", ctx.memory_scope().unwrap().label());
+
+        // A live pool must never leak into the wire context.
+        let wire: api::v1::QueryContext = ctx.into();
+        let restored = QueryContext::try_from(wire).unwrap();
+        assert!(restored.memory_scope().is_none());
+    }
+
+    #[test]
+    fn test_frontend_only_show_statistics_stripped_from_wire_extensions() {
+        let ctx = QueryContext::with(DEFAULT_CATALOG_NAME, "public");
+        ctx.configuration_parameter()
+            .set_query_option("datafusion.explain.show_statistics", "true")
+            .unwrap();
+        ctx.configuration_parameter()
+            .set_query_option("query.parallelism", "4")
+            .unwrap();
+
+        let snapshot = ctx.query_option_snapshot().unwrap();
+        assert_eq!(
+            snapshot.extension("datafusion.explain.show_statistics"),
+            Some("true"),
+            "Frontend local snapshot must retain datafusion.explain.show_statistics"
+        );
+
+        let wire: api::v1::QueryContext = snapshot.into();
+        assert!(
+            !wire
+                .extensions
+                .contains_key("datafusion.explain.show_statistics"),
+            "Wire QueryContext must strip Frontend-only display options: {:?}",
+            wire.extensions
+        );
+        assert_eq!(
+            wire.extensions.get("query.parallelism").map(String::as_str),
+            Some("4")
+        );
+
+        // Simulate a pre-upgrade Datanode option parser whose allowlist predates
+        // `datafusion.explain.show_statistics`.
+        for (key, value) in &wire.extensions {
+            if crate::hints::is_reserved_extension_key(key) {
+                continue;
+            }
+            assert_ne!(
+                key.to_ascii_lowercase(),
+                "datafusion.explain.show_statistics"
+            );
+            let parsed = crate::query_options::parse_query_option(key, value, u16::MAX).unwrap();
+            assert!(parsed.is_some(), "expected valid wire option for {key}");
+        }
+
+        let datanode_ctx = QueryContext::try_from(wire).unwrap();
+        let effective = datanode_ctx.effective_query_options().unwrap();
+        assert!(!effective.contains_key("datafusion.explain.show_statistics"));
+        assert_eq!(
+            effective.get("query.parallelism").map(String::as_str),
+            Some("4")
+        );
+    }
+
+    #[test]
+    fn test_multi_statement_explain_analyze_state_isolation() {
+        let session_ctx = QueryContext::with(DEFAULT_CATALOG_NAME, "public");
+        assert!(!session_ctx.is_explain_analyze());
+
+        // First statement: `EXPLAIN ANALYZE FORMAT JSON SELECT 1`
+        let stmt1 = session_ctx.query_option_snapshot().unwrap();
+        stmt1.set_explain_format("JSON".to_string());
+        stmt1.set_explain_verbose(false);
+        assert!(stmt1.is_explain_analyze());
+        assert!(!stmt1.explain_verbose());
+        assert_eq!(stmt1.explain_format().as_deref(), Some("JSON"));
+        let wire1: api::v1::QueryContext = stmt1.into();
+        assert_eq!(
+            wire1.explain,
+            Some(api::v1::ExplainOptions { verbose: false })
+        );
+
+        // Second statement in the same request/session: ordinary `SELECT 1`
+        assert!(!session_ctx.is_explain_analyze());
+        assert_eq!(session_ctx.explain_format(), None);
+        let stmt2 = session_ctx.query_option_snapshot().unwrap();
+        assert!(!stmt2.is_explain_analyze());
+        assert!(!stmt2.explain_verbose());
+        assert_eq!(stmt2.explain_format(), None);
+        let wire2: api::v1::QueryContext = stmt2.into();
+        assert_eq!(wire2.explain, None);
     }
 }

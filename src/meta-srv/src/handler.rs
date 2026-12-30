@@ -51,7 +51,7 @@ use response_header_handler::ResponseHeaderHandler;
 use snafu::{OptionExt, ResultExt};
 use store_api::storage::RegionId;
 use tokio::sync::mpsc::Sender;
-use tokio::sync::{Notify, RwLock, oneshot, watch};
+use tokio::sync::{Notify, OwnedMutexGuard, RwLock, oneshot, watch};
 
 use crate::error::{self, DeserializeFromJsonSnafu, Result, UnexpectedInstructionReplySnafu};
 use crate::handler::collect_topic_stats_handler::CollectTopicStatsHandler;
@@ -198,6 +198,8 @@ pub struct Pusher {
     deregister_signal_receiver: DeregisterSignalReceiver,
 
     res_header: ResponseHeader,
+    /// The `node_epoch` of the datanode process that registered the pusher, or 0.
+    node_epoch: u64,
 }
 
 impl Drop for Pusher {
@@ -220,7 +222,13 @@ impl Pusher {
             deregister_signal_sender,
             deregister_signal_receiver,
             res_header,
+            node_epoch: 0,
         }
+    }
+
+    pub(crate) fn with_node_epoch(mut self, node_epoch: u64) -> Self {
+        self.node_epoch = node_epoch;
+        self
     }
 
     #[inline]
@@ -327,12 +335,38 @@ impl Pushers {
         Ok(())
     }
 
-    pub(crate) async fn insert(&self, pusher_id: PusherId, pusher: Pusher) -> Option<Pusher> {
-        self.0.write().await.insert(pusher_id, pusher)
+    /// Inserts the pusher unless the slot holds one with a higher node epoch, so an older
+    /// datanode process cannot take over a newer one's pusher. A pusher of the same stream
+    /// only takes the new epoch, keeping the messages waiting on it. Returns `None` if refused,
+    /// otherwise whether the slot was empty.
+    pub(crate) async fn insert(&self, pusher_id: PusherId, pusher: Pusher) -> Option<bool> {
+        let mut pushers = self.0.write().await;
+        match pushers.get_mut(&pusher_id) {
+            None => {
+                pushers.insert(pusher_id, pusher);
+                return Some(true);
+            }
+            Some(current) if current.node_epoch > pusher.node_epoch => return None,
+            Some(current) if current.sender.same_channel(&pusher.sender) => {
+                current.node_epoch = pusher.node_epoch;
+            }
+            Some(current) => *current = pusher,
+        }
+        Some(false)
     }
 
-    async fn remove(&self, pusher_id: PusherId) -> Option<Pusher> {
-        self.0.write().await.remove(&pusher_id)
+    /// Removes the pusher if it pushes to `sender`'s channel, keeping one that another stream
+    /// has registered since.
+    async fn remove(
+        &self,
+        pusher_id: PusherId,
+        sender: &Sender<std::result::Result<HeartbeatResponse, tonic::Status>>,
+    ) -> bool {
+        let mut pushers = self.0.write().await;
+        let own = pushers
+            .get(&pusher_id)
+            .is_some_and(|pusher| pusher.sender.same_channel(sender));
+        own && pushers.remove(&pusher_id).is_some()
     }
 }
 
@@ -357,22 +391,41 @@ pub type HeartbeatHandlerGroupRef = Arc<HeartbeatHandlerGroup>;
 pub struct HeartbeatHandlerGroup {
     handlers: Vec<NameCachedHandler>,
     pushers: Pushers,
+    /// One lock per datanode id seen, kept for the life of the process.
+    datanode_locks: DashMap<u64, Arc<tokio::sync::Mutex<()>>>,
 }
 
 impl HeartbeatHandlerGroup {
-    /// Registers the heartbeat response [`Pusher`] with the given key to the group.
+    /// Registers the heartbeat response [`Pusher`] with the given key to the group, unless the
+    /// group holds one with a higher node epoch.
     pub async fn register_pusher(&self, pusher_id: PusherId, pusher: Pusher) {
-        METRIC_META_HEARTBEAT_CONNECTION_NUM.inc();
+        let Some(vacant) = self.pushers.insert(pusher_id, pusher).await else {
+            return;
+        };
         info!("Pusher register: {}", pusher_id);
-        let _ = self.pushers.insert(pusher_id, pusher).await;
+        if vacant {
+            METRIC_META_HEARTBEAT_CONNECTION_NUM.inc();
+        }
     }
 
-    /// Deregisters the heartbeat response [`Pusher`] with the given key from the group.
-    pub async fn deregister_push(&self, pusher_id: PusherId) {
-        if self.pushers.remove(pusher_id).await.is_some() {
+    /// Deregisters the heartbeat response [`Pusher`] with the given key from the group if
+    /// `sender` registered it.
+    pub async fn deregister_push(
+        &self,
+        pusher_id: PusherId,
+        sender: &Sender<std::result::Result<HeartbeatResponse, tonic::Status>>,
+    ) {
+        if self.pushers.remove(pusher_id, sender).await {
             info!("Pusher unregister: {}", pusher_id);
             METRIC_META_HEARTBEAT_CONNECTION_NUM.dec();
         }
+    }
+
+    /// Locks the datanode with the given id until the guard is dropped, so its requests are
+    /// checked and handled one at a time.
+    pub(crate) async fn lock_datanode(&self, node_id: u64) -> OwnedMutexGuard<()> {
+        let lock = self.datanode_locks.entry(node_id).or_default().clone();
+        lock.lock_owned().await
     }
 
     #[cfg(test)]
@@ -728,13 +781,11 @@ impl HeartbeatHandlerGroupBuilder {
         };
 
         self.add_handler_last(ResponseHeaderHandler);
-        // `KeepLeaseHandler` should preferably be in front of `CheckLeaderHandler`,
-        // because even if the current meta-server node is no longer the leader it can
-        // still help the datanode to keep lease.
-        self.add_handler_last(DatanodeKeepLeaseHandler);
-        self.add_handler_last(FlownodeKeepLeaseHandler);
         self.add_handler_last(CheckLeaderHandler);
         self.add_handler_last(OnLeaderStartHandler);
+        // Keep-lease handlers write to the leader-local store after admission.
+        self.add_handler_last(DatanodeKeepLeaseHandler);
+        self.add_handler_last(FlownodeKeepLeaseHandler);
         self.add_handler_last(ExtractStatHandler);
         self.add_handler_last(CollectDatanodeClusterInfoHandler);
         self.add_handler_last(CollectFrontendClusterInfoHandler);
@@ -783,6 +834,7 @@ impl HeartbeatHandlerGroupBuilder {
         Ok(HeartbeatHandlerGroup {
             handlers: self.handlers,
             pushers: self.pushers,
+            datanode_locks: DashMap::new(),
         })
     }
 
@@ -954,13 +1006,19 @@ mod tests {
     use std::assert_matches;
     use std::collections::BTreeMap;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
-    use api::v1::meta::{HeartbeatRequest, HeartbeatResponse, MailboxMessage, RequestHeader, Role};
+    use api::v1::meta::{
+        HeartbeatRequest, HeartbeatResponse, MailboxMessage, Peer, RequestHeader, Role,
+    };
+    use common_meta::election::{Election, LeaderChangeMessage, LeaderValue, MetasrvNodeInfo};
     use common_meta::kv_backend::memory::MemoryKvBackend;
+    use common_meta::rpc::store::PutRequest;
     use common_meta::sequence::SequenceBuilder;
     use futures::future::poll_immediate;
-    use tokio::sync::mpsc;
+    use store_api::storage::RegionId;
+    use tokio::sync::{broadcast, mpsc, watch};
 
     use super::{
         HandleControl, HeartbeatAccumulator, HeartbeatHandler, HeartbeatHandlerGroupBuilder,
@@ -971,7 +1029,10 @@ mod tests {
     use crate::handler::response_header_handler::ResponseHeaderHandler;
     use crate::handler::test_utils::TestEnv;
     use crate::handler::{HeartbeatHandlerGroup, HeartbeatMailbox, Pusher};
-    use crate::metasrv::Context;
+    use crate::key::{DatanodeLeaseKey, FlownodeLeaseKey, LeaseValue};
+    use crate::metasrv::builder::MetasrvBuilder;
+    use crate::metasrv::{Context, MetasrvOptions};
+    use crate::procedure::test_util::new_leader_region;
     use crate::service::mailbox::{Channel, MailboxReceiver, MailboxRef};
 
     #[tokio::test]
@@ -1100,10 +1161,10 @@ mod tests {
         let handlers = group.handlers;
         let names = [
             "ResponseHeaderHandler",
-            "DatanodeKeepLeaseHandler",
-            "FlownodeKeepLeaseHandler",
             "CheckLeaderHandler",
             "OnLeaderStartHandler",
+            "DatanodeKeepLeaseHandler",
+            "FlownodeKeepLeaseHandler",
             "ExtractStatHandler",
             "CollectDatanodeClusterInfoHandler",
             "CollectFrontendClusterInfoHandler",
@@ -1136,10 +1197,10 @@ mod tests {
         let handlers = group.handlers;
         let names = [
             "ResponseHeaderHandler",
-            "DatanodeKeepLeaseHandler",
-            "FlownodeKeepLeaseHandler",
             "CheckLeaderHandler",
             "OnLeaderStartHandler",
+            "DatanodeKeepLeaseHandler",
+            "FlownodeKeepLeaseHandler",
             "ExtractStatHandler",
             "CollectDatanodeClusterInfoHandler",
             "CollectFrontendClusterInfoHandler",
@@ -1171,10 +1232,10 @@ mod tests {
         let names = [
             "CollectStatsHandler",
             "ResponseHeaderHandler",
-            "DatanodeKeepLeaseHandler",
-            "FlownodeKeepLeaseHandler",
             "CheckLeaderHandler",
             "OnLeaderStartHandler",
+            "DatanodeKeepLeaseHandler",
+            "FlownodeKeepLeaseHandler",
             "ExtractStatHandler",
             "CollectDatanodeClusterInfoHandler",
             "CollectFrontendClusterInfoHandler",
@@ -1204,10 +1265,10 @@ mod tests {
         let handlers = group.handlers;
         let names = [
             "ResponseHeaderHandler",
-            "DatanodeKeepLeaseHandler",
-            "FlownodeKeepLeaseHandler",
             "CheckLeaderHandler",
             "OnLeaderStartHandler",
+            "DatanodeKeepLeaseHandler",
+            "FlownodeKeepLeaseHandler",
             "ExtractStatHandler",
             "CollectDatanodeClusterInfoHandler",
             "CollectFrontendClusterInfoHandler",
@@ -1238,10 +1299,10 @@ mod tests {
         let handlers = group.handlers;
         let names = [
             "ResponseHeaderHandler",
-            "DatanodeKeepLeaseHandler",
-            "FlownodeKeepLeaseHandler",
             "CheckLeaderHandler",
             "OnLeaderStartHandler",
+            "DatanodeKeepLeaseHandler",
+            "FlownodeKeepLeaseHandler",
             "ExtractStatHandler",
             "CollectDatanodeClusterInfoHandler",
             "CollectFrontendClusterInfoHandler",
@@ -1272,10 +1333,10 @@ mod tests {
         let handlers = group.handlers;
         let names = [
             "ResponseHeaderHandler",
-            "DatanodeKeepLeaseHandler",
-            "FlownodeKeepLeaseHandler",
             "CheckLeaderHandler",
             "OnLeaderStartHandler",
+            "DatanodeKeepLeaseHandler",
+            "FlownodeKeepLeaseHandler",
             "ExtractStatHandler",
             "CollectDatanodeClusterInfoHandler",
             "CollectFrontendClusterInfoHandler",
@@ -1306,10 +1367,10 @@ mod tests {
         let handlers = group.handlers;
         let names = [
             "ResponseHeaderHandler",
-            "DatanodeKeepLeaseHandler",
-            "FlownodeKeepLeaseHandler",
             "CheckLeaderHandler",
             "OnLeaderStartHandler",
+            "DatanodeKeepLeaseHandler",
+            "FlownodeKeepLeaseHandler",
             "ExtractStatHandler",
             "CollectDatanodeClusterInfoHandler",
             "CollectFrontendClusterInfoHandler",
@@ -1340,10 +1401,10 @@ mod tests {
         let handlers = group.handlers;
         let names = [
             "CollectStatsHandler",
-            "DatanodeKeepLeaseHandler",
-            "FlownodeKeepLeaseHandler",
             "CheckLeaderHandler",
             "OnLeaderStartHandler",
+            "DatanodeKeepLeaseHandler",
+            "FlownodeKeepLeaseHandler",
             "ExtractStatHandler",
             "CollectDatanodeClusterInfoHandler",
             "CollectFrontendClusterInfoHandler",
@@ -1478,6 +1539,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_pusher_insert_reports_an_empty_slot() {
+        let pushers = Pushers::default();
+        let id = PusherId::new(Role::Datanode, 1);
+        let (tx1, _rx1) = mpsc::channel(1);
+        let (tx2, _rx2) = mpsc::channel(1);
+        assert_eq!(
+            pushers.insert(id, Pusher::new(tx1.clone())).await,
+            Some(true)
+        );
+        // Taking an epoch and replacing another stream's pusher fill no slot.
+        let in_place = Pusher::new(tx1).with_node_epoch(2);
+        assert_eq!(pushers.insert(id, in_place).await, Some(false));
+        let lower = Pusher::new(tx2.clone()).with_node_epoch(1);
+        assert_eq!(pushers.insert(id, lower).await, None);
+        let other = Pusher::new(tx2).with_node_epoch(2);
+        assert_eq!(pushers.insert(id, other).await, Some(false));
+    }
+
+    #[tokio::test]
     async fn test_pushers_broadcast_does_not_fence_the_registry() {
         let pushers = Pushers::default();
 
@@ -1515,5 +1595,251 @@ mod tests {
         // The real `Pusher` still owns the signal.
         drop(pusher);
         assert!(signal.changed().await.is_ok());
+    }
+
+    struct TestElection {
+        is_leader: AtomicBool,
+        in_infancy: AtomicBool,
+        changes: broadcast::Sender<LeaderChangeMessage>,
+        stopped: watch::Sender<bool>,
+    }
+
+    impl TestElection {
+        async fn wait_for_stop(&self) {
+            self.stopped
+                .subscribe()
+                .wait_for(|stopped| *stopped)
+                .await
+                .unwrap();
+        }
+
+        fn new_leader_in_infancy() -> Self {
+            Self {
+                is_leader: AtomicBool::new(true),
+                in_infancy: AtomicBool::new(true),
+                changes: broadcast::channel(4).0,
+                stopped: watch::channel(false).0,
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Election for TestElection {
+        type Leader = LeaderValue;
+
+        fn is_leader(&self) -> bool {
+            self.is_leader.load(Ordering::Acquire)
+        }
+
+        fn in_leader_infancy(&self) -> bool {
+            self.in_infancy.swap(false, Ordering::AcqRel)
+        }
+
+        async fn register_candidate(&self, _: &MetasrvNodeInfo) -> common_meta::error::Result<()> {
+            self.wait_for_stop().await;
+            Ok(())
+        }
+
+        async fn all_candidates(&self) -> common_meta::error::Result<Vec<MetasrvNodeInfo>> {
+            Ok(vec![])
+        }
+
+        async fn campaign(&self) -> common_meta::error::Result<()> {
+            self.wait_for_stop().await;
+            Ok(())
+        }
+
+        async fn leader(&self) -> common_meta::error::Result<Self::Leader> {
+            Ok(LeaderValue("127.0.0.1:3002".to_string()))
+        }
+
+        async fn resign(&self) -> common_meta::error::Result<()> {
+            Ok(())
+        }
+
+        fn subscribe_leader_change(&self) -> broadcast::Receiver<LeaderChangeMessage> {
+            self.changes.subscribe()
+        }
+    }
+
+    fn keep_lease_cases() -> [(Role, HeartbeatRequest, Vec<u8>); 2] {
+        let make_case = |role, node_id, addr: &str| {
+            let lease_key = match role {
+                Role::Datanode => DatanodeLeaseKey { node_id }.try_into().unwrap(),
+                Role::Flownode => FlownodeLeaseKey { node_id }.try_into().unwrap(),
+                other => panic!("unexpected role for keep-lease test: {other:?}"),
+            };
+            (
+                role,
+                HeartbeatRequest {
+                    header: Some(RequestHeader::new(node_id, role, Default::default())),
+                    peer: Some(Peer::new(node_id, addr)),
+                    ..Default::default()
+                },
+                lease_key,
+            )
+        };
+        [
+            make_case(Role::Datanode, 1, "127.0.0.1:4001"),
+            make_case(Role::Flownode, 2, "127.0.0.1:5001"),
+        ]
+    }
+
+    #[tokio::test]
+    async fn test_first_heartbeat_after_leader_election_keeps_lease() {
+        for (role, req, lease_key) in keep_lease_cases() {
+            let expected_addr = req.peer.as_ref().unwrap().addr.clone();
+            let election = Arc::new(TestElection::new_leader_in_infancy());
+            let builder = MetasrvBuilder::new()
+                .options(MetasrvOptions {
+                    enable_telemetry: false,
+                    ..Default::default()
+                })
+                .election(Some(election.clone()));
+            let builder = if role == Role::Flownode {
+                builder.heartbeat_handler(
+                    HeartbeatHandlerGroupBuilder::new(Pushers::default()).add_default_handlers(),
+                )
+            } else {
+                builder
+            };
+            let metasrv = builder.build().await.unwrap();
+            metasrv.try_start().await.unwrap();
+            let group = metasrv.handler_group().unwrap();
+            let ctx = metasrv.new_ctx();
+            assert!(metasrv.leader_since().is_none());
+            let region_id = RegionId::new(1, 1);
+            ctx.in_memory
+                .put(PutRequest::new().with_key(b"stale"))
+                .await
+                .unwrap();
+            let res = group.handle(req.clone(), ctx.clone()).await.unwrap();
+            assert!(res.is_not_leader());
+            assert!(!ctx.in_memory.exists(&lease_key).await.unwrap());
+
+            let key = Arc::new(etcd_client::LeaderKey::default());
+            election
+                .changes
+                .send(LeaderChangeMessage::Elected(key))
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while ctx.in_memory.exists(b"stale").await.unwrap() {
+                    tokio::task::yield_now().await;
+                }
+                // An old heartbeat can finish reporting regions after the reset.
+                ctx.leader_region_registry
+                    .batch_put(vec![(region_id, new_leader_region(1, false))]);
+                // A concurrent heartbeat can already have written a lease.
+                ctx.in_memory
+                    .put(PutRequest::new().with_key(b"current"))
+                    .await
+                    .unwrap();
+                while group
+                    .handle(req.clone(), ctx.clone())
+                    .await
+                    .unwrap()
+                    .is_not_leader()
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(metasrv.leader_since().is_some());
+            assert!(ctx.in_memory.exists(b"current").await.unwrap());
+            assert!(
+                ctx.leader_region_registry
+                    .batch_get([region_id].into_iter())
+                    .is_empty()
+            );
+
+            let kv = ctx
+                .in_memory
+                .get(&lease_key)
+                .await
+                .unwrap()
+                .unwrap_or_else(|| panic!("expected {role:?} lease to survive leader-start reset"));
+            let lease: LeaseValue = kv.value.try_into().unwrap();
+            assert_eq!(lease.node_addr, expected_addr);
+            // Later heartbeats must preserve reports from this term.
+            let report = new_leader_region(2, false);
+            ctx.leader_region_registry
+                .batch_put(vec![(region_id, report)]);
+            assert!(
+                !group
+                    .handle(req.clone(), ctx.clone())
+                    .await
+                    .unwrap()
+                    .is_not_leader()
+            );
+            assert_eq!(
+                ctx.leader_region_registry
+                    .batch_get([region_id].into_iter())
+                    .get(&region_id),
+                Some(&report)
+            );
+
+            // The election clears its flag before broadcasting StepDown.
+            election.is_leader.store(false, Ordering::Release);
+            assert!(metasrv.leader_since().is_none());
+            ctx.in_memory.delete(&lease_key, false).await.unwrap();
+            assert!(
+                group
+                    .handle(req, ctx.clone())
+                    .await
+                    .unwrap()
+                    .is_not_leader()
+            );
+            assert!(!ctx.in_memory.exists(&lease_key).await.unwrap());
+
+            metasrv.shutdown().await.unwrap();
+            election.stopped.send_replace(true);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_heartbeat_waits_for_latest_election() {
+        let builder = HeartbeatHandlerGroupBuilder::new(Pushers::default()).add_default_handlers();
+        let group = builder.build().unwrap();
+        let mut ctx = TestEnv::new().ctx();
+        let state = ctx.state.clone();
+        let election = Arc::new(TestElection::new_leader_in_infancy());
+        ctx.election = Some(election.clone());
+        let tx = &election.changes;
+        let mut changes = election.subscribe_leader_change();
+        let key = Arc::new(etcd_client::LeaderKey::default());
+        let [(_, req, lease_key), _] = keep_lease_cases();
+        state.write().unwrap().start_leader_term(&changes);
+
+        // The election already reports leadership again, but the event loop
+        // has not yet processed the previous term's step-down.
+        for _ in 0..2 {
+            tx.send(LeaderChangeMessage::StepDown(key.clone())).unwrap();
+            tx.send(LeaderChangeMessage::Elected(key.clone())).unwrap();
+        }
+        assert!(
+            group
+                .handle(req.clone(), ctx.clone())
+                .await
+                .unwrap()
+                .is_not_leader()
+        );
+        for pending in [true, false] {
+            assert!(matches!(
+                changes.recv().await.unwrap(),
+                LeaderChangeMessage::StepDown(_)
+            ));
+            assert!(matches!(
+                changes.recv().await.unwrap(),
+                LeaderChangeMessage::Elected(_)
+            ));
+            state.write().unwrap().start_leader_term(&changes);
+            let res = group.handle(req.clone(), ctx.clone()).await.unwrap();
+            assert_eq!(res.is_not_leader(), pending);
+            assert_eq!(
+                ctx.in_memory.get(&lease_key).await.unwrap().is_none(),
+                pending
+            );
+        }
     }
 }

@@ -12,52 +12,97 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use common_telemetry::{debug, warn};
-use puffin::puffin_manager::{PuffinManager, PuffinWriter};
-use store_api::storage::ColumnId;
+use std::sync::Arc;
 
-use crate::sst::file::{RegionFileId, RegionIndexId};
+use common_error::ext::BoxedError;
+use common_telemetry::warn;
+use index::target::IndexTarget;
+use puffin::puffin_manager::{PuffinManager, PuffinWriter};
+
+use crate::sst::file::{JsonPathIndexSkip, RegionFileId, RegionIndexId};
 use crate::sst::index::puffin_manager::SstPuffinWriter;
-use crate::sst::index::statistics::{ByteCount, RowCount};
-use crate::sst::index::{
-    BloomFilterOutput, FulltextIndexOutput, IndexOutput, Indexer, InvertedIndexOutput,
-};
+use crate::sst::index::statistics::ByteCount;
+use crate::sst::index::{IndexOutput, Indexer};
 
 impl Indexer {
     pub(crate) async fn do_finish(&mut self) -> IndexOutput {
         self.dense_pk_decoder = None;
-        let mut output = IndexOutput::default();
-
+        if self.is_empty() {
+            return IndexOutput::default();
+        }
         let Some(mut writer) = self.build_puffin_writer().await else {
             self.do_abort().await;
-            return output;
+            return IndexOutput::default();
         };
-
-        let success = self
-            .do_finish_inverted_index(&mut writer, &mut output)
-            .await;
-        if !success {
-            self.do_abort().await;
-            return IndexOutput::default();
+        // From here the object may exist, so a build that publishes no descriptor still
+        // owns the cleanup even when closing the writer fails.
+        let unfinished = || IndexOutput {
+            puffin_created: true,
+            ..Default::default()
+        };
+        let mut output = unfinished();
+        while !self.creators.is_empty() {
+            let mut active = self.creators.remove(0);
+            match active.creator.finish(&mut writer).await {
+                Ok(entries) => {
+                    if let Err(err) = entries.iter().try_for_each(|entry| entry.validate()) {
+                        warn!(err; "Invalid index completion, region_id: {}, file_id: {}", self.region_id, self.file_id);
+                        self.failure.get_or_insert_with(|| Arc::new(err));
+                        drop(active);
+                        self.do_abort().await;
+                        return unfinished();
+                    }
+                    for target in active.creator.skipped_targets() {
+                        for kind in &active.kinds {
+                            self.skipped.push((*kind, target.clone()));
+                        }
+                    }
+                    output.entries.extend(entries);
+                }
+                Err(err) => {
+                    if active.is_builtin() && cfg!(any(test, feature = "test")) {
+                        panic!("Failed to finish index: {err:?}");
+                    }
+                    warn!(err; "Failed to finish index, region_id: {}, file_id: {}, kinds: {:?}", self.region_id, self.file_id, active.kinds);
+                    self.record_failure(err);
+                    drop(active);
+                    self.do_abort().await;
+                    return unfinished();
+                }
+            }
         }
-
-        let success = self
-            .do_finish_fulltext_index(&mut writer, &mut output)
-            .await;
-        if !success {
+        // A JSON path skip is not recorded: path skips satisfy any backend, so a
+        // later switch to Bloom would leave the path unindexed.
+        let mut skips: Vec<_> = self
+            .skipped
+            .iter()
+            .filter_map(|(kind, target)| match target {
+                IndexTarget::ColumnId(column_id) => Some(JsonPathIndexSkip {
+                    column_id: *column_id,
+                    path: Vec::new(),
+                    index_type: kind.index_type(),
+                }),
+                IndexTarget::JsonPath(_) => None,
+            })
+            .collect();
+        // Rebuilds compare skip lists in order, and creators report targets unordered.
+        skips.sort_unstable_by_key(|skip| (skip.column_id, skip.index_type));
+        if output.entries.is_empty() {
+            // Every target was skipped: publish the skips without a Puffin file.
+            drop(writer);
             self.do_abort().await;
-            return IndexOutput::default();
+            output.json_path_index_skips = skips;
+            return output;
         }
-
-        let success = self.do_finish_bloom_filter(&mut writer, &mut output).await;
-        if !success {
-            self.do_abort().await;
-            return IndexOutput::default();
-        }
-
         self.do_prune_intm_sst_dir().await;
         output.file_size = self.do_finish_puffin_writer(writer).await;
+        if output.file_size == 0 {
+            // The close failed but the object may be durable; drop the entries so no
+            // descriptor is published, and let the caller remove the object.
+            return unfinished();
+        }
         output.version = self.index_version;
+        output.json_path_index_skips = skips;
         output
     }
 
@@ -87,6 +132,7 @@ impl Indexer {
             );
         }
 
+        self.record_failure(BoxedError::new(err));
         None
     }
 
@@ -96,186 +142,15 @@ impl Indexer {
             Err(err) => err,
         };
 
-        if cfg!(any(test, feature = "test")) {
-            panic!(
-                "Failed to finish puffin writer, region_id: {}, file_id: {}, err: {:?}",
-                self.region_id, self.file_id, err
-            );
-        } else {
-            warn!(
-                err; "Failed to finish puffin writer, region_id: {}, file_id: {}",
-                self.region_id, self.file_id,
-            );
-        }
+        // Use the production best-effort path in tests as well, so injected
+        // close failures can verify that no index descriptors are published.
+        warn!(
+            err; "Failed to finish puffin writer, region_id: {}, file_id: {}",
+            self.region_id, self.file_id,
+        );
 
+        self.record_failure(BoxedError::new(err));
         0
-    }
-
-    /// Returns false if the finish failed.
-    async fn do_finish_inverted_index(
-        &mut self,
-        puffin_writer: &mut SstPuffinWriter,
-        index_output: &mut IndexOutput,
-    ) -> bool {
-        let Some(mut indexer) = self.inverted_indexer.take() else {
-            return true;
-        };
-
-        let column_ids = indexer.indexed_column_ids().collect();
-        let err = match indexer.finish(puffin_writer).await {
-            Ok((row_count, byte_count)) => {
-                self.fill_inverted_index_output(
-                    &mut index_output.inverted_index,
-                    row_count,
-                    byte_count,
-                    column_ids,
-                );
-                return true;
-            }
-            Err(err) => err,
-        };
-
-        if cfg!(any(test, feature = "test")) {
-            panic!(
-                "Failed to finish inverted index, region_id: {}, file_id: {}, err: {:?}",
-                self.region_id, self.file_id, err
-            );
-        } else {
-            warn!(
-                err; "Failed to finish inverted index, region_id: {}, file_id: {}",
-                self.region_id, self.file_id,
-            );
-        }
-
-        false
-    }
-
-    async fn do_finish_fulltext_index(
-        &mut self,
-        puffin_writer: &mut SstPuffinWriter,
-        index_output: &mut IndexOutput,
-    ) -> bool {
-        let Some(mut indexer) = self.fulltext_indexer.take() else {
-            return true;
-        };
-
-        let column_ids = indexer.column_ids().collect();
-        index_output.fulltext_bloom_columns = indexer.bloom_column_ids().collect();
-        let err = match indexer.finish(puffin_writer).await {
-            Ok((row_count, byte_count)) => {
-                self.fill_fulltext_index_output(
-                    &mut index_output.fulltext_index,
-                    row_count,
-                    byte_count,
-                    column_ids,
-                );
-                return true;
-            }
-            Err(err) => err,
-        };
-
-        if cfg!(any(test, feature = "test")) {
-            panic!(
-                "Failed to finish full-text index, region_id: {}, file_id: {}, err: {:?}",
-                self.region_id, self.file_id, err
-            );
-        } else {
-            warn!(
-                err; "Failed to finish full-text index, region_id: {}, file_id: {}",
-                self.region_id, self.file_id,
-            );
-        }
-
-        false
-    }
-
-    async fn do_finish_bloom_filter(
-        &mut self,
-        puffin_writer: &mut SstPuffinWriter,
-        index_output: &mut IndexOutput,
-    ) -> bool {
-        let Some(mut indexer) = self.bloom_filter_indexer.take() else {
-            return true;
-        };
-
-        let column_ids = indexer.column_ids().collect();
-        let err = match indexer.finish(puffin_writer).await {
-            Ok((row_count, byte_count)) => {
-                self.fill_bloom_filter_output(
-                    &mut index_output.bloom_filter,
-                    row_count,
-                    byte_count,
-                    column_ids,
-                );
-                return true;
-            }
-            Err(err) => err,
-        };
-
-        if cfg!(any(test, feature = "test")) {
-            panic!(
-                "Failed to finish bloom filter, region_id: {}, file_id: {}, err: {:?}",
-                self.region_id, self.file_id, err
-            );
-        } else {
-            warn!(
-                err; "Failed to finish bloom filter, region_id: {}, file_id: {}",
-                self.region_id, self.file_id,
-            );
-        }
-
-        false
-    }
-
-    fn fill_inverted_index_output(
-        &mut self,
-        output: &mut InvertedIndexOutput,
-        row_count: RowCount,
-        byte_count: ByteCount,
-        column_ids: Vec<ColumnId>,
-    ) {
-        debug!(
-            "Inverted index created, region_id: {}, file_id: {}, written_bytes: {}, written_rows: {}, columns: {:?}",
-            self.region_id, self.file_id, byte_count, row_count, column_ids
-        );
-
-        output.index_size = byte_count;
-        output.row_count = row_count;
-        output.columns = column_ids;
-    }
-
-    fn fill_fulltext_index_output(
-        &mut self,
-        output: &mut FulltextIndexOutput,
-        row_count: RowCount,
-        byte_count: ByteCount,
-        column_ids: Vec<ColumnId>,
-    ) {
-        debug!(
-            "Full-text index created, region_id: {}, file_id: {}, written_bytes: {}, written_rows: {}, columns: {:?}",
-            self.region_id, self.file_id, byte_count, row_count, column_ids
-        );
-
-        output.index_size = byte_count;
-        output.row_count = row_count;
-        output.columns = column_ids;
-    }
-
-    fn fill_bloom_filter_output(
-        &mut self,
-        output: &mut BloomFilterOutput,
-        row_count: RowCount,
-        byte_count: ByteCount,
-        column_ids: Vec<ColumnId>,
-    ) {
-        debug!(
-            "Bloom filter created, region_id: {}, file_id: {}, written_bytes: {}, written_rows: {}, columns: {:?}",
-            self.region_id, self.file_id, byte_count, row_count, column_ids
-        );
-
-        output.index_size = byte_count;
-        output.row_count = row_count;
-        output.columns = column_ids;
     }
 
     pub(crate) async fn do_prune_intm_sst_dir(&mut self) {

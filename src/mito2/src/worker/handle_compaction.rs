@@ -14,6 +14,7 @@
 
 use api::v1::region::compact_request;
 use common_telemetry::{debug, error, info};
+use itertools::Itertools;
 use store_api::logstore::LogStore;
 use store_api::region_request::RegionCompactRequest;
 use store_api::storage::RegionId;
@@ -21,21 +22,50 @@ use store_api::storage::RegionId;
 use crate::compaction::{CompactionPickFinished, CompactionTransition};
 use crate::config::IndexBuildMode;
 use crate::error::{RegionNotFoundSnafu, StaleCompactionExecutionSnafu};
-use crate::metrics::COMPACTION_REQUEST_COUNT;
-use crate::region::MitoRegionRef;
+use crate::manifest::action::RegionEdit;
+use crate::metrics::{
+    COMPACTION_REQUEST_COUNT, REMOTE_COMPACTION_L0_INPUT_BYTES, REMOTE_COMPACTION_L0_INPUT_FILES,
+    REMOTE_COMPACTION_L0_INPUT_ROWS,
+};
+use crate::region::{MitoRegionRef, RegionAction};
 use crate::request::{
     BuildIndexRequest, CompactionFailed, CompactionFinished, CompactionUnitNotification, OnFailure,
     OptionOutputTx,
 };
+use crate::sst::file::{FileMeta, RegionFileId};
 use crate::sst::index::IndexBuildType;
 use crate::worker::RegionWorkerLoop;
+use crate::worker::handle_rebuild_index::needs_background_indexes;
+
+/// Counts L0 backlog retired by this published edit, including expired inputs.
+fn record_remote_l0_inputs(edit: &RegionEdit) {
+    let mut files = 0;
+    let mut rows = 0u64;
+    let mut bytes = 0u64;
+    for input in unique_l0_inputs(&edit.files_to_remove) {
+        files += 1;
+        rows = rows.saturating_add(input.num_rows);
+        bytes = bytes.saturating_add(input.file_size);
+    }
+    REMOTE_COMPACTION_L0_INPUT_FILES.inc_by(files);
+    REMOTE_COMPACTION_L0_INPUT_ROWS.inc_by(rows);
+    REMOTE_COMPACTION_L0_INPUT_BYTES.inc_by(bytes);
+}
+
+/// Strict-window compaction can report the same input for several output windows.
+fn unique_l0_inputs(inputs: &[FileMeta]) -> impl Iterator<Item = &FileMeta> {
+    inputs
+        .iter()
+        .filter(|f| f.level == 0)
+        .unique_by(|f| RegionFileId::new(f.region_id, f.file_id))
+}
 
 fn made_progress(files_to_add: usize, files_to_remove: usize) -> bool {
     files_to_add > 0 || files_to_remove > files_to_add
 }
 
 impl<S> RegionWorkerLoop<S> {
-    /// Drives local unit publication and applies successful edits before acknowledging completion.
+    /// Applies each published unit edit before its task releases the input reservations.
     pub(crate) async fn handle_compaction_unit(
         &mut self,
         region_id: RegionId,
@@ -46,6 +76,7 @@ impl<S> RegionWorkerLoop<S> {
         match notify {
             CompactionUnitNotification::Finished {
                 plan_id,
+                remote,
                 result,
                 applied,
             } => {
@@ -60,25 +91,29 @@ impl<S> RegionWorkerLoop<S> {
                         }
                         let progress =
                             made_progress(edit.files_to_add.len(), edit.files_to_remove.len());
-                        region.version_control.apply_edit(
-                            Some(edit.clone()),
-                            &[],
-                            region.file_purger.clone(),
-                        );
+                        self.apply_published_edit(&region, edit.clone(), &[]).await;
+                        if remote {
+                            record_remote_l0_inputs(&edit);
+                        }
                         self.listener.on_compaction_unit_applied(region_id, plan_id);
                         self.compaction_scheduler.on_unit_finished(
                             region_id,
                             plan_id,
                             Ok(progress),
                         );
+                        let files_to_index = edit
+                            .files_to_add
+                            .into_iter()
+                            .filter(|file| needs_background_indexes(file))
+                            .collect::<Vec<_>>();
                         if self.config.index.build_mode == IndexBuildMode::Async
-                            && !edit.files_to_add.is_empty()
+                            && !files_to_index.is_empty()
                         {
                             self.handle_rebuild_index(
                                 BuildIndexRequest {
                                     region_id,
                                     build_type: IndexBuildType::Compact,
-                                    file_metas: edit.files_to_add,
+                                    file_metas: files_to_index,
                                     result_senders: Vec::new(),
                                 },
                                 OptionOutputTx::new(None),
@@ -111,9 +146,7 @@ impl<S> RegionWorkerLoop<S> {
                     CompactionTransition::AutomaticFollowupScheduled => {
                         region.update_schedule_compaction_millis()
                     }
-                    CompactionTransition::DdlReady(mut ddls) => {
-                        self.handle_ddl_requests(&mut ddls).await
-                    }
+                    CompactionTransition::DdlReady(ddls) => Self::resume_ddls(ddls),
                     CompactionTransition::NoAction => {}
                 }
             }
@@ -149,12 +182,12 @@ impl<S> RegionWorkerLoop<S> {
                 region.update_schedule_compaction_millis();
             }
             CompactionTransition::NoAction => {}
-            CompactionTransition::DdlReady(mut pending_ddls) => {
+            CompactionTransition::DdlReady(pending_ddls) => {
                 if !pending_ddls.is_empty() {
                     // Preserve the lifecycle order observed by listeners: compaction
                     // termination is visible before its dependent DDLs are dispatched.
                     self.listener.on_compaction_result_notified(region_id).await;
-                    self.handle_ddl_requests(&mut pending_ddls).await;
+                    Self::resume_ddls(pending_ddls);
                 }
             }
         }
@@ -165,10 +198,14 @@ impl<S> RegionWorkerLoop<S> {
         &mut self,
         region_id: RegionId,
         req: RegionCompactRequest,
-        mut sender: OptionOutputTx,
+        sender: OptionOutputTx,
     ) {
-        let Some(region) = self.regions.writable_region_or(region_id, &mut sender) else {
-            return;
+        let region = match self.get_region_for_action(region_id, RegionAction::Compact) {
+            Ok(region) => region,
+            Err(error) => {
+                sender.send(Err(error));
+                return;
+            }
         };
         COMPACTION_REQUEST_COUNT.inc();
         let parallelism = req.parallelism.unwrap_or(1) as usize;
@@ -225,13 +262,15 @@ impl<S> RegionWorkerLoop<S> {
             request.edit.files_to_remove.len(),
         );
 
-        region.version_control.apply_edit(
-            Some(request.edit.clone()),
-            &[],
-            region.file_purger.clone(),
-        );
+        self.apply_published_edit(&region, request.edit.clone(), &[])
+            .await;
 
-        let index_build_file_metas = std::mem::take(&mut request.edit.files_to_add);
+        record_remote_l0_inputs(&request.edit);
+
+        let index_build_file_metas = std::mem::take(&mut request.edit.files_to_add)
+            .into_iter()
+            .filter(|file| needs_background_indexes(file))
+            .collect::<Vec<_>>();
 
         // compaction finished.
         request.on_success();
@@ -269,8 +308,8 @@ impl<S> RegionWorkerLoop<S> {
                 region.update_schedule_compaction_millis();
             }
             CompactionTransition::NoAction => {}
-            CompactionTransition::DdlReady(mut pending_ddls) => {
-                self.handle_ddl_requests(&mut pending_ddls).await;
+            CompactionTransition::DdlReady(pending_ddls) => {
+                Self::resume_ddls(pending_ddls);
             }
         }
     }
@@ -298,7 +337,10 @@ impl<S> RegionWorkerLoop<S> {
 
     /// Schedule compaction for the region if necessary.
     pub(crate) async fn schedule_compaction(&mut self, region: &MitoRegionRef) {
-        if region.is_staging() || region.is_enter_staging() || region.is_truncating() {
+        if self.request_queue.has_drop(region.region_id) || !self.regions.is_registered(region) {
+            return;
+        }
+        if region.in_staging_session() || region.is_enter_staging() || region.is_truncating() {
             info!(
                 "Region {} is staging, entering staging, or truncating, skip compaction",
                 region.region_id
@@ -332,7 +374,44 @@ impl<S> RegionWorkerLoop<S> {
 
 #[cfg(test)]
 mod tests {
-    use super::made_progress;
+    use store_api::storage::{FileId, RegionId};
+
+    use super::{FileMeta, made_progress, unique_l0_inputs};
+
+    #[test]
+    fn l0_inputs_spanning_output_windows_are_counted_once() {
+        let spanning = FileMeta {
+            file_id: FileId::random(),
+            level: 0,
+            num_rows: 30,
+            file_size: 300,
+            ..Default::default()
+        };
+        let other = FileMeta {
+            file_id: FileId::random(),
+            num_rows: 10,
+            file_size: 100,
+            ..spanning.clone()
+        };
+        let l1 = FileMeta {
+            file_id: FileId::random(),
+            level: 1,
+            ..spanning.clone()
+        };
+        let other_region = FileMeta {
+            region_id: RegionId::new(7, 1),
+            ..spanning.clone()
+        };
+        let removals = [
+            spanning.clone(),
+            other.clone(),
+            l1,
+            spanning.clone(),
+            other_region.clone(),
+        ];
+        let inputs: Vec<_> = unique_l0_inputs(&removals).collect();
+        assert_eq!(inputs, vec![&spanning, &other, &other_region]);
+    }
 
     #[test]
     fn test_nonempty_output_or_file_reduction_is_progress() {

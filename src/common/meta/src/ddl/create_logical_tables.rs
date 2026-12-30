@@ -17,39 +17,35 @@ mod metadata;
 mod region_request;
 mod update_metadata;
 
-use api::region::RegionResponse;
 use api::v1::CreateTableExpr;
 use async_trait::async_trait;
-use common_catalog::consts::METRIC_ENGINE;
 use common_event_recorder::Event;
 use common_procedure::error::{FromJsonSnafu, Result as ProcedureResult, ToJsonSnafu};
 use common_procedure::{
     Context as ProcedureContext, EventContext, EventTrigger, LockKey, Procedure, ProcedureState,
     Status,
 };
-use common_telemetry::{debug, error, warn};
-use futures::future;
 pub use region_request::create_region_request_builder;
 use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
 use store_api::metadata::ColumnMetadata;
-use store_api::metric_engine_consts::ALTER_PHYSICAL_EXTENSION_KEY;
 use store_api::storage::RegionNumber;
 use strum::AsRefStr;
 use table::metadata::{TableId, TableInfo};
 
 use crate::ddl::DdlContext;
 use crate::ddl::event::table::{TableDdlEvent, TableDdlEventType, TableDdlLocator};
-use crate::ddl::utils::{
-    add_peer_context_if_needed, extract_column_metadatas, map_to_procedure_error,
-    sync_follower_regions,
+use crate::ddl::utils::metric_column_ids::{
+    MetricColumnIds, invalidate_calibration, submit_region_requests,
 };
+use crate::ddl::utils::{ensure_schema_exists, map_to_procedure_error};
 use crate::error::Result;
 use crate::key::table_route::TableRouteValue;
 use crate::lock_key::{CatalogLock, SchemaLock, TableLock, TableNameLock};
 use crate::metrics;
+use crate::poison_key::table_poison_key;
 use crate::rpc::ddl::CreateTableTask;
-use crate::rpc::router::{RegionRoute, find_leaders};
+use crate::rpc::router::find_leaders;
 
 pub struct CreateLogicalTablesProcedure {
     pub context: DdlContext,
@@ -73,6 +69,7 @@ impl CreateLogicalTablesProcedure {
                 physical_table_id,
                 physical_region_numbers: vec![],
                 physical_columns: vec![],
+                column_ids: MetricColumnIds::default(),
                 physical_partition_columns: vec![],
             },
         }
@@ -84,7 +81,7 @@ impl CreateLogicalTablesProcedure {
     }
 
     /// On the prepares step, it performs:
-    /// - Checks whether physical table exists.
+    /// - Checks that the schema and physical table exist.
     /// - Checks whether logical tables exist.
     /// - Allocates the table ids.
     /// - Modify tasks to sort logical columns on their names.
@@ -95,9 +92,17 @@ impl CreateLogicalTablesProcedure {
     /// - One of logical tables has existing, and the table creation task without setting `create_if_not_exists`.
     pub(crate) async fn on_prepare(&mut self) -> Result<Status> {
         self.check_input_tasks()?;
+        if let Some(first) = self.data.tasks.first() {
+            ensure_schema_exists(
+                &self.context.table_metadata_manager,
+                &first.create_table.catalog_name,
+                &first.create_table.schema_name,
+            )
+            .await?;
+        }
         // Sets physical region numbers
-        self.fill_physical_table_info().await?;
-        // Add partition columns from physical table to logical table schemas
+        let (physical, routes) = self.fill_physical_table_info().await?;
+        // Add the physical table's user partition columns to logical table schemas.
         self.merge_partition_columns_into_logical_tables()?;
         // Checks if the tables exist
         self.check_tables_already_exist().await?;
@@ -118,14 +123,40 @@ impl CreateLogicalTablesProcedure {
             ));
         }
 
-        // Allocates table ids and sort columns on their names.
-        self.allocate_table_ids().await?;
+        // Match the column order sent to legacy datanodes.
+        for task in &mut self.data.tasks {
+            task.sort_columns();
+        }
 
+        let names = self
+            .data
+            .tasks
+            .iter()
+            .zip(&self.data.table_ids_already_exists)
+            .filter(|(_, existing)| existing.is_none())
+            .flat_map(|(task, _)| {
+                task.table_info
+                    .meta
+                    .schema
+                    .column_schemas()
+                    .iter()
+                    .map(|c| c.name.as_str())
+            });
+        self.data.column_ids = MetricColumnIds::prepare(
+            &self.context.node_manager,
+            &physical,
+            &routes,
+            names.collect(),
+        )
+        .await?;
+        // A retryable calibration failure must not consume another batch of IDs.
+        self.allocate_table_ids().await?;
         self.data.state = CreateTablesState::DatanodeCreateRegions;
         Ok(Status::executing(true))
     }
 
-    pub async fn on_datanode_create_regions(&mut self) -> Result<Status> {
+    /// Creates logical regions using the checkpointed column IDs.
+    pub async fn on_datanode_create_regions(&mut self, ctx: &ProcedureContext) -> Result<Status> {
         let (_, physical_table_route) = self
             .context
             .table_metadata_manager
@@ -133,8 +164,24 @@ impl CreateLogicalTablesProcedure {
             .get_physical_table_route(self.data.physical_table_id)
             .await?;
 
-        self.create_regions(&physical_table_route.region_routes)
-            .await
+        let routes = &physical_table_route.region_routes;
+        let mut requests = Vec::new();
+        for peer in find_leaders(routes) {
+            if let Some(request) = self.make_request(&peer, routes)? {
+                requests.push((peer, request));
+            }
+        }
+        self.data.physical_columns = submit_region_requests(
+            &mut self.data.column_ids,
+            ctx,
+            &self.context,
+            self.data.physical_table_id,
+            routes,
+            requests,
+        )
+        .await?;
+        self.data.state = CreateTablesState::CreateMetadata;
+        Ok(Status::executing(true))
     }
 
     /// Creates table metadata for logical tables and update corresponding physical
@@ -143,74 +190,19 @@ impl CreateLogicalTablesProcedure {
     /// Abort(not-retry):
     /// - Failed to create table metadata.
     pub async fn on_create_metadata(&mut self) -> Result<Status> {
-        self.update_physical_table_metadata().await?;
-        let table_ids = self.create_logical_tables_metadata().await?;
-
+        let physical_table_name = self.update_physical_table_metadata().await?;
+        let table_ids = self.create_logical_tables_metadata().await;
+        // The physical update is committed even if a logical metadata batch failed.
+        let invalidation = match physical_table_name {
+            Some(name) => self.invalidate_physical_table_cache(name).await,
+            None => Ok(()),
+        };
+        // Only release the poison on broadcast failure if both writes succeeded.
+        let table_ids = table_ids?;
+        invalidation.map_err(crate::error::Error::with_clean_poisons)?;
         Ok(Status::done_with_output(table_ids))
     }
 
-    async fn create_regions(&mut self, region_routes: &[RegionRoute]) -> Result<Status> {
-        let leaders = find_leaders(region_routes);
-        let mut create_region_tasks = Vec::with_capacity(leaders.len());
-
-        for peer in leaders {
-            let requester = self.context.node_manager.datanode(&peer).await;
-            let Some(request) = self.make_request(&peer, region_routes)? else {
-                debug!("no region request to send to datanode {}", peer);
-                // We can skip the rest of the datanodes,
-                // the rest of the datanodes should have the same result.
-                break;
-            };
-
-            create_region_tasks.push(async move {
-                requester
-                    .handle(request)
-                    .await
-                    .map_err(add_peer_context_if_needed(peer))
-            });
-        }
-
-        let mut results = future::join_all(create_region_tasks)
-            .await
-            .into_iter()
-            .collect::<Result<Vec<_>>>()?;
-
-        if let Some(column_metadatas) =
-            extract_column_metadatas(&mut results, ALTER_PHYSICAL_EXTENSION_KEY)?
-        {
-            self.data.physical_columns = column_metadatas;
-        } else {
-            warn!(
-                "creating logical table result doesn't contains extension key `{ALTER_PHYSICAL_EXTENSION_KEY}`,leaving the physical table's schema unchanged"
-            );
-        }
-
-        self.submit_sync_region_requests(&results, region_routes)
-            .await;
-        self.data.state = CreateTablesState::CreateMetadata;
-        Ok(Status::executing(true))
-    }
-
-    async fn submit_sync_region_requests(
-        &self,
-        results: &[RegionResponse],
-        region_routes: &[RegionRoute],
-    ) {
-        if let Err(err) = sync_follower_regions(
-            &self.context,
-            self.data.physical_table_id,
-            results,
-            region_routes,
-            METRIC_ENGINE,
-        )
-        .await
-        {
-            error!(err; "Failed to sync regions for physical table_id: {}",self.data.physical_table_id);
-        }
-    }
-}
-
-impl CreateLogicalTablesProcedure {
     fn event_locators(&self) -> impl Iterator<Item = TableDdlLocator> + '_ {
         self.data.tasks.iter().map(|task| {
             TableDdlLocator::new(
@@ -229,7 +221,7 @@ impl Procedure for CreateLogicalTablesProcedure {
         Self::TYPE_NAME
     }
 
-    async fn execute(&mut self, _ctx: &ProcedureContext) -> ProcedureResult<Status> {
+    async fn execute(&mut self, ctx: &ProcedureContext) -> ProcedureResult<Status> {
         let state = &self.data.state;
 
         let _timer = metrics::METRIC_META_PROCEDURE_CREATE_TABLES
@@ -238,7 +230,7 @@ impl Procedure for CreateLogicalTablesProcedure {
 
         match state {
             CreateTablesState::Prepare => self.on_prepare().await,
-            CreateTablesState::DatanodeCreateRegions => self.on_datanode_create_regions().await,
+            CreateTablesState::DatanodeCreateRegions => self.on_datanode_create_regions(ctx).await,
             CreateTablesState::CreateMetadata => self.on_create_metadata().await,
         }
         .map_err(map_to_procedure_error)
@@ -246,6 +238,24 @@ impl Procedure for CreateLogicalTablesProcedure {
 
     fn dump(&self) -> ProcedureResult<String> {
         serde_json::to_string(&self.data).context(ToJsonSnafu)
+    }
+
+    fn rollback_supported(&self) -> bool {
+        self.data.column_ids.needs_recalibration()
+            && matches!(
+                self.data.state,
+                CreateTablesState::DatanodeCreateRegions | CreateTablesState::CreateMetadata
+            )
+    }
+
+    async fn rollback(&mut self, _: &ProcedureContext) -> ProcedureResult<()> {
+        invalidate_calibration(&self.context, self.data.physical_table_id)
+            .await
+            .map_err(map_to_procedure_error)
+    }
+
+    fn poison_keys(&self) -> common_procedure::PoisonKeys {
+        common_procedure::PoisonKeys::new([table_poison_key(self.data.physical_table_id)])
     }
 
     fn lock_key(&self) -> LockKey {
@@ -325,6 +335,12 @@ pub struct CreateTablesData {
     physical_table_id: TableId,
     physical_region_numbers: Vec<RegionNumber>,
     physical_columns: Vec<ColumnMetadata>,
+    #[serde(default)]
+    column_ids: MetricColumnIds,
+    /// Partition column names of the physical table.
+    ///
+    /// Procedures persisted before engine identity columns were filtered may store them
+    /// here, so the merge re-checks the names instead of trusting this list.
     physical_partition_columns: Vec<String>,
 }
 

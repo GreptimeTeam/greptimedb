@@ -17,6 +17,7 @@ use api::v1::add_column_location::LocationType;
 use api::v1::alter_table_expr::Kind;
 use api::v1::column_def::{
     as_fulltext_option_analyzer, as_fulltext_option_backend, as_skipping_index_type,
+    json_fulltext_options_from_proto,
 };
 use api::v1::{
     AddColumnLocation as Location, AlterTableExpr, Analyzer, CreateTableExpr, DropColumns,
@@ -28,7 +29,7 @@ use datatypes::json::{JsonSettings, JsonTypeHint};
 use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::{ColumnSchema, FulltextOptions, Schema, SkippingIndexOptions};
 use snafu::{OptionExt, ResultExt, ensure};
-use store_api::region_request::{SetRegionOption, UnsetRegionOption};
+use store_api::region_request::{SetRegionOption, SketchIndexOptions, UnsetRegionOption};
 use table::metadata::{TableId, TableMeta};
 use table::requests::{
     AddColumnRequest, AlterKind, AlterTableRequest, AnnotationFamily, ModifyColumnTypeRequest,
@@ -66,15 +67,39 @@ fn json_settings_from_proto(settings: api::v1::JsonSettings) -> Result<JsonSetti
         .type_hints
         .into_iter()
         .map(|hint| {
-            let data_type = ConcreteDataType::from(
-                ColumnDataTypeWrapper::try_new(hint.data_type, hint.datatype_extension)
-                    .context(error::ColumnDataTypeSnafu)?,
-            );
+            let data_type = ColumnDataTypeWrapper::try_new(hint.data_type, hint.datatype_extension)
+                .and_then(ConcreteDataType::try_from)
+                .map_err(|err| {
+                    InvalidJsonSettingsSnafu {
+                        err: err.to_string(),
+                    }
+                    .build()
+                })?;
 
             Ok(JsonTypeHint {
                 path: hint.path,
                 data_type,
                 inverted_index: hint.inverted_index,
+                fulltext_index: hint
+                    .fulltext_index
+                    .map(json_fulltext_options_from_proto)
+                    .transpose()
+                    .map_err(|err| {
+                        InvalidJsonSettingsSnafu {
+                            err: err.to_string(),
+                        }
+                        .build()
+                    })?,
+                skipping_index: hint
+                    .skipping_index
+                    .map(api::v1::column_def::json_skipping_options_from_proto)
+                    .transpose()
+                    .map_err(|err| {
+                        InvalidJsonSettingsSnafu {
+                            err: err.to_string(),
+                        }
+                        .build()
+                    })?,
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -122,8 +147,15 @@ fn set_index_option_from_proto(set_index: api::v1::SetIndex) -> Result<SetIndexO
                 f.granularity as u32,
                 f.false_positive_rate,
             )
+            .and_then(|options| options.with_positions(f.positions))
             .context(InvalidIndexOptionSnafu)?,
         },
+        options @ (api::v1::set_index::Options::Hll(_)
+        | api::v1::set_index::Options::Kll(_)
+        | api::v1::set_index::Options::Mg(_)) => SetIndexOption::try_from(api::v1::SetIndex {
+            options: Some(options),
+        })
+        .context(error::InvalidSketchIndexRequestSnafu)?,
         api::v1::set_index::Options::Inverted(i) => SetIndexOption::Inverted {
             column_name: i.column_name,
         },
@@ -148,6 +180,14 @@ fn unset_index_option_from_proto(unset_index: api::v1::UnsetIndex) -> Result<Uns
         api::v1::unset_index::Options::Fulltext(f) => UnsetIndexOption::Fulltext {
             column_name: f.column_name,
         },
+        options @ (api::v1::unset_index::Options::Hll(_)
+        | api::v1::unset_index::Options::Kll(_)
+        | api::v1::unset_index::Options::Mg(_)) => {
+            UnsetIndexOption::try_from(api::v1::UnsetIndex {
+                options: Some(options),
+            })
+            .context(error::InvalidSketchIndexRequestSnafu)?
+        }
         api::v1::unset_index::Options::Inverted(i) => UnsetIndexOption::Inverted {
             column_name: i.column_name,
         },
@@ -183,6 +223,8 @@ pub fn alter_expr_to_request(
                             column: &column_def.name,
                         },
                     )?;
+                    SketchIndexOptions::validate_added_column(&schema)
+                        .context(error::InvalidSketchIndexRequestSnafu)?;
                     Ok(AddColumnRequest {
                         column_schema: schema,
                         is_key: column_def.semantic_type == SemanticType::Tag as i32,
@@ -202,9 +244,13 @@ pub fn alter_expr_to_request(
             let modify_column_type_requests = modify_column_types
                 .into_iter()
                 .map(|cct| {
-                    let target_type =
-                        ColumnDataTypeWrapper::new(cct.target_type(), cct.target_type_extension)
-                            .into();
+                    let target_type = ConcreteDataType::try_from(ColumnDataTypeWrapper::new(
+                        cct.target_type(),
+                        cct.target_type_extension,
+                    ))
+                    .context(InvalidColumnDefSnafu {
+                        column: &cct.column_name,
+                    })?;
 
                     Ok(ModifyColumnTypeRequest {
                         column_name: cct.column_name,
@@ -413,6 +459,8 @@ mod tests {
         AddColumn, AddColumns, ColumnDataType, ColumnDef, DropColumn, ModifyColumnType,
         Option as PbOption, SemanticType, SetTableOptions, UnsetTableOptions,
     };
+    use common_error::ext::ErrorExt;
+    use common_error::status_code::StatusCode;
     use datatypes::prelude::ConcreteDataType;
     use table::requests::REPARTITION_COLUMN_HINT_KEY;
 
@@ -426,12 +474,60 @@ mod tests {
                     path: vec!["service".into()],
                     data_type: ColumnDataType::String as i32,
                     inverted_index: enabled,
+                    skipping_index: None,
+                    fulltext_index: None,
                     ..Default::default()
                 }],
                 max_auto_expanded_paths: Some(0),
             })
             .unwrap();
             assert_eq!(enabled, settings.type_hints()[0].inverted_index);
+        }
+    }
+
+    #[test]
+    fn test_json_settings_invalid_decimal_type_hint() {
+        let (_, decimal_extension) = ColumnDataTypeWrapper::decimal128_datatype(65, 30).to_parts();
+        let err = json_settings_from_proto(api::v1::JsonSettings {
+            type_hints: vec![api::v1::JsonTypeHint {
+                path: vec!["latency".into()],
+                data_type: ColumnDataType::Decimal128 as i32,
+                datatype_extension: decimal_extension,
+                ..Default::default()
+            }],
+            max_auto_expanded_paths: Some(0),
+        })
+        .unwrap_err();
+        assert_eq!(StatusCode::InvalidArguments, err.status_code(), "{err:?}");
+    }
+
+    #[test]
+    fn test_json_settings_skipping_options_from_proto() {
+        for (granularity, rate, index_type, valid) in [
+            (8, 0.05, 0, true),
+            (0, 0.05, 0, false),
+            (8, 0.0, 0, false),
+            (8, 0.05, 9, false),
+        ] {
+            let settings = json_settings_from_proto(api::v1::JsonSettings {
+                type_hints: vec![api::v1::JsonTypeHint {
+                    path: vec!["service".into()],
+                    data_type: ColumnDataType::String as i32,
+                    skipping_index: Some(api::v1::JsonSkippingIndexOptions {
+                        granularity,
+                        index_type,
+                        false_positive_rate: rate,
+                    }),
+                    ..Default::default()
+                }],
+                max_auto_expanded_paths: Some(0),
+            });
+            assert_eq!(settings.is_ok(), valid);
+            if let Ok(settings) = settings {
+                let options = settings.type_hints()[0].skipping_index.as_ref().unwrap();
+                assert_eq!(options.granularity, granularity);
+                assert_eq!(options.false_positive_rate(), rate);
+            }
         }
     }
 
@@ -454,6 +550,8 @@ mod tests {
                             path: path.iter().map(|part| (*part).to_string()).collect(),
                             data_type: ColumnDataType::String as i32,
                             inverted_index,
+                            skipping_index: None,
+                            fulltext_index: None,
                             ..Default::default()
                         }],
                         max_auto_expanded_paths: Some(0),
@@ -634,6 +732,27 @@ mod tests {
             ConcreteDataType::string_datatype(),
             modify_column_type.target_type
         );
+    }
+
+    #[test]
+    fn test_modify_column_type_invalid_decimal_expr() {
+        let (_, decimal_extension) = ColumnDataTypeWrapper::decimal128_datatype(65, 30).to_parts();
+        let expr = AlterTableExpr {
+            catalog_name: "test_catalog".to_string(),
+            schema_name: "test_schema".to_string(),
+            table_name: "monitor".to_string(),
+
+            kind: Some(Kind::ModifyColumnTypes(ModifyColumnTypes {
+                modify_column_types: vec![ModifyColumnType {
+                    column_name: "mem_usage".to_string(),
+                    target_type: ColumnDataType::Decimal128 as i32,
+                    target_type_extension: decimal_extension,
+                }],
+            })),
+        };
+
+        let err = alter_expr_to_request(1, expr, None).unwrap_err();
+        assert_eq!(StatusCode::InvalidArguments, err.status_code(), "{err:?}");
     }
 
     #[test]

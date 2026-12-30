@@ -12,9 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod inspect;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use common_error::ext::BoxedError;
 use datafusion::catalog::{
     CatalogProvider, CatalogProviderList, MemTable, SchemaProvider, TableProvider,
 };
@@ -27,18 +30,25 @@ use datafusion_expr::{LogicalPlan, TableSource};
 use futures::TryStreamExt;
 use session::context::QueryContextRef;
 use snafu::{OptionExt, ResultExt};
+use store_api::compaction_progress::CompactionProgressEntry;
+use store_api::compaction_task::CompactionTaskEntry;
 use store_api::region_info::RegionInfoEntry;
-use store_api::sst_entry::{ManifestSstEntry, PuffinIndexMetaEntry, StorageSstEntry};
-use store_api::storage::RegionId;
+use store_api::sst_entry::{IndexMetaEntry, ManifestSstEntry, StorageSstEntry};
+use store_api::storage::{RegionId, ReplicaRequirement};
 
 use crate::error::{DataFusionSnafu, ListStorageSstsSnafu, Result, UnexpectedSnafu};
 use crate::region_server::RegionServer;
+use crate::region_server::catalog::inspect::{
+    CompactionProgressSource, CompactionTasksSource, InspectTable, ManifestSstSource,
+};
 
 /// Reserved internal table kinds used.
 /// These are recognized by reserved table names and mapped to providers.
 #[allow(clippy::enum_variant_names)]
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Copy)]
 enum InternalTableKind {
+    InspectCompactionTasks,
+    InspectCompactionProgress,
     InspectSstManifest,
     InspectSstStorage,
     InspectSstIndexMeta,
@@ -48,13 +58,20 @@ enum InternalTableKind {
 impl InternalTableKind {
     /// Determine if the name is a reserved internal table (case-insensitive).
     pub fn from_table_name(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case(CompactionTaskEntry::reserved_table_name_for_inspection()) {
+            return Some(Self::InspectCompactionTasks);
+        }
+        if name.eq_ignore_ascii_case(CompactionProgressEntry::reserved_table_name_for_inspection())
+        {
+            return Some(Self::InspectCompactionProgress);
+        }
         if name.eq_ignore_ascii_case(ManifestSstEntry::reserved_table_name_for_inspection()) {
             return Some(Self::InspectSstManifest);
         }
         if name.eq_ignore_ascii_case(StorageSstEntry::reserved_table_name_for_inspection()) {
             return Some(Self::InspectSstStorage);
         }
-        if name.eq_ignore_ascii_case(PuffinIndexMetaEntry::reserved_table_name_for_inspection()) {
+        if name.eq_ignore_ascii_case(IndexMetaEntry::reserved_table_name_for_inspection()) {
             return Some(Self::InspectSstIndexMeta);
         }
         if name.eq_ignore_ascii_case(RegionInfoEntry::reserved_table_name_for_inspection()) {
@@ -66,6 +83,8 @@ impl InternalTableKind {
     /// Return the `TableProvider` for the internal table.
     pub async fn table_provider(&self, server: &RegionServer) -> Result<Arc<dyn TableProvider>> {
         match self {
+            Self::InspectCompactionTasks => server.inspect_compaction_tasks_provider().await,
+            Self::InspectCompactionProgress => server.inspect_compaction_progress_provider().await,
             Self::InspectSstManifest => server.inspect_sst_manifest_provider().await,
             Self::InspectSstStorage => server.inspect_sst_storage_provider().await,
             Self::InspectSstIndexMeta => server.inspect_sst_index_meta_provider().await,
@@ -75,7 +94,35 @@ impl InternalTableKind {
 }
 
 impl RegionServer {
-    /// Expose SSTs listed in Manifest as an in-memory table for inspection.
+    /// Exposes current scheduler state through the shared lazy inspection provider.
+    pub async fn inspect_compaction_tasks_provider(&self) -> Result<Arc<dyn TableProvider>> {
+        let mito = {
+            let guard = self.inner.mito_engine.read().unwrap();
+            guard.as_ref().cloned().context(UnexpectedSnafu {
+                violated: "mito engine not available",
+            })?
+        };
+
+        Ok(Arc::new(InspectTable::new(Arc::new(
+            CompactionTasksSource::new(mito),
+        ))))
+    }
+
+    /// Exposes the layout progress of live regions through the shared lazy provider.
+    pub async fn inspect_compaction_progress_provider(&self) -> Result<Arc<dyn TableProvider>> {
+        let mito = {
+            let guard = self.inner.mito_engine.read().unwrap();
+            guard.as_ref().cloned().context(UnexpectedSnafu {
+                violated: "mito engine not available",
+            })?
+        };
+
+        Ok(Arc::new(InspectTable::new(Arc::new(
+            CompactionProgressSource::new(mito),
+        ))))
+    }
+
+    /// Exposes manifest SSTs through a lazy table with metadata predicate pruning.
     pub async fn inspect_sst_manifest_provider(&self) -> Result<Arc<dyn TableProvider>> {
         let mito = {
             let guard = self.inner.mito_engine.read().unwrap();
@@ -84,14 +131,9 @@ impl RegionServer {
             })?
         };
 
-        let entries = mito.all_ssts_from_manifest().await;
-        let schema = ManifestSstEntry::schema().arrow_schema().clone();
-        let batch = ManifestSstEntry::to_record_batch(&entries)
-            .map_err(DataFusionError::from)
-            .context(DataFusionSnafu)?;
-
-        let table = MemTable::try_new(schema, vec![vec![batch]]).context(DataFusionSnafu)?;
-        Ok(Arc::new(table))
+        Ok(Arc::new(InspectTable::new(Arc::new(
+            ManifestSstSource::new(mito),
+        ))))
     }
 
     /// Expose SSTs found in storage as an in-memory table for inspection.
@@ -126,8 +168,8 @@ impl RegionServer {
         };
 
         let entries = mito.all_index_metas().await;
-        let schema = PuffinIndexMetaEntry::schema().arrow_schema().clone();
-        let batch = PuffinIndexMetaEntry::to_record_batch(&entries)
+        let schema = IndexMetaEntry::schema().arrow_schema().clone();
+        let batch = IndexMetaEntry::to_record_batch(&entries)
             .map_err(DataFusionError::from)
             .context(DataFusionSnafu)?;
 
@@ -237,12 +279,23 @@ impl SchemaProvider for NameAwareSchemaProvider {
                 .map_err(|e| df_error::DataFusionError::External(Box::new(e)));
         }
 
-        // Fallback to region provider for any other table name.
+        // Only remote reads carry a routing decision. Local scans, including
+        // standalone hot standby reads, do not require a leader.
+        let replica_requirement =
+            if self.query_ctx.read_preference() == session::ReadPreference::Leader {
+                ReplicaRequirement::Leader
+            } else {
+                ReplicaRequirement::Any
+            };
         let provider = self
             .server
-            .table_provider(self.region_id, Some(self.query_ctx.clone()))
+            .table_provider(
+                self.region_id,
+                Some(self.query_ctx.clone()),
+                replica_requirement,
+            )
             .await
-            .map_err(|e| df_error::DataFusionError::External(Box::new(e)))?;
+            .map_err(|e| DataFusionError::External(Box::new(BoxedError::new(e))))?;
         Ok(Some(provider))
     }
 
@@ -296,7 +349,9 @@ impl NameAwareDataSourceInjectorBuilder {
         query_ctx: QueryContextRef,
     ) -> Result<NameAwareDataSourceInjector> {
         let region = if self.need_region_provider {
-            let provider = server.table_provider(region_id, Some(query_ctx)).await?;
+            let provider = server
+                .table_provider(region_id, Some(query_ctx), ReplicaRequirement::Any)
+                .await?;
             Some(provider_as_source(provider))
         } else {
             None
@@ -355,6 +410,9 @@ impl TreeNodeRewriter for NameAwareDataSourceInjector {
 
 #[cfg(test)]
 mod tests {
+    mod compaction;
+    mod manifest;
+
     use std::sync::Arc;
 
     use datafusion::catalog::MemTable as DfMemTable;

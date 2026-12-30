@@ -15,12 +15,16 @@
 //! Basic tests for mito engine.
 
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use api::v1::helper::row;
+use api::v1::region::StrictWindow;
+use api::v1::region::compact_request::Options;
 use api::v1::value::ValueData;
 use api::v1::{ArrowIpc, Rows, SemanticType};
+use async_trait::async_trait;
 use common_base::readable_size::ReadableSize;
 use common_error::ext::ErrorExt;
 use common_error::status_code::StatusCode;
@@ -28,6 +32,10 @@ use common_recordbatch::{DfRecordBatch, RecordBatches};
 use common_test_util::flight::encode_to_flight_data;
 use common_time::Timestamp;
 use common_wal::options::WAL_OPTIONS_KEY;
+use datafusion::datasource::empty::EmptyTable;
+use datafusion::logical_expr::LogicalPlan;
+use datafusion::prelude::SessionContext;
+use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datatypes::arrow::array::{
     ArrayRef, DictionaryArray, Float64Array, StringArray, TimestampMillisecondArray,
 };
@@ -41,19 +49,24 @@ use rstest::rstest;
 use rstest_reuse::{self, apply};
 use store_api::metadata::ColumnMetadata;
 use store_api::region_request::{
-    PathType, RegionBulkInsertsRequest, RegionCreateRequest, RegionFlushRequest, RegionOpenRequest,
-    RegionPutRequest, RegionRequirements,
+    PathType, RegionBulkInsertsRequest, RegionCompactRequest, RegionCreateRequest,
+    RegionDeleteRequest, RegionFlushRequest, RegionOpenRequest, RegionPutRequest,
+    RegionRequirements,
 };
 use store_api::storage::RegionId;
+use tokio::sync::Notify;
 
 use super::*;
+use crate::engine::listener::{CompactionListener, EventListener};
 use crate::region::version::VersionControlData;
 use crate::region_write_ctx::test_hooks::arm_bulk_install_barrier;
+use crate::test_util::sst_util::new_sparse_primary_key;
 use crate::test_util::{
     CreateRequestBuilder, LogStoreFactory, TestEnv, build_delete_rows_for_key, build_rows,
     build_rows_for_key, delete_rows, delete_rows_schema, flush_region, kafka_log_store_factory,
     multiple_log_store_factories, prepare_test_for_kafka_log_store, put_rows,
-    raft_engine_log_store_factory, reopen_region, rows_schema,
+    raft_engine_log_store_factory, reopen_region, rows_schema, sparse_metric_create_request,
+    sparse_metric_put,
 };
 
 #[tokio::test]
@@ -88,7 +101,7 @@ async fn test_engine_new_stop_with_format(flat_format: bool) {
         .await
         .unwrap_err();
     assert!(
-        matches!(err.status_code(), StatusCode::Internal),
+        matches!(err.status_code(), StatusCode::StorageUnavailable),
         "unexpected err: {err}"
     );
 }
@@ -141,6 +154,35 @@ async fn test_write_to_region_with_format(flat_format: bool) {
     put_rows(&engine, region_id, rows).await;
     let region = engine.get_region(region_id).unwrap();
     assert!(region.region_stats.written_bytes.load(Ordering::Relaxed) > 0);
+}
+
+#[tokio::test]
+async fn test_single_bulk_insert_counts_written_bytes() {
+    let mut env = TestEnv::with_prefix("bulk-written-bytes").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1, 1);
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Create(CreateRequestBuilder::new().build()),
+        )
+        .await
+        .unwrap();
+
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::BulkInserts(build_bulk_insert_request(region_id, 3)),
+        )
+        .await
+        .unwrap();
+    let region = engine.get_region(region_id).unwrap();
+    let decoded_bytes = region.version().memtables.decoded_bytes() as u64;
+    assert!(decoded_bytes > 0);
+    assert_eq!(
+        region.region_stats.written_bytes.load(Ordering::Relaxed),
+        decoded_bytes
+    );
 }
 
 #[apply(multiple_log_store_factories)]
@@ -753,6 +795,114 @@ async fn test_absent_and_invalid_columns_with_format(flat_format: bool) {
 }
 
 #[tokio::test]
+async fn test_sparse_put_rejects_null_time_index() {
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1, 1);
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Create(sparse_metric_create_request("flat")),
+        )
+        .await
+        .unwrap();
+    let metadata = engine.get_region(region_id).unwrap().metadata();
+    let key = new_sparse_primary_key(&["a"], &metadata, 10, 3);
+
+    // A put with a null time index, in the second column or swapped with the field.
+    let null_ts_put = |swap: bool| {
+        let RegionRequest::Put(mut put) = sparse_metric_put(key.clone(), 0, Some(1.0)) else {
+            unreachable!()
+        };
+        put.rows.rows[0].values[1].value_data = None;
+        if swap {
+            put.rows.schema.swap(1, 2);
+            put.rows.rows[0].values.swap(1, 2);
+        }
+        put
+    };
+    for (swap, reason) in [
+        (false, "column ts is not null but input has null"),
+        (true, "time index column ts in the second column"),
+    ] {
+        let err = engine
+            .handle_request(region_id, RegionRequest::Put(null_ts_put(swap)))
+            .await
+            .unwrap_err();
+        assert_eq!(StatusCode::InvalidArguments, err.status_code());
+        assert!(err.to_string().contains(reason), "{err}");
+    }
+
+    // A rejected put does not fail a valid one in the same worker batch.
+    let RegionRequest::Put(valid) = sparse_metric_put(key.clone(), 0, Some(1.0)) else {
+        unreachable!()
+    };
+    let mut responses = Arc::new(engine.clone())
+        .handle_batch_put_requests(vec![(region_id, null_ts_put(false)), (region_id, valid)]);
+    let (_, valid) = responses.pop().unwrap();
+    let (_, rejected) = responses.pop().unwrap();
+    assert_eq!(
+        StatusCode::InvalidArguments,
+        rejected.await.unwrap_err().status_code()
+    );
+    assert_eq!(1, valid.await.unwrap().affected_rows);
+
+    // A null field is still accepted.
+    engine
+        .handle_request(region_id, sparse_metric_put(key, 0, None))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn test_sparse_delete_rejects_invalid_time_index() {
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1, 1);
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Create(sparse_metric_create_request("flat")),
+        )
+        .await
+        .unwrap();
+    let metadata = engine.get_region(region_id).unwrap().metadata();
+    let key = new_sparse_primary_key(&["a"], &metadata, 10, 3);
+
+    // A delete carries the encoded primary key and the time index.
+    let RegionRequest::Put(put) = sparse_metric_put(key, 0, None) else {
+        unreachable!()
+    };
+    let mut rows = put.rows;
+    rows.schema.truncate(2);
+    rows.rows[0].values.truncate(2);
+
+    let mut null_ts = rows.clone();
+    null_ts.rows[0].values[1].value_data = None;
+    let mut misplaced_ts = rows;
+    misplaced_ts.schema.swap(0, 1);
+    misplaced_ts.rows[0].values.swap(0, 1);
+    for (rows, reason) in [
+        (null_ts, "column ts is not null but input has null"),
+        (misplaced_ts, "time index column ts in the second column"),
+    ] {
+        let err = engine
+            .handle_request(
+                region_id,
+                RegionRequest::Delete(RegionDeleteRequest {
+                    rows,
+                    hint: put.hint,
+                    partition_expr_version: None,
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(StatusCode::InvalidArguments, err.status_code());
+        assert!(err.to_string().contains(reason), "{err}");
+    }
+}
+
+#[tokio::test]
 async fn test_region_usage() {
     test_region_usage_with_format(false).await;
     test_region_usage_with_format(true).await;
@@ -814,6 +964,87 @@ async fn test_region_usage_with_format(flat_format: bool) {
     // region total usage
     // Some memtables may share items.
     assert!(region_stat.estimated_disk_size() > 3000);
+}
+
+#[tokio::test]
+async fn test_heartbeat_storage_stats_snapshot() {
+    let mut env = TestEnv::with_prefix("heartbeat-storage-stats-snapshot").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1, 1);
+    let request = CreateRequestBuilder::new().build();
+    let table_dir = request.table_dir.clone();
+    let rows = Rows {
+        schema: rows_schema(&request),
+        rows: build_rows_for_key("a", 0, 10, 0),
+    };
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    assert!(engine.refresh_region_storage_stats_while(|| true));
+    put_rows(&engine, region_id, rows).await;
+    assert_eq!(engine.heartbeat_statistic(region_id).unwrap().num_rows, 0);
+    assert!(engine.refresh_region_storage_stats_while(|| true));
+    let before_flush = engine.heartbeat_statistic(region_id).unwrap();
+    assert_eq!(before_flush.num_rows, 10);
+    assert!(before_flush.memtable_size > 0);
+
+    flush_region(&engine, region_id, None).await;
+    let fresh = engine.region_statistic(region_id).unwrap();
+    let cached = engine.heartbeat_statistic(region_id).unwrap();
+    assert!(fresh.sst_num > 0);
+    assert_eq!(cached.sst_num, 0);
+    assert_eq!(cached.num_rows, fresh.num_rows);
+    assert_eq!(cached.min_timestamp, fresh.min_timestamp);
+    assert_eq!(cached.max_timestamp, fresh.max_timestamp);
+    assert_eq!(cached.memtable_size, before_flush.memtable_size);
+    assert_eq!(cached.wal_size, before_flush.wal_size);
+    assert_eq!(cached.manifest, fresh.manifest);
+    assert!(engine.refresh_region_storage_stats_while(|| true));
+    assert_eq!(
+        engine.heartbeat_statistic(region_id).unwrap().sst_num,
+        fresh.sst_num
+    );
+
+    // A late refresh of the closed instance must not replace the reopened region's sample.
+    let old_region = engine.find_region(region_id).unwrap();
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: rows_schema(&CreateRequestBuilder::new().build()),
+            rows: build_rows_for_key("b", 20, 30, 0),
+        },
+    )
+    .await;
+    // Keep the second batch in the WAL. Opening must seed the first report after replay.
+    let before_close = engine.region_statistic(region_id).unwrap();
+    assert_eq!(before_close.num_rows, fresh.num_rows + 10);
+    reopen_region(&engine, region_id, table_dir, true, HashMap::new()).await;
+    let recovered = engine.heartbeat_statistic(region_id).unwrap();
+    let live = engine.region_statistic(region_id).unwrap();
+    assert!(live.memtable_size > 0);
+    assert_eq!(recovered.memtable_size, live.memtable_size);
+    assert_eq!(recovered.sst_size, fresh.sst_size);
+    assert_eq!(recovered.num_rows, before_close.num_rows);
+    assert_eq!(recovered.min_timestamp, before_close.min_timestamp);
+    assert_eq!(recovered.max_timestamp, before_close.max_timestamp);
+
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: rows_schema(&CreateRequestBuilder::new().build()),
+            rows: build_rows_for_key("c", 30, 40, 0),
+        },
+    )
+    .await;
+    assert!(engine.refresh_region_storage_stats_while(|| true));
+    crate::region::MitoRegion::refresh_storage_stats(&Arc::downgrade(&old_region));
+    assert_eq!(
+        engine.heartbeat_statistic(region_id).unwrap().num_rows,
+        recovered.num_rows + 10
+    );
 }
 
 #[tokio::test]
@@ -1096,37 +1327,11 @@ async fn test_cache_null_primary_key_with_format(flat_format: bool) {
     assert_eq!(expected, batches.pretty_print().unwrap());
 }
 
+#[rstest]
+#[case(false)]
+#[case(true)]
 #[tokio::test]
-async fn test_list_ssts() {
-    test_list_ssts_with_format(false, r#"
-ManifestSstEntry { table_dir: "test/", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_version: 0, level: 0, file_path: "test/11_0000000001/<file_id>.parquet", file_size: 2951, max_row_group_uncompressed_size: 0, index_file_path: Some("test/11_0000000001/index/<file_id>.puffin"), index_file_size: Some(250), num_rows: 10, num_row_groups: 1, num_series: Some(1), min_ts: 0::Millisecond, max_ts: 9000::Millisecond, sequence: Some(10), partition_expr: None, origin_region_id: 47244640257(11, 1), node_id: None, visible: true, primary_key_min: Some(b"\x01\x01x\0\0\0\0\0\0\0\x01"), primary_key_max: Some(b"\x01\x01x\0\0\0\0\0\0\0\x01") }
-ManifestSstEntry { table_dir: "test/", region_id: 47244640258(11, 2), table_id: 11, region_number: 2, region_group: 0, region_sequence: 2, file_id: "<file_id>", index_version: 0, level: 0, file_path: "test/11_0000000002/<file_id>.parquet", file_size: 2951, max_row_group_uncompressed_size: 0, index_file_path: Some("test/11_0000000002/index/<file_id>.puffin"), index_file_size: Some(250), num_rows: 10, num_row_groups: 1, num_series: Some(1), min_ts: 0::Millisecond, max_ts: 9000::Millisecond, sequence: Some(10), partition_expr: None, origin_region_id: 47244640258(11, 2), node_id: None, visible: true, primary_key_min: Some(b"\x01\x01x\0\0\0\0\0\0\0\x01"), primary_key_max: Some(b"\x01\x01x\0\0\0\0\0\0\0\x01") }
-ManifestSstEntry { table_dir: "test/", region_id: 94489280554(22, 42), table_id: 22, region_number: 42, region_group: 0, region_sequence: 42, file_id: "<file_id>", index_version: 0, level: 0, file_path: "test/22_0000000042/<file_id>.parquet", file_size: 2951, max_row_group_uncompressed_size: 0, index_file_path: Some("test/22_0000000042/index/<file_id>.puffin"), index_file_size: Some(250), num_rows: 10, num_row_groups: 1, num_series: Some(1), min_ts: 0::Millisecond, max_ts: 9000::Millisecond, sequence: Some(10), partition_expr: None, origin_region_id: 94489280554(22, 42), node_id: None, visible: true, primary_key_min: Some(b"\x01\x01x\0\0\0\0\0\0\0\x01"), primary_key_max: Some(b"\x01\x01x\0\0\0\0\0\0\0\x01") }"# ,
-r#"
-StorageSstEntry { file_path: "test/11_0000000001/<file_id>.parquet", file_size: None, last_modified_ms: None, node_id: None }
-StorageSstEntry { file_path: "test/11_0000000001/index/<file_id>.puffin", file_size: None, last_modified_ms: None, node_id: None }
-StorageSstEntry { file_path: "test/11_0000000002/<file_id>.parquet", file_size: None, last_modified_ms: None, node_id: None }
-StorageSstEntry { file_path: "test/11_0000000002/index/<file_id>.puffin", file_size: None, last_modified_ms: None, node_id: None }
-StorageSstEntry { file_path: "test/22_0000000042/<file_id>.parquet", file_size: None, last_modified_ms: None, node_id: None }
-StorageSstEntry { file_path: "test/22_0000000042/index/<file_id>.puffin", file_size: None, last_modified_ms: None, node_id: None }"#).await;
-    test_list_ssts_with_format(true, r#"
-ManifestSstEntry { table_dir: "test/", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_version: 0, level: 0, file_path: "test/11_0000000001/<file_id>.parquet", file_size: 3365, max_row_group_uncompressed_size: 0, index_file_path: Some("test/11_0000000001/index/<file_id>.puffin"), index_file_size: Some(250), num_rows: 10, num_row_groups: 1, num_series: Some(1), min_ts: 0::Millisecond, max_ts: 9000::Millisecond, sequence: Some(10), partition_expr: None, origin_region_id: 47244640257(11, 1), node_id: None, visible: true, primary_key_min: Some(b"\x01\x01x\0\0\0\0\0\0\0\x01"), primary_key_max: Some(b"\x01\x01x\0\0\0\0\0\0\0\x01") }
-ManifestSstEntry { table_dir: "test/", region_id: 47244640258(11, 2), table_id: 11, region_number: 2, region_group: 0, region_sequence: 2, file_id: "<file_id>", index_version: 0, level: 0, file_path: "test/11_0000000002/<file_id>.parquet", file_size: 3365, max_row_group_uncompressed_size: 0, index_file_path: Some("test/11_0000000002/index/<file_id>.puffin"), index_file_size: Some(250), num_rows: 10, num_row_groups: 1, num_series: Some(1), min_ts: 0::Millisecond, max_ts: 9000::Millisecond, sequence: Some(10), partition_expr: None, origin_region_id: 47244640258(11, 2), node_id: None, visible: true, primary_key_min: Some(b"\x01\x01x\0\0\0\0\0\0\0\x01"), primary_key_max: Some(b"\x01\x01x\0\0\0\0\0\0\0\x01") }
-ManifestSstEntry { table_dir: "test/", region_id: 94489280554(22, 42), table_id: 22, region_number: 42, region_group: 0, region_sequence: 42, file_id: "<file_id>", index_version: 0, level: 0, file_path: "test/22_0000000042/<file_id>.parquet", file_size: 3365, max_row_group_uncompressed_size: 0, index_file_path: Some("test/22_0000000042/index/<file_id>.puffin"), index_file_size: Some(250), num_rows: 10, num_row_groups: 1, num_series: Some(1), min_ts: 0::Millisecond, max_ts: 9000::Millisecond, sequence: Some(10), partition_expr: None, origin_region_id: 94489280554(22, 42), node_id: None, visible: true, primary_key_min: Some(b"\x01\x01x\0\0\0\0\0\0\0\x01"), primary_key_max: Some(b"\x01\x01x\0\0\0\0\0\0\0\x01") }"#,
-r#"
-StorageSstEntry { file_path: "test/11_0000000001/<file_id>.parquet", file_size: None, last_modified_ms: None, node_id: None }
-StorageSstEntry { file_path: "test/11_0000000001/index/<file_id>.puffin", file_size: None, last_modified_ms: None, node_id: None }
-StorageSstEntry { file_path: "test/11_0000000002/<file_id>.parquet", file_size: None, last_modified_ms: None, node_id: None }
-StorageSstEntry { file_path: "test/11_0000000002/index/<file_id>.puffin", file_size: None, last_modified_ms: None, node_id: None }
-StorageSstEntry { file_path: "test/22_0000000042/<file_id>.parquet", file_size: None, last_modified_ms: None, node_id: None }
-StorageSstEntry { file_path: "test/22_0000000042/index/<file_id>.puffin", file_size: None, last_modified_ms: None, node_id: None }"#).await;
-}
-
-async fn test_list_ssts_with_format(
-    flat_format: bool,
-    expected_manifest_ssts: &str,
-    expected_storage_ssts: &str,
-) {
+async fn test_list_ssts(#[case] flat_format: bool) {
     let mut env = TestEnv::new().await;
     let engine = env
         .create_engine(MitoConfig {
@@ -1173,24 +1378,33 @@ async fn test_list_ssts_with_format(
     }
 
     // list from manifest
-    let debug_format = engine
-        .all_ssts_from_manifest()
-        .await
-        .into_iter()
-        .map(|mut e| {
-            e.file_path = e.file_path.replace(&e.file_id, "<file_id>");
-            e.index_file_path = e
-                .index_file_path
-                .map(|p| p.replace(&e.file_id, "<file_id>"));
-            e.file_id = "<file_id>".to_string();
-            e.index_version = 0;
-            e.max_row_group_uncompressed_size = 0;
-            format!("\n{:?}", e)
-        })
-        .sorted()
-        .collect::<Vec<_>>()
-        .join("");
-    assert_eq!(debug_format, expected_manifest_ssts, "{}", debug_format);
+    let store = env.get_object_store().unwrap();
+    let mut manifest_ssts = Vec::new();
+    for mut entry in engine.all_ssts_from_manifest().await {
+        let actual = store.stat(&entry.file_path).await.unwrap();
+        assert_eq!(
+            entry.file_size,
+            actual.content_length(),
+            "{}",
+            entry.file_path
+        );
+
+        entry.file_path = entry.file_path.replace(&entry.file_id, "<file_id>");
+        entry.index_file_path = entry
+            .index_file_path
+            .map(|p| p.replace(&entry.file_id, "<file_id>"));
+        entry.file_id = "<file_id>".to_string();
+        entry.file_size = 0;
+        entry.index_version = 0;
+        entry.max_row_group_uncompressed_size = 0;
+        manifest_ssts.push(format!("\n{entry:?}"));
+    }
+    manifest_ssts.sort_unstable();
+    let expected_manifest_ssts = r#"
+ManifestSstEntry { table_dir: "test/", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_version: 0, level: 0, file_path: "test/11_0000000001/<file_id>.parquet", file_size: 0, max_row_group_uncompressed_size: 0, index_file_path: Some("test/11_0000000001/index/<file_id>.puffin"), index_file_size: Some(250), num_rows: 10, num_row_groups: 1, num_series: Some(1), min_ts: 0::Millisecond, max_ts: 9000::Millisecond, sequence: Some(10), partition_expr: None, origin_region_id: 47244640257(11, 1), node_id: None, visible: true, primary_key_min: Some(b"\x01\x01x\0\0\0\0\0\0\0\x01"), primary_key_max: Some(b"\x01\x01x\0\0\0\0\0\0\0\x01"), file_format: "parquet", num_parts: 1 }
+ManifestSstEntry { table_dir: "test/", region_id: 47244640258(11, 2), table_id: 11, region_number: 2, region_group: 0, region_sequence: 2, file_id: "<file_id>", index_version: 0, level: 0, file_path: "test/11_0000000002/<file_id>.parquet", file_size: 0, max_row_group_uncompressed_size: 0, index_file_path: Some("test/11_0000000002/index/<file_id>.puffin"), index_file_size: Some(250), num_rows: 10, num_row_groups: 1, num_series: Some(1), min_ts: 0::Millisecond, max_ts: 9000::Millisecond, sequence: Some(10), partition_expr: None, origin_region_id: 47244640258(11, 2), node_id: None, visible: true, primary_key_min: Some(b"\x01\x01x\0\0\0\0\0\0\0\x01"), primary_key_max: Some(b"\x01\x01x\0\0\0\0\0\0\0\x01"), file_format: "parquet", num_parts: 1 }
+ManifestSstEntry { table_dir: "test/", region_id: 94489280554(22, 42), table_id: 22, region_number: 42, region_group: 0, region_sequence: 42, file_id: "<file_id>", index_version: 0, level: 0, file_path: "test/22_0000000042/<file_id>.parquet", file_size: 0, max_row_group_uncompressed_size: 0, index_file_path: Some("test/22_0000000042/index/<file_id>.puffin"), index_file_size: Some(250), num_rows: 10, num_row_groups: 1, num_series: Some(1), min_ts: 0::Millisecond, max_ts: 9000::Millisecond, sequence: Some(10), partition_expr: None, origin_region_id: 94489280554(22, 42), node_id: None, visible: true, primary_key_min: Some(b"\x01\x01x\0\0\0\0\0\0\0\x01"), primary_key_max: Some(b"\x01\x01x\0\0\0\0\0\0\0\x01"), file_format: "parquet", num_parts: 1 }"#;
+    assert_eq!(manifest_ssts.concat(), expected_manifest_ssts);
 
     // list from storage
     let storage_entries = engine
@@ -1210,7 +1424,14 @@ async fn test_list_ssts_with_format(
         .sorted()
         .collect::<Vec<_>>()
         .join("");
-    assert_eq!(debug_format, expected_storage_ssts, "{}", debug_format);
+    let expected_storage_ssts = r#"
+StorageSstEntry { file_path: "test/11_0000000001/<file_id>.parquet", file_size: None, last_modified_ms: None, node_id: None }
+StorageSstEntry { file_path: "test/11_0000000001/index/<file_id>.puffin", file_size: None, last_modified_ms: None, node_id: None }
+StorageSstEntry { file_path: "test/11_0000000002/<file_id>.parquet", file_size: None, last_modified_ms: None, node_id: None }
+StorageSstEntry { file_path: "test/11_0000000002/index/<file_id>.puffin", file_size: None, last_modified_ms: None, node_id: None }
+StorageSstEntry { file_path: "test/22_0000000042/<file_id>.parquet", file_size: None, last_modified_ms: None, node_id: None }
+StorageSstEntry { file_path: "test/22_0000000042/index/<file_id>.puffin", file_size: None, last_modified_ms: None, node_id: None }"#;
+    assert_eq!(debug_format, expected_storage_ssts);
 }
 
 #[tokio::test]
@@ -1268,17 +1489,17 @@ async fn test_all_region_infos() {
 #[tokio::test]
 async fn test_all_index_metas_list_all_types() {
     test_all_index_metas_list_all_types_with_format(false, r#"
-PuffinIndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(6000), index_type: "bloom_filter", target_type: "column", target_key: "1", target_json: "{\"column\":1}", blob_size: 751, meta_json: Some("{\"bloom\":{\"bloom_filter_size\":640,\"row_count\":20,\"rows_per_segment\":2,\"segment_count\":10}}"), node_id: None }
-PuffinIndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(6000), index_type: "fulltext_bloom", target_type: "column", target_key: "4", target_json: "{\"column\":4}", blob_size: 89, meta_json: Some("{\"bloom\":{\"bloom_filter_size\":64,\"row_count\":20,\"rows_per_segment\":4,\"segment_count\":5},\"fulltext\":{\"analyzer\":\"English\",\"bloom_version\":2,\"case_sensitive\":false}}"), node_id: None }
-PuffinIndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(6000), index_type: "fulltext_tantivy", target_type: "column", target_key: "5", target_json: "{\"column\":5}", blob_size: 1000, meta_json: Some("{\"fulltext\":{\"analyzer\":\"Chinese\",\"case_sensitive\":true}}"), node_id: None }
-PuffinIndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(6000), index_type: "inverted", target_type: "column", target_key: "1", target_json: "{\"column\":1}", blob_size: 518, meta_json: Some("{\"inverted\":{\"base_offset\":0,\"bitmap_type\":\"Roaring\",\"fst_size\":150,\"inverted_index_size\":518,\"null_bitmap_size\":8,\"relative_fst_offset\":368,\"relative_null_bitmap_offset\":0,\"segment_row_count\":1024,\"total_row_count\":20}}"), node_id: None }
-PuffinIndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(6000), index_type: "inverted", target_type: "column", target_key: "2", target_json: "{\"column\":2}", blob_size: 515, meta_json: Some("{\"inverted\":{\"base_offset\":0,\"bitmap_type\":\"Roaring\",\"fst_size\":147,\"inverted_index_size\":515,\"null_bitmap_size\":8,\"relative_fst_offset\":368,\"relative_null_bitmap_offset\":0,\"segment_row_count\":1024,\"total_row_count\":20}}"), node_id: None }"#).await;
+IndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(2000), index_type: "bloom_filter", target_type: "column", target_key: "1", target_json: "{\"column\":1}", blob_size: Some(751), meta_json: Some("{\"bloom\":{\"bloom_filter_size\":640,\"row_count\":20,\"rows_per_segment\":2,\"segment_count\":10}}"), node_id: None, min_ts: 0::Millisecond, max_ts: 19000::Millisecond, num_parts: 1, num_series: None }
+IndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(2000), index_type: "fulltext_bloom", target_type: "column", target_key: "4", target_json: "{\"column\":4}", blob_size: Some(89), meta_json: Some("{\"bloom\":{\"bloom_filter_size\":64,\"row_count\":20,\"rows_per_segment\":4,\"segment_count\":5},\"fulltext\":{\"analyzer\":\"English\",\"bloom_version\":2,\"case_sensitive\":false}}"), node_id: None, min_ts: 0::Millisecond, max_ts: 19000::Millisecond, num_parts: 1, num_series: None }
+IndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(2000), index_type: "fulltext_inverted", target_type: "column", target_key: "5", target_json: "{\"column\":5}", blob_size: Some(120), meta_json: Some("{\"fulltext\":{\"analyzer\":\"Chinese\",\"case_sensitive\":true}}"), node_id: None, min_ts: 0::Millisecond, max_ts: 19000::Millisecond, num_parts: 1, num_series: None }
+IndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(2000), index_type: "inverted", target_type: "column", target_key: "1", target_json: "{\"column\":1}", blob_size: Some(518), meta_json: Some("{\"inverted\":{\"base_offset\":0,\"bitmap_type\":\"Roaring\",\"fst_size\":150,\"inverted_index_size\":518,\"null_bitmap_size\":8,\"relative_fst_offset\":368,\"relative_null_bitmap_offset\":0,\"segment_row_count\":1024,\"total_row_count\":20}}"), node_id: None, min_ts: 0::Millisecond, max_ts: 19000::Millisecond, num_parts: 1, num_series: None }
+IndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(2000), index_type: "inverted", target_type: "column", target_key: "2", target_json: "{\"column\":2}", blob_size: Some(515), meta_json: Some("{\"inverted\":{\"base_offset\":0,\"bitmap_type\":\"Roaring\",\"fst_size\":147,\"inverted_index_size\":515,\"null_bitmap_size\":8,\"relative_fst_offset\":368,\"relative_null_bitmap_offset\":0,\"segment_row_count\":1024,\"total_row_count\":20}}"), node_id: None, min_ts: 0::Millisecond, max_ts: 19000::Millisecond, num_parts: 1, num_series: None }"#).await;
     test_all_index_metas_list_all_types_with_format(true, r#"
-PuffinIndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(6000), index_type: "bloom_filter", target_type: "column", target_key: "1", target_json: "{\"column\":1}", blob_size: 751, meta_json: Some("{\"bloom\":{\"bloom_filter_size\":640,\"row_count\":20,\"rows_per_segment\":2,\"segment_count\":10}}"), node_id: None }
-PuffinIndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(6000), index_type: "fulltext_bloom", target_type: "column", target_key: "4", target_json: "{\"column\":4}", blob_size: 89, meta_json: Some("{\"bloom\":{\"bloom_filter_size\":64,\"row_count\":20,\"rows_per_segment\":4,\"segment_count\":5},\"fulltext\":{\"analyzer\":\"English\",\"bloom_version\":2,\"case_sensitive\":false}}"), node_id: None }
-PuffinIndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(6000), index_type: "fulltext_tantivy", target_type: "column", target_key: "5", target_json: "{\"column\":5}", blob_size: 1000, meta_json: Some("{\"fulltext\":{\"analyzer\":\"Chinese\",\"case_sensitive\":true}}"), node_id: None }
-PuffinIndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(6000), index_type: "inverted", target_type: "column", target_key: "1", target_json: "{\"column\":1}", blob_size: 518, meta_json: Some("{\"inverted\":{\"base_offset\":0,\"bitmap_type\":\"Roaring\",\"fst_size\":150,\"inverted_index_size\":518,\"null_bitmap_size\":8,\"relative_fst_offset\":368,\"relative_null_bitmap_offset\":0,\"segment_row_count\":1024,\"total_row_count\":20}}"), node_id: None }
-PuffinIndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(6000), index_type: "inverted", target_type: "column", target_key: "2", target_json: "{\"column\":2}", blob_size: 515, meta_json: Some("{\"inverted\":{\"base_offset\":0,\"bitmap_type\":\"Roaring\",\"fst_size\":147,\"inverted_index_size\":515,\"null_bitmap_size\":8,\"relative_fst_offset\":368,\"relative_null_bitmap_offset\":0,\"segment_row_count\":1024,\"total_row_count\":20}}"), node_id: None }"#).await;
+IndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(2000), index_type: "bloom_filter", target_type: "column", target_key: "1", target_json: "{\"column\":1}", blob_size: Some(751), meta_json: Some("{\"bloom\":{\"bloom_filter_size\":640,\"row_count\":20,\"rows_per_segment\":2,\"segment_count\":10}}"), node_id: None, min_ts: 0::Millisecond, max_ts: 19000::Millisecond, num_parts: 1, num_series: None }
+IndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(2000), index_type: "fulltext_bloom", target_type: "column", target_key: "4", target_json: "{\"column\":4}", blob_size: Some(89), meta_json: Some("{\"bloom\":{\"bloom_filter_size\":64,\"row_count\":20,\"rows_per_segment\":4,\"segment_count\":5},\"fulltext\":{\"analyzer\":\"English\",\"bloom_version\":2,\"case_sensitive\":false}}"), node_id: None, min_ts: 0::Millisecond, max_ts: 19000::Millisecond, num_parts: 1, num_series: None }
+IndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(2000), index_type: "fulltext_inverted", target_type: "column", target_key: "5", target_json: "{\"column\":5}", blob_size: Some(120), meta_json: Some("{\"fulltext\":{\"analyzer\":\"Chinese\",\"case_sensitive\":true}}"), node_id: None, min_ts: 0::Millisecond, max_ts: 19000::Millisecond, num_parts: 1, num_series: None }
+IndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(2000), index_type: "inverted", target_type: "column", target_key: "1", target_json: "{\"column\":1}", blob_size: Some(518), meta_json: Some("{\"inverted\":{\"base_offset\":0,\"bitmap_type\":\"Roaring\",\"fst_size\":150,\"inverted_index_size\":518,\"null_bitmap_size\":8,\"relative_fst_offset\":368,\"relative_null_bitmap_offset\":0,\"segment_row_count\":1024,\"total_row_count\":20}}"), node_id: None, min_ts: 0::Millisecond, max_ts: 19000::Millisecond, num_parts: 1, num_series: None }
+IndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(2000), index_type: "inverted", target_type: "column", target_key: "2", target_json: "{\"column\":2}", blob_size: Some(515), meta_json: Some("{\"inverted\":{\"base_offset\":0,\"bitmap_type\":\"Roaring\",\"fst_size\":147,\"inverted_index_size\":515,\"null_bitmap_size\":8,\"relative_fst_offset\":368,\"relative_null_bitmap_offset\":0,\"segment_row_count\":1024,\"total_row_count\":20}}"), node_id: None, min_ts: 0::Millisecond, max_ts: 19000::Millisecond, num_parts: 1, num_series: None }"#).await;
 }
 
 async fn test_all_index_metas_list_all_types_with_format(flat_format: bool, expect_format: &str) {
@@ -1427,9 +1648,6 @@ async fn test_all_index_metas_list_all_types_with_format(flat_format: bool, expe
         entry.index_file_path = entry.index_file_path.replace(&entry.file_id, "<file_id>");
         entry.file_id = "<file_id>".to_string();
         entry.index_file_size = entry.index_file_size.map(bucket_size);
-        if entry.index_type == "fulltext_tantivy" {
-            entry.blob_size = bucket_size(entry.blob_size);
-        }
         if let Some(meta_json) = entry.meta_json.as_mut()
             && let Ok(mut value) = serde_json::from_str::<serde_json::Value>(meta_json)
         {
@@ -2046,4 +2264,1074 @@ async fn test_bulk_insert_encode_failure_keeps_worker_batch() {
     assert_eq!(2, other_region.await.unwrap().unwrap());
     assert_eq!(3, scan_num_rows(&engine, region_id).await);
     assert_eq!(2, scan_num_rows(&engine, other_region_id).await);
+}
+
+#[tokio::test]
+async fn test_manifest_scan_region_filter() {
+    use datafusion_expr::{col, lit};
+    use futures::StreamExt;
+
+    let regions = 3;
+    let files_per_region = 64;
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    for number in 0..regions {
+        add_manifest_scan_region(&engine, RegionId::new(11, number), files_per_region).await;
+    }
+
+    let target = RegionId::new(11, 1);
+    let batch_size = 17;
+    let mut reference = None;
+    for pushed in [false, true] {
+        let filters = if pushed {
+            vec![col("region_id").eq(lit(target.as_u64()))]
+        } else {
+            vec![]
+        };
+        let mut stream = engine.scan_ssts_from_manifest(&filters, batch_size);
+        let mut examined_entries = 0;
+        let mut selected = Vec::new();
+        while let Some(batch) = stream.next().await {
+            assert!(batch.len() <= batch_size);
+            examined_entries += batch.len();
+            selected.extend(batch.into_iter().filter(|entry| entry.region_id == target));
+        }
+        assert_eq!(selected.len(), files_per_region);
+        assert_eq!(
+            examined_entries,
+            if pushed {
+                files_per_region
+            } else {
+                regions as usize * files_per_region
+            }
+        );
+        selected.sort_unstable_by(|a, b| a.file_id.cmp(&b.file_id));
+        if let Some(reference) = &reference {
+            assert_eq!(&selected, reference);
+        } else {
+            reference = Some(selected);
+        }
+    }
+    // Region pruning must happen before acquiring a manifest snapshot. Holding
+    // another region's write lock would deadlock an unpruned enumeration.
+    let unrelated = engine.get_region(RegionId::new(11, 0)).unwrap();
+    let guard = unrelated.manifest_ctx.manifest_manager.write().await;
+    // Node and directory predicates also reject candidates before opening any
+    // manifest; otherwise the locked region would block these empty scans.
+    for predicate in [
+        col("node_id").is_not_null(),
+        col("table_dir").eq(lit("missing/")),
+    ] {
+        let batches = tokio::time::timeout(
+            Duration::from_secs(5),
+            engine
+                .scan_ssts_from_manifest(&[predicate], batch_size)
+                .collect::<Vec<_>>(),
+        )
+        .await
+        .expect("pruned scan must not acquire a manifest lock");
+        assert!(batches.is_empty());
+    }
+    let filtered =
+        engine.scan_ssts_from_manifest(&[col("region_id").eq(lit(target.as_u64()))], batch_size);
+    let batches = tokio::time::timeout(Duration::from_secs(5), filtered.collect::<Vec<_>>())
+        .await
+        .expect("filtered scan must not acquire an unrelated manifest lock");
+    assert_eq!(
+        batches.iter().map(Vec::len).sum::<usize>(),
+        files_per_region
+    );
+    drop(guard);
+
+    let schema = store_api::sst_entry::ManifestSstEntry::schema();
+    let projection = ["file_id", "min_ts"]
+        .map(|name| {
+            schema
+                .column_schemas()
+                .iter()
+                .position(|c| c.name == name)
+                .unwrap()
+        })
+        .to_vec();
+    let mut projected = engine.scan_ssts_from_manifest_projected(
+        &[col("region_id").eq(lit(target.as_u64()))],
+        batch_size,
+        Some(&projection),
+    );
+    let mut projected_entries = Vec::new();
+    while let Some(batch) = projected.next().await {
+        assert!(
+            batch
+                .iter()
+                .all(|entry| entry.table_dir.is_empty() && entry.file_path.is_empty())
+        );
+        projected_entries.extend(batch);
+    }
+    projected_entries.sort_unstable_by(|a, b| a.file_id.cmp(&b.file_id));
+    let builder = store_api::sst_entry::ManifestSstBatchBuilder::new(Arc::new(
+        store_api::sst_entry::ManifestSstEntry::schema()
+            .arrow_schema()
+            .project(&projection)
+            .unwrap(),
+    ));
+    let expected = builder.build(&reference.unwrap()).unwrap();
+    let actual = builder.build(&projected_entries).unwrap();
+    assert_eq!(actual, expected);
+    assert!(
+        engine
+            .scan_ssts_from_manifest(&[col("region_id").eq(lit(0u64))], batch_size)
+            .next()
+            .await
+            .is_none()
+    );
+}
+
+/// Installs synthetic immutable file metadata without creating physical SSTs.
+async fn add_manifest_scan_region(
+    engine: &MitoEngine,
+    region_id: RegionId,
+    files_per_region: usize,
+) {
+    use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList};
+    use crate::sst::file::FileMeta;
+    use store_api::storage::FileId;
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Create(CreateRequestBuilder::new().build()),
+        )
+        .await
+        .unwrap();
+    let region = engine.get_region(region_id).unwrap();
+    let edit = RegionEdit {
+        files_to_add: (0..files_per_region)
+            .map(|index| FileMeta {
+                region_id,
+                file_id: FileId::from_bytes(
+                    (((region_id.region_number() as u128) << 64) | index as u128).to_be_bytes(),
+                ),
+                time_range: (
+                    Timestamp::new_millisecond(index as i64),
+                    Timestamp::new_millisecond(index as i64 + 1),
+                ),
+                file_size: 1024 + index as u64,
+                ..Default::default()
+            })
+            .map(Into::into)
+            .collect(),
+        files_to_remove: vec![],
+        timestamp_ms: None,
+        compaction_time_window: None,
+        flushed_entry_id: None,
+        flushed_sequence: None,
+        committed_sequence: None,
+        ..Default::default()
+    };
+    region
+        .manifest_ctx
+        .manifest_manager
+        .write()
+        .await
+        .update(
+            RegionMetaActionList::new(vec![RegionMetaAction::Edit(edit)]),
+            false,
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn test_manifest_scan_table_filter() {
+    use datafusion_expr::{col, lit};
+    use futures::StreamExt;
+    use store_api::sst_entry::ManifestSstEntry;
+
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let target_regions = [RegionId::new(11, 0), RegionId::new(11, 1)];
+    let unrelated_id = RegionId::new(12, 0);
+    for region_id in target_regions.into_iter().chain([unrelated_id]) {
+        add_manifest_scan_region(&engine, region_id, 3).await;
+    }
+    let mut expected = engine.all_ssts_from_manifest().await;
+    expected.retain(|entry| entry.table_id == 11);
+    expected.sort_unstable_by_key(|entry| (entry.region_id, entry.file_id.clone()));
+    assert_eq!(expected.len(), 6);
+
+    // A table predicate must exclude other tables before locking their manifests,
+    // while keeping every region of the selected table (including the same number).
+    let unrelated = engine.get_region(unrelated_id).unwrap();
+    let guard = unrelated.manifest_ctx.manifest_manager.write().await;
+    let batches = tokio::time::timeout(
+        Duration::from_secs(5),
+        engine
+            .scan_ssts_from_manifest(&[col("table_id").eq(lit(11u32))], 2)
+            .collect::<Vec<_>>(),
+    )
+    .await
+    .expect("table filtering must not acquire another table's manifest lock");
+    assert!(batches.iter().all(|batch| batch.len() <= 2));
+    let mut actual = batches.into_iter().flatten().collect::<Vec<_>>();
+    actual.sort_unstable_by_key(|entry| (entry.region_id, entry.file_id.clone()));
+    assert_eq!(actual, expected);
+
+    let schema = ManifestSstEntry::schema();
+    let projection = ["region_id", "file_id"]
+        .map(|name| {
+            schema
+                .column_schemas()
+                .iter()
+                .position(|column| column.name == name)
+                .unwrap()
+        })
+        .to_vec();
+    let batches = tokio::time::timeout(
+        Duration::from_secs(5),
+        engine
+            .scan_ssts_from_manifest_projected(
+                &[col("table_id").eq(lit(11u32))],
+                2,
+                Some(&projection),
+            )
+            .collect::<Vec<_>>(),
+    )
+    .await
+    .expect("hidden table predicate must prune unrelated manifests");
+    let mut actual = batches.into_iter().flatten().collect::<Vec<_>>();
+    actual.sort_unstable_by_key(|entry| (entry.region_id, entry.file_id.clone()));
+    let builder = store_api::sst_entry::ManifestSstBatchBuilder::new(Arc::new(
+        ManifestSstEntry::schema()
+            .arrow_schema()
+            .project(&projection)
+            .unwrap(),
+    ));
+    assert_eq!(
+        builder.build(&actual).unwrap(),
+        builder.build(&expected).unwrap()
+    );
+    drop(guard);
+}
+
+#[tokio::test]
+async fn test_region_query_load_metrics_lifecycle() {
+    use prometheus::core::Collector;
+    use store_api::metrics::{REGION_LABEL, REGION_QUERY_CPU_TIME, REGION_QUERY_SCANNED_BYTES};
+    use store_api::region_request::{RegionCloseRequest, RegionDropRequest};
+
+    let mut env = TestEnv::with_prefix("query-load-metrics").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(u32::MAX, 71);
+    let other_id = RegionId::new(u32::MAX, 72);
+    let request = CreateRequestBuilder::new().build();
+    let record_load = |id: RegionId| {
+        // MergeScan exports the Display form of the physical region ID.
+        let label = id.to_string();
+        for counter in [&*REGION_QUERY_CPU_TIME, &*REGION_QUERY_SCANNED_BYTES] {
+            counter.with_label_values(&[&label]).inc();
+        }
+    };
+    let assert_present = |id: RegionId, expected: bool| {
+        let label = id.to_string();
+        for counter in [&*REGION_QUERY_CPU_TIME, &*REGION_QUERY_SCANNED_BYTES] {
+            // Looking up a counter by label would recreate a removed series.
+            let present = counter.collect().iter().any(|family| {
+                family.get_metric().iter().any(|metric| {
+                    metric
+                        .get_label()
+                        .iter()
+                        .any(|pair| pair.name() == REGION_LABEL && pair.value() == label)
+                })
+            });
+            assert_eq!(present, expected, "{label}");
+        }
+    };
+    for id in [region_id, other_id] {
+        engine
+            .handle_request(id, RegionRequest::Create(request.clone()))
+            .await
+            .unwrap();
+        record_load(id);
+        assert_present(id, true);
+    }
+
+    let old_region = engine.get_region(region_id).unwrap();
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Close(RegionCloseRequest::default()),
+        )
+        .await
+        .unwrap();
+    assert_present(region_id, false);
+    assert_present(other_id, true);
+
+    reopen_region(&engine, region_id, request.table_dir, true, HashMap::new()).await;
+    record_load(region_id);
+    drop(old_region);
+    assert_present(region_id, true);
+
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Drop(RegionDropRequest {
+                fast_path: false,
+                force: false,
+                partial_drop: false,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_present(region_id, false);
+    assert_present(other_id, true);
+    engine.stop().await.unwrap();
+    assert_present(other_id, false);
+}
+
+#[tokio::test]
+async fn test_region_query_load_metrics_survive_live_replacement() {
+    use store_api::metrics::{
+        REGION_QUERY_CPU_TIME, REGION_QUERY_SCANNED_BYTES, region_query_load_label,
+    };
+    use store_api::region_request::RegionCatchupRequest;
+
+    let mut env = TestEnv::with_prefix("query-load-replacement").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let id = RegionId::new(u32::MAX, 73);
+    let request = CreateRequestBuilder::new().build();
+    let schema = rows_schema(&request);
+    engine
+        .handle_request(id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    // A non-empty memtable makes the follower catchup reopen the live region.
+    put_rows(
+        &engine,
+        id,
+        Rows {
+            schema,
+            rows: build_rows(0, 1),
+        },
+    )
+    .await;
+    engine.set_region_role(id, RegionRole::Follower).unwrap();
+    let old = engine.get_region(id).unwrap();
+    let label = region_query_load_label(id);
+    let labels = &[label.as_str()];
+    REGION_QUERY_CPU_TIME.with_label_values(labels).inc_by(7);
+    REGION_QUERY_SCANNED_BYTES
+        .with_label_values(labels)
+        .inc_by(43);
+
+    engine
+        .handle_request(id, RegionRequest::Catchup(RegionCatchupRequest::default()))
+        .await
+        .unwrap();
+    assert!(!Arc::ptr_eq(&old, &engine.get_region(id).unwrap()));
+    drop(old);
+    // Reacquire both counters: a handle retained across removal still has its old value.
+    assert_eq!(REGION_QUERY_CPU_TIME.with_label_values(labels).get(), 7);
+    assert_eq!(
+        REGION_QUERY_SCANNED_BYTES.with_label_values(labels).get(),
+        43
+    );
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_region_manifest_size_metrics_lifecycle() {
+    use crate::metrics::manifest_size::remove_region_manifest_size;
+    use crate::metrics::manifest_size::tests::manifest_metric_sample;
+    use store_api::region_request::{RegionCloseRequest, RegionDropRequest};
+
+    let mut env = TestEnv::with_prefix("manifest-size-metrics").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(u32::MAX, 7);
+    remove_region_manifest_size(region_id);
+    let request = CreateRequestBuilder::new().build();
+    let table_dir = request.table_dir.clone();
+    engine
+        .handle_request(region_id, RegionRequest::Create(request.clone()))
+        .await
+        .unwrap();
+    engine
+        .get_region(region_id)
+        .unwrap()
+        .set_manifest_size_metric_threshold(0);
+    let assert_sample = || {
+        let expected = engine
+            .get_region(region_id)
+            .unwrap()
+            .region_statistic()
+            .manifest_size;
+        assert!(expected > 0);
+        assert_eq!(manifest_metric_sample(region_id), Some(expected as i64));
+        expected
+    };
+    let initial = assert_sample();
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: rows_schema(&request),
+            rows: build_rows(0, 3),
+        },
+    )
+    .await;
+    flush_region(&engine, region_id, None).await;
+    assert_ne!(assert_sample(), initial);
+    let old_region = engine.get_region(region_id).unwrap();
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Close(RegionCloseRequest::default()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(manifest_metric_sample(region_id), None);
+    reopen_region(&engine, region_id, table_dir, true, HashMap::new()).await;
+    engine
+        .get_region(region_id)
+        .unwrap()
+        .set_manifest_size_metric_threshold(0);
+    assert_sample();
+    drop(old_region);
+    assert_sample();
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Drop(RegionDropRequest {
+                fast_path: false,
+                force: false,
+                partial_drop: false,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(manifest_metric_sample(region_id), None);
+    let stop_id = RegionId::new(u32::MAX, 9);
+    remove_region_manifest_size(stop_id);
+    engine
+        .handle_request(stop_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    let region = engine.get_region(stop_id).unwrap();
+    region.set_manifest_size_metric_threshold(0);
+    assert!(manifest_metric_sample(stop_id).is_some());
+    engine.stop().await.unwrap();
+    assert_eq!(manifest_metric_sample(stop_id), None);
+}
+
+#[tokio::test]
+async fn test_region_manifest_size_metrics_failed_open() {
+    use crate::metrics::manifest_size::remove_region_manifest_size;
+    use crate::metrics::manifest_size::tests::manifest_metric_sample;
+    use store_api::region_request::RegionCloseRequest;
+
+    let id = RegionId::new(u32::MAX, 10);
+    remove_region_manifest_size(id);
+    let mut env = TestEnv::with_prefix("manifest-metric-failed-open").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let request = CreateRequestBuilder::new().build();
+    let table_dir = request.table_dir.clone();
+    engine
+        .handle_request(id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    let region = engine.get_region(id).unwrap();
+    region.set_manifest_size_metric_threshold(0);
+    assert!(manifest_metric_sample(id).is_some());
+    let store = region.access_layer.object_store().clone();
+    let dir = crate::manifest::storage::manifest_dir(&region.access_layer.build_region_dir(id));
+    engine
+        .handle_request(id, RegionRequest::Close(RegionCloseRequest::default()))
+        .await
+        .unwrap();
+    assert_eq!(manifest_metric_sample(id), None);
+    let entries = store.list(&dir).await.unwrap();
+    let mut corrupted = 0;
+    for entry in entries {
+        if entry.metadata().is_file() {
+            store.write(entry.path(), "invalid manifest").await.unwrap();
+            corrupted += 1;
+        }
+    }
+    assert!(corrupted > 0);
+    assert!(
+        engine
+            .handle_request(
+                id,
+                RegionRequest::Open(RegionOpenRequest {
+                    engine: String::new(),
+                    table_dir,
+                    options: HashMap::new(),
+                    skip_wal_replay: true,
+                    path_type: PathType::Bare,
+                    checkpoint: None,
+                    requirements: Default::default(),
+                })
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(manifest_metric_sample(id), None);
+    engine.stop().await.unwrap();
+}
+
+/// Reads a real running compaction even while its owning worker is blocked.
+#[tokio::test]
+async fn test_inspect_compaction_tasks() {
+    #[derive(Default)]
+    struct InspectionListener {
+        compaction: CompactionListener,
+        block_write: AtomicBool,
+        write_blocked: Notify,
+        release_write: Notify,
+    }
+
+    #[async_trait]
+    impl EventListener for InspectionListener {
+        async fn on_merge_ssts_finished(&self, region_id: RegionId) {
+            self.compaction.on_merge_ssts_finished(region_id).await;
+        }
+
+        async fn on_write_wal_end(&self) {
+            if self.block_write.swap(false, Ordering::Relaxed) {
+                self.write_blocked.notify_one();
+                self.release_write.notified().await;
+            }
+        }
+    }
+
+    struct Release(Arc<InspectionListener>);
+
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.0.release_write.notify_one();
+            self.0.compaction.wake();
+        }
+    }
+
+    let listener = Arc::new(InspectionListener::default());
+    let release = Release(listener.clone());
+    let mut env = TestEnv::with_prefix("inspect-compaction")
+        .await
+        .with_node_id(42);
+    let engine = env
+        .create_engine_with(
+            MitoConfig {
+                min_compaction_interval: Duration::from_secs(3600),
+                ..Default::default()
+            },
+            None,
+            Some(listener.clone()),
+            None,
+        )
+        .await;
+    let region_id = RegionId::new(123, 1);
+    let request = CreateRequestBuilder::new()
+        .insert_option("compaction.type", "twcs")
+        .insert_option("compaction.twcs.trigger_file_num", "100")
+        .build();
+    let schema = rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    assert!(
+        engine
+            .inspect_compaction_tasks(&[])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    for _ in 0..2 {
+        put_rows(
+            &engine,
+            region_id,
+            Rows {
+                schema: schema.clone(),
+                rows: build_rows(0, 2),
+            },
+        )
+        .await;
+        flush_region(&engine, region_id, None).await;
+    }
+    let compact = {
+        let engine = engine.clone();
+        tokio::spawn(async move {
+            engine
+                .handle_request(
+                    region_id,
+                    RegionRequest::Compact(RegionCompactRequest {
+                        options: Options::StrictWindow(StrictWindow {
+                            window_seconds: 3600,
+                        }),
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .unwrap()
+        })
+    };
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        listener.compaction.wait_handle_finished(),
+    )
+    .await
+    .unwrap();
+    let tasks = tokio::time::timeout(
+        Duration::from_secs(10),
+        engine.inspect_compaction_tasks(&[]),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(tasks.len(), 1);
+    let task = &tasks[0];
+    assert_eq!(task.region_id, region_id);
+    assert_eq!(task.table_id, region_id.table_id());
+    assert_eq!(task.node_id, Some(42));
+    assert_eq!(task.state.as_ref(), "running");
+    assert_eq!(task.phase.as_ref(), "executing");
+    assert_eq!(task.trigger_type.as_ref(), "manual");
+
+    let context = SessionContext::new();
+    context
+        .register_table(
+            "compaction_tasks",
+            Arc::new(EmptyTable::new(
+                CompactionTaskEntry::schema().arrow_schema().clone(),
+            )),
+        )
+        .unwrap();
+    for (column, value) in [("node_id", 42), ("region_id", region_id.as_u64())] {
+        for (predicate, expected_count) in [
+            (format!("{column} = {value}"), 1),
+            (format!("{column} = {}", value + 1), 0),
+            (format!("{value} = {column}"), 1),
+            (format!("{} = {column}", value + 1), 0),
+            (format!("{value} <= {column}"), 1),
+            (format!("{value} < {column}"), 0),
+        ] {
+            let sql = format!("SELECT * FROM compaction_tasks WHERE {predicate}");
+            let state = context.state();
+            let plan = state.create_logical_plan(&sql).await.unwrap();
+            let optimized = state.optimize(&plan).unwrap();
+            let mut filters = Vec::new();
+            optimized
+                .apply(|plan| {
+                    if let LogicalPlan::Filter(filter) = plan {
+                        filters.push(filter.predicate.clone());
+                    }
+                    Ok(TreeNodeRecursion::Continue)
+                })
+                .unwrap();
+            assert_eq!(filters.len(), 1, "{sql}");
+            let mut has_decimal_cast = false;
+            filters[0]
+                .apply(|expr| {
+                    if let Expr::Cast(cast) = expr {
+                        has_decimal_cast |= matches!(cast.expr.as_ref(), Expr::Column(_))
+                            && cast.field.data_type() == &DataType::Decimal128(20, 0);
+                    }
+                    Ok(TreeNodeRecursion::Continue)
+                })
+                .unwrap();
+            assert!(!has_decimal_cast, "{sql}: {}", filters[0]);
+
+            // The engine must prune these predicates without a residual SQL filter.
+            let actual = engine.inspect_compaction_tasks(&filters).await.unwrap();
+            assert_eq!(actual.len(), expected_count, "{sql}");
+            if let Some(actual) = actual.first() {
+                assert_eq!(actual.task_id, task.task_id, "{sql}");
+                assert_eq!(actual.region_id, region_id, "{sql}");
+                assert_eq!(actual.node_id, Some(42), "{sql}");
+            }
+        }
+    }
+    // This hook runs on the region worker, unlike the background compaction gate.
+    listener.block_write.store(true, Ordering::Relaxed);
+    let write = {
+        let engine = engine.clone();
+        tokio::spawn(async move {
+            put_rows(
+                &engine,
+                region_id,
+                Rows {
+                    schema,
+                    rows: build_rows(2, 3),
+                },
+            )
+            .await;
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(10), listener.write_blocked.notified())
+        .await
+        .unwrap();
+    let blocked_worker_tasks = tokio::time::timeout(
+        Duration::from_secs(10),
+        engine.inspect_compaction_tasks(&[]),
+    )
+    .await
+    .expect("inspection must not wait for the blocked region worker")
+    .unwrap();
+    assert_eq!(blocked_worker_tasks.len(), 1);
+    assert_eq!(blocked_worker_tasks[0].task_id, task.task_id);
+    assert_eq!(blocked_worker_tasks[0].region_id, region_id);
+    assert_eq!(blocked_worker_tasks[0].state.as_ref(), "running");
+    assert!(!write.is_finished());
+
+    drop(release);
+    tokio::time::timeout(Duration::from_secs(10), write)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(20), compact)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !engine
+            .inspect_compaction_tasks(&[])
+            .await
+            .unwrap()
+            .is_empty()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    engine.stop().await.unwrap();
+}
+
+/// Exercises cancellation through Handle before and after the commit boundary.
+#[rstest]
+#[case(false)]
+#[case(true)]
+#[tokio::test]
+async fn test_cancel_compaction_task(#[case] commit_gate: bool) {
+    fn cancel_request(task_id: &str) -> RegionRequest {
+        RegionRequest::CancelCompaction(store_api::region_request::RegionCancelCompactionRequest {
+            task_id: task_id.to_string(),
+        })
+    }
+
+    struct CancellationListener {
+        commit_gate: bool,
+        gate: CompactionListener,
+    }
+    #[async_trait]
+    impl EventListener for CancellationListener {
+        async fn on_merge_ssts_finished(&self, region_id: RegionId) {
+            if !self.commit_gate {
+                self.gate.on_merge_ssts_finished(region_id).await;
+            }
+        }
+        async fn on_compaction_commit_begin(&self, region_id: RegionId) {
+            if self.commit_gate {
+                self.gate.on_merge_ssts_finished(region_id).await;
+            }
+        }
+    }
+    struct Release(Arc<CancellationListener>);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.0.gate.wake();
+        }
+    }
+    let listener = Arc::new(CancellationListener {
+        commit_gate,
+        gate: CompactionListener::default(),
+    });
+    let release = Release(listener.clone());
+    let mut env = TestEnv::with_prefix("cancel-compaction-task").await;
+    let engine = env
+        .create_engine_with(
+            MitoConfig {
+                min_compaction_interval: Duration::from_secs(3600),
+                ..Default::default()
+            },
+            None,
+            Some(listener.clone()),
+            None,
+        )
+        .await;
+    let region_id = RegionId::new(124, 1);
+    let request = CreateRequestBuilder::new()
+        .insert_option("compaction.type", "twcs")
+        .insert_option("compaction.twcs.trigger_file_num", "100")
+        .build();
+    let schema = rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        put_rows(
+            &engine,
+            region_id,
+            Rows {
+                schema: schema.clone(),
+                rows: build_rows(0, 2),
+            },
+        )
+        .await;
+        flush_region(&engine, region_id, None).await;
+    }
+    let compact = {
+        let engine = engine.clone();
+        tokio::spawn(async move {
+            engine
+                .handle_request(
+                    region_id,
+                    RegionRequest::Compact(RegionCompactRequest {
+                        options: Options::StrictWindow(StrictWindow {
+                            window_seconds: 3600,
+                        }),
+                        ..Default::default()
+                    }),
+                )
+                .await
+        })
+    };
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        listener.gate.wait_handle_finished(),
+    )
+    .await
+    .unwrap();
+    let tasks = engine.inspect_compaction_tasks(&[]).await.unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(
+        engine
+            .handle_request(region_id, cancel_request("stale"))
+            .await
+            .unwrap()
+            .affected_rows,
+        0
+    );
+    for _ in 0..2 {
+        let actual = tokio::time::timeout(
+            Duration::from_secs(10),
+            engine.handle_request(region_id, cancel_request(&tasks[0].task_id)),
+        )
+        .await
+        .unwrap();
+        if commit_gate {
+            assert_eq!(
+                actual.unwrap_err().status_code(),
+                StatusCode::InvalidArguments
+            );
+        } else {
+            assert_eq!(actual.unwrap().affected_rows, 1);
+        }
+    }
+    assert_eq!(
+        engine.inspect_compaction_tasks(&[]).await.unwrap()[0]
+            .state
+            .as_ref(),
+        if commit_gate { "running" } else { "cancelling" }
+    );
+    drop(release);
+    let result = tokio::time::timeout(Duration::from_secs(20), compact)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.is_err(), !commit_gate);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !engine
+            .inspect_compaction_tasks(&[])
+            .await
+            .unwrap()
+            .is_empty()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        engine
+            .handle_request(region_id, cancel_request(&tasks[0].task_id))
+            .await
+            .unwrap()
+            .affected_rows,
+        0
+    );
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_compaction_progress_follows_the_installed_files() {
+    use crate::metrics::compaction_progress::tests::{
+        layout_metric_sample, progress_metric_sample,
+    };
+    use store_api::region_request::RegionTruncateRequest;
+
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(u32::MAX, 13);
+    let create = CreateRequestBuilder::new().build();
+    let schema = rows_schema(&create);
+    engine
+        .handle_request(region_id, RegionRequest::Create(create))
+        .await
+        .unwrap();
+
+    // An empty region is converged, and the gauge carries the same value.
+    let progress = |engine: &MitoEngine| {
+        engine
+            .get_region_statistic(region_id)
+            .and_then(|statistic| statistic.compaction_progress)
+    };
+    assert_eq!(Some(1.0), progress(&engine));
+    assert_eq!(Some(1.0), progress_metric_sample(region_id));
+    assert_eq!(Some((0.0, 0.0)), layout_metric_sample(region_id, 0));
+    assert_eq!(Some((0.0, 0.0)), layout_metric_sample(region_id, 1));
+
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: schema.clone(),
+            rows: build_rows_for_key("a", 0, 10, 0),
+        },
+    )
+    .await;
+    flush_region(&engine, region_id, None).await;
+
+    // One visible level-0 file is pending even below the merge trigger.
+    assert_eq!(Some(0.0), progress(&engine));
+    assert_eq!(Some(0.0), progress_metric_sample(region_id));
+    // The raw levels behind the ratio are published beside it.
+    let (l0_files, l0_bytes) = layout_metric_sample(region_id, 0).unwrap();
+    assert!(l0_files >= 1.0);
+    assert!(l0_bytes > 0.0);
+    assert_eq!(Some((0.0, 0.0)), layout_metric_sample(region_id, 1));
+
+    // A second flush keeps the ratio at zero.
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: schema.clone(),
+            rows: build_rows_for_key("b", 10, 20, 1),
+        },
+    )
+    .await;
+    flush_region(&engine, region_id, None).await;
+    assert_eq!(Some(0.0), progress(&engine));
+
+    // Truncating every file converges without waiting for a background task.
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Truncate(RegionTruncateRequest::All),
+        )
+        .await
+        .unwrap();
+    assert_eq!(Some(1.0), progress(&engine));
+    assert_eq!(Some(1.0), progress_metric_sample(region_id));
+    assert_eq!(Some((0.0, 0.0)), layout_metric_sample(region_id, 0));
+    assert_eq!(Some((0.0, 0.0)), layout_metric_sample(region_id, 1));
+}
+
+#[tokio::test]
+async fn test_sst_layout_metric_lifecycle() {
+    use crate::metrics::compaction_progress::remove_region_sst_layout_metrics;
+    use crate::metrics::compaction_progress::tests::{
+        layout_metric_sample, progress_metric_sample,
+    };
+    use store_api::region_request::{RegionCloseRequest, RegionDropRequest};
+
+    let mut env = TestEnv::with_prefix("compaction-progress-metric").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(u32::MAX, 14);
+    remove_region_sst_layout_metrics(region_id);
+    let request = CreateRequestBuilder::new().build();
+    let table_dir = request.table_dir.clone();
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    assert_eq!(Some(1.0), progress_metric_sample(region_id));
+    assert_eq!(Some((0.0, 0.0)), layout_metric_sample(region_id, 0));
+
+    let old_region = engine.get_region(region_id).unwrap();
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Close(RegionCloseRequest::default()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(None, progress_metric_sample(region_id));
+    assert_eq!(None, layout_metric_sample(region_id, 0));
+    // Releasing an instance that already released its series is harmless.
+    old_region.deactivate_sst_layout_metrics();
+    assert_eq!(None, progress_metric_sample(region_id));
+    assert_eq!(None, layout_metric_sample(region_id, 0));
+
+    reopen_region(&engine, region_id, table_dir, true, HashMap::new()).await;
+    assert_eq!(Some(1.0), progress_metric_sample(region_id));
+    // The closed instance can no longer remove the reopened instance's series.
+    old_region.deactivate_sst_layout_metrics();
+    assert_eq!(Some(1.0), progress_metric_sample(region_id));
+    assert_eq!(Some((0.0, 0.0)), layout_metric_sample(region_id, 0));
+
+    // A layout install of the live instance publishes its new value.
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: rows_schema(&CreateRequestBuilder::new().build()),
+            rows: build_rows(0, 3),
+        },
+    )
+    .await;
+    flush_region(&engine, region_id, None).await;
+    assert_eq!(Some(0.0), progress_metric_sample(region_id));
+    assert!(
+        layout_metric_sample(region_id, 0)
+            .is_some_and(|(files, bytes)| files >= 1.0 && bytes > 0.0)
+    );
+
+    let drop_id = RegionId::new(u32::MAX, 15);
+    remove_region_sst_layout_metrics(drop_id);
+    engine
+        .handle_request(
+            drop_id,
+            RegionRequest::Create(CreateRequestBuilder::new().build()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(Some(1.0), progress_metric_sample(drop_id));
+    engine
+        .handle_request(
+            drop_id,
+            RegionRequest::Drop(RegionDropRequest {
+                fast_path: false,
+                force: false,
+                partial_drop: false,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(None, progress_metric_sample(drop_id));
+    assert_eq!(None, layout_metric_sample(drop_id, 0));
+
+    let stop_id = RegionId::new(u32::MAX, 16);
+    remove_region_sst_layout_metrics(stop_id);
+    engine
+        .handle_request(
+            stop_id,
+            RegionRequest::Create(CreateRequestBuilder::new().build()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(Some(1.0), progress_metric_sample(stop_id));
+    engine.stop().await.unwrap();
+    assert_eq!(None, progress_metric_sample(stop_id));
+    assert_eq!(None, layout_metric_sample(stop_id, 0));
 }

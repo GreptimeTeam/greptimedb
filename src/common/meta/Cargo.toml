@@ -16,7 +16,7 @@ pg_kvbackend = [
     "dep:rustls",
 ]
 mysql_kvbackend = ["dep:sqlx", "dep:rustls"]
-enterprise = ["prost-types"]
+enterprise = ["common-wal/enterprise", "prost-types"]
 
 [lints]
 workspace = true
@@ -32,6 +32,7 @@ base64.workspace = true
 bytes.workspace = true
 chrono.workspace = true
 common-base.workspace = true
+common-cache.workspace = true
 common-catalog.workspace = true
 common-error.workspace = true
 common-event-recorder.workspace = true
@@ -74,7 +75,7 @@ rustls = { workspace = true, default-features = false, features = [
     "tls12",
 ], optional = true }
 rustls-native-certs = { version = "0.7", optional = true }
-rustls-pemfile = { version = "2.0", optional = true }
+rustls-pemfile = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 serde_with.workspace = true
@@ -104,3 +105,5 @@ common-procedure-test.workspace = true
 common-test-util.workspace = true
 common-wal = { workspace = true, features = ["testing"] }
 datatypes.workspace = true
+object-store = { workspace = true, features = ["testing"] }
+tokio = { workspace = true, features = ["test-util"] }

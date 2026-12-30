@@ -17,16 +17,17 @@ use std::any::Any;
 use common_procedure::Status;
 use common_telemetry::info;
 use serde::{Deserialize, Serialize};
-use snafu::OptionExt;
 use table::metadata::TableId;
 use table::table_name::TableName;
 
+use crate::cache_invalidator::Context;
 use crate::ddl::DdlContext;
 use crate::ddl::drop_database::cursor::DropDatabaseCursor;
 use crate::ddl::drop_database::{DropDatabaseContext, DropTableTarget, State};
 use crate::ddl::drop_table::executor::DropTableExecutor;
 use crate::ddl::utils::get_region_wal_options;
 use crate::error::{self, Result};
+use crate::instruction::CacheIdent;
 use crate::key::table_route::TableRouteValue;
 use crate::region_keeper::OperatingRegionGuard;
 use crate::rpc::router::{RegionRoute, operating_leader_region_roles};
@@ -70,18 +71,12 @@ impl DropDatabaseExecutor {
             return Ok(());
         }
         let dropping_regions = operating_leader_region_roles(&self.physical_region_routes);
-        let mut dropping_region_guards = Vec::with_capacity(dropping_regions.len());
-        for (region_id, datanode_id, role) in dropping_regions {
-            let guard = ddl_ctx
-                .memory_region_keeper
-                .register_with_role(datanode_id, region_id, role)
-                .context(error::RegionOperatingRaceSnafu {
-                    region_id,
-                    peer_id: datanode_id,
-                })?;
-            dropping_region_guards.push(guard);
-        }
-        self.dropping_regions = dropping_region_guards;
+        self.dropping_regions = ddl_ctx
+            .memory_region_keeper
+            .register_regions(dropping_regions)
+            .map_err(|(peer_id, region_id)| {
+                error::RegionOperatingRaceSnafu { peer_id, region_id }.build()
+            })?;
         Ok(())
     }
 }
@@ -140,7 +135,7 @@ impl State for DropDatabaseExecutor {
                 &ddl_ctx.leader_region_registry,
                 &self.physical_region_routes,
                 true,
-                false,
+                self.target == DropTableTarget::Physical,
                 false,
             )
             .await?;
@@ -148,6 +143,54 @@ impl State for DropDatabaseExecutor {
 
         Ok((
             Box::new(DropDatabaseCursor::new(self.target)),
+            Status::executing(false),
+        ))
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// A durable logical-table deletion batch. Physical regions are removed in the next phase.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct DropDatabaseBatchExecutor {
+    pub(crate) tables: Vec<(TableId, TableName)>,
+}
+
+#[async_trait::async_trait]
+#[typetag::serde]
+impl State for DropDatabaseBatchExecutor {
+    async fn next(
+        &mut self,
+        ddl_ctx: &DdlContext,
+        _ctx: &mut DropDatabaseContext,
+    ) -> Result<(Box<dyn State>, Status)> {
+        ddl_ctx
+            .table_metadata_manager
+            .destroy_logical_tables_metadata(&self.tables)
+            .await?;
+        let idents = self
+            .tables
+            .iter()
+            .flat_map(|(id, name)| {
+                [
+                    CacheIdent::TableId(*id),
+                    CacheIdent::TableName(name.clone()),
+                ]
+            })
+            .collect::<Vec<_>>();
+        ddl_ctx
+            .cache_invalidator
+            .invalidate(
+                &Context {
+                    subject: Some("Invalidate logical tables by dropping database".to_string()),
+                },
+                &idents,
+            )
+            .await?;
+        Ok((
+            Box::new(DropDatabaseCursor::new(DropTableTarget::Logical)),
             Status::executing(false),
         ))
     }
@@ -442,16 +485,20 @@ mod tests {
                 leader_state: Some(LeaderState::Downgrading),
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             }],
             DropTableTarget::Physical,
         );
 
         state.recover(&ddl_context).unwrap();
 
-        let roles = ddl_context
+        let operating_regions = ddl_context
             .memory_region_keeper
-            .extract_operating_region_roles(7, &HashSet::from([region_id]));
-        assert_eq!(roles.get(&region_id), Some(&RegionRole::DowngradingLeader));
+            .extract_operating_regions(7, &HashSet::from([region_id]));
+        assert_eq!(
+            operating_regions.get(&region_id).map(|region| region.role),
+            Some(RegionRole::DowngradingLeader)
+        );
     }
 
     #[tokio::test]

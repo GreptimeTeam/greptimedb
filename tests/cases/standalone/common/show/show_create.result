@@ -35,9 +35,9 @@ SHOW CREATE TABLE system_metrics;
 |                |   PRIMARY KEY ("id", "host")                              |
 |                | )                                                         |
 |                | PARTITION ON COLUMNS ("id") (                             |
-|                |   id < 5,                                                 |
-|                |   id >= 5 AND id < 9,                                     |
-|                |   id >= 9                                                 |
+|                |   "id" < 5,                                               |
+|                |   "id" >= 5 AND "id" < 9,                                 |
+|                |   "id" >= 9                                               |
 |                | )                                                         |
 |                | ENGINE=mito                                               |
 |                | WITH(                                                     |
@@ -123,6 +123,62 @@ DROP TABLE hint_table;
 
 Affected Rows: 0
 
+CREATE TABLE multi_hint_table (
+  host STRING,
+  "zone" STRING,
+  ts TIMESTAMP TIME INDEX,
+  PRIMARY KEY(host, "zone")
+)
+WITH ('repartition.column.hint' = ' host, zone ');
+
+Affected Rows: 0
+
+SHOW CREATE TABLE multi_hint_table;
+
++------------------+-------------------------------------------------+
+| Table            | Create Table                                    |
++------------------+-------------------------------------------------+
+| multi_hint_table | CREATE TABLE IF NOT EXISTS "multi_hint_table" ( |
+|                  |   "host" STRING NULL,                           |
+|                  |   "zone" STRING NULL,                           |
+|                  |   "ts" TIMESTAMP(3) NOT NULL,                   |
+|                  |   TIME INDEX ("ts"),                            |
+|                  |   PRIMARY KEY ("host", "zone")                  |
+|                  | )                                               |
+|                  |                                                 |
+|                  | ENGINE=mito                                     |
+|                  | WITH(                                           |
+|                  |   'repartition.column.hint' = 'host,zone'       |
+|                  | )                                               |
++------------------+-------------------------------------------------+
+
+ALTER TABLE multi_hint_table SET 'repartition.column.hint' = 'host,,zone';
+
+Error: 1004(InvalidArguments), Invalid alter table(multi_hint_table) request: repartition.column.hint expects distinct, non-empty column names
+
+SHOW CREATE TABLE multi_hint_table;
+
++------------------+-------------------------------------------------+
+| Table            | Create Table                                    |
++------------------+-------------------------------------------------+
+| multi_hint_table | CREATE TABLE IF NOT EXISTS "multi_hint_table" ( |
+|                  |   "host" STRING NULL,                           |
+|                  |   "zone" STRING NULL,                           |
+|                  |   "ts" TIMESTAMP(3) NOT NULL,                   |
+|                  |   TIME INDEX ("ts"),                            |
+|                  |   PRIMARY KEY ("host", "zone")                  |
+|                  | )                                               |
+|                  |                                                 |
+|                  | ENGINE=mito                                     |
+|                  | WITH(                                           |
+|                  |   'repartition.column.hint' = 'host,zone'       |
+|                  | )                                               |
++------------------+-------------------------------------------------+
+
+DROP TABLE multi_hint_table;
+
+Affected Rows: 0
+
 CREATE TABLE alter_hint_table (
   host STRING,
   ts TIMESTAMP TIME INDEX,
@@ -204,8 +260,8 @@ SHOW CREATE TABLE partition_num_hint_table;
 |                          |   PRIMARY KEY ("host")                                  |
 |                          | )                                                       |
 |                          | PARTITION ON COLUMNS ("host") (                         |
-|                          |   host < 'm',                                           |
-|                          |   host >= 'm'                                           |
+|                          |   "host" < 'm',                                         |
+|                          |   "host" >= 'm'                                         |
 |                          | )                                                       |
 |                          | ENGINE=mito                                             |
 |                          | WITH(                                                   |
@@ -229,8 +285,8 @@ SHOW CREATE TABLE partition_num_hint_table;
 |                          |   PRIMARY KEY ("host")                                  |
 |                          | )                                                       |
 |                          | PARTITION ON COLUMNS ("host") (                         |
-|                          |   host < 'm',                                           |
-|                          |   host >= 'm'                                           |
+|                          |   "host" < 'm',                                         |
+|                          |   "host" >= 'm'                                         |
 |                          | )                                                       |
 |                          | ENGINE=mito                                             |
 |                          | WITH(                                                   |
@@ -262,8 +318,8 @@ SHOW CREATE TABLE partition_num_hint_table;
 |                          |   PRIMARY KEY ("host")                                  |
 |                          | )                                                       |
 |                          | PARTITION ON COLUMNS ("host") (                         |
-|                          |   host < 'm',                                           |
-|                          |   host >= 'm'                                           |
+|                          |   "host" < 'm',                                         |
+|                          |   "host" >= 'm'                                         |
 |                          | )                                                       |
 |                          | ENGINE=mito                                             |
 |                          |                                                         |
@@ -505,7 +561,7 @@ WITH(
 
 Error: 1004(InvalidArguments), Object store not found: S3
 
-CREATE TABLE phy (ts timestamp time index, val double) engine=metric with ("physical_metric_table" = "");
+CREATE TABLE phy (ts timestamp time index, val double) engine=metric with ("physical_metric_table" = "", "metric_table_partitions" = "1");
 
 Affected Rows: 0
 
@@ -525,9 +581,9 @@ show create table phy;
 |       |   TIME INDEX ("ts"),               |
 |       |   PRIMARY KEY ("host")             |
 |       | )                                  |
-|       |                                    |
 |       | ENGINE=metric                      |
 |       | WITH(                              |
+|       |   metric_table_partitions = '1',   |
 |       |   physical_metric_table = ''       |
 |       | )                                  |
 +-------+------------------------------------+
@@ -627,7 +683,7 @@ ENGINE=metric
 WITH(
   'index.granularity' = '8192',
   'index.type' = 'skipping',
-  physical_metric_table = ''
+  physical_metric_table = '', metric_table_partitions = '1'
 );
 
 Affected Rows: 0
@@ -644,11 +700,11 @@ show create table phy;
 |       |   TIME INDEX ("ts"),                                                                                          |
 |       |   PRIMARY KEY ("host")                                                                                        |
 |       | )                                                                                                             |
-|       |                                                                                                               |
 |       | ENGINE=metric                                                                                                 |
 |       | WITH(                                                                                                         |
 |       |   'index.granularity' = '8192',                                                                               |
 |       |   'index.type' = 'skipping',                                                                                  |
+|       |   metric_table_partitions = '1',                                                                              |
 |       |   physical_metric_table = ''                                                                                  |
 |       | )                                                                                                             |
 +-------+---------------------------------------------------------------------------------------------------------------+

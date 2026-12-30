@@ -25,11 +25,6 @@ use crate::{QueryEngineFactory, QueryEngineRef};
 mod query_engine_test;
 mod time_range_filter_test;
 
-mod function;
-mod vec_avg_test;
-mod vec_product_test;
-mod vec_sum_test;
-
 async fn exec_selection(engine: QueryEngineRef, sql: &str) -> Vec<RecordBatch> {
     let query_ctx = QueryContext::arc();
     let stmt = QueryLanguageParser::parse_sql(sql, &query_ctx).unwrap();
@@ -57,4 +52,38 @@ pub fn new_query_engine_with_table(table: TableRef) -> QueryEngineRef {
         QueryOptions::default(),
     )
     .query_engine()
+}
+
+/// InfluxDB ingestion stores the measurement and field names it receives
+/// verbatim, so a table written as `Датчик.Значение` is only reachable when
+/// planning folds ASCII alone and lets the non-ASCII letters through.
+#[tokio::test]
+async fn test_select_resolves_an_ingested_non_ascii_table_and_column() {
+    use std::sync::Arc;
+
+    use arrow::array::{Array, StringArray};
+    use datatypes::prelude::ConcreteDataType;
+    use datatypes::schema::{ColumnSchema, Schema};
+    use datatypes::vectors::{StringVector, VectorRef};
+    use table::test_util::MemTable;
+
+    let schema = Arc::new(Schema::new(vec![ColumnSchema::new(
+        "Значение",
+        ConcreteDataType::string_datatype(),
+        false,
+    )]));
+    let columns: Vec<VectorRef> = vec![Arc::new(StringVector::from_slice(&["found"]))];
+    let recordbatch = RecordBatch::new(schema, columns).unwrap();
+    let engine = new_query_engine_with_table(MemTable::table("Датчик", recordbatch));
+
+    let batches = exec_selection(engine, "SELECT Значение FROM Датчик").await;
+
+    assert_eq!(1, batches.len());
+    let values = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("the field is a string array");
+    assert_eq!(1, values.len());
+    assert_eq!("found", values.value(0));
 }

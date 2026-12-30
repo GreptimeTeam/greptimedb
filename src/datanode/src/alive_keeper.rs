@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use api::v1::meta::GrantedRegion;
+use api::v1::meta::GrantedRegion as PbGrantedRegion;
 use async_trait::async_trait;
 use common_error::ext::ErrorExt;
 use common_error::status_code::StatusCode;
@@ -26,7 +26,7 @@ use common_meta::heartbeat::handler::{
 };
 use common_telemetry::{debug, error, info, trace, warn};
 use snafu::OptionExt;
-use store_api::region_engine::{RegionRole, SettableRegionRoleState};
+use store_api::region_engine::{GrantedRegion, RegionRole};
 use store_api::region_request::{RegionCloseRequest, RegionRequest};
 use store_api::storage::RegionId;
 #[cfg(test)]
@@ -79,6 +79,11 @@ impl RegionAliveKeeper {
             epoch: Instant::now(),
             countdown_task_handler_ext,
         }
+    }
+
+    /// Returns the heartbeat interval negotiated with Metasrv.
+    pub(crate) fn heartbeat_interval(&self) -> Duration {
+        Duration::from_millis(self.heartbeat_interval_millis.load(Ordering::Relaxed))
     }
 
     /// Update the heartbeat interval with the value received from Metasrv.
@@ -134,13 +139,25 @@ impl RegionAliveKeeper {
         }
     }
 
-    /// Renews the lease of regions to `deadline`.
-    async fn renew_region_leases(&self, regions: &[GrantedRegion], deadline: Instant) {
+    /// Renews the lease of regions to `deadline`, granted for a heartbeat sent at `sent_at`.
+    async fn renew_region_leases(
+        &self,
+        regions: &[PbGrantedRegion],
+        sent_at: Instant,
+        deadline: Instant,
+    ) {
         for region in regions {
-            let (role, region_id) = (region.role().into(), RegionId::from(region.region_id));
+            let region = GrantedRegion::from(region.clone());
+            let region_id = region.region_id;
             if let Some(handle) = self.find_handle(region_id).await {
                 handle
-                    .reset_deadline(role, deadline, region.extensions.clone())
+                    .reset_deadline(ResetLease {
+                        role: region.region_role,
+                        sent_at,
+                        deadline,
+                        candidate_lease_id: region.candidate_lease_id,
+                        extensions: region.extensions,
+                    })
                     .await;
             } else {
                 warn!(
@@ -278,7 +295,10 @@ impl HeartbeatResponseHandler for RegionAliveKeeper {
         let start_instant = self.epoch + Duration::from_millis(region_lease.duration_since_epoch);
         let deadline = start_instant + Duration::from_secs(region_lease.lease_seconds);
 
-        self.renew_region_leases(&region_lease.regions, deadline)
+        if let Some(mito) = self.region_server.mito_engine() {
+            mito.renew_node_lease(deadline.into_std());
+        }
+        self.renew_region_leases(&region_lease.regions, start_instant, deadline)
             .await;
         self.close_staled_regions(&region_lease.closeable_region_ids)
             .await;
@@ -293,11 +313,21 @@ enum CountdownCommand {
     /// 4 * `heartbeat_interval_millis`
     Start(u64),
     /// Reset countdown deadline to the given instance.
-    /// (NextRole, Deadline, ExtensionInfo)
-    Reset((RegionRole, Instant, HashMap<String, Vec<u8>>)),
+    Reset(ResetLease),
     /// Returns the current deadline of the countdown task.
     #[cfg(test)]
     Deadline(oneshot::Sender<Instant>),
+}
+
+/// A region lease received in a heartbeat response.
+#[derive(Debug)]
+struct ResetLease {
+    role: RegionRole,
+    /// When the heartbeat was sent.
+    sent_at: Instant,
+    deadline: Instant,
+    candidate_lease_id: Option<u64>,
+    extensions: HashMap<String, Vec<u8>>,
 }
 
 pub type CountdownTaskHandlerExtRef = Arc<dyn CountdownTaskHandlerExt>;
@@ -311,7 +341,7 @@ pub trait CountdownTaskHandlerExt: Send + Sync {
         region_id: RegionId,
         role: RegionRole,
         deadline: Instant,
-        extension_info: HashMap<String, Vec<u8>>,
+        extensions: HashMap<String, Vec<u8>>,
     );
 }
 
@@ -371,17 +401,8 @@ impl CountdownTaskHandle {
         None
     }
 
-    async fn reset_deadline(
-        &self,
-        role: RegionRole,
-        deadline: Instant,
-        extension_info: HashMap<String, Vec<u8>>,
-    ) {
-        if let Err(e) = self
-            .tx
-            .send(CountdownCommand::Reset((role, deadline, extension_info)))
-            .await
-        {
+    async fn reset_deadline(&self, lease: ResetLease) {
+        if let Err(e) = self.tx.send(CountdownCommand::Reset(lease)).await {
             warn!(
                 "Failed to reset region alive keeper deadline: {e}. \
                 Maybe the task is stopped due to region been closed."
@@ -433,26 +454,33 @@ impl CountdownTask {
                                 started = true;
                             }
                         },
-                        Some(CountdownCommand::Reset((role, deadline, extension_info))) => {
+                        Some(CountdownCommand::Reset(ResetLease { role, sent_at, deadline, candidate_lease_id, extensions })) => {
                             let prev_role_leader = self.region_server.is_region_leader(self.region_id).unwrap_or(false);
-                            if let Err(err) = self.region_server.set_region_role(self.region_id, role) {
-                                if err.status_code() == StatusCode::RegionNotFound {
-                                    // Table metadata in metasrv is deleted after its regions are dropped.
-                                    // The datanode may still receive lease renewal responses that depend on the metadata
-                                    // during the short period before it is removed.
-                                    warn!(err; "Failed to set region role to {role} for region {region_id}");
-                                } else {
-                                    error!(err; "Failed to set region role to {role} for region {region_id}");
+                            let applied = match self.region_server.set_region_role_with_lease(self.region_id, role, sent_at.into_std(), deadline.into_std(), candidate_lease_id) {
+                                Ok(applied) => applied,
+                                Err(err) => {
+                                    if err.status_code() == StatusCode::RegionNotFound {
+                                        // Table metadata in metasrv is deleted after its regions are dropped.
+                                        // The datanode may still receive lease renewal responses that depend on the metadata
+                                        // during the short period before it is removed.
+                                        warn!(err; "Failed to set region role to {role} for region {region_id}");
+                                    } else {
+                                        error!(err; "Failed to set region role to {role} for region {region_id}");
+                                    }
+                                    false
                                 }
+                            };
 
-                            // Finalize leadership: persist backfilled metadata.
-                            } else if !prev_role_leader && role == RegionRole::Leader
+                            // Finalize leadership if the grant was applied: persist backfilled metadata.
+                            // This only saves metadata: a staging entry that finished since the grant
+                            // must not be ended here.
+                            if applied && !prev_role_leader && role == RegionRole::Leader
                                 && let Err(err) = self
                                     .region_server
-                                    .set_region_role_state_gracefully(self.region_id, SettableRegionRoleState::Leader)
+                                    .persist_backfilled_metadata(self.region_id)
                                     .await
                             {
-                                error!(err; "Failed to set region role state gracefully to {role} for region {region_id}");
+                                error!(err; "Failed to persist backfilled metadata for region {region_id}");
                             }
 
                             if let Some(ext_handler) = self.handler_ext.as_ref() {
@@ -461,7 +489,7 @@ impl CountdownTask {
                                     self.region_id,
                                     role,
                                     deadline,
-                                    extension_info,
+                                    extensions,
                                 ).await;
                             }
                             trace!(
@@ -499,14 +527,181 @@ impl CountdownTask {
 
 #[cfg(test)]
 mod test {
-
+    use api::v1::Rows;
+    use api::v1::meta::{HeartbeatResponse, RegionLease};
+    use common_meta::heartbeat::mailbox::HeartbeatMailbox;
     use mito2::config::MitoConfig;
-    use mito2::test_util::{CreateRequestBuilder, TestEnv};
-    use store_api::region_engine::RegionEngine;
-    use store_api::region_request::{EnterStagingRequest, StagingPartitionDirective};
+    use mito2::engine::MITO_ENGINE_NAME;
+    use mito2::test_util::{CreateRequestBuilder, TestEnv, build_rows, rows_schema};
+    use store_api::region_engine::{RegionEngine, SettableRegionRoleState};
+    use store_api::region_request::{
+        EnterStagingRequest, RegionPutRequest, StagingPartitionDirective,
+    };
 
     use super::*;
-    use crate::tests::mock_region_server;
+    use crate::tests::{MockRegionEngine, mock_region_server};
+
+    /// Handles a heartbeat response that grants `regions` for a heartbeat sent now.
+    async fn handle_lease_response(
+        alive_keeper: &RegionAliveKeeper,
+        regions: Vec<PbGrantedRegion>,
+    ) {
+        let sent_at = alive_keeper.epoch().elapsed();
+        handle_lease_response_sent_at(alive_keeper, sent_at, regions).await;
+    }
+
+    /// Handles a heartbeat response that grants `regions` for a heartbeat sent at `sent_at`
+    /// after the epoch.
+    async fn handle_lease_response_sent_at(
+        alive_keeper: &RegionAliveKeeper,
+        sent_at: Duration,
+        regions: Vec<PbGrantedRegion>,
+    ) {
+        let (tx, _rx) = mpsc::channel(1);
+        let response = HeartbeatResponse {
+            region_lease: Some(RegionLease {
+                regions,
+                duration_since_epoch: sent_at.as_millis() as u64,
+                // The countdown of a granted region does not expire during the test.
+                lease_seconds: 86400,
+                closeable_region_ids: vec![],
+            }),
+            ..Default::default()
+        };
+        let mut ctx =
+            HeartbeatResponseHandlerContext::new(Arc::new(HeartbeatMailbox::new(tx)), response);
+        alive_keeper.handle(&mut ctx).await.unwrap();
+    }
+
+    /// Grants Leader to a follower whose engine reports `mock_role`, and returns how many times
+    /// the datanode finalized the promotion.
+    async fn finalizations_after_leader_grant(mock_role: Option<RegionRole>) -> usize {
+        let region_server = mock_region_server();
+        let (engine, _) = MockRegionEngine::with_custom_apply_fn(MITO_ENGINE_NAME, |engine| {
+            engine.mock_role = Some(mock_role);
+        });
+        let region_id = RegionId::new(1024, 1);
+        region_server.register_test_region(region_id, engine.clone());
+        let alive_keeper =
+            RegionAliveKeeper::new(region_server.clone(), None, Duration::from_millis(100));
+        alive_keeper.register_region(region_id).await;
+        let grant = PbGrantedRegion {
+            region_id: region_id.as_u64(),
+            role: api::v1::meta::RegionRole::Leader.into(),
+            candidate_lease_id: 0,
+            extensions: HashMap::new(),
+        };
+        handle_lease_response(&alive_keeper, vec![grant]).await;
+        // The countdown task has handled the grant once it answers.
+        alive_keeper.deadline(region_id).await.unwrap();
+        engine.persisted_backfills.load(Ordering::Relaxed)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_applied_leader_grant_finalizes_leadership() {
+        common_telemetry::init_default_ut_logging();
+        // The engine ignores the grant and the region stays a follower.
+        assert_eq!(
+            0,
+            finalizations_after_leader_grant(Some(RegionRole::Follower)).await
+        );
+        // The engine applies the grant to a region that was not a leader.
+        assert_eq!(1, finalizations_after_leader_grant(None).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn lease_response_passes_candidate_lease_id_to_engine() {
+        common_telemetry::init_default_ut_logging();
+        let region_server = mock_region_server();
+        let (engine, _) = MockRegionEngine::new(MITO_ENGINE_NAME);
+        let region_id = RegionId::new(1024, 1);
+        region_server.register_test_region(region_id, engine.clone());
+        let alive_keeper =
+            RegionAliveKeeper::new(region_server.clone(), None, Duration::from_millis(100));
+        alive_keeper.register_region(region_id).await;
+        let grant = PbGrantedRegion {
+            region_id: region_id.as_u64(),
+            role: api::v1::meta::RegionRole::Follower.into(),
+            candidate_lease_id: 7,
+            extensions: HashMap::new(),
+        };
+        handle_lease_response(&alive_keeper, vec![grant]).await;
+        // The countdown task has handled the grant once it answers.
+        alive_keeper.deadline(region_id).await.unwrap();
+        assert_eq!(*engine.candidate_lease_ids.lock().unwrap(), vec![Some(7)]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn lease_responses_let_regions_write() {
+        common_telemetry::init_default_ut_logging();
+        let mut region_server = mock_region_server();
+        let mut engine_env = TestEnv::with_prefix("region-alive-keeper-write-lease").await;
+        let engine = engine_env.create_engine(MitoConfig::default()).await;
+        engine.require_write_lease();
+        // The clock of the lease checks stands still, so only the lease propagation matters.
+        engine.freeze_lease_clock(std::time::Instant::now());
+        region_server.register_engine(Arc::new(engine));
+        let alive_keeper =
+            RegionAliveKeeper::new(region_server.clone(), None, Duration::from_millis(100));
+        let create = |region_id| {
+            let request = RegionRequest::Create(CreateRequestBuilder::new().build());
+            region_server.handle_request(region_id, request)
+        };
+        let schema = rows_schema(&CreateRequestBuilder::new().build());
+        let put = |region_id| {
+            let rows = Rows {
+                schema: schema.clone(),
+                rows: build_rows(0, 1),
+            };
+            let request = RegionRequest::Put(RegionPutRequest {
+                rows,
+                hint: None,
+                partition_expr_version: None,
+                skip_wal: false,
+            });
+            region_server.handle_request(region_id, request)
+        };
+
+        // Created before any heartbeat response, the region has no lease.
+        let region_id = RegionId::new(1024, 1);
+        create(region_id).await.unwrap();
+        assert!(put(region_id).await.unwrap_err().is_retryable());
+
+        // A response renews the lease of the node, under which regions created later write.
+        handle_lease_response(&alive_keeper, vec![]).await;
+        let created_region_id = RegionId::new(1024, 2);
+        create(created_region_id).await.unwrap();
+        put(created_region_id).await.unwrap();
+
+        // A Leader grant renews the lease of the region.
+        alive_keeper.register_region(region_id).await;
+        let grant = PbGrantedRegion {
+            region_id: region_id.as_u64(),
+            role: api::v1::meta::RegionRole::Leader.into(),
+            candidate_lease_id: 0,
+            extensions: HashMap::new(),
+        };
+        handle_lease_response(&alive_keeper, vec![grant.clone()]).await;
+        // The countdown task has applied the grant once it answers.
+        alive_keeper.deadline(region_id).await.unwrap();
+        put(region_id).await.unwrap();
+
+        // A grant for a heartbeat sent before a downgrade does not make the region a leader again.
+        let sent_before = alive_keeper.epoch().elapsed();
+        region_server
+            .set_region_role_state_gracefully(region_id, SettableRegionRoleState::Follower)
+            .await
+            .unwrap();
+        handle_lease_response_sent_at(&alive_keeper, sent_before, vec![grant.clone()]).await;
+        alive_keeper.deadline(region_id).await.unwrap();
+        assert_eq!(region_server.is_region_leader(region_id), Some(false));
+
+        // Send times have millisecond precision, so the next heartbeat is sent after the downgrade.
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        handle_lease_response(&alive_keeper, vec![grant]).await;
+        alive_keeper.deadline(region_id).await.unwrap();
+        put(region_id).await.unwrap();
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn region_alive_keeper() {
@@ -555,11 +750,13 @@ mod test {
         // Renew lease then sleep.
         alive_keeper
             .renew_region_leases(
-                &[GrantedRegion {
+                &[PbGrantedRegion {
                     region_id: region_id.as_u64(),
                     role: api::v1::meta::RegionRole::Leader.into(),
+                    candidate_lease_id: 0,
                     extensions: HashMap::new(),
                 }],
+                Instant::now(),
                 Instant::now() + Duration::from_millis(200),
             )
             .await;
@@ -611,11 +808,13 @@ mod test {
 
         // Reset deadline.
         countdown_handle
-            .reset_deadline(
-                RegionRole::Leader,
-                Instant::now() + Duration::from_millis(heartbeat_interval_millis * 5),
-                HashMap::new(),
-            )
+            .reset_deadline(ResetLease {
+                role: RegionRole::Leader,
+                sent_at: Instant::now(),
+                deadline: Instant::now() + Duration::from_millis(heartbeat_interval_millis * 5),
+                candidate_lease_id: None,
+                extensions: HashMap::new(),
+            })
             .await;
         assert!(
             countdown_handle.deadline().await.unwrap()
@@ -658,11 +857,13 @@ mod test {
         alive_keeper.register_region(region_id).await;
         alive_keeper
             .renew_region_leases(
-                &[GrantedRegion {
+                &[PbGrantedRegion {
                     region_id: region_id.as_u64(),
                     role: api::v1::meta::RegionRole::StagingLeader.into(),
+                    candidate_lease_id: 0,
                     extensions: HashMap::new(),
                 }],
+                Instant::now(),
                 Instant::now() + Duration::from_millis(3000),
             )
             .await;
@@ -706,11 +907,13 @@ mod test {
         alive_keeper.register_region(region_id).await;
         alive_keeper
             .renew_region_leases(
-                &[GrantedRegion {
+                &[PbGrantedRegion {
                     region_id: region_id.as_u64(),
                     role: api::v1::meta::RegionRole::Leader.into(),
+                    candidate_lease_id: 0,
                     extensions: HashMap::new(),
                 }],
+                Instant::now(),
                 Instant::now() + Duration::from_millis(3000),
             )
             .await;
@@ -748,11 +951,13 @@ mod test {
         alive_keeper.register_region(region_id).await;
         alive_keeper
             .renew_region_leases(
-                &[GrantedRegion {
+                &[PbGrantedRegion {
                     region_id: region_id.as_u64(),
                     role: api::v1::meta::RegionRole::StagingLeader.into(),
+                    candidate_lease_id: 0,
                     extensions: HashMap::new(),
                 }],
+                Instant::now(),
                 Instant::now() + Duration::from_millis(3000),
             )
             .await;

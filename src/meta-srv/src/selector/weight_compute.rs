@@ -200,10 +200,13 @@ mod tests {
                 data_topic_latest_entry_id: 0,
                 metadata_topic_latest_entry_id: 0,
                 written_bytes: 0,
+                ingested_parquet_bytes: 0,
                 query_cpu_time: 0,
                 query_scanned_bytes: 0,
                 min_timestamp: None,
                 max_timestamp: None,
+                has_pending_tails: false,
+                compaction_progress: None,
             }],
             ..Default::default()
         }
@@ -234,10 +237,13 @@ mod tests {
                 data_topic_latest_entry_id: 0,
                 metadata_topic_latest_entry_id: 0,
                 written_bytes: 0,
+                ingested_parquet_bytes: 0,
                 query_cpu_time: 0,
                 query_scanned_bytes: 0,
                 min_timestamp: None,
                 max_timestamp: None,
+                has_pending_tails: false,
+                compaction_progress: None,
             }],
             ..Default::default()
         }
@@ -268,10 +274,13 @@ mod tests {
                 data_topic_latest_entry_id: 0,
                 metadata_topic_latest_entry_id: 0,
                 written_bytes: 0,
+                ingested_parquet_bytes: 0,
                 query_cpu_time: 0,
                 query_scanned_bytes: 0,
                 min_timestamp: None,
                 max_timestamp: None,
+                has_pending_tails: false,
+                compaction_progress: None,
             }],
             ..Default::default()
         }

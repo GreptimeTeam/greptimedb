@@ -32,7 +32,7 @@ use api::v1::{ResponseHeader, Status as PbStatus};
 use catalog::information_schema::NoopInformationExtension;
 use catalog::kvbackend::KvBackendCatalogManagerBuilder;
 use client::client_manager::NodeClients;
-use common_error::ext::{ErrorExt, RetryHint};
+use common_error::ext::{ErrorExt, RetryHint, SubmissionDisposition};
 use common_error::status_code::StatusCode;
 use common_grpc::channel_manager::ChannelConfig;
 use common_grpc::flight::{self, FlightDecoder};
@@ -48,6 +48,9 @@ use common_meta::key::TableMetadataManager;
 use common_meta::key::table_route::{TableRouteManager, TableRouteValue};
 use common_meta::kv_backend::KvBackendRef;
 use common_meta::kv_backend::memory::MemoryKvBackend;
+use common_meta::node_manager::{
+    Datanode, DatanodeManager, DatanodeRef, FlownodeManager, FlownodeRef,
+};
 use common_meta::peer::Peer;
 use common_meta::rpc::router::{self, RegionRoute};
 use common_meta::test_util::{MockDatanodeHandler, MockDatanodeManager};
@@ -73,12 +76,14 @@ use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{Code, Request, Response, Status};
 
 use super::*;
-use crate::error::Error;
 use crate::test_util;
+use crate::write_queue::FirstRoundOutcome;
+use crate::write_request;
 
 #[derive(Clone, Default)]
 struct RecordingRegionService {
     request_sizes: Arc<Mutex<Vec<usize>>>,
+    response_rows: Arc<Mutex<Option<usize>>>,
     rpc_rejections: Arc<Mutex<VecDeque<Status>>>,
     requests: Arc<Mutex<Vec<RegionRequest>>>,
     rejections: Arc<Mutex<HashMap<u64, VecDeque<Status>>>>,
@@ -147,6 +152,9 @@ impl Region for RecordingRegionService {
                 .unwrap()
                 .status_code = StatusCode::PartialFailure as u32;
         }
+        if let Some(rows) = *self.response_rows.lock().unwrap() {
+            response.affected_rows = rows as _;
+        }
         Ok(Response::new(response))
     }
 }
@@ -156,7 +164,22 @@ impl RecordingRegionService {
         &self,
         request: RegionRequest,
     ) -> std::result::Result<Response<PbRegionResponse>, Status> {
-        let region_id = write_region_id(&request).unwrap().as_u64();
+        let region_id = write_request::write_region_id(&request).unwrap().as_u64();
+        let affected_rows = match &request.body {
+            Some(Body::Inserts(inserts)) => inserts.requests[0]
+                .rows
+                .as_ref()
+                .map_or(1, |rows| rows.rows.len()),
+            Some(Body::BulkInsert(BulkInsertRequest {
+                body: Some(bulk_insert_request::Body::ArrowIpc(ipc)),
+                ..
+            })) => FlightDecoder::try_from_schema_bytes(&ipc.schema)
+                .unwrap()
+                .try_decode_record_batch(&ipc.data_header, &ipc.payload)
+                .unwrap()
+                .num_rows(),
+            _ => 1,
+        };
         self.requests.lock().unwrap().push(request);
         let release = self.release.lock().unwrap().clone();
         if let Some(release) = release {
@@ -178,7 +201,7 @@ impl RecordingRegionService {
                     ..Default::default()
                 }),
             }),
-            affected_rows: 1,
+            affected_rows: affected_rows as _,
             ..Default::default()
         }))
     }
@@ -190,6 +213,7 @@ struct RecordingCacheInvalidator {
     inner: Option<CacheInvalidatorRef>,
     route_update: Mutex<Option<(KvBackendRef, TableRouteValue)>>,
     rename_and_recreate: Mutex<Option<KvBackendRef>>,
+    cancellation: Option<CancellationToken>,
 }
 
 #[async_trait::async_trait]
@@ -240,7 +264,11 @@ impl CacheInvalidator for RecordingCacheInvalidator {
                 .await?;
         }
         if let Some(inner) = &self.inner {
-            inner.invalidate(ctx, caches).await
+            inner.invalidate(ctx, caches).await?;
+            if let Some(cancellation) = &self.cancellation {
+                cancellation.cancel();
+            }
+            Ok(())
         } else {
             UnexpectedSnafu {
                 err_msg: "stop after recording route refresh",
@@ -330,7 +358,7 @@ impl RegionTestServer {
         let mut counts = HashMap::new();
         for request in self.service.requests.lock().unwrap().iter() {
             *counts
-                .entry(write_region_id(request).unwrap().as_u64())
+                .entry(write_request::write_region_id(request).unwrap().as_u64())
                 .or_default() += 1;
         }
         counts
@@ -413,6 +441,693 @@ fn build_insert_request(regions: &[u32]) -> RegionRequest {
                 .collect(),
         })),
         ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn test_direct_partial_progress_with_and_without_retries() {
+    for max_retries in [0, 1] {
+        let server = RegionTestServer::start().await;
+        server.fail_region(1, [RetryHint::Retryable; 2]);
+        let dispatcher = server.create_dispatcher(max_retries).await;
+        let mut request = build_insert_request(&[1, 2]);
+        if let Some(Body::Inserts(inserts)) = &mut request.body {
+            for insert in &mut inserts.requests {
+                insert.rows = Some(Rows {
+                    rows: vec![Row::default()],
+                    ..Default::default()
+                });
+            }
+        }
+        let writes = dispatcher.prepare(vec![request]).await.unwrap();
+        let progress = Arc::new(WriteProgress::default());
+        assert!(
+            dispatcher
+                .execute_with_progress(writes, None, None, Some(progress.clone()))
+                .await
+                .is_err()
+        );
+        assert_eq!(progress.written(), 1);
+        assert_eq!(server.attempt_counts()[&RegionId::new(1, 2).as_u64()], 1);
+    }
+}
+
+#[tokio::test]
+async fn test_bulk_progress_records_acknowledged_rows() {
+    for (max_retries, region_2_failures) in [(0, 0), (1, 0), (1, 1)] {
+        let server = RegionTestServer::start().await;
+        server.fail_region(1, [RetryHint::Retryable; 2]);
+        server.fail_region(2, vec![RetryHint::Retryable; region_2_failures]);
+        let dispatcher = server.create_dispatcher(max_retries).await;
+        let writes = dispatcher
+            .prepare(vec![
+                build_partitioned_request(WriteKind::BulkInsert, 1, None, &[101, 102]),
+                build_partitioned_request(WriteKind::BulkInsert, 2, None, &[11, 12, 13]),
+            ])
+            .await
+            .unwrap();
+        let progress = Arc::new(WriteProgress::default());
+        assert!(
+            dispatcher
+                .execute_with_progress(writes, None, None, Some(progress.clone()))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            progress.written(),
+            3,
+            "max_retries={max_retries}, region_2_failures={region_2_failures}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_bulk_progress_survives_route_refresh() {
+    // A stale partition expr version makes the refreshed partitioner rebuild the payload
+    // and filter its attribution by the partition mask; the current version keeps both.
+    for stale in [false, true] {
+        let server = RegionTestServer::start().await;
+        server.fail_region(1, [RetryHint::Retryable; 2]);
+        server.fail_region(2, [RetryHint::RetryAfterRouteRefresh]);
+        let backend = test_util::prepare_mocked_backend().await;
+        test_util::create_partition_rule_manager(backend.clone()).await;
+        update_table_leader(&backend, &server.peer).await;
+        let (partition_manager, table_info_cache, registry, catalog_manager) =
+            create_routing_caches(backend);
+        let table_info = table_info_cache.get(1).await.unwrap().unwrap();
+        let (_, versions) = partition_manager
+            .find_table_partition_rule(&table_info)
+            .await
+            .unwrap();
+        let clients = Arc::new(NodeClients::new(ChannelConfig::default()));
+        let dispatcher = WriteDispatcher::new(clients, partition_manager).with_retry(
+            build_retry_options(1),
+            catalog_manager,
+            registry,
+        );
+        // The stale payload splits across regions 3 and 2 when rebuilt.
+        let (version, values) = if stale {
+            (Some(0), &[5, 11, 12])
+        } else {
+            (versions[&2], &[11, 12, 13])
+        };
+        let writes = dispatcher
+            .prepare(vec![
+                build_partitioned_request(WriteKind::BulkInsert, 1, versions[&1], &[101, 102]),
+                build_partitioned_request(WriteKind::BulkInsert, 2, version, values),
+            ])
+            .await
+            .unwrap();
+        let progress = Arc::new(WriteProgress::default());
+        assert!(
+            dispatcher
+                .execute_with_progress(writes, None, None, Some(progress.clone()))
+                .await
+                .is_err()
+        );
+        assert_eq!(progress.written(), 3, "stale={stale}");
+        assert_eq!(
+            server
+                .attempt_counts()
+                .get(&RegionId::new(1, 3).as_u64())
+                .copied(),
+            stale.then_some(1),
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_direct_partial_reports_the_lowest_failed_entry() {
+    /// Reports its failed entries out of entry order, like a metric engine batch.
+    #[derive(Clone)]
+    struct UnsortedPartial;
+
+    #[async_trait::async_trait]
+    impl MockDatanodeHandler for UnsortedPartial {
+        async fn handle(&self, _: &Peer, _: RegionRequest) -> Result<RegionResponse> {
+            Err(common_meta::error::Error::PartialRegion {
+                response: Box::new(api::region::BatchRegionResponse {
+                    affected_rows: 1,
+                    extensions: Default::default(),
+                    failures: vec![
+                        (
+                            1,
+                            UnexpectedSnafu {
+                                err_msg: "entry 1 failed".to_string(),
+                            }
+                            .build(),
+                        ),
+                        (
+                            0,
+                            UnexpectedSnafu {
+                                err_msg: "entry 0 failed".to_string(),
+                            }
+                            .build(),
+                        ),
+                    ],
+                }),
+            })
+        }
+
+        async fn handle_query(
+            &self,
+            _: &Peer,
+            _: QueryRequest,
+        ) -> Result<SendableRecordBatchStream> {
+            unreachable!()
+        }
+    }
+
+    let manager =
+        test_util::create_partition_rule_manager(test_util::prepare_mocked_backend().await).await;
+    let dispatcher =
+        WriteDispatcher::new(Arc::new(MockDatanodeManager::new(UnsortedPartial)), manager);
+    let mut request = build_insert_request(&[2, 2, 2]);
+    if let Some(Body::Inserts(inserts)) = &mut request.body {
+        for (value, insert) in [20, 40, 60].into_iter().zip(&mut inserts.requests) {
+            insert.rows = Some(Rows {
+                schema: vec![ColumnSchema {
+                    column_name: "a".to_string(),
+                    datatype: ColumnDataType::Int32 as i32,
+                    ..Default::default()
+                }],
+                rows: vec![Row {
+                    values: vec![ValueData::I32Value(value).into()],
+                }],
+            });
+        }
+    }
+    let acknowledged = Arc::new(Mutex::new(Vec::new()));
+    let notifications = split_request(request.clone())
+        .iter()
+        .map(|entry| PayloadNotification::reading(entry, acknowledged.clone()))
+        .collect();
+    let writes = dispatcher
+        .prepare_with(vec![(request, notifications)])
+        .await
+        .unwrap();
+    let error = dispatcher
+        .execute_with_progress(writes, None, None, None)
+        .await
+        .unwrap_err();
+    // The caller sees the lowest failed entry's error, exactly as a legacy server
+    // reports it, whatever order storage listed the failures in.
+    assert!(
+        error.output_msg().contains("entry 0 failed"),
+        "unexpected error: {error}"
+    );
+    // The stored sibling entry still reports its own marker.
+    assert_eq!(*acknowledged.lock().unwrap(), vec![60]);
+}
+
+/// Notification whose marker is the partition-key value(s) of the payload that is
+/// actually dispatched, so a rebuilt entry reports the rows it really carries.
+struct PayloadNotification {
+    marker: Vec<i32>,
+    expected_rows: usize,
+    acknowledged: Arc<Mutex<Vec<i32>>>,
+}
+
+impl PayloadNotification {
+    fn reading(
+        request: &RegionRequest,
+        acknowledged: Arc<Mutex<Vec<i32>>>,
+    ) -> Option<Arc<dyn crate::write_dispatcher::EntryNotification>> {
+        Self::reading_body(request.body.as_ref()?, acknowledged)
+    }
+
+    fn reading_body(
+        body: &Body,
+        acknowledged: Arc<Mutex<Vec<i32>>>,
+    ) -> Option<Arc<dyn crate::write_dispatcher::EntryNotification>> {
+        let (expected_rows, marker) = match body {
+            Body::Inserts(inserts) => {
+                let rows = inserts.requests.first()?.rows.as_ref()?;
+                let index = rows
+                    .schema
+                    .iter()
+                    .position(|column| column.column_name == "a")?;
+                let marker = rows
+                    .rows
+                    .iter()
+                    .filter_map(|row| match row.values.get(index)?.value_data.as_ref()? {
+                        ValueData::I32Value(value) => Some(*value),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                (rows.rows.len(), marker)
+            }
+            Body::BulkInsert(bulk) => {
+                let bulk_insert_request::Body::ArrowIpc(ipc) = bulk.body.as_ref()?;
+                let batch = FlightDecoder::try_from_schema_bytes(&ipc.schema)
+                    .ok()?
+                    .try_decode_record_batch(&ipc.data_header, &ipc.payload)
+                    .ok()?;
+                let marker = batch
+                    .column_by_name("a")?
+                    .as_any()
+                    .downcast_ref::<Int32Array>()?
+                    .values()
+                    .to_vec();
+                (batch.num_rows(), marker)
+            }
+            _ => return None,
+        };
+        Some(Arc::new(Self {
+            expected_rows,
+            marker,
+            acknowledged,
+        }))
+    }
+}
+
+impl crate::write_dispatcher::EntryNotification for PayloadNotification {
+    fn expected_rows(&self) -> usize {
+        self.expected_rows
+    }
+
+    fn acknowledge(&self) {
+        self.acknowledged
+            .lock()
+            .unwrap()
+            .extend_from_slice(&self.marker);
+    }
+
+    fn rebuild(
+        &self,
+        body: &Body,
+        _table_info: &TableInfo,
+    ) -> Option<Arc<dyn crate::write_dispatcher::EntryNotification>> {
+        PayloadNotification::reading_body(body, self.acknowledged.clone())
+    }
+
+    fn rebuild_bulk(
+        &self,
+        batch: &RecordBatch,
+        masks: &HashMap<u32, partition::partition::RegionMask>,
+    ) -> Option<HashMap<u32, Arc<dyn crate::write_dispatcher::EntryNotification>>> {
+        let values = batch
+            .column_by_name("a")?
+            .as_any()
+            .downcast_ref::<Int32Array>()?;
+        Some(
+            masks
+                .iter()
+                .filter(|(_, mask)| !mask.select_none())
+                .map(|(region, mask)| {
+                    let marker = mask
+                        .array()
+                        .values()
+                        .set_indices()
+                        .map(|index| values.value(index))
+                        .collect::<Vec<_>>();
+                    let notification: Arc<dyn crate::write_dispatcher::EntryNotification> =
+                        Arc::new(Self {
+                            expected_rows: mask.selected_rows(),
+                            marker,
+                            acknowledged: self.acknowledged.clone(),
+                        });
+                    (*region, notification)
+                })
+                .collect(),
+        )
+    }
+}
+
+#[tokio::test]
+async fn test_entry_notifications_follow_the_acknowledged_entry() {
+    for max_retries in [0, 1] {
+        let server = RegionTestServer::start().await;
+        server.fail_region(1, [RetryHint::Retryable; 2]);
+        let dispatcher = server.create_dispatcher(max_retries).await;
+        // Two entries of the SAME region: only entry identity can tell them apart.
+        let mut request = build_insert_request(&[2, 2]);
+        if let Some(Body::Inserts(inserts)) = &mut request.body {
+            for (value, insert) in [20, 40].into_iter().zip(&mut inserts.requests) {
+                insert.rows = Some(Rows {
+                    schema: vec![ColumnSchema {
+                        column_name: "a".to_string(),
+                        datatype: ColumnDataType::Int32 as i32,
+                        ..Default::default()
+                    }],
+                    rows: vec![Row {
+                        values: vec![ValueData::I32Value(value).into()],
+                    }],
+                });
+            }
+        }
+        let acknowledged = Arc::new(Mutex::new(Vec::new()));
+        let notifications = split_request(request.clone())
+            .iter()
+            .map(|entry| PayloadNotification::reading(entry, acknowledged.clone()))
+            .collect();
+        let writes = dispatcher
+            .prepare_with(vec![(request, notifications)])
+            .await
+            .unwrap();
+        // Region 1 is untouched here; region 2 stores both entries.
+        assert!(
+            dispatcher
+                .execute_with_progress(writes, None, None, None)
+                .await
+                .is_ok()
+        );
+        assert_eq!(*acknowledged.lock().unwrap(), vec![20, 40]);
+    }
+}
+
+#[tokio::test]
+async fn test_entry_notifications_require_exact_acknowledgements() {
+    for max_retries in [0, 1] {
+        for rows in [0, 1, 2, 3] {
+            let server = RegionTestServer::start().await;
+            *server.service.response_rows.lock().unwrap() = Some(rows);
+            let dispatcher = server.create_dispatcher(max_retries).await;
+            // Two stored rows in one region: both entries carry a marker to withhold.
+            let request = two_entry_request([2, 2], [20, 40]);
+            let acknowledged = Arc::new(Mutex::new(Vec::new()));
+            let notifications = split_request(request.clone())
+                .iter()
+                .map(|entry| PayloadNotification::reading(entry, acknowledged.clone()))
+                .collect();
+            let writes = dispatcher
+                .prepare_with(vec![(request, notifications)])
+                .await
+                .unwrap();
+            let progress = Arc::new(WriteProgress::default());
+            let response = dispatcher
+                .execute_with_progress(writes, None, None, Some(progress.clone()))
+                .await;
+            // Only the exact acknowledgement of both rows releases the markers; the write
+            // itself stays whatever storage reported, with or without retries enabled.
+            assert_eq!(response.unwrap().affected_rows, rows);
+            assert_eq!(progress.written(), rows as u64);
+            if rows == 2 {
+                assert_eq!(*acknowledged.lock().unwrap(), vec![20, 40]);
+            } else {
+                assert!(acknowledged.lock().unwrap().is_empty());
+            }
+
+            // Without retries each entry travels in its own request; with retries both are
+            // merged into one, so the exact acknowledgement differs per send shape.
+            let exact = if max_retries == 0 { 1 } else { 2 };
+            let tracked_acknowledged = Arc::new(Mutex::new(Vec::new()));
+            let requests = [2, 2].map(|region| TrackedWrite {
+                request: build_partitioned_request(WriteKind::Insert, region, None, &[20]),
+                owners: vec![0],
+            });
+            let notifications = requests
+                .iter()
+                .map(|write| {
+                    PayloadNotification::reading(&write.request, tracked_acknowledged.clone())
+                })
+                .collect();
+            let (writes, progress) = dispatcher
+                .prepare_tracked_with(Vec::from(requests), 1, notifications)
+                .await;
+            let progress = dispatcher
+                .execute_tracked(writes, progress, None, None)
+                .await;
+            if rows == exact {
+                assert_eq!(progress[0].affected_rows, 2);
+                assert!(progress[0].error.is_none());
+                assert_eq!(*tracked_acknowledged.lock().unwrap(), vec![20, 20]);
+            } else {
+                assert_eq!(progress[0].affected_rows, 0);
+                assert!(progress[0].error.is_some());
+                assert!(tracked_acknowledged.lock().unwrap().is_empty());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_entry_notifications_ignore_missing_row_counts() {
+    #[derive(Clone)]
+    struct MissingRowCount;
+
+    #[async_trait::async_trait]
+    impl MockDatanodeHandler for MissingRowCount {
+        async fn handle(&self, _: &Peer, _: RegionRequest) -> Result<RegionResponse> {
+            Ok(RegionResponse::new(0))
+        }
+
+        async fn handle_query(
+            &self,
+            _: &Peer,
+            _: QueryRequest,
+        ) -> Result<SendableRecordBatchStream> {
+            unreachable!()
+        }
+    }
+
+    let manager =
+        test_util::create_partition_rule_manager(test_util::prepare_mocked_backend().await).await;
+    let dispatcher =
+        WriteDispatcher::new(Arc::new(MockDatanodeManager::new(MissingRowCount)), manager);
+    let acknowledged = Arc::new(Mutex::new(Vec::new()));
+    let request = build_partitioned_request(WriteKind::Insert, 1, None, &[20]);
+    let notification = PayloadNotification::reading(&request, acknowledged.clone());
+    let (writes, progress) = dispatcher
+        .prepare_tracked_with(
+            vec![TrackedWrite {
+                request,
+                owners: vec![0],
+            }],
+            1,
+            vec![notification],
+        )
+        .await;
+    let progress = dispatcher
+        .execute_tracked(writes, progress, None, None)
+        .await;
+    assert_eq!(progress[0].affected_rows, 0);
+    assert!(progress[0].error.is_some());
+    assert!(acknowledged.lock().unwrap().is_empty());
+}
+
+/// Two entries of table 1, in payload order.
+fn two_entry_request(regions: [u32; 2], values: [i32; 2]) -> RegionRequest {
+    let mut request = build_insert_request(&regions);
+    if let Some(Body::Inserts(inserts)) = &mut request.body {
+        for (value, insert) in values.into_iter().zip(&mut inserts.requests) {
+            insert.rows = Some(Rows {
+                schema: vec![ColumnSchema {
+                    column_name: "a".to_string(),
+                    datatype: ColumnDataType::Int32 as i32,
+                    ..Default::default()
+                }],
+                rows: vec![Row {
+                    values: vec![ValueData::I32Value(value).into()],
+                }],
+            });
+        }
+    }
+    request
+}
+
+#[tokio::test]
+async fn test_same_region_entry_partial_failure_marks_only_the_stored_entry() {
+    for max_retries in [0, 1] {
+        // One rejected entry of region 1 must not suppress the stored entry of that
+        // same region: only entry identity can attribute the acknowledgement.
+        let server = RegionTestServer::start().await;
+        server.fail_region(1, [RetryHint::Retryable]);
+        let dispatcher = server.create_dispatcher(max_retries).await;
+        let acknowledged = Arc::new(Mutex::new(Vec::new()));
+        let request = two_entry_request([1, 1], [20, 40]);
+        let notifications = split_request(request.clone())
+            .iter()
+            .map(|entry| PayloadNotification::reading(entry, acknowledged.clone()))
+            .collect();
+        let writes = dispatcher
+            .prepare_with(vec![(request, notifications)])
+            .await
+            .unwrap();
+        let response = dispatcher.execute(writes, None, None).await;
+        let mut marked = acknowledged.lock().unwrap().clone();
+        marked.sort_unstable();
+        if max_retries == 0 {
+            // The rejected entry keeps the write a failure, yet the stored entry of the
+            // same region is still marked.
+            assert!(response.is_err());
+            assert_eq!(marked, vec![40]);
+        } else {
+            assert_eq!(response.unwrap().affected_rows, 2);
+            // The retry carries the failed entry alone, so no entry is marked twice.
+            assert_eq!(marked, vec![20, 40]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_partial_failure_marks_the_committed_region_on_the_same_peer() {
+    // Different regions reach one datanode in a single request: the committed
+    // region's marker must survive its sibling's rejection.
+    let server = RegionTestServer::start().await;
+    server.fail_region(1, [RetryHint::NonRetryable]);
+    let dispatcher = server.create_dispatcher(1).await;
+    let acknowledged = Arc::new(Mutex::new(Vec::new()));
+    let request = two_entry_request([1, 2], [20, 40]);
+    let notifications = split_request(request.clone())
+        .iter()
+        .map(|entry| PayloadNotification::reading(entry, acknowledged.clone()))
+        .collect();
+    let writes = dispatcher
+        .prepare_with(vec![(request, notifications)])
+        .await
+        .unwrap();
+    assert_eq!(
+        dispatcher
+            .execute(writes, None, None)
+            .await
+            .unwrap_err()
+            .retry_hint(),
+        RetryHint::NonRetryable
+    );
+    assert_eq!(*acknowledged.lock().unwrap(), vec![40]);
+}
+
+#[tokio::test]
+async fn test_same_region_tracked_entry_partial_failure_marks_only_the_stored_entry() {
+    for max_retries in [0, 1] {
+        let server = RegionTestServer::start().await;
+        server.fail_region(1, [RetryHint::Retryable]);
+        let dispatcher = server.create_dispatcher(max_retries).await;
+        let acknowledged = Arc::new(Mutex::new(Vec::new()));
+        let requests = [20, 40].map(|value| TrackedWrite {
+            request: build_partitioned_request(WriteKind::Insert, 1, None, &[value]),
+            owners: vec![0],
+        });
+        let notifications = requests
+            .iter()
+            .map(|write| PayloadNotification::reading(&write.request, acknowledged.clone()))
+            .collect();
+        let (writes, progress) = dispatcher
+            .prepare_tracked_with(Vec::from(requests), 1, notifications)
+            .await;
+        let progress = dispatcher
+            .execute_tracked(writes, progress, None, None)
+            .await;
+        let mut marked = acknowledged.lock().unwrap().clone();
+        marked.sort_unstable();
+        assert_eq!(
+            progress[0].affected_rows,
+            if max_retries == 0 { 1 } else { 2 }
+        );
+        assert_eq!(progress[0].error.is_none(), max_retries > 0);
+        assert_eq!(
+            marked,
+            if max_retries == 0 {
+                vec![40]
+            } else {
+                vec![20, 40]
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_bulk_entry_notifications_require_the_exact_acknowledgement() {
+    #[derive(Clone)]
+    struct BulkRows {
+        rows: usize,
+    }
+
+    #[async_trait::async_trait]
+    impl MockDatanodeHandler for BulkRows {
+        async fn handle(&self, _: &Peer, _: RegionRequest) -> Result<RegionResponse> {
+            Ok(RegionResponse::new(self.rows))
+        }
+
+        async fn handle_query(
+            &self,
+            _: &Peer,
+            _: QueryRequest,
+        ) -> Result<SendableRecordBatchStream> {
+            unreachable!()
+        }
+    }
+
+    let build_dispatcher = |rows: usize| async move {
+        let manager =
+            test_util::create_partition_rule_manager(test_util::prepare_mocked_backend().await)
+                .await;
+        WriteDispatcher::new(
+            Arc::new(MockDatanodeManager::new(BulkRows { rows })),
+            manager,
+        )
+    };
+
+    // A zero or short acknowledgement cannot be attributed to a bulk entry's rows.
+    for rows in [0, 1, 3] {
+        let dispatcher = build_dispatcher(rows).await;
+        let acknowledged = Arc::new(Mutex::new(Vec::new()));
+        let request = build_partitioned_request(WriteKind::BulkInsert, 1, None, &[20, 40]);
+        let notification = PayloadNotification::reading(&request, acknowledged.clone());
+        let writes = dispatcher
+            .prepare_with(vec![(request, vec![notification])])
+            .await
+            .unwrap();
+        let response = dispatcher.execute(writes, None, None).await.unwrap();
+        assert_eq!(response.affected_rows, rows);
+        assert!(acknowledged.lock().unwrap().is_empty(), "{rows}");
+
+        let request = build_partitioned_request(WriteKind::BulkInsert, 1, None, &[20, 40]);
+        let notification = PayloadNotification::reading(&request, acknowledged.clone());
+        let (writes, progress) = dispatcher
+            .prepare_tracked_with(
+                vec![TrackedWrite {
+                    request,
+                    owners: vec![0, 0],
+                }],
+                1,
+                vec![notification],
+            )
+            .await;
+        let progress = dispatcher
+            .execute_tracked(writes, progress, None, None)
+            .await;
+        assert_eq!(progress[0].affected_rows, 0);
+        assert!(progress[0].error.is_some());
+        assert!(acknowledged.lock().unwrap().is_empty(), "{rows}");
+    }
+
+    // The exact acknowledgement acknowledges the entry's rows in batch order.
+    let dispatcher = build_dispatcher(2).await;
+    let acknowledged = Arc::new(Mutex::new(Vec::new()));
+    let request = build_partitioned_request(WriteKind::BulkInsert, 1, None, &[20, 40]);
+    let notification = PayloadNotification::reading(&request, acknowledged.clone());
+    let writes = dispatcher
+        .prepare_with(vec![(request, vec![notification])])
+        .await
+        .unwrap();
+    dispatcher.execute(writes, None, None).await.unwrap();
+    assert_eq!(*acknowledged.lock().unwrap(), vec![20, 40]);
+}
+
+#[tokio::test]
+async fn test_shared_batch_partial_progress_credits_only_its_owners() {
+    for max_retries in [0, 1] {
+        let server = RegionTestServer::start().await;
+        server.fail_region(1, [RetryHint::Retryable; 2]);
+        let dispatcher = server.create_dispatcher(max_retries).await;
+        let first = Arc::new(WriteProgress::default());
+        let second = Arc::new(WriteProgress::default());
+        let writes = vec![
+            (
+                build_partitioned_request(WriteKind::BulkInsert, 1, None, &[70]),
+                WriteAttribution::new(1, Some(first.clone())),
+            ),
+            (
+                build_partitioned_request(WriteKind::BulkInsert, 2, None, &[20]),
+                WriteAttribution::new(1, Some(second.clone())),
+            ),
+        ];
+        assert!(dispatcher.dispatch_attributed(writes, None).await.is_err());
+        assert_eq!(first.written(), 0);
+        assert_eq!(second.written(), 1);
+        assert_eq!(server.attempt_counts()[&RegionId::new(1, 2).as_u64()], 1);
     }
 }
 
@@ -628,8 +1343,11 @@ async fn test_should_retry_requires_a_retained_request_and_budget() {
     };
     let retryable = || {
         failure(Some(RoutedWrite {
+            notification: None,
+            attribution: Default::default(),
             peer: Arc::new(Peer::new(1, "peer")),
             request: Arc::new(build_insert_request(&[1])),
+            owners: None,
         }))
     };
     for (name, attempts, retries, expected) in [
@@ -691,18 +1409,46 @@ async fn test_write_retry_cancellation_stops_backoff() {
 
 #[tokio::test]
 async fn test_write_retry_cancellation_drains_inflight_requests() {
+    for tracked in [false, true] {
+        check_write_retry_cancellation_drains_inflight_requests(tracked).await;
+    }
+}
+
+async fn check_write_retry_cancellation_drains_inflight_requests(tracked: bool) {
     let server = RegionTestServer::start().await;
     server.fail_region(2, [RetryHint::RetryAfterRouteRefresh]);
     let release = Arc::new(Semaphore::new(0));
     *server.service.release.lock().unwrap() = Some(release.clone());
     let dispatcher = server.create_dispatcher(2).await;
-    let writes = dispatcher
-        .prepare(vec![build_insert_request(&[1, 2])])
-        .await
-        .unwrap();
     let cancellation = CancellationToken::new();
     let guard = cancellation.clone().drop_guard();
-    let execute = dispatcher.execute(writes, None, Some(&cancellation));
+    let execute = async {
+        if tracked {
+            let requests = split_request(build_insert_request(&[1, 2]))
+                .into_iter()
+                .map(|request| TrackedWrite {
+                    request,
+                    owners: vec![0],
+                })
+                .collect();
+            let (writes, progress) = dispatcher.prepare_tracked(requests, 1).await;
+            let mut progress = dispatcher
+                .execute_tracked(writes, progress, None, Some(&cancellation))
+                .await;
+            assert_eq!(progress[0].affected_rows, 1);
+            progress.pop().unwrap().into_result()
+        } else {
+            let writes = dispatcher
+                .prepare(vec![build_insert_request(&[1, 2])])
+                .await
+                .unwrap();
+            dispatcher
+                .execute(writes, None, Some(&cancellation))
+                .await
+                .map(|response| response.affected_rows)
+                .map_err(BoxedError::new)
+        }
+    };
     tokio::pin!(execute);
     tokio::time::timeout(
         Duration::from_secs(1),
@@ -737,7 +1483,72 @@ async fn test_write_retry_cancellation_drains_inflight_requests() {
             (RegionId::new(1, 2).as_u64(), 1),
         ])
     );
+    assert_eq!(*server.service.request_sizes.lock().unwrap(), [2]);
     assert!(server.invalidator.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn test_tracked_cancellation_during_route_refresh_stops_retries() {
+    for inputs in [1, 2] {
+        check_tracked_cancellation_during_route_refresh_stops_retries(inputs).await;
+    }
+}
+
+async fn check_tracked_cancellation_during_route_refresh_stops_retries(inputs: usize) {
+    let server = RegionTestServer::start().await;
+    server.fail_region(2, [RetryHint::RetryAfterRouteRefresh]);
+    let backend = test_util::prepare_mocked_backend().await;
+    test_util::create_partition_rule_manager(backend.clone()).await;
+    update_table_leader(&backend, &server.peer).await;
+    let (partition_manager, _, registry, catalog_manager) = create_routing_caches(backend);
+    let cancellation = CancellationToken::new();
+    let invalidator = Arc::new(RecordingCacheInvalidator {
+        inner: Some(registry),
+        cancellation: Some(cancellation.clone()),
+        ..Default::default()
+    });
+    let dispatcher = WriteDispatcher::new(Arc::new(NodeClients::default()), partition_manager)
+        .with_retry(build_retry_options(2), catalog_manager, invalidator.clone());
+    let (writes, progress) = dispatcher
+        .prepare_tracked(
+            vec![
+                TrackedWrite {
+                    request: build_partitioned_request(WriteKind::Insert, 1, None, &[70]),
+                    owners: vec![0],
+                },
+                TrackedWrite {
+                    request: build_partitioned_request(WriteKind::Insert, 2, None, &[20]),
+                    owners: vec![inputs - 1],
+                },
+            ],
+            inputs,
+        )
+        .await;
+    let progress = dispatcher
+        .execute_tracked(writes, progress, None, Some(&cancellation))
+        .await;
+    assert!(cancellation.is_cancelled());
+    assert_eq!(invalidator.calls.lock().unwrap().len(), 2);
+    assert_eq!(progress[0].affected_rows, 1);
+    assert_eq!(progress[0].error.is_none(), inputs == 2);
+    if inputs == 2 {
+        assert_eq!(progress[1].affected_rows, 0);
+    }
+    assert_eq!(
+        progress[inputs - 1].error.as_ref().unwrap().retry_hint(),
+        RetryHint::RetryAfterRouteRefresh
+    );
+    assert_eq!(
+        *server.service.request_sizes.lock().unwrap(),
+        if inputs == 1 { vec![2] } else { vec![1, 1] }
+    );
+    assert_eq!(
+        server.attempt_counts(),
+        HashMap::from([
+            (RegionId::new(1, 1).as_u64(), 1),
+            (RegionId::new(1, 2).as_u64(), 1),
+        ])
+    );
 }
 
 #[tokio::test]
@@ -984,7 +1795,9 @@ fn build_partitioned_request(
 }
 
 fn request_parts(request: &RegionRequest) -> (u32, Option<u64>, Vec<i32>) {
-    let region = write_region_id(request).unwrap().region_number();
+    let region = write_request::write_region_id(request)
+        .unwrap()
+        .region_number();
     let (version, rows) = match request.body.as_ref().unwrap() {
         Body::Inserts(inserts) => {
             assert!(inserts.requests[0].skip_wal);
@@ -1037,10 +1850,23 @@ fn request_parts(request: &RegionRequest) -> (u32, Option<u64>, Vec<i32>) {
 
 #[tokio::test]
 async fn test_write_retry_rebuilds_only_failed_rows_after_route_refresh() {
-    for kind in [WriteKind::Insert, WriteKind::Delete, WriteKind::BulkInsert] {
+    for (kind, tracked, fail_repartitioned) in [
+        (WriteKind::Insert, false, false),
+        (WriteKind::Insert, true, false),
+        (WriteKind::Delete, false, false),
+        (WriteKind::BulkInsert, false, false),
+        (WriteKind::BulkInsert, true, false),
+        (WriteKind::Insert, false, true),
+        (WriteKind::Insert, true, true),
+        (WriteKind::BulkInsert, false, true),
+        (WriteKind::BulkInsert, true, true),
+    ] {
         let old_server = RegionTestServer::start().await;
         let new_server = RegionTestServer::start().await;
         old_server.fail_region(2, [RetryHint::RetryAfterRouteRefresh]);
+        if fail_repartitioned {
+            new_server.fail_region(5, [RetryHint::NonRetryable]);
+        }
         let backend = test_util::prepare_mocked_backend().await;
         test_util::create_partition_rule_manager(backend.clone()).await;
         update_table_leader(&backend, &old_server.peer).await;
@@ -1101,19 +1927,303 @@ async fn test_write_retry_rebuilds_only_failed_rows_after_route_refresh() {
             catalog_manager,
             invalidator.clone(),
         );
-        let response = dispatcher
-            .dispatch(vec![
-                build_partitioned_request(kind, 1, old_versions[&1], &[70]),
-                build_partitioned_request(kind, 2, old_versions[&2], &[20, 40]),
-            ])
-            .await
-            .unwrap();
-        assert_eq!(response.affected_rows, 3, "{kind:?}");
+        if tracked {
+            let inputs = if matches!(kind, WriteKind::Insert) {
+                1
+            } else {
+                2
+            };
+            let acknowledged = Arc::new(Mutex::new(Vec::new()));
+            let failed_request = build_partitioned_request(kind, 2, old_versions[&2], &[20, 40]);
+            let notification = if matches!(kind, WriteKind::Insert | WriteKind::BulkInsert) {
+                PayloadNotification::reading(&failed_request, acknowledged.clone())
+            } else {
+                None
+            };
+            let (writes, progress) = dispatcher
+                .prepare_tracked_with(
+                    vec![
+                        TrackedWrite {
+                            request: build_partitioned_request(kind, 1, old_versions[&1], &[70]),
+                            owners: vec![0],
+                        },
+                        TrackedWrite {
+                            request: failed_request,
+                            owners: vec![0, inputs - 1],
+                        },
+                    ],
+                    inputs,
+                    vec![None, notification.clone()],
+                )
+                .await;
+            let progress = dispatcher
+                .execute_tracked(writes, progress, None, None)
+                .await;
+            if notification.is_some() {
+                let expected = if fail_repartitioned {
+                    vec![20]
+                } else {
+                    vec![20, 40]
+                };
+                let mut marked = acknowledged.lock().unwrap().clone();
+                marked.sort_unstable();
+                assert_eq!(marked, expected, "{kind:?}");
+            }
+            if inputs == 1 {
+                assert_eq!(
+                    progress[0].affected_rows,
+                    if fail_repartitioned { 2 } else { 3 }
+                );
+                assert_eq!(progress[0].error.is_none(), !fail_repartitioned);
+                assert_eq!(*old_server.service.request_sizes.lock().unwrap(), [2]);
+                assert_eq!(*new_server.service.request_sizes.lock().unwrap(), [2]);
+            } else {
+                // Input 0 owns the committed region-1 row and the rebuilt 20 row; the
+                // rejected region's second row belongs to input 1.
+                assert_eq!(progress[0].affected_rows, 2);
+                assert!(progress[0].error.is_none());
+                assert_eq!(
+                    progress[1].affected_rows,
+                    if fail_repartitioned { 0 } else { 1 }
+                );
+                assert_eq!(progress[1].error.is_none(), !fail_repartitioned);
+            }
+        } else {
+            let acknowledged = Arc::new(Mutex::new(Vec::new()));
+            let request = build_partitioned_request(kind, 2, old_versions[&2], &[20, 40]);
+            let notification = if matches!(kind, WriteKind::Insert | WriteKind::BulkInsert) {
+                PayloadNotification::reading(&request, acknowledged.clone())
+            } else {
+                None
+            };
+            let writes = dispatcher
+                .prepare_with(vec![
+                    (
+                        build_partitioned_request(kind, 1, old_versions[&1], &[70]),
+                        vec![None],
+                    ),
+                    (request, vec![notification.clone()]),
+                ])
+                .await
+                .unwrap();
+            let response = dispatcher.execute(writes, None, None).await;
+            if fail_repartitioned {
+                let error = response.unwrap_err();
+                assert_eq!(error.retry_hint(), RetryHint::NonRetryable, "{kind:?}");
+            } else {
+                assert_eq!(response.unwrap().affected_rows, 3, "{kind:?}");
+            }
+            if notification.is_some() {
+                let expected = if fail_repartitioned {
+                    vec![20]
+                } else {
+                    vec![20, 40]
+                };
+                let mut marked = acknowledged.lock().unwrap().clone();
+                marked.sort_unstable();
+                assert_eq!(marked, expected, "{kind:?}");
+            }
+        }
         assert_eq!(
             old_server.attempt_counts(),
             HashMap::from([
                 (RegionId::new(1, 1).as_u64(), 1),
                 (RegionId::new(1, 2).as_u64(), 1),
+            ]),
+            "{kind:?}"
+        );
+        let (_, versions) = partition_manager
+            .find_table_partition_rule(&table_info)
+            .await
+            .unwrap();
+        let mut writes = new_server
+            .service
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(request_parts)
+            .collect::<Vec<_>>();
+        writes.sort_by_key(|write| write.0);
+        assert_eq!(
+            writes,
+            vec![(4, versions[&4], vec![20]), (5, versions[&5], vec![40])],
+            "{kind:?}"
+        );
+        assert_eq!(
+            *invalidator.calls.lock().unwrap(),
+            vec![
+                vec![CacheIdent::TableId(1)],
+                vec![CacheIdent::TableName(TableName::new(
+                    "greptime", "public", "table_1"
+                ))],
+            ]
+        );
+    }
+}
+#[tokio::test]
+async fn test_write_retry_rebuilds_only_failed_rows_after_route_refresh_attributed() {
+    for (kind, fail_repartitioned) in [
+        (WriteKind::Insert, false),
+        (WriteKind::Insert, true),
+        (WriteKind::Delete, false),
+        (WriteKind::Delete, true),
+        (WriteKind::BulkInsert, false),
+        (WriteKind::BulkInsert, true),
+    ] {
+        let old_server = RegionTestServer::start().await;
+        let new_server = RegionTestServer::start().await;
+        old_server.fail_region(2, [RetryHint::RetryAfterRouteRefresh]);
+        if fail_repartitioned {
+            new_server.fail_region(5, [RetryHint::NonRetryable]);
+        }
+        let backend = test_util::prepare_mocked_backend().await;
+        test_util::create_partition_rule_manager(backend.clone()).await;
+        update_table_leader(&backend, &old_server.peer).await;
+        let (partition_manager, table_info_cache, registry, catalog_manager) =
+            create_routing_caches(backend.clone());
+        let table_info = table_info_cache.get(1).await.unwrap().unwrap();
+        let (_, old_versions) = partition_manager
+            .find_table_partition_rule(&table_info)
+            .await
+            .unwrap();
+        let manager = TableRouteManager::new(backend.clone());
+        let current = manager
+            .table_route_storage()
+            .get_with_raw_bytes(1)
+            .await
+            .unwrap()
+            .unwrap();
+        let old_routes = current.region_routes().unwrap();
+        let replaced = old_routes
+            .iter()
+            .find(|route| route.region.id.region_number() == 2)
+            .unwrap();
+        let mut routes = old_routes
+            .iter()
+            .filter(|route| route.region.id.region_number() != 2)
+            .cloned()
+            .collect::<Vec<_>>();
+        for (region, lower, upper) in [(4, 10, 30), (5, 30, 50)] {
+            let mut route = replaced.clone();
+            route.region.id = RegionId::new(1, region);
+            route.leader_peer = Some(new_server.peer.clone());
+            route.region.partition_expr = PartitionExpr::new(
+                Operand::Expr(PartitionExpr::new(
+                    Operand::Column("a".to_string()),
+                    RestrictedOp::GtEq,
+                    Operand::Value(datatypes::value::Value::Int32(lower)),
+                )),
+                RestrictedOp::And,
+                Operand::Expr(PartitionExpr::new(
+                    Operand::Column("a".to_string()),
+                    RestrictedOp::Lt,
+                    Operand::Value(datatypes::value::Value::Int32(upper)),
+                )),
+            )
+            .as_json_str()
+            .unwrap();
+            routes.push(route);
+        }
+        let invalidator = Arc::new(RecordingCacheInvalidator {
+            calls: Mutex::default(),
+            inner: Some(registry),
+            route_update: Mutex::new(Some((backend, current.update(routes).unwrap()))),
+            ..Default::default()
+        });
+        let clients = Arc::new(NodeClients::new(ChannelConfig::default()));
+        let dispatcher = WriteDispatcher::new(clients, partition_manager.clone()).with_retry(
+            build_retry_options(2),
+            catalog_manager,
+            invalidator.clone(),
+        );
+        let first = Arc::new(WriteProgress::default());
+        let second = Arc::new(WriteProgress::default());
+        let requests = vec![
+            build_partitioned_request(kind, 1, old_versions[&1], &[70]),
+            build_partitioned_request(kind, 2, old_versions[&2], &[20, 40]),
+        ];
+        let acknowledged = Arc::new(Mutex::new(Vec::new()));
+        let notification = matches!(kind, WriteKind::BulkInsert)
+            .then(|| PayloadNotification::reading(&requests[1], acknowledged.clone()))
+            .flatten();
+        let response = if matches!(kind, WriteKind::BulkInsert) {
+            let mut shared = WriteAttribution::new(1, Some(first.clone()));
+            shared.extend(WriteAttribution::new(1, Some(second.clone())));
+            let attributions = [WriteAttribution::new(1, Some(first.clone())), shared];
+            let response = if fail_repartitioned {
+                let writes = dispatcher
+                    .prepare_with(vec![
+                        (requests[0].clone(), vec![None]),
+                        (requests[1].clone(), vec![notification.clone()]),
+                    ])
+                    .await
+                    .unwrap();
+                let attempts = future::join_all(writes.into_iter().zip(attributions).map(
+                    |((peer, request, notifications), attribution)| {
+                        let retry = dispatcher.retry.as_ref().unwrap();
+                        retry.send(
+                            RoutedWrite {
+                                peer,
+                                request: Arc::new(request),
+                                attribution,
+                                owners: None,
+                                notification: notifications.into_iter().next().flatten(),
+                            },
+                            None,
+                        )
+                    },
+                ))
+                .await;
+                dispatcher.finish(attempts, None, None).await
+            } else {
+                dispatcher
+                    .dispatch_attributed(requests.into_iter().zip(attributions).collect(), None)
+                    .await
+            };
+            assert_eq!(first.written(), 2);
+            assert_eq!(second.written(), if fail_repartitioned { 0 } else { 1 });
+            response
+        } else {
+            // Direct row writes carry a single owner per request; rebuilt requests
+            // inherit that owner without a row mask.
+            let attributions = [
+                WriteAttribution::new(1, Some(first.clone())),
+                WriteAttribution::new(2, Some(second.clone())),
+            ];
+            let response = dispatcher
+                .dispatch_attributed(requests.into_iter().zip(attributions).collect(), None)
+                .await;
+            assert_eq!(first.written(), 1, "{kind:?}");
+            assert_eq!(
+                second.written(),
+                if fail_repartitioned { 1 } else { 2 },
+                "{kind:?}"
+            );
+            response
+        };
+        if fail_repartitioned {
+            let error = response.unwrap_err();
+            assert_eq!(error.retry_hint(), RetryHint::NonRetryable, "{kind:?}");
+            if notification.is_some() {
+                assert_eq!(*acknowledged.lock().unwrap(), vec![20], "{kind:?}");
+            }
+        } else {
+            assert_eq!(response.unwrap().affected_rows, 3, "{kind:?}");
+        }
+        assert_eq!(
+            old_server.attempt_counts(),
+            HashMap::from([
+                (RegionId::new(1, 1).as_u64(), 1),
+                (RegionId::new(1, 2).as_u64(), 1),
+            ]),
+            "{kind:?}"
+        );
+        assert_eq!(
+            new_server.attempt_counts(),
+            HashMap::from([
+                (RegionId::new(1, 4).as_u64(), 1),
+                (RegionId::new(1, 5).as_u64(), 1),
             ]),
             "{kind:?}"
         );
@@ -1509,11 +2619,12 @@ async fn test_dispatch_preserves_write_payloads_and_envelopes() {
     }
     assert!(received.try_recv().is_err());
 
-    let error = dispatcher
-        .prepare(vec![build_insert_request(&[1, 999])])
-        .await
-        .unwrap_err();
-    assert!(matches!(error, Error::FindRegionLeader { .. }));
+    assert!(
+        dispatcher
+            .prepare(vec![build_insert_request(&[1, 999])])
+            .await
+            .is_err()
+    );
     assert!(received.try_recv().is_err());
 }
 
@@ -1813,7 +2924,7 @@ async fn check_write_retry_rebuilds_logical_rows_in_mixed_table_envelope(kind: W
         "{kind:?}"
     );
     let mut requests = server.service.requests.lock().unwrap().clone();
-    requests.sort_by_key(|request| write_region_id(request).unwrap().as_u64());
+    requests.sort_by_key(|request| write_request::write_region_id(request).unwrap().as_u64());
     let mut expected = vec![physical, rebuilt_upper, logical, rebuilt_lower];
     for request in &mut expected {
         api::region::set_accept_partial_result(request.header.get_or_insert_default());
@@ -1900,4 +3011,1361 @@ async fn test_with_retry_can_disable_previously_enabled_retries() {
             .is_err()
     );
     assert_eq!(server.attempt_counts()[&RegionId::new(1, 1).as_u64()], 1);
+}
+
+#[tokio::test]
+async fn test_tracked_row_writes_preserve_peer_batching() {
+    for max_retries in [0, 2] {
+        for hint in [
+            None,
+            Some(RetryHint::Retryable),
+            Some(RetryHint::NonRetryable),
+        ] {
+            let server = RegionTestServer::start().await;
+            if let Some(hint) = hint {
+                server.fail_region(1, [hint]);
+            }
+            let dispatcher = server.create_dispatcher(max_retries).await;
+            let histogram = Histogram::with_opts(prometheus::HistogramOpts::new(
+                "tracked_batch_attempts",
+                "Tracked batch send attempts",
+            ))
+            .unwrap();
+            // Repeated region IDs must still be distinguished by their entry indices.
+            let writes = [(1, 2), (1, 2), (2, 3)]
+                .into_iter()
+                .enumerate()
+                .map(|(index, (region, rows))| TrackedWrite {
+                    request: build_partitioned_request(
+                        WriteKind::Insert,
+                        region,
+                        None,
+                        &vec![20 + index as i32; rows],
+                    ),
+                    owners: vec![0; rows],
+                })
+                .collect();
+            let progress = dispatcher
+                .dispatch_tracked(writes, 1, Some(&histogram))
+                .await;
+            let retried = max_retries > 0 && hint == Some(RetryHint::Retryable);
+            let failed = hint.is_some() && !retried;
+            assert_eq!(progress[0].affected_rows, 7 - 2 * usize::from(failed));
+            assert_eq!(progress[0].error.is_some(), failed);
+            assert_eq!(
+                server.attempt_counts(),
+                HashMap::from([
+                    (RegionId::new(1, 1).as_u64(), 2 + usize::from(retried)),
+                    (RegionId::new(1, 2).as_u64(), 1),
+                ])
+            );
+            let mut expected_sizes = if max_retries == 0 {
+                vec![1, 1, 1]
+            } else {
+                vec![3]
+            };
+            if retried {
+                expected_sizes.push(1);
+                let values = server
+                    .service
+                    .requests
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|request| request_parts(request).2[0])
+                    .collect::<Vec<_>>();
+                assert_eq!(values, [20, 21, 22, 20]);
+            }
+            assert_eq!(histogram.get_sample_count(), expected_sizes.len() as u64);
+            assert_eq!(
+                *server.service.request_sizes.lock().unwrap(),
+                expected_sizes
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_tracked_batches_preserve_peers_and_headers() {
+    let first = RegionTestServer::start().await;
+    let second = RegionTestServer::start().await;
+    let dispatcher = first.create_dispatcher(2).await;
+    let requests = [1, 1, 1, 2, 2]
+        .into_iter()
+        .enumerate()
+        .map(|(index, region)| {
+            let mut request = build_partitioned_request(WriteKind::Insert, region, None, &[20]);
+            if index == 2 {
+                request.header = Some(RegionRequestHeader {
+                    dbname: "greptime.other".to_string(),
+                    ..Default::default()
+                });
+            }
+            TrackedWrite {
+                request,
+                owners: vec![0],
+            }
+        })
+        .collect();
+    let (mut writes, progress) = dispatcher.prepare_tracked(requests, 1).await;
+    for write in &mut writes {
+        if write_request::write_region_id(&write.request)
+            .unwrap()
+            .region_number()
+            == 2
+        {
+            write.peer = Arc::new(second.peer.clone());
+        }
+    }
+    let progress = dispatcher
+        .execute_tracked(writes, progress, None, None)
+        .await;
+    assert_eq!(progress[0].affected_rows, 5);
+    assert!(progress[0].error.is_none());
+    let mut sizes = first.service.request_sizes.lock().unwrap().clone();
+    sizes.sort_unstable();
+    assert_eq!(sizes, [1, 2]);
+    assert_eq!(*second.service.request_sizes.lock().unwrap(), [2]);
+    assert_eq!(
+        first
+            .service
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| { request.header.as_ref().unwrap().dbname == "greptime.other" })
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn test_tracked_batches_reject_mismatched_acknowledgements() {
+    for (partial, rows) in [(false, 0), (false, 1), (false, 3), (true, 0), (true, 2)] {
+        let server = RegionTestServer::start().await;
+        *server.service.response_rows.lock().unwrap() = Some(rows);
+        if partial {
+            server.fail_region(2, [RetryHint::Retryable]);
+        }
+        let dispatcher = server.create_dispatcher(2).await;
+        let requests = [1, 2]
+            .into_iter()
+            .map(|region| TrackedWrite {
+                request: build_partitioned_request(WriteKind::Insert, region, None, &[20]),
+                owners: vec![0],
+            })
+            .collect();
+        let progress = dispatcher.dispatch_tracked(requests, 1, None).await;
+        assert_eq!(progress[0].affected_rows, 0);
+        assert!(
+            progress[0]
+                .error
+                .as_ref()
+                .unwrap()
+                .to_string()
+                .contains("cannot attribute")
+        );
+        assert_eq!(*server.service.request_sizes.lock().unwrap(), [2]);
+    }
+}
+
+#[tokio::test]
+async fn test_tracked_batches_retry_whole_rpc_failures() {
+    for failures in [1, 3] {
+        let server = RegionTestServer::start().await;
+        server
+            .service
+            .rpc_rejections
+            .lock()
+            .unwrap()
+            .extend((0..failures).map(|_| Status::unavailable("acknowledgement lost")));
+        let dispatcher = server.create_dispatcher(2).await;
+        let requests = [1, 2]
+            .into_iter()
+            .map(|region| TrackedWrite {
+                request: build_partitioned_request(WriteKind::Insert, region, None, &[20]),
+                owners: vec![0],
+            })
+            .collect();
+        let progress = dispatcher.dispatch_tracked(requests, 1, None).await;
+        assert_eq!(progress[0].affected_rows, if failures == 1 { 2 } else { 0 });
+        assert_eq!(progress[0].error.is_some(), failures == 3);
+        assert_eq!(
+            *server.service.request_sizes.lock().unwrap(),
+            vec![2; (failures + 1).min(3)]
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_tracked_batches_leave_other_write_kinds_separate() {
+    for kind in [WriteKind::BulkInsert, WriteKind::Delete] {
+        let server = RegionTestServer::start().await;
+        let dispatcher = server.create_dispatcher(2).await;
+        let histogram = Histogram::with_opts(prometheus::HistogramOpts::new(
+            "tracked_other_attempts",
+            "Tracked non-insert attempts",
+        ))
+        .unwrap();
+        let requests = [1, 2]
+            .into_iter()
+            .map(|region| TrackedWrite {
+                request: build_partitioned_request(kind, region, None, &[20]),
+                owners: vec![0],
+            })
+            .collect();
+        let progress = dispatcher
+            .dispatch_tracked(requests, 1, Some(&histogram))
+            .await;
+        assert_eq!(progress[0].affected_rows, 2);
+        assert!(progress[0].error.is_none());
+        assert_eq!(histogram.get_sample_count(), 2);
+        assert_eq!(server.service.requests.lock().unwrap().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn test_tracked_dispatch_records_each_send_attempt() {
+    for (max_retries, failures, expected_attempts) in
+        [(0, 0, 1), (0, 1, 1), (2, 0, 1), (2, 1, 2), (2, 3, 3)]
+    {
+        let server = RegionTestServer::start().await;
+        server.fail_region(2, std::iter::repeat_n(RetryHint::Retryable, failures));
+        let dispatcher = server.create_dispatcher(max_retries).await;
+        let histogram = Histogram::with_opts(prometheus::HistogramOpts::new(
+            "tracked_write_attempts",
+            "Tracked write attempt time",
+        ))
+        .unwrap();
+        let progress = dispatcher
+            .dispatch_tracked(
+                vec![
+                    TrackedWrite {
+                        request: build_insert_request(&[1]),
+                        owners: vec![0],
+                    },
+                    TrackedWrite {
+                        request: build_partitioned_request(
+                            WriteKind::Insert,
+                            2,
+                            None,
+                            &[20, 21, 22],
+                        ),
+                        owners: vec![1, 0, 1],
+                    },
+                ],
+                2,
+                Some(&histogram),
+            )
+            .await;
+
+        assert_eq!(histogram.get_sample_count(), (1 + expected_attempts) as u64);
+        assert_eq!(server.attempt_counts()[&RegionId::new(1, 1).as_u64()], 1);
+        assert_eq!(
+            server.attempt_counts()[&RegionId::new(1, 2).as_u64()],
+            expected_attempts
+        );
+        let failed = failures > max_retries;
+        assert_eq!(progress[0].affected_rows, 1 + usize::from(!failed));
+        assert_eq!(progress[0].error.is_some(), failed);
+        assert_eq!(progress[1].affected_rows, 2 * usize::from(!failed));
+        assert_eq!(progress[1].error.is_some(), failed);
+    }
+}
+
+#[tokio::test]
+async fn test_exemplar_progress_retains_success_and_unknown_acknowledgements() {
+    for retries in [0, 1] {
+        let server = RegionTestServer::start().await;
+        server.service.rejections.lock().unwrap().insert(
+            RegionId::new(1, 2).as_u64(),
+            (0..=retries)
+                .map(|_| Status::unavailable("acknowledgement lost"))
+                .collect(),
+        );
+        let dispatcher = server.create_dispatcher(retries).await;
+        let progress = dispatcher
+            .dispatch_tracked(
+                vec![
+                    TrackedWrite {
+                        request: build_insert_request(&[1]),
+                        owners: vec![0],
+                    },
+                    TrackedWrite {
+                        request: build_insert_request(&[2]),
+                        owners: vec![0],
+                    },
+                    TrackedWrite {
+                        request: build_insert_request(&[1]),
+                        owners: vec![1],
+                    },
+                ],
+                2,
+                None,
+            )
+            .await;
+        assert_eq!(progress[0].affected_rows, 1);
+        assert!(progress[0].error.is_some());
+        assert_eq!(progress[1].affected_rows, 1);
+        assert!(progress[1].error.is_none());
+        assert_eq!(server.attempt_counts()[&RegionId::new(1, 1).as_u64()], 2);
+        assert_eq!(
+            server.attempt_counts()[&RegionId::new(1, 2).as_u64()],
+            retries + 1
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_tracked_progress_counts_noncontiguous_owners() {
+    #[derive(Clone)]
+    struct CountRows;
+
+    #[async_trait::async_trait]
+    impl MockDatanodeHandler for CountRows {
+        async fn handle(
+            &self,
+            _: &Peer,
+            request: RegionRequest,
+        ) -> Result<api::region::RegionResponse> {
+            let Some(Body::Inserts(inserts)) = request.body else {
+                panic!("expected row inserts")
+            };
+            Ok(api::region::RegionResponse::new(
+                inserts
+                    .requests
+                    .into_iter()
+                    .map(|r| r.rows.unwrap().rows.len())
+                    .sum(),
+            ))
+        }
+
+        async fn handle_query(
+            &self,
+            _: &Peer,
+            _: QueryRequest,
+        ) -> Result<SendableRecordBatchStream> {
+            unreachable!()
+        }
+    }
+
+    let manager =
+        test_util::create_partition_rule_manager(test_util::prepare_mocked_backend().await).await;
+    let dispatcher = WriteDispatcher::new(Arc::new(MockDatanodeManager::new(CountRows)), manager);
+    for owners in [
+        vec![],
+        vec![0],
+        vec![0; 1024],
+        vec![0, 0, 2, 2, 1, 0, 0],
+        (0..129).map(|i| i % 3).collect(),
+    ] {
+        let request =
+            build_partitioned_request(WriteKind::Insert, 1, None, &vec![70; owners.len()]);
+        let mut expected = [0; 4];
+        for owner in &owners {
+            expected[*owner] += 1;
+        }
+        let progress = dispatcher
+            .dispatch_tracked(vec![TrackedWrite { request, owners }], 4, None)
+            .await;
+        assert!(progress.iter().all(|p| p.error.is_none()));
+        assert_eq!(
+            progress.iter().map(|p| p.affected_rows).collect::<Vec<_>>(),
+            expected
+        );
+    }
+}
+
+fn build_capture_insert_request(regions: &[(u32, usize)]) -> RegionRequest {
+    RegionRequest {
+        body: Some(Body::Inserts(InsertRequests {
+            requests: regions
+                .iter()
+                .map(|&(region, rows)| InsertRequest {
+                    region_id: RegionId::new(1, region).as_u64(),
+                    rows: Some(Rows {
+                        rows: vec![Row::default(); rows],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .collect(),
+        })),
+        ..Default::default()
+    }
+}
+
+// Capture retains an Arc during the RPC, whereas MockNode requires exclusive ownership.
+#[derive(Clone)]
+struct CaptureTransport(Arc<dyn Fn(Arc<RegionRequest>) -> Result<RegionResponse> + Send + Sync>);
+
+#[async_trait::async_trait]
+impl DatanodeManager for CaptureTransport {
+    async fn datanode(&self, _: &Peer) -> DatanodeRef {
+        Arc::new(self.clone())
+    }
+}
+
+#[async_trait::async_trait]
+impl FlownodeManager for CaptureTransport {
+    async fn flownode(&self, _: &Peer) -> FlownodeRef {
+        unreachable!()
+    }
+}
+
+#[async_trait::async_trait]
+impl Datanode for CaptureTransport {
+    async fn handle_request(&self, request: Arc<RegionRequest>) -> Result<RegionResponse> {
+        (self.0)(request)
+    }
+    async fn handle_query(&self, _: QueryRequest) -> Result<SendableRecordBatchStream> {
+        unreachable!()
+    }
+}
+
+async fn capture_dispatcher_with_handler(
+    handler: impl Fn(Arc<RegionRequest>) -> Result<RegionResponse> + Send + Sync + 'static,
+) -> WriteDispatcher {
+    let backend = test_util::prepare_mocked_backend().await;
+    test_util::create_partition_rule_manager(backend.clone()).await;
+    update_table_leader(&backend, &Peer::new(1, "127.0.0.1:1")).await;
+    let (partition_manager, _, _, _) = create_routing_caches(backend);
+    WriteDispatcher::new(
+        Arc::new(CaptureTransport(Arc::new(handler))),
+        partition_manager,
+    )
+}
+
+// Route R1 and R3 to the first server and R2 to the second.
+async fn capture_dispatcher_for_peers(a: &Peer, b: &Peer) -> WriteDispatcher {
+    let backend = test_util::prepare_mocked_backend().await;
+    test_util::create_partition_rule_manager(backend.clone()).await;
+    let manager = TableRouteManager::new(backend.clone());
+    let storage = manager.table_route_storage();
+    let current = storage.get_with_raw_bytes(1).await.unwrap().unwrap();
+    let mut routes = current.region_routes().unwrap().clone();
+    for route in &mut routes {
+        let peer = if route.region.id.region_number() == 2 {
+            b
+        } else {
+            a
+        };
+        route.leader_peer = Some(peer.clone());
+    }
+    let updated = current.update(routes).unwrap();
+    let (txn, _) = storage.build_update_txn(1, &current, &updated).unwrap();
+    assert!(backend.txn(txn).await.unwrap().succeeded);
+    let (partition_manager, _, _, _) = create_routing_caches(backend);
+    WriteDispatcher::new(Arc::new(NodeClients::default()), partition_manager)
+}
+
+fn capture_transport_error(
+    disposition: SubmissionDisposition,
+    hint: RetryHint,
+    err_msg: &str,
+) -> common_meta::error::Error {
+    let code = match hint {
+        RetryHint::Retryable => StatusCode::RegionBusy,
+        RetryHint::RetryAfterRouteRefresh => StatusCode::Cancelled,
+        RetryHint::NonRetryable => StatusCode::InvalidArguments,
+    };
+    let region_error = client::Error::RegionServer {
+        addr: "127.0.0.1:1".to_string(),
+        code: Code::Unknown,
+        submission_disposition: disposition,
+        source: BoxedError::new(client::Error::Server {
+            code,
+            msg: err_msg.to_string(),
+            retry_hint: hint,
+            location: snafu::location!(),
+        }),
+        location: snafu::location!(),
+    };
+    common_meta::error::Error::External {
+        source: BoxedError::new(region_error),
+        location: snafu::location!(),
+    }
+}
+
+async fn partial_failure_dispatcher(
+    affected_rows: usize,
+    failures: Vec<(usize, &'static str, RetryHint)>,
+) -> WriteDispatcher {
+    capture_dispatcher_with_handler(move |request| {
+        let response = PbRegionResponse {
+            header: Some(ResponseHeader {
+                status: Some(PbStatus {
+                    status_code: StatusCode::PartialFailure as u32,
+                    ..Default::default()
+                }),
+            }),
+            affected_rows: affected_rows as _,
+            failures: failures
+                .iter()
+                .map(|&(slot, msg, hint)| {
+                    let code = match hint {
+                        RetryHint::Retryable => StatusCode::RegionBusy,
+                        RetryHint::RetryAfterRouteRefresh => StatusCode::Cancelled,
+                        RetryHint::NonRetryable => StatusCode::InvalidArguments,
+                    };
+                    api::v1::region::RegionRequestFailure {
+                        request_index: slot as u32,
+                        status: Some(PbStatus {
+                            status_code: code as u32,
+                            err_msg: msg.to_string(),
+                            retry_hint: hint.as_str().to_string(),
+                        }),
+                    }
+                })
+                .collect(),
+            ..Default::default()
+        };
+        client::region::decode_region_response_for_write(
+            response,
+            client::region::partial_write_entry_count(&request),
+        )
+        .map_err(Into::into)
+    })
+    .await
+}
+
+impl WriteDispatcher {
+    async fn capture_first_round(
+        &self,
+        requests: Vec<RegionRequest>,
+        progress: Option<Arc<WriteProgress>>,
+    ) -> Result<capture::CapturedFirstRound> {
+        let prepared = self.prepare_first_round(requests, progress).await?;
+        Ok(self.execute_first_round(prepared).await)
+    }
+}
+
+#[tokio::test]
+async fn test_capture_rejects_non_inserts_before_dispatch() {
+    let server = RegionTestServer::start().await;
+    let dispatcher = server.create_dispatcher(0).await;
+    let region_id = RegionId::new(1, 1).as_u64();
+    for body in [
+        Body::Deletes(DeleteRequests {
+            requests: vec![DeleteRequest {
+                region_id,
+                ..Default::default()
+            }],
+        }),
+        Body::BulkInsert(BulkInsertRequest {
+            region_id,
+            ..Default::default()
+        }),
+        Body::Deletes(DeleteRequests {
+            requests: vec![
+                DeleteRequest {
+                    region_id,
+                    ..Default::default()
+                };
+                2
+            ],
+        }),
+    ] {
+        let request = RegionRequest {
+            body: Some(body),
+            ..Default::default()
+        };
+        let error = dispatcher
+            .prepare_first_round(vec![request], None)
+            .await
+            .unwrap_err();
+        assert!(error.output_msg().contains("requires insert requests"));
+    }
+    assert!(server.service.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn test_capture_mixed_partial_success_and_out_of_order_failures() {
+    let dispatcher = partial_failure_dispatcher(
+        1,
+        vec![
+            (2, "entry 2 retryable", RetryHint::Retryable),
+            (0, "entry 0 terminal", RetryHint::NonRetryable),
+        ],
+    )
+    .await;
+    let progress = Arc::new(WriteProgress::default());
+    let prepared = dispatcher
+        .prepare_first_round(
+            vec![build_capture_insert_request(&[(1, 1), (2, 1), (3, 1)])],
+            Some(progress.clone()),
+        )
+        .await
+        .unwrap();
+    let attempts = prepared.attempts();
+    assert_eq!(attempts.len(), 3);
+    for (index, attempt) in attempts.iter().enumerate() {
+        assert_eq!(attempt.entry.ordinal, index as u32);
+        assert_eq!(attempt.entry.region_id, RegionId::new(1, index as u32 + 1));
+        assert_eq!(attempt.entry.peer.id, 1);
+        assert_eq!(attempt.entry.peer_batch_slot, index as u32);
+        assert_eq!(attempt.entry.attribution.try_row_count().unwrap(), 1);
+
+        assert_eq!(attempt.request.region_id, attempt.entry.region_id.as_u64());
+    }
+    let captured = dispatcher.execute_first_round(prepared).await;
+    let entries = captured.entries.as_slice();
+    assert_eq!(entries.len(), 3);
+    for (index, entry) in entries.iter().enumerate() {
+        assert_eq!(entry.ordinal, index as u32);
+        assert_eq!(entry.region_id, RegionId::new(1, index as u32 + 1));
+        assert_eq!(entry.peer.id, 1);
+        assert_eq!(entry.peer_batch_slot, index as u32);
+    }
+    assert_eq!(
+        entries[0].error.as_ref().unwrap().retry_hint(),
+        RetryHint::NonRetryable
+    );
+    assert!(entries[1].error.is_none());
+    assert_eq!(
+        entries[2].candidate.as_ref().unwrap().0,
+        FirstRoundOutcome::RetryableFailure
+    );
+    assert!(entries[0].candidate.is_none());
+    assert!(entries[1].candidate.is_none());
+    assert_eq!(
+        write_request::write_region_id(&entries[2].candidate.as_ref().unwrap().1).unwrap(),
+        RegionId::new(1, 3)
+    );
+    let error = captured.result.unwrap_err();
+    assert!(
+        error.output_msg().contains("entry 0 terminal"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(progress.written(), 1);
+}
+
+#[tokio::test]
+async fn test_capture_distinguishes_entries_for_the_same_region() {
+    let server = RegionTestServer::start().await;
+    server.fail_region(1, [RetryHint::Retryable]);
+    let dispatcher = server.create_dispatcher(0).await;
+    let progress = Arc::new(WriteProgress::default());
+    let request = two_entry_request([1, 1], [20, 40]);
+    let captured = dispatcher
+        .capture_first_round(vec![request.clone()], Some(progress.clone()))
+        .await
+        .unwrap();
+
+    let [failed, applied] = captured.entries.as_slice() else {
+        panic!("expected two attempts for the same region");
+    };
+    assert_eq!((failed.ordinal, applied.ordinal), (0, 1));
+
+    assert_eq!(
+        failed.candidate.as_ref().unwrap().0,
+        FirstRoundOutcome::RetryableFailure
+    );
+    assert_eq!(
+        captured.result.unwrap_err().output_msg(),
+        failed.error.as_ref().unwrap().output_msg()
+    );
+    let Some(Body::Inserts(mut expected)) = request.body else {
+        unreachable!()
+    };
+    expected.requests.truncate(1);
+    assert_eq!(
+        failed.candidate.as_ref().unwrap().1.body,
+        Some(Body::Inserts(expected))
+    );
+
+    assert!(applied.error.is_none());
+    assert!(applied.candidate.is_none());
+    assert_eq!(progress.written(), 1);
+}
+
+#[tokio::test]
+async fn test_capture_maps_peer_local_slots_to_original_attempts() {
+    for delay_a in [true, false] {
+        let a = RegionTestServer::start().await;
+        let mut b = RegionTestServer::start().await;
+        b.peer.id = 2;
+        let dispatcher = capture_dispatcher_for_peers(&a.peer, &b.peer).await;
+        a.fail_region(3, [RetryHint::RetryAfterRouteRefresh]);
+        // A single-entry failure is returned as a whole-RPC tonic error.
+        b.fail_region(2, [RetryHint::Retryable]);
+        let progress = Arc::new(WriteProgress::default());
+        let prepared = dispatcher
+            .prepare_first_round(
+                vec![build_capture_insert_request(&[(1, 1), (2, 2), (3, 3)])],
+                Some(progress.clone()),
+            )
+            .await
+            .unwrap();
+        let mapping = [(&a.peer, 0), (&b.peer, 0), (&a.peer, 1)];
+        let requests = [(1, 1), (2, 2), (3, 3)].map(|entry| {
+            let mut request = build_capture_insert_request(&[entry]);
+            api::region::set_accept_partial_result(request.header.get_or_insert_default());
+            request
+        });
+        assert_eq!(prepared.attempts().len(), 3);
+        for (index, attempt) in prepared.attempts().iter().enumerate() {
+            assert_eq!(attempt.entry.ordinal, index as u32);
+            assert_eq!(
+                (attempt.entry.peer.as_ref(), attempt.entry.peer_batch_slot),
+                mapping[index]
+            );
+            assert_eq!(attempt.entry.region_id, RegionId::new(1, index as u32 + 1));
+
+            let Some(Body::Inserts(expected)) = &requests[index].body else {
+                unreachable!()
+            };
+            assert_eq!(attempt.request, expected.requests[0]);
+        }
+
+        // Hold one handler until the other has consumed its rejection.
+        let (slow, fast) = if delay_a { (&a, &b) } else { (&b, &a) };
+        let release = Arc::new(Semaphore::new(0));
+        *slow.service.release.lock().unwrap() = Some(release.clone());
+        let unblock = async {
+            while fast
+                .service
+                .rejections
+                .lock()
+                .unwrap()
+                .values()
+                .any(|q| !q.is_empty())
+            {
+                tokio::task::yield_now().await;
+            }
+            release.add_permits(2);
+        };
+        let (captured, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(dispatcher.execute_first_round(prepared), unblock)
+        })
+        .await
+        .unwrap();
+        assert_eq!(*a.service.request_sizes.lock().unwrap(), vec![2]);
+        assert_eq!(*b.service.request_sizes.lock().unwrap(), vec![1]);
+        assert_eq!(
+            *a.service.requests.lock().unwrap(),
+            vec![requests[0].clone(), requests[2].clone()]
+        );
+        assert_eq!(
+            *b.service.requests.lock().unwrap(),
+            vec![requests[1].clone()]
+        );
+        let entries = captured.entries.as_slice();
+        assert_eq!(entries.len(), 3);
+        for (index, entry) in entries.iter().enumerate() {
+            assert_eq!(entry.ordinal, index as u32);
+            assert_eq!((entry.peer.as_ref(), entry.peer_batch_slot), mapping[index]);
+            assert_eq!(entry.region_id, RegionId::new(1, index as u32 + 1));
+            assert_eq!(entry.attribution.try_row_count().unwrap(), index + 1);
+            assert!(entry.attribution.is_tracked());
+        }
+        assert!(entries[0].candidate.is_none());
+        assert!(entries[0].error.as_ref().is_none());
+
+        assert_eq!(
+            entries[1].candidate.as_ref().unwrap().0,
+            FirstRoundOutcome::Unknown
+        );
+        assert_eq!(
+            entries[2].candidate.as_ref().unwrap().0,
+            FirstRoundOutcome::RetryableFailure
+        );
+        assert_eq!(
+            entries[2].error.as_ref().unwrap().retry_hint(),
+            RetryHint::RetryAfterRouteRefresh
+        );
+        assert_eq!(
+            entries[1].candidate.as_ref().map(|c| &c.1),
+            Some(&requests[1])
+        );
+        assert_eq!(
+            entries[2].candidate.as_ref().map(|c| &c.1),
+            Some(&requests[2])
+        );
+        assert_eq!(progress.written(), 1);
+        assert_eq!(captured.affected_rows, 1);
+        assert_eq!(
+            captured.result.unwrap_err().output_msg(),
+            entries[1].error.as_ref().unwrap().output_msg()
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_capture_aggregates_successful_peer_responses() {
+    let a = RegionTestServer::start().await;
+    let mut b = RegionTestServer::start().await;
+    b.peer.id = 2;
+    let dispatcher = capture_dispatcher_for_peers(&a.peer, &b.peer).await;
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let writes = observed.clone();
+    let progress = Arc::new(WriteProgress::default().with_observer(move |rows| {
+        writes.lock().unwrap().push(rows);
+    }));
+    let captured = dispatcher
+        .capture_first_round(
+            vec![build_capture_insert_request(&[(1, 1), (2, 2), (3, 3)])],
+            Some(progress.clone()),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(*a.service.request_sizes.lock().unwrap(), vec![2]);
+    assert_eq!(*b.service.request_sizes.lock().unwrap(), vec![1]);
+    assert_eq!(captured.result.unwrap().affected_rows, 6);
+    assert_eq!(captured.affected_rows, 6);
+    assert_eq!(progress.written(), 6);
+    assert_eq!(*observed.lock().unwrap(), vec![4, 2]);
+    let entries = captured.entries.as_slice();
+    assert_eq!(entries.len(), 3);
+    for (entry, rows) in entries.iter().zip([1, 2, 3]) {
+        assert_eq!(entry.attribution.try_row_count().unwrap(), rows);
+        assert!(entry.attribution.is_tracked());
+        assert!(entry.error.is_none());
+        assert!(entry.candidate.is_none());
+    }
+}
+
+#[tokio::test]
+async fn test_capture_does_not_retry_with_legacy_retries_enabled() {
+    let server = RegionTestServer::start().await;
+    server.fail_region(2, [RetryHint::Retryable]);
+    let dispatcher = server.create_dispatcher(2).await;
+    let captured = dispatcher
+        .capture_first_round(vec![build_capture_insert_request(&[(1, 1), (2, 1)])], None)
+        .await
+        .unwrap();
+    // The rejection is consumed once. A legacy resend would succeed.
+    assert!(captured.result.is_err());
+
+    assert_eq!(
+        captured.entries[1].candidate.as_ref().unwrap().0,
+        FirstRoundOutcome::RetryableFailure
+    );
+    assert_eq!(*server.service.request_sizes.lock().unwrap(), vec![2]);
+    assert_eq!(
+        server.attempt_counts(),
+        HashMap::from([
+            (RegionId::new(1, 1).as_u64(), 1),
+            (RegionId::new(1, 2).as_u64(), 1),
+        ])
+    );
+}
+
+#[tokio::test]
+async fn test_capture_whole_rpc_failure_keeps_unknown_outcome() {
+    let server = RegionTestServer::start().await;
+    let dispatcher = server.create_dispatcher(0).await;
+    server
+        .service
+        .rpc_rejections
+        .lock()
+        .unwrap()
+        .push_back(Status::unavailable("acknowledgement lost"));
+    let captured = dispatcher
+        .capture_first_round(vec![build_capture_insert_request(&[(1, 1), (2, 1)])], None)
+        .await
+        .unwrap();
+    let entries = captured.entries.as_slice();
+    assert_eq!(entries.len(), 2);
+    for entry in entries {
+        assert_eq!(
+            entry.candidate.as_ref().unwrap().0,
+            FirstRoundOutcome::Unknown
+        );
+        assert_eq!(
+            entry.error.as_ref().unwrap().submission_disposition(),
+            SubmissionDisposition::PotentiallySubmitted
+        );
+        assert_eq!(
+            write_request::write_region_id(&entry.candidate.as_ref().unwrap().1).unwrap(),
+            entry.region_id
+        );
+    }
+    assert_eq!(*server.service.request_sizes.lock().unwrap(), vec![2]);
+    assert_eq!(
+        server.attempt_counts().get(&RegionId::new(1, 1).as_u64()),
+        Some(&1)
+    );
+    assert_eq!(
+        server.attempt_counts().get(&RegionId::new(1, 2).as_u64()),
+        Some(&1)
+    );
+    assert!(captured.result.is_err());
+}
+
+#[tokio::test]
+async fn test_capture_rejects_mismatched_acknowledgements() {
+    let tracked = || {
+        Arc::new(WriteProgress::default().with_observer(|rows| {
+            panic!("unexpected progress for mismatched acknowledgement: {rows}");
+        }))
+    };
+    for regions in [&[(1, 2)][..], &[(1, 1), (2, 1)][..]] {
+        for affected_rows in [1, 3] {
+            let dispatcher =
+                capture_dispatcher_with_handler(move |_| Ok(RegionResponse::new(affected_rows)))
+                    .await;
+            for progress in [None, Some(tracked())] {
+                let captured = dispatcher
+                    .capture_first_round(
+                        vec![build_capture_insert_request(regions)],
+                        progress.clone(),
+                    )
+                    .await
+                    .unwrap();
+                let error = captured.result.unwrap_err();
+                assert!(
+                    error
+                        .output_msg()
+                        .contains("Inconsistent first-round acknowledgement")
+                );
+                assert_eq!(captured.entries.len(), regions.len());
+                for entry in &captured.entries {
+                    assert!(entry.candidate.is_none());
+                    assert!(Arc::ptr_eq(entry.error.as_ref().unwrap(), &error));
+                }
+                assert_eq!(captured.affected_rows, 0);
+                if let Some(progress) = progress {
+                    assert_eq!(progress.written(), 0);
+                }
+            }
+        }
+    }
+    // The retryable slot cannot be replayed when the peer's total is inconsistent.
+    for affected_rows in [4, 6] {
+        let dispatcher = partial_failure_dispatcher(
+            affected_rows,
+            vec![(0, "entry 0 retryable", RetryHint::Retryable)],
+        )
+        .await;
+        let progress = tracked();
+        let captured = dispatcher
+            .capture_first_round(
+                vec![build_capture_insert_request(&[(1, 1), (2, 2), (3, 3)])],
+                Some(progress.clone()),
+            )
+            .await
+            .unwrap();
+        let error = captured.result.unwrap_err();
+        assert_eq!(error.retry_hint(), RetryHint::Retryable);
+        assert_eq!(captured.entries.len(), 3);
+        assert!(
+            captured
+                .entries
+                .iter()
+                .all(|entry| entry.candidate.is_none())
+        );
+        let original = captured.entries[0].error.as_ref().unwrap();
+        assert!(original.output_msg().contains("entry 0 retryable"));
+        assert!(Arc::ptr_eq(&error, original));
+        let accounting = captured.entries[1].error.as_ref().unwrap();
+        assert!(matches!(accounting.as_ref(), Error::Unexpected { .. }));
+        assert!(
+            accounting
+                .output_msg()
+                .contains("Inconsistent first-round acknowledgement")
+        );
+        for entry in &captured.entries[1..] {
+            assert!(Arc::ptr_eq(entry.error.as_ref().unwrap(), accounting));
+        }
+        assert_eq!(captured.affected_rows, 0);
+        assert_eq!(progress.written(), 0);
+    }
+}
+
+#[tokio::test]
+async fn test_capture_excludes_invalid_peer_from_progress() {
+    let a = RegionTestServer::start().await;
+    let mut b = RegionTestServer::start().await;
+    b.peer.id = 2;
+    let dispatcher = capture_dispatcher_for_peers(&a.peer, &b.peer).await;
+    for ack in [1, usize::MAX] {
+        *a.service.response_rows.lock().unwrap() = Some(ack);
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let writes = observed.clone();
+        let progress = Arc::new(WriteProgress::default().with_observer(move |rows| {
+            writes.lock().unwrap().push(rows);
+        }));
+        let captured = dispatcher
+            .capture_first_round(
+                vec![build_capture_insert_request(&[(1, 2), (2, 3)])],
+                Some(progress.clone()),
+            )
+            .await
+            .unwrap();
+
+        let [invalid, valid] = captured.entries.as_slice() else {
+            panic!("expected one entry per peer")
+        };
+        let error = captured.result.unwrap_err();
+        assert!(matches!(error.as_ref(), Error::Unexpected { .. }));
+        assert!(Arc::ptr_eq(&error, invalid.error.as_ref().unwrap()));
+        assert!(invalid.candidate.is_none());
+        assert!(valid.error.is_none() && valid.candidate.is_none());
+        assert_eq!(captured.affected_rows, 3);
+        assert_eq!(progress.written(), 3);
+        assert_eq!(*observed.lock().unwrap(), vec![3]);
+    }
+}
+
+#[tokio::test]
+async fn test_capture_acknowledgement_errors_outrank_retryable_peer() {
+    let a = RegionTestServer::start().await;
+    let mut b = RegionTestServer::start().await;
+    b.peer.id = 2;
+    let dispatcher = capture_dispatcher_for_peers(&a.peer, &b.peer).await;
+    // R2 has the lowest ordinal. R1 and R3 either succeed with a short
+    // acknowledgement or both fail despite a nonzero acknowledgement.
+    *a.service.response_rows.lock().unwrap() = Some(1);
+    for all_failed in [false, true] {
+        b.fail_region(2, [RetryHint::Retryable]);
+        if all_failed {
+            a.fail_region(1, [RetryHint::Retryable]);
+            a.fail_region(3, [RetryHint::Retryable]);
+        }
+        let progress = Arc::new(WriteProgress::default());
+        let captured = dispatcher
+            .capture_first_round(
+                vec![build_capture_insert_request(&[(2, 1), (1, 1), (3, 1)])],
+                Some(progress.clone()),
+            )
+            .await
+            .unwrap();
+
+        let entries = &captured.entries;
+        assert_eq!(
+            entries[0].candidate.as_ref().unwrap().0,
+            FirstRoundOutcome::Unknown
+        );
+        let selected = captured.result.unwrap_err();
+        for entry in &entries[1..] {
+            assert!(entry.candidate.is_none());
+        }
+        if all_failed {
+            assert_eq!(selected.status_code(), StatusCode::RegionBusy);
+            assert_eq!(selected.retry_hint(), RetryHint::Retryable);
+            assert!(Arc::ptr_eq(&selected, entries[1].error.as_ref().unwrap()));
+            for entry in &entries[1..] {
+                let error = entry.error.as_ref().unwrap();
+                assert_eq!(error.status_code(), StatusCode::RegionBusy);
+                assert_eq!(error.retry_hint(), RetryHint::Retryable);
+            }
+        } else {
+            assert!(matches!(selected.as_ref(), Error::Unexpected { .. }));
+            for entry in &entries[1..] {
+                assert!(Arc::ptr_eq(entry.error.as_ref().unwrap(), &selected));
+            }
+        }
+        assert_eq!(captured.affected_rows, 0);
+        assert_eq!(progress.written(), 0);
+    }
+}
+
+#[tokio::test]
+async fn test_capture_maps_submission_disposition_with_retry_hints() {
+    for (disposition, hint, expected) in [
+        (
+            SubmissionDisposition::NotSubmitted,
+            RetryHint::Retryable,
+            Some(FirstRoundOutcome::NotSubmitted),
+        ),
+        (
+            SubmissionDisposition::NotSubmitted,
+            RetryHint::NonRetryable,
+            Some(FirstRoundOutcome::NotSubmitted),
+        ),
+        (
+            SubmissionDisposition::PotentiallySubmitted,
+            RetryHint::Retryable,
+            Some(FirstRoundOutcome::Unknown),
+        ),
+        (
+            SubmissionDisposition::PotentiallySubmitted,
+            RetryHint::NonRetryable,
+            None,
+        ),
+    ] {
+        let dispatcher = capture_dispatcher_with_handler(move |_| {
+            Err(capture_transport_error(
+                disposition,
+                hint,
+                "whole RPC failed",
+            ))
+        })
+        .await;
+        let captured = dispatcher
+            .capture_first_round(vec![build_capture_insert_request(&[(1, 1), (2, 1)])], None)
+            .await
+            .unwrap();
+        assert_eq!(captured.entries.len(), 2);
+        for entry in captured.entries {
+            assert_eq!(entry.candidate.as_ref().map(|c| c.0), expected);
+            assert_eq!(entry.error.unwrap().retry_hint(), hint);
+        }
+        let error = captured.result.unwrap_err();
+        assert_eq!(error.retry_hint(), hint);
+        assert_eq!(error.submission_disposition(), disposition);
+    }
+}
+
+#[tokio::test]
+async fn test_capture_not_submitted_stays_a_candidate_while_transport_holds_request() {
+    let held = Arc::new(Mutex::new(None));
+    let owner = held.clone();
+    let dispatcher = capture_dispatcher_with_handler(move |request| {
+        if write_request::write_region_id(&request)?.region_number() == 1 {
+            return Err(capture_transport_error(
+                SubmissionDisposition::PotentiallySubmitted,
+                RetryHint::Retryable,
+                "first",
+            ));
+        }
+        *owner.lock().unwrap() = Some(request);
+        Err(capture_transport_error(
+            SubmissionDisposition::NotSubmitted,
+            RetryHint::NonRetryable,
+            "second",
+        ))
+    })
+    .await;
+    let captured = dispatcher
+        .capture_first_round(
+            vec![
+                build_capture_insert_request(&[(1, 1)]),
+                build_capture_insert_request(&[(2, 1)]),
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        captured.result.unwrap_err().output_msg(),
+        captured.entries[0].error.as_ref().unwrap().output_msg()
+    );
+    let second = captured.entries.into_iter().nth(1).unwrap();
+    let (outcome, request) = second.candidate.unwrap();
+    assert_eq!(outcome, FirstRoundOutcome::NotSubmitted);
+    {
+        let held = held.lock().unwrap();
+        let original = held.as_deref().unwrap();
+        assert_eq!(&request, original);
+        let rows = |r: &RegionRequest| {
+            let Some(Body::Inserts(inserts)) = &r.body else {
+                unreachable!()
+            };
+            inserts.requests[0].rows.as_ref().unwrap().rows.as_ptr()
+        };
+        assert_ne!(rows(&request), rows(original));
+    }
+}
+
+#[tokio::test]
+async fn test_capture_moves_insert_rows_and_releases_successful_batch() {
+    let request = build_capture_insert_request(&[(1, 1), (2, 1)]);
+    fn addresses(request: &RegionRequest) -> Vec<usize> {
+        let Some(Body::Inserts(inserts)) = &request.body else {
+            unreachable!()
+        };
+        inserts
+            .requests
+            .iter()
+            .map(|r| r.rows.as_ref().unwrap().rows.as_ptr() as usize)
+            .collect()
+    }
+    let original = addresses(&request);
+    let expected = original.clone();
+    let sent = Arc::new(Mutex::new(None));
+    let observer = sent.clone();
+    let dispatcher = capture_dispatcher_with_handler(move |request| {
+        assert_eq!(addresses(&request), expected);
+        *observer.lock().unwrap() = Some(Arc::downgrade(&request));
+        Ok(RegionResponse::new(2))
+    })
+    .await;
+    let prepared = dispatcher
+        .prepare_first_round(vec![request], None)
+        .await
+        .unwrap();
+    for (attempt, addr) in prepared.attempts().iter().zip(&original) {
+        assert_eq!(
+            attempt.request.rows.as_ref().unwrap().rows.as_ptr() as usize,
+            *addr
+        );
+    }
+    let captured = dispatcher.execute_first_round(prepared).await;
+    assert!(captured.result.is_ok());
+    assert_eq!(sent.lock().unwrap().as_ref().unwrap().strong_count(), 0);
+    assert!(
+        captured
+            .entries
+            .iter()
+            .all(|entry| entry.candidate.is_none())
+    );
+}
+
+#[tokio::test]
+async fn test_capture_selects_error_deterministically() {
+    // Only the second entry succeeded; a short acknowledgement contributes to neither counter.
+    let dispatcher =
+        partial_failure_dispatcher(1, vec![(0, "entry 0 terminal", RetryHint::NonRetryable)]).await;
+    let progress = Arc::new(WriteProgress::default().with_observer(|rows| {
+        panic!("unexpected progress for mismatched acknowledgement: {rows}");
+    }));
+    let captured = dispatcher
+        .capture_first_round(
+            vec![build_capture_insert_request(&[(1, 1), (2, 2)])],
+            Some(progress.clone()),
+        )
+        .await
+        .unwrap();
+    let [failed, applied] = captured.entries.as_slice() else {
+        panic!("expected two entries")
+    };
+    let terminal = failed.error.as_ref().unwrap();
+    assert_eq!(terminal.status_code(), StatusCode::InvalidArguments);
+    assert_eq!(terminal.retry_hint(), RetryHint::NonRetryable);
+    assert!(terminal.output_msg().contains("entry 0 terminal"));
+    assert!(matches!(
+        applied.error.as_deref(),
+        Some(Error::Unexpected { .. })
+    ));
+    assert!(Arc::ptr_eq(&captured.result.unwrap_err(), terminal));
+    assert!(failed.candidate.is_none() && applied.candidate.is_none());
+    assert_eq!(captured.affected_rows, 0);
+    assert_eq!(progress.written(), 0);
+
+    // A contradictory acknowledgement on an all-failed batch keeps the lowest-ordinal original error.
+    for (failures, expected, hint) in [
+        (
+            vec![
+                (0, "entry 0 terminal", RetryHint::NonRetryable),
+                (1, "entry 1 retryable", RetryHint::Retryable),
+            ],
+            "entry 0 terminal",
+            RetryHint::NonRetryable,
+        ),
+        (
+            vec![
+                (0, "entry 0 retryable", RetryHint::Retryable),
+                (1, "entry 1 terminal", RetryHint::NonRetryable),
+            ],
+            "entry 0 retryable",
+            RetryHint::Retryable,
+        ),
+    ] {
+        let dispatcher = partial_failure_dispatcher(1, failures).await;
+        let captured = dispatcher
+            .capture_first_round(vec![build_capture_insert_request(&[(1, 1), (2, 1)])], None)
+            .await
+            .unwrap();
+        let error = captured.result.unwrap_err();
+        assert!(
+            error.output_msg().contains(expected),
+            "unexpected error: {error}"
+        );
+        assert_eq!(error.retry_hint(), hint);
+        assert!(Arc::ptr_eq(
+            &error,
+            captured.entries[0].error.as_ref().unwrap()
+        ));
+        assert!(
+            captured
+                .entries
+                .iter()
+                .all(|entry| entry.candidate.is_none())
+        );
+        for entry in &captured.entries {
+            assert!(
+                !entry
+                    .error
+                    .as_ref()
+                    .unwrap()
+                    .output_msg()
+                    .contains("Inconsistent first-round acknowledgement")
+            );
+        }
+        assert_eq!(captured.affected_rows, 0);
+    }
+
+    let dispatcher = partial_failure_dispatcher(
+        0,
+        vec![
+            (0, "entry 0 retryable", RetryHint::Retryable),
+            (1, "entry 1 terminal", RetryHint::NonRetryable),
+        ],
+    )
+    .await;
+    let captured = dispatcher
+        .capture_first_round(vec![build_capture_insert_request(&[(1, 1), (2, 1)])], None)
+        .await
+        .unwrap();
+    let error = captured.result.unwrap_err();
+    assert!(
+        error.output_msg().contains("entry 1 terminal"),
+        "unexpected error: {error}"
+    );
+
+    let dispatcher = partial_failure_dispatcher(
+        0,
+        vec![
+            (2, "entry 2 terminal", RetryHint::NonRetryable),
+            (0, "entry 0 terminal", RetryHint::NonRetryable),
+            (1, "entry 1 terminal", RetryHint::NonRetryable),
+        ],
+    )
+    .await;
+    let captured = dispatcher
+        .capture_first_round(
+            vec![build_capture_insert_request(&[(1, 1), (2, 1), (3, 1)])],
+            None,
+        )
+        .await
+        .unwrap();
+    let error = captured.result.unwrap_err();
+    assert!(
+        error.output_msg().contains("entry 0 terminal"),
+        "unexpected error: {error}"
+    );
+
+    let dispatcher = partial_failure_dispatcher(
+        0,
+        vec![
+            (2, "entry 2 retryable", RetryHint::Retryable),
+            (0, "entry 0 retryable", RetryHint::Retryable),
+            (1, "entry 1 moved", RetryHint::RetryAfterRouteRefresh),
+        ],
+    )
+    .await;
+    let captured = dispatcher
+        .capture_first_round(
+            vec![build_capture_insert_request(&[(1, 1), (2, 1), (3, 1)])],
+            None,
+        )
+        .await
+        .unwrap();
+    let error = captured.result.unwrap_err();
+    assert!(
+        error.output_msg().contains("entry 0 retryable"),
+        "unexpected error: {error}"
+    );
+    let entries = captured.entries;
+    assert_eq!(
+        error.output_msg(),
+        entries[0].error.as_ref().unwrap().output_msg()
+    );
+    // The report also preserves each non-selected error.
+    let moved = entries[1].error.as_ref().unwrap();
+    assert_eq!(moved.status_code(), StatusCode::Cancelled);
+    assert_eq!(moved.retry_hint(), RetryHint::RetryAfterRouteRefresh);
+    assert!(moved.output_msg().contains("entry 1 moved"));
+    assert!(
+        entries[2]
+            .error
+            .as_ref()
+            .unwrap()
+            .output_msg()
+            .contains("entry 2 retryable")
+    );
 }

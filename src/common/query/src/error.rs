@@ -13,9 +13,10 @@
 // limitations under the License.
 
 use std::any::Any;
+use std::sync::Arc;
 
 use arrow::error::ArrowError;
-use common_error::ext::{BoxedError, ErrorExt};
+use common_error::ext::{BoxedError, ErrorExt, RetryHint};
 use common_error::status_code::StatusCode;
 use common_macro::stack_trace_debug;
 use datafusion_common::DataFusionError;
@@ -29,6 +30,12 @@ use snafu::{Location, Snafu};
 #[snafu(visibility(pub))]
 #[stack_trace_debug]
 pub enum Error {
+    #[snafu(display("Storage write did not complete: {source}"))]
+    StorageWrite {
+        source: Arc<BoxedError>,
+        #[snafu(implicit)]
+        location: Location,
+    },
     #[snafu(display("Unsupported input datatypes {:?} in function {}", datatypes, function))]
     UnsupportedInputDataType {
         function: String,
@@ -76,13 +83,6 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Failed to convert DataFusion's recordbatch stream"))]
-    ConvertDfRecordBatchStream {
-        #[snafu(implicit)]
-        location: Location,
-        source: common_recordbatch::error::Error,
-    },
-
     #[snafu(display("Failed to cast array to {:?}", typ))]
     TypeCast {
         #[snafu(source)]
@@ -98,13 +98,6 @@ pub enum Error {
         error: ArrowError,
         #[snafu(implicit)]
         location: Location,
-    },
-
-    #[snafu(display("Query engine fail to cast value"))]
-    ToScalarValue {
-        #[snafu(implicit)]
-        location: Location,
-        source: DataTypeError,
     },
 
     #[snafu(display("Failed to get scalar vector"))]
@@ -211,6 +204,27 @@ pub enum Error {
         #[snafu(implicit)]
         location: Location,
     },
+
+    #[snafu(display(
+        "Remote dynamic filter predicate cannot be represented on the wire: {}",
+        reason
+    ))]
+    DynFilterUnsupported {
+        reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+}
+
+impl Error {
+    /// Whether the error reports a dynamic filter predicate with no wire form.
+    ///
+    /// Initial capture omits the refused snapshot; ongoing fanout sends an explicit
+    /// `true` reset to invalidate any stale region-side predicate. Neither path fails
+    /// the query.
+    pub fn is_dyn_filter_unsupported(&self) -> bool {
+        matches!(self, Error::DynFilterUnsupported { .. })
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -218,8 +232,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 impl ErrorExt for Error {
     fn status_code(&self) -> StatusCode {
         match self {
+            Error::StorageWrite { source, .. } => source.status_code(),
             Error::InvalidInputState { .. }
-            | Error::ToScalarValue { .. }
             | Error::GetScalarVector { .. }
             | Error::ArrowCompute { .. }
             | Error::FlownodeNotFound { .. } => StatusCode::EngineExecuteQuery,
@@ -242,8 +256,9 @@ impl ErrorExt for Error {
             | Error::InvalidColumnPrefix { .. } => StatusCode::InvalidArguments,
 
             Error::DynFilterPayloadTooLarge { .. } => StatusCode::PlanQuery,
-
-            Error::ConvertDfRecordBatchStream { source, .. } => source.status_code(),
+            // An unrepresentable dynamic predicate is a transport limitation, not a
+            // server failure: callers omit the initial snapshot or reset the remote predicate.
+            Error::DynFilterUnsupported { .. } => StatusCode::Unsupported,
 
             Error::DecodePlan { source, .. }
             | Error::Execute { source, .. }
@@ -257,6 +272,14 @@ impl ErrorExt for Error {
     fn as_any(&self) -> &dyn Any {
         self
     }
+
+    fn retry_hint(&self) -> RetryHint {
+        match self {
+            Error::StorageWrite { source, .. } => source.retry_hint(),
+            Error::DecodePlan { source, .. } => source.retry_hint(),
+            _ => RetryHint::NonRetryable,
+        }
+    }
 }
 
 impl From<Error> for DataFusionError {
@@ -265,33 +288,51 @@ impl From<Error> for DataFusionError {
     }
 }
 
-/// Try to get the proper [`StatusCode`] of [`DataFusionError].
-pub fn datafusion_status_code<T: ErrorExt + 'static>(
-    e: &DataFusionError,
-    default_status: Option<StatusCode>,
-) -> StatusCode {
+fn unwrap_datafusion_error(e: &DataFusionError) -> &DataFusionError {
     let mut error = e;
     loop {
         error = match error {
             DataFusionError::Shared(inner) => inner,
             DataFusionError::Context(_, inner) | DataFusionError::Diagnostic(_, inner) => inner,
-            _ => break,
+            _ => return error,
         };
     }
+}
 
-    match error {
+/// Returns the typed external error carried through DataFusion's context wrappers.
+pub fn datafusion_external_error<T: ErrorExt + 'static>(
+    e: &DataFusionError,
+) -> Option<&dyn ErrorExt> {
+    let DataFusionError::External(error) = unwrap_datafusion_error(e) else {
+        return None;
+    };
+    if let Some(ext) = error.downcast_ref::<T>() {
+        Some(ext)
+    } else {
+        error
+            .downcast_ref::<BoxedError>()
+            .map(|ext| ext as &dyn ErrorExt)
+    }
+}
+
+/// The [`RetryHint`] of the error a [`DataFusionError`] carries; other errors are not retryable.
+pub fn datafusion_retry_hint<T: ErrorExt + 'static>(e: &DataFusionError) -> RetryHint {
+    datafusion_external_error::<T>(e).map_or(RetryHint::NonRetryable, ErrorExt::retry_hint)
+}
+
+/// Try to get the proper [`StatusCode`] of [`DataFusionError].
+pub fn datafusion_status_code<T: ErrorExt + 'static>(
+    e: &DataFusionError,
+    default_status: Option<StatusCode>,
+) -> StatusCode {
+    match unwrap_datafusion_error(e) {
         DataFusionError::Internal(_) => StatusCode::Internal,
         DataFusionError::NotImplemented(_) => StatusCode::Unsupported,
         DataFusionError::Plan(_) => StatusCode::PlanQuery,
-        DataFusionError::External(error) => {
-            if let Some(ext) = (*error).downcast_ref::<T>() {
-                ext.status_code()
-            } else if let Some(ext) = (*error).downcast_ref::<BoxedError>() {
-                ext.status_code()
-            } else {
-                default_status.unwrap_or(StatusCode::EngineExecuteQuery)
-            }
-        }
+        DataFusionError::External(_) => datafusion_external_error::<T>(e).map_or_else(
+            || default_status.unwrap_or(StatusCode::EngineExecuteQuery),
+            ErrorExt::status_code,
+        ),
         _ => default_status.unwrap_or(StatusCode::EngineExecuteQuery),
     }
 }
@@ -301,8 +342,33 @@ mod tests {
     use std::sync::Arc;
 
     use common_error::ext::PlainError;
+    use common_error::mock::MockError;
 
     use super::*;
+
+    #[tokio::test]
+    async fn test_write_completion_preserves_retry_hint() {
+        for hint in [
+            RetryHint::NonRetryable,
+            RetryHint::Retryable,
+            RetryHint::RetryAfterRouteRefresh,
+        ] {
+            let source =
+                || BoxedError::new(MockError::new(StatusCode::RegionBusy).with_retry_hint(hint));
+            let progress = crate::WriteProgress::failed(source());
+            let error = progress.clone().into_result().unwrap_err();
+            assert_eq!(error.status_code(), StatusCode::RegionBusy);
+            assert_eq!(error.retry_hint(), hint);
+            assert_eq!(progress.error.unwrap().retry_hint(), hint);
+
+            let error = crate::WriteCompletion::new(std::future::ready(Err(source())))
+                .wait()
+                .await
+                .unwrap_err();
+            assert_eq!(error.status_code(), StatusCode::RegionBusy);
+            assert_eq!(error.retry_hint(), hint);
+        }
+    }
 
     #[test]
     fn test_datafusion_status_code_preserves_external_errors_through_wrappers() {
@@ -352,6 +418,15 @@ mod tests {
         assert_eq!(
             datafusion_status_code::<Error>(&direct_error, Some(StatusCode::Internal)),
             StatusCode::PlanQuery
+        );
+
+        let unsupported_error = DataFusionError::External(Box::new(Error::DynFilterUnsupported {
+            reason: "no wire form".to_string(),
+            location: Location::default(),
+        }));
+        assert_eq!(
+            datafusion_status_code::<Error>(&unsupported_error, Some(StatusCode::Internal)),
+            StatusCode::Unsupported
         );
 
         let boundary_error =

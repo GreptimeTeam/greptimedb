@@ -52,6 +52,10 @@ on:
         default: false
         description: 'Whether the artifact is a tarball (tar.gz) that needs to be extracted'
 
+# Least-privilege default for every job; jobs that need more grant it explicitly.
+permissions:
+  contents: read
+
 jobs:
   run-tests:
     name: Run Multi-language SDK Tests

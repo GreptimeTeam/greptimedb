@@ -16,8 +16,8 @@ use std::sync::Arc;
 
 use api::v1::meta::ReconcileRequest;
 use async_trait::async_trait;
-use catalog::CatalogManagerRef;
 use common_base::AffectedRows;
+use common_meta::key::table_name::TableNameManager;
 use common_meta::rpc::procedure::{
     GcRegionsRequest as MetaGcRegionsRequest, GcResponse as MetaGcResponse,
     GcTableRequest as MetaGcTableRequest, ManageRegionFollowerRequest, MigrateRegionRequest,
@@ -26,11 +26,14 @@ use common_meta::rpc::procedure::{
 use common_query::Output;
 use common_query::error::Result;
 use session::context::QueryContextRef;
+use store_api::region_request::RegionCompactRequest;
 use store_api::storage::RegionId;
 use table::requests::{
     BuildIndexTableRequest, CompactTableRequest, DeleteRequest, FlushTableRequest, InsertRequest,
 };
 use table::table_name::TableName;
+
+use crate::flow_admin_args::AdminArg;
 
 /// A trait for handling table mutations in `QueryEngine`.
 #[async_trait]
@@ -67,6 +70,15 @@ pub trait TableMutationHandler: Send + Sync {
     async fn compact_region(
         &self,
         region_id: RegionId,
+        request: RegionCompactRequest,
+        ctx: QueryContextRef,
+    ) -> Result<AffectedRows>;
+
+    /// Cancels one identified compaction task on a table region.
+    async fn cancel_region_compaction(
+        &self,
+        region_id: RegionId,
+        task_id: String,
         ctx: QueryContextRef,
     ) -> Result<AffectedRows>;
 
@@ -81,6 +93,23 @@ pub trait TableMutationHandler: Send + Sync {
     async fn discard_unflushed_data_by_table(
         &self,
         table_name: TableName,
+        ctx: QueryContextRef,
+    ) -> Result<AffectedRows>;
+
+    /// Discards the pending WAL tails that datanode `node_id` wrote from a table region.
+    async fn discard_pending_tails(
+        &self,
+        region_id: RegionId,
+        node_id: u64,
+        ctx: QueryContextRef,
+    ) -> Result<AffectedRows>;
+
+    /// Discards the pending WAL tails that datanode `node_id` wrote from all regions of a
+    /// table.
+    async fn discard_pending_tails_by_table(
+        &self,
+        table_name: TableName,
+        node_id: u64,
         ctx: QueryContextRef,
     ) -> Result<AffectedRows>;
 }
@@ -111,8 +140,10 @@ pub trait ProcedureServiceHandler: Send + Sync {
         request: ManageRegionFollowerRequest,
     ) -> Result<()>;
 
-    /// Get the catalog manager
-    fn catalog_manager(&self) -> &CatalogManagerRef;
+    /// Returns the catalog's table name manager when the catalog is backed by a KV store.
+    fn table_name_manager(&self) -> Option<&TableNameManager> {
+        None
+    }
 
     /// Manually trigger GC for specific regions.
     async fn gc_regions(
@@ -129,13 +160,28 @@ pub trait ProcedureServiceHandler: Send + Sync {
     ) -> Result<MetaGcResponse>;
 }
 
-/// This flow service handler is only use for flush flow for now.
 #[async_trait]
 pub trait FlowServiceHandler: Send + Sync {
     async fn flush(
         &self,
         catalog: &str,
         flow: &str,
+        ctx: QueryContextRef,
+    ) -> Result<api::v1::flow::FlowResponse>;
+
+    /// Runs the flow-admin function `function` on the flownode that owns
+    /// `catalog.flow`, with the function's own `args` (in the order the function
+    /// documents).
+    ///
+    /// The route carries no per-function request: the flownode resolves
+    /// `function` itself and answers with its result in the
+    /// `flow_admin_result` extension of the response.
+    async fn admin(
+        &self,
+        catalog: &str,
+        flow: &str,
+        function: &str,
+        args: Vec<AdminArg>,
         ctx: QueryContextRef,
     ) -> Result<api::v1::flow::FlowResponse>;
 }

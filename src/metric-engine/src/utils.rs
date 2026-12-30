@@ -39,13 +39,22 @@ pub fn to_data_region_id(region_id: RegionId) -> RegionId {
     RegionId::with_group_and_seq(table_id, METRIC_DATA_REGION_GROUP, region_sequence)
 }
 
-/// Get the region statistic of the given [RegionId].
+/// Retrieves the region statistics for the given [RegionId].
 pub fn get_region_statistic(mito: &MitoEngine, region_id: RegionId) -> Option<RegionStatistic> {
+    get_region_statistic_with(region_id, |id| mito.region_statistic(id))
+}
+
+/// Looks up the data and metadata halves of a physical region and merges their statistics
+/// when both are present.
+pub(crate) fn get_region_statistic_with(
+    region_id: RegionId,
+    lookup: impl Fn(RegionId) -> Option<RegionStatistic>,
+) -> Option<RegionStatistic> {
     let metadata_region_id = to_metadata_region_id(region_id);
     let data_region_id = to_data_region_id(region_id);
 
-    let metadata_stat = mito.region_statistic(metadata_region_id);
-    let data_stat = mito.region_statistic(data_region_id);
+    let metadata_stat = lookup(metadata_region_id);
+    let data_stat = lookup(data_region_id);
 
     match (&metadata_stat, &data_stat) {
         (Some(metadata_stat), Some(data_stat)) => {
@@ -80,6 +89,8 @@ fn merge_region_statistic(
             metadata_manifest_version: metadata_stat.manifest.data_manifest_version(),
         },
         written_bytes: metadata_stat.written_bytes + data_stat.written_bytes,
+        ingested_parquet_bytes: metadata_stat.ingested_parquet_bytes
+            + data_stat.ingested_parquet_bytes,
         query_cpu_time: data_stat.query_cpu_time,
         query_scanned_bytes: data_stat.query_scanned_bytes,
         data_topic_latest_entry_id: data_stat.data_topic_latest_entry_id,
@@ -88,6 +99,12 @@ fn merge_region_statistic(
         // pin every metric region's minimum to the epoch.
         min_timestamp: data_stat.min_timestamp,
         max_timestamp: data_stat.max_timestamp,
+        // A repartition flushes the metadata region too, and that flush refuses pending
+        // tails, so the metadata region's tails count as well.
+        has_pending_tails: metadata_stat.has_pending_tails || data_stat.has_pending_tails,
+        // Metadata regions hold bookkeeping rows rather than samples, so only the
+        // data region describes the sample layout.
+        compaction_progress: data_stat.compaction_progress,
     }
 }
 
@@ -148,6 +165,40 @@ mod tests {
         let region_id = RegionId::with_group_and_seq(1, 243, 2);
         let expected_region_id = RegionId::with_group_and_seq(1, METRIC_DATA_REGION_GROUP, 2);
         assert_eq!(to_data_region_id(region_id), expected_region_id);
+    }
+
+    #[test]
+    fn merge_region_statistic_sums_ingested_parquet_bytes() {
+        let metadata_stat = RegionStatistic {
+            ingested_parquet_bytes: 123,
+            ..Default::default()
+        };
+        let data_stat = RegionStatistic {
+            ingested_parquet_bytes: 456,
+            ..Default::default()
+        };
+        assert_eq!(
+            merge_region_statistic(&metadata_stat, &data_stat).ingested_parquet_bytes,
+            579
+        );
+    }
+
+    #[test]
+    fn merge_region_statistic_has_pending_tails_of_either_region() {
+        for (metadata, data) in [(false, false), (true, false), (false, true), (true, true)] {
+            let metadata_stat = RegionStatistic {
+                has_pending_tails: metadata,
+                ..Default::default()
+            };
+            let data_stat = RegionStatistic {
+                has_pending_tails: data,
+                ..Default::default()
+            };
+            assert_eq!(
+                merge_region_statistic(&metadata_stat, &data_stat).has_pending_tails,
+                metadata || data
+            );
+        }
     }
 
     #[test]
@@ -217,6 +268,27 @@ mod tests {
         assert_eq!(
             statistic.max_timestamp,
             Some(Timestamp::new_millisecond(-1_000))
+        );
+    }
+
+    #[test]
+    fn merge_region_statistic_takes_data_region_progress() {
+        let metadata_stat = RegionStatistic {
+            compaction_progress: Some(0.0),
+            ..Default::default()
+        };
+        let data_stat = RegionStatistic {
+            compaction_progress: Some(0.375),
+            ..Default::default()
+        };
+        assert_eq!(
+            Some(0.375),
+            merge_region_statistic(&metadata_stat, &data_stat).compaction_progress
+        );
+        // A data region that reports nothing stays unknown.
+        assert_eq!(
+            None,
+            merge_region_statistic(&metadata_stat, &RegionStatistic::default()).compaction_progress
         );
     }
 

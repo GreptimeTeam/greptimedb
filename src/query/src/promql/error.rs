@@ -115,7 +115,7 @@ pub enum Error {
     Catalog {
         #[snafu(implicit)]
         location: Location,
-        source: catalog::error::Error,
+        source: catalog_api::error::Error,
     },
 
     #[snafu(display("Expect a range selector, but not found"))]
@@ -192,18 +192,6 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display(
-        "Attempt to combine two tables with different column sets, left: {:?}, right: {:?}",
-        left,
-        right
-    ))]
-    CombineTableColumnMismatch {
-        left: Vec<String>,
-        right: Vec<String>,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
     #[snafu(display("Multi fields calculation is not supported in {}", operator))]
     MultiFieldsNotSupported {
         operator: String,
@@ -254,6 +242,20 @@ pub enum Error {
         #[snafu(implicit)]
         location: Location,
     },
+
+    #[snafu(display("invalid label name {:?}", label_name))]
+    InvalidLabelName {
+        label_name: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Native PromQL route declined this expression: {}", reason))]
+    NativeDeclined {
+        reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
 }
 
 impl ErrorExt for Error {
@@ -274,14 +276,14 @@ impl ErrorExt for Error {
             | ColumnNotFound { .. }
             | FunctionInvalidArgument { .. }
             | UnsupportedVectorMatch { .. }
-            | CombineTableColumnMismatch { .. }
             | UnexpectedPlanExpr { .. }
             | UnsupportedMatcherOp { .. }
             | TimestampOutOfRange { .. }
             | SystemTimeOutOfRange { .. }
             | AtModifierTimestampOutOfRange { .. }
             | InvalidRegularExpression { .. }
-            | InvalidDestinationLabelName { .. } => StatusCode::InvalidArguments,
+            | InvalidDestinationLabelName { .. }
+            | InvalidLabelName { .. } => StatusCode::InvalidArguments,
 
             UnknownTable { .. } => StatusCode::Internal,
 
@@ -294,6 +296,7 @@ impl ErrorExt for Error {
             MultipleMetricMatchers { .. } | NoMetricMatcher { .. } => StatusCode::InvalidSyntax,
 
             MultiFieldsNotSupported { .. } => StatusCode::Unsupported,
+            NativeDeclined { .. } => StatusCode::Unsupported,
             Catalog { source, .. } => source.status_code(),
         }
     }

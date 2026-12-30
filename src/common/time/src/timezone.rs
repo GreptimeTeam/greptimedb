@@ -14,7 +14,7 @@
 
 use std::fmt::Display;
 
-use chrono::{FixedOffset, TimeZone};
+use chrono::{DateTime, Datelike, FixedOffset, Offset, TimeZone, Utc};
 use chrono_tz::{OffsetComponents, Tz};
 use once_cell::sync::OnceCell;
 use snafu::{OptionExt, ResultExt};
@@ -66,13 +66,16 @@ impl Timezone {
     /// Compute timezone from given offset hours and minutes
     /// Return `Err` if given offset exceeds scope
     pub fn hours_mins_opt(offset_hours: i32, offset_mins: u32) -> Result<Self> {
-        let offset_secs = if offset_hours > 0 {
-            offset_hours * 3600 + offset_mins as i32 * 60
-        } else {
-            offset_hours * 3600 - offset_mins as i32 * 60
-        };
+        Self::hours_mins_with_sign(offset_hours, offset_mins, offset_hours < 0)
+    }
 
-        FixedOffset::east_opt(offset_secs)
+    fn hours_mins_with_sign(offset_hours: i32, offset_mins: u32, negative: bool) -> Result<Self> {
+        let minutes = i64::from(offset_mins) * 60;
+        let seconds = i64::from(offset_hours) * 3600 + if negative { -minutes } else { minutes };
+        i32::try_from(seconds)
+            .ok()
+            .filter(|_| offset_mins < 60)
+            .and_then(FixedOffset::east_opt)
             .map(Self::Offset)
             .context(InvalidTimezoneOffsetSnafu {
                 hours: offset_hours,
@@ -94,13 +97,14 @@ impl Timezone {
         if tz_string.eq_ignore_ascii_case("SYSTEM") {
             Ok(Timezone::Named(find_tz_from_env().unwrap_or(Tz::UTC)))
         } else if let Some((hrs, mins)) = tz_string.split_once(':') {
+            let negative = hrs.starts_with('-');
             let hrs = hrs
                 .parse::<i32>()
                 .context(ParseOffsetStrSnafu { raw: tz_string })?;
             let mins = mins
                 .parse::<u32>()
                 .context(ParseOffsetStrSnafu { raw: tz_string })?;
-            Self::hours_mins_opt(hrs, mins)
+            Self::hours_mins_with_sign(hrs, mins, negative)
         } else if let Ok(tz) = Tz::from_str_insensitive(tz_string) {
             Ok(Self::Named(tz))
         } else {
@@ -117,19 +121,33 @@ impl Timezone {
         }
     }
 
-    /// Returns the number of seconds to add to convert from UTC to the local time.
-    pub fn local_minus_utc(&self) -> i64 {
+    /// Returns the zone's standard (non-DST) offset in seconds at `at`.
+    ///
+    /// Within the base period in effect at `at`, takes the smallest offset seen on at least three
+    /// month starts of that year, rather than tzdata's base offset alone: tzdata marks Irish winter
+    /// time as negative DST, and short shifts such as Morocco's Ramadan time must not count as
+    /// standard time. Falls back to the base offset when no offset reaches three month starts, and
+    /// never exceeds it, so a zone on DST for most of the year before a base change keeps its base.
+    pub fn standard_offset_at(&self, at: DateTime<Utc>) -> i64 {
         match self {
             Self::Offset(offset) => offset.local_minus_utc().into(),
             Self::Named(tz) => {
-                let datetime = chrono::DateTime::from_timestamp(0, 0)
-                    .map(|x| x.naive_utc())
-                    .expect("invalid timestamp");
-                let datetime = tz.from_utc_datetime(&datetime);
-                let utc_offset = datetime.offset().base_utc_offset();
-                let dst_offset = datetime.offset().dst_offset();
-                let total_offset = utc_offset + dst_offset;
-                total_offset.num_seconds()
+                let base_at = tz
+                    .offset_from_utc_datetime(&at.naive_utc())
+                    .base_utc_offset();
+                let offsets: Vec<i64> = (1..=12)
+                    .filter_map(|month| Utc.with_ymd_and_hms(at.year(), month, 1, 0, 0, 0).single())
+                    .map(|moment| tz.offset_from_utc_datetime(&moment.naive_utc()))
+                    .filter(|offset| offset.base_utc_offset() == base_at)
+                    .map(|offset| i64::from(offset.fix().local_minus_utc()))
+                    .collect();
+                offsets
+                    .iter()
+                    .filter(|offset| offsets.iter().filter(|other| other == offset).count() >= 3)
+                    .min()
+                    .copied()
+                    .unwrap_or_else(|| base_at.num_seconds())
+                    .min(base_at.num_seconds())
             }
         }
     }
@@ -155,28 +173,87 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_local_minus_utc() {
+    fn test_standard_offset_at() {
+        let winter = Utc.with_ymd_and_hms(2026, 1, 15, 0, 0, 0).unwrap();
+        let summer = Utc.with_ymd_and_hms(2026, 7, 15, 0, 0, 0).unwrap();
+        let cases = [
+            ("Europe/London", 0),
+            ("Europe/Dublin", 0),
+            ("Europe/Lisbon", 0),
+            ("Asia/Singapore", 8 * 3600),
+            ("Asia/Kathmandu", 5 * 3600 + 45 * 60),
+            ("Asia/Shanghai", 8 * 3600),
+            ("America/New_York", -5 * 3600),
+            ("Australia/Sydney", 10 * 3600),
+            ("Australia/Lord_Howe", 10 * 3600 + 30 * 60),
+            ("America/Santiago", -4 * 3600),
+            ("Africa/Casablanca", 3600),
+            ("+05:30", 5 * 3600 + 30 * 60),
+        ];
+        for (zone, expected) in cases {
+            let timezone = Timezone::from_tz_string(zone).unwrap();
+            assert_eq!(
+                expected,
+                timezone.standard_offset_at(winter),
+                "{zone} winter"
+            );
+            assert_eq!(
+                expected,
+                timezone.standard_offset_at(summer),
+                "{zone} summer"
+            );
+        }
+        // Ramadan time covers January 1 in Morocco
+        let ramadan = Utc.with_ymd_and_hms(2031, 1, 1, 0, 0, 0).unwrap();
         assert_eq!(
-            28800,
-            Timezone::from_tz_string("+8:00").unwrap().local_minus_utc()
-        );
-        assert_eq!(
-            28800,
-            Timezone::from_tz_string("Asia/Shanghai")
+            3600,
+            Timezone::from_tz_string("Africa/Casablanca")
                 .unwrap()
-                .local_minus_utc()
+                .standard_offset_at(ramadan)
         );
-        assert_eq!(
-            -14400,
-            Timezone::from_tz_string("America/Aruba")
-                .unwrap()
-                .local_minus_utc()
-        );
+        // Almaty moved permanently from +06:00 to +05:00 on 2024-03-01
+        let almaty = Timezone::from_tz_string("Asia/Almaty").unwrap();
+        for (month, day, expected) in [
+            (1, 15, 6 * 3600),
+            (2, 29, 6 * 3600),
+            (3, 1, 5 * 3600),
+            (7, 1, 5 * 3600),
+        ] {
+            let at = Utc.with_ymd_and_hms(2024, month, day, 0, 0, 0).unwrap();
+            assert_eq!(
+                expected,
+                almaty.standard_offset_at(at),
+                "Almaty 2024-{month}-{day}"
+            );
+        }
+        // Amman spent most of 2022 on +03:00 DST before moving permanently to +03:00 in October
+        let amman = Timezone::from_tz_string("Asia/Amman").unwrap();
+        for (month, day, expected) in [(1, 15, 2 * 3600), (7, 1, 2 * 3600), (12, 1, 3 * 3600)] {
+            let at = Utc.with_ymd_and_hms(2022, month, day, 0, 0, 0).unwrap();
+            assert_eq!(
+                expected,
+                amman.standard_offset_at(at),
+                "Amman 2022-{month}-{day}"
+            );
+        }
+    }
 
-        assert_eq!(
-            -36000,
-            Timezone::from_tz_string("HST").unwrap().local_minus_utc()
-        );
+    #[test]
+    fn test_standard_offset_without_dst() {
+        let at = Utc.with_ymd_and_hms(2026, 1, 15, 0, 0, 0).unwrap();
+        for (zone, expected) in [
+            ("Asia/Shanghai", 8 * 3600),
+            ("America/Aruba", -4 * 3600),
+            ("HST", -10 * 3600),
+        ] {
+            assert_eq!(
+                expected,
+                Timezone::from_tz_string(zone)
+                    .unwrap()
+                    .standard_offset_at(at),
+                "{zone}"
+            );
+        }
     }
 
     #[test]
@@ -226,6 +303,34 @@ mod tests {
         assert!(Timezone::from_tz_string(":::::").is_err());
         assert!(Timezone::from_tz_string("Asia/London").is_err());
         assert!(Timezone::from_tz_string("Unknown").is_err());
+    }
+
+    #[test]
+    fn test_zero_hour_offsets_and_invalid_values() {
+        let offset = |seconds| Timezone::Offset(FixedOffset::east_opt(seconds).unwrap());
+        for input in ["+00:30", "00:30", "+0:30", "0:30"] {
+            assert_eq!(offset(1800), Timezone::from_tz_string(input).unwrap());
+        }
+        for input in ["-00:30", "-0:30"] {
+            assert_eq!(offset(-1800), Timezone::from_tz_string(input).unwrap());
+        }
+        assert_eq!(offset(1800), Timezone::hours_mins_opt(0, 30).unwrap());
+        assert_eq!(offset(86340), Timezone::from_tz_string("23:59").unwrap());
+        assert_eq!(offset(-86340), Timezone::from_tz_string("-23:59").unwrap());
+        for input in [
+            "1:60",
+            "-0:60",
+            "24:00",
+            "-24:00",
+            "2147483647:00",
+            "-2147483648:00",
+            "0:4294967295",
+        ] {
+            assert!(Timezone::from_tz_string(input).is_err(), "{input}");
+        }
+        assert!(Timezone::hours_mins_opt(i32::MIN, 0).is_err());
+        assert!(Timezone::hours_mins_opt(i32::MAX, 0).is_err());
+        assert!(Timezone::hours_mins_opt(0, u32::MAX).is_err());
     }
 
     #[test]

@@ -23,11 +23,11 @@ use api::v1::column_def::{
 };
 use api::v1::region::bulk_insert_request::Body;
 use api::v1::region::{
-    AlterRequest, AlterRequests, BuildIndexRequest, BulkInsertRequest,
+    AlterRequest, AlterRequests, BuildIndexRequest, BulkInsertRequest, CancelCompactionRequest,
     CleanUpRequest as PbCleanUpRequest, CloseRequest, CompactRequest, CreateRequest,
-    CreateRequests, DeleteRequests, DropRequest, DropRequests, FlushRequest, InsertRequests,
-    OpenRequest, TruncateRequest, alter_request, build_index_request, compact_request,
-    region_request, truncate_request,
+    CreateRequests, DeleteRequests, DiscardPendingTailsRequest, DropRequest, DropRequests,
+    FlushRequest, InsertRequests, OpenRequest, TruncateRequest, alter_request, build_index_request,
+    compact_request, region_request, truncate_request,
 };
 use api::v1::{
     self, Analyzer, ArrowIpc, FulltextBackend as PbFulltextBackend, Option as PbOption, Rows,
@@ -44,12 +44,13 @@ use datatypes::error::time_index_not_widening_error;
 use datatypes::extension::json::Json2ExtensionType;
 use datatypes::json::{JsonSettings, JsonTypeHint};
 use datatypes::prelude::ConcreteDataType;
-use datatypes::schema::{FulltextOptions, SkippingIndexOptions};
+use datatypes::schema::{ColumnSchema, FulltextOptions, SkippingIndexOptions};
 use num_enum::TryFromPrimitive;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use snafu::{OptionExt, ResultExt, ensure};
 use strum::{AsRefStr, IntoStaticStr};
 
+use crate::codec::PrimaryKeyEncoding;
 use crate::logstore::entry;
 use crate::metadata::{
     ColumnMetadata, ConvertTimeRangesSnafu, DecodeProtoSnafu, FlightCodecSnafu,
@@ -60,11 +61,13 @@ use crate::metadata::{
 use crate::metric_engine_consts::PHYSICAL_TABLE_METADATA_KEY;
 use crate::metrics;
 use crate::mito_engine_options::{
-    APPEND_MODE_KEY, AUTO_FLUSH_INTERVAL_KEY, MAX_ROW_GROUP_ROW_COUNT,
-    MAX_ROW_GROUP_ROW_COUNT_LIMIT, PRESERVE_ROW_SEQUENCE, SKIP_WAL_KEY, SST_FORMAT_KEY, TTL_KEY,
-    TWCS_ACTIVE_WINDOW_L1_MERGE_TRIGGER, TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM,
+    APPEND_MODE_KEY, AUTO_FLUSH_INTERVAL_KEY, COMPACTION_EXPERIMENTAL_OUTPUT_PARALLELISM,
+    MAX_ROW_GROUP_ROW_COUNT, MAX_ROW_GROUP_ROW_COUNT_LIMIT, PRESERVE_ROW_SEQUENCE, SKIP_WAL_KEY,
+    SST_FORMAT_KEY, TTL_KEY, TWCS_ACTIVE_WINDOW_L1_MERGE_TRIGGER,
+    TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM, TWCS_EXPERIMENTAL_MAX_GROUPS_PER_WINDOW,
     TWCS_INACTIVE_WINDOW_L1_MERGE_TRIGGER, TWCS_INACTIVE_WINDOW_TRIGGER_FILE_NUM,
-    TWCS_MAX_OUTPUT_FILE_SIZE, TWCS_TIME_WINDOW, TWCS_TRIGGER_FILE_NUM, WRITE_BUFFER_SIZE_KEY,
+    TWCS_MAX_OUTPUT_FILE_SIZE, TWCS_REMOTE_COMPACTION, TWCS_TIME_WINDOW, TWCS_TRIGGER_FILE_NUM,
+    WRITE_BUFFER_SIZE_KEY,
 };
 use crate::path_utils::table_dir;
 use crate::storage::{ColumnId, RegionId};
@@ -160,6 +163,8 @@ pub enum RegionRequest {
     Alter(RegionAlterRequest),
     Flush(RegionFlushRequest),
     Compact(RegionCompactRequest),
+    CancelCompaction(RegionCancelCompactionRequest),
+    DiscardPendingTails(RegionDiscardPendingTailsRequest),
     BuildIndex(RegionBuildIndexRequest),
     Truncate(RegionTruncateRequest),
     Catchup(RegionCatchupRequest),
@@ -183,6 +188,10 @@ impl RegionRequest {
             region_request::Body::Alter(alter) => make_region_alter(alter),
             region_request::Body::Flush(flush) => make_region_flush(flush),
             region_request::Body::Compact(compact) => make_region_compact(compact),
+            region_request::Body::CancelCompaction(cancel) => make_region_cancel_compaction(cancel),
+            region_request::Body::DiscardPendingTails(discard) => {
+                make_region_discard_pending_tails(discard)
+            }
             region_request::Body::BuildIndex(index) => make_region_build_index(index),
             region_request::Body::Truncate(truncate) => make_region_truncate(truncate),
             region_request::Body::Creates(creates) => make_region_creates(creates),
@@ -195,6 +204,10 @@ impl RegionRequest {
             .fail(),
             region_request::Body::ListMetadata(_) => UnexpectedSnafu {
                 reason: "ListMetadata request should be handled separately by RegionServer",
+            }
+            .fail(),
+            region_request::Body::SketchQuery(_) => UnexpectedSnafu {
+                reason: "Sketch requests must be handled separately by RegionServer",
             }
             .fail(),
             region_request::Body::RemoteDynFilter(_) => UnexpectedSnafu {
@@ -443,6 +456,36 @@ fn make_region_compact(compact: CompactRequest) -> Result<Vec<(RegionId, RegionR
             options,
             parallelism,
             time_range,
+        }),
+    )])
+}
+
+fn make_region_cancel_compaction(
+    cancel: CancelCompactionRequest,
+) -> Result<Vec<(RegionId, RegionRequest)>> {
+    let region_id = cancel.region_id.into();
+    ensure!(
+        !cancel.task_id.trim().is_empty(),
+        InvalidRegionRequestSnafu {
+            region_id,
+            err: "compaction task_id must not be empty".to_string(),
+        }
+    );
+    Ok(vec![(
+        region_id,
+        RegionRequest::CancelCompaction(RegionCancelCompactionRequest {
+            task_id: cancel.task_id,
+        }),
+    )])
+}
+
+fn make_region_discard_pending_tails(
+    discard: DiscardPendingTailsRequest,
+) -> Result<Vec<(RegionId, RegionRequest)>> {
+    Ok(vec![(
+        discard.region_id.into(),
+        RegionRequest::DiscardPendingTails(RegionDiscardPendingTailsRequest {
+            node_id: discard.datanode_id,
         }),
     )])
 }
@@ -743,6 +786,12 @@ impl RegionCleanUpRequest {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RegionCloseRequest {
     /// Whether to flush the region before closing it.
+    ///
+    /// When set and the engine cannot flush the region's unflushed data in its
+    /// current state, the request fails with a retryable error and the region
+    /// is not removed, so a retry of the close reaches it. An engine may
+    /// instead close the region without the flush when no retry could perform
+    /// it, and logs that it waived the flush.
     pub flush_on_close: bool,
 }
 
@@ -832,6 +881,8 @@ pub enum AlterKind {
     /// Sync column metadatas.
     SyncColumns {
         column_metadatas: Vec<ColumnMetadata>,
+        /// Primary key IDs in encoding order. Legacy requests use tag order.
+        primary_key: Vec<ColumnId>,
     },
 }
 #[derive(Debug, PartialEq, Eq, Clone)]
@@ -840,7 +891,113 @@ pub struct SetDefault {
     pub default_constraint: Vec<u8>,
 }
 
-#[derive(Debug, PartialEq, Eq, Clone)]
+/// Parameters of the algorithm being altered on one column.
+#[derive(Debug, PartialEq, Eq, Clone, Serialize, Deserialize)]
+pub enum SketchIndexOptions {
+    Hll(u8),
+    Kll(u16),
+    Mg(u32),
+}
+
+/// Identifies the sketch to remove while preserving other column indexes.
+#[derive(Debug, PartialEq, Eq, Clone, Serialize, Deserialize)]
+pub enum SketchIndexKind {
+    Hll,
+    Kll,
+    Mg,
+}
+
+impl SketchIndexKind {
+    /// Applies this change to the column's sketch metadata.
+    pub fn apply(&self, column: &mut ColumnSchema) -> Result<()> {
+        #[cfg(not(feature = "enterprise"))]
+        {
+            let _ = column;
+            InvalidRawRegionRequestSnafu {
+                err: "sketch indexes require enterprise support",
+            }
+            .fail()
+        }
+        #[cfg(feature = "enterprise")]
+        {
+            match self {
+                Self::Hll => column.unset_hll_options(),
+                Self::Kll => column.unset_kll_options(),
+                Self::Mg => column.unset_mg_options(),
+            };
+            Ok(())
+        }
+    }
+}
+impl SketchIndexOptions {
+    /// Checks inline sketch declarations on a newly added column.
+    pub fn validate_added_column(column: &ColumnSchema) -> Result<()> {
+        #[cfg(feature = "enterprise")]
+        {
+            use datatypes::schema::{HLL_KEY, KLL_KEY, MG_KEY};
+
+            if !column.metadata().is_empty()
+                && [HLL_KEY, KLL_KEY, MG_KEY]
+                    .iter()
+                    .any(|key| column.metadata().contains_key(*key))
+            {
+                return Self::validate_column_type(column);
+            }
+        }
+        #[cfg(not(feature = "enterprise"))]
+        let _ = column;
+        Ok(())
+    }
+
+    #[cfg(feature = "enterprise")]
+    fn validate_column_type(column: &ColumnSchema) -> Result<()> {
+        ensure!(
+            !column.data_type.is_json2(),
+            InvalidRawRegionRequestSnafu {
+                err: format!(
+                    "Sketch indexes on JSON2 column {} are unsupported",
+                    column.name
+                ),
+            }
+        );
+        Ok(())
+    }
+
+    /// Applies this change to the column's sketch metadata.
+    pub fn apply(&self, column: &mut ColumnSchema) -> Result<()> {
+        #[cfg(not(feature = "enterprise"))]
+        {
+            let _ = column;
+            InvalidRawRegionRequestSnafu {
+                err: "sketch indexes require enterprise support",
+            }
+            .fail()
+        }
+        #[cfg(feature = "enterprise")]
+        {
+            Self::validate_column_type(column)?;
+            match self {
+                Self::Hll(precision) => column
+                    .set_hll_options(&datatypes::schema::HllOptions {
+                        precision: *precision,
+                    })
+                    .context(InvalidIndexOptionSnafu),
+                Self::Kll(capacity) => column
+                    .set_kll_options(&datatypes::schema::KllOptions {
+                        capacity: *capacity,
+                    })
+                    .context(InvalidIndexOptionSnafu),
+                Self::Mg(capacity) => column
+                    .set_mg_options(&datatypes::schema::MgOptions {
+                        capacity: *capacity,
+                    })
+                    .context(InvalidIndexOptionSnafu),
+            }
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Serialize, Deserialize)]
 pub enum SetIndexOption {
     Fulltext {
         column_name: String,
@@ -853,13 +1010,18 @@ pub enum SetIndexOption {
         column_name: String,
         options: SkippingIndexOptions,
     },
+    Sketch {
+        column_name: String,
+        options: SketchIndexOptions,
+    },
 }
 
 impl SetIndexOption {
     /// Returns the column name of the index option.
     pub fn column_name(&self) -> &String {
         match self {
-            SetIndexOption::Fulltext { column_name, .. } => column_name,
+            SetIndexOption::Sketch { column_name, .. }
+            | SetIndexOption::Fulltext { column_name, .. } => column_name,
             SetIndexOption::Inverted { column_name } => column_name,
             SetIndexOption::Skipping { column_name, .. } => column_name,
         }
@@ -867,11 +1029,7 @@ impl SetIndexOption {
 
     /// Returns true if the index option is fulltext.
     pub fn is_fulltext(&self) -> bool {
-        match self {
-            SetIndexOption::Fulltext { .. } => true,
-            SetIndexOption::Inverted { .. } => false,
-            SetIndexOption::Skipping { .. } => false,
-        }
+        matches!(self, Self::Fulltext { .. })
     }
 }
 
@@ -898,7 +1056,42 @@ impl TryFrom<v1::SetIndex> for SetIndexOption {
                     x.granularity as u32,
                     x.false_positive_rate,
                 )
+                .and_then(|options| options.with_positions(x.positions))
                 .context(InvalidIndexOptionSnafu)?,
+            },
+            #[cfg(not(feature = "enterprise"))]
+            v1::set_index::Options::Hll(_)
+            | v1::set_index::Options::Kll(_)
+            | v1::set_index::Options::Mg(_) => {
+                return InvalidRawRegionRequestSnafu {
+                    err: "sketch indexes require enterprise support",
+                }
+                .fail();
+            }
+            #[cfg(feature = "enterprise")]
+            v1::set_index::Options::Hll(hll) => Self::Sketch {
+                column_name: hll.column_name,
+                options: SketchIndexOptions::Hll(u8::try_from(hll.precision).map_err(|_| {
+                    InvalidRawRegionRequestSnafu {
+                        err: "HLL precision exceeds u8",
+                    }
+                    .build()
+                })?),
+            },
+            #[cfg(feature = "enterprise")]
+            v1::set_index::Options::Kll(kll) => Self::Sketch {
+                column_name: kll.column_name,
+                options: SketchIndexOptions::Kll(u16::try_from(kll.capacity).map_err(|_| {
+                    InvalidRawRegionRequestSnafu {
+                        err: "KLL capacity exceeds u16",
+                    }
+                    .build()
+                })?),
+            },
+            #[cfg(feature = "enterprise")]
+            v1::set_index::Options::Mg(mg) => Self::Sketch {
+                column_name: mg.column_name,
+                options: SketchIndexOptions::Mg(mg.capacity),
             },
             v1::set_index::Options::Inverted(i) => SetIndexOption::Inverted {
                 column_name: i.column_name,
@@ -921,28 +1114,36 @@ impl TryFrom<v1::SetIndex> for SetIndexOption {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Clone)]
+#[derive(Debug, PartialEq, Eq, Clone, Serialize, Deserialize)]
 pub enum UnsetIndexOption {
-    Fulltext { column_name: String },
-    Inverted { column_name: String },
-    Skipping { column_name: String },
+    Fulltext {
+        column_name: String,
+    },
+    Inverted {
+        column_name: String,
+    },
+    Skipping {
+        column_name: String,
+    },
+    Sketch {
+        column_name: String,
+        #[serde(rename = "options")]
+        kind: SketchIndexKind,
+    },
 }
 
 impl UnsetIndexOption {
     pub fn column_name(&self) -> &String {
         match self {
-            UnsetIndexOption::Fulltext { column_name } => column_name,
+            UnsetIndexOption::Sketch { column_name, .. }
+            | UnsetIndexOption::Fulltext { column_name, .. } => column_name,
             UnsetIndexOption::Inverted { column_name } => column_name,
             UnsetIndexOption::Skipping { column_name } => column_name,
         }
     }
 
     pub fn is_fulltext(&self) -> bool {
-        match self {
-            UnsetIndexOption::Fulltext { .. } => true,
-            UnsetIndexOption::Inverted { .. } => false,
-            UnsetIndexOption::Skipping { .. } => false,
-        }
+        matches!(self, Self::Fulltext { .. })
     }
 }
 
@@ -957,6 +1158,30 @@ impl TryFrom<v1::UnsetIndex> for UnsetIndexOption {
         let opt = match option {
             v1::unset_index::Options::Fulltext(f) => UnsetIndexOption::Fulltext {
                 column_name: f.column_name,
+            },
+            #[cfg(not(feature = "enterprise"))]
+            v1::unset_index::Options::Hll(_)
+            | v1::unset_index::Options::Kll(_)
+            | v1::unset_index::Options::Mg(_) => {
+                return InvalidRawRegionRequestSnafu {
+                    err: "sketch indexes require enterprise support",
+                }
+                .fail();
+            }
+            #[cfg(feature = "enterprise")]
+            v1::unset_index::Options::Hll(hll) => Self::Sketch {
+                column_name: hll.column_name,
+                kind: SketchIndexKind::Hll,
+            },
+            #[cfg(feature = "enterprise")]
+            v1::unset_index::Options::Kll(kll) => Self::Sketch {
+                column_name: kll.column_name,
+                kind: SketchIndexKind::Kll,
+            },
+            #[cfg(feature = "enterprise")]
+            v1::unset_index::Options::Mg(mg) => Self::Sketch {
+                column_name: mg.column_name,
+                kind: SketchIndexKind::Mg,
             },
             v1::unset_index::Options::Inverted(i) => UnsetIndexOption::Inverted {
                 column_name: i.column_name,
@@ -1024,7 +1249,22 @@ impl AlterKind {
                     .iter()
                     .try_for_each(|col| Self::validate_column_existence(&col.name, metadata))?;
             }
-            AlterKind::SyncColumns { column_metadatas } => {
+            AlterKind::SyncColumns {
+                column_metadatas,
+                primary_key,
+            } => {
+                // Dense keys in existing SSTs must remain a prefix of the new encoding.
+                if metadata.primary_key_encoding == PrimaryKeyEncoding::Dense
+                    && !primary_key.is_empty()
+                {
+                    ensure!(
+                        primary_key.starts_with(&metadata.primary_key),
+                        InvalidRegionRequestSnafu {
+                            region_id: metadata.region_id,
+                            err: "SyncColumns must preserve the existing dense primary key prefix",
+                        }
+                    );
+                }
                 let new_primary_keys = column_metadatas
                     .iter()
                     .filter(|c| c.semantic_type == SemanticType::Tag)
@@ -1130,8 +1370,12 @@ impl AlterKind {
             AlterKind::SetDefaults { columns } => columns
                 .iter()
                 .any(|x| metadata.column_by_name(&x.name).is_some()),
-            AlterKind::SyncColumns { column_metadatas } => {
+            AlterKind::SyncColumns {
+                column_metadatas,
+                primary_key,
+            } => {
                 metadata.column_metadatas != *column_metadatas
+                    || (!primary_key.is_empty() && metadata.primary_key != *primary_key)
             }
         }
     }
@@ -1238,8 +1482,8 @@ impl TryFrom<alter_request::Kind> for AlterKind {
                 let columns = x
                     .modify_column_types
                     .into_iter()
-                    .map(|x| x.into())
-                    .collect::<Vec<_>>();
+                    .map(|x| x.try_into())
+                    .collect::<Result<Vec<_>>>()?;
                 AlterKind::ModifyColumnTypes { columns }
             }
             alter_request::Kind::SetJsonSettings(x) => {
@@ -1305,6 +1549,7 @@ impl TryFrom<alter_request::Kind> for AlterKind {
                     .collect::<Result<Vec<_>>>()?,
             },
             alter_request::Kind::SyncColumns(x) => AlterKind::SyncColumns {
+                primary_key: x.primary_key,
                 column_metadatas: x
                     .column_defs
                     .into_iter()
@@ -1333,6 +1578,7 @@ impl AddColumn {
     /// It allows adding existing columns. However, the existing column must have the same metadata
     /// and the location must be None.
     pub fn validate(&self, metadata: &RegionMetadata) -> Result<()> {
+        SketchIndexOptions::validate_added_column(&self.column_metadata.column_schema)?;
         ensure!(
             self.column_metadata.column_schema.is_nullable()
                 || self
@@ -1537,18 +1783,20 @@ impl ModifyColumnType {
     }
 }
 
-impl From<v1::ModifyColumnType> for ModifyColumnType {
-    fn from(modify_column_type: v1::ModifyColumnType) -> Self {
-        let target_type = ColumnDataTypeWrapper::new(
+impl TryFrom<v1::ModifyColumnType> for ModifyColumnType {
+    type Error = MetadataError;
+
+    fn try_from(modify_column_type: v1::ModifyColumnType) -> Result<Self> {
+        let target_type = ConcreteDataType::try_from(ColumnDataTypeWrapper::new(
             modify_column_type.target_type(),
             modify_column_type.target_type_extension,
-        )
-        .into();
+        ))
+        .map_err(|e| InvalidRawRegionRequestSnafu { err: e.to_string() }.build())?;
 
-        ModifyColumnType {
+        Ok(ModifyColumnType {
             column_name: modify_column_type.column_name,
             target_type,
-        }
+        })
     }
 }
 
@@ -1557,19 +1805,39 @@ fn json_settings_from_proto(settings: v1::JsonSettings) -> Result<JsonSettings> 
         .type_hints
         .into_iter()
         .map(|hint| {
-            let wrapper = ColumnDataTypeWrapper::try_new(hint.data_type, hint.datatype_extension)
+            let data_type = ColumnDataTypeWrapper::try_new(hint.data_type, hint.datatype_extension)
+                .and_then(ConcreteDataType::try_from)
                 .map_err(|err| {
-                InvalidRawRegionRequestSnafu {
-                    err: err.to_string(),
-                }
-                .build()
-            })?;
-            let data_type = ConcreteDataType::from(wrapper);
+                    InvalidRawRegionRequestSnafu {
+                        err: err.to_string(),
+                    }
+                    .build()
+                })?;
 
             Ok(JsonTypeHint {
                 path: hint.path,
                 data_type,
                 inverted_index: hint.inverted_index,
+                fulltext_index: hint
+                    .fulltext_index
+                    .map(api::v1::column_def::json_fulltext_options_from_proto)
+                    .transpose()
+                    .map_err(|err| {
+                        InvalidRawRegionRequestSnafu {
+                            err: err.to_string(),
+                        }
+                        .build()
+                    })?,
+                skipping_index: hint
+                    .skipping_index
+                    .map(api::v1::column_def::json_skipping_options_from_proto)
+                    .transpose()
+                    .map_err(|err| {
+                        InvalidRawRegionRequestSnafu {
+                            err: err.to_string(),
+                        }
+                        .build()
+                    })?,
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -1603,6 +1871,10 @@ pub enum SetRegionOption {
     PreserveRowSequence(bool),
     // Whether to skip writing new WAL entries.
     SkipWal(bool),
+    /// Overrides per-output compaction parallelism; None restores the engine default.
+    CompactionOutputParallelism(Option<usize>),
+    /// Canonical millisecond duration stored in the time index metadata.
+    SketchWindow(Option<String>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1616,6 +1888,9 @@ enum SetRegionOptionSerde {
     MaxRowGroupRowCount(Option<usize>),
     PreserveRowSequence(bool),
     SkipWal(bool),
+    CompactionOutputParallelism(Option<usize>),
+    /// Canonical millisecond duration stored in the time index metadata.
+    SketchWindow(Option<String>),
 }
 
 impl Serialize for SetRegionOption {
@@ -1634,10 +1909,14 @@ impl Serialize for SetRegionOption {
             Self::Twsc(key, value) => SetRegionOptionSerde::Twsc(key.clone(), value.clone()),
             Self::Format(value) => SetRegionOptionSerde::Format(value.clone()),
             Self::AppendMode(value) => SetRegionOptionSerde::AppendMode(*value),
+            Self::SketchWindow(value) => SetRegionOptionSerde::SketchWindow(value.clone()),
             Self::AutoFlushInterval(value) => SetRegionOptionSerde::AutoFlushInterval(*value),
             Self::MaxRowGroupRowCount(value) => SetRegionOptionSerde::MaxRowGroupRowCount(*value),
             Self::PreserveRowSequence(value) => SetRegionOptionSerde::PreserveRowSequence(*value),
             Self::SkipWal(value) => SetRegionOptionSerde::SkipWal(*value),
+            Self::CompactionOutputParallelism(value) => {
+                SetRegionOptionSerde::CompactionOutputParallelism(*value)
+            }
         };
         option.serialize(serializer)
     }
@@ -1663,10 +1942,14 @@ impl From<SetRegionOptionSerde> for SetRegionOption {
             SetRegionOptionSerde::Twsc(key, value) => Self::Twsc(key, value),
             SetRegionOptionSerde::Format(value) => Self::Format(value),
             SetRegionOptionSerde::AppendMode(value) => Self::AppendMode(value),
+            SetRegionOptionSerde::SketchWindow(value) => Self::SketchWindow(value),
             SetRegionOptionSerde::AutoFlushInterval(value) => Self::AutoFlushInterval(value),
             SetRegionOptionSerde::MaxRowGroupRowCount(value) => Self::MaxRowGroupRowCount(value),
             SetRegionOptionSerde::PreserveRowSequence(value) => Self::PreserveRowSequence(value),
             SetRegionOptionSerde::SkipWal(value) => Self::SkipWal(value),
+            SetRegionOptionSerde::CompactionOutputParallelism(value) => {
+                Self::CompactionOutputParallelism(value)
+            }
         }
     }
 }
@@ -1693,6 +1976,13 @@ impl TryFrom<&PbOption> for SetRegionOption {
     fn try_from(value: &PbOption) -> std::result::Result<Self, Self::Error> {
         let PbOption { key, value } = value;
         match key.as_str() {
+            #[cfg(feature = "enterprise")]
+            crate::mito_engine_options::SKETCH_TIME_WINDOW => {
+                let width = value
+                    .parse::<crate::mito_engine_options::SketchWindow>()
+                    .map_err(|_| InvalidSetRegionOptionRequestSnafu { key, value }.build())?;
+                Ok(Self::SketchWindow(Some(width.to_string())))
+            }
             WRITE_BUFFER_SIZE_KEY => {
                 let size = value
                     .parse::<ReadableSize>()
@@ -1710,7 +2000,9 @@ impl TryFrom<&PbOption> for SetRegionOption {
             | TWCS_ACTIVE_WINDOW_L1_MERGE_TRIGGER
             | TWCS_INACTIVE_WINDOW_TRIGGER_FILE_NUM
             | TWCS_INACTIVE_WINDOW_L1_MERGE_TRIGGER
+            | TWCS_EXPERIMENTAL_MAX_GROUPS_PER_WINDOW
             | TWCS_MAX_OUTPUT_FILE_SIZE
+            | TWCS_REMOTE_COMPACTION
             | TWCS_TIME_WINDOW => Ok(Self::Twsc(key.clone(), value.clone())),
             SST_FORMAT_KEY => Ok(Self::Format(value.clone())),
             APPEND_MODE_KEY => {
@@ -1732,6 +2024,17 @@ impl TryFrom<&PbOption> for SetRegionOption {
                     return InvalidSetRegionOptionRequestSnafu { key, value }.fail();
                 }
                 Ok(Self::AutoFlushInterval(Some(interval)))
+            }
+            COMPACTION_EXPERIMENTAL_OUTPUT_PARALLELISM => {
+                if value.is_empty() {
+                    return Ok(Self::CompactionOutputParallelism(None));
+                }
+                let parallelism = value
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|parallelism| *parallelism > 0)
+                    .ok_or_else(|| InvalidSetRegionOptionRequestSnafu { key, value }.build())?;
+                Ok(Self::CompactionOutputParallelism(Some(parallelism)))
             }
             MAX_ROW_GROUP_ROW_COUNT => {
                 if value.is_empty() {
@@ -1781,7 +2084,9 @@ impl From<&UnsetRegionOption> for SetRegionOption {
             UnsetRegionOption::TwcsInactiveWindowL1MergeTrigger => {
                 SetRegionOption::Twsc(unset_option.to_string(), String::new())
             }
-            UnsetRegionOption::TwcsMaxOutputFileSize => {
+            UnsetRegionOption::TwcsExperimentalMaxGroupsPerWindow
+            | UnsetRegionOption::TwcsRemoteCompaction
+            | UnsetRegionOption::TwcsMaxOutputFileSize => {
                 SetRegionOption::Twsc(unset_option.to_string(), String::new())
             }
             UnsetRegionOption::TwcsTimeWindow => {
@@ -1789,8 +2094,12 @@ impl From<&UnsetRegionOption> for SetRegionOption {
             }
             UnsetRegionOption::Ttl => SetRegionOption::Ttl(Default::default()),
             UnsetRegionOption::MaxRowGroupRowCount => SetRegionOption::MaxRowGroupRowCount(None),
+            UnsetRegionOption::SketchWindow => Self::SketchWindow(None),
             UnsetRegionOption::WriteBufferSize => SetRegionOption::WriteBufferSize(None),
             UnsetRegionOption::PreserveRowSequence => SetRegionOption::PreserveRowSequence(false),
+            UnsetRegionOption::CompactionOutputParallelism => {
+                SetRegionOption::CompactionOutputParallelism(None)
+            }
         }
     }
 }
@@ -1801,16 +2110,21 @@ impl TryFrom<&str> for UnsetRegionOption {
     fn try_from(key: &str) -> Result<Self> {
         match key.to_ascii_lowercase().as_str() {
             TTL_KEY => Ok(Self::Ttl),
+            #[cfg(feature = "enterprise")]
+            crate::mito_engine_options::SKETCH_TIME_WINDOW => Ok(Self::SketchWindow),
             WRITE_BUFFER_SIZE_KEY => Ok(Self::WriteBufferSize),
             TWCS_TRIGGER_FILE_NUM => Ok(Self::TwcsTriggerFileNum),
             TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM => Ok(Self::TwcsActiveWindowTriggerFileNum),
             TWCS_ACTIVE_WINDOW_L1_MERGE_TRIGGER => Ok(Self::TwcsActiveWindowL1MergeTrigger),
             TWCS_INACTIVE_WINDOW_TRIGGER_FILE_NUM => Ok(Self::TwcsInactiveWindowTriggerFileNum),
             TWCS_INACTIVE_WINDOW_L1_MERGE_TRIGGER => Ok(Self::TwcsInactiveWindowL1MergeTrigger),
+            TWCS_EXPERIMENTAL_MAX_GROUPS_PER_WINDOW => Ok(Self::TwcsExperimentalMaxGroupsPerWindow),
+            TWCS_REMOTE_COMPACTION => Ok(Self::TwcsRemoteCompaction),
             TWCS_MAX_OUTPUT_FILE_SIZE => Ok(Self::TwcsMaxOutputFileSize),
             TWCS_TIME_WINDOW => Ok(Self::TwcsTimeWindow),
             MAX_ROW_GROUP_ROW_COUNT => Ok(Self::MaxRowGroupRowCount),
             PRESERVE_ROW_SEQUENCE => Ok(Self::PreserveRowSequence),
+            COMPACTION_EXPERIMENTAL_OUTPUT_PARALLELISM => Ok(Self::CompactionOutputParallelism),
             _ => InvalidUnsetRegionOptionRequestSnafu { key }.fail(),
         }
     }
@@ -1829,6 +2143,10 @@ pub enum UnsetRegionOption {
     WriteBufferSize,
     PreserveRowSequence,
     TwcsActiveWindowL1MergeTrigger,
+    CompactionOutputParallelism,
+    TwcsExperimentalMaxGroupsPerWindow,
+    SketchWindow,
+    TwcsRemoteCompaction,
 }
 
 impl UnsetRegionOption {
@@ -1841,10 +2159,14 @@ impl UnsetRegionOption {
             Self::TwcsActiveWindowL1MergeTrigger => TWCS_ACTIVE_WINDOW_L1_MERGE_TRIGGER,
             Self::TwcsInactiveWindowTriggerFileNum => TWCS_INACTIVE_WINDOW_TRIGGER_FILE_NUM,
             Self::TwcsInactiveWindowL1MergeTrigger => TWCS_INACTIVE_WINDOW_L1_MERGE_TRIGGER,
+            Self::TwcsExperimentalMaxGroupsPerWindow => TWCS_EXPERIMENTAL_MAX_GROUPS_PER_WINDOW,
+            Self::TwcsRemoteCompaction => TWCS_REMOTE_COMPACTION,
             Self::TwcsMaxOutputFileSize => TWCS_MAX_OUTPUT_FILE_SIZE,
             Self::TwcsTimeWindow => TWCS_TIME_WINDOW,
             Self::MaxRowGroupRowCount => MAX_ROW_GROUP_ROW_COUNT,
             Self::PreserveRowSequence => PRESERVE_ROW_SEQUENCE,
+            Self::SketchWindow => crate::mito_engine_options::SKETCH_TIME_WINDOW,
+            Self::CompactionOutputParallelism => COMPACTION_EXPERIMENTAL_OUTPUT_PARALLELISM,
         }
     }
 }
@@ -1865,7 +2187,12 @@ pub enum RegionFlushReason {
     RemoteWalPrune,
     /// Flush region before closing region.
     Closing,
-    /// Flush region before downgrading region.
+    /// Flush region before downgrading region. The engine may skip the whole flush when the
+    /// region's next leader recovers the memtable's rows from this node's WAL (a handover from the
+    /// durable last entry the downgrade reports; a takeover only the entries already stored);
+    /// otherwise it flushes the whole memtable. Sent to a region already set to
+    /// DowngradingLeader; an engine may answer RegionBusy for a region in another state, such as
+    /// a staging region with unflushed rows.
     Downgrading,
 }
 
@@ -1873,6 +2200,21 @@ pub enum RegionFlushReason {
 pub struct RegionFlushRequest {
     pub row_group_size: Option<usize>,
     pub reason: Option<RegionFlushReason>,
+}
+
+/// Cancels one exact live compaction identity without pausing future compactions.
+#[derive(Debug)]
+pub struct RegionCancelCompactionRequest {
+    pub task_id: String,
+}
+
+/// Discards the region's pending WAL tails, the WAL ranges it still has to recover, that
+/// datanode `node_id` wrote, without replaying them. Returns the number of discarded tails; a
+/// region without such tails returns 0 and changes nothing.
+#[derive(Debug)]
+pub struct RegionDiscardPendingTailsRequest {
+    /// The datanode that wrote the tails.
+    pub node_id: u64,
 }
 
 #[derive(Debug)]
@@ -1914,6 +2256,7 @@ pub enum RegionTruncateRequest {
     /// WAL is obsoleted last. Retrying is safe: a request against a region with nothing
     /// left to discard only re-attempts the WAL obsoletion.
     Unflushed,
+    /// Retires fully contained SST references.
     ByTimeRanges {
         /// Time ranges to truncate. Both bound are inclusive.
         /// only files that are fully contained in the time range will be truncated.
@@ -1925,7 +2268,8 @@ pub enum RegionTruncateRequest {
 /// Catchup region request.
 ///
 /// Makes a readonly region to catch up to leader region changes.
-/// There is no effect if it operating on a leader region.
+/// There is no effect if it operating on a leader region, unless the engine reports that the
+/// region is not a [confirmed leader](crate::region_engine::RegionEngine::is_confirmed_leader).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RegionCatchupRequest {
     /// Sets it to writable if it's available after it has caught up with all changes.
@@ -1939,6 +2283,15 @@ pub struct RegionCatchupRequest {
     pub metadata_entry_id: Option<entry::Id>,
     /// Replay checkpoint.
     pub checkpoint: Option<ReplayCheckpoint>,
+    /// Id of the datanode that led the region before: the one that reported `entry_id`, or,
+    /// without `entry_id`, the one a takeover takes the region over from.
+    pub source_node_id: Option<u64>,
+    /// The candidate lease id of the migration's registration of this region, which a takeover
+    /// waits for before it commits: a catchup with `set_writable`, `source_node_id` and no
+    /// `entry_id`, of a region whose manifest is published conditionally. Only a catchup with the
+    /// id of the catchup that promoted a region awaiting its Leader lease repeats it; a catchup
+    /// without an id never does.
+    pub candidate_lease_id: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -2036,6 +2389,8 @@ impl fmt::Display for RegionRequest {
             RegionRequest::Alter(_) => write!(f, "Alter"),
             RegionRequest::Flush(_) => write!(f, "Flush"),
             RegionRequest::Compact(_) => write!(f, "Compact"),
+            RegionRequest::CancelCompaction(_) => write!(f, "CancelCompaction"),
+            RegionRequest::DiscardPendingTails(_) => write!(f, "DiscardPendingTails"),
             RegionRequest::BuildIndex(_) => write!(f, "BuildIndex"),
             RegionRequest::Truncate(_) => write!(f, "Truncate"),
             RegionRequest::Catchup(_) => write!(f, "Catchup"),
@@ -2060,6 +2415,240 @@ mod tests {
 
     use super::*;
     use crate::metadata::RegionMetadataBuilder;
+
+    #[cfg(feature = "enterprise")]
+    #[test]
+    fn test_alter_json2_sketch_indexes() {
+        use datatypes::schema::{HLL_KEY, KLL_KEY, MG_KEY};
+        use datatypes::types::json_type::JsonNativeType;
+
+        let mut column = ColumnSchema::new(
+            "payload",
+            ConcreteDataType::json2(JsonNativeType::object()),
+            true,
+        );
+        let metadata = new_metadata();
+        let validate_add = |column: &ColumnSchema| {
+            let def = api::v1::column_def::try_as_column_def(column, false).unwrap();
+            AddColumn::try_from(v1::region::AddColumn {
+                column_def: Some(RegionColumnDef {
+                    column_def: Some(def),
+                    column_id: 5,
+                }),
+                location: None,
+            })
+            .unwrap()
+            .validate(&metadata)
+        };
+        for (options, kind, key) in [
+            (SketchIndexOptions::Hll(12), SketchIndexKind::Hll, HLL_KEY),
+            (SketchIndexOptions::Kll(128), SketchIndexKind::Kll, KLL_KEY),
+            (SketchIndexOptions::Mg(32), SketchIndexKind::Mg, MG_KEY),
+        ] {
+            validate_add(&column).unwrap();
+            let mut tag = ColumnSchema::new("tag", ConcreteDataType::string_datatype(), true);
+            options.apply(&mut tag).unwrap();
+            validate_add(&tag).unwrap();
+
+            let err = options.apply(&mut column).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("Sketch indexes on JSON2 column payload")
+            );
+            assert!(!column.metadata().contains_key(key));
+
+            // Legacy declarations can still be removed.
+            column
+                .mut_metadata()
+                .insert(key.to_string(), "{}".to_string());
+            let err = validate_add(&column).unwrap_err();
+            assert!(err.to_string().contains("JSON2 column payload"));
+            kind.apply(&mut column).unwrap();
+            assert!(!column.metadata().contains_key(key));
+        }
+    }
+
+    #[test]
+    fn sketch_index_wire_feature_boundary() {
+        use v1::set_index::Options as Set;
+        use v1::unset_index::Options as Unset;
+
+        let name = "__table_id";
+        let hll = |precision| {
+            Set::Hll(v1::SetHll {
+                column_name: name.into(),
+                precision,
+            })
+        };
+        let kll = |capacity| {
+            Set::Kll(v1::SetKll {
+                column_name: name.into(),
+                capacity,
+            })
+        };
+        let mg = |capacity| {
+            Set::Mg(v1::SetMg {
+                column_name: name.into(),
+                capacity,
+            })
+        };
+        for (set, unset, options, kind) in [
+            (
+                hll(12),
+                Unset::Hll(v1::UnsetHll {
+                    column_name: name.into(),
+                }),
+                SketchIndexOptions::Hll(12),
+                SketchIndexKind::Hll,
+            ),
+            (
+                kll(128),
+                Unset::Kll(v1::UnsetKll {
+                    column_name: name.into(),
+                }),
+                SketchIndexOptions::Kll(128),
+                SketchIndexKind::Kll,
+            ),
+            (
+                mg(32),
+                Unset::Mg(v1::UnsetMg {
+                    column_name: name.into(),
+                }),
+                SketchIndexOptions::Mg(32),
+                SketchIndexKind::Mg,
+            ),
+        ] {
+            let set = SetIndexOption::try_from(v1::SetIndex { options: Some(set) });
+            let unset = UnsetIndexOption::try_from(v1::UnsetIndex {
+                options: Some(unset),
+            });
+            if cfg!(feature = "enterprise") {
+                assert_eq!(
+                    set.unwrap(),
+                    SetIndexOption::Sketch {
+                        column_name: name.into(),
+                        options
+                    }
+                );
+                assert_eq!(
+                    unset.unwrap(),
+                    UnsetIndexOption::Sketch {
+                        column_name: name.into(),
+                        kind
+                    }
+                );
+            } else {
+                assert!(set.is_err());
+                assert!(unset.is_err());
+            }
+        }
+
+        assert!(SetIndexOption::try_from(v1::SetIndex::default()).is_err());
+        assert!(UnsetIndexOption::try_from(v1::UnsetIndex::default()).is_err());
+        for invalid in [hll(256), kll(65_536)] {
+            assert!(
+                SetIndexOption::try_from(v1::SetIndex {
+                    options: Some(invalid)
+                })
+                .is_err()
+            );
+        }
+        #[cfg(feature = "enterprise")]
+        for missing_parameter in [hll(0), kll(0), mg(0)] {
+            let SetIndexOption::Sketch { options, .. } = SetIndexOption::try_from(v1::SetIndex {
+                options: Some(missing_parameter),
+            })
+            .unwrap() else {
+                unreachable!();
+            };
+            let mut column = ColumnSchema::new(name, ConcreteDataType::string_datatype(), true);
+            assert!(options.apply(&mut column).is_err());
+            assert!(column.metadata().is_empty());
+        }
+    }
+
+    #[test]
+    fn test_cancel_compaction_request_conversion() {
+        let region_id = RegionId::new(7, 3);
+        let requests = RegionRequest::try_from_request_body(
+            region_request::Body::CancelCompaction(CancelCompactionRequest {
+                region_id: region_id.as_u64(),
+                task_id: "task-1".to_string(),
+            }),
+        )
+        .unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].0, region_id);
+        let RegionRequest::CancelCompaction(request) = &requests[0].1 else {
+            panic!("expected cancellation")
+        };
+        assert_eq!(request.task_id, "task-1");
+        for task_id in ["", " ", "\t\n"] {
+            assert!(
+                RegionRequest::try_from_request_body(region_request::Body::CancelCompaction(
+                    CancelCompactionRequest {
+                        region_id: region_id.as_u64(),
+                        task_id: task_id.to_string()
+                    }
+                ))
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn test_sync_columns_wire() {
+        use api::v1::region::{SyncColumns, alter_request};
+        use prost::Message;
+
+        let legacy = include_bytes!("../../../tests/compatibility/wire/sync_columns/legacy.pb");
+        let explicit = include_bytes!("../../../tests/compatibility/wire/sync_columns/explicit.pb");
+        for (bytes, columns, key) in [
+            (legacy.as_slice(), vec![("host", 2)], vec![]),
+            (
+                explicit.as_slice(),
+                vec![("host", 2), ("rack", 3)],
+                vec![3, 2],
+            ),
+        ] {
+            let request = SyncColumns::decode(bytes).unwrap();
+            assert_eq!(request.encode_to_vec(), bytes);
+            let kind = AlterKind::try_from(alter_request::Kind::SyncColumns(request)).unwrap();
+            let AlterKind::SyncColumns {
+                column_metadatas,
+                primary_key,
+            } = kind
+            else {
+                panic!("expected SyncColumns")
+            };
+            assert_eq!(primary_key, key);
+            assert_eq!(column_metadatas.len(), columns.len());
+            for (column, (name, id)) in column_metadatas.iter().zip(columns) {
+                assert_eq!(column.column_schema.name, name);
+                assert_eq!(column.column_id, id);
+                assert_eq!(column.semantic_type, SemanticType::Tag);
+            }
+        }
+    }
+
+    #[test]
+    fn test_discard_pending_tails_request_wire() {
+        use api::v1::region::RegionRequest as PbRegionRequest;
+        use prost::Message;
+
+        let bytes = include_bytes!(
+            "../../../tests/compatibility/wire/discard_pending_tails/discard_pending_tails.pb"
+        );
+        let request = PbRegionRequest::decode(bytes.as_slice()).unwrap();
+        assert_eq!(request.encode_to_vec(), bytes);
+        let mut requests = RegionRequest::try_from_request_body(request.body.unwrap()).unwrap();
+        let (region_id, request) = requests.remove(0);
+        assert_eq!(RegionId::new(1024, 1), region_id);
+        let RegionRequest::DiscardPendingTails(request) = request else {
+            panic!("expected a pending tails discard, got {request:?}")
+        };
+        assert_eq!(7, request.node_id);
+    }
 
     #[test]
     fn test_build_index_options_round_trip() {
@@ -2216,6 +2805,42 @@ mod tests {
             location: None,
         })
         .unwrap_err();
+    }
+
+    #[test]
+    fn test_compaction_output_parallelism_set_unset_and_serde() {
+        for (raw, expected) in [("", None), ("1", Some(1)), ("4", Some(4))] {
+            let option = SetRegionOption::try_from(&PbOption {
+                key: COMPACTION_EXPERIMENTAL_OUTPUT_PARALLELISM.to_string(),
+                value: raw.to_string(),
+            })
+            .unwrap();
+            assert_eq!(
+                SetRegionOption::CompactionOutputParallelism(expected),
+                option
+            );
+            let json = serde_json::to_string(&option).unwrap();
+            assert_eq!(
+                option,
+                serde_json::from_str::<SetRegionOption>(&json).unwrap()
+            );
+        }
+        for raw in ["0", "-1", "1.5", "invalid", "18446744073709551616"] {
+            assert!(
+                SetRegionOption::try_from(&PbOption {
+                    key: COMPACTION_EXPERIMENTAL_OUTPUT_PARALLELISM.to_string(),
+                    value: raw.to_string(),
+                })
+                .is_err()
+            );
+        }
+        let unset =
+            UnsetRegionOption::try_from(COMPACTION_EXPERIMENTAL_OUTPUT_PARALLELISM).unwrap();
+        assert_eq!(COMPACTION_EXPERIMENTAL_OUTPUT_PARALLELISM, unset.as_str());
+        assert_eq!(
+            SetRegionOption::CompactionOutputParallelism(None),
+            (&unset).into()
+        );
     }
 
     #[test]
@@ -2394,6 +3019,7 @@ mod tests {
             "compaction.twcs.active_window.l1_merge_trigger",
             "compaction.twcs.inactive_window.trigger_file_num",
             "compaction.twcs.inactive_window.l1_merge_trigger",
+            TWCS_EXPERIMENTAL_MAX_GROUPS_PER_WINDOW,
         ] {
             let option = PbOption {
                 key: key.to_string(),
@@ -2408,7 +3034,7 @@ mod tests {
     }
 
     #[test]
-    fn test_unset_twcs_window_trigger_options_try_from() {
+    fn test_unset_twcs_options_try_from() {
         for (key, expected) in [
             (
                 "compaction.twcs.active_window.trigger_file_num",
@@ -2421,6 +3047,14 @@ mod tests {
             (
                 "compaction.twcs.inactive_window.trigger_file_num",
                 UnsetRegionOption::TwcsInactiveWindowTriggerFileNum,
+            ),
+            (
+                TWCS_EXPERIMENTAL_MAX_GROUPS_PER_WINDOW,
+                UnsetRegionOption::TwcsExperimentalMaxGroupsPerWindow,
+            ),
+            (
+                TWCS_REMOTE_COMPACTION,
+                UnsetRegionOption::TwcsRemoteCompaction,
             ),
         ] {
             assert_eq!(expected, UnsetRegionOption::try_from(key).unwrap());
@@ -2458,6 +3092,8 @@ mod tests {
                             path: path.iter().map(|part| (*part).to_string()).collect(),
                             data_type: ColumnDataType::String as i32,
                             inverted_index,
+                            skipping_index: None,
+                            fulltext_index: None,
                             ..Default::default()
                         }],
                         max_auto_expanded_paths: Some(0),
@@ -2543,6 +3179,12 @@ mod tests {
                         data_type: ColumnDataType::String as i32,
                         datatype_extension: None,
                         inverted_index: true,
+                        fulltext_index: None,
+                        skipping_index: Some(v1::JsonSkippingIndexOptions {
+                            granularity: 8,
+                            index_type: 0,
+                            false_positive_rate: 0.05,
+                        }),
                     }],
                     max_auto_expanded_paths: Some(10),
                 }),
@@ -2561,6 +3203,14 @@ mod tests {
         assert_eq!(Some(10), settings.max_auto_expanded_paths());
         assert_eq!(1, settings.type_hints().len());
         assert!(settings.type_hints()[0].inverted_index);
+        assert_eq!(
+            settings.type_hints()[0]
+                .skipping_index
+                .as_ref()
+                .unwrap()
+                .granularity,
+            8
+        );
     }
 
     #[test]
@@ -3151,9 +3801,27 @@ mod tests {
     }
 
     #[test]
+    fn test_sync_columns_dense_key_prefix() {
+        let metadata = new_metadata();
+        let mut columns = metadata.column_metadatas.clone();
+        let mut tag = metadata.column_by_name("tag_0").unwrap().clone();
+        tag.column_id = 5;
+        tag.column_schema.name = "tag_1".into();
+        columns.push(tag);
+        for (primary_key, valid) in [(vec![], true), (vec![2, 5], true), (vec![5, 2], false)] {
+            let kind = AlterKind::SyncColumns {
+                column_metadatas: columns.clone(),
+                primary_key,
+            };
+            assert_eq!(kind.validate(&metadata).is_ok(), valid);
+        }
+    }
+
+    #[test]
     fn test_validate_sync_columns() {
         let metadata = new_metadata();
         let kind = AlterKind::SyncColumns {
+            primary_key: vec![],
             column_metadatas: vec![
                 ColumnMetadata {
                     column_schema: ColumnSchema::new(
@@ -3187,6 +3855,7 @@ mod tests {
         ts_column.column_schema.name = "ts1".to_string();
 
         let kind = AlterKind::SyncColumns {
+            primary_key: vec![],
             column_metadatas: column_metadatas_with_different_ts_column,
         };
         let err = kind.validate(&metadata).unwrap_err();
@@ -3203,6 +3872,7 @@ mod tests {
             .unwrap();
         pk_column.column_id = 100;
         let kind = AlterKind::SyncColumns {
+            primary_key: vec![],
             column_metadatas: column_metadatas_with_different_pk_column,
         };
         let err = kind.validate(&metadata).unwrap_err();
@@ -3219,6 +3889,7 @@ mod tests {
             column_id: 4,
         });
         let kind = AlterKind::SyncColumns {
+            primary_key: vec![],
             column_metadatas: column_metadatas_with_new_field_column,
         };
         kind.validate(&metadata).unwrap();

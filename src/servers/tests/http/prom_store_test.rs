@@ -16,8 +16,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use api::greptime_proto::io::prometheus::write::v2::{
-    Request as RemoteWriteV2Request, Sample as RemoteWriteV2Sample,
-    TimeSeries as RemoteWriteV2TimeSeries,
+    BucketSpan as RemoteWriteV2BucketSpan, Request as RemoteWriteV2Request,
+    Sample as RemoteWriteV2Sample, TimeSeries as RemoteWriteV2TimeSeries,
 };
 use api::prom_store::remote::{
     LabelMatcher, Query, QueryResult, ReadRequest, ReadResponse, WriteRequest,
@@ -28,10 +28,10 @@ use async_trait::async_trait;
 use axum::Router;
 use axum::http::HeaderMap;
 use common_query::Output;
+use common_query::native_histogram::CUSTOM_BUCKETS_SCHEMA;
 use common_query::prelude::{
     GREPTIME_PHYSICAL_TABLE, greptime_native_histogram, greptime_timestamp, greptime_value,
 };
-use common_test_util::ports;
 use datafusion_expr::LogicalPlan;
 use prost::Message;
 use query::parser::PromQuery;
@@ -96,6 +96,12 @@ impl PromStoreProtocolHandler for DummyInstance {
             .fail();
         }
 
+        let rows = request
+            .inserts
+            .iter()
+            .filter_map(|insert| insert.rows.as_ref())
+            .map(|rows| rows.rows.len())
+            .sum();
         let _ = self
             .write_tx
             .send(RemoteWriteCapture {
@@ -107,7 +113,7 @@ impl PromStoreProtocolHandler for DummyInstance {
             })
             .await;
 
-        Ok(Output::new_with_affected_rows(0))
+        Ok(Output::new_with_affected_rows(rows))
     }
 
     async fn write(
@@ -197,27 +203,12 @@ impl SqlQueryHandler for DummyInstance {
     }
 }
 
-fn make_test_app(tx: mpsc::Sender<(String, Vec<u8>)>) -> Router {
-    let (write_tx, _write_rx) = mpsc::channel(100);
-    make_test_app_with_write_capture(tx, write_tx)
-}
-
-fn make_test_app_with_write_capture(
-    read_tx: mpsc::Sender<(String, Vec<u8>)>,
-    write_tx: mpsc::Sender<RemoteWriteCapture>,
-) -> Router {
-    make_test_app_with_write_failure(read_tx, write_tx, None)
-}
-
-fn make_test_app_with_write_failure(
+fn make_test_app(
     read_tx: mpsc::Sender<(String, Vec<u8>)>,
     write_tx: mpsc::Sender<RemoteWriteCapture>,
     fail_write_call: Option<usize>,
 ) -> Router {
-    let http_opts = HttpOptions {
-        addr: format!("127.0.0.1:{}", ports::get_port()),
-        ..Default::default()
-    };
+    let http_opts = HttpOptions::default();
 
     let instance = Arc::new(DummyInstance {
         read_tx,
@@ -238,28 +229,24 @@ fn make_test_app_with_write_failure(
             BatchingProtocol::HttpSql,
         ])
         .with_sql_handler(instance.clone())
-        .with_prom_handler(instance, None, true, PromValidationMode::Unchecked, None)
+        .with_prom_handler(
+            instance,
+            None,
+            true,
+            false,
+            PromValidationMode::Unchecked,
+            None,
+        )
         .build();
     server.build(server.make_app()).unwrap()
 }
 
 async fn post_remote_write_v2(client: &TestClient, request: &RemoteWriteV2Request) -> TestResponse {
-    post_remote_write_v2_body(client, snappy_compress(&request.encode_to_vec()).unwrap()).await
+    let body = snappy_compress(&request.encode_to_vec()).unwrap();
+    post_remote_write(client, REMOTE_WRITE_V2_CONTENT_TYPE, "snappy", body).await
 }
 
-async fn post_remote_write_v2_body(client: &TestClient, body: Vec<u8>) -> TestResponse {
-    post_remote_write_with_content_type(client, REMOTE_WRITE_V2_CONTENT_TYPE, body).await
-}
-
-async fn post_remote_write_with_content_type(
-    client: &TestClient,
-    content_type: &str,
-    body: Vec<u8>,
-) -> TestResponse {
-    post_remote_write_with_content_type_and_encoding(client, content_type, "snappy", body).await
-}
-
-async fn post_remote_write_with_content_type_and_encoding(
+async fn post_remote_write(
     client: &TestClient,
     content_type: &str,
     content_encoding: &str,
@@ -280,10 +267,16 @@ async fn test_prometheus_remote_write_v2_decode_error_has_written_headers() {
     let (read_tx, _read_rx) = mpsc::channel(100);
     let (write_tx, mut write_rx) = mpsc::channel(100);
 
-    let app = make_test_app_with_write_capture(read_tx, write_tx);
+    let app = make_test_app(read_tx, write_tx, None);
     let client = TestClient::new(app).await;
 
-    let result = post_remote_write_v2_body(&client, vec![0xff, 0xff]).await;
+    let result = post_remote_write(
+        &client,
+        REMOTE_WRITE_V2_CONTENT_TYPE,
+        "snappy",
+        vec![0xff, 0xff],
+    )
+    .await;
 
     assert_eq!(result.status(), 400);
     assert_remote_write_v2_written_headers(&result.headers(), "0");
@@ -297,7 +290,7 @@ async fn test_prometheus_remote_write_v2_convert_error_has_written_headers() {
     let (read_tx, _read_rx) = mpsc::channel(100);
     let (write_tx, mut write_rx) = mpsc::channel(100);
 
-    let app = make_test_app_with_write_capture(read_tx, write_tx);
+    let app = make_test_app(read_tx, write_tx, None);
     let client = TestClient::new(app).await;
 
     let write_request = remote_write_v2::request_with_labels_and_samples(
@@ -318,12 +311,65 @@ async fn test_prometheus_remote_write_v2_convert_error_has_written_headers() {
 }
 
 #[tokio::test]
+async fn test_prometheus_remote_write_v2_rejects_incompatible_histogram_before_writes() {
+    common_telemetry::init_default_ut_logging();
+    let (read_tx, _read_rx) = mpsc::channel(100);
+    let (write_tx, mut write_rx) = mpsc::channel(100);
+    let app = make_test_app(read_tx, write_tx, None);
+    let client = TestClient::new(app).await;
+
+    for (schema, offset, message) in [
+        (0, i32::MIN, "initial span offset i32::MIN"),
+        (
+            CUSTOM_BUCKETS_SCHEMA,
+            2,
+            "span extent exceeds custom_values",
+        ),
+    ] {
+        let mut histogram = remote_write_v2::histogram(2000);
+        histogram.schema = schema;
+        histogram.positive_spans = vec![RemoteWriteV2BucketSpan { offset, length: 0 }];
+        let write_request = RemoteWriteV2Request {
+            symbols: vec![
+                String::new(),
+                prom_store::METRIC_NAME_LABEL.to_string(),
+                "http_requests_total".to_string(),
+                "http_request_duration_seconds".to_string(),
+            ],
+            timeseries: vec![
+                RemoteWriteV2TimeSeries {
+                    labels_refs: vec![1, 2],
+                    samples: vec![RemoteWriteV2Sample {
+                        value: 42.0,
+                        timestamp: 1000,
+                        start_timestamp: 0,
+                    }],
+                    ..Default::default()
+                },
+                RemoteWriteV2TimeSeries {
+                    labels_refs: vec![1, 3],
+                    histograms: vec![remote_write_v2::histogram(1000), histogram],
+                    ..Default::default()
+                },
+            ],
+        };
+
+        let result = post_remote_write_v2(&client, &write_request).await;
+
+        assert_eq!(result.status(), 400);
+        assert_remote_write_v2_written_headers(&result.headers(), "0");
+        assert!(result.text().await.contains(message));
+        assert!(write_rx.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
 async fn test_prometheus_remote_write_v2_write_error_has_partial_written_headers() {
     common_telemetry::init_default_ut_logging();
     let (read_tx, _read_rx) = mpsc::channel(100);
     let (write_tx, mut write_rx) = mpsc::channel(100);
 
-    let app = make_test_app_with_write_failure(read_tx, write_tx, Some(2));
+    let app = make_test_app(read_tx, write_tx, Some(2));
     let client = TestClient::new(app).await;
 
     let write_request = RemoteWriteV2Request {
@@ -387,7 +433,7 @@ async fn test_prometheus_remote_write_v2_histogram_write_error_has_partial_writt
     let (read_tx, _read_rx) = mpsc::channel(100);
     let (write_tx, mut write_rx) = mpsc::channel(100);
 
-    let app = make_test_app_with_write_failure(read_tx, write_tx, Some(2));
+    let app = make_test_app(read_tx, write_tx, Some(2));
     let client = TestClient::new(app).await;
 
     let mut write_request = remote_write_v2::request_with_labels_and_samples(
@@ -438,8 +484,9 @@ async fn test_prometheus_remote_write_v2_histogram_write_error_has_partial_writt
 async fn test_prometheus_remote_write_read() {
     common_telemetry::init_default_ut_logging();
     let (tx, mut rx) = mpsc::channel(100);
+    let (write_tx, _write_rx) = mpsc::channel(100);
 
-    let app = make_test_app(tx);
+    let app = make_test_app(tx, write_tx, None);
     let client = TestClient::new(app).await;
 
     let write_request = WriteRequest {
@@ -536,7 +583,7 @@ async fn test_prometheus_remote_write_v2_samples() {
     let (read_tx, _read_rx) = mpsc::channel(100);
     let (write_tx, mut write_rx) = mpsc::channel(100);
 
-    let app = make_test_app_with_write_capture(read_tx, write_tx);
+    let app = make_test_app(read_tx, write_tx, None);
     let client = TestClient::new(app).await;
 
     let write_request = remote_write_v2::request_with_labels_and_samples(
@@ -640,7 +687,7 @@ async fn test_prometheus_remote_write_v2_writes_histogram_only_series() {
     let (read_tx, _read_rx) = mpsc::channel(100);
     let (write_tx, mut write_rx) = mpsc::channel(100);
 
-    let app = make_test_app_with_write_capture(read_tx, write_tx);
+    let app = make_test_app(read_tx, write_tx, None);
     let client = TestClient::new(app).await;
 
     let write_request = remote_write_v2::request_with_labels_and_histograms(
@@ -683,12 +730,13 @@ async fn test_prometheus_remote_write_rejects_unsupported_proto() {
     let (read_tx, _read_rx) = mpsc::channel(100);
     let (write_tx, mut write_rx) = mpsc::channel(100);
 
-    let app = make_test_app_with_write_capture(read_tx, write_tx);
+    let app = make_test_app(read_tx, write_tx, None);
     let client = TestClient::new(app).await;
 
-    let result = post_remote_write_with_content_type(
+    let result = post_remote_write(
         &client,
         "application/x-protobuf;proto=io.prometheus.write.v3.Request",
+        "snappy",
         Vec::new(),
     )
     .await;
@@ -709,16 +757,10 @@ async fn test_prometheus_remote_write_v2_rejects_unsupported_content_encoding() 
     let (read_tx, _read_rx) = mpsc::channel(100);
     let (write_tx, mut write_rx) = mpsc::channel(100);
 
-    let app = make_test_app_with_write_capture(read_tx, write_tx);
+    let app = make_test_app(read_tx, write_tx, None);
     let client = TestClient::new(app).await;
 
-    let result = post_remote_write_with_content_type_and_encoding(
-        &client,
-        REMOTE_WRITE_V2_CONTENT_TYPE,
-        "gzip",
-        Vec::new(),
-    )
-    .await;
+    let result = post_remote_write(&client, REMOTE_WRITE_V2_CONTENT_TYPE, "gzip", Vec::new()).await;
 
     assert_eq!(result.status(), 415);
     assert!(
@@ -811,6 +853,7 @@ async fn test_prom_batching_depends_on_protocol_and_metric_engine() {
                     instance,
                     None,
                     with_metric_engine,
+                    false,
                     PromValidationMode::Unchecked,
                     None,
                 )

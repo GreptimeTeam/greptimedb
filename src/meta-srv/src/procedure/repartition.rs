@@ -35,10 +35,8 @@ use common_meta::cache_invalidator::CacheInvalidatorRef;
 use common_meta::ddl::DdlContext;
 use common_meta::ddl::allocator::region_routes::RegionRoutesAllocatorRef;
 use common_meta::ddl::allocator::wal_options::WalOptionsAllocatorRef;
-use common_meta::ddl::utils::get_region_wal_options;
 use common_meta::ddl_manager::{RepartitionProcedureFactory, RepartitionSource};
 use common_meta::instruction::CacheIdent;
-use common_meta::key::datanode_table::RegionInfo;
 use common_meta::key::table_info::TableInfoValue;
 use common_meta::key::table_route::TableRouteValue;
 use common_meta::key::{DeserializedValueWithBytes, TableMetadataManagerRef};
@@ -54,11 +52,11 @@ use common_procedure::{
     EventTrigger, LockKey, Procedure, ProcedureManagerRef, Result as ProcedureResult, Status,
     StringKey,
 };
-use common_telemetry::{error, info, warn};
+use common_telemetry::{error, warn};
 use partition::expr::PartitionExpr;
 use serde::{Deserialize, Serialize};
 use snafu::{OptionExt, ResultExt};
-use store_api::storage::TableId;
+use store_api::storage::{RegionNumber, TableId};
 use table::table_name::TableName;
 
 use crate::error::{self, Result};
@@ -72,9 +70,7 @@ use crate::procedure::repartition::group::{
 use crate::procedure::repartition::plan::RepartitionPlanEntry;
 use crate::procedure::repartition::repartition_start::{RepartitionFrom, RepartitionStart};
 use crate::procedure::repartition::update_partition_metadata::PartitionMetadataUpdate;
-use crate::procedure::repartition::utils::{
-    get_datanode_table_value, rollback_group_metadata_routes,
-};
+use crate::procedure::repartition::utils::{is_group_committed, rollback_group_metadata_routes};
 use crate::service::mailbox::MailboxRef;
 
 #[cfg(test)]
@@ -243,6 +239,28 @@ impl Metrics {
     }
 }
 
+async fn get_table_route_value(
+    manager: &TableMetadataManagerRef,
+    table_id: TableId,
+    group_id: Option<group::GroupId>,
+) -> Result<DeserializedValueWithBytes<TableRouteValue>> {
+    manager
+        .table_route_manager()
+        .table_route_storage()
+        .get_with_raw_bytes(table_id)
+        .await
+        .map_err(BoxedError::new)
+        .with_context(|_| error::RetryLaterWithSourceSnafu {
+            reason: match group_id {
+                Some(id) => format!(
+                    "Failed to get table route for table: {table_id}, repartition group: {id}"
+                ),
+                None => format!("Failed to get table route for table: {table_id}"),
+            },
+        })?
+        .context(error::TableRouteNotFoundSnafu { table_id })
+}
+
 impl Context {
     pub fn new(
         ddl_ctx: &DdlContext,
@@ -270,9 +288,7 @@ impl Context {
 
     /// Returns the next operation's timeout.
     pub fn next_operation_timeout(&self) -> Option<Duration> {
-        self.persistent_ctx
-            .timeout
-            .checked_sub(self.start_time.elapsed())
+        utils::remaining_timeout(self.start_time, self.persistent_ctx.timeout)
     }
 
     /// Updates the elapsed time of building plan.
@@ -311,20 +327,30 @@ impl Context {
     pub async fn get_table_route_value(
         &self,
     ) -> Result<DeserializedValueWithBytes<TableRouteValue>> {
-        let table_id = self.persistent_ctx.table_id;
-        let table_route_value = self
-            .table_metadata_manager
-            .table_route_manager()
-            .table_route_storage()
-            .get_with_raw_bytes(table_id)
-            .await
-            .map_err(BoxedError::new)
-            .with_context(|_| error::RetryLaterWithSourceSnafu {
-                reason: format!("Failed to get table route for table: {}", table_id),
-            })?
-            .context(error::TableRouteNotFoundSnafu { table_id })?;
+        get_table_route_value(
+            &self.table_metadata_manager,
+            self.persistent_ctx.table_id,
+            None,
+        )
+        .await
+    }
 
-        Ok(table_route_value)
+    async fn reserve_region_numbers(
+        &self,
+        current: &DeserializedValueWithBytes<TableRouteValue>,
+        count: usize,
+    ) -> Result<RegionNumber> {
+        let table_id = self.persistent_ctx.table_id;
+        self.table_metadata_manager
+            .table_route_manager()
+            .try_reserve_region_numbers(table_id, current, count)
+            .await
+            .context(error::TableMetadataManagerSnafu)?
+            .with_context(|| error::RetryLaterSnafu {
+                reason: format!(
+                    "Table route changed while reserving region numbers for table {table_id}"
+                ),
+            })
     }
 
     /// Retrieves the table info value for the given table id.
@@ -391,63 +417,14 @@ impl Context {
         new_region_routes: Vec<RegionRoute>,
         new_region_wal_options: RegionWalOptions,
     ) -> Result<()> {
-        let table_id = self.persistent_ctx.table_id;
-        if new_region_routes.is_empty() {
-            return error::UnexpectedSnafu {
-                violated: format!("new_region_routes is empty for table: {}", table_id),
-            }
-            .fail();
-        }
-        let datanode_id = new_region_routes
-            .first()
-            .unwrap()
-            .leader_peer
-            .as_ref()
-            .context(error::NoLeaderSnafu)?
-            .id;
-        let datanode_table_value =
-            get_datanode_table_value(&self.table_metadata_manager, table_id, datanode_id).await?;
-
-        let RegionInfo { region_options, .. } = &datanode_table_value.region_info;
-
-        let mut region_wal_options = get_region_wal_options(
+        crate::procedure::repartition::utils::update_table_route(
             &self.table_metadata_manager,
+            self.persistent_ctx.table_id,
             current_table_route_value,
-            table_id,
+            new_region_routes,
+            new_region_wal_options,
         )
         .await
-        .context(error::TableMetadataManagerSnafu)?;
-        // Legacy regions without a persisted WAL option use RaftEngine. Only
-        // existing routes get this default; allocated regions must supply one.
-        for route in current_table_route_value.region_routes().unwrap() {
-            region_wal_options
-                .entry(route.region.id.region_number())
-                .or_default();
-        }
-
-        // Merge and validate the new region wal options.
-        let validated_region_wal_options =
-            crate::procedure::repartition::utils::merge_and_validate_region_wal_options(
-                &region_wal_options,
-                new_region_wal_options,
-                &new_region_routes,
-                table_id,
-            )?;
-        info!(
-            "Updating table route for table: {}, new region routes: {:?}",
-            table_id, new_region_routes
-        );
-        self.table_metadata_manager
-            .update_table_route(
-                table_id,
-                datanode_table_value.region_info.clone(),
-                current_table_route_value,
-                new_region_routes,
-                region_options,
-                &validated_region_wal_options,
-            )
-            .await
-            .context(error::TableMetadataManagerSnafu)
     }
 
     /// Broadcasts the invalidate table cache message.
@@ -481,17 +458,11 @@ impl Context {
         memory_region_keeper: &MemoryRegionKeeperRef,
         region_routes: &[RegionRoute],
     ) -> Result<Vec<OperatingRegionGuard>> {
-        let mut operating_guards = Vec::with_capacity(region_routes.len());
-        for (region_id, datanode_id, role) in operating_leader_region_roles(region_routes) {
-            let guard = memory_region_keeper
-                .register_with_role(datanode_id, region_id, role)
-                .context(error::RegionOperatingRaceSnafu {
-                    peer_id: datanode_id,
-                    region_id,
-                })?;
-            operating_guards.push(guard);
-        }
-        Ok(operating_guards)
+        memory_region_keeper
+            .register_regions(operating_leader_region_roles(region_routes))
+            .map_err(|(peer_id, region_id)| {
+                error::RegionOperatingRaceSnafu { peer_id, region_id }.build()
+            })
     }
 }
 
@@ -575,55 +546,53 @@ impl RepartitionProcedure {
             || self.state.as_any().is::<collect::Collect>()
     }
 
-    fn rollback_plan_indices(&self) -> HashSet<usize> {
+    /// Returns the plans whose group committed according to `region_routes`. Rollback leaves
+    /// them alone, whatever state the procedure recorded for the group: their retired sources
+    /// may already be dropped.
+    fn committed_plan_indices(&self, region_routes: &[RegionRoute]) -> HashSet<usize> {
         self.context
             .persistent_ctx
-            .failed_procedures
+            .plans
             .iter()
-            .chain(self.context.persistent_ctx.unknown_procedures.iter())
-            .map(|procedure_meta| procedure_meta.plan_index)
-            .collect()
-    }
-
-    /// Returns allocated region ids that parent rollback should remove.
-    ///
-    /// Rollback uses an "after region allocation" semantic:
-    /// - in `AllocateRegion` and `Dispatch`, all allocated regions belong to the
-    ///   current repartition attempt and must be cleaned up.
-    /// - in `Collect`, only the plans referenced by failed or unknown
-    ///   sub-procedures should be rolled back.
-    fn rollback_allocated_region_ids(&self) -> HashSet<store_api::storage::RegionId> {
-        if self.state.as_any().is::<allocate_region::AllocateRegion>()
-            || self.state.as_any().is::<dispatch::Dispatch>()
-        {
-            return self
-                .context
-                .persistent_ctx
-                .plans
-                .iter()
-                .flat_map(|plan| plan.allocated_region_ids.iter().copied())
-                .collect();
-        }
-
-        self.rollback_plan_indices()
-            .into_iter()
-            .flat_map(|plan_index| {
-                self.context.persistent_ctx.plans[plan_index]
-                    .allocated_region_ids
-                    .iter()
-                    .copied()
+            .enumerate()
+            .filter(|(_, plan)| {
+                is_group_committed(region_routes, &plan.pending_deallocate_region_ids)
             })
+            .map(|(index, _)| index)
             .collect()
     }
 
-    /// Restores group-level staging metadata for failed/unknown plans.
+    /// Returns the plans rollback restores and whose allocated regions it removes:
+    /// - in `AllocateRegion` and `Dispatch`, every plan, since none is known to have finished.
+    /// - in `Collect`, the plans of failed or unknown sub-procedures.
+    ///
+    /// Committed plans are left out in every state.
+    fn rollback_plan_indices(&self, committed: &HashSet<usize>) -> HashSet<usize> {
+        let persistent_ctx = &self.context.persistent_ctx;
+        let candidates: HashSet<usize> = if self.state.as_any().is::<collect::Collect>() {
+            persistent_ctx
+                .failed_procedures
+                .iter()
+                .chain(persistent_ctx.unknown_procedures.iter())
+                .map(|procedure_meta| procedure_meta.plan_index)
+                .collect()
+        } else {
+            (0..persistent_ctx.plans.len()).collect()
+        };
+        candidates
+            .into_iter()
+            .filter(|plan_index| !committed.contains(plan_index))
+            .collect()
+    }
+
+    /// Restores group-level staging metadata for the plans rollback selects.
     ///
     /// The helper mutates `region_routes` in memory.
     async fn rollback_group_metadata_for_selected_plans(
         &mut self,
         region_routes: &mut [RegionRoute],
+        rollback_plan_indices: &HashSet<usize>,
     ) -> Result<()> {
-        let rollback_plan_indices = self.rollback_plan_indices();
         if rollback_plan_indices.is_empty() {
             return Ok(());
         }
@@ -632,7 +601,7 @@ impl RepartitionProcedure {
             .iter_mut()
             .map(|route| (route.region.id, route))
             .collect::<HashMap<_, _>>();
-        for plan_index in rollback_plan_indices {
+        for &plan_index in rollback_plan_indices {
             let plan = &self.context.persistent_ctx.plans[plan_index];
             rollback_group_metadata_routes(
                 plan.group_id,
@@ -647,7 +616,7 @@ impl RepartitionProcedure {
         Ok(())
     }
 
-    async fn rollback_partition_metadata(&mut self) -> Result<()> {
+    async fn rollback_partition_metadata(&mut self, some_group_kept: bool) -> Result<()> {
         let Some(update) = self
             .context
             .persistent_ctx
@@ -661,6 +630,7 @@ impl RepartitionProcedure {
         let Some(new_partition_key_indices) = update.rollback_partition_key_indices(
             self.context.persistent_ctx.table_id,
             current_partition_key_indices,
+            some_group_kept,
         )?
         else {
             return Ok(());
@@ -687,17 +657,26 @@ impl RepartitionProcedure {
         }
 
         let table_id = self.context.persistent_ctx.table_id;
-        let allocated_region_ids = self.rollback_allocated_region_ids();
-
         let table_lock = TableLock::Write(table_id).into();
         let _guard = procedure_ctx.provider.acquire_lock(&table_lock).await;
 
-        self.rollback_partition_metadata().await?;
         let table_route_value = self.context.get_table_route_value().await?;
         let original_region_routes = region_routes(table_id, table_route_value.get_inner_ref())?;
+        let committed = self.committed_plan_indices(original_region_routes);
+        let rollback_plan_indices = self.rollback_plan_indices(&committed);
+        let plans = &self.context.persistent_ctx.plans;
+        let some_group_kept = rollback_plan_indices.len() < plans.len();
+        let allocated_region_ids = rollback_plan_indices
+            .iter()
+            .flat_map(|&plan_index| plans[plan_index].allocated_region_ids.iter().copied())
+            .collect();
+        self.rollback_partition_metadata(some_group_kept).await?;
         let mut current_region_routes = original_region_routes.clone();
-        self.rollback_group_metadata_for_selected_plans(&mut current_region_routes)
-            .await?;
+        self.rollback_group_metadata_for_selected_plans(
+            &mut current_region_routes,
+            &rollback_plan_indices,
+        )
+        .await?;
         let allocated_region_routes = DeallocateRegion::filter_deallocatable_region_routes(
             table_id,
             &current_region_routes,
@@ -1021,6 +1000,7 @@ impl RepartitionProcedureFactory for DefaultRepartitionProcedureFactory {
 
 #[cfg(test)]
 mod tests {
+    use crate::procedure::test_util::{procedure_context_with_receivers, procedure_state_receiver};
     use std::collections::HashMap;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1057,8 +1037,7 @@ mod tests {
     use crate::procedure::repartition::repartition_end::RepartitionEnd;
     use crate::procedure::repartition::test_util::{
         TestingEnv, assert_parent_state, current_parent_region_routes, extract_subprocedure_ids,
-        new_parent_context, procedure_context_with_receivers, procedure_state_receiver, range_expr,
-        test_region_route, test_region_wal_options,
+        new_parent_context, range_expr, test_region_route, test_region_wal_options,
     };
     use crate::procedure::repartition::update_partition_metadata::{
         PartitionMetadataUpdate, UpdatePartitionMetadata,
@@ -1118,6 +1097,7 @@ mod tests {
             plan.group_id,
             &plan.source_regions,
             &plan.target_regions,
+            &plan.pending_deallocate_region_ids,
             current_region_routes,
         )
         .unwrap()
@@ -1349,6 +1329,7 @@ mod tests {
                 leader_state: None,
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             },
             RegionRoute {
                 region: Region::new_test(RegionId::new(1024, 2)),
@@ -1357,6 +1338,7 @@ mod tests {
                 leader_state: Some(LeaderState::Staging),
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             },
             RegionRoute {
                 region: Region::new_test(RegionId::new(1024, 3)),
@@ -1365,29 +1347,36 @@ mod tests {
                 leader_state: Some(LeaderState::Downgrading),
                 leader_down_since: None,
                 write_route_policy: None,
+                ..Default::default()
             },
         ];
 
         let _guards = Context::register_operating_regions(&keeper, &region_routes).unwrap();
 
-        let leader_roles =
-            keeper.extract_operating_region_roles(1, &HashSet::from([RegionId::new(1024, 1)]));
-        let staging_roles =
-            keeper.extract_operating_region_roles(2, &HashSet::from([RegionId::new(1024, 2)]));
-        let downgrading_roles =
-            keeper.extract_operating_region_roles(3, &HashSet::from([RegionId::new(1024, 3)]));
+        let leader_regions =
+            keeper.extract_operating_regions(1, &HashSet::from([RegionId::new(1024, 1)]));
+        let staging_regions =
+            keeper.extract_operating_regions(2, &HashSet::from([RegionId::new(1024, 2)]));
+        let downgrading_regions =
+            keeper.extract_operating_regions(3, &HashSet::from([RegionId::new(1024, 3)]));
 
         assert_eq!(
-            leader_roles.get(&RegionId::new(1024, 1)),
-            Some(&RegionRole::Leader)
+            leader_regions
+                .get(&RegionId::new(1024, 1))
+                .map(|region| region.role),
+            Some(RegionRole::Leader)
         );
         assert_eq!(
-            staging_roles.get(&RegionId::new(1024, 2)),
-            Some(&RegionRole::StagingLeader)
+            staging_regions
+                .get(&RegionId::new(1024, 2))
+                .map(|region| region.role),
+            Some(RegionRole::StagingLeader)
         );
         assert_eq!(
-            downgrading_roles.get(&RegionId::new(1024, 3)),
-            Some(&RegionRole::DowngradingLeader)
+            downgrading_regions
+                .get(&RegionId::new(1024, 3))
+                .map(|region| region.role),
+            Some(RegionRole::DowngradingLeader)
         );
     }
 
@@ -1517,6 +1506,144 @@ mod tests {
         assert_eq!(region_routes.len(), 2);
         assert_eq!(region_routes[0].region.id, RegionId::new(table_id, 1));
         assert_eq!(region_routes[1].region.id, RegionId::new(table_id, 2));
+    }
+
+    /// Rolls back a repartition with two groups: a merge of regions 1 and 2 into 1 that
+    /// committed, and a split of region 3 into 3 and 4 that a migration took out of staging
+    /// after ApplyStaging. Both are recorded as failed when `state` is Collect.
+    async fn assert_rollback_keeps_the_committed_group(state: Box<dyn State>) {
+        let env = TestingEnv::new();
+        let table_id = 1024;
+        let node_manager = Arc::new(MockDatanodeManager::new(UnexpectedErrorDatanodeHandler));
+        let ddl_ctx = env.ddl_context(node_manager);
+        let route = |region_number, expr: &str| {
+            test_region_route(RegionId::new(table_id, region_number), expr)
+        };
+        let json = |start, end| range_expr("x", start, end).as_json_str().unwrap();
+        let original_region_routes = vec![
+            route(1, &json(0, 50)),
+            route(2, &json(50, 100)),
+            route(3, &json(100, 200)),
+            route(4, ""),
+        ];
+        let merge = RepartitionPlanEntry {
+            group_id: Uuid::new_v4(),
+            source_regions: vec![
+                SourceRegionDescriptor::partitioned(
+                    RegionId::new(table_id, 1),
+                    range_expr("x", 0, 50),
+                ),
+                SourceRegionDescriptor::partitioned(
+                    RegionId::new(table_id, 2),
+                    range_expr("x", 50, 100),
+                ),
+            ],
+            target_regions: vec![TargetRegionDescriptor {
+                region_id: RegionId::new(table_id, 1),
+                partition_expr: range_expr("x", 0, 100),
+            }],
+            allocated_region_ids: vec![],
+            pending_deallocate_region_ids: vec![RegionId::new(table_id, 2)],
+            transition_map: vec![vec![0], vec![0]],
+            original_target_routes: vec![original_region_routes[0].clone()],
+        };
+        let split = RepartitionPlanEntry {
+            group_id: Uuid::new_v4(),
+            source_regions: vec![SourceRegionDescriptor::partitioned(
+                RegionId::new(table_id, 3),
+                range_expr("x", 100, 200),
+            )],
+            target_regions: vec![
+                TargetRegionDescriptor {
+                    region_id: RegionId::new(table_id, 3),
+                    partition_expr: range_expr("x", 100, 150),
+                },
+                TargetRegionDescriptor {
+                    region_id: RegionId::new(table_id, 4),
+                    partition_expr: range_expr("x", 150, 200),
+                },
+            ],
+            allocated_region_ids: vec![RegionId::new(table_id, 4)],
+            pending_deallocate_region_ids: vec![],
+            transition_map: vec![vec![0, 1]],
+            original_target_routes: original_region_routes[2..].to_vec(),
+        };
+        let merged_region_routes = exit_group_staging(
+            &merge,
+            &apply_group_staging(&merge, &original_region_routes),
+        );
+        let mut current_region_routes = apply_group_staging(&split, &merged_region_routes);
+        current_region_routes
+            .iter_mut()
+            .for_each(|route| route.clear_leader_staging());
+        env.create_physical_table_metadata_with_wal_options(
+            table_id,
+            current_region_routes,
+            test_region_wal_options(&[1, 2, 3, 4]),
+        )
+        .await;
+
+        let mut persistent_ctx = PersistentContext::new(
+            TableName::new("test_catalog", "test_schema", "test_table"),
+            table_id,
+            None,
+        );
+        if state.as_any().is::<Collect>() {
+            persistent_ctx.failed_procedures = [&merge, &split]
+                .iter()
+                .enumerate()
+                .map(|(plan_index, plan)| ProcedureMeta {
+                    plan_index,
+                    group_id: plan.group_id,
+                    procedure_id: ProcedureId::random(),
+                })
+                .collect();
+        }
+        persistent_ctx.plans = vec![merge, split];
+        persistent_ctx.partition_metadata_update =
+            Some(PartitionMetadataUpdate::from_partitioned(vec![1], vec![0]));
+        let context = Context::new(
+            &ddl_ctx,
+            env.mailbox_ctx.mailbox().clone(),
+            env.server_addr.clone(),
+            persistent_ctx,
+        );
+        let current = context.get_raw_table_info_value().await.unwrap();
+        let mut table_info = current.table_info.clone();
+        table_info.meta.partition_key_indices = vec![0];
+        context
+            .update_table_info(&current, current.update(table_info))
+            .await
+            .unwrap();
+        let mut procedure = RepartitionProcedure { state, context };
+
+        procedure
+            .rollback(&TestingEnv::procedure_context())
+            .await
+            .unwrap();
+
+        let expected: Vec<_> = merged_region_routes
+            .into_iter()
+            .filter(|route| route.region.id != RegionId::new(table_id, 4))
+            .collect();
+        assert_eq!(
+            current_parent_region_routes(&procedure.context).await,
+            expected
+        );
+        assert_eq!(
+            table_partition_key_indices(&procedure.context).await,
+            vec![0, 1]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_repartition_rollback_from_dispatch_keeps_a_committed_group() {
+        assert_rollback_keeps_the_committed_group(Box::new(Dispatch)).await;
+    }
+
+    #[tokio::test]
+    async fn test_repartition_rollback_from_collect_keeps_a_committed_group_recorded_as_failed() {
+        assert_rollback_keeps_the_committed_group(Box::new(Collect::new(vec![]))).await;
     }
 
     #[tokio::test]
@@ -1741,11 +1868,21 @@ mod tests {
             procedure_id: ProcedureId::random(),
         }];
 
-        let context = Context::new(
+        let mut context = Context::new(
             &ddl_ctx,
             env.mailbox_ctx.mailbox().clone(),
             env.server_addr.clone(),
             persistent_ctx,
+        );
+        let current = context.get_raw_table_info_value().await.unwrap();
+        let mut table_info = current.table_info.clone();
+        table_info.meta.partition_key_indices = vec![0, 1];
+        context
+            .update_table_info(&current, current.update(table_info))
+            .await
+            .unwrap();
+        context.persistent_ctx.partition_metadata_update = Some(
+            PartitionMetadataUpdate::from_partitioned(vec![1], vec![0, 1]),
         );
         let mut procedure = RepartitionProcedure {
             state: Box::new(Collect::new(vec![])),
@@ -1783,6 +1920,10 @@ mod tests {
                     ..Default::default()
                 },
             ]
+        );
+        assert_eq!(
+            table_partition_key_indices(&procedure.context).await,
+            vec![0, 1]
         );
     }
 
@@ -2090,6 +2231,150 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_repartition_after_partial_create_failure() {
+        check_partial_create_failure(false).await;
+    }
+
+    #[tokio::test]
+    async fn test_repartition_after_pre_upgrade_partial_create_failure() {
+        check_partial_create_failure(true).await;
+    }
+
+    async fn check_partial_create_failure(pre_upgrade: bool) {
+        use api::v1::region::region_request::Body;
+        use common_meta::key::MetadataKey;
+        use common_meta::key::table_route::TableRouteKey;
+        use common_meta::rpc::store::PutRequest;
+
+        let env = TestingEnv::new();
+        let table_id = 1024;
+        let source = range_expr("x", 0, 90);
+        let route = test_region_route(RegionId::new(table_id, 1), &source.as_json_str().unwrap());
+        env.create_physical_table_metadata_for_repartition(
+            table_id,
+            vec![route.clone()],
+            test_region_wal_options(&[1]),
+        )
+        .await;
+
+        let (tx, mut requests) = mpsc::channel(1);
+        let fail_once = AtomicBool::new(true);
+        let nodes = Arc::new(MockDatanodeManager::new(
+            DatanodeWatcher::new(tx).with_handler(move |_, request| {
+                if let Some(Body::Create(create)) = request.body
+                    && create.region_id == RegionId::new(table_id, 3).as_u64()
+                    && fail_once.swap(false, Ordering::SeqCst)
+                {
+                    return error::UnexpectedSnafu {
+                        err_msg: "injected create failure",
+                    }
+                    .fail();
+                }
+                Ok(api::region::RegionResponse::new(0))
+            }),
+        ));
+        let new_split = || {
+            RepartitionProcedure::new(
+                RepartitionFrom::Partitioned {
+                    exprs: vec![source.clone()],
+                    target_partition_columns: None,
+                },
+                vec![
+                    range_expr("x", 0, 30),
+                    range_expr("x", 30, 60),
+                    range_expr("x", 60, 90),
+                ],
+                new_parent_context(&env, nodes.clone(), table_id),
+            )
+        };
+
+        let ctx = TestingEnv::procedure_context();
+        let mut first = new_split();
+        first.execute(&ctx).await.unwrap();
+        let original = first.context.get_table_route_value().await.unwrap();
+        first.execute(&ctx).await.unwrap();
+        let reserved = first.context.get_table_route_value().await.unwrap();
+        if pre_upgrade {
+            // Old BuildPlan persisted the same Execute checkpoint without updating the route.
+            env.kv_backend
+                .put(
+                    PutRequest::new()
+                        .with_key(TableRouteKey::new(table_id).to_bytes())
+                        .with_value(original.get_raw_bytes()),
+                )
+                .await
+                .unwrap();
+            first =
+                RepartitionProcedure::from_json(&first.dump().unwrap(), |persistent_ctx| Context {
+                    persistent_ctx,
+                    ..new_parent_context(&env, nodes.clone(), table_id)
+                })
+                .unwrap();
+        }
+
+        let observe_create = async {
+            // The one-slot channel holds the second create until we observe the first.
+            let (_, request) = requests.recv().await.unwrap();
+            let Some(Body::Create(create)) = request.body else {
+                panic!("expected create")
+            };
+            let current = new_split().context.get_table_route_value().await.unwrap();
+            assert_eq!(current.max_region_number().unwrap(), 3);
+            assert_eq!(current.version().unwrap(), reserved.version().unwrap());
+            RegionId::from_u64(create.region_id).region_number()
+        };
+        let create_timeout = Duration::from_secs(5);
+        let (result, first_number) = tokio::time::timeout(create_timeout, async {
+            tokio::join!(first.execute(&ctx), observe_create)
+        })
+        .await
+        .expect("first split timed out waiting for a create request");
+        assert!(!result.unwrap_err().is_retry_later());
+        let (_, request) = requests.try_recv().unwrap();
+        let Some(Body::Create(create)) = request.body else {
+            panic!("expected create")
+        };
+        let mut creates = [
+            first_number,
+            RegionId::from_u64(create.region_id).region_number(),
+        ];
+        creates.sort_unstable();
+        assert_eq!(creates, [2, 3]);
+        first.rollback(&ctx).await.unwrap();
+        assert_eq!(
+            current_parent_region_routes(&first.context).await,
+            vec![route]
+        );
+        assert_eq!(
+            first
+                .context
+                .get_table_route_value()
+                .await
+                .unwrap()
+                .max_region_number()
+                .unwrap(),
+            3
+        );
+
+        let mut second = new_split();
+        second.execute(&ctx).await.unwrap();
+        second.execute(&ctx).await.unwrap();
+        let (result, _) = tokio::time::timeout(create_timeout, async {
+            tokio::join!(second.execute(&ctx), requests.recv())
+        })
+        .await
+        .expect("second split timed out waiting for a create request");
+        result.unwrap();
+        assert_parent_state::<Dispatch>(&second);
+        let numbers: Vec<_> = current_parent_region_routes(&second.context)
+            .await
+            .iter()
+            .map(|route| route.region.id.region_number())
+            .collect();
+        assert_eq!(numbers, [1, 4, 5]);
+    }
+
+    #[tokio::test]
     async fn test_repartition_procedure_flow_split_failed_and_full_rollback() {
         let env = TestingEnv::new();
         let table_id = 1024;
@@ -2235,7 +2520,8 @@ mod tests {
         let to_exprs = vec![range_expr("col1", 0, 50), range_expr("col1", 50, 100)];
         let mut procedure = RepartitionProcedure::new(
             RepartitionFrom::Unpartitioned {
-                partition_columns: vec!["col1".to_string()],
+                // The first split uses col1, but col2 must remain legal for a later split.
+                partition_columns: vec!["col2".to_string(), "col1".to_string()],
             },
             to_exprs.clone(),
             context,
@@ -2255,7 +2541,7 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .target_partition_key_indices,
-            vec![0]
+            vec![2, 0]
         );
 
         let update_status = procedure
@@ -2266,7 +2552,7 @@ mod tests {
         assert_parent_state::<AllocateRegion>(&procedure);
         assert_eq!(
             table_partition_key_indices(&procedure.context).await,
-            vec![0]
+            vec![2, 0]
         );
 
         let build_allocate_status = procedure

@@ -17,6 +17,7 @@ mod units;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Debug;
+use std::ops::Range;
 use std::sync::{Arc, LazyLock};
 
 use common_base::readable_size::ReadableSize;
@@ -24,22 +25,29 @@ use common_telemetry::{debug, info};
 use common_time::Timestamp;
 use common_time::range::TimestampRange;
 use common_time::timestamp::TimeUnit;
-use common_time::timestamp_millis::BucketAligned;
+use prometheus::{HistogramVec, IntCounterVec};
 use snafu::ResultExt;
-use store_api::storage::RegionId;
+use store_api::storage::{RegionId, SequenceNumber};
 
+use crate::cache::window::align_window_start;
 use crate::compaction::CompactionOutput;
 use crate::compaction::buckets::infer_time_bucket;
 use crate::compaction::compactor::CompactionRegion;
-use crate::compaction::picker::{Picker, PickerOutput, get_expired_ssts};
+#[cfg(test)]
+use crate::compaction::compactor::CompactionRegionBase;
+use crate::compaction::picker::{
+    Picker, PickerOutput, coalesce_time_ranges, get_expired_ssts, uses_unselected_ranges,
+};
 use crate::compaction::run::{
     Ranged, SortedRun, files_overlap, files_overlap_inclusive, find_sorted_runs,
     find_sorted_runs_by_time_range, merge_primary_key_ranges, primary_key_ranges_overlap,
 };
 use crate::compaction::twcs::units::{ClosedMergeOptions, PickLimits};
 use crate::error::{JoinSnafu, Result};
-use crate::region::options::MergeMode;
-use crate::sst::file::{FileHandle, Level, overlaps};
+use crate::metrics::{TWCS_PICK_ELAPSED, TWCS_SCANNED_WINDOWS};
+use crate::region::options::{CompactionOptions, MergeMode};
+use crate::sst::FormatType;
+use crate::sst::file::{FileHandle, FileTimeRange, Level, RegionFileId, overlaps};
 use crate::sst::primary_key::PrimaryKeyRangeMapper;
 use crate::sst::version::LevelMeta;
 
@@ -47,8 +55,8 @@ const LEVEL_COMPACTED: Level = 1;
 
 /// Scheduling priority of a window's pick. Earlier classes are scheduled first,
 /// and newer windows first within a class.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum PickClass {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum PickClass {
     /// Merges L0 files, which also absorbs late data of inactive windows.
     L0Merge,
     /// Merges files to reduce the window's file count.
@@ -57,22 +65,172 @@ enum PickClass {
     OverlapResolution,
 }
 
+impl PickClass {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::L0Merge => "l0_merge",
+            Self::FileReduction => "file_reduction",
+            Self::OverlapResolution => "overlap_resolution",
+        }
+    }
+}
+
 /// Compaction inputs picked for one window.
-#[derive(Debug)]
-struct WindowPick {
-    class: PickClass,
+#[derive(Clone, Debug)]
+pub(crate) struct WindowPick {
+    pub(crate) class: PickClass,
     /// Name of the strategy that picked the inputs, for logs.
     branch: &'static str,
-    inputs: Vec<FileHandle>,
+    pub(crate) inputs: Vec<FileHandle>,
     /// Number of sorted runs or units the strategy considered, for logs.
     found_runs: usize,
 }
 
+/// A discovered alternative, not yet selected or admitted by the scheduler.
+#[derive(Debug)]
+pub(crate) struct WindowCandidate {
+    pub(crate) window: i64,
+    pub(crate) pick: WindowPick,
+}
+
+/// Discovery snapshot retained until the scheduler chooses its alternatives.
+/// Only selected candidates incur tombstone checks and pick-result logging.
+pub(crate) struct TwcsCandidates {
+    pub(crate) candidates: Vec<WindowCandidate>,
+    /// Plan limit for a single window, independent of discovery/closure limits.
+    max_groups_per_window: usize,
+    /// Fair discovery has already scored the active L1 alternative. Reuse it
+    /// only if L0 wins the first turn and the plan can fit both.
+    spare_active_l1: Option<WindowPick>,
+    expired_ssts: Vec<FileHandle>,
+    time_window_size: i64,
+    windows: Arc<BTreeMap<i64, Window>>,
+    active_window: Option<i64>,
+    primary_key_mapper: Arc<PrimaryKeyRangeMapper>,
+    region_id: RegionId,
+    append_mode: bool,
+    /// The output format determines write admission independently of input selection.
+    narthex: bool,
+    /// Whether outputs use the unselected ranges: only Narthex merges with LastRow do.
+    narthex_last_row: bool,
+    max_output_file_size: Option<u64>,
+    /// Flushed sequence of the same Version as `windows`.
+    flushed_sequence: SequenceNumber,
+    /// Manual compaction treats every window as inactive.
+    all_windows_inactive: bool,
+}
+
+/// A backfill can make a historical window active for picking. Only Parquet
+/// follows that window; Narthex shares outputs in the current natural window.
+fn cache_window_start(
+    manual: bool,
+    narthex: bool,
+    active: Option<i64>,
+    width: i64,
+    now: Timestamp,
+) -> Option<i64> {
+    if manual {
+        None
+    } else if narthex {
+        align_window_start(now, width)
+    } else {
+        active
+    }
+}
+
+impl TwcsCandidates {
+    /// Materializes the selected candidates off the async runtime. The snapshot
+    /// supplies unselected peers for tombstone safety, even after truncation.
+    pub(crate) async fn finish(self) -> Result<PickerOutput> {
+        common_runtime::spawn_blocking_compact(move || {
+            // Read the authorization before moving fields out of the snapshot.
+            let cache_window_start = cache_window_start(
+                self.all_windows_inactive,
+                self.narthex,
+                self.active_window,
+                self.time_window_size,
+                Timestamp::current_millis(),
+            );
+            let outputs = self
+                .candidates
+                .into_iter()
+                .rev()
+                .map(|candidate| {
+                    let WindowCandidate { window, pick } = candidate;
+                    let files = &self.windows[&window];
+                    let filter_deleted = !self.append_mode
+                        && !window_has_overlap(files, &self.windows)
+                        && !selected_overlaps_unselected(
+                            &pick.inputs,
+                            files,
+                            &self.primary_key_mapper,
+                        );
+                    let unselected_ranges = (self.narthex_last_row && !filter_deleted).then(|| {
+                        overlapping_unselected_ranges(
+                            &pick.inputs,
+                            &self.windows,
+                            &self.primary_key_mapper,
+                        )
+                    });
+                    if pick.inputs.len() > 1 {
+                        log_pick_result(
+                            self.region_id,
+                            window,
+                            self.active_window,
+                            &pick,
+                            files.files.len(),
+                            self.max_output_file_size,
+                            filter_deleted,
+                        );
+                    }
+                    CompactionOutput {
+                        output_level: LEVEL_COMPACTED,
+                        inputs: pick.inputs,
+                        filter_deleted,
+                        flushed_sequence: self.flushed_sequence,
+                        output_time_range: None,
+                        unselected_ranges,
+                    }
+                })
+                .collect();
+            PickerOutput {
+                outputs,
+                expired_ssts: self.expired_ssts,
+                time_window_size: self.time_window_size,
+                // The picker treats zero as unlimited; the writer must not split every batch.
+                max_file_size: self
+                    .max_output_file_size
+                    .filter(|size| *size > 0)
+                    .map(|size| size as usize),
+                cache_window_start,
+            }
+        })
+        .await
+        .context(JoinSnafu)
+    }
+}
+
+/// Snapshot-wide inputs shared by each independent window strategy.
+struct WindowPickContext<'a> {
+    all_candidates: bool,
+    region_id: RegionId,
+    active_window: Option<i64>,
+    time_window_size: Option<i64>,
+    region_sequence: u64,
+    mapper: &'a PrimaryKeyRangeMapper,
+}
+
 struct WindowOutputContext {
+    all_candidates: bool,
+    max_groups_per_window: usize,
+    expired_ssts: Vec<FileHandle>,
     active_window: Option<i64>,
     time_window_size: Option<i64>,
     max_outputs: Option<usize>,
     primary_key_mapper: Arc<PrimaryKeyRangeMapper>,
+    flushed_sequence: SequenceNumber,
+    narthex: bool,
+    narthex_last_row: bool,
 }
 
 /// A mixed L0/L1 compaction may rewrite at most this many L1 rows per L0 row.
@@ -102,10 +260,28 @@ fn parse_max_input_files(env_value: Option<&str>) -> usize {
         .unwrap_or(DEFAULT_MAX_INPUT_FILES)
 }
 
+/// Cloneable planning metric handles, shared with spawned window evaluations.
+#[derive(Clone, Debug)]
+pub(crate) struct TwcsPickMetrics {
+    elapsed: HistogramVec,
+    scanned_windows: IntCounterVec,
+}
+
+impl Default for TwcsPickMetrics {
+    fn default() -> Self {
+        Self {
+            elapsed: TWCS_PICK_ELAPSED.clone(),
+            scanned_windows: TWCS_SCANNED_WINDOWS.clone(),
+        }
+    }
+}
+
 /// `TwcsPicker` picks files of which the max timestamp are in the same time window as compaction
 /// candidates.
 #[derive(Clone, Debug)]
 pub struct TwcsPicker {
+    /// Production uses registered handles; tests can use unregistered instances.
+    pub(crate) metrics: TwcsPickMetrics,
     /// Minimum file num to trigger a compaction in the active window.
     pub trigger_file_num: usize,
     /// Minimum L1 file num to allow a safety compaction in the active window.
@@ -119,6 +295,9 @@ pub struct TwcsPicker {
     /// Max allowed compaction output file size. The picker also uses it to predict
     /// output splits when scoring candidates.
     pub max_output_file_size: Option<u64>,
+    /// Whether the SST writer splits outputs at `max_output_file_size`. Narthex
+    /// always writes one file per merge.
+    pub(crate) splits_output: bool,
     /// Whether the target region is in append mode.
     pub append_mode: bool,
     /// LastNonNull picks expand to an overlap closure, so cannot use partial
@@ -135,19 +314,34 @@ pub struct TwcsPicker {
 }
 
 impl TwcsPicker {
-    /// Picks at most one compaction input per window and schedules them across
-    /// windows by [`PickClass`], newer windows first within a class.
-    async fn build_output(
+    /// Discovers window alternatives. Stateless callers retain their legacy
+    /// first-strategy ordering and early output limit; full discovery does not
+    /// rank or truncate candidates.
+    async fn build_candidates(
         &self,
         region_id: RegionId,
         time_windows: BTreeMap<i64, Window>,
         context: WindowOutputContext,
-    ) -> Result<Vec<CompactionOutput>> {
+    ) -> Result<TwcsCandidates> {
+        let all_candidates = context.all_candidates;
+        let mode = if all_candidates { "fair" } else { "stateless" };
+        let _timer = self
+            .metrics
+            .elapsed
+            .with_label_values(&[mode])
+            .start_timer();
+        let scanned_windows = self.metrics.scanned_windows.with_label_values(&[mode]);
         let WindowOutputContext {
+            all_candidates: _,
+            max_groups_per_window,
+            expired_ssts,
             active_window,
             time_window_size,
             max_outputs,
             primary_key_mapper,
+            flushed_sequence,
+            narthex,
+            narthex_last_row,
         } = context;
         let region_sequence = time_windows
             .values()
@@ -185,96 +379,119 @@ impl TwcsPicker {
                 let picker = self.clone();
                 let time_windows = time_windows.clone();
                 let primary_key_mapper = primary_key_mapper.clone();
+                let scanned_windows = scanned_windows.clone();
                 handles.push(common_runtime::spawn_blocking_compact(move || {
-                    let pick = time_windows.get(&window).and_then(|files| {
-                        picker.pick_window(
-                            region_id,
-                            files,
-                            active_window,
-                            time_window_size,
-                            region_sequence,
-                            &primary_key_mapper,
-                        )
-                    });
-                    (window, pick)
+                    let mut picks = Vec::new();
+                    if let Some(files) = time_windows.get(&window) {
+                        scanned_windows.inc();
+                        picks.extend(
+                            picker
+                                .pick_window(
+                                    files,
+                                    &WindowPickContext {
+                                        all_candidates,
+                                        region_id,
+                                        active_window,
+                                        time_window_size,
+                                        region_sequence,
+                                        mapper: &primary_key_mapper,
+                                    },
+                                )
+                                .into_iter()
+                                .map(|pick| WindowCandidate { window, pick }),
+                        );
+                    }
+                    picks
                 }));
                 tokio::task::yield_now().await;
             }
             for result in futures::future::join_all(handles).await {
-                let (window, pick) = result.context(JoinSnafu)?;
-                picks.extend(pick.map(|pick| (window, pick)));
+                picks.extend(result.context(JoinSnafu)?);
             }
             // Windows are visited newest first, so older windows cannot displace
             // a full set of picks of the first class.
-            if picks
-                .iter()
-                .filter(|(_, pick)| pick.class == PickClass::L0Merge)
-                .count()
-                >= max_outputs
+            if !all_candidates
+                && picks
+                    .iter()
+                    .filter(|candidate| candidate.pick.class == PickClass::L0Merge)
+                    .count()
+                    >= max_outputs
             {
                 break;
             }
         }
 
-        // The stable sort keeps newer windows first within a class.
-        picks.sort_by_key(|(_, pick)| pick.class);
-        if picks.len() > max_outputs {
-            debug!(
-                "Region ({:?}) compaction output limit ({}) reached, remaining candidates discarded",
-                region_id, max_outputs
-            );
-            picks.truncate(max_outputs);
+        if !all_candidates {
+            // Manual/stateless callers retain their existing early-exit policy.
+            picks.sort_by_key(|candidate| candidate.pick.class);
+            if picks.len() > max_outputs {
+                debug!(
+                    "Region ({:?}) compaction output limit ({}) reached, remaining candidates discarded",
+                    region_id, max_outputs
+                );
+                picks.truncate(max_outputs);
+            }
         }
-        let mut output = picks
-            .into_iter()
-            .map(|(window, pick)| {
-                let files = &time_windows[&window];
-                let filter_deleted = !self.append_mode
-                    && !window_has_overlap(files, &time_windows)
-                    && !selected_overlaps_unselected(&pick.inputs, files, &primary_key_mapper);
-                if pick.inputs.len() > 1 {
-                    log_pick_result(
-                        region_id,
-                        window,
-                        active_window,
-                        &pick,
-                        files.files.len(),
-                        self.max_output_file_size,
-                        filter_deleted,
-                    );
-                }
-                CompactionOutput {
-                    output_level: LEVEL_COMPACTED, // always compact to l1
-                    inputs: pick.inputs,
-                    filter_deleted,
-                    output_time_range: None, // we do not enforce output time range in twcs compactions.
-                }
-            })
-            .collect::<Vec<_>>();
-        // The compactor pops outputs from the end.
-        output.reverse();
-        Ok(output)
+        let spare_active_l1 = if all_candidates
+            && max_groups_per_window > 1
+            && self.max_background_tasks.is_none_or(|budget| budget > 1)
+            && self.merge_mode != MergeMode::LastNonNull
+        {
+            picks
+                .iter()
+                .find(|candidate| {
+                    Some(candidate.window) == active_window
+                        && candidate.pick.class == PickClass::FileReduction
+                })
+                .map(|candidate| candidate.pick.clone())
+        } else {
+            None
+        };
+        Ok(TwcsCandidates {
+            candidates: picks,
+            max_groups_per_window,
+            spare_active_l1,
+            expired_ssts,
+            // Snapshot discovery always supplies the width; direct window tests
+            // may omit it to disable settling-window behavior.
+            time_window_size: time_window_size.unwrap_or_default(),
+            windows: time_windows,
+            active_window,
+            primary_key_mapper,
+            region_id,
+            append_mode: self.append_mode,
+            narthex,
+            narthex_last_row,
+            max_output_file_size: self.max_output_file_size,
+            flushed_sequence,
+            all_windows_inactive: self.all_windows_inactive,
+        })
     }
 
-    /// Picks the compaction inputs of one window, or `None` if it needs none.
-    fn pick_window(
-        &self,
-        region_id: RegionId,
-        window: &Window,
-        active_window: Option<i64>,
-        time_window_size: Option<i64>,
-        region_sequence: u64,
-        mapper: &PrimaryKeyRangeMapper,
-    ) -> Option<WindowPick> {
+    /// Prepares one window once. Fair discovery exposes independent alternatives;
+    /// stateless/manual discovery retains the first eligible strategy.
+    fn pick_window(&self, window: &Window, context: &WindowPickContext<'_>) -> Vec<WindowPick> {
+        let WindowPickContext {
+            all_candidates,
+            region_id,
+            active_window,
+            time_window_size,
+            region_sequence,
+            mapper,
+        } = *context;
+        // Busy and expired peers remain in the window map for overlap/tombstone
+        // safety, but cannot be picked until they finish.
         let mut files: Vec<_> = window.files().cloned().collect();
         let quiet = is_quiet_window(&files, region_sequence);
 
         // Filter out large files in append mode - they won't benefit from compaction
+        // when the output is split back into files of the same size.
         if self.append_mode
-            && let Some(max_size) = self.max_output_file_size
+            && let Some(max_size) = self.split_size()
         {
-            let (kept_files, ignored_files) =
-                files.into_iter().partition(|file| file.size() <= max_size);
+            let (kept_files, ignored_files) = files
+                .into_iter()
+                .partition(|file| self.fits_append_size_limit(file));
             files = kept_files;
             if !ignored_files.is_empty() {
                 info!(
@@ -290,32 +507,67 @@ impl TwcsPicker {
         let (l0_files, l1_files): (Vec<_>, Vec<_>) =
             files.into_iter().partition(|file| file.level() == 0);
         if !self.all_windows_inactive && active_window == Some(window.time_window) {
-            self.pick_active_window(l0_files, l1_files, mapper)
+            self.pick_active_window(l0_files, l1_files, mapper, all_candidates)
         } else if window.files.len() < self.inactive_window_trigger_file_num
             && l1_files.len() < self.inactive_window_l1_merge_trigger
         {
-            None
+            Vec::new()
         } else {
             let settling = !self.all_windows_inactive
                 && is_settling_window(window.time_window, active_window, time_window_size);
             let num_l1_files = l1_files.len();
-            self.pick_inactive_window(l0_files, l1_files, mapper, settling, quiet)
-                .or_else(|| {
-                    if self.merge_mode == MergeMode::LastNonNull
-                        || num_l1_files < self.inactive_window_l1_merge_trigger
-                    {
-                        return None;
-                    }
-                    // Include even append-mode files excluded from normal picks:
-                    // a small-file merge must not add conflicts with large peers.
-                    let pick = units::pick_small_l1(&window.files, mapper, self.pick_limits())?;
-                    Some(WindowPick {
-                        class: PickClass::FileReduction,
-                        branch: "inactive:pick_small_l1",
-                        inputs: pick.inputs,
-                        found_runs: pick.units,
-                    })
-                })
+            let partial = !window.unavailable_files.is_empty()
+                || l0_files.len() + num_l1_files != window.files.len();
+            let mut picks = self.pick_inactive_window(
+                l0_files,
+                l1_files,
+                mapper,
+                settling,
+                quiet,
+                all_candidates,
+            );
+            if partial {
+                // A closed merge's conflict bound must hold against *all* peers,
+                // not just those eligible for rewriting. Disjoint excluded files
+                // should not keep an otherwise safe merge from making progress.
+                picks.retain(|pick| {
+                    pick.class == PickClass::L0Merge
+                        || units::avoids_excluded_peers(
+                            &pick.inputs,
+                            window.unavailable_files.iter().chain(
+                                window
+                                    .files()
+                                    .filter(|file| !self.fits_append_size_limit(file)),
+                            ),
+                            mapper,
+                        )
+                });
+            }
+            let needs_reduction = if all_candidates {
+                !picks
+                    .iter()
+                    .any(|pick| pick.class == PickClass::FileReduction)
+            } else {
+                picks.is_empty()
+            };
+            if needs_reduction
+                && self.merge_mode != MergeMode::LastNonNull
+                && num_l1_files >= self.inactive_window_l1_merge_trigger
+                // The small-file conflict index already includes oversized peers,
+                // but busy and expired files aren't inputs.
+                && let Some(pick) = units::pick_small_l1(&window.files, mapper, self.pick_limits())
+                && (window.unavailable_files.is_empty() || units::avoids_excluded_peers(
+                    &pick.inputs, window.unavailable_files.iter(), mapper,
+                ))
+            {
+                picks.push(WindowPick {
+                    class: PickClass::FileReduction,
+                    branch: "inactive:pick_small_l1",
+                    inputs: pick.inputs,
+                    found_runs: pick.units,
+                });
+            }
+            picks
         }
     }
 
@@ -326,6 +578,9 @@ impl TwcsPicker {
     /// 2. Otherwise, merge L1 files once they reach the L1 safety trigger. L1
     ///    files are merged separately from L0 files to avoid chained rewrites.
     ///
+    /// Fair discovery considers both strategies; stateless/manual discovery
+    /// stops at the first eligible one.
+    ///
     /// Overlaps are left for the window to resolve once it becomes inactive:
     /// resolving them while data keeps arriving rewrites the window repeatedly,
     /// and leaves a dominant run that blocks the inactive-window merge.
@@ -334,33 +589,36 @@ impl TwcsPicker {
         l0_files: Vec<FileHandle>,
         l1_files: Vec<FileHandle>,
         mapper: &PrimaryKeyRangeMapper,
-    ) -> Option<WindowPick> {
+        all_candidates: bool,
+    ) -> Vec<WindowPick> {
+        let mut picks = Vec::new();
         if l0_files.len() >= self.trigger_file_num {
-            let (inputs, found_runs) = pick_candidate_files(
-                l0_files,
-                self.max_output_file_size,
-                pick_count_first,
-                mapper,
-            );
+            let (inputs, found_runs) =
+                pick_candidate_files(l0_files, self.split_size(), pick_count_first, mapper);
             if !inputs.is_empty() {
-                return Some(WindowPick {
+                picks.push(WindowPick {
                     class: PickClass::L0Merge,
                     branch: "active:pick_count_first",
                     inputs,
                     found_runs,
                 });
+                if !all_candidates {
+                    return picks;
+                }
             }
         }
-        if l1_files.len() < self.active_window_l1_merge_trigger {
-            return None;
+        // Fair discovery must expose L1 even when L0 has an eligible merge.
+        if l1_files.len() >= self.active_window_l1_merge_trigger
+            && let Some(pick) = units::pick_active_l1(&l1_files, mapper, self.pick_limits())
+        {
+            picks.push(WindowPick {
+                class: PickClass::FileReduction,
+                branch: "active:pick_l1_file_reduction",
+                inputs: pick.inputs,
+                found_runs: pick.units,
+            });
         }
-        let pick = units::pick_active_l1(&l1_files, mapper, self.pick_limits())?;
-        Some(WindowPick {
-            class: PickClass::FileReduction,
-            branch: "active:pick_l1_file_reduction",
-            inputs: pick.inputs,
-            found_runs: pick.units,
-        })
+        picks
     }
 
     /// An inactive window should converge at a bounded rewrite cost:
@@ -368,7 +626,12 @@ impl TwcsPicker {
     /// 1. Absorb L0 files (late data), see [`pick_inactive_l0`].
     /// 2. Otherwise, merge a closed group of files that resolves overlaps or
     ///    removes files, see [`units::pick_closed_merge`]. Pure file reduction
-    ///    waits for the L1 trigger; overlap resolution does not.
+    ///    waits for the L1 trigger; overlap resolution does not. Without output
+    ///    splits, only a settling window waits: merging balanced files makes
+    ///    every series contiguous over a longer range at a bounded cost.
+    ///
+    /// Fair discovery keeps the L0 candidate and both closed-merge classes as
+    /// alternatives; stateless/manual discovery retains the fallback order.
     ///
     /// A `settling` window is the one right before the active window. Late data
     /// still lands there, and any rewrite of its overlapping files would be
@@ -393,54 +656,77 @@ impl TwcsPicker {
         mapper: &PrimaryKeyRangeMapper,
         settling: bool,
         quiet: bool,
-    ) -> Option<WindowPick> {
+        all_candidates: bool,
+    ) -> Vec<WindowPick> {
         let num_l1_files = l1_files.len();
+        let mut picks = Vec::new();
         if !l0_files.is_empty()
             && let Some((inputs, found_runs, branch)) = pick_inactive_l0(
                 l0_files.clone(),
                 (!settling).then_some(l1_files.as_slice()),
+                self.split_size(),
                 self.max_output_file_size,
                 mapper,
             )
         {
-            return Some(WindowPick {
+            picks.push(WindowPick {
                 class: PickClass::L0Merge,
                 branch,
                 inputs,
                 found_runs,
             });
+            if !all_candidates {
+                return picks;
+            }
         }
 
+        let options = ClosedMergeOptions {
+            limits: self.closed_merge_limits(),
+            allow_file_reduction: num_l1_files >= self.inactive_window_l1_merge_trigger
+                || (!self.splits_output && !settling),
+            allow_conflicts: !settling,
+            allow_unbalanced: (quiet || self.all_windows_inactive) && !settling,
+        };
+        // Both classes must see L0 peers: they can absorb late files stranded
+        // by the L0 strategies, and must not introduce conflicts with them.
         let mut files = l1_files;
         files.extend(l0_files);
-        let pick = units::pick_closed_merge(
-            &files,
-            mapper,
-            ClosedMergeOptions {
-                limits: self.closed_merge_limits(),
-                allow_file_reduction: num_l1_files >= self.inactive_window_l1_merge_trigger,
-                allow_conflicts: !settling,
-                allow_unbalanced: (quiet || self.all_windows_inactive) && !settling,
-            },
-        )?;
-        let (class, branch) = if pick.dense_fallback {
-            (PickClass::FileReduction, "inactive:dense_file_reduction")
-        } else if pick.reduces_files {
-            (PickClass::FileReduction, "inactive:pick_l1_file_reduction")
+        let candidates = if all_candidates {
+            units::pick_closed_merge_by_class(&files, mapper, options)
         } else {
-            (PickClass::OverlapResolution, "inactive:pick_l1_overlap")
+            [units::pick_closed_merge(&files, mapper, options), None]
         };
-        Some(WindowPick {
-            class,
-            branch,
-            inputs: pick.inputs,
-            found_runs: pick.units,
-        })
+        for pick in candidates.into_iter().flatten() {
+            let (class, branch) = if pick.dense_fallback {
+                (PickClass::FileReduction, "inactive:dense_file_reduction")
+            } else if pick.reduces_files {
+                (PickClass::FileReduction, "inactive:pick_l1_file_reduction")
+            } else {
+                (PickClass::OverlapResolution, "inactive:pick_l1_overlap")
+            };
+            picks.push(WindowPick {
+                class,
+                branch,
+                inputs: pick.inputs,
+                found_runs: pick.units,
+            });
+        }
+        picks
+    }
+
+    /// Size at which the writer splits outputs, `None` if it writes one file.
+    fn split_size(&self) -> Option<u64> {
+        self.max_output_file_size.filter(|_| self.splits_output)
+    }
+
+    fn fits_append_size_limit(&self, file: &FileHandle) -> bool {
+        !self.append_mode || self.split_size().is_none_or(|max| file.size() <= max)
     }
 
     fn pick_limits(&self) -> PickLimits {
         PickLimits {
             max_output_file_size: self.max_output_file_size,
+            splits_output: self.splits_output,
             max_input_files: *MAX_INPUT_FILES,
         }
     }
@@ -466,15 +752,12 @@ impl TwcsPicker {
 fn pick_inactive_l0(
     l0_files: Vec<FileHandle>,
     l1_files: Option<&[FileHandle]>,
-    max_output_file_size: Option<u64>,
+    split_size: Option<u64>,
+    rewrite_budget: Option<u64>,
     mapper: &PrimaryKeyRangeMapper,
 ) -> Option<(Vec<FileHandle>, usize, &'static str)> {
-    let (inputs, found_runs) = pick_candidate_files(
-        l0_files.clone(),
-        max_output_file_size,
-        pick_count_first,
-        mapper,
-    );
+    let (inputs, found_runs) =
+        pick_candidate_files(l0_files.clone(), split_size, pick_count_first, mapper);
     if !inputs.is_empty() {
         return Some((inputs, found_runs, "inactive:pick_count_first"));
     }
@@ -483,7 +766,8 @@ fn pick_inactive_l0(
         all_files.extend_from_slice(l1_files);
         let (inputs, found_runs) = pick_candidate_files(
             all_files,
-            max_output_file_size,
+            // Fitting the budget implies a single output for every format.
+            rewrite_budget,
             pick_mixed_within_budget,
             mapper,
         );
@@ -491,12 +775,8 @@ fn pick_inactive_l0(
             return Some((inputs, found_runs, "inactive:pick_mixed_within_budget"));
         }
     }
-    let (inputs, found_runs) = pick_candidate_files(
-        l0_files,
-        max_output_file_size,
-        pick_unbalanced_count_first,
-        mapper,
-    );
+    let (inputs, found_runs) =
+        pick_candidate_files(l0_files, split_size, pick_unbalanced_count_first, mapper);
     (!inputs.is_empty()).then_some((inputs, found_runs, "inactive:pick_unbalanced_count_first"))
 }
 
@@ -509,16 +789,23 @@ fn pick_candidate_files(
     picker: CandidatePicker,
     mapper: &PrimaryKeyRangeMapper,
 ) -> (Vec<FileHandle>, usize) {
-    let sorted_runs = if files.len() < 1024 {
-        find_sorted_runs(&mut files, |lhs, rhs| files_overlap(lhs, rhs, mapper))
-    } else {
-        find_sorted_runs_by_time_range(&mut files)
-    };
+    let sorted_runs = candidate_runs(&mut files, mapper);
     let found_runs = sorted_runs.len();
     (
         picker(sorted_runs, max_output_file_size, mapper),
         found_runs,
     )
+}
+
+fn candidate_runs(
+    files: &mut [FileHandle],
+    mapper: &PrimaryKeyRangeMapper,
+) -> Vec<SortedRun<FileHandle>> {
+    if files.len() < 1024 {
+        find_sorted_runs(files, |lhs, rhs| files_overlap(lhs, rhs, mapper))
+    } else {
+        find_sorted_runs_by_time_range(files)
+    }
 }
 
 #[derive(Debug)]
@@ -634,7 +921,7 @@ impl Candidate {
     /// A large historical file is only rewritten once its peers contribute at least
     /// the same amount of data, so every rewrite moves it into a larger size tier.
     fn is_balanced(&self) -> bool {
-        self.largest_file_size <= self.total_size - self.largest_file_size
+        crate::compaction::bytes_balanced(self.largest_file_size as u128, self.total_size as u128)
     }
 
     /// Bounds rewrite amplification for mixed L0/L1 candidates. Legacy files with
@@ -774,32 +1061,43 @@ fn pick_count_first_where(
 
     let mut best = None;
     for left in 0..files.len() {
-        let mut candidate = Candidate::default();
-        let right_bound = left.saturating_add(*MAX_INPUT_FILES).min(files.len());
-        let mut participations: Vec<bool> = Vec::with_capacity(right_bound - left);
-        for right in left..right_bound {
-            candidate.absorb(&files[right], &files[left..right], &mut participations);
-            if candidate.num_files < 2
-                || !is_eligible(&candidate)
-                || !candidate.makes_progress(max_output_file_size)
-            {
-                continue;
-            }
-
-            let score = candidate.score(max_output_file_size);
-            if best
-                .as_ref()
-                .is_none_or(|(best_score, _)| score.is_better_than(best_score))
-            {
-                best = Some((score, &files[left..=right]));
-            }
-        }
+        score_intervals_at(&files, left, max_output_file_size, &is_eligible, &mut best);
     }
-
-    let Some((_, best)) = best else {
+    let Some((_, range)) = best else {
         return vec![];
     };
-    best.iter().map(|file| file.file.clone()).collect()
+    files[range].iter().map(|file| file.file.clone()).collect()
+}
+
+/// Considers all eligible intervals starting at `left` without reordering the
+/// window. The first turn scores all starts; spare groups can advance directly
+/// to the first start after the preceding group.
+fn score_intervals_at(
+    files: &[OrderedFile],
+    left: usize,
+    max_output_file_size: Option<u64>,
+    is_eligible: impl Fn(&Candidate) -> bool,
+    best: &mut Option<(CandidateScore, Range<usize>)>,
+) {
+    let mut candidate = Candidate::default();
+    let right_bound = left.saturating_add(*MAX_INPUT_FILES).min(files.len());
+    let mut participations = Vec::with_capacity(right_bound - left);
+    for right in left..right_bound {
+        candidate.absorb(&files[right], &files[left..right], &mut participations);
+        if candidate.num_files < 2
+            || !is_eligible(&candidate)
+            || !candidate.makes_progress(max_output_file_size)
+        {
+            continue;
+        }
+        let score = candidate.score(max_output_file_size);
+        if best
+            .as_ref()
+            .is_none_or(|(best_score, _)| score.is_better_than(best_score))
+        {
+            *best = Some((score, left..right + 1));
+        }
+    }
 }
 
 /// Flattens sorted runs into files ordered by `(start asc, end desc)`, breaking ties
@@ -840,31 +1138,52 @@ fn selected_overlaps_unselected(
     window: &Window,
     mapper: &PrimaryKeyRangeMapper,
 ) -> bool {
+    overlapping_unselected_files(selected, std::iter::once(window), mapper)
+        .next()
+        .is_some()
+}
+
+/// Returns the SSTs in `windows` outside `selected` that overlap at least one selected file.
+fn overlapping_unselected_files<'a>(
+    selected: &'a [FileHandle],
+    windows: impl Iterator<Item = &'a Window> + 'a,
+    mapper: &'a PrimaryKeyRangeMapper,
+) -> impl Iterator<Item = &'a FileHandle> + 'a {
     // The overall time span of the selection: a file outside it cannot overlap any
     // selected file (ranges are inclusive), so it needs no precise overlap check.
-    let Some((span_start, span_end)) = selected
+    let span = selected
         .iter()
         .map(Ranged::range)
-        .reduce(|(start_a, end_a), (start_b, end_b)| (start_a.min(start_b), end_a.max(end_b)))
-    else {
-        return false;
-    };
+        .reduce(|(start_a, end_a), (start_b, end_b)| (start_a.min(start_b), end_a.max(end_b)));
+    let in_span = move |range| span.is_some_and(|span| overlaps(&range, &span));
     let selected_file_ids = selected
         .iter()
         .map(FileHandle::file_id)
         .collect::<HashSet<_>>();
-    window
-        .files()
-        .filter(|file| {
-            let (start, end) = file.range();
-            start <= span_end && span_start <= end
-        })
-        .filter(|file| !selected_file_ids.contains(&file.file_id()))
-        .any(|unselected| {
+    windows
+        .filter(move |window| in_span(window.range()))
+        .flat_map(|window| window.files().chain(&window.unavailable_files))
+        .filter(move |file| in_span(file.range()))
+        .filter(move |file| !selected_file_ids.contains(&file.file_id()))
+        .filter(move |file| {
             selected
                 .iter()
-                .any(|selected| files_overlap_inclusive(selected, unselected, mapper))
+                .any(|selected| files_overlap_inclusive(selected, file, mapper))
         })
+}
+
+/// Returns the coalesced time ranges of the SSTs outside `selected`, in any window, that overlap
+/// at least one selected file. Bounds are inclusive: files that only touch can share a row key.
+fn overlapping_unselected_ranges(
+    selected: &[FileHandle],
+    windows: &BTreeMap<i64, Window>,
+    mapper: &PrimaryKeyRangeMapper,
+) -> Vec<FileTimeRange> {
+    coalesce_time_ranges(
+        overlapping_unselected_files(selected, windows.values(), mapper)
+            .map(Ranged::range)
+            .collect(),
+    )
 }
 
 fn log_pick_result(
@@ -927,26 +1246,215 @@ impl TwcsPicker {
         compaction_region: &CompactionRegion,
         max_outputs: Option<usize>,
     ) -> Result<Option<PickerOutput>> {
-        let region_id = compaction_region.region_id;
+        let mut candidates = self
+            .discover_with_limit(compaction_region, max_outputs, false)
+            .await?;
+        self.fill_spare_groups(&mut candidates, max_outputs).await?;
+        let output = candidates.finish().await?;
+        Ok((!output.outputs.is_empty() || !output.expired_ssts.is_empty()).then_some(output))
+    }
+
+    /// Fills only slots left after the scheduler (or stateless picker) has given
+    /// distinct windows their first turn. Keep extra groups after those turns in
+    /// execution order. Do not rescan windows that lost to the output budget.
+    pub(crate) async fn fill_spare_groups(
+        &self,
+        candidates: &mut TwcsCandidates,
+        max_outputs: Option<usize>,
+    ) -> Result<()> {
+        let max_outputs = max_outputs.unwrap_or(usize::MAX);
+        let per_window = candidates.max_groups_per_window;
+        let first_turns = candidates.candidates.len();
+        if per_window <= 1
+            || first_turns == 0
+            || first_turns >= max_outputs
+            || self.merge_mode == MergeMode::LastNonNull
+        {
+            return Ok(());
+        }
         let picker = self.clone();
-        let compaction_region = compaction_region.clone();
+        let windows = candidates.windows.clone();
+        let mapper = candidates.primary_key_mapper.clone();
+        let active_window = candidates.active_window;
+        let mut spare_active_l1 = candidates.spare_active_l1.take();
+        let mut picks = std::mem::take(&mut candidates.candidates);
+        candidates.candidates = common_runtime::spawn_blocking_compact(move || {
+            for i in 0..first_turns {
+                let spare = (max_outputs - picks.len()).min(per_window - 1);
+                if spare == 0 {
+                    break;
+                }
+                let window = picks[i].window;
+                let active = !picker.all_windows_inactive && Some(window) == active_window;
+                let mut extra = picker.pick_spare_l0_groups(
+                    &picks[i].pick,
+                    &windows[&window],
+                    active,
+                    &mapper,
+                    spare,
+                );
+                // L1 was scored on the original active window, not a subset.
+                if active && picks[i].pick.class == PickClass::L0Merge && extra.len() < spare {
+                    extra.extend(spare_active_l1.take());
+                }
+                picks.extend(
+                    extra
+                        .into_iter()
+                        .map(|pick| WindowCandidate { window, pick }),
+                );
+            }
+            picks
+        })
+        .await
+        .context(JoinSnafu)?;
+        Ok(())
+    }
+
+    /// Count-first L0 picks need no external conflict graph. Only their input
+    /// pool shrinks; `finish` checks each group's tombstones against the original
+    /// snapshot, including every other group. Never rerun an inactive closed,
+    /// mixed or small-file merge with already selected peers hidden from it.
+    fn pick_spare_l0_groups(
+        &self,
+        first: &WindowPick,
+        window: &Window,
+        active: bool,
+        mapper: &PrimaryKeyRangeMapper,
+        limit: usize,
+    ) -> Vec<WindowPick> {
+        if !active
+            && (first.class != PickClass::L0Merge
+                || !window.unavailable_files.is_empty()
+                || window.files().any(|file| file.level() != 0))
+        {
+            return Vec::new();
+        }
+
+        self.pick_available_l0(window, active, mapper, limit, &first.inputs)
+    }
+
+    fn pick_available_l0(
+        &self,
+        window: &Window,
+        active: bool,
+        mapper: &PrimaryKeyRangeMapper,
+        limit: usize,
+        exclude: &[FileHandle],
+    ) -> Vec<WindowPick> {
+        let used: HashSet<_> = exclude.iter().map(FileHandle::file_id).collect();
+        let mut l0: Vec<_> = window
+            .files()
+            .filter(|file| {
+                file.level() == 0
+                    && self.fits_append_size_limit(file)
+                    && !used.contains(&file.file_id())
+            })
+            .cloned()
+            .collect();
+        let trigger = if active {
+            self.trigger_file_num
+        } else {
+            self.inactive_window_trigger_file_num
+        }
+        .max(2);
+        let mut remaining = l0.len();
+        if remaining < trigger {
+            return Vec::new();
+        }
+        // Build and order runs once. From each unused start, take the best
+        // eligible interval, or advance past that start. These are opportunistic
+        // groups; only the first turn needs the globally best interval.
+        let runs = candidate_runs(&mut l0, mapper);
+        let files = ordered_files(&runs, mapper);
+        let mut picks = Vec::new();
+        let mut left = 0;
+        while picks.len() < limit && remaining >= trigger && left < files.len() {
+            let mut best = None;
+            score_intervals_at(
+                &files,
+                left,
+                self.split_size(),
+                is_balanced_candidate,
+                &mut best,
+            );
+            if let Some((_, range)) = best {
+                left = range.end;
+                remaining -= range.len();
+                picks.push(WindowPick {
+                    class: PickClass::L0Merge,
+                    branch: "additional:pick_count_first",
+                    inputs: files[range].iter().map(|file| file.file.clone()).collect(),
+                    found_runs: runs.len(),
+                });
+            } else {
+                left += 1;
+            }
+        }
+        picks
+    }
+
+    /// Enumerates all eligible classes/windows without applying scheduling policy.
+    pub(crate) async fn discover(&self, region: &CompactionRegion) -> Result<TwcsCandidates> {
+        self.discover_with_limit(region, None, true).await
+    }
+
+    async fn discover_with_limit(
+        &self,
+        compaction_region: &CompactionRegion,
+        max_outputs: Option<usize>,
+        all_candidates: bool,
+    ) -> Result<TwcsCandidates> {
+        let region_id = compaction_region.region_id;
+        let region_options = &compaction_region.region_options;
+        let CompactionOptions::Twcs(options) = &region_options.compaction;
+        let max_groups_per_window = options.experimental_max_groups_per_window;
         let primary_key_mapper = compaction_region.current_version.ssts.primary_key_mapper();
-        let window_mapper = primary_key_mapper.clone();
         let (expired_ssts, time_window_size, active_window, windows) =
-            common_runtime::spawn_blocking_compact(move || {
+            self.collect_windows(compaction_region).await?;
+
+        self.build_candidates(
+            region_id,
+            windows,
+            WindowOutputContext {
+                all_candidates,
+                max_groups_per_window,
+                expired_ssts,
+                active_window,
+                time_window_size: Some(time_window_size),
+                max_outputs,
+                primary_key_mapper,
+                flushed_sequence: compaction_region.current_version.flushed_sequence,
+                narthex: region_options.sst_format == Some(FormatType::Narthex),
+                narthex_last_row: uses_unselected_ranges(region_options),
+            },
+        )
+        .await
+    }
+    async fn collect_windows(
+        &self,
+        compaction_region: &CompactionRegion,
+    ) -> Result<(Vec<FileHandle>, i64, Option<i64>, BTreeMap<i64, Window>)> {
+        let picker = self.clone();
+        let region_id = compaction_region.region_id;
+        let compaction_region = compaction_region.clone();
+        let window_mapper = compaction_region.current_version.ssts.primary_key_mapper();
+        common_runtime::spawn_blocking_compact(move || {
                 let levels = compaction_region.current_version.ssts.levels();
-                let expired_ssts = get_expired_ssts(
+                let mut expired_ssts = get_expired_ssts(
                     levels,
                     compaction_region.ttl,
                     Timestamp::current_millis(),
                 );
-                if !expired_ssts.is_empty() {
-                    info!("Expired SSTs in region {}: {:?}", region_id, expired_ssts);
-                }
                 let expired_file_ids = expired_ssts
                     .iter()
                     .map(|file| file.file_id())
                     .collect::<HashSet<_>>();
+                // Busy expired files are still peers, not inputs to this plan's
+                // expiration job or to a regular merge.
+                expired_ssts.retain(|file| !file.compacting());
+                if !expired_ssts.is_empty() {
+                    info!("Expired SSTs in region {}: {:?}", region_id, expired_ssts);
+                }
 
                 let compaction_time_window = compaction_region
                     .current_version
@@ -964,15 +1472,12 @@ impl TwcsPicker {
                     });
 
                 let windows = assign_to_windows(
-                    levels
-                        .iter()
-                        .flat_map(LevelMeta::files)
-                        .filter(|file| !expired_file_ids.contains(&file.file_id())),
+                    levels.iter().flat_map(LevelMeta::files),
                     time_window_size,
                     &window_mapper,
+                    &expired_file_ids,
                 );
-                // Compute activity from the candidate files so expired or
-                // compacting files cannot identify a window absent from `windows`.
+                // Peer-only files must not make an expired or busy window active.
                 let active_window = find_active_window_by_sequence(
                     windows.values().flat_map(Window::files),
                     time_window_size,
@@ -990,36 +1495,60 @@ impl TwcsPicker {
                 (expired_ssts, time_window_size, active_window, windows)
             })
             .await
-            .context(JoinSnafu)?;
+            .context(JoinSnafu)
+    }
 
-        let outputs = self
-            .build_output(
-                region_id,
-                windows,
-                WindowOutputContext {
-                    active_window,
-                    time_window_size: Some(time_window_size),
-                    max_outputs,
-                    primary_key_mapper,
-                },
-            )
-            .await?;
-
-        if outputs.is_empty() && expired_ssts.is_empty() {
-            return Ok(None);
-        }
-
-        // The picker treats zero as unlimited, but the SST writer would split every batch.
-        let max_file_size = self
-            .max_output_file_size
-            .filter(|size| *size > 0)
-            .map(|size| size as usize);
-        Ok(Some(PickerOutput {
-            outputs,
-            expired_ssts,
+    /// Picks independent L0 reductions while a previous remote unit is still running.
+    pub(crate) async fn pick_refill(
+        &self,
+        region: &CompactionRegion,
+        slots: usize,
+    ) -> Result<Option<PickerOutput>> {
+        let (_, time_window_size, active, windows) = self.collect_windows(region).await?;
+        let mapper = region.current_version.ssts.primary_key_mapper();
+        let CompactionOptions::Twcs(options) = &region.region_options.compaction;
+        let window_limit = options.experimental_max_groups_per_window.max(1);
+        let cache_window_start = cache_window_start(
+            self.all_windows_inactive,
+            region.region_options.sst_format == Some(FormatType::Narthex),
+            active,
             time_window_size,
-            max_file_size,
-        }))
+            Timestamp::current_millis(),
+        );
+        let picker = self.clone();
+        common_runtime::spawn_blocking_compact(move || {
+            let mut outputs = Vec::new();
+            for (ts, window) in windows.iter().rev() {
+                let limit = (slots - outputs.len()).min(window_limit);
+                for pick in
+                    picker.pick_available_l0(window, active == Some(*ts), &mapper, limit, &[])
+                {
+                    outputs.push(CompactionOutput {
+                        output_level: LEVEL_COMPACTED,
+                        inputs: pick.inputs,
+                        filter_deleted: false,
+                        flushed_sequence: 0,
+                        output_time_range: None,
+                        unselected_ranges: None,
+                    });
+                }
+                if outputs.len() == slots {
+                    break;
+                }
+            }
+            (!outputs.is_empty()).then_some(PickerOutput {
+                outputs,
+                expired_ssts: Vec::new(),
+                time_window_size,
+                max_file_size: picker
+                    .max_output_file_size
+                    .filter(|n| *n > 0)
+                    .map(|n| n as usize),
+                cache_window_start,
+            })
+        })
+        .await
+        .context(JoinSnafu)
     }
 }
 
@@ -1028,40 +1557,17 @@ struct Window {
     start: Timestamp,
     end: Timestamp,
     files: Vec<FileHandle>,
+    /// Busy and expired SSTs cannot be picked but remain peers until publication.
+    unavailable_files: Vec<FileHandle>,
     /// Start of the half-open window, in seconds.
     time_window: i64,
     primary_key_range: Option<(bytes::Bytes, bytes::Bytes)>,
 }
 
 impl Window {
-    /// Creates a new [Window] with given file.
-    fn new_with_file(file: FileHandle, mapper: &PrimaryKeyRangeMapper) -> Self {
-        let (start, end) = file.time_range();
-        let primary_key_range = file.primary_key_range(mapper);
-        Self {
-            start,
-            end,
-            files: vec![file],
-            time_window: 0,
-            primary_key_range,
-        }
-    }
-
     /// Returns the time range of all files in current window (inclusive).
     fn range(&self) -> (Timestamp, Timestamp) {
         (self.start, self.end)
-    }
-
-    /// Adds a new file to window and updates time range.
-    fn add_file(&mut self, file: FileHandle, mapper: &PrimaryKeyRangeMapper) {
-        let (start, end) = file.time_range();
-        self.start = self.start.min(start);
-        self.end = self.end.max(end);
-        self.primary_key_range = merge_primary_key_ranges(
-            self.primary_key_range.take(),
-            file.primary_key_range(mapper),
-        );
-        self.files.push(file);
     }
 
     fn files(&self) -> impl Iterator<Item = &FileHandle> {
@@ -1112,25 +1618,35 @@ fn assign_to_windows<'a>(
     files: impl Iterator<Item = &'a FileHandle>,
     time_window_size: i64,
     mapper: &PrimaryKeyRangeMapper,
+    expired_file_ids: &HashSet<RegionFileId>,
 ) -> BTreeMap<i64, Window> {
     let mut windows: HashMap<i64, Window> = HashMap::new();
-    // Iterates all files and assign to time windows according to max timestamp
-    for f in files {
-        if f.compacting() {
-            continue;
-        }
-        let (_, end) = f.time_range();
+    for file in files {
+        let (start, end) = file.time_range();
         let time_window = time_window_start(end, time_window_size);
-
-        match windows.entry(time_window) {
-            Entry::Occupied(mut e) => {
-                e.get_mut().add_file(f.clone(), mapper);
+        let keys = file.primary_key_range(mapper);
+        let window = match windows.entry(time_window) {
+            Entry::Occupied(e) => {
+                let window = e.into_mut();
+                window.start = window.start.min(start);
+                window.end = window.end.max(end);
+                window.primary_key_range =
+                    merge_primary_key_ranges(window.primary_key_range.take(), keys);
+                window
             }
-            Entry::Vacant(e) => {
-                let mut window = Window::new_with_file(f.clone(), mapper);
-                window.time_window = time_window;
-                e.insert(window);
-            }
+            Entry::Vacant(e) => e.insert(Window {
+                start,
+                end,
+                time_window,
+                primary_key_range: keys,
+                files: Vec::new(),
+                unavailable_files: Vec::new(),
+            }),
+        };
+        if file.compacting() || expired_file_ids.contains(&file.file_id()) {
+            window.unavailable_files.push(file.clone());
+        } else {
+            window.files.push(file.clone());
         }
     }
     windows.into_iter().collect()
@@ -1138,12 +1654,10 @@ fn assign_to_windows<'a>(
 
 /// Uses the same half-open windows as memtables, including timestamps in the first
 /// second after a boundary. An unrepresentable window start is clamped to `i64::MIN`.
-fn time_window_start(timestamp: Timestamp, time_window_size: i64) -> i64 {
-    // Conversion to seconds cannot overflow.
-    timestamp
-        .convert_to(TimeUnit::Second)
-        .and_then(|ts| ts.value().align_by_bucket(time_window_size))
-        .unwrap_or(i64::MIN)
+pub(super) fn time_window_start(timestamp: Timestamp, time_window_size: i64) -> i64 {
+    // Grouping keeps an unrepresentable window in one bucket; the cache route
+    // reports the same case as an unknown window.
+    align_window_start(timestamp, time_window_size).unwrap_or(i64::MIN)
 }
 
 fn time_window_intersects_range(
@@ -1230,8 +1744,9 @@ mod tests {
     use std::collections::HashSet;
     use std::num::NonZeroU64;
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
+    use api::v1::region::compact_request;
     use common_base::Plugins;
     use common_time::range::TimestampRange;
     use store_api::storage::FileId;
@@ -1239,6 +1754,9 @@ mod tests {
     use super::*;
     use crate::cache::CacheManager;
     use crate::compaction::compactor::CompactionVersion;
+    use crate::compaction::picker::{new_picker, new_twcs_picker};
+    use crate::compaction::scheduler::history::{PickHistory, PickKey};
+    use crate::compaction::scheduler::pick_automatic_for_test;
     use crate::compaction::test_util::{
         compaction_region_with_ssts, new_file_handle, new_file_handle_with_sequence,
         new_file_handle_with_size_and_sequence,
@@ -1247,16 +1765,41 @@ mod tests {
     };
     use crate::config::MitoConfig;
     use crate::region::options::RegionOptions;
+    use crate::sst::FormatType;
     use crate::sst::file::{FileMeta, Level};
     use crate::sst::version::SstVersion;
     use crate::test_util::memtable_util::metadata_for_test;
     use crate::test_util::scheduler_util::SchedulerEnv;
 
+    /// Common test triggers and no time window; tests override what they exercise.
+    fn test_picker() -> TwcsPicker {
+        TwcsPicker {
+            trigger_file_num: 4,
+            active_window_l1_merge_trigger: 8,
+            inactive_window_trigger_file_num: 2,
+            inactive_window_l1_merge_trigger: 8,
+            time_window_seconds: None,
+            max_output_file_size: None,
+            splits_output: true,
+            append_mode: false,
+            merge_mode: MergeMode::LastRow,
+            max_background_tasks: None,
+            time_range: None,
+            all_windows_inactive: false,
+            metrics: Default::default(),
+        }
+    }
+
     fn assign_to_windows<'a>(
         files: impl Iterator<Item = &'a FileHandle>,
         time_window_size: i64,
     ) -> BTreeMap<i64, Window> {
-        super::assign_to_windows(files, time_window_size, &primary_key_mapper_for_test())
+        super::assign_to_windows(
+            files,
+            time_window_size,
+            &primary_key_mapper_for_test(),
+            &HashSet::new(),
+        )
     }
 
     fn pick_count_first(
@@ -1289,17 +1832,59 @@ mod tests {
             active_window: Option<i64>,
             time_window_size: Option<i64>,
         ) -> Result<Vec<CompactionOutput>> {
-            self.build_output(
+            self.build_candidates(
                 region_id,
                 time_windows,
                 WindowOutputContext {
+                    all_candidates: false,
+                    max_groups_per_window: 1,
+                    expired_ssts: Vec::new(),
                     active_window,
                     time_window_size,
                     max_outputs: self.max_background_tasks,
                     primary_key_mapper: Arc::new(primary_key_mapper_for_test()),
+                    flushed_sequence: 0,
+                    narthex: false,
+                    narthex_last_row: false,
                 },
             )
+            .await?
+            .finish()
             .await
+            .map(|output| output.outputs)
+        }
+
+        async fn build_output_with_history(
+            &self,
+            time_windows: BTreeMap<i64, Window>,
+            active_window: Option<i64>,
+            history: &mut PickHistory,
+        ) -> Result<Vec<CompactionOutput>> {
+            let mut candidates = self
+                .build_candidates(
+                    RegionId::from_u64(1),
+                    time_windows,
+                    WindowOutputContext {
+                        all_candidates: true,
+                        max_groups_per_window: 1,
+                        expired_ssts: Vec::new(),
+                        active_window,
+                        time_window_size: None,
+                        max_outputs: None,
+                        primary_key_mapper: Arc::new(primary_key_mapper_for_test()),
+                        flushed_sequence: 0,
+                        narthex: false,
+                        narthex_last_row: false,
+                    },
+                )
+                .await?;
+            let now = Instant::now();
+            candidates.candidates = history.rank_candidates(candidates.candidates, now);
+            candidates
+                .candidates
+                .truncate(self.max_background_tasks.unwrap_or(usize::MAX));
+            history.acknowledge(candidates.candidates.iter().map(PickKey::from), now);
+            candidates.finish().await.map(|output| output.outputs)
         }
     }
 
@@ -1342,7 +1927,12 @@ mod tests {
         let old_file = &ssts.levels()[0].files[&old_id];
         let new_file = &ssts.levels()[0].files[&new_id];
         let ranges = ssts.primary_key_mapper();
-        let windows = super::assign_to_windows([old_file, new_file].into_iter(), 1, &ranges);
+        let windows = super::assign_to_windows(
+            [old_file, new_file].into_iter(),
+            1,
+            &ranges,
+            &HashSet::new(),
+        );
         assert_eq!(2, windows.len());
         assert!(
             windows
@@ -1350,11 +1940,16 @@ mod tests {
                 .all(|window| window_has_overlap(window, &windows))
         );
 
-        let mut window = Window::new_with_file(old_file.clone(), &ranges);
-        window.add_file(new_file.clone(), &ranges);
+        let windows = super::assign_to_windows(
+            [old_file, new_file].into_iter(),
+            10,
+            &ranges,
+            &HashSet::new(),
+        );
+        let window = &windows[&0];
         assert!(selected_overlaps_unselected(
             std::slice::from_ref(new_file),
-            &window,
+            window,
             &ranges,
         ));
         assert_eq!(
@@ -1420,17 +2015,10 @@ mod tests {
             [(Some(0), None), (None, None), (Some(1024), Some(1024))]
         {
             let picker = TwcsPicker {
-                trigger_file_num: 4,
-                active_window_l1_merge_trigger: 8,
                 inactive_window_trigger_file_num: 4,
-                inactive_window_l1_merge_trigger: 8,
                 time_window_seconds: Some(3),
                 max_output_file_size,
-                append_mode: false,
-                merge_mode: MergeMode::LastRow,
-                max_background_tasks: None,
-                time_range: None,
-                all_windows_inactive: false,
+                ..test_picker()
             };
 
             let output = picker.pick(&compaction_region).await.unwrap().unwrap();
@@ -1445,17 +2033,9 @@ mod tests {
     #[tokio::test]
     async fn test_pick_expired_ssts_without_marking_compacting() {
         let picker = TwcsPicker {
-            trigger_file_num: 4,
-            active_window_l1_merge_trigger: 8,
             inactive_window_trigger_file_num: 4,
-            inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(3),
-            max_output_file_size: None,
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: None,
-            time_range: None,
-            all_windows_inactive: false,
+            ..test_picker()
         };
         let compaction_region = compaction_region_with_expired_sst().await;
 
@@ -1503,23 +2083,220 @@ mod tests {
         ];
         let compaction_region = compaction_region_with_ssts(files, Duration::from_secs(60)).await;
         let picker = TwcsPicker {
-            trigger_file_num: 4,
-            active_window_l1_merge_trigger: 8,
-            inactive_window_trigger_file_num: 2,
-            inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(3),
-            max_output_file_size: None,
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: None,
-            time_range: None,
-            all_windows_inactive: false,
+            ..test_picker()
         };
 
         let output = picker.pick(&compaction_region).await.unwrap().unwrap();
 
         assert_eq!(1, output.expired_ssts.len());
         assert!(output.outputs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_plan_carries_unselected_ranges_of_other_windows() {
+        let files = [
+            new_file_handle_with_size_and_sequence(FileId::random(), 0, 9, 0, 1, 10),
+            new_file_handle_with_size_and_sequence(FileId::random(), 10, 20, 0, 2, 10),
+            new_file_handle_with_size_and_sequence(FileId::random(), 20, 250_000, 0, 3, 10),
+        ];
+        let mut region = compaction_region_with_ssts(
+            files.iter().map(|file| file.meta_ref().clone()),
+            Duration::from_secs(3600),
+        )
+        .await;
+        region.ttl = None;
+        for (sst_format, append_mode, merge_mode, has_ranges) in [
+            (FormatType::Narthex, false, MergeMode::LastRow, true),
+            (FormatType::Narthex, true, MergeMode::LastRow, false),
+            (FormatType::Narthex, false, MergeMode::LastNonNull, false),
+            (FormatType::Flat, false, MergeMode::LastRow, false),
+        ] {
+            region.region_options = RegionOptions {
+                compaction: CompactionOptions::Twcs(crate::region::options::TwcsOptions {
+                    time_window: Some(Duration::from_secs(100)),
+                    inactive_window_trigger_file_num: 2,
+                    ..Default::default()
+                }),
+                sst_format: Some(sst_format),
+                append_mode,
+                merge_mode: Some(merge_mode),
+                ..Default::default()
+            };
+            let picker = new_twcs_picker(&region.region_options, None, None, false);
+            let before = align_window_start(Timestamp::current_millis(), 100).unwrap();
+            let output = picker.pick(&region).await.unwrap().unwrap();
+            let after = align_window_start(Timestamp::current_millis(), 100).unwrap();
+            let outputs = output.outputs;
+            assert_eq!(1, outputs.len());
+            assert_eq!(2, outputs[0].inputs.len());
+            assert_eq!(
+                has_ranges.then(|| vec![files[2].time_range()]),
+                outputs[0].unselected_ranges,
+                "{sst_format:?}, append: {append_mode}, {merge_mode:?}"
+            );
+            if sst_format == FormatType::Narthex {
+                let window = output.cache_window_start.expect("narthex natural window");
+                assert!(
+                    (before..=after).contains(&window) && window > 200,
+                    "{sst_format:?}, append: {append_mode}, {merge_mode:?}, window: {window}"
+                );
+            } else {
+                assert_eq!(
+                    Some(200),
+                    output.cache_window_start,
+                    "{sst_format:?}, append: {append_mode}, {merge_mode:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_overlapping_unselected_ranges() {
+        let file = |start, end| new_file_handle(FileId::random(), start, end, 0);
+        let selected = [file(1000, 2000), file(5000, 6000)];
+        let busy = file(5500, 5600);
+        busy.set_compacting(true);
+        let files = [
+            selected[0].clone(),
+            selected[1].clone(),
+            // Touches a selected file, then extends into the next window.
+            file(2000, 3000),
+            file(2500, 11_000),
+            // Lies in the gap between the selected files.
+            file(3500, 4000),
+            busy,
+            file(5550, 5700),
+            file(7000, 8000),
+        ];
+        let mapper = primary_key_mapper_for_test();
+        let ranges = |files: &[FileHandle]| {
+            let windows = super::assign_to_windows(files.iter(), 10, &mapper, &HashSet::new());
+            overlapping_unselected_ranges(&selected, &windows, &mapper)
+        };
+        let range = |start, end| {
+            (
+                Timestamp::new_millisecond(start),
+                Timestamp::new_millisecond(end),
+            )
+        };
+        assert_eq!(vec![range(2000, 11_000)], ranges(&files));
+        assert_eq!(
+            vec![range(2000, 3000), range(5500, 5700)],
+            ranges(&[&files[..3], &files[4..]].concat())
+        );
+    }
+
+    #[test]
+    fn narthex_admits_the_natural_window_even_during_backfill() {
+        let now = Timestamp::new_millisecond(120_000);
+        let active = Some(0);
+        assert_eq!(Some(120), cache_window_start(false, true, active, 60, now));
+        assert_eq!(active, cache_window_start(false, false, active, 60, now));
+        assert_eq!(None, cache_window_start(true, true, active, 60, now));
+        assert_eq!(None, cache_window_start(false, true, active, 0, now));
+    }
+
+    #[tokio::test]
+    async fn test_plan_carries_the_active_window_as_write_authorization() {
+        let candidates = |active_window, all_windows_inactive| TwcsCandidates {
+            candidates: Vec::new(),
+            max_groups_per_window: 1,
+            spare_active_l1: None,
+            expired_ssts: Vec::new(),
+            time_window_size: 3600,
+            windows: Arc::new(BTreeMap::new()),
+            active_window,
+            primary_key_mapper: Arc::new(primary_key_mapper_for_test()),
+            region_id: RegionId::from_u64(1),
+            append_mode: true,
+            narthex: false,
+            narthex_last_row: false,
+            max_output_file_size: None,
+            flushed_sequence: 0,
+            all_windows_inactive,
+        };
+
+        // The picker's window is carried as-is, including the epoch window.
+        let output = candidates(Some(0), false).finish().await.unwrap();
+        assert_eq!(output.cache_window_start, Some(0));
+        let output = candidates(Some(3600), false).finish().await.unwrap();
+        assert_eq!(output.cache_window_start, Some(3600));
+
+        // A plan without an active window, or a manual one, authorizes nothing.
+        for (active_window, all_windows_inactive) in [(None, false), (Some(0), true)] {
+            let output = candidates(active_window, all_windows_inactive)
+                .finish()
+                .await
+                .unwrap();
+            assert_eq!(
+                output.cache_window_start, None,
+                "active: {active_window:?}, manual: {all_windows_inactive}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_backfill_plan_authorizes_the_older_active_window() {
+        // The newest write landed in an older window. The picker must authorize
+        // that window, not the newest file's, and splitting the plan keeps it.
+        let files = [
+            // The newest write landed in an older window.
+            (0, 59_000, 9),
+            (0, 59_000, 10),
+            // A later window, written before the backfill. Two files so it forms
+            // its own merge unit and its own authorization is observable.
+            (120_000, 179_000, 1),
+            (120_000, 179_000, 2),
+        ]
+        .into_iter()
+        .map(|(start, end, sequence)| {
+            new_file_handle_with_sequence(FileId::random(), start, end, 0, sequence)
+                .meta_ref()
+                .clone()
+        });
+        let mut region = compaction_region_with_ssts(files, Duration::from_secs(3600)).await;
+        // The fixtures are dated at the epoch; keep TTL from expiring them.
+        region.ttl = None;
+        let picker = TwcsPicker {
+            trigger_file_num: 2,
+            time_window_seconds: Some(60),
+            ..test_picker()
+        };
+
+        let output = picker.pick(&region).await.unwrap().unwrap();
+        assert!(!output.outputs.is_empty(), "the backfilled window merges");
+        assert_eq!(
+            output.cache_window_start,
+            Some(0),
+            "the max-sequence file picks the older window"
+        );
+
+        // Both windows merge. Only the unit that can land in the authorized
+        // window keeps the authorization; the later window opens no bypass.
+        let units = crate::compaction::unit::CompactionUnit::from_picker(output).unwrap();
+        assert!(
+            units.len() >= 2,
+            "the later window must form its own unit: {} units",
+            units.len()
+        );
+        let authorized = units
+            .iter()
+            .filter(|unit| unit.cache_window_start == Some(0))
+            .count();
+        let skipped = units
+            .iter()
+            .filter(|unit| unit.cache_window_start.is_none())
+            .count();
+        assert_eq!(
+            1, authorized,
+            "only the backfilled window may write through"
+        );
+        assert_eq!(
+            units.len() - 1,
+            skipped,
+            "every other window opens no bypass"
+        );
     }
 
     #[tokio::test]
@@ -1547,37 +2324,32 @@ mod tests {
             }),
         );
         let compaction_region = CompactionRegion {
-            region_id: metadata.region_id,
-            region_options: RegionOptions::default(),
-            engine_config: Arc::new(MitoConfig::default()),
-            region_metadata: metadata.clone(),
+            base: CompactionRegionBase {
+                region_id: metadata.region_id,
+                region_options: RegionOptions::default(),
+                engine_config: Arc::new(MitoConfig::default()),
+                region_metadata: metadata.clone(),
+                access_layer: env.access_layer,
+                manifest_ctx,
+                plugins: Plugins::new(),
+            },
             cache_manager: Arc::new(CacheManager::default()),
-            access_layer: env.access_layer,
-            manifest_ctx,
             current_version: CompactionVersion {
                 metadata,
                 options: RegionOptions::default(),
                 ssts: Arc::new(ssts),
                 memtable_min_sequence: None,
+                flushed_sequence: 0,
                 compaction_time_window: None,
             },
             file_purger: None,
             ttl: None,
+            remote_publication: None,
             max_parallelism: 1,
-            plugins: Plugins::new(),
         };
         let picker = TwcsPicker {
-            trigger_file_num: 4,
-            active_window_l1_merge_trigger: 8,
-            inactive_window_trigger_file_num: 2,
-            inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(3600),
-            max_output_file_size: None,
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: None,
-            time_range: None,
-            all_windows_inactive: false,
+            ..test_picker()
         };
 
         assert!(picker.pick(&compaction_region).await.unwrap().is_none());
@@ -2138,16 +2910,8 @@ mod tests {
                 );
             let output = TwcsPicker {
                 trigger_file_num: 2,
-                active_window_l1_merge_trigger: 8,
-                inactive_window_trigger_file_num: 2,
                 inactive_window_l1_merge_trigger: 2,
-                time_window_seconds: None,
-                max_output_file_size: None,
-                append_mode: false,
-                merge_mode: MergeMode::LastRow,
-                max_background_tasks: None,
-                time_range: None,
-                all_windows_inactive: false,
+                ..test_picker()
             }
             .build_output_with_time_range(RegionId::from_u64(0), windows, active_window, None)
             .await
@@ -2290,57 +3054,14 @@ mod tests {
         let windows = assign_to_windows(files.iter(), 3);
         let active_window = find_latest_window_in_seconds(files.iter(), 3);
         let output = TwcsPicker {
-            trigger_file_num: 4,
-            active_window_l1_merge_trigger: 8,
             inactive_window_trigger_file_num: 4,
-            inactive_window_l1_merge_trigger: 8,
-            time_window_seconds: None,
-            max_output_file_size: None,
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: None,
-            time_range: None,
-            all_windows_inactive: false,
+            ..test_picker()
         }
         .build_output_with_time_range(RegionId::from_u64(0), windows, active_window, None)
         .await
         .unwrap();
 
         assert!(output.is_empty());
-    }
-
-    #[test]
-    fn test_append_mode_filter_large_files() {
-        let file_ids = (0..4).map(|_| FileId::random()).collect::<Vec<_>>();
-        let max_output_file_size = 1000u64;
-
-        // Create files with different sizes
-        let small_file_1 = new_file_handle_with_size_and_sequence(file_ids[0], 0, 999, 0, 1, 500);
-        let large_file_1 = new_file_handle_with_size_and_sequence(file_ids[1], 0, 999, 0, 2, 1500);
-        let small_file_2 = new_file_handle_with_size_and_sequence(file_ids[2], 0, 999, 0, 3, 800);
-        let large_file_2 = new_file_handle_with_size_and_sequence(file_ids[3], 0, 999, 0, 4, 2000);
-
-        let mut files_to_merge = vec![small_file_1, large_file_1, small_file_2, large_file_2];
-
-        // Test filtering logic directly
-        let original_count = files_to_merge.len();
-
-        // Apply append mode filtering
-        files_to_merge.retain(|file| file.size() <= max_output_file_size);
-
-        // Should have filtered out 2 large files, leaving 2 small files
-        assert_eq!(files_to_merge.len(), 2);
-        assert_eq!(original_count, 4);
-
-        // Verify the remaining files are the small ones
-        for file in &files_to_merge {
-            assert!(
-                file.size() <= max_output_file_size,
-                "File size {} should be <= {}",
-                file.size(),
-                max_output_file_size
-            );
-        }
     }
 
     #[tokio::test]
@@ -2364,16 +3085,9 @@ mod tests {
         // Create picker with trigger_file_num of 4 so single files won't form runs in first window
         let picker = TwcsPicker {
             trigger_file_num: 4, // High enough to prevent runs in first window
-            active_window_l1_merge_trigger: 8,
             inactive_window_trigger_file_num: 4,
-            inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(3),
-            max_output_file_size: None,
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: None,
-            time_range: None,
-            all_windows_inactive: false,
+            ..test_picker()
         };
 
         let active_window = find_latest_window_in_seconds(files.iter(), 3);
@@ -2414,16 +3128,11 @@ mod tests {
 
         let picker = TwcsPicker {
             trigger_file_num: 2,
-            active_window_l1_merge_trigger: 8,
-            inactive_window_trigger_file_num: 2,
-            inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(3),
             max_output_file_size: Some(1000),
+            splits_output: true,
             append_mode: true,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: None,
-            time_range: None,
-            all_windows_inactive: false,
+            ..test_picker()
         };
 
         let active_window = find_latest_window_in_seconds(files.iter(), 3);
@@ -2449,17 +3158,12 @@ mod tests {
         ];
         let windows = assign_to_windows(files.iter(), 1);
         let picker = TwcsPicker {
-            trigger_file_num: 4,
-            active_window_l1_merge_trigger: 8,
             inactive_window_trigger_file_num: 4,
-            inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(1),
             max_output_file_size: Some(1_000),
+            splits_output: true,
             append_mode: true,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: None,
-            time_range: None,
-            all_windows_inactive: false,
+            ..test_picker()
         };
 
         let output = picker
@@ -2469,137 +3173,6 @@ mod tests {
 
         assert_eq!(1, output.len());
         assert_eq!(3, output[0].inputs.len());
-    }
-
-    #[tokio::test]
-    async fn test_max_background_tasks_truncation() {
-        let file_ids = (0..10).map(|_| FileId::random()).collect::<Vec<_>>();
-        let max_background_tasks = 3;
-
-        // Create files across multiple windows that will generate multiple compaction outputs
-        let files = [
-            // Window 0: 4 files that will form a run
-            new_file_handle_with_sequence(file_ids[0], 0, 999, 0, 1),
-            new_file_handle_with_sequence(file_ids[1], 0, 999, 0, 2),
-            new_file_handle_with_sequence(file_ids[2], 0, 999, 0, 3),
-            new_file_handle_with_sequence(file_ids[3], 0, 999, 0, 4),
-            // Window 3: 4 files that will form another run
-            new_file_handle_with_sequence(file_ids[4], 3000, 3999, 0, 5),
-            new_file_handle_with_sequence(file_ids[5], 3000, 3999, 0, 6),
-            new_file_handle_with_sequence(file_ids[6], 3000, 3999, 0, 7),
-            new_file_handle_with_sequence(file_ids[7], 3000, 3999, 0, 8),
-            // Window 6: 4 files that will form another run
-            new_file_handle_with_sequence(file_ids[8], 6000, 6999, 0, 9),
-            new_file_handle_with_sequence(file_ids[9], 6000, 6999, 0, 10),
-        ];
-
-        let windows = assign_to_windows(files.iter(), 3);
-
-        let picker = TwcsPicker {
-            trigger_file_num: 4,
-            active_window_l1_merge_trigger: 8,
-            inactive_window_trigger_file_num: 4,
-            inactive_window_l1_merge_trigger: 8,
-            time_window_seconds: Some(3),
-            max_output_file_size: None,
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: Some(max_background_tasks),
-            time_range: None,
-            all_windows_inactive: false,
-        };
-
-        let active_window = find_latest_window_in_seconds(files.iter(), 3);
-        let output = picker
-            .build_output_with_time_range(RegionId::from_u64(123), windows, active_window, None)
-            .await
-            .unwrap();
-
-        // Should have at most max_background_tasks outputs
-        assert!(
-            output.len() <= max_background_tasks,
-            "Output should be truncated to max_background_tasks: expected <= {}, got {}",
-            max_background_tasks,
-            output.len()
-        );
-
-        // Without max_background_tasks, should have more outputs
-        let picker_no_limit = TwcsPicker {
-            trigger_file_num: 4,
-            active_window_l1_merge_trigger: 8,
-            inactive_window_trigger_file_num: 4,
-            inactive_window_l1_merge_trigger: 8,
-            time_window_seconds: Some(3),
-            max_output_file_size: None,
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: None,
-            time_range: None,
-            all_windows_inactive: false,
-        };
-
-        let windows_no_limit = assign_to_windows(files.iter(), 3);
-        let output_no_limit = picker_no_limit
-            .build_output_with_time_range(
-                RegionId::from_u64(123),
-                windows_no_limit,
-                active_window,
-                None,
-            )
-            .await
-            .unwrap();
-
-        // Without limit, should have more outputs (if there are enough windows)
-        if output_no_limit.len() > max_background_tasks {
-            assert!(
-                output_no_limit.len() > output.len(),
-                "Without limit should have more outputs than with limit"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn test_max_background_tasks_no_truncation_when_under_limit() {
-        let file_ids = (0..4).map(|_| FileId::random()).collect::<Vec<_>>();
-        let max_background_tasks = 10; // Larger than expected outputs
-
-        // Create files in one window that will generate one compaction output
-        let files = [
-            new_file_handle_with_sequence(file_ids[0], 0, 999, 0, 1),
-            new_file_handle_with_sequence(file_ids[1], 0, 999, 0, 2),
-            new_file_handle_with_sequence(file_ids[2], 0, 999, 0, 3),
-            new_file_handle_with_sequence(file_ids[3], 0, 999, 0, 4),
-        ];
-
-        let windows = assign_to_windows(files.iter(), 3);
-
-        let picker = TwcsPicker {
-            trigger_file_num: 4,
-            active_window_l1_merge_trigger: 8,
-            inactive_window_trigger_file_num: 4,
-            inactive_window_l1_merge_trigger: 8,
-            time_window_seconds: Some(3),
-            max_output_file_size: None,
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: Some(max_background_tasks),
-            time_range: None,
-            all_windows_inactive: false,
-        };
-
-        let active_window = find_latest_window_in_seconds(files.iter(), 3);
-        let output = picker
-            .build_output_with_time_range(RegionId::from_u64(123), windows, active_window, None)
-            .await
-            .unwrap();
-
-        // Should have all outputs since we're under the limit
-        assert!(
-            output.len() <= max_background_tasks,
-            "Output should be within limit"
-        );
-        // Should have at least one output
-        assert!(!output.is_empty(), "Should have at least one output");
     }
 
     #[tokio::test]
@@ -2628,17 +3201,9 @@ mod tests {
         let windows = assign_to_windows(files.iter(), 3);
 
         let picker = TwcsPicker {
-            trigger_file_num: 4,
-            active_window_l1_merge_trigger: 8,
             inactive_window_trigger_file_num: 4,
-            inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(3),
-            max_output_file_size: None,
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: None,
-            time_range: None,
-            all_windows_inactive: false,
+            ..test_picker()
         };
 
         let active_window = find_latest_window_in_seconds(files.iter(), 3);
@@ -2678,16 +3243,9 @@ mod tests {
 
         let picker = TwcsPicker {
             trigger_file_num: num_files,
-            active_window_l1_merge_trigger: 8,
             inactive_window_trigger_file_num: num_files,
-            inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(3),
-            max_output_file_size: None,
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: None,
-            time_range: None,
-            all_windows_inactive: false,
+            ..test_picker()
         };
 
         let active_window = find_latest_window_in_seconds(files.iter(), 3);
@@ -2728,17 +3286,9 @@ mod tests {
         let windows = assign_to_windows(files.iter(), 3600);
 
         let picker = TwcsPicker {
-            trigger_file_num: 4,
-            active_window_l1_merge_trigger: 8,
             inactive_window_trigger_file_num: 4,
-            inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(3600),
-            max_output_file_size: None,
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: None,
-            time_range: None,
-            all_windows_inactive: false,
+            ..test_picker()
         };
 
         let active_window = find_latest_window_in_seconds(files.iter(), 3600);
@@ -2779,17 +3329,10 @@ mod tests {
         let windows = assign_to_windows(files.iter(), 3600);
 
         let picker = TwcsPicker {
-            trigger_file_num: 4,
-            active_window_l1_merge_trigger: 8,
             inactive_window_trigger_file_num: 4,
-            inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(3600),
             max_output_file_size: Some(1024 * 1024 * 1024),
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: None,
-            time_range: None,
-            all_windows_inactive: false,
+            ..test_picker()
         };
 
         let active_window = find_latest_window_in_seconds(files.iter(), 3600);
@@ -2816,16 +3359,9 @@ mod tests {
         let windows = assign_to_windows(files.iter(), 3);
         let picker = TwcsPicker {
             trigger_file_num: 2,
-            active_window_l1_merge_trigger: 8,
-            inactive_window_trigger_file_num: 2,
-            inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(3),
-            max_output_file_size: None,
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
             max_background_tasks: Some(1),
-            time_range: None,
-            all_windows_inactive: false,
+            ..test_picker()
         };
 
         let output = picker
@@ -2915,19 +3451,13 @@ mod tests {
         let windows = assign_to_windows(files.iter(), 3);
         let picker = TwcsPicker {
             trigger_file_num: 2,
-            active_window_l1_merge_trigger: 8,
-            inactive_window_trigger_file_num: 2,
-            inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(3),
-            max_output_file_size: None,
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
             max_background_tasks: Some(1),
             time_range: TimestampRange::new(
                 Timestamp::new_millisecond(7_200),
                 Timestamp::new_millisecond(7_800),
             ),
-            all_windows_inactive: false,
+            ..test_picker()
         };
 
         let output = picker
@@ -2954,17 +3484,8 @@ mod tests {
         ];
         let windows = assign_to_windows(files.iter(), 100);
         let picker = TwcsPicker {
-            trigger_file_num: 4,
-            active_window_l1_merge_trigger: 8,
-            inactive_window_trigger_file_num: 2,
-            inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(100),
-            max_output_file_size: None,
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: None,
-            time_range: None,
-            all_windows_inactive: false,
+            ..test_picker()
         };
 
         let output = picker
@@ -2984,17 +3505,11 @@ mod tests {
         ];
         let windows = assign_to_windows(files.iter(), 100);
         let picker = TwcsPicker {
-            trigger_file_num: 4,
-            active_window_l1_merge_trigger: 8,
             inactive_window_trigger_file_num: 8,
             inactive_window_l1_merge_trigger: 2,
             time_window_seconds: Some(100),
             max_output_file_size: Some(1_000),
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: None,
-            time_range: None,
-            all_windows_inactive: false,
+            ..test_picker()
         };
 
         let output = picker
@@ -3016,16 +3531,8 @@ mod tests {
         let windows = assign_to_windows(files.iter(), 100);
         let picker = TwcsPicker {
             trigger_file_num: 2,
-            active_window_l1_merge_trigger: 8,
-            inactive_window_trigger_file_num: 2,
-            inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(100),
-            max_output_file_size: None,
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: None,
-            time_range: None,
-            all_windows_inactive: false,
+            ..test_picker()
         };
 
         let output = picker
@@ -3047,16 +3554,9 @@ mod tests {
         let windows = assign_to_windows(files.iter(), 100);
         let picker = TwcsPicker {
             trigger_file_num: 3,
-            active_window_l1_merge_trigger: 8,
             inactive_window_trigger_file_num: 3,
-            inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(100),
-            max_output_file_size: None,
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: None,
-            time_range: None,
-            all_windows_inactive: false,
+            ..test_picker()
         };
 
         let output = picker
@@ -3077,16 +3577,9 @@ mod tests {
         let windows = assign_to_windows(files.iter(), 100);
         let picker = TwcsPicker {
             trigger_file_num: 3,
-            active_window_l1_merge_trigger: 8,
             inactive_window_trigger_file_num: 3,
-            inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(100),
-            max_output_file_size: None,
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: None,
-            time_range: None,
-            all_windows_inactive: false,
+            ..test_picker()
         };
 
         let output = picker
@@ -3122,16 +3615,8 @@ mod tests {
         let windows = assign_to_windows(files.iter(), 1000);
         let picker = TwcsPicker {
             trigger_file_num: 2,
-            active_window_l1_merge_trigger: 8,
-            inactive_window_trigger_file_num: 2,
-            inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(1000),
-            max_output_file_size: None,
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: None,
-            time_range: None,
-            all_windows_inactive: false,
+            ..test_picker()
         };
 
         let output = picker
@@ -3142,6 +3627,622 @@ mod tests {
         assert_eq!(1, output.len());
         assert_eq!(DEFAULT_MAX_INPUT_FILES, output[0].inputs.len());
         assert!(!output[0].filter_deleted);
+    }
+
+    #[rstest::rstest]
+    #[case::historical_l1(0, PickClass::FileReduction, 1)]
+    #[case::same_window_l1(10, PickClass::FileReduction, 1)]
+    #[case::older_l0(0, PickClass::L0Merge, 0)]
+    #[case::historical_overlap(0, PickClass::OverlapResolution, 1)]
+    #[tokio::test]
+    async fn test_fair_picker_promotes_waiting_work_with_one_slot(
+        #[case] waiting_window: i64,
+        #[case] class: PickClass,
+        #[case] level: Level,
+    ) {
+        let overlap = class == PickClass::OverlapResolution;
+        let files = priority_test_files(10, 0, 40, false)
+            .into_iter()
+            .chain(priority_test_files(
+                waiting_window,
+                level,
+                if overlap { 100 } else { 40 },
+                overlap,
+            ))
+            .collect::<Vec<_>>();
+        let mut history = PickHistory::default();
+        let picker = priority_test_picker(1);
+        let first = picker
+            .build_output_with_history(assign_to_windows(files.iter(), 1), Some(10), &mut history)
+            .await
+            .unwrap();
+        assert_eq!(1, first.len());
+        assert!(first[0].inputs.iter().all(|f| f.level() == 0));
+        assert_eq!(10, output_window(&first[0]));
+
+        // Advance the waiting candidate's age without sleeping. Discovery must
+        // preserve it even while the hot window keeps supplying eligible L0.
+        let key = PickKey {
+            window: waiting_window,
+            class,
+        };
+        history = PickHistory::default();
+        history.observe_for_test([key].into_iter(), Instant::now() - Duration::from_secs(120));
+        let output = picker
+            .build_output_with_history(assign_to_windows(files.iter(), 1), Some(10), &mut history)
+            .await
+            .unwrap();
+        assert_eq!(1, output.len());
+        assert_eq!(waiting_window, output_window(&output[0]));
+        assert!(output[0].inputs.iter().all(|f| f.level() == level));
+        let expected: HashSet<_> = files
+            .iter()
+            .filter(|f| f.level() == level && f.time_range().1.value() / 1000 == waiting_window)
+            .map(FileHandle::file_id)
+            .collect();
+        assert_eq!(
+            expected,
+            output[0].inputs.iter().map(FileHandle::file_id).collect()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_overdue_candidates_alternate_without_completion() {
+        // A plan that is accepted but never completes must still consume the
+        // fairness turn. Otherwise an older candidate that keeps failing keeps
+        // the first slot and starves every other eligible window.
+        let files = priority_test_files(0, 0, 40, false)
+            .into_iter()
+            .chain(priority_test_files(10, 0, 40, false))
+            .collect::<Vec<_>>();
+        let mut region = compaction_region_with_ssts(
+            files.iter().map(|file| file.meta_ref().clone()),
+            Duration::from_secs(60),
+        )
+        .await;
+        region.ttl = None;
+        let crate::region::options::CompactionOptions::Twcs(options) =
+            &mut region.region_options.compaction;
+        options.time_window = Some(Duration::from_secs(1));
+        options.active_window_trigger_file_num = 2;
+        let mut history = PickHistory::default();
+        let start = Instant::now();
+        history.seed_for_test(
+            PickKey {
+                window: 0,
+                class: PickClass::L0Merge,
+            },
+            start - Duration::from_secs(120),
+        );
+        let younger = PickKey {
+            window: 10,
+            class: PickClass::L0Merge,
+        };
+        let waiting_since = start - Duration::from_secs(90);
+        history.seed_for_test(younger, waiting_since);
+
+        // Exercise the production orchestration, not the test helper's copy of
+        // rank/truncate/acknowledge: only the selected key may consume a turn.
+        let first = pick_automatic_for_test(&region, &mut history, Some(1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(1, first.outputs.len());
+        assert_eq!(0, output_window(&first.outputs[0]));
+        assert_eq!(
+            Some(waiting_since),
+            history.promoted_since_for_test(younger, start)
+        );
+
+        // No completion acknowledgement: selecting the older window already
+        // consumed its turn, so the younger overdue window must go next.
+        let second = pick_automatic_for_test(&region, &mut history, Some(1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(1, second.outputs.len());
+        assert_eq!(10, output_window(&second.outputs[0]));
+    }
+
+    #[rstest::rstest]
+    #[case::stateless_early_exit(false, false, true)]
+    #[case::fair_full_scan(true, false, true)]
+    #[case::promoted_selection(true, true, true)]
+    #[case::empty_plan(true, false, false)]
+    #[tokio::test]
+    async fn test_pick_metrics_cover_scanned_windows_and_selected_seeds(
+        #[case] fair: bool,
+        #[case] promoted: bool,
+        #[case] eligible: bool,
+    ) {
+        let mut files = priority_test_files(10, 0, 40, false).to_vec();
+        files.extend(priority_test_files(10, 1, 40, false));
+        files.extend(priority_test_files(0, 1, 40, false));
+        if !eligible {
+            files = vec![files[0].clone(), files[4].clone()];
+        }
+        // Unregistered instances cannot be changed by other libtest threads.
+        let selected_metrics = IntCounterVec::new(
+            prometheus::Opts::new("test_twcs_selected", "selected seeds"),
+            &["class", "priority"],
+        )
+        .unwrap();
+        let picker = TwcsPicker {
+            metrics: TwcsPickMetrics {
+                elapsed: HistogramVec::new(
+                    prometheus::HistogramOpts::new("test_twcs_pick_elapsed", "pick elapsed"),
+                    &["mode"],
+                )
+                .unwrap(),
+                scanned_windows: IntCounterVec::new(
+                    prometheus::Opts::new("test_twcs_scanned_windows", "scanned windows"),
+                    &["mode"],
+                )
+                .unwrap(),
+            },
+            ..priority_test_picker(1)
+        };
+        let mut history = PickHistory::with_selected_metrics_for_test(selected_metrics.clone());
+        if fair && promoted {
+            history.observe_for_test(
+                [PickKey {
+                    window: 0,
+                    class: PickClass::FileReduction,
+                }]
+                .into_iter(),
+                Instant::now() - Duration::from_secs(120),
+            );
+        }
+        let mode = if fair { "fair" } else { "stateless" };
+        let elapsed = picker.metrics.elapsed.with_label_values(&[mode]);
+        let windows = picker.metrics.scanned_windows.with_label_values(&[mode]);
+        let elapsed_before = elapsed.get_sample_count();
+        let windows_before = windows.get();
+        let selected = [
+            PickClass::L0Merge,
+            PickClass::FileReduction,
+            PickClass::OverlapResolution,
+        ]
+        .into_iter()
+        .flat_map(|class| {
+            let selected_metrics = &selected_metrics;
+            ["normal", "promoted"].into_iter().map(move |priority| {
+                let counter = selected_metrics.with_label_values(&[class.as_str(), priority]);
+                let before = counter.get();
+                (class, priority, counter, before)
+            })
+        })
+        .collect::<Vec<_>>();
+
+        let output = if fair {
+            picker
+                .build_output_with_history(
+                    assign_to_windows(files.iter(), 1),
+                    Some(10),
+                    &mut history,
+                )
+                .await
+                .unwrap()
+        } else {
+            picker
+                .build_output_with_time_range(
+                    RegionId::from_u64(1),
+                    assign_to_windows(files.iter(), 1),
+                    Some(10),
+                    None,
+                )
+                .await
+                .unwrap()
+        };
+        assert_eq!(usize::from(eligible), output.len());
+        if eligible {
+            assert_eq!(if promoted { 0 } else { 10 }, output_window(&output[0]));
+        }
+        assert_eq!(elapsed_before + 1, elapsed.get_sample_count());
+        assert_eq!(windows_before + if fair { 2 } else { 1 }, windows.get());
+        // Count only the single selected seed, not the other discovered classes
+        // or the older window discarded by the output limit. Stateless picks
+        // never contribute to automatic selection/promotion metrics.
+        for (class, priority, counter, before) in selected {
+            let chosen = if promoted {
+                (PickClass::FileReduction, "promoted")
+            } else {
+                (PickClass::L0Merge, "normal")
+            };
+            let expected = u64::from(fair && eligible && (class, priority) == chosen);
+            assert_eq!(before + expected, counter.get(), "{class:?}/{priority}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_fair_inactive_closed_merge_absorbs_stranded_l0() {
+        // R2-C1: one L0 cannot merge alone, and the mixed L0 fallback exceeds
+        // its one-output budget. A closed overlap merge must still see both levels.
+        let files = [
+            new_file_handle_with_size_and_sequence(FileId::random(), 0, 499, 0, 1, 100),
+            new_file_handle_with_size_and_sequence(FileId::random(), 250, 749, 1, 1, 100),
+        ];
+        let picker = priority_test_picker(1);
+        let mut history = PickHistory::default();
+        let output = picker
+            .build_output_with_history(assign_to_windows(files.iter(), 1), Some(10), &mut history)
+            .await
+            .unwrap();
+        assert_eq!(1, output.len());
+        assert_eq!(
+            files
+                .iter()
+                .map(FileHandle::file_id)
+                .collect::<HashSet<_>>(),
+            output[0].inputs.iter().map(FileHandle::file_id).collect()
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::stranded_l0(1)]
+    #[case::eligible_l0_merge(2)]
+    #[tokio::test]
+    async fn test_fair_closed_merge_does_not_add_conflicts_with_l0(#[case] l0_count: usize) {
+        // R2-C1: merging the two L1 files alone encloses previously disjoint L0
+        // peers. Even an aged FileReduction must not displace safe L0 work with
+        // such a merge; without L0 work this snapshot must produce no plan.
+        let mut files = vec![
+            new_file_handle_with_size_and_sequence(FileId::random(), 0, 99, 1, 1, 40),
+            new_file_handle_with_size_and_sequence(FileId::random(), 200, 299, 1, 1, 40),
+        ];
+        files.extend((0..l0_count).map(|_| {
+            new_file_handle_with_size_and_sequence(FileId::random(), 100, 199, 0, 1, 1000)
+        }));
+        let mut history = PickHistory::default();
+        history.observe_for_test(
+            [PickKey {
+                window: 0,
+                class: PickClass::FileReduction,
+            }]
+            .into_iter(),
+            Instant::now() - Duration::from_secs(120),
+        );
+        let picker = priority_test_picker(1);
+        let output = picker
+            .build_output_with_history(assign_to_windows(files.iter(), 1), Some(10), &mut history)
+            .await
+            .unwrap();
+        if l0_count == 1 {
+            assert!(output.is_empty());
+        } else {
+            assert_eq!(1, output.len());
+            assert_eq!(
+                files[2..]
+                    .iter()
+                    .map(FileHandle::file_id)
+                    .collect::<HashSet<_>>(),
+                output[0].inputs.iter().map(FileHandle::file_id).collect()
+            );
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::active(0, MergeMode::LastRow, "active:pick_l1_file_reduction")]
+    #[case::inactive(10, MergeMode::LastRow, "inactive:pick_l1_file_reduction")]
+    #[case::settling_fallback(1, MergeMode::LastRow, "inactive:pick_small_l1")]
+    #[case::settling_last_non_null(1, MergeMode::LastNonNull, "")]
+    fn test_window_discovery_keeps_l1_alongside_l0(
+        #[case] active_window: i64,
+        #[case] merge_mode: MergeMode,
+        #[case] l1_branch: &str,
+    ) {
+        let files = priority_test_files(0, 0, 40, false)
+            .into_iter()
+            .chain(priority_test_files(0, 1, 20, true))
+            .collect::<Vec<_>>();
+        let windows = assign_to_windows(files.iter(), 1);
+        let mapper = primary_key_mapper_for_test();
+        let mut context = WindowPickContext {
+            all_candidates: false,
+            region_id: RegionId::from_u64(1),
+            active_window: Some(active_window),
+            time_window_size: Some(1),
+            region_sequence: 100,
+            mapper: &mapper,
+        };
+        let mut picker = priority_test_picker(4);
+        picker.merge_mode = merge_mode;
+        let legacy = picker.pick_window(&windows[&0], &context);
+        assert_eq!(1, legacy.len());
+        assert_eq!(PickClass::L0Merge, legacy[0].class);
+
+        context.all_candidates = true;
+        let picks = picker.pick_window(&windows[&0], &context);
+        assert_eq!(if l1_branch.is_empty() { 1 } else { 2 }, picks.len());
+        assert_eq!(PickClass::L0Merge, picks[0].class);
+        if !l1_branch.is_empty() {
+            assert_eq!(PickClass::FileReduction, picks[1].class);
+            assert_eq!(l1_branch, picks[1].branch);
+            assert_eq!(
+                files
+                    .iter()
+                    // Inactive closed merges include overlapping L0 peers;
+                    // active picks and the small-L1 fallback remain L1-only.
+                    .filter(|file| active_window == 10 || file.level() == 1)
+                    .map(FileHandle::file_id)
+                    .collect::<HashSet<_>>(),
+                picks[1]
+                    .inputs
+                    .iter()
+                    .map(FileHandle::file_id)
+                    .collect::<HashSet<_>>()
+            );
+        }
+    }
+
+    async fn multi_group_region(
+        files: impl IntoIterator<Item = FileHandle>,
+        per_window: usize,
+    ) -> CompactionRegion {
+        let mut region = compaction_region_with_ssts(
+            files.into_iter().map(|file| file.meta_ref().clone()),
+            Duration::from_secs(60),
+        )
+        .await;
+        region.ttl = None;
+        let CompactionOptions::Twcs(opts) = &mut region.region_options.compaction;
+        opts.experimental_max_groups_per_window = per_window;
+        opts.time_window = Some(Duration::from_secs(1));
+        opts.active_window_trigger_file_num = 2;
+        opts.active_window_l1_merge_trigger = 2;
+        opts.inactive_window_l1_merge_trigger = 2;
+        region
+    }
+
+    fn hot_l0_files(start: i64, count: usize, overlap: bool) -> impl Iterator<Item = FileHandle> {
+        (0..count).map(move |idx| {
+            let start = if overlap {
+                start
+            } else {
+                start + idx as i64 * 2
+            };
+            new_file(start, start + 1, 100 + idx as u64, 10)
+        })
+    }
+
+    async fn pick_regular(
+        region: &CompactionRegion,
+        budget: usize,
+        manual: bool,
+    ) -> Vec<CompactionOutput> {
+        let output = if manual {
+            new_picker(
+                &compact_request::Options::Regular(Default::default()),
+                &region.region_options,
+                Some(budget),
+                None,
+                true,
+            )
+            .pick(region)
+            .await
+        } else {
+            pick_automatic_for_test(region, &mut PickHistory::default(), Some(budget)).await
+        };
+        output
+            .unwrap()
+            .map(|output| output.outputs)
+            .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn test_remote_refill_uses_disjoint_l0_inputs_while_l1_is_busy() {
+        let files =
+            hot_l0_files(0, 3 * *MAX_INPUT_FILES, true).chain(priority_test_files(0, 1, 3, false));
+        let region = multi_group_region(files, 2).await;
+        let levels = region.current_version.ssts.levels();
+        let busy = levels[0].files().next().unwrap();
+        busy.set_compacting(true);
+        for file in levels[1].files() {
+            file.set_compacting(true);
+        }
+        let picker = crate::compaction::picker::new_twcs_picker(
+            &region.region_options,
+            Some(2),
+            None,
+            false,
+        );
+        let output = picker.pick_refill(&region, 2).await.unwrap().unwrap();
+        assert_eq!(2, output.outputs.len());
+        assert!(output.expired_ssts.is_empty());
+        let mut seen = HashSet::new();
+        for group in output.outputs {
+            assert!(!group.filter_deleted);
+            for file in group.inputs {
+                assert_eq!(0, file.level());
+                assert_ne!(busy.file_id(), file.file_id());
+                assert!(seen.insert(file.file_id()));
+            }
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::legacy(1, 3, 1)]
+    #[case::window_limit(2, 3, 2)]
+    #[case::output_limit(usize::MAX, 2, 2)]
+    #[case::all_inputs_picked(3, 3, 3)]
+    #[case::no_slots(3, 0, 0)]
+    #[tokio::test]
+    async fn test_regular_multi_group_l0_limits(
+        #[case] per_window: usize,
+        #[case] budget: usize,
+        #[case] expected: usize,
+        #[values(false, true)] manual: bool,
+    ) {
+        let region =
+            multi_group_region(hot_l0_files(0, 3 * *MAX_INPUT_FILES, true), per_window).await;
+        let outputs = pick_regular(&region, budget, manual).await;
+        assert_eq!(expected, outputs.len());
+        let mut inputs = HashSet::new();
+        for output in outputs {
+            assert_eq!(*MAX_INPUT_FILES, output.inputs.len());
+            assert!(output.inputs.iter().all(|f| inputs.insert(f.file_id())));
+            // A sibling output is still an unselected peer of this merge, even
+            // when all inputs have been assigned somewhere in the same batch.
+            assert!(!output.filter_deleted);
+        }
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_regular_multi_group_first_turns_precede_extras(
+        #[values(false, true)] manual: bool,
+    ) {
+        let files = hot_l0_files(10_000, 3 * *MAX_INPUT_FILES, true)
+            .chain(priority_test_files(0, 1, 40, false));
+        let region = multi_group_region(files, 3).await;
+        let outputs = pick_regular(&region, 3, manual).await;
+        let order: Vec<_> = outputs.iter().rev().map(output_window).collect();
+        // Even a lower-priority L1 window gets its first turn before a second L0 job.
+        assert_eq!([10, 0, 10], order.as_slice());
+    }
+
+    #[rstest::rstest]
+    #[case::same_window(999)]
+    #[case::cross_window(1_001)]
+    #[tokio::test]
+    async fn test_regular_multi_group_busy_tombstone_peer(#[case] end: i64) {
+        // Without the busy peer, all L0 files (and thus the two groups) have
+        // mutually disjoint ranges and would permit dropping tombstones.
+        let busy = new_file_handle_with_size_and_sequence(FileId::random(), 0, end, 1, 500, 100);
+        let files = hot_l0_files(0, 2 * *MAX_INPUT_FILES, false).chain([busy]);
+        let region = multi_group_region(files, 2).await;
+        region.current_version.ssts.levels()[1]
+            .files()
+            .next()
+            .unwrap()
+            .set_compacting(true);
+        let outputs = pick_regular(&region, 2, false).await;
+        assert_eq!(2, outputs.len());
+        for output in outputs {
+            assert!(!output.filter_deleted);
+            assert!(output.inputs.iter().all(|file| file.level() == 0));
+        }
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_expired_peer_retains_tombstones_until_publication(
+        #[values(false, true)] busy: bool,
+    ) {
+        let now = Timestamp::current_millis().value();
+        let boundary = now - 120_000;
+        let files = [
+            new_file(boundary, now, 3, 10),
+            new_file(boundary, now, 4, 10),
+            new_file_handle_with_size_and_sequence(
+                FileId::random(),
+                boundary - 1,
+                boundary,
+                1,
+                1,
+                10,
+            ),
+        ];
+        let mut region = multi_group_region(files, 2).await;
+        region.ttl = Some(Duration::from_secs(60).into());
+        region.current_version.ssts.levels()[1]
+            .files()
+            .next()
+            .unwrap()
+            .set_compacting(busy);
+        let picked = pick_automatic_for_test(&region, &mut PickHistory::default(), Some(2))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(usize::from(!busy), picked.expired_ssts.len());
+        assert_eq!(1, picked.outputs.len());
+        assert!(!picked.outputs[0].filter_deleted);
+        assert!(
+            picked.outputs[0]
+                .inputs
+                .iter()
+                .all(|file| file.level() == 0)
+        );
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_regular_multi_group_active_levels_but_not_inactive_alternatives(
+        #[values(false, true)] promote_l1: bool,
+    ) {
+        let files = priority_test_files(0, 0, 40, false)
+            .into_iter()
+            .chain(priority_test_files(0, 1, 40, false));
+        let region = multi_group_region(files, 3).await;
+        let key = PickKey {
+            window: 0,
+            class: PickClass::FileReduction,
+        };
+        let mut history = PickHistory::default();
+        if promote_l1 {
+            history.seed_for_test(key, Instant::now() - Duration::from_secs(120));
+        }
+        let outputs = pick_automatic_for_test(&region, &mut history, Some(3))
+            .await
+            .unwrap()
+            .unwrap()
+            .outputs;
+        assert_eq!(2, outputs.len());
+        // L0 normally wins the first turn, but a promoted L1 wins instead.
+        // Both keep tombstones: their sibling is a separate merge stream.
+        let levels = if promote_l1 { [1, 0] } else { [0, 1] };
+        for (output, level) in outputs.iter().rev().zip(levels) {
+            assert!(output.inputs.iter().all(|file| file.level() == level));
+            assert!(!output.filter_deleted);
+        }
+        assert!(
+            history
+                .promoted_since_for_test(key, Instant::now())
+                .is_none()
+        );
+        // Regular manual uses inactive policy. Never pair its mixed/closed
+        // alternatives merely because their input sets look disjoint.
+        let manual = pick_regular(&region, 3, true).await;
+        assert_eq!(1, manual.len());
+        assert!(manual[0].inputs.iter().all(|file| file.level() == 0));
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_regular_multi_group_leaves_last_non_null_closure_intact(
+        #[values(false, true)] overlap: bool,
+        #[values(false, true)] manual: bool,
+    ) {
+        let count = 2 * *MAX_INPUT_FILES;
+        let mut region = multi_group_region(hot_l0_files(0, count, overlap), 2).await;
+        region.region_options.merge_mode = Some(MergeMode::LastNonNull);
+        let outputs = pick_regular(&region, 2, manual).await;
+        assert_eq!(1, outputs.len());
+        // No extra seeds, but the single seed must still absorb its entire closure.
+        assert_eq!(
+            if overlap { count } else { *MAX_INPUT_FILES },
+            outputs[0].inputs.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_fair_picker_does_not_schedule_same_window_alternatives_together() {
+        let files = priority_test_files(0, 0, 40, false)
+            .into_iter()
+            .chain(priority_test_files(0, 1, 40, false))
+            .collect::<Vec<_>>();
+        let picker = priority_test_picker(4);
+        let mut history = PickHistory::default();
+        let output = picker
+            .build_output_with_history(assign_to_windows(files.iter(), 1), Some(0), &mut history)
+            .await
+            .unwrap();
+        assert_eq!(1, output.len());
+        assert!(output[0].inputs.iter().all(|f| f.level() == 0));
+        assert!(
+            !output[0].filter_deleted,
+            "unselected overlapping L1 must retain tombstones"
+        );
     }
 
     fn new_file(start: i64, end: i64, sequence: u64, file_size: u64) -> FileHandle {
@@ -3305,17 +4406,10 @@ mod tests {
             )
         }));
         let picker = TwcsPicker {
-            trigger_file_num: 4,
-            active_window_l1_merge_trigger: 8,
             inactive_window_trigger_file_num: 4,
             inactive_window_l1_merge_trigger: 4,
             time_window_seconds: Some(1),
-            max_output_file_size: None,
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: None,
-            time_range: None,
-            all_windows_inactive: false,
+            ..test_picker()
         };
 
         for (case, files, expected_level, expected_len) in [
@@ -3358,17 +4452,8 @@ mod tests {
         let windows = assign_to_windows(files.iter(), 1);
         let active_window = windows.keys().next().copied();
         let picker = TwcsPicker {
-            trigger_file_num: 4,
-            active_window_l1_merge_trigger: 8,
-            inactive_window_trigger_file_num: 2,
-            inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(1),
-            max_output_file_size: None,
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: None,
-            time_range: None,
-            all_windows_inactive: false,
+            ..test_picker()
         };
 
         let output = picker
@@ -3398,16 +4483,8 @@ mod tests {
         let active_window = windows.keys().next().copied();
         let picker = TwcsPicker {
             trigger_file_num: 16,
-            active_window_l1_merge_trigger: 8,
-            inactive_window_trigger_file_num: 2,
-            inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(1),
-            max_output_file_size: None,
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: None,
-            time_range: None,
-            all_windows_inactive: false,
+            ..test_picker()
         };
 
         let output = picker
@@ -3449,17 +4526,10 @@ mod tests {
         let windows = assign_to_windows(files.iter(), 1);
         let active_window = windows.keys().next().copied();
         let picker = TwcsPicker {
-            trigger_file_num: 4,
-            active_window_l1_merge_trigger: 8,
             inactive_window_trigger_file_num: 4,
-            inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(1),
             max_output_file_size: Some(512),
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: None,
-            time_range: None,
-            all_windows_inactive: false,
+            ..test_picker()
         };
 
         let output = picker
@@ -3500,15 +4570,11 @@ mod tests {
         TwcsPicker {
             trigger_file_num: 2,
             active_window_l1_merge_trigger: 2,
-            inactive_window_trigger_file_num: 2,
             inactive_window_l1_merge_trigger: 2,
             time_window_seconds: Some(1),
             max_output_file_size: Some(100),
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
             max_background_tasks: Some(max_background_tasks),
-            time_range: None,
-            all_windows_inactive: false,
+            ..test_picker()
         }
     }
 
@@ -3660,6 +4726,47 @@ mod tests {
         }
     }
 
+    #[rstest::rstest]
+    #[case::inside_output_box(100, 199, 0)]
+    #[case::outside_output_box(300, 399, 1)]
+    #[tokio::test]
+    async fn test_inactive_closed_merge_checks_excluded_peers(
+        #[case] start: i64,
+        #[case] end: i64,
+        #[case] expected: usize,
+        #[values(false, true)] append_mode: bool,
+    ) {
+        let peer = new_file_handle_with_size_and_sequence(FileId::random(), start, end, 1, 3, 1000);
+        peer.set_compacting(!append_mode); // otherwise excluded by the append size limit
+        let files = [
+            new_file_handle_with_size_and_sequence(FileId::random(), 0, 99, 1, 1, 20),
+            new_file_handle_with_size_and_sequence(FileId::random(), 200, 299, 1, 2, 20),
+            peer,
+        ];
+        let output = TwcsPicker {
+            append_mode,
+            ..priority_test_picker(2)
+        }
+        .build_output_with_time_range(
+            RegionId::from_u64(1),
+            assign_to_windows(files.iter(), 1),
+            Some(10),
+            Some(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(expected, output.len());
+        if let Some(group) = output.first() {
+            assert_eq!(2, group.inputs.len());
+            assert!(
+                group
+                    .inputs
+                    .iter()
+                    .all(|input| input.file_id() != files[2].file_id())
+            );
+        }
+    }
+
     #[tokio::test]
     async fn test_small_l1_fallback_checks_large_append_mode_peer() {
         // Two conflicting small files form a non-rectangular area. Their union
@@ -3788,6 +4895,7 @@ mod tests {
         // the inactive window 4.
         assert_eq!(vec![(0, 1), (0, 0), (1, 3), (1, 2), (1, 4)], pop_priority);
         let units = crate::compaction::unit::CompactionUnit::from_picker(PickerOutput {
+            cache_window_start: None,
             outputs: output,
             time_window_size: 1,
             ..Default::default()
@@ -3816,17 +4924,9 @@ mod tests {
         ];
         let windows = assign_to_windows(files.iter(), 100);
         let picker = TwcsPicker {
-            trigger_file_num: 4,
-            active_window_l1_merge_trigger: 8,
-            inactive_window_trigger_file_num: 2,
-            inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(100),
             max_output_file_size: Some(2_000),
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: None,
-            time_range: None,
-            all_windows_inactive: false,
+            ..test_picker()
         };
 
         let output = picker
@@ -3838,8 +4938,11 @@ mod tests {
         assert_eq!(2, output[0].inputs.len());
     }
 
+    #[rstest::rstest]
     #[tokio::test]
-    async fn test_inactive_window_over_budget_merges_l0_only() {
+    async fn test_inactive_window_over_budget_merges_l0_only(
+        #[values(true, false)] splits_output: bool,
+    ) {
         // L0 files are unbalanced among themselves, and merging in the huge L1 file
         // would exceed the rewrite budget: only the L0 files are compacted.
         let files = [
@@ -3849,17 +4952,10 @@ mod tests {
         ];
         let windows = assign_to_windows(files.iter(), 100);
         let picker = TwcsPicker {
-            trigger_file_num: 4,
-            active_window_l1_merge_trigger: 8,
-            inactive_window_trigger_file_num: 2,
-            inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(100),
             max_output_file_size: Some(100_000),
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: None,
-            time_range: None,
-            all_windows_inactive: false,
+            splits_output,
+            ..test_picker()
         };
 
         let output = picker
@@ -3882,17 +4978,9 @@ mod tests {
         ];
         let windows = assign_to_windows(files.iter(), 100);
         let picker = TwcsPicker {
-            trigger_file_num: 4,
-            active_window_l1_merge_trigger: 8,
-            inactive_window_trigger_file_num: 2,
-            inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(100),
             max_output_file_size: Some(100_000),
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: None,
-            time_range: None,
-            all_windows_inactive: false,
+            ..test_picker()
         };
 
         let output = picker
@@ -3915,17 +5003,9 @@ mod tests {
         ];
         let windows = assign_to_windows(files.iter(), 100);
         let picker = TwcsPicker {
-            trigger_file_num: 4,
-            active_window_l1_merge_trigger: 8,
-            inactive_window_trigger_file_num: 2,
-            inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(100),
             max_output_file_size: Some(1_000_000),
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: None,
-            time_range: None,
-            all_windows_inactive: false,
+            ..test_picker()
         };
 
         let output = picker
@@ -4056,17 +5136,11 @@ mod tests {
         }
 
         let picker = TwcsPicker {
-            trigger_file_num: 4,
             active_window_l1_merge_trigger: 4,
-            inactive_window_trigger_file_num: 2,
-            inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(60),
             max_output_file_size: Some(512 * 1024 * 1024),
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
             max_background_tasks: Some(1),
-            time_range: None,
-            all_windows_inactive: false,
+            ..test_picker()
         };
 
         for (case, key_range, extra_size, overlapping_a, expected_inputs) in [
@@ -4308,17 +5382,11 @@ mod tests {
             // overlap resolution to the window becoming inactive.
             let reduces_files = max_output_size > file_size;
             let picker = TwcsPicker {
-                trigger_file_num: 4,
                 active_window_l1_merge_trigger: 4,
-                inactive_window_trigger_file_num: 2,
-                inactive_window_l1_merge_trigger: 8,
                 time_window_seconds: Some(60),
                 max_output_file_size: Some(max_output_size),
-                append_mode: false,
-                merge_mode: MergeMode::LastRow,
                 max_background_tasks: Some(1),
-                time_range: None,
-                all_windows_inactive: false,
+                ..test_picker()
             };
 
             for active_window in [Some(0), None] {
@@ -4403,17 +5471,13 @@ mod tests {
                 .map(FileHandle::file_id)
                 .collect::<HashSet<_>>();
             let picker = TwcsPicker {
-                trigger_file_num: 4,
                 active_window_l1_merge_trigger: 4,
-                inactive_window_trigger_file_num: 2,
                 inactive_window_l1_merge_trigger: 16,
                 time_window_seconds: Some(60),
                 max_output_file_size: Some(file_size),
-                append_mode: false,
-                merge_mode: MergeMode::LastRow,
                 max_background_tasks: Some(1),
-                time_range: None,
                 all_windows_inactive: manual,
+                ..test_picker()
             };
             let mut files = window_files;
             files.push(l1_file(
@@ -4443,6 +5507,24 @@ mod tests {
             } else {
                 assert!(actual.is_empty(), "{case}: {actual:?}");
             }
+        }
+
+        // A Narthex merge has one output, so this also holds for a single dominant file.
+        for (newer_sequence, expected) in [(101, 0), (102, 2)] {
+            let files = [
+                l1_file(0, 10_000, 100, 20 * file_size, pk_range(b"a", b"z"), 1),
+                l1_file(1_000, 1_999, 100, file_size / 512, pk_range(b"a", b"z"), 1),
+                l1_file(
+                    7_200_000,
+                    7_200_999,
+                    newer_sequence,
+                    file_size,
+                    pk_range(b"a", b"z"),
+                    1,
+                ),
+            ];
+            let picked = pick_with_default_options(FormatType::Narthex, false, 7200, &files).await;
+            assert_eq!(expected, picked, "sequence {newer_sequence}");
         }
     }
 
@@ -4550,16 +5632,9 @@ mod tests {
         let windows = assign_to_windows(files.iter(), 100);
         let picker = TwcsPicker {
             trigger_file_num: 3,
-            active_window_l1_merge_trigger: 8,
             inactive_window_trigger_file_num: 3,
-            inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(100),
-            max_output_file_size: None,
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: None,
-            time_range: None,
-            all_windows_inactive: false,
+            ..test_picker()
         };
 
         let output = picker
@@ -4570,5 +5645,88 @@ mod tests {
         assert_eq!(1, output.len());
         // All five SSTs of the window are merged in one compaction.
         assert_eq!(5, output[0].inputs.len());
+    }
+
+    /// Picks from files of the window `[0, 1h)` with the default options, while
+    /// the region writes to `active_window`.
+    async fn pick_with_default_options(
+        sst_format: FormatType,
+        append_mode: bool,
+        active_window: i64,
+        files: &[FileHandle],
+    ) -> usize {
+        let options = RegionOptions {
+            sst_format: Some(sst_format),
+            append_mode,
+            ..Default::default()
+        };
+        let outputs = new_twcs_picker(&options, Some(1), None, false)
+            .build_output_with_time_range(
+                RegionId::from_u64(0),
+                assign_to_windows(files.iter(), 3600),
+                Some(active_window),
+                Some(3600),
+            )
+            .await
+            .unwrap();
+        outputs.iter().map(|output| output.inputs.len()).sum()
+    }
+
+    #[tokio::test]
+    async fn test_narthex_merges_files_above_max_output_size() {
+        const GB: u64 = 1 << 30;
+        const MINUTE: i64 = 60_000;
+        let new_file = |level, start, end, size| {
+            new_file_handle_with_size_sequence_and_primary_key_range(
+                FileId::random(),
+                start,
+                end,
+                level,
+                1,
+                size,
+                pk_range(b"a", b"z"),
+            )
+        };
+        let l1_file = |start, end, size| new_file(1, start, end, size);
+        let l0_files: Vec<_> = (0..4)
+            .map(|i| new_file(0, 15 * i * MINUTE, 15 * (i + 1) * MINUTE - 1, GB))
+            .collect();
+        let active_l1_files: Vec<_> = (0..16)
+            .map(|i| l1_file(3 * i * MINUTE, 3 * (i + 1) * MINUTE - 1, GB))
+            .collect();
+        let quarters: Vec<_> = (0..4)
+            .map(|i| l1_file(15 * i * MINUTE, 15 * (i + 1) * MINUTE - 1, 3 * GB / 2))
+            .collect();
+        // Sparse late data from the preceding days, overlapping every file.
+        let mut with_late_file = quarters.clone();
+        with_late_file.push(l1_file(-2 * 1440 * MINUTE, 60 * MINUTE - 1, GB / 64));
+        let dominated = vec![l1_file(0, 15 * MINUTE - 1, 10 * GB), quarters[1].clone()];
+        let dominated_overlap = vec![
+            l1_file(0, 60 * MINUTE - 1, 10 * GB),
+            l1_file(0, 60 * MINUTE - 1, GB),
+        ];
+
+        let (active, settling, inactive) = (0, 3600, 7200);
+        for (case, files, append_mode, active_window, expected) in [
+            ("active L0", &l0_files, false, active, 4),
+            ("active L1", &active_l1_files, false, active, 16),
+            ("inactive L0", &l0_files, false, inactive, 4),
+            ("disjoint files", &quarters, false, inactive, 4),
+            ("append mode", &quarters, true, inactive, 4),
+            ("spanning late file", &with_late_file, false, inactive, 5),
+            ("settling window", &quarters, false, settling, 0),
+            ("dominant file", &dominated, false, inactive, 0),
+            ("dominant overlap", &dominated_overlap, false, inactive, 0),
+        ] {
+            let narthex =
+                pick_with_default_options(FormatType::Narthex, append_mode, active_window, files)
+                    .await;
+            assert_eq!(expected, narthex, "{case}");
+            // Parquet would split the output back into as many files.
+            let parquet =
+                pick_with_default_options(FormatType::Flat, append_mode, active_window, files)
+                    .await;
+            assert_eq!(0, parquet, "{case}");
+        }
     }
 }

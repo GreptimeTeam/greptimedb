@@ -14,7 +14,6 @@
 
 use api::helper::{ColumnDataTypeWrapper, to_grpc_value};
 use api::v1::column_def::options_from_column_schema;
-use api::v1::region::InsertRequests as RegionInsertRequests;
 use api::v1::{ColumnSchema as GrpcColumnSchema, Row, Rows};
 use catalog::CatalogManager;
 use common_time::Timezone;
@@ -76,21 +75,17 @@ impl<'a> StatementToRegion<'a> {
         table_info: TableInfoRef,
         query_ctx: &QueryContextRef,
     ) -> Result<InstantAndNormalInsertRequests> {
-        let requests = Partitioner::new(self.partition_manager)
-            .partition_insert_requests(&table_info, rows, query_ctx.skip_wal())
+        let mut output = InstantAndNormalInsertRequests::default();
+        Partitioner::new(self.partition_manager)
+            .append_inserts(
+                &table_info,
+                rows,
+                query_ctx.skip_wal(),
+                &mut output,
+                table_info.is_ttl_instant_table(),
+            )
             .await?;
-        let requests = RegionInsertRequests { requests };
-        if table_info.is_ttl_instant_table() {
-            Ok(InstantAndNormalInsertRequests {
-                normal_requests: Default::default(),
-                instant_requests: requests,
-            })
-        } else {
-            Ok(InstantAndNormalInsertRequests {
-                normal_requests: requests,
-                instant_requests: Default::default(),
-            })
-        }
+        Ok(output)
     }
 
     /// Resolves SQL values and their table schema without partition routing.
@@ -206,17 +201,17 @@ impl<'a> StatementToRegion<'a> {
             [table] => Ok((
                 self.ctx.current_catalog().to_owned(),
                 self.ctx.current_schema(),
-                table.to_string_unquoted(),
+                table.to_string_normalized(),
             )),
             [schema, table] => Ok((
                 self.ctx.current_catalog().to_owned(),
-                schema.to_string_unquoted(),
-                table.to_string_unquoted(),
+                schema.to_string_normalized(),
+                table.to_string_normalized(),
             )),
             [catalog, schema, table] => Ok((
-                catalog.to_string_unquoted(),
-                schema.to_string_unquoted(),
-                table.to_string_unquoted(),
+                catalog.to_string_normalized(),
+                schema.to_string_normalized(),
+                table.to_string_normalized(),
             )),
             _ => InvalidSqlSnafu {
                 err_msg: format!(

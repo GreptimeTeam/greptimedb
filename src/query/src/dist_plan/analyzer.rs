@@ -22,42 +22,38 @@ use datafusion::datasource::DefaultTableSource;
 use datafusion::error::Result as DfResult;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRewriter};
-use datafusion_common::{Column, ScalarValue};
+use datafusion_common::{Column, DFSchema, ScalarValue};
 use datafusion_expr::expr::{Exists, InSubquery};
 use datafusion_expr::utils::expr_to_columns;
-use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, Subquery, col as col_fn};
+use datafusion_expr::{Distinct, Expr, LogicalPlan, LogicalPlanBuilder, Subquery, ident};
 use datafusion_optimizer::analyzer::AnalyzerRule;
 use datafusion_optimizer::decorrelate_lateral_join::DecorrelateLateralJoin;
 use datafusion_optimizer::decorrelate_predicate_subquery::DecorrelatePredicateSubquery;
 use datafusion_optimizer::eliminate_filter::EliminateFilter;
 use datafusion_optimizer::extract_equijoin_predicate::ExtractEquijoinPredicate;
 use datafusion_optimizer::filter_null_join_keys::FilterNullJoinKeys;
+use datafusion_optimizer::optimize_projections::is_projection_unnecessary;
 use datafusion_optimizer::optimizer::Optimizer;
 use datafusion_optimizer::propagate_empty_relation::PropagateEmptyRelation;
 use datafusion_optimizer::push_down_filter::PushDownFilter;
 use datafusion_optimizer::rewrite_set_comparison::RewriteSetComparison;
 use datafusion_optimizer::scalar_subquery_to_join::ScalarSubqueryToJoin;
 use datafusion_optimizer::simplify_expressions::SimplifyExpressions;
-use promql::extension_plan::SeriesDivide;
-use substrait::{DFLogicalSubstraitConvertor, SubstraitPlan};
+use promql::extension_plan::{FusedSeries, SeriesDivide};
 use table::metadata::TableType;
 use table::table::adapter::DfTableProviderAdapter;
 
-use crate::dist_plan::RemoteDynFilterProducerId;
 use crate::dist_plan::analyzer::utils::{
-    PatchOptimizerContext, PlanTreeExpressionSimplifier, aliased_columns_for,
-    rewrite_merge_sort_exprs,
+    PlanTreeExpressionSimplifier, aliased_columns_for, rewrite_merge_sort_exprs,
 };
-use crate::dist_plan::commutativity::{
-    Categorizer, Commutativity, partial_commutative_transformer,
-};
-use crate::dist_plan::merge_scan::MergeScanLogicalPlan;
+use crate::dist_plan::commutativity::{Categorizer, Commutativity, paired_isolated_candidate};
 use crate::dist_plan::merge_sort::MergeSortLogicalPlan;
+use crate::dist_plan::{MergeScanLogicalPlan, RemoteDynFilterProducerId};
 use crate::metrics::PUSH_DOWN_FALLBACK_ERRORS_TOTAL;
 use crate::optimizer::expr_depth;
 use crate::optimizer::infer_aggregate_input_bounds::InferAggregateInputBoundsRule;
 use crate::options::ScheduledTimeExtension;
-use crate::plan::ExtractExpr;
+use crate::promql::planner::native::regional_binary_pair;
 use crate::query_engine::DefaultSerializer;
 
 #[cfg(test)]
@@ -108,8 +104,10 @@ impl ExtensionOptions for DistPlannerOptions {
     }
 }
 
-#[derive(Debug)]
-pub struct DistPlannerAnalyzer;
+/// Rewrites a logical plan into a distributed plan: the part above a merge scan runs on the
+/// frontend, and every `MergeScan` carries the sub-plan that runs in a region.
+#[derive(Debug, Default)]
+pub struct DistPlannerAnalyzer {}
 
 impl AnalyzerRule for DistPlannerAnalyzer {
     fn name(&self) -> &str {
@@ -148,17 +146,22 @@ impl AnalyzerRule for DistPlannerAnalyzer {
             .get::<ScheduledTimeExtension>()
             .and_then(|ext| ext.scheduled_time);
 
-        let optimizer_context = PatchOptimizerContext {
-            inner: datafusion_optimizer::OptimizerContext::new(),
-            config: config.clone(),
-            scheduled_time,
+        // The session `ConfigOptions` must reach UDFs that `SimplifyExpressions` evaluates early,
+        // such as `database()`.
+        let optimizer_context = || {
+            let context =
+                datafusion_optimizer::OptimizerContext::new_with_config_options(config.clone());
+            match scheduled_time {
+                Some(time) => context.with_query_execution_start_time(time),
+                None => context,
+            }
         };
 
         let plan = plan
-            .rewrite_with_subqueries(&mut PlanTreeExpressionSimplifier::new(optimizer_context))?
+            .rewrite_with_subqueries(&mut PlanTreeExpressionSimplifier::new(optimizer_context()))?
             .data;
         expr_depth::validate_plan(&plan)?;
-        let fallback_plan = plan.clone();
+        let fallback_plan = allow_fallback.then(|| plan.clone());
 
         // Run a filter-focused optimizer subset before MergeScan wraps remote
         // inputs. MergeScan intentionally hides its remote_input from later
@@ -166,42 +169,33 @@ impl AnalyzerRule for DistPlannerAnalyzer {
         // DataFusion's PushDownFilter to put side-local predicates into scans.
         // Keep this narrow: rules like PushDownLimit, OptimizeProjections, and
         // DISTINCT rewrites can change global distributed-planning boundaries.
-        let optimizer_context = PatchOptimizerContext {
-            inner: datafusion_optimizer::OptimizerContext::new(),
-            config: config.clone(),
-            scheduled_time,
-        };
-        let plan = match pre_merge_scan_optimizer().optimize(plan, &optimizer_context, |_, _| {}) {
+        let plan = match pre_merge_scan_optimizer().optimize(plan, &optimizer_context(), |_, _| {})
+        {
             Ok(plan) => plan,
             Err(err) => {
-                if allow_fallback {
-                    common_telemetry::warn!(err; "Failed to pre-optimize plan, using fallback plan rewriter for plan: {fallback_plan}");
-                    PUSH_DOWN_FALLBACK_ERRORS_TOTAL.inc();
-                    return self.use_fallback(fallback_plan);
-                } else {
+                let Some(fallback_plan) = fallback_plan else {
                     return Err(err);
-                }
+                };
+                common_telemetry::warn!(err; "Failed to pre-optimize plan, using fallback plan rewriter for plan: {fallback_plan}");
+                PUSH_DOWN_FALLBACK_ERRORS_TOTAL.inc();
+                return self.use_fallback(fallback_plan);
             }
         };
         let plan = plan
             .transform_down_with_subqueries(&unwrap_dictionary_literals)?
             .data;
 
-        let result = match self.try_push_down(plan.clone()) {
-            Ok(plan) => plan,
-            Err(err) => {
-                if allow_fallback {
-                    common_telemetry::warn!(err; "Failed to push down plan, using fallback plan rewriter for plan: {plan}");
-                    // if push down failed, use fallback plan rewriter
-                    PUSH_DOWN_FALLBACK_ERRORS_TOTAL.inc();
-                    self.use_fallback(fallback_plan)?
-                } else {
-                    return Err(err);
-                }
-            }
+        let Some(fallback_plan) = fallback_plan else {
+            return self.try_push_down(plan);
         };
-
-        Ok(result)
+        match self.try_push_down(plan.clone()) {
+            Ok(plan) => Ok(plan),
+            Err(err) => {
+                common_telemetry::warn!(err; "Failed to push down plan, using fallback plan rewriter for plan: {plan}");
+                PUSH_DOWN_FALLBACK_ERRORS_TOTAL.inc();
+                self.use_fallback(fallback_plan)
+            }
+        }
     }
 }
 
@@ -268,16 +262,18 @@ impl DistPlannerAnalyzer {
         // nested scalar subqueries left in place by DataFusion 55's
         // `enable_physical_uncorrelated_scalar_subquery`) are visited at every
         // depth and their table scans get wrapped in `MergeScan`.
-        let plan = plan.transform_with_subqueries(&Self::inspect_plan_with_subquery)?;
-        let mut rewriter = PlanRewriter::new(&plan.data);
-        let result = plan.data.rewrite(&mut rewriter)?.data;
+        let plan =
+            plan.transform_with_subqueries(&|plan| Self::inspect_plan_with_subquery(plan))?;
+        let plan = rewrite_hybrid_binary_operands(plan.data)?;
+        let mut rewriter = PlanRewriter::new(&plan);
+        let result = plan.rewrite(&mut rewriter)?.data;
         Self::assign_merge_scan_remote_dyn_filter_producer_ids(result)
     }
 
     /// Use fallback plan rewriter to rewrite the plan and only push down table scan nodes
     fn use_fallback(&self, plan: LogicalPlan) -> DfResult<LogicalPlan> {
         let mut rewriter = fallback::FallbackPlanRewriter;
-        let result = plan.rewrite(&mut rewriter)?.data;
+        let result = plan.rewrite_with_subqueries(&mut rewriter)?.data;
         Self::assign_merge_scan_remote_dyn_filter_producer_ids(result)
     }
 
@@ -289,9 +285,9 @@ impl DistPlannerAnalyzer {
         }
 
         let exprs = plan
-            .expressions_consider_join()
+            .expressions()
             .into_iter()
-            .map(|e| e.transform(&Self::transform_subquery).map(|x| x.data))
+            .map(|e| e.transform(Self::transform_subquery).map(|x| x.data))
             .collect::<DfResult<Vec<_>>>()?;
 
         // Some plans that are special treated (should not call `with_new_exprs` on them)
@@ -336,7 +332,7 @@ impl DistPlannerAnalyzer {
             let project_exprs = output_schema
                 .fields()
                 .iter()
-                .map(|f| col_fn(f.name()))
+                .map(|f| ident(f.name()))
                 .collect::<Vec<_>>();
             rewrote_subquery = LogicalPlanBuilder::from(rewrote_subquery)
                 .project(project_exprs)?
@@ -412,8 +408,7 @@ enum RewriterStatus {
 
 #[derive(Debug, Default)]
 struct PlanRewriter {
-    /// Whether the whole plan this rewriter walks can be encoded to Substrait.
-    /// Used by [`PlanRewriter::should_expand`] to skip the per-node encoding check.
+    /// Whether the whole plan encodes, allowing per-node checks to be skipped.
     whole_plan_encodable: bool,
     /// Current level in the tree
     level: usize,
@@ -470,14 +465,67 @@ struct PlanRewriter {
     new_child_plan: Option<LogicalPlan>,
 }
 
+fn native_operand_wrapper_child(plan: &LogicalPlan) -> Option<&LogicalPlan> {
+    match plan {
+        LogicalPlan::SubqueryAlias(alias) => Some(alias.input.as_ref()),
+        LogicalPlan::Projection(projection) => Some(projection.input.as_ref()),
+        LogicalPlan::Filter(filter) => Some(filter.input.as_ref()),
+        LogicalPlan::Window(window) => Some(window.input.as_ref()),
+        _ => None,
+    }
+}
+
+fn native_operand_fused(plan: &LogicalPlan) -> Option<&LogicalPlan> {
+    let mut node = plan;
+    while let Some(child) = native_operand_wrapper_child(node) {
+        node = child;
+    }
+    (is_fused_series_plan(node) && matches!(node.inputs().as_slice(), [LogicalPlan::TableScan(_)]))
+        .then_some(node)
+}
+
+fn is_native_operand_subtree(plan: &LogicalPlan) -> bool {
+    native_operand_fused(plan).is_some()
+}
+
+fn rewrite_hybrid_binary_operands(plan: LogicalPlan) -> DfResult<LogicalPlan> {
+    plan.transform_up(|plan| {
+        let LogicalPlan::Join(join) = &plan else {
+            return Ok(Transformed::no(plan));
+        };
+        if !is_native_operand_subtree(&join.left) || !is_native_operand_subtree(&join.right) {
+            return Ok(Transformed::no(plan));
+        }
+        fn rewrite_side(side: &LogicalPlan) -> DfResult<LogicalPlan> {
+            if let Some(child) = native_operand_wrapper_child(side) {
+                let rewritten_child = rewrite_side(child)?;
+                return side
+                    .clone()
+                    .with_new_exprs(side.expressions(), vec![rewritten_child]);
+            }
+            let mut rw = PlanRewriter::new(side);
+            Ok(side.clone().rewrite(&mut rw)?.data)
+        }
+        let left = rewrite_side(&join.left)?;
+        let right = rewrite_side(&join.right)?;
+        let mut rebuilt = LogicalPlan::Join(join.clone());
+        rebuilt = rebuilt.with_new_exprs(rebuilt.expressions(), vec![left, right])?;
+        Ok(Transformed::yes(rebuilt))
+    })
+    .map(|transformed| transformed.data)
+}
+
+fn is_fused_series_plan(plan: &LogicalPlan) -> bool {
+    matches!(plan, LogicalPlan::Extension(extension) if extension.node.as_any().is::<FusedSeries>())
+}
+
 impl PlanRewriter {
     /// `plan` must be the root of the tree that is about to be rewritten, otherwise
     /// [`PlanRewriter::should_expand`] may skip a check it has to perform.
     fn new(plan: &LogicalPlan) -> Self {
+        let whole_plan_encodable = DefaultSerializer::encoder().check_encodable(plan).is_ok();
         Self {
-            whole_plan_encodable: DFLogicalSubstraitConvertor
-                .encode(plan, DefaultSerializer)
-                .is_ok(),
+            whole_plan_encodable,
             ..Default::default()
         }
     }
@@ -489,6 +537,35 @@ impl PlanRewriter {
             .rev()
             .find(|(_, level)| *level == self.level - 1)
             .map(|(node, _)| node)
+    }
+
+    /// Whether `plan` is an isolated candidate directly paired with its global ranking in the
+    /// ancestor path.
+    fn paired_candidate_parent(&self, plan: &LogicalPlan) -> bool {
+        if !is_fused_series_plan(plan) {
+            return false;
+        }
+        let Some(level) = self.level.checked_sub(2) else {
+            return false;
+        };
+        let Some((parent, _)) = self
+            .stack
+            .iter()
+            .rev()
+            .find(|(_, ancestor_level)| *ancestor_level == level)
+        else {
+            return false;
+        };
+        paired_isolated_candidate(plan, parent)
+    }
+
+    /// The commutativity of `plan` at this analyzer boundary, including the structural proof of an
+    /// isolated candidate paired with its global ranking.
+    fn plan_commutativity(&self, plan: &LogicalPlan) -> DfResult<Commutativity> {
+        if self.paired_candidate_parent(plan) {
+            return Ok(Commutativity::Commutative);
+        }
+        Categorizer::check_plan(plan, self.partition_cols.clone())
     }
 
     /// Return true if should stop and expand. The input plan is the parent node of current node
@@ -505,12 +582,11 @@ impl PlanRewriter {
         // Substrait encoding recurses from the root to the leaves, so a root that encodes
         // proves that every node below it encodes as well. `plan` here always comes from
         // `self.stack`, which holds untouched sub-trees of that root, so one check on the
-        // root covers the whole descent. Each check builds a fresh `SessionState`, which
-        // is the dominant cost on deep PromQL plans.
+        // root covers the whole descent.
         // When the root does not encode, the plan holds at least one node that has to stay
         // on the frontend and only the per-node check locates it.
         if !self.whole_plan_encodable
-            && let Err(e) = DFLogicalSubstraitConvertor.encode(plan, DefaultSerializer)
+            && let Err(e) = DefaultSerializer::encoder().check_encodable(plan)
         {
             debug!(
                 "PlanRewriter: plan cannot be converted to substrait with error={e:?}, expanding now: {plan}"
@@ -525,7 +601,17 @@ impl PlanRewriter {
         }
 
         if self.expand_on_next_part_cond_trans_commutative {
-            let comm = Categorizer::check_plan(plan, self.partition_cols.clone())?;
+            // Distinct::All has no explicit key expressions. A non-identity projection
+            // can collapse different input rows before the global DISTINCT sees them.
+            if let LogicalPlan::Projection(projection) = plan
+                && let Some(LogicalPlan::Distinct(Distinct::All(_))) = self.stage.last()
+                && !is_projection_unnecessary(&projection.input, &projection.expr)?
+            {
+                self.expand_on_next_part_cond_trans_commutative = false;
+                return Ok(true);
+            }
+
+            let comm = self.plan_commutativity(plan)?;
             match comm {
                 Commutativity::PartialCommutative => {
                     // a small difference is that for partial commutative, we still need to
@@ -550,7 +636,7 @@ impl PlanRewriter {
             }
         }
 
-        match Categorizer::check_plan(plan, self.partition_cols.clone())? {
+        match self.plan_commutativity(plan)? {
             Commutativity::Commutative => {
                 // PATCH: we should reconsider SORT's commutativity instead of doing this trick.
                 // explain: for a fully commutative SeriesDivide, its child Sort plan only serves it. I.e., that
@@ -570,12 +656,10 @@ impl PlanRewriter {
                 }
             }
             Commutativity::PartialCommutative => {
-                if let Some(plan) = partial_commutative_transformer(plan) {
-                    // notice this plan is parent of current node, so `self.level - 1` when updating column requirements
-                    self.update_column_requirements(&plan, self.level - 1);
-                    self.expand_on_next_part_cond_trans_commutative = true;
-                    self.stage.push(plan)
-                }
+                // notice this plan is parent of current node, so `self.level - 1` when updating column requirements
+                self.update_column_requirements(plan, self.level - 1);
+                self.expand_on_next_part_cond_trans_commutative = true;
+                self.stage.push(plan.clone())
             }
             Commutativity::ConditionalCommutative(transformer) => {
                 if let Some(transformer) = transformer
@@ -588,34 +672,32 @@ impl PlanRewriter {
                 }
             }
             Commutativity::TransformedCommutative { transformer } => {
-                if let Some(transformer) = transformer {
-                    let transformer_actions = transformer(plan)?;
-                    debug!(
-                        "PlanRewriter: transformed plan: {}\n from {plan}",
-                        transformer_actions
-                            .extra_parent_plans
-                            .iter()
-                            .enumerate()
-                            .map(|(i, p)| format!(
-                                "Extra {i}-th parent plan from parent to child = {}",
-                                p.display()
-                            ))
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    );
-                    if let Some(new_child_plan) = &transformer_actions.new_child_plan {
-                        debug!("PlanRewriter: new child plan: {}", new_child_plan);
-                    }
-                    if let Some(last_stage) = transformer_actions.extra_parent_plans.last() {
-                        // update the column requirements from the last stage
-                        // notice current plan's parent plan is where we need to apply the column requirements
-                        self.update_column_requirements(last_stage, self.level - 1);
-                    }
-                    self.stage
-                        .extend(transformer_actions.extra_parent_plans.into_iter().rev());
-                    self.expand_on_next_call = true;
-                    self.new_child_plan = transformer_actions.new_child_plan;
+                let transformer_actions = transformer(plan)?;
+                debug!(
+                    "PlanRewriter: transformed plan: {}\n from {plan}",
+                    transformer_actions
+                        .extra_parent_plans
+                        .iter()
+                        .enumerate()
+                        .map(|(i, p)| format!(
+                            "Extra {i}-th parent plan from parent to child = {}",
+                            p.display()
+                        ))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                );
+                if let Some(new_child_plan) = &transformer_actions.new_child_plan {
+                    debug!("PlanRewriter: new child plan: {}", new_child_plan);
                 }
+                if let Some(last_stage) = transformer_actions.extra_parent_plans.last() {
+                    // update the column requirements from the last stage
+                    // notice current plan's parent plan is where we need to apply the column requirements
+                    self.update_column_requirements(last_stage, self.level - 1);
+                }
+                self.stage
+                    .extend(transformer_actions.extra_parent_plans.into_iter().rev());
+                self.expand_on_next_call = true;
+                self.new_child_plan = transformer_actions.new_child_plan;
             }
             Commutativity::NonCommutative
             | Commutativity::Unimplemented
@@ -663,6 +745,32 @@ impl PlanRewriter {
 
     fn maybe_set_partitions(&mut self, plan: &LogicalPlan) -> DfResult<()> {
         if let Some(part_cols) = &mut self.partition_cols {
+            // An admitted regional pair has two inputs, so the unary alias tracer below cannot
+            // walk it. Only partition keys its match determines and its result keeps survive in
+            // its output schema; other partition keys keep no claim here.
+            if let LogicalPlan::Extension(extension) = plan
+                && let Some(fused) = extension.node.as_any().downcast_ref::<FusedSeries>()
+                && let Some(pair) = regional_binary_pair(fused)
+            {
+                for (key, alias_set) in part_cols.iter_mut() {
+                    *alias_set = if pair.preserves(key) {
+                        plan.schema()
+                            .columns()
+                            .into_iter()
+                            .filter(|column| column.name() == key.as_str())
+                            .collect::<BTreeSet<_>>()
+                    } else {
+                        BTreeSet::new()
+                    };
+                }
+                debug!(
+                    "PlanRewriter: maybe_set_partitions: updated partition columns for admitted regional pair: {:?} at plan: {}",
+                    part_cols,
+                    plan.display()
+                );
+                return Ok(());
+            }
+
             // update partition alias
             let child = plan.inputs().first().cloned().ok_or_else(|| {
                 datafusion_common::DataFusionError::Internal(format!(
@@ -695,7 +803,7 @@ impl PlanRewriter {
                 .downcast_ref::<DfTableProviderAdapter>()
         {
             let table = provider.table();
-            if table.table_type() == TableType::Base {
+            if table.table_type() == TableType::Base && !table.requires_frontend_scan() {
                 let info = table.table_info();
                 let partition_key_indices = info.meta.partition_key_indices.clone();
                 let schema = info.meta.schema.clone();
@@ -767,17 +875,23 @@ impl PlanRewriter {
             // if there is a new child plan, use it as the new root
             on_node = new_child_plan;
         }
+        // Requirements are carried into the region with the plan that will satisfy them; they are
+        // never dropped. When nothing requires a column of this subtree the enforced rewrite is a
+        // no-op, so the shape of the subtree - how many inputs a node has included - only matters
+        // once a requirement actually has to travel through it.
         let mut rewriter = EnforceDistRequirementRewriter::new(
             std::mem::take(&mut self.column_requirements),
             self.level,
         );
-        debug!(
-            "PlanRewriter: enforce column requirements for node: {on_node} with rewriter: {rewriter:?}"
-        );
-        on_node = on_node.rewrite(&mut rewriter)?.data;
-        debug!(
-            "PlanRewriter: after enforced column requirements with rewriter: {rewriter:?} for node:\n{on_node}"
-        );
+        if rewriter.has_applicable_requirements() {
+            debug!(
+                "PlanRewriter: enforce column requirements for node: {on_node} with rewriter: {rewriter:?}"
+            );
+            on_node = on_node.rewrite(&mut rewriter)?.data;
+            debug!(
+                "PlanRewriter: after enforced column requirements with rewriter: {rewriter:?} for node:\n{on_node}"
+            );
+        }
 
         debug!(
             "PlanRewriter: expand on node: {on_node} with partition col alias mapping: {:?}",
@@ -798,10 +912,27 @@ impl PlanRewriter {
             } else {
                 new_stage
             };
-            node = new_stage
-                .with_new_exprs(new_stage.expressions_consider_join(), vec![node.clone()])?;
+            node = new_stage.with_new_exprs(new_stage.expressions(), vec![node.clone()])?;
         }
         self.set_expanded();
+
+        // Extra columns introduced for distributed operations may need to be removed. A complete
+        // frame that already has the required schema must not go through column projection: its
+        // declaration is schema metadata. Ordinary SQL keeps its existing identity projection.
+        let has_frame_metadata = |schema: &DFSchema| {
+            schema
+                .metadata()
+                .keys()
+                .any(|key| key.starts_with("greptime.series."))
+        };
+        if node.schema() == &schema && has_frame_metadata(schema.as_ref()) {
+            return Ok(node);
+        }
+        if has_frame_metadata(schema.as_ref()) || has_frame_metadata(node.schema().as_ref()) {
+            return Err(datafusion_common::DataFusionError::Plan(
+                "distributed schema recovery cannot project a series frame".into(),
+            ));
+        }
 
         // recover the schema, this make sure after expand the schema is the same as old node
         // because after expand the raw top node might have extra columns i.e. sorting columns for `Sort` node
@@ -822,6 +953,13 @@ impl PlanRewriter {
 /// - Enforce column requirements for `LogicalPlan::Projection` nodes. Makes sure the
 ///   required columns are available in the sub plan.
 ///
+/// The rewrite is requirement-driven. A requirement names columns of the plan that made it, so
+/// enforcing it means following the lineage from that plan down to the node that has to publish the
+/// column. Nothing else is rewritten: a subtree no requirement reaches is left exactly as it is,
+/// however many inputs its nodes have. Lineage is recorded per visited node rather than per depth,
+/// because two nodes at one depth are two branches and one branch must never stand in for another's
+/// origin. A requirement that would have to travel through a branch point has an ambiguous lineage,
+/// and this rewriter refuses then instead of picking a branch.
 #[derive(Debug)]
 struct EnforceDistRequirementRewriter {
     /// only enforce column requirements after the expanding node in question,
@@ -839,7 +977,23 @@ struct EnforceDistRequirementRewriter {
     /// when on `Projection` node, we don't need to apply the column requirements of `Aggregate` node
     /// because the `Projection` node is not in the scope of the `Aggregate` node
     cur_level: usize,
-    plan_per_level: BTreeMap<usize, LogicalPlan>,
+    /// Every node visited so far, in visit order, so a requirement can find the plan that made it
+    /// and the plans below it without one depth standing in for another branch.
+    visited: Vec<VisitedNode>,
+    /// Indices into [`Self::visited`] of the nodes from the rewritten node down to the node being
+    /// visited, top down.
+    path: Vec<usize>,
+}
+
+/// One node [`EnforceDistRequirementRewriter`] has visited.
+#[derive(Debug)]
+struct VisitedNode {
+    /// Depth of the node, in the same coordinates as the levels of `column_requirements`.
+    depth: usize,
+    /// The node one level up on the path this node was visited on, `None` for the rewritten root.
+    parent: Option<usize>,
+    /// The node as it now stands, including whatever enforcement already happened below it.
+    plan: LogicalPlan,
 }
 
 impl EnforceDistRequirementRewriter {
@@ -851,8 +1005,62 @@ impl EnforceDistRequirementRewriter {
         Self {
             column_requirements,
             cur_level,
-            plan_per_level: BTreeMap::new(),
+            visited: Vec::new(),
+            path: Vec::new(),
         }
+    }
+
+    /// Whether a requirement reaches this rewrite at all.
+    ///
+    /// A requirement made above the rewritten node is not in this rewrite's scope, and a node
+    /// nothing requires a column of is left as it is, whatever its shape.
+    fn has_applicable_requirements(&self) -> bool {
+        self.column_requirements
+            .iter()
+            .any(|(_, level)| *level >= self.cur_level)
+    }
+
+    /// The plan that made the requirement registered at `level`, when it is reachable from `node`.
+    ///
+    /// Reachable means on the path from the rewritten node down to `node`, `node` included, or
+    /// inside `node`'s own subtree. A plan on a sibling branch is not reachable, and a requirement
+    /// it made says nothing about `node`. Two reachable plans at `level` below `node` are two
+    /// branches the column could come from, which is exactly the ambiguity this refuses to resolve.
+    fn original_plan_at(&self, node: usize, level: usize) -> DfResult<Option<&LogicalPlan>> {
+        let mut ancestor = Some(node);
+        while let Some(candidate) = ancestor {
+            if self.visited[candidate].depth == level {
+                return Ok(Some(&self.visited[candidate].plan));
+            }
+            ancestor = self.visited[candidate].parent;
+        }
+
+        let mut found = None;
+        for (id, visited) in self.visited.iter().enumerate() {
+            if visited.depth != level || !self.is_descendant_of(id, node) {
+                continue;
+            }
+            if found.is_some() {
+                return Err(datafusion_common::DataFusionError::Internal(format!(
+                    "EnforceDistRequirementRewriter: column requirement at level {level} has more than one candidate plan below, so which branch it refers to is ambiguous: {}",
+                    self.visited[node].plan,
+                )));
+            }
+            found = Some(id);
+        }
+        Ok(found.map(|id| &self.visited[id].plan))
+    }
+
+    /// Whether the node at `node` was visited inside the subtree of the node at `ancestor`.
+    fn is_descendant_of(&self, node: usize, ancestor: usize) -> bool {
+        let mut current = node;
+        while let Some(parent) = self.visited[current].parent {
+            if parent == ancestor {
+                return true;
+            }
+            current = parent;
+        }
+        false
     }
 
     /// Return a mapping from (original column, level) to aliased columns in current node of all
@@ -860,6 +1068,7 @@ impl EnforceDistRequirementRewriter {
     /// i.e. only column requirements with level >= `cur_level` will be considered
     fn get_current_applicable_column_requirements(
         &self,
+        node_id: usize,
         node: &LogicalPlan,
     ) -> DfResult<BTreeMap<(Column, usize), BTreeSet<Column>>> {
         let col_req_per_level = self
@@ -875,7 +1084,7 @@ impl EnforceDistRequirementRewriter {
             return Ok(Default::default());
         };
         for (col_req, level) in col_req_per_level {
-            if let Some(original) = self.plan_per_level.get(level) {
+            if let Some(original) = self.original_plan_at(node_id, *level)? {
                 // query for alias in current plan
                 let aliased_cols =
                     aliased_columns_for(&col_req.iter().cloned().collect(), node, Some(original))?;
@@ -914,30 +1123,20 @@ impl EnforceDistRequirementRewriter {
     }
 }
 
-impl TreeNodeRewriter for EnforceDistRequirementRewriter {
-    type Node = LogicalPlan;
-
-    fn f_down(&mut self, node: Self::Node) -> DfResult<Transformed<Self::Node>> {
-        // check that node doesn't have multiple children, i.e. join/subquery
-        if node.inputs().len() > 1 {
-            return Err(datafusion_common::DataFusionError::Internal(
-                "EnforceDistRequirementRewriter: node with multiple inputs is not supported"
-                    .to_string(),
-            ));
-        }
-        self.plan_per_level.insert(self.cur_level, node.clone());
-        self.cur_level += 1;
-        Ok(Transformed::no(node))
-    }
-
-    fn f_up(&mut self, node: Self::Node) -> DfResult<Transformed<Self::Node>> {
-        self.cur_level -= 1;
-        // first get all applicable column requirements
-
+impl EnforceDistRequirementRewriter {
+    /// Add the columns `node` requires to the projection `node`, if it has to publish any.
+    ///
+    /// Only a projection is repaired here: it is the one node whose output can grow without
+    /// changing what it computes, which is what lets the node above it keep a column it asked for.
+    fn enforce_column_requirements(
+        &mut self,
+        node_id: usize,
+        node: LogicalPlan,
+    ) -> DfResult<Transformed<LogicalPlan>> {
         // make sure all projection applicable scope has the required columns
         if let LogicalPlan::Projection(ref projection) = node {
             let mut applicable_column_requirements =
-                self.get_current_applicable_column_requirements(&node)?;
+                self.get_current_applicable_column_requirements(node_id, &node)?;
 
             debug!(
                 "EnforceDistRequirementRewriter: applicable column requirements at level {} = {:?} for node {}",
@@ -977,12 +1176,43 @@ impl TreeNodeRewriter for EnforceDistRequirementRewriter {
             );
 
             // update plan for later use
-            self.plan_per_level.insert(self.cur_level, new_node.clone());
+            self.visited[node_id].plan = new_node.clone();
 
             // still need to continue for next projection if applicable
             return Ok(Transformed::yes(new_node));
         }
         Ok(Transformed::no(node))
+    }
+}
+
+impl TreeNodeRewriter for EnforceDistRequirementRewriter {
+    type Node = LogicalPlan;
+
+    fn f_down(&mut self, node: Self::Node) -> DfResult<Transformed<Self::Node>> {
+        let id = self.visited.len();
+        self.visited.push(VisitedNode {
+            depth: self.cur_level,
+            parent: self.path.last().copied(),
+            plan: node.clone(),
+        });
+        self.path.push(id);
+        self.cur_level += 1;
+        Ok(Transformed::no(node))
+    }
+
+    fn f_up(&mut self, node: Self::Node) -> DfResult<Transformed<Self::Node>> {
+        self.cur_level -= 1;
+        let node_id = *self.path.last().ok_or_else(|| {
+            datafusion_common::DataFusionError::Internal(
+                "EnforceDistRequirementRewriter: f_up without a matching f_down".to_string(),
+            )
+        })?;
+        // The children may have been rewritten below this node.
+        self.visited[node_id].plan = node.clone();
+
+        let transformed = self.enforce_column_requirements(node_id, node)?;
+        self.path.pop();
+        Ok(transformed)
     }
 }
 
@@ -1010,8 +1240,7 @@ impl TreeNodeRewriter for PlanRewriter {
             return Ok(Transformed::no(node));
         }
 
-        // only expand when the leaf is table scan
-        if node.inputs().is_empty() && !matches!(node, LogicalPlan::TableScan(_)) {
+        if node.inputs().is_empty() && !is_distributable_scan(&node) {
             self.set_expanded();
             self.pop_stack();
             return Ok(Transformed::no(node));
@@ -1058,4 +1287,8 @@ impl TreeNodeRewriter for PlanRewriter {
         self.pop_stack();
         Ok(Transformed::no(node))
     }
+}
+
+fn is_distributable_scan(plan: &LogicalPlan) -> bool {
+    matches!(plan, LogicalPlan::TableScan(scan) if !crate::plan::is_bound_table_scan(scan))
 }

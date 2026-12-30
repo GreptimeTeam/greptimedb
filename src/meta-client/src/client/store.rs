@@ -23,7 +23,7 @@ use api::v1::meta::{
 };
 use common_grpc::channel_manager::ChannelManager;
 use common_telemetry::tracing_context::TracingContext;
-use snafu::{OptionExt, ResultExt, ensure};
+use snafu::{ResultExt, ensure};
 use tokio::sync::RwLock;
 use tonic::transport::Channel;
 
@@ -146,15 +146,17 @@ impl Inner {
     }
 
     async fn range(&self, mut req: RangeRequest) -> Result<RangeResponse> {
-        let mut client = self.random_client()?;
         req.set_header(
             self.id,
             self.role,
             TracingContext::from_current_span().to_w3c(),
         );
-        let res = client.range(req).await.map_err(error::Error::from)?;
-
-        Ok(res.into_inner())
+        lb::read_from_any(&self.channel_manager, &self.peers, |channel| {
+            let mut client = self.make_client(channel);
+            let req = req.clone();
+            async move { client.range(req).await }
+        })
+        .await
     }
 
     async fn put(&self, mut req: PutRequest) -> Result<PutResponse> {
@@ -172,16 +174,17 @@ impl Inner {
     }
 
     async fn batch_get(&self, mut req: BatchGetRequest) -> Result<BatchGetResponse> {
-        let mut client = self.random_client()?;
         req.set_header(
             self.id,
             self.role,
             TracingContext::from_current_span().to_w3c(),
         );
-
-        let res = client.batch_get(req).await.map_err(error::Error::from)?;
-
-        Ok(res.into_inner())
+        lb::read_from_any(&self.channel_manager, &self.peers, |channel| {
+            let mut client = self.make_client(channel);
+            let req = req.clone();
+            async move { client.batch_get(req).await }
+        })
+        .await
     }
 
     async fn batch_put(&self, mut req: BatchPutRequest) -> Result<BatchPutResponse> {
@@ -247,14 +250,12 @@ impl Inner {
     }
 
     fn random_client(&self) -> Result<StoreClient<Channel>> {
-        let len = self.peers.len();
-        let peer = lb::random_get(len, |i| Some(&self.peers[i])).context(
-            error::IllegalGrpcClientStateSnafu {
-                err_msg: "Empty peers, store client may not start yet",
-            },
-        )?;
-
-        self.make_client(peer)
+        let peer = &self.peers[lb::random_peer(&self.peers)?];
+        let channel = self
+            .channel_manager
+            .get(peer)
+            .context(error::CreateChannelSnafu)?;
+        Ok(self.make_client(channel))
     }
 
     fn ensure_writable(&self) -> Result<()> {
@@ -268,16 +269,8 @@ impl Inner {
         Ok(())
     }
 
-    fn make_client(&self, addr: impl AsRef<str>) -> Result<StoreClient<Channel>> {
-        let channel = self
-            .channel_manager
-            .get(addr)
-            .context(error::CreateChannelSnafu)?;
-
-        Ok(common_grpc::configure_tonic_client!(
-            StoreClient::new(channel),
-            self.channel_manager,
-        ))
+    fn make_client(&self, channel: Channel) -> StoreClient<Channel> {
+        common_grpc::configure_tonic_client!(StoreClient::new(channel), self.channel_manager)
     }
 
     #[inline]
@@ -288,7 +281,80 @@ impl Inner {
 
 #[cfg(test)]
 mod test {
+    use std::sync::Mutex;
+
+    use api::v1::meta::store_server::StoreServer;
+    use tokio::net::TcpListener;
+    use tokio_stream::wrappers::TcpListenerStream;
+    use tonic::codec::CompressionEncoding;
+    use tonic::service::interceptor::InterceptedService;
+    use tonic::{Request, Status};
+
     use super::*;
+
+    #[tokio::test]
+    async fn test_read_failover() {
+        let mock = meta_srv::mocks::mock_with_memstore().await;
+        for peer_count in [1, 2] {
+            let attempts = Arc::new(Mutex::new(Vec::new()));
+            let mut peers = Vec::new();
+            for _ in 0..peer_count {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                peers.push(listener.local_addr().unwrap().to_string());
+                let service = StoreServer::from_arc(mock.metasrv.clone())
+                    .accept_compressed(CompressionEncoding::Zstd);
+                let attempts = attempts.clone();
+                let service = InterceptedService::new(service, move |req: Request<()>| {
+                    let connection = (req.local_addr().unwrap(), req.remote_addr().unwrap());
+                    let mut attempts = attempts.lock().unwrap();
+                    attempts.push(connection);
+                    // A VIP can keep forwarding every stream on the first connection
+                    // to an unavailable backend, even while HTTP/2 stays healthy.
+                    if connection == attempts[0]
+                        || (peer_count > 1 && connection.0 == attempts[0].0)
+                    {
+                        return Err(Status::unavailable("backend offline"));
+                    }
+                    Ok(req)
+                });
+                tokio::spawn(async move {
+                    tonic::transport::Server::builder()
+                        .add_service(service)
+                        .serve_with_incoming(TcpListenerStream::new(listener))
+                        .await
+                        .unwrap();
+                });
+            }
+
+            let mut client = Client::new(0, Role::Frontend, ChannelManager::default());
+            client.start(&peers).await.unwrap();
+            if peer_count == 1 {
+                client
+                    .range(RangeRequest {
+                        key: b"key".to_vec(),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+            }
+            client
+                .batch_get(BatchGetRequest {
+                    keys: vec![b"key".to_vec()],
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let attempts = attempts.lock().unwrap();
+            if peer_count == 1 {
+                assert_eq!(3, attempts.len());
+                assert_ne!(attempts[0].1, attempts[1].1);
+                assert_eq!(attempts[1], attempts[2]);
+            } else {
+                assert_eq!(2, attempts.len());
+                assert_ne!(attempts[0].0, attempts[1].0);
+            }
+        }
+    }
 
     #[tokio::test]
     async fn test_already_start() {

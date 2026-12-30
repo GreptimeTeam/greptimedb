@@ -17,9 +17,9 @@ use std::time::Instant;
 
 use common_base::readable_size::ReadableSize;
 use common_telemetry::{debug, error, info};
-use futures::future::try_join_all;
+use futures::future::join_all;
 use object_store::manager::ObjectStoreManagerRef;
-use snafu::{ResultExt, ensure};
+use snafu::{IntoError, ensure};
 use store_api::metadata::RegionMetadataRef;
 use store_api::region_request::PathType;
 use store_api::storage::{FileId, IndexVersion, RegionId};
@@ -32,6 +32,7 @@ use crate::manifest::manager::{RegionManifestManager, RegionManifestOptions};
 use crate::region::opener::get_object_store;
 use crate::region::options::RegionOptions;
 use crate::sst::file::{RegionFileId, RegionIndexId};
+use crate::sst::file_metadata::FileMetadataInternerRef;
 use crate::sst::location;
 
 /// A loader for loading metadata from a region dir.
@@ -39,14 +40,23 @@ use crate::sst::location;
 pub struct RegionMetadataLoader {
     config: Arc<MitoConfig>,
     object_store_manager: ObjectStoreManagerRef,
+    lease_enabled: bool,
+    file_metadata_interner: FileMetadataInternerRef,
 }
 
 impl RegionMetadataLoader {
     /// Creates a new `RegionMetadataLoader`.
-    pub fn new(config: Arc<MitoConfig>, object_store_manager: ObjectStoreManagerRef) -> Self {
+    pub fn new(
+        config: Arc<MitoConfig>,
+        object_store_manager: ObjectStoreManagerRef,
+        lease_enabled: bool,
+        file_metadata_interner: FileMetadataInternerRef,
+    ) -> Self {
         Self {
             config,
             object_store_manager,
+            lease_enabled,
+            file_metadata_interner,
         }
     }
 
@@ -56,9 +66,7 @@ impl RegionMetadataLoader {
         region_dir: &str,
         region_options: &RegionOptions,
     ) -> Result<Option<RegionMetadataRef>> {
-        let manifest = self
-            .load_manifest(region_dir, &region_options.storage)
-            .await?;
+        let manifest = self.load_manifest(region_dir, region_options).await?;
         Ok(manifest.map(|m| m.metadata.clone()))
     }
 
@@ -66,11 +74,18 @@ impl RegionMetadataLoader {
     pub async fn load_manifest(
         &self,
         region_dir: &str,
-        storage: &Option<String>,
+        region_options: &RegionOptions,
     ) -> Result<Option<Arc<RegionManifest>>> {
-        let object_store = get_object_store(storage, &self.object_store_manager)?;
-        let region_manifest_options =
-            RegionManifestOptions::new(&self.config, region_dir, &object_store);
+        let object_store = get_object_store(&region_options.storage, &self.object_store_manager)?;
+        let region_manifest_options = RegionManifestOptions::new(
+            &self.config,
+            region_dir,
+            &object_store,
+            self.file_metadata_interner.clone(),
+        )
+        .with_conditional_publication(
+            region_options.requires_conditional_manifest_publication(self.lease_enabled),
+        );
         let Some(manifest_manager) =
             RegionManifestManager::open(region_manifest_options, &Default::default()).await?
         else {
@@ -89,7 +104,7 @@ pub struct RegionFileCopier {
 }
 
 /// A descriptor for a file.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum FileDescriptor {
     /// An index file.
     Index {
@@ -99,6 +114,12 @@ pub enum FileDescriptor {
     },
     /// A data file.
     Data { file_id: FileId, size: u64 },
+    /// A Narthex part or sidecar with explicit physical source and target paths.
+    NarthexObject {
+        source: String,
+        target: String,
+        size: u64,
+    },
 }
 
 impl FileDescriptor {
@@ -106,11 +127,13 @@ impl FileDescriptor {
         match self {
             FileDescriptor::Index { size, .. } => *size,
             FileDescriptor::Data { size, .. } => *size,
+            FileDescriptor::NarthexObject { size, .. } => *size,
         }
     }
 
     fn file_path(&self, region_id: RegionId, table_dir: &str, path_type: PathType) -> String {
         match *self {
+            FileDescriptor::NarthexObject { ref target, .. } => target.clone(),
             FileDescriptor::Index {
                 file_id, version, ..
             } => location::index_file_path(
@@ -143,6 +166,9 @@ fn build_copy_file_paths(
     table_dir: &str,
     path_type: PathType,
 ) -> (String, String) {
+    if let FileDescriptor::NarthexObject { source, target, .. } = file_descriptor {
+        return (source, target);
+    }
     (
         file_descriptor.file_path(source_region_id, table_dir, path_type),
         file_descriptor.file_path(target_region_id, table_dir, path_type),
@@ -200,25 +226,35 @@ impl RegionFileCopier {
         );
         let mut tasks = Vec::with_capacity(parallelism);
         for skip in 0..parallelism {
-            let target_file_ids = file_ids.iter().skip(skip).step_by(parallelism).copied();
+            let target_file_ids = file_ids.iter().skip(skip).step_by(parallelism).cloned();
             let object_store = object_store.clone();
             tasks.push(async move {
                 for file_desc in target_file_ids {
                     let (source_path, target_path) = build_copy_file_paths(
                         source_region_id,
                         target_region_id,
-                        file_desc,
+                        file_desc.clone(),
                         table_dir,
                         path_type,
                     );
                     let now = Instant::now();
-                    object_store
-                        .copy(&source_path, &target_path)
-                        .await
+                    let result = object_store.copy(&source_path, &target_path).await;
+                    result
                         .inspect_err(
                             |e| error!(e; "Failed to copy file {} to {}", source_path, target_path),
                         )
-                        .context(error::OpenDalSnafu)?;
+                        .map_err(|err| {
+                            if path_type == PathType::Metadata
+                                && err.kind() == object_store::ErrorKind::NotFound
+                            {
+                                error::MetadataCopyFileNotFoundSnafu {
+                                    path: source_path.clone(),
+                                }
+                                .into_error(err)
+                            } else {
+                                error::OpenDalSnafu.into_error(err)
+                            }
+                        })?;
                     let file_size = ReadableSize(file_desc.size());
                     info!(
                         "Copied file {} to {}, file size: {}, elapsed: {:?}",
@@ -233,7 +269,8 @@ impl RegionFileCopier {
             });
         }
 
-        if let Err(err) = try_join_all(tasks).await {
+        // Finish sibling copies before deleting partially written target objects.
+        if let Some(err) = join_all(tasks).await.into_iter().find_map(Result::err) {
             error!(err; "Failed to copy files from region {} to region {}", source_region_id, target_region_id);
             self.clean_target_region(target_region_id, file_ids).await;
             return Err(err);
@@ -247,6 +284,18 @@ impl RegionFileCopier {
         let table_dir = self.access_layer.table_dir();
         let path_type = self.access_layer.path_type();
         let object_store = self.access_layer.object_store();
+        let narthex_dirs: std::collections::BTreeSet<_> = file_ids
+            .iter()
+            .filter_map(|file| {
+                if let FileDescriptor::NarthexObject { target, .. } = file {
+                    location::parent_dir(target)
+                        .filter(|dir| location::is_narthex_file_dir(dir))
+                        .map(str::to_string)
+                } else {
+                    None
+                }
+            })
+            .collect();
         let delete_file_path = file_ids
             .into_iter()
             .map(|file_descriptor| {
@@ -259,6 +308,12 @@ impl RegionFileCopier {
         );
         if let Err(err) = object_store.delete_iter(delete_file_path).await {
             error!(err; "Failed to delete files from region {}", target_region_id);
+            return;
+        }
+        for dir in narthex_dirs {
+            if let Err(err) = object_store.delete(&dir).await {
+                error!(err; "Failed to remove copied artifact directory {dir}");
+            }
         }
     }
 }
@@ -279,6 +334,88 @@ mod tests {
     use crate::sst::index::intermediate::IntermediateManager;
     #[cfg(feature = "hdfs-object-store")]
     use crate::sst::index::puffin_manager::PuffinManagerFactory;
+
+    #[rstest::rstest]
+    #[case(PathType::Metadata, common_error::ext::RetryHint::Retryable)]
+    #[case(PathType::Bare, common_error::ext::RetryHint::NonRetryable)]
+    #[tokio::test]
+    async fn test_missing_copy_file_retry_hint(
+        #[case] path_type: PathType,
+        #[case] expected: common_error::ext::RetryHint,
+    ) {
+        use crate::test_util::{CreateRequestBuilder, TestEnv};
+        use common_error::ext::ErrorExt;
+        use store_api::region_engine::RegionEngine;
+        use store_api::region_request::RegionRequest;
+
+        let mut env = TestEnv::new().await;
+        let engine = env.create_engine(Default::default()).await;
+        let target = RegionId::new(1, 2);
+        let mut create = CreateRequestBuilder::new().build();
+        create.path_type = path_type;
+        engine
+            .handle_request(target, RegionRequest::Create(create))
+            .await
+            .unwrap();
+        let copier = RegionFileCopier::new(engine.get_region(target).unwrap().access_layer());
+        let missing = FileDescriptor::Data {
+            file_id: FileId::random(),
+            size: 1,
+        };
+        let err = copier
+            .copy_files(RegionId::new(1, 1), target, vec![missing], 1)
+            .await
+            .unwrap_err();
+        assert_eq!(err.retry_hint(), expected);
+    }
+
+    #[tokio::test]
+    async fn test_failed_sample_copy_preserves_shared_index_dir() {
+        use crate::test_util::{CreateRequestBuilder, TestEnv};
+        use store_api::region_engine::RegionEngine;
+        use store_api::region_request::RegionRequest;
+
+        let mut env = TestEnv::new().await;
+        let engine = env.create_engine(Default::default()).await;
+        let target = RegionId::new(1, 2);
+        let create = CreateRequestBuilder::new().build();
+        engine
+            .handle_request(target, RegionRequest::Create(create))
+            .await
+            .unwrap();
+        let layer = engine.get_region(target).unwrap().access_layer();
+        let store = layer.object_store();
+        let file = FileId::random();
+        let index_path = |region| {
+            location::index_file_path(
+                layer.table_dir(),
+                RegionIndexId::new(RegionFileId::new(region, file), 0),
+                layer.path_type(),
+            )
+        };
+        let source = RegionId::new(1, 1);
+        let sidecar = index_path(target);
+        let index_dir = location::index_dir(&layer.build_region_dir(target));
+        store.create_dir(&index_dir).await.unwrap();
+        store.write(&index_path(source), "index").await.unwrap();
+        let files = vec![
+            FileDescriptor::NarthexObject {
+                source: index_path(source),
+                target: sidecar.clone(),
+                size: 5,
+            },
+            FileDescriptor::Data {
+                file_id: FileId::random(),
+                size: 1,
+            },
+        ];
+        RegionFileCopier::new(layer.clone())
+            .copy_files(source, target, files, 1)
+            .await
+            .unwrap_err();
+        assert!(!store.exists(&sidecar).await.unwrap());
+        assert!(store.exists(&index_dir).await.unwrap());
+    }
 
     #[test]
     fn test_build_copy_file_paths() {
@@ -370,7 +507,7 @@ mod tests {
         std::fs::create_dir(&storage_dir).unwrap();
         let object_store = ObjectStore::new(Fs::default().root(storage_dir.to_str().unwrap()))
             .unwrap()
-            .layer(HdfsCompatibilityLayer::new_for_test());
+            .layer(HdfsCompatibilityLayer);
         let access_layer = Arc::new(AccessLayer::new(
             "table_dir",
             PathType::Bare,
@@ -386,7 +523,7 @@ mod tests {
         let (source_path, target_path) = build_copy_file_paths(
             source_region_id,
             target_region_id,
-            descriptor,
+            descriptor.clone(),
             "table_dir",
             PathType::Bare,
         );

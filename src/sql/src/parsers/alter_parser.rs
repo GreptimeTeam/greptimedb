@@ -20,13 +20,13 @@ use std::collections::HashMap;
 use common_query::AddColumnLocation;
 use datatypes::schema::COLUMN_FULLTEXT_CHANGE_OPT_KEY_ENABLE;
 use snafu::{ResultExt, ensure};
-use sqlparser::ast::{BinaryOperator, Expr, Ident};
+use sqlparser::ast::{BinaryOperator, Expr, Ident, ObjectNamePart};
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::IsOptional::Mandatory;
 use sqlparser::parser::{Parser, ParserError};
 use sqlparser::tokenizer::{Token, TokenWithSpan};
 
-use crate::ast::{ColumnOption, ObjectNamePartExt};
+use crate::ast::ColumnOption;
 use crate::error::{self, InvalidColumnOptionSnafu, Result, SetFulltextOptionSnafu};
 use crate::parser::ParserContext;
 use crate::parsers::create_parser::{INVERTED, parse_json2_type_and_options};
@@ -154,7 +154,7 @@ impl ParserContext<'_> {
                             let new_table_name_obj =
                                 Self::canonicalize_object_name(new_table_name_obj_raw)?;
                             let new_table_name = match &new_table_name_obj.0[..] {
-                                [table] => table.to_string_unquoted(),
+                                [ObjectNamePart::Identifier(table)] => table.clone(),
                                 _ => {
                                     return Err(ParserError::ParserError(format!(
                                         "expect table name, actual: {new_table_name_obj}"
@@ -404,6 +404,16 @@ impl ParserContext<'_> {
                 .parse_keywords(&[Keyword::IF, Keyword::NOT, Keyword::EXISTS]);
         let column = self.parse_column_def(true)?;
 
+        #[cfg(feature = "enterprise")]
+        ensure!(
+            column.extensions.hll_precision.is_none()
+                && column.extensions.kll_capacity.is_none()
+                && column.extensions.mg_capacity.is_none(),
+            InvalidColumnOptionSnafu {
+                name: column.name().to_string(),
+                msg: "ADD COLUMN does not support inline sketch indexes"
+            }
+        );
         // These attributes need ALTER-specific execution support.
         ensure!(
             column.extensions.fulltext_index_options.is_none()
@@ -578,6 +588,42 @@ impl ParserContext<'_> {
                     options: UnsetIndexOperation::Skipping { column_name },
                 })
             }
+            #[cfg(feature = "enterprise")]
+            TokenWithSpan {
+                token: Token::Word(w),
+                ..
+            } if w.value.eq_ignore_ascii_case("HLL") => {
+                self.parser
+                    .expect_keyword(Keyword::INDEX)
+                    .context(error::SyntaxSnafu)?;
+                Ok(AlterTableOperation::UnsetIndex {
+                    options: UnsetIndexOperation::Hll { column_name },
+                })
+            }
+            #[cfg(feature = "enterprise")]
+            TokenWithSpan {
+                token: Token::Word(w),
+                ..
+            } if w.value.eq_ignore_ascii_case("KLL") => {
+                self.parser
+                    .expect_keyword(Keyword::INDEX)
+                    .context(error::SyntaxSnafu)?;
+                Ok(AlterTableOperation::UnsetIndex {
+                    options: UnsetIndexOperation::Kll { column_name },
+                })
+            }
+            #[cfg(feature = "enterprise")]
+            TokenWithSpan {
+                token: Token::Word(w),
+                ..
+            } if w.value.eq_ignore_ascii_case("MG") => {
+                self.parser
+                    .expect_keyword(Keyword::INDEX)
+                    .context(error::SyntaxSnafu)?;
+                Ok(AlterTableOperation::UnsetIndex {
+                    options: UnsetIndexOperation::Mg { column_name },
+                })
+            }
             _ => self.expected(
                 format!(
                     "{:?} OR INVERTED INDEX OR SKIPPING INDEX",
@@ -590,6 +636,39 @@ impl ParserContext<'_> {
     }
 
     fn parse_alter_column_set_index(&mut self, column_name: Ident) -> Result<AlterTableOperation> {
+        #[cfg(feature = "enterprise")]
+        if let Token::Word(word) = self.parser.peek_token().token {
+            match word.value.to_ascii_uppercase().as_str() {
+                "HLL" => {
+                    let precision = Self::parse_hll_index(&mut self.parser, &column_name, false)?;
+                    return Ok(AlterTableOperation::SetIndex {
+                        options: SetIndexOperation::Hll {
+                            column_name,
+                            precision,
+                        },
+                    });
+                }
+                "KLL" => {
+                    let capacity = Self::parse_kll_index(&mut self.parser, &column_name, false)?;
+                    return Ok(AlterTableOperation::SetIndex {
+                        options: SetIndexOperation::Kll {
+                            column_name,
+                            capacity,
+                        },
+                    });
+                }
+                "MG" => {
+                    let capacity = Self::parse_mg_index(&mut self.parser, &column_name, false)?;
+                    return Ok(AlterTableOperation::SetIndex {
+                        options: SetIndexOperation::Mg {
+                            column_name,
+                            capacity,
+                        },
+                    });
+                }
+                _ => {}
+            }
+        }
         match self.parser.next_token() {
             TokenWithSpan {
                 token: Token::Word(w),
@@ -820,6 +899,76 @@ mod tests {
                 unreachable!()
             };
             assert_eq!(alter, roundtrip);
+        }
+    }
+
+    #[test]
+    fn test_add_column_after_roundtrips_column_name() {
+        for (after, expected, rendered) in [
+            ("prev", "prev", r#"AFTER prev"#),
+            ("null", "null", r#"AFTER null"#),
+            ("select", "select", r#"AFTER select"#),
+            ("interval", "interval", r#"AFTER interval"#),
+            ("time", "time", r#"AFTER time"#),
+            (r#""Prev.Col""#, "Prev.Col", r#"AFTER "Prev.Col""#),
+            (r#""A""B""#, "A\"B", r#"AFTER "A""B""#),
+            (r#""A""""B""#, "A\"\"B", r#"AFTER "A""""B""#),
+            (r#""A""""""B""#, "A\"\"\"B", r#"AFTER "A""""""B""#),
+        ] {
+            let parse = |sql: &str| {
+                ParserContext::create_with_dialect(
+                    sql,
+                    &GreptimeDbDialect {},
+                    ParseOptions::default(),
+                )
+                .unwrap()
+                .pop()
+                .unwrap()
+            };
+            let Statement::AlterTable(alter) =
+                parse(&format!("ALTER TABLE t ADD COLUMN c INT AFTER {after}"))
+            else {
+                unreachable!()
+            };
+            assert!(
+                alter.to_string().ends_with(rendered),
+                "expected suffix {rendered}, got: {alter}"
+            );
+
+            let Statement::AlterTable(reparsed) = parse(&alter.to_string()) else {
+                unreachable!()
+            };
+            let AlterTableOperation::AddColumns { add_columns } = reparsed.alter_operation() else {
+                unreachable!()
+            };
+            let Some(AddColumnLocation::After { column_name }) = &add_columns[0].location else {
+                panic!("expected AFTER location, got: {reparsed}");
+            };
+            assert_eq!(expected, column_name.as_str());
+        }
+    }
+
+    #[test]
+    fn test_rename_table_roundtrips_table_name() {
+        let roundtrip = |sql: &str, dialect: &dyn sqlparser::dialect::Dialect| {
+            let stmt = ParserContext::create_with_dialect(sql, dialect, ParseOptions::default())
+                .unwrap()
+                .pop()
+                .unwrap();
+            assert_eq!(sql, stmt.to_string());
+        };
+        for sql in [
+            "ALTER TABLE t RENAME t_new",
+            r#"ALTER TABLE t RENAME "T_New""#,
+            r#"ALTER TABLE t RENAME "t.new""#,
+        ] {
+            roundtrip(sql, &GreptimeDbDialect {});
+        }
+        for sql in [
+            "ALTER TABLE t RENAME `T_New`",
+            "ALTER TABLE t RENAME `t.new`",
+        ] {
+            roundtrip(sql, &sqlparser::dialect::MySqlDialect {});
         }
     }
 
@@ -1823,12 +1972,38 @@ MODIFY COLUMN attrs JSON2 (
                 assert_matches!(alter_operation, AlterTableOperation::RenameTable { .. });
                 match alter_operation {
                     AlterTableOperation::RenameTable { new_table_name } => {
-                        assert_eq!("table_t", new_table_name);
+                        assert_eq!("table_t", new_table_name.value);
                     }
                     _ => unreachable!(),
                 }
             }
             _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn alter_sketch_index_feature_boundary() {
+        for (index, parameter) in [
+            ("HLL", "precision=12"),
+            ("KLL", "capacity=128"),
+            ("MG", "capacity=32"),
+        ] {
+            for clause in [
+                format!("SET {index} INDEX WITH({parameter})"),
+                format!("UNSET {index} INDEX"),
+            ] {
+                let sql = format!("ALTER TABLE metric MODIFY COLUMN __table_id {clause}");
+                let result = ParserContext::create_with_dialect(
+                    &sql,
+                    &GreptimeDbDialect {},
+                    ParseOptions::default(),
+                );
+                if cfg!(feature = "enterprise") {
+                    assert_eq!(result.unwrap()[0].to_string(), sql);
+                } else {
+                    assert!(result.is_err(), "{sql}");
+                }
+            }
         }
     }
 
@@ -1944,6 +2119,16 @@ MODIFY COLUMN attrs JSON2 (
             }
             _ => unreachable!(),
         }
+
+        let quoted = r#"ALTER TABLE test_table MODIFY COLUMN a UNSET "FULLTEXT" INDEX"#;
+        assert!(
+            ParserContext::create_with_dialect(
+                quoted,
+                &GreptimeDbDialect {},
+                ParseOptions::default()
+            )
+            .is_err()
+        );
 
         let sql = "ALTER TABLE test_table MODIFY COLUMN a UNSET FULLTEXT INDEX";
         let mut result =

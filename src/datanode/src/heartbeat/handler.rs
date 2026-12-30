@@ -17,12 +17,12 @@ use common_meta::error::{InvalidHeartbeatResponseSnafu, Result as MetaResult};
 use common_meta::heartbeat::handler::{
     HandleControl, HeartbeatResponseHandler, HeartbeatResponseHandlerContext,
 };
-use common_meta::instruction::{Instruction, InstructionReply};
+use common_meta::instruction::{Instruction, InstructionError, InstructionReply};
 use common_meta::kv_backend::KvBackendRef;
-use common_telemetry::error;
 use common_telemetry::tracing_context::FutureExt;
+use common_telemetry::{error, warn};
 use snafu::OptionExt;
-use store_api::storage::GcReport;
+use store_api::storage::RegionId;
 use strum::AsRefStr;
 
 mod apply_staging_manifest;
@@ -32,6 +32,7 @@ mod enter_staging;
 mod file_ref;
 mod flush_region;
 mod gc_worker;
+mod metadata_compaction;
 mod open_region;
 mod remap_manifest;
 mod sync_region;
@@ -43,7 +44,10 @@ use crate::heartbeat::handler::downgrade_region::DowngradeRegionsHandler;
 use crate::heartbeat::handler::enter_staging::EnterStagingRegionsHandler;
 use crate::heartbeat::handler::file_ref::{GetFileRefsHandler, GetPackedFileRefsHandler};
 use crate::heartbeat::handler::flush_region::FlushRegionsHandler;
-use crate::heartbeat::handler::gc_worker::{GcRegionsHandler, PackedGcRegionsHandler};
+use crate::heartbeat::handler::gc_worker::{
+    GcRegionTracker, GcRegionsHandler, PackedGcRegionsHandler,
+};
+use crate::heartbeat::handler::metadata_compaction::MetadataCompactionHandler;
 use crate::heartbeat::handler::open_region::OpenRegionsHandler;
 use crate::heartbeat::handler::remap_manifest::RemapManifestHandler;
 use crate::heartbeat::handler::sync_region::SyncRegionHandler;
@@ -57,19 +61,20 @@ pub struct RegionHeartbeatResponseHandler {
     region_server: RegionServer,
     downgrade_tasks: TaskTracker<()>,
     flush_tasks: TaskTracker<()>,
+    metadata_compaction: MetadataCompactionHandler,
     open_region_parallelism: usize,
-    gc_tasks: TaskTracker<GcReport>,
+    gc_tasks: GcRegionTracker,
     kv_backend: KvBackendRef,
 }
 
-#[async_trait::async_trait]
+/// Handles one instruction through static dispatch in [`InstructionHandlers`].
 pub trait InstructionHandler: Send + Sync {
     type Instruction;
-    async fn handle(
+    fn handle(
         &self,
         ctx: &HandlerContext,
         instruction: Self::Instruction,
-    ) -> Option<InstructionReply>;
+    ) -> impl Future<Output = Option<InstructionReply>> + Send;
 }
 
 #[derive(Clone)]
@@ -77,18 +82,42 @@ pub struct HandlerContext {
     pub region_server: RegionServer,
     pub downgrade_tasks: TaskTracker<()>,
     pub flush_tasks: TaskTracker<()>,
-    pub gc_tasks: TaskTracker<GcReport>,
+    pub gc_tasks: GcRegionTracker,
     pub kv_backend: KvBackendRef,
 }
 
 impl HandlerContext {
+    /// Builds a negative reply only when the target is missing or cannot accept
+    /// a leader instruction. Each instruction retains its own error text.
+    fn check_region_leader<R>(
+        &self,
+        region_id: RegionId,
+        not_leader: &'static str,
+        reply: impl FnOnce(bool, Option<InstructionError>) -> R,
+    ) -> Result<(), R> {
+        match self.region_server.is_region_leader(region_id) {
+            Some(true) => Ok(()),
+            Some(false) => {
+                warn!("Region {region_id}: {not_leader}");
+                Err(reply(
+                    true,
+                    Some(InstructionError::legacy_internal_retryable(not_leader)),
+                ))
+            }
+            None => {
+                warn!("Region: {} is not found", region_id);
+                Err(reply(false, None))
+            }
+        }
+    }
+
     #[cfg(test)]
     pub fn new_for_test(region_server: RegionServer, kv_backend: KvBackendRef) -> Self {
         Self {
             region_server,
             downgrade_tasks: TaskTracker::new(),
             flush_tasks: TaskTracker::new(),
-            gc_tasks: TaskTracker::new(),
+            gc_tasks: GcRegionTracker::default(),
             kv_backend,
         }
     }
@@ -101,9 +130,10 @@ impl RegionHeartbeatResponseHandler {
             region_server,
             downgrade_tasks: TaskTracker::new(),
             flush_tasks: TaskTracker::new(),
+            metadata_compaction: MetadataCompactionHandler::default(),
             // Default to half of the number of CPUs.
             open_region_parallelism: (num_cpus::get() / 2).max(1),
-            gc_tasks: TaskTracker::new(),
+            gc_tasks: GcRegionTracker::default(),
             kv_backend,
         }
     }
@@ -145,6 +175,9 @@ impl RegionHeartbeatResponseHandler {
             Instruction::EnterStagingRegions(_) => {
                 Ok(Some(Box::new(EnterStagingRegionsHandler.into())))
             }
+            Instruction::MetadataCompaction(_) => {
+                Ok(Some(Box::new(self.metadata_compaction.clone().into())))
+            }
             Instruction::SyncRegions(_) => Ok(Some(Box::new(SyncRegionHandler.into()))),
             Instruction::RemapManifest(_) => Ok(Some(Box::new(RemapManifestHandler.into()))),
             Instruction::ApplyStagingManifests(_) => {
@@ -167,6 +200,7 @@ pub enum InstructionHandlers {
     GcRegions(GcRegionsHandler),
     PackedGcRegions(PackedGcRegionsHandler),
     EnterStagingRegions(EnterStagingRegionsHandler),
+    MetadataCompaction(MetadataCompactionHandler),
     SyncRegions(SyncRegionHandler),
     RemapManifest(RemapManifestHandler),
     ApplyStagingManifests(ApplyStagingManifestsHandler),
@@ -202,6 +236,7 @@ impl_from_handler!(
     GcRegionsHandler => GcRegions,
     PackedGcRegionsHandler => PackedGcRegions,
     EnterStagingRegionsHandler => EnterStagingRegions,
+    MetadataCompactionHandler => MetadataCompaction,
     SyncRegionHandler => SyncRegions,
     RemapManifestHandler => RemapManifest,
     ApplyStagingManifestsHandler => ApplyStagingManifests
@@ -217,12 +252,13 @@ macro_rules! dispatch_instr {
                 ctx: &HandlerContext,
                 instruction: Instruction,
             ) -> Option<InstructionReply> {
+                // Box each concrete future to keep the dispatch future small.
                 match (self, instruction) {
                     $(
                         (
                             InstructionHandlers::$handler_variant(handler),
                             Instruction::$instr_variant(instr),
-                        ) => handler.handle(ctx, instr).await,
+                        ) => Box::pin(handler.handle(ctx, instr)).await,
                     )*
                     // Safety: must be used in pairs with `build_handler`.
                     _ => unreachable!(),
@@ -252,6 +288,7 @@ dispatch_instr!(
     GcRegions => GcRegions,
     PackedGcRegions => PackedGcRegions,
     EnterStagingRegions => EnterStagingRegions,
+    MetadataCompaction => MetadataCompaction,
     SyncRegions => SyncRegions,
     RemapManifest => RemapManifest,
     ApplyStagingManifests => ApplyStagingManifests,
@@ -287,6 +324,16 @@ impl HeartbeatResponseHandler for RegionHeartbeatResponseHandler {
                 to = %meta.to,
                 handler = %handler.as_ref_str(),
             ));
+            // Apply a one-way Release before dispatching the next Pause on this stream.
+            if matches!(
+                &instruction,
+                Instruction::MetadataCompaction(
+                    common_meta::instruction::MetadataCompaction::Release { .. }
+                )
+            ) {
+                handler.handle(&context, instruction).trace(span).await;
+                return Ok(HandleControl::Continue);
+            }
             let _handle = common_runtime::spawn_global(async move {
                 let reply = handler.handle(&context, instruction).trace(span).await;
                 if let Some(reply) = reply

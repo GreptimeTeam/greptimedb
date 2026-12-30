@@ -24,7 +24,9 @@ use store_api::metric_engine_consts::{
     METRIC_ENGINE_INDEX_SKIPPING_INDEX_GRANULARITY_OPTION_DEFAULT, METRIC_ENGINE_INDEX_TYPE_OPTION,
     PRIMARY_KEY_ENCODING,
 };
-use store_api::mito_engine_options::{COMPACTION_TYPE, COMPACTION_TYPE_TWCS, TWCS_TIME_WINDOW};
+use store_api::mito_engine_options::{
+    COMPACTION_TYPE, COMPACTION_TYPE_TWCS, SST_FORMAT_KEY, TWCS_TIME_WINDOW,
+};
 
 /// Prefix for legacy `memtable.partition_tree.*` option keys. These keys are
 /// silently dropped by the metric engine; the partition tree memtable is gone.
@@ -38,8 +40,12 @@ use crate::error::{Error, ParseRegionOptionsSnafu, Result};
 /// value and appropriately increasing the size of the index, it results in an improved indexing effect.
 const SEG_ROW_COUNT_FOR_DATA_REGION: u32 = 256;
 
-/// The default compaction time window for metric engine data regions.
+/// The default compaction time window for Parquet data regions.
 const DEFAULT_DATA_REGION_COMPACTION_TIME_WINDOW: &str = "1d";
+
+/// The default compaction time window for Narthex data regions. A Narthex merge writes one SST
+/// whatever its size, so the window bounds how much data one merge can rewrite.
+const DEFAULT_NARTHEX_DATA_REGION_COMPACTION_TIME_WINDOW: &str = "12h";
 
 /// Physical region options.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -74,10 +80,14 @@ pub fn set_data_region_options(options: &mut HashMap<String, String>) {
     let legacy_encoding = options.remove(MEMTABLE_PARTITION_TREE_PRIMARY_KEY_ENCODING);
     options.retain(|k, _| !k.starts_with(LEGACY_PARTITION_TREE_OPTION_PREFIX));
 
-    // Set memtable options for the data region. Bulk memtable produces
-    // flat-encoded ranges, so the SST format must be flat to match.
+    // Bulk memtables support both flat Parquet and Narthex samples. Preserve
+    // explicit Narthex storage while keeping the existing Parquet default.
     options.insert("memtable.type".to_string(), "bulk".to_string());
-    options.insert("sst_format".to_string(), "flat".to_string());
+    let sst_format = match options.get(SST_FORMAT_KEY).map(String::as_str) {
+        Some("narthex") => "narthex",
+        _ => "flat",
+    };
+    options.insert(SST_FORMAT_KEY.to_string(), sst_format.to_string());
 
     // Decide the top-level primary key encoding: caller-supplied top-level key wins,
     // then extracted legacy value, then the `sparse` default.
@@ -90,14 +100,16 @@ pub fn set_data_region_options(options: &mut HashMap<String, String>) {
     }
 
     if !options.contains_key(TWCS_TIME_WINDOW) {
+        let time_window = if sst_format == "narthex" {
+            DEFAULT_NARTHEX_DATA_REGION_COMPACTION_TIME_WINDOW
+        } else {
+            DEFAULT_DATA_REGION_COMPACTION_TIME_WINDOW
+        };
         options.insert(
             COMPACTION_TYPE.to_string(),
             COMPACTION_TYPE_TWCS.to_string(),
         );
-        options.insert(
-            TWCS_TIME_WINDOW.to_string(),
-            DEFAULT_DATA_REGION_COMPACTION_TIME_WINDOW.to_string(),
-        );
+        options.insert(TWCS_TIME_WINDOW.to_string(), time_window.to_string());
     }
 }
 
@@ -156,6 +168,17 @@ impl TryFrom<&HashMap<String, String>> for PhysicalRegionOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_set_data_region_options_preserves_narthex_storage() {
+        let format = "narthex";
+        let mut options = HashMap::from([("sst_format".to_string(), format.to_string())]);
+        set_data_region_options(&mut options);
+        assert_eq!(options.get("sst_format").unwrap(), "narthex");
+        assert_eq!(options.get(TWCS_TIME_WINDOW).unwrap(), "12h");
+        assert_eq!(options.get("memtable.type").unwrap(), "bulk");
+        assert_eq!(options.get(PRIMARY_KEY_ENCODING).unwrap(), "sparse");
+    }
 
     #[test]
     fn test_set_data_region_options_should_remove_metric_engine_options() {

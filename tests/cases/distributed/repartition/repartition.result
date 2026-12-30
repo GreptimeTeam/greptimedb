@@ -3,7 +3,7 @@ CREATE TABLE alter_repartition_table(
   area STRING,
   ty STRING,
   ts TIMESTAMP TIME INDEX,
-  PRIMARY KEY(device_id)
+  PRIMARY KEY(device_id, area)
 ) PARTITION ON COLUMNS (device_id, area) (
   device_id < 100,
   device_id >= 100 AND device_id < 200,
@@ -33,12 +33,12 @@ SHOW CREATE TABLE alter_repartition_table;
 |                         |   "ty" STRING NULL,                                    |
 |                         |   "ts" TIMESTAMP(3) NOT NULL,                          |
 |                         |   TIME INDEX ("ts"),                                   |
-|                         |   PRIMARY KEY ("device_id")                            |
+|                         |   PRIMARY KEY ("device_id", "area")                    |
 |                         | )                                                      |
 |                         | PARTITION ON COLUMNS ("device_id", "area") (           |
-|                         |   device_id < 100,                                     |
-|                         |   device_id >= 100 AND device_id < 200,                |
-|                         |   device_id >= 200                                     |
+|                         |   "device_id" < 100,                                   |
+|                         |   "device_id" >= 100 AND "device_id" < 200,            |
+|                         |   "device_id" >= 200                                   |
 |                         | )                                                      |
 |                         | ENGINE=mito                                            |
 |                         |                                                        |
@@ -63,12 +63,12 @@ SHOW CREATE TABLE alter_repartition_table;
 |                         |   "ty" STRING NULL,                                    |
 |                         |   "ts" TIMESTAMP(3) NOT NULL,                          |
 |                         |   TIME INDEX ("ts"),                                   |
-|                         |   PRIMARY KEY ("device_id")                            |
+|                         |   PRIMARY KEY ("device_id", "area")                    |
 |                         | )                                                      |
 |                         | PARTITION ON COLUMNS ("device_id", "area") (           |
-|                         |   device_id < 100,                                     |
-|                         |   device_id >= 100 AND device_id < 200,                |
-|                         |   device_id >= 200                                     |
+|                         |   "device_id" < 100,                                   |
+|                         |   "device_id" >= 100 AND "device_id" < 200,            |
+|                         |   "device_id" >= 200                                   |
 |                         | )                                                      |
 |                         | ENGINE=mito                                            |
 |                         |                                                        |
@@ -105,7 +105,7 @@ CREATE TABLE alter_repartition_table_with_options(
   area STRING,
   ty STRING,
   ts TIMESTAMP TIME INDEX,
-  PRIMARY KEY(device_id)
+  PRIMARY KEY(device_id, area)
 ) PARTITION ON COLUMNS (device_id, area) (
   device_id < 100,
   device_id >= 100 AND device_id < 200,
@@ -197,9 +197,9 @@ SHOW CREATE TABLE metric_physical_table;
 |                       |   PRIMARY KEY ("host")                               |
 |                       | )                                                    |
 |                       | PARTITION ON COLUMNS ("host") (                      |
-|                       |   host < 'h1',                                       |
-|                       |   host >= 'h1' AND host < 'h2',                      |
-|                       |   host >= 'h2'                                       |
+|                       |   "host" < 'h1',                                     |
+|                       |   "host" >= 'h1' AND "host" < 'h2',                  |
+|                       |   "host" >= 'h2'                                     |
 |                       | )                                                    |
 |                       | ENGINE=metric                                        |
 |                       | WITH(                                                |
@@ -250,9 +250,9 @@ SHOW CREATE TABLE metric_physical_table;
 |                       |   PRIMARY KEY ("host")                               |
 |                       | )                                                    |
 |                       | PARTITION ON COLUMNS ("host") (                      |
-|                       |   host < 'h1',                                       |
-|                       |   host >= 'h1' AND host < 'h2',                      |
-|                       |   host >= 'h2'                                       |
+|                       |   "host" < 'h1',                                     |
+|                       |   "host" >= 'h1' AND "host" < 'h2',                  |
+|                       |   "host" >= 'h2'                                     |
 |                       | )                                                    |
 |                       | ENGINE=metric                                        |
 |                       | WITH(                                                |

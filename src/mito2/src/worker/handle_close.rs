@@ -14,12 +14,16 @@
 
 //! Handling close request.
 
-use common_telemetry::info;
+use common_telemetry::{info, warn};
 use store_api::logstore::LogStore;
 use store_api::region_request::{RegionCloseRequest, RegionFlushReason, RegionFlushRequest};
 use store_api::storage::RegionId;
 
+use crate::error::FlushableRegionStateSnafu;
+use crate::metrics::WAL_RELEASE_ADMISSION_FAILURE_TOTAL;
+use crate::region::MitoRegionRef;
 use crate::request::{DdlRequest, OptionOutputTx, SenderDdlRequest};
+use crate::wal::WalRelease;
 use crate::worker::RegionWorkerLoop;
 
 impl<S: LogStore> RegionWorkerLoop<S> {
@@ -36,22 +40,62 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 
         info!("Try to close region {}, worker: {}", region_id, self.id);
 
-        // Memtables containing skip-WAL writes must be flushed before closing.
-        // Followers cannot flush; explicit flush-on-close and region WAL options
-        // retain their existing behavior.
-        let version = region.version();
-        if (request.flush_on_close || region.skip_wal() || version.memtables.has_skip_wal_writes())
-            && !version.memtables.is_empty()
-            && region.is_flushable()
+        if request.flush_on_close
+            && let Err(e) = region.version().ensure_no_pending_tails()
         {
+            sender.send(Err(e));
+            return;
+        }
+
+        // Once a close-time flush starts, even a default Close must wait for its result.
+        if self.flush_scheduler.has_close_time_flush(region_id) {
+            self.wait_for_flush(SenderDdlRequest {
+                region_id,
+                sender,
+                request: DdlRequest::Close(request),
+            });
+            return;
+        }
+
+        if region.in_staging_session() {
+            // A staging region cannot flush, so it leaves staging before the close-time flush
+            // below. The manifest lock lets a successful end of staging in progress finish first,
+            // after which the region is already out of staging.
+            let _manager = region.manifest_ctx.manifest_manager.write().await;
+            region.state_control().abort_staging();
+            // Edits queued behind a staged edit belong to the staging that has just ended.
+            self.request_queue.reject_edits_as_not_found(region_id);
+        }
+
+        // The refusal and the flush decision use one snapshot of the state, so a concurrent role
+        // change cannot skip both. A catchup that began on a writable or staging region demoted it,
+        // so after a refused one it is a Follower: if it holds rows to flush, a close with
+        // `flush_on_close` is refused, and any other close drops its rows written without the WAL.
+        // A region in a transient leader state keeps that state, as a catchup again leaves it.
+        let needs_flush = close_needs_flush(&region, &request);
+        let state = region.state();
+        if request.flush_on_close && needs_flush && !state.is_flushable() {
+            info!(
+                "Region {} in state {:?} cannot flush before closing, keeping it open",
+                region_id, state
+            );
+            sender.send(FlushableRegionStateSnafu { region_id, state }.fail());
+            return;
+        }
+        if needs_flush && state.is_flushable() {
+            region
+                .state_control()
+                .downgrade_for_close_if_awaiting_lease();
             info!("Region {} has pending data, waiting for flush", region_id);
             if self.flush_scheduler.is_flush_requested(region_id) {
-                self.flush_scheduler
-                    .add_ddl_request_to_pending(SenderDdlRequest {
+                self.attach_pending_closes_to_flush(
+                    region_id,
+                    Some(SenderDdlRequest {
                         region_id,
                         sender,
                         request: DdlRequest::Close(request),
-                    });
+                    }),
+                );
                 return;
             }
             self.handle_flush_request(
@@ -62,23 +106,67 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 },
                 sender,
             );
+            if self.flush_scheduler.is_flush_requested(region_id) {
+                self.attach_pending_closes_to_flush(region_id, None);
+            }
             return;
         }
 
-        // No close-time flush is required, or the region cannot flush.
-        self.remove_region(region_id).await;
+        let pending_closes = self.request_queue.take_closes(region_id);
+        self.close_region(region_id).await;
+        for ddl in pending_closes {
+            ddl.sender.send(Ok(0));
+        }
         info!("Region {} closed, worker: {}", region_id, self.id);
         sender.send(Ok(0))
     }
 
-    /// Remove a region and stop all related tasks.
-    pub(crate) async fn remove_region(&mut self, region_id: RegionId) {
-        let Some(region) = self.regions.remove_region(region_id) else {
+    /// Closes a region and queues a release of its persisted WAL history.
+    /// Pending tails cap the release, as they do after a flush.
+    /// The stopped manifest makes the watermark stable, and the worker awaits
+    /// admission before it can process a reopen. Upload failures are retried by
+    /// the store; failure to admit a release retains extra WAL history.
+    pub(crate) async fn close_region(&mut self, region_id: RegionId) {
+        let Some(region) = self.regions.get_region(region_id) else {
             return;
         };
+        self.remove_region(region_id).await;
+        let version = region.version();
+        let release = WalRelease::keeping_tails(
+            &version.pending_tails,
+            self.file_ref_manager.node_id(),
+            version.flushed_entry_id,
+        );
+        if let Err(error) = self
+            .wal
+            .release_entries(region_id, release, &region.provider)
+            .await
+        {
+            WAL_RELEASE_ADMISSION_FAILURE_TOTAL.inc();
+            warn!(error; "Failed to queue WAL release for closed region {}", region_id);
+        }
+    }
+
+    /// Remove a region and stop all related tasks.
+    pub(crate) async fn remove_region(&mut self, region_id: RegionId) {
+        let Some(region) = self.regions.get_region(region_id) else {
+            return;
+        };
+        // Before the removal, so no catchup promotes an unregistered instance.
         region.stop().await;
-        self.fail_region_stalled_requests_as_not_found(&region_id);
-        self.reject_region_edit_queue_as_not_found(region_id);
+        self.regions.remove_region(region_id);
+        self.series_index_task_state.cancel_instance(&region);
+        self.series_index_task_state.forget_wake(region_id);
+        self.granted_leases.remove(region_id);
+        self.deferred_lease_work.remove(&region_id);
+        region.deactivate_region_metrics();
+        self.cancel_tail_replay(region_id);
+        self.retire_region_requests(region_id);
+        // A later instance of this region reads the same directories, so its flush path must
+        // not inherit windows that the previous instance filled.
+        if let Some(cache) = &self.series_index_cache {
+            cache.invalidate_owner(crate::series_index::cache::region_owner(region_id));
+        }
         // Clean flush status.
         self.flush_scheduler.on_region_closed(region_id);
         // Clean compaction status.
@@ -95,4 +183,11 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             hook.on_region_closed(region_id, &metadata).await;
         }
     }
+}
+
+/// Whether closing requires flushing data, independent of temporary region state.
+pub(crate) fn close_needs_flush(region: &MitoRegionRef, request: &RegionCloseRequest) -> bool {
+    let version = region.version();
+    !version.memtables.is_empty()
+        && (request.flush_on_close || region.skip_wal() || version.memtables.has_skip_wal_writes())
 }

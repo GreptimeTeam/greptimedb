@@ -19,17 +19,49 @@ use common_recordbatch::DfRecordBatch;
 use common_time::Timestamp;
 use common_time::timestamp::TimeUnit;
 use datafusion_common::DataFusionError;
-use datafusion_expr::{LogicalPlan, LogicalPlanBuilder, LogicalTableSource};
+use datafusion_expr::LogicalPlan;
 use datatypes::arrow::array::{
     ArrayRef, BinaryArray, BooleanArray, TimestampMillisecondArray, TimestampNanosecondArray,
     UInt8Array, UInt32Array, UInt64Array,
 };
+use datatypes::arrow::datatypes::SchemaRef as ArrowSchemaRef;
 use datatypes::arrow::error::ArrowError;
 use datatypes::arrow_array::StringArray;
 use datatypes::schema::{ColumnSchema, Schema, SchemaRef};
 use serde::{Deserialize, Serialize};
 
+use crate::inspect::{self, ProjectedBatchBuilder};
 use crate::storage::{RegionGroup, RegionId, RegionNumber, RegionSeq, ScanRequest, TableId};
+
+// Manifest SST column names.
+pub const TABLE_DIR: &str = "table_dir";
+pub const REGION_ID: &str = "region_id";
+pub const TABLE_ID: &str = "table_id";
+pub const REGION_NUMBER: &str = "region_number";
+pub const REGION_GROUP: &str = "region_group";
+pub const REGION_SEQUENCE: &str = "region_sequence";
+pub const FILE_ID: &str = "file_id";
+pub const INDEX_VERSION: &str = "index_version";
+pub const LEVEL: &str = "level";
+pub const FILE_PATH: &str = "file_path";
+pub const FILE_FORMAT: &str = "file_format";
+pub const NUM_PARTS: &str = "num_parts";
+pub const FILE_SIZE: &str = "file_size";
+pub const INDEX_FILE_PATH: &str = "index_file_path";
+pub const INDEX_FILE_SIZE: &str = "index_file_size";
+pub const NUM_ROWS: &str = "num_rows";
+pub const NUM_ROW_GROUPS: &str = "num_row_groups";
+pub const NUM_SERIES: &str = "num_series";
+pub const MIN_TS: &str = "min_ts";
+pub const MAX_TS: &str = "max_ts";
+pub const SEQUENCE: &str = "sequence";
+pub const ORIGIN_REGION_ID: &str = "origin_region_id";
+pub const NODE_ID: &str = "node_id";
+pub const VISIBLE: &str = "visible";
+pub const PRIMARY_KEY_MIN: &str = "primary_key_min";
+pub const PRIMARY_KEY_MAX: &str = "primary_key_max";
+pub const MAX_ROW_GROUP_UNCOMPRESSED_SIZE: &str = "max_row_group_uncompressed_size";
+pub const PARTITION_EXPR: &str = "partition_expr";
 
 /// Puffin index type for bloom filter indexes.
 pub const PUFFIN_INDEX_TYPE_BLOOM_FILTER: &str = "bloom_filter";
@@ -37,8 +69,19 @@ pub const PUFFIN_INDEX_TYPE_BLOOM_FILTER: &str = "bloom_filter";
 pub const PUFFIN_INDEX_TYPE_FULLTEXT_BLOOM: &str = "fulltext_bloom";
 /// Puffin index type for Tantivy-backed full-text indexes.
 pub const PUFFIN_INDEX_TYPE_FULLTEXT_TANTIVY: &str = "fulltext_tantivy";
+/// Puffin index type for full-text indexes stored as native postings.
+pub const PUFFIN_INDEX_TYPE_FULLTEXT_INVERTED: &str = "fulltext_inverted";
 /// Puffin index type for inverted indexes.
 pub const PUFFIN_INDEX_TYPE_INVERTED: &str = "inverted";
+/// Puffin index type for HLL sketches.
+#[cfg(feature = "enterprise")]
+pub const PUFFIN_INDEX_TYPE_HLL: &str = "hll";
+/// Puffin index type for KLL sketches.
+#[cfg(feature = "enterprise")]
+pub const PUFFIN_INDEX_TYPE_KLL: &str = "kll";
+/// Puffin index type for MG sketches.
+#[cfg(feature = "enterprise")]
+pub const PUFFIN_INDEX_TYPE_MG: &str = "mg";
 
 /// An entry describing a SST file known by the engine's manifest.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -61,7 +104,7 @@ pub struct ManifestSstEntry {
     pub index_version: u64,
     /// SST level.
     pub level: u8,
-    /// Full path of the SST file in object store.
+    /// Object path for Parquet or UUID directory for Narthex samples.
     pub file_path: String,
     /// File size in bytes.
     pub file_size: u64,
@@ -95,6 +138,10 @@ pub struct ManifestSstEntry {
     pub primary_key_min: Option<Bytes>,
     /// Maximum encoded primary key in the SST.
     pub primary_key_max: Option<Bytes>,
+    /// Storage format of this logical SST.
+    pub file_format: String,
+    /// Number of physical objects in the SST.
+    pub num_parts: u64,
 }
 
 impl ManifestSstEntry {
@@ -102,110 +149,57 @@ impl ManifestSstEntry {
     pub fn schema() -> SchemaRef {
         use datatypes::prelude::ConcreteDataType as Ty;
         Arc::new(Schema::new(vec![
-            ColumnSchema::new("table_dir", Ty::string_datatype(), false),
-            ColumnSchema::new("region_id", Ty::uint64_datatype(), false),
-            ColumnSchema::new("table_id", Ty::uint32_datatype(), false),
-            ColumnSchema::new("region_number", Ty::uint32_datatype(), false),
-            ColumnSchema::new("region_group", Ty::uint8_datatype(), false),
-            ColumnSchema::new("region_sequence", Ty::uint32_datatype(), false),
-            ColumnSchema::new("file_id", Ty::string_datatype(), false),
-            ColumnSchema::new("index_version", Ty::uint64_datatype(), false),
-            ColumnSchema::new("level", Ty::uint8_datatype(), false),
-            ColumnSchema::new("file_path", Ty::string_datatype(), false),
-            ColumnSchema::new("file_size", Ty::uint64_datatype(), false),
-            ColumnSchema::new("index_file_path", Ty::string_datatype(), true),
-            ColumnSchema::new("index_file_size", Ty::uint64_datatype(), true),
-            ColumnSchema::new("num_rows", Ty::uint64_datatype(), false),
-            ColumnSchema::new("num_row_groups", Ty::uint64_datatype(), false),
-            ColumnSchema::new("num_series", Ty::uint64_datatype(), true),
-            ColumnSchema::new("min_ts", Ty::timestamp_nanosecond_datatype(), true),
-            ColumnSchema::new("max_ts", Ty::timestamp_nanosecond_datatype(), true),
-            ColumnSchema::new("sequence", Ty::uint64_datatype(), true),
-            ColumnSchema::new("origin_region_id", Ty::uint64_datatype(), false),
-            ColumnSchema::new("node_id", Ty::uint64_datatype(), true),
-            ColumnSchema::new("visible", Ty::boolean_datatype(), false),
-            ColumnSchema::new("primary_key_min", Ty::binary_datatype(), true),
-            ColumnSchema::new("primary_key_max", Ty::binary_datatype(), true),
+            ColumnSchema::new(TABLE_DIR, Ty::string_datatype(), false),
+            ColumnSchema::new(REGION_ID, Ty::uint64_datatype(), false),
+            ColumnSchema::new(TABLE_ID, Ty::uint32_datatype(), false),
+            ColumnSchema::new(REGION_NUMBER, Ty::uint32_datatype(), false),
+            ColumnSchema::new(REGION_GROUP, Ty::uint8_datatype(), false),
+            ColumnSchema::new(REGION_SEQUENCE, Ty::uint32_datatype(), false),
+            ColumnSchema::new(FILE_ID, Ty::string_datatype(), false),
+            ColumnSchema::new(INDEX_VERSION, Ty::uint64_datatype(), false),
+            ColumnSchema::new(LEVEL, Ty::uint8_datatype(), false),
+            ColumnSchema::new(FILE_PATH, Ty::string_datatype(), false),
+            ColumnSchema::new(FILE_SIZE, Ty::uint64_datatype(), false),
+            ColumnSchema::new(INDEX_FILE_PATH, Ty::string_datatype(), true),
+            ColumnSchema::new(INDEX_FILE_SIZE, Ty::uint64_datatype(), true),
+            ColumnSchema::new(NUM_ROWS, Ty::uint64_datatype(), false),
+            ColumnSchema::new(NUM_ROW_GROUPS, Ty::uint64_datatype(), false),
+            ColumnSchema::new(NUM_SERIES, Ty::uint64_datatype(), true),
+            ColumnSchema::new(MIN_TS, Ty::timestamp_nanosecond_datatype(), true),
+            ColumnSchema::new(MAX_TS, Ty::timestamp_nanosecond_datatype(), true),
+            ColumnSchema::new(SEQUENCE, Ty::uint64_datatype(), true),
+            ColumnSchema::new(ORIGIN_REGION_ID, Ty::uint64_datatype(), false),
+            ColumnSchema::new(NODE_ID, Ty::uint64_datatype(), true),
+            ColumnSchema::new(VISIBLE, Ty::boolean_datatype(), false),
+            ColumnSchema::new(PRIMARY_KEY_MIN, Ty::binary_datatype(), true),
+            ColumnSchema::new(PRIMARY_KEY_MAX, Ty::binary_datatype(), true),
             ColumnSchema::new(
-                "max_row_group_uncompressed_size",
+                MAX_ROW_GROUP_UNCOMPRESSED_SIZE,
                 Ty::uint64_datatype(),
                 false,
             ),
-            ColumnSchema::new("partition_expr", Ty::string_datatype(), true),
+            ColumnSchema::new(PARTITION_EXPR, Ty::string_datatype(), true),
+            ColumnSchema::new(FILE_FORMAT, Ty::string_datatype(), false),
+            ColumnSchema::new(NUM_PARTS, Ty::uint64_datatype(), false),
         ]))
     }
 
     /// Converts a list of manifest sst entries to a record batch.
     pub fn to_record_batch(entries: &[Self]) -> std::result::Result<DfRecordBatch, ArrowError> {
-        let schema = Self::schema();
-        let table_dirs = entries.iter().map(|e| e.table_dir.as_str());
-        let region_ids = entries.iter().map(|e| e.region_id.as_u64());
-        let table_ids = entries.iter().map(|e| e.table_id);
-        let region_numbers = entries.iter().map(|e| e.region_number);
-        let region_groups = entries.iter().map(|e| e.region_group);
-        let region_sequences = entries.iter().map(|e| e.region_sequence);
-        let file_ids = entries.iter().map(|e| e.file_id.as_str());
-        let index_versions = entries.iter().map(|e| e.index_version);
-        let levels = entries.iter().map(|e| e.level);
-        let file_paths = entries.iter().map(|e| e.file_path.as_str());
-        let file_sizes = entries.iter().map(|e| e.file_size);
-        let max_row_group_uncompressed_sizes =
-            entries.iter().map(|e| e.max_row_group_uncompressed_size);
-        let index_file_paths = entries.iter().map(|e| e.index_file_path.as_ref());
-        let index_file_sizes = entries.iter().map(|e| e.index_file_size);
-        let num_rows = entries.iter().map(|e| e.num_rows);
-        let num_row_groups = entries.iter().map(|e| e.num_row_groups);
-        let num_series = entries.iter().map(|e| e.num_series);
-        let min_ts = entries.iter().map(|e| {
-            e.min_ts
-                .convert_to(TimeUnit::Nanosecond)
-                .map(|ts| ts.value())
-        });
-        let max_ts = entries.iter().map(|e| {
-            e.max_ts
-                .convert_to(TimeUnit::Nanosecond)
-                .map(|ts| ts.value())
-        });
-        let sequences = entries.iter().map(|e| e.sequence);
-        let partition_exprs = entries.iter().map(|e| e.partition_expr.as_ref());
-        let origin_region_ids = entries.iter().map(|e| e.origin_region_id.as_u64());
-        let node_ids = entries.iter().map(|e| e.node_id);
-        let visible_flags = entries.iter().map(|e| Some(e.visible));
-        let primary_key_min = entries.iter().map(|e| e.primary_key_min.as_deref());
-        let primary_key_max = entries.iter().map(|e| e.primary_key_max.as_deref());
+        Self::to_projected_record_batch(entries, None)
+    }
 
-        let columns: Vec<ArrayRef> = vec![
-            Arc::new(StringArray::from_iter_values(table_dirs)),
-            Arc::new(UInt64Array::from_iter_values(region_ids)),
-            Arc::new(UInt32Array::from_iter_values(table_ids)),
-            Arc::new(UInt32Array::from_iter_values(region_numbers)),
-            Arc::new(UInt8Array::from_iter_values(region_groups)),
-            Arc::new(UInt32Array::from_iter_values(region_sequences)),
-            Arc::new(StringArray::from_iter_values(file_ids)),
-            Arc::new(UInt64Array::from_iter(index_versions)),
-            Arc::new(UInt8Array::from_iter_values(levels)),
-            Arc::new(StringArray::from_iter_values(file_paths)),
-            Arc::new(UInt64Array::from_iter_values(file_sizes)),
-            Arc::new(StringArray::from_iter(index_file_paths)),
-            Arc::new(UInt64Array::from_iter(index_file_sizes)),
-            Arc::new(UInt64Array::from_iter_values(num_rows)),
-            Arc::new(UInt64Array::from_iter_values(num_row_groups)),
-            Arc::new(UInt64Array::from_iter(num_series)),
-            Arc::new(TimestampNanosecondArray::from_iter(min_ts)),
-            Arc::new(TimestampNanosecondArray::from_iter(max_ts)),
-            Arc::new(UInt64Array::from_iter(sequences)),
-            Arc::new(UInt64Array::from_iter_values(origin_region_ids)),
-            Arc::new(UInt64Array::from_iter(node_ids)),
-            Arc::new(BooleanArray::from_iter(visible_flags)),
-            Arc::new(BinaryArray::from_iter(primary_key_min)),
-            Arc::new(BinaryArray::from_iter(primary_key_max)),
-            Arc::new(UInt64Array::from_iter_values(
-                max_row_group_uncompressed_sizes,
-            )),
-            Arc::new(StringArray::from_iter(partition_exprs)),
-        ];
-
-        DfRecordBatch::try_new(schema.arrow_schema().clone(), columns)
+    /// Builds only the requested columns, including empty and repeated projections.
+    fn to_projected_record_batch(
+        entries: &[Self],
+        projection: Option<&[usize]>,
+    ) -> std::result::Result<DfRecordBatch, ArrowError> {
+        let schema = Self::schema().arrow_schema().clone();
+        let schema = match projection {
+            Some(projection) => Arc::new(schema.project(projection)?),
+            None => schema,
+        };
+        ManifestSstBatchBuilder::new(schema).build(entries)
     }
 
     /// Reserved internal inspect table name.
@@ -219,11 +213,119 @@ impl ManifestSstEntry {
 
     /// Builds a logical plan for scanning the manifest sst entries.
     pub fn build_plan(scan_request: ScanRequest) -> Result<LogicalPlan, DataFusionError> {
-        build_plan_helper(
+        inspect::build_plan(
             scan_request,
             Self::reserved_table_name_for_inspection(),
             Self::schema(),
         )
+    }
+}
+
+/// Converts manifest SST batches using a schema prepared once per scan.
+/// Repeated projected columns share the same Arrow array.
+pub struct ManifestSstBatchBuilder {
+    projected: ProjectedBatchBuilder,
+}
+
+impl ManifestSstBatchBuilder {
+    /// Creates a builder for a projected manifest SST schema.
+    pub fn new(schema: ArrowSchemaRef) -> Self {
+        Self {
+            projected: ProjectedBatchBuilder::new(schema),
+        }
+    }
+
+    /// Builds the projected columns, copying string contents only into Arrow buffers.
+    pub fn build(
+        &self,
+        entries: &[ManifestSstEntry],
+    ) -> std::result::Result<DfRecordBatch, ArrowError> {
+        self.projected.build(entries.len(), |name| {
+            let array: ArrayRef = match name {
+                TABLE_DIR => Arc::new(StringArray::from_iter_values(
+                    entries.iter().map(|e| e.table_dir.as_str()),
+                )),
+                REGION_ID => Arc::new(UInt64Array::from_iter_values(
+                    entries.iter().map(|e| e.region_id.as_u64()),
+                )),
+                TABLE_ID => Arc::new(UInt32Array::from_iter_values(
+                    entries.iter().map(|e| e.table_id),
+                )),
+                REGION_NUMBER => Arc::new(UInt32Array::from_iter_values(
+                    entries.iter().map(|e| e.region_number),
+                )),
+                REGION_GROUP => Arc::new(UInt8Array::from_iter_values(
+                    entries.iter().map(|e| e.region_group),
+                )),
+                REGION_SEQUENCE => Arc::new(UInt32Array::from_iter_values(
+                    entries.iter().map(|e| e.region_sequence),
+                )),
+                FILE_ID => Arc::new(StringArray::from_iter_values(
+                    entries.iter().map(|e| e.file_id.as_str()),
+                )),
+                INDEX_VERSION => Arc::new(UInt64Array::from_iter(
+                    entries.iter().map(|e| e.index_version),
+                )),
+                LEVEL => Arc::new(UInt8Array::from_iter_values(
+                    entries.iter().map(|e| e.level),
+                )),
+                FILE_PATH => Arc::new(StringArray::from_iter_values(
+                    entries.iter().map(|e| e.file_path.as_str()),
+                )),
+                FILE_SIZE => Arc::new(UInt64Array::from_iter_values(
+                    entries.iter().map(|e| e.file_size),
+                )),
+                INDEX_FILE_PATH => Arc::new(StringArray::from_iter(
+                    entries.iter().map(|e| e.index_file_path.as_ref()),
+                )),
+                INDEX_FILE_SIZE => Arc::new(UInt64Array::from_iter(
+                    entries.iter().map(|e| e.index_file_size),
+                )),
+                NUM_ROWS => Arc::new(UInt64Array::from_iter_values(
+                    entries.iter().map(|e| e.num_rows),
+                )),
+                NUM_ROW_GROUPS => Arc::new(UInt64Array::from_iter_values(
+                    entries.iter().map(|e| e.num_row_groups),
+                )),
+                NUM_SERIES => {
+                    Arc::new(UInt64Array::from_iter(entries.iter().map(|e| e.num_series)))
+                }
+                MIN_TS => timestamp_array(entries.iter().map(|e| e.min_ts)),
+                MAX_TS => timestamp_array(entries.iter().map(|e| e.max_ts)),
+                SEQUENCE => Arc::new(UInt64Array::from_iter(entries.iter().map(|e| e.sequence))),
+                ORIGIN_REGION_ID => Arc::new(UInt64Array::from_iter_values(
+                    entries.iter().map(|e| e.origin_region_id.as_u64()),
+                )),
+                NODE_ID => Arc::new(UInt64Array::from_iter(entries.iter().map(|e| e.node_id))),
+                VISIBLE => Arc::new(BooleanArray::from_iter(
+                    entries.iter().map(|e| Some(e.visible)),
+                )),
+                PRIMARY_KEY_MIN => Arc::new(BinaryArray::from_iter(
+                    entries.iter().map(|e| e.primary_key_min.as_deref()),
+                )),
+                PRIMARY_KEY_MAX => Arc::new(BinaryArray::from_iter(
+                    entries.iter().map(|e| e.primary_key_max.as_deref()),
+                )),
+                MAX_ROW_GROUP_UNCOMPRESSED_SIZE => Arc::new(UInt64Array::from_iter_values(
+                    entries.iter().map(|e| e.max_row_group_uncompressed_size),
+                )),
+                FILE_FORMAT => Arc::new(StringArray::from_iter_values(
+                    entries.iter().map(|e| e.file_format.as_str()),
+                )),
+                NUM_PARTS => Arc::new(UInt64Array::from_iter_values(
+                    entries.iter().map(|e| e.num_parts),
+                )),
+                PARTITION_EXPR => Arc::new(StringArray::from_iter(
+                    entries.iter().map(|e| e.partition_expr.as_ref()),
+                )),
+                name => {
+                    return Err(ArrowError::SchemaError(format!(
+                        "Unknown manifest SST column: {name}"
+                    )));
+                }
+            };
+            Ok(array)
+        })
     }
 }
 
@@ -288,7 +390,7 @@ impl StorageSstEntry {
 
     /// Builds a logical plan for scanning the storage sst entries.
     pub fn build_plan(scan_request: ScanRequest) -> Result<LogicalPlan, DataFusionError> {
-        build_plan_helper(
+        inspect::build_plan(
             scan_request,
             Self::reserved_table_name_for_inspection(),
             Self::schema(),
@@ -296,12 +398,18 @@ impl StorageSstEntry {
     }
 }
 
-/// An entry describing puffin index metadata for inspection.
+fn timestamp_array(values: impl Iterator<Item = Timestamp>) -> ArrayRef {
+    Arc::new(TimestampNanosecondArray::from_iter(values.map(|ts| {
+        ts.convert_to(TimeUnit::Nanosecond).map(|ts| ts.value())
+    })))
+}
+
+/// One Puffin index target or one independently managed Narthex series index.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PuffinIndexMetaEntry {
+pub struct IndexMetaEntry {
     /// The table directory this index belongs to.
     pub table_dir: String,
-    /// The full path of the index file in object store.
+    /// Puffin object path or Narthex series UUID directory.
     pub index_file_path: String,
     /// The region id referencing the index file.
     pub region_id: RegionId,
@@ -317,7 +425,7 @@ pub struct PuffinIndexMetaEntry {
     pub file_id: String,
     /// Size of the index file in object store (if available).
     pub index_file_size: Option<u64>,
-    /// Logical index type (`bloom_filter`, `fulltext_bloom`, `fulltext_tantivy`, `inverted`).
+    /// Logical index type (`narthex_series`, `bloom_filter`, `fulltext_bloom`, `fulltext_inverted`, `fulltext_tantivy`, `inverted`).
     pub index_type: String,
     /// Target type (`column`, ...).
     pub target_type: String,
@@ -325,16 +433,24 @@ pub struct PuffinIndexMetaEntry {
     pub target_key: String,
     /// Structured JSON describing the target.
     pub target_json: String,
-    /// Size of the blob storing this target.
-    pub blob_size: u64,
+    /// Size of the Puffin blob, absent for Narthex series indexes.
+    pub blob_size: Option<u64>,
     /// Structured JSON describing index-specific metadata (if available).
     pub meta_json: Option<String>,
     /// Node id associated with the index file (if known).
     pub node_id: Option<u64>,
+    /// Inclusive lower bound of the indexed SST or series index.
+    pub min_ts: Timestamp,
+    /// Inclusive upper bound of the indexed SST or series index.
+    pub max_ts: Timestamp,
+    /// Number of physical objects in the index.
+    pub num_parts: u64,
+    /// Number of series in a Narthex series index.
+    pub num_series: Option<u64>,
 }
 
-impl PuffinIndexMetaEntry {
-    /// Returns the schema describing puffin index metadata entries.
+impl IndexMetaEntry {
+    /// Returns the schema describing index metadata entries.
     pub fn schema() -> SchemaRef {
         use datatypes::prelude::ConcreteDataType as Ty;
         Arc::new(Schema::new(vec![
@@ -351,13 +467,17 @@ impl PuffinIndexMetaEntry {
             ColumnSchema::new("target_type", Ty::string_datatype(), false),
             ColumnSchema::new("target_key", Ty::string_datatype(), false),
             ColumnSchema::new("target_json", Ty::string_datatype(), false),
-            ColumnSchema::new("blob_size", Ty::uint64_datatype(), false),
+            ColumnSchema::new("blob_size", Ty::uint64_datatype(), true),
             ColumnSchema::new("meta_json", Ty::string_datatype(), true),
-            ColumnSchema::new("node_id", Ty::uint64_datatype(), true),
+            ColumnSchema::new(NODE_ID, Ty::uint64_datatype(), true),
+            ColumnSchema::new(MIN_TS, Ty::timestamp_nanosecond_datatype(), true),
+            ColumnSchema::new(MAX_TS, Ty::timestamp_nanosecond_datatype(), true),
+            ColumnSchema::new(NUM_PARTS, Ty::uint64_datatype(), false),
+            ColumnSchema::new(NUM_SERIES, Ty::uint64_datatype(), true),
         ]))
     }
 
-    /// Converts a list of puffin index metadata entries to a record batch.
+    /// Converts a list of index metadata entries to a record batch.
     pub fn to_record_batch(entries: &[Self]) -> std::result::Result<DfRecordBatch, ArrowError> {
         let schema = Self::schema();
         let table_dirs = entries.iter().map(|e| e.table_dir.as_str());
@@ -391,22 +511,28 @@ impl PuffinIndexMetaEntry {
             Arc::new(StringArray::from_iter_values(target_types)),
             Arc::new(StringArray::from_iter_values(target_keys)),
             Arc::new(StringArray::from_iter_values(target_jsons)),
-            Arc::new(UInt64Array::from_iter_values(blob_sizes)),
+            Arc::new(UInt64Array::from_iter(blob_sizes)),
             Arc::new(StringArray::from_iter(meta_jsons)),
             Arc::new(UInt64Array::from_iter(node_ids)),
+            timestamp_array(entries.iter().map(|e| e.min_ts)),
+            timestamp_array(entries.iter().map(|e| e.max_ts)),
+            Arc::new(UInt64Array::from_iter_values(
+                entries.iter().map(|e| e.num_parts),
+            )),
+            Arc::new(UInt64Array::from_iter(entries.iter().map(|e| e.num_series))),
         ];
 
         DfRecordBatch::try_new(schema.arrow_schema().clone(), columns)
     }
 
-    /// Reserved internal inspect table name for puffin index metadata.
+    /// Keeps the original Puffin inspection name for rolling upgrades.
     pub fn reserved_table_name_for_inspection() -> &'static str {
         "__inspect/__mito/__puffin_index_meta"
     }
 
-    /// Builds a logical plan for scanning puffin index metadata entries.
+    /// Builds a logical plan for scanning index metadata entries.
     pub fn build_plan(scan_request: ScanRequest) -> Result<LogicalPlan, DataFusionError> {
-        build_plan_helper(
+        inspect::build_plan(
             scan_request,
             Self::reserved_table_name_for_inspection(),
             Self::schema(),
@@ -414,31 +540,10 @@ impl PuffinIndexMetaEntry {
     }
 }
 
-fn build_plan_helper(
-    scan_request: ScanRequest,
-    table_name: &str,
-    schema: SchemaRef,
-) -> Result<LogicalPlan, DataFusionError> {
-    let table_source = LogicalTableSource::new(schema.arrow_schema().clone());
-
-    let projection = scan_request.projection;
-    let mut builder = LogicalPlanBuilder::scan(table_name, Arc::new(table_source), projection)?;
-
-    for filter in scan_request.filters {
-        builder = builder.filter(filter)?;
-    }
-
-    if let Some(limit) = scan_request.limit {
-        builder = builder.limit(0, Some(limit))?;
-    }
-
-    builder.build()
-}
-
 #[cfg(test)]
 mod tests {
     use datafusion_common::TableReference;
-    use datafusion_expr::{LogicalPlan, Operator, binary_expr, col, lit};
+    use datafusion_expr::{Expr, LogicalPlan, Operator, binary_expr, col, lit};
     use datatypes::arrow::array::{
         Array, BinaryArray, TimestampMillisecondArray, TimestampNanosecondArray, UInt8Array,
         UInt32Array, UInt64Array,
@@ -490,6 +595,8 @@ mod tests {
                 visible: false,
                 primary_key_min: Some(Bytes::from_static(b"aaa")),
                 primary_key_max: Some(Bytes::from_static(b"zzz")),
+                file_format: "parquet".to_string(),
+                num_parts: 1,
             },
             ManifestSstEntry {
                 table_dir: "tdir2".to_string(),
@@ -518,11 +625,44 @@ mod tests {
                 visible: true,
                 primary_key_min: None,
                 primary_key_max: None,
+                file_format: "parquet".to_string(),
+                num_parts: 1,
             },
         ];
 
         let schema = ManifestSstEntry::schema();
         let batch = ManifestSstEntry::to_record_batch(&entries).unwrap();
+        for projection in [
+            vec![],
+            vec![16, 6, 10],
+            vec![1, 1],
+            (0..batch.num_columns()).rev().collect(),
+        ] {
+            let projected =
+                ManifestSstEntry::to_projected_record_batch(&entries, Some(&projection)).unwrap();
+            assert_eq!(projected, batch.project(&projection).unwrap());
+            assert_eq!(projected.num_rows(), entries.len());
+        }
+        assert!(
+            ManifestSstEntry::to_projected_record_batch(&entries, Some(&[batch.num_columns()]))
+                .is_err()
+        );
+
+        let projected_schema = Arc::new(batch.schema().project(&[6, 9, 6, 11, 25, 9]).unwrap());
+        let builder = ManifestSstBatchBuilder::new(projected_schema.clone());
+        for rows in [entries.as_slice(), &entries[..1], &entries[..0]] {
+            let projected = builder.build(rows).unwrap();
+            assert_eq!(
+                projected,
+                ManifestSstEntry::to_record_batch(rows)
+                    .unwrap()
+                    .project(&[6, 9, 6, 11, 25, 9])
+                    .unwrap()
+            );
+            assert!(Arc::ptr_eq(&projected.schema(), &projected_schema));
+            assert!(Arc::ptr_eq(projected.column(0), projected.column(2)));
+            assert!(Arc::ptr_eq(projected.column(1), projected.column(5)));
+        }
 
         // Schema checks
         assert_eq!(schema.arrow_schema().fields().len(), batch.num_columns());
@@ -554,6 +694,8 @@ mod tests {
             "primary_key_max",
             "max_row_group_uncompressed_size",
             "partition_expr",
+            "file_format",
+            "num_parts",
         ];
         assert_eq!(
             expected_columns,
@@ -840,7 +982,7 @@ mod tests {
     #[test]
     fn test_puffin_index_meta_to_record_batch() {
         let entries = vec![
-            PuffinIndexMetaEntry {
+            IndexMetaEntry {
                 table_dir: "table1".to_string(),
                 index_file_path: "index1".to_string(),
                 region_id: RegionId::with_group_and_seq(10, 0, 20),
@@ -854,11 +996,15 @@ mod tests {
                 target_type: "column".to_string(),
                 target_key: "1".to_string(),
                 target_json: "{\"column\":1}".to_string(),
-                blob_size: 256,
+                blob_size: Some(256),
+                min_ts: Timestamp::new_millisecond(0),
+                max_ts: Timestamp::new_millisecond(100),
+                num_parts: 1,
+                num_series: None,
                 meta_json: Some("{\"bloom\":{}}".to_string()),
                 node_id: Some(42),
             },
-            PuffinIndexMetaEntry {
+            IndexMetaEntry {
                 table_dir: "table2".to_string(),
                 index_file_path: "index2".to_string(),
                 region_id: RegionId::with_group_and_seq(11, 0, 21),
@@ -872,14 +1018,18 @@ mod tests {
                 target_type: "unknown".to_string(),
                 target_key: "legacy".to_string(),
                 target_json: "{}".to_string(),
-                blob_size: 0,
+                blob_size: Some(0),
+                min_ts: Timestamp::new_millisecond(0),
+                max_ts: Timestamp::new_millisecond(100),
+                num_parts: 1,
+                num_series: None,
                 meta_json: None,
                 node_id: None,
             },
         ];
 
-        let schema = PuffinIndexMetaEntry::schema();
-        let batch = PuffinIndexMetaEntry::to_record_batch(&entries).unwrap();
+        let schema = IndexMetaEntry::schema();
+        let batch = IndexMetaEntry::to_record_batch(&entries).unwrap();
 
         assert_eq!(schema.arrow_schema().fields().len(), batch.num_columns());
         assert_eq!(2, batch.num_rows());
@@ -1021,35 +1171,46 @@ mod tests {
 
     #[test]
     fn test_manifest_build_plan() {
-        // Note: filter must reference a column in the projected schema
-        let projection = Some(vec![0, 1, 2]);
         let request = ScanRequest {
-            projection,
-            filters: vec![binary_expr(col("table_id"), Operator::Gt, lit(0))],
+            projection: Some(vec![0, 1]),
+            filters: vec![col("table_id").gt(lit(0u32))],
             limit: Some(5),
             ..Default::default()
         };
 
         let plan = ManifestSstEntry::build_plan(request).unwrap();
 
-        // Expect plan to be Filter -> Limit -> TableScan or Filter+Limit wrapped.
-        // We'll pattern match to reach TableScan and verify key fields.
-        let (scan, has_filter, has_limit) = extract_scan(&plan);
-
-        assert!(has_filter);
-        assert!(has_limit);
+        // The hidden table_id predicate must run before projection and limit.
+        let LogicalPlan::Limit(limit) = &plan else {
+            panic!("expected limit")
+        };
+        let LogicalPlan::Projection(projection) = limit.input.as_ref() else {
+            panic!("expected projection")
+        };
+        let LogicalPlan::Filter(filter) = projection.input.as_ref() else {
+            panic!("expected filter")
+        };
+        let LogicalPlan::TableScan(scan) = filter.input.as_ref() else {
+            panic!("expected table scan")
+        };
         assert_eq!(
             scan.table_name,
             TableReference::bare(ManifestSstEntry::reserved_table_name_for_inspection())
         );
-        assert_eq!(scan.projection, Some(vec![0, 1, 2]));
+        assert_eq!(scan.projection, None);
+        assert_eq!(
+            filter.predicate,
+            Expr::Column(datafusion_common::Column::new(
+                Some(scan.table_name.clone()),
+                "table_id",
+            ))
+            .gt(lit(0u32))
+        );
 
-        // projected schema should match projection
-        let fields = scan.projected_schema.fields();
-        assert_eq!(fields.len(), 3);
+        let fields = plan.schema().fields();
+        assert_eq!(fields.len(), 2);
         assert_eq!(fields[0].name(), "table_dir");
         assert_eq!(fields[1].name(), "region_id");
-        assert_eq!(fields[2].name(), "table_id");
     }
 
     #[test]
@@ -1070,9 +1231,9 @@ mod tests {
             scan.table_name,
             TableReference::bare(StorageSstEntry::reserved_table_name_for_inspection())
         );
-        assert_eq!(scan.projection, Some(vec![0, 2]));
+        assert_eq!(scan.projection, None);
 
-        let fields = scan.projected_schema.fields();
+        let fields = plan.schema().fields();
         assert_eq!(fields.len(), 2);
         assert_eq!(fields[0].name(), "file_path");
         assert_eq!(fields[1].name(), "last_modified_ms");
@@ -1091,6 +1252,7 @@ mod tests {
                 let (scan, has_filter, _) = extract_scan(input);
                 (scan, has_filter, true)
             }
+            LogicalPlan::Projection(projection) => extract_scan(&projection.input),
             LogicalPlan::TableScan(scan) => (scan, false, false),
             other => panic!("unexpected plan: {other:?}"),
         }

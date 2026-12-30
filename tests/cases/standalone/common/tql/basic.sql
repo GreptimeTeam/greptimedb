@@ -41,11 +41,27 @@ TQL EVAL (0, 10, '5s') test{k="a"};
 
 TQL EVAL (0, 10, '1s', '2s') test{k="a"};
 
+-- a zero lookback only matches the point at 2ms, not at 4ms
+TQL EVAL (0, 0.004, '0.002', 0) test{k="a"};
+
+-- the default lookback also returns the 2ms point at 4ms
+TQL EVAL (0, 0.004, '0.002') test{k="a"};
+
+-- a negative lookback is rejected
+TQL EVAL (0, 10, '1s', '-1') test{k="a"};
+
 -- SQLNESS SORT_RESULT 2 1
 TQL EVAL (0, 10, '0.5') test;
 
 -- SQLNESS SORT_RESULT 2 1
 TQL EVAL (0, 10, 0.5) test;
+
+-- zero, negative and sub-millisecond steps are rejected
+TQL EVAL (0, 10, 0) test;
+
+TQL EVAL (0, 10, '-1') test;
+
+TQL EVAL (0, 10, '0.0001') test;
 
 
 TQL EVAL ('1970-01-01T00:00:00'::timestamp, '1970-01-01T00:00:00'::timestamp + '10 seconds'::interval, '1s') test{k="a"};

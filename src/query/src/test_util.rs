@@ -14,6 +14,7 @@
 
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 
 use arrow::array::{
@@ -25,7 +26,10 @@ use common_recordbatch::{DfRecordBatch, DfSendableRecordBatchStream};
 use datafusion::execution::{RecordBatchStream, TaskContext};
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
-use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
+use datafusion::physical_plan::{
+    DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, StatisticsArgs,
+};
+use datafusion_common::Statistics;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr};
 use futures::Stream;
@@ -51,6 +55,7 @@ pub struct MockInputExec {
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
+    statistics_calls: AtomicUsize,
 }
 
 impl MockInputExec {
@@ -65,13 +70,19 @@ impl MockInputExec {
             input,
             schema,
             metrics: ExecutionPlanMetricsSet::new(),
+            statistics_calls: AtomicUsize::new(0),
         }
+    }
+
+    /// Returns the number of statistics evaluations for this input alone.
+    pub(crate) fn statistics_calls(&self) -> usize {
+        self.statistics_calls.load(Ordering::Relaxed)
     }
 }
 
 impl DisplayAs for MockInputExec {
-    fn fmt_as(&self, _t: DisplayFormatType, _f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        unimplemented!()
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(self.name())
     }
 }
 
@@ -118,6 +129,15 @@ impl ExecutionPlan for MockInputExec {
 
     fn metrics(&self) -> Option<MetricsSet> {
         Some(self.metrics.clone_inner())
+    }
+
+    fn statistics_from_inputs(
+        &self,
+        _input_stats: &[Arc<Statistics>],
+        _args: &StatisticsArgs,
+    ) -> datafusion_common::Result<Arc<Statistics>> {
+        self.statistics_calls.fetch_add(1, Ordering::Relaxed);
+        Ok(Arc::new(Statistics::new_unknown(&self.schema)))
     }
 }
 

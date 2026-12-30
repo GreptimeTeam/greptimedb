@@ -12,20 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashSet;
-
-use api::v1::flow::{DirtyWindowRequest, DirtyWindowRequests};
+use api::v1::ArrowIpc;
 use api::v1::region::{
     BulkInsertRequest, RegionRequest, RegionRequestHeader, bulk_insert_request, region_request,
 };
-use api::v1::{ArrowIpc, PartitionExprVersion};
 use arrow::compute;
 use arrow::record_batch::RecordBatch;
 use bytes::Bytes;
 use common_base::AffectedRows;
+use common_error::ext::BoxedError;
 use common_grpc::FlightData;
 use common_grpc::flight::{FlightEncoder, FlightMessage};
-use common_telemetry::error;
 use common_telemetry::tracing_context::TracingContext;
 use futures::future;
 use meter_core::data::MeterRecord;
@@ -38,13 +35,48 @@ use table::metadata::TableInfoRef;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::Result;
+use crate::flow_notification::{self, FlowNotification};
 use crate::insert::Inserter;
 use crate::req_convert::TablePartitioner;
 use crate::req_convert::insert;
 use crate::write_dispatcher::WriteAttempt;
+use crate::write_request::WriteAttribution;
 use crate::{error, metrics};
 
 impl Inserter {
+    /// Writes a coalesced batch while retaining each original input's acknowledgements.
+    pub async fn flush_bulk_batch_tracked(
+        &self,
+        table_info: TableInfoRef,
+        batch: RecordBatch,
+        ctx: QueryContextRef,
+        owners: Vec<usize>,
+        inputs: usize,
+    ) -> Result<Vec<common_query::WriteProgress>> {
+        let requests = TablePartitioner::try_new(&self.partition_manager, &table_info)
+            .await
+            .context(error::InvalidPartitionSnafu)?
+            .partition_tracked_bulk_insert_requests(batch, owners, ctx.skip_wal())?;
+        let requests = requests
+            .into_iter()
+            .map(|(request, owners)| crate::write_dispatcher::TrackedWrite {
+                request: RegionRequest {
+                    header: Some(RegionRequestHeader {
+                        dbname: ctx.get_db_string(),
+                        tracing_context: TracingContext::from_current_span().to_w3c(),
+                        ..Default::default()
+                    }),
+                    body: Some(region_request::Body::BulkInsert(request)),
+                },
+                owners,
+            })
+            .collect();
+        Ok(self
+            .write_dispatcher
+            .dispatch_tracked(requests, inputs, None)
+            .await)
+    }
+
     /// Routes and writes a prepared table batch, returning the affected row count.
     ///
     /// Callers must exclude instant-TTL tables and handle Flow notifications after
@@ -54,26 +86,31 @@ impl Inserter {
         table_info: TableInfoRef,
         batch: RecordBatch,
         ctx: QueryContextRef,
+        attribution: WriteAttribution,
     ) -> Result<AffectedRows> {
         let requests = TablePartitioner::try_new(&self.partition_manager, &table_info)
             .await
             .context(error::InvalidPartitionSnafu)?
-            .partition_bulk_insert_requests(batch, None, ctx.skip_wal())?;
+            .partition_attributed_bulk_requests(batch, ctx.skip_wal(), attribution)?;
         let writes = requests
             .into_iter()
-            .map(|request| RegionRequest {
-                header: Some(RegionRequestHeader {
-                    dbname: ctx.get_db_string(),
-                    tracing_context: TracingContext::from_current_span().to_w3c(),
-                    ..Default::default()
-                }),
-                body: Some(region_request::Body::BulkInsert(request)),
+            .map(|(request, attribution)| {
+                (
+                    RegionRequest {
+                        header: Some(RegionRequestHeader {
+                            dbname: ctx.get_db_string(),
+                            tracing_context: TracingContext::from_current_span().to_w3c(),
+                            ..Default::default()
+                        }),
+                        body: Some(region_request::Body::BulkInsert(request)),
+                    },
+                    attribution,
+                )
             })
             .collect();
-        let writes = self.write_dispatcher.prepare(writes).await?;
         Ok(self
             .write_dispatcher
-            .execute(writes, None, None)
+            .dispatch_attributed(writes, None)
             .await
             .context(error::RequestInsertsSnafu)?
             .affected_rows)
@@ -127,12 +164,7 @@ impl Inserter {
         .await
         .context(error::WriteRejectedSnafu)?;
 
-        let body_size = raw_flight_data.data_body.len();
-        // TODO(yingwen): Fill record batch impure default values. Note that we should override `raw_flight_data` if we have to fill defaults.
-        // notify flownode to update dirty timestamps if flow is configured.
-        self.maybe_update_flow_dirty_window(table_info.clone(), record_batch.clone());
-
-        metrics::BULK_REQUEST_MESSAGE_SIZE.observe(body_size as f64);
+        metrics::BULK_REQUEST_MESSAGE_SIZE.observe(raw_flight_data.data_body.len() as f64);
         metrics::BULK_REQUEST_ROWS
             .with_label_values(&["raw"])
             .observe(record_batch.num_rows() as f64);
@@ -140,16 +172,31 @@ impl Inserter {
         let partition_timer = metrics::HANDLE_BULK_INSERT_ELAPSED
             .with_label_values(&["partition"])
             .start_timer();
-        let (partition_rule, partition_versions) = self
-            .partition_manager
-            .find_table_partition_rule(&table_info)
+        let partitioner = TablePartitioner::try_new(&self.partition_manager, &table_info)
             .await
             .context(error::InvalidPartitionSnafu)?;
-
-        // find partitions for each row in the record batch
-        let region_masks = partition_rule
-            .split_record_batch(&record_batch)
-            .context(error::SplitInsertSnafu)?;
+        // The filled column is sent along, so the datanode stores the value the row was
+        // routed by instead of filling the default itself.
+        // TODO(yingwen): Fill impure defaults of the other columns here as well.
+        let filled = partitioner.fill_bulk_partition_columns(&record_batch, &table_info)?;
+        let logical = filled.as_ref().unwrap_or(&record_batch);
+        let (encoded, region_masks) = partitioner.prepare_bulk(logical)?;
+        self.maybe_update_flow_dirty_window(table_info.clone(), logical.clone());
+        let (record_batch, raw_flight_data, schema_bytes) = match encoded.or(filled) {
+            Some(batch) => {
+                let (schema, data_header, data_body) =
+                    common_grpc::flight::record_batch_to_ipc(batch.clone())
+                        .map_err(BoxedError::new)
+                        .context(error::ExternalSnafu)?;
+                let flight_data = FlightData {
+                    data_header,
+                    data_body,
+                    ..Default::default()
+                };
+                (batch, flight_data, schema)
+            }
+            None => (record_batch, raw_flight_data, schema_bytes),
+        };
         partition_timer.observe_duration();
 
         // fast path: only one region.
@@ -161,10 +208,6 @@ impl Inserter {
             // SAFETY: region masks length checked
             let (region_number, _) = region_masks.into_iter().next().unwrap();
             let region_id = RegionId::new(table_id, region_number);
-            let partition_expr_version = partition_versions
-                .get(&region_number)
-                .copied()
-                .unwrap_or_default();
             let request = RegionRequest {
                 header: Some(RegionRequestHeader {
                     tracing_context: TracingContext::from_current_span().to_w3c(),
@@ -173,8 +216,7 @@ impl Inserter {
                 body: Some(region_request::Body::BulkInsert(BulkInsertRequest {
                     skip_wal,
                     region_id: region_id.as_u64(),
-                    partition_expr_version: partition_expr_version
-                        .map(|value| PartitionExprVersion { value }),
+                    partition_expr_version: partitioner.version(region_number),
                     aligned_schema_version: None,
                     body: Some(bulk_insert_request::Body::ArrowIpc(ArrowIpc {
                         schema: schema_bytes.clone(),
@@ -229,10 +271,7 @@ impl Inserter {
             if mask.select_none() {
                 continue;
             }
-            let partition_expr_version = partition_versions
-                .get(&region_id.region_number())
-                .copied()
-                .unwrap_or_default();
+            let partition_expr_version = partitioner.version(region_number);
             let peer = peers
                 .remove(&region_id)
                 .context(partition::error::FindLeaderSnafu {
@@ -295,8 +334,7 @@ impl Inserter {
                         body: Some(region_request::Body::BulkInsert(BulkInsertRequest {
                             skip_wal,
                             region_id: region_id.as_u64(),
-                            partition_expr_version: partition_expr_version
-                                .map(|value| PartitionExprVersion { value }),
+                            partition_expr_version,
                             aligned_schema_version: None,
                             body: Some(bulk_insert_request::Body::ArrowIpc(ArrowIpc {
                                 schema: schema_bytes,
@@ -353,19 +391,7 @@ impl Inserter {
         let table_flownode_set_cache = self.table_flownode_set_cache.clone();
         let node_manager = self.node_manager.clone();
         common_runtime::spawn_global(async move {
-            let result = table_flownode_set_cache
-                .get(table_id)
-                .await
-                .context(error::RequestInsertsSnafu);
-            let flownodes = match result {
-                Ok(flownodes) => flownodes.unwrap_or_default(),
-                Err(e) => {
-                    error!(e; "Failed to get flownodes for table id: {}", table_id);
-                    return;
-                }
-            };
-
-            let peers: HashSet<_> = flownodes.values().cloned().collect();
+            let peers = flow_notification::resolve_peers(&table_flownode_set_cache, table_id).await;
             if peers.is_empty() {
                 return;
             }
@@ -381,30 +407,21 @@ impl Inserter {
                     .name,
             )
             .inspect_err(|e| {
-                error!(e; "Failed to extract timestamps from record batch");
+                flow_notification::report_notification_failure(|| {
+                    format!("failed to extract timestamps for table {table_id}: {e}")
+                });
             }) else {
                 return;
             };
 
-            for peer in peers {
+            let notification = FlowNotification {
+                table_id,
+                timestamps: timestamps.into(),
+            };
+            for (peer, requests) in notification.into_peer_requests(peers) {
                 let node_manager = node_manager.clone();
-                let timestamps = timestamps.clone();
                 common_runtime::spawn_global(async move {
-                    if let Err(e) = node_manager
-                        .flownode(&peer)
-                        .await
-                        .handle_mark_window_dirty(DirtyWindowRequests {
-                            requests: vec![DirtyWindowRequest {
-                                table_id,
-                                timestamps,
-                                time_ranges: vec![],
-                            }],
-                        })
-                        .await
-                        .context(error::RequestInsertsSnafu)
-                    {
-                        error!(e; "Failed to mark timestamps as dirty, table: {}", table_id);
-                    }
+                    flow_notification::send_to_peer(&node_manager, &peer, requests).await;
                 });
             }
         });

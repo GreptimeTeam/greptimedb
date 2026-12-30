@@ -24,20 +24,18 @@ use common_meta::kv_backend::KvBackendRef;
 use common_meta::kv_backend::memory::MemoryKvBackend;
 use common_meta::node_manager::NodeManagerRef;
 use common_meta::peer::Peer;
+use common_meta::region_registry::LeaderRegionRegistry;
 use common_meta::rpc::router::{Region, RegionRoute};
 use common_meta::sequence::SequenceBuilder;
+use common_meta::test_util::MockDatanodeManager;
 use common_meta::test_util::new_ddl_context_with_kv_backend;
 use common_meta::wal_provider::RegionWalOptions;
-use common_procedure::{
-    Context as ProcedureContext, ContextProvider, ProcedureId, ProcedureState, Status,
-};
+use common_procedure::{Context as ProcedureContext, ProcedureId, Status};
 use common_procedure_test::MockContextProvider;
-use common_wal::options::{KafkaWalOptions, WalOptions};
 use datatypes::value::Value;
 use partition::expr::{PartitionExpr, col};
-use store_api::storage::{RegionId, RegionNumber, TableId};
+use store_api::storage::{RegionId, TableId};
 use table::table_name::TableName;
-use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::cache_invalidator::MetasrvCacheInvalidator;
@@ -47,7 +45,8 @@ use crate::procedure::repartition::plan::{SourceRegionDescriptor, TargetRegionDe
 use crate::procedure::repartition::{
     Context as ParentContext, PersistentContext as ParentPersistentContext, RepartitionProcedure,
 };
-use crate::procedure::test_util::MailboxContext;
+pub use crate::procedure::test_util::test_region_wal_options;
+use crate::procedure::test_util::{MailboxContext, new_leader_region};
 
 /// `TestingEnv` provides components during the tests.
 pub struct TestingEnv {
@@ -80,6 +79,17 @@ impl TestingEnv {
     }
 
     pub fn create_context(&self, persistent_context: PersistentContext) -> Context {
+        self.create_context_with_node_manager(
+            persistent_context,
+            Arc::new(MockDatanodeManager::new(())),
+        )
+    }
+
+    pub fn create_context_with_node_manager(
+        &self,
+        persistent_context: PersistentContext,
+        node_manager: NodeManagerRef,
+    ) -> Context {
         let cache_invalidator = Arc::new(MetasrvCacheInvalidator::new(
             self.mailbox_ctx.mailbox().clone(),
             MetasrvInfo {
@@ -91,6 +101,8 @@ impl TestingEnv {
             persistent_ctx: persistent_context,
             table_metadata_manager: self.table_metadata_manager.clone(),
             cache_invalidator,
+            node_manager,
+            leader_region_registry: Arc::new(LeaderRegionRegistry::new()),
             mailbox: self.mailbox_ctx.mailbox().clone(),
             server_addr: self.server_addr.clone(),
             start_time: Instant::now(),
@@ -165,15 +177,6 @@ pub fn range_expr(col_name: &str, start: i64, end: i64) -> PartitionExpr {
         .and(col(col_name).lt(Value::Int64(end)))
 }
 
-pub fn test_region_wal_options(region_numbers: &[RegionNumber]) -> RegionWalOptions {
-    let wal_options = WalOptions::Kafka(KafkaWalOptions::new("test_topic".to_string()));
-
-    region_numbers
-        .iter()
-        .map(|region_number| (*region_number, wal_options.clone()))
-        .collect()
-}
-
 pub fn new_persistent_context(
     table_id: TableId,
     sources: Vec<SourceRegionDescriptor>,
@@ -235,6 +238,20 @@ pub fn new_parent_context(
     )
 }
 
+/// Records `region_ids` as leader regions that reported to this metasrv, with
+/// `has_pending_tails`, as their heartbeats do.
+pub fn report_leader_regions(
+    ctx: &ParentContext,
+    region_ids: &[RegionId],
+    has_pending_tails: bool,
+) {
+    let leaders = region_ids
+        .iter()
+        .map(|region_id| (*region_id, new_leader_region(0, has_pending_tails)))
+        .collect();
+    ctx.leader_region_registry.batch_put(leaders);
+}
+
 pub fn assert_parent_state<T: 'static>(procedure: &RepartitionProcedure) {
     assert!(procedure.state.as_any().is::<T>());
 }
@@ -248,60 +265,4 @@ pub fn extract_subprocedure_ids(status: Status) -> Vec<ProcedureId> {
         .into_iter()
         .map(|procedure| procedure.id)
         .collect()
-}
-
-pub fn procedure_state_receiver(state: ProcedureState) -> watch::Receiver<ProcedureState> {
-    let (tx, rx) = watch::channel(ProcedureState::Running);
-    tx.send(state).unwrap();
-    rx
-}
-
-pub fn procedure_context_with_receivers(
-    receivers: HashMap<ProcedureId, watch::Receiver<ProcedureState>>,
-) -> ProcedureContext {
-    ProcedureContext {
-        procedure_id: ProcedureId::random(),
-        provider: Arc::new(ProcedureStateReceiverProvider {
-            receivers,
-            inner: MockContextProvider::default(),
-        }),
-        event_context: None,
-    }
-}
-
-struct ProcedureStateReceiverProvider {
-    receivers: HashMap<ProcedureId, watch::Receiver<ProcedureState>>,
-    inner: MockContextProvider,
-}
-
-#[async_trait::async_trait]
-impl ContextProvider for ProcedureStateReceiverProvider {
-    async fn procedure_state(
-        &self,
-        procedure_id: ProcedureId,
-    ) -> common_procedure::Result<Option<ProcedureState>> {
-        self.inner.procedure_state(procedure_id).await
-    }
-
-    async fn procedure_state_receiver(
-        &self,
-        procedure_id: ProcedureId,
-    ) -> common_procedure::Result<Option<watch::Receiver<ProcedureState>>> {
-        Ok(self.receivers.get(&procedure_id).cloned())
-    }
-
-    async fn try_put_poison(
-        &self,
-        key: &common_procedure::PoisonKey,
-        procedure_id: ProcedureId,
-    ) -> common_procedure::Result<()> {
-        self.inner.try_put_poison(key, procedure_id).await
-    }
-
-    async fn acquire_lock(
-        &self,
-        key: &common_procedure::StringKey,
-    ) -> common_procedure::local::DynamicKeyLockGuard {
-        self.inner.acquire_lock(key).await
-    }
 }

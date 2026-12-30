@@ -116,7 +116,7 @@ impl Event for ProcedureEvent {
             | ProcedureState::PrepareRollback { error }
             | ProcedureState::RollingBack { error }
             | ProcedureState::Retrying { error }
-            | ProcedureState::Poisoned { error, .. } => format!("{error:?}"),
+            | ProcedureState::Poisoned { error, .. } => bounded_error_message(format!("{error:?}")),
             _ => String::new(),
         };
         let trigger = serde_json::to_value(&self.trigger).context(SerializeEventSnafu)?;
@@ -148,6 +148,35 @@ impl Event for ProcedureEvent {
     fn as_any(&self) -> &dyn Any {
         self
     }
+}
+
+/// The most bytes of a procedure's error that each row of its event keeps,
+/// counting the truncation marker.
+///
+/// An event has one row per affected table and every row carries the error, so
+/// a large error on a procedure that touches many tables is copied many times.
+const MAX_ERROR_MESSAGE_BYTES: usize = 4096;
+
+/// Bounds `error` to [`MAX_ERROR_MESSAGE_BYTES`] by keeping its start and its
+/// end and replacing the middle with a marker that notes the full length.
+///
+/// Both ends are kept because the Debug output of a stacked error lists the
+/// outer layers first and the root cause last.
+fn bounded_error_message(error: String) -> String {
+    if error.len() <= MAX_ERROR_MESSAGE_BYTES {
+        return error;
+    }
+    let marker = format!(" ... (truncated, {} bytes in total) ... ", error.len());
+    let budget = MAX_ERROR_MESSAGE_BYTES.saturating_sub(marker.len());
+    let mut head_end = budget / 2;
+    while !error.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let mut tail_start = error.len() - (budget - budget / 2);
+    while !error.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    format!("{}{marker}{}", &error[..head_end], &error[tail_start..])
 }
 
 #[cfg(test)]
@@ -281,6 +310,78 @@ mod tests {
             procedure_event_extra_rows[0].values[3],
             jsonb_value(&json!({"type": "Failed"}))
         );
+    }
+
+    #[test]
+    fn procedure_event_extra_rows_bound_a_large_error() {
+        let error = Arc::new(
+            crate::error::LoaderConflictSnafu {
+                name: "x".repeat(super::MAX_ERROR_MESSAGE_BYTES * 10),
+            }
+            .build(),
+        );
+        let full = format!("{error:?}");
+        let procedure_event = ProcedureEvent::new(
+            ProcedureId::parse_str("00000000-0000-0000-0000-000000000001").unwrap(),
+            Box::new(TestEvent {}),
+            ProcedureState::failed(error),
+            EventTrigger::Failed,
+        );
+
+        let rows = procedure_event.extra_rows().unwrap();
+
+        assert_eq!(rows.len(), 3);
+        let expected = super::bounded_error_message(full.clone());
+        assert!(expected.len() <= super::MAX_ERROR_MESSAGE_BYTES);
+        assert!(expected.contains(&format!("(truncated, {} bytes in total)", full.len())));
+        for row in &rows {
+            assert_eq!(
+                row.values[2],
+                ValueData::StringValue(expected.clone()).into()
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_error_message_keeps_the_root_cause_of_a_stacked_error() {
+        use snafu::IntoError;
+
+        // Like a failed DDL whose outer layer prints a huge SQL statement and
+        // whose cause comes after it in the Debug output.
+        let root_cause = crate::error::LoaderConflictSnafu {
+            name: "the-root-cause",
+        }
+        .build();
+        let error = crate::error::PutStateSnafu {
+            key: "x".repeat(super::MAX_ERROR_MESSAGE_BYTES * 10),
+        }
+        .into_error(common_error::ext::BoxedError::new(root_cause));
+        let full = format!("{error:?}");
+
+        let bounded = super::bounded_error_message(full.clone());
+
+        assert!(bounded.len() <= super::MAX_ERROR_MESSAGE_BYTES);
+        assert!(bounded.starts_with(&full[..64]));
+        assert!(bounded.ends_with(&full[full.len() - 64..]));
+        assert!(bounded.contains("Failed to put state"));
+        assert!(bounded.contains("Loader the-root-cause is already registered"));
+    }
+
+    #[test]
+    fn bounded_error_message_cuts_on_character_boundaries() {
+        let short = "short error".to_string();
+        assert_eq!(super::bounded_error_message(short.clone()), short);
+
+        let exact = "x".repeat(super::MAX_ERROR_MESSAGE_BYTES);
+        assert_eq!(super::bounded_error_message(exact.clone()), exact);
+
+        // Every character takes three bytes, so most cut points fall inside one.
+        for len in super::MAX_ERROR_MESSAGE_BYTES / 3 + 1..super::MAX_ERROR_MESSAGE_BYTES {
+            let message = "€".repeat(len);
+            let bounded = super::bounded_error_message(message.clone());
+            assert!(bounded.len() <= super::MAX_ERROR_MESSAGE_BYTES);
+            assert!(bounded.contains(&format!("(truncated, {} bytes in total)", message.len())));
+        }
     }
 
     #[test]

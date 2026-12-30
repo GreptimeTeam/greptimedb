@@ -1,0 +1,72 @@
+CREATE TABLE promql_string_identifier (
+  ts timestamp(3) time index,
+  "service.name" STRING,
+  host STRING,
+  val BIGINT,
+  PRIMARY KEY("service.name", host),
+);
+
+Affected Rows: 0
+
+INSERT INTO TABLE promql_string_identifier VALUES
+    (0, 'api-server', 'h1', 1),
+    (5000, 'db', 'host2', 2);
+
+Affected Rows: 2
+
+-- string identifier for label names with dots
+-- SQLNESS SORT_RESULT 3 1
+TQL EVAL (0, 10, '5s') promql_string_identifier{"service.name"="api-server"};
+
++---------------------+-------------------------------------------------------+--------------+------+--------------------------+
+| ts                  | promql_string_identifier{"service.name"="api-server"} | service.name | host | __name__                 |
++---------------------+-------------------------------------------------------+--------------+------+--------------------------+
+| 1970-01-01T00:00:00 | 1.0                                                   | api-server   | h1   | promql_string_identifier |
+| 1970-01-01T00:00:05 | 1.0                                                   | api-server   | h1   | promql_string_identifier |
+| 1970-01-01T00:00:10 | 1.0                                                   | api-server   | h1   | promql_string_identifier |
++---------------------+-------------------------------------------------------+--------------+------+--------------------------+
+
+-- string identifier for metric names in label matchers
+-- SQLNESS SORT_RESULT 3 1
+TQL EVAL (0, 10, '5s') {"promql_string_identifier"};
+
++---------------------+---------------------------------------+--------------+-------+--------------------------+
+| ts                  | {__name__="promql_string_identifier"} | service.name | host  | __name__                 |
++---------------------+---------------------------------------+--------------+-------+--------------------------+
+| 1970-01-01T00:00:00 | 1.0                                   | api-server   | h1    | promql_string_identifier |
+| 1970-01-01T00:00:05 | 1.0                                   | api-server   | h1    | promql_string_identifier |
+| 1970-01-01T00:00:05 | 2.0                                   | db           | host2 | promql_string_identifier |
+| 1970-01-01T00:00:10 | 1.0                                   | api-server   | h1    | promql_string_identifier |
+| 1970-01-01T00:00:10 | 2.0                                   | db           | host2 | promql_string_identifier |
++---------------------+---------------------------------------+--------------+-------+--------------------------+
+
+-- string identifier in grouping labels
+-- SQLNESS SORT_RESULT 3 1
+TQL EVAL (0, 10, '5s') sum by ("service.name") (promql_string_identifier);
+
++---------------------+----------------------------------------------------+--------------+----------+
+| ts                  | sum by ("service.name") (promql_string_identifier) | service.name | __name__ |
++---------------------+----------------------------------------------------+--------------+----------+
+| 1970-01-01T00:00:00 | 1.0                                                | api-server   |          |
+| 1970-01-01T00:00:05 | 1.0                                                | api-server   |          |
+| 1970-01-01T00:00:05 | 2.0                                                | db           |          |
+| 1970-01-01T00:00:10 | 1.0                                                | api-server   |          |
+| 1970-01-01T00:00:10 | 2.0                                                | db           |          |
++---------------------+----------------------------------------------------+--------------+----------+
+
+-- escaped hex in label matcher value
+-- SQLNESS SORT_RESULT 3 1
+TQL EVAL (0, 10, '5s') promql_string_identifier{host="\x68\x31"};
+
++---------------------+-------------------------------------+--------------+------+--------------------------+
+| ts                  | promql_string_identifier{host="h1"} | service.name | host | __name__                 |
++---------------------+-------------------------------------+--------------+------+--------------------------+
+| 1970-01-01T00:00:00 | 1.0                                 | api-server   | h1   | promql_string_identifier |
+| 1970-01-01T00:00:05 | 1.0                                 | api-server   | h1   | promql_string_identifier |
+| 1970-01-01T00:00:10 | 1.0                                 | api-server   | h1   | promql_string_identifier |
++---------------------+-------------------------------------+--------------+------+--------------------------+
+
+DROP TABLE promql_string_identifier;
+
+Affected Rows: 0
+

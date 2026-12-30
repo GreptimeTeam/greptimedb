@@ -20,6 +20,7 @@ pub mod dedup;
 pub mod flat_dedup;
 pub mod flat_merge;
 pub mod flat_projection;
+pub(crate) mod key_order;
 pub mod last_row;
 pub mod projection;
 pub(crate) mod prune;
@@ -29,12 +30,11 @@ pub mod range;
 pub mod range_cache;
 #[cfg(not(feature = "test"))]
 pub(crate) mod range_cache;
+pub(crate) mod read_ahead;
 pub mod read_columns;
 pub mod scan_region;
 pub mod scan_util;
 pub(crate) mod seq_scan;
-pub(crate) mod series_candidate;
-pub(crate) mod series_reader;
 pub mod series_scan;
 pub mod stream;
 pub(crate) mod unordered_scan;
@@ -46,7 +46,6 @@ use std::time::Duration;
 use api::v1::OpType;
 use arrow_schema::SchemaRef;
 use common_time::Timestamp;
-use datafusion_common::arrow::array::UInt8Array;
 use datatypes::arrow;
 use datatypes::arrow::array::{Array, ArrayRef};
 use datatypes::arrow::compute::SortOptions;
@@ -73,6 +72,7 @@ use crate::error::{
     Result,
 };
 use crate::memtable::BoxedRecordBatchIterator;
+use crate::region::options::MergeMode;
 
 pub(crate) fn timestamp_array_to_i64_slice(arr: &ArrayRef) -> &[i64] {
     use datatypes::arrow::array::{
@@ -372,17 +372,6 @@ impl Batch {
         builder.build()
     }
 
-    /// Removes rows whose op type is delete.
-    pub fn filter_deleted(&mut self) -> Result<()> {
-        // Safety: op type column is not null.
-        let array = self.op_types.as_arrow();
-        // Find rows with non-delete op type.
-        let rhs = UInt8Array::new_scalar(OpType::Delete as u8);
-        let predicate =
-            arrow::compute::kernels::cmp::neq(array, &rhs).context(ComputeArrowSnafu)?;
-        self.filter(&BooleanVector::from(predicate))
-    }
-
     // Applies the `predicate` to the batch.
     // Safety: We know the array type so we unwrap on casting.
     pub fn filter(&mut self, predicate: &BooleanVector) -> Result<()> {
@@ -504,6 +493,10 @@ impl Batch {
     /// This method deduplicates rows with the same timestamp (keeping the first row in each
     /// timestamp range as the base row) and fills null fields from subsequent rows until all
     /// fields are filled or a delete operation is encountered.
+    ///
+    /// If a Put base row has a delete under it, the delete row is kept right after the merged
+    /// row. Readers then stop filling null fields at the delete instead of taking values from
+    /// older versions in other sources.
     pub(crate) fn merge_last_non_null(&mut self) -> Result<()> {
         let num_rows = self.num_rows();
         if num_rows < 2 {
@@ -581,6 +574,17 @@ impl Batch {
                             }
                         }
                     }
+                }
+            }
+
+            // Keeps the first delete under a Put base row as a barrier.
+            if op_types[start] != OpType::Delete as u8
+                && let Some(delete_idx) =
+                    ((start + 1)..end).find(|&i| op_types[i] == OpType::Delete as u8)
+            {
+                base_indices.push(delete_idx as u32);
+                for idx in &mut field_indices {
+                    idx.push(delete_idx as u32);
                 }
             }
 
@@ -986,6 +990,7 @@ impl From<Batch> for BatchBuilder {
 pub struct FlatSource {
     schema: SchemaRef,
     inner: FlatSourceInner,
+    dedup_mode: Option<MergeMode>,
 }
 
 impl FlatSource {
@@ -994,6 +999,7 @@ impl FlatSource {
         Self {
             schema,
             inner: FlatSourceInner::Iter(iter),
+            dedup_mode: None,
         }
     }
 
@@ -1002,7 +1008,18 @@ impl FlatSource {
         Self {
             schema,
             inner: FlatSourceInner::Stream(stream),
+            dedup_mode: None,
         }
+    }
+
+    /// Records the merge mode used to fold versions in this source.
+    pub(crate) fn with_dedup_mode(mut self, mode: Option<MergeMode>) -> Self {
+        self.dedup_mode = mode;
+        self
+    }
+
+    pub(crate) fn dedup_mode(&self) -> Option<MergeMode> {
+        self.dedup_mode
     }
 
     pub(crate) fn schema(&self) -> &SchemaRef {
@@ -1011,6 +1028,14 @@ impl FlatSource {
 
     pub async fn next_batch(&mut self) -> Result<Option<RecordBatch>> {
         self.inner.next_batch().await
+    }
+
+    /// Converts the source into a stream of its batches.
+    pub(crate) fn into_stream(self) -> BoxedRecordBatchStream {
+        match self.inner {
+            FlatSourceInner::Iter(iter) => Box::pin(futures::stream::iter(iter)),
+            FlatSourceInner::Stream(stream) => stream,
+        }
     }
 
     #[cfg(test)]
@@ -1381,36 +1406,6 @@ mod tests {
     }
 
     #[test]
-    fn test_filter_deleted_empty() {
-        let mut batch = new_batch(&[], &[], &[], &[]);
-        batch.filter_deleted().unwrap();
-        assert!(batch.is_empty());
-    }
-
-    #[test]
-    fn test_filter_deleted() {
-        let mut batch = new_batch(
-            &[1, 2, 3, 4],
-            &[11, 12, 13, 14],
-            &[OpType::Delete, OpType::Put, OpType::Delete, OpType::Put],
-            &[21, 22, 23, 24],
-        );
-        batch.filter_deleted().unwrap();
-        let expect = new_batch(&[2, 4], &[12, 14], &[OpType::Put, OpType::Put], &[22, 24]);
-        assert_eq!(expect, batch);
-
-        let mut batch = new_batch(
-            &[1, 2, 3, 4],
-            &[11, 12, 13, 14],
-            &[OpType::Put, OpType::Put, OpType::Put, OpType::Put],
-            &[21, 22, 23, 24],
-        );
-        let expect = batch.clone();
-        batch.filter_deleted().unwrap();
-        assert_eq!(expect, batch);
-    }
-
-    #[test]
     fn test_filter_by_sequence() {
         // Filters put only.
         let mut batch = new_batch(
@@ -1588,7 +1583,7 @@ mod tests {
     #[test]
     fn test_merge_last_non_null_stop_at_delete_row() {
         // A delete row in older duplicates should stop filling to avoid resurrecting values before
-        // deletion.
+        // deletion. The delete is kept so readers don't fill fields from other sources either.
         let mut batch = new_batch_with_u64_fields(
             &[1, 1, 1],
             &[3, 2, 1],
@@ -1601,10 +1596,10 @@ mod tests {
         batch.merge_last_non_null().unwrap();
 
         let expect = new_batch_with_u64_fields(
-            &[1],
-            &[3],
-            &[OpType::Put],
-            &[(1, &[None]), (2, &[Some(100)])],
+            &[1, 1],
+            &[3, 2],
+            &[OpType::Put, OpType::Delete],
+            &[(1, &[None, Some(10)]), (2, &[Some(100), Some(200)])],
         );
         assert_eq!(expect, batch);
     }

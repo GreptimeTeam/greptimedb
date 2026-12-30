@@ -16,12 +16,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use common_recordbatch::SendableRecordBatchStream;
-use datafusion::execution::FunctionRegistry;
-use datafusion::logical_expr::Cast;
-use datafusion::logical_expr::expr::ScalarFunction;
-use datafusion::physical_plan::ExecutionPlan;
-use datafusion::prelude::SessionContext;
+use datafusion_common::config::ConfigOptions;
+use datafusion_expr::Cast;
 use datafusion_expr::expr::Expr;
+use datafusion_functions::datetime::now;
+use datafusion_physical_plan::ExecutionPlan;
 use datatypes::data_type::DataType;
 use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::constraint::{CURRENT_TIMESTAMP, CURRENT_TIMESTAMP_FN, NOW_FN};
@@ -41,25 +40,16 @@ pub mod scan;
 
 lazy_static! {
     /// The [`Expr`] to call UDF function `now()`.
-    static ref NOW_EXPR: Expr = {
-        let ctx = SessionContext::new();
-
-        let now_udf = ctx.udf("now").expect("now UDF not found");
-
-        Expr::ScalarFunction(ScalarFunction {
-            func: now_udf,
-            args: vec![],
-        })
-    };
+    static ref NOW_EXPR: Expr = now(&ConfigOptions::default()).call(vec![]);
 }
 
 /// Defines partition rules for a table.
 /// TODO(discord9): add the entire partition exprs rules here later
 pub struct PartitionRules {
-    /// The physical partition columns that are not in the logical table.
-    /// only used in kvbackend manager to store the physical partition columns that are not in the logical table.
-    /// This is used to avoid the partition columns in the physical table that are not in the logical table
-    /// to prevent certain optimizations, if table is not a logical table, this should be empty
+    /// The partition columns that are not in this table's schema: physical partition columns
+    /// missing from a logical table, or the current partition columns of a table that a plan
+    /// keeps with an older schema. They prevent optimizations that rely on knowing the partition
+    /// columns.
     pub extra_phy_cols_not_in_logical_table: Vec<String>,
 }
 
@@ -131,6 +121,10 @@ impl Table {
     /// Get the type of this table for metadata/catalog purposes.
     pub fn table_type(&self) -> TableType {
         self.table_info.table_type
+    }
+
+    pub fn requires_frontend_scan(&self) -> bool {
+        self.data_source.requires_frontend_scan()
     }
 
     pub fn partition_rules(&self) -> Option<&PartitionRules> {
@@ -229,6 +223,8 @@ fn default_constraint_to_expr(
 
 #[cfg(test)]
 mod tests {
+    use datafusion::execution::FunctionRegistry;
+    use datafusion::prelude::SessionContext;
     use datafusion_common::ScalarValue;
     use datatypes::prelude::ConcreteDataType;
     use datatypes::schema::ColumnDefaultConstraint;
@@ -258,10 +254,11 @@ mod tests {
         assert!(!column_defaults.contains_key("col1"));
         assert!(matches!(column_defaults.get("col2").unwrap(),
                          Expr::Literal(ScalarValue::Utf8(Some(s)), _) if s == "test"));
+        let expected_now = SessionContext::new().udf("now").unwrap().call(vec![]);
         assert!(matches!(
             column_defaults.get("ts").unwrap(),
             Expr::Cast(Cast { expr, field })
-                if **expr == *NOW_EXPR
+                if **expr == expected_now
                     && field.data_type() == &ConcreteDataType::timestamp_millisecond_datatype().as_arrow_type()
                     && field.is_nullable()
                     && field.name().is_empty()

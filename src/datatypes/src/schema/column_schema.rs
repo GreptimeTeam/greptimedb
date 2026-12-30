@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::str::FromStr;
 use std::{fmt, mem};
 
+use arrow::array::new_null_array;
 use arrow::datatypes::Field;
 use arrow_schema::extension::{
     EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY, ExtensionType,
@@ -32,14 +33,28 @@ use crate::error::{
 use crate::extension::json::Json2ExtensionType;
 use crate::schema::TYPE_KEY;
 use crate::schema::constraint::ColumnDefaultConstraint;
+#[cfg(feature = "enterprise")]
+use crate::schema::sketch::{HllOptions, KllOptions, MgOptions};
+use crate::types::json_type::{JsonStringEncoding, JsonType};
 use crate::value::Value;
 use crate::vectors::json::builder::JsonVectorBuilder;
-use crate::vectors::{MutableVector, VectorRef};
+use crate::vectors::json::json2_physical_data_type_with_strings;
+use crate::vectors::{Helper, MutableVector, UInt32Vector, VectorRef};
 
 pub type Metadata = HashMap<String, String>;
 
 /// Key used to store whether the column is time index in arrow field's metadata.
 pub const TIME_INDEX_KEY: &str = "greptime:time_index";
+/// Key used to store whether the column carries the metric name of each row in arrow field's
+/// metadata.
+///
+/// A PromQL result normally carries one metric name for the whole response, which the response
+/// layer derives from the statement. A native set operator reports the series of both operands, so
+/// its rows carry the name of the side each one came from, and that name is a column of the plan.
+/// This declaration is what says a column is that name rather than an ordinary label; a column's
+/// name cannot say it, because a label an operation generates may legitimately be called
+/// `__name__`.
+pub const METRIC_NAME_KEY: &str = "greptime:metric_name";
 pub const COMMENT_KEY: &str = "greptime:storage:comment";
 /// Key used to store default constraint in arrow field's metadata.
 const DEFAULT_CONSTRAINT_KEY: &str = "greptime:default_constraint";
@@ -51,6 +66,12 @@ pub const INVERTED_INDEX_KEY: &str = "greptime:inverted_index";
 pub const SKIPPING_INDEX_KEY: &str = "greptime:skipping_index";
 /// Key used to store SST compression options in arrow field's metadata.
 pub const COMPRESSION_KEY: &str = "greptime:compression";
+/// Key used to store HLL options in arrow field's metadata.
+pub const HLL_KEY: &str = "greptime:hll";
+/// Key used to store KLL options in arrow field's metadata.
+pub const KLL_KEY: &str = "greptime:kll";
+/// Key used to store MG options in arrow field's metadata.
+pub const MG_KEY: &str = "greptime:mg";
 
 /// Keys used in fulltext options
 pub const COLUMN_FULLTEXT_CHANGE_OPT_KEY_ENABLE: &str = "enable";
@@ -59,6 +80,7 @@ pub const COLUMN_FULLTEXT_OPT_KEY_CASE_SENSITIVE: &str = "case_sensitive";
 pub const COLUMN_FULLTEXT_OPT_KEY_BACKEND: &str = "backend";
 pub const COLUMN_FULLTEXT_OPT_KEY_GRANULARITY: &str = "granularity";
 pub const COLUMN_FULLTEXT_OPT_KEY_FALSE_POSITIVE_RATE: &str = "false_positive_rate";
+pub const COLUMN_FULLTEXT_OPT_KEY_POSITIONS: &str = "positions";
 
 /// Keys used in SKIPPING index options
 pub const COLUMN_SKIPPING_INDEX_OPT_KEY_GRANULARITY: &str = "granularity";
@@ -132,16 +154,50 @@ impl ColumnSchema {
 
     /// Creates a mutable vector using this column's extension metadata.
     pub fn create_mutable_vector(&self, capacity: usize) -> Box<dyn MutableVector> {
-        if self.data_type.is_json2()
-            && let Some(extension) = self.extension_type::<Json2ExtensionType>().ok().flatten()
-            && extension.metadata().is_version_2()
-        {
-            Box::new(JsonVectorBuilder::with_settings(
+        self.create_vector_with_json_strings(capacity, JsonStringEncoding::Utf8View)
+    }
+
+    /// Materialize JSON2 strings directly in the representation retained by the memtable.
+    pub fn create_mutable_vector_for_write(&self, capacity: usize) -> Box<dyn MutableVector> {
+        self.create_vector_with_json_strings(capacity, JsonStringEncoding::Utf8)
+    }
+
+    /// Returns the JSON2 extension if this is a JSON2 column with layout version 2.
+    pub fn json2_v2_extension(&self) -> Option<Json2ExtensionType> {
+        if !self.data_type.is_json2() {
+            return None;
+        }
+        self.extension_type::<Json2ExtensionType>()
+            .ok()
+            .flatten()
+            .filter(|ext| ext.metadata().is_version_2())
+    }
+
+    fn create_vector_with_json_strings(
+        &self,
+        capacity: usize,
+        strings: JsonStringEncoding,
+    ) -> Box<dyn MutableVector> {
+        let Some(json) = self.data_type.as_json().filter(|ty| ty.is_json2()) else {
+            return self.data_type.create_mutable_vector(capacity);
+        };
+        Box::new(self.json2_builder(json, capacity, strings))
+    }
+
+    fn json2_builder(
+        &self,
+        json: &JsonType,
+        capacity: usize,
+        strings: JsonStringEncoding,
+    ) -> JsonVectorBuilder {
+        if let Some(extension) = self.json2_v2_extension() {
+            JsonVectorBuilder::with_settings(
                 extension.metadata().json_settings(),
                 capacity,
-            ))
+                strings,
+            )
         } else {
-            self.data_type.create_mutable_vector(capacity)
+            JsonVectorBuilder::new(json.native_type().clone(), capacity, strings)
         }
     }
 
@@ -240,6 +296,28 @@ impl ColumnSchema {
             .unwrap_or(false)
     }
 
+    /// Whether this column carries the metric name of its row.
+    ///
+    /// See [METRIC_NAME_KEY] for what a producer declares and the response layer that reads it.
+    pub fn is_metric_name(&self) -> bool {
+        self.metadata
+            .get(METRIC_NAME_KEY)
+            .map(|value| value.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    }
+
+    /// Marks this column as carrying the metric name of its row, or clears the mark.
+    pub fn with_metric_name(mut self, is_metric_name: bool) -> Self {
+        if is_metric_name {
+            let _ = self
+                .metadata
+                .insert(METRIC_NAME_KEY.to_string(), "true".to_string());
+        } else {
+            let _ = self.metadata.remove(METRIC_NAME_KEY);
+        }
+        self
+    }
+
     pub fn is_fulltext_indexed(&self) -> bool {
         self.fulltext_options()
             .unwrap_or_default()
@@ -322,6 +400,39 @@ impl ColumnSchema {
                 }
             }
         }
+    }
+
+    /// Build JSON2 defaults with the same layout and encoding as supplied rows.
+    pub fn create_default_vector_for_write(&self, num_rows: usize) -> Result<Option<VectorRef>> {
+        let Some(json) = self.data_type.as_json().filter(|ty| ty.is_json2()) else {
+            return self.create_default_vector(num_rows);
+        };
+        let Some(value) = self.create_default()? else {
+            return Ok(None);
+        };
+
+        let strings = JsonStringEncoding::Utf8;
+        if matches!(value, Value::Null) {
+            // SQL NULL has no paths to infer, but V2 still needs its hints and remainder.
+            let ty = match self.json2_v2_extension() {
+                Some(ext) => {
+                    json2_physical_data_type_with_strings(ext.metadata().json_settings(), strings)
+                }
+                None => json.native_type().arrow_type_with_strings(strings),
+            };
+            return Helper::try_into_vector(new_null_array(&ty, num_rows)).map(Some);
+        }
+
+        // Infer and encode the constant once, then repeat its physical representation.
+        let mut builder = self.json2_builder(json, 1, strings);
+        builder.try_push_value_ref(&value.as_value_ref())?;
+        let vector = builder.try_build()?;
+        if num_rows == 1 {
+            return Ok(Some(vector));
+        }
+        vector
+            .take(&UInt32Vector::from_vec(vec![0; num_rows]))
+            .map(Some)
     }
 
     /// Creates a vector for padding.
@@ -434,6 +545,99 @@ impl ColumnSchema {
     pub fn unset_skipping_options(&mut self) -> Result<()> {
         self.metadata.remove(SKIPPING_INDEX_KEY);
         Ok(())
+    }
+
+    /// Retrieves independently enabled HLL options, validating stored parameters.
+    #[cfg(feature = "enterprise")]
+    pub fn hll_options(&self) -> Result<Option<HllOptions>> {
+        self.metadata
+            .get(HLL_KEY)
+            .map(|json| serde_json::from_str(json).context(error::DeserializeSnafu { json }))
+            .transpose()
+    }
+
+    /// Enables HLL with validated options.
+    #[cfg(feature = "enterprise")]
+    pub fn with_hll_options(mut self, options: HllOptions) -> Result<Self> {
+        self.set_hll_options(&options)?;
+        Ok(self)
+    }
+
+    /// Sets HLL options without modifying other algorithm metadata.
+    #[cfg(feature = "enterprise")]
+    pub fn set_hll_options(&mut self, options: &HllOptions) -> Result<()> {
+        options.validate()?;
+        let json = serde_json::to_string(options).context(error::SerializeSnafu)?;
+        self.metadata.insert(HLL_KEY.to_string(), json);
+        Ok(())
+    }
+
+    /// Removes only HLL options.
+    #[cfg(feature = "enterprise")]
+    pub fn unset_hll_options(&mut self) {
+        self.metadata.remove(HLL_KEY);
+    }
+
+    /// Retrieves independently enabled KLL options, validating stored parameters.
+    #[cfg(feature = "enterprise")]
+    pub fn kll_options(&self) -> Result<Option<KllOptions>> {
+        self.metadata
+            .get(KLL_KEY)
+            .map(|json| serde_json::from_str(json).context(error::DeserializeSnafu { json }))
+            .transpose()
+    }
+
+    /// Enables KLL with validated options.
+    #[cfg(feature = "enterprise")]
+    pub fn with_kll_options(mut self, options: KllOptions) -> Result<Self> {
+        self.set_kll_options(&options)?;
+        Ok(self)
+    }
+
+    /// Sets KLL options without modifying other algorithm metadata.
+    #[cfg(feature = "enterprise")]
+    pub fn set_kll_options(&mut self, options: &KllOptions) -> Result<()> {
+        options.validate()?;
+        let json = serde_json::to_string(options).context(error::SerializeSnafu)?;
+        self.metadata.insert(KLL_KEY.to_string(), json);
+        Ok(())
+    }
+
+    /// Removes only KLL options.
+    #[cfg(feature = "enterprise")]
+    pub fn unset_kll_options(&mut self) {
+        self.metadata.remove(KLL_KEY);
+    }
+
+    /// Retrieves independently enabled MG options, validating stored parameters.
+    #[cfg(feature = "enterprise")]
+    pub fn mg_options(&self) -> Result<Option<MgOptions>> {
+        self.metadata
+            .get(MG_KEY)
+            .map(|json| serde_json::from_str(json).context(error::DeserializeSnafu { json }))
+            .transpose()
+    }
+
+    /// Enables MG with validated options.
+    #[cfg(feature = "enterprise")]
+    pub fn with_mg_options(mut self, options: MgOptions) -> Result<Self> {
+        self.set_mg_options(&options)?;
+        Ok(self)
+    }
+
+    /// Sets MG options without modifying other algorithm metadata.
+    #[cfg(feature = "enterprise")]
+    pub fn set_mg_options(&mut self, options: &MgOptions) -> Result<()> {
+        options.validate()?;
+        let json = serde_json::to_string(options).context(error::SerializeSnafu)?;
+        self.metadata.insert(MG_KEY.to_string(), json);
+        Ok(())
+    }
+
+    /// Removes only MG options.
+    #[cfg(feature = "enterprise")]
+    pub fn unset_mg_options(&mut self) {
+        self.metadata.remove(MG_KEY);
     }
 
     /// Retrieves the SST compression options for the column.
@@ -661,6 +865,25 @@ impl TryFrom<&ColumnSchema> for Field {
     }
 }
 
+/// The arrow field metadata that declares a column as carrying the metric name of its rows.
+///
+/// A producer that builds an arrow [Field] directly, rather than through a [ColumnSchema], attaches
+/// this to the name column so the response layer reads the name from it; see [METRIC_NAME_KEY].
+pub fn metric_name_field_metadata() -> Metadata {
+    let mut metadata = Metadata::new();
+    let _ = metadata.insert(METRIC_NAME_KEY.to_string(), "true".to_string());
+    metadata
+}
+
+/// Whether the metadata of `field` declares it as carrying the metric name of its rows.
+pub fn is_metric_name_field(field: &Field) -> bool {
+    field
+        .metadata()
+        .get(METRIC_NAME_KEY)
+        .map(|value| value.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
 /// Fulltext options for a column.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Visit, VisitMut)]
 #[serde(rename_all = "kebab-case")]
@@ -682,6 +905,11 @@ pub struct FulltextOptions {
     /// The false positive rate of the fulltext index (for bloom backend only)
     #[serde(default = "index_options_default_false_positive_rate_in_10000")]
     pub false_positive_rate_in_10000: u32,
+    /// Whether the index records where terms occur in rows, which answers
+    /// phrases exactly (native backend only). Omitted when false so that columns
+    /// without it keep their serialized form.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub positions: bool,
 }
 
 fn fulltext_options_default_granularity() -> u32 {
@@ -742,7 +970,33 @@ impl FulltextOptions {
             backend,
             granularity,
             false_positive_rate_in_10000: (false_positive_rate * 10000.0) as u32,
+            positions: false,
         }
+    }
+
+    /// Sets whether the index records term positions.
+    pub fn with_positions(mut self, positions: bool) -> Result<Self> {
+        self.positions = positions;
+        self.check_positions()?;
+        Ok(self)
+    }
+
+    /// Rejects positions on the Bloom backend, which can't record them, and
+    /// on case-sensitive columns, whose phrases no query reads by position.
+    pub fn check_positions(&self) -> Result<()> {
+        ensure!(
+            !self.positions || self.backend != FulltextBackend::Bloom,
+            error::InvalidFulltextOptionSnafu {
+                msg: "positions require backend 'inverted'".to_string(),
+            }
+        );
+        ensure!(
+            !self.positions || !self.case_sensitive,
+            error::InvalidFulltextOptionSnafu {
+                msg: "positions require 'case_sensitive' = 'false'".to_string(),
+            }
+        );
+        Ok(())
     }
 
     /// Gets the false positive rate.
@@ -775,6 +1029,9 @@ impl fmt::Display for FulltextOptions {
                 write!(f, ", granularity={}", self.granularity)?;
                 write!(f, ", false_positive_rate={}", self.false_positive_rate())?;
             }
+            if self.positions {
+                write!(f, ", positions=true")?;
+            }
         }
         Ok(())
     }
@@ -786,6 +1043,9 @@ impl fmt::Display for FulltextOptions {
 pub enum FulltextBackend {
     #[default]
     Bloom,
+    /// The native inverted index. Tantivy is no longer used.
+    // TODO: rename to `Native` with `#[serde(rename = "tantivy")]`, so stored
+    // schemas keep the same name.
     Tantivy,
 }
 
@@ -849,15 +1109,31 @@ impl TryFrom<HashMap<String, String>> for FulltextOptions {
         if let Some(backend) = options.get(COLUMN_FULLTEXT_OPT_KEY_BACKEND) {
             match backend.to_ascii_lowercase().as_str() {
                 "bloom" => fulltext_options.backend = FulltextBackend::Bloom,
-                "tantivy" => fulltext_options.backend = FulltextBackend::Tantivy,
+                // Both names select the native index. The variant keeps its
+                // `tantivy` name so that older versions can read the schema.
+                "inverted" | "tantivy" => fulltext_options.backend = FulltextBackend::Tantivy,
                 _ => {
                     return InvalidFulltextOptionSnafu {
-                        msg: format!("{backend}, expected: 'bloom' | 'tantivy'"),
+                        msg: format!("{backend}, expected: 'bloom' | 'inverted' | 'tantivy'"),
                     }
                     .fail();
                 }
             }
         }
+
+        if let Some(positions) = options.get(COLUMN_FULLTEXT_OPT_KEY_POSITIONS) {
+            match positions.to_ascii_lowercase().as_str() {
+                "true" => fulltext_options.positions = true,
+                "false" => fulltext_options.positions = false,
+                _ => {
+                    return InvalidFulltextOptionSnafu {
+                        msg: format!("{positions}, expected: 'true' | 'false'"),
+                    }
+                    .fail();
+                }
+            }
+        }
+        fulltext_options.check_positions()?;
 
         if fulltext_options.backend == FulltextBackend::Bloom {
             // Parse granularity with default value 10240
@@ -1254,9 +1530,12 @@ mod tests {
     use std::sync::Arc;
 
     use arrow::datatypes::{DataType as ArrowDataType, TimeUnit};
+    use serde_json::json;
 
     use super::*;
-    use crate::extension::json::{Json2ExtensionType, JsonExtensionType};
+    use crate::extension::json::{Json2ExtensionType, JsonExtensionType, JsonMetadata};
+    use crate::json::{JsonSettings, JsonTypeHint};
+    use crate::types::json_type::JsonNativeType;
     use crate::types::{StructField, StructType};
     use crate::value::Value;
     use crate::vectors::Int32Vector;
@@ -1351,6 +1630,27 @@ mod tests {
     }
 
     #[test]
+    fn test_column_schema_preserves_sketch_metadata() {
+        let metadata = Metadata::from([
+            (
+                "greptime:hll".to_string(),
+                r#"{"precision":10}"#.to_string(),
+            ),
+            ("greptime:kll".to_string(), r#"{"capacity":64}"#.to_string()),
+            ("greptime:mg".to_string(), r#"{"capacity":64}"#.to_string()),
+        ]);
+        let column = ColumnSchema::new("v", ConcreteDataType::int64_datatype(), true)
+            .with_metadata(metadata.clone());
+        let field = Field::try_from(&column).unwrap();
+        assert_eq!(&metadata, field.metadata());
+        assert_eq!(column, ColumnSchema::try_from(&field).unwrap());
+        assert_eq!(
+            column,
+            serde_json::from_str::<ColumnSchema>(&serde_json::to_string(&column).unwrap()).unwrap()
+        );
+    }
+
+    #[test]
     fn test_column_schema_with_duplicate_metadata() {
         let metadata = Metadata::from([(DEFAULT_CONSTRAINT_KEY.to_string(), "v1".to_string())]);
         let column_schema = ColumnSchema::new("test", ConcreteDataType::int32_datatype(), true)
@@ -1377,6 +1677,67 @@ mod tests {
         let from_value = ColumnDefaultConstraint::try_from(&bytes[..]).unwrap();
 
         assert_eq!(default_constraint, from_value);
+    }
+
+    #[test]
+    fn test_json2_v2_extension_requires_a_json2_column() {
+        let extension =
+            Json2ExtensionType::new(Arc::new(JsonMetadata::new(JsonSettings::new_v2())));
+        for (data_type, expected) in [
+            (ConcreteDataType::json2(JsonNativeType::object()), true),
+            (ConcreteDataType::json_datatype(), false),
+            (ConcreteDataType::string_datatype(), false),
+        ] {
+            let mut column = ColumnSchema::new("c", data_type, true);
+            column.with_extension_type(&extension);
+            assert_eq!(
+                expected,
+                column.json2_v2_extension().is_some(),
+                "{column:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_json2_write_defaults_match_row_builder() -> Result<()> {
+        let settings = JsonSettings::try_new(
+            vec![JsonTypeHint {
+                path: vec!["message".to_string()],
+                data_type: ConcreteDataType::string_datatype(),
+                inverted_index: false,
+                skipping_index: None,
+                fulltext_index: None,
+            }],
+            Some(0),
+        )?;
+        let value = settings.encode(json!({"message": "a long default value", "extra": 42}))?;
+        for metadata in [
+            JsonMetadata::new_v1(settings.clone()),
+            JsonMetadata::new(settings.clone()),
+        ] {
+            let mut column = ColumnSchema::new(
+                "data",
+                ConcreteDataType::json2(JsonNativeType::object()),
+                true,
+            );
+            column.with_extension_type(&Json2ExtensionType::new(Arc::new(metadata)));
+            for default in [None, Some(Value::Null), Some(value.clone())] {
+                let column = column
+                    .clone()
+                    .with_default_constraint(default.clone().map(ColumnDefaultConstraint::Value))?;
+                let mut expected = column.create_mutable_vector_for_write(3);
+                let value = default.as_ref().unwrap_or(&Value::Null);
+                for _ in 0..3 {
+                    expected.try_push_value_ref(&value.as_value_ref())?;
+                }
+                let actual = column.create_default_vector_for_write(3)?;
+                assert_eq!(
+                    actual.map(|v| v.to_arrow_array()),
+                    Some(expected.to_vector().to_arrow_array())
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -1733,6 +2094,34 @@ mod tests {
 
         let options_str = serde_json::to_string(&options).unwrap();
         assert_eq!(options_str, original_options);
+    }
+
+    #[test]
+    fn test_fulltext_options_positions() {
+        let parse = |pairs: &[(&str, &str)]| {
+            FulltextOptions::try_from(
+                pairs
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect::<HashMap<_, _>>(),
+            )
+        };
+        let options = parse(&[("backend", "inverted"), ("positions", "TRUE")]).unwrap();
+        assert!(options.positions);
+        let json = serde_json::to_string(&options).unwrap();
+        assert!(json.ends_with(",\"positions\":true}"), "{json}");
+        assert!(!parse(&[("backend", "inverted")]).unwrap().positions);
+        assert!(parse(&[("backend", "bloom"), ("positions", "true")]).is_err());
+        assert!(parse(&[("positions", "true")]).is_err());
+        assert!(parse(&[("backend", "inverted"), ("positions", "yes")]).is_err());
+        assert!(
+            parse(&[
+                ("backend", "inverted"),
+                ("case_sensitive", "true"),
+                ("positions", "true")
+            ])
+            .is_err()
+        );
     }
 
     #[test]

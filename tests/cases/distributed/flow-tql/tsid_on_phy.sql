@@ -21,7 +21,7 @@ CREATE TABLE phy (
     tag7,
     tag8
   )
-) ENGINE = metric WITH ("physical_metric_table" = "");
+) ENGINE = metric WITH ("physical_metric_table" = "", "metric_table_partitions" = "1");
 
 CREATE TABLE IF NOT EXISTS test_tsid (
   tag1 STRING,

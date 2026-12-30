@@ -12,9 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::time::Duration;
+
 use common_base::secrets::{ExposeSecret, SecretString};
+use common_catalog::consts::DEFAULT_SCHEMA_NAME;
 use common_telemetry::info;
 use object_store::util::{join_path, normalize_path};
+use servers::http::GreptimeQueryOutput;
 use snafu::ResultExt;
 use url::Url;
 
@@ -160,13 +164,22 @@ fn build_copy_location(
     }
 }
 
+/// What one `COPY DATABASE ... TO` request reported.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct CopyDatabaseOutput {
+    pub(crate) rows: u64,
+    pub(crate) server_time: Duration,
+    /// Hostname of the server that ran the COPY, if it reported one.
+    pub(crate) host: Option<String>,
+}
+
 pub(super) async fn execute_copy_database(
     database_client: &DatabaseClient,
     catalog: &str,
     schema: &str,
     target: &CopyTarget,
     options: &CopyOptions,
-) -> Result<()> {
+) -> Result<CopyDatabaseOutput> {
     let with_options = build_with_options(options);
     let sql = format!(
         r#"COPY DATABASE "{}"."{}" TO '{}' WITH ({}){};"#,
@@ -178,11 +191,26 @@ pub(super) async fn execute_copy_database(
     );
     let safe_sql = target.mask_sql(&sql);
     info!("Executing sql: {}", safe_sql);
-    database_client
-        .sql_in_public(&sql)
+    let response = database_client
+        .sql_response(&sql, DEFAULT_SCHEMA_NAME)
         .await
         .context(DatabaseSnafu)?;
-    Ok(())
+    // Row counts are only reported, so an output without one counts as zero
+    // instead of failing a COPY that already succeeded.
+    let rows = response
+        .body
+        .output()
+        .iter()
+        .filter_map(|output| match output {
+            GreptimeQueryOutput::AffectedRows(rows) => Some(*rows as u64),
+            GreptimeQueryOutput::Records(_) => None,
+        })
+        .sum();
+    Ok(CopyDatabaseOutput {
+        rows,
+        server_time: Duration::from_millis(response.body.execution_time_ms()),
+        host: response.host,
+    })
 }
 
 pub(crate) async fn execute_copy_database_from(
@@ -368,7 +396,7 @@ fn build_gcs_connection(
 fn build_azblob_connection(storage: &ObjectStoreConfig) -> (String, Vec<Option<String>>) {
     let account_name = expose_optional_secret(&storage.azblob.azblob_account_name);
     let account_key = expose_optional_secret(&storage.azblob.azblob_account_key);
-    let sas_token = storage.azblob.azblob_sas_token.clone();
+    let sas_token = expose_optional_secret(&storage.azblob.azblob_sas_token);
 
     let mut options = Vec::new();
     if let Some(account_name) = &account_name {
@@ -390,7 +418,7 @@ fn build_azblob_connection(storage: &ObjectStoreConfig) -> (String, Vec<Option<S
         ));
     }
 
-    let secrets = vec![account_name, account_key, sas_token];
+    let secrets = vec![sas_token, account_name, account_key];
     let connection = if options.is_empty() {
         String::new()
     } else {
@@ -405,16 +433,18 @@ fn expose_optional_secret(secret: &Option<SecretString>) -> Option<String> {
 
 fn mask_secrets(sql: &str, secrets: &[Option<String>]) -> String {
     let mut masked = sql.to_string();
+    let mut secrets: Vec<_> = secrets
+        .iter()
+        .flatten()
+        .filter(|secret| !secret.is_empty())
+        .collect();
+    secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
     for secret in secrets {
-        if let Some(secret) = secret
-            && !secret.is_empty()
-        {
-            let escaped = escape_sql_literal(secret);
-            if escaped != *secret {
-                masked = masked.replace(&escaped, "[REDACTED]");
-            }
-            masked = masked.replace(secret, "[REDACTED]");
+        let escaped = escape_sql_literal(secret);
+        if escaped != *secret {
+            masked = masked.replace(&escaped, "[REDACTED]");
         }
+        masked = masked.replace(secret, "[REDACTED]");
     }
     masked
 }
@@ -426,6 +456,45 @@ mod tests {
 
     use super::*;
     use crate::common::{PrefixedAzblobConnection, PrefixedGcsConnection, PrefixedOssConnection};
+
+    #[tokio::test]
+    async fn test_execute_copy_database_reports_rows_and_server_time() {
+        let (client, requests, server) = crate::database::tests::test_server(
+            200,
+            r#"{"output":[{"affectedrows":42}],"execution_time_ms":1234}"#,
+        )
+        .await;
+        let target = CopyTarget {
+            location: "/tmp/snapshot/data/public/1/".to_string(),
+            connection: String::new(),
+            secrets: Vec::new(),
+        };
+        let options = CopyOptions {
+            format: DataFormat::Parquet,
+            time_range: TimeRange::unbounded(),
+            parallelism: 1,
+            packed: false,
+        };
+
+        let output = execute_copy_database(&client, "greptime", "public", &target, &options)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            output,
+            CopyDatabaseOutput {
+                rows: 42,
+                server_time: Duration::from_millis(1234),
+                host: None,
+            }
+        );
+        let requests = requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("POST /v1/sql "));
+        assert!(requests[0].contains("COPY+DATABASE"));
+        server.abort();
+        let _ = server.await;
+    }
 
     #[test]
     fn test_packed_copy_options() {
@@ -518,9 +587,9 @@ mod tests {
     fn test_build_azblob_connection_redacts_sas_token() {
         let storage = ObjectStoreConfig {
             azblob: PrefixedAzblobConnection {
-                azblob_account_name: Some(SecretString::from("account".to_string())),
-                azblob_account_key: Some(SecretString::from("key".to_string())),
-                azblob_sas_token: Some("sig=secret-token".to_string()),
+                azblob_account_name: Some(SecretString::from("sig".to_string())),
+                azblob_account_key: Some(SecretString::from("prefix_sig_CANARY_KEY".to_string())),
+                azblob_sas_token: Some("sv=2024-11-04&sig=CANARY_SIGNATURE".to_string().into()),
                 ..Default::default()
             },
             ..Default::default()
@@ -529,16 +598,18 @@ mod tests {
         let (connection, secrets) = build_azblob_connection(&storage);
         let masked = mask_secrets(&connection, &secrets);
 
-        assert!(connection.contains("SAS_TOKEN='sig=secret-token'"));
+        assert!(connection.contains("SAS_TOKEN='sv=2024-11-04&sig=CANARY_SIGNATURE'"));
         assert!(masked.contains("SAS_TOKEN='[REDACTED]'"));
-        assert!(!masked.contains("sig=secret-token"));
+        assert!(!masked.contains("CANARY_SIGNATURE"));
+        assert!(masked.contains("ACCOUNT_KEY='[REDACTED]'"));
+        assert!(!masked.contains("CANARY_KEY"));
     }
 
     #[test]
     fn test_mask_secrets_redacts_sql_escaped_literals() {
         let sql =
             "COPY DATABASE \"greptime\".\"public\" TO 's3://bucket' CONNECTION (SECRET='ab''cd');";
-        let masked = mask_secrets(sql, &[Some("ab'cd".to_string())]);
+        let masked = mask_secrets(sql, &[Some("ab".to_string()), Some("ab'cd".to_string())]);
 
         assert!(!masked.contains("ab'cd"));
         assert!(!masked.contains("ab''cd"));

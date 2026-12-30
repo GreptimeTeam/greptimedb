@@ -33,12 +33,12 @@ use common_telemetry::{debug, error, tracing, warn};
 use headers::UserAgent;
 use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::Value as JsonValue;
+use servers_api::error::{
+    CollectRecordbatchSnafu, Error, InvalidJaegerQuerySnafu, Result, status_code_to_http_status,
+};
 use session::context::{Channel, QueryContext};
 use snafu::{OptionExt, ResultExt};
 
-use crate::error::{
-    CollectRecordbatchSnafu, Error, InvalidJaegerQuerySnafu, Result, status_code_to_http_status,
-};
 use crate::http::HttpRecordsOutput;
 use crate::http::extractor::TraceTableName;
 use crate::metrics::METRIC_JAEGER_QUERY_ELAPSED;
@@ -53,7 +53,9 @@ use crate::otlp::trace::{
 };
 use crate::query_handler::JaegerQueryHandlerRef;
 
-pub const JAEGER_QUERY_TABLE_NAME_KEY: &str = "jaeger_query_table_name";
+pub use servers_api::http::jaeger::{
+    JAEGER_QUERY_TABLE_NAME_KEY, QueryTraceParams, TraceUserAgent,
+};
 
 const REF_TYPE_CHILD_OF: &str = "CHILD_OF";
 const SPAN_KIND_TIME_FMTS: [&str; 2] = ["%Y-%m-%d %H:%M:%S%.6f%z", "%Y-%m-%d %H:%M:%S%.9f%z"];
@@ -288,8 +290,9 @@ fn update_query_context(query_ctx: &mut QueryContext, table_name: Option<String>
     }
 }
 
-impl QueryTraceParams {
-    fn from_jaeger_query_params(query_params: JaegerQueryParams) -> Result<Self> {
+impl TryFrom<JaegerQueryParams> for QueryTraceParams {
+    type Error = Error;
+    fn try_from(query_params: JaegerQueryParams) -> Result<Self> {
         let mut internal_query_params: QueryTraceParams = QueryTraceParams {
             service_name: Some(query_params.service_name.context(InvalidJaegerQuerySnafu {
                 reason: "service_name is required".to_string(),
@@ -344,51 +347,6 @@ impl QueryTraceParams {
         internal_query_params.limit = query_params.limit;
 
         Ok(internal_query_params)
-    }
-}
-
-#[derive(Debug, Default, PartialEq)]
-pub struct QueryTraceParams {
-    pub service_name: Option<String>,
-    pub operation_name: Option<String>,
-
-    // The limit of the number of traces to return.
-    pub limit: Option<usize>,
-
-    // Select the traces with the given tags(span attributes).
-    pub tags: Option<HashMap<String, JsonValue>>,
-
-    // The unit of the following time related parameters is nanoseconds.
-    pub start_time: Option<i64>,
-    pub end_time: Option<i64>,
-    pub min_duration: Option<u64>,
-    pub max_duration: Option<u64>,
-
-    /// Fetch all spans of matching traces, including spans outside the search window.
-    pub fetch_full_trace: bool,
-
-    // The user agent of the trace query, mainly find traces
-    pub user_agent: TraceUserAgent,
-}
-
-#[derive(Debug, Default, PartialEq, Eq)]
-pub enum TraceUserAgent {
-    Grafana,
-    // Jaeger-UI does not actually send user agent
-    // But it's a jaeger API, so let's treat it as jaeger
-    #[default]
-    Jaeger,
-}
-
-impl From<UserAgent> for TraceUserAgent {
-    fn from(value: UserAgent) -> Self {
-        let ua_str = value.as_str().to_lowercase();
-        debug!("received user agent: {}", ua_str);
-        if ua_str.contains("grafana") {
-            Self::Grafana
-        } else {
-            Self::Jaeger
-        }
     }
 }
 
@@ -549,7 +507,7 @@ pub async fn handle_find_traces(
         .with_label_values(&[db.as_str(), "/api/traces"])
         .start_timer();
 
-    match QueryTraceParams::from_jaeger_query_params(query_params) {
+    match QueryTraceParams::try_from(query_params) {
         Ok(mut query_params) => {
             if let Some(TypedHeader(user_agent)) = optional_user_agent {
                 query_params.user_agent = user_agent.into();
@@ -753,12 +711,14 @@ fn handle_query_error(
 }
 
 fn error_response(err: Error) -> (HttpStatusCode, axum::Json<JaegerAPIResponse>) {
+    let status = status_code_to_http_status(&err.status_code());
     (
-        status_code_to_http_status(&err.status_code()),
+        status,
         axum::Json(JaegerAPIResponse {
             errors: vec![JaegerAPIError {
-                code: err.status_code() as i32,
-                msg: err.to_string(),
+                // Jaeger reports the HTTP status as the error code.
+                code: status.as_u16() as i32,
+                msg: err.output_msg(),
                 ..Default::default()
             }],
             ..Default::default()
@@ -772,8 +732,9 @@ fn traces_from_records(records: HttpRecordsOutput) -> Result<Vec<Trace>> {
     // maintain the mapping: trace_id -> spans.
     // use BTreeMap to retain order
     let mut trace_id_to_spans: BTreeMap<String, Vec<Span>> = BTreeMap::new();
-    // maintain the mapping: service.name -> resource.attributes.
-    let mut service_to_resource_attributes: HashMap<String, Vec<KeyValue>> = HashMap::new();
+    // maintain the mapping: (trace_id, service.name) -> resource.attributes.
+    let mut service_to_resource_attributes: HashMap<(String, String), Vec<KeyValue>> =
+        HashMap::new();
 
     let is_span_attributes_flatten = !records
         .schema
@@ -1024,9 +985,9 @@ fn traces_from_records(records: HttpRecordsOutput) -> Result<Vec<Trace>> {
         }
 
         if let Some(service_name) = service_name {
-            if !service_to_resource_attributes.contains_key(&service_name) {
-                service_to_resource_attributes.insert(service_name.clone(), resource_tags);
-            }
+            service_to_resource_attributes
+                .entry((span.trace_id.clone(), service_name.clone()))
+                .or_insert(resource_tags);
 
             if let Some(process) = trace_id_to_processes.get_mut(&span.trace_id) {
                 if let Some(process_id) = process.get(&service_name) {
@@ -1062,7 +1023,7 @@ fn traces_from_records(records: HttpRecordsOutput) -> Result<Vec<Trace>> {
             let mut process_id_to_process = HashMap::new();
             for (service_name, process_id) in processes.into_iter() {
                 let tags = service_to_resource_attributes
-                    .remove(&service_name)
+                    .remove(&(trace.trace_id.clone(), service_name.clone()))
                     .unwrap_or_default();
                 process_id_to_process.insert(process_id, Process { service_name, tags });
             }
@@ -1239,6 +1200,26 @@ mod tests {
 
     use super::*;
     use crate::http::{ColumnSchema, HttpRecordsOutput, OutputSchema};
+
+    #[test]
+    fn test_error_response_masks_internal_errors() {
+        let err = servers_api::error::InternalSnafu {
+            err_msg: "region worker crashed",
+        }
+        .build();
+        let masked = err.output_msg();
+        let (status, axum::Json(response)) = error_response(err);
+        assert_eq!(status, HttpStatusCode::INTERNAL_SERVER_ERROR);
+        // The Jaeger UI reads `code` as an HTTP status.
+        assert_eq!(
+            response.errors,
+            vec![JaegerAPIError {
+                code: 500,
+                msg: masked,
+                trace_id: None,
+            }]
+        );
+    }
 
     #[test]
     fn test_numeric_tag_types() {
@@ -1643,6 +1624,46 @@ mod tests {
     }
 
     #[test]
+    fn test_each_trace_gets_its_own_process_tags() {
+        let column = |name: &str| ColumnSchema {
+            name: name.to_string(),
+            data_type: "String".to_string(),
+        };
+        let row = |trace_id: &str, host: &str| {
+            vec![
+                JsonValue::String(trace_id.to_string()),
+                JsonValue::String("test-service".to_string()),
+                JsonValue::String(host.to_string()),
+            ]
+        };
+        let records = HttpRecordsOutput {
+            schema: OutputSchema {
+                column_schemas: vec![
+                    column("trace_id"),
+                    column("service_name"),
+                    column("resource_attributes.host.name"),
+                ],
+            },
+            rows: vec![row("trace-1", "host-1"), row("trace-2", "host-2")],
+            total_rows: 2,
+            metrics: HashMap::new(),
+        };
+
+        let traces = traces_from_records(records).unwrap();
+        assert_eq!(traces.len(), 2);
+        for (trace, host) in traces.iter().zip(["host-1", "host-2"]) {
+            assert_eq!(
+                trace.processes["p1"].tags,
+                vec![KeyValue {
+                    key: "host.name".to_string(),
+                    value_type: ValueType::String,
+                    value: Value::String(host.to_string()),
+                }]
+            );
+        }
+    }
+
+    #[test]
     fn test_from_jaeger_query_params() {
         // The tests is the tuple of `(test_query_params, expected)`.
         let tests = vec![
@@ -1690,7 +1711,7 @@ mod tests {
         ];
 
         for (query_params, expected) in tests {
-            let query_params = QueryTraceParams::from_jaeger_query_params(query_params).unwrap();
+            let query_params = QueryTraceParams::try_from(query_params).unwrap();
             assert_eq!(query_params, expected);
         }
     }

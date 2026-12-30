@@ -16,12 +16,13 @@
 
 use std::sync::Arc;
 
-use datatypes::arrow::array::{Array, BinaryArray, UInt32Array};
+use api::v1::OpType;
+use datatypes::arrow::array::{Array, BinaryArray, UInt8Array, UInt32Array};
 use datatypes::arrow::compute::{concat_batches, take_record_batch};
 use datatypes::arrow::record_batch::RecordBatch;
 use futures::{Stream, TryStreamExt};
 use snafu::ResultExt;
-use store_api::storage::{FileId, TimeSeriesRowSelector};
+use store_api::storage::{FileId, SequenceNumber, TimeSeriesRowSelector};
 
 use crate::cache::{
     CacheStrategy, SelectorResult, SelectorResultKey, SelectorResultValue,
@@ -31,7 +32,9 @@ use crate::error::{ComputeArrowSnafu, Result};
 use crate::read::read_columns::JsonTargetTypes;
 use crate::read::{BoxedRecordBatchStream, timestamp_array_to_i64_slice};
 use crate::sst::parquet::DEFAULT_READ_BATCH_SIZE;
-use crate::sst::parquet::flat_format::{primary_key_column_index, time_index_column_index};
+use crate::sst::parquet::flat_format::{
+    op_type_column_index, primary_key_column_index, time_index_column_index,
+};
 use crate::sst::parquet::format::{PrimaryKeyArray, primary_key_offsets};
 use crate::sst::parquet::read_columns::ParquetReadColumns;
 use crate::sst::parquet::reader::FlatRowGroupReader;
@@ -53,6 +56,7 @@ impl FlatRowGroupLastRowCachedReader {
         cache_strategy: CacheStrategy,
         read_cols: &ParquetReadColumns,
         json_target_types: JsonTargetTypes,
+        override_sequence: Option<SequenceNumber>,
         reader: FlatRowGroupReader,
     ) -> Self {
         let key = SelectorResultKey {
@@ -61,18 +65,23 @@ impl FlatRowGroupLastRowCachedReader {
             selector: TimeSeriesRowSelector::LastRow { after_merge: false },
         };
 
-        if let Some(value) = cache_strategy.get_selector_result(&key) {
-            let is_flat = matches!(&value.result, SelectorResult::Flat(_));
-            let schema_matches = value.read_cols == *read_cols;
-            let json_target_types_matches = value.json_target_types == json_target_types;
-            if is_flat && schema_matches && json_target_types_matches {
-                Self::new_hit(value)
-            } else {
-                Self::new_miss(key, read_cols, json_target_types, reader, cache_strategy)
-            }
-        } else {
-            Self::new_miss(key, read_cols, json_target_types, reader, cache_strategy)
+        if let Some(value) = cache_strategy.get_selector_result(&key)
+            && matches!(&value.result, SelectorResult::Flat(_))
+            && value.read_cols == *read_cols
+            && value.json_target_types == json_target_types
+            && value.override_sequence == override_sequence
+        {
+            return Self::new_hit(value);
         }
+
+        Self::new_miss(
+            key,
+            read_cols,
+            json_target_types,
+            override_sequence,
+            reader,
+            cache_strategy,
+        )
     }
 
     /// Returns the next RecordBatch.
@@ -92,6 +101,7 @@ impl FlatRowGroupLastRowCachedReader {
         key: SelectorResultKey,
         read_cols: &ParquetReadColumns,
         json_target_types: JsonTargetTypes,
+        override_sequence: Option<SequenceNumber>,
         reader: FlatRowGroupReader,
         cache_strategy: CacheStrategy,
     ) -> Self {
@@ -100,6 +110,7 @@ impl FlatRowGroupLastRowCachedReader {
             key,
             read_cols.clone(),
             json_target_types,
+            override_sequence,
             reader,
             cache_strategy,
         ))
@@ -185,6 +196,7 @@ pub(crate) struct FlatRowGroupLastRowReader {
     cache_strategy: CacheStrategy,
     read_cols: ParquetReadColumns,
     json_target_types: JsonTargetTypes,
+    override_sequence: Option<SequenceNumber>,
     /// Accumulates small selector-output batches before concatenating.
     pending: BatchBuffer,
 }
@@ -194,6 +206,7 @@ impl FlatRowGroupLastRowReader {
         key: SelectorResultKey,
         read_cols: ParquetReadColumns,
         json_target_types: JsonTargetTypes,
+        override_sequence: Option<SequenceNumber>,
         reader: FlatRowGroupReader,
         cache_strategy: CacheStrategy,
     ) -> Self {
@@ -205,6 +218,7 @@ impl FlatRowGroupLastRowReader {
             cache_strategy,
             read_cols,
             json_target_types,
+            override_sequence,
             pending: BatchBuffer::new(),
         }
     }
@@ -254,6 +268,7 @@ impl FlatRowGroupLastRowReader {
             batches,
             self.read_cols.clone(),
             self.json_target_types.clone(),
+            self.override_sequence,
         ));
         self.cache_strategy.put_selector_result(self.key, value);
     }
@@ -287,6 +302,31 @@ impl LastKeyState {
 }
 
 impl FlatLastTimestampSelector {
+    /// Keeps the latest timestamp candidates in one sorted PUT batch, including ties.
+    pub(crate) fn select_batch(batch: RecordBatch) -> Result<RecordBatch> {
+        if batch.num_rows() <= 1 {
+            return Ok(batch);
+        }
+        let Some(op_types) = batch
+            .column(op_type_column_index(batch.num_columns()))
+            .as_any()
+            .downcast_ref::<UInt8Array>()
+        else {
+            return Ok(batch);
+        };
+        if op_types.values().iter().any(|op| *op != OpType::Put as u8) {
+            return Ok(batch);
+        }
+        let mut selector = Self::default();
+        let mut pending = BatchBuffer::new();
+        selector.on_next(batch.clone(), &mut pending)?;
+        selector.finish(&mut pending)?;
+        if pending.num_rows == batch.num_rows() {
+            return Ok(batch);
+        }
+        pending.concat()
+    }
+
     /// Processes the next batch and appends completed-key results into `output_buffer`.
     pub(crate) fn on_next(
         &mut self,
@@ -470,6 +510,41 @@ mod tests {
     use datatypes::arrow::record_batch::RecordBatch;
 
     use super::*;
+
+    #[test]
+    fn test_select_batch_preserves_timestamp_ties_and_deletes()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let input = new_flat_batch(
+            &[b"a", b"a", b"a", b"b", b"b", b"c"],
+            &[1, 2, 2, 1, 2, 1],
+            &[1, 2, 3, 4, 5, 6],
+        );
+        let expected = take_record_batch(&input, &UInt32Array::from(vec![1, 2, 4, 5]))?;
+        assert_eq!(
+            expected,
+            FlatLastTimestampSelector::select_batch(input.clone())?
+        );
+        let empty = input.slice(0, 0);
+        assert_eq!(
+            empty,
+            FlatLastTimestampSelector::select_batch(empty.clone())?
+        );
+        let mut columns = input.columns().to_vec();
+        columns[op_type_column_index(input.num_columns())] = Arc::new(UInt8Array::from(vec![
+            OpType::Delete as u8,
+            OpType::Put as u8,
+            OpType::Put as u8,
+            OpType::Put as u8,
+            OpType::Put as u8,
+            OpType::Put as u8,
+        ]));
+        let with_delete = RecordBatch::try_new(input.schema(), columns)?;
+        assert_eq!(
+            with_delete,
+            FlatLastTimestampSelector::select_batch(with_delete.clone())?
+        );
+        Ok(())
+    }
 
     /// Helper to build a flat format RecordBatch for testing.
     fn new_flat_batch(primary_keys: &[&[u8]], timestamps: &[i64], fields: &[i64]) -> RecordBatch {

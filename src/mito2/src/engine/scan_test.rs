@@ -28,11 +28,11 @@ use common_error::status_code::StatusCode;
 use common_recordbatch::{DfRecordBatch, RecordBatches};
 use common_test_util::flight::encode_to_flight_data;
 use common_time::Timestamp;
-use datafusion::physical_plan::VerboseDisplay;
 use datafusion::physical_plan::expressions::{
     BinaryExpr, Column, DynamicFilterPhysicalExpr, lit as physical_lit,
 };
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
+use datafusion::physical_plan::{VerboseDisplay, displayable};
 use datafusion_common::ScalarValue;
 use datafusion_expr::{Operator, col, lit};
 use datatypes::arrow::array::{
@@ -46,32 +46,1132 @@ use datatypes::extension::json::{Json2ExtensionType, JsonMetadata};
 use datatypes::json::JsonSettings;
 use datatypes::json::value::JsonValue;
 use datatypes::prelude::ConcreteDataType;
+use datatypes::schema::ColumnSchema;
 use datatypes::types::json_type::{JsonNativeType, JsonObjectType};
 use datatypes::vectors::json::array::JsonArray;
 use futures::TryStreamExt;
-use futures::future::try_join_all;
 use serde_json::json;
 use store_api::codec::PrimaryKeyEncoding;
+use store_api::metadata::ColumnMetadata;
 use store_api::metric_engine_consts::PRIMARY_KEY_ENCODING;
 use store_api::region_engine::{PrepareRequest, RegionEngine, RegionScanner};
 use store_api::region_request::{
-    AlterKind, RegionAlterRequest, RegionBulkInsertsRequest, RegionCompactRequest,
+    AddColumn, AlterKind, RegionAlterRequest, RegionBulkInsertsRequest, RegionCompactRequest,
     RegionOpenRequest, RegionPutRequest, RegionRequest, SetRegionOption,
 };
 use store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
 use store_api::storage::{
-    FileId, RegionId, ScanRequest, TimeSeriesDistribution, TimeSeriesRowSelector,
+    FileId, JsonKeyProjection, RegionId, ScanReadPolicy, ScanRequest, TimeSeriesDistribution,
+    TimeSeriesRowSelector,
 };
+use table::table::scan::RegionScanExec;
 
+use crate::cache::CacheStrategy;
 use crate::config::MitoConfig;
 use crate::error::Error;
 use crate::manifest::action::RegionEdit;
 use crate::read::read_columns::ReadColumns;
 use crate::read::scan_region::Scanner;
+use crate::series_index::format::FormatReader;
 use crate::sst::file::{FileHandle, FileMeta};
 use crate::test_util;
+use crate::test_util::batch_util::sort_batches_and_print;
 use crate::test_util::sst_util::{new_sparse_primary_key, sst_region_metadata_with_encoding};
-use crate::test_util::{CreateRequestBuilder, TestEnv, reopen_region};
+use crate::test_util::{
+    CreateRequestBuilder, TestEnv, build_series_index_request, reopen_region,
+    sparse_metric_create_request,
+};
+
+#[tokio::test]
+async fn test_scan_replica_requirement() -> WhateverResult<()> {
+    use common_error::ext::RetryHint;
+    use store_api::region_engine::RegionRole;
+    use store_api::storage::ReplicaRequirement;
+
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1024, 0);
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Create(sparse_metric_create_request("flat")),
+        )
+        .await?;
+    let request = ScanRequest {
+        replica_requirement: ReplicaRequirement::Leader,
+        ..Default::default()
+    };
+    let scan = engine.scan_region(region_id, request.clone())?;
+    engine.set_region_role(region_id, RegionRole::Follower)?;
+    // Demotion affects new snapshots only.
+    scan.scanner().await?;
+    engine.scan_region(region_id, ScanRequest::default())?;
+    let Err(err) = engine.scan_region(region_id, request) else {
+        panic!("follower accepted a leader scan");
+    };
+    assert_eq!(err.status_code(), StatusCode::RegionNotReady);
+    assert_eq!(err.retry_hint(), RetryHint::RetryAfterRouteRefresh);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_sparse_upsert_after_adding_nullable_tag() -> WhateverResult<()> {
+    check_sparse_upsert_after_adding_nullable_tag("flat").await
+}
+
+#[tokio::test]
+async fn test_narthex_sparse_upsert_after_adding_nullable_tag() -> WhateverResult<()> {
+    check_sparse_upsert_after_adding_nullable_tag("narthex").await
+}
+
+/// A Narthex region refuses a native histogram sample too large for one samples chunk before it
+/// accepts the write, so flushes never meet a sample they cannot store.
+#[tokio::test]
+async fn test_narthex_rejects_oversized_histogram_sample() -> WhateverResult<()> {
+    use api::greptime_proto::io::prometheus::write::v2::histogram::Count;
+    use api::greptime_proto::io::prometheus::write::v2::{BucketSpan, Histogram};
+    use api::v1::{Row, Value};
+    use common_query::native_histogram::{
+        encode_native_histogram, native_histogram_column_schema, native_histogram_value_type,
+    };
+    use store_api::region_request::RegionPutRequest;
+
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1024, 0);
+    let mut request = sparse_metric_create_request("narthex");
+    let field = request
+        .column_metadatas
+        .iter_mut()
+        .find(|c| c.semantic_type == SemanticType::Field)
+        .unwrap();
+    field.column_schema = ColumnSchema::new(
+        field.column_schema.name.clone(),
+        native_histogram_value_type().clone(),
+        true,
+    );
+    let field = field.column_schema.name.clone();
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await?;
+    let metadata = engine.get_region(region_id).unwrap().metadata();
+    let key = new_sparse_primary_key(&["api"], &metadata, 42, 7);
+    let mut histogram_schema = native_histogram_column_schema().unwrap();
+    histogram_schema.column_name = field;
+    let put = |buckets: u32| {
+        let mut deltas = vec![0; buckets as usize];
+        deltas[0] = 1;
+        // Custom buckets: exponential bucket indexes are bounded, custom bounds are not.
+        let histogram = Histogram {
+            schema: -53,
+            custom_values: (1..buckets).map(f64::from).collect(),
+            count: Some(Count::CountInt(u64::from(buckets))),
+            positive_spans: vec![BucketSpan {
+                offset: 0,
+                length: buckets,
+            }],
+            positive_deltas: deltas,
+            timestamp: 1000,
+            ..Default::default()
+        };
+        let schema = vec![
+            api::v1::ColumnSchema {
+                column_name: "__primary_key".into(),
+                datatype: ColumnDataType::Binary as i32,
+                semantic_type: SemanticType::Tag as i32,
+                ..Default::default()
+            },
+            api::v1::ColumnSchema {
+                column_name: "ts".into(),
+                datatype: ColumnDataType::TimestampMillisecond as i32,
+                semantic_type: SemanticType::Timestamp as i32,
+                ..Default::default()
+            },
+            histogram_schema.clone(),
+        ];
+        let values = [
+            ValueData::BinaryValue(key.clone()),
+            ValueData::TimestampMillisecondValue(1000),
+            encode_native_histogram(&histogram).unwrap(),
+        ]
+        .into_iter()
+        .map(|value| Value {
+            value_data: Some(value),
+        })
+        .collect();
+        RegionRequest::Put(RegionPutRequest {
+            rows: Rows {
+                schema,
+                rows: vec![Row { values }],
+            },
+            hint: Some(WriteHint {
+                primary_key_encoding: api::v1::PrimaryKeyEncoding::Sparse.into(),
+            }),
+            skip_wal: false,
+            partition_expr_version: None,
+        })
+    };
+    let Err(error) = engine.handle_request(region_id, put(100_000)).await else {
+        panic!("an oversized histogram sample must be refused");
+    };
+    assert!(error.to_string().contains("chunk limit"), "{error}");
+    engine.handle_request(region_id, put(8)).await?;
+    test_util::flush_region(&engine, region_id, None).await;
+    let rows = RecordBatches::try_collect(
+        engine
+            .scan_to_stream(region_id, ScanRequest::default())
+            .await?,
+    )
+    .await?;
+    assert_eq!(1, rows.iter().map(|b| b.num_rows()).sum::<usize>());
+    Ok(())
+}
+
+/// The bulk path refuses an oversized native histogram sample before its WAL entry or memtable
+/// write, while a sample that fits takes the same path to the memtable and a flushed file.
+#[tokio::test]
+async fn test_narthex_bulk_rejects_oversized_histogram_sample() -> WhateverResult<()> {
+    use common_query::native_histogram::native_histogram_value_type;
+    use datatypes::arrow::array::Array;
+
+    use crate::series_index::samples::{TestHistogram, histogram_array};
+
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1024, 0);
+    let mut request = sparse_metric_create_request("narthex");
+    let table_dir = request.table_dir.clone();
+    let field = request
+        .column_metadatas
+        .iter_mut()
+        .find(|c| c.semantic_type == SemanticType::Field)
+        .unwrap();
+    field.column_schema = ColumnSchema::new(
+        field.column_schema.name.clone(),
+        native_histogram_value_type().clone(),
+        true,
+    );
+    let field = field.column_schema.name.clone();
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await?;
+    let metadata = engine.get_region(region_id).unwrap().metadata();
+    let key = new_sparse_primary_key(&["api"], &metadata, 42, 7);
+    let bulk = |buckets: u32, ts: i64| {
+        let histogram = histogram_array(&[Some(TestHistogram {
+            schema: -53,
+            custom_values: Some((1..buckets).map(f64::from).collect()),
+            positive_spans: vec![(0, buckets as i32)],
+            floats: Some((f64::from(buckets), 0.0, vec![1.0; buckets as usize], vec![])),
+            ..Default::default()
+        })]);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("__primary_key", DataType::Binary, false),
+            Field::new(
+                "ts",
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                false,
+            ),
+            Field::new(&field, histogram.data_type().clone(), true),
+        ]));
+        let payload = DfRecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(datatypes::arrow::array::BinaryArray::from_iter_values([
+                    key.as_slice(),
+                ])) as ArrayRef,
+                Arc::new(TimestampMillisecondArray::from_iter_values([ts])),
+                Arc::new(histogram),
+            ],
+        )
+        .unwrap();
+        let (schema, record_batch) = encode_to_flight_data(payload.clone());
+        RegionRequest::BulkInserts(RegionBulkInsertsRequest {
+            skip_wal: false,
+            region_id,
+            payload,
+            raw_data: ArrowIpc {
+                schema: schema.data_header,
+                data_header: record_batch.data_header,
+                payload: record_batch.data_body,
+            },
+            partition_expr_version: None,
+            aligned_schema_version: None,
+        })
+    };
+    let Err(error) = engine.handle_request(region_id, bulk(100_000, 1000)).await else {
+        panic!("an oversized histogram sample must be refused");
+    };
+    assert!(error.to_string().contains("chunk limit"), "{error}");
+    engine.handle_request(region_id, bulk(8, 2000)).await?;
+    let rows = |engine: crate::engine::MitoEngine| async move {
+        let batches = RecordBatches::try_collect(
+            engine
+                .scan_to_stream(region_id, ScanRequest::default())
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        batches.iter().map(|b| b.num_rows()).sum::<usize>()
+    };
+    // The replayed WAL holds the accepted sample only.
+    reopen_region(&engine, region_id, table_dir, true, HashMap::new()).await;
+    assert_eq!(1, rows(engine.clone()).await);
+    test_util::flush_region(&engine, region_id, None).await;
+    assert_eq!(1, rows(engine.clone()).await);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_narthex_series_index_survives_added_label() -> WhateverResult<()> {
+    let reads = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = reads.clone();
+    let layer = object_store::layers::mock::MockLayerBuilder::default()
+        .reader_factory(Arc::new(move |path, _, inner| {
+            if path.ends_with(".series") {
+                captured.lock().unwrap().push(path.to_owned());
+            }
+            inner
+        }))
+        .build()
+        .unwrap();
+    let mut env = TestEnv::new().await.with_mock_layer(layer);
+    let engine = env
+        .create_engine(MitoConfig {
+            schedule_compaction_after_edit: false,
+            sst_meta_cache_size: ReadableSize(0),
+            ..Default::default()
+        })
+        .await;
+    let id = RegionId::new(1024, 0);
+    engine
+        .handle_request(
+            id,
+            RegionRequest::Create(sparse_metric_create_request("narthex")),
+        )
+        .await?;
+    let region = engine.get_region(id).unwrap();
+    let old = new_sparse_primary_key(&["old"], &region.metadata(), 42, 7);
+    engine
+        .handle_request(id, test_util::sparse_metric_put(old, 1000, Some(1.0)))
+        .await?;
+    test_util::flush_region(&engine, id, None).await;
+    engine
+        .handle_request(id, build_series_index_request())
+        .await?;
+    let snapshot = region.version();
+    let index = snapshot.ssts.series_indexes().values().next().unwrap();
+    let part = index
+        .meta_ref()
+        .narthex_objects(&region.access_layer.build_region_dir(id))
+        .unwrap()
+        .into_iter()
+        .find(|(path, _)| path.ends_with(".series"))
+        .unwrap()
+        .0;
+    engine
+        .handle_request(
+            id,
+            RegionRequest::Alter(RegionAlterRequest {
+                kind: AlterKind::AddColumns {
+                    columns: vec![AddColumn {
+                        column_metadata: ColumnMetadata {
+                            column_schema: ColumnSchema::new(
+                                "tag_1",
+                                ConcreteDataType::string_datatype(),
+                                true,
+                            ),
+                            semantic_type: SemanticType::Tag,
+                            column_id: 3,
+                        },
+                        location: None,
+                    }],
+                },
+            }),
+        )
+        .await?;
+    let new = new_sparse_primary_key(&["new", "west"], &region.metadata(), 42, 8);
+    engine
+        .handle_request(id, test_util::sparse_metric_put(new, 2000, Some(2.0)))
+        .await?;
+    test_util::flush_region(&engine, id, None).await;
+    engine
+        .handle_request(id, build_series_index_request())
+        .await?;
+    assert!(
+        region
+            .version()
+            .ssts
+            .series_indexes()
+            .contains_key(&index.meta_ref().file_id)
+    );
+    for (filter, label) in [
+        (col("tag_1").eq(lit("west")), "new"),
+        (col("tag_1").is_null().or(col("tag_1").eq(lit(""))), "old"),
+    ] {
+        reads.lock().unwrap().clear();
+        let batches = RecordBatches::try_collect(
+            engine
+                .scan_to_stream(
+                    id,
+                    ScanRequest {
+                        filters: vec![filter],
+                        ..Default::default()
+                    },
+                )
+                .await?,
+        )
+        .await?;
+        assert_eq!(1, batches.iter().map(|b| b.num_rows()).sum::<usize>());
+        assert!(batches.pretty_print()?.contains(label));
+        assert!(
+            reads
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.trim_start_matches('/') == part.trim_start_matches('/'))
+        );
+    }
+    engine.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_parquet_region_rejects_manual_series_build() -> WhateverResult<()> {
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            ..Default::default()
+        })
+        .await;
+    let id = RegionId::new(1024, 0);
+    engine
+        .handle_request(
+            id,
+            RegionRequest::Create(sparse_metric_create_request("flat")),
+        )
+        .await?;
+    let error = engine
+        .handle_request(id, build_series_index_request())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("Narthex"));
+    engine.stop().await?;
+    Ok(())
+}
+
+async fn check_sparse_upsert_after_adding_nullable_tag(format: &str) -> WhateverResult<()> {
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1024, 0);
+    let request = sparse_metric_create_request(format);
+    let table_dir = request.table_dir.clone();
+    let mut encoded = None;
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await?;
+    let metadata = engine.get_region(region_id).unwrap().metadata();
+    let key = new_sparse_primary_key(&["api"], &metadata, 42, 7);
+    let put = |value| test_util::sparse_metric_put(key.clone(), 1000, Some(value));
+    engine.handle_request(region_id, put(1.0)).await?;
+    if format == "narthex" {
+        engine.handle_request(region_id, put(1.0)).await?;
+        for memtable in engine
+            .find_region(region_id)
+            .unwrap()
+            .version()
+            .memtables
+            .list_memtables()
+        {
+            memtable.compact(false)?;
+            let ranges = memtable.ranges(None, crate::memtable::RangesOptions::default())?;
+            assert_eq!(ranges.ranges.len(), 1);
+            let range = ranges.ranges.values().next().unwrap();
+            let crate::memtable::EncodedData::Narthex(part) = range.encoded().unwrap().data else {
+                panic!("expected a native encoded range");
+            };
+            encoded = Some(part);
+            let decoded = range
+                .build_record_batch_iter(None, None)?
+                .collect::<crate::error::Result<Vec<_>>>()?;
+            assert_eq!(
+                decoded.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+                1
+            );
+        }
+    }
+    if format == "narthex" {
+        let stream = engine
+            .scan_to_stream(region_id, ScanRequest::default())
+            .await?;
+        let batches = RecordBatches::try_collect(stream).await?;
+        assert!(batches.pretty_print()?.contains("1.0"));
+    }
+    test_util::flush_region(&engine, region_id, None).await;
+    if let Some(encoded) = encoded {
+        reopen_region(&engine, region_id, table_dir, true, HashMap::new()).await;
+        let region = engine.get_region(region_id).unwrap();
+        let version = region.version();
+        let file = version.ssts.levels()[0].files.values().next().unwrap();
+        assert_eq!(file.meta_ref().file_id, encoded.file_id());
+        let layer = &region.access_layer;
+        let prefix = crate::sst::location::narthex_samples_dir(
+            &layer.build_region_dir(region_id),
+            encoded.file_id(),
+        );
+        let store = layer.object_store();
+        for (i, part) in encoded.parts().iter().enumerate() {
+            assert_eq!(
+                &store
+                    .read(&format!("{prefix}part-{i}.samples"))
+                    .await
+                    .unwrap()
+                    .to_bytes(),
+                &part.bytes
+            );
+        }
+    }
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Alter(RegionAlterRequest {
+                kind: AlterKind::AddColumns {
+                    columns: vec![AddColumn {
+                        column_metadata: ColumnMetadata {
+                            column_schema: ColumnSchema::new(
+                                "zone",
+                                ConcreteDataType::string_datatype(),
+                                true,
+                            ),
+                            semantic_type: SemanticType::Tag,
+                            column_id: 3,
+                        },
+                        location: None,
+                    }],
+                },
+            }),
+        )
+        .await?;
+
+    // The old SST and the new write must still identify the same series before compaction.
+    engine.handle_request(region_id, put(2.0)).await?;
+    for flush in [false, true] {
+        if flush {
+            test_util::flush_region(&engine, region_id, None).await;
+        }
+        let stream = engine
+            .scan_to_stream(
+                region_id,
+                ScanRequest {
+                    projection: Some(vec![0, 1, 2, 5]),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let batches = RecordBatches::try_collect(stream).await?;
+        let expected = "\
++-------+---------+---------------------+------+
+| tag_0 | field_0 | ts                  | zone |
++-------+---------+---------------------+------+
+| api   | 2.0     | 1970-01-01T00:00:01 |      |
++-------+---------+---------------------+------+";
+        assert_eq!(batches.pretty_print()?, expected);
+    }
+    engine.stop().await?;
+    Ok(())
+}
+
+/// The series index cache only omits a row a published index already covers.
+///
+/// The first flush writes the actual sample range, the second widens that row to the whole
+/// coverage bucket, and the third writes no index at all because the published one covers it.
+/// Every row stays visible, which is the invariant the cache exists to preserve.
+#[tokio::test]
+async fn test_narthex_series_cache_skips_covered_rows() -> WhateverResult<()> {
+    let mut env = TestEnv::new().await;
+    // The cache is off by default, so a case that exercises it turns it on.
+    let engine = env
+        .create_engine(MitoConfig {
+            experimental_series_index_cache_size: ReadableSize::mb(128),
+            ..Default::default()
+        })
+        .await;
+    let id = RegionId::new(1024, 0);
+    let mut create = sparse_metric_create_request("narthex");
+    // A window is cached only while TTL reclamation cannot reach it.
+    create.options.insert("ttl".into(), "1d".into());
+    engine
+        .handle_request(id, RegionRequest::Create(create))
+        .await?;
+    let region = engine.find_region(id).unwrap();
+    let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
+    // Start of the current hour keeps every sample in one coverage bucket.
+    let now = common_time::util::current_time_millis();
+    let base = now.div_euclid(3_600_000) * 3_600_000;
+    for offset in [1_000, 2_000, 3_000] {
+        engine
+            .handle_request(
+                id,
+                test_util::sparse_metric_put(key.clone(), base + offset, Some(1.0)),
+            )
+            .await?;
+        test_util::flush_region(&engine, id, None).await;
+    }
+
+    let version = region.version();
+    // Every flush wrote samples; only the first two wrote an index.
+    assert_eq!(version.ssts.levels()[0].files.len(), 3);
+    assert_eq!(version.ssts.series_indexes().len(), 2);
+    let bucket = base.div_euclid(6 * 3_600_000) * 6 * 3_600_000;
+    let covered = version
+        .ssts
+        .series_indexes()
+        .values()
+        .find(|file| file.meta_ref().num_series == 1 && file.time_range().0.value() == bucket)
+        .expect("the second flush covers the whole bucket");
+    assert_eq!(
+        covered.time_range().1,
+        Timestamp::new_millisecond(bucket + 6 * 3_600_000 - 1)
+    );
+
+    let rows = RecordBatches::try_collect(engine.scan_to_stream(id, ScanRequest::default()).await?)
+        .await?;
+    assert_eq!(3, rows.iter().map(|b| b.num_rows()).sum::<usize>());
+    engine.stop().await?;
+    Ok(())
+}
+
+/// A sample in the last index granularity of a bucket still covers the whole bucket.
+///
+/// The index stores bounds at 60 s granularity, so such a sample stores the bucket end as its
+/// upper bound. Treating that bound as "outside the bucket" would leave every series that ends
+/// near a bucket boundary on tight rows forever.
+#[tokio::test]
+async fn test_narthex_series_cache_covers_the_end_of_a_bucket() -> WhateverResult<()> {
+    let mut env = TestEnv::new().await;
+    // The cache is off by default, so a case that exercises it turns it on.
+    let engine = env
+        .create_engine(MitoConfig {
+            experimental_series_index_cache_size: ReadableSize::mb(128),
+            ..Default::default()
+        })
+        .await;
+    let id = RegionId::new(1024, 0);
+    let mut create = sparse_metric_create_request("narthex");
+    create.options.insert("ttl".into(), "1d".into());
+    engine
+        .handle_request(id, RegionRequest::Create(create))
+        .await?;
+    let region = engine.find_region(id).unwrap();
+    let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
+    let now = common_time::util::current_time_millis();
+    let bucket = now.div_euclid(6 * 3_600_000) * 6 * 3_600_000;
+    let last = bucket + 6 * 3_600_000 - 1;
+    for ts in [last - 2, last - 1, last] {
+        engine
+            .handle_request(id, test_util::sparse_metric_put(key.clone(), ts, Some(1.0)))
+            .await?;
+        test_util::flush_region(&engine, id, None).await;
+    }
+
+    let version = region.version();
+    assert_eq!(version.ssts.levels()[0].files.len(), 3);
+    assert_eq!(version.ssts.series_indexes().len(), 2);
+    let covered = version
+        .ssts
+        .series_indexes()
+        .values()
+        .find(|file| file.time_range().0.value() == bucket)
+        .expect("the second flush covers the whole bucket");
+    assert_eq!(
+        covered.time_range().1,
+        Timestamp::new_millisecond(bucket + 6 * 3_600_000 - 1)
+    );
+
+    let rows = RecordBatches::try_collect(engine.scan_to_stream(id, ScanRequest::default()).await?)
+        .await?;
+    assert_eq!(3, rows.iter().map(|b| b.num_rows()).sum::<usize>());
+    engine.stop().await?;
+    Ok(())
+}
+
+/// A covering row stands for the whole bucket, so a narrow query still finds a later write.
+///
+/// The second flush widens the series row from its own sample range to the bucket, and the third
+/// only writes samples. Reading `[05:00, 05:02)` of the same bucket after a restart therefore
+/// succeeds only while the persisted row, not just the file, spans the bucket: with a full-range
+/// scan the reader would skip the per-series pruning that this asserts.
+#[tokio::test]
+async fn test_narthex_covering_row_serves_a_narrow_query_after_reopen() -> WhateverResult<()> {
+    let mut env = TestEnv::new().await;
+    // The cache is off by default, so a case that exercises it turns it on.
+    let engine = env
+        .create_engine(MitoConfig {
+            experimental_series_index_cache_size: ReadableSize::mb(128),
+            ..Default::default()
+        })
+        .await;
+    let id = RegionId::new(1024, 0);
+    let mut request = sparse_metric_create_request("narthex");
+    let table_dir = request.table_dir.clone();
+    // A window is cached only while TTL reclamation cannot reach it.
+    request.options.insert("ttl".into(), "1d".into());
+    engine
+        .handle_request(id, RegionRequest::Create(request))
+        .await?;
+    let region = engine.find_region(id).unwrap();
+    let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
+
+    let now = common_time::util::current_time_millis();
+    let base = now.div_euclid(6 * 3_600_000) * 6 * 3_600_000;
+    let narrow = base + 5 * 3_600_000;
+    for (offset, value) in [
+        (60_000, 1.0),
+        (3_660_000, 2.0),
+        (5 * 3_600_000 + 1_000, 3.0),
+    ] {
+        engine
+            .handle_request(
+                id,
+                test_util::sparse_metric_put(key.clone(), base + offset, Some(value)),
+            )
+            .await?;
+        test_util::flush_region(&engine, id, None).await;
+    }
+
+    let version = region.version();
+    assert_eq!(version.ssts.levels()[0].files.len(), 3);
+    assert_eq!(version.ssts.series_indexes().len(), 2);
+
+    reopen_region(&engine, id, table_dir, true, HashMap::new()).await;
+    let batches = RecordBatches::try_collect(
+        engine
+            .scan_to_stream(
+                id,
+                ScanRequest {
+                    filters: vec![
+                        col("ts").gt_eq(lit(ScalarValue::TimestampMillisecond(Some(narrow), None))),
+                    ],
+                    ..Default::default()
+                },
+            )
+            .await?,
+    )
+    .await?;
+    assert_eq!(
+        1,
+        batches.iter().map(|batch| batch.num_rows()).sum::<usize>()
+    );
+    let output = batches.pretty_print()?;
+    assert!(output.contains("api"), "{output}");
+    assert!(output.contains("3.0"), "{output}");
+    engine.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_narthex_index_counts_rows_across_flushes() -> WhateverResult<()> {
+    let mut env = TestEnv::new().await;
+    let cache_root = env.data_home().join("write-cache");
+    let engine = env
+        .create_engine(
+            MitoConfig {
+                enable_refill_cache_on_read: false,
+
+                ..Default::default()
+            }
+            .enable_write_cache(
+                cache_root.to_string_lossy().into_owned(),
+                common_base::readable_size::ReadableSize::mb(64),
+                None,
+            ),
+        )
+        .await;
+    let id = RegionId::new(1024, 0);
+    engine
+        .handle_request(
+            id,
+            RegionRequest::Create(sparse_metric_create_request("narthex")),
+        )
+        .await?;
+    let region = engine.find_region(id).unwrap();
+    let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
+    let mut encoded = None;
+    for timestamps in [&[1000, 2000][..], &[3000]] {
+        for &ts in timestamps {
+            engine
+                .handle_request(id, test_util::sparse_metric_put(key.clone(), ts, Some(1.0)))
+                .await?;
+        }
+        if timestamps.len() > 1 {
+            let version = region.version();
+            let memtable = version.memtables.list_memtables().pop().unwrap();
+            memtable.compact(false).unwrap();
+            let ranges = memtable
+                .ranges(None, crate::memtable::RangesOptions::default())
+                .unwrap();
+            let range = ranges.ranges.values().next().unwrap().encoded().unwrap();
+            let crate::memtable::EncodedData::Narthex(part) = range.data else {
+                panic!("expected encoded Narthex samples");
+            };
+            encoded = Some(part);
+        }
+        test_util::flush_region(&engine, id, None).await;
+    }
+    let version = region.version();
+    let encoded = encoded.unwrap();
+    assert!(
+        version.ssts.levels()[0]
+            .files
+            .contains_key(&encoded.file_id())
+    );
+    assert_eq!(version.ssts.series_indexes().len(), 2);
+    assert_eq!(version.ssts.levels()[0].files.len(), 2);
+    let file = version
+        .ssts
+        .series_indexes()
+        .values()
+        .find(|file| file.time_range().0 == Timestamp::new_millisecond(1000))
+        .unwrap();
+    let disk = engine.cache_manager().write_cache().unwrap().file_cache();
+    for handle in version
+        .ssts
+        .levels()
+        .iter()
+        .flat_map(|level| level.files.values())
+        .chain(version.ssts.series_indexes().values())
+    {
+        let objects = crate::cache::file_cache::IndexKey::narthex_objects(
+            handle.meta_ref(),
+            &region.access_layer.build_region_dir(id),
+        );
+        for (i, (key, path, size)) in objects.into_iter().enumerate() {
+            let range = 0..size;
+            let cached = disk
+                .read_ranges(key, std::slice::from_ref(&range))
+                .await
+                .expect("Narthex write-through");
+            if key.file_id == encoded.file_id() {
+                let bytes = &encoded.parts()[i].bytes;
+                assert_eq!(&cached[0], bytes);
+            }
+            assert_eq!(
+                cached[0],
+                region
+                    .access_layer
+                    .object_store()
+                    .read(&path)
+                    .await
+                    .unwrap()
+                    .to_bytes()
+            );
+        }
+    }
+    let region_dir = region.access_layer.build_region_dir(id);
+    let local = disk.local_store();
+    let request = crate::series_index::format::SeriesReadRequest {
+        projection: vec![
+            crate::series_index::ROW_COUNT_COLUMN.to_owned(),
+            store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME.to_owned(),
+        ],
+        ..Default::default()
+    };
+    // A cold descriptor read must also surface invalid local metadata while the remote is healthy.
+    let final_part = file.meta_ref().narthex_objects(&region_dir).unwrap().len() as u32 - 1;
+    let manifest_key = crate::cache::file_cache::IndexKey::new(
+        id,
+        file.meta_ref().file_id,
+        crate::cache::file_cache::FileType::Series(final_part),
+    );
+    let manifest_path = disk.cache_file_path(manifest_key);
+    let mut manifest = local.read(&manifest_path).await.unwrap().to_vec();
+    manifest[0] = 0;
+    local.write(&manifest_path, manifest).await.unwrap();
+    let result = crate::series_index::columnar::reader::ColumnarReader::open_cached(
+        region.access_layer.object_store().clone(),
+        file.clone(),
+        &region_dir,
+        crate::cache::columnar::NarthexCache::maintenance(engine.cache_manager().write_cache()),
+    )
+    .await;
+    let error = result
+        .err()
+        .expect("invalid cached manifest must fail decoding");
+    assert!(
+        error.to_string().contains("invalid series header magic"),
+        "{error}"
+    );
+    assert!(disk.contains_key(&manifest_key));
+    // Read both authoritative series indexes to verify the stored row counts.
+    let mut total = 0;
+    for file in version.ssts.series_indexes().values() {
+        let reader = crate::series_index::columnar::reader::ColumnarReader::open(
+            region.access_layer.object_store().clone(),
+            file.clone(),
+            &region_dir,
+        )
+        .await?;
+        let mut stream = reader.read(request.clone())?;
+        let batch = stream.try_next().await?.unwrap();
+        let counts = batch.column(0).as_primitive::<UInt64Type>();
+        total += counts.value(0);
+        assert!(stream.try_next().await?.is_none());
+    }
+    assert_eq!(total, 3);
+    engine.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_narthex_sample_compaction_preserves_series_files() -> WhateverResult<()> {
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let id = RegionId::new(1024, 0);
+    let request = sparse_metric_create_request("narthex");
+    let table_dir = request.table_dir.clone();
+    engine
+        .handle_request(id, RegionRequest::Create(request))
+        .await?;
+    let region = engine.get_region(id).unwrap();
+    // The first IPC page assigns TSID 7 dictionary index 1. The next assigns it 0.
+    // Compaction must keep TSID 6 and resolve the duplicate by sequence for TSID 7.
+    let other = new_sparse_primary_key(&["web"], &region.metadata(), 42, 6);
+    let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
+    let RegionRequest::Put(mut first) = test_util::sparse_metric_put(other, 1000, Some(3.0)) else {
+        unreachable!()
+    };
+    let RegionRequest::Put(second) = test_util::sparse_metric_put(key.clone(), 1000, Some(1.0))
+    else {
+        unreachable!()
+    };
+    first.rows.rows.extend(second.rows.rows);
+    engine.handle_request(id, RegionRequest::Put(first)).await?;
+    test_util::flush_region(&engine, id, None).await;
+    engine
+        .handle_request(id, test_util::sparse_metric_put(key, 1000, Some(2.0)))
+        .await?;
+    test_util::flush_region(&engine, id, None).await;
+    let snapshot = region.version();
+    assert_eq!(snapshot.ssts.series_indexes().len(), 2);
+    crate::engine::compaction_test::compact(&engine, id).await;
+    let current = region.version();
+    assert!(current.ssts.levels()[0].files.is_empty());
+    assert_eq!(current.ssts.levels()[1].files.len(), 1);
+    assert_eq!(current.ssts.series_indexes().len(), 2);
+    assert!(
+        snapshot
+            .ssts
+            .series_indexes()
+            .keys()
+            .all(|id| { current.ssts.series_indexes().contains_key(id) })
+    );
+    reopen_region(&engine, id, table_dir, true, HashMap::new()).await;
+    let batches =
+        RecordBatches::try_collect(engine.scan_to_stream(id, ScanRequest::default()).await?)
+            .await?;
+    assert_eq!(
+        batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+        2
+    );
+    let output = batches.pretty_print()?;
+    for (label, value) in [("api", "2.0"), ("web", "3.0")] {
+        assert!(
+            output
+                .lines()
+                .any(|line| line.contains(label) && line.contains(value)),
+            "{output}"
+        );
+    }
+    engine.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_exemplar_sparse_storage_lifecycle() -> WhateverResult<()> {
+    use store_api::storage::consts::ReservedColumnId;
+
+    for default_flat_format in [false, true] {
+        let mut env = TestEnv::new().await;
+        let engine = env
+            .create_engine(MitoConfig {
+                default_flat_format,
+                ..Default::default()
+            })
+            .await;
+        let region_id = RegionId::new(1024, 0);
+        let mut request = CreateRequestBuilder::new()
+            .tag_num(2)
+            .field_num(2)
+            .insert_option("primary_key_encoding", "sparse")
+            .insert_option("append_mode", "true")
+            .insert_option("sst_format", "primary_key")
+            .build();
+        request.column_metadatas[3].column_schema.data_type =
+            ConcreteDataType::json2(JsonNativeType::Object(JsonObjectType::new()));
+        request.column_metadatas[3]
+            .column_schema
+            .with_extension_type(&Json2ExtensionType::default());
+        for (name, column_id, data_type) in [
+            (
+                "__table_id",
+                ReservedColumnId::table_id(),
+                ConcreteDataType::uint32_datatype(),
+            ),
+            (
+                "__tsid",
+                ReservedColumnId::tsid(),
+                ConcreteDataType::uint64_datatype(),
+            ),
+        ] {
+            request.column_metadatas.push(ColumnMetadata {
+                column_schema: ColumnSchema::new(name, data_type, false),
+                semantic_type: SemanticType::Tag,
+                column_id,
+            });
+        }
+        request.primary_key.splice(
+            0..0,
+            [ReservedColumnId::table_id(), ReservedColumnId::tsid()],
+        );
+        let table_dir = request.table_dir.clone();
+        let schema = test_util::rows_schema(&request);
+        engine
+            .handle_request(region_id, RegionRequest::Create(request))
+            .await?;
+        let metadata = engine.get_region(region_id).unwrap().metadata();
+        let make_row = |table_id, tags: &[&str]| {
+            row(vec![
+                ValueData::BinaryValue(new_sparse_primary_key(tags, &metadata, table_id, 7)),
+                ValueData::TimestampMillisecondValue(1),
+                ValueData::F64Value(1.5),
+                ValueData::JsonValue(encode_json_value(JsonValue::from(
+                    json!({"trace_id":"abc"}),
+                ))),
+            ])
+        };
+        let metric = make_row(42, &["metric", "api"]);
+        let rows = Rows {
+            schema: vec![
+                api::v1::ColumnSchema {
+                    column_name: "__primary_key".into(),
+                    datatype: ColumnDataType::Binary as i32,
+                    semantic_type: SemanticType::Tag as i32,
+                    ..Default::default()
+                },
+                schema[4].clone(),
+                schema[2].clone(),
+                schema[3].clone(),
+            ],
+            rows: vec![metric.clone(), metric, make_row(43, &[])],
+        };
+        let put = || {
+            RegionRequest::Put(RegionPutRequest {
+                rows: rows.clone(),
+                hint: Some(WriteHint {
+                    primary_key_encoding: api::v1::PrimaryKeyEncoding::Sparse as i32,
+                }),
+                skip_wal: false,
+                partition_expr_version: None,
+            })
+        };
+        engine.handle_request(region_id, put()).await?;
+
+        // Reopen without encoding options and replay the writes from WAL.
+        reopen_region(&engine, region_id, table_dir.clone(), true, HashMap::new()).await;
+        assert_eq!(
+            engine.get_primary_key_encoding(region_id).unwrap(),
+            PrimaryKeyEncoding::Sparse
+        );
+        test_util::flush_region(&engine, region_id, None).await;
+        engine
+            .handle_request(
+                region_id,
+                RegionRequest::Alter(RegionAlterRequest {
+                    kind: AlterKind::AddColumns {
+                        columns: vec![AddColumn {
+                            column_metadata: ColumnMetadata {
+                                column_schema: ColumnSchema::new(
+                                    "new_tag",
+                                    ConcreteDataType::string_datatype(),
+                                    true,
+                                ),
+                                semantic_type: SemanticType::Tag,
+                                column_id: 5,
+                            },
+                            location: None,
+                        }],
+                    },
+                }),
+            )
+            .await?;
+        // A stale writer omits the newly added nullable tag.
+        engine.handle_request(region_id, put()).await?;
+        test_util::flush_region(&engine, region_id, None).await;
+        engine
+            .handle_request(
+                region_id,
+                RegionRequest::Compact(RegionCompactRequest {
+                    options: compact_request::Options::StrictWindow(StrictWindow {
+                        window_seconds: 86400,
+                    }),
+                    ..Default::default()
+                }),
+            )
+            .await?;
+        reopen_region(
+            &engine,
+            region_id,
+            table_dir.clone(),
+            true,
+            HashMap::from([
+                ("primary_key_encoding".into(), "dense".into()),
+                ("sst_format".into(), "primary_key".into()),
+            ]),
+        )
+        .await;
+        reopen_region(&engine, region_id, table_dir, true, HashMap::new()).await;
+        assert_eq!(
+            engine.get_primary_key_encoding(region_id).unwrap(),
+            PrimaryKeyEncoding::Sparse
+        );
+        let mut cases = vec![
+            (vec![], 6),
+            (vec![col("tag_0").eq(lit("metric"))], 4),
+            (vec![col("tag_0").is_null()], 2),
+        ];
+        cases.extend([
+            (vec![col("__table_id").eq(lit(42u32))], 4),
+            (vec![col("__table_id").eq(lit(43u32))], 2),
+            (vec![col("__tsid").eq(lit(7u64))], 6),
+        ]);
+        for (filters, expected) in cases {
+            let scanner = engine
+                .scanner(
+                    region_id,
+                    ScanRequest {
+                        filters,
+                        json_type_hint: HashMap::from([(
+                            "field_1".into(),
+                            JsonNativeType::Variant,
+                        )]),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            let batches = RecordBatches::try_collect(scanner.scan().await?).await?;
+            assert_eq!(
+                batches.iter().map(|b| b.num_rows()).sum::<usize>(),
+                expected
+            );
+            for batch in batches.iter() {
+                let label_index = batch.schema.column_index_by_name("new_tag").unwrap();
+                assert_eq!(batch.column(label_index).null_count(), batch.num_rows());
+            }
+        }
+    }
+    Ok(())
+}
 
 #[tokio::test]
 async fn test_nullable_label_filters_in_memtables_and_ssts() {
@@ -280,6 +1380,82 @@ async fn test_compound_time_filters_before_last_row() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn test_sparse_time_filters_before_last_row() -> WhateverResult<()> {
+    for format in ["flat", "narthex"] {
+        let mut env = TestEnv::new().await;
+        let engine = env.create_engine(MitoConfig::default()).await;
+        let region_id = RegionId::new(1024, 0);
+        engine
+            .handle_request(
+                region_id,
+                RegionRequest::Create(sparse_metric_create_request(format)),
+            )
+            .await?;
+        let metadata = engine.get_region(region_id).unwrap().metadata();
+        let key = new_sparse_primary_key(&["series"], &metadata, 42, 7);
+        for ts in [0, 1, 2, 4] {
+            engine
+                .handle_request(
+                    region_id,
+                    test_util::sparse_metric_put(key.clone(), ts, Some(ts as f64)),
+                )
+                .await?;
+        }
+        let ts = |value| lit(ScalarValue::TimestampMillisecond(Some(value), None));
+        // Neither filter is a plain range: the newest row inside the derived
+        // time range is rejected, so LastRow must select an older matching row.
+        let cases = [
+            (col("ts").not_eq(ts(4)), 2),
+            (col("ts").eq(ts(1)).or(col("ts").eq(ts(3))), 1),
+        ];
+        for flushed in [false, true] {
+            if flushed {
+                test_util::flush_region(&engine, region_id, None).await;
+            }
+            for (filter, expected) in &cases {
+                for distribution in [None, Some(TimeSeriesDistribution::PerSeries)] {
+                    for selector in [
+                        TimeSeriesRowSelector::LastRow { after_merge: false },
+                        TimeSeriesRowSelector::LastRow { after_merge: true },
+                    ] {
+                        let stream = engine
+                            .scan_to_stream(
+                                region_id,
+                                ScanRequest {
+                                    filters: vec![filter.clone()],
+                                    distribution,
+                                    series_row_selector: Some(selector),
+                                    ..Default::default()
+                                },
+                            )
+                            .await?;
+                        let batches = RecordBatches::try_collect(stream).await?;
+                        let actual = batches
+                            .iter()
+                            .flat_map(|batch| {
+                                batch
+                                    .column_by_name("ts")
+                                    .unwrap()
+                                    .as_primitive::<TimestampMillisecondType>()
+                                    .values()
+                                    .to_vec()
+                            })
+                            .collect::<Vec<_>>();
+                        assert_eq!(
+                            actual,
+                            vec![*expected],
+                            "format={format}, flushed={flushed}, distribution={distribution:?}, selector={selector:?}, {filter}"
+                        );
+                    }
+                }
+            }
+        }
+        engine.stop().await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -760,6 +1936,104 @@ async fn test_json2_mixed_subject_compaction_preserves_values() -> WhateverResul
             vec![json!("first"), json!(null), json!("last"), json!("42")],
             cids
         );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_json_key_projection_memtable_and_sst() -> WhateverResult<()> {
+    let mut request = CreateRequestBuilder::new()
+        .field_datatype(ConcreteDataType::json2(JsonNativeType::object()))
+        .insert_option("append_mode", "true")
+        .insert_option("memtable.type", "bulk")
+        .build();
+    let settings = JsonSettings::try_new(vec![], Some(1))?;
+    request.column_metadatas[1]
+        .column_schema
+        .with_extension_type(&Json2ExtensionType::new(Arc::new(JsonMetadata::new(
+            settings,
+        ))));
+    let schema = test_util::rows_schema(&request);
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1031, 0);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await?;
+
+    let docs = [
+        json!({"agent.id": "A", "keys": "user", "paths": {"a": {"x":1, "y":null}}, "paths.a":{"literal":1}, "z": null}),
+        json!({"agent.id": "B", "nested": {"b": true}}),
+    ];
+    for (i, doc) in docs.iter().enumerate() {
+        if i == 1 {
+            test_util::flush_region(&engine, region_id, None).await;
+        }
+        test_util::put_rows(
+            &engine,
+            region_id,
+            Rows {
+                schema: schema.clone(),
+                rows: vec![row(vec![
+                    ValueData::StringValue("tag".to_string()),
+                    ValueData::JsonValue(encode_json_value(JsonValue::from(doc.clone()))),
+                    ValueData::TimestampMillisecondValue(i as i64),
+                ])],
+            },
+        )
+        .await;
+        for (path, names) in [
+            (vec![], Some(vec!["agent.id", "keys"])),
+            (vec![], None),
+            (vec![], Some(vec![])),
+            (vec!["paths", "a"], Some(vec!["agent.id"])),
+            (vec!["paths.a"], Some(vec!["agent.id"])),
+            (vec!["nested"], Some(vec!["agent.id"])),
+            (vec![], Some(vec!["agent.id"])),
+        ] {
+            let mut scan = ScanRequest {
+                projection: Some(vec![1]),
+                ..Default::default()
+            };
+            if let Some(names) = &names {
+                scan.json_key_projections.insert(
+                    "field_0".into(),
+                    JsonKeyProjection {
+                        path: path.iter().map(|s| s.to_string()).collect(),
+                        strings: names.iter().map(|s| s.to_string()).collect(),
+                    },
+                );
+            }
+            let scanner = engine.scanner(region_id, scan).await?;
+            let batches = RecordBatches::try_collect(scanner.scan().await?).await?;
+            let mut actual = Vec::new();
+            for batch in batches.iter() {
+                let array = batch.column(0);
+                for j in 0..batch.num_rows() {
+                    actual.push(JsonArray::from(array).try_get_value(j)?);
+                }
+            }
+            let expected = docs[..=i]
+                .iter()
+                .map(|doc| {
+                    let Some(names) = &names else {
+                        return doc.clone();
+                    };
+                    let selected = path.iter().fold(doc, |v, &segment| &v[segment]);
+                    let mut result =
+                        json!({"keys": selected.as_object().map(|obj| obj.keys().collect::<Vec<_>>())});
+                    for &name in names {
+                        result["paths"][name] = doc[name].clone();
+                    }
+                    result
+                })
+                .collect::<Vec<_>>();
+            // Append scans can return the memtable and SST in either order.
+            assert_eq!(actual.len(), expected.len());
+            for value in expected {
+                assert!(actual.contains(&value), "missing {value} in {actual:?}");
+            }
+        }
     }
     Ok(())
 }
@@ -1382,6 +2656,78 @@ async fn test_max_concurrent_scan_files_with_format(flat_format: bool, estimated
 }
 
 #[tokio::test]
+async fn test_scan_tree_render() -> Result<(), Box<dyn std::error::Error>> {
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    for (id, append_mode, distribution, expected) in [
+        (
+            1,
+            false,
+            None,
+            "\
+┌───────────────────────────┐
+│       RegionScanExec      │
+│    --------------------   │
+│          SeqScan          │
+│                           │
+│       partitions: 1       │
+│      region: 1(0, 1)      │
+└───────────────────────────┘
+",
+        ),
+        (
+            2,
+            true,
+            None,
+            "\
+┌───────────────────────────┐
+│       RegionScanExec      │
+│    --------------------   │
+│       UnorderedScan       │
+│                           │
+│       partitions: 1       │
+│      region: 2(0, 2)      │
+└───────────────────────────┘
+",
+        ),
+        (
+            3,
+            false,
+            Some(TimeSeriesDistribution::PerSeries),
+            "\
+┌───────────────────────────┐
+│       RegionScanExec      │
+│    --------------------   │
+│         SeriesScan        │
+│                           │
+│        mode: legacy       │
+│       partitions: 1       │
+│      region: 3(0, 3)      │
+└───────────────────────────┘
+",
+        ),
+    ] {
+        let region_id = RegionId::new(0, id);
+        let create = CreateRequestBuilder::new()
+            .insert_option("append_mode", &append_mode.to_string())
+            .build();
+        engine
+            .handle_request(region_id, RegionRequest::Create(create))
+            .await?;
+
+        let request = ScanRequest {
+            distribution,
+            ..Default::default()
+        };
+        let scanner = engine.handle_query(region_id, request.clone()).await?;
+        let plan = RegionScanExec::new(scanner, request, None)?;
+        let tree = displayable(&plan).tree_render().to_string();
+        assert_eq!(expected, tree, "Expected:\n{expected}Actual:\n{tree}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_series_scan() {
     test_series_scan_with_format(false).await;
     test_series_scan_with_format(true).await;
@@ -1681,247 +3027,21 @@ async fn check_series_scan_single_source_range_batches(rows_per_series: usize) {
     }
 }
 
-#[tokio::test]
-async fn test_two_phase_series_scan() {
-    for use_index in [false, true] {
-        for use_range_index in [false, true] {
-            for mode in [
-                crate::config::ScanMemoryMode::Basic,
-                crate::config::ScanMemoryMode::Extended,
-            ] {
-                check_two_phase_series_scan(use_index, use_range_index, true, mode).await;
-            }
-        }
-        check_two_phase_series_scan(use_index, true, false, crate::config::ScanMemoryMode::Basic)
-            .await;
-    }
-}
-
-async fn check_two_phase_series_scan(
-    use_index: bool,
-    use_range_index: bool,
-    enable_range_index: bool,
-    scan_memory_mode: crate::config::ScanMemoryMode,
-) {
-    let mut env = TestEnv::with_prefix("test_two_phase_series_scan").await;
-    let engine = env
-        .create_engine(MitoConfig {
-            scan_memory_mode,
-            scan_memory_on_exhausted: common_memory_manager::OnExhaustedPolicy::Wait {
-                timeout: std::time::Duration::from_secs(30),
-            },
-            experimental_series_scan_v2: true,
-            experimental_enable_series_index: true,
-            experimental_enable_range_index: enable_range_index,
-            ..Default::default()
-        })
-        .await;
-
-    let region_id = RegionId::new(1, 1);
-    let metadata = Arc::new(sst_region_metadata_with_encoding(
-        PrimaryKeyEncoding::Sparse,
-    ));
-    let mut request = CreateRequestBuilder::new().build();
-    request.column_metadatas = metadata.column_metadatas.clone();
-    request.primary_key = metadata.primary_key.clone();
-    request
-        .options
-        .insert(PRIMARY_KEY_ENCODING.to_string(), "sparse".to_string());
-    request
-        .options
-        .insert("memtable.type".to_string(), "bulk".to_string());
-    request
-        .options
-        .insert("sst_format".to_string(), "flat".to_string());
-    let full_row_schema = test_util::rows_schema(&request);
-    let mut encoded_primary_key_schema = full_row_schema[0].clone();
-    encoded_primary_key_schema.column_name = PRIMARY_KEY_COLUMN_NAME.to_string();
-    encoded_primary_key_schema.datatype = ColumnDataType::Binary.into();
-    encoded_primary_key_schema.semantic_type = SemanticType::Tag.into();
-    let row_schema = vec![
-        encoded_primary_key_schema,
-        full_row_schema[5].clone(),
-        full_row_schema[4].clone(),
-    ];
-
-    engine
-        .handle_request(region_id, RegionRequest::Create(request))
-        .await
-        .unwrap();
-
-    let rows = |values: &[(u32, u64, &str, &str, u64, i64)]| Rows {
-        schema: row_schema.clone(),
-        rows: values
-            .iter()
-            .map(|(table_id, tsid, tag_0, tag_1, field, ts)| {
-                row(vec![
-                    ValueData::BinaryValue(new_sparse_primary_key(
-                        &[*tag_0, *tag_1],
-                        &metadata,
-                        *table_id,
-                        *tsid,
-                    )),
-                    ValueData::TimestampMillisecondValue(*ts),
-                    ValueData::U64Value(*field),
-                ])
-            })
-            .collect(),
+/// Runs one series scan over `filters` and returns `(tag_0, field_0, ts)` per row.
+async fn sparse_rows(
+    engine: &crate::engine::MitoEngine,
+    region_id: RegionId,
+    filters: Vec<datafusion_expr::Expr>,
+) -> Vec<(String, u64, i64)> {
+    let request = ScanRequest {
+        distribution: Some(TimeSeriesDistribution::PerSeries),
+        filters,
+        ..Default::default()
     };
-    let put = |rows| {
-        RegionRequest::Put(RegionPutRequest {
-            skip_wal: false,
-            rows,
-            hint: Some(WriteHint {
-                primary_key_encoding: api::v1::PrimaryKeyEncoding::Sparse.into(),
-            }),
-            partition_expr_version: None,
-        })
+    let Scanner::Series(mut scanner) = engine.scanner(region_id, request).await.unwrap() else {
+        panic!("sparse PerSeries request must use SeriesScan");
     };
-
-    engine
-        .handle_request(
-            region_id,
-            put(rows(&[
-                (10, 0, "a", "x", 10, 1000),
-                (10, u64::MAX, "b", "y", 20, 1000),
-                (20, 0, "c", "z", 30, 1000),
-            ])),
-        )
-        .await
-        .unwrap();
-    test_util::flush_region(&engine, region_id, None).await;
-    if use_index || use_range_index {
-        use datatypes::arrow::array::{BinaryArray, UInt8Array, UInt64Array};
-
-        use crate::series_index::{
-            SeriesIndexEntry, SeriesIndexFileHandle, SeriesIndexVersion, SeriesIndexWriter,
-            SeriesIndexWriterOptions, series_index_channel, series_index_path,
-        };
-
-        let region = engine.find_region(region_id).unwrap();
-        let store = region.series_index_store.clone().unwrap();
-        let sequence = region.flushed_sequence();
-        let entry = SeriesIndexEntry {
-            file_size: 0,
-            index_uuid: FileId::random(),
-            bucket_start: Timestamp::new_millisecond(0),
-            bucket_end: Timestamp::new_millisecond(2001),
-            source_file_ids: Vec::new(),
-            min_file_sequence: sequence,
-            max_file_sequence: sequence,
-            compaction_window_secs: 1,
-            window_sequences: Default::default(),
-        };
-        let keys = [
-            (10, 0, "a", "x"),
-            (10, u64::MAX, "b", "y"),
-            (20, 0, "c", "z"),
-        ]
-        .map(|(table, tsid, a, b)| new_sparse_primary_key(&[a, b], &metadata, table, tsid));
-        let batch = DfRecordBatch::try_from_iter(vec![
-            (
-                "ts",
-                Arc::new(TimestampMillisecondArray::from(vec![1000; 3])) as ArrayRef,
-            ),
-            (
-                "__primary_key",
-                Arc::new(BinaryArray::from_iter_values(&keys)),
-            ),
-            ("__sequence", Arc::new(UInt64Array::from_value(sequence, 3))),
-            ("__op_type", Arc::new(UInt8Array::from_value(0, 3))),
-        ])
-        .unwrap();
-        let mut index_version = SeriesIndexVersion::default();
-        if use_index {
-            let path = series_index_path(region_id, entry.index_uuid);
-            let mut writer = SeriesIndexWriter::try_new(
-                metadata.clone(),
-                store.clone(),
-                &path,
-                SeriesIndexWriterOptions::default(),
-                None,
-            )
-            .await
-            .unwrap();
-            writer.write(&batch).await.unwrap();
-            writer.finish().await.unwrap();
-            let (purger, _receiver) = series_index_channel(store.clone());
-            let handle = SeriesIndexFileHandle::new(region_id, entry.clone(), purger);
-            index_version
-                .series_indexes
-                .insert(entry.index_uuid, handle);
-        }
-        if use_range_index {
-            use crate::sst::range_index::{
-                SstRangeIndexWriter, SstRangeIndexWriterOptions, range_index_path,
-            };
-            let version = region.version();
-            let file = version
-                .ssts
-                .levels()
-                .iter()
-                .flat_map(|level| level.files.values())
-                .next()
-                .unwrap();
-            assert_eq!(1, file.meta_ref().num_row_groups);
-            let file_id = file.file_id().file_id();
-            let mut writer = SstRangeIndexWriter::try_new(
-                metadata.clone(),
-                store,
-                &range_index_path(region_id, file_id),
-                SstRangeIndexWriterOptions::default(),
-            )
-            .await
-            .unwrap();
-            writer.write(0, &batch).await.unwrap();
-            writer.finish().await.unwrap();
-            index_version.range_indexes.insert(
-                file_id,
-                crate::series_index::RangeIndexEntry {
-                    file_id,
-                    file_size: 0,
-                },
-            );
-        }
-        region
-            .series_index_version_control
-            .publish(Arc::new(index_version));
-    }
-    // A newer SST remains uncovered; the remaining writes stay in memory.
-    engine
-        .handle_request(region_id, put(rows(&[(10, 0, "a", "x", 11, 1000)])))
-        .await
-        .unwrap();
-    test_util::flush_region(&engine, region_id, None).await;
-    engine
-        .handle_request(
-            region_id,
-            put(rows(&[
-                (10, 0, "a", "x", 12, 2000),
-                (10, u64::MAX, "b", "y", 21, 2000),
-                (20, u64::MAX, "d", "w", 40, 1000),
-            ])),
-        )
-        .await
-        .unwrap();
-
-    let scanner = engine
-        .scanner(
-            region_id,
-            ScanRequest {
-                // Internal metric identifiers must still be read for candidate discovery.
-                projection: Some(vec![2, 4, 5]),
-                distribution: Some(TimeSeriesDistribution::PerSeries),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let Scanner::Series(mut scanner) = scanner else {
-        panic!("Scanner should be series scan");
-    };
-    assert_eq!("two_phase", scanner.mode());
-
+    assert_eq!("legacy", scanner.mode());
     let ranges = scanner
         .properties()
         .partitions
@@ -1932,307 +3052,99 @@ async fn check_two_phase_series_scan(
     scanner
         .prepare(
             PrepareRequest::default()
-                .with_ranges(vec![ranges, Vec::new(), Vec::new()])
-                .with_target_partitions(3),
+                .with_ranges(vec![ranges])
+                .with_target_partitions(1),
         )
         .unwrap();
-
     let metrics_set = ExecutionPlanMetricsSet::default();
-    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
-    let context = store_api::region_engine::QueryScanContext {
-        memory_pool: pool.clone(),
-        ..Default::default()
-    };
-    let partition_batches = try_join_all((0..3).map(|partition| {
-        let stream = scanner
-            .scan_partition(&context, &metrics_set, partition)
-            .unwrap();
-        async move { stream.try_collect::<Vec<_>>().await }
-    }))
-    .await
-    .unwrap();
-
-    let index_files = metrics_set
-        .clone_inner()
-        .sum_by_name("candidate_index_files")
-        .map_or(0, |value| value.as_usize());
-    assert_eq!(usize::from(use_index), index_files);
-
-    let mut series_to_partition = BTreeMap::new();
-    let mut actual_rows = Vec::new();
-    for (partition, batches) in partition_batches.into_iter().enumerate() {
-        for batch in batches {
-            let tags = batch.column_by_name("tag_0").unwrap();
-            let fields = batch
-                .column_by_name("field_0")
-                .unwrap()
-                .as_primitive::<UInt64Type>();
-            let timestamps = batch
-                .column_by_name("ts")
-                .unwrap()
-                .as_primitive::<TimestampMillisecondType>();
-            for row in 0..batch.num_rows() {
-                let tag = datatypes::arrow_array::string_array_value_at_index(tags, row)
+    let context = store_api::region_engine::QueryScanContext::default();
+    let batches = scanner
+        .scan_partition(&context, &metrics_set, 0)
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let mut rows = Vec::new();
+    for batch in batches {
+        let tags = batch.column_by_name("tag_0").unwrap();
+        let fields = batch
+            .column_by_name("field_0")
+            .unwrap()
+            .as_primitive::<UInt64Type>();
+        let timestamps = batch
+            .column_by_name("ts")
+            .unwrap()
+            .as_primitive::<TimestampMillisecondType>();
+        for row in 0..batch.num_rows() {
+            rows.push((
+                datatypes::arrow_array::string_array_value_at_index(tags, row)
                     .unwrap()
-                    .to_string();
-                let previous = series_to_partition.insert(tag.clone(), partition);
-                if let Some(previous) = previous {
-                    assert_eq!(previous, partition, "series {tag} moved partitions");
-                }
-                actual_rows.push((tag, fields.value(row), timestamps.value(row)));
-            }
+                    .to_string(),
+                fields.value(row),
+                timestamps.value(row),
+            ));
         }
     }
-    actual_rows.sort();
+    rows.sort();
+    rows
+}
+
+/// `tsid` is a hash, so two series that share one are still two series. Candidate discovery
+/// collapses them into a single identifier, so the data read must apply the tag predicates
+/// instead of trusting the assignment as an exact series name.
+#[tokio::test]
+async fn test_series_scan_never_reads_a_colliding_partner() {
+    let mut env = TestEnv::with_prefix("test_colliding_series").await;
+    let engine = env
+        .create_engine(MitoConfig {
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let (metadata, row_schema) = create_sparse_region(&engine, region_id).await;
+    let rows = [
+        // One tsid, two label sets.
+        (
+            new_sparse_primary_key(&["host-a", "x"], &metadata, 10, 7),
+            1000,
+            1,
+        ),
+        (
+            new_sparse_primary_key(&["host-b", "x"], &metadata, 10, 7),
+            2000,
+            2,
+        ),
+        // A distinct tsid collides with nothing.
+        (
+            new_sparse_primary_key(&["host-c", "x"], &metadata, 10, 8),
+            3000,
+            3,
+        ),
+    ];
+    put_sparse_rows(&engine, region_id, &row_schema, rows.to_vec()).await;
+    test_util::flush_region(&engine, region_id, None).await;
+
+    // Selecting one owner must never return the colliding partner's rows.
+    assert_eq!(
+        vec![("host-a".to_string(), 1, 1000)],
+        sparse_rows(&engine, region_id, vec![col("tag_0").eq(lit("host-a"))]).await
+    );
+    // A series without a collision still answers its own selection.
+    assert_eq!(
+        vec![("host-c".to_string(), 3, 3000)],
+        sparse_rows(&engine, region_id, vec![col("tag_0").eq(lit("host-c"))]).await
+    );
+    // Without a predicate the path still serves the whole assignment, colliding partner
+    // included: the fix applies the predicates rather than disabling the scan.
     assert_eq!(
         vec![
-            ("a".to_string(), 11, 1000),
-            ("a".to_string(), 12, 2000),
-            ("b".to_string(), 20, 1000),
-            ("b".to_string(), 21, 2000),
-            ("c".to_string(), 30, 1000),
-            ("d".to_string(), 40, 1000),
+            ("host-a".to_string(), 1, 1000),
+            ("host-b".to_string(), 2, 2000),
+            ("host-c".to_string(), 3, 3000),
         ],
-        actual_rows
+        sparse_rows(&engine, region_id, Vec::new()).await
     );
-    assert_eq!(4, series_to_partition.len());
-    assert_eq!(Some(&0), series_to_partition.get("a"));
-    assert_eq!(Some(&0), series_to_partition.get("c"));
-    assert_eq!(Some(&2), series_to_partition.get("b"));
-    assert_eq!(Some(&2), series_to_partition.get("d"));
-
-    assert_eq!(0, pool.reserved());
-    // Existing query operators consume the same pool in either scan mode.
-    scanner.reset_state();
-    let other = MemoryConsumer::new("other-query-operator").register(&pool);
-    other.try_grow(1024 * 1024).unwrap();
-    let failed = try_join_all((0..3).map(|partition| {
-        let stream = scanner
-            .scan_partition(&context, &metrics_set, partition)
-            .unwrap();
-        async move { stream.try_collect::<Vec<_>>().await }
-    }))
-    .await;
-    assert!(failed.is_err());
-    other.free();
-    assert_eq!(0, pool.reserved());
-
-    // Exhausting the scan budget must fail even with an unbounded query pool.
-    scanner.reset_state();
-    let scan_tracker = &engine.inner.scan_memory_tracker;
-    // Cancelled background readers release their reservations asynchronously.
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while scan_tracker.current() > 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    let scan_guard = scan_tracker.reserve(scan_tracker.limit()).unwrap();
-    let fresh_context = store_api::region_engine::QueryScanContext::default();
-    let fresh_pool = Arc::downgrade(&fresh_context.memory_pool);
-    let failed = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        try_join_all((0..3).map(|partition| {
-            let stream = scanner
-                .scan_partition(&fresh_context, &metrics_set, partition)
-                .unwrap();
-            async move { stream.try_collect::<Vec<_>>().await }
-        })),
-    )
-    .await
-    .expect("legacy wait policy must fail immediately on scan memory exhaustion");
-    assert!(failed.is_err());
-    drop(fresh_context);
-    // Keep the external quota occupied while failure tears down the distributor
-    // and readers. Cleanup must not depend on quota becoming available.
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while fresh_pool.upgrade().is_some() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(scan_tracker.limit(), scan_tracker.current());
-    drop(scan_guard);
-    assert_eq!(0, scan_tracker.current());
-
-    // Keep the previous execution's pool exhausted while replay uses a fresh pool.
-    other.try_grow(1024 * 1024).unwrap();
-    let context = store_api::region_engine::QueryScanContext::default();
-    scanner.reset_state();
-    assert_eq!("two_phase", scanner.mode());
-    assert_eq!(
-        vec![1, 0, 0],
-        scanner
-            .properties()
-            .partitions
-            .iter()
-            .map(Vec::len)
-            .collect::<Vec<_>>()
-    );
-    let replay_batches = try_join_all((0..3).map(|partition| {
-        let stream = scanner
-            .scan_partition(&context, &metrics_set, partition)
-            .unwrap();
-        async move { stream.try_collect::<Vec<_>>().await }
-    }))
-    .await
-    .unwrap();
-    let mut replay_rows = Vec::new();
-    for batches in replay_batches {
-        for batch in batches {
-            let tags = batch.column_by_name("tag_0").unwrap();
-            let fields = batch
-                .column_by_name("field_0")
-                .unwrap()
-                .as_primitive::<UInt64Type>();
-            let timestamps = batch
-                .column_by_name("ts")
-                .unwrap()
-                .as_primitive::<TimestampMillisecondType>();
-            for row in 0..batch.num_rows() {
-                replay_rows.push((
-                    datatypes::arrow_array::string_array_value_at_index(tags, row)
-                        .unwrap()
-                        .to_string(),
-                    fields.value(row),
-                    timestamps.value(row),
-                ));
-            }
-        }
-    }
-    replay_rows.sort();
-    assert_eq!(actual_rows, replay_rows);
-
-    // Dropping every partition must let the shared distributor release its pool.
-    scanner.reset_state();
-    let cancelled_context = store_api::region_engine::QueryScanContext::default();
-    let cancelled_pool = Arc::downgrade(&cancelled_context.memory_pool);
-    let streams = (0..3)
-        .map(|partition| {
-            scanner
-                .scan_partition(&cancelled_context, &metrics_set, partition)
-                .unwrap()
-        })
-        .collect::<Vec<_>>();
-    drop(streams);
-    drop(cancelled_context);
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while cancelled_pool.upgrade().is_some() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    scanner.reset_state();
-    let direct_batches = scanner
-        .build_stream()
-        .await
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    assert_eq!(
-        actual_rows.len(),
-        direct_batches
-            .iter()
-            .map(|batch| batch.num_rows())
-            .sum::<usize>()
-    );
-
-    // Exercise precise field/time filtering and candidate tag filtering on both paths.
-    let filtered = engine
-        .scanner(
-            region_id,
-            ScanRequest {
-                projection: Some(vec![2, 4, 5]),
-                filters: vec![
-                    col("tag_0").eq(lit("a")),
-                    col("field_0").eq(lit(11_u64)),
-                    col("ts").eq(lit(ScalarValue::TimestampMillisecond(Some(1000), None))),
-                ],
-                distribution: Some(TimeSeriesDistribution::PerSeries),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let batches = filtered
-        .scan()
-        .await
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    assert_eq!(
-        1,
-        batches.iter().map(|batch| batch.num_rows()).sum::<usize>()
-    );
-
-    if use_range_index {
-        // Enabled queries must read the cataloged index; disabled queries must
-        // succeed even when that file is unavailable.
-        let region = engine.find_region(region_id).unwrap();
-        let version = region.series_index_version_control.current();
-        let file_id = *version.range_indexes.keys().next().unwrap();
-        region
-            .series_index_store
-            .as_ref()
-            .unwrap()
-            .delete(&crate::sst::range_index::range_index_path(
-                region_id, file_id,
-            ))
-            .await
-            .unwrap();
-        let scanner = engine
-            .scanner(
-                region_id,
-                ScanRequest {
-                    distribution: Some(TimeSeriesDistribution::PerSeries),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        if enable_range_index {
-            if let Ok(stream) = scanner.scan().await {
-                assert!(stream.try_collect::<Vec<_>>().await.is_err());
-            }
-        } else {
-            let batches = scanner
-                .scan()
-                .await
-                .unwrap()
-                .try_collect::<Vec<_>>()
-                .await
-                .unwrap();
-            let mut rows = Vec::new();
-            for batch in batches {
-                let tags = batch.column_by_name("tag_0").unwrap();
-                let fields = batch
-                    .column_by_name("field_0")
-                    .unwrap()
-                    .as_primitive::<UInt64Type>();
-                let timestamps = batch
-                    .column_by_name("ts")
-                    .unwrap()
-                    .as_primitive::<TimestampMillisecondType>();
-                for row in 0..batch.num_rows() {
-                    rows.push((
-                        datatypes::arrow_array::string_array_value_at_index(tags, row)
-                            .unwrap()
-                            .to_string(),
-                        fields.value(row),
-                        timestamps.value(row),
-                    ));
-                }
-            }
-            rows.sort();
-            assert_eq!(actual_rows, rows);
-        }
-    }
+    engine.stop().await.unwrap();
 }
 
 /// Scans all partitions in round-robin fashion and returns rows sorted by (tag, ts).
@@ -2764,34 +3676,40 @@ async fn test_exact_sequence_range_unsupported_when_legacy_file() {
     // sequence fails closed in `files_allow_exact_sequence_range`, covered by
     // the unit test.)
     let edit = RegionEdit {
-        files_to_add: vec![FileMeta {
-            region_id,
-            file_id: FileId::random(),
-            time_range: (
-                Timestamp::new_millisecond(0),
-                Timestamp::new_millisecond(1000),
-            ),
-            level: 0,
-            file_size: 0,
-            max_row_group_uncompressed_size: 0,
-            available_indexes: Default::default(),
-            indexes: vec![],
-            index_file_size: 0,
-            index_version: 0,
-            num_rows: 0,
-            num_row_groups: 0,
-            sequence: None,
-            partition_expr: None,
-            num_series: 0,
-            preserve_row_sequence: false,
-            ..Default::default()
-        }],
+        series_indexes_to_add: Vec::new(),
+        series_indexes_to_remove: Vec::new(),
+        files_to_add: vec![
+            FileMeta {
+                region_id,
+                file_id: FileId::random(),
+                time_range: (
+                    Timestamp::new_millisecond(0),
+                    Timestamp::new_millisecond(1000),
+                ),
+                level: 0,
+                file_size: 0,
+                max_row_group_uncompressed_size: 0,
+                available_indexes: Default::default(),
+                indexes: vec![],
+                index_file_size: 0,
+                index_version: 0,
+                num_rows: 0,
+                num_row_groups: 0,
+                sequence: None,
+                partition_expr: None,
+                num_series: 0,
+                preserve_row_sequence: false,
+                ..Default::default()
+            }
+            .into(),
+        ],
         files_to_remove: vec![],
         timestamp_ms: None,
         compaction_time_window: None,
         flushed_entry_id: None,
         flushed_sequence: None,
         committed_sequence: None,
+        ..Default::default()
     };
     engine.edit_region(region_id, edit).await.unwrap();
 
@@ -2851,34 +3769,40 @@ async fn test_exact_sequence_range_accepts_foreign_file_with_target_barrier() {
         .edit_region(
             region_id,
             RegionEdit {
-                files_to_add: vec![FileMeta {
-                    region_id: RegionId::new(1, 2),
-                    file_id: FileId::random(),
-                    time_range: (
-                        Timestamp::new_millisecond(0),
-                        Timestamp::new_millisecond(1000),
-                    ),
-                    level: 0,
-                    file_size: 0,
-                    max_row_group_uncompressed_size: 0,
-                    available_indexes: Default::default(),
-                    indexes: vec![],
-                    index_file_size: 0,
-                    index_version: 0,
-                    num_rows: 0,
-                    num_row_groups: 0,
-                    sequence: None,
-                    partition_expr: None,
-                    num_series: 0,
-                    preserve_row_sequence: true,
-                    ..Default::default()
-                }],
+                series_indexes_to_add: Vec::new(),
+                series_indexes_to_remove: Vec::new(),
+                files_to_add: vec![
+                    FileMeta {
+                        region_id: RegionId::new(1, 2),
+                        file_id: FileId::random(),
+                        time_range: (
+                            Timestamp::new_millisecond(0),
+                            Timestamp::new_millisecond(1000),
+                        ),
+                        level: 0,
+                        file_size: 0,
+                        max_row_group_uncompressed_size: 0,
+                        available_indexes: Default::default(),
+                        indexes: vec![],
+                        index_file_size: 0,
+                        index_version: 0,
+                        num_rows: 0,
+                        num_row_groups: 0,
+                        sequence: None,
+                        partition_expr: None,
+                        num_series: 0,
+                        preserve_row_sequence: true,
+                        ..Default::default()
+                    }
+                    .into(),
+                ],
                 files_to_remove: vec![],
                 timestamp_ms: None,
                 compaction_time_window: None,
                 flushed_entry_id: None,
                 flushed_sequence: None,
                 committed_sequence: None,
+                ..Default::default()
             },
         )
         .await
@@ -3340,6 +4264,85 @@ fn build_bulk_insert_request(
         partition_expr_version: None,
         aligned_schema_version: None,
     }
+}
+
+#[tokio::test]
+async fn test_drop_bulk_scan_resumes_stalled_write_after_flush() {
+    use tokio::time::timeout;
+
+    use crate::engine::listener::StallListener;
+
+    let mut env = TestEnv::new().await;
+    let listener = Arc::new(StallListener::default());
+    let config = MitoConfig {
+        num_workers: 1,
+        global_write_buffer_size: ReadableSize::kb(64),
+        global_write_buffer_reject_size: ReadableSize::mb(16),
+        ..Default::default()
+    };
+    let stall_threshold = config.global_write_buffer_size.as_bytes() as usize;
+    let engine = env
+        .create_engine_with(config, None, Some(listener.clone()), None)
+        .await;
+    let src = RegionId::new(1, 1);
+    let dst = RegionId::new(2, 1);
+    let source = CreateRequestBuilder::new()
+        .insert_option("memtable.type", "bulk")
+        .build();
+    let target = CreateRequestBuilder::new().table_dir("dst/").build();
+    let rows = Rows {
+        schema: test_util::rows_schema(&target),
+        rows: test_util::build_rows(0, 1),
+    };
+    for (id, request) in [(src, source), (dst, target)] {
+        engine
+            .handle_request(id, RegionRequest::Create(request))
+            .await
+            .unwrap();
+    }
+
+    // Keep the first part small so only the second write crosses the stall threshold.
+    const ROWS: usize = 32_768;
+    for range in [0..128, 128..ROWS] {
+        let bulk = build_bulk_insert_request(src, range.start, range.end);
+        engine
+            .handle_request(src, RegionRequest::BulkInserts(bulk))
+            .await
+            .unwrap();
+    }
+    let mut scan = engine
+        .scan_to_stream(src, ScanRequest::default())
+        .await
+        .unwrap();
+    let first_rows = scan.try_next().await.unwrap().unwrap().num_rows();
+    assert!(first_rows < ROWS);
+
+    // Finish the flush before submitting the write so its notification cannot resume it.
+    test_util::flush_region(&engine, src, None).await;
+    let workers = &engine.inner.workers;
+    let retained = workers.write_buffer_usage();
+    assert!(
+        retained >= stall_threshold,
+        "scan retained only {retained} bytes"
+    );
+
+    let write = test_util::put_rows(&engine, dst, rows);
+    tokio::pin!(write);
+    let limit = Duration::from_secs(10);
+    tokio::select! {
+        _ = &mut write => panic!("write completed while the scan held the flushed data"),
+        result = timeout(limit, listener.wait()) => result.expect("write did not stall"),
+    }
+
+    drop(scan);
+    timeout(limit, write)
+        .await
+        .expect("dropping the scan did not resume the write");
+    let remaining = workers.write_buffer_usage();
+    assert!(
+        remaining < stall_threshold,
+        "{remaining} bytes still charged after dropping the scan"
+    );
 }
 
 #[tokio::test]
@@ -3972,13 +4975,16 @@ async fn test_compaction_output_non_preserve_not_laundered_from_legacy_input(
         .edit_region(
             region_id,
             RegionEdit {
-                files_to_add: vec![unmarked],
+                series_indexes_to_add: Vec::new(),
+                series_indexes_to_remove: Vec::new(),
+                files_to_add: vec![unmarked.into()],
                 files_to_remove: vec![],
                 timestamp_ms: None,
                 compaction_time_window: None,
                 flushed_entry_id: None,
                 flushed_sequence: None,
                 committed_sequence: None,
+                ..Default::default()
             },
         )
         .await
@@ -4336,13 +5342,11 @@ async fn test_exact_sequence_read_series_scan_per_series() {
 
 async fn build_sparse_exact_metric_engine(
     prefix: &str,
-    experimental_series_scan_v2: bool,
     range_result_cache_size: ReadableSize,
 ) -> (TestEnv, crate::engine::MitoEngine, RegionId) {
     let mut env = TestEnv::with_prefix(prefix).await;
     let engine = env
         .create_engine(MitoConfig {
-            experimental_series_scan_v2,
             range_result_cache_size,
             ..Default::default()
         })
@@ -4541,19 +5545,11 @@ async fn scan_sparse_exact_metric(
     (schema, canonical_sparse_rows(&batches))
 }
 
-/// Exact sparse-metric reads must use two-phase scanning and preserve the same
-/// complete rows as the legacy series scanner at every sequence boundary.
+/// Exact sparse-metric reads return complete rows at each sequence boundary.
 #[tokio::test]
-async fn test_two_phase_sparse_metric_exact_sequence_cases() {
-    let (_two_phase_env, two_phase, two_phase_region) = build_sparse_exact_metric_engine(
-        "test_two_phase_sparse_metric_exact_sequence_cases_two_phase",
-        true,
-        ReadableSize::mb(0),
-    )
-    .await;
+async fn test_sparse_metric_exact_sequence_cases() {
     let (_legacy_env, legacy, legacy_region) = build_sparse_exact_metric_engine(
-        "test_two_phase_sparse_metric_exact_sequence_cases_legacy",
-        false,
+        "test_sparse_metric_exact_sequence_cases_legacy",
         ReadableSize::mb(0),
     )
     .await;
@@ -4631,38 +5627,23 @@ async fn test_two_phase_sparse_metric_exact_sequence_cases() {
                 )
             })
             .collect::<Vec<_>>();
-        let (two_phase_schema, two_phase_rows) = scan_sparse_exact_metric(
-            &two_phase,
-            two_phase_region,
-            min,
-            max,
-            selector,
-            "two_phase",
-        )
-        .await;
-        let (legacy_schema, legacy_rows) =
+        let (_, legacy_rows) =
             scan_sparse_exact_metric(&legacy, legacy_region, min, max, selector, "legacy").await;
-        assert_eq!(expected, two_phase_rows, "two-phase {name}");
-        assert_eq!(expected, legacy_rows, "legacy {name}");
-        assert_eq!(
-            two_phase_schema, legacy_schema,
-            "schema mismatch for {name}"
-        );
+        assert_eq!(expected, legacy_rows, "{name}");
     }
 }
 
-/// A warmed two-phase exact scan must hit the existing range-result cache; a
+/// A warmed exact series scan must hit the existing range-result cache; a
 /// second upper bound over the same files and an unbounded scan must not reuse
 /// its rows.
 #[tokio::test]
-async fn test_two_phase_sparse_metric_exact_sequence_cache_isolation() {
+async fn test_sparse_metric_exact_sequence_cache_isolation() {
     let (_env, engine, region_id) = build_sparse_exact_metric_engine(
-        "test_two_phase_sparse_metric_exact_sequence_cache_isolation",
-        true,
+        "test_sparse_metric_exact_sequence_cache_isolation",
         ReadableSize::mb(64),
     )
     .await;
-    // Make the fixture file-only so the two-phase candidate and data ranges are cacheable.
+    // Make the fixture file-only so both series scan modes can cache their ranges.
     test_util::flush_region(&engine, region_id, None).await;
 
     let restrictive = ScanRequest {
@@ -4678,7 +5659,7 @@ async fn test_two_phase_sparse_metric_exact_sequence_cache_isolation() {
         let Scanner::Series(scanner) = scanner else {
             panic!("sparse metric scan must use SeriesScan");
         };
-        assert_eq!("two_phase", scanner.mode());
+        assert_eq!("legacy", scanner.mode());
         assert_eq!(1, scanner.properties().num_partitions());
         let batches = RecordBatches::try_collect(scanner.build_stream().await.unwrap())
             .await
@@ -4691,18 +5672,14 @@ async fn test_two_phase_sparse_metric_exact_sequence_cache_isolation() {
 
     let (cold, _) = scan(restrictive.clone()).await;
     // Cache insertion is performed by the range stream's async concat task.
-    // Wait for the SeriesReader's data-stage entry, rather than treating a
-    // candidate-stage cache hit as evidence that the reader replayed its data.
     let warm = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let (rows, verbose) = scan(restrictive.clone()).await;
-            // The single output partition is 0; the candidate distributor uses
-            // synthetic partition 1. Only a partition-0 hit proves data replay.
             let data_metrics = verbose
-                .split("\"partition\":0, \"metrics\":")
+                .split("\"partition\":1, \"metrics\":")
                 .nth(1)
                 .and_then(|metrics| metrics.split("\"partition\":").next())
-                .expect("missing two-phase data-reader metrics");
+                .expect("missing output-partition metrics");
             if data_metrics.contains("\"range_cache_hit\":") {
                 return rows;
             }
@@ -4852,7 +5829,83 @@ async fn test_range_cache_key_separates_sequence_ranges() {
 }
 
 #[tokio::test]
-async fn test_single_source_ranges_preserve_batches() {
+async fn test_bulk_once_scan_leaves_range_and_page_caches_untouched() {
+    for distribution in [None, Some(TimeSeriesDistribution::PerSeries)] {
+        check_bulk_once_scan_leaves_range_and_page_caches_untouched(distribution).await;
+    }
+}
+
+async fn check_bulk_once_scan_leaves_range_and_page_caches_untouched(
+    distribution: Option<TimeSeriesDistribution>,
+) {
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            default_flat_format: true,
+            range_result_cache_size: ReadableSize::mb(64),
+            page_cache_size: ReadableSize::mb(64),
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let request = CreateRequestBuilder::new().build();
+    let schema = test_util::rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    let rows = test_util::build_rows(0, 6);
+    test_util::put_rows(&engine, region_id, Rows { schema, rows }).await;
+    test_util::flush_region(&engine, region_id, None).await;
+    let cache = CacheStrategy::EnableAll(engine.cache_manager());
+    let version = engine.get_region(region_id).unwrap().version();
+    let file_id = version.ssts.levels()[0]
+        .files
+        .values()
+        .next()
+        .unwrap()
+        .file_id();
+    // The first page holds the first column chunk, which every scan here reads.
+    let first_page = 4..5;
+
+    // Returns the rows, how many scans and results the range cache has seen so far,
+    // and whether the page cache holds the first page of the file.
+    let scan = async |read_policy| {
+        let request = ScanRequest {
+            filters: vec![col("tag_0").gt_eq(lit("2"))],
+            read_policy,
+            distribution,
+            ..Default::default()
+        };
+        let scanner = engine.scanner(region_id, request).await.unwrap();
+        assert!(!matches!(scanner, Scanner::Unordered(_)));
+        let stream = scanner.scan().await.unwrap();
+        let batches = RecordBatches::try_collect(stream).await.unwrap();
+        let pages = cache.sst_page_cache().unwrap();
+        (
+            batches.pretty_print().unwrap(),
+            cache.range_result_cache().unwrap().generation(),
+            pages
+                .known_parquet_file_size(file_id, std::slice::from_ref(&first_page))
+                .await
+                .is_some(),
+        )
+    };
+
+    let (bulk_rows, generation, cached) = scan(ScanReadPolicy::BulkOnce).await;
+    assert_eq!(0, generation);
+    assert!(!cached);
+    let (rows, generation, cached) = scan(ScanReadPolicy::Default).await;
+    assert!(generation > 0);
+    assert!(cached);
+    assert_eq!(rows, bulk_rows);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn test_single_source_ranges_preserve_batches(
+    #[values("last_row", "last_non_null")] merge_mode: &str,
+) {
     for (file_count, row_group_size) in [(1, 64), (1, 16), (2, 16)] {
         let mut env = TestEnv::new().await;
         let engine = env
@@ -4864,6 +5917,7 @@ async fn test_single_source_ranges_preserve_batches() {
         let region_id = RegionId::new(1, 1);
         let request = CreateRequestBuilder::new()
             .insert_option("memtable.type", "bulk")
+            .insert_option("merge_mode", merge_mode)
             .insert_option("max_row_group_row_count", &row_group_size.to_string())
             .build();
         let schema = test_util::rows_schema(&request);
@@ -5065,14 +6119,16 @@ async fn test_reset_state_discards_dynamic_field_pruning() {
             )))
             .unwrap();
 
-        // Dynamic pruning skips the first row group but does not filter individual
-        // rows in the second. Drop before consuming the third row group.
+        // Dynamic pruning skips the first row group, and the dynamic prefilter prunes the
+        // row the producer rejects in the second. Only the row above the producer's
+        // threshold is left; the live filter above the scan still owns the final result.
+        // Drop before consuming the third row group.
         let mut stream = scanner
             .scan_partition(&Default::default(), &ExecutionPlanMetricsSet::default(), 0)
             .unwrap();
         let first_batch = stream.try_next().await.unwrap().unwrap();
         assert_eq!(
-            vec![2.0, 3.0],
+            vec![3.0],
             scan_field_values(std::slice::from_ref(&first_batch))
         );
         drop(stream);
@@ -5113,6 +6169,1936 @@ fn scan_field_values(batches: &[common_recordbatch::RecordBatch]) -> Vec<f64> {
         .collect()
 }
 
+/// Raw Mito output contains candidates after projection, filtering, and MVCC read processing.
+#[tokio::test]
+async fn test_mito_handle_query_raw_series_candidate_projection_and_mvcc() {
+    use std::collections::HashSet;
+
+    use api::v1::{Row, Value};
+    use common_recordbatch::filter;
+    use datatypes::arrow::array::Array;
+    use datatypes::series::SeriesOrdering;
+    use datatypes::series::samples::SampleRef;
+    use datatypes::value::Value as DatumValue;
+    use mito_codec::row_converter::build_primary_key_codec;
+    use store_api::region_engine::{BoundTag, QueryScanContext, RawLabelSource};
+    use store_api::region_request::RegionDeleteRequest;
+    use table::predicate::Predicate;
+
+    let mut env =
+        TestEnv::with_prefix("test_mito_handle_query_raw_series_candidate_projection_and_mvcc")
+            .await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1, 1);
+    let request = CreateRequestBuilder::new().field_num(3).build();
+    let schema = test_util::rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    let row = |tag: &str, f0: Option<f64>, f1: Option<f64>, gate: f64, ts: i64| Row {
+        values: vec![
+            Value {
+                value_data: Some(ValueData::StringValue(tag.to_string())),
+            },
+            Value {
+                value_data: f0.map(ValueData::F64Value),
+            },
+            Value {
+                value_data: f1.map(ValueData::F64Value),
+            },
+            Value {
+                value_data: Some(ValueData::F64Value(gate)),
+            },
+            Value {
+                value_data: Some(ValueData::TimestampMillisecondValue(ts)),
+            },
+        ],
+    };
+    let put = |rows| {
+        RegionRequest::Put(RegionPutRequest {
+            rows: Rows {
+                schema: schema.clone(),
+                rows,
+            },
+            hint: None,
+            skip_wal: false,
+            partition_expr_version: None,
+        })
+    };
+    engine
+        .handle_request(
+            region_id,
+            put(vec![
+                row("A", Some(1.0), Some(10.0), 1.0, 1000),
+                row("A", Some(2.0), None, 1.0, 2000),
+                row("B", Some(5.0), Some(-0.0), 1.0, 1000),
+                row("B", Some(6.0), Some(60.0), 0.0, 2000),
+                row("B", None, Some(70.0), 1.0, 3000),
+            ]),
+        )
+        .await
+        .unwrap();
+    test_util::flush_region(&engine, region_id, None).await;
+    // Newer write supersedes A@1000; A@2000 is deleted. B@2000 fails the static field_2 predicate.
+    engine
+        .handle_request(
+            region_id,
+            put(vec![row("A", Some(3.0), Some(30.0), 1.0, 1000)]),
+        )
+        .await
+        .unwrap();
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Delete(RegionDeleteRequest {
+                rows: Rows {
+                    schema: test_util::delete_rows_schema(
+                        &CreateRequestBuilder::new().field_num(3).build(),
+                    ),
+                    rows: vec![Row {
+                        values: vec![
+                            Value {
+                                value_data: Some(ValueData::StringValue("A".to_string())),
+                            },
+                            Value {
+                                value_data: Some(ValueData::TimestampMillisecondValue(2000)),
+                            },
+                        ],
+                    }],
+                },
+                hint: None,
+                partition_expr_version: None,
+            }),
+        )
+        .await
+        .unwrap();
+
+    let request = ScanRequest {
+        projection: Some(vec![2, 1, 4]),
+        filters: vec![col("field_2").gt(lit(0.0_f64))],
+        distribution: Some(TimeSeriesDistribution::PerSeries),
+        preserve_pk_dictionary_encoding: true,
+        ..Default::default()
+    };
+    let mut scanner = engine
+        .handle_query(region_id, request.clone())
+        .await
+        .unwrap();
+    let metadata = scanner.metadata();
+    let tags = metadata
+        .column_metadatas
+        .iter()
+        .filter(|c| c.semantic_type == SemanticType::Tag)
+        .map(|c| BoundTag {
+            column_id: c.column_id,
+            name: Arc::from(c.column_schema.name.as_str()),
+        })
+        .collect::<Vec<_>>();
+    let source = RawLabelSource::PrimaryKey {
+        metric_name: Arc::from("fixture_metric"),
+        physical_metadata: metadata.clone(),
+        logical_tags: tags.into(),
+    };
+    let ranges = scanner.properties().partitions.clone();
+    scanner
+        .prepare(PrepareRequest {
+            ranges: Some(ranges.clone()),
+            target_partitions: Some(ranges.len()),
+            ..Default::default()
+        })
+        .unwrap();
+    let metrics = ExecutionPlanMetricsSet::default();
+    let mut raw = Vec::new();
+    for partition in 0..ranges.len() {
+        let mut previous_times = HashMap::<Vec<u8>, i64>::new();
+        let mut stream = scanner
+            .scan_series_partition(&QueryScanContext::default(), &metrics, partition, &source)
+            .unwrap()
+            .expect("supported millisecond PerSeries scan");
+        assert_eq!(SeriesOrdering::KeyThenTime, stream.ordering());
+        assert!(stream.schema().eval_grid.is_none());
+        assert_eq!(
+            vec!["field_1", "field_0"],
+            stream
+                .schema()
+                .fields
+                .iter()
+                .map(|f| f.name.as_ref())
+                .collect::<Vec<_>>()
+        );
+        let mut closed_keys = HashSet::<Vec<u8>>::new();
+        while let Some(chunk) = stream.try_next().await.unwrap() {
+            assert!(chunk.metric.is_none());
+            assert!(
+                !closed_keys.contains(chunk.identity.primary_key().unwrap().as_slice()),
+                "no chunk may follow a key's is_last chunk"
+            );
+            let times = chunk.time.as_buffer();
+            assert_eq!(2, chunk.fields.len());
+            assert_eq!(times.len(), chunk.fields.get(0).unwrap().len());
+            assert_eq!(times.len(), chunk.fields.get(1).unwrap().len());
+            for (index, time) in times.iter().enumerate() {
+                let SampleRef::Float(f1) = chunk.fields.get(0).unwrap().sample(index) else {
+                    panic!("f1 float")
+                };
+                let f0 = match chunk.fields.get(1).unwrap().sample(index) {
+                    SampleRef::Float(v) => Some(v),
+                    SampleRef::Missing => None,
+                    _ => panic!("f0 type"),
+                };
+                let key = chunk.identity.primary_key().unwrap().to_vec();
+                if let Some(previous) = previous_times.insert(key.clone(), *time) {
+                    assert!(
+                        previous < *time,
+                        "raw time must increase strictly across chunks"
+                    );
+                }
+                if chunk.is_last {
+                    closed_keys.insert(chunk.identity.primary_key().unwrap().to_vec());
+                }
+                raw.push((
+                    chunk.identity.primary_key().unwrap().clone(),
+                    *time,
+                    f1,
+                    f0,
+                    chunk.is_last && index + 1 == times.len(),
+                ));
+            }
+        }
+    }
+    raw.sort_by(|a, b| a.2.total_cmp(&b.2));
+    assert_eq!(3, raw.len());
+    assert!(
+        raw.iter()
+            .any(|(_, _, value, _, _)| value.to_bits() == (-0.0_f64).to_bits())
+    );
+    let codec = build_primary_key_codec(&metadata);
+    let mut expected_keys = Vec::new();
+    for tag in ["A", "B"] {
+        let mut key = Vec::new();
+        codec
+            .encode_values(
+                &[(metadata.primary_key[0], DatumValue::String(tag.into()))],
+                &mut key,
+            )
+            .unwrap();
+        expected_keys.push(key);
+    }
+    expected_keys.sort();
+    let mut actual_keys = raw
+        .iter()
+        .map(|(key, _, _, _, _)| key.to_vec())
+        .collect::<Vec<_>>();
+    actual_keys.sort();
+    actual_keys.dedup();
+    assert_eq!(expected_keys, actual_keys);
+    for key in &actual_keys {
+        assert_eq!(
+            1,
+            raw.iter()
+                .filter(|(k, _, _, _, last)| k.as_ref() == key && *last)
+                .count()
+        );
+    }
+    // Compare keyed visible tuples through a separately opened legacy scanner.
+    // A partition cannot be consumed through both paths.
+    let mut legacy_request = request.clone();
+    legacy_request.projection = Some(vec![0, 3, 2, 1, 4]);
+    legacy_request.preserve_pk_dictionary_encoding = false;
+    let legacy = engine
+        .handle_query(region_id, legacy_request)
+        .await
+        .unwrap();
+    let mut batches = Vec::new();
+    for partition in 0..legacy.properties().num_partitions() {
+        batches.extend(
+            legacy
+                .scan_partition(&QueryScanContext::default(), &metrics, partition)
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap(),
+        );
+    }
+    let candidate_count: usize = batches.iter().map(|batch| batch.num_rows()).sum();
+    assert_eq!(4, candidate_count);
+    let predicate = Predicate::to_physical_expr(
+        &col("field_2").gt(lit(0.0_f64)),
+        legacy.schema().arrow_schema(),
+    )
+    .unwrap();
+    let batches = batches
+        .into_iter()
+        .map(|batch| {
+            let batch = batch.into_df_record_batch();
+            let filtered = filter::batch_filter(&batch, &predicate).unwrap();
+            filtered.project(&[0, 2, 3, 4]).unwrap()
+        })
+        .collect::<Vec<_>>();
+    let visible = batches
+        .iter()
+        .flat_map(|batch| {
+            (0..batch.num_rows()).map(move |r| {
+                let f1 = batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .unwrap();
+                let f0 = batch
+                    .column(2)
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .unwrap();
+                (
+                    batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .unwrap()
+                        .value(r)
+                        .to_string(),
+                    batch
+                        .column(3)
+                        .as_any()
+                        .downcast_ref::<TimestampMillisecondArray>()
+                        .unwrap()
+                        .value(r),
+                    f1.value(r),
+                    if f0.is_null(r) {
+                        None
+                    } else {
+                        Some(f0.value(r))
+                    },
+                )
+            })
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        vec![
+            (1000, -0.0, Some(5.0)),
+            (1000, 30.0, Some(3.0)),
+            (3000, 70.0, None)
+        ],
+        raw.iter()
+            .map(|(_, t, a, b, _)| (*t, *a, *b))
+            .collect::<Vec<_>>()
+    );
+    let mut visible = visible;
+    visible.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    let mut raw_visible = raw
+        .iter()
+        .map(|(key, time, f1, f0, _)| {
+            let tag = if key.as_ref() == expected_keys[0].as_slice() {
+                "A"
+            } else {
+                "B"
+            };
+            (tag.to_string(), *time, *f1, *f0)
+        })
+        .collect::<Vec<_>>();
+    raw_visible.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    assert_eq!(raw_visible, visible);
+
+    // Exercise the production table physical consumer over a fresh real Mito scanner.
+    use common_query::series_frame::{series_frame_ordering, unpack_raw_series};
+    use datafusion::execution::TaskContext;
+    use datafusion::physical_plan::ExecutionPlan;
+    let native_scanner = engine
+        .handle_query(region_id, request.clone())
+        .await
+        .unwrap();
+    let native_metadata = native_scanner.metadata();
+    let native_tags = native_metadata
+        .column_metadatas
+        .iter()
+        .filter(|c| c.semantic_type == SemanticType::Tag)
+        .map(|c| BoundTag {
+            column_id: c.column_id,
+            name: Arc::from(c.column_schema.name.as_str()),
+        })
+        .collect::<Vec<_>>();
+    let native_source = RawLabelSource::PrimaryKey {
+        metric_name: Arc::from("fixture_metric"),
+        physical_metadata: native_metadata,
+        logical_tags: native_tags.into(),
+    };
+    let native_plan = Arc::new(RegionScanExec::new(native_scanner, request.clone(), None).unwrap());
+    let native_plan = native_plan
+        .try_to_series_scan(native_source)
+        .unwrap()
+        .expect("Mito raw-series capability");
+    let native_schema = native_plan.series_schema().clone();
+    let native_frames = native_plan
+        .execute(0, Arc::new(TaskContext::default()))
+        .unwrap();
+    // Unpack under the frame's own declaration. A legacy producer declares `KeyThenTime`, and
+    // only that declaration makes the decoder check that keys increase.
+    let frame_ordering = series_frame_ordering(native_frames.schema().as_ref()).unwrap();
+    assert_eq!(
+        SeriesOrdering::KeyThenTime,
+        frame_ordering,
+        "the legacy producer must declare key-then-time frames"
+    );
+    let unpacked = unpack_raw_series(native_frames, Some(native_schema)).unwrap();
+    let native_schema = unpacked.schema().clone();
+    let mut native = unpacked.try_collect::<Vec<_>>().await.unwrap();
+    assert_eq!(
+        vec!["field_1", "field_0"],
+        native_schema
+            .fields
+            .iter()
+            .map(|field| field.name.as_ref())
+            .collect::<Vec<_>>()
+    );
+    let mut native_visible = native
+        .drain(..)
+        .flat_map(|chunk| {
+            let key = chunk.identity.primary_key().unwrap().to_vec();
+            // The frame binding is the raw primary key, so decode it back to the fixture tag to
+            // keep the raw rows comparable with the legacy path.
+            let tag = if key == expected_keys[0] {
+                "A"
+            } else if key == expected_keys[1] {
+                "B"
+            } else {
+                panic!("unexpected raw primary key {key:?}")
+            };
+            let times = chunk.time.as_buffer();
+            let is_last = chunk.is_last;
+            let mut rows = Vec::with_capacity(times.len());
+            for (i, time) in times.iter().enumerate() {
+                let SampleRef::Float(f1) = chunk.fields.get(0).unwrap().sample(i) else {
+                    panic!("expected f1 float")
+                };
+                let f0 = match chunk.fields.get(1).unwrap().sample(i) {
+                    SampleRef::Float(value) => Some(value),
+                    SampleRef::Missing => None,
+                    _ => panic!("expected f0 float or null"),
+                };
+                rows.push((
+                    key.clone(),
+                    tag.to_string(),
+                    *time,
+                    f1,
+                    f0,
+                    is_last && i + 1 == times.len(),
+                ));
+            }
+            rows
+        })
+        .collect::<Vec<_>>();
+    let mut expected_native = raw
+        .iter()
+        .map(|(key, time, f1, f0, _)| (key.to_vec(), *time, *f1, *f0))
+        .collect::<Vec<_>>();
+    type NativeRow = (Vec<u8>, String, i64, f64, Option<f64>, bool);
+    let sort_native = |rows: &mut Vec<NativeRow>| {
+        rows.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.cmp(&b.2)));
+    };
+    sort_native(&mut native_visible);
+    expected_native.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    assert_eq!(
+        expected_native,
+        native_visible
+            .iter()
+            .map(|(key, _, time, f1, f0, _)| (key.clone(), *time, *f1, *f0))
+            .collect::<Vec<_>>()
+    );
+    for key in &expected_keys {
+        assert_eq!(
+            1,
+            native_visible
+                .iter()
+                .filter(|(row_key, _, _, _, _, is_last)| row_key == key && *is_last)
+                .count()
+        );
+    }
+    let mut decoded_visible = native_visible
+        .iter()
+        .map(|(_, tag, time, f1, f0, _)| (tag.clone(), *time, *f1, *f0))
+        .collect::<Vec<_>>();
+    decoded_visible.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    assert_eq!(visible, decoded_visible);
+
+    // Apply the typed predicate and final projection through the ordinary legacy filter path.
+    assert_eq!(3, visible.len());
+    assert_eq!(
+        vec![
+            ("A".to_string(), 1000, 30.0, Some(3.0)),
+            ("B".to_string(), 1000, -0.0, Some(5.0)),
+            ("B".to_string(), 3000, 70.0, None)
+        ],
+        visible
+    );
+}
+
+/// A `TwoPhase` scan declares [`SeriesOrdering::KeyThenTime`] on the scanner, every partition
+/// stream, and every frame it packs. This is stronger than `Contiguous`: keys must be increasing,
+/// in addition to each series' chunks remaining together; the frame adapter validates that claim.
+///
+/// An ordering the frame cannot carry is rejected by the frame constructor before any poll; that
+/// refusal is covered by `common_query::series_frame::tests::interleaved_ordering_is_rejected_before_any_poll`.
+#[tokio::test]
+async fn test_native_raw_stream_declares_key_then_time_frames() {
+    use common_query::series_frame::{pack_raw_series, series_frame_ordering, unpack_raw_series};
+    use datatypes::series::SeriesOrdering;
+    use datatypes::series::samples::SeriesSchema;
+    use store_api::region_engine::{BoundTag, QueryScanContext, RawLabelSource};
+    use store_api::region_request::RegionPutRequest;
+
+    let mut env = TestEnv::with_prefix("test_native_raw_key_then_time_frames").await;
+    let engine = env
+        .create_engine(MitoConfig {
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let metadata = Arc::new(sst_region_metadata_with_encoding(
+        PrimaryKeyEncoding::Sparse,
+    ));
+    let mut create = CreateRequestBuilder::new().build();
+    create.column_metadatas = metadata.column_metadatas.clone();
+    create.primary_key = metadata.primary_key.clone();
+    create
+        .options
+        .insert(PRIMARY_KEY_ENCODING.to_string(), "sparse".to_string());
+    create
+        .options
+        .insert("memtable.type".to_string(), "bulk".to_string());
+    create
+        .options
+        .insert("sst_format".to_string(), "flat".to_string());
+    let full_schema = test_util::rows_schema(&create);
+    let mut key_schema = full_schema[0].clone();
+    key_schema.column_name = PRIMARY_KEY_COLUMN_NAME.to_string();
+    key_schema.datatype = ColumnDataType::Binary.into();
+    key_schema.semantic_type = SemanticType::Tag.into();
+    let row_schema = vec![key_schema, full_schema[5].clone(), full_schema[4].clone()];
+    engine
+        .handle_request(region_id, RegionRequest::Create(create))
+        .await
+        .unwrap();
+    let sparse_rows = Rows {
+        schema: row_schema,
+        rows: vec![
+            row(vec![
+                ValueData::BinaryValue(new_sparse_primary_key(&["a", "x"], &metadata, 10, 0)),
+                ValueData::TimestampMillisecondValue(10),
+                ValueData::U64Value(1),
+            ]),
+            row(vec![
+                ValueData::BinaryValue(new_sparse_primary_key(&["b", "y"], &metadata, 20, 0)),
+                ValueData::TimestampMillisecondValue(20),
+                ValueData::U64Value(2),
+            ]),
+        ],
+    };
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Put(RegionPutRequest {
+                rows: sparse_rows,
+                hint: Some(WriteHint {
+                    primary_key_encoding: api::v1::PrimaryKeyEncoding::Sparse.into(),
+                }),
+                skip_wal: false,
+                partition_expr_version: None,
+            }),
+        )
+        .await
+        .unwrap();
+    test_util::flush_region(&engine, region_id, None).await;
+    let request = ScanRequest {
+        distribution: Some(TimeSeriesDistribution::PerSeries),
+        preserve_pk_dictionary_encoding: true,
+        ..Default::default()
+    };
+    let selected = engine.scanner(region_id, request.clone()).await.unwrap();
+    let Scanner::Series(series) = selected else {
+        panic!("sparse PerSeries request must use SeriesScan");
+    };
+    assert_eq!("legacy", series.mode());
+    let mut scanner = engine.handle_query(region_id, request).await.unwrap();
+    assert_eq!(
+        SeriesOrdering::KeyThenTime,
+        scanner.raw_series_ordering().unwrap()
+    );
+    let metadata = scanner.metadata();
+    let source = RawLabelSource::PrimaryKey {
+        metric_name: Arc::from("fixture_metric"),
+        physical_metadata: metadata.clone(),
+        logical_tags: metadata
+            .column_metadatas
+            .iter()
+            .filter(|column| {
+                column.semantic_type == SemanticType::Tag
+                    && !store_api::storage::consts::is_internal_column(&column.column_schema.name)
+                    && !store_api::metric_engine_consts::is_metric_engine_internal_column(
+                        &column.column_schema.name,
+                    )
+            })
+            .map(|column| BoundTag {
+                column_id: column.column_id,
+                name: Arc::from(column.column_schema.name.as_str()),
+            })
+            .collect::<Vec<_>>()
+            .into(),
+    };
+    let ranges = scanner.properties().partitions.clone();
+    scanner
+        .prepare(PrepareRequest {
+            ranges: Some(ranges.clone()),
+            target_partitions: Some(ranges.len()),
+            ..Default::default()
+        })
+        .unwrap();
+    let metrics = ExecutionPlanMetricsSet::default();
+    let mut schema: Option<Arc<SeriesSchema>> = None;
+    let mut chunks = Vec::new();
+    for partition in 0..ranges.len() {
+        let stream = scanner
+            .scan_series_partition(&QueryScanContext::default(), &metrics, partition, &source)
+            .unwrap()
+            .unwrap();
+        // The storage-side contract: every partition stream reports the scanner's declaration.
+        assert_eq!(scanner.raw_series_ordering().unwrap(), stream.ordering());
+        assert_eq!(SeriesOrdering::KeyThenTime, stream.ordering());
+        schema.get_or_insert_with(|| Arc::clone(stream.schema()));
+        chunks.extend(stream.try_collect::<Vec<_>>().await.unwrap());
+    }
+    assert_eq!(
+        2,
+        chunks.iter().map(|chunk| chunk.time.len()).sum::<usize>()
+    );
+
+    // The frames the adapter receives carry the key-then-time declaration, which the adapter
+    // validates through `pack`/`unpack_raw_series`.
+    let schema = schema.expect("the scan must emit at least one partition stream");
+    let packed = pack_raw_series(Box::pin(ChainedRawSeriesStream::new(
+        Arc::clone(&schema),
+        source,
+        SeriesOrdering::KeyThenTime,
+        chunks,
+    )))
+    .unwrap();
+    let ordering = series_frame_ordering(packed.schema().as_ref()).unwrap();
+    assert_eq!(SeriesOrdering::KeyThenTime, ordering);
+    let validated = unpack_raw_series(packed, Some(schema))
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(
+        2,
+        validated
+            .iter()
+            .map(|chunk| chunk.time.len())
+            .sum::<usize>()
+    );
+}
+
+#[tokio::test]
+async fn test_raw_partition_out_of_range_keeps_scanner_usable() {
+    use datatypes::series::samples::SampleRef;
+    use store_api::region_engine::QueryScanContext;
+
+    let mut env = TestEnv::with_prefix("test_raw_partition_out_of_range").await;
+    let engine = env
+        .create_engine(MitoConfig {
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let (metadata, row_schema) = create_sparse_region(&engine, region_id).await;
+    let expected = [
+        (new_sparse_primary_key(&["a", "x"], &metadata, 10, 0), 10, 1),
+        (new_sparse_primary_key(&["b", "x"], &metadata, 10, 0), 20, 2),
+    ];
+    put_sparse_rows(
+        &engine,
+        region_id,
+        &row_schema,
+        expected
+            .iter()
+            .map(|(key, time, value)| (key.clone(), *time, *value))
+            .collect(),
+    )
+    .await;
+    test_util::flush_region(&engine, region_id, None).await;
+
+    let request = ScanRequest {
+        distribution: Some(TimeSeriesDistribution::PerSeries),
+        preserve_pk_dictionary_encoding: true,
+        ..Default::default()
+    };
+    let Scanner::Series(selected) = engine.scanner(region_id, request.clone()).await.unwrap()
+    else {
+        panic!("sparse PerSeries request must use SeriesScan");
+    };
+    assert_eq!("legacy", selected.mode());
+    let mut scanner = engine.handle_query(region_id, request).await.unwrap();
+    let source = primary_key_label_source(&scanner.metadata());
+    let ranges = scanner.properties().partitions.clone();
+    scanner
+        .prepare(PrepareRequest {
+            ranges: Some(ranges.clone()),
+            target_partitions: Some(ranges.len()),
+            ..Default::default()
+        })
+        .unwrap();
+    let partitions = scanner.properties().num_partitions();
+    assert!(partitions > 0, "prepared scan needs an output partition");
+    let metrics = ExecutionPlanMetricsSet::default();
+    let ctx = QueryScanContext::default();
+
+    // `scan_batch_in_partition` validates the index before it takes that partition's receiver, so
+    // the first index past the last partition must fail without disturbing scanner state.
+    let error = match scanner.scan_series_partition(&ctx, &metrics, partitions, &source) {
+        Ok(_) => {
+            panic!("partition {partitions} must be rejected by a {partitions}-partitions scan")
+        }
+        Err(error) => error,
+    };
+    let message = error.to_string();
+    assert!(
+        message.contains("out of range") && message.contains(&partitions.to_string()),
+        "expected a partition range error, got: {message}"
+    );
+
+    // The in-range partition must still read the complete data set.
+    let stream = scanner
+        .scan_series_partition(&ctx, &metrics, 0, &source)
+        .unwrap()
+        .expect("the raw series scan stays available after a rejected partition");
+    let mut actual = HashMap::new();
+    for chunk in stream.try_collect::<Vec<_>>().await.unwrap() {
+        let times = chunk.time.as_buffer();
+        for (index, time) in times.iter().enumerate() {
+            let SampleRef::Float(value) = chunk.fields.get(0).unwrap().sample(index) else {
+                panic!("raw fields are converted to float samples");
+            };
+            actual.insert(
+                (chunk.identity.primary_key().unwrap().to_vec(), *time),
+                value,
+            );
+        }
+    }
+    assert_eq!(
+        expected.len(),
+        actual.len(),
+        "the rejected call must not consume rows"
+    );
+    for (key, time, value) in expected {
+        assert_eq!(Some(&(value as f64)), actual.get(&(key, time)));
+    }
+
+    // A partition can only be scanned once, so this proves the rejected index never took the
+    // in-range partition's receiver: the error above is raised by the range check alone.
+    let repeated = match scanner.scan_series_partition(&ctx, &metrics, 0, &source) {
+        Ok(_) => panic!("partition 0 was already scanned"),
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        repeated.contains("scan multiple times"),
+        "expected a repeated-scan error, got: {repeated}"
+    );
+}
+
+/// Creates the sparse-encoded flat region shared by the raw scan tests.
+///
+/// Returns the region metadata and the row schema accepted by the sparse write path.
+async fn create_sparse_region(
+    engine: &crate::engine::MitoEngine,
+    region_id: RegionId,
+) -> (
+    Arc<store_api::metadata::RegionMetadata>,
+    Vec<api::v1::ColumnSchema>,
+) {
+    let metadata = Arc::new(sst_region_metadata_with_encoding(
+        PrimaryKeyEncoding::Sparse,
+    ));
+    let mut create = CreateRequestBuilder::new().build();
+    create.column_metadatas = metadata.column_metadatas.clone();
+    create.primary_key = metadata.primary_key.clone();
+    create
+        .options
+        .insert(PRIMARY_KEY_ENCODING.to_string(), "sparse".to_string());
+    create
+        .options
+        .insert("memtable.type".to_string(), "bulk".to_string());
+    create
+        .options
+        .insert("sst_format".to_string(), "flat".to_string());
+    let full_schema = test_util::rows_schema(&create);
+    let mut key_schema = full_schema[0].clone();
+    key_schema.column_name = PRIMARY_KEY_COLUMN_NAME.to_string();
+    key_schema.datatype = ColumnDataType::Binary.into();
+    key_schema.semantic_type = SemanticType::Tag.into();
+    let row_schema = vec![key_schema, full_schema[5].clone(), full_schema[4].clone()];
+    engine
+        .handle_request(region_id, RegionRequest::Create(create))
+        .await
+        .unwrap();
+    (metadata, row_schema)
+}
+
+/// Writes `(primary key, timestamp, field_0)` rows through the sparse write path.
+async fn put_sparse_rows(
+    engine: &crate::engine::MitoEngine,
+    region_id: RegionId,
+    schema: &[api::v1::ColumnSchema],
+    rows: Vec<(Vec<u8>, i64, u64)>,
+) {
+    let rows = rows
+        .into_iter()
+        .map(|(key, time, value)| {
+            row(vec![
+                ValueData::BinaryValue(key),
+                ValueData::TimestampMillisecondValue(time),
+                ValueData::U64Value(value),
+            ])
+        })
+        .collect();
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Put(RegionPutRequest {
+                rows: Rows {
+                    schema: schema.to_vec(),
+                    rows,
+                },
+                hint: Some(WriteHint {
+                    primary_key_encoding: api::v1::PrimaryKeyEncoding::Sparse.into(),
+                }),
+                skip_wal: false,
+                partition_expr_version: None,
+            }),
+        )
+        .await
+        .unwrap();
+}
+
+/// Binds every non-internal tag column of `metadata` as the raw label source.
+fn primary_key_label_source(
+    metadata: &store_api::metadata::RegionMetadataRef,
+) -> store_api::region_engine::RawLabelSource {
+    use store_api::region_engine::{BoundTag, RawLabelSource};
+
+    RawLabelSource::PrimaryKey {
+        metric_name: Arc::from("fixture_metric"),
+        physical_metadata: Arc::clone(metadata),
+        logical_tags: metadata
+            .column_metadatas
+            .iter()
+            .filter(|column| {
+                column.semantic_type == SemanticType::Tag
+                    && !store_api::storage::consts::is_internal_column(&column.column_schema.name)
+                    && !store_api::metric_engine_consts::is_metric_engine_internal_column(
+                        &column.column_schema.name,
+                    )
+            })
+            .map(|column| BoundTag {
+                column_id: column.column_id,
+                name: Arc::from(column.column_schema.name.as_str()),
+            })
+            .collect::<Vec<_>>()
+            .into(),
+    }
+}
+
+/// Concatenates the raw chunks of every reader assignment of one scan, in partition order.
+struct ChainedRawSeriesStream {
+    schema: Arc<datatypes::series::samples::SeriesSchema>,
+    label_source: store_api::region_engine::RawLabelSource,
+    /// The description this stream declares, derived from `label_source` once, like a producer.
+    label_decode_spec: Option<datatypes::series::frame::LabelDecodeSpec>,
+    ordering: datatypes::series::SeriesOrdering,
+    chunks: std::vec::IntoIter<datatypes::series::raw::RawSeriesChunk>,
+}
+
+impl ChainedRawSeriesStream {
+    fn new(
+        schema: Arc<datatypes::series::samples::SeriesSchema>,
+        label_source: store_api::region_engine::RawLabelSource,
+        ordering: datatypes::series::SeriesOrdering,
+        chunks: Vec<datatypes::series::raw::RawSeriesChunk>,
+    ) -> Self {
+        let label_decode_spec = common_query::series_frame::label_decode_spec(&label_source);
+        Self {
+            schema,
+            label_source,
+            label_decode_spec,
+            ordering,
+            chunks: chunks.into_iter(),
+        }
+    }
+}
+
+impl futures::Stream for ChainedRawSeriesStream {
+    type Item = Result<datatypes::series::raw::RawSeriesChunk, common_error::ext::BoxedError>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        std::task::Poll::Ready(self.chunks.next().map(Ok))
+    }
+}
+
+impl store_api::region_engine::RawSeriesStream for ChainedRawSeriesStream {
+    fn schema(&self) -> &Arc<datatypes::series::samples::SeriesSchema> {
+        &self.schema
+    }
+
+    fn label_source(&self) -> &store_api::region_engine::RawLabelSource {
+        &self.label_source
+    }
+
+    fn label_decode_spec(&self) -> Option<&datatypes::series::frame::LabelDecodeSpec> {
+        self.label_decode_spec.as_ref()
+    }
+
+    fn ordering(&self) -> datatypes::series::SeriesOrdering {
+        self.ordering
+    }
+}
+
+/// Decodes each chunk's primary key through `description`, as a consumer holding only the stream
+/// would, and asserts none of the chunks carries inline labels.
+fn decode_declared_labels(
+    description: &datatypes::series::frame::LabelDecodeSpec,
+    chunks: &[datatypes::series::raw::RawSeriesChunk],
+) -> Vec<datatypes::series::SeriesLabels> {
+    use mito_codec::labels::PrimaryKeyLabelDecoder;
+
+    let mut decoder = PrimaryKeyLabelDecoder::from_decode_spec(description).unwrap();
+    chunks
+        .iter()
+        .map(|chunk| {
+            assert!(
+                chunk.metric.is_none(),
+                "a key-encoded chunk leaves its labels undecoded"
+            );
+            decoder
+                .decode(chunk.identity.primary_key().unwrap().as_slice())
+                .unwrap()
+        })
+        .collect()
+}
+
+/// Every key-encoded raw series stream declares its own label decode description before the first
+/// poll, and that declaration is the one derived from the binding the scan read under. Dense and
+/// sparse producers are both covered, plus a stream that ends without producing a chunk, so the
+/// producer and the consumer are exercised against the same declaration.
+#[tokio::test]
+async fn test_mito_raw_series_stream_declares_its_label_decode_description() {
+    use store_api::region_engine::QueryScanContext;
+
+    // Dense encoding: one flushed series under the default region layout.
+    let mut env = TestEnv::with_prefix("test_mito_raw_series_self_describing_dense").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1, 1);
+    let request = CreateRequestBuilder::new().build();
+    let schema = test_util::rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    test_util::put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema,
+            rows: test_util::build_rows_for_key("host-a", 0, 2, 0),
+        },
+    )
+    .await;
+    test_util::flush_region(&engine, region_id, None).await;
+
+    let request = ScanRequest {
+        distribution: Some(TimeSeriesDistribution::PerSeries),
+        preserve_pk_dictionary_encoding: true,
+        ..Default::default()
+    };
+    let mut scanner = engine.handle_query(region_id, request).await.unwrap();
+    let source = primary_key_label_source(&scanner.metadata());
+    let expected = common_query::series_frame::label_decode_spec(&source)
+        .expect("a primary-key binding describes its key");
+    let ranges = scanner.properties().partitions.clone();
+    scanner
+        .prepare(PrepareRequest {
+            ranges: Some(ranges.clone()),
+            target_partitions: Some(ranges.len()),
+            ..Default::default()
+        })
+        .unwrap();
+    let metrics = ExecutionPlanMetricsSet::default();
+    let mut chunks = Vec::new();
+    for partition in 0..ranges.len() {
+        let stream = scanner
+            .scan_series_partition(&QueryScanContext::default(), &metrics, partition, &source)
+            .unwrap()
+            .expect("a dense PerSeries scan produces raw series");
+        // The producer states its layout up front, before anything is polled.
+        assert_eq!(
+            Some(&expected),
+            stream.label_decode_spec(),
+            "dense partition {partition} must declare its label decode description before polling"
+        );
+        chunks.extend(stream.try_collect::<Vec<_>>().await.unwrap());
+    }
+    assert_eq!(
+        2,
+        chunks.iter().map(|chunk| chunk.time.len()).sum::<usize>()
+    );
+    let dense_metrics = decode_declared_labels(&expected, &chunks);
+    assert_eq!(dense_metrics.len(), chunks.len());
+    for metric in &dense_metrics {
+        assert_eq!(metric.name(), Some("fixture_metric"));
+        assert_eq!(metric.get("tag_0"), Some("host-a"));
+    }
+
+    // A statically empty stream declares the same layout while producing no chunk at all.
+    let empty_request = ScanRequest {
+        filters: vec![col("field_0").gt(lit(1.0e9_f64))],
+        distribution: Some(TimeSeriesDistribution::PerSeries),
+        preserve_pk_dictionary_encoding: true,
+        ..Default::default()
+    };
+    let mut empty_scanner = engine.handle_query(region_id, empty_request).await.unwrap();
+    let empty_source = primary_key_label_source(&empty_scanner.metadata());
+    let empty_expected = common_query::series_frame::label_decode_spec(&empty_source)
+        .expect("a primary-key binding describes its key");
+    let empty_ranges = empty_scanner.properties().partitions.clone();
+    assert!(
+        !empty_ranges.is_empty(),
+        "a filtered PerSeries scan still assigns its pinned input to a partition"
+    );
+    empty_scanner
+        .prepare(PrepareRequest {
+            ranges: Some(empty_ranges.clone()),
+            target_partitions: Some(empty_ranges.len()),
+            ..Default::default()
+        })
+        .unwrap();
+    let mut empty_chunks = Vec::new();
+    for partition in 0..empty_ranges.len() {
+        let stream = empty_scanner
+            .scan_series_partition(
+                &QueryScanContext::default(),
+                &metrics,
+                partition,
+                &empty_source,
+            )
+            .unwrap()
+            .expect("a statically empty PerSeries scan still produces a raw series stream");
+        assert_eq!(
+            Some(&empty_expected),
+            stream.label_decode_spec(),
+            "an empty partition {partition} must still declare its layout before polling"
+        );
+        empty_chunks.extend(stream.try_collect::<Vec<_>>().await.unwrap());
+    }
+    assert!(
+        empty_chunks.is_empty(),
+        "the filtered-out stream produced no chunk"
+    );
+
+    // Sparse encoding: the producer encodes table id and TSID into the key too.
+    let mut env = TestEnv::with_prefix("test_mito_raw_series_self_describing_sparse").await;
+    let engine = env
+        .create_engine(MitoConfig {
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let (metadata, row_schema) = create_sparse_region(&engine, region_id).await;
+    let key = new_sparse_primary_key(&["host-a", "zone-1"], &metadata, 10, 0);
+    put_sparse_rows(
+        &engine,
+        region_id,
+        &row_schema,
+        vec![(key.clone(), 10, 1), (key, 20, 2)],
+    )
+    .await;
+    let request = ScanRequest {
+        distribution: Some(TimeSeriesDistribution::PerSeries),
+        preserve_pk_dictionary_encoding: true,
+        ..Default::default()
+    };
+    let mut scanner = engine.handle_query(region_id, request).await.unwrap();
+    let source = primary_key_label_source(&scanner.metadata());
+    let expected = common_query::series_frame::label_decode_spec(&source)
+        .expect("a primary-key binding describes its key");
+    let ranges = scanner.properties().partitions.clone();
+    scanner
+        .prepare(PrepareRequest {
+            ranges: Some(ranges.clone()),
+            target_partitions: Some(ranges.len()),
+            ..Default::default()
+        })
+        .unwrap();
+    let mut chunks = Vec::new();
+    for partition in 0..ranges.len() {
+        let stream = scanner
+            .scan_series_partition(&QueryScanContext::default(), &metrics, partition, &source)
+            .unwrap()
+            .expect("a sparse PerSeries scan produces raw series");
+        assert_eq!(
+            Some(&expected),
+            stream.label_decode_spec(),
+            "sparse partition {partition} must declare its label decode description before polling"
+        );
+        chunks.extend(stream.try_collect::<Vec<_>>().await.unwrap());
+    }
+    assert_eq!(
+        2,
+        chunks.iter().map(|chunk| chunk.time.len()).sum::<usize>()
+    );
+    let metrics_seen = decode_declared_labels(&expected, &chunks);
+    assert_eq!(metrics_seen.len(), chunks.len());
+    for metric in &metrics_seen {
+        assert_eq!(metric.name(), Some("fixture_metric"));
+        assert_eq!(metric.get("tag_0"), Some("host-a"));
+        assert_eq!(metric.get("tag_1"), Some("zone-1"));
+    }
+}
+
+#[tokio::test]
+async fn test_mito_raw_series_int64_predicate_uses_original_precision() {
+    use datatypes::series::samples::SampleRef;
+    use store_api::region_engine::{BoundTag, QueryScanContext, RawLabelSource};
+
+    let mut env =
+        TestEnv::with_prefix("test_mito_raw_series_int64_predicate_uses_original_precision").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1, 1);
+    let request = CreateRequestBuilder::new()
+        .field_num(2)
+        .field_datatype(ConcreteDataType::int64_datatype())
+        .build();
+    let schema = test_util::rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    let boundary = 1_i64 << 53;
+    test_util::put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema,
+            rows: [boundary, boundary + 1]
+                .into_iter()
+                .enumerate()
+                .map(|(i, gate)| {
+                    row(vec![
+                        ValueData::StringValue("series".into()),
+                        ValueData::I64Value(gate),
+                        ValueData::I64Value((i as i64 + 1) * 10),
+                        ValueData::TimestampMillisecondValue(i as i64 + 1),
+                    ])
+                })
+                .collect(),
+        },
+    )
+    .await;
+    let mut scanner = engine
+        .handle_query(
+            region_id,
+            ScanRequest {
+                projection: Some(vec![2, 3]),
+                filters: vec![
+                    col("tag_0").eq(lit("series")),
+                    col("field_0").gt(lit(boundary)),
+                ],
+                distribution: Some(TimeSeriesDistribution::PerSeries),
+                preserve_pk_dictionary_encoding: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let metadata = scanner.metadata();
+    let tags = metadata
+        .column_metadatas
+        .iter()
+        .filter(|c| c.semantic_type == SemanticType::Tag)
+        .map(|c| BoundTag {
+            column_id: c.column_id,
+            name: Arc::from(c.column_schema.name.as_str()),
+        })
+        .collect::<Vec<_>>();
+    let source = RawLabelSource::PrimaryKey {
+        metric_name: Arc::from("fixture_metric"),
+        physical_metadata: metadata,
+        logical_tags: tags.into(),
+    };
+    let ranges = scanner.properties().partitions.clone();
+    scanner
+        .prepare(PrepareRequest {
+            ranges: Some(ranges.clone()),
+            target_partitions: Some(ranges.len()),
+            ..Default::default()
+        })
+        .unwrap();
+    let metrics = ExecutionPlanMetricsSet::default();
+    let mut times = Vec::new();
+    let mut output_values = Vec::new();
+    for partition in 0..ranges.len() {
+        let stream = scanner
+            .scan_series_partition(&QueryScanContext::default(), &metrics, partition, &source)
+            .unwrap()
+            .expect("typed predicate is supported");
+        assert_eq!(
+            vec!["field_1"],
+            stream
+                .schema()
+                .fields
+                .iter()
+                .map(|f| f.name.as_ref())
+                .collect::<Vec<_>>()
+        );
+        let chunks = stream.try_collect::<Vec<_>>().await.unwrap();
+        for chunk in chunks {
+            let axis = chunk.time.as_buffer();
+            times.extend(axis.iter().copied());
+            for (index, &time) in axis.iter().enumerate() {
+                output_values.push((
+                    time,
+                    match chunk.fields.get(0).unwrap().sample(index) {
+                        SampleRef::Float(value) => value,
+                        _ => panic!("expected float sample"),
+                    },
+                ));
+            }
+        }
+    }
+    assert_eq!(vec![2], times);
+    assert_eq!(vec![(2, 20.0)], output_values);
+
+    // Validate the typed integer gate through RegionScanExec's actual physical consumer.
+    use common_query::series_frame::{series_frame_ordering, unpack_raw_series};
+    use datafusion::execution::TaskContext;
+    use datafusion::physical_plan::ExecutionPlan;
+    use datatypes::series::SeriesOrdering;
+    let native_request = ScanRequest {
+        projection: Some(vec![2, 3]),
+        filters: vec![
+            col("tag_0").eq(lit("series")),
+            col("field_0").gt(lit(boundary)),
+        ],
+        distribution: Some(TimeSeriesDistribution::PerSeries),
+        preserve_pk_dictionary_encoding: true,
+        ..Default::default()
+    };
+    let native_scanner = engine
+        .handle_query(region_id, native_request.clone())
+        .await
+        .unwrap();
+    let native_metadata = native_scanner.metadata();
+    let native_source = RawLabelSource::PrimaryKey {
+        metric_name: Arc::from("fixture_metric"),
+        physical_metadata: native_metadata.clone(),
+        logical_tags: Arc::from([BoundTag {
+            column_id: native_metadata.primary_key[0],
+            name: Arc::from("tag_0"),
+        }]),
+    };
+    let native_plan = Arc::new(RegionScanExec::new(native_scanner, native_request, None).unwrap())
+        .try_to_series_scan(native_source)
+        .unwrap()
+        .expect("typed int64 gate is supported");
+    let native_schema = native_plan.series_schema().clone();
+    let frames = native_plan
+        .execute(0, Arc::new(TaskContext::default()))
+        .unwrap();
+    // Unpack under the frame's own declaration so the decoder checks the legacy key order.
+    let ordering = series_frame_ordering(frames.schema().as_ref()).unwrap();
+    assert_eq!(
+        SeriesOrdering::KeyThenTime,
+        ordering,
+        "the legacy producer must declare key-then-time frames"
+    );
+    let chunks = unpack_raw_series(frames, Some(native_schema))
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let native_rows = chunks
+        .iter()
+        .flat_map(|chunk| {
+            let times = chunk.time.as_buffer();
+            (0..times.len())
+                .map(|i| {
+                    let SampleRef::Float(value) = chunk.fields.get(0).unwrap().sample(i) else {
+                        panic!("expected float output field")
+                    };
+                    (times[i], value)
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(vec![(2, 20.0)], native_rows);
+
+    let empty_request = ScanRequest {
+        projection: Some(vec![2, 3]),
+        filters: vec![
+            col("tag_0").eq(lit("series")),
+            col("field_0").gt(lit(boundary + 1)),
+        ],
+        distribution: Some(TimeSeriesDistribution::PerSeries),
+        preserve_pk_dictionary_encoding: true,
+        ..Default::default()
+    };
+    let empty_scanner = engine
+        .handle_query(region_id, empty_request.clone())
+        .await
+        .unwrap();
+    let empty_metadata = empty_scanner.metadata();
+    let empty_source = RawLabelSource::PrimaryKey {
+        metric_name: Arc::from("fixture_metric"),
+        physical_metadata: empty_metadata.clone(),
+        logical_tags: Arc::from([BoundTag {
+            column_id: empty_metadata.primary_key[0],
+            name: Arc::from("tag_0"),
+        }]),
+    };
+    let empty_plan = Arc::new(RegionScanExec::new(empty_scanner, empty_request, None).unwrap())
+        .try_to_series_scan(empty_source)
+        .unwrap()
+        .expect("statically empty scan still has native capability");
+    let empty_schema = empty_plan.series_schema().clone();
+    let empty_frames = empty_plan
+        .execute(0, Arc::new(TaskContext::default()))
+        .unwrap();
+    let empty_ordering = series_frame_ordering(empty_frames.schema().as_ref()).unwrap();
+    assert_eq!(
+        SeriesOrdering::KeyThenTime,
+        empty_ordering,
+        "a statically empty legacy scan still declares key-then-time frames"
+    );
+    let empty_chunks = unpack_raw_series(empty_frames, Some(empty_schema))
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert!(empty_chunks.is_empty());
+}
+
+/// Invalid predicate bindings decline before consumption; explicit labels decline and legacy still reads.
+#[tokio::test]
+async fn test_mito_raw_series_invalid_binding_before_legacy_read() {
+    use datatypes::series::samples::SampleRef;
+    use store_api::region_engine::{BoundTag, QueryScanContext, RawLabelSource};
+    let mut env =
+        TestEnv::with_prefix("test_mito_raw_series_invalid_binding_before_legacy_read").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1, 1);
+    let request = CreateRequestBuilder::new().build();
+    let schema = test_util::rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    test_util::put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema,
+            rows: test_util::build_rows(0, 2),
+        },
+    )
+    .await;
+    use datafusion_expr::{ColumnarValue, Expr, Volatility, create_udf};
+
+    let udf = |name, volatility| {
+        create_udf(
+            name,
+            vec![],
+            DataType::Boolean,
+            volatility,
+            Arc::new(|_| Ok(ColumnarValue::Scalar(ScalarValue::Boolean(Some(true))))),
+        )
+        .call(vec![])
+    };
+    let scalar_variable = Expr::ScalarVariable(
+        Arc::new(Field::new("@@version", DataType::Boolean, false)),
+        vec!["@@version".to_string()],
+    );
+    let cases = vec![
+        (
+            "missing column",
+            col("missing_column").gt(lit(1_i64)),
+            false,
+        ),
+        (
+            "stable function",
+            udf("stable_guard", Volatility::Stable),
+            false,
+        ),
+        (
+            "volatile function",
+            udf("volatile_guard", Volatility::Volatile),
+            false,
+        ),
+        ("scalar variable", scalar_variable, false),
+        ("non-boolean predicate", col("field_0"), false),
+        (
+            "immutable function",
+            udf("immutable_guard", Volatility::Immutable),
+            true,
+        ),
+    ];
+    let metrics = ExecutionPlanMetricsSet::default();
+    let ctx = QueryScanContext::default();
+    for (name, filter, supported) in cases {
+        let scanner = engine
+            .handle_query(
+                region_id,
+                ScanRequest {
+                    filters: vec![filter],
+                    distribution: Some(TimeSeriesDistribution::PerSeries),
+                    preserve_pk_dictionary_encoding: false,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let metadata = scanner.metadata();
+        let valid_source = RawLabelSource::PrimaryKey {
+            metric_name: Arc::from("fixture_metric"),
+            physical_metadata: metadata.clone(),
+            logical_tags: Arc::from([BoundTag {
+                column_id: metadata.primary_key[0],
+                name: Arc::from("tag_0"),
+            }]),
+        };
+        assert_eq!(
+            supported,
+            scanner.raw_series_schema(&valid_source).unwrap().is_some(),
+            "schema preflight case: {name}"
+        );
+        let raw = scanner
+            .scan_series_partition(&ctx, &metrics, 0, &valid_source)
+            .unwrap();
+        assert_eq!(supported, raw.is_some(), "case: {name}");
+        if let Some(raw) = raw {
+            let chunks = raw.try_collect::<Vec<_>>().await.unwrap();
+            let tuples = chunks
+                .iter()
+                .map(|chunk| {
+                    let times = chunk.time.as_buffer();
+                    let SampleRef::Float(value) = chunk.fields.get(0).unwrap().sample(0) else {
+                        panic!("expected raw float sample");
+                    };
+                    (times[0], value)
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(vec![(0, 0.0), (1000, 1.0)], tuples, "case: {name}");
+        } else {
+            let batches = scanner.scan_partition(&ctx, &metrics, 0).unwrap();
+            let batches = RecordBatches::try_collect(batches).await.unwrap();
+            let rows = batches
+                .iter()
+                .flat_map(|batch| {
+                    (0..batch.num_rows()).map(move |row| {
+                        let tag = batch
+                            .column_by_name("tag_0")
+                            .unwrap()
+                            .as_any()
+                            .downcast_ref::<StringArray>()
+                            .unwrap()
+                            .value(row)
+                            .to_string();
+                        let field = batch
+                            .column_by_name("field_0")
+                            .unwrap()
+                            .as_any()
+                            .downcast_ref::<Float64Array>()
+                            .unwrap()
+                            .value(row);
+                        let time = batch
+                            .column_by_name("ts")
+                            .unwrap()
+                            .as_any()
+                            .downcast_ref::<TimestampMillisecondArray>()
+                            .unwrap()
+                            .value(row);
+                        (tag, field, time)
+                    })
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                vec![("0".to_string(), 0.0, 0), ("1".to_string(), 1.0, 1000)],
+                rows,
+                "case: {name}"
+            );
+        }
+    }
+    let scanner = engine
+        .handle_query(
+            region_id,
+            ScanRequest {
+                distribution: Some(TimeSeriesDistribution::PerSeries),
+                preserve_pk_dictionary_encoding: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let metadata = scanner.metadata();
+    let valid_shape_bad_tag = RawLabelSource::PrimaryKey {
+        metric_name: Arc::from("fixture_metric"),
+        physical_metadata: metadata.clone(),
+        logical_tags: Arc::from([BoundTag {
+            column_id: metadata.primary_key[0],
+            name: Arc::from("wrong_name"),
+        }]),
+    };
+    assert!(
+        scanner
+            .scan_series_partition(&ctx, &metrics, 0, &RawLabelSource::Explicit)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        scanner
+            .raw_series_schema(&RawLabelSource::Explicit)
+            .unwrap()
+            .is_none()
+    );
+    assert!(scanner.raw_series_schema(&valid_shape_bad_tag).is_err());
+    assert!(
+        scanner
+            .scan_series_partition(&ctx, &metrics, 0, &valid_shape_bad_tag)
+            .is_err()
+    );
+    let batches = scanner.scan_partition(&ctx, &metrics, 0).unwrap();
+    let batches = RecordBatches::try_collect(batches).await.unwrap();
+    let rows = batches
+        .iter()
+        .flat_map(|batch| {
+            (0..batch.num_rows()).map(move |row| {
+                let tag = batch
+                    .column_by_name("tag_0")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap()
+                    .value(row);
+                let field = batch
+                    .column_by_name("field_0")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .unwrap()
+                    .value(row);
+                let time = batch
+                    .column_by_name("ts")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<TimestampMillisecondArray>()
+                    .unwrap()
+                    .value(row);
+                (tag.to_string(), field, time)
+            })
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        vec![("0".to_string(), 0.0, 0), ("1".to_string(), 1.0, 1000)],
+        rows
+    );
+
+    // Runtime pruning wrappers are deliberately ineligible for native planning, and
+    // wrappers installed after planning must be caught at execute time.
+    use datafusion::execution::TaskContext;
+    use datafusion::physical_plan::ExecutionPlan;
+    let dynamic_request = ScanRequest {
+        distribution: Some(TimeSeriesDistribution::PerSeries),
+        preserve_pk_dictionary_encoding: true,
+        ..Default::default()
+    };
+    let dynamic_source_for = |scanner: &dyn RegionScanner| {
+        let metadata = scanner.metadata();
+        RawLabelSource::PrimaryKey {
+            metric_name: Arc::from("fixture_metric"),
+            physical_metadata: metadata.clone(),
+            logical_tags: Arc::from([BoundTag {
+                column_id: metadata.primary_key[0],
+                name: Arc::from("tag_0"),
+            }]),
+        }
+    };
+    let make_dynamic = || {
+        Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![Arc::new(Column::new("field_0", 1))],
+            physical_lit(true),
+        ))
+    };
+    let before = engine
+        .handle_query(region_id, dynamic_request.clone())
+        .await
+        .unwrap();
+    let before_source = dynamic_source_for(before.as_ref());
+    let before_scan = Arc::new(RegionScanExec::new(before, dynamic_request.clone(), None).unwrap());
+    assert_eq!(
+        vec![true],
+        before_scan.add_dyn_filters_to_predicate(vec![make_dynamic()])
+    );
+    assert!(
+        before_scan
+            .clone()
+            .try_to_series_scan(before_source)
+            .unwrap()
+            .is_none()
+    );
+
+    let after = engine
+        .handle_query(region_id, dynamic_request.clone())
+        .await
+        .unwrap();
+    let after_source = dynamic_source_for(after.as_ref());
+    let after_scan = Arc::new(RegionScanExec::new(after, dynamic_request, None).unwrap());
+    let after_plan = after_scan
+        .clone()
+        .try_to_series_scan(after_source)
+        .unwrap()
+        .expect("native plan before dynamic wrapper installation");
+    assert_eq!(
+        vec![true],
+        after_scan.add_dyn_filters_to_predicate(vec![make_dynamic()])
+    );
+    assert!(
+        after_plan
+            .execute(0, Arc::new(TaskContext::default()))
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn test_seq_scan_reads_files_with_disjoint_keys_in_parallel() {
+    let mut env = TestEnv::with_prefix("test_seq_scan_disjoint_keys").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1, 1);
+    let request = CreateRequestBuilder::new().build();
+    let column_schemas = test_util::rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+
+    let put_flush = async |key: &str, start, end, value_start| {
+        let rows = Rows {
+            schema: column_schemas.clone(),
+            rows: test_util::build_rows_for_key(key, start, end, value_start),
+        };
+        test_util::put_rows(&engine, region_id, rows).await;
+        test_util::flush_region(&engine, region_id, None).await;
+    };
+    // Three files over the same time range. The last one overwrites a row of the first.
+    put_flush("a", 0, 3, 0).await;
+    put_flush("b", 0, 3, 10).await;
+    put_flush("a", 1, 2, 100).await;
+    // A memtable outside the files' time range gets its own range.
+    let rows = Rows {
+        schema: column_schemas.clone(),
+        rows: test_util::build_rows_for_key("c", 10, 11, 20),
+    };
+    test_util::put_rows(&engine, region_id, rows).await;
+
+    let scanner = engine
+        .scanner(region_id, ScanRequest::default())
+        .await
+        .unwrap();
+    let Scanner::Seq(scanner) = scanner else {
+        panic!("Scanner should be seq scan");
+    };
+    // Files of key "a" share a range; the file of key "b" gets its own.
+    assert_eq!(
+        3,
+        scanner.properties().partitions[0].len(),
+        "unexpected ranges: {:?}",
+        scanner.properties().partitions
+    );
+    let batches = RecordBatches::try_collect(scanner.build_stream().unwrap())
+        .await
+        .unwrap();
+    let expected = "\
++-------+---------+---------------------+
+| tag_0 | field_0 | ts                  |
++-------+---------+---------------------+
+| a     | 0.0     | 1970-01-01T00:00:00 |
+| a     | 100.0   | 1970-01-01T00:00:01 |
+| a     | 2.0     | 1970-01-01T00:00:02 |
+| b     | 10.0    | 1970-01-01T00:00:00 |
+| b     | 11.0    | 1970-01-01T00:00:01 |
+| b     | 12.0    | 1970-01-01T00:00:02 |
+| c     | 20.0    | 1970-01-01T00:00:10 |
++-------+---------+---------------------+";
+    assert_eq!(expected, sort_batches_and_print(&batches, &["tag_0", "ts"]));
+
+    // Per-series scans still group the files by time only.
+    let request = ScanRequest {
+        distribution: Some(TimeSeriesDistribution::PerSeries),
+        ..Default::default()
+    };
+    let scanner = engine.scanner(region_id, request).await.unwrap();
+    let Scanner::Series(scanner) = scanner else {
+        panic!("Scanner should be series scan");
+    };
+    let ranges: Vec<_> = scanner.properties().partitions.iter().flatten().collect();
+    assert_eq!(2, ranges.len(), "unexpected ranges: {ranges:?}");
+}
+
+#[tokio::test]
+async fn test_time_windowed_seq_scan_keeps_files_with_disjoint_keys_together() {
+    let mut env = TestEnv::with_prefix("test_time_windowed_disjoint_keys").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1, 1);
+    let request = CreateRequestBuilder::new().build();
+    let column_schemas = test_util::rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    // All rows share one timestamp. The second file holds more rows than the first.
+    for keys in [&["a"][..], &["b", "c"][..]] {
+        let rows = Rows {
+            schema: column_schemas.clone(),
+            rows: keys
+                .iter()
+                .flat_map(|key| test_util::build_rows_for_key(key, 0, 1, 0))
+                .collect(),
+        };
+        test_util::put_rows(&engine, region_id, rows).await;
+        test_util::flush_region(&engine, region_id, None).await;
+    }
+
+    let request = ScanRequest {
+        distribution: Some(TimeSeriesDistribution::TimeWindowed),
+        ..Default::default()
+    };
+    let Scanner::Seq(mut scanner) = engine.scanner(region_id, request).await.unwrap() else {
+        panic!("Scanner should be seq scan");
+    };
+    // Assign the ranges to one partition with the largest first, as partition assignment
+    // orders them by rows.
+    let mut ranges: Vec<_> = scanner
+        .properties()
+        .partitions
+        .iter()
+        .flatten()
+        .copied()
+        .collect();
+    ranges.sort_by_key(|range| std::cmp::Reverse(range.num_rows));
+    scanner
+        .prepare(
+            PrepareRequest::default()
+                .with_ranges(vec![ranges])
+                .with_target_partitions(1),
+        )
+        .unwrap();
+    let batches = scanner
+        .scan_partition(
+            &store_api::region_engine::QueryScanContext::default(),
+            &ExecutionPlanMetricsSet::default(),
+            0,
+        )
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let mut keys = Vec::new();
+    for batch in batches {
+        let tags = batch.column_by_name("tag_0").unwrap();
+        for row in 0..batch.num_rows() {
+            keys.push(
+                datatypes::arrow_array::string_array_value_at_index(tags, row)
+                    .unwrap()
+                    .to_string(),
+            );
+        }
+    }
+    // Rows come out in `(ts, primary key)` order without sorting them.
+    assert_eq!(vec!["a", "b", "c"], keys);
+}
+
+#[tokio::test]
+async fn test_stage1_mid_stream_metrics_refresh_mito_dyn_filters_before_eof() {
+    use common_recordbatch::RecordBatchStream;
+    use common_recordbatch::adapter::{RecordBatchStreamAdapter, collect_plan_estimated_rows};
+    use datafusion::execution::TaskContext;
+    use datafusion::physical_plan::ExecutionPlan;
+    use datafusion::physical_plan::filter::FilterExec;
+    use datafusion::physical_plan::filter_pushdown::{
+        ChildFilterPushdownResult, ChildPushdownResult, FilterPushdownPhase, PushedDown,
+    };
+    use datafusion::physical_plan::projection::ProjectionExec;
+    use futures::StreamExt;
+
+    let mut env = TestEnv::with_prefix("test_stage1_mid_stream_dyn_filters").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1, 1);
+    let request = CreateRequestBuilder::new().build();
+    let column_schemas = test_util::rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+
+    // Flush 3 SSTs in distinct 2-hour TWCS windows so sequential scan yields separate
+    // PartitionRange batches before EOF.
+    for (idx, key) in ["k1", "k2", "k3"].into_iter().enumerate() {
+        let start = idx * 7200;
+        let rows = Rows {
+            schema: column_schemas.clone(),
+            rows: test_util::build_rows_for_key(key, start, start + 2, idx * 10),
+        };
+        test_util::put_rows(&engine, region_id, rows).await;
+        test_util::flush_region(&engine, region_id, None).await;
+    }
+
+    // Exercise both DataFusion `handle_child_pushdown_result` and direct
+    // `RegionScanExec::add_dyn_filters_to_predicate`.
+    for use_pushdown_hook in [true, false] {
+        let scanner = engine
+            .handle_query(region_id, ScanRequest::default())
+            .await
+            .unwrap();
+        let region_scan =
+            Arc::new(RegionScanExec::new(scanner, ScanRequest::default(), None).unwrap());
+        let field_col: Arc<dyn datafusion::physical_plan::PhysicalExpr> =
+            Arc::new(Column::new("field_0", 1));
+        let dyn_filter = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![Arc::clone(&field_col)],
+            physical_lit(true),
+        ));
+
+        let scan_plan: Arc<dyn ExecutionPlan> = if use_pushdown_hook {
+            let propagation = region_scan
+                .handle_child_pushdown_result(
+                    FilterPushdownPhase::Post,
+                    ChildPushdownResult {
+                        parent_filters: vec![ChildFilterPushdownResult {
+                            filter: dyn_filter.clone(),
+                            child_results: vec![PushedDown::No],
+                        }],
+                        self_filters: vec![],
+                    },
+                    &datafusion::config::ConfigOptions::default(),
+                )
+                .unwrap();
+            assert!(matches!(propagation.filters.as_slice(), [PushedDown::Yes]));
+            propagation.updated_node.unwrap()
+        } else {
+            assert_eq!(
+                region_scan.add_dyn_filters_to_predicate(vec![dyn_filter.clone()]),
+                vec![true]
+            );
+            region_scan
+        };
+
+        // Nest the Mito `RegionScanExec` under static parent operators (`ProjectionExec` ->
+        // static `FilterExec` with batch_size = 2) so batches stream incrementally without
+        // `FilterExec` coalescing all 3 SST ranges into one 8192-row batch.
+        let static_filter: Arc<dyn ExecutionPlan> = Arc::new(
+            FilterExec::try_new(
+                Arc::new(BinaryExpr::new(
+                    Arc::clone(&field_col),
+                    Operator::GtEq,
+                    physical_lit(0.0_f64),
+                )),
+                scan_plan,
+            )
+            .unwrap()
+            .with_batch_size(2)
+            .unwrap(),
+        );
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(
+            ProjectionExec::try_new(
+                vec![(Arc::clone(&field_col), "field_0".to_string())],
+                static_filter,
+            )
+            .unwrap(),
+        );
+
+        let estimated = Arc::from(collect_plan_estimated_rows(plan.as_ref()));
+        let df_stream = plan.execute(0, Arc::new(TaskContext::default())).unwrap();
+        let mut adapter = RecordBatchStreamAdapter::try_new(df_stream).unwrap();
+        adapter.set_metrics2(Arc::clone(&plan));
+        adapter.set_estimated_rows(Some(estimated));
+
+        // 1. Poll the first batch and take a mid-stream Stage 1 snapshot while the dynamic
+        //    filter is still in its initial `empty` generation.
+        let first_batch = adapter.next().await.expect("first batch").unwrap();
+        assert!(first_batch.num_rows() > 0);
+        let first_snapshot = adapter.metrics().unwrap();
+        let first_scan_metric = first_snapshot
+            .plan_metrics
+            .iter()
+            .find(|m| m.plan_name == "RegionScanExec")
+            .expect("RegionScanExec metrics");
+        assert!(
+            first_scan_metric
+                .plan
+                .contains(r#""dyn_filters": ["DynamicFilter [ empty ]"]"#),
+            "expected initial empty dyn_filter in Mito compact scan plan, got: {}",
+            first_scan_metric.plan
+        );
+        let first_rows = first_scan_metric
+            .metrics
+            .iter()
+            .find_map(|(name, val)| (name == "output_rows").then_some(*val))
+            .unwrap_or(0);
+        assert!(first_rows >= first_batch.num_rows());
+
+        // 2. Tighten the dynamic filter after the first snapshot.
+        dyn_filter
+            .update(Arc::new(BinaryExpr::new(
+                Arc::clone(&field_col),
+                Operator::GtEq,
+                physical_lit(10.0_f64),
+            )))
+            .unwrap();
+
+        // 3. Poll the next batch and take the next Stage 1 snapshot BEFORE EOF (simulating a
+        //    parent LIMIT stopping polling before the scan reaches EOF).
+        let second_batch = adapter.next().await.expect("second batch").unwrap();
+        assert!(second_batch.num_rows() > 0);
+        let second_snapshot = adapter.metrics().unwrap();
+        let second_scan_metric = second_snapshot
+            .plan_metrics
+            .iter()
+            .find(|m| m.plan_name == "RegionScanExec")
+            .expect("RegionScanExec metrics");
+        assert!(
+            second_scan_metric
+                .plan
+                .contains(r#""dyn_filters": ["DynamicFilter [ field_0@1 >= 10 ]"]"#),
+            "expected tightened Mito dyn_filter before EOF (use_pushdown_hook={use_pushdown_hook}), got: {}",
+            second_scan_metric.plan
+        );
+        let second_rows = second_scan_metric
+            .metrics
+            .iter()
+            .find_map(|(name, val)| (name == "output_rows").then_some(*val))
+            .unwrap_or(0);
+        assert!(
+            second_rows > first_rows,
+            "expected refreshed live output_rows ({second_rows} > {first_rows})"
+        );
+
+        // Confirm the stream had not yet reached EOF when `second_snapshot` was taken,
+        // then drop early like a parent LIMIT.
+        assert!(
+            adapter.next().await.is_some(),
+            "stream must still have remaining data so second_snapshot was genuinely pre-EOF"
+        );
+        drop(adapter);
+    }
+}
 /// End-to-end counterpart of the request shape that the query layer's
 /// `DummyTableProvider::with_sequence_range` writes when it lowers a scan
 /// sequence binding for one use-site: `memtable_min_sequence = Some(after)`, an

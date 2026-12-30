@@ -16,18 +16,16 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
 
 use ::auth::{BEARER_TOKEN_USER, Identity, MysqlAuthMethod, Password, UserProviderRef};
 use async_trait::async_trait;
-use chrono::{NaiveDate, NaiveDateTime};
 use common_catalog::parse_optional_catalog_and_schema_from_db_string;
 use common_error::ext::ErrorExt;
 use common_frontend::metrics;
 use common_query::Output;
 use common_telemetry::{debug, error, tracing, warn};
 use common_time::Timezone;
-use datafusion_common::ParamValues;
+use datafusion_common::{ParamValues, ScalarValue};
 use datafusion_expr::LogicalPlan;
 use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::Schema;
@@ -35,7 +33,7 @@ use itertools::Itertools;
 use mysql_common::Value as MysqlValue;
 use opensrv_mysql::{
     AsyncMysqlShim, Column, ErrorKind, InitWriter, ParamParser, ParamValue, QueryResultWriter,
-    StatementMetaWriter, ValueInner,
+    StatementMetaWriter, ValueInner, to_naive_datetime,
 };
 use parking_lot::RwLock;
 use query::planner::DfLogicalPlanner;
@@ -50,14 +48,14 @@ use sql::statements::statement::Statement;
 use tokio::io::AsyncWrite;
 
 use crate::SqlPlan;
-use crate::error::{
-    self, DataFrameSnafu, InferParameterTypesSnafu, InvalidPrepareStatementSnafu, Result,
-};
 use crate::metrics::METRIC_AUTH_FAILURE;
 use crate::mysql::helper::{self, format_placeholder, transform_placeholders_with_count};
 use crate::mysql::writer;
 use crate::mysql::writer::{create_mysql_column, handle_err};
 use crate::query_handler::sql::ServerSqlQueryHandlerRef;
+use servers_api::error::{
+    self, DataFrameSnafu, InferParameterTypesSnafu, InvalidPrepareStatementSnafu, Result,
+};
 
 /// Parameters for the prepared statement
 enum Params<'a> {
@@ -148,6 +146,124 @@ impl MysqlInstanceShim {
             vec![Ok(output)]
         } else {
             self.query_handler.do_query(query, query_ctx.clone()).await
+        }
+    }
+
+    async fn authenticate_handshake_user(
+        &self,
+        auth_plugin: &str,
+        username: &str,
+        salt: &[u8],
+        auth_data: &[u8],
+        catalog: &str,
+    ) -> Option<auth::UserInfoRef> {
+        let Some(user_provider) = &self.user_provider else {
+            return Some(auth::userinfo_by_name(Some(username.to_string())));
+        };
+        let addr = self
+            .session
+            .conn_info()
+            .client_addr
+            .map(|addr| addr.to_string());
+        let result = if username == BEARER_TOKEN_USER {
+            if auth_plugin != MysqlAuthMethod::CLEAR_PASSWORD_PLUGIN {
+                warn!("Bearer-token MySQL authentication requires mysql_clear_password");
+                return None;
+            }
+            let token = auth_data.strip_suffix(&[0]).unwrap_or(auth_data);
+            let Ok(token) = std::str::from_utf8(token) else {
+                warn!("Bearer token is not valid UTF-8");
+                return None;
+            };
+            user_provider
+                .authenticate_bearer_token(token, catalog)
+                .await
+        } else {
+            let user_id = Identity::UserId(username, addr.as_deref());
+            let password = match auth_plugin {
+                MysqlAuthMethod::NATIVE_PASSWORD_PLUGIN => {
+                    Password::MysqlNativePassword(auth_data, salt)
+                }
+                MysqlAuthMethod::CLEAR_PASSWORD_PLUGIN => {
+                    // The raw bytes received could be represented in C-like string, ended in '\0'.
+                    // We must "trim" it to get the real password string.
+                    let password = auth_data.strip_suffix(&[0]).unwrap_or(auth_data);
+                    Password::PlainText(String::from_utf8_lossy(password).to_string().into())
+                }
+                other => {
+                    error!("Unsupported mysql auth plugin: {}", other);
+                    return None;
+                }
+            };
+            user_provider.authenticate(user_id, password).await
+        };
+        match result {
+            Ok(user_info) => Some(user_info),
+            Err(error) => {
+                METRIC_AUTH_FAILURE
+                    .with_label_values(&[error.status_code().as_ref()])
+                    .inc();
+                warn!(error; "Failed to auth");
+                None
+            }
+        }
+    }
+
+    // on_init can write an ERR without ending the handshake. Validate here before
+    // publishing the authenticated session or entering opensrv's command loop.
+    async fn select_handshake_database(
+        &self,
+        catalog: &str,
+        schema: String,
+        user_info: &auth::UserInfoRef,
+        explicit_database: bool,
+    ) -> Option<String> {
+        if let Some(provider) = &self.user_provider
+            && let Err(error) = provider.authorize(catalog, &schema, user_info).await
+        {
+            let denied = matches!(
+                error.status_code(),
+                common_error::status_code::StatusCode::AccessDenied
+                    | common_error::status_code::StatusCode::PermissionDenied
+            );
+            if !explicit_database && denied {
+                debug!(user = user_info.username(), protocol = "mysql", catalog, schema = %schema,
+                    reason = %error.status_code(),
+                    "Default database not authorized; starting without a selected database");
+                return Some(String::new());
+            }
+            METRIC_AUTH_FAILURE
+                .with_label_values(&[error.status_code().as_ref()])
+                .inc();
+            if denied {
+                warn!(user = user_info.username(), protocol = "mysql", catalog, schema = %schema,
+                    reason = %error.status_code(), "Handshake database authorization denied");
+            } else {
+                error!(error; user = user_info.username(), protocol = "mysql", catalog, schema = %schema,
+                    "Handshake database authorization failed");
+            }
+            return None;
+        }
+        if !explicit_database && schema.is_empty() {
+            return Some(schema);
+        }
+        match self.query_handler.is_valid_schema(catalog, &schema).await {
+            Ok(true) => Some(schema),
+            Ok(false) if !explicit_database => {
+                debug!(user = user_info.username(), protocol = "mysql", catalog, schema = %schema,
+                    "Default database does not exist; starting without a selected database");
+                Some(String::new())
+            }
+            Ok(false) => {
+                warn!(user = user_info.username(), protocol = "mysql", catalog, schema = %schema,
+                    "Unknown MySQL handshake database");
+                None
+            }
+            Err(error) => {
+                error!(error; user = user_info.username(), protocol = "mysql", catalog, schema = %schema,
+                    "Failed to validate MySQL handshake database");
+                None
+            }
         }
     }
 
@@ -323,20 +439,13 @@ impl MysqlInstanceShim {
                         .await,
                 ]
             }
-            SqlPlan::Shortcut(query) => {
-                if let Some(output) =
-                    crate::mysql::federated::check(&query, query_ctx.clone(), self.session.clone())
-                {
-                    vec![Ok(output)]
-                } else {
-                    self.do_query(&query, query_ctx.clone()).await
-                }
-            }
+            SqlPlan::Shortcut(query) => self.do_query(&query, query_ctx.clone()).await,
             SqlPlan::Statement(stmt, query) => {
                 let param_strs = match params {
-                    Params::ProtocolParams(params) => {
-                        params.iter().map(convert_param_value_to_string).collect()
-                    }
+                    Params::ProtocolParams(params) => params
+                        .iter()
+                        .map(convert_param_value_to_string)
+                        .collect::<Result<_>>()?,
                     Params::CliParams(params) => params.iter().map(|x| x.to_string()).collect(),
                 };
                 debug!(
@@ -346,9 +455,6 @@ impl MysqlInstanceShim {
                 let query = replace_params(param_strs, stmt, query)?;
                 debug!("Mysql execute replaced query: {}", query);
                 self.do_query(&query, query_ctx.clone()).await
-            }
-            _ => {
-                return error::PrepareStatementNotFoundSnafu { name: stmt_key }.fail();
             }
         };
 
@@ -432,76 +538,40 @@ impl<W: AsyncWrite + Send + Sync + Unpin> AsyncMysqlShim<W> for MysqlInstanceShi
         auth_data: &[u8],
         database: Option<&[u8]>,
     ) -> bool {
+        let database = match database.map(std::str::from_utf8).transpose() {
+            Ok(database) => database,
+            Err(_) => {
+                warn!("MySQL database is not valid UTF-8");
+                return false;
+            }
+        };
+        let (catalog, schema) = if let Some(database) = database {
+            let (catalog, schema) = parse_optional_catalog_and_schema_from_db_string(database);
+            (catalog.unwrap_or_else(|| self.session.catalog()), schema)
+        } else {
+            (self.session.catalog(), self.session.schema())
+        };
         // if not specified then **greptime** will be used
         let username = String::from_utf8_lossy(username);
 
-        let mut user_info = None;
-        let addr = self
-            .session
-            .conn_info()
-            .client_addr
-            .map(|addr| addr.to_string());
-        if let Some(user_provider) = &self.user_provider {
-            let result = if username.as_ref() == BEARER_TOKEN_USER {
-                if auth_plugin != MysqlAuthMethod::CLEAR_PASSWORD_PLUGIN {
-                    warn!("Bearer-token MySQL authentication requires mysql_clear_password");
-                    return false;
-                }
-                let token = auth_data.strip_suffix(&[0]).unwrap_or(auth_data);
-                let Ok(token) = std::str::from_utf8(token) else {
-                    warn!("Bearer token is not valid UTF-8");
-                    return false;
-                };
-                let catalog = if let Some(database) = database {
-                    let Ok(database) = std::str::from_utf8(database) else {
-                        warn!("MySQL database is not valid UTF-8");
-                        return false;
-                    };
-                    parse_optional_catalog_and_schema_from_db_string(database)
-                        .0
-                        .unwrap_or_else(|| self.session.catalog())
-                } else {
-                    self.session.catalog()
-                };
-                user_provider
-                    .authenticate_bearer_token(token, &catalog)
-                    .await
-            } else {
-                let user_id = Identity::UserId(&username, addr.as_deref());
-                let password = match auth_plugin {
-                    MysqlAuthMethod::NATIVE_PASSWORD_PLUGIN => {
-                        Password::MysqlNativePassword(auth_data, salt)
-                    }
-                    MysqlAuthMethod::CLEAR_PASSWORD_PLUGIN => {
-                        // The raw bytes received could be represented in C-like string, ended in '\0'.
-                        // We must "trim" it to get the real password string.
-                        let password = auth_data.strip_suffix(&[0]).unwrap_or(auth_data);
-                        Password::PlainText(String::from_utf8_lossy(password).to_string().into())
-                    }
-                    other => {
-                        error!("Unsupported mysql auth plugin: {}", other);
-                        return false;
-                    }
-                };
-                user_provider.authenticate(user_id, password).await
-            };
-            match result {
-                Ok(userinfo) => {
-                    user_info = Some(userinfo);
-                }
-                Err(e) => {
-                    METRIC_AUTH_FAILURE
-                        .with_label_values(&[e.status_code().as_ref()])
-                        .inc();
-                    warn!(e; "Failed to auth");
-                    return false;
-                }
-            };
-        }
-        let user_info =
-            user_info.unwrap_or_else(|| auth::userinfo_by_name(Some(username.to_string())));
-
+        let Some(user_info) = self
+            .authenticate_handshake_user(auth_plugin, &username, salt, auth_data, &catalog)
+            .await
+        else {
+            return false;
+        };
+        let Some(schema) = self
+            .select_handshake_database(&catalog, schema, &user_info, database.is_some())
+            .await
+        else {
+            return false;
+        };
+        self.session.set_catalog(catalog);
+        self.session.set_schema(schema);
         self.session.set_user_info(user_info);
+        debug!(user = self.session.user_info().username(), protocol = "mysql",
+            catalog = %self.session.catalog(), schema = %self.session.schema(),
+            client_addr = ?self.session.conn_info().client_addr, "Handshake database selected");
 
         true
     }
@@ -566,7 +636,14 @@ impl<W: AsyncWrite + Send + Sync + Unpin> AsyncMysqlShim<W> for MysqlInstanceShi
             }
         };
 
-        writer::write_output(w, query_ctx, self.session.clone(), outputs).await?;
+        writer::write_output_with_protocol(
+            w,
+            query_ctx,
+            self.session.clone(),
+            outputs,
+            writer::ResultSetProtocol::Binary,
+        )
+        .await?;
 
         Ok(())
     }
@@ -610,9 +687,12 @@ impl<W: AsyncWrite + Send + Sync + Unpin> AsyncMysqlShim<W> for MysqlInstanceShi
                             return Ok(());
                         }
                         Err(e) => {
-                            writer
-                                .error(ErrorKind::ER_SP_BADSTATEMENT, e.output_msg().as_bytes())
-                                .await?;
+                            let kind = if writer::is_no_database_selected(&e) {
+                                ErrorKind::ER_NO_DB_ERROR
+                            } else {
+                                ErrorKind::ER_SP_BADSTATEMENT
+                            };
+                            writer.error(kind, e.output_msg().as_bytes()).await?;
                             return Ok(());
                         }
                     }
@@ -684,20 +764,6 @@ impl<W: AsyncWrite + Send + Sync + Unpin> AsyncMysqlShim<W> for MysqlInstanceShi
             self.session.catalog()
         };
 
-        if !self
-            .query_handler
-            .is_valid_schema(&catalog, &schema)
-            .await?
-        {
-            return w
-                .error(
-                    ErrorKind::ER_WRONG_DB_NAME,
-                    format!("Unknown database '{}'", database).as_bytes(),
-                )
-                .await
-                .map_err(|e| e.into());
-        }
-
         let user_info = &self.session.user_info();
 
         if let Some(schema_validator) = &self.user_provider
@@ -708,6 +774,15 @@ impl<W: AsyncWrite + Send + Sync + Unpin> AsyncMysqlShim<W> for MysqlInstanceShi
             METRIC_AUTH_FAILURE
                 .with_label_values(&[e.status_code().as_ref()])
                 .inc();
+            if e.status_code().should_log_error() {
+                error!(e; user = user_info.username(), protocol = "mysql", catalog = %catalog, schema = %schema,
+                    client_addr = ?self.session.conn_info().client_addr, reason = %e.status_code(),
+                    "Database selection authorization failed");
+            } else {
+                warn!(user = user_info.username(), protocol = "mysql", catalog = %catalog, schema = %schema,
+                    previous_schema = %self.session.schema(), client_addr = ?self.session.conn_info().client_addr,
+                    reason = %e.status_code(), "Database selection denied");
+            }
             return w
                 .error(
                     ErrorKind::ER_DBACCESS_DENIED_ERROR,
@@ -717,17 +792,39 @@ impl<W: AsyncWrite + Send + Sync + Unpin> AsyncMysqlShim<W> for MysqlInstanceShi
                 .map_err(|e| e.into());
         }
 
+        if !self
+            .query_handler
+            .is_valid_schema(&catalog, &schema)
+            .await?
+        {
+            debug!(user = user_info.username(), protocol = "mysql", catalog = %catalog, schema = %schema,
+                client_addr = ?self.session.conn_info().client_addr, reason = "schema_not_found",
+                "Database selection failed");
+            return w
+                .error(
+                    ErrorKind::ER_WRONG_DB_NAME,
+                    format!("Unknown database '{}'", database).as_bytes(),
+                )
+                .await
+                .map_err(|e| e.into());
+        }
+
+        let previous_catalog = self.session.catalog();
+        let previous_schema = self.session.schema();
         if catalog_from_db.is_some() {
             self.session.set_catalog(catalog)
         }
         self.session.set_schema(schema);
+        debug!(user = user_info.username(), protocol = "mysql", catalog = %self.session.catalog(),
+            schema = %self.session.schema(), previous_catalog, previous_schema,
+            client_addr = ?self.session.conn_info().client_addr, "Database selected");
 
         w.ok().await.map_err(|e| e.into())
     }
 }
 
-fn convert_param_value_to_string(param: &ParamValue) -> String {
-    match param.value.into_inner() {
+fn convert_param_value_to_string(param: &ParamValue) -> Result<String> {
+    Ok(match param.value.into_inner() {
         ValueInner::Int(u) => u.to_string(),
         ValueInner::UInt(u) => u.to_string(),
         ValueInner::Double(u) => u.to_string(),
@@ -737,10 +834,18 @@ fn convert_param_value_to_string(param: &ParamValue) -> String {
         // if NO_BACKSLASH_ESCAPES is supported in this path later, wire the
         // session SQL mode here.
         ValueInner::Bytes(b) => MysqlValue::Bytes(b.to_vec()).as_sql(false),
-        ValueInner::Date(_) => format!("'{}'", NaiveDate::from(param.value)),
-        ValueInner::Datetime(_) => format!("'{}'", NaiveDateTime::from(param.value)),
-        ValueInner::Time(_) => format_duration(Duration::from(param.value)),
-    }
+        ValueInner::Date(b) => format!("'{}'", helper::date_param(b)?),
+        ValueInner::Datetime(_) => {
+            let datetime = to_naive_datetime(param.value).map_err(|e| {
+                error::MysqlValueConversionSnafu {
+                    err_msg: e.to_string(),
+                }
+                .build()
+            })?;
+            format!("'{datetime}'")
+        }
+        ValueInner::Time(b) => format_time_param(b)?,
+    })
 }
 
 fn replace_params(params: Vec<String>, stmt: Statement, mut query: String) -> Result<String> {
@@ -861,11 +966,23 @@ fn location_to_byte_offset(query: &str, line: u64, column: u64) -> Option<usize>
     (current_line == line && current_column == column).then_some(query.len())
 }
 
-fn format_duration(duration: Duration) -> String {
-    let seconds = duration.as_secs() % 60;
-    let minutes = (duration.as_secs() / 60) % 60;
-    let hours = (duration.as_secs() / 60) / 60;
-    format!("'{}:{}:{}'", hours, minutes, seconds)
+/// Formats a TIME parameter as a `'[-]HH:MM:SS[.ffffff]'` literal, folding days into hours.
+fn format_time_param(bytes: &[u8]) -> Result<String> {
+    let micros = helper::time_param_micros(bytes)?;
+    let sign = if micros < 0 { "-" } else { "" };
+    let micros = micros.unsigned_abs();
+    let (seconds, fraction) = (micros / 1_000_000, micros % 1_000_000);
+    let hms = format!(
+        "{sign}{:02}:{:02}:{:02}",
+        seconds / 3600,
+        seconds / 60 % 60,
+        seconds % 60
+    );
+    Ok(if fraction == 0 {
+        format!("'{hms}'")
+    } else {
+        format!("'{hms}.{fraction:06}'")
+    })
 }
 
 fn replace_params_with_values(
@@ -874,8 +991,6 @@ fn replace_params_with_values(
     params: &[ParamValue],
     timezone: &Timezone,
 ) -> Result<LogicalPlan> {
-    debug_assert_eq!(param_types.len(), params.len());
-
     debug!(
         "replace_params_with_values(param_types: {:#?}, params: {:#?}, plan: {:#?})",
         param_types,
@@ -885,20 +1000,9 @@ fn replace_params_with_values(
             .join(", "),
         plan
     );
-
-    let mut values = Vec::with_capacity(params.len());
-
-    for (i, param) in params.iter().enumerate() {
-        if let Some(Some(t)) = param_types.get(&format_placeholder(i + 1)) {
-            let value = helper::convert_value(param, t, timezone)?;
-
-            values.push(value.into());
-        }
-    }
-
-    plan.clone()
-        .replace_params_with_values(&ParamValues::List(values.clone()))
-        .context(DataFrameSnafu)
+    replace_plan_params(plan, &param_types, params, |param, t| {
+        helper::convert_value(param, t, timezone)
+    })
 }
 
 fn replace_params_with_exprs(
@@ -907,27 +1011,34 @@ fn replace_params_with_exprs(
     params: &[sql::ast::Expr],
     timezone: &Timezone,
 ) -> Result<LogicalPlan> {
-    debug_assert_eq!(param_types.len(), params.len());
-
     debug!(
         "replace_params_with_exprs(param_types: {:#?}, params: {:#?}, plan: {:#?})",
         param_types,
         params.iter().map(|x| format!("({:?})", x)).join(", "),
         plan
     );
+    replace_plan_params(plan, &param_types, params, |param, t| {
+        helper::convert_expr_to_scalar_value(param, t, timezone)
+    })
+}
+
+fn replace_plan_params<P>(
+    plan: &LogicalPlan,
+    param_types: &HashMap<String, Option<ConcreteDataType>>,
+    params: &[P],
+    convert: impl Fn(&P, &ConcreteDataType) -> Result<ScalarValue>,
+) -> Result<LogicalPlan> {
+    debug_assert_eq!(param_types.len(), params.len());
 
     let mut values = Vec::with_capacity(params.len());
-
     for (i, param) in params.iter().enumerate() {
         if let Some(Some(t)) = param_types.get(&format_placeholder(i + 1)) {
-            let value = helper::convert_expr_to_scalar_value(param, t, timezone)?;
-
-            values.push(value.into());
+            values.push(convert(param, t)?.into());
         }
     }
 
     plan.clone()
-        .replace_params_with_values(&ParamValues::List(values.clone()))
+        .replace_params_with_values(&ParamValues::List(values))
         .context(DataFrameSnafu)
 }
 
@@ -996,6 +1107,7 @@ mod tests {
     use std::sync::Arc;
 
     use async_trait::async_trait;
+    use auth::UserProvider;
     use common_query::Output;
     use datafusion_expr::LogicalPlan;
     use query::parser::PromQuery;
@@ -1040,8 +1152,14 @@ mod tests {
             unimplemented!()
         }
 
-        async fn is_valid_schema(&self, _: &str, _: &str) -> Result<bool> {
-            Ok(true)
+        async fn is_valid_schema(&self, _: &str, schema: &str) -> Result<bool> {
+            if schema == "backend_error" {
+                return crate::error::InternalSnafu {
+                    err_msg: "Schema backend unavailable",
+                }
+                .fail();
+            }
+            Ok(schema != "missing")
         }
     }
 
@@ -1053,6 +1171,117 @@ mod tests {
             1,
             1024,
         )
+    }
+
+    struct HandshakeUserProvider {
+        inner: auth::tests::MockUserProvider,
+        fail_authorization: bool,
+    }
+
+    #[async_trait]
+    impl UserProvider for HandshakeUserProvider {
+        fn name(&self) -> &str {
+            "handshake_test"
+        }
+
+        async fn authenticate(
+            &self,
+            identity: Identity<'_>,
+            password: Password<'_>,
+        ) -> auth::error::Result<auth::UserInfoRef> {
+            self.inner.authenticate(identity, password).await
+        }
+
+        async fn authorize(
+            &self,
+            catalog: &str,
+            schema: &str,
+            user_info: &auth::UserInfoRef,
+        ) -> auth::error::Result<()> {
+            if self.fail_authorization {
+                auth::error::InternalStateSnafu {
+                    msg: "Authorization backend unavailable",
+                }
+                .fail()
+            } else {
+                self.inner.authorize(catalog, schema, user_info).await
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_handshake_database_selection() {
+        for (allowed, default_schema, database, fail_authorization, expected_schema) in [
+            ("allowed", "public", None, false, Some("")),
+            ("allowed", "public", Some("denied"), false, None),
+            ("allowed", "public", Some("allowed"), false, Some("allowed")),
+            ("missing", "public", Some("missing"), false, None),
+            ("public", "public", None, false, Some("public")),
+            ("missing", "missing", None, false, Some("")),
+            ("backend_error", "backend_error", None, false, None),
+            ("public", "public", None, true, None),
+        ] {
+            let mut shim = create_shim();
+            shim.session.set_schema(default_schema.to_string());
+            shim.user_provider = Some(Arc::new(HandshakeUserProvider {
+                inner: auth::tests::MockUserProvider {
+                    schema: allowed.to_string(),
+                    ..Default::default()
+                },
+                fail_authorization,
+            }));
+            let result =
+                <MysqlInstanceShim as AsyncMysqlShim<tokio::io::Sink>>::authenticate_with_database(
+                    &shim,
+                    MysqlAuthMethod::CLEAR_PASSWORD_PLUGIN,
+                    b"greptime",
+                    &[],
+                    b"greptime\0",
+                    database.map(str::as_bytes),
+                )
+                .await;
+            assert_eq!(expected_schema.is_some(), result, "{allowed}: {database:?}");
+            assert_eq!(
+                expected_schema.unwrap_or(default_schema),
+                shim.session.schema()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_reject_invalid_handshake_database() {
+        let shim = create_shim();
+        assert!(
+            !<MysqlInstanceShim as AsyncMysqlShim<tokio::io::Sink>>::authenticate_with_database(
+                &shim,
+                MysqlAuthMethod::NATIVE_PASSWORD_PLUGIN,
+                b"greptime",
+                &[],
+                &[],
+                Some(&[0xff]),
+            )
+            .await
+        );
+    }
+
+    #[test]
+    fn test_format_time_param() {
+        let cases: [(&[u8], &str); 4] = [
+            (&[], "'00:00:00'"),
+            (&[0, 0, 0, 0, 0, 0, 0, 1], "'00:00:01'"),
+            (
+                &[0, 1, 0, 0, 0, 2, 3, 4, 0x20, 0xa1, 0x07, 0],
+                "'26:03:04.500000'",
+            ),
+            (
+                &[1, 1, 0, 0, 0, 2, 3, 4, 0x01, 0, 0, 0],
+                "'-26:03:04.000001'",
+            ),
+        ];
+        for (bytes, expected) in cases {
+            assert_eq!(expected, format_time_param(bytes).unwrap(), "{bytes:?}");
+        }
+        assert!(format_time_param(&[0; 5]).is_err());
     }
 
     #[test]

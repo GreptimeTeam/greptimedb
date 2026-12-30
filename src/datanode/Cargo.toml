@@ -6,7 +6,7 @@ license.workspace = true
 
 [features]
 testing = []
-enterprise = ["mito2/enterprise", "common-grpc/enterprise"]
+enterprise = ["metric-engine/enterprise", "mito2/enterprise"]
 
 [lints]
 workspace = true
@@ -14,6 +14,7 @@ workspace = true
 [dependencies]
 api.workspace = true
 arrow-flight.workspace = true
+async-stream.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 catalog.workspace = true
@@ -61,10 +62,11 @@ partition.workspace = true
 prometheus.workspace = true
 prost.workspace = true
 query.workspace = true
-reqwest.workspace = true
+rand.workspace = true
+relational-engine.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-servers.workspace = true
+servers-api.workspace = true
 session.workspace = true
 snafu.workspace = true
 store-api.workspace = true

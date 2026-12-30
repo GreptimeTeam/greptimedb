@@ -129,20 +129,6 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display(
-        "Column {} expect type: {:?}, actual: {:?}",
-        column_name,
-        expect,
-        actual,
-    ))]
-    ColumnTypeMismatch {
-        column_name: String,
-        expect: ConcreteDataType,
-        actual: ConcreteDataType,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
     #[snafu(display("Invalid database name: {}", name))]
     InvalidDatabaseName {
         name: String,
@@ -224,13 +210,6 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Failed to serialize column default constraint"))]
-    SerializeColumnDefaultConstraint {
-        #[snafu(implicit)]
-        location: Location,
-        source: datatypes::error::Error,
-    },
-
     #[snafu(display("Failed to convert data type to gRPC data type defined in proto"))]
     ConvertToGrpcDataType {
         #[snafu(implicit)]
@@ -289,6 +268,14 @@ pub enum Error {
 
     #[snafu(display("Failed to set SKIPPING index option"))]
     SetSkippingIndexOption {
+        source: datatypes::error::Error,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[cfg(feature = "enterprise")]
+    #[snafu(display("Failed to set sketch index option"))]
+    SetSketchOption {
         source: datatypes::error::Error,
         #[snafu(implicit)]
         location: Location,
@@ -385,7 +372,6 @@ impl ErrorExt for Error {
             | InvalidDatabaseName { .. }
             | InvalidDatabaseOption { .. }
             | InvalidDatabaseOptionValue { .. }
-            | ColumnTypeMismatch { .. }
             | InvalidTableName { .. }
             | InvalidFlowName { .. }
             | InvalidFlowQuery { .. }
@@ -401,9 +387,7 @@ impl ErrorExt for Error {
             #[cfg(feature = "enterprise")]
             InvalidTriggerWebhookOption { .. } => StatusCode::InvalidArguments,
 
-            SerializeColumnDefaultConstraint { source, .. } | Datatypes { source, .. } => {
-                source.status_code()
-            }
+            Datatypes { source, .. } => source.status_code(),
 
             ConvertToGrpcDataType { source, .. } => source.status_code(),
             SqlCommon { source, .. } => source.status_code(),
@@ -412,6 +396,8 @@ impl ErrorExt for Error {
 
             PermissionDenied { .. } => StatusCode::PermissionDenied,
             SetFulltextOption { .. } | SetSkippingIndexOption { .. } => StatusCode::Unexpected,
+            #[cfg(feature = "enterprise")]
+            SetSketchOption { source, .. } => source.status_code(),
             SetCompressionOption { source, .. } => source.status_code(),
         }
     }

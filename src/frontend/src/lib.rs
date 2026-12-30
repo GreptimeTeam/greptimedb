@@ -20,7 +20,7 @@ pub mod frontend;
 pub mod heartbeat;
 pub mod instance;
 pub(crate) mod metrics;
-pub mod server;
+pub(crate) mod promql_query_cache;
 pub mod service_config;
 mod stream_wrapper;
 

@@ -654,12 +654,27 @@ mod tests {
     #[test]
     fn test_sparse_ranges_keep_their_original_encoding() {
         use mito_codec::row_converter::SparsePrimaryKeyCodec;
-        let mut metadata = (*metadata(&[Value::from(""), Value::Null])).clone();
-        metadata.primary_key_encoding = PrimaryKeyEncoding::Sparse;
-        let metadata = Arc::new(metadata);
+        let metadata = Arc::new(
+            crate::test_util::sst_util::sst_region_metadata_with_encoding(
+                PrimaryKeyEncoding::Sparse,
+            ),
+        );
         let mut bytes = Vec::new();
         SparsePrimaryKeyCodec::new(&metadata)
-            .encode_values(&[(0, Value::from("a"))], &mut bytes)
+            .encode_values(
+                &[
+                    (
+                        store_api::storage::consts::ReservedColumnId::table_id(),
+                        Value::UInt32(42),
+                    ),
+                    (
+                        store_api::storage::consts::ReservedColumnId::tsid(),
+                        Value::UInt64(7),
+                    ),
+                    (0, Value::from("a")),
+                ],
+                &mut bytes,
+            )
             .unwrap();
         let key = Bytes::from(bytes);
         let mapper = PrimaryKeyRangeMapper::new(metadata);
@@ -719,13 +734,14 @@ mod tests {
         let changed = VersionBuilder::from_version(Arc::new(changed))
             .apply_edit(
                 RegionEdit {
-                    files_to_add: vec![added_meta],
+                    files_to_add: vec![added_meta.into()],
                     files_to_remove: vec![],
                     timestamp_ms: None,
                     compaction_time_window: None,
                     flushed_entry_id: None,
                     flushed_sequence: None,
                     committed_sequence: None,
+                    ..Default::default()
                 },
                 new_noop_file_purger(),
             )
@@ -810,11 +826,14 @@ mod tests {
         let metadata = metadata(&[Value::from(""), Value::Int64(42)]);
         let raw = file_meta(&metadata, &[Value::from("a")]);
         let picked = PickerOutput {
+            cache_window_start: None,
             outputs: vec![CompactionOutput {
                 output_level: 1,
                 inputs: vec![FileHandle::new(raw.clone(), new_noop_file_purger())],
                 filter_deleted: false,
+                flushed_sequence: 0,
                 output_time_range: None,
+                unselected_ranges: None,
             }],
             ..Default::default()
         };

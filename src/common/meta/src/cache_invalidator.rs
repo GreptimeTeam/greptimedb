@@ -37,6 +37,9 @@ use crate::key::{
 #[async_trait::async_trait]
 pub trait KvCacheInvalidator: Send + Sync {
     async fn invalidate_key(&self, key: &[u8]);
+
+    /// Clears all locally cached keys. Invalidators without cache state may do nothing.
+    fn invalidate_all(&self) {}
 }
 
 pub type KvCacheInvalidatorRef = Arc<dyn KvCacheInvalidator>;
@@ -173,6 +176,10 @@ where
                     let key = NodeAddressKey::with_flownode(*node_id);
                     self.invalidate_key(&key.to_bytes()).await;
                 }
+                #[cfg(feature = "enterprise")]
+                CacheIdent::TriggerId(_) => {
+                    // Trigger keys are owned by enterprise cache invalidators.
+                }
                 CacheIdent::User(_) => {
                     // User cache invalidation is handled by external
                     // CacheInvalidator implementations.
@@ -183,9 +190,7 @@ where
     }
 
     fn invalidate_all(&self) -> Result<()> {
-        // KvCacheInvalidator only knows how to invalidate explicit metadata
-        // keys. There is no safe generic way to enumerate or clear the backend
-        // keyspace, so full invalidation is intentionally a no-op here.
+        KvCacheInvalidator::invalidate_all(self);
         Ok(())
     }
 }

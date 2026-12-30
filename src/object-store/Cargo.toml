@@ -8,7 +8,7 @@ license.workspace = true
 workspace = true
 
 [features]
-hdfs-object-store = ["dep:hdfs-native", "opendal/services-hdfs-native", "uuid"]
+hdfs-object-store = ["opendal/services-hdfs-native", "uuid"]
 mysql-object-store = ["opendal/services-mysql"]
 services-memory = ["opendal/services-memory"]
 testing = ["derive_builder", "uuid"]
@@ -22,9 +22,9 @@ common-macro.workspace = true
 common-runtime.workspace = true
 common-telemetry.workspace = true
 derive_builder = { workspace = true, optional = true }
-hdfs-native = { workspace = true, optional = true }
+http.workspace = true
 humantime-serde.workspace = true
-opendal = { version = "0.59.4", features = [
+opendal = { version = "0.60.0", features = [
     "layers-tracing",
     "layers-prometheus",
     "services-azblob",
@@ -34,12 +34,13 @@ opendal = { version = "0.59.4", features = [
     "services-oss",
     "services-s3",
 ] }
-opendal-http-transport-reqwest = "0.59.4"
+opendal-http-transport-reqwest = "0.60.0"
 prometheus.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 snafu.workspace = true
 tokio.workspace = true
+url.workspace = true
 uuid = { workspace = true, optional = true }
 
 [dev-dependencies]
