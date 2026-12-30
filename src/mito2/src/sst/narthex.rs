@@ -728,6 +728,7 @@ async fn write_samples_inner(
         cancellation,
         #[cfg(feature = "enterprise")]
         remote_write,
+        flush_indexes: _,
     } = options.context;
     if options.op_type == OperationType::Compact {
         source = crate::series_index::samples::writer::coalesce_compaction_batches(source);
@@ -1975,6 +1976,7 @@ mod sidecar_tests {
                         events: Arc::clone(&events),
                     })),
                     cancellation: None,
+                    flush_indexes: Default::default(),
                     #[cfg(feature = "enterprise")]
                     remote_write: None,
                 },

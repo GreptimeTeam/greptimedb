@@ -32,6 +32,7 @@ pub mod sketch_reader;
 mod sparse_test;
 mod statistics;
 pub(crate) mod store;
+pub(crate) mod stream;
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -875,6 +876,7 @@ pub type ResultMpscSender = Sender<Result<IndexBuildOutcome>>;
 
 #[derive(Clone)]
 pub struct IndexBuildTask {
+    pub(crate) flush_indexes: crate::sst::index::stream::FlushIndexes,
     /// The logical region whose manifest and in-memory version this task updates.
     pub region_id: RegionId,
     /// The SST file handle to build index for.
@@ -1233,10 +1235,31 @@ impl IndexBuildTask {
             reader = Some(sst_reader);
         }
 
-        let mut indexer = self
-            .indexer_builder
-            .build_selected(region_file_id, new_index_version, None, &skipped)
+        // Take ownership before rebuilding: a discarded stream must finish
+        // cleaning up its intermediate files before we reuse this file id.
+        let mut streamed = self
+            .flush_indexes
+            .take(
+                region_file_id,
+                &self.target_region_metadata,
+                &self.index_options,
+                new_index_version,
+            )
             .await;
+        if !skipped.is_empty()
+            && let Some(mut indexer) = streamed.take()
+        {
+            indexer.abort().await;
+        }
+        let from_flush = streamed.is_some();
+        let mut indexer = match streamed {
+            Some(indexer) => indexer,
+            None => {
+                self.indexer_builder
+                    .build_selected(region_file_id, new_index_version, None, &skipped)
+                    .await
+            }
+        };
         self.check_rebuild_indexer_or_abort(&mut indexer).await?;
         let json_path_index_skips = skipped
             .into_iter()
@@ -1272,7 +1295,7 @@ impl IndexBuildTask {
             )));
         }
 
-        if indexer.requires_row_scan() {
+        if !from_flush && indexer.requires_row_scan() {
             let opened = match reader {
                 Some(reader) => Ok(Some(reader)),
                 None => reader_builder.build().await,
@@ -1566,6 +1589,7 @@ impl IndexBuildTask {
         // limits this to one active and one pending task, so repeated changes
         // cannot storm.
         self.notify_worker(BackgroundNotify::IndexBuildRetry(BuildIndexRequest {
+            flush_indexes: Default::default(),
             region_id: self.region_id,
             build_type: self.reason.clone(),
             file_metas: vec![self.source.file_meta.clone().into()],
@@ -3800,6 +3824,7 @@ mod tests {
 
         // Create mock task.
         let task = IndexBuildTask {
+            flush_indexes: Default::default(),
             region_id,
             file,
             target_region_metadata: version_control.current().version.metadata.clone(),
@@ -3889,6 +3914,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(4);
         let (result_tx, _result_rx) = mpsc::channel::<Result<IndexBuildOutcome>>(4);
         let task = IndexBuildTask {
+            flush_indexes: Default::default(),
             region_id,
             file,
             target_region_metadata: version_control.current().version.metadata.clone(),
@@ -4004,6 +4030,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(4);
         let (result_tx, _result_rx) = mpsc::channel::<Result<IndexBuildOutcome>>(4);
         let task = IndexBuildTask {
+            flush_indexes: Default::default(),
             region_id,
             file,
             target_region_metadata: version_control.current().version.metadata.clone(),
@@ -4115,6 +4142,7 @@ mod tests {
         let builder = mock_indexer_builder(metadata.clone(), &env);
         let (tx, _rx) = mpsc::channel(4);
         let mut task = IndexBuildTask {
+            flush_indexes: Default::default(),
             region_id: metadata.region_id,
             file: original.clone(),
             target_region_metadata: metadata.clone(),
@@ -4187,6 +4215,7 @@ mod tests {
         .await;
         let (tx, _rx) = mpsc::channel(4);
         let mut task = IndexBuildTask {
+            flush_indexes: Default::default(),
             region_id: metadata.region_id,
             file: FileHandle::new(original.clone(), purger.clone()),
             target_region_metadata: metadata.clone(),
@@ -4259,6 +4288,7 @@ mod tests {
                 .unwrap();
             let (tx, _rx) = mpsc::channel(4);
             let mut task = IndexBuildTask {
+                flush_indexes: Default::default(),
                 region_id: metadata.region_id,
                 file: FileHandle::new(file_meta.clone(), file_purger.clone()),
                 target_region_metadata: metadata.clone(),
@@ -4630,6 +4660,7 @@ mod tests {
         }
         let (tx, rx) = mpsc::channel(4);
         let task = IndexBuildTask {
+            flush_indexes: Default::default(),
             region_id: metadata.region_id,
             file: FileHandle::new(file.clone(), purger.clone()),
             source: IndexBuildSource::new(file, metadata.schema_version),
@@ -4902,6 +4933,7 @@ mod tests {
             ));
             let (tx, _rx) = mpsc::channel(4);
             let mut task = IndexBuildTask {
+                flush_indexes: Default::default(),
                 region_id: metadata.region_id,
                 file: FileHandle::new(file.clone(), purger.clone()),
                 source: IndexBuildSource::new(file, metadata.schema_version),
@@ -5210,6 +5242,7 @@ mod tests {
             }
             let (tx, _rx) = mpsc::channel(4);
             let mut task = IndexBuildTask {
+                flush_indexes: Default::default(),
                 region_id,
                 file: FileHandle::new(initial.clone(), file_purger.clone()),
                 target_region_metadata: metadata.clone(),
@@ -5513,6 +5546,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(4);
         let (result_tx, mut result_rx) = mpsc::channel::<Result<IndexBuildOutcome>>(4);
         let task = IndexBuildTask {
+            flush_indexes: Default::default(),
             region_id,
             file,
             target_region_metadata: version_control.current().version.metadata.clone(),
@@ -5686,6 +5720,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(4);
         let (result_tx, _result_rx) = mpsc::channel::<Result<IndexBuildOutcome>>(4);
         let task = IndexBuildTask {
+            flush_indexes: Default::default(),
             region_id,
             file,
             target_region_metadata: version_control.current().version.metadata.clone(),
@@ -5756,6 +5791,7 @@ mod tests {
         let file = FileHandle::new(file_meta.clone(), file_purger.clone());
 
         let task = IndexBuildTask {
+            flush_indexes: Default::default(),
             region_id,
             file,
             target_region_metadata: metadata,

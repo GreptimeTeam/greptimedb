@@ -885,6 +885,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             return false;
         }
         let request = BuildIndexRequest {
+            flush_indexes: Default::default(),
             region_id: region.region_id,
             build_type: IndexBuildType::Flush,
             file_metas: Vec::new(),

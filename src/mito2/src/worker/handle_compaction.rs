@@ -111,6 +111,7 @@ impl<S> RegionWorkerLoop<S> {
                         {
                             self.handle_rebuild_index(
                                 BuildIndexRequest {
+                                    flush_indexes: Default::default(),
                                     region_id,
                                     build_type: IndexBuildType::Compact,
                                     file_metas: files_to_index,
@@ -282,6 +283,7 @@ impl<S> RegionWorkerLoop<S> {
         {
             self.handle_rebuild_index(
                 BuildIndexRequest {
+                    flush_indexes: Default::default(),
                     region_id,
                     build_type: IndexBuildType::Compact,
                     file_metas: index_build_file_metas,

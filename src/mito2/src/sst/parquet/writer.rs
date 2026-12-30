@@ -61,6 +61,7 @@ use crate::error::{
 use crate::read::FlatSource;
 use crate::region::options::MergeMode;
 use crate::sst::file::{NarthexFileKind, RegionFileId};
+use crate::sst::index::stream::{FlushIndexes, IndexStream};
 use crate::sst::index::{Indexer, IndexerBuilder};
 use crate::sst::parquet::flat_format::{
     FlatWriteFormat, primary_key_column_index, time_index_column_index,
@@ -234,6 +235,10 @@ pub struct ParquetWriter<'a, F: WriterFactory, I: IndexerBuilder, P: FilePathPro
     indexer_builder: I,
     /// Current active indexer.
     current_indexer: Option<Indexer>,
+    /// Streams a normal flush's batches to background index builds.
+    flush_indexes: FlushIndexes,
+    /// Stream of the current file's background index build, when one is active.
+    current_index_stream: Option<IndexStream>,
     bytes_written: Arc<AtomicUsize>,
     /// Cleaner to remove temp files on failure.
     file_cleaner: Option<TempFileCleaner>,
@@ -276,6 +281,8 @@ pub(crate) struct SstWriteContext {
     pub(crate) guard: Option<Arc<dyn SstWriteGuard>>,
     /// Signals cancellation; the writer still drains encoders and aborts unfinished output.
     pub(crate) cancellation: Option<CancellationToken>,
+    /// Streams a normal flush's batches to background index builds; disabled by default.
+    pub(crate) flush_indexes: FlushIndexes,
     /// Authorization of a remote-cache bypass for outputs of this write.
     #[cfg(feature = "enterprise")]
     pub(crate) remote_write: Option<Arc<RemoteWriteContext>>,
@@ -453,6 +460,8 @@ where
             indexer_builder,
             // Build lazily with the actual row-group size, after the write guard.
             current_indexer: None,
+            flush_indexes: FlushIndexes::default(),
+            current_index_stream: None,
             bytes_written: Arc::new(AtomicUsize::new(0)),
             file_cleaner: None,
             metrics,
@@ -469,6 +478,11 @@ where
 
     pub(crate) fn with_cancellation(mut self, cancellation: Option<CancellationToken>) -> Self {
         self.cancellation = cancellation;
+        self
+    }
+
+    pub(crate) fn with_flush_indexes(mut self, flush_indexes: FlushIndexes) -> Self {
+        self.flush_indexes = flush_indexes;
         self
     }
 
@@ -522,9 +536,11 @@ where
                 stats.num_rows
             );
 
-            // Finish indexer and writer.
-            // safety: writer and index can only be both present or not.
-            let index_output = self.current_indexer.as_mut().unwrap().finish().await;
+            // Streamed indexes finish only after the SST is committed.
+            let index_output = match self.current_indexer.as_mut() {
+                Some(indexer) => indexer.finish().await,
+                None => Default::default(),
+            };
             self.check_cancelled()?;
             self.writer
                 .as_mut()
@@ -596,6 +612,11 @@ where
                 num_series,
                 format: Default::default(),
             });
+            // The file is complete, so hand its streamed batches to the background
+            // index build. Errors above leave the stream unsealed; dropping cancels it.
+            if let Some(stream) = self.current_index_stream.take() {
+                stream.seal();
+            }
             self.indexer_builder.on_rollover();
             self.current_file = FileId::random();
             self.bytes_written.store(0, Ordering::Relaxed)
@@ -771,7 +792,14 @@ where
                 self.large_value_columns = large_value_fields(&self.metadata, &arrow_batch);
             }
             self.maybe_init_writer(arrow_batch.schema_ref(), opts)
-                .await?
+                .await?;
+            // Start indexing before encoding even for a single-batch SST.
+            if let Some(stream) = &mut self.current_index_stream {
+                stream.push(batch);
+            }
+            self.writer
+                .as_mut()
+                .unwrap()
                 .write(&arrow_batch)
                 .await
                 .map_err(map_write_error)?;
@@ -782,15 +810,11 @@ where
 
             self.check_cancelled()?;
             stats.update_flat(batch)?;
-            let start = Instant::now();
-            // The indexer exists once the first batch has been written. Outputs
-            // with extensions build all indexes together, including in async mode.
-            self.current_indexer
-                .as_mut()
-                .unwrap()
-                .update_flat(batch)
-                .await;
-            self.metrics.update_index += start.elapsed();
+            if let Some(indexer) = &mut self.current_indexer {
+                let start = Instant::now();
+                indexer.update_flat(batch).await;
+                self.metrics.update_index += start.elapsed();
+            }
             Ok(())
         }
         .await;
@@ -828,6 +852,8 @@ where
     }
 
     async fn abort_current_indexer(&mut self) {
+        // Dropping an unsealed stream cancels its background index build.
+        self.current_index_stream.take();
         if let Some(mut indexer) = self.current_indexer.take() {
             indexer.abort().await;
         }
@@ -929,12 +955,24 @@ where
             if matches!(self.index_config.build_mode, IndexBuildMode::Async)
                 && !indexer.has_extension_creators()
             {
-                indexer.abort_builtin_creators().await;
+                match self.flush_indexes.start(&mut indexer) {
+                    Some(stream) => {
+                        self.current_indexer = None;
+                        self.current_index_stream = Some(stream);
+                    }
+                    None => {
+                        // No flush owns this write, so build the index from the
+                        // SST file in the background as before.
+                        indexer.abort_builtin_creators().await;
+                        self.current_indexer = Some(indexer);
+                    }
+                }
+            } else {
+                // Extensions share one Puffin with built-in indexes. When an extension
+                // is active, finish all creators here instead of replacing its output
+                // with a built-in-only Puffin in the background.
+                self.current_indexer = Some(indexer);
             }
-            // Extensions share one Puffin with built-in indexes. When an extension
-            // is active, finish all creators here instead of replacing its output
-            // with a built-in-only Puffin in the background.
-            self.current_indexer = Some(indexer);
 
             // safety: self.writer is assigned above
             Ok(self.writer.as_mut().unwrap())

@@ -84,6 +84,7 @@ use crate::sst::file::{
 use crate::sst::index::build::IndexBuildInputs;
 use crate::sst::index::handler::IndexKindProviderRef;
 use crate::sst::index::registry::IndexRegistry;
+use crate::sst::index::stream::FlushIndexes;
 use crate::sst::narthex::NarthexSeriesCacheOptions;
 use crate::sst::parquet::metadata::{extract_primary_key_range, has_deduped_sst_marker};
 use crate::sst::parquet::writer::SstWriteContext;
@@ -337,6 +338,8 @@ pub(crate) struct MemtableSstWriter {
     index_provider: Option<IndexKindProviderRef>,
     /// Index options for the region.
     index_options: IndexOptions,
+    /// Streams a normal flush's batches to background index builds.
+    flush_indexes: FlushIndexes,
     /// Semaphore to control concurrent SST writes.
     write_semaphore: Arc<Semaphore>,
     /// Partition expression of the region.
@@ -495,6 +498,23 @@ impl RegionFlushTask {
             self.sst_writer.access_layer.clone(),
             Some(self.sst_writer.cache_manager.clone()),
         );
+        // Only a normal Parquet flush streams its batches to background index
+        // builds. Tail replays, Narthex writes and sync mode keep their path.
+        self.sst_writer.flush_indexes =
+            if matches!(self.sst_writer.kind, MemtableWriteKind::Flush(_))
+                && self.sst_writer.engine_config.index.build_mode == IndexBuildMode::Async
+                && version_data.version.options.sst_format != Some(FormatType::Narthex)
+            {
+                FlushIndexes::new(
+                    version_data.version.metadata.clone(),
+                    self.sst_writer.index_options.clone(),
+                    self.sst_writer.cache_manager.flush_index_slots(
+                        self.sst_writer.engine_config.max_background_index_builds,
+                    ),
+                )
+            } else {
+                FlushIndexes::default()
+            };
         self.listener.on_flush_begin(self.region_id).await;
         let flush_result = if state.is_cancelled() {
             FlushCancelledSnafu.fail()
@@ -514,6 +534,7 @@ impl RegionFlushTask {
                     .collect();
                 let flush_finished = FlushFinished {
                     origin: self.manifest_ctx.clone(),
+                    flush_indexes: std::mem::take(&mut self.sst_writer.flush_indexes),
                     region_id: self.region_id,
                     flush_reason: self.reason,
                     // The last entry has been flushed.
@@ -530,6 +551,9 @@ impl RegionFlushTask {
                 }
             }
             Err(e) => {
+                // No index build consumes these streams; dropping them cancels
+                // any background build started by this flush.
+                self.sst_writer.flush_indexes = FlushIndexes::default();
                 let err = Arc::new(e);
                 let failed = FlushFailed {
                     origin: self.manifest_ctx.clone(),
@@ -748,6 +772,7 @@ impl MemtableSstWriter {
             hook: region.manifest_ctx.hook(),
             index_provider: None,
             index_options: region.version().options.index_options.clone(),
+            flush_indexes: FlushIndexes::default(),
             write_semaphore,
             partition_expr: region.metadata().partition_expr.clone(),
             series_cache: None,
@@ -1205,6 +1230,11 @@ impl MemtableSstWriter {
                 sample_indexes.cloned(),
             );
             let narthex = write_request.sst_write_format == crate::sst::FormatType::Narthex;
+            let flush_indexes = if narthex {
+                FlushIndexes::default()
+            } else {
+                self.flush_indexes.clone()
+            };
             // Flush sources are this region's own memtable rows, so their `__sequence`
             // values are the numbers its allocator assigned. The writer keeps them only
             // when it does not stamp a uniform sequence.
@@ -1237,6 +1267,7 @@ impl MemtableSstWriter {
                 // before it is created.
                 let context = SstWriteContext {
                     guard: Some(Arc::new(uncommitted.clone())),
+                    flush_indexes,
                     #[cfg(feature = "enterprise")]
                     remote_write: if narthex {
                         narthex_remote_write
@@ -2551,6 +2582,7 @@ mod tests {
             hook: None,
             index_provider: None,
             index_options: IndexOptions::default(),
+            flush_indexes: FlushIndexes::default(),
             write_semaphore: Arc::new(Semaphore::new(2)),
             partition_expr: None,
             series_cache: None,
@@ -2785,6 +2817,7 @@ mod tests {
             region_id: builder.region_id(),
             notify: BackgroundNotify::FlushFinished(FlushFinished {
                 origin: task.manifest_ctx.clone(),
+                flush_indexes: Default::default(),
                 region_id: builder.region_id(),
                 flush_reason: FlushReason::Manual,
                 flushed_entry_id: 0,

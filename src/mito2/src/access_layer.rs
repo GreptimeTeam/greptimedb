@@ -486,6 +486,7 @@ impl AccessLayer {
         let override_sequence = request.sequence_override();
         let guard = context.guard.clone();
         let cancellation = context.cancellation.clone();
+        let flush_indexes = context.flush_indexes.clone();
         let op_type = request.op_type;
         let region_id = request.metadata.region_id;
         let region_metadata = request.metadata.clone();
@@ -541,7 +542,8 @@ impl AccessLayer {
             .with_file_cleaner(cleaner)
             .with_write_concurrency(crate::sst::DEFAULT_WRITE_CONCURRENCY)
             .with_write_guard(guard)
-            .with_cancellation(cancellation);
+            .with_cancellation(cancellation)
+            .with_flush_indexes(flush_indexes);
             #[cfg(feature = "enterprise")]
             let writer = writer.with_remote_write(remote_write);
             let mut writer = writer;
@@ -1430,6 +1432,7 @@ mod tests {
                 SstWriteContext {
                     guard: Some(Arc::new(uncommitted.clone())),
                     cancellation: Some(cancellation),
+                    flush_indexes: Default::default(),
                     #[cfg(feature = "enterprise")]
                     remote_write: None,
                 },

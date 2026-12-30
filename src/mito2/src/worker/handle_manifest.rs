@@ -102,6 +102,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         if self.config.index.build_mode == IndexBuildMode::Async && change_result.need_index {
             self.handle_rebuild_index(
                 BuildIndexRequest {
+                    flush_indexes: Default::default(),
                     region_id: region.region_id,
                     build_type: IndexBuildType::SchemaChange,
                     file_metas: Vec::new(),

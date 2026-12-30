@@ -155,11 +155,11 @@ impl FulltextIndexer {
                         config,
                         options.granularity as _,
                         options.false_positive_rate(),
-                        temp_file_provider,
+                        temp_file_provider.clone(),
                         global_memory_usage.clone(),
                         Some(mem_limit),
                     );
-                    AltFulltextCreator::Bloom(creator)
+                    AltFulltextCreator::Bloom(creator, temp_file_provider)
                 }
             };
 
@@ -338,7 +338,7 @@ impl FulltextIndexer {
     pub fn bloom_indexed_targets(&self) -> impl Iterator<Item = &IndexTarget> {
         self.creators
             .values()
-            .filter(|c| matches!(c.inner, AltFulltextCreator::Bloom(_)))
+            .filter(|c| matches!(c.inner, AltFulltextCreator::Bloom(..)))
             .map(|c| &c.target)
     }
 }
@@ -558,7 +558,7 @@ enum AltFulltextCreator {
     Native(Option<NativeIndexBuilder>, Config, bool),
     /// The target's data did not fit the native index; the file has no index for it.
     Skipped,
-    Bloom(BloomFilterFulltextIndexCreator),
+    Bloom(BloomFilterFulltextIndexCreator, Arc<TempFileProvider>),
 }
 
 impl AltFulltextCreator {
@@ -583,7 +583,7 @@ impl AltFulltextCreator {
                 }
             }
             Self::Skipped => Ok(()),
-            Self::Bloom(creator) => creator.push_text(text).await.context(FulltextPushTextSnafu),
+            Self::Bloom(creator, _) => creator.push_text(text).await.context(FulltextPushTextSnafu),
         }
     }
 
@@ -591,7 +591,7 @@ impl AltFulltextCreator {
         match self {
             Self::Native(builder, _, _) => builder.as_ref().map_or(0, |b| b.memory_usage()),
             Self::Skipped => 0,
-            Self::Bloom(creator) => creator.memory_usage(),
+            Self::Bloom(creator, _) => creator.memory_usage(),
         }
     }
 
@@ -636,7 +636,7 @@ impl AltFulltextCreator {
                 written
             }
             Self::Skipped => Ok(0),
-            Self::Bloom(creator) => {
+            Self::Bloom(creator, _) => {
                 let blob_key = format!("{INDEX_BLOB_TYPE_BLOOM}-{target_key}");
                 creator
                     .finish(puffin_writer, &blob_key, put_options)
@@ -656,9 +656,12 @@ impl AltFulltextCreator {
                 }
             }
             Self::Skipped => {}
-            Self::Bloom(creator) => {
+            Self::Bloom(creator, provider) => {
                 if let Err(err) = creator.abort().await {
                     warn!(err; "Failed to abort the fulltext index creator in the Bloom Filter flavor, target: {:?}", target);
+                }
+                if let Err(err) = provider.cleanup().await {
+                    warn!(err; "Failed to remove fulltext Bloom intermediate files for {:?}", target);
                 }
             }
         }
@@ -1307,19 +1310,23 @@ mod tests {
             }
         }
         let mut directories = vec![dir.path().join("__intm")];
-        let mut spilled = false;
+        let mut spilled = Vec::new();
         while let Some(directory) = directories.pop() {
             for entry in std::fs::read_dir(directory).unwrap() {
                 let entry = entry.unwrap();
                 if entry.file_type().unwrap().is_dir() {
                     directories.push(entry.path());
                 } else {
-                    spilled = true;
+                    spilled.push(entry.path());
                 }
             }
         }
-        assert!(spilled, "combined memory usage must trigger spilling");
+        assert!(
+            !spilled.is_empty(),
+            "combined memory usage must trigger spilling"
+        );
         indexer.abort().await.unwrap();
+        assert!(spilled.iter().all(|path| !path.exists()));
     }
 
     #[tokio::test]

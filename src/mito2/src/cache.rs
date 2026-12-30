@@ -1284,6 +1284,7 @@ impl CacheStrategy {
 /// All caches are disabled by default.
 #[derive(Default)]
 pub struct CacheManager {
+    flush_index_slots: OnceLock<Arc<tokio::sync::Semaphore>>,
     /// Cache for compact, authoritative SST metadata.
     sst_meta_cache: Option<SstMetaCache>,
     /// Unregisters compact metadata bytes when this manager is dropped.
@@ -1352,6 +1353,13 @@ fn narthex_load_workers(value: Option<&str>) -> NonZeroUsize {
 }
 
 impl CacheManager {
+    /// Bound active and pending streaming index builds across regions.
+    pub(crate) fn flush_index_slots(&self, max: usize) -> Arc<tokio::sync::Semaphore> {
+        self.flush_index_slots
+            .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(max)))
+            .clone()
+    }
+
     fn narthex_load_pool(&self) -> &common_cache::LoadPool {
         self.narthex_load_pool.get_or_init(|| {
             let value = std::env::var(NARTHEX_LOAD_WORKERS_ENV).ok();
@@ -2089,6 +2097,7 @@ impl CacheManagerBuilder {
             decoded_meta_usage,
             _decoded_meta_usage_registrations: decoded_meta_usage_registrations,
             narthex_load_pool: OnceLock::new(),
+            flush_index_slots: OnceLock::new(),
             columnar_load_metrics,
             vector_cache,
             page_cache,

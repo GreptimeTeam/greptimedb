@@ -1523,6 +1523,7 @@ impl BackgroundNotify {
 #[derive(Debug)]
 pub(crate) struct FlushFinished {
     pub(crate) origin: crate::region::ManifestContextRef,
+    pub(crate) flush_indexes: crate::sst::index::stream::FlushIndexes,
     /// Region id.
     pub(crate) region_id: RegionId,
     /// Reason to flush.
@@ -1839,6 +1840,7 @@ pub(crate) struct RegionEditResult {
 
 #[derive(Debug)]
 pub(crate) struct BuildIndexRequest {
+    pub(crate) flush_indexes: crate::sst::index::stream::FlushIndexes,
     pub(crate) region_id: RegionId,
     pub(crate) build_type: IndexBuildType,
     /// files need to build index, empty means all.
