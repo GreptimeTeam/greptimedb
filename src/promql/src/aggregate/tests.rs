@@ -3795,7 +3795,10 @@ fn merged_histogram_partials(
     };
     let rows = partials
         .iter()
-        .flat_map(|partial| partial.groups.iter().cloned())
+        .flat_map(|partial| {
+            assert_eq!(partial.op, op);
+            partial.groups.iter().cloned()
+        })
         .map(|group| state_row(schema, kind, group))
         .collect::<Vec<_>>();
     merge_histogram_rows(schema, op, &rows)
