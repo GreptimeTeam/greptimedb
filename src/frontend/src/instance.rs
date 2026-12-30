@@ -171,6 +171,63 @@ pub struct Instance {
     promql_rollup_cache: Option<Arc<PromqlRollupCache>>,
 }
 
+const _: fn(&Instance) = |this| {
+    fn assert_send_sync<T: Send + Sync>(_: &T) {}
+    let Instance {
+        server_memory_limiter,
+        frontend_peer_addr,
+        catalog_manager,
+        pipeline_operator,
+        statement_executor,
+        query_engine,
+        plugins,
+        inserter,
+        logical_batcher,
+        deleter,
+        table_metadata_manager,
+        event_recorder,
+        slow_query_recorder,
+        process_manager,
+        slow_query_options,
+        influxdb_default_merge_mode,
+        trace_ingest_chunk_size,
+        trace_aux_cache,
+        trace_aux_limiter,
+        otlp_resource_info,
+        otlp_store_exemplars,
+        suspend,
+        promql_rollup_cache,
+    } = this;
+    assert_send_sync(server_memory_limiter);
+    assert_send_sync(frontend_peer_addr);
+    assert_send_sync(catalog_manager);
+    assert_send_sync(pipeline_operator);
+    assert_send_sync(statement_executor);
+    assert_send_sync(query_engine);
+    assert_send_sync(plugins);
+    assert_send_sync(inserter);
+    assert_send_sync(logical_batcher);
+    assert_send_sync(deleter);
+    assert_send_sync(table_metadata_manager);
+    assert_send_sync(event_recorder);
+    assert_send_sync(slow_query_recorder);
+    assert_send_sync(process_manager);
+    assert_send_sync(slow_query_options);
+    assert_send_sync(influxdb_default_merge_mode);
+    assert_send_sync(trace_ingest_chunk_size);
+    assert_send_sync(trace_aux_cache);
+    assert_send_sync(trace_aux_limiter);
+    assert_send_sync(otlp_resource_info);
+    assert_send_sync(otlp_store_exemplars);
+    assert_send_sync(suspend);
+    assert_send_sync(promql_rollup_cache);
+};
+
+// SAFETY: Every field of `Instance` is verified `Send + Sync` by the exhaustive
+// destructuring above.
+unsafe impl Send for Instance {}
+unsafe impl Sync for Instance {}
+
 impl Instance {
     /// Returns the memory pool shared by protocol admission and table-batch conversion.
     pub fn server_memory_limiter(&self) -> &ServerMemoryLimiter {

@@ -891,6 +891,21 @@ pub(crate) struct WorkerRequestWithTime {
     pub(crate) created_at: Instant,
 }
 
+const _: fn(&WorkerRequestWithTime) = |this| {
+    fn assert_send<T: Send>(_: &T) {}
+    let WorkerRequestWithTime {
+        request,
+        created_at,
+    } = this;
+    assert_send(request);
+    assert_send(created_at);
+};
+
+// SAFETY: The exhaustive destructuring above verifies at compile time that every field of
+// `WorkerRequestWithTime` is `Send`. Explicit `Send` prevents rustc from re-traversing
+// every `WorkerRequest` variant on each `mpsc::Sender<WorkerRequestWithTime>` auto-trait check.
+unsafe impl Send for WorkerRequestWithTime {}
+
 impl WorkerRequestWithTime {
     pub(crate) fn new(request: WorkerRequest) -> Self {
         Self {
