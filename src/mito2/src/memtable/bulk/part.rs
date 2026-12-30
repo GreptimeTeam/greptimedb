@@ -554,9 +554,30 @@ impl UnorderedPart {
         tracker: &Arc<AllocTracker>,
     ) -> Result<()> {
         debug_assert!(self.should_coalesce());
-        let pending = &self.parts[self.num_coalesced..];
+        self.coalesce_from(self.num_coalesced, metadata, tracker)
+    }
+
+    /// Merges all parts into one sorted part, which later reads share.
+    pub(super) fn coalesce_all(
+        &mut self,
+        metadata: &RegionMetadataRef,
+        tracker: &Arc<AllocTracker>,
+    ) -> Result<()> {
+        if self.parts.len() < 2 {
+            return Ok(());
+        }
+        self.coalesce_from(0, metadata, tracker)
+    }
+
+    /// Replaces the parts from `start` on with one sorted part. There must be such parts.
+    fn coalesce_from(
+        &mut self,
+        start: usize,
+        metadata: &RegionMetadataRef,
+        tracker: &Arc<AllocTracker>,
+    ) -> Result<()> {
+        let pending = &self.parts[start..];
         let batch = concat_and_sort_parts(pending, metadata)?;
-        // Safety: should_coalesce requires at least 64 pending parts.
         let part = BulkPart {
             batch,
             max_timestamp: pending.iter().map(|x| x.part.max_timestamp).max().unwrap(),
@@ -571,9 +592,9 @@ impl UnorderedPart {
             self.usage.remove(&input.memory);
         }
         self.usage.add(&tracked.memory);
-        self.parts.truncate(self.num_coalesced);
+        self.parts.truncate(start);
         self.parts.push(tracked);
-        self.num_coalesced += 1;
+        self.num_coalesced = start + 1;
         Ok(())
     }
 

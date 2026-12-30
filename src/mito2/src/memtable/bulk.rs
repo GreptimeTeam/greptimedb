@@ -631,6 +631,24 @@ impl Memtable for BulkMemtable {
             options.batch_size,
         )?);
 
+        // Sorts the buffered writes once and keeps the result, so queries between two writes share
+        // it. A write that lands before the read lock below makes this query sort its own copy.
+        // Merging JSON2 parts can move paths to the remainder for good, so reads must not do it.
+        if !keys_only
+            && self.parts.read().unwrap().unordered_part.num_parts() > 1
+            && !self
+                .metadata
+                .column_metadatas
+                .iter()
+                .any(|column| column.column_schema.data_type.is_json2())
+        {
+            self.parts
+                .write()
+                .unwrap()
+                .unordered_part
+                .coalesce_all(&self.metadata, &self.alloc_tracker)?;
+        }
+
         // Adds ranges for regular parts and encoded parts
         {
             let bulk_parts = self.parts.read().unwrap();
@@ -2026,7 +2044,9 @@ mod tests {
         Array, ArrayRef, AsArray, LargeStringArray, StructArray, UInt32Array, new_null_array,
     };
     use datatypes::arrow::compute::{cast, take_record_batch};
-    use datatypes::arrow::datatypes::{DataType as ArrowDataType, Field, Schema, UInt64Type};
+    use datatypes::arrow::datatypes::{
+        DataType as ArrowDataType, Field, Schema, TimestampMillisecondType, UInt64Type,
+    };
     use datatypes::data_type::ConcreteDataType;
     use datatypes::extension::json::{
         JSON2_REMAINDER_FIELD_NAME, Json2ExtensionType, Json2PhysicalLayout, JsonMetadata,
@@ -2527,6 +2547,8 @@ mod tests {
 
         let predicate = PredicateGroup::new(&metadata, &[])?;
         let ranges = memtable.ranges(None, RangesOptions::default().with_predicate(predicate))?;
+        // Reads leave the buffered layouts alone.
+        assert_eq!(2, memtable.parts.read().unwrap().unordered_part.num_parts());
         let range = ranges.ranges.values().next().unwrap();
         let batch = range.build_record_batch_iter(None, None)?.next().unwrap()?;
         let schema = batch.schema();
@@ -4298,6 +4320,75 @@ mod tests {
             assert!(batch.num_rows() > 0);
         }
         assert_eq!(3, total_rows);
+    }
+
+    #[test]
+    fn test_reads_share_one_sorted_copy_of_unordered_parts() {
+        let manager = Arc::new(WriteBufferManagerImpl::new(1 << 30));
+        let memtable = BulkMemtable::new(
+            1007,
+            BulkMemtableConfig::default(),
+            metadata_for_test(),
+            Some(manager.clone() as WriteBufferManagerRef),
+            None,
+            false,
+            MergeMode::LastRow,
+        );
+        let write = |key: &str, ts: i64, sequence: u64| {
+            let part = create_bulk_part_with_converter(key, 1, vec![ts], vec![Some(1.0)], sequence)
+                .unwrap();
+            memtable.write_bulk(part).unwrap();
+        };
+        let read = || memtable.ranges(None, RangesOptions::default()).unwrap();
+        let timestamps = |ranges: &MemtableRanges| {
+            assert_eq!(1, ranges.ranges.len());
+            ranges.ranges[&0]
+                .build_record_batch_iter(None, None)
+                .unwrap()
+                .flat_map(|batch| {
+                    let batch = batch.unwrap();
+                    let ts = batch.column(batch.num_columns() - 4);
+                    ts.as_primitive::<TimestampMillisecondType>()
+                        .values()
+                        .to_vec()
+                })
+                .collect::<Vec<_>>()
+        };
+        let buffered = || {
+            let parts = memtable.parts.read().unwrap();
+            let batches = parts.unordered_part.parts().iter();
+            batches
+                .map(|tracked| tracked.part.batch.column(0).clone())
+                .collect::<Vec<_>>()
+        };
+
+        write("c", 1000, 1);
+        write("a", 3000, 2);
+        let first = read();
+        let sorted = buffered();
+        assert_eq!(1, sorted.len());
+        read();
+        assert!(Arc::ptr_eq(&sorted[0], &buffered()[0]));
+
+        // A later write is visible to new reads only.
+        write("b", 2000, 3);
+        assert_eq!(vec![3000, 2000, 1000], timestamps(&read()));
+        assert_eq!(vec![3000, 1000], timestamps(&first));
+
+        // The replaced copy stays charged until its last reader finishes.
+        let held = memtable.stats().estimated_bytes;
+        assert!(manager.memory_usage() > held);
+        drop(first);
+        assert_eq!(held, manager.memory_usage());
+        assert_eq!(held, manager.mutable_usage());
+
+        // Repeated merges keep the count of pending parts valid for the next write.
+        for i in 4..8 {
+            write("d", i * 1000, i as u64);
+            read();
+        }
+        write("e", 9000, 9);
+        assert_eq!(2, buffered().len());
     }
 
     #[test]
