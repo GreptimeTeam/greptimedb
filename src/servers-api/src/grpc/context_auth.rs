@@ -19,7 +19,8 @@ use api::v1::{AuthHeader, RequestHeader};
 use auth::{Identity, Password, UserInfoRef, UserProviderRef};
 use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME};
 use common_catalog::parse_catalog_and_schema_from_db_string;
-use common_error::ext::ErrorExt;
+use common_error::ext::{ErrorExt, RetryHint};
+use common_error::status_code::{StatusCode, with_error_metadata};
 use session::context::{Channel, QueryContextBuilder, QueryContextRef};
 use session::hints::INSERT_SKIP_WAL_HINT;
 use snafu::{OptionExt, ResultExt, ensure};
@@ -158,7 +159,20 @@ pub async fn check_auth(
 
     let user_info = match authenticate(user_provider.clone(), Some(&header)).await {
         Ok(user_info) => user_info,
-        Err(_) => return Err(Status::unauthenticated("auth failed")),
+        Err(error) => {
+            // Do not reveal whether an account exists or return provider details.
+            let code = match error.status_code() {
+                StatusCode::UserNotFound | StatusCode::UserPasswordMismatch => {
+                    StatusCode::UserPasswordMismatch
+                }
+                _ => StatusCode::Internal,
+            };
+            return Err(with_error_metadata(
+                Status::unauthenticated("auth failed"),
+                code,
+                RetryHint::NonRetryable,
+            ));
+        }
     };
     authorize_schema(
         user_provider.as_ref(),
@@ -345,9 +359,16 @@ mod tests {
                 let Password::PlainText(pwd) = password else {
                     unreachable!()
                 };
-                if username == "analyst"
-                    && common_base::secrets::ExposeSecret::expose_secret(&pwd) == "pwd"
-                {
+                if username == "backend" {
+                    return auth::error::InternalStateSnafu {
+                        msg: "private provider details",
+                    }
+                    .fail();
+                }
+                if username != "analyst" {
+                    return auth::error::UserNotFoundSnafu { username }.fail();
+                }
+                if common_base::secrets::ExposeSecret::expose_secret(&pwd) == "pwd" {
                     Ok(auth::userinfo_by_name(Some(username.to_string())))
                 } else {
                     auth::error::UserPasswordMismatchSnafu {
@@ -393,17 +414,36 @@ mod tests {
 
         let provider: UserProviderRef = Arc::new(AnalyticsOnlyProvider);
 
-        // Bad credentials -> Unauthenticated.
-        let mut bad_creds = MetadataMap::new();
-        bad_creds.insert(
-            http::header::AUTHORIZATION.as_str(),
-            "Basic YW5hbHlzdDp3cm9uZw==".parse().unwrap(),
-        );
-        let ctx = create_query_context_from_grpc_metadata(&bad_creds, &Default::default()).unwrap();
-        let err = check_auth(Some(provider.clone()), &bad_creds, ctx)
-            .await
-            .unwrap_err();
-        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+        // Unknown user and wrong password must be indistinguishable.
+        for (credentials, code) in [
+            ("Basic YW5hbHlzdDp3cm9uZw==", "7002"),
+            ("Basic dW5rbm93bjp3cm9uZw==", "7002"),
+            ("Basic YmFja2VuZDpwd2Q=", "1003"),
+        ] {
+            let mut headers = MetadataMap::new();
+            headers.insert(
+                http::header::AUTHORIZATION.as_str(),
+                credentials.parse().unwrap(),
+            );
+            let ctx =
+                create_query_context_from_grpc_metadata(&headers, &Default::default()).unwrap();
+            let err = check_auth(Some(provider.clone()), &headers, ctx)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), tonic::Code::Unauthenticated);
+            assert_eq!(err.message(), "auth failed");
+            assert_eq!(
+                err.metadata()
+                    .get(common_error::GREPTIME_DB_HEADER_ERROR_CODE)
+                    .unwrap(),
+                code
+            );
+            assert!(
+                err.metadata()
+                    .get(common_error::GREPTIME_DB_HEADER_ERROR_MSG)
+                    .is_none()
+            );
+        }
 
         // Valid credentials with omitted db (defaults to public) -> PermissionDenied.
         let mut omitted_db_auth = MetadataMap::new();

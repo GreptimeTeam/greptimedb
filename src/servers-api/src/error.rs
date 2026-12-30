@@ -331,6 +331,9 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("{reason}"))]
+    InvalidGrpcMetadata { reason: String },
+
     #[snafu(display("Invalid Flight ticket"))]
     InvalidFlightTicket {
         #[snafu(source)]
@@ -756,6 +759,7 @@ impl ErrorExt for Error {
             | DecompressZstdPromRemoteRequest { .. }
             | DecompressedBodyTooLarge { .. }
             | InvalidPromRemoteRequest { .. }
+            | InvalidGrpcMetadata { .. }
             | InvalidFlightTicket { .. }
             | InvalidPrepareStatement { .. }
             | InferParameterTypes { .. }
