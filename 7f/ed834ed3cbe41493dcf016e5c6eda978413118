@@ -1,0 +1,69 @@
+src/common/recordbatch/src/error.rs
+  s_c46c7c7f917381::t_0618b837e50bed 227,246-247,269-270
+  s_c46c7c7f917381::t_0e9d7e256efeb1 302-303
+  s_c46c7c7f917381::t_2fe6ce27dee5e2 304-309,312-314
+  s_c46c7c7f917381::t_a510fe8aad0520 248,271,310-311
+  s_c46c7c7f917381::t_88203cd42de7b5 315
+src/datanode/src/error.rs
+  s_c46c7c7f917381::t_cd1517333fc517 575-578,583-586
+  s_c46c7c7f917381::t_f3c0c4c5049c94 482-486,579-582
+  s_c46c7c7f917381::t_f593aae531cee2 587-588
+tests/cases/standalone/common/error/incorrect_sql.result
+  s_c46c7c7f917381::t_f087ba2e1bf3e5 19-23
+src/sql/src/error.rs
+  s_c46c7c7f917381::t_7442c8bdbe680d 220,351
+src/query/src/log_query/planner.rs
+  s_c46c7c7f917381::t_00e5ce0787d998 792-796
+  s_c46c7c7f917381::t_76993597546129 595-596
+src/common/time/src/timestamp.rs
+  s_c46c7c7f917381::t_a510fe8aad0520 1279-1282
+  s_c46c7c7f917381::t_2fe6ce27dee5e2 1270-1278,1283-1285
+  s_c46c7c7f917381::t_a3126aae1b8450 1269
+src/sql/src/statements/statement.rs
+  s_c46c7c7f917381::t_5ed5f2888dca65 326,331-346
+  s_c46c7c7f917381::t_664cdecbb13e17 347-348
+src/servers-api/src/error.rs
+  s_c46c7c7f917381::t_1f2dc154f28dc2 828-829,1036
+  s_c46c7c7f917381::t_cd1517333fc517 827,1033-1035,1037-1041,1044-1061
+  s_4032a06b2dd919::t_0e103844bffcf8 830-831,1028,1062-1063
+tests/cases/standalone/common/error/incorrect_sql.sql
+  s_c46c7c7f917381::t_5de8fdc61e3be4 12-14
+src/common/time/src/error.rs
+  s_c46c7c7f917381::t_0618b837e50bed 122-125
+src/pipeline/src/error.rs
+  s_c46c7c7f917381::t_a262a09032406b 933
+  s_c46c7c7f917381::t_76993597546129 1054-1063,1066-1069
+  s_c46c7c7f917381::t_a510fe8aad0520 927-932,1064-1065
+  s_c46c7c7f917381::t_d82f4965510411 1070-1071
+src/query/src/log_query/error.rs
+  s_c46c7c7f917381::t_a262a09032406b 101,103-104
+src/operator/src/error.rs
+  s_c46c7c7f917381::t_37e5549a8b7cd1 1338-1361
+  s_c46c7c7f917381::t_f3c0c4c5049c94 1123-1124,1142-1148,1296-1298,1331
+  s_c46c7c7f917381::t_0168c0d9bd493e 1122,1332-1337
+  s_4032a06b2dd919::t_b596374f93ebce 1362
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "7fed834ed3cbe41493dcf016e5c6eda978413118",
+  "prompts": {},
+  "sessions": {
+    "s_4032a06b2dd919": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c1c8-102f-7621-a32d-77fe1addd3b0",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    },
+    "s_c46c7c7f917381": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2bb49-02de-79f3-a7d9-13d226c38c38",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
