@@ -190,6 +190,13 @@ impl ExprPlanner for JsonExprPlanner {
                 apply_json_type_hint(&field, &path, &mut expr.args)?;
             }
         }
+        // Object keys require the actual JSON value. Stringifying a subtree would
+        // make a string containing "{}" indistinguishable from an empty object.
+        if expr.func.name() == "json_object_keys"
+            && let [arg] = expr.args.as_mut_slice()
+        {
+            push_json_get_type_arg(arg, &DataType::Binary)?;
+        }
         push_function_arg_types(expr.func.as_ref(), &mut expr.args, schema)?;
         Ok(PlannerResult::Original(expr))
     }
@@ -517,6 +524,7 @@ fn parse_sql_op(op: &BinaryOperator) -> Option<Operator> {
 #[cfg(test)]
 mod tests {
     use arrow_schema::Fields;
+    use common_function::function_registry::FUNCTION_REGISTRY;
     use datafusion::functions_aggregate::count::count_udaf;
     use datafusion::functions_aggregate::sum::sum_udaf;
     use datafusion_expr::{WindowFrame, col, lit};
@@ -903,6 +911,30 @@ mod tests {
             };
             assert_eq!(2, scalar.args.len(), "{path}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_plan_nested_json_object_keys() -> Result<()> {
+        let keys = FUNCTION_REGISTRY
+            .get_function("json_object_keys")
+            .ok_or_else(|| plan_datafusion_err!("missing json_object_keys"))?
+            .provide(Default::default());
+        let base = Expr::Column(Column::new_unqualified("j"));
+        let PlannerResult::Original(scalar) = JsonExprPlanner.plan_scalar(
+            RawScalarExpr {
+                func: Arc::new(keys),
+                args: vec![json_get_expr(base, "$.a.b")],
+            },
+            &DFSchema::empty(),
+        )?
+        else {
+            return Err(plan_datafusion_err!("expected default scalar planning"));
+        };
+        assert_eq!(
+            extract_json_get_type(&scalar.args[0]),
+            Some(DataType::Binary)
+        );
         Ok(())
     }
 
