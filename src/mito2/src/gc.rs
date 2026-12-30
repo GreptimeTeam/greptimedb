@@ -102,6 +102,17 @@ fn narthex_object_dir<'a>(region_dir: &str, file_id: FileId, path: &'a str) -> O
     is_canonical.then_some(parent)
 }
 
+/// Returns true if the entry belongs to a registered unpublished file ID.
+fn is_write_guarded_entry(entry: &Entry, active_ids: &HashSet<FileId>) -> bool {
+    if let Some(file_id) = location::parse_narthex_file_id(entry.path()) {
+        return active_ids.contains(&file_id);
+    }
+    matches!(
+        location::parse_sst_object_path(entry.name()),
+        Ok((file_id, _)) if active_ids.contains(&file_id)
+    )
+}
+
 /// Whether an unknown (untracked) entry is withheld only by the young-object
 /// rule. Such objects must be revisited later; a dropped region depends on its
 /// meta tombstone to be discovered by a later GC pass at all.
@@ -567,8 +578,12 @@ impl LocalGcWorker {
             }
             // SSTs written for pending tails but not committed yet, and SSTs of a newer
             // manifest, are not in this snapshot, so a full listing would take them for orphans.
+            // A lost manifest response leaves the installed snapshot possibly behind storage even
+            // when `has_update` misses the delta, so it is not safe to list from either.
             if self.full_file_listing {
-                let skip_reason = if !manifest.pending_tails.is_empty() {
+                let skip_reason = if manager.committed_manifest_if_certain().is_none() {
+                    Some("uncertain_manifest")
+                } else if !manifest.pending_tails.is_empty() {
                     Some("pending_tails")
                 } else {
                     match manager.has_update().await {
@@ -600,7 +615,7 @@ impl LocalGcWorker {
             None
         };
 
-        let all_entries = if let Some(manifest) = &manifest
+        let mut all_entries = if let Some(manifest) = &manifest
             && self.full_file_listing
         {
             // do the time consuming listing only when full_file_listing is true(and region is open)
@@ -616,6 +631,14 @@ impl LocalGcWorker {
         } else {
             vec![]
         };
+        if let Some(region) = &region
+            && !all_entries.is_empty()
+        {
+            let active_ids = region.region_ctx.write_guard_registry.active_file_ids();
+            if !active_ids.is_empty() {
+                all_entries.retain(|entry| !is_write_guarded_entry(entry, &active_ids));
+            }
+        }
         let mode = if self.full_file_listing {
             "full_listing"
         } else {
@@ -712,6 +735,14 @@ impl LocalGcWorker {
         let snapshot_changed = !deletable_files.is_empty()
             && if let (Some(region), Some(snapshot)) = (&region, &manifest) {
                 Self::snapshot_changed(region, snapshot.manifest_version).await
+                    || self.full_file_listing
+                        && region
+                            .region_ctx
+                            .manifest_manager
+                            .read()
+                            .await
+                            .committed_manifest_if_certain()
+                            .is_none()
             } else {
                 false
             };
@@ -820,6 +851,11 @@ impl LocalGcWorker {
 
     async fn snapshot_changed(region: &MitoRegionRef, version: ManifestVersion) -> bool {
         let manager = region.region_ctx.manifest_manager.read().await;
+        // Fast GC only uses files tracked by the installed manifest, so an
+        // uncertain response flag alone does not change that snapshot. A stopped
+        // manager, on the other hand, may hide a newer manifest on storage or a
+        // region being removed. Full listings have already required a certain
+        // manifest before they reach this recheck.
         manager.is_stopped()
             || manager.manifest().manifest_version != version
             || !matches!(region.state(), RegionState::Leader(_))

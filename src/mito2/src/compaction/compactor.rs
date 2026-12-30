@@ -219,6 +219,8 @@ pub struct CompactionContext {
     existing_index_inputs: Option<Arc<HashSet<RegionFileId>>>,
     /// Narthex samples always rebuild their sidecars from the merged rows.
     narthex: bool,
+    /// Job-level guard that owns the files of the single output this context merges.
+    output_guard: Option<UncommittedSsts>,
     /// Window a shared cache may accept this merge's outputs in, in seconds.
     /// `None` keeps the merge on the object store.
     #[cfg(feature = "enterprise")]
@@ -267,6 +269,7 @@ impl TryFrom<&CompactionRegion> for CompactionContext {
             index_registry: Arc::new(registry),
             existing_index_inputs: None,
             narthex,
+            output_guard: None,
             #[cfg(feature = "enterprise")]
             cache_window_start: None,
             #[cfg(feature = "enterprise")]
@@ -647,6 +650,16 @@ async fn invoke_sst_hook(
 }
 
 impl CompactionContext {
+    /// Attaches the job-level guard shared by this compaction job's outputs.
+    ///
+    /// Clones of the job guard share the same tracked file map. Before releasing
+    /// its own per-output temporary guard, the merger hands its files over to this
+    /// job guard so every written file stays registered across the hand-off.
+    fn with_output_guard(mut self, guard: Option<UncommittedSsts>) -> Self {
+        self.output_guard = guard;
+        self
+    }
+
     /// Remote-cache settings shared by every input read of this merge.
     ///
     /// `None` only when no shared cache is configured. A plan without a usable
@@ -1021,19 +1034,27 @@ impl SstMerger for DefaultSstMerger {
             context.region_id,
             context.access_layer.clone(),
             Some(context.cache_manager.clone()),
-        );
+        )
+        .with_write_guard(context.region_ctx.write_guard_registry.clone());
+        let job_guard = context.output_guard.clone();
         let result = self
             .merge_output(context, output, write_opts, &uncommitted, cancellation)
             .await;
         if result.is_err() {
             uncommitted.cleanup().await;
-        } else {
-            // Successful outputs are transferred to the caller for publication.
-            uncommitted.disarm_cleanup();
         }
         match result {
+            Ok((files, sst_infos)) => {
+                // The job owns the files before this merge releases its own protection, so no
+                // interval leaves a written SST registered by neither.
+                if let Some(guard) = &job_guard {
+                    guard.track(&sst_infos);
+                }
+                uncommitted.disarm_cleanup();
+                Ok((files, sst_infos))
+            }
             Err(error::Error::SstWriteCancelled { .. }) => error::CompactionCancelledSnafu.fail(),
-            result => result,
+            Err(err) => Err(err),
         }
     }
 }
@@ -1334,7 +1355,7 @@ impl<M: SstMerger> DefaultCompactor<M> {
             let (files, infos) = self
                 .merger
                 .merge_single_output(
-                    context.clone(),
+                    context.clone().with_output_guard(self.uncommitted.clone()),
                     output.clone(),
                     WriteOptions {
                         write_buffer_size: context.engine_config.sst_write_buffer_size,
@@ -1351,9 +1372,6 @@ impl<M: SstMerger> DefaultCompactor<M> {
                     self.cancel_token.clone(),
                 )
                 .await?;
-            if let Some(uncommitted) = &self.uncommitted {
-                uncommitted.track(&infos);
-            }
             result.files_to_add.extend(files);
             result.sst_infos.extend(infos);
         }
@@ -1434,13 +1452,14 @@ where
             let uncommitted = self.uncommitted.clone();
             let cancellation = self.cancel_token.clone();
             let fut = async move {
-                let result = merger
-                    .merge_single_output(context, output, write_opts, cancellation)
-                    .await;
-                if let (Some(uncommitted), Ok((_, infos))) = (&uncommitted, &result) {
-                    uncommitted.track(infos);
-                }
-                result
+                merger
+                    .merge_single_output(
+                        context.with_output_guard(uncommitted.clone()),
+                        output,
+                        write_opts,
+                        cancellation,
+                    )
+                    .await
             };
             tasks.push((inputs_to_remove, fut));
         }
@@ -2423,6 +2442,7 @@ mod tests {
             )),
             existing_index_inputs: None,
             narthex: false,
+            output_guard: None,
             #[cfg(feature = "enterprise")]
             cache_window_start: None,
             #[cfg(feature = "enterprise")]
@@ -3032,5 +3052,147 @@ mod tests {
         let merged = compactor.merge_ssts(&region, picker_output).await.unwrap();
         assert!(merged.is_empty());
         assert_eq!(0, calls.load(Ordering::SeqCst));
+    }
+
+    /// The merger hands real Parquet outputs to the job guard before it releases
+    /// its own protection, so a written artifact stays registered across the hand-off.
+    #[tokio::test]
+    async fn test_default_merger_hands_parquet_output_to_the_job_guard_before_release() {
+        use store_api::region_engine::RegionEngine;
+        use store_api::region_request::RegionRequest;
+
+        use crate::test_util::{CreateRequestBuilder, TestEnv, build_rows, put_rows, rows_schema};
+        use api::v1::Rows;
+
+        let mut env = TestEnv::new().await;
+        let config = MitoConfig {
+            min_compaction_interval: Duration::from_secs(3600),
+            ..Default::default()
+        };
+        let engine = env.create_engine(config.clone()).await;
+        let region_id = RegionId::new(1, 1);
+        let request = CreateRequestBuilder::new().build();
+        let schema = rows_schema(&request);
+        engine
+            .handle_request(region_id, RegionRequest::Create(request))
+            .await
+            .unwrap();
+        for start in [0, 2] {
+            put_rows(
+                &engine,
+                region_id,
+                Rows {
+                    schema: schema.clone(),
+                    rows: build_rows(start, start + 2),
+                },
+            )
+            .await;
+            crate::test_util::flush_region(&engine, region_id, None).await;
+        }
+        let region = engine.get_region(region_id).unwrap();
+        let version = region.version();
+        let inputs: Vec<_> = version.ssts.levels()[0].files().cloned().collect();
+        assert_eq!(2, inputs.len());
+        assert!(
+            inputs
+                .iter()
+                .all(|file| matches!(file.meta_ref().format, FileFormat::Parquet))
+        );
+        let registry = region.region_ctx.write_guard_registry.clone();
+        let baseline_releases = registry.final_releases();
+        let job = UncommittedSsts::new(
+            region_id,
+            region.access_layer.clone(),
+            Some(engine.cache_manager()),
+        )
+        .with_write_guard(registry.clone());
+        let context = CompactionContext {
+            region_id,
+            region_options: version.options.clone(),
+            version_options: version.options.clone(),
+            engine_config: Arc::new(config),
+            region_metadata: version.metadata.clone(),
+            cache_manager: engine.cache_manager(),
+            access_layer: region.access_layer.clone(),
+            region_ctx: region.region_ctx.clone(),
+            plugins: Plugins::new(),
+            index_plan: Arc::default(),
+            index_registry: Arc::new(IndexRegistry::new(
+                Default::default(),
+                Default::default(),
+                Default::default(),
+            )),
+            existing_index_inputs: None,
+            narthex: false,
+            output_guard: Some(job.clone()),
+            #[cfg(feature = "enterprise")]
+            cache_window_start: None,
+            #[cfg(feature = "enterprise")]
+            time_window_size: 0,
+        };
+        let (files, infos) = DefaultSstMerger
+            .merge_single_output(
+                context,
+                CompactionOutput {
+                    output_level: 1,
+                    inputs,
+                    filter_deleted: false,
+                    flushed_sequence: 0,
+                    output_time_range: None,
+                    unselected_ranges: None,
+                },
+                WriteOptions::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(files.len(), infos.len());
+        assert!(!infos.is_empty());
+        assert!(
+            infos
+                .iter()
+                .all(|info| matches!(&info.format, FileFormat::Parquet)),
+            "the hand-off must be observed on a real Parquet output"
+        );
+        assert_eq!(
+            infos.len(),
+            job.num_tracked_files(),
+            "the job owns every output before the merge releases it"
+        );
+        assert_eq!(
+            baseline_releases,
+            registry.final_releases(),
+            "releasing first would deregister the output before the job tracks it"
+        );
+        for info in &infos {
+            assert!(registry.is_registered(info.file_id));
+            let file = files
+                .iter()
+                .find(|file| file.file_id == info.file_id)
+                .unwrap();
+            assert!(
+                region
+                    .access_layer
+                    .object_store()
+                    .exists(&file.file_path(
+                        region.access_layer.table_dir(),
+                        region.access_layer.path_type(),
+                    ))
+                    .await
+                    .unwrap(),
+                "the observed ID belongs to a real writer output"
+            );
+        }
+
+        job.disarm_cleanup();
+        assert_eq!(
+            infos.len() + baseline_releases,
+            registry.final_releases(),
+            "every output ends with a single release after the job disarms"
+        );
+        for info in &infos {
+            assert!(!registry.is_registered(info.file_id));
+        }
     }
 }

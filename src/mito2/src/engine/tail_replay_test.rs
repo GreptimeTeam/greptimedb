@@ -55,7 +55,7 @@ use store_api::region_request::{
     RegionOpenRequest, RegionPutRequest, RegionRequest, RegionTruncateRequest,
     StagingPartitionDirective,
 };
-use store_api::storage::{RegionId, ScanRequest};
+use store_api::storage::{FileId, RegionId, ScanRequest};
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
@@ -2013,14 +2013,37 @@ async fn test_replay_chunks_fire_sst_written_hook() {
     commit_edit(&engine, region_id, pending_tails_edit(tails)).await;
     reopen_region(&engine, region_id, table_dir, false, wal_options()).await;
 
+    let region = engine.get_region(region_id).unwrap();
+    let registry = region.region_ctx.write_guard_registry.clone();
+    let release = Arc::new(Semaphore::new(0));
+    let written = hook.gate_next_sst_write(registry.clone(), release.clone());
     engine
         .set_region_role(region_id, RegionRole::Leader)
         .unwrap();
-    let region = engine.get_region(region_id).unwrap();
-    wait_until(|| !region.version().has_pending_tails()).await;
+    let replayed: Vec<FileId> = tokio::time::timeout(Duration::from_secs(10), written)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(1, replayed.len());
+    assert!(registry.is_registered(replayed[0]));
+    assert!(
+        region.version().ssts.levels()[0].files.is_empty(),
+        "the replay must still be unpublished while the hook is parked"
+    );
 
+    release.add_permits(1);
+    wait_until(|| region.version().ssts.levels()[0].files.len() == 1).await;
+    assert!(
+        region.version().ssts.levels()[0]
+            .files
+            .contains_key(&replayed[0])
+    );
     // Nothing else wrote an SST: the region never flushed.
     assert_eq!(1, hook.sst_written_count.load(Ordering::Relaxed));
+    assert!(
+        !registry.is_registered(replayed[0]),
+        "the published replay output releases its last write guard"
+    );
 }
 
 #[tokio::test]

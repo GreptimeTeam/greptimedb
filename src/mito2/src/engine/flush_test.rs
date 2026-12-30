@@ -44,8 +44,8 @@ use store_api::region_request::{
     RegionCompactRequest, RegionFlushRequest, RegionOpenRequest, RegionPutRequest, RegionRequest,
     ReplayCheckpoint, SetRegionOption, UnsetRegionOption,
 };
-use store_api::storage::{RegionId, ScanRequest, consts};
-use tokio::sync::Notify;
+use store_api::storage::{FileId, RegionId, ScanRequest, consts};
+use tokio::sync::{Notify, Semaphore, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::access_layer::AccessLayerRef;
@@ -57,6 +57,7 @@ use crate::engine::region_hook::{RegionGcInfo, RegionHook, RegionHookRef, SstFil
 use crate::error::Error;
 use crate::manifest::action::RegionMetaActionList;
 use crate::memtable::RangesOptions;
+use crate::region::WriteGuardRegistry;
 use crate::series_index::format::{SamplesFormatReader, SamplesReadRequest};
 use crate::series_index::samples::reader::SamplesReader;
 use crate::test_util::sst_util::new_sparse_primary_key;
@@ -2434,6 +2435,12 @@ async fn wait_flush_begin(listener: &AlterFlushListener, flush: &mut JoinHandle<
     }
 }
 
+type SstWriteGate = (
+    oneshot::Sender<Vec<FileId>>,
+    WriteGuardRegistry,
+    Arc<Semaphore>,
+);
+
 #[derive(Debug)]
 pub(super) struct MockRegionHook {
     pub(super) sst_written_count: AtomicUsize,
@@ -2448,6 +2455,7 @@ pub(super) struct MockRegionHook {
     /// When set, `on_region_gc` returns `Err` (after recording the call), to
     /// exercise the callers' retry/propagation behavior.
     pub(super) gc_should_fail: AtomicBool,
+    sst_write_gate: std::sync::Mutex<Option<SstWriteGate>>,
     notify: Notify,
     dropped_notify: Notify,
     files_removed_notify: Notify,
@@ -2466,10 +2474,21 @@ impl MockRegionHook {
             last_gc_is_region_dropped: AtomicBool::new(false),
             last_gc_full_file_listing: AtomicBool::new(false),
             gc_should_fail: AtomicBool::new(false),
+            sst_write_gate: std::sync::Mutex::new(None),
             notify: Notify::new(),
             dropped_notify: Notify::new(),
             files_removed_notify: Notify::new(),
         }
+    }
+
+    pub(super) fn gate_next_sst_write(
+        &self,
+        registry: WriteGuardRegistry,
+        release: Arc<Semaphore>,
+    ) -> oneshot::Receiver<Vec<FileId>> {
+        let (sender, receiver) = oneshot::channel();
+        *self.sst_write_gate.lock().unwrap() = Some((sender, registry, release));
+        receiver
     }
 
     async fn wait_for_manifest_update(&self) {
@@ -2497,6 +2516,16 @@ impl RegionHook for MockRegionHook {
     ) {
         self.sst_written_count
             .fetch_add(files.len(), Ordering::Relaxed);
+        let gate = self.sst_write_gate.lock().unwrap().take();
+        if let Some((sender, registry, release)) = gate {
+            let file_ids: Vec<FileId> = files.iter().map(|file| file.file_meta.file_id).collect();
+            assert!(
+                file_ids.iter().all(|id| registry.is_registered(*id)),
+                "every actual output must remain protected before its manifest commit"
+            );
+            sender.send(file_ids).unwrap();
+            release.acquire().await.unwrap().forget();
+        }
         common_telemetry::info!(
             "MockRegionHook::on_sst_files_written: region={}, files={}",
             region_id,

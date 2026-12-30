@@ -43,7 +43,7 @@ use crate::region::state::Publication;
 use crate::region::state_control::RegionStateControl;
 use crate::region::{
     IndexBuildSource, IndexPublication, IndexPublicationStale, MitoRegionRef, RegionMapRef,
-    TailPublication, TailsEditor,
+    TailPublication, TailsEditor, WriteGuardRegistry,
 };
 use crate::region::{LeaderMode, RegionOperation};
 use crate::region::{LeaderState, RegionState};
@@ -75,6 +75,8 @@ pub(crate) struct RegionContext {
     replay_publication_uncertain: AtomicBool,
     /// Optional region hook for observing manifest mutations.
     hook: Option<RegionHookRef>,
+    /// File IDs a writer of this region has not published yet.
+    pub(crate) write_guard_registry: WriteGuardRegistry,
     /// Cancelled once the region is stopped, see [crate::region::MitoRegion::stop].
     pub(crate) stopped: CancellationToken,
     /// Notifications that the region became writable sent to its worker.
@@ -110,6 +112,7 @@ impl RegionContext {
             manifest_manager: tokio::sync::RwLock::new(manager),
             replay_publication_uncertain: AtomicBool::new(false),
             hook,
+            write_guard_registry: WriteGuardRegistry::new(),
             stopped: CancellationToken::new(),
             #[cfg(test)]
             writable_notifications: std::sync::atomic::AtomicUsize::new(0),
