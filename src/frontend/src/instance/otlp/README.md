@@ -87,8 +87,9 @@ it to 0 disables splitting. The option is defined in
 | v1 | [`trace/v1.rs`](../../../../servers-api/src/otlp/trace/v1.rs) flattens OTLP attributes into dynamic columns and records the value types seen in each chunk. | Scans chunks one at a time to build a request-wide schema plan, then materializes and writes one chunk at a time. |
 | v2 | [`trace/v2.rs`](../../../../servers-api/src/otlp/trace/v2.rs) writes one row per span with fixed columns and preserves resource, scope, and span attributes in JSON2 columns. | Converts and writes fixed-schema chunks without dynamic-column reconciliation. |
 
-The v2 pipeline currently discards events and links. Their storage is deferred
-until `ARRAY(JSON2)` is supported (TODO(LFC)).
+V2 stores span events and links as JSON arrays in the `span_events` and
+`span_links` columns, respectively. Both columns use JSONB encoding. If a span
+has no events or no links, the corresponding column contains an empty array (`[]`).
 
 V2 always creates the nullable `service_name` tag and reads it only from the
 `service.name` resource attribute. It rejects out-of-range start/end timestamps
