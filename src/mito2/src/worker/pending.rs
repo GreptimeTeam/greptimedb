@@ -422,11 +422,8 @@ impl<S> RegionWorkerLoop<S> {
         action: RegionAction,
     ) -> crate::error::Result<MitoRegionRef> {
         let region = self.regions.get_region_or_not_found(id)?;
-        match region.state().admission(id, action) {
-            Admission::Proceed => Ok(region),
-            Admission::Reject(err) => Err(err),
-            Admission::Enqueue => RegionBusySnafu { region_id: id }.fail(),
-        }
+        region.check_action(action)?;
+        Ok(region)
     }
 
     /// Handles an index build request that is not a retry. Returns true if the state of the

@@ -715,6 +715,17 @@ impl MitoRegion {
         self.state().in_staging_session()
     }
 
+    /// Checks an action that must run immediately. A worker that can queue it
+    /// uses [RegionState::admission] to distinguish waiting from rejection.
+    pub(crate) fn check_action(&self, action: RegionAction) -> Result<()> {
+        let region_id = self.region_id;
+        match self.state().admission(region_id, action) {
+            Admission::Proceed => Ok(()),
+            Admission::Reject(err) => Err(err),
+            Admission::Enqueue => RegionBusySnafu { region_id }.fail(),
+        }
+    }
+
     /// Returns whether series-index maintenance may run or publish while the region is
     /// Writable or processing an ordinary (non-staging) edit.
     pub(crate) fn can_run_series_index_maintenance(&self) -> bool {
@@ -3204,7 +3215,8 @@ mod tests {
 
     use crate::region::{
         IndexBuildSource, IndexPublication, IndexPublicationStale, LeaderState, ManifestContext,
-        ManifestStats, MitoRegion, RegionState, RegionStats, TailPublication, TailsEditor,
+        ManifestStats, MitoRegion, RegionAction, RegionState, RegionStats, TailPublication,
+        TailsEditor,
     };
     use crate::sst::FormatType;
     use crate::sst::file::{FileHandle, FileMeta};
@@ -3300,6 +3312,29 @@ mod tests {
 
     async fn build_test_region(env: &SchedulerEnv) -> MitoRegion {
         build_test_region_with_checkpoint_distance(env, 10).await
+    }
+
+    #[tokio::test]
+    async fn test_check_action_without_queueing() {
+        let env = SchedulerEnv::new().await;
+        let region = build_test_region(&env).await;
+        region.state_control().begin_edit(false).unwrap();
+
+        region.check_action(RegionAction::SeriesIndex).unwrap();
+        assert!(matches!(
+            region.check_action(RegionAction::Alter),
+            Err(Error::RegionBusy { .. })
+        ));
+
+        region.set_role(RegionRole::Follower);
+        assert!(matches!(
+            region.check_action(RegionAction::SeriesIndex),
+            Err(Error::RegionState {
+                state: RegionState::Follower,
+                expect: RegionState::Leader(LeaderState::NORMAL),
+                ..
+            })
+        ));
     }
 
     #[tokio::test]

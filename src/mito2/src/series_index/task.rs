@@ -56,7 +56,8 @@ use crate::manifest::action::RegionEdit;
 use crate::metrics::SERIES_INDEX_FAILURES_TOTAL;
 use crate::region::options::RegionOptions;
 use crate::region::{
-    LeaderState, MitoRegion, MitoRegionRef, RegionMapRef, RegionState, SeriesIndexPublishFailure,
+    LeaderState, MitoRegion, MitoRegionRef, RegionAction, RegionMapRef, RegionState,
+    SeriesIndexPublishFailure,
 };
 use crate::request::{
     BackgroundNotify, RegionEditOutcome, RegionEditResult, Waiters, WorkerRequest,
@@ -1731,14 +1732,7 @@ impl SeriesIndexTask {
         let current = resources
             .regions
             .get_region_or_not_found(region.region_id)?;
-        ensure!(
-            current.can_run_series_index_maintenance(),
-            RegionStateSnafu {
-                region_id: region.region_id,
-                state: current.state(),
-                expect: RegionState::Leader(LeaderState::NORMAL),
-            }
-        );
+        current.check_action(RegionAction::SeriesIndex)?;
         ensure!(
             Arc::ptr_eq(&current, region),
             InvalidRequestSnafu {
@@ -2495,14 +2489,7 @@ fn ensure_live_attempt(resources: &SeriesTaskResources, attempt: &MergeAttempt) 
             reason: "region instance was replaced during series-index merge",
         }
     );
-    ensure!(
-        current.can_run_series_index_maintenance(),
-        RegionStateSnafu {
-            region_id,
-            state: current.state(),
-            expect: RegionState::Leader(LeaderState::NORMAL),
-        }
-    );
+    current.check_action(RegionAction::SeriesIndex)?;
     let version = current.version();
     ensure!(
         version.metadata == attempt.metadata,
