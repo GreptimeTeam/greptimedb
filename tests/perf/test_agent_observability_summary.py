@@ -63,6 +63,20 @@ class SummaryTest(unittest.TestCase):
         self.assertEqual(text.count('-50.0%'),3)
         self.assertEqual(text.count('| 5 | 0 | 0 |'),3)
 
+    def test_extended_query_coverage(self):
+        coverage = dict(counts=dict(passed=1, unsupported=1), total=2, queries=[
+            dict(query_id='Q01', status='passed'),
+            dict(query_id='Q04', status='unsupported', reason='no parent join'),
+        ])
+        self.measured('loki', coverage=coverage)
+        self.write('comparison.json', dict(passed=True))
+        self.write('comparison-extended.json', dict(passed=True, common_count=1))
+        text = summary.benchmark(self.root, ['loki'])
+        self.assertIn('Coverage: 1/2 passed', text)
+        self.assertIn('Q04: unsupported. no parent join', text)
+        self.assertIn('Common passing queries: 1', text)
+        self.assertNotIn('| Q04 |', text)
+
     def test_missing_failed_and_incompatible_baseline(self):
         self.measured('clickhouse',20)
         for base in [None, {'passed':False}, {'data_profile':{'id':'M'}}]:

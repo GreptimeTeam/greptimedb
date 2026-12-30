@@ -202,6 +202,7 @@ fn create_region_routes(regions: Vec<RegionNumber>) -> Vec<RegionRoute> {
             leader_state: None,
             leader_down_since: None,
             write_route_policy: None,
+            ..Default::default()
         });
     }
 

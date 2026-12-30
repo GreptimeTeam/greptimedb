@@ -34,6 +34,9 @@ runs:
     - name: Run CI comment-command tests
       shell: bash
       run: python3 .github/scripts/tests/test_ci_slash.py
+    - name: Run CI admission tests
+      shell: bash
+      run: python3 .github/scripts/tests/test_ci_admission.py
     - name: Run CI scope gate tests
       shell: bash
       run: python3 .github/ci/tests/test_ci_scope.py

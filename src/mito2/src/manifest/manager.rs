@@ -252,7 +252,13 @@ pub struct RemoveFileOptions {
 // trait MetaAction -> struct RegionMetaActionList
 // trait MetaActionIterator -> struct MetaActionIteratorImpl
 
-#[cfg_attr(doc, aquamarine::aquamarine)]
+/// Destination of a manifest update. Staged actions stay in memory until end staging.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ManifestTarget {
+    Committed,
+    Staged,
+}
+
 /// Manage region's manifest. Provide APIs to access (create/modify/recover) region's persisted
 /// metadata.
 ///
@@ -313,6 +319,7 @@ pub struct RemoveFileOptions {
 /// }
 /// RegionCheckpoint o-- RegionManifest
 /// ```
+#[cfg_attr(doc, aquamarine::aquamarine)]
 #[derive(Debug)]
 pub struct RegionManifestManager {
     file_metadata_interner: FileMetadataInternerRef,
@@ -359,6 +366,7 @@ impl StagedActions {
             && action_list.actions.iter().all(|action| {
                 matches!(action, RegionMetaAction::Edit(edit)
                     if edit.files_to_remove.is_empty()
+                        && edit.owner.is_none()
                         && edit.files_to_add.iter().all(|meta| staged.contains(&meta.file_id)))
             })
     }
@@ -397,41 +405,32 @@ impl RegionManifestManager {
         );
 
         let version = MIN_VERSION;
-        let mut manifest_builder = RegionManifestBuilder::new(file_metadata_interner.clone());
-        // set the initial metadata.
-        manifest_builder.apply_change(
-            version,
-            RegionChange {
-                metadata: metadata.clone(),
-                sst_format,
-                append_mode: Some(append_mode),
-            },
-        );
-        let manifest = manifest_builder.try_build()?;
         let region_id = metadata.region_id;
+        let change = RegionChange {
+            metadata,
+            sst_format,
+            append_mode: Some(append_mode),
+        };
+        let initial_edit = (flushed_entry_id > 0).then(|| RegionEdit {
+            flushed_entry_id: Some(flushed_entry_id),
+            ..Default::default()
+        });
+        // The in-memory manifest must match the persisted v0: a checkpoint built from it
+        // replaces v0 once later deltas are compacted.
+        let mut manifest_builder = RegionManifestBuilder::new(file_metadata_interner.clone());
+        manifest_builder.apply_change(version, change.clone());
+        if let Some(edit) = &initial_edit {
+            manifest_builder.apply_edit(version, edit.clone());
+        }
+        let manifest = manifest_builder.try_build()?;
 
         debug!(
             "Build region manifest in {}, manifest: {:?}",
             options.manifest_dir, manifest
         );
 
-        let mut actions = vec![RegionMetaAction::Change(RegionChange {
-            metadata,
-            sst_format,
-            append_mode: Some(append_mode),
-        })];
-        if flushed_entry_id > 0 {
-            actions.push(RegionMetaAction::Edit(RegionEdit {
-                files_to_add: vec![],
-                files_to_remove: vec![],
-                timestamp_ms: None,
-                compaction_time_window: None,
-                flushed_entry_id: Some(flushed_entry_id),
-                flushed_sequence: None,
-                committed_sequence: None,
-                ..Default::default()
-            }));
-        }
+        let mut actions = vec![RegionMetaAction::Change(change)];
+        actions.extend(initial_edit.map(RegionMetaAction::Edit));
 
         // Persist region change.
         let action_list = RegionMetaActionList::new(actions);
@@ -702,7 +701,7 @@ impl RegionManifestManager {
             .with_label_values(&["install_manifest_to"])
             .start_timer();
 
-        let last_version = self.last_version();
+        let mut last_version = self.last_version();
         let mut loaded_checkpoint = false;
         // Case 1: If the target version is less than the current version, return the current version.
         if last_version >= target_version {
@@ -739,7 +738,7 @@ impl RegionManifestManager {
                 "Manifests are not strict from {}, region: {}, tries to install the last checkpoint",
                 last_version, self.manifest.metadata.region_id
             );
-            let last_version = self.install_last_checkpoint().await?;
+            last_version = self.install_last_checkpoint().await?;
             loaded_checkpoint = true;
             // Case 2.1: If the installed checkpoint version is greater than or equal to the target version, return the last version.
             if last_version >= target_version {
@@ -861,7 +860,12 @@ impl RegionManifestManager {
         action_list: RegionMetaActionList,
         is_staging: bool,
     ) -> Result<ManifestVersion> {
-        self.update_with_verification(action_list, is_staging, !is_staging, || true)
+        let target = if is_staging {
+            ManifestTarget::Staged
+        } else {
+            ManifestTarget::Committed
+        };
+        self.update_with_verification(action_list, target, !is_staging, || true)
             .await
     }
 
@@ -874,7 +878,7 @@ impl RegionManifestManager {
     pub(crate) async fn update_with_verification(
         &mut self,
         action_list: RegionMetaActionList,
-        is_staging: bool,
+        target: ManifestTarget,
         allow_checkpoint: bool,
         must_verify: impl FnOnce() -> bool,
     ) -> Result<ManifestVersion> {
@@ -907,7 +911,7 @@ impl RegionManifestManager {
                 }
             }
         }
-        if is_staging {
+        if target == ManifestTarget::Staged {
             self.stage(action_list)?;
             return Ok(self.last_version());
         }
@@ -934,7 +938,12 @@ impl RegionManifestManager {
         // Set this before awaiting storage: dropping the future can also lose a response.
         let previous_uncertainty =
             std::mem::replace(&mut self.may_have_unapplied_manifest_update, true);
-        self.store.save(version, bytes).await?;
+        if let Err(e) = self.store.save(version, bytes).await {
+            if !e.may_have_persisted_manifest_update() {
+                self.may_have_unapplied_manifest_update = previous_uncertainty;
+            }
+            return Err(e);
+        }
         if conditional {
             if must_verify() {
                 self.store.ensure_version_not_checkpointed(version).await?;
@@ -1074,11 +1083,26 @@ impl RegionManifestManager {
         self.staged = StagedActions::default();
     }
 
+    /// A cancelled checkpoint can finish encoding but can no longer publish or clean up files.
+    pub(crate) fn try_cancel_pending_checkpoint(&self) -> bool {
+        self.checkpointer.try_cancel_before_publication()
+    }
+
+    /// Cancels a checkpoint still in preparation. Otherwise, the returned future waits out its
+    /// publication and cleanup. The caller can await it without the manifest lock.
+    pub(crate) fn checkpoint_barrier(&self) -> impl Future<Output = ()> + Send + use<> {
+        let pending =
+            (!self.try_cancel_pending_checkpoint()).then(|| self.pending_checkpoint_completion());
+        async move {
+            if let Some(done) = pending {
+                done.await;
+            }
+        }
+    }
+
     /// Cancels a checkpoint still in preparation and waits out any publication and cleanup.
     pub(crate) async fn cancel_pending_checkpoint(&mut self) {
-        // A cancelled encoder can finish in the background. It can no longer write or
-        // delete any object, so remap does not need to wait for it.
-        if !self.checkpointer.try_cancel_before_publication() {
+        if !self.try_cancel_pending_checkpoint() {
             self.wait_for_pending_checkpoint().await;
         }
     }
@@ -1117,6 +1141,12 @@ impl RegionManifestManager {
     /// Returns the committed view only if no publication was left unresolved since open.
     pub(crate) fn committed_manifest_if_certain(&self) -> Option<Arc<RegionManifest>> {
         (!self.stopped && !self.may_have_unapplied_manifest_update).then(|| self.manifest())
+    }
+
+    /// Returns the committed view only if storage may hold an update of this manager that is
+    /// missing from it, because the save failed with an unknown result.
+    pub(crate) fn manifest_if_uncertain(&self) -> Option<Arc<RegionManifest>> {
+        (!self.stopped && self.may_have_unapplied_manifest_update).then(|| self.manifest())
     }
 
     /// Returns the manifest with the staged actions applied, or `None` if nothing is staged.
@@ -1177,7 +1207,6 @@ impl RegionManifestManager {
         self.store.clone()
     }
 
-    #[cfg(test)]
     pub(crate) fn checkpointer(&self) -> &Checkpointer {
         &self.checkpointer
     }

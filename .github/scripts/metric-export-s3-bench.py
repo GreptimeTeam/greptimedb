@@ -589,7 +589,7 @@ type = "File"
 data_home = "/data/db"
 copy_root = "/exports"
 [query]
-# Without a limit the server never spills. 50% is the value in config/standalone.example.toml.
+# Without a limit the server never spills. 50% is the example value in config/standalone.example.toml.
 memory_pool_size = "50%"
 experimental_spill_mode = "custom"
 experimental_spill_path = "/spill"

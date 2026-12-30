@@ -33,9 +33,11 @@ use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use snafu::{OptionExt, ResultExt};
+#[cfg(test)]
+use store_api::logstore::AppendBatchResponse;
 use store_api::logstore::entry::Entry;
 use store_api::logstore::provider::Provider;
-use store_api::logstore::{AppendBatchResponse, AppendTicket, LogStore, WalReadUpperBound};
+use store_api::logstore::{AppendTicket, LogStore, WalReadUpperBound};
 use store_api::storage::RegionId;
 use tokio::sync::watch;
 
@@ -388,6 +390,9 @@ impl<S: LogStore> Wal<S> {
     /// Marks all WAL entries of a region as obsolete and removes its dedicated namespace when
     /// supported by the backend.
     pub async fn obsolete_all(&self, region_id: RegionId, provider: &Provider) -> Result<()> {
+        if let Provider::Noop = provider {
+            return Ok(());
+        }
         self.store
             .obsolete_all(provider, region_id)
             .await
@@ -455,9 +460,8 @@ impl<S: LogStore> WalWriter<S> {
     }
 
     /// Write all buffered entries to the WAL.
-    pub async fn write_to_wal(&mut self) -> Result<AppendBatchResponse> {
-        // TODO(yingwen): metrics.
-
+    #[cfg(test)]
+    pub(crate) async fn write_to_wal(&mut self) -> Result<AppendBatchResponse> {
         let entries = mem::take(&mut self.entries);
         self.store
             .append_batch(entries)

@@ -184,11 +184,20 @@ pub(crate) struct Block {
     pub(crate) columns: Vec<Column>,
 }
 impl Block {
-    pub(crate) fn column_name(&self, name: &str) -> Arc<str> {
+    pub(crate) fn column(&self, name: &str) -> Option<&Column> {
         self.columns
             .iter()
             .find(|column| column.name.as_ref() == name)
-            .map_or_else(|| Arc::from(name), |column| Arc::clone(&column.name))
+    }
+
+    pub(crate) fn tag_column(&self, ordinal: usize) -> Option<&Column> {
+        // Fixed columns have no ordinal; tag ordinals are validated as strictly increasing.
+        let ordinal = u32::try_from(ordinal).ok()?;
+        let index = self
+            .columns
+            .binary_search_by_key(&Some(ordinal), |column| column.ordinal)
+            .ok()?;
+        self.columns.get(index)
     }
 
     pub(crate) fn first_id(&self) -> MetricSeriesId {

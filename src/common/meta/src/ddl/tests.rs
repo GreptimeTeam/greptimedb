@@ -14,6 +14,7 @@
 
 mod alter_logical_tables;
 mod alter_table;
+mod comment_on;
 mod create_flow;
 mod create_logical_tables;
 mod create_table;

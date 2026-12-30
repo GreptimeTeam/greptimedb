@@ -52,6 +52,11 @@ class QueryRegressionCaseSelectionTest(unittest.TestCase):
         self.assertEqual(len(runner.DEFAULT_CASES), 10)
         self.assertEqual(runner.split_cases([]), runner.DEFAULT_CASES)
 
+    def test_nightly_group_adds_the_narthex_case_to_routine_cases(self) -> None:
+        narthex = "tests/perf/query_cases/promql_discovery_shared_narthex/case.toml"
+        self.assertNotIn(narthex, runner.DEFAULT_CASES)
+        self.assertEqual(runner.split_cases(["nightly"]), [*runner.DEFAULT_CASES, narthex])
+
     def test_heavy_selects_the_heavy_case_set(self) -> None:
         self.assertEqual(
             runner.split_cases(["heavy"]),

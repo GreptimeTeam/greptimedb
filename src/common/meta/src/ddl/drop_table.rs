@@ -33,7 +33,9 @@ use common_telemetry::tracing::warn;
 use common_time::util::current_time_millis;
 use common_wal::options::WalOptions;
 use serde::{Deserialize, Serialize};
-use snafu::{OptionExt, ResultExt};
+#[cfg(feature = "enterprise")]
+use snafu::OptionExt;
+use snafu::ResultExt;
 use store_api::storage::RegionNumber;
 use strum::AsRefStr;
 use table::metadata::TableId;
@@ -170,21 +172,13 @@ impl DropTableProcedure {
             return Ok(());
         }
 
-        let mut dropping_region_guards = Vec::with_capacity(dropping_regions.len());
-
-        for (region_id, datanode_id, role) in dropping_regions {
-            let guard = self
-                .context
-                .memory_region_keeper
-                .register_with_role(datanode_id, region_id, role)
-                .context(error::RegionOperatingRaceSnafu {
-                    region_id,
-                    peer_id: datanode_id,
-                })?;
-            dropping_region_guards.push(guard);
-        }
-
-        self.dropping_regions = dropping_region_guards;
+        self.dropping_regions = self
+            .context
+            .memory_region_keeper
+            .register_regions(dropping_regions)
+            .map_err(|(peer_id, region_id)| {
+                error::RegionOperatingRaceSnafu { peer_id, region_id }.build()
+            })?;
         Ok(())
     }
 

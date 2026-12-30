@@ -43,6 +43,13 @@ as before the field existed:
 cargo nextest run -p store-api -E 'test(test_legacy_granted_region_wire)'
 ```
 
+The [legacy sketch rank fixture](wire/sketch_rank/README.md) checks that a query
+without a transform decodes as the identity transform and re-encodes to the same bytes.
+
+```shell
+cargo nextest run -p store-api -E 'test(test_rank_transform_wire)'
+```
+
 The [pending tails discard fixture](wire/discard_pending_tails/README.md) checks that
 a region request discarding pending WAL tails stays at body field 24:
 
@@ -66,6 +73,13 @@ layout before them:
 cargo nextest run -p common-meta -E 'test(test_downgrade_region_reply_flags_wire)'
 ```
 
+The [remap manifest fixture](wire/remap_manifest_split_phase/README.md) checks that a request
+without a split phase keeps its encoding, and that an older datanode decodes one with a phase:
+
+```shell
+cargo nextest run -p common-meta -E 'test(test_remap_manifest_split_phase_wire)'
+```
+
 The [table watermark fixture](wire/table_watermark/README.md) checks that the metrics of a
 record batch stream without a table watermark decode and encode as before the field existed,
 and that a watermark only adds its own key:
@@ -80,6 +94,15 @@ the versioned Protobuf envelope, the Arrow IPC schema and DataFusion predicates 
 
 ```shell
 cargo nextest run -p common-query -E 'test(scan_bounds)'
+```
+
+The [`RecordBatchMetrics` estimated-rows fixtures](wire/record_batch_metrics_estimated_rows/README.md)
+check that Flight Stage 1 metrics payloads without `PlanMetrics::estimated_rows` decode and
+re-encode byte-for-byte unchanged, and that payloads carrying `Exact`/`Inexact` row estimates
+remain readable by older Frontends:
+
+```shell
+cargo nextest run -p common-recordbatch -E 'test(test_record_batch_metrics_estimated_rows_wire)'
 ```
 
 ### Schema mismatch status metadata
@@ -108,6 +131,15 @@ not affect HTTP clients querying the upgraded metasrv directly.
 The [legacy TWCS options](meta/twcs_options/compaction.json) are checked by mito2's
 `test_legacy_twcs_options_default_to_one_group`: an absent per-window group limit
 keeps the previous one-group behavior and encoding.
+
+## Region route fixtures
+
+The [region route with an ownership](meta/region_route/ownership.json) checks that the shape
+before the field existed ignores it, and that a route without it encodes as before:
+
+```shell
+cargo nextest run -p common-meta -E 'test(test_region_route_ownership_compatibility)'
+```
 
 ## Object store WAL fixtures
 
@@ -139,6 +171,14 @@ these descriptors through an OSS writer.
 
 The [Narthex descriptor fixtures](manifest/narthex/) pin the inline samples and
 series JSON written by mito2. The samples tests also verify descriptor ownership.
+`frozen_shuffled_float_byte_planes`, `frozen_decimal_float_bytes` and
+`frozen_decimal_planes_bytes` pin the bytes of Float64 encodings 9, 10 and 12, and
+`frozen_grid_time_bytes` those of timestamp encoding 11. Binaries that predate
+encodings 10 to 12 cannot read blocks that use them or shared timestamp chunks, so
+downgrading below them is not supported.
+`frozen_timestamps_first_part_is_readable` opens a complete samples part written by
+`0a2b405d2a`, before these encodings, with the timestamps in front of each block. It
+reads all rows and a time range, with and without cached metadata pages.
 `narthex_id_layout_and_legacy_selection` checks the dense and IPC ID-only descriptors,
 verifies that neither layout writes key frames, and reads legacy samples after
 corrupting only their key frames.
@@ -151,6 +191,9 @@ the current version.
 
 Frozen region manifests that carry pending WAL tails are checked by the manifest tests of `mito2`.
 No SQL statement records a pending tail. See the [fixture notes](manifest/pending_tails/README.md).
+
+Frozen region manifests that carry the owner of the region are checked by the manifest tests of
+`mito2`. No SQL statement records an owner. See the [fixture notes](manifest/region_owner/README.md).
 
 ## Quick Start
 

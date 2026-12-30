@@ -18,7 +18,7 @@ use std::io::{Error as IoError, ErrorKind};
 use std::str::FromStr;
 
 use common_error::ext::{
-    BoxedError, ErrorExt, PlainError, RetryHint, StackError, WhateverResult,
+    BoxedError, ErrorExt, PlainError, RetryHint, StackError, SubmissionDisposition, WhateverResult,
     retry_hint_from_io_error,
 };
 use common_error::status_code::StatusCode;
@@ -194,6 +194,15 @@ fn test_retry_hint_default() {
     let err = normal_error().unwrap_err();
     assert_eq!(err.retry_hint(), RetryHint::NonRetryable);
     assert!(!err.is_retryable());
+}
+
+#[test]
+fn test_submission_disposition_default() {
+    let err = normal_error().unwrap_err();
+    assert_eq!(
+        err.submission_disposition(),
+        SubmissionDisposition::PotentiallySubmitted
+    );
 }
 
 #[test]

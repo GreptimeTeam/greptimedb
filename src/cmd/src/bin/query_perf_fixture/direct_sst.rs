@@ -319,6 +319,7 @@ fn file_meta_from_sst_info(
         preserve_row_sequence: false,
         dedup_marker_trusted: false,
         row_sequence_provenance: None,
+        copied_row_sequence: None,
         format: Default::default(),
     }
 }
@@ -524,6 +525,7 @@ pub(super) async fn run_direct_sst(args: DirectArgs) {
         pending_tails: Default::default(),
         series_indexes: Default::default(),
         handoff_floors: Default::default(),
+        owner: None,
     };
     let checkpoint = RegionCheckpoint {
         last_version: args.checkpoint_version,

@@ -92,8 +92,42 @@ pub static LOG_RELOAD_HANDLE: OnceCell<tracing_subscriber::reload::Handle<Target
 #[doc(hidden)]
 pub static SLOW_QUERY_LOGGER: OnceCell<tracing::Dispatch> = OnceCell::new();
 
-type DynSubscriber = Layered<tracing_subscriber::reload::Layer<Targets, Registry>, Registry>;
+type DynSubscriber = Layered<LogLevelLayer, Registry>;
 type OtelTraceLayer = tracing_opentelemetry::OpenTelemetryLayer<DynSubscriber, Tracer>;
+
+/// Filters spans and events by the reloadable log level.
+///
+/// `reload::Layer` takes a lock shared by all threads in every callback, also when a span is
+/// entered or left. [`Targets`] only implements the callbacks forwarded here.
+struct LogLevelLayer(tracing_subscriber::reload::Layer<Targets, Registry>);
+
+impl LogLevelLayer {
+    fn new(targets: Targets) -> (Self, tracing_subscriber::reload::Handle<Targets, Registry>) {
+        let (layer, handle) = tracing_subscriber::reload::Layer::new(targets);
+        (Self(layer), handle)
+    }
+}
+
+impl tracing_subscriber::Layer<Registry> for LogLevelLayer {
+    fn register_callsite(
+        &self,
+        metadata: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        tracing_subscriber::Layer::register_callsite(&self.0, metadata)
+    }
+
+    fn enabled(
+        &self,
+        metadata: &tracing::Metadata<'_>,
+        ctx: tracing_subscriber::layer::Context<'_, Registry>,
+    ) -> bool {
+        tracing_subscriber::Layer::enabled(&self.0, metadata, ctx)
+    }
+
+    fn max_level_hint(&self) -> Option<LevelFilter> {
+        tracing_subscriber::Layer::max_level_hint(&self.0)
+    }
+}
 
 struct TraceLayerState {
     enabled: AtomicBool,
@@ -621,7 +655,7 @@ pub fn init_global_logging(
             .parse::<filter::Targets>()
             .expect("error parsing log level string");
 
-        let (dyn_filter, reload_handle) = tracing_subscriber::reload::Layer::new(filter.clone());
+        let (dyn_filter, reload_handle) = LogLevelLayer::new(filter.clone());
 
         LOG_RELOAD_HANDLE
             .set(reload_handle)
@@ -1115,9 +1149,7 @@ mod tests {
         for initially_enabled in [false, true] {
             let new_layer =
                 || tracing_opentelemetry::layer().with_tracer(provider.tracer("switch"));
-            let (filter, _) = tracing_subscriber::reload::Layer::new(
-                Targets::new().with_default(tracing::Level::INFO),
-            );
+            let (filter, _) = LogLevelLayer::new(Targets::new().with_default(tracing::Level::INFO));
             let (layer, handle) = TraceLayer::new(initially_enabled.then(new_layer));
             let dispatch = tracing::Dispatch::new(Registry::default().with(filter).with(layer));
             tracing::dispatcher::with_default(&dispatch, || {
@@ -1164,9 +1196,7 @@ mod tests {
 
     #[test]
     fn test_trace_switch_retries_initialization() {
-        let (filter, _) = tracing_subscriber::reload::Layer::new(
-            Targets::new().with_default(tracing::Level::INFO),
-        );
+        let (filter, _) = LogLevelLayer::new(Targets::new().with_default(tracing::Level::INFO));
         let (layer, handle) = TraceLayer::new(None);
         let subscriber = Registry::default().with(filter).with(layer);
         tracing::subscriber::with_default(subscriber, || {
@@ -1207,9 +1237,7 @@ mod tests {
         let provider = SdkTracerProvider::builder()
             .with_sampler(Sampler::AlwaysOn)
             .build();
-        let (filter, _) = tracing_subscriber::reload::Layer::new(
-            Targets::new().with_default(tracing::Level::INFO),
-        );
+        let (filter, _) = LogLevelLayer::new(Targets::new().with_default(tracing::Level::INFO));
         let (layer, handle) = TraceLayer::new(Some(
             tracing_opentelemetry::layer().with_tracer(provider.tracer("fields")),
         ));
@@ -1258,9 +1286,7 @@ mod tests {
             .with_sampler(Sampler::AlwaysOn)
             .with_simple_exporter(Exporter(sender))
             .build();
-        let (filter, _) = tracing_subscriber::reload::Layer::new(
-            Targets::new().with_default(tracing::Level::INFO),
-        );
+        let (filter, _) = LogLevelLayer::new(Targets::new().with_default(tracing::Level::INFO));
         let (layer, handle) = TraceLayer::new(Some(
             tracing_opentelemetry::layer().with_tracer(provider.tracer("export")),
         ));
@@ -1280,9 +1306,7 @@ mod tests {
         let provider = SdkTracerProvider::builder()
             .with_sampler(Sampler::AlwaysOn)
             .build();
-        let (filter, _) = tracing_subscriber::reload::Layer::new(
-            Targets::new().with_default(tracing::Level::INFO),
-        );
+        let (filter, _) = LogLevelLayer::new(Targets::new().with_default(tracing::Level::INFO));
         let (layer, handle) = TraceLayer::new(Some(
             tracing_opentelemetry::layer().with_tracer(provider.tracer("concurrent")),
         ));

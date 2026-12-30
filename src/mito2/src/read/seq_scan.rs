@@ -31,7 +31,7 @@ use snafu::ensure;
 use store_api::metadata::RegionMetadataRef;
 use store_api::region_engine::{
     MetadataAggrStats, PartitionRange, PrepareRequest, QueryScanContext, RegionScanner,
-    RegionScannerRef, ScannerProperties, StatisticsSplit, TableScanProgress,
+    RegionScannerRef, ScanSplit, ScanSplitKind, ScannerProperties, TableScanProgress,
 };
 use store_api::storage::TimeSeriesRowSelector;
 use tokio::sync::Semaphore;
@@ -46,16 +46,29 @@ use crate::read::pruner::{PartitionPruner, Pruner};
 use crate::read::range::RangeMeta;
 use crate::read::range_cache::{CachedRangeReader, build_range_cache_key, may_cache_range_results};
 use crate::read::read_ahead::read_ahead_enabled;
-use crate::read::scan_region::{ScanInput, StatisticsSplitPlan, StreamContext};
+use crate::read::scan_region::{
+    ScanInput, ScanSplitPlan, StreamContext, residual_properties, split_stats, take_split,
+};
 use crate::read::scan_util::{
     BATCH_SIZE_THRESHOLD, MIN_COMPACTION_SPLIT_ROWS, PartitionMetrics, PartitionMetricsList,
-    SplitRecordBatchStream, compute_parallel_channel_size, prepare_flat_mem_stream,
-    scan_flat_file_ranges, scan_flat_mem_ranges, should_split_flat_batches_for_merge,
+    SplitRecordBatchStream, build_flat_file_ranges, compute_parallel_channel_size,
+    prepare_flat_mem_stream, scan_flat_mem_ranges, should_split_flat_batches_for_merge,
 };
 use crate::read::stream::{ConvertBatchStream, ScanBatch, ScanBatchStream, spawn_compact_stream};
 use crate::read::{BoxedRecordBatchStream, ScannerMetrics, scan_util};
 use crate::region::options::MergeMode;
 use crate::sst::parquet::DEFAULT_READ_BATCH_SIZE;
+
+/// Selects how flat merged sources are deduplicated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FlatDedupMode {
+    /// Deduplicate non-append scans by the configured merge mode.
+    Default,
+    /// Skip deduplication because every source is already resolved.
+    Skip,
+    /// Deduplicate append raw series rows by highest sequence, dropping deletes.
+    AppendLastRow,
+}
 
 /// Describes where flat source batches will be merged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,8 +88,8 @@ pub(crate) enum FlatReadMode {
 pub struct SeqScan {
     /// Shares narthex candidate discovery across batch-output partitions.
     narthex_preparation: Option<Arc<crate::read::series_scan::prepared::Preparation>>,
-    /// Exact and residual sources prepared for a scalar COUNT, if any.
-    statistics_split: Option<StatisticsSplitPlan>,
+    /// Sources split off for an optimizer rule, if any.
+    split: Option<ScanSplitPlan>,
     /// Whether `prepare` replaced the ranges with ones that are not a regrouping of the
     /// ranges the scanner was built with. Once set it stays set.
     ranges_narrowed: bool,
@@ -110,7 +123,7 @@ impl SeqScan {
     }
 
     fn with_stream_ctx(mut stream_ctx: StreamContext) -> Self {
-        let statistics_split = stream_ctx.input.statistics_split.take();
+        let split = stream_ctx.input.split.take();
         let mut properties = stream_ctx.input.scanner_properties();
         let stream_ctx = Arc::new(stream_ctx);
         properties.partitions = vec![stream_ctx.partition_ranges()];
@@ -120,7 +133,7 @@ impl SeqScan {
                 .input
                 .requires_narthex_preparation()
                 .then(|| Arc::new(crate::read::series_scan::prepared::Preparation::default())),
-            statistics_split,
+            split,
             ranges_narrowed: false,
             properties,
             stream_ctx,
@@ -142,42 +155,12 @@ impl SeqScan {
         }
     }
 
-    /// Keeps the original deduplication groups when removing exact files.
-    fn residual_scanner(&self, remaining_file_indices: &[usize]) -> Option<RegionScannerRef> {
-        let input = &self.stream_ctx.input;
-        let num_memtables = input.num_memtables();
-        let mut mapping: Vec<_> = (0..num_memtables).map(Some).collect();
-        mapping.resize(num_memtables + input.num_files(), None);
-        let files = remaining_file_indices
-            .iter()
-            .enumerate()
-            .map(|(new, &old)| {
-                mapping[num_memtables + old] = Some(num_memtables + new);
-                input.files[old].clone()
-            })
-            .collect();
-        let residual = input.with_sources(files, input.memtables.clone())?;
-        let ranges = self
-            .stream_ctx
-            .ranges
-            .iter()
-            .filter_map(|range| range.remap_sources(&mapping, &residual))
-            .collect();
-        let mut part = Self::with_stream_ctx(StreamContext::with_ranges(
-            residual,
-            ranges,
-            self.stream_ctx.query_start,
-        ));
-        part.properties = part
-            .properties
-            .with_total_rows_is_exact(false)
-            .with_metadata_aggr_stats(None);
-        part.properties
-            .set_logical_region(self.properties.is_logical_region());
-        if let Some(region_id) = self.properties.query_load_region_id() {
-            part.properties.set_query_load_region_id(region_id);
-        }
-        Some(Box::new(part))
+    /// Returns a scanner of `stream_ctx`, which reads part of the sources of
+    /// a scanner with `parent` properties.
+    pub(crate) fn part(stream_ctx: StreamContext, parent: &ScannerProperties) -> RegionScannerRef {
+        let mut part = Self::with_stream_ctx(stream_ctx);
+        part.properties = residual_properties(part.properties, parent);
+        Box::new(part)
     }
 
     /// Builds a stream for the query.
@@ -321,11 +304,16 @@ impl SeqScan {
             }
         }
 
+        let dedup = if skip_dedup {
+            FlatDedupMode::Skip
+        } else {
+            FlatDedupMode::Default
+        };
         Self::merge_flat_sources(
             stream_ctx,
             sources,
             part_metrics,
-            skip_dedup,
+            dedup,
             stream_ctx
                 .input
                 .mapper
@@ -340,7 +328,7 @@ impl SeqScan {
         stream_ctx: &StreamContext,
         mut sources: Vec<BoxedRecordBatchStream>,
         part_metrics: Option<&PartitionMetrics>,
-        skip_dedup: bool,
+        dedup: FlatDedupMode,
         schema: datatypes::arrow::datatypes::SchemaRef,
         field_column_start: usize,
     ) -> Result<BoxedRecordBatchStream> {
@@ -360,10 +348,15 @@ impl SeqScan {
             Box::pin(reader.into_stream())
         };
 
-        let dedup = !skip_dedup && !stream_ctx.input.append_mode;
+        let merge_mode = match dedup {
+            FlatDedupMode::Skip => None,
+            FlatDedupMode::Default if stream_ctx.input.append_mode => None,
+            FlatDedupMode::Default => Some(stream_ctx.input.merge_mode),
+            FlatDedupMode::AppendLastRow => Some(MergeMode::LastRow),
+        };
         let dedup_metrics_reporter = part_metrics.map(|m| m.dedup_metrics_reporter());
-        let reader = if dedup {
-            match stream_ctx.input.merge_mode {
+        let reader = if let Some(merge_mode) = merge_mode {
+            match merge_mode {
                 MergeMode::LastRow => Box::pin(
                     FlatDedupReader::new(
                         reader,
@@ -506,12 +499,7 @@ impl SeqScan {
         let input = &self.stream_ctx.input;
 
         let batch_stream = self.scan_flat_batch_in_partition(partition, metrics.clone(), ctx)?;
-        let record_batch_stream = ConvertBatchStream::new(
-            batch_stream,
-            input.mapper.clone(),
-            input.cache_strategy.clone(),
-            metrics,
-        );
+        let record_batch_stream = ConvertBatchStream::new(batch_stream, input, metrics);
 
         Ok(Box::pin(RecordBatchStreamWrapper::new(
             input.mapper.output_schema(),
@@ -730,23 +718,18 @@ impl RegionScanner for SeqScan {
     }
 
     fn statistics_split_stats(&self) -> Option<&MetadataAggrStats> {
-        if self.properties.distinguish_partition_range {
-            return None;
-        }
-        self.statistics_split.as_ref().map(|plan| &plan.stats)
+        split_stats(&self.split, &self.properties)
     }
 
-    fn take_statistics_split(&mut self) -> Option<StatisticsSplit> {
-        if self.properties.distinguish_partition_range {
-            return None;
-        }
-        let residual =
-            self.residual_scanner(&self.statistics_split.as_ref()?.remaining_file_indices)?;
-        let plan = self.statistics_split.take()?;
-        Some(StatisticsSplit {
-            stats: plan.stats,
-            residual,
-        })
+    fn take_split(&mut self, kind: ScanSplitKind) -> Option<ScanSplit> {
+        // Parts keep the original deduplication groups.
+        take_split(
+            &mut self.split,
+            kind,
+            &self.properties,
+            &self.stream_ctx.input,
+            |input| Self::part(self.stream_ctx.with_part(input), &self.properties),
+        )
     }
 
     fn properties(&self) -> &ScannerProperties {
@@ -776,7 +759,7 @@ impl RegionScanner for SeqScan {
             *preparation = Arc::new(crate::read::series_scan::prepared::Preparation::default());
         }
         if !self.properties.prepare(request) {
-            self.statistics_split = None;
+            self.split = None;
             self.ranges_narrowed = true;
         }
 
@@ -817,9 +800,13 @@ impl RegionScanner for SeqScan {
         if matched.iter().copied().any(std::convert::identity) {
             // Prepared counts did not see the dynamic predicate.
             self.properties.mask_for_dyn_filters();
-            self.statistics_split = None;
+            self.split = None;
         }
         matched
+    }
+
+    fn dyn_filters(&self) -> Vec<Arc<dyn datafusion::physical_plan::PhysicalExpr>> {
+        self.stream_ctx.dyn_filters()
     }
 
     fn reset_state(&mut self) {
@@ -914,10 +901,13 @@ pub(crate) async fn build_flat_sources(
     let mut ordered_sources = Vec::with_capacity(num_indices);
     ordered_sources.resize_with(num_indices, || None);
     let mut file_scan_tasks = Vec::new();
+    let mut file_ranges = Vec::new();
+    let mut may_have_delete_sources = false;
     let pre_filter_mode = stream_ctx.range_pre_filter_mode(part_range);
 
     for (position, index) in range_meta.row_group_indices.iter().enumerate() {
         if stream_ctx.is_mem_range_index(*index) {
+            may_have_delete_sources |= !stream_ctx.input.memtables[index.index].stats().put_only;
             let stream = scan_flat_mem_ranges(
                 stream_ctx.clone(),
                 part_metrics.clone(),
@@ -942,29 +932,30 @@ pub(crate) async fn build_flat_sources(
                 let row_group_index = *index;
                 file_scan_tasks.push(async move {
                     let _permit = semaphore.acquire().await.unwrap();
-                    let stream = scan_flat_file_ranges(
-                        stream_ctx,
-                        part_metrics,
+                    let ranges = build_flat_file_ranges(
+                        &stream_ctx,
+                        &part_metrics,
                         row_group_index,
                         read_type,
-                        partition_pruner,
+                        &partition_pruner,
                     )
                     .await?;
-                    Ok((position, Box::pin(stream) as _))
+                    Ok((position, ranges))
                 });
             } else {
                 // no semaphore, run sequentially
-                let stream = scan_flat_file_ranges(
-                    stream_ctx.clone(),
-                    part_metrics.clone(),
+                let ranges = build_flat_file_ranges(
+                    stream_ctx,
+                    part_metrics,
                     *index,
                     read_type,
-                    partition_pruner.clone(),
+                    &partition_pruner,
                 )
                 .await?;
-                ordered_sources[position] = Some(Box::pin(stream) as _);
+                file_ranges.push((position, ranges));
             }
         } else {
+            may_have_delete_sources = true;
             let stream = scan_util::maybe_scan_flat_other_ranges(
                 stream_ctx,
                 *index,
@@ -977,10 +968,22 @@ pub(crate) async fn build_flat_sources(
     }
 
     if !file_scan_tasks.is_empty() {
-        let results = futures::future::try_join_all(file_scan_tasks).await?;
-        for (position, stream) in results {
-            ordered_sources[position] = Some(stream);
-        }
+        file_ranges.extend(futures::future::try_join_all(file_scan_tasks).await?);
+    }
+    // A delete in another row group can hide the row picked before the merge and drop the
+    // older put under it. The delete has the key of that row, so both are in this partition
+    // range. Extension ranges do not report deletes.
+    let pre_merge_last_row = stream_ctx.input.append_mode
+        || (matches!(
+            stream_ctx.input.series_row_selector,
+            Some(TimeSeriesRowSelector::LastRow { after_merge: false })
+        ) && !may_have_delete_sources
+            && file_ranges
+                .iter()
+                .all(|(_, ranges)| !ranges.may_contain_delete()));
+    for (position, ranges) in file_ranges {
+        ordered_sources[position] =
+            Some(ranges.into_stream(stream_ctx.clone(), part_metrics.clone(), pre_merge_last_row));
     }
 
     // SeriesScan also merges range outputs. Split at the source, before deduplication

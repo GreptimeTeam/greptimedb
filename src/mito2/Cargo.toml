@@ -6,7 +6,7 @@ license.workspace = true
 
 [features]
 default = []
-test = ["common-test-util", "rstest", "rstest_reuse", "rskafka"]
+test = ["common-test-util", "rstest_reuse", "rskafka"]
 testing = ["test"]
 test-shared-fs-region-migration = []
 enterprise = ["datatypes/enterprise", "store-api/enterprise"]
@@ -75,8 +75,8 @@ puffin.workspace = true
 rand.workspace = true
 rayon = "1.10"
 regex.workspace = true
+roaring.workspace = true
 rskafka = { workspace = true, optional = true }
-rstest = { workspace = true, optional = true }
 rstest_reuse = { workspace = true, optional = true }
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }

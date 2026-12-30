@@ -25,7 +25,7 @@ use datatypes::vectors::{StringVectorBuilder, VectorRef};
 use mysql::Row as MySqlRow;
 use tokio_postgres::SimpleQueryMessage as PgRow;
 
-use crate::client::MysqlSqlResult;
+use crate::client::{MysqlSqlResult, PostgresExtendedResult};
 
 /// A formatter for errors.
 pub struct ErrorFormatter<E: ErrorExt>(E);
@@ -158,6 +158,65 @@ fn build_recordbatches_from_postgres_rows(rows: &[PgRow]) -> Option<RecordBatche
     let recordbatches = RecordBatches::try_from_columns(schema, columns)
         .expect("Failed to construct recordbatches from columns. Please check the schema.");
     Some(recordbatches)
+}
+
+pub struct PostgresExtendedFormatter(PostgresExtendedResult);
+
+impl From<PostgresExtendedResult> for PostgresExtendedFormatter {
+    fn from(result: PostgresExtendedResult) -> Self {
+        PostgresExtendedFormatter(result)
+    }
+}
+
+impl Display for PostgresExtendedFormatter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            PostgresExtendedResult::AffectedRows(rows) => {
+                write!(
+                    f,
+                    "{}",
+                    OutputFormatter(Output::new_with_affected_rows(*rows))
+                )
+            }
+            PostgresExtendedResult::Rows { columns, rows } => {
+                if columns.is_empty() {
+                    return f.write_fmt(format_args!("(Empty response)"));
+                }
+                let schema = Arc::new(Schema::new(
+                    columns
+                        .iter()
+                        .map(|name| {
+                            ColumnSchema::new(
+                                name.clone(),
+                                ConcreteDataType::string_datatype(),
+                                true,
+                            )
+                        })
+                        .collect(),
+                ));
+                let mut col_builders: Vec<StringVectorBuilder> = (0..columns.len())
+                    .map(|_| StringVectorBuilder::with_capacity(rows.len()))
+                    .collect();
+                for row in rows {
+                    for (i, builder) in col_builders.iter_mut().enumerate() {
+                        builder.push(row.get(i).and_then(|v| v.as_deref()));
+                    }
+                }
+                let vectors: Vec<VectorRef> = col_builders
+                    .into_iter()
+                    .map(|mut b| Arc::new(b.finish()) as VectorRef)
+                    .collect();
+                let recordbatches = RecordBatches::try_from_columns(schema, vectors).expect(
+                    "Failed to construct recordbatches from columns. Please check the schema.",
+                );
+                write!(
+                    f,
+                    "{}",
+                    OutputFormatter(Output::new_with_record_batches(recordbatches))
+                )
+            }
+        }
+    }
 }
 
 /// A formatter for [`MysqlSqlResult`].

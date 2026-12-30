@@ -28,7 +28,7 @@ use crate::manifest::action::{
     PendingTail, RegionEdit, RegionMetaAction, RegionMetaActionList, WalRecoveryEdit,
 };
 use crate::region::{
-    MitoRegion, MitoRegionRef, RegionLeaderState, RegionRoleState, TailPublication, TailsEditor,
+    LeaderState, MitoRegion, MitoRegionRef, RegionAction, RegionState, TailPublication, TailsEditor,
 };
 use crate::request::{BackgroundNotify, BuildIndexRequest, OptionOutputTx, WorkerRequestWithTime};
 use crate::schedule::CancellableTaskState;
@@ -111,7 +111,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         node_id: u64,
         sender: OptionOutputTx,
     ) {
-        let region = match self.regions.writable_non_staging_region(region_id) {
+        let region = match self.get_region_for_action(region_id, RegionAction::DiscardTails) {
             Ok(region) => region,
             Err(e) => {
                 sender.send(Err(e));
@@ -180,7 +180,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 }
                 Ok(TailPublication::Stale) => {
                     let state = region.state();
-                    if state == RegionRoleState::Leader(RegionLeaderState::Writable) {
+                    if state == RegionState::Leader(LeaderState::NORMAL) {
                         info!(
                             "Region {region_id} changed its pending tails, not discarding the tails from node {node_id}"
                         );
@@ -190,7 +190,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                             RegionStateSnafu {
                                 region_id,
                                 state,
-                                expect: RegionRoleState::Leader(RegionLeaderState::Writable),
+                                expect: RegionState::Leader(LeaderState::NORMAL),
                             }
                             .fail(),
                         );
