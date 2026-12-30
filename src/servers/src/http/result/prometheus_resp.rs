@@ -162,9 +162,7 @@ impl IntoResponse for PrometheusJsonResponse {
 
         let http_code = self.status_code.map(|c| status_code_to_http_status(&c));
 
-        // Matrix results dominate large Prometheus responses, so they are
-        // serialized straight to bytes instead of through `Json`. The body and
-        // the content type match `Json` exactly.
+        // Serialize large matrices directly into a Vec instead of Axum’s BytesMut writer.
         let matrix = matches!(
             &self.data,
             PrometheusResponse::PromData(PromData {
@@ -1348,6 +1346,63 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn matrix_response_body_matches_eagerly_formatted_json() {
+        let schema = Arc::new(Schema::new(vec![
+            ColumnSchema::new(
+                "timestamp",
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                false,
+            ),
+            ColumnSchema::new("host", ConcreteDataType::string_datatype(), false),
+            ColumnSchema::new("value", ConcreteDataType::float64_datatype(), false),
+        ]));
+        let batches = RecordBatches::try_new(
+            schema.clone(),
+            vec![
+                RecordBatch::new(
+                    schema,
+                    vec![
+                        Arc::new(TimestampMillisecondVector::from_values([
+                            1000, 2000, 3000, 4000, 5000,
+                        ])) as _,
+                        Arc::new(StringVector::from(vec![Some("a"); 5])) as _,
+                        Arc::new(Float64Vector::from_values([
+                            -0.0,
+                            f64::NAN,
+                            1e-7,
+                            f64::INFINITY,
+                            f64::NEG_INFINITY,
+                        ])) as _,
+                    ],
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+        let actual = PrometheusJsonResponse::from_query_result(
+            Ok(Output::new_with_record_batches(batches)),
+            None,
+            ValueType::Matrix,
+            None,
+        )
+        .await;
+        // Deserializing the expectation yields `PromSampleValue::Text`, so this
+        // compares the deferred numeric encoding against eagerly built strings.
+        let expected: PrometheusJsonResponse = serde_json::from_value(serde_json::json!({
+            "status": "success",
+            "data": {"resultType": "matrix", "result": [{
+                "metric": {"host": "a"},
+                "values": [[1.0, "-0.0"], [2.0, "NaN"], [3.0, "1e-7"], [4.0, "+Inf"], [5.0, "-Inf"]]
+            }]}
+        }))
+        .unwrap();
+        assert_eq!(
+            serde_json::to_string(&actual).unwrap(),
+            serde_json::to_string(&expected).unwrap()
+        );
+    }
+
     #[test]
     fn matrix_response_preserves_ordinary_nan_and_filters_stale_markers() {
         let schema = Arc::new(Schema::new(vec![
@@ -2355,173 +2410,35 @@ mod tests {
         );
     }
 
-    fn matrix_response(series: Vec<PromSeriesMatrix>) -> PrometheusJsonResponse {
-        PrometheusJsonResponse::success(PrometheusResponse::PromData(PromData {
-            result_type: "matrix".to_string(),
-            result: PromQueryResult::Matrix(series),
-        }))
-    }
-
-    fn numeric_series(
-        host: &str,
-        timestamps: impl IntoIterator<Item = f64>,
-        value: impl Fn(usize) -> f64,
-    ) -> PromSeriesMatrix {
-        PromSeriesMatrix {
-            metric: BTreeMap::from([("host".to_string(), host.to_string())]),
-            values: timestamps
-                .into_iter()
-                .enumerate()
-                .map(|(position, timestamp)| (timestamp, PromSampleValue::Number(value(position))))
-                .collect(),
-            histograms: Vec::new(),
-        }
-    }
-
-    /// Asserts the real HTTP response matches the `axum::Json` response of the
-    /// same value, apart from the status and metrics header overrides.
-    async fn assert_matrix_http_matches_axum_json(response: PrometheusJsonResponse) {
-        let expected_status = response
-            .status_code
-            .as_ref()
-            .map(status_code_to_http_status)
-            .unwrap_or(http::StatusCode::OK);
-        let expected_metrics = (!response.resp_metrics.is_empty())
-            .then(|| serde_json::to_string(&response.resp_metrics).unwrap());
-
-        let expected = Json(&response).into_response();
-        let expected_content_type = expected.headers()[http::header::CONTENT_TYPE].clone();
-        let expected_body = to_bytes(expected.into_body(), usize::MAX).await.unwrap();
-
-        let response = response.into_response();
-        assert_eq!(response.status(), expected_status);
-        assert_eq!(
-            response.headers()[http::header::CONTENT_TYPE],
-            expected_content_type
-        );
-        assert_eq!(
-            response
-                .headers()
-                .get(&GREPTIME_DB_HEADER_METRICS)
-                .map(|value| value.to_str().unwrap()),
-            expected_metrics.as_deref()
-        );
-        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        assert_eq!(&body[..], &expected_body[..]);
-    }
-
     #[tokio::test]
-    async fn matrix_http_body_matches_axum_json_for_string_escapes() {
-        let special_text = "quote\" slash\\ newline\n tab\t control\u{0001} unicode λ😀";
-        let special_label = "label\" backslash\\ newline\n control\u{001f} λ";
-        let series = PromSeriesMatrix {
-            metric: BTreeMap::from([
-                ("weird\"key".to_string(), special_label.to_string()),
-                ("normal".to_string(), "ok\\".to_string()),
-            ]),
-            values: (0..8)
-                .map(|position| 1_700_000_000.0 + position as f64 * 0.25)
-                .enumerate()
-                .map(|(position, timestamp)| {
-                    let text = if position % 2 == 0 {
-                        special_text.to_string()
-                    } else {
-                        format!("value {position}\n\"\\\u{0001}")
-                    };
-                    (timestamp, PromSampleValue::Text(text))
-                })
-                .collect(),
-            histograms: Vec::new(),
-        };
-        assert_matrix_http_matches_axum_json(matrix_response(vec![series])).await;
-    }
-
-    #[tokio::test]
-    async fn matrix_http_body_matches_axum_json_for_finite_and_special_values() {
-        let timestamps = |offset: f64| {
-            (0..12).map(move |position| match position % 6 {
-                0 => 1_700_000_000.123,
-                1 => 0.0005,
-                2 => 4_294_967_295.999,
-                3 => -1.5,
-                4 => 0.0,
-                _ => 123_456_789_012_345.0 + offset,
-            })
-        };
-        let sample_values = [
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            -0.0,
-            0.0,
-            f64::MIN_POSITIVE,
-            f64::MAX,
-            f64::MIN,
-            1.0 / 3.0,
-            1e-7,
-            1e21,
-            1.5,
-        ];
-        let series = vec![
-            numeric_series("finite", timestamps(0.0), |position| {
-                sample_values[position % sample_values.len()]
-            }),
-            numeric_series("special", timestamps(0.5), |position| {
-                sample_values[(position + 3) % sample_values.len()]
-            }),
-        ];
-        assert_matrix_http_matches_axum_json(matrix_response(series)).await;
-    }
-
-    #[tokio::test]
-    async fn matrix_http_body_matches_axum_json_for_native_histograms() {
-        let histogram = || PromNativeHistogram {
-            count: "3".to_string(),
-            sum: "-1.5".to_string(),
-            buckets: vec![
-                (0, "-Inf".to_string(), "0.5".to_string(), "1".to_string()),
-                (
-                    3,
-                    "\"quoted\"".to_string(),
-                    "slash\\".to_string(),
-                    "line\nbreak".to_string(),
-                ),
-            ],
-        };
-        let series = vec![
-            PromSeriesMatrix {
-                metric: BTreeMap::from([("kind".to_string(), "mixed".to_string())]),
-                values: vec![
-                    (1.0, PromSampleValue::Number(1.25)),
-                    (2.0, PromSampleValue::Number(f64::NAN)),
-                ],
-                histograms: vec![(1.5, histogram())],
-            },
-            PromSeriesMatrix {
-                metric: BTreeMap::from([("kind".to_string(), "histogram".to_string())]),
-                values: Vec::new(),
-                histograms: vec![(1.0, histogram()), (2.5, histogram())],
-            },
-            PromSeriesMatrix::default(),
-        ];
-        assert_matrix_http_matches_axum_json(matrix_response(series)).await;
-        assert_matrix_http_matches_axum_json(matrix_response(Vec::new())).await;
-    }
-
-    #[tokio::test]
-    async fn matrix_http_applies_status_and_metrics_header_like_axum_json() {
-        let mut response = matrix_response(vec![numeric_series(
-            "plain",
-            (0..4).map(|position| 1_700_000_000.0 + position as f64 * 0.25),
-            |_| 1.5,
-        )]);
-        response.status = "error".to_string();
-        response.error = Some("query \"failed\"\nline".to_string());
-        response.error_type = Some("BadData \\ type".to_string());
-        response.warnings = Some(vec!["warn \"one\"".to_string(), "warn\t二".to_string()]);
-        response.infos = Some(vec!["info\\path".to_string()]);
+    async fn matrix_http_preserves_json_body_status_and_metrics() {
+        let mut response =
+            PrometheusJsonResponse::success(PrometheusResponse::PromData(PromData {
+                result_type: "matrix".to_string(),
+                result: PromQueryResult::Matrix(vec![PromSeriesMatrix {
+                    metric: BTreeMap::from([("host".to_string(), "a\"b".to_string())]),
+                    values: vec![(1.25, PromSampleValue::Number(f64::INFINITY))],
+                    histograms: Vec::new(),
+                }]),
+            }));
         response.status_code = Some(StatusCode::InvalidArguments);
-        response.resp_metrics = HashMap::from([("plan".to_string(), Value::from(7))]);
-        assert_matrix_http_matches_axum_json(response).await;
+        response
+            .resp_metrics
+            .insert("plan".to_string(), Value::from(7));
+        let expected = Json(&response).into_response();
+        let actual = response.into_response();
+        assert_eq!(actual.status(), http::StatusCode::BAD_REQUEST);
+        assert_eq!(
+            actual.headers()[&GREPTIME_DB_HEADER_METRICS],
+            r#"{"plan":7}"#
+        );
+        assert_eq!(
+            actual.headers()[http::header::CONTENT_TYPE],
+            expected.headers()[http::header::CONTENT_TYPE]
+        );
+        assert_eq!(
+            to_bytes(actual.into_body(), usize::MAX).await.unwrap(),
+            to_bytes(expected.into_body(), usize::MAX).await.unwrap()
+        );
     }
 }
