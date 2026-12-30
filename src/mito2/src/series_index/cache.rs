@@ -1023,18 +1023,18 @@ impl SeriesWriteFilter {
 
     /// Decision for a series whose rows span `range` in this write.
     pub fn decide(&self, id: MetricSeriesId, range: FileTimeRange) -> SeriesWriteDecision {
-        if !self.bounds.contains(range) {
+        if !self.contains(range) {
             return SeriesWriteDecision::WriteTight;
         }
-        self.cache.probe(self.scope, id)
+        self.probe(id)
     }
 
     /// Decision for a series whose bounds the writer already rounded outward.
     pub fn decide_rounded(&self, id: MetricSeriesId, range: FileTimeRange) -> SeriesWriteDecision {
-        if !self.bounds.contains_rounded(range) {
+        if !self.contains_rounded(range) {
             return SeriesWriteDecision::WriteTight;
         }
-        self.cache.probe(self.scope, id)
+        self.probe(id)
     }
 
     /// Records the rows a file is about to publish.
@@ -1060,6 +1060,26 @@ impl SeriesWriteFilter {
         decisions: &[SeriesWriteDecision],
     ) {
         self.cache.record_batch(delta, ids, decisions);
+    }
+
+    /// Whether `range` lies inside the bucket this filter stands for.
+    fn contains(&self, range: FileTimeRange) -> bool {
+        self.bounds.contains(range)
+    }
+
+    /// Whether the writer's outward-rounded `range` still lies inside this bucket.
+    fn contains_rounded(&self, range: FileTimeRange) -> bool {
+        self.bounds.contains_rounded(range)
+    }
+
+    /// Probes one series whose range is already known to be inside the bucket.
+    fn probe(&self, id: MetricSeriesId) -> SeriesWriteDecision {
+        self.cache.probe(self.scope, id)
+    }
+
+    /// Probes already-filtered in-bucket series in bulk.
+    fn probe_batch(&self, ids: &[MetricSeriesId], out: &mut Vec<SeriesWriteDecision>) {
+        self.cache.probe_batch(self.scope, ids, out);
     }
 }
 
@@ -1112,7 +1132,7 @@ impl SeriesSelection {
         };
         // A row outside the bucket keeps its actual range and says nothing about the bucket,
         // so it must not install an entry for it, nor inherit the bucket's decision.
-        if !filter.bounds().contains(range) {
+        if !filter.contains(range) {
             return SeriesWriteDecision::WriteTight;
         }
         if let Some((last, decision)) = self.last
@@ -1120,7 +1140,7 @@ impl SeriesSelection {
         {
             return decision;
         }
-        let decision = filter.decide(id, range);
+        let decision = filter.probe(id);
         self.record(id, decision);
         self.last = Some((id, decision));
         decision
@@ -1145,7 +1165,6 @@ impl SeriesSelection {
             }
             return;
         }
-        let bounds = filter.bounds();
         // Track which items need probing (distinct in-bucket series runs) vs
         // items that continue the preceding in-bucket series decision.
         let mut probe_ids = Vec::with_capacity(items.len());
@@ -1157,7 +1176,7 @@ impl SeriesSelection {
         let mut last_in_bucket_probe_pos: Option<usize> = None;
 
         for (idx, &(id, range)) in items.iter().enumerate() {
-            if !bounds.contains(range) {
+            if !filter.contains(range) {
                 continue;
             }
             if last_in_bucket_id == Some(id) {
@@ -1179,9 +1198,7 @@ impl SeriesSelection {
             return;
         }
         let mut probe_out = Vec::with_capacity(probe_ids.len());
-        filter
-            .cache
-            .probe_batch(filter.scope, &probe_ids, &mut probe_out);
+        filter.probe_batch(&probe_ids, &mut probe_out);
         for &decision in &probe_out {
             if decision == SeriesWriteDecision::WriteCover {
                 self.covered = true;
@@ -1210,7 +1227,7 @@ impl SeriesSelection {
         let Some(filter) = &self.filter else {
             return SeriesWriteDecision::WriteTight;
         };
-        if !filter.bounds().contains_rounded(range) {
+        if !filter.contains_rounded(range) {
             return SeriesWriteDecision::WriteTight;
         }
         if let Some((last, decision)) = self.last
@@ -1218,7 +1235,7 @@ impl SeriesSelection {
         {
             return decision;
         }
-        let decision = filter.decide_rounded(id, range);
+        let decision = filter.probe(id);
         self.record(id, decision);
         self.last = Some((id, decision));
         decision
@@ -1741,10 +1758,12 @@ mod tests {
             (id(2), inside),
             (id(2), inside),
             (id(2), outside),
+            (id(2), inside),
         ];
         rows.extend((3..40).map(|i| (id(i), inside)));
-        // A three-row batch splits the run of series 2 across calls.
-        let mut expected = vec![Skip, Skip, WriteCover, WriteCover];
+        // A three-row batch splits the run of series 2 across calls, and the out-of-bucket
+        // row keeps WriteTight without discarding the in-bucket decision of its series.
+        let mut expected = vec![Skip, Skip, WriteCover, WriteCover, WriteTight, WriteCover];
         expected.resize(rows.len(), WriteTight);
         for chunk_size in [3, 15, 16, rows.len()] {
             let mut selection = SeriesSelection::new(filter.clone());
