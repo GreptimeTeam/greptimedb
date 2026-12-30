@@ -3388,6 +3388,20 @@ async fn test_prometheus_native_bare_selector_over_discovery_limit() {
         }
     }
 
+    // Unlike a native query, /series expands names by default and must not truncate the list.
+    let path = format!("/v1/prometheus/api/v1/series?match[]={}", encode(bare));
+    let (status, body) = get(&client, &path).await;
+    assert_eq!(StatusCode::BAD_REQUEST, status, "{path}: {body}");
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["status"], "error", "{path}: {body}");
+    assert_eq!(body["errorType"], "InvalidArguments", "{path}: {body}");
+    assert_eq!(
+        body["error"],
+        "Invalid query: PromQL discovery exceeds the limit of 1024 metrics; narrow the name matcher",
+        "{path}: {body}"
+    );
+    assert!(body.get("data").is_none(), "{path}: {body}");
+
     instance.guard.remove_all().await;
 }
 
