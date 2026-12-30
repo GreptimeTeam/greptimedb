@@ -20,6 +20,7 @@ use std::time::Instant;
 
 use api::v1::SemanticType;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
+use datafusion_expr::Expr;
 use datatypes::arrow::array::{ArrayRef, StringBuilder, UInt32Array, UInt64Array};
 use datatypes::arrow::compute::filter_record_batch;
 use datatypes::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
@@ -692,9 +693,13 @@ fn convert_batch(
     ))
 }
 
+/// Opens the sample and series sources of a scan. Memtable series sources expose only the tags in
+/// `columns` or read by `conjuncts`; series indexes keep their stored schema.
 pub(crate) async fn open_sources(
     context: &StreamContext,
     ranges: &[PartitionRange],
+    columns: &HashSet<String>,
+    conjuncts: &[&Expr],
     metrics: Option<&crate::read::scan_util::PartitionMetrics>,
     pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
 ) -> Result<(Vec<PreparedSamplesSource>, SeriesDiscovery)> {
@@ -741,13 +746,20 @@ pub(crate) async fn open_sources(
         series.push_back((Box::new(reader), Some(range)));
     }
     let mut seen = BTreeSet::new();
+    let mut series_schema = None;
     for range in ranges {
         for index in &context.ranges[range.identifier].row_group_indices {
             if context.is_file_range_index(*index) || !seen.insert(index.index) {
                 continue;
             }
             let mut add_source = |source: MemtableSource, time_range: Option<FileTimeRange>| {
-                let discovery = MemtableSeriesReader::new(&context.input, source, pool.clone());
+                let schema = series_schema
+                    .get_or_insert_with(|| {
+                        memtable_series_schema(context.input.region_metadata(), columns, conjuncts)
+                    })
+                    .clone();
+                let discovery =
+                    MemtableSeriesReader::new(&context.input, source, schema, pool.clone());
                 samples.push(PreparedSamplesSource {
                     reader: discovery.samples.clone(),
                     file_id: None,
@@ -821,9 +833,12 @@ pub(crate) fn leader_tail(
             NarthexReadRequest::Series(columns) => {
                 let pool = store_api::region_engine::QueryScanContext::default().memory_pool;
                 let conjuncts = super::predicate_conjuncts(input.predicate_group().predicate());
+                let needed = columns.iter().cloned().collect();
+                let schema = memtable_series_schema(input.region_metadata(), &needed, &conjuncts);
                 for range in ranges {
                     let source = MemtableSource::Local(range);
-                    let discovery = MemtableSeriesReader::new(&input, source, pool.clone());
+                    let discovery =
+                        MemtableSeriesReader::new(&input, source, schema.clone(), pool.clone());
                     let (mut request, _) =
                         super::series_read_request(&discovery.schema, &conjuncts);
                     request.projection.clone_from(&columns);
@@ -1038,35 +1053,53 @@ impl MemtableSeriesReader {
     fn new(
         input: &ScanInput,
         source: MemtableSource,
+        schema: SchemaRef,
         pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
     ) -> Self {
-        let metadata = input.region_metadata().clone();
-        let tags = metadata
+        Self {
+            metadata: input.region_metadata().clone(),
+            schema,
+            samples: Arc::new(NarthexMemtableReader::new(source, input)),
+            pool,
+        }
+    }
+}
+
+/// Schema of the series rows discovered in memtables. A physical table can have thousands of
+/// tags and a scan opens one reader per memtable part, so readers of a scan share a schema that
+/// holds only the tags in `columns` or read by `conjuncts`.
+fn memtable_series_schema(
+    metadata: &RegionMetadataRef,
+    columns: &HashSet<String>,
+    conjuncts: &[&Expr],
+) -> SchemaRef {
+    let filter_columns = conjuncts
+        .iter()
+        .flat_map(|expr| expr.column_refs())
+        .map(|column| column.name.as_str())
+        .collect::<HashSet<_>>();
+    let mut fields = vec![
+        Field::new(TABLE_ID_COLUMN, DataType::UInt32, false),
+        Field::new(TSID_COLUMN, DataType::UInt64, false),
+        Field::new(ROW_COUNT_COLUMN, DataType::UInt64, false),
+    ];
+    fields.extend(
+        metadata
             .primary_key_columns()
             .filter(|column| {
                 ![ReservedColumnId::table_id(), ReservedColumnId::tsid()]
                     .contains(&column.column_id)
+                    && (columns.contains(&column.column_schema.name)
+                        || filter_columns.contains(column.column_schema.name.as_str()))
             })
             .map(|column| {
                 crate::sst::with_field_id(
                     Field::new(&column.column_schema.name, DataType::Utf8, true),
                     column.column_id,
                 )
-            });
-        let mut fields = vec![
-            Field::new(TABLE_ID_COLUMN, DataType::UInt32, false),
-            Field::new(TSID_COLUMN, DataType::UInt64, false),
-            Field::new(ROW_COUNT_COLUMN, DataType::UInt64, false),
-        ];
-        fields.extend(tags);
-        let schema = Arc::new(Schema::new(fields));
-        Self {
-            metadata,
-            schema,
-            samples: Arc::new(NarthexMemtableReader::new(source, input)),
-            pool,
-        }
-    }
+            }),
+    );
+    Arc::new(Schema::new(fields))
 }
 
 fn projection_indices(schema: &Schema, names: &[String]) -> Result<Vec<usize>> {
