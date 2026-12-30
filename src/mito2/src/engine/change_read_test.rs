@@ -25,7 +25,7 @@ use common_recordbatch::RecordBatches;
 use datatypes::arrow::array::AsArray;
 use datatypes::arrow::compute::cast;
 use datatypes::arrow::datatypes::{DataType, Float64Type, TimestampMillisecondType, UInt8Type};
-use futures::TryStreamExt;
+use futures::{Stream, StreamExt, TryStreamExt};
 use store_api::region_engine::RegionEngine;
 use store_api::region_request::{RegionCreateRequest, RegionRequest};
 use store_api::storage::{FileId, RegionId, ScanRequest};
@@ -35,7 +35,6 @@ use crate::engine::MitoEngine;
 use crate::engine::compaction_test::compact;
 use crate::read::scan_region::{ScanInput, Scanner};
 use crate::read::seq_scan::SeqScan;
-use crate::read::stream::ScanBatch;
 use crate::sst::file::FileHandle;
 use crate::test_util::{self, CreateRequestBuilder, TestEnv};
 
@@ -43,60 +42,63 @@ const ID: RegionId = RegionId::new(1, 1);
 type Key = (String, i64);
 type Image = BTreeMap<Key, f64>;
 
+// A projected row and its logical __diff, not the physical __op_type.
 #[derive(Debug, PartialEq)]
-enum Change {
-    Retract(Key, f64),
-    Insert(Key, f64),
-}
+struct Change(Key, f64, i64);
 
-// Resolve the predecessor only at read time. This scans the base, not a point lookup.
-struct IncrementalView {
-    base: Scanner,
-    pending: Scanner,
-}
-
-impl IncrementalView {
-    async fn read(&self) -> Vec<Change> {
-        let latest = last_ops(&self.pending).await;
-        let before = visible(&self.base).await;
-        let mut changes = Vec::new();
-        for (key, new) in latest {
-            let old = before.get(&key).copied();
-            if old == new {
-                continue;
-            }
-            if let Some(value) = old {
-                changes.push(Change::Retract(key.clone(), value));
-            }
-            if let Some(value) = new {
-                changes.push(Change::Insert(key, value));
+// Reuse the all-ranges merge reader for global key order. This only reads;
+// it neither schedules compaction nor changes any source. The fixture uses
+// single ASCII tags, whose order matches the encoded primary key order.
+fn rows(input: &ScanInput) -> impl Stream<Item = (Key, Option<f64>)> {
+    async_stream::stream! {
+        if input.files.is_empty() && input.memtables.is_empty() {
+            return;
+        }
+        let mut ordered = input.with_sources(input.files.clone(), input.memtables.clone()).unwrap();
+        ordered.compaction = true;
+        let scan = SeqScan::new(ordered);
+        let mut stream = scan.build_flat_reader_for_compaction().await.unwrap();
+        while let Some(batch) = stream.try_next().await.unwrap() {
+            let col = |name| batch.column_by_name(name).unwrap();
+            let tags = cast(col("tag_0"), &DataType::Utf8).unwrap();
+            let times = col("ts").as_primitive::<TimestampMillisecondType>();
+            let fields = col("field_0").as_primitive::<Float64Type>();
+            let types = col("__op_type").as_primitive::<UInt8Type>();
+            for i in 0..batch.num_rows() {
+                let key = (tags.as_string::<i32>().value(i).to_owned(), times.value(i));
+                let value = (types.value(i) != OpType::Delete as u8).then(|| fields.value(i));
+                yield (key, value);
             }
         }
-        changes
     }
 }
 
-// The merge reader has already deduplicated the pending sources. None is a
-// tombstone, not an instruction to retract a row that never existed at C.
-async fn last_ops(scanner: &Scanner) -> BTreeMap<Key, Option<f64>> {
-    let mut stream = scanner.scan_batch().unwrap();
-    let mut ops = BTreeMap::new();
-    while let Some(batch) = stream.try_next().await.unwrap() {
-        let ScanBatch::RecordBatch(batch) = batch else {
-            panic!("expected a flat batch")
-        };
-        let col = |name| batch.column_by_name(name).unwrap();
-        let tags = cast(col("tag_0"), &DataType::Utf8).unwrap();
-        let times = col("ts").as_primitive::<TimestampMillisecondType>();
-        let fields = col("field_0").as_primitive::<Float64Type>();
-        let types = col("__op_type").as_primitive::<UInt8Type>();
-        for i in 0..batch.num_rows() {
-            let key = (tags.as_string::<i32>().value(i).to_owned(), times.value(i));
-            let value = (types.value(i) != OpType::Delete as u8).then(|| fields.value(i));
-            assert!(ops.insert(key, value).is_none());
+// One ordinary snapshot retained across reads. Acknowledgment replaces it
+// with the already captured end of the round, never a fresh scan at ACK time.
+struct Round<'a> {
+    previous: &'a ScanInput,
+    delta: ScanInput,
+    end: ScanInput,
+}
+
+impl Round<'_> {
+    fn changes(&self) -> impl Stream<Item = Change> {
+        async_stream::stream! {
+            let mut updates = std::pin::pin!(rows(&self.delta));
+            let mut old = std::pin::pin!(rows(self.previous).peekable());
+            while let Some((key, new)) = updates.next().await {
+                while old.as_mut().peek().await.is_some_and(|(k,_)| k < &key) {
+                    old.next().await;
+                }
+                let before = old.as_mut().peek().await
+                    .filter(|(k, _)| k == &key)
+                    .and_then(|(_, value)| *value);
+                if before == new { continue; }
+                if let Some(value) = before { yield Change(key.clone(), value, -1); }
+                if let Some(value) = new { yield Change(key, value, 1); }
+            }
         }
     }
-    ops
 }
 
 async fn visible(scanner: &Scanner) -> Image {
@@ -228,21 +230,60 @@ impl Fixture {
         file
     }
 
-    async fn capture(&self, memory_only: bool) -> ScanInput {
+    async fn snapshot(&self) -> ScanInput {
         let mut scan = self
             .engine
             .scan_region(
                 ID,
                 ScanRequest {
                     snapshot_on_scan: true,
-                    skip_sst_files: memory_only,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        scan.keep_fixed_columns();
+        scan.scan_input().await.unwrap()
+    }
+
+    // The fixture supplies every flush output since C, before it can be rewritten.
+    // In these runs flushes cover consecutive writes, with no older outstanding
+    // immutable tables. A flush straddling C can repeat unchanged keys.
+    async fn round<'a>(&self, previous: &'a ScanInput, files: Vec<FileHandle>) -> Round<'a> {
+        let end = self.snapshot().await;
+        let c = previous.snapshot_sequence.unwrap();
+        let flushed = self.engine.get_region(ID).unwrap().flushed_sequence();
+        assert_eq!(flushed > c, !files.is_empty());
+        let mut scan = self
+            .engine
+            .scan_region(
+                ID,
+                ScanRequest {
+                    skip_sst_files: true,
+                    memtable_min_sequence: Some(c.max(flushed)),
+                    memtable_max_sequence: end.snapshot_sequence,
                     ..Default::default()
                 },
             )
             .unwrap();
         scan.keep_fixed_columns();
         scan.set_filter_deleted(false);
-        scan.scan_input().await.unwrap()
+        let mut delta = scan.scan_input().await.unwrap();
+        delta.files = files;
+        Round {
+            previous,
+            delta,
+            end,
+        }
+    }
+}
+
+fn apply(image: &mut Image, changes: Vec<Change>) {
+    for Change(key, value, diff) in changes {
+        match diff {
+            -1 => assert_eq!(image.remove(&key), Some(value)),
+            1 => assert_eq!(image.insert(key, value), None),
+            _ => panic!("unexpected weight {diff}"),
+        }
     }
 }
 
@@ -255,18 +296,7 @@ async fn test_lazy_retractions_after_compaction() {
     f.put("s", 1, 12).await;
     f.flush_one().await;
     let mut oracle = f.full().await;
-    let base = f
-        .engine
-        .scanner(
-            ID,
-            ScanRequest {
-                snapshot_on_scan: true,
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-
+    let previous = f.snapshot().await;
     f.put("a", 1, 20).await;
     f.put("x", 1, 88).await;
     let first = f.flush_one().await;
@@ -277,88 +307,93 @@ async fn test_lazy_retractions_after_compaction() {
     let second = f.flush_one().await;
     f.put("y", 1, 60).await;
     let expected = f.full().await;
-    let tail = f.capture(true).await;
-    let pending = tail
-        .with_sources(vec![first, second], tail.memtables.clone())
-        .unwrap();
-    let view = IncrementalView {
-        base,
-        pending: Scanner::Seq(SeqScan::new(pending)),
-    };
-
-    // No reads through the view until the original files leave the current version.
+    // Even the H snapshot cannot supply the missing tombstone after the rewrite.
+    assert_eq!(f.rewrite().await.meta_ref().num_rows, 3);
+    let round = f.round(&previous, vec![first, second]).await;
     f.put("a", 1, 40).await;
-    f.rewrite().await;
-    assert_eq!(f.full().await[&("a".into(), 0)], 40.0);
-    let changes = view.read().await;
+    let changes = round.changes().collect::<Vec<_>>().await;
     assert_eq!(
         changes,
         vec![
-            Change::Retract(("a".into(), 0), 10.0),
-            Change::Insert(("a".into(), 0), 30.0),
-            Change::Retract(("b".into(), 0), 11.0),
-            Change::Insert(("y".into(), 0), 60.0),
+            Change(("a".into(), 0), 10.0, -1),
+            Change(("a".into(), 0), 30.0, 1),
+            Change(("b".into(), 0), 11.0, -1),
+            Change(("y".into(), 0), 60.0, 1)
         ]
     );
-    assert_eq!(view.read().await, changes);
-    for change in changes {
-        match change {
-            Change::Retract(key, value) => assert_eq!(oracle.remove(&key), Some(value)),
-            Change::Insert(key, value) => assert_eq!(oracle.insert(key, value), None),
-        }
-    }
+    assert_eq!(round.changes().collect::<Vec<_>>().await, changes);
+    apply(&mut oracle, changes);
     assert_eq!(oracle, expected);
-}
-
-// Alternative to tracking every flush: discover candidates from both sides of
-// the source difference. Treat all memory ranges as changed, even for the same
-// memtable ID. Only the fixture's immutable local files have stable identities.
-async fn candidate_keys(source: &ScanInput, other: &ScanInput) -> BTreeSet<Key> {
-    let shared = other
-        .files
-        .iter()
-        .map(|f| f.meta_ref().file_id)
-        .collect::<BTreeSet<_>>();
-    let files = source
-        .files
-        .iter()
-        .filter(|f| !shared.contains(&f.meta_ref().file_id))
-        .cloned()
-        .collect();
-    let input = source
-        .with_sources(files, source.memtables.clone())
-        .unwrap();
-    last_ops(&Scanner::Seq(SeqScan::new(input)))
-        .await
-        .into_keys()
-        .collect()
+    let next = f.round(&round.end, vec![]).await;
+    apply(&mut oracle, next.changes().collect().await);
+    assert_eq!(oracle, f.full().await);
 }
 
 #[tokio::test]
-async fn test_removed_files_reveal_deletes_after_tombstone_cleanup() {
+async fn test_frequent_reads_across_flushes() {
     let mut env = TestEnv::new().await;
     let f = Fixture::new(&mut env).await;
+    f.put("a", 2, 10).await;
+    let mut previous = f.snapshot().await;
+    let mut oracle = f.full().await;
+    for i in 1..=100 {
+        if i % 5 != 0 {
+            f.put("a", 1, i).await;
+            f.put("a", 1, i + 100).await;
+            if i % 2 == 0 {
+                f.delete("b").await;
+            } else {
+                f.put("b", 1, i).await;
+            }
+        }
+        let mut files = vec![];
+        if i % 31 == 0 {
+            files.push(f.flush_one().await);
+        }
+        if i == 93 {
+            f.rewrite().await;
+        }
+        let round = f.round(&previous, files).await;
+        let changes = round.changes().collect::<Vec<_>>().await;
+        assert_eq!(changes.is_empty(), i % 5 == 0);
+        apply(&mut oracle, changes);
+        assert_eq!(oracle, f.full().await, "round {i}");
+        previous = round.end;
+    }
+}
+
+#[tokio::test]
+async fn test_independent_acknowledgments() {
+    let mut env = TestEnv::new().await;
+    let f = Fixture::new(&mut env).await;
+    let empty = f.snapshot().await;
     f.put("a", 1, 10).await;
-    f.put("b", 1, 11).await;
-    f.flush_one().await;
-    let base = f.capture(false).await;
-    f.put("a", 1, 20).await;
-    f.flush_one().await;
-    f.delete("b").await;
-    f.flush_one().await;
-    let before_rewrite = f.capture(false).await;
-    let deleted = ("b".to_owned(), 0);
-    assert!(
-        candidate_keys(&before_rewrite, &base)
-            .await
-            .contains(&deleted)
+    let first = f.round(&empty, vec![]).await;
+    let key = ("a".to_string(), 0);
+    assert_eq!(
+        first.changes().collect::<Vec<_>>().await,
+        vec![Change(key.clone(), 10.0, 1)]
     );
-    drop(before_rewrite);
-    assert_eq!(f.rewrite().await.meta_ref().num_rows, 1);
-    let end = f.capture(false).await;
-    assert!(!candidate_keys(&end, &base).await.contains(&deleted));
-    assert!(candidate_keys(&base, &end).await.contains(&deleted));
-    assert_eq!(f.full().await, Image::from([(("a".into(), 0), 20.0)]));
+    let fast = first.end;
+    f.put("a", 1, 20).await;
+    let slow = f.round(&empty, vec![]).await;
+    f.delete("a").await;
+    f.put("a", 1, 30).await;
+    let latest = f.round(&fast, vec![]).await;
+    assert_eq!(
+        latest.changes().collect::<Vec<_>>().await,
+        vec![Change(key.clone(), 10.0, -1), Change(key.clone(), 30.0, 1)]
+    );
+    drop(latest);
+    assert_eq!(
+        slow.changes().collect::<Vec<_>>().await,
+        vec![Change(key.clone(), 20.0, 1)]
+    );
+    let catch_up = f.round(&slow.end, vec![]).await;
+    assert_eq!(
+        catch_up.changes().collect::<Vec<_>>().await,
+        vec![Change(key.clone(), 20.0, -1), Change(key, 30.0, 1)]
+    );
 }
 
 #[tokio::test]
@@ -367,6 +402,7 @@ async fn test_capture_parts_before_in_memory_dedup() {
     let f = Fixture::new(&mut env).await;
     f.put("a", 1024, 10).await;
     let old = f.full().await;
+    let previous = f.snapshot().await;
     let snapshot = f.engine.read_snapshot(ID).unwrap();
     let bound = ScanRequest {
         snapshot_on_scan: true,
@@ -388,6 +424,19 @@ async fn test_capture_parts_before_in_memory_dedup() {
     assert_eq!(old.len(), 1024);
     assert_eq!(visible(&early).await, old);
     assert_eq!(f.full().await[&("a".into(), 0)], 30.0);
+    let round = f.round(&previous, vec![]).await;
+    let mut image = old;
+    apply(&mut image, round.changes().collect().await);
+    assert_eq!(image, f.full().await);
+    f.put("a", 1, 40).await;
+    let sparse = f.round(&round.end, vec![]).await;
+    assert_eq!(
+        sparse.changes().collect::<Vec<_>>().await,
+        vec![
+            Change(("a".into(), 0), 30.0, -1),
+            Change(("a".into(), 0), 40.0, 1),
+        ]
+    );
     // Characterize the current gap: a Version still points to mutable parts.
     let delayed = snapshot
         .scan_region(bound)

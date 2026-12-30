@@ -10,7 +10,7 @@ new writes cannot recover 10.
 Can one pending incremental view per consumer retain **references to storage
 sources** instead of looking up and copying the old row on every write?
 The [region tests](../../src/mito2/src/engine/change_read_test.rs) exercise
-one interval with existing Mito readers:
+successive change-aware scans with existing Mito readers:
 
 ```sh
 cargo nextest run -p mito2 --lib change_read_test
@@ -38,31 +38,41 @@ separately. For `v > 15`, 10 to 30 emits only an insert; 30 to 10 emits only
 a retraction. Filtering on the latest value before resolving the predecessor
 would lose the second change. Project after resolving keys, without `DISTINCT`.
 
-## What to inspect in the tests
+## Change-aware scan
 
-Start with `test_lazy_retractions_after_compaction`. It takes ordinary full
-reads at C and H as an independent oracle. They are not inputs to the view.
+The first scan returns ordinary visible rows. Keep its read sources alive as
+for a long-running query. Each subsequent scan combines three operations:
 
-1. At C, capture a base scanner over an already flushed region.
-2. Retain the two subsequent flush outputs and capture the remaining memory
-   ranges at H. `ScanInput::with_sources` combines these into a pending scan.
-   Keep tombstones and the internal columns. The fixture serializes writes
-   and explicitly observes each flush; it does not infer provenance from a
-   live manifest.
-3. Write 40 after H. Compact the three SSTs and check that the current version
-   contains one new file ID and the current value is 40.
-4. Only now call `IncrementalView::read`. The pending merge returns the last
-   operation for each touched key. A put supplies its value at H; a tombstone
-   means absence at H. Resolve the previous value from the base. Repeat the
-   read and apply the changes to the oracle. Neither 20 nor 40 belongs in the
-   output.
+1. Capture the full read sources at H for the next round. In the common case
+   without a flush since C, request only `(C,H]` from memory with
+   `skip_sst_files` and keep tombstones. No write-path lookup, memtable switch
+   or forced flush is needed.
+2. Read the last operation per key from the incremental sources. Align these
+   keys with visible rows from the retained C sources in primary-key and
+   timestamp order. Emit the old and new images with `__diff: Int64` of -1
+   and +1 respectively, omitting absent or equal images. The prototype uses
+   the all-ranges merge and last-row dedup reader used by compaction, not a
+   compaction job. Concatenating ordinary scan partitions would not guarantee
+   key order. Only the test oracle materializes the full images as maps.
+3. Retry from the same sources until acknowledgment, then use the captured H
+   sources as the next base. Consumers advance independently. The prototype
+   models acknowledgment by moving the end input, not by a durable cursor.
 
-This works for `last_row` when the pending sources cover exactly `(C,H]` and
-retain the last operation per key, including deletes. It does not work for
-`last_non_null`, where older fields can contribute to a new row. The fixture
-uses non-null strings, millisecond timestamps and finite integral values in a
-float column. It scans the entire base and materializes maps. It does not
-measure point lookup cost, bound memory, or define general row equality.
+`test_frequent_reads_across_flushes` compares the result after each round
+with an ordinary full scan. Its 100 rounds include 20 empty reads, three
+flushes and one rewrite. These are correctness checks, not a benchmark.
+`test_independent_acknowledgments` starts two consumers from an empty region.
+One advances from 10 to 30 while the other still has a sealed read ending at
+20. Their next retractions differ despite sharing the same storage.
+`test_lazy_retractions_after_compaction` retains two flush outputs before a
+rewrite removes a tombstone. It seals H, writes 40, then reads twice. Neither
+20 nor 40 belongs in the interval. The next scan must retract 30, not 40.
+
+The fixture serializes writes and captures. It uses one ASCII tag column,
+millisecond timestamps and finite integral values in a float column. This
+algorithm does not cover `last_non_null`, where older fields can contribute
+to the new image. Streaming avoids a table-sized map but can still read most
+of the base for a single change near the end of key order.
 
 Two tests locate the retention boundary:
 
@@ -70,40 +80,28 @@ Two tests locate the retention boundary:
   before any flush. A region version points to a mutable memtable. Capturing
   its ranges early holds the actual parts. Opening ranges later with the old
   sequence fence can return no rows after the merge discards the old versions.
+  The test also checks the signed changes across the merge and a subsequent
+  overwrite of one timestamp out of 1,024.
 - `test_flush_collapses_distinct_histories` flushes 10 to 30 and 11 to 30 in
   separate runs. Each SST contains one row, 30. A new scan at the old bound
   is stale. A scanner captured before flush can still distinguish the histories.
 
-## Two ways to discover changed keys
+## Crossing a flush
 
-**Track pending sources**, as in the first test. A production implementation
-would need to isolate writes across C and H and exchange memory references
-for the corresponding file handles at flush publication. A [flush](../../src/mito2/src/flush.rs)
-can include multiple immutable memtables and produce multiple files. The
-publication time alone does not say which interval owns a file. Keep the
-original inputs if compaction mixes base and pending rows or removes a
-required tombstone. Forcing a flush at every read risks creating small files.
+The fixture observes each completed flush in isolation and retains its output
+before any rewrite. It reads those files together with the unflushed tail.
+For these consecutive flushes, a file straddling C may repeat pre-C keys:
+if untouched since C, their last operation in the flushed prefix already
+agrees with C. Otherwise the last operation since C wins, including deletes.
+This relies on complete coverage of the suffix of writes, ordered sources
+and no missing tombstones. It does not require original per-row SST sequences.
 
-**Compare source lists at read time** instead. Keep the base sources at C.
-When sealing H, capture the current sources. For candidate discovery only,
-skip sources with identical immutable contents and interpretation at both
-boundaries. Include all memory ranges unless their identity is proven; a
-memtable ID alone is insufficient.
-
-```text
-candidates = keys(removed sources, including deletes)
-           ∪ keys(added sources, including deletes)
-for each candidate key:
-    compare its visible rows across the complete C and H sources
-```
-
-A key outside this union has only unchanged inputs. Shared files still matter
-when resolving candidates: a newly written 30 can hide 10 in a shared SST.
-`test_removed_files_reveal_deletes_after_tombstone_cleanup` probes candidate
-discovery only. Before compaction the added sources contain the tombstone for
-`b`. After compaction they no longer mention `b`; the removed file supplies
-the missing key. Rewriting an entire window can make this approach as
-expensive as comparing full scans, even without logical changes.
+A production [flush](../../src/mito2/src/flush.rs) can include multiple
+immutable memtables and produce multiple files. Publication time alone does
+not prove coverage. Capture the necessary references before they disappear;
+if coverage is uncertain, validate candidates against H or require a fresh
+full scan when even candidate completeness is unknown. Do not substitute a
+compaction output that may have discarded deletes.
 
 ## Questions before a production implementation
 
@@ -123,7 +121,7 @@ expensive as comparing full scans, even without logical changes.
   willing to wait for natural flush boundaries could pin only files.
 - **Cost:** Compare bytes scanned and retained, candidate keys per changed key,
   and write latency under sparse overwrites, hot keys, large rewrites and slow
-  consumers. When does avoiding flush tracking justify scanning rewritten data?
+  consumers.
 
 The scope excludes TTL, schema or partition evolution, cross-region snapshots,
 recovery of a subscription, and downstream delivery guarantees. No change to
