@@ -45,26 +45,26 @@ The planner resolves current physical bindings through the catalog, not by
 sampling data. The label selector in the second argument of `info()` is not
 a discovery target.
 
-## HTTP exception: bare discovery selectors
+## Bare discovery selectors
 
-For a bare vector or matrix selector such as `{__name__=~"api_.+"}` or
-`{__name__=~"api_.+"}[5m]`, HTTP expands the selector into one query per
-matching metric in both Native and automatic modes. It authorizes the entire
-expanded set **before executing any query**. If any table is denied, the
-whole request fails. No matches produce an empty result.
+For HTTP instant and range queries, Native and automatic modes plan the
+original expression once, even for a bare selector like `{__name__=~"api_.+"}`
+or `{__name__=~"api_.+"}[5m]`. Discovery excludes metrics the caller cannot
+read. A bare selector with no readable matches returns an empty result.
+Permission checks for explicitly named tables and the operation itself can
+still fail the request.
 
-With Native enabled, every expanded query uses Native. In automatic mode,
-each follows the named metric rule, so Flat and Narthex matches can use
-different planners. TQL does not use this HTTP expansion.
+Only explicit Legacy mode expands a bare selector into one query per matching
+metric. HTTP authorizes the entire expanded set **before executing any query**,
+so a denied table fails the whole request. TQL does not use this expansion.
 
 ## Default routing gap on Flat-only deployments
 
 Consider `count({__name__=~"api_.+"})` where the selector finds a float
 table and a native histogram table, both Flat. With no options set, the
 current Legacy HTTP handler can expand the expression per metric. Under
-#11315 the expression is not bare, so automatic routing sends it directly
-to Native. Native requires the tables to agree on sample kind and rejects
-the statement without fallback.
+#11315 automatic routing sends it directly to Native. Native requires the
+tables to agree on sample kind and rejects the statement without fallback.
 
 Prometheus allows a vector to contain both float and histogram samples.
 Native discovery needs to preserve both kinds and apply the enclosing
