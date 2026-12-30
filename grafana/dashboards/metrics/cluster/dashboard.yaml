@@ -1577,7 +1577,7 @@ groups:
           description: Measured by the Compactor process. Jobs currently executing and the configured background job limit per Compactor.
           unit: short
           queries:
-            - expr: greptime_compactor_running_jobs{instance=~"$compactor"}
+            - expr: sum without (kind) (greptime_compactor_running_jobs{instance=~"$compactor"})
               datasource:
                 type: prometheus
                 uid: ${metrics}
@@ -1592,7 +1592,7 @@ groups:
           description: Measured by the Compactor process. Jobs waiting for a local execution slot on each Compactor.
           unit: short
           queries:
-            - expr: greptime_compactor_queued_jobs{instance=~"$compactor"}
+            - expr: sum without (kind) (greptime_compactor_queued_jobs{instance=~"$compactor"})
               datasource:
                 type: prometheus
                 uid: ${metrics}

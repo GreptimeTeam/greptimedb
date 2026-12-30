@@ -11726,7 +11726,7 @@
                 "uid": "${metrics}"
               },
               "editorMode": "code",
-              "expr": "greptime_compactor_running_jobs",
+              "expr": "sum without (kind) (greptime_compactor_running_jobs)",
               "instant": false,
               "legendFormat": "running [{{instance}}]-[{{pod}}]",
               "range": true,
@@ -11839,7 +11839,7 @@
                 "uid": "${metrics}"
               },
               "editorMode": "code",
-              "expr": "greptime_compactor_queued_jobs",
+              "expr": "sum without (kind) (greptime_compactor_queued_jobs)",
               "instant": false,
               "legendFormat": "[{{instance}}]-[{{pod}}]",
               "range": true,
